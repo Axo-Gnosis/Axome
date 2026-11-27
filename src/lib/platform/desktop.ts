@@ -50,6 +50,24 @@ const native: NativePlatform = {
     ready: (restoredTaskRuns) => invoke<boolean>('window_ready', { restoredTaskRuns }),
     openTargetFinished: (target) => invoke<void>('window_open_target_finished', { target }),
     close: () => invoke<void>('window_close'),
+    markTabClosed: () => invoke<number>('window_tab_closed'),
+    reopenClosed: (after) => invoke<boolean>('window_reopen_closed', { after }),
+    async onClosedWindowAvailability(handler) {
+      // Subscribe first so a close between window creation and bootstrap isn't missed.
+      let received = false
+      const stop = await onEvent<boolean>('closed-window-availability', (available) => {
+        received = true
+        handler(available)
+      })
+      try {
+        const available = await invoke<boolean>('window_closed_available')
+        if (!received) handler(available)
+        return stop
+      } catch (error) {
+        stop()
+        throw error
+      }
+    },
     onCloseRequested: (handler) => getCurrentWindow().onCloseRequested(handler),
     onOpenTarget: (handler) => onWindowEvent<OpenTarget>('open-target', handler),
     onFocusTab: (handler) => onEvent<FocusTabPayload>('focus-tab', handler),

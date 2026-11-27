@@ -33,7 +33,7 @@ import {
   getActiveFolderPath,
   getTabs,
   openFolder,
-  reopenLastClosedTab
+  reopenLastClosed
 } from '$lib/features/workbench/state.svelte'
 import { closeFocusedTab } from '$lib/features/workbench/tabActions.svelte'
 import type { TabId } from '$lib/features/workbench/model'
@@ -287,6 +287,6 @@ export async function closeActiveTab(): Promise<void> {
   }
 }
 
-export function reopenTab(): void {
-  void reopenLastClosedTab().catch((e) => notify.error('Reopen tab failed', getErrorMessage(e)))
+export function reopenClosed(): void {
+  void reopenLastClosed().catch((error) => notify.error('Reopen failed', getErrorMessage(error)))
 }

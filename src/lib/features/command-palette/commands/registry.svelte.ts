@@ -44,7 +44,7 @@ import {
   reloadEnvironment,
   reloadIntegrations,
   reloadView,
-  reopenTab,
+  reopenClosed,
   rerunLastFolderTask,
   revealActiveFolderInFileManager,
   showFiles,
@@ -55,7 +55,7 @@ import {
 } from '$lib/features/app-actions/actions.svelte'
 import { getTasksReactive } from '$lib/features/tasks/state.svelte'
 import { getLastTaskId } from '$lib/features/tasks/service.svelte'
-import { getActiveFolderPath, getActiveTab, hasClosedTabs } from '$lib/features/workbench/state.svelte'
+import { getActiveFolderPath, getActiveTab, hasClosedItems } from '$lib/features/workbench/state.svelte'
 import {
   activeCompareFile,
   compareFileWith,
@@ -489,13 +489,13 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
     }),
     appCommand({
       id: 'reopen-closed-tab',
-      label: 'Reopen Closed Tab',
+      label: platform.native ? 'Reopen Closed Tab or Window' : 'Reopen Closed Tab',
       group: 'View',
       icon: Undo02Icon,
-      keywords: ['reopen', 'undo', 'restore', 'tab'],
+      keywords: ['reopen', 'undo', 'restore', 'tab', 'window'],
       defaultKeybindings: platform.native ? ['Ctrl+Shift+T'] : [],
-      visible: hasClosedTabs,
-      run: reopenTab
+      visible: hasClosedItems,
+      run: reopenClosed
     }),
     appCommand({
       id: 'toggle-indent-rainbow',

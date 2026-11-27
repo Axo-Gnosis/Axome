@@ -60,11 +60,16 @@ import { basename, isPathWithin, resolveProjectFile, splitRemotePath } from '$li
 let workbench = $state<Workbench>({ tabs: [], activeTabId: null })
 let activationSeq = $state(0)
 
-// LIFO stack of recently closed tabs for Ctrl+Shift+T. In-memory only: a
-// fresh launch has nothing to reopen beyond what restore hydrates. The cap
-// applies per kind group: chats/sessions/shells and everything else.
+// In-memory Ctrl+Shift+T history. Caps are per kind group:
+// chats/sessions/shells and everything else.
+interface ClosedTab {
+  snapshot: PersistedTab
+  sequence?: Promise<number | null>
+}
 const MAX_CLOSED_TABS = 20
-let closedTabs = $state<PersistedTab[]>([])
+let closedTabs = $state<ClosedTab[]>([])
+let closedWindowAvailable = $state(false)
+let reopening = false
 
 // Most recently active tab per folder, so "Open Folder" on an already
 // open folder lands where the user last was rather than on its last tab.
@@ -258,7 +263,14 @@ function pushClosedTab(snapshot: PersistedTab): void {
   // session id from the Sessions view.
   let sessions = 0
   let others = 0
-  closedTabs = [snapshot, ...closedTabs].filter((tab) =>
+  const entry: ClosedTab = {
+    snapshot,
+    sequence: platform.native?.window.markTabClosed().catch((error) => {
+      console.warn('Could not order closed tab in desktop history:', error)
+      return null
+    })
+  }
+  closedTabs = [entry, ...closedTabs].filter(({ snapshot: tab }) =>
     tab.kind === 'chat' || tab.kind === 'session' || tab.kind === 'shell'
       ? ++sessions <= MAX_CLOSED_TABS
       : ++others <= MAX_CLOSED_TABS
@@ -313,8 +325,12 @@ export function getActiveTerminalTabId(): TabId | null {
   return tab && isTerminalTab(tab) ? tab.id : null
 }
 
-export function hasClosedTabs(): boolean {
-  return closedTabs.length > 0
+export function closedWindowAvailabilityChanged(available: boolean): void {
+  closedWindowAvailable = available
+}
+
+export function hasClosedItems(): boolean {
+  return closedTabs.length > 0 || closedWindowAvailable
 }
 
 /** Find an existing live task tab by its source task id (singleton rerun). */
@@ -464,75 +480,69 @@ export async function openHomeFolder(): Promise<void> {
 /**
  * Hydrate the persisted tab list. Tabs whose folder no longer resolves are
  * dropped; session tabs come back dormant and start on first activation.
- * Returns true when there was nothing to restore: no snapshot, or an empty
- * one (the web server seeds every new workbench with an empty snapshot).
+ * Only a fresh window opens the configured home folder. On desktop an empty
+ * snapshot is intentional; the web server also seeds new workbenches with one.
  */
 export async function restoreWorkbench(): Promise<boolean> {
   const native = platform.native
-  try {
-    await ensureTextFileSyncListeners()
-    const persisted = await loadPersistedWorkbench()
-    if (persisted) {
-      const folders = await filterExistingFolders([
-        ...new Set(persisted.tabs.filter((t) => !splitRemotePath(t.folderPath)).map((t) => t.folderPath))
-      ])
-      const alive = new Set(folders)
+  await ensureTextFileSyncListeners()
+  const persisted = await loadPersistedWorkbench()
+  if (persisted) {
+    const folders = await filterExistingFolders([
+      ...new Set(persisted.tabs.filter((t) => !splitRemotePath(t.folderPath)).map((t) => t.folderPath))
+    ])
+    const alive = new Set(folders)
 
-      // Claims run before commit, so a redirect that lands mid-restore is parked in pendingFocusTabId and applied at commit.
-      // Keep original indices for nearest-neighbour fallback after drops.
-      const candidates: Array<{ tab: Tab; index: number }> = []
-      for (const [index, entry] of persisted.tabs.entries()) {
-        if (alive.has(entry.folderPath) || (native && splitRemotePath(entry.folderPath)))
-          candidates.push({ tab: persistedToTab(entry, generateTabId()), index })
-      }
+    // Claims run before commit, so a redirect that lands mid-restore is parked in pendingFocusTabId and applied at commit.
+    // Keep original indices for nearest-neighbour fallback after drops.
+    const candidates: Array<{ tab: Tab; index: number }> = []
+    for (const [index, entry] of persisted.tabs.entries()) {
+      if (alive.has(entry.folderPath) || (native && splitRemotePath(entry.folderPath)))
+        candidates.push({ tab: persistedToTab(entry, generateTabId()), index })
+    }
 
-      const results = await Promise.all(
-        candidates.map(async (c) => ({
-          c,
-          redirect:
-            native !== null &&
-            c.tab.kind === 'text' &&
-            c.tab.filePath != null &&
-            !c.tab.gitRef &&
-            (await native.files.claimFile(resolveProjectFile(c.tab.folderPath, c.tab.filePath), c.tab.id)).status ===
-              'redirect'
-        }))
-      )
-      const survivors = results
-        .filter(({ c, redirect }) => {
-          if (redirect && c.tab.kind === 'text') {
-            notify.warning('Duplicate file tab dropped', `File ${c.tab.filePath} is open in another window.`)
-          }
-          return !redirect
-        })
-        .map(({ c }) => c)
-
-      const active =
-        survivors.find((candidate) => candidate.tab.id === pendingFocusTabId) ??
-        survivors.find((candidate) => candidate.index >= persisted.activeTabIndex) ??
-        survivors.findLast((candidate) => candidate.index < persisted.activeTabIndex)
-      pendingFocusTabId = null
-      commit({ tabs: survivors.map((candidate) => candidate.tab), activeTabId: active?.tab.id ?? null })
-      await awaitFolderOps()
-      if (native) {
-        await restoreGroups(persisted.groups ?? [])
-        const activeGroup = persisted.activeGroup
-        if (activeGroup) {
-          const tabs = workbench.tabs.filter((tab) => tabServer(tab) === activeGroup.server)
-          const tab = tabs[activeGroup.index]
-          if (tab) commit({ activeTabId: tab.id })
+    const results = await Promise.all(
+      candidates.map(async (c) => ({
+        c,
+        redirect:
+          native !== null &&
+          c.tab.kind === 'text' &&
+          c.tab.filePath != null &&
+          !c.tab.gitRef &&
+          (await native.files.claimFile(resolveProjectFile(c.tab.folderPath, c.tab.filePath), c.tab.id)).status ===
+            'redirect'
+      }))
+    )
+    const survivors = results
+      .filter(({ c, redirect }) => {
+        if (redirect && c.tab.kind === 'text') {
+          notify.warning('Duplicate file tab dropped', `File ${c.tab.filePath} is open in another window.`)
         }
+        return !redirect
+      })
+      .map(({ c }) => c)
+
+    const active =
+      survivors.find((candidate) => candidate.tab.id === pendingFocusTabId) ??
+      survivors.find((candidate) => candidate.index >= persisted.activeTabIndex) ??
+      survivors.findLast((candidate) => candidate.index < persisted.activeTabIndex)
+    pendingFocusTabId = null
+    commit({ tabs: survivors.map((candidate) => candidate.tab), activeTabId: active?.tab.id ?? null })
+    await awaitFolderOps()
+    if (native) {
+      await restoreGroups(persisted.groups ?? [])
+      const activeGroup = persisted.activeGroup
+      if (activeGroup) {
+        const tabs = workbench.tabs.filter((tab) => tabServer(tab) === activeGroup.server)
+        const tab = tabs[activeGroup.index]
+        if (tab) commit({ activeTabId: tab.id })
       }
     }
-    return persisted === null || (persisted.tabs.length === 0 && !persisted.groups?.length)
-  } catch (error) {
-    console.warn('Workbench restore failed, starting empty:', error)
-    return false
-  } finally {
-    restored = true
-    syncGroups()
-    persistWorkbench()
   }
+  restored = true
+  syncGroups()
+  persistWorkbench()
+  return persisted === null || (!native && persisted.tabs.length === 0 && !persisted.groups?.length)
 }
 
 // CHAT TABS //
@@ -1160,124 +1170,118 @@ export function closeTab(tabId: TabId): void {
 
 /** A deleted checkout must never be resurrected through closed-tab history. */
 export function forgetClosedWorktreeTabs(rootPath: string): void {
-  closedTabs = closedTabs.filter((tab) => !isPathWithin(rootPath, tab.folderPath))
+  closedTabs = closedTabs.filter(({ snapshot }) => !isPathWithin(rootPath, snapshot.folderPath))
   for (const folderPath of lastActiveByFolder.keys()) {
     if (isPathWithin(rootPath, folderPath)) lastActiveByFolder.delete(folderPath)
   }
 }
 
-/**
- * Re-add one closed snapshot through its kind's add* function. On failure it
- * goes back to its slot in history and the error propagates.
- */
-export async function reopenClosedTab(snapshot: PersistedTab): Promise<TabId | null> {
-  const index = closedTabs.indexOf(snapshot)
-  if (index === -1) return null
-  closedTabs = closedTabs.filter((tab) => tab !== snapshot)
-
-  try {
-    switch (snapshot.kind) {
-      // Closing killed this run. Reopen resumes harness history under a fresh PTY id.
-      case 'session':
-        return addSessionTab(snapshot.folderPath, {
-          harnessId: snapshot.harnessId,
-          preset: snapshot.preset,
-          title: snapshot.title,
-          sessionId: snapshot.sessionId
-        })
-      case 'chat':
-        return addChatTab(snapshot.folderPath, { sessionId: snapshot.sessionId, title: snapshot.title })
-      case 'shell':
-        return addShellTab(snapshot.folderPath, { preset: snapshot.preset, title: snapshot.title })
-      case 'task':
-        // Task snapshots never enter closedTabs; keep the persisted union exhaustive.
-        return null
-      case 'text':
-        return snapshot.gitRef
-          ? addReadonlyTextTab(
-              snapshot.folderPath,
-              snapshot.filePath,
-              snapshot.gitRef,
-              snapshot.refLabel ?? snapshot.gitRef,
-              false
-            )
-          : await openTextFile(snapshot.folderPath, snapshot.filePath, { temporary: false })
-      case 'diff':
-        switch (snapshot.source.kind) {
-          case 'working':
-            return addChangesTab(
-              snapshot.folderPath,
-              snapshot.source.staged,
-              snapshot.source.scopePath ?? null,
-              snapshot.initialFile,
-              false
-            )
-          case 'commit':
-            return addCommitTab(
-              snapshot.folderPath,
-              snapshot.source.commitHash,
-              snapshot.source.shortHash,
-              snapshot.source.message,
-              snapshot.initialFile,
-              false
-            )
-          case 'stash':
-            return addStashTab(
-              snapshot.folderPath,
-              snapshot.source.stashIndex,
-              snapshot.source.message,
-              snapshot.initialFile,
-              false
-            )
-          case 'range':
-            return addRangeTab(
-              snapshot.folderPath,
-              snapshot.source.base,
-              snapshot.source.baseLabel,
-              snapshot.source.target,
-              snapshot.source.targetLabel,
-              false
-            )
-          case 'compare':
-            return addCompareTab(snapshot.folderPath, snapshot.source.left, snapshot.source.right)
-          case 'turn':
-            return addTurnDiffTab(
-              snapshot.folderPath,
-              snapshot.source.sessionId,
-              snapshot.source.turnId,
-              snapshot.source.label,
-              snapshot.source.files,
-              snapshot.initialFile,
-              false
-            )
-          default: {
-            const _exhaustive: never = snapshot.source
-            return _exhaustive
-          }
+/** Re-add a closed snapshot through its kind's usual add* function. */
+async function restoreClosedTab(snapshot: PersistedTab): Promise<TabId | null> {
+  switch (snapshot.kind) {
+    // Closing killed this run. Reopen resumes harness history under a fresh PTY id.
+    case 'session':
+      return addSessionTab(snapshot.folderPath, {
+        harnessId: snapshot.harnessId,
+        preset: snapshot.preset,
+        title: snapshot.title,
+        sessionId: snapshot.sessionId
+      })
+    case 'chat':
+      return addChatTab(snapshot.folderPath, { sessionId: snapshot.sessionId, title: snapshot.title })
+    case 'shell':
+      return addShellTab(snapshot.folderPath, { preset: snapshot.preset, title: snapshot.title })
+    case 'task':
+      // Task snapshots never enter closedTabs; keep the persisted union exhaustive.
+      return null
+    case 'text':
+      return snapshot.gitRef
+        ? addReadonlyTextTab(
+            snapshot.folderPath,
+            snapshot.filePath,
+            snapshot.gitRef,
+            snapshot.refLabel ?? snapshot.gitRef,
+            false
+          )
+        : await openTextFile(snapshot.folderPath, snapshot.filePath, { temporary: false })
+    case 'diff':
+      switch (snapshot.source.kind) {
+        case 'working':
+          return addChangesTab(
+            snapshot.folderPath,
+            snapshot.source.staged,
+            snapshot.source.scopePath ?? null,
+            snapshot.initialFile,
+            false
+          )
+        case 'commit':
+          return addCommitTab(
+            snapshot.folderPath,
+            snapshot.source.commitHash,
+            snapshot.source.shortHash,
+            snapshot.source.message,
+            snapshot.initialFile,
+            false
+          )
+        case 'stash':
+          return addStashTab(
+            snapshot.folderPath,
+            snapshot.source.stashIndex,
+            snapshot.source.message,
+            snapshot.initialFile,
+            false
+          )
+        case 'range':
+          return addRangeTab(
+            snapshot.folderPath,
+            snapshot.source.base,
+            snapshot.source.baseLabel,
+            snapshot.source.target,
+            snapshot.source.targetLabel,
+            false
+          )
+        case 'compare':
+          return addCompareTab(snapshot.folderPath, snapshot.source.left, snapshot.source.right)
+        case 'turn':
+          return addTurnDiffTab(
+            snapshot.folderPath,
+            snapshot.source.sessionId,
+            snapshot.source.turnId,
+            snapshot.source.label,
+            snapshot.source.files,
+            snapshot.initialFile,
+            false
+          )
+        default: {
+          const _exhaustive: never = snapshot.source
+          return _exhaustive
         }
-      case 'new-tab':
-        return openNewTab(snapshot.folderPath)
-      case 'issue':
-        return addIssueTab(snapshot.folderPath, snapshot.issueId, snapshot.title, false)
-      case 'epic':
-        return addEpicTab(snapshot.folderPath, snapshot.epicId, snapshot.title, false)
-      default: {
-        const _exhaustive: never = snapshot
-        return _exhaustive
       }
+    case 'new-tab':
+      return openNewTab(snapshot.folderPath)
+    case 'issue':
+      return addIssueTab(snapshot.folderPath, snapshot.issueId, snapshot.title, false)
+    case 'epic':
+      return addEpicTab(snapshot.folderPath, snapshot.epicId, snapshot.title, false)
+    default: {
+      const _exhaustive: never = snapshot
+      return _exhaustive
     }
-  } catch (e) {
-    closedTabs = [...closedTabs.slice(0, index), snapshot, ...closedTabs.slice(index)]
-    throw e
   }
 }
 
-/**
- * Pop the most recently closed tab and re-add it via the normal add*
- * function for that kind. Returns the new tab id, or null when the stack
- * is empty. Mirrors VSCode's Ctrl+Shift+T.
- */
-export async function reopenLastClosedTab(): Promise<TabId | null> {
-  const head = closedTabs[0]
-  return head ? reopenClosedTab(head) : null
+/** Reopen whichever was closed most recently: a tab here or a sibling window. */
+export async function reopenLastClosed(): Promise<void> {
+  if (reopening) return
+  reopening = true
+  try {
+    const head = closedTabs[0]
+    const sequence = await head?.sequence
+    if (await platform.native?.window.reopenClosed(sequence ?? null)) return
+    if (head && closedTabs.includes(head) && (await restoreClosedTab(head.snapshot)) !== null) {
+      closedTabs = closedTabs.filter((entry) => entry !== head)
+    }
+  } finally {
+    reopening = false
+  }
 }

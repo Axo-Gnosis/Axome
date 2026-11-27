@@ -412,17 +412,9 @@ export function parsePersistedWorkbench(value: unknown): PersistedWorkbenchV4 | 
 }
 
 export async function loadPersistedWorkbench(): Promise<PersistedWorkbenchV4 | null> {
-  try {
-    const raw = await backend.app.stateGet(`workbench:${platform.workbench.id}`)
-    if (!raw) return null
-    const parsed = parsePersistedWorkbench(JSON.parse(raw))
-    if (!parsed) {
-      console.warn('Discarding malformed workbench blob')
-      return null
-    }
-    return parsed
-  } catch (error) {
-    console.warn('Failed to load workbench blob:', error)
-    return null
-  }
+  // A failed read is not a fresh window. Let bootstrap report it rather than
+  // saving the initial empty tab list over a snapshot we couldn't load.
+  const raw = await backend.app.stateGet(`workbench:${platform.workbench.id}`)
+  if (!raw) return null
+  return parsePersistedWorkbench(JSON.parse(raw))
 }

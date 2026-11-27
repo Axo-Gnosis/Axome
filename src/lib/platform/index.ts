@@ -77,6 +77,9 @@ export interface NativePlatform {
     ready(restoredTaskRuns: string[]): Promise<boolean>
     openTargetFinished(target: OpenTarget): Promise<void>
     close(): Promise<void>
+    markTabClosed(): Promise<number>
+    reopenClosed(after: number | null): Promise<boolean>
+    onClosedWindowAvailability(handler: (available: boolean) => void): Promise<Unsubscribe>
     onCloseRequested(handler: (event: { preventDefault(): void }) => void): Promise<Unsubscribe>
     onOpenTarget(handler: (target: OpenTarget) => void): Promise<Unsubscribe>
     onFocusTab(handler: (event: FocusTabPayload) => void): Promise<Unsubscribe>

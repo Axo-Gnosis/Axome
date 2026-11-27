@@ -1,11 +1,14 @@
 <script lang="ts">
   import { tick, untrack, type Snippet } from 'svelte'
   import {
+    captureReadingPosition,
     captureScrollAnchor,
-    ExpansionAnchor,
     captureToggleAnchor,
+    ExpansionAnchor,
+    restoreReadingPosition,
     restoreScrollAnchor,
-    type ScrollAnchor
+    type ScrollAnchor,
+    type TranscriptScrollState
   } from './scrollAnchor'
   import { IconButton } from '$lib/components/ui/button'
   import type { Turn } from '$lib/features/chat/turns'
@@ -21,7 +24,8 @@
     turns = [],
     children,
     footer,
-    onAskVisibility
+    onAskVisibility,
+    scrollState = { reading: null }
   }: {
     /** Keyboard position in this transcript; its owner also wires the composer it exits to. */
     nav: TranscriptNav
@@ -29,6 +33,8 @@
     children?: Snippet
     footer?: Snippet
     onAskVisibility?: (visibleCallIds: string[]) => void
+    /** Optional bookmark belonging to the mounted transcript's tab, not its DOM. */
+    scrollState?: TranscriptScrollState
   } = $props()
 
   const keys = getChatKeys()
@@ -37,7 +43,8 @@
 
   let viewport: HTMLDivElement | undefined
   let transcript: HTMLDivElement | undefined
-  let atBottom = $state(true)
+  let restoredReading = untrack(() => scrollState.reading)
+  let atBottom = $state(restoredReading === null)
   let activeTurnId = $state<string | null>(null)
   let viewportWidth = $state(0)
   let viewportHeight = $state(0)
@@ -48,7 +55,7 @@
     return nav.activeElement()?.closest<HTMLElement>('[data-turn-id]')?.dataset.turnId ?? activeTurnId
   })
   // Holds justify-end's top offset during disclosures on short chats so expanding pushes down, not up.
-  let lockedSpacer = $state<number | null>(null)
+  let lockedSpacer = $state<number | null>(restoredReading?.spacer ?? null)
   // Overscroll headroom so Turn 1's end can always rest at the bottom of the viewport like an only message.
   let overscrollTop = $state(16)
   let anchor: ScrollAnchor | null = null
@@ -139,9 +146,16 @@
     }
     atBottom = nearBottom(viewport)
     anchor = atBottom || !transcript ? null : captureScrollAnchor(viewport, transcript)
+    rememberReading()
     expansionAnchor.reset()
     beginUserScroll()
     syncActiveTurn()
+  }
+
+  function rememberReading() {
+    restoredReading = null
+    if (atBottom) scrollState.reading = null
+    else if (viewport?.isConnected) scrollState.reading = captureReadingPosition(viewport, anchor, lockedSpacer)
   }
 
   // Layout changes are not user scrolling. Ignore the scroll event caused by our correction.
@@ -149,6 +163,8 @@
     if (!viewport?.isConnected || userScrolling) return
     if (anchor) restoreScrollAnchor(viewport, anchor)
     else if (atBottom) viewport.scrollTop = viewport.scrollHeight
+    // Reapply while markdown and other asynchronous content fill in after remount, until the user moves.
+    else if (restoredReading && transcript) restoreReadingPosition(viewport, transcript, restoredReading)
     settledTop = viewport.scrollTop
   }
 
@@ -163,13 +179,12 @@
         atBottom = true
         expansionAnchor.reset()
       }
-      return
-    }
-    if (nearBottom(scroller)) {
+    } else if (nearBottom(scroller)) {
       anchor = null
       atBottom = true
       expansionAnchor.reset()
     }
+    rememberReading()
   }
 
   /** Toggling changes layout, not reading position. Reuse the bulk anchor until the user scrolls. */
@@ -198,6 +213,7 @@
       anchor = expansionAnchor.capture(viewport, transcript)
     }
     atBottom = false
+    rememberReading()
     changing = true
     const current = ++revision
     let animations: Animation[] = []
@@ -228,6 +244,7 @@
     lockedSpacer = null
     anchor = null
     atBottom = true
+    rememberReading()
     if (viewport) restorePosition()
     syncActiveTurn()
   }
@@ -411,7 +428,7 @@
       viewportWidth = scroller.clientWidth
       viewportHeight = scroller.clientHeight
       syncOverscroll()
-      scrollToBottom()
+      restorePosition()
     })
     const observer = new ResizeObserver(() => {
       if (active && viewport === scroller) {

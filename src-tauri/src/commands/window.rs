@@ -289,6 +289,28 @@ pub fn window_close(window: WebviewWindow) -> Result<(), ApiError> {
         .map_err(|error| ApiError::Internal(error.to_string()))
 }
 
+#[tauri::command]
+pub fn window_tab_closed(state: State<'_, AppState>) -> usize {
+    state.windows.record_tab_close()
+}
+
+#[tauri::command]
+pub fn window_closed_available(state: State<'_, AppState>) -> bool {
+    state.windows.has_closed_windows()
+}
+
+#[tauri::command]
+pub fn window_reopen_closed(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    after: Option<usize>,
+) -> Result<bool, ApiError> {
+    state
+        .windows
+        .reopen_closed_window(&app, after)
+        .map_err(ApiError::Internal)
+}
+
 /// Claims are string keys, and a remote file has no local path to
 /// canonicalize, so its `axome://` URI is the key.
 fn resolve_file_path(file_path: &str) -> Result<PathBuf, ApiError> {

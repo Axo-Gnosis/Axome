@@ -22,6 +22,7 @@ export type FolderTree = {
   children: SvelteMap<string, ExplorerDirEntry[]>
   expanded: SvelteSet<string>
   showHidden: boolean
+  filterQuery: string
   error: string | null
 }
 
@@ -64,6 +65,7 @@ const EMPTY_TREE: FolderTree = {
   children: new SvelteMap(),
   expanded: new SvelteSet(),
   showHidden: false,
+  filterQuery: '',
   error: null
 }
 
@@ -75,6 +77,7 @@ function folderTreeFor(folderPath: string): FolderTree {
     children: new SvelteMap<string, ExplorerDirEntry[]>(),
     expanded: new SvelteSet<string>(),
     showHidden: false,
+    filterQuery: '',
     error: null
   })
   folders.set(folderPath, tree)
@@ -201,8 +204,13 @@ export async function revealPath(folderPath: string, filePath: string): Promise<
 
 /** Expand to path, then highlight and scroll to it until the active tab next changes. */
 export async function revealInExplorer(folderPath: string, path: string, activation: number): Promise<void> {
+  setExplorerFilter(folderPath, '')
   await revealPath(folderPath, path)
   reveals.set(folderPath, { path, seq: nextRevealSeq(), activation })
+}
+
+export function setExplorerFilter(folderPath: string, query: string): void {
+  folderTreeFor(folderPath).filterQuery = query
 }
 
 export function setShowHidden(folderPath: string, showHidden: boolean): void {

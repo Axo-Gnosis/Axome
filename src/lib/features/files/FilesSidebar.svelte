@@ -38,6 +38,7 @@
     nextRevealSeq,
     nodesFor,
     revealPath,
+    setExplorerFilter,
     setShowHidden,
     toggleDir
   } from '$lib/features/files/explorer.svelte'
@@ -71,13 +72,11 @@
   let { folderPath }: { folderPath: string } = $props()
   let remoteFolder = $derived(splitRemotePath(normalizeAbsolutePath(folderPath)))
 
-  let filterQuery = $state('')
-  let filterActive = $derived(filterQuery.trim().length > 0)
-
   // The tree itself loads one directory per expand. The filter box instead
   // needs whole-project reach, so a non-empty query switches to the flat,
   // ignore-aware path list shared with the Quick Open palette.
   let tree = $derived(getFolderTree(folderPath))
+  let filterActive = $derived(tree.filterQuery.trim().length > 0)
   let lazyNodes = $derived(nodesFor(folderPath))
   let flatPaths = $derived(getProjectFilePaths(folderPath, tree.showHidden))
   let flatNodes = $derived<FileTreeNode<{ path: string }>[]>(buildFileTree(flatPaths.map((path) => ({ path }))))
@@ -86,7 +85,7 @@
   let loading = $derived(
     filterActive ? isProjectFilesLoading(folderPath, tree.showHidden) && flatPaths.length === 0 : !tree.children.has('')
   )
-  let treeFilter = $derived(buildTreeFilter(fileTree, filterQuery))
+  let treeFilter = $derived(buildTreeFilter(fileTree, tree.filterQuery))
 
   // Only pay for the flat list once the filter is actually in use. Reading the
   // stale flag keeps an open filter box current after a mutation without
@@ -584,7 +583,11 @@
   {/snippet}
 
   <div class="flex h-full min-h-0 flex-col">
-    <TreeFilterInput bind:value={filterQuery} placeholder="Filter files..." ariaLabel="Filter files" />
+    <TreeFilterInput
+      bind:value={() => tree.filterQuery, (query) => setExplorerFilter(folderPath, query)}
+      placeholder="Filter files..."
+      ariaLabel="Filter files"
+    />
     {#if filterActive && isProjectFilesTruncated(folderPath, tree.showHidden)}
       <div class="px-2.5 pb-1 text-xs text-subtle">Showing the first {flatPaths.length.toLocaleString()} files</div>
     {/if}

@@ -1,20 +1,24 @@
 import type { TabId } from '$lib/features/workbench/model'
 import { ChatController } from './controller.svelte'
+import { ChatTabView } from './tabView.svelte'
 
-// Surfaces call getOrCreate inside a derived; only the controllers are reactive.
-const controllers = new Map<TabId, ChatController>()
+const tabs = new Map<TabId, { controller: ChatController; view: ChatTabView }>()
+
+export function getOrCreateTab(tabId: TabId) {
+  let tab = tabs.get(tabId)
+  if (!tab) {
+    tab = { controller: new ChatController({ kind: 'tab', tabId }), view: new ChatTabView() }
+    tabs.set(tabId, tab)
+  }
+  return tab
+}
 
 export function getOrCreate(tabId: TabId): ChatController {
-  let controller = controllers.get(tabId)
-  if (!controller) {
-    controller = new ChatController({ kind: 'tab', tabId })
-    controllers.set(tabId, controller)
-  }
-  return controller
+  return getOrCreateTab(tabId).controller
 }
 
 export function get(tabId: TabId): ChatController | undefined {
-  return controllers.get(tabId)
+  return tabs.get(tabId)?.controller
 }
 
 export function dispose(tabId: TabId): void {
@@ -22,11 +26,11 @@ export function dispose(tabId: TabId): void {
 }
 
 export function release(tabId: TabId): void {
-  controllers.get(tabId)?.release()
-  controllers.delete(tabId)
+  get(tabId)?.release()
+  tabs.delete(tabId)
 }
 
 export function releaseAll(): void {
-  for (const controller of controllers.values()) controller.release()
-  controllers.clear()
+  for (const { controller } of tabs.values()) controller.release()
+  tabs.clear()
 }

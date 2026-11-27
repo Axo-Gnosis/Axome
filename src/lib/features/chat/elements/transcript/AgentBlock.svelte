@@ -263,7 +263,13 @@
 
 {#snippet render(step: TranscriptStep)}
   {#if step.kind === 'text'}
-    <Message.Response text={step.text} streaming={step.entryId === null} {folderPath} {sessionId} />
+    <Message.Response
+      data-scroll-id={step.id}
+      text={step.text}
+      streaming={step.entryId === null}
+      {folderPath}
+      {sessionId}
+    />
   {:else if step.kind === 'thinking'}
     <ThinkingBlock thought={step} view={overrides[step.id] ?? detailView} {onView} {folderPath} {sessionId} />
   {:else if step.kind === 'toolGroup'}

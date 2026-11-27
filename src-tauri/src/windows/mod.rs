@@ -6,7 +6,7 @@ use axome_protocol::settings::{ExternalFileOpenMode, ExternalFolderOpenMode};
 use parking_lot::Mutex;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -17,10 +17,12 @@ use tauri::{
 };
 
 mod groups;
+mod history;
 
 const MANIFEST_KEY: &str = "window_manifest";
 const MANIFEST_VERSION: u32 = 1;
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(30);
+const EMPTY_WORKBENCH: &str = r#"{"version":4,"activeTabIndex":-1,"tabs":[]}"#;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WindowBounds {
@@ -124,6 +126,31 @@ struct LiveWindowRecord {
     pending_open_targets: Vec<OpenTarget>,
     folder_claims: HashSet<PathBuf>,
     file_claims: HashMap<PathBuf, String>,
+}
+
+impl LiveWindowRecord {
+    fn manifest_entry(&self) -> WindowManifestEntry {
+        WindowManifestEntry {
+            label: self.label.clone(),
+            bounds: self.bounds.clone(),
+            maximized: self.maximized,
+            focus_order: self.focus_order,
+        }
+    }
+}
+
+struct ClosedWindow {
+    entry: WindowManifestEntry,
+    snapshot: String,
+}
+
+enum WindowClose {
+    Exit,
+    Final,
+    Historical {
+        entry: WindowManifestEntry,
+        sequence: usize,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -244,6 +271,11 @@ impl OpenTarget {
 #[derive(Default)]
 struct WindowRecords {
     windows: HashMap<String, LiveWindowRecord>,
+    // Native destruction precedes cleanup. Keep the claims until cleanup can
+    // settle transfers, but do not count destroyed windows as live for restore.
+    destroyed: HashSet<String>,
+    final_window: Option<WindowManifestEntry>,
+    close_sequence: usize,
     reservations: HashMap<uuid::Uuid, Vec<ClaimTarget>>,
     transfer_intents: HashMap<String, Vec<ClaimTarget>>,
 }
@@ -262,6 +294,16 @@ impl std::ops::DerefMut for WindowRecords {
 }
 
 impl WindowRecords {
+    fn live_windows(&self) -> impl Iterator<Item = &LiveWindowRecord> {
+        self.values()
+            .filter(|record| !self.destroyed.contains(&record.label))
+    }
+
+    fn next_close_sequence(&mut self) -> usize {
+        self.close_sequence += 1;
+        self.close_sequence
+    }
+
     fn admit(&self, target: &ClaimTarget) -> Result<(), String> {
         if self
             .reservations
@@ -307,6 +349,7 @@ pub struct WindowCoordinatorService {
     active_transfers: Mutex<HashMap<String, ActiveTransfer>>,
     group_transfers: Mutex<HashMap<String, Arc<groups::GroupTransfer>>>,
     exit_requested: AtomicBool,
+    closed_windows: Mutex<BTreeMap<usize, ClosedWindow>>,
     pending_cleanup: Mutex<Vec<std::sync::mpsc::Receiver<()>>>,
 }
 
@@ -317,6 +360,7 @@ impl WindowCoordinatorService {
             active_transfers: Mutex::new(HashMap::new()),
             group_transfers: Mutex::new(HashMap::new()),
             exit_requested: AtomicBool::new(false),
+            closed_windows: Mutex::new(BTreeMap::new()),
             pending_cleanup: Mutex::new(Vec::new()),
         }
     }
@@ -431,18 +475,27 @@ impl WindowCoordinatorService {
         AppStateKvService::put(conn, MANIFEST_KEY, &json)
     }
 
+    fn retire_window_snapshot(&self, conn: &Connection, key: &str) -> Result<String, String> {
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|error| error.to_string())?;
+        let snapshot = AppStateKvService::get(&tx, key)?;
+        AppStateKvService::delete(&tx, key)?;
+        self.save_manifest_with(&tx)?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(snapshot.unwrap_or_else(|| EMPTY_WORKBENCH.to_owned()))
+    }
+
     fn current_manifest(&self) -> WindowManifest {
-        let mut windows: Vec<_> = self
-            .records
-            .lock()
-            .values()
-            .map(|record| WindowManifestEntry {
-                label: record.label.clone(),
-                bounds: record.bounds.clone(),
-                maximized: record.maximized,
-                focus_order: record.focus_order,
-            })
+        let records = self.records.lock();
+        let mut windows: Vec<_> = records
+            .live_windows()
+            .map(LiveWindowRecord::manifest_entry)
             .collect();
+        // Tauri requests automatic exit after the final window is destroyed.
+        if windows.is_empty() {
+            windows.extend(records.final_window.clone());
+        }
         windows.sort_by_key(|entry| entry.focus_order);
         WindowManifest {
             version: MANIFEST_VERSION,
@@ -475,6 +528,7 @@ impl WindowCoordinatorService {
                 .data_directory(state.host.dirs.data.join(webview_dir))
                 .title(app.package_info().name.clone())
                 .decorations(false)
+                .maximized(entry.maximized)
                 .min_inner_size(800.0, 500.0);
         if let Some((bounds, monitor)) = entry.bounds.as_ref().and_then(|bounds| {
             bounds_intersect_monitor(app, bounds).map(|monitor| (bounds, monitor))
@@ -506,11 +560,6 @@ impl WindowCoordinatorService {
         let window = builder
             .build()
             .map_err(|error| format!("failed to create window {label}: {error}"))?;
-        if entry.maximized {
-            window
-                .maximize()
-                .map_err(|error| format!("failed to maximize window {label}: {error}"))?;
-        }
 
         self.records.lock().insert(
             label.clone(),
@@ -576,16 +625,16 @@ impl WindowCoordinatorService {
                     state.windows.record_focus(&event_label);
                 }
                 WindowEvent::Destroyed => {
-                    // Runs after the frontend's CloseRequested handler confirmed
-                    // and flushed, so a cancelled close never tears anything down.
+                    // Classify in native event order, before slow cleanup can reorder closes.
+                    let Some(close) = state.windows.mark_destroyed(&event_label) else {
+                        return;
+                    };
                     state.windows.cancel_groups_for_window(&event_label);
-                    let discard_snapshot = state.windows.destroy_discards_snapshot();
-                    let detach_runs = state.windows.destroy_detaches_runs();
                     let finished = state.windows.track_cleanup();
                     let app = event_app.clone();
                     let label = event_label.clone();
                     tauri::async_runtime::spawn_blocking(move || {
-                        finish_window_close(&app, &label, discard_snapshot, detach_runs);
+                        finish_window_close(&app, &label, close);
                         let _ = finished.send(());
                     });
                 }
@@ -1391,7 +1440,7 @@ impl WindowCoordinatorService {
     pub fn get_focused_window_label(&self) -> Option<String> {
         self.records
             .lock()
-            .values()
+            .live_windows()
             .max_by_key(|record| record.focus_order)
             .map(|record| record.label.clone())
     }
@@ -1443,20 +1492,27 @@ impl WindowCoordinatorService {
         self.exit_requested.load(Ordering::Acquire)
     }
 
-    /// A destroyed window discards its snapshot only on a sibling close:
-    /// full exit and last-window close both leave the manifest intact for restore.
-    pub(crate) fn destroy_discards_snapshot(&self) -> bool {
-        !self.is_exit_requested() && self.records.lock().len() > 1
+    fn mark_destroyed(&self, label: &str) -> Option<WindowClose> {
+        let mut records = self.records.lock();
+        let entry = records.get(label)?.manifest_entry();
+        if !records.destroyed.insert(label.to_owned()) {
+            return None;
+        }
+        if self.is_exit_requested() {
+            return Some(WindowClose::Exit);
+        }
+        if records.live_windows().next().is_none() {
+            records.final_window = Some(entry);
+            return Some(WindowClose::Final);
+        }
+        Some(WindowClose::Historical {
+            entry,
+            sequence: records.next_close_sequence(),
+        })
     }
 
     pub fn window_count(&self) -> usize {
-        self.records.lock().len()
-    }
-
-    /// Quitting detaches wire-backed runs even while sibling windows are still
-    /// being destroyed; only a genuine last-window close relies on the count.
-    pub(crate) fn destroy_detaches_runs(&self) -> bool {
-        self.is_exit_requested() || self.records.lock().is_empty()
+        self.records.lock().live_windows().count()
     }
 
     pub(crate) fn has_window(&self, label: &str) -> bool {
@@ -1464,7 +1520,7 @@ impl WindowCoordinatorService {
     }
 
     pub(crate) fn owner_closed(&self, label: &str) -> bool {
-        !self.has_window(label) && !self.destroy_detaches_runs()
+        !self.has_window(label) && !self.is_exit_requested() && self.window_count() != 0
     }
 
     fn next_focus_order(&self) -> usize {
@@ -1530,6 +1586,7 @@ impl WindowCoordinatorService {
         let Some(record) = records.remove(label) else {
             return Vec::new();
         };
+        records.destroyed.remove(label);
         record
             .folder_claims
             .into_iter()
@@ -1548,40 +1605,52 @@ fn occupied_worktree(path: &Path) -> String {
     )
 }
 
-fn finish_window_close(
-    app: &tauri::AppHandle,
-    label: &str,
-    discard_snapshot: bool,
-    detach_runs: bool,
-) {
+fn finish_window_close(app: &tauri::AppHandle, label: &str, close: WindowClose) {
     let state = app.state::<AppState>();
     {
         let _admission = state.host.admission.blocking_read();
         state.windows.abort_transfers_for_window(app, label);
     }
     tauri::async_runtime::block_on(state.windows.abort_groups_for_window(app, label));
-    release_window_resources(&state, label, detach_runs);
+    release_window_resources(
+        &state,
+        label,
+        !matches!(close, WindowClose::Historical { .. }),
+    );
     crate::deep_links::window_closed(app, label);
-    if !discard_snapshot {
-        return;
+    if let Err(error) = persist_window_close(app, &state, label, close) {
+        tracing::error!(%label, %error, "Failed to persist window close");
     }
-    let result = (|| -> Result<Option<String>, String> {
-        let db = state.host.db.write();
-        let tx = db
-            .conn()
-            .unchecked_transaction()
-            .map_err(|error| error.to_string())?;
-        let key = format!("workbench:{label}");
-        let snapshot = AppStateKvService::get(&tx, &key)?;
-        AppStateKvService::delete(&tx, &key)?;
-        state.windows.save_manifest_with(&tx)?;
-        tx.commit().map_err(|error| error.to_string())?;
-        Ok(snapshot)
-    })();
-    match result {
-        Ok(Some(snapshot)) => state.host.chat_close_snapshot(&snapshot),
-        Ok(None) => {}
-        Err(error) => tracing::error!("Failed to persist window close: {error}"),
+}
+
+fn persist_window_close(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    label: &str,
+    close: WindowClose,
+) -> Result<(), String> {
+    let key = format!("workbench:{label}");
+    match close {
+        WindowClose::Exit => Ok(()),
+        WindowClose::Final => {
+            // A window can close before its view finishes bootstrapping.
+            let db = state.host.db.write();
+            if AppStateKvService::get(db.conn(), &key)?.is_none() {
+                AppStateKvService::put(db.conn(), &key, EMPTY_WORKBENCH)?;
+            }
+            Ok(())
+        }
+        WindowClose::Historical { entry, sequence } => {
+            let snapshot = state
+                .windows
+                .retire_window_snapshot(state.host.db.write().conn(), &key)?;
+            state.host.chat_close_snapshot(&snapshot);
+            state
+                .windows
+                .remember_closed_window(sequence, ClosedWindow { entry, snapshot });
+            state.windows.emit_closed_window_availability(app);
+            Ok(())
+        }
     }
 }
 
@@ -2329,44 +2398,79 @@ mod tests {
     }
 
     #[test]
-    fn test_last_window_close_keeps_snapshot() {
+    fn native_close_retires_sibling_and_restores_final_window_after_cleanup() {
         let service = WindowCoordinatorService::new();
-        add_window(&service, "workbench-a", 1);
-        assert!(!service.destroy_discards_snapshot());
+        let conn = connection();
+        let final_key = "workbench:final";
+        let sibling_key = "workbench:sibling";
+        let sibling_snapshot =
+            r#"{"version":4,"activeTabIndex":0,"tabs":[{"kind":"new-tab","folderPath":"/repo"}]}"#;
+        AppStateKvService::put(&conn, final_key, EMPTY_WORKBENCH).unwrap();
+        AppStateKvService::put(&conn, sibling_key, sibling_snapshot).unwrap();
+        add_window(&service, "sibling", 1);
+        add_window(&service, "final", 2);
+        service.save_manifest_with(&conn).unwrap();
 
-        add_window(&service, "workbench-b", 2);
-        assert!(service.destroy_discards_snapshot());
-
+        let Some(WindowClose::Historical { entry, sequence }) = service.mark_destroyed("sibling")
+        else {
+            panic!("sibling close belongs in history");
+        };
+        // Native destruction can outrun resource teardown for both windows.
+        assert!(matches!(
+            service.mark_destroyed("final"),
+            Some(WindowClose::Final)
+        ));
+        service.remove_window("final");
+        service.remove_window("sibling");
+        let snapshot = service.retire_window_snapshot(&conn, sibling_key).unwrap();
+        assert_eq!(snapshot, sibling_snapshot);
+        service.remember_closed_window(sequence, ClosedWindow { entry, snapshot });
         service.request_exit();
-        assert!(!service.destroy_discards_snapshot());
+        service.save_manifest_with(&conn).unwrap();
+
+        let reopened = WindowCoordinatorService::load_manifest(&conn).unwrap();
+        assert_eq!(reopened.windows.len(), 1);
+        assert_eq!(reopened.windows[0].label, "final");
+        assert_eq!(
+            AppStateKvService::get(&conn, final_key).unwrap().as_deref(),
+            Some(EMPTY_WORKBENCH)
+        );
+        assert!(AppStateKvService::get(&conn, sibling_key)
+            .unwrap()
+            .is_none());
+        assert!(service
+            .take_closed_window(Some(service.record_tab_close()))
+            .is_none());
+        assert_eq!(
+            service.take_closed_window(None).unwrap().1.entry.label,
+            "sibling"
+        );
     }
 
     #[test]
-    fn test_quit_detaches_runs_before_the_final_window_is_destroyed() {
+    fn explicit_quit_preserves_all_live_windows_before_teardown() {
         let service = WindowCoordinatorService::new();
+        let conn = connection();
         add_window(&service, "workbench-a", 1);
         add_window(&service, "workbench-b", 2);
-        assert!(!service.destroy_detaches_runs());
-
         service.request_exit();
-        service.remove_window("workbench-a");
-        assert!(service.destroy_detaches_runs());
-        assert!(!service.owner_closed("workbench-a"));
-    }
+        service.save_manifest_with(&conn).unwrap();
 
-    #[test]
-    fn test_sibling_close_kills_runs_until_the_last_window_leaves() {
-        let service = WindowCoordinatorService::new();
-        add_window(&service, "workbench-a", 1);
-        add_window(&service, "workbench-b", 2);
-        assert!(!service.owner_closed("workbench-a"));
+        assert!(matches!(
+            service.mark_destroyed("workbench-a"),
+            Some(WindowClose::Exit)
+        ));
         service.remove_window("workbench-a");
-        assert!(!service.destroy_detaches_runs());
-        assert!(service.owner_closed("workbench-a"));
-
+        assert!(!service.owner_closed("workbench-a"));
+        assert!(matches!(
+            service.mark_destroyed("workbench-b"),
+            Some(WindowClose::Exit)
+        ));
         service.remove_window("workbench-b");
-        assert!(service.destroy_detaches_runs());
-        assert!(!service.owner_closed("workbench-b"));
+        let manifest = WindowCoordinatorService::load_manifest(&conn).unwrap();
+        assert_eq!(manifest.windows.len(), 2);
+        assert_eq!(manifest.windows[0].label, "workbench-a");
+        assert_eq!(manifest.windows[1].label, "workbench-b");
     }
 
     #[test]

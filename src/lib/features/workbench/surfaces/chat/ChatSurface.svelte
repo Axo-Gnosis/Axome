@@ -51,10 +51,12 @@
   import Icon from '$lib/icons/Icon.svelte'
   import { getErrorMessage } from '$lib/utils/client-error'
   import SessionSidebar from '$lib/features/chat/sidebar/SessionSidebar.svelte'
-  import { SessionSidebarState } from '$lib/features/chat/sidebar/state.svelte'
 
   let { tab }: { tab: ChatTab } = $props()
-  const controller = $derived(chats.getOrCreate(tab.id))
+  const tabChat = $derived(chats.getOrCreateTab(tab.id))
+  const controller = $derived(tabChat.controller)
+  const view = $derived(tabChat.view)
+  const sidebar = $derived(view.sidebar)
   const chat = $derived(controller.state)
   $effect(() => controller.holdExtensions())
   const models = $derived(getChatModels(tab.folderPath))
@@ -113,8 +115,7 @@
         ? `No axo models are available on this host. ${MODELS_HINT}`
         : null
   )
-  let expansion = $state<BlockView>('collapsed')
-  let overrides = $state<Record<string, BlockView>>({})
+  const { expansion, overrides } = $derived(view)
   let conversation = $state<Conversation>()
   let composer = $state<PromptInput>()
   const keys = setChatKeys(new ChatKeys())
@@ -144,7 +145,6 @@
   const onAskVisibility = (ids: string[]) => (visibleAskIds = ids)
   let modelOpen = $state(false)
   let now = $state(Date.now())
-  const sidebar = new SessionSidebarState()
   // Calmer field once a conversation has turns. Module-stable: TidalStipple transitions when this identity appears or goes.
   const ACTIVE_STIPPLE: Partial<StippleParams> = {
     intensity: 30,
@@ -255,9 +255,9 @@
     }
   }
 
-  function onView(stepId: string, view: BlockView) {
+  function onView(stepId: string, next: BlockView) {
     const change = () => {
-      overrides[stepId] = view
+      overrides[stepId] = next
     }
     if (conversation) void conversation.preserveScroll(change, stepId)
     else change()
@@ -282,8 +282,8 @@
       cycleDetails: (event) => {
         if (event.repeat) return
         const change = () => {
-          expansion = expansion === 'collapsed' ? 'preview' : expansion === 'preview' ? 'full' : 'collapsed'
-          overrides = {}
+          view.expansion = expansion === 'collapsed' ? 'preview' : expansion === 'preview' ? 'full' : 'collapsed'
+          view.overrides = {}
         }
         if (conversation) void conversation.preserveScroll(change)
         else change()
@@ -319,7 +319,7 @@
     <div class="relative isolate flex min-h-0 min-w-0 flex-1 flex-col">
       <TidalStipple class="-z-10" params={turns.length ? ACTIVE_STIPPLE : undefined} transitionMs={900} />
       <ExtensionDiagnostics {controller} />
-      <Conversation bind:this={conversation} {nav} {turns} {onAskVisibility}>
+      <Conversation bind:this={conversation} {nav} {turns} {onAskVisibility} scrollState={view.scroll}>
         {#if !turns.length}
           <div class="flex flex-1 flex-col items-center justify-center gap-6 py-10">
             <FolderHero folderPath={tab.folderPath}>
@@ -393,7 +393,7 @@
             id="band:live"
             maintenance={chat.live.maintenance}
             contextTokens={chat.live.stats.contextTokens}
-            view="collapsed"
+            view={overrides['band:live'] ?? 'collapsed'}
             {onView}
             folderPath={tab.folderPath}
             sessionId={tab.sessionId}

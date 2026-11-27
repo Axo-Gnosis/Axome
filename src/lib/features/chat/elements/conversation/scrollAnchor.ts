@@ -3,6 +3,45 @@ export interface ScrollAnchor {
   candidates: { element: HTMLElement; offset: number }[]
 }
 
+const readingAttributes = ['data-scroll-id', 'data-view-id', 'data-turn-id'] as const
+
+/** A reading position that can survive a transcript remount. Null means follow the latest output. */
+export interface TranscriptScrollState {
+  reading: ReadingPosition | null
+}
+
+interface ReadingPosition {
+  top: number
+  spacer: number | null
+  candidates: { attribute: (typeof readingAttributes)[number]; id: string; offset: number }[]
+}
+
+export function captureReadingPosition(
+  viewport: HTMLElement,
+  anchor: ScrollAnchor | null,
+  spacer: number | null
+): ReadingPosition {
+  const candidates: ReadingPosition['candidates'] = []
+  for (const { element, offset } of anchor?.candidates ?? []) {
+    for (const attribute of readingAttributes) {
+      const id = element.getAttribute(attribute)
+      if (id) candidates.push({ attribute, id, offset })
+    }
+  }
+  return { top: viewport.scrollTop, spacer, candidates }
+}
+
+export function restoreReadingPosition(viewport: HTMLElement, content: HTMLElement, position: ReadingPosition): void {
+  for (const { attribute, id, offset } of position.candidates) {
+    const element = content.querySelector<HTMLElement>(`[${attribute}="${CSS.escape(id)}"]`)
+    if (element?.getClientRects().length) {
+      offsetFromTop(viewport, element, offset)
+      return
+    }
+  }
+  viewport.scrollTop = position.top
+}
+
 export function captureScrollAnchor(viewport: HTMLElement, content: HTMLElement): ScrollAnchor | null {
   const bounds = viewport.getBoundingClientRect()
   let element: HTMLElement | null = null
@@ -84,7 +123,10 @@ export function restoreScrollAnchor(viewport: HTMLElement, anchor: ScrollAnchor)
   const candidate = anchor.candidates.find(
     ({ element }) => element.isConnected && element.getClientRects().length > 0 && viewport.contains(element)
   )
-  if (!candidate) return
-  const delta = candidate.element.getBoundingClientRect().top - viewport.getBoundingClientRect().top - candidate.offset
+  if (candidate) offsetFromTop(viewport, candidate.element, candidate.offset)
+}
+
+function offsetFromTop(viewport: HTMLElement, element: HTMLElement, offset: number): void {
+  const delta = element.getBoundingClientRect().top - viewport.getBoundingClientRect().top - offset
   if (Math.abs(delta) > 0.5) viewport.scrollTop += delta
 }

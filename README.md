@@ -80,7 +80,7 @@ Axome grew out of that: a workspace for the parts I actually use when working wi
 
 ### Keep agents and repositories in reach
 
-Run agent sessions and ordinary terminals in tabs, with each tab tied to its folder. The sidebar follows the selected tab, and a folder stays open until its last tab closes. Open multiple windows and drag tabs between them.
+Run agent sessions and ordinary terminals in tabs, with each tab tied to its folder. The sidebar follows the selected tab, and a folder stays open until its last tab closes. Open multiple windows and drag tabs between them. Closing the last desktop window saves its tab layout for the next launch; an empty window stays empty. Closing a window while another is open removes it from startup. During the same app run, `Ctrl+Shift+T` reopens the more recent of a tab closed in the current window or a closed window, with its tabs together. Axome remembers up to 20 closed windows. Untitled buffers, clipboard comparisons, and finished task tabs are not saved.
 
 The home dashboard reads local Claude Code, Codex, and OMP histories to show projects with a seven-day activity heatmap, so you can find where you left off.
 
@@ -115,7 +115,7 @@ The Axo chat composer works like a chat app's:
 - **Links:** `artifact://`, `local://`, and `skill://` links open the file from that chat's own session, even when the chat isn't loaded.
 - **Keys:** a chip sits in the text like one character: the caret steps over it, `Backspace` deletes an attachment chip whole (file and paste chips open for editing, above), and it selects, copies, and pastes with the text around it. `Esc` closes a list first, then stops the run.
 
-A collapsible right-hand **Session Sidebar** keeps live session activity out of the scrolling transcript:
+Switching away from an open chat keeps its transcript folds, reading position, and selected **Session Sidebar** panel. If you left the chat at the bottom, returning follows new output; if you scrolled up to read, returning keeps your place. The collapsible right-hand sidebar contains:
 
 - **Subagents & Teams:** lists standalone subagents and collapsible team groups, lets you inspect a child's transcript live (Enter steers it while it runs, Alt+Enter queues a follow-up) with **Stop** on its row and **Open in Tab**, and opens from **View Agent** on the job cards in the parent chat. Input the parent agent sends to a child is labelled **From parent agent** (or the sender's name) in the child's transcript; what you type there keeps your label. Nested subagent rows expand under their root session in the sessions sidebar and home history, and history search matches a subagent's model; opening a closed subagent opens a read-only snapshot first, with **Resume** in the footer to bring it live.
 - **Background Jobs:** streams live output (capped at a 128 KB tail with an **Open Full Output** `artifact://` link and **Stop** control while running) and reads the saved artifact after reopen, with stderr shown in red and a note when capture was incomplete. Foreground `bash` calls also offer a **Background** button while running; if you stop a turn while a background job is running or its result is waiting, a banner above the composer says so and offers **Resume**.
@@ -198,7 +198,7 @@ Browse files, edit code, and review changes before committing:
 - **Interactive Git graph and ref management** across **Branches**, **Tags**, **Stashes**, and **Worktrees** tabs—check out, cherry-pick, revert, reset, manage remotes, or **Stash & Checkout** when switching with uncommitted edits.
 - **Monaco code editing** with built-in language server (LSP) support (Rust, TypeScript/JavaScript, Svelte, Python, Nix, Fish, HTML, CSS, Tailwind, Biome) and Shiki highlighting.
 - **Markdown editing** with a live preview styled to match GitHub as closely as possible.
-- **File tree** with filtering, drag-and-drop, status-aware Git actions, and safe deletion/discard to the system trash.
+- **File tree** with filtering, drag-and-drop, status-aware Git actions, and safe deletion/discard to the system trash. Each open folder remembers its own filter when you switch tabs or sidebar panels. **Reveal in Explorer** clears the filter to show the requested path.
 - **Runnable project tasks** defined in `.axome/tasks.jsonc`.
 
 <details>

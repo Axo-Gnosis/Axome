@@ -35,6 +35,7 @@
   import { setupGlobalShortcuts } from '$lib/features/command-palette/shortcuts/keybindings.svelte'
   import { confirmDiscardDirtyText } from '$lib/features/workbench/surfaces/text/service.svelte'
   import {
+    closedWindowAvailabilityChanged,
     flushWorkbench,
     getActiveFolderPath,
     getActiveTerminalTabId,
@@ -153,7 +154,12 @@
         refreshNixForFolder(folderPath)
         refreshLoadedSessionIndexes((loaded) => loaded === folderPath)
       }),
-      ...(native ? [native.window.onFocusTab((payload) => requestFocusTab(payload.tabId, payload.reveal))] : [])
+      ...(native
+        ? [
+            native.window.onFocusTab((payload) => requestFocusTab(payload.tabId, payload.reveal)),
+            native.window.onClosedWindowAvailability(closedWindowAvailabilityChanged)
+          ]
+        : [])
     ]
     if (native) {
       void initTransferService().then((cleanup) => {
