@@ -1,9 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import type { ChatCommand } from '$lib/types/backend'
+import type { ChatCommand, ChatPart } from '$lib/types/backend'
 import {
   commandArguments,
   documentParts,
+  documentPosition,
   documentText,
   parseCommandLine,
   partsDocument,
@@ -77,4 +78,42 @@ test('promptSchema preserves internal and trailing newlines across document roun
   const doc = partsDocument(parts)
   assert.deepEqual(documentParts(doc), parts)
   assert.equal(documentText(doc), 'first line\nsecond line\n\n\ufffc\ntrailing line\n')
+})
+
+test('text offsets map to composer positions', () => {
+  const draft: ChatPart[] = [
+    { type: 'text', text: 'ab ' },
+    { type: 'file', path: 'src/a.ts' },
+    { type: 'text', text: ' c' }
+  ]
+  // "ab @src/a.ts c": positions 1..4 are text, the chip is 4..5, then text again.
+  assert.deepEqual(
+    [0, 3, 5, 12, 14].map((offset) => documentPosition(partsDocument(draft), offset)),
+    [1, 4, 5, 5, 7]
+  )
+  // "- [ ] x": the six-character marker is one node; offsets inside it land after it.
+  const checked = partsDocument([{ type: 'text', text: '- [ ] x' }], true)
+  assert.deepEqual(
+    [0, 3, 6, 7].map((offset) => documentPosition(checked, offset)),
+    [1, 2, 2, 3]
+  )
+})
+
+test('checklist markers round-trip through the document', () => {
+  const chip: ChatPart = { type: 'file', path: 'src/a.ts' }
+  const cases: ChatPart[][] = [
+    [{ type: 'text', text: '- [ ] first\n- [x] second' }],
+    [{ type: 'text', text: 'intro\n- [ ] item\n' }, chip],
+    [chip, { type: 'text', text: '- [ ] after a chip stays text' }],
+    [{ type: 'text', text: 'mid-line - [ ] stays text\n- [x] ' }, chip, { type: 'text', text: ' done' }]
+  ]
+  for (const parts of cases) assert.deepEqual(documentParts(partsDocument(parts, true)), parts)
+  const checks: boolean[] = []
+  partsDocument(cases[3], true).descendants((node) => {
+    if (node.type.name === 'check') checks.push(node.attrs.checked)
+  })
+  assert.deepEqual(checks, [true])
+  let after = 0
+  partsDocument(cases[2], true).descendants((node) => void (node.type.name === 'check' && after++))
+  assert.equal(after, 0)
 })

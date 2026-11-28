@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import type { ChatPart } from '$lib/types/backend'
 import { partsText } from '$lib/features/chat/parts/parts'
-import { offsetPosition, readText, writeText } from './textForm'
+import { readText, writeText } from './textForm'
 
 const image: ChatPart = { type: 'content', name: 'shot 1.png', bytes: '' }
 const files = new Set(['src/a.ts', 'my dir/b.ts', 'src/'])
@@ -58,17 +58,4 @@ test('whatever becomes a chip, the text is preserved', () => {
   )
   // An attachment is one thing: its second token stays text.
   assert.equal(readText(texts[1], [], resolver()).parts.filter((part) => part.type === 'content').length, 1)
-})
-
-test('text offsets map to composer positions', () => {
-  const draft: ChatPart[] = [
-    { type: 'text', text: 'ab ' },
-    { type: 'file', path: 'src/a.ts' },
-    { type: 'text', text: ' c' }
-  ]
-  // "ab @src/a.ts c": positions 1..4 are text, the chip is 4..5, then text again.
-  assert.deepEqual(
-    [0, 3, 5, 12, 14].map((offset) => offsetPosition(draft, offset)),
-    [1, 4, 5, 5, 7]
-  )
 })

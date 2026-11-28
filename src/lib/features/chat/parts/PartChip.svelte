@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { File01Icon } from '@hugeicons/core-free-icons'
+  import { File01Icon, NoteIcon } from '@hugeicons/core-free-icons'
   import Icon from '$lib/icons/Icon.svelte'
   import FileIcon from '$lib/icons/FileIcon.svelte'
   import { Button } from '$lib/components/ui/button'
@@ -12,7 +12,8 @@
   import { resolveFileLocationPath } from '$lib/features/workbench/links/openLink'
   import { imageMime, isImagePart } from './image'
   import { openPart } from './open'
-  import { partLabel, partRef } from './parts'
+  import { NOTE_SCHEME, noteRef, parseNoteUrl, partLabel, partRef } from './parts'
+  import { ensureNotes, getNote, hasNotesList } from '$lib/features/notes/state.svelte'
 
   let {
     part,
@@ -26,9 +27,19 @@
   let expanded = $state(false)
   let thumbnail = $state<string | null>(null)
   let imageError = $state(false)
-  const label = $derived(partLabel(part))
+  const note = $derived(noteRef(part))
+  const label = $derived(
+    note === null
+      ? partLabel(part)
+      : (getNote(owner.folderPath, note)?.title ?? (hasNotesList(owner.folderPath) ? 'Deleted note' : 'Note'))
+  )
+  // A note's title is a sentence: cut it short in the text flow; the tooltip keeps all of it.
+  const NOTE_LABEL_MAX = 28
+  const text = $derived(
+    note !== null && label.length > NOTE_LABEL_MAX ? label.slice(0, NOTE_LABEL_MAX).trimEnd() + '…' : label
+  )
   // Every part that names a file takes the file tree's icon; a paste keeps the generic one.
-  const fileName = $derived(partRef(part))
+  const fileName = $derived(note === null ? partRef(part) : null)
   const lines = $derived(part.type === 'paste' ? part.text.split('\n').length : 0)
   const chipClass = cn(chipVariants(), 'in-data-selected:bg-selection in-data-selected:text-bright')
   const inlineThumbnail = $derived(
@@ -38,17 +49,31 @@
   const shown = $derived(inlineThumbnail ?? thumbnail)
 
   $effect(() => {
+    if (note !== null) void ensureNotes(owner.folderPath)
+  })
+
+  $effect(() => {
     const url = savedImage
     const { folderPath, sessionId } = owner
     thumbnail = null
     imageError = false
-    if (!url || !sessionId) return
+    // A note's files live in the folder, not a session: they resolve without one.
+    const stored = url?.startsWith(NOTE_SCHEME) ? parseNoteUrl(url) : null
+    if (!url || (!sessionId && !stored)) return
     const controller = new AbortController()
     let handle: AssetHandle | null = null
     void (async () => {
-      const target = await backend.chat.resolveLink(folderPath, sessionId, url)
-      if (target.kind !== 'file' || controller.signal.aborted) return
-      const path = await resolveFileLocationPath(target.path, folderPath)
+      let path: string
+      if (stored) {
+        if (stored.name === null) return
+        const relative = await backend.notes.resolveAttachment(folderPath, stored.id, stored.name)
+        path = `${folderPath.replace(/\/+$/, '')}/${relative}`
+      } else {
+        const target = await backend.chat.resolveLink(folderPath, sessionId!, url)
+        if (target.kind !== 'file') return
+        path = await resolveFileLocationPath(target.path, folderPath)
+      }
+      if (controller.signal.aborted) return
       const assets = platform.assets
       if ('load' in assets) {
         const loaded = await assets.load(dirname(path), basename(path), controller.signal)
@@ -83,6 +108,8 @@
       class="me-1 inline-block size-4 rounded-sm object-cover align-text-bottom"
       onerror={() => (imageError = true)}
     />
+  {:else if note !== null}
+    <Icon icon={NoteIcon} size={12} class="me-1 inline-block align-middle" />
   {:else if fileName !== null}
     <FileIcon
       filename={fileName}
@@ -92,7 +119,7 @@
     />
   {:else}
     <Icon icon={File01Icon} size={12} class="me-1 inline-block align-middle" />
-  {/if}{label}{#if lines}<span class="ms-1 text-subtle">· {lines} lines</span>{/if}
+  {/if}{text}{#if lines}<span class="ms-1 text-subtle">· {lines} lines</span>{/if}
 {/snippet}
 
 {#if interactive}

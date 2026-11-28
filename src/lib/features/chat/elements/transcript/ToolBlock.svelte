@@ -7,7 +7,8 @@
   import { formatDuration } from '$lib/features/chat/format'
   import type { ToolStep } from '$lib/features/chat/turns'
   import type { BlockView } from '$lib/features/chat/view'
-  import { openOwnedPath } from '$lib/features/workbench/links/openLink'
+  import { openLink, openOwnedPath } from '$lib/features/workbench/links/openLink'
+  import { NOTE_SCHEME } from '$lib/features/chat/parts/parts'
   import { CircleXIcon } from '@hugeicons/core-free-icons'
   import Icon from '$lib/icons/Icon.svelte'
   import FileIcon from '$lib/icons/FileIcon.svelte'
@@ -26,6 +27,7 @@
   import WebSearchOutput from '../tool/WebSearchOutput.svelte'
   import { openReferenceResult } from '../tool/referenceNavigation'
   import { parseMemorySearch } from '../tool/memoryOutput'
+  import { parseNoteComment } from '../tool/noteOutput'
   import { toolHeader } from '../tool/toolHeader'
   import { parseBrowserOutput } from '../tool/browserOutput'
   import { fileRecords } from '../tool/payload'
@@ -76,9 +78,18 @@
   // Bulk expansion opens calls; only their More control reveals unabridged output.
   const view = $derived(overrides[call.id] ?? (expansion === 'collapsed' ? 'collapsed' : 'preview'))
   const showFields = $derived(
-    !['bash', 'read', 'edit', 'write', 'web_search', 'web_fetch', 'search_docs', 'browser', 'memory_search'].includes(
-      call.name
-    )
+    ![
+      'bash',
+      'read',
+      'edit',
+      'write',
+      'web_search',
+      'web_fetch',
+      'search_docs',
+      'browser',
+      'memory_search',
+      'note'
+    ].includes(call.name)
   )
   const hasBody = $derived(
     !header.blocked || header.command !== null || showFields || records.length > 0 || !!header.unfinished
@@ -88,6 +99,11 @@
   const webFetch = $derived(!failed && call.name === 'web_fetch' ? parseWebFetch(call) : null)
   const browser = $derived(!failed && call.name === 'browser' ? parseBrowserOutput(call) : null)
   const docs = $derived(!failed && call.name === 'search_docs' ? parseSearchDocs(call) : null)
+  const noted = $derived(!failed && call.name === 'note' ? parseNoteComment(call) : null)
+  const noteText = $derived.by(() => {
+    const comment = (call.arguments as { comment?: unknown } | null)?.comment
+    return typeof comment === 'string' ? comment : ''
+  })
   const toggle = () => onView(call.id, view === 'collapsed' ? 'preview' : 'collapsed')
   const expand = () => onView(call.id, 'full')
   const canBackground = $derived(call.name === 'bash' && call.status === 'running' && !controller.readOnly)
@@ -105,7 +121,15 @@
 </script>
 
 {#snippet target()}
-  {#if header.command !== null}
+  {#if noted}
+    <Button
+      variant="text"
+      size="xs"
+      class="min-w-0 shrink justify-start p-0 text-xs font-normal text-fg hover:text-bright hover:underline"
+      onclick={() => void openLink(NOTE_SCHEME + noted.noteId, { folderPath })}
+      ><span class="truncate">{noted.title}</span></Button
+    >
+  {:else if header.command !== null}
     <span class="flex min-w-0 items-center gap-1.5">
       {#if header.summary}<span class="shrink-0">{header.summary}</span>{/if}
       <BashCommand command={header.command} inline />
@@ -211,6 +235,8 @@
       <BrowserOutput data={browser} output={call.output} {view} onExpand={expand} />
     {:else if docs}
       <DocsSearchOutput data={docs} {view} {folderPath} {sessionId} onExpand={expand} />
+    {:else if call.name === 'note' && !failed}
+      {#if noteText}<p class="px-3 py-2 text-sm break-words whitespace-pre-wrap text-fg">{noteText}</p>{/if}
     {:else if call.name === 'read' && !failed}
       <ReadOutput {call} {folderPath} {view} onExpand={expand} />
     {:else}

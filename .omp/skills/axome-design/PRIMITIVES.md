@@ -29,7 +29,6 @@ Primitives that exist today under `src/lib/components/ui/`:
 | `alert/` | `Alert.svelte`, `AlertDescription.svelte`, `AlertTitle.svelte` | Uses `text-[0.75rem]`, `text-[0.7rem]`, `text-[0.72rem]`. **Migrate to named scale.** |
 | `badge/` | `Badge.svelte` | `text-xs`; variants `default`, `success`, `warning`, `danger`, `accent`. Neutral badges use the default, not a `muted` alias. |
 | `blur-fade/` | `BlurFade.svelte` | CSS stage entrance: fixed 6px blur and upward Y motion; `duration=0.4`, `offset=8`, `delay=0`. Headers retain `duration=0.5`, `offset=10`; no direction/blur props. |
-| `breadcrumb/` | `Breadcrumb.svelte`, `BreadcrumbItem.svelte`, `BreadcrumbPage.svelte`, `BreadcrumbSeparator.svelte` | `Breadcrumb` owns `nav` + `ol`; native ordered-list attrs and class forward to `ol`. Items and decorative separators render `li`; separator has `role="presentation"` + `aria-hidden="true"`. |
 | `button/` | `Button.svelte`, `IconButton.svelte` | Size variants use `text-[0.82rem]`, `text-[0.72rem]`, `text-[0.68rem]`. **Migrate.** Missing focus-ring. IconButton needs `shape` variant for flat chrome. |
 | `button-group/` | `ButtonGroup.svelte` | Horizontal-only `ButtonGroup`; forwards native attributes and preserves `role="group"`. |
 | `chrome-tabs/` | `TabStrip.svelte`, `TabButton.svelte` | `pane` variant still uses `text-[0.75rem]` → `text-sm`. `TabBeam` variant prop drops `warning/success/danger` (dots carry state). |
@@ -43,7 +42,7 @@ Primitives that exist today under `src/lib/components/ui/`:
 | `menubar/` | 5 files | **Unused after AppMenuBar deletion.** Candidate for removal. |
 | `tidal-stipple/` | `TidalStipple.svelte`, `params.ts`, `shader.ts`, `StippleTuner.svelte` (dev, off via `STIPPLE_TUNER`) | Stage atmosphere only (WebGL2 stippled density wave). Reads `--color-ground`, `--color-warm`, and `--color-accent` from computed styles; pauses when hidden, zero-sized, or offscreen, and respects `prefers-reduced-motion`. |
 | `resizable/` | `ResizableHandle.svelte`, `ResizablePaneGroup.svelte` | Inventory check. |
-| `progress/` | `ProgressBar.svelte` | `ProgressBar`: fixed `h-1 w-12`, done/active/total segments, computed title and progressbar ARIA values; caller class may override styling. |
+| `progress/` | `ProgressRing.svelte`, `Spinner.svelte` | Ring displays a determinate fraction; spinner indicates loading. |
 | `scroll-area/` | `ScrollArea.svelte` | Vertical scrollbar only; keeps native prop forwarding. |
 | `separator/` | `Separator.svelte` | Inventory check. |
 | `TabBeam.svelte` | single file | Horizontal top/bottom sweep only; local `BeamPosition` union, accent default with optional custom project color. No semantic color variants or vertical mode. |

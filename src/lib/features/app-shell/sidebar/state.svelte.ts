@@ -1,6 +1,6 @@
 import { getActiveFolderPath } from '$lib/features/workbench/state.svelte'
 
-export type SidebarView = 'sessions' | 'files' | 'git' | 'issues'
+export type SidebarView = 'sessions' | 'files' | 'git' | 'notes'
 export type GitSidebarTab = 'graph' | 'stashes' | 'branches' | 'tags' | 'worktrees'
 
 /** Rail column width; the title bar's logo cell matches it so the borders line up. */

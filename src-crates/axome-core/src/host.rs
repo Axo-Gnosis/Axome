@@ -10,9 +10,8 @@ use crate::services::{
     git::GitService,
     git_watcher::GitWatcherService,
     history::binding::HistoryBinder,
-    issue_bridge::IssueBridgeService,
-    issues::IssueService,
     lsp::LspService,
+    notes::NotesService,
     predict::PredictService,
     pty::PtyService,
     runs::{RunCoordinator, RunKind},
@@ -58,8 +57,6 @@ pub struct Host {
     // ponytail: host-wide lock around session-id checks and PTY spawn; per-session locks if starts contend
     pub(crate) session_claims: Mutex<()>,
     pub(crate) git: Arc<GitService>,
-    pub(crate) issues: Arc<IssueService>,
-    pub(crate) issue_bridge: IssueBridgeService,
     pub(crate) files: FileService,
     pub(crate) lsp: LspService,
     pub tasks: TaskService,
@@ -70,27 +67,28 @@ pub struct Host {
     pub(crate) session_index: Arc<SessionIndexService>,
     pub(crate) axo: Arc<AxoService>,
     pub(crate) memory: Arc<crate::services::memory::MemoryService>,
+    pub(crate) notes: Arc<NotesService>,
     pub(crate) predict: Arc<PredictService>,
     pub(crate) nix_eval_locks: Mutex<HashSet<String>>,
     pub(crate) events: EventSink<HostEvent>,
 }
 
 impl Host {
-    /// Creates services without opening issue-bridge sockets. Bridge startup
-    /// requires the caller's Tokio runtime context.
+    /// Creates services; nothing here needs the caller's Tokio runtime yet.
     pub fn new(options: HostOptions, events: EventSink<HostEvent>) -> Result<Self, anyhow::Error> {
         let dirs = options.dirs;
         IntegrationService::set_installed_dir(dirs.data.join("integrations"));
         let db = Arc::new(DatabaseService::new(dirs.data.join(options.db_file))?);
-        let issues = Arc::new(IssueService::new());
         let git = Arc::new(GitService::new());
         EnvironmentService::current();
+        let notes = NotesService::new(Arc::clone(&events));
         let axo = AxoService::new(
             Arc::clone(&db),
             dirs.clone(),
             options.supervision,
             options.bun,
             Arc::clone(&events),
+            Arc::clone(&notes),
         );
         let session_index = SessionIndexService::new(
             Arc::clone(&db),
@@ -132,8 +130,6 @@ impl Host {
             runs: RunCoordinator::default(),
             session_claims: Mutex::new(()),
             git: Arc::clone(&git),
-            issues: Arc::clone(&issues),
-            issue_bridge: IssueBridgeService::new(issues, Arc::clone(&events)),
             files: FileService::default(),
             lsp: LspService::new(),
             tasks: TaskService::new(),
@@ -147,6 +143,7 @@ impl Host {
             git_watchers: GitWatcherService::new(git),
             history_binder: HistoryBinder::new(),
             session_index,
+            notes,
             axo,
             memory,
             predict,
@@ -168,9 +165,8 @@ impl Host {
     pub fn release_folder(&self, folder: &Path) {
         self.settings_watchers.stop(folder);
         self.git_watchers.stop(folder);
-        self.issues.evict(folder);
-        self.issue_bridge.stop(folder);
         self.files.evict(folder);
+        self.notes.evict(folder);
         self.tasks.stop(folder);
         self.git.evict(folder);
         self.axo.release_extension_scope(folder);

@@ -2,7 +2,7 @@ import { invalidateLspServerEntries, restartLspServerDefinition } from '$lib/fea
 import { markProjectFilesStale } from '$lib/features/files/projectFiles.svelte'
 import { loadRecentFolders } from '$lib/features/folders/state.svelte'
 import { ensureGitWatch } from '$lib/features/git/state.svelte'
-import { refreshIssuesForFolder } from '$lib/features/issues/state.svelte'
+import { refreshNotesForFolder } from '$lib/features/notes/state.svelte'
 import { notify } from '$lib/features/notifications/state.svelte'
 import { getErrorMessage } from '$lib/utils/client-error'
 import { loadHarnesses, loadHarnessesForFolder } from '$lib/features/sessions/harnesses/state.svelte'
@@ -109,8 +109,8 @@ export function createWebRecovery() {
           }
         },
         {
-          label: `issues for ${folder}`,
-          run: () => (open() ? refreshIssuesForFolder(folder) : undefined)
+          label: `notes for ${folder}`,
+          run: () => (open() ? refreshNotesForFolder(folder) : undefined)
         }
       )
     }

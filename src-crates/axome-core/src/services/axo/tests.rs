@@ -22,6 +22,7 @@ use super::engine::Engine;
 use super::{live, AxoService};
 use crate::events::{EventSink, HostEvent};
 use crate::services::db::DatabaseService;
+use crate::services::notes::NotesService;
 
 struct FixtureConfig(Value);
 
@@ -764,7 +765,8 @@ fn list_history_rejects_a_stopped_runtime() {
             crate::HostDirs::under(&dir),
             axome_protocol::server_config::Supervision::ProcessGroup,
             None,
-            events,
+            Arc::clone(&events),
+            NotesService::new(events),
         ),
         folder: dir.clone(),
         dir,
@@ -938,6 +940,8 @@ async fn structured_prompts_and_commands_match_direct_axo_jsonl() {
                 &direct.folder,
             )),
     );
+    tools.extend(direct.service.memory.host_tools(&direct.folder));
+    tools.extend(direct.service.notes.host_tools(&direct.folder));
     let session = direct
         .service
         .axo()
@@ -951,7 +955,7 @@ async fn structured_prompts_and_commands_match_direct_axo_jsonl() {
             host: axo::Registrations {
                 definitions: super::bundled::definitions(super::bundled::modes().to_vec()),
                 tools,
-                schemes: direct.service.web.host_schemes(),
+                schemes: direct.service.host_schemes(&direct.folder),
                 ..Default::default()
             },
             ..Default::default()
@@ -1588,6 +1592,7 @@ async fn engine_reloads_in_place() {
         axome_protocol::server_config::Supervision::ProcessGroup,
         None,
         Arc::new(|_| Ok(())),
+        NotesService::new(Arc::new(|_| Ok(()))),
     );
     service.bind_runtime();
     let selectors = |engine: &Engine| {

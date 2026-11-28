@@ -65,10 +65,8 @@
   import { closeTabWithChecks } from '$lib/features/workbench/tabActions.svelte'
   import {
     FileDiffIcon,
-    Layers01Icon,
     LockKeyholeIcon,
     PlusIcon,
-    CircleDotIcon,
     TerminalIcon,
     ServerIcon,
     MessagesSquareIcon
@@ -337,10 +335,6 @@
         {#snippet leading()}
           {#if tab.kind === 'diff'}
             <Icon icon={FileDiffIcon} size={14} class="shrink-0 text-accent" />
-          {:else if tab.kind === 'issue'}
-            <Icon icon={CircleDotIcon} size={14} class="shrink-0 text-accent" />
-          {:else if tab.kind === 'epic'}
-            <Icon icon={Layers01Icon} size={14} class="shrink-0 text-warning" />
           {:else if tab.kind === 'text' && presentation.fileName}
             <!-- Pass the full relative path so the resolver can apply
                      directory-aware rules (e.g. .axome/*.json → axome icon).

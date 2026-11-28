@@ -14,13 +14,7 @@
   import NotificationsApplet from './applets/NotificationsApplet.svelte'
   import RemotesApplet from './applets/RemotesApplet.svelte'
   import ServerApplet from './applets/ServerApplet.svelte'
-  import {
-    GitBranchIcon,
-    FolderOpenIcon,
-    ClipboardListIcon,
-    AiChat02Icon,
-    Settings01Icon
-  } from '@hugeicons/core-free-icons'
+  import { GitBranchIcon, FolderOpenIcon, NoteIcon, AiChat02Icon, Settings01Icon } from '@hugeicons/core-free-icons'
   import Icon, { type IconData } from '$lib/icons/Icon.svelte'
   import { getGitSummary } from '$lib/features/git/state.svelte'
   import { describeOperation } from '$lib/features/git/operation'
@@ -64,7 +58,7 @@
     { id: 'sessions', icon: AiChat02Icon, label: 'Sessions' },
     { id: 'files', icon: FolderOpenIcon, label: 'Files' },
     { id: 'git', icon: GitBranchIcon, label: 'Git' },
-    { id: 'issues', icon: ClipboardListIcon, label: 'Issues' }
+    { id: 'notes', icon: NoteIcon, label: 'Notes' }
   ]
 </script>
 

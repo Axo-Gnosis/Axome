@@ -88,25 +88,6 @@ export function tabToPersisted(tab: Tab): PersistedTab | null {
         temporary: tab.temporary,
         locked: tab.locked
       }
-    case 'issue':
-      // Title is a cache; on hydrate we re-fetch detail and refresh it.
-      return {
-        kind: 'issue',
-        folderPath: tab.folderPath,
-        issueId: tab.issueId,
-        title: tab.title,
-        temporary: tab.temporary,
-        locked: tab.locked
-      }
-    case 'epic':
-      return {
-        kind: 'epic',
-        folderPath: tab.folderPath,
-        epicId: tab.epicId,
-        title: tab.title,
-        temporary: tab.temporary,
-        locked: tab.locked
-      }
     case 'new-tab':
       // Persisted so a folder whose only tab is the new tab page survives a
       // restart instead of silently vanishing from the tab strip.
@@ -275,26 +256,6 @@ export function persistedToTab(persisted: PersistedTab, id: string): Tab {
     }
     case 'new-tab':
       return { kind: 'new-tab', id, folderPath: persisted.folderPath, locked: persisted.locked, temporary: true }
-    case 'issue':
-      return {
-        kind: 'issue',
-        id,
-        folderPath: persisted.folderPath,
-        issueId: persisted.issueId,
-        title: persisted.title,
-        temporary: persisted.temporary,
-        locked: persisted.locked
-      }
-    case 'epic':
-      return {
-        kind: 'epic',
-        id,
-        folderPath: persisted.folderPath,
-        epicId: persisted.epicId,
-        title: persisted.title,
-        temporary: persisted.temporary,
-        locked: persisted.locked
-      }
     default: {
       const _exhaustive: never = persisted
       return _exhaustive
@@ -401,8 +362,7 @@ export function parsePersistedWorkbench(value: unknown): PersistedWorkbenchV4 | 
   // Preserve the active tab, or choose its next surviving neighbour.
   let activeTabIndex = snapshot.activeTabIndex < 0 ? -1 : 0
   const tabs = snapshot.tabs.filter((tab, index) => {
-    if (!tab || !['session', 'chat', 'shell', 'task', 'text', 'diff', 'new-tab', 'issue', 'epic'].includes(tab.kind))
-      return false
+    if (!tab || !['session', 'chat', 'shell', 'task', 'text', 'diff', 'new-tab'].includes(tab.kind)) return false
     // Session tabs without a harness (pre-split shells, pre-harness tabs) are dropped: clean cutover.
     if (tab.kind === 'session' && typeof tab.harnessId !== 'string') return false
     if (index < snapshot.activeTabIndex) activeTabIndex += 1

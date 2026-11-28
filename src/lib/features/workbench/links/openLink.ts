@@ -7,6 +7,20 @@ import { openFolder } from '$lib/features/workbench/state.svelte'
 import { openTextFile, type TextRevealTarget } from '$lib/features/workbench/surfaces/text/service.svelte'
 import { platform } from '$lib/platform'
 import { isSchemeUrl, parseFilePathAndLocation, parseLinkTarget, type ParsedLinkTarget } from './parseLink'
+import { NOTE_SCHEME, parseNoteUrl } from '$lib/features/chat/parts/parts'
+import { revealNote } from '$lib/features/notes/navigation.svelte'
+
+/**
+ * `note://<id>` shows the note in the Notes sidebar; `note://<id>/<name>` opens a file stored with it.
+ * Note links never reach the external opener: one without a folder or a valid shape is an error.
+ */
+async function openNoteLink(url: string, folderPath: string | undefined, reveal?: TextRevealTarget): Promise<void> {
+  const note = parseNoteUrl(url)
+  if (!folderPath || !note) throw new Error(`Cannot open ${url} outside its project`)
+  if (note.name === null) return revealNote(folderPath, note.id)
+  const path = await backend.notes.resolveAttachment(folderPath, note.id, note.name)
+  await openTextFile(folderPath, path, { temporary: false, reveal })
+}
 const GITHUB_REMOTE_REGEX = /(?:github\.com[:/])([^/\s]+)\/([^/\s]+?)(?:\.git)?(?:\s|$)/
 const MAX_GIT_CACHE_ENTRIES = 16
 const gitRepoCache = new Map<string, { owner: string; repo: string } | null>()
@@ -49,6 +63,10 @@ export interface LinkOwner {
 export async function openLink(rawTarget: string, owner?: LinkOwner | null): Promise<boolean> {
   const folderPath = owner?.folderPath
   try {
+    if (rawTarget.startsWith(NOTE_SCHEME)) {
+      await openNoteLink(rawTarget, folderPath)
+      return true
+    }
     const target = parseLinkTarget(rawTarget)
     const scheme = target.scheme
     if (owner?.sessionId && scheme && !['http', 'https', 'file', 'axome', 'issue', 'pr'].includes(scheme)) {
@@ -98,7 +116,13 @@ export async function openLink(rawTarget: string, owner?: LinkOwner | null): Pro
 
 /** Opens a tool- or panel-supplied path for a session: scheme URLs through openLink, anything else as a file. */
 export async function openOwnedPath(path: string, line: number | undefined, owner: LinkOwner): Promise<void> {
-  if (isSchemeUrl(path)) {
+  if (path.startsWith(NOTE_SCHEME)) {
+    // A note's filename is literal: the line travels beside it, never inside it.
+    const reveal = line === undefined ? undefined : ({ kind: 'position', lineNumber: line, column: 1 } as const)
+    await openNoteLink(path, owner.folderPath, reveal).catch((error) =>
+      notify.error('Failed to open link', getErrorMessage(error))
+    )
+  } else if (isSchemeUrl(path)) {
     const hasLocation = parseFilePathAndLocation(path).reveal !== null
     await openLink(line === undefined || hasLocation ? path : `${path}:${line}`, owner)
   } else {

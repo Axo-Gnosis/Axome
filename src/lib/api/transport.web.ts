@@ -64,7 +64,7 @@ const eventNames: Record<string, string> = {
   tasks_changed: 'tasks-changed',
   nix_changed: 'nix-changed',
   sessions_changed: 'sessions-changed',
-  issues_changed: 'issues-changed',
+  notes_changed: 'notes-changed',
   workbenches_changed: 'workbenches-changed',
   models_changed: 'models-changed',
   extensions_changed: 'extensions-changed',
@@ -446,7 +446,7 @@ export function createWebHostTransport(options: WebHostTransportOptions): WebHos
                 ? { ...(frame.event.payload as object), server: null }
                 : frame.event.kind === 'nix_changed' ||
                     frame.event.kind === 'sessions_changed' ||
-                    frame.event.kind === 'issues_changed'
+                    frame.event.kind === 'notes_changed'
                   ? { folderPath: frame.event.payload }
                   : frame.event.payload
           emitLocal(name, payload)

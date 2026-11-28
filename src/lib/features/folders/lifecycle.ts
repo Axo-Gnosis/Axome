@@ -13,7 +13,8 @@ import { releaseCommitFolder } from '$lib/features/git/commit.svelte'
 import { releaseGitFolder } from '$lib/features/git/state.svelte'
 import { releaseGitTreeReveal } from '$lib/features/git/treeReveal.svelte'
 import { releaseWorktreeFolder } from '$lib/features/git/worktrees.svelte'
-import { releaseIssueFolder } from '$lib/features/issues/state.svelte'
+import { releaseNoteFolder } from '$lib/features/notes/state.svelte'
+import { releaseNotesNavigation } from '$lib/features/notes/navigation.svelte'
 import { releaseHarnessFolder } from '$lib/features/sessions/harnesses/state.svelte'
 import { releaseSessionsFolder } from '$lib/features/sessions/state.svelte'
 import { releaseShellFolder } from '$lib/features/shells/state.svelte'
@@ -26,8 +27,9 @@ export async function releaseFolder(folderPath: string, strict = false): Promise
   releaseCommitFolder(folderPath)
   releaseBranchFolder(folderPath)
   releaseWorktreeFolder(folderPath)
-  releaseIssueFolder(folderPath)
   releaseNixFolder(folderPath)
+  releaseNoteFolder(folderPath)
+  releaseNotesNavigation(folderPath)
   releaseHarnessFolder(folderPath)
   releaseChatModelsFolder(folderPath)
   releaseChatSummariesFolder(folderPath)

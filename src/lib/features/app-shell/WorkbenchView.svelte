@@ -20,7 +20,7 @@
   import WorkbenchHome from '$lib/features/home/WorkbenchHome.svelte'
   import GitSidebar from '$lib/features/git/GitSidebar.svelte'
   import FilesSidebar from '$lib/features/files/FilesSidebar.svelte'
-  import IssuesSidebar from '$lib/features/issues/IssuesSidebar.svelte'
+  import NotesSidebar from '$lib/features/notes/NotesSidebar.svelte'
   import SessionsSidebar from '$lib/features/sessions/SessionsSidebar.svelte'
   import { ResizeDivider } from '$lib/components/ui/resize-divider'
   import {
@@ -98,8 +98,8 @@
           <SessionsSidebar folderPath={sidebarFolder} />
         {:else if sidebarView === 'git'}
           <GitSidebar folderPath={sidebarFolder} />
-        {:else if sidebarView === 'issues'}
-          <IssuesSidebar folderPath={sidebarFolder} />
+        {:else if sidebarView === 'notes'}
+          {#key sidebarFolder}<NotesSidebar folderPath={sidebarFolder} />{/key}
         {:else if sidebarView === 'files'}
           <FilesSidebar folderPath={sidebarFolder} />
         {/if}

@@ -2,7 +2,7 @@
   import { mount, unmount, onMount, tick, untrack, type Snippet } from 'svelte'
   import { EditorState, Plugin, TextSelection } from 'prosemirror-state'
   import { Decoration, DecorationSet, EditorView } from 'prosemirror-view'
-  import { keymap } from 'prosemirror-keymap'
+  import { keydownHandler, keymap } from 'prosemirror-keymap'
   import { closeHistory, history, undo, redo } from 'prosemirror-history'
   import { deleteSelection, selectAll } from 'prosemirror-commands'
   import type { Node } from 'prosemirror-model'
@@ -15,8 +15,10 @@
     Navigation03Icon,
     Queue01Icon,
     SlashIcon,
-    BookOpen01Icon
+    BookOpen01Icon,
+    NoteIcon
   } from '@hugeicons/core-free-icons'
+  import { Checkbox } from '$lib/components/ui/checkbox'
   import { chipVariants } from '$lib/components/ui/chip'
   import { notify } from '$lib/features/notifications/state.svelte'
   import { stoppedCommandTarget } from '$lib/features/chat/extensions'
@@ -30,6 +32,7 @@
     hasContent,
     invokedCommand,
     isLargePaste,
+    NOTE_SCHEME,
     partText,
     partsText
   } from '$lib/features/chat/parts/parts'
@@ -40,7 +43,9 @@
     promptSchema,
     partsDocument,
     documentParts,
+    documentPosition,
     documentText,
+    leafText,
     commandFields,
     commandArguments,
     fieldChoices,
@@ -60,7 +65,6 @@
   import { KeyHint } from '../key-hint'
   import PromptTextView from './PromptTextView.svelte'
   import { createPredictRequester, type TypedRun } from './predict'
-  import { offsetPosition } from './textForm'
 
   let {
     parts = $bindable([]),
@@ -84,7 +88,14 @@
     start,
     end,
     hint = null,
-    textView = false
+    textView = false,
+    suggestionsBelow,
+    submitOnEnter = true,
+    sendButton = true,
+    checklist = false,
+    predict = true,
+    notes,
+    class: className
   }: {
     parts?: ChatPart[]
     disabled?: boolean
@@ -115,10 +126,25 @@
     hint?: { title: string; text: string } | null
     /** Offer the Monaco text view (Toggle Text View) for this composer. */
     textView?: boolean
+    /** Hang the `@`, `/` and `#` suggestions below this element (a note card) instead of above the input. */
+    suggestionsBelow?: HTMLElement
+    /** Enter runs `onSubmit`. False: Enter is a new line and nothing submits from the keyboard. */
+    submitOnEnter?: boolean
+    /** Show the built-in send button. */
+    sendButton?: boolean
+    /** Draw `- [ ]` lines as checkboxes and enable `toggleChecklist`. */
+    checklist?: boolean
+    /** Ask for ghost-text predictions. */
+    predict?: boolean
+    /** Notes the `#` picker offers; omitted: `#` is plain text. */
+    notes?: (query: string) => { id: string; label: string; detail?: string }[]
+    /** Merged onto the root element. */
+    class?: string
   } = $props()
   const id = $props.id()
   const keys = getChatKeys()
   let host: HTMLDivElement
+  let root = $state<HTMLDivElement>()
   let view: EditorView | undefined
   // The open text view: where its caret starts, and whether the paste there opens unfolded.
   let textOpen = $state.raw<{ caret: number; unfold: boolean } | null>(null)
@@ -140,7 +166,7 @@
   const mode = $derived(onMode ? invokedCommand(parts, commands, 'mode') : null)
   const registered = $derived(onCommand ? invokedCommand(parts, commands, 'registered') : null)
   type Query =
-    | { kind: 'file' | 'command'; text: string; from: number; to: number }
+    | { kind: 'file' | 'command' | 'note'; text: string; from: number; to: number }
     | { kind: 'argument'; text: string; from: number; to: number; arg: CommandArgument }
   let query = $state.raw<Query | null>(null)
   // The built-in command being typed, re-read on every editor change.
@@ -159,6 +185,7 @@
     command?: ChatCommand
     path?: string
     value?: string
+    noteId?: string
     stoppedTarget?: ExtensionSettingsTarget | null
   }
   const catalogRank: Record<ChatCommand['kind'], number> = { builtin: 0, registered: 1, mode: 2, skill: 3 }
@@ -197,6 +224,16 @@
         file: { name: mention.label, folder: mention.folder },
         path: mention.path,
         complete: mention.complete
+      }))
+    }
+    if (query?.kind === 'note') {
+      return (notes?.(query.text) ?? []).map((note) => ({
+        key: note.id,
+        group: 'Notes',
+        label: note.label,
+        detail: note.detail,
+        icon: NoteIcon,
+        noteId: note.id
       }))
     }
     if (query)
@@ -256,7 +293,7 @@
   function load(next: ChatPart[]) {
     staleKeywords()
     view!.updateState(
-      EditorState.create({ schema: promptSchema, doc: partsDocument(next), plugins: view!.state.plugins })
+      EditorState.create({ schema: promptSchema, doc: partsDocument(next, checklist), plugins: view!.state.plugins })
     )
     validation = null
     invalid = null
@@ -304,11 +341,41 @@
       tr.insertText(' ', from + 1)
     view!.dispatch(tr.scrollIntoView())
   }
-  const chipText = (leaf: Node) => partText(leaf.attrs.part as ChatPart)
+  /** Where the caret's line starts: right after the previous `\n`, or the paragraph's start. */
+  function lineStart(doc: Node, caret: number): number {
+    return caret <= 1 ? 1 : documentText(doc).lastIndexOf('\n', caret - 2) + 2
+  }
+  /** Adds a checkbox at the start of the caret's line, or removes the one there. */
+  export function toggleChecklist(): void {
+    if (!checklist || !view || disabled || textOpen) return
+    const { state } = view
+    const start = lineStart(state.doc, state.selection.from)
+    const tr =
+      state.doc.nodeAt(start)?.type.name === 'check'
+        ? state.tr.delete(start, start + 1)
+        : state.tr.insert(start, promptSchema.node('check'))
+    view.dispatch(tr.scrollIntoView())
+    view.focus()
+  }
+  /** Enter in a non-submitting composer: a new line that continues a checklist, or ends it on an empty item. */
+  function newLine() {
+    const { state } = view!
+    const start = lineStart(state.doc, state.selection.from)
+    if (!checklist || state.doc.nodeAt(start)?.type.name !== 'check')
+      return view!.dispatch(state.tr.insertText('\n').scrollIntoView())
+    const full = documentText(state.doc)
+    const end = full.indexOf('\n', start - 1)
+    if (!full.slice(start, end === -1 ? full.length : end).trim())
+      return view!.dispatch(state.tr.delete(start, start + 1).scrollIntoView())
+    const tr = state.tr.insertText('\n')
+    const at = tr.selection.from
+    tr.insert(at, promptSchema.node('check'))
+    view!.dispatch(tr.setSelection(TextSelection.create(tr.doc, at + 1)).scrollIntoView())
+  }
   function openText(position = view?.state.selection.from ?? 1, unfold = false): boolean {
     if (!textView || disabled || !view || textOpen) return false
     // The same serialization the text view shows, so the offset is the caret's place in its text.
-    const before = view.state.doc.textBetween(1, position, '', chipText)
+    const before = view.state.doc.textBetween(1, position, '', leafText)
     query = null
     pasteHint = null
     textOpen = { caret: before.length, unfold }
@@ -319,11 +386,11 @@
     if (!textOpen || !view) return
     const caret = editor?.caret() ?? textOpen.caret
     textOpen = null
-    const next = partsDocument(parts)
+    const next = partsDocument(parts, checklist)
     const tr = view.state.tr
     if (!next.eq(view.state.doc))
       closeHistory(tr.replaceWith(1, view.state.doc.content.size - 1, next.firstChild!.content))
-    tr.setSelection(TextSelection.create(tr.doc, Math.min(offsetPosition(parts, caret), tr.doc.content.size - 1)))
+    tr.setSelection(TextSelection.create(tr.doc, Math.min(documentPosition(next, caret), tr.doc.content.size - 1)))
     view.dispatch(tr.scrollIntoView())
     // Close the step after it too, so text typed right away is its own Undo.
     view.dispatch(closeHistory(view.state.tr))
@@ -434,6 +501,8 @@
       view.dispatch(tr)
     } else if (item.path) {
       placeChip({ type: 'file', path: item.path }, from, to)
+    } else if (item.noteId) {
+      placeChip({ type: 'file', path: NOTE_SCHEME + item.noteId }, from, to)
     }
     focus()
   }
@@ -510,6 +579,7 @@
       const text = full.slice(0, caret)
       const slash = /^\/(\S*)$/.exec(text)
       const mention = mentionAt.exec(text)
+      const tag = notes && !slash && !mention ? /(?:^|\s)#(\S*)$/.exec(text) : null
       const slot = line?.slot
       const choices = slot && fieldChoices(slot.field, models)
       query =
@@ -526,7 +596,9 @@
                 }
               : mention
                 ? { kind: 'file', text: mention[1], from: selection.from - mention[1].length - 1, to: selection.from }
-                : null
+                : tag
+                  ? { kind: 'note', text: tag[1], from: selection.from - tag[1].length - 1, to: selection.from }
+                  : null
     }
     if (query?.text !== previous)
       active = Math.max(
@@ -541,7 +613,7 @@
   let ghost: { pos: number; text: string; before: string; after: string } | null = null
   let ghostDismissedAt: string | null = null
   function typedRunAtCaret(): { pos: number; run: TypedRun } | null {
-    if (!view || disabled || open || line) return null
+    if (!predict || !view || disabled || open || line) return null
     const { selection, doc } = view.state
     if (!selection.empty) return null
     const caret = selection.from - 1
@@ -620,7 +692,7 @@
     const { from, to, empty } = state.selection
     if (!empty)
       state.doc.nodesBetween(from, to, (node, pos) => {
-        if (node.type.name === 'part')
+        if (node.type.name === 'part' || node.type.name === 'check')
           decorations.push(Decoration.node(pos, pos + node.nodeSize, { 'data-selected': '' }))
       })
     // A mode's `/name` reads like a command name, a skill's like the chip it becomes once sent;
@@ -696,10 +768,12 @@
     commands: {
       send: () => {
         if (disabled || listing()) return false
-        void submit(false)
+        if (submitOnEnter) void submit(false)
+        else if (view) newLine()
+        else return false
       },
       followUp: () => {
-        if (disabled || listing()) return false
+        if (!submitOnEnter || disabled || listing()) return false
         void submit(true)
       },
       newline: () => {
@@ -737,18 +811,23 @@
         if (open || !onStop) return false
         onStop()
       },
-      textView: () => openText() || false
+      textView: () => openText() || false,
+      checklist: () => (checklist ? toggleChecklist() : false)
     }
   }
+  // Tab on a focused checkbox moves focus instead of completing a suggestion at the text caret.
+  const checkScope: KeyScope = { native: ['complete'] }
+  const historyKeys = keydownHandler({ 'Mod-z': undo, 'Mod-Shift-z': redo, 'Mod-y': redo })
+
   /**
    * Opens a chip for editing: a file becomes its `@path` with the path selected, so the picker lists
    * it and typing replaces it; a paste opens in the text view. Other chips have nothing to edit.
    */
   function editChip(pos: number, node: Node): boolean {
-    if (disabled) return false
+    if (disabled || node.type.name !== 'part') return false
     const part = node.attrs.part as ChatPart
     if (part.type === 'paste') return openText(pos, true)
-    if (part.type !== 'file') return false
+    if (part.type !== 'file' || part.path.startsWith(NOTE_SCHEME)) return false
     const typed = partText(part)
     const start = pos + typed.indexOf(part.path)
     const tr = view!.state.tr.replaceWith(pos, pos + node.nodeSize, promptSchema.text(typed))
@@ -761,7 +840,7 @@
     const { selection } = view.state
     if (!selection.empty) return false
     const node = direction < 0 ? selection.$from.nodeBefore : selection.$from.nodeAfter
-    if (node?.type.name !== 'part') return false
+    if (!node || node.isText) return false
     const from = direction < 0 ? selection.from - node.nodeSize : selection.from
     if (remove && editChip(from, node)) return true
     view.dispatch(
@@ -799,14 +878,11 @@
     view = new EditorView(host, {
       state: EditorState.create({
         schema: promptSchema,
-        doc: partsDocument(parts),
+        doc: partsDocument(parts, checklist),
         plugins: [
           history(),
           new Plugin({ props: { decorations } }),
           keymap({
-            'Mod-z': undo,
-            'Mod-Shift-z': redo,
-            'Mod-y': redo,
             'Mod-a': selectAll,
             ArrowLeft: () => chipKey(-1),
             ArrowRight: () =>
@@ -840,6 +916,7 @@
         }
       },
       // Chat commands (send, newline, suggestions) reach `scope` through ChatKeys before ProseMirror.
+      handleKeyDown: historyKeys,
       handlePaste: (_view, event) => {
         if (!event.clipboardData) return false
         // Text copied from this composer carries its chips; let ProseMirror paste that slice as-is.
@@ -847,7 +924,7 @@
         void receive(event.clipboardData).catch(() => notify.error('Paste failed', 'Could not read clipboard content.'))
         return true
       },
-      clipboardTextSerializer: (slice) => slice.content.textBetween(0, slice.content.size, '\n', chipText),
+      clipboardTextSerializer: (slice) => slice.content.textBetween(0, slice.content.size, '\n', leafText),
       // A click on a chip puts the caret on the nearer side of it, as on a character.
       handleClickOn: (view, _pos, node, nodePos, event, direct) => {
         if (!direct || node.type.name !== 'part') return false
@@ -879,6 +956,48 @@
             dom,
             ignoreMutation: () => true,
             destroy: () => {
+              void unmount(component)
+            }
+          }
+        },
+        check(node, editor, getPos) {
+          const dom = document.createElement('span')
+          dom.contentEditable = 'false'
+          dom.className = 'me-1.5 inline-flex items-center align-middle select-none'
+          const unscope = keys.scope(() => checkScope)(dom)
+          const props = $state({
+            checked: node.attrs.checked as boolean,
+            get disabled() {
+              return disabled
+            },
+            'aria-label': 'Checklist item',
+            class: 'cursor-pointer',
+            onmousedown(event: MouseEvent) {
+              if (editor.hasFocus()) event.preventDefault()
+            },
+            onkeydown(event: KeyboardEvent) {
+              // Keep document undo available without sending the checkbox's other keys to the editor.
+              if (!disabled && historyKeys(editor, event)) event.preventDefault()
+            },
+            onCheckedChange(checked: boolean) {
+              if (disabled || !dom.isConnected) return
+              const pos = getPos()
+              if (pos === undefined || editor.nodeDOM(pos) !== dom) return
+              editor.dispatch(editor.state.tr.setNodeAttribute(pos, 'checked', checked))
+            }
+          })
+          const component = mount(Checkbox, { target: dom, props })
+          return {
+            dom,
+            update(next) {
+              if (next.type !== node.type) return false
+              props.checked = next.attrs.checked as boolean
+              return true
+            },
+            stopEvent: () => true,
+            ignoreMutation: () => true,
+            destroy: () => {
+              unscope()
               void unmount(component)
             }
           }
@@ -931,7 +1050,7 @@
     const next = parts
     if (view && next !== lastParts) {
       lastParts = next
-      if (!partsDocument(next).eq(view.state.doc)) load(next)
+      if (!partsDocument(next, checklist).eq(view.state.doc)) load(next)
       editor?.load(next)
     }
   })
@@ -957,21 +1076,29 @@
 />
 
 <div
+  bind:this={root}
   data-slot="prompt-input-root"
   role="group"
   aria-label="Message composer"
   tabindex="-1"
-  class="relative flex flex-col rounded-xl border border-edge bg-surface transition-colors outline-none focus-within:border-accent"
+  class={cn(
+    'relative flex flex-col rounded-xl border border-edge bg-surface transition-colors outline-none focus-within:border-accent',
+    className
+  )}
   {@attach promptInputDropTarget({ id, canAcceptDrop: () => !disabled, onDrop: dropPayload })}
 >
   {#if open}
     <PromptSuggestions
+      anchor={suggestionsBelow ?? root!}
+      side={suggestionsBelow ? 'below' : 'above'}
       id={`${id}-options`}
       label={query?.kind === 'argument'
         ? `${query.arg.name} values`
         : query?.kind === 'file'
           ? 'Project paths'
-          : 'Commands'}
+          : query?.kind === 'note'
+            ? 'Notes'
+            : 'Commands'}
       {items}
       {active}
       onActive={(index) => {
@@ -1025,24 +1152,28 @@
     {#if !parts.length}<span class="pointer-events-none absolute top-3 left-4 text-base text-subtle">{placeholder}</span
       >{/if}
   </div>
-  <div class="flex items-center gap-1.5 px-2.5 pt-1 pb-2.5">
-    {#if start}{@render start()}{/if}
-    <div class="ms-auto flex min-w-0 items-center gap-1.5">
-      {#if end}{@render end()}{/if}
-      <IconButton
-        size="md"
-        tooltip={sendMode === 'send' ? 'Send' : sendMode === 'steer' ? 'Steer' : 'Follow-up'}
-        shortcut={chatShortcut(sendMode === 'followUp' ? 'followUp' : textOpen ? 'textSend' : 'send')}
-        tooltipSide="top"
-        disabled={!canSend}
-        class={canSend ? 'bg-accent-dim text-ground hover:bg-accent hover:text-ground' : ''}
-        onclick={(event) => void submit(event.altKey)}
-      >
-        <Icon
-          icon={sendMode === 'send' ? ArrowUp02Icon : sendMode === 'steer' ? Navigation03Icon : Queue01Icon}
-          size={14}
-        />
-      </IconButton>
+  {#if start || end || sendButton}
+    <div class="flex items-center gap-1.5 px-2.5 pt-1 pb-2.5">
+      {#if start}{@render start()}{/if}
+      <div class="ms-auto flex min-w-0 items-center gap-1.5">
+        {#if end}{@render end()}{/if}
+        {#if sendButton}
+          <IconButton
+            size="md"
+            tooltip={sendMode === 'send' ? 'Send' : sendMode === 'steer' ? 'Steer' : 'Follow-up'}
+            shortcut={chatShortcut(sendMode === 'followUp' ? 'followUp' : textOpen ? 'textSend' : 'send')}
+            tooltipSide="top"
+            disabled={!canSend}
+            class={canSend ? 'bg-accent-dim text-ground hover:bg-accent hover:text-ground' : ''}
+            onclick={(event) => void submit(event.altKey)}
+          >
+            <Icon
+              icon={sendMode === 'send' ? ArrowUp02Icon : sendMode === 'steer' ? Navigation03Icon : Queue01Icon}
+              size={14}
+            />
+          </IconButton>
+        {/if}
+      </div>
     </div>
-  </div>
+  {/if}
 </div>

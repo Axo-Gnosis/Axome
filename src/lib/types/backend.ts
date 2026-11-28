@@ -1736,134 +1736,52 @@ export interface TaskDefinition {
   runOn?: 'worktreeCreated'
 }
 
-export type IssueStatus = 'todo' | 'in_progress' | 'blocked' | 'completed' | 'wont_fix' | 'archived'
-export type IssueEpicStatus = 'todo' | 'in_progress' | 'completed' | 'archived'
-export type IssueAssigneeKind = 'human' | 'agent' | 'session' | 'unassigned'
+export type NoteColor = 'red' | 'orange' | 'yellow' | 'green' | 'teal' | 'blue' | 'purple'
 
-export interface IssueEpic {
-  id: string
-  title: string
-  description: string | null
-  status: IssueEpicStatus
-  priority: number
-  createdBy: string
-  updatedBy: string
-  createdAt: string
-  updatedAt: string
-}
-
-export interface Issue {
-  id: string
-  epicId: string | null
-  parentIssueId: string | null
-  title: string
-  description: string | null
-  status: IssueStatus
-  priority: number
-  assigneeKind: IssueAssigneeKind
-  assigneeId: string | null
-  createdBy: string
-  updatedBy: string
-  tags: string[]
-  contextJson: string | null
-  createdAt: string
-  updatedAt: string
-}
-
-export interface IssueComment {
-  id: string
-  issueId: string
-  author: string
-  body: string
-  createdBy: string
-  updatedBy: string
-  createdAt: string
-  updatedAt: string
-}
-
-export interface IssueDependency {
-  id: string
-  issueId: string
-  dependsOnIssueId: string
-  createdBy: string
-  createdAt: string
-}
-
-export interface IssueEvent {
+export interface NoteComment {
   id: number
-  actor: string
-  action: string
-  entityType: string
-  entityId: string
-  snapshotJson: string | null
-  changesJson: string | null
+  text: string
+  /** This comment closed the note. */
+  closed: boolean
+  sessionId: string | null
   createdAt: string
 }
 
-export interface IssueDetail {
-  issue: Issue
-  comments: IssueComment[]
-  dependsOn: IssueDependency[]
-  blockedBy: IssueDependency[]
-  subIssues: Issue[]
-  events: IssueEvent[]
-}
-
-export interface IssueListFilters {
-  status?: IssueStatus
-  epicId?: string
-  includeArchived?: boolean
-  limit?: number
-}
-
-export interface IssueCreateInput {
+export interface Note {
+  id: string
+  /** Derived from the body by the backend. */
   title: string
-  description?: string | null
-  status?: IssueStatus
-  priority?: number
-  epicId?: string | null
-  parentIssueId?: string | null
-  assigneeKind?: IssueAssigneeKind
-  assigneeId?: string | null
-  tags?: string[]
-  contextJson?: string | null
-  actor?: string
+  parts: ChatPart[]
+  tags: string[]
+  color: NoteColor | null
+  pinned: boolean
+  archived: boolean
+  /** Archived by axo's closing comment rather than by the user. */
+  closedByAxo: boolean
+  /** Oldest first. */
+  comments: NoteComment[]
+  createdAt: string
+  updatedAt: string
 }
 
-export interface IssueUpdateInput {
-  title?: string
-  description?: string | null
-  status?: IssueStatus
-  priority?: number
-  epicId?: string | null
-  assigneeKind?: IssueAssigneeKind
-  assigneeId?: string | null
-  tags?: string[]
-  contextJson?: string | null
-  actor?: string
+/** What the user edits. `id: null` creates the note. */
+export interface NoteInput {
+  id: string | null
+  parts: ChatPart[]
+  tags: string[]
+  color: NoteColor | null
+  pinned: boolean
 }
 
-export interface IssueEpicCreateInput {
-  title: string
-  description?: string | null
-  status?: IssueEpicStatus
-  priority?: number
-  actor?: string
+/** A committed save; `cleanupWarning` reports stray attachment files left behind. */
+export interface NoteSaved {
+  note: Note
+  cleanupWarning: string | null
 }
 
-export interface IssueEpicUpdateInput {
-  title?: string
-  description?: string | null
-  status?: IssueEpicStatus
-  priority?: number
-  actor?: string
-}
-
-export interface IssueCommentCreateInput {
-  issueId: string
-  author: string
-  body: string
-  actor?: string
+/** A committed delete; see `NoteSaved.cleanupWarning`. */
+export interface NoteDeleted {
+  cleanupWarning: string | null
 }
 
 export interface StashEntry {

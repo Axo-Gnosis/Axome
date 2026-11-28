@@ -176,24 +176,8 @@ export interface TaskTab extends TabBase {
   exitCode: number | null
 }
 
-export interface IssueTab extends TabBase {
-  kind: 'issue'
-  issueId: string
-  /** Cached title for tab label; refreshed when surface loads detail. */
-  title: string
-  temporary: boolean
-}
-
-export interface EpicTab extends TabBase {
-  kind: 'epic'
-  epicId: string
-  /** Cached title for tab label; refreshed when surface loads detail. */
-  title: string
-  temporary: boolean
-}
-
 export type TerminalTab = SessionTab | ShellTab | TaskTab
-export type Tab = TerminalTab | ChatTab | DiffTab | TextTab | NewTab | IssueTab | EpicTab
+export type Tab = TerminalTab | ChatTab | DiffTab | TextTab | NewTab
 
 export function isTerminalTab(tab: Tab): tab is TerminalTab {
   return tab.kind === 'session' || tab.kind === 'shell' || tab.kind === 'task'
@@ -206,7 +190,7 @@ export function isTab(value: unknown): value is Tab {
     typeof tab.id === 'string' &&
     typeof tab.folderPath === 'string' &&
     typeof tab.kind === 'string' &&
-    ['session', 'chat', 'shell', 'diff', 'text', 'new-tab', 'task', 'issue', 'epic'].includes(tab.kind)
+    ['session', 'chat', 'shell', 'diff', 'text', 'new-tab', 'task'].includes(tab.kind)
   )
 }
 
@@ -275,20 +259,6 @@ export type PersistedTab = { folderPath: string } & (
       kind: 'new-tab'
       locked: boolean
     }
-  | {
-      kind: 'issue'
-      issueId: string
-      title: string
-      temporary: boolean
-      locked: boolean
-    }
-  | {
-      kind: 'epic'
-      epicId: string
-      title: string
-      temporary: boolean
-      locked: boolean
-    }
 )
 
 export interface PersistedGroupRef {
@@ -307,7 +277,7 @@ export interface PersistedWorkbenchV4 {
 }
 
 export function canLockTab(tab: Tab): boolean {
-  return isTerminalTab(tab) || tab.kind === 'chat' || tab.kind === 'text' || tab.kind === 'issue' || tab.kind === 'epic'
+  return isTerminalTab(tab) || tab.kind === 'chat' || tab.kind === 'text'
 }
 
 /** True while a terminal tab owns a live process (spawning or running). */

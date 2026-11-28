@@ -2,7 +2,7 @@
 
 **A Linux desktop workspace for coding-agent CLIs.**
 
-Keep using Claude Code, Codex, OMP, or Antigravity in the terminal. Axome puts a file editor, Git diffs, and local issues alongside them, so you can follow the work and review changes without bouncing between separate apps.
+Keep using Claude Code, Codex, OMP, or Antigravity in the terminal. Axome puts a file editor, Git diffs, and per-project notes alongside them, so you can follow the work and review changes without bouncing between separate apps.
 
 Tabs can belong to different repositories. Switch tabs, and the file tree and Git sidebar follow.
 
@@ -283,16 +283,16 @@ Define shell launch variants under `shell.presets` in `~/.config/axome/settings.
 
 A task in `.axome/tasks.jsonc` can run inside a preset with `"shell": "dev"`: the preset's `startup` runs first, then the task's `command`. Tasks without `shell` run under your login shell.
 
-### Keep local tasks alongside the code
+### Jot notes and hand them to Axo
 
-Track issues with priorities, group them into epics, and see progress in the sidebar. Agents can query, create, and update issues through a local socket API rather than editing the database directly.
+The **Notes** sidebar holds small things you jot down for a folder: a bug you noticed, a release checklist, a question for later. A note is written like a chat message: text plus chips for files (`@`), pasted images and attachments. It can carry footer tags, a colour, and a pin.
 
-<details>
-<summary>📷 See the new tab page and issues sidebar</summary>
-
-![New tab page beside the local issues sidebar](docs/readme/new-session.png)
-
-</details>
+- **Capture:** click **Jot a note…** at the top of the Notes view, or press **New Note** (`Ctrl+Alt+N`) from anywhere in the app, including a focused terminal: Enter saves, Esc discards, clicking away saves. Click a card to edit it in place: there Enter is a new line, and Esc, ✓ or clicking away saves. Emptying a note deletes it. The `?` in the header sums up what notes are for. If a save or delete cannot be confirmed (an error, or a lost connection to a remote host), the editor stays open with your draft and the Notes list reloads; the change may or may not have been made, so check the list before saving again. A card being saved cannot be edited again until the list shows the result. A change that went through but left stray attachment files behind is reported as a warning.
+- **Checklists:** the checklist button or `Alt+L` (**Toggle Checklist Item**) turns the current line into a checkbox; Enter continues the list and an empty item ends it. Tick boxes straight on a resting card; its footer shows `done/total`. In the text view (`Alt+G`) items read as `- [ ]` / `- [x]`.
+- **Tags** live only in the footer (`#` inside note text means nothing). The chips above the list filter by tag and show each tag's open-note count; right-click one to show only it, rename it everywhere, or remove it from every note. Search matches note text and titles; `#tag` terms match tags exactly.
+- **Hand a note to Axo:** right-click → **Add to chat** puts a `note://<id>` chip into the active chat's unsent message (or a new chat), or type `#` in a chat composer to pick a note. Axo reads the note through the `note://` scheme; images stored in a note reach it as references, not pixels. Axo cannot create, list, search or edit notes. Its one tool, `note`, leaves a comment on a note and can close it, which archives it as "closed by axo". The card shows the latest comment, with older ones under **History**, and the chat shows "Commented on …" or "Closed …" where it happened. Notes are for Axo chats only; terminal agents get nothing.
+- **Archive:** archived notes sit in a collapsed **Archived** section that opens while a search matches some.
+- **Storage:** per folder, in `.axome/notes.db` (SQLite) with pasted files under `.axome/notes/<id>/`. The old issue tracker is gone and its `.axome/issues.db` is no longer read; the file is left on disk.
 
 ### Work on remote hosts or in the browser
 
@@ -319,7 +319,7 @@ use `"processGroup"` with that package.
 - **Where Axome keeps things.** The desktop app and `axome-server` share one XDG layout: config in `~/.config/axome`, data in `~/.local/share/axome` (desktop `axome.db` and its webview storage under `webview/`, or `axome-dev.db` and `webview-dev/` under `bun app:dev`, server `server.db`), cache in `~/.cache/axome`. `axome-server` relocates each with `--config-dir`, `--data-dir` and `--cache-dir`, or through `XDG_*_HOME`; the NixOS module sets those variables through its `xdgConfigHome`, `xdgDataHome` and `xdgCacheHome` options. All config files use `camelCase` keys and values; old `snake_case` keys are reported as unknown settings.
 - **Your agent is still your agent.** Axome runs the CLI itself; model information and other output inside its terminal come from that CLI.
 - **Integrations.** Language support, formatters and terminal harnesses are bundled as integrations. Additional packages use `<data dir>/integrations/<id>/integration.json`; the old package directory is not read. Run **Reload Integrations** from the command palette to reload the active host's catalog.
-- **Coming from Sworm?** Global settings, app-owned state (the cached session index, Nix env cache) and server state start fresh under the Axome names; nothing in `~/.config/sworm`, `~/.local/share/dev.sworm` or `~/.cache/sworm` is read or migrated. Sessions that harnesses keep in their own files are still discovered. Only per-project folders carry over: rename each repo's `.sworm/` to `.axome/` (its `issues.db` keeps working as-is), then update `.sworm/` paths and `dev.sworm.*` integration IDs in its settings and tasks. Remote desktop and `axome-server` must both be Axome builds; the wire protocol is `axome/1`.
+- **Coming from Sworm?** Global settings, app-owned state (the cached session index, Nix env cache) and server state start fresh under the Axome names; nothing in `~/.config/sworm`, `~/.local/share/dev.sworm` or `~/.cache/sworm` is read or migrated. Sessions that harnesses keep in their own files are still discovered. Only per-project folders carry over: rename each repo's `.sworm/` to `.axome/` (its old `issues.db` is no longer read), then update `.sworm/` paths and `dev.sworm.*` integration IDs in its settings and tasks. Remote desktop and `axome-server` must both be Axome builds; the wire protocol is `axome/1`.
 
 ## Development
 

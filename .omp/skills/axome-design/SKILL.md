@@ -212,7 +212,7 @@ Values are Tailwind v4's: `rounded-sm` and bare `rounded` are both 4px (v3's 2px
 | -------------- | ------ | --------------------------------------------------------------------------------------------------------------- |
 | `rounded-none` | 0      | Title bar chrome, tabs, activity bar icons, window controls, panel headers. The default for chrome.             |
 | `rounded`      | 4px    | Inputs, select triggers, the segmented `TabsList`. The lightest rounding that reads as "this element is a control." |
-| `rounded-sm`   | 4px    | Checkbox, menu items, `Chip`, `ProgressBar`.                                                                    |
+| `rounded-sm`   | 4px    | Checkbox, menu items, `Chip`.                                                                                   |
 | `rounded-md`   | 6px    | Kbd chips, `ToggleChip`, code blocks.                                                                           |
 | `rounded-lg`   | 8px    | Buttons, icon buttons, dropdown and context menu content, tooltips, card alerts, palette items. Floating surfaces. |
 | `rounded-xl`   | 12px   | Command palette, `WindowDialog`, markdown-rendered `kbd`.                                                       |
@@ -417,7 +417,7 @@ Rules:
 - `{#if children}{@render children()}{/if}` — never unconditional.
 - Filename is PascalCase, prefixed with the component so editor tabs stay unambiguous (`DropdownMenuItem.svelte`, `SidebarRow.svelte`); the folder is kebab-case (`dropdown-menu/`, `sidebar-row/`).
 - Folder has `index.ts` re-exporting default + variant types.
-- Compound components (`dropdown-menu`, `context-menu`, `dialog`, `popover`, `tabs`, `tooltip`, `command`, `alert`, `breadcrumb`, `resizable`) export short part names (`Root`, `Trigger`, `Content`, `Item`, …) and are consumed as a namespace: `import * as DropdownMenu from '$lib/components/ui/dropdown-menu'` → `<DropdownMenu.Item>`, `<Dialog.Content>`, `<Alert.Root>`. Never long names like `DropdownMenuItem`. The namespace name wins collisions: rename the local identifier, and inside `ui/*` alias raw bits imports (`Dialog as DialogPrimitive`).
+- Compound components (`dropdown-menu`, `context-menu`, `dialog`, `popover`, `tabs`, `tooltip`, `command`, `alert`, `resizable`) export short part names (`Root`, `Trigger`, `Content`, `Item`, …) and are consumed as a namespace: `import * as DropdownMenu from '$lib/components/ui/dropdown-menu'` → `<DropdownMenu.Item>`, `<Dialog.Content>`, `<Alert.Root>`. Never long names like `DropdownMenuItem`. The namespace name wins collisions: rename the local identifier, and inside `ui/*` alias raw bits imports (`Dialog as DialogPrimitive`).
 - Standalone components, variant functions and types stay named exports, imported alongside the namespace: `import { InfoTooltip } from '$lib/components/ui/tooltip'`, `import { PaletteDialog, commandItemVariants } from '$lib/components/ui/command'`.
 
 ### 11.2 Button

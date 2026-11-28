@@ -18,7 +18,7 @@ pub(crate) fn to_wire(event: HostEvent) -> Option<HostEventWire> {
         HostEvent::TasksChanged(folder) => Some(HostEventWire::TasksChanged(folder)),
         HostEvent::NixChanged(folder) => Some(HostEventWire::NixChanged(folder)),
         HostEvent::SessionsChanged(folder) => Some(HostEventWire::SessionsChanged(folder)),
-        HostEvent::IssuesChanged(folder) => Some(HostEventWire::IssuesChanged(folder)),
+        HostEvent::NotesChanged(folder) => Some(HostEventWire::NotesChanged(folder)),
         HostEvent::ChatSummariesChanged(event) => Some(HostEventWire::ChatSummariesChanged(event)),
         HostEvent::ModelsChanged => Some(HostEventWire::ModelsChanged(())),
         HostEvent::ExtensionsChanged => Some(HostEventWire::ExtensionsChanged(())),
@@ -130,7 +130,7 @@ pub(crate) async fn claimed(session: &Mutex<Session>, event: &HostEventWire) -> 
         HostEventWire::TasksChanged(folder)
         | HostEventWire::NixChanged(folder)
         | HostEventWire::SessionsChanged(folder)
-        | HostEventWire::IssuesChanged(folder) => Some(folder.as_str()),
+        | HostEventWire::NotesChanged(folder) => Some(folder.as_str()),
     };
     let session = session.lock().await;
     folder.is_some_and(|folder| session.folders.contains(Path::new(folder)))

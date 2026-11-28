@@ -48,12 +48,8 @@
 
 ### Markdown
 
-- [ ] Notes sidebar
-  Add a notes activity bar view that pins common markdown files and lists the rest of the folder's `.md` / `.mdx` files.
 - [ ] Interactive checklists
   `remark-gfm` already renders `- [ ]` / `- [x]` as disabled checkboxes; make them clickable and write the toggle back to the source.
-- [ ] Create new note
-  Add a button in the notes sidebar to create a new `.md` file.
 
 ### Workbench Restore
 

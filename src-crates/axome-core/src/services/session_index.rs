@@ -974,6 +974,7 @@ mod tests {
             axome_protocol::server_config::Supervision::ProcessGroup,
             None,
             Arc::new(|_| Ok(())),
+            crate::services::notes::NotesService::new(Arc::new(|_| Ok(()))),
         );
         let service = SessionIndexService::new(
             db,
@@ -1001,6 +1002,7 @@ mod tests {
             axome_protocol::server_config::Supervision::ProcessGroup,
             None,
             Arc::new(|_| Ok(())),
+            crate::services::notes::NotesService::new(Arc::new(|_| Ok(()))),
         );
         let service = SessionIndexService::new(
             Arc::clone(&db),

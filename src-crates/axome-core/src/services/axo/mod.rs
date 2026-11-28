@@ -48,6 +48,7 @@ use crate::{
     services::{
         db::DatabaseService,
         history::{self, HistoryRow, Listing},
+        notes::NotesService,
         session_index::{SessionIndexService, SourceId},
     },
 };
@@ -125,6 +126,7 @@ pub(crate) struct AxoService {
     web: Arc<web::WebTools>,
     pub(crate) browser: Arc<axome_browser::BrowserService>,
     pub(crate) memory: Arc<crate::services::memory::MemoryService>,
+    notes: Arc<NotesService>,
     login: tokio::sync::Mutex<Option<login::Login>>,
     sessions: Mutex<HashMap<String, Arc<LiveSession>>>,
     // Attachments to closed child sessions, by session id: (attach id, sink).
@@ -259,6 +261,7 @@ impl AxoService {
         supervision: Supervision,
         bun: Option<PathBuf>,
         events: EventSink<HostEvent>,
+        notes: Arc<NotesService>,
     ) -> Arc<Self> {
         Arc::new_cyclic(|this: &Weak<Self>| {
             let credentials = Arc::new(FileCredentialStore::new(
@@ -279,6 +282,7 @@ impl AxoService {
                 web,
                 browser,
                 memory,
+                notes,
                 dirs,
                 supervision,
                 bun,
@@ -302,7 +306,8 @@ impl AxoService {
         engine: Engine,
         events: EventSink<HostEvent>,
     ) -> Arc<Self> {
-        let service = Self::new(db, dirs, Supervision::ProcessGroup, None, events);
+        let notes = NotesService::new(Arc::clone(&events));
+        let service = Self::new(db, dirs, Supervision::ProcessGroup, None, events, notes);
         service.bind_runtime();
         {
             let mut slot = service.engine.lock().await;
@@ -498,6 +503,7 @@ impl AxoService {
                 .host_tools(config::browser_config(&self.dirs, folder)),
         );
         tools.extend(self.memory.host_tools(folder));
+        tools.extend(self.notes.host_tools(folder));
         let options = owner.compose(SessionOptions {
             cwd: folder.to_owned(),
             model,
@@ -525,6 +531,7 @@ impl AxoService {
     fn host_schemes(&self, folder: &Path) -> Vec<Arc<dyn axo::Scheme>> {
         let mut schemes = self.web.host_schemes();
         schemes.extend(self.memory.scheme(folder));
+        schemes.push(self.notes.scheme(folder));
         schemes
     }
 

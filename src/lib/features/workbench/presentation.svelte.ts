@@ -1,8 +1,6 @@
 import { sessionBrand, type HarnessIconSource } from '$lib/features/sessions/harnesses/catalog'
 import type { Tab } from '$lib/features/workbench/model'
 import { getDiffTabTitle } from '$lib/features/workbench/surfaces/diff/service.svelte'
-import { getEpicTabTitle } from '$lib/features/workbench/surfaces/epic/service.svelte'
-import { getIssueTabTitle } from '$lib/features/workbench/surfaces/issue/service.svelte'
 import { getTaskTabTitle } from '$lib/features/workbench/surfaces/task/service.svelte'
 import { getTextTabTitle } from '$lib/features/workbench/surfaces/text/service.svelte'
 
@@ -39,9 +37,5 @@ export function getTabPresentation(tab: Tab): TabPresentation {
       return { ...plain, title: getDiffTabTitle(tab), preview: tab.temporary }
     case 'task':
       return { ...plain, title: getTaskTabTitle(tab), preview: false, taskIcon: tab.icon }
-    case 'issue':
-      return { ...plain, title: getIssueTabTitle(tab), preview: tab.temporary }
-    case 'epic':
-      return { ...plain, title: getEpicTabTitle(tab), preview: tab.temporary }
   }
 }

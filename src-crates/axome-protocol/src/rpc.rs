@@ -480,111 +480,17 @@ macro_rules! axome_rpc_ops {
                 op: $crate::git::GitConflictsOp,
             ) -> ();
             #[route(folder_path)]
-            IssuesList => issues_list(
-                folder_path: String,
-                filters: $crate::issues::IssueListFilters,
-            ) -> Vec<$crate::issues::Issue>;
+            NotesList => notes_list(folder_path: String) -> Vec<$crate::notes::Note>;
             #[route(folder_path)]
-            IssuesReady => issues_ready(
-                folder_path: String,
-                filters: $crate::issues::IssueReadyFilters,
-            ) -> Vec<$crate::issues::Issue>;
+            NotesSave => notes_save(folder_path: String, input: $crate::notes::NoteInput) -> $crate::notes::NoteSaved;
             #[route(folder_path)]
-            IssuesSearch => issues_search(
-                folder_path: String,
-                query: String,
-                filters: $crate::issues::IssueListFilters,
-            ) -> Vec<$crate::issues::Issue>;
+            NotesArchive => notes_archive(folder_path: String, note_id: String, archived: bool) -> ();
             #[route(folder_path)]
-            IssuesGet => issues_get(
-                folder_path: String,
-                issue_id: String,
-            ) -> $crate::issues::IssueDetail;
+            NotesDelete => notes_delete(folder_path: String, note_id: String) -> $crate::notes::NoteDeleted;
             #[route(folder_path)]
-            IssuesCreate => issues_create(
-                folder_path: String,
-                input: $crate::issues::IssueCreateInput,
-            ) -> $crate::issues::Issue;
+            NotesResolveAttachment => notes_resolve_attachment(folder_path: String, note_id: String, name: String) -> String;
             #[route(folder_path)]
-            IssuesUpdate => issues_update(
-                folder_path: String,
-                issue_id: String,
-                patch: $crate::issues::IssueUpdateInput,
-            ) -> $crate::issues::Issue;
-            #[route(folder_path)]
-            IssuesDelete => issues_delete(
-                folder_path: String,
-                issue_id: String,
-            ) -> ();
-            #[route(folder_path)]
-            IssueEpicsCreate => issue_epics_create(
-                folder_path: String,
-                input: $crate::issues::IssueEpicCreateInput,
-            ) -> $crate::issues::IssueEpic;
-            #[route(folder_path)]
-            IssueEpicsList => issue_epics_list(
-                folder_path: String,
-            ) -> Vec<$crate::issues::IssueEpic>;
-            #[route(folder_path)]
-            IssueEpicsGet => issue_epics_get(
-                folder_path: String,
-                epic_id: String,
-            ) -> $crate::issues::IssueEpic;
-            #[route(folder_path)]
-            IssueEpicsUpdate => issue_epics_update(
-                folder_path: String,
-                epic_id: String,
-                patch: $crate::issues::IssueEpicUpdateInput,
-            ) -> $crate::issues::IssueEpic;
-            #[route(folder_path)]
-            IssueEpicsDelete => issue_epics_delete(
-                folder_path: String,
-                epic_id: String,
-            ) -> ();
-            #[route(folder_path)]
-            IssueCommentsAdd => issue_comments_add(
-                folder_path: String,
-                input: $crate::issues::IssueCommentCreateInput,
-            ) -> $crate::issues::IssueComment;
-            #[route(folder_path)]
-            IssueCommentsList => issue_comments_list(
-                folder_path: String,
-                issue_id: String,
-            ) -> Vec<$crate::issues::IssueComment>;
-            #[route(folder_path)]
-            IssueCommentsUpdate => issue_comments_update(
-                folder_path: String,
-                comment_id: String,
-                input: $crate::issues::IssueCommentUpdateInput,
-            ) -> $crate::issues::IssueComment;
-            #[route(folder_path)]
-            IssueCommentsDelete => issue_comments_delete(
-                folder_path: String,
-                comment_id: String,
-            ) -> ();
-            #[route(folder_path)]
-            IssueDependenciesAdd => issue_dependencies_add(
-                folder_path: String,
-                input: $crate::issues::IssueDependencyInput,
-            ) -> $crate::issues::IssueDependency;
-            #[route(folder_path)]
-            IssueDependenciesRemove => issue_dependencies_remove(
-                folder_path: String,
-                input: $crate::issues::IssueDependencyInput,
-            ) -> ();
-            #[route(folder_path)]
-            IssueDependenciesList => issue_dependencies_list(
-                folder_path: String,
-                issue_id: String,
-            ) -> Vec<$crate::issues::IssueDependency>;
-            #[route(folder_path)]
-            IssueCurrentGitUser => issue_current_git_user(
-                folder_path: String,
-            ) -> String;
-            #[route(folder_path)]
-            IssueConfigList => issue_config_list(
-                folder_path: String,
-            ) -> Vec<$crate::issues::IssueConfigEntry>;
+            NotesRenameTag => notes_rename_tag(folder_path: String, from: String, to: Option<String>) -> ();
             #[route(folder_path)]
             NixDetect => nix_detect(
                 folder_path: String,
@@ -1105,7 +1011,7 @@ pub enum HostEventWire {
     TasksChanged(String),
     NixChanged(String),
     SessionsChanged(String),
-    IssuesChanged(String),
+    NotesChanged(String),
     ChatSummariesChanged(crate::chat::ChatSummariesChangedEvent),
     RecentFoldersChanged(Vec<RecentFolder>),
     /// The workbench registry changed: an attach, takeover, detach, or Close.

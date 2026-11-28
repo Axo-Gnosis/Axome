@@ -1,5 +1,7 @@
 import { Schema, type Node } from 'prosemirror-model'
 import type { ChatCommand, ChatModel, ChatPart } from '$lib/types/backend'
+import { partText } from '$lib/features/chat/parts/parts'
+import { CHECKED, UNCHECKED, segmentParts, segments, type Segment } from '$lib/features/chat/parts/checklist'
 
 // Marks chips this composer serialized; chip HTML without it (a web page, another window) pastes as text.
 export const chipOrigin = crypto.randomUUID()
@@ -34,30 +36,91 @@ export const promptSchema = new Schema({
           }
         }
       ]
+    },
+    // A checklist marker (`- [ ] ` / `- [x] `) drawn as a checkbox; one atom, like a chip.
+    check: {
+      inline: true,
+      group: 'inline',
+      atom: true,
+      selectable: false,
+      attrs: { checked: { default: false } },
+      toDOM: (node) => ['span', { 'data-prompt-check': node.attrs.checked ? 'x' : '' }],
+      parseDOM: [
+        { tag: 'span[data-prompt-check]', getAttrs: (dom) => ({ checked: !!(dom as HTMLElement).dataset.promptCheck }) }
+      ]
     }
   }
 })
 
-export function partsDocument(parts: ChatPart[]): Node {
+/** The document for a message; with `checklist`, line-leading markers become `check` nodes. */
+export function partsDocument(parts: ChatPart[], checklist = false): Node {
+  const list: Segment[] = checklist
+    ? segments(parts)
+    : parts.map((part) => (part.type === 'text' ? { kind: 'text', text: part.text } : { kind: 'part', part }))
   return promptSchema.node(
     'doc',
     null,
     promptSchema.node(
       'paragraph',
       null,
-      parts.flatMap((part) =>
-        part.type === 'text' ? (part.text ? [promptSchema.text(part.text)] : []) : [promptSchema.node('part', { part })]
+      list.flatMap((segment) =>
+        segment.kind === 'text'
+          ? segment.text
+            ? [promptSchema.text(segment.text)]
+            : []
+          : segment.kind === 'check'
+            ? [promptSchema.node('check', { checked: segment.checked })]
+            : [promptSchema.node('part', { part: segment.part })]
       )
     )
   )
 }
 
 export function documentParts(doc: Node): ChatPart[] {
-  const parts: ChatPart[] = []
+  const list: Segment[] = []
   doc.firstChild?.forEach((node) => {
-    parts.push(node.isText ? { type: 'text', text: node.text! } : (node.attrs.part as ChatPart))
+    list.push(
+      node.isText
+        ? { kind: 'text', text: node.text! }
+        : node.type.name === 'check'
+          ? { kind: 'check', checked: node.attrs.checked as boolean, index: 0 }
+          : { kind: 'part', part: node.attrs.part as ChatPart }
+    )
   })
-  return parts
+  return segmentParts(list)
+}
+
+/** A leaf node as the model reads it: a chip's `@ref` or a checklist marker. */
+export function leafText(node: Node): string {
+  if (node.type.name === 'check') return node.attrs.checked ? CHECKED : UNCHECKED
+  return partText(node.attrs.part as ChatPart)
+}
+
+/** The document position for a text offset; an offset inside a leaf's text lands after the leaf. */
+export function documentPosition(doc: Node, offset: number): number {
+  let position = 1
+  let result: number | null = null
+  doc.firstChild?.forEach((node) => {
+    if (result !== null) return
+    if (node.isText) {
+      const length = node.text!.length
+      if (offset <= length) result = position + offset
+      else {
+        position += length
+        offset -= length
+      }
+      return
+    }
+    const length = leafText(node).length
+    if (offset <= 0) {
+      result = position
+      return
+    }
+    position += node.nodeSize
+    if (offset < length) result = position
+    else offset -= length
+  })
+  return result ?? position
 }
 
 export type Builtin = Extract<ChatCommand, { kind: 'builtin' }>

@@ -28,6 +28,7 @@
   import { cn } from '$lib/utils/cn'
   import { KeyHint } from '../key-hint'
   import { chatShortcut } from '$lib/features/chat/keymap/bindings.svelte'
+  import { pickNotes } from '$lib/features/notes/state.svelte'
 
   let {
     entry,
@@ -158,6 +159,7 @@
         bind:this={input}
         bind:parts={controller.editing.parts}
         {owner}
+        notes={(query) => pickNotes(owner.folderPath, query)}
         commands={commands.filter((command) => command.kind === 'skill')}
         {models}
         running={false}

@@ -93,22 +93,16 @@ import type {
   GitWorktreeOp,
   GitWorktreeResult,
   GraphCommit,
-  Issue,
-  IssueComment,
-  IssueCommentCreateInput,
-  IssueCreateInput,
-  IssueDetail,
-  IssueEpic,
-  IssueEpicCreateInput,
-  IssueEpicUpdateInput,
-  IssueListFilters,
-  IssueUpdateInput,
   LspEvent,
   LspServerConfig,
   LspServerSettingsEntry,
   NixDetection,
   NixDiagnostic,
   NixEnvRecord,
+  Note,
+  NoteDeleted,
+  NoteInput,
+  NoteSaved,
   FolderEntry,
   FolderInfo,
   PathRoot,
@@ -942,53 +936,28 @@ export const backend = {
     }
   },
 
-  issues: {
+  notes: {
     onChanged(handler: (event: { folderPath: string }) => void): Promise<Unsubscribe> {
-      return getHostTransport().subscribe('issues-changed', handler)
+      return getHostTransport().subscribe('notes-changed', handler)
     },
-    list(folderPath: string, filters: IssueListFilters = {}): Promise<Issue[]> {
-      return invoke<Issue[]>('issues_list', { folderPath, filters })
+    list(folderPath: string): Promise<Note[]> {
+      return invoke<Note[]>('notes_list', { folderPath })
     },
-    get(folderPath: string, issueId: string): Promise<IssueDetail> {
-      return invoke<IssueDetail>('issues_get', { folderPath, issueId })
+    save(folderPath: string, input: NoteInput): Promise<NoteSaved> {
+      return invoke<NoteSaved>('notes_save', { folderPath, input })
     },
-    create(folderPath: string, input: IssueCreateInput): Promise<Issue> {
-      return invoke<Issue>('issues_create', { folderPath, input })
+    archive(folderPath: string, noteId: string, archived: boolean): Promise<void> {
+      return invoke<void>('notes_archive', { folderPath, noteId, archived })
     },
-    update(folderPath: string, issueId: string, patch: IssueUpdateInput): Promise<Issue> {
-      return invoke<Issue>('issues_update', { folderPath, issueId, patch })
+    delete(folderPath: string, noteId: string): Promise<NoteDeleted> {
+      return invoke<NoteDeleted>('notes_delete', { folderPath, noteId })
     },
-    delete(folderPath: string, issueId: string): Promise<void> {
-      return invoke<void>('issues_delete', { folderPath, issueId })
+    /** The checked project-relative path of an existing note's attachment file. */
+    resolveAttachment(folderPath: string, noteId: string, name: string): Promise<string> {
+      return invoke<string>('notes_resolve_attachment', { folderPath, noteId, name })
     },
-    currentGitUser(folderPath: string): Promise<string> {
-      return invoke<string>('issue_current_git_user', { folderPath })
-    },
-    epics: {
-      create(folderPath: string, input: IssueEpicCreateInput): Promise<IssueEpic> {
-        return invoke<IssueEpic>('issue_epics_create', { folderPath, input })
-      },
-      list(folderPath: string): Promise<IssueEpic[]> {
-        return invoke<IssueEpic[]>('issue_epics_list', { folderPath })
-      },
-      get(folderPath: string, epicId: string): Promise<IssueEpic> {
-        return invoke<IssueEpic>('issue_epics_get', { folderPath, epicId })
-      },
-      update(folderPath: string, epicId: string, patch: IssueEpicUpdateInput): Promise<IssueEpic> {
-        return invoke<IssueEpic>('issue_epics_update', {
-          folderPath,
-          epicId,
-          patch
-        })
-      },
-      delete(folderPath: string, epicId: string): Promise<void> {
-        return invoke<void>('issue_epics_delete', { folderPath, epicId })
-      }
-    },
-    comments: {
-      add(folderPath: string, input: IssueCommentCreateInput): Promise<IssueComment> {
-        return invoke<IssueComment>('issue_comments_add', { folderPath, input })
-      }
+    renameTag(folderPath: string, from: string, to: string | null): Promise<void> {
+      return invoke<void>('notes_rename_tag', { folderPath, from, to })
     }
   },
 

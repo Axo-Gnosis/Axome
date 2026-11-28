@@ -37,9 +37,9 @@ export type TranscriptStep = GroupedStep | JobStep
 
 export const REDACTED_THINKING = 'Thinking is redacted.'
 
-// Ask documents and policy blocks stay visible at their original transcript position.
+// Ask documents, note comments and policy blocks stay visible at their original transcript position.
 function standaloneTool(call: ToolStep): boolean {
-  return call.name === 'ask' || blockedToolResult(call.result) !== null
+  return call.name === 'ask' || call.name === 'note' || blockedToolResult(call.result) !== null
 }
 
 function maintenance(step: Step | undefined): step is MaintenanceStep {

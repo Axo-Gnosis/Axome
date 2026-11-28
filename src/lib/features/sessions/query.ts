@@ -5,8 +5,8 @@
 //   agent:ID     harness id, or axo
 //   model:NAME   model name as listed (claude-opus-5 must not pick claude-opus-5-5)
 //
-// Same-kind tokens combine with OR; cross-kind tokens AND together, as in
-// the issues search. Menus toggle tokens via $lib/utils/queryTokens.
+// Same-kind tokens combine with OR; cross-kind tokens AND together.
+// Menus toggle tokens via $lib/utils/queryTokens.
 
 import { modelName } from '$lib/features/chat/format'
 import { sessionBrand } from '$lib/features/sessions/harnesses/catalog'

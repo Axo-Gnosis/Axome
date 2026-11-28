@@ -31,6 +31,7 @@ import {
   closeCurrentWorkbench,
   createSession,
   newChatInActiveFolder,
+  newNoteInActiveFolder,
   newDefaultSession,
   newEmptyFile,
   newTerminalSession,
@@ -70,6 +71,7 @@ import {
   FolderOpenIcon,
   GitCompareIcon,
   MessagesSquareIcon,
+  NoteIcon,
   PaintbrushIcon,
   PanelLeftIcon,
   PlayIcon,
@@ -388,6 +390,17 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
       keywords: ['new', 'chat', 'axo', 'agent'],
       visible: activeFolderVisible,
       run: newChatInActiveFolder
+    }),
+    appCommand({
+      id: 'new-note',
+      label: 'New Note',
+      group: 'Notes',
+      icon: NoteIcon,
+      keywords: ['note', 'jot', 'capture', 'remember'],
+      defaultKeybindings: ['Ctrl+Alt+N'],
+      terminalPolicy: 'skip-shell',
+      visible: activeFolderVisible,
+      run: newNoteInActiveFolder
     }),
     appCommand({
       id: 'new-session',

@@ -97,21 +97,3 @@ export function readText(
   scan(at, text.length)
   return { parts, refs }
 }
-
-/** The composer document position for a text offset; an offset inside a chip's token lands after the chip. */
-export function offsetPosition(parts: ChatPart[], offset: number): number {
-  let position = 1
-  for (const part of parts) {
-    const length = partText(part).length
-    if (part.type === 'text') {
-      if (offset <= length) return position + offset
-      position += length
-    } else {
-      if (offset <= 0) return position
-      position += 1
-      if (offset < length) return position
-    }
-    offset -= length
-  }
-  return position
-}

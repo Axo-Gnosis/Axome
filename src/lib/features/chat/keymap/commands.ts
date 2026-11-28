@@ -28,6 +28,7 @@ export const CHAT_COMMANDS = {
   complete: { label: 'Complete Suggestion', context: 'input', keys: ['Tab'] },
   stop: { label: 'Stop the Run', context: 'input', keys: ['Escape'] },
   textView: { label: 'Toggle Text View', context: 'input', keys: ['Alt+G'] },
+  checklist: { label: 'Toggle Checklist Item', context: 'input', keys: ['Alt+L'] },
   textSend: { label: 'Send From Text View', context: 'input', keys: ['Ctrl+Enter'] },
 
   previous: { label: 'Previous Item', context: 'nav', keys: ['ArrowUp'] },

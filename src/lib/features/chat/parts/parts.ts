@@ -95,3 +95,30 @@ export function partLabel(part: ChatPart): string {
       return part.name
   }
 }
+
+export const NOTE_SCHEME = 'note://'
+
+/** A literal `note://` reference: the note itself (`name: null`) or a file stored with it. */
+export interface NoteUrl {
+  id: string
+  name: string | null
+}
+
+/**
+ * Reads a `note://` URL the way axo's scheme does: trailing slashes dropped, then
+ * `<id>` or `<id>/<name>`, every other character literal (nothing decoded, no `:line` suffix).
+ * Null for an empty reference; the backend validates the components themselves.
+ */
+export function parseNoteUrl(url: string): NoteUrl | null {
+  const path = url.slice(NOTE_SCHEME.length).replace(/\/+$/, '')
+  const slash = path.indexOf('/')
+  const [id, name] = slash < 0 ? [path, null] : [path.slice(0, slash), path.slice(slash + 1)]
+  return id ? { id, name } : null
+}
+
+/** The note a `note://<id>` file part points at; null for any other part, or a file stored in a note. */
+export function noteRef(part: ChatPart): string | null {
+  if (part.type !== 'file' || !part.path.startsWith(NOTE_SCHEME)) return null
+  const url = parseNoteUrl(part.path)
+  return url?.name === null ? url.id : null
+}

@@ -46,6 +46,7 @@
   import { isImagePart } from '$lib/features/chat/parts/image'
   import { selectFile } from '$lib/features/browser/state.svelte'
   import { notify } from '$lib/features/notifications/state.svelte'
+  import { ensureNotes, pickNotes } from '$lib/features/notes/state.svelte'
   import type { ChatTab } from '$lib/features/workbench/model'
   import { PaperclipIcon } from '@hugeicons/core-free-icons'
   import Icon from '$lib/icons/Icon.svelte'
@@ -160,6 +161,8 @@
   onMount(() => {
     if (controller.connection === 'detached') void reconnect()
   })
+
+  $effect(() => void ensureNotes(tab.folderPath))
 
   $effect(() => {
     if (tab.sessionId) void loadCaptures(tab.folderPath, { sessionId: tab.sessionId, bank: null, limit: 500 })
@@ -466,6 +469,7 @@
               bind:this={composer}
               bind:parts={controller.draft}
               textView
+              notes={(query) => pickNotes(tab.folderPath, query)}
               {owner}
               models={available}
               extensions={controller.extensions}

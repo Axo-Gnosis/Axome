@@ -7,8 +7,6 @@
   import TerminalSurface from '$lib/features/workbench/surfaces/terminal/TerminalSurface.svelte'
   import TextSurface from '$lib/features/workbench/surfaces/text/TextSurface.svelte'
   import DiffSurface from '$lib/features/workbench/surfaces/diff/DiffSurface.svelte'
-  import IssueSurface from '$lib/features/workbench/surfaces/issue/IssueSurface.svelte'
-  import EpicSurface from '$lib/features/workbench/surfaces/epic/EpicSurface.svelte'
 
   let { activeTab }: { activeTab: Tab } = $props()
   let group = $derived(getTabGroup(activeTab))
@@ -36,8 +34,4 @@
   <TextSurface tab={activeTab} folderPath={activeTab.folderPath} locked={activeTab.locked} />
 {:else if activeTab.kind === 'diff'}
   <DiffSurface tab={activeTab} folderPath={activeTab.folderPath} />
-{:else if activeTab.kind === 'issue'}
-  <IssueSurface tab={activeTab} folderPath={activeTab.folderPath} />
-{:else if activeTab.kind === 'epic'}
-  <EpicSurface tab={activeTab} folderPath={activeTab.folderPath} />
 {/if}

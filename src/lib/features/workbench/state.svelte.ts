@@ -23,8 +23,6 @@ import type {
   DiffTab,
   TurnDiffFile,
   TurnDiffSource,
-  EpicTab,
-  IssueTab,
   NewTab,
   PersistedTab,
   SessionStatus,
@@ -723,10 +721,6 @@ function tabDataChanged(a: Tab, b: Tab): boolean {
       return b.kind !== 'diff' || !diffSourcesEqual(a.source, b.source) || a.initialFile !== b.initialFile
     case 'text':
       return b.kind !== 'text' || a.filePath !== b.filePath || a.gitRef !== b.gitRef
-    case 'issue':
-      return b.kind !== 'issue' || a.issueId !== b.issueId
-    case 'epic':
-      return b.kind !== 'epic' || a.epicId !== b.epicId
     default:
       return true
   }
@@ -1095,40 +1089,6 @@ export function openNewTab(folderPath: string): TabId {
   return insertTab(tab)
 }
 
-export function addIssueTab(folderPath: string, issueId: string, title: string, temporary = true): TabId {
-  return addContentTab(
-    'issue',
-    (id): IssueTab => ({ kind: 'issue', id, folderPath, issueId, title, temporary, locked: false }),
-    temporary,
-    (t) => t.kind === 'issue' && t.folderPath === folderPath && t.issueId === issueId,
-    (existing) => (existing.kind === 'issue' && existing.title !== title ? { ...existing, title } : existing)
-  )
-}
-
-/** Update the cached title on an existing issue tab. */
-export function updateIssueTabTitle(folderPath: string, issueId: string, title: string): void {
-  const tab = workbench.tabs.find((t) => t.kind === 'issue' && t.folderPath === folderPath && t.issueId === issueId)
-  if (!tab) return
-  updateTab(tab.id, (t) => (t.kind === 'issue' && t.title !== title ? { ...t, title } : t))
-}
-
-export function addEpicTab(folderPath: string, epicId: string, title: string, temporary = true): TabId {
-  return addContentTab(
-    'epic',
-    (id): EpicTab => ({ kind: 'epic', id, folderPath, epicId, title, temporary, locked: false }),
-    temporary,
-    (t) => t.kind === 'epic' && t.folderPath === folderPath && t.epicId === epicId,
-    (existing) => (existing.kind === 'epic' && existing.title !== title ? { ...existing, title } : existing)
-  )
-}
-
-/** Update the cached title on an existing epic tab. */
-export function updateEpicTabTitle(folderPath: string, epicId: string, title: string): void {
-  const tab = workbench.tabs.find((t) => t.kind === 'epic' && t.folderPath === folderPath && t.epicId === epicId)
-  if (!tab) return
-  updateTab(tab.id, (t) => (t.kind === 'epic' && t.title !== title ? { ...t, title } : t))
-}
-
 // PROMOTION //
 export function promoteTab(tabId: TabId): void {
   updateTab(tabId, (t) =>
@@ -1259,10 +1219,6 @@ async function restoreClosedTab(snapshot: PersistedTab): Promise<TabId | null> {
       }
     case 'new-tab':
       return openNewTab(snapshot.folderPath)
-    case 'issue':
-      return addIssueTab(snapshot.folderPath, snapshot.issueId, snapshot.title, false)
-    case 'epic':
-      return addEpicTab(snapshot.folderPath, snapshot.epicId, snapshot.title, false)
     default: {
       const _exhaustive: never = snapshot
       return _exhaustive

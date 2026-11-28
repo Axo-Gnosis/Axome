@@ -10,6 +10,7 @@ import {
   MessageSquareIcon,
   PackageIcon,
   Search01Icon,
+  NoteIcon,
   TerminalIcon
 } from '@hugeicons/core-free-icons'
 import type { IconData } from '$lib/icons/Icon.svelte'
@@ -20,6 +21,7 @@ import { contentLines } from '$lib/features/chat/lineDiff'
 import type { ToolStep } from '$lib/features/chat/turns'
 import { memoryNote } from '$lib/features/memory/notes'
 import { parseMemorySearch } from './memoryOutput'
+import { parseNoteComment } from './noteOutput'
 import { parseAskBlocks } from '../ask/askDocument'
 import { formatCommandExit, parseBashDetails } from './bashOutput'
 import { readArgPath, readOutput, readPath, readSelector, renderRanges } from './readOutput'
@@ -61,7 +63,8 @@ const tools: Record<string, { verbs: [done: string, running: string]; icon: Icon
   web_fetch: { verbs: ['Fetched', 'Fetching'], icon: Link01Icon, noun: 'page' },
   browser: { verbs: ['Browsed', 'Browsing'], icon: Globe02Icon },
   memory_search: { verbs: ['Searched memory', 'Searching memory'], icon: BrainIcon },
-  ask: { verbs: ['Asked', 'Asking'], icon: MessageSquareIcon }
+  ask: { verbs: ['Asked', 'Asking'], icon: MessageSquareIcon },
+  note: { verbs: ['Commented on', 'Commenting on'], icon: NoteIcon }
 }
 
 export function toolIcon(name: string): IconData {
@@ -133,6 +136,7 @@ export function toolHeader(
   let command: string | null = null
   let detail = ''
   let lines: ToolHeader['lines'] = null
+  let verbOverride: string | null = null
   let hasChange = false
   let allCounts = true
   let added = 0
@@ -268,11 +272,17 @@ export function toolHeader(
       summary = question?.question ?? ''
       break
     }
+    case 'note': {
+      const parsed = parseNoteComment(call)
+      summary = parsed?.title ?? 'note'
+      if (parsed?.closed) verbOverride = 'Closed'
+      break
+    }
     default:
       if (!multi) summary = JSON.stringify(call.arguments) ?? ''
   }
   const name = call.name || 'tool'
-  const verb = tools[name]?.verbs?.[call.status === 'running' ? 1 : 0]
+  const verb = verbOverride ?? tools[name]?.verbs?.[call.status === 'running' ? 1 : 0]
   if (multi) summary = [`${records.length} files`, summary].filter(Boolean).join(' · ')
   if (marker && (!verb || (!summary && path === null && !command))) {
     summary = summary ? `${name} · ${summary}` : name

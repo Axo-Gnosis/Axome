@@ -68,12 +68,18 @@
   --color-warm: #763724;
   --color-pink: #ffcbbb;
   --color-peach: #ffddd3;
+  --color-teal: #7fdbca;
+  --color-purple: #c4a7ff;
 
   /* FUNCTIONAL FILLS // pre-mixed tints for filled states. */
   --color-danger-bg: #2d1014;
   --color-danger-border: #5b1b21;
   --color-success-bg: rgba(152, 255, 127, 0.08);
   --color-warning-bg: rgba(255, 229, 114, 0.08);
+  --color-info: #8fb4ff;
+  --color-info-bg: rgba(143, 180, 255, 0.08);
+  --color-teal-bg: rgba(127, 219, 202, 0.08);
+  --color-purple-bg: rgba(196, 167, 255, 0.08);
   --color-accent-bg: rgba(255, 181, 159, 0.13);
 
   /* FONTS // Paper Mono everywhere; Nerd Font symbols fill in icon glyphs. */

@@ -184,25 +184,7 @@ impl Host {
             &launch.preset.args,
         );
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let mut child_env = launch.env;
-
-        // Bridge values override inherited, Nix-provided and preset values.
-        {
-            match self.issue_bridge.ensure_running(folder) {
-                Ok(info) => {
-                    child_env.insert("AXOME_PROJECT_PATH".to_string(), info.project_path);
-                    child_env.insert("AXOME_ISSUES_SOCKET".to_string(), info.socket_path);
-                    child_env.insert("AXOME_ISSUES_TOKEN".to_string(), info.token);
-                    child_env.insert(
-                        "AXOME_ISSUES_PROTOCOL_VERSION".to_string(),
-                        info.protocol_version.to_string(),
-                    );
-                }
-                Err(error) => {
-                    warn!("Issue bridge unavailable for run {run_id} in {cwd}: {error}");
-                }
-            }
-        }
+        let child_env = launch.env;
 
         let binder = self.history_binder.clone();
         // Only harnesses with a history source are indexed.

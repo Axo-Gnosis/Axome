@@ -22,6 +22,7 @@ import { getShellListing, reloadShellListings } from '$lib/features/shells/state
 import { setSettingsOpen } from '$lib/features/settings/dialog/state.svelte'
 import { getLastTaskId, rerunLastTask } from '$lib/features/tasks/service.svelte'
 import { openCommandPaletteWithSearch } from '$lib/features/command-palette/state.svelte'
+import { startNewNote } from '$lib/features/notes/navigation.svelte'
 import {
   createUntitledTextSurface,
   confirmDiscardDirtyText,
@@ -209,6 +210,11 @@ export function openActiveFolderInExternalTerminal(): void {
 export function newChatInActiveFolder(): void {
   const folderPath = getActiveFolderPath()
   if (folderPath) newChat(folderPath)
+}
+
+export function newNoteInActiveFolder(): void {
+  const folderPath = getActiveFolderPath()
+  if (folderPath) startNewNote(folderPath)
 }
 
 export function createSession(harnessId: string, preset: string | null): void {

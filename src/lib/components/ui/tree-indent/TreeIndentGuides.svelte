@@ -1,7 +1,7 @@
 <!--
   @component
   TreeIndentGuides. One 1px vertical guide per depth step. Used by
-  every nested sidebar tree (file tree, issues tree) so they share the
+  every nested sidebar tree (file tree, git) so they share the
   same visual language.
 -->
 
