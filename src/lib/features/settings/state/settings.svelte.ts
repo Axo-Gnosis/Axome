@@ -94,10 +94,17 @@ export async function loadSettings(folderPath: string | null = getSettingsLoadFo
   }
 }
 
-export async function saveWindowSettings(nextSettings: WindowSettings) {
-  const saved = await backend.settings.setWindow(nextSettings)
-  if (desktopSettings) desktopSettings = { ...desktopSettings, window: saved }
-  return saved
+let windowSaves: Promise<unknown> = Promise.resolve()
+
+/** Merges `patch` into this desktop's window settings. Saves run in order so each merges into the last saved value. */
+export function patchWindowSettings(patch: Partial<WindowSettings>): Promise<void> {
+  const save = windowSaves.then(async () => {
+    if (!desktopSettings) throw new Error('Window settings have not loaded')
+    const saved = await backend.settings.setWindow({ ...desktopSettings.window, ...patch })
+    if (desktopSettings) desktopSettings = { ...desktopSettings, window: saved }
+  })
+  windowSaves = save.catch(() => {})
+  return save
 }
 
 export async function saveTypographySettings(nextSettings: TypographySettings) {

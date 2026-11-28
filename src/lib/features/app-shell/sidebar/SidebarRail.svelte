@@ -14,6 +14,7 @@
   import NotificationsApplet from './applets/NotificationsApplet.svelte'
   import RemotesApplet from './applets/RemotesApplet.svelte'
   import ServerApplet from './applets/ServerApplet.svelte'
+  import SubscriptionsApplet from './applets/SubscriptionsApplet.svelte'
   import { GitBranchIcon, FolderOpenIcon, NoteIcon, AiChat02Icon, Settings01Icon } from '@hugeicons/core-free-icons'
   import Icon, { type IconData } from '$lib/icons/Icon.svelte'
   import { getGitSummary } from '$lib/features/git/state.svelte'
@@ -95,6 +96,7 @@
   <div class="mt-auto flex flex-col items-center gap-0.5">
     {#if folderPath}<NixApplet {folderPath} />{/if}
     {#if platform.native}<RemotesApplet {folderPath} />{:else}<ServerApplet />{/if}
+    <SubscriptionsApplet {folderPath} />
     <NotificationsApplet />
     <!-- TEMPORARY: hamburger holding the old app menu; see AppMenu.svelte. -->
     <AppMenu />

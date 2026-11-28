@@ -1,11 +1,37 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
-use axo_ai::CredentialSource;
+use axo_ai::{AccountUsage, CredentialSource};
 use axome_protocol::axo::*;
 
 use super::AxoService;
 use crate::errors::ApiError;
+
+fn convert_usage(usage: AccountUsage) -> AxoAccountUsage {
+    AxoAccountUsage {
+        plan: usage.plan,
+        account: usage.account,
+        limits: usage
+            .limits
+            .into_iter()
+            .map(|limit| AxoUsageLimit {
+                id: limit.id,
+                label: limit.label,
+                used: limit.used,
+                resets_at: limit.resets_at,
+                window_ms: limit.window_ms,
+                model: limit.model,
+                spend: limit.spend.map(|spend| AxoUsageSpend {
+                    used: spend.used,
+                    limit: spend.limit,
+                    currency: spend.currency,
+                }),
+            })
+            .collect(),
+        fetched_at: usage.fetched_at,
+        observed_at: usage.observed_at,
+    }
+}
 
 impl AxoService {
     pub(crate) async fn providers(
@@ -61,6 +87,7 @@ impl AxoService {
                 requires_key: provider.requires_key,
                 oauth_only: provider.oauth_only,
                 login: provider.login,
+                supports_usage: provider.usage,
                 source,
                 status,
             });
@@ -72,6 +99,39 @@ impl AxoService {
                 error: self.models_error().await,
             },
         })
+    }
+
+    /// The latest usage report per provider id. Providers that report none are absent.
+    pub(crate) async fn usage(&self) -> Result<BTreeMap<String, AxoAccountUsage>, ApiError> {
+        let engine = self.engine().await?;
+        let models = &engine.models;
+        Ok(models
+            .providers()
+            .into_iter()
+            .filter_map(|provider| {
+                let report = models.usage(&provider.id)?;
+                Some((provider.id, convert_usage(report)))
+            })
+            .collect())
+    }
+
+    /// Asks every provider for a fresh usage report and returns the failures by provider id.
+    /// axo fetches each credential at most once per five minutes and skips providers that
+    /// report no usage; changed reports reach clients through `HostEvent::UsageChanged`.
+    pub(crate) async fn refresh_usage(&self) -> Result<BTreeMap<String, String>, ApiError> {
+        let engine = self.engine().await?;
+        let models = &engine.models;
+        let results = futures_util::future::join_all(models.providers().into_iter().map(
+            |provider| async move {
+                let outcome = models.refresh_usage(&provider.id).await;
+                (provider.id, outcome)
+            },
+        ))
+        .await;
+        Ok(results
+            .into_iter()
+            .filter_map(|(id, outcome)| Some((id, outcome.err()?.to_string())))
+            .collect())
     }
 
     pub(crate) async fn provider_set_key(

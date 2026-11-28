@@ -866,6 +866,8 @@ async fn settings_scenarios() -> Result<()> {
         external_file_open_mode: ExternalFileOpenMode::NewWindow,
         tab_beam_position: TabBeamPosition::Bottom,
         home_folder: Some("/tmp/home-folder".to_owned()),
+        show_subscriptions_applet: false,
+        subscriptions_warn_at: Some(90),
     };
     let set_window = client
         .call_as(
@@ -911,7 +913,9 @@ async fn settings_scenarios() -> Result<()> {
         "externalFolderOpenMode": "newWindow",
         "externalFileOpenMode": "focusedWindow",
         "tabBeamPosition": "top",
-        "homeFolder": "/tmp/patched-home"
+        "homeFolder": "/tmp/patched-home",
+        "showSubscriptionsApplet": false,
+        "subscriptionsWarnAt": 70
     });
     let result = client
         .call_as(

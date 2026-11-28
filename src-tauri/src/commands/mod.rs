@@ -231,6 +231,8 @@ pub(crate) fn invoke_handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + S
         axo_provider_set_key,
         axo_provider_remove,
         axo_models_refresh,
+        axo_usage,
+        axo_usage_refresh,
         axo_login_start,
         axo_extensions_get,
         axo_extensions_set_enabled,

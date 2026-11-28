@@ -639,6 +639,11 @@ fn remote_host_event(server: &str, event: HostEventWire) -> Option<DesktopEvent>
                 server: server.into(),
             })
         }
+        HostEventWire::UsageChanged(()) => {
+            return Some(DesktopEvent::UsageChanged {
+                server: server.into(),
+            })
+        }
         HostEventWire::ExtensionsChanged(()) => {
             return Some(DesktopEvent::ExtensionsChanged {
                 server: server.into(),

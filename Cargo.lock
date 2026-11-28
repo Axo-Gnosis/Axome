@@ -357,7 +357,7 @@ dependencies = [
 [[package]]
 name = "axo"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/axo.git?rev=65bd2ab415e0ec58aef89795c1f84e756625e45a#65bd2ab415e0ec58aef89795c1f84e756625e45a"
+source = "git+https://git.ryot.foo/toph/axo.git?rev=a3bdd73742fcf9a9703770924688d35d8a8581a1#a3bdd73742fcf9a9703770924688d35d8a8581a1"
 dependencies = [
  "async-trait",
  "axo-agent",
@@ -399,7 +399,7 @@ dependencies = [
 [[package]]
 name = "axo-agent"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/axo.git?rev=65bd2ab415e0ec58aef89795c1f84e756625e45a#65bd2ab415e0ec58aef89795c1f84e756625e45a"
+source = "git+https://git.ryot.foo/toph/axo.git?rev=a3bdd73742fcf9a9703770924688d35d8a8581a1#a3bdd73742fcf9a9703770924688d35d8a8581a1"
 dependencies = [
  "async-trait",
  "axo-ai",
@@ -417,7 +417,7 @@ dependencies = [
 [[package]]
 name = "axo-ai"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/axo.git?rev=65bd2ab415e0ec58aef89795c1f84e756625e45a#65bd2ab415e0ec58aef89795c1f84e756625e45a"
+source = "git+https://git.ryot.foo/toph/axo.git?rev=a3bdd73742fcf9a9703770924688d35d8a8581a1#a3bdd73742fcf9a9703770924688d35d8a8581a1"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -444,7 +444,7 @@ dependencies = [
 [[package]]
 name = "axo-anthropic-auth"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/Axo-Extras.git?rev=42bce0447371e671ad95cb0b184c4d095fbe7a51#42bce0447371e671ad95cb0b184c4d095fbe7a51"
+source = "git+https://git.ryot.foo/toph/Axo-Extras.git?rev=b902804e740f86640643129e9cf8b53d1b094672#b902804e740f86640643129e9cf8b53d1b094672"
 dependencies = [
  "async-trait",
  "axo-ai",
@@ -462,7 +462,7 @@ dependencies = [
 [[package]]
 name = "axo-codex"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/Axo-Extras.git?rev=42bce0447371e671ad95cb0b184c4d095fbe7a51#42bce0447371e671ad95cb0b184c4d095fbe7a51"
+source = "git+https://git.ryot.foo/toph/Axo-Extras.git?rev=b902804e740f86640643129e9cf8b53d1b094672#b902804e740f86640643129e9cf8b53d1b094672"
 dependencies = [
  "async-trait",
  "axo-ai",
@@ -481,7 +481,7 @@ dependencies = [
 [[package]]
 name = "axo-extensions"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/axo.git?rev=65bd2ab415e0ec58aef89795c1f84e756625e45a#65bd2ab415e0ec58aef89795c1f84e756625e45a"
+source = "git+https://git.ryot.foo/toph/axo.git?rev=a3bdd73742fcf9a9703770924688d35d8a8581a1#a3bdd73742fcf9a9703770924688d35d8a8581a1"
 dependencies = [
  "async-trait",
  "axo",
@@ -509,7 +509,7 @@ dependencies = [
 [[package]]
 name = "axo-macros"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/axo.git?rev=65bd2ab415e0ec58aef89795c1f84e756625e45a#65bd2ab415e0ec58aef89795c1f84e756625e45a"
+source = "git+https://git.ryot.foo/toph/axo.git?rev=a3bdd73742fcf9a9703770924688d35d8a8581a1#a3bdd73742fcf9a9703770924688d35d8a8581a1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -519,7 +519,7 @@ dependencies = [
 [[package]]
 name = "axo-memory"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/Axo-Extras.git?rev=42bce0447371e671ad95cb0b184c4d095fbe7a51#42bce0447371e671ad95cb0b184c4d095fbe7a51"
+source = "git+https://git.ryot.foo/toph/Axo-Extras.git?rev=b902804e740f86640643129e9cf8b53d1b094672#b902804e740f86640643129e9cf8b53d1b094672"
 dependencies = [
  "async-trait",
  "axo",
@@ -549,7 +549,7 @@ dependencies = [
 [[package]]
 name = "axo-models"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/Axo-Extras.git?rev=42bce0447371e671ad95cb0b184c4d095fbe7a51#42bce0447371e671ad95cb0b184c4d095fbe7a51"
+source = "git+https://git.ryot.foo/toph/Axo-Extras.git?rev=b902804e740f86640643129e9cf8b53d1b094672#b902804e740f86640643129e9cf8b53d1b094672"
 dependencies = [
  "reqwest",
  "sha2 0.11.1",
@@ -559,7 +559,7 @@ dependencies = [
 [[package]]
 name = "axo-predict"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/Axo-Extras.git?rev=42bce0447371e671ad95cb0b184c4d095fbe7a51#42bce0447371e671ad95cb0b184c4d095fbe7a51"
+source = "git+https://git.ryot.foo/toph/Axo-Extras.git?rev=b902804e740f86640643129e9cf8b53d1b094672#b902804e740f86640643129e9cf8b53d1b094672"
 dependencies = [
  "anyhow",
  "axo-models",

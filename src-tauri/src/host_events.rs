@@ -25,6 +25,10 @@ pub enum DesktopEvent {
     ModelsChanged {
         server: String,
     },
+    /// `server`'s account usage limits changed.
+    UsageChanged {
+        server: String,
+    },
     ExtensionsChanged {
         server: String,
     },
@@ -60,6 +64,10 @@ pub fn desktop_event_sink(
                 app.emit("models-changed", json!({ "server": server })),
             DesktopEvent::Host(HostEvent::ModelsChanged) =>
                 app.emit("models-changed", json!({ "server": null })),
+            DesktopEvent::UsageChanged { server } =>
+                app.emit("usage-changed", json!({ "server": server })),
+            DesktopEvent::Host(HostEvent::UsageChanged) =>
+                app.emit("usage-changed", json!({ "server": null })),
             DesktopEvent::ExtensionsChanged { server } =>
                 app.emit("extensions-changed", json!({ "server": server })),
             DesktopEvent::Host(HostEvent::ExtensionsChanged) =>

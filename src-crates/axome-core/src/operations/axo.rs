@@ -214,6 +214,18 @@ impl Host {
         self.axo.block_on(self.axo.refresh_models())?
     }
 
+    pub fn axo_usage(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, AxoAccountUsage>, ApiError> {
+        self.axo.block_on(self.axo.usage())?
+    }
+
+    pub fn axo_usage_refresh(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, String>, ApiError> {
+        self.axo.block_on(self.axo.refresh_usage())?
+    }
+
     pub fn axo_login_start(
         &self,
         provider: String,

@@ -67,6 +67,7 @@ const eventNames: Record<string, string> = {
   notes_changed: 'notes-changed',
   workbenches_changed: 'workbenches-changed',
   models_changed: 'models-changed',
+  usage_changed: 'usage-changed',
   extensions_changed: 'extensions-changed',
   extension_stopped: 'extension-stopped',
   memory_capture_changed: 'memory-capture-changed',

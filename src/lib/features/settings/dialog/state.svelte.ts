@@ -66,6 +66,12 @@ export function openExtensionSettings(target: ExtensionSettingsTarget): void {
   settingsPage = 'extensions'
 }
 
+/** Opens the settings dialog on `page`. */
+export function openSettingsPage(page: string): void {
+  setSettingsPage(page)
+  setSettingsOpen(true)
+}
+
 export function getSettingsPage(): string {
   return settingsPage
 }

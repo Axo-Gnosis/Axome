@@ -3,7 +3,7 @@ import { backend } from '$lib/api/backend'
 import type { Unsubscribe } from '$lib/api/transport'
 import { notify } from '$lib/features/notifications/state.svelte'
 import { openChatSession } from '$lib/features/sessions/service.svelte'
-import { setSettingsOpen, setSettingsPage } from '$lib/features/settings/dialog/state.svelte'
+import { openSettingsPage, setSettingsOpen } from '$lib/features/settings/dialog/state.svelte'
 import { openFileLocation } from '$lib/features/workbench/links/openLink'
 import { openFolder } from '$lib/features/workbench/state.svelte'
 import type { MemoryCaptureQuery, MemoryCaptureRun, MemoryCapturedFact } from '$lib/types/backend'
@@ -134,8 +134,7 @@ export async function openBank(hostFolder: string | null, bank: string): Promise
 }
 
 export function openModels(): void {
-  setSettingsPage('models')
-  setSettingsOpen(true)
+  openSettingsPage('models')
 }
 
 /** Reopen the run's chat, opening its folder if needed; the chat then opens the run's band. */

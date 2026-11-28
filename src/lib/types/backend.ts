@@ -183,6 +183,30 @@ export interface ChatModel {
 export type AxoCredentialSource =
   { kind: 'config' } | { kind: 'apiKey' } | { kind: 'oauth' } | { kind: 'env'; name: string } | { kind: 'none' }
 
+export interface AxoAccountUsage {
+  plan: string | null
+  account: string | null
+  limits: AxoUsageLimit[]
+  fetchedAt: number | null
+  observedAt: number | null
+}
+
+export interface AxoUsageLimit {
+  id: string
+  label: string
+  used: number | null
+  resetsAt: number | null
+  windowMs: number | null
+  model: string | null
+  spend: AxoUsageSpend | null
+}
+
+export interface AxoUsageSpend {
+  used: number
+  limit: number | null
+  currency: string
+}
+
 export interface AxoProvider {
   id: string
   origin: string | null
@@ -192,6 +216,7 @@ export interface AxoProvider {
   requiresKey: boolean
   oauthOnly: boolean
   login: boolean
+  supportsUsage: boolean
   status: { kind: 'ready' } | { kind: 'needsCredentials' } | { kind: 'error'; message: string }
   source: AxoCredentialSource
   models: number
@@ -803,6 +828,8 @@ export interface WindowSettings {
   externalFileOpenMode?: ExternalFileOpenMode
   tabBeamPosition?: TabBeamPosition
   homeFolder?: string | null
+  showSubscriptionsApplet?: boolean
+  subscriptionsWarnAt?: number | null
 }
 
 export interface TypographySettings {

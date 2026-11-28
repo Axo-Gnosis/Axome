@@ -18,6 +18,7 @@ import type {
   AxoExtensionStage,
   AxoInstallOutcome,
   AxoRunnerMemory,
+  AxoAccountUsage,
   AxoProvidersPayload,
   AxoWebToolsStatusPayload,
   AxoLoginStarted,
@@ -727,8 +728,18 @@ export const backend = {
     refreshModels(folderPath?: string | null): Promise<void> {
       return invoke('axo_models_refresh', { folderPath: folderPath ?? null })
     },
+    usage(folderPath?: string | null): Promise<Record<string, AxoAccountUsage>> {
+      return invoke('axo_usage', { folderPath: folderPath ?? null })
+    },
+    /** Asks the host for fresh usage reports; resolves to the failures by provider id. */
+    refreshUsage(folderPath?: string | null): Promise<Record<string, string>> {
+      return invoke('axo_usage_refresh', { folderPath: folderPath ?? null })
+    },
     onModelsChanged(handler: (event: { server: string | null }) => void): Promise<Unsubscribe> {
       return getHostTransport().subscribe('models-changed', handler)
+    },
+    onUsageChanged(handler: (event: { server: string | null }) => void): Promise<Unsubscribe> {
+      return getHostTransport().subscribe('usage-changed', handler)
     },
     extensions(scopeFolder: string | null, folderPath?: string | null): Promise<AxoExtensions> {
       return invoke('axo_extensions_get', { scopeFolder, folderPath: folderPath ?? null })

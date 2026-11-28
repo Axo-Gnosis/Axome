@@ -25,7 +25,7 @@ import {
   toggleIndentRainbow
 } from '$lib/features/editor/renderers/monaco/text/indentRainbow.svelte'
 import { splitRemotePath } from '$lib/utils/paths'
-import { setSettingsOpen, setSettingsPage } from '$lib/features/settings/dialog/state.svelte'
+import { openSettingsPage } from '$lib/features/settings/dialog/state.svelte'
 import {
   closeActiveTab,
   closeCurrentWorkbench,
@@ -316,15 +316,20 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
       run: openSettings
     }),
     appCommand({
+      id: 'accounts-settings',
+      label: 'Accounts Settings',
+      group: 'General',
+      icon: Settings01Icon,
+      keywords: ['accounts', 'subscriptions', 'usage', 'limits', 'claude', 'chatgpt', 'codex', 'login'],
+      run: () => openSettingsPage('accounts')
+    }),
+    appCommand({
       id: 'memory-settings',
       label: 'Memory Settings',
       group: 'General',
       icon: BrainIcon,
       keywords: ['memory', 'capture', 'notes', 'bank'],
-      run: () => {
-        setSettingsPage('memory')
-        setSettingsOpen(true)
-      }
+      run: () => openSettingsPage('memory')
     }),
     appCommand({
       id: 'open-global-settings',

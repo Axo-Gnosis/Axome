@@ -448,12 +448,19 @@ impl AxoService {
         self.engine.lock().await.models_error.clone()
     }
 
+    /// Forwards the registry's change channels as host events until the registry is dropped.
     pub(super) fn watch_models(&self, models: &axo_ai::Models) -> tokio::task::JoinHandle<()> {
-        let mut changes = models.subscribe();
+        let mut models_changed = models.subscribe();
+        let mut usage_changed = models.subscribe_usage();
         let events = self.events.clone();
         tokio::spawn(async move {
-            while changes.changed().await.is_ok() {
-                deliver(&events, HostEvent::ModelsChanged);
+            loop {
+                let event = tokio::select! {
+                    changed = models_changed.changed() => changed.map(|()| HostEvent::ModelsChanged),
+                    changed = usage_changed.changed() => changed.map(|()| HostEvent::UsageChanged),
+                };
+                let Ok(event) = event else { break };
+                deliver(&events, event);
             }
         })
     }

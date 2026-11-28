@@ -19,9 +19,40 @@ pub struct AxoProvider {
     pub requires_key: bool,
     pub oauth_only: bool,
     pub login: bool,
+    pub supports_usage: bool,
     pub source: AxoCredentialSource,
     pub status: AxoProviderStatus,
     pub models: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AxoAccountUsage {
+    pub plan: Option<String>,
+    pub account: Option<String>,
+    pub limits: Vec<AxoUsageLimit>,
+    pub fetched_at: Option<i64>,
+    pub observed_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AxoUsageLimit {
+    pub id: String,
+    pub label: String,
+    pub used: Option<f64>,
+    pub resets_at: Option<i64>,
+    pub window_ms: Option<u64>,
+    pub model: Option<String>,
+    pub spend: Option<AxoUsageSpend>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AxoUsageSpend {
+    pub used: f64,
+    pub limit: Option<f64>,
+    pub currency: String,
 }
 
 /// Whether the provider can authenticate requests now.

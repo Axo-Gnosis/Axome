@@ -20,6 +20,7 @@
     sourceLabel
   } from './ProviderCredentials.svelte'
   import SettingsSection from '../dialog/SettingsSection.svelte'
+  import { setSettingsPage } from '../dialog/state.svelte'
 
   const host = getSettingsHost()
   const providers = axoHostResource<AxoProvidersPayload | null>(
@@ -32,7 +33,7 @@
   let error = $state<string | null>(null)
   let query = $state('')
 
-  const all = $derived(providers.data?.providers ?? [])
+  const all = $derived((providers.data?.providers ?? []).filter((provider) => !provider.login))
   const configuredCount = $derived(all.filter(isConfigured).length)
   const readyModels = $derived(all.filter(isReady).reduce((sum, provider) => sum + provider.models, 0))
   const matches = $derived.by(() => {
@@ -62,7 +63,8 @@
   <div class="flex items-center justify-between gap-4">
     <p class="min-w-0 text-xs text-subtle">
       Built-in catalog plus custom providers from
-      <span class="font-mono break-all">{providers.data?.modelsFile.path ?? 'models.jsonc'}</span>.
+      <span class="font-mono break-all">{providers.data?.modelsFile.path ?? 'models.jsonc'}</span>. Subscriptions live
+      in <Button variant="text" size="xs" onclick={() => setSettingsPage('accounts')}>Accounts</Button>.
     </p>
     <div class="flex shrink-0 gap-2">
       {#if platform.native && host === null}

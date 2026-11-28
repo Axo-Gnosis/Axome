@@ -549,6 +549,10 @@ macro_rules! axome_rpc_ops {
             #[route(server)]
             AxoModelsRefresh => axo_models_refresh() -> ();
             #[route(server)]
+            AxoUsage => axo_usage() -> std::collections::BTreeMap<String, $crate::axo::AxoAccountUsage>;
+            #[route(server)]
+            AxoUsageRefresh => axo_usage_refresh() -> std::collections::BTreeMap<String, String>;
+            #[route(server)]
             AxoLoginStart => axo_login_start(provider: String, scope_folder: Option<String>) -> $crate::axo::AxoLoginStarted;
             #[route(server)]
             AxoLoginSubmit => axo_login_submit(login_id: String, question_id: u32, answer: String) -> ();
@@ -1025,6 +1029,8 @@ pub enum HostEventWire {
     WorkbenchesChanged(()),
     /// The model registry changed: models, providers, or credentials.
     ModelsChanged(()),
+    /// Account usage limits changed (refresh or observed response headers).
+    UsageChanged(()),
     ExtensionsChanged(()),
     MemoryCaptureChanged(crate::memory::MemoryCaptureChangedEvent),
     ExtensionStopped {

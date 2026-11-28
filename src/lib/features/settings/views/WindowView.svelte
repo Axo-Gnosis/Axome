@@ -3,11 +3,6 @@
   WindowView — startup, window chrome and external-open routing preferences.
 -->
 
-<script lang="ts" module>
-  import type { WindowSettings } from '$lib/types/backend'
-  let saveChain = Promise.resolve()
-</script>
-
 <script lang="ts">
   import { backend } from '$lib/api/backend'
   import { Button } from '$lib/components/ui/button'
@@ -16,11 +11,9 @@
   import { Switch } from '$lib/components/ui/switch'
   import { getWindowControls, setWindowControls } from '$lib/features/app-shell/window-controls/state.svelte'
   import { notify } from '$lib/features/notifications/state.svelte'
+  import type { WindowSettings } from '$lib/types/backend'
   import { getErrorMessage } from '$lib/utils/client-error'
-  import {
-    getDesktopSettings,
-    saveWindowSettings as saveWindowSettingsApi
-  } from '$lib/features/settings/state/settings.svelte'
+  import { getDesktopSettings, patchWindowSettings } from '$lib/features/settings/state/settings.svelte'
   import SettingRow from '../dialog/SettingRow.svelte'
   import SettingsSection from '../dialog/SettingsSection.svelte'
 
@@ -36,15 +29,9 @@
   }
 
   function saveWindowSettings(patch: Partial<WindowSettings>): void {
-    saveChain = saveChain
-      .then(async () => {
-        const current = getDesktopSettings()?.window
-        if (!current) throw new Error('Window settings have not loaded')
-        await saveWindowSettingsApi({ ...current, ...patch })
-      })
-      .catch((e) => {
-        notify.error('Failed to save window settings', getErrorMessage(e))
-      })
+    void patchWindowSettings(patch).catch((cause) =>
+      notify.error('Failed to save window settings', getErrorMessage(cause))
+    )
   }
 </script>
 

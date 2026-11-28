@@ -1,4 +1,4 @@
-import { setSettingsOpen, setSettingsPage } from '$lib/features/settings/dialog/state.svelte'
+import { openSettingsPage } from '$lib/features/settings/dialog/state.svelte'
 
 /**
  * The pairing form on the Remote Servers settings page. Module state so a
@@ -8,8 +8,7 @@ import { setSettingsOpen, setSettingsPage } from '$lib/features/settings/dialog/
 export const pairForm = $state<{ input: string; name: string | null }>({ input: '', name: null })
 
 export function openRemoteManager(): void {
-  setSettingsPage('remote-servers')
-  setSettingsOpen(true)
+  openSettingsPage('remote-servers')
 }
 
 /** Show the Remote Servers page with a received pairing link filled in. */

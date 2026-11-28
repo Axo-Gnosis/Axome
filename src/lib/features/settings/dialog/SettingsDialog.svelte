@@ -34,6 +34,7 @@
     SlidersHorizontalIcon,
     SparklesIcon,
     Settings01Icon,
+    UserAccountIcon,
     Wrench01Icon
   } from '@hugeicons/core-free-icons'
   import Icon, { type IconData } from '$lib/icons/Icon.svelte'
@@ -52,6 +53,7 @@
   import ShellView from '$lib/features/settings/views/ShellView.svelte'
   import WindowView from '$lib/features/settings/views/WindowView.svelte'
   import RemoteServersView from '$lib/features/settings/views/RemoteServersView.svelte'
+  import AccountsView from '$lib/features/settings/views/AccountsView.svelte'
   import ProvidersView from '$lib/features/settings/views/ProvidersView.svelte'
   import ModelsView from '$lib/features/settings/views/ModelsView.svelte'
   import BehaviorView from '$lib/features/settings/views/BehaviorView.svelte'
@@ -132,11 +134,20 @@
       title: 'Agent',
       items: [
         {
+          id: 'accounts',
+          view: AccountsView,
+          host: true,
+          label: 'Accounts',
+          description:
+            'Subscriptions you sign in to. Limits update after every reply and refresh at most every five minutes. API keys stay in Providers.',
+          icon: icon(UserAccountIcon)
+        },
+        {
           id: 'providers',
           view: ProvidersView,
           host: true,
           label: 'Providers',
-          description: 'Credentials for model providers. Open chats pick up changes right away.',
+          description: 'API keys and custom model providers. Open chats pick up changes right away.',
           icon: icon(CloudIcon)
         },
         {

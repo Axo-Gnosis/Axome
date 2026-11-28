@@ -101,6 +101,11 @@ pub struct WindowSettings {
     pub tab_beam_position: TabBeamPosition,
     /// Folder a new window or workbench opens on.
     pub home_folder: Option<String>,
+    /// Show the Subscriptions usage applet at the foot of the sidebar rail.
+    pub show_subscriptions_applet: bool,
+    /// Usage percentage (1..=99) at which the Subscriptions applet warns; null disables warnings.
+    #[schemars(range(min = 1, max = 99))]
+    pub subscriptions_warn_at: Option<u8>,
 }
 
 impl Default for WindowSettings {
@@ -111,6 +116,8 @@ impl Default for WindowSettings {
             external_file_open_mode: ExternalFileOpenMode::default(),
             tab_beam_position: TabBeamPosition::default(),
             home_folder: None,
+            show_subscriptions_applet: true,
+            subscriptions_warn_at: Some(80),
         }
     }
 }

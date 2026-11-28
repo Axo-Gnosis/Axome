@@ -37,6 +37,8 @@ pub enum HostEvent {
     FileDeleted(PathBuf),
     /// The model registry changed: models, providers, or credentials.
     ModelsChanged,
+    /// Account usage limits changed (refresh or observed response headers).
+    UsageChanged,
     ExtensionsChanged,
     MemoryCaptureChanged(axome_protocol::memory::MemoryCaptureChangedEvent),
     ExtensionStopped {

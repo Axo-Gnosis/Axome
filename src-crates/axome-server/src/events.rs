@@ -21,6 +21,7 @@ pub(crate) fn to_wire(event: HostEvent) -> Option<HostEventWire> {
         HostEvent::NotesChanged(folder) => Some(HostEventWire::NotesChanged(folder)),
         HostEvent::ChatSummariesChanged(event) => Some(HostEventWire::ChatSummariesChanged(event)),
         HostEvent::ModelsChanged => Some(HostEventWire::ModelsChanged(())),
+        HostEvent::UsageChanged => Some(HostEventWire::UsageChanged(())),
         HostEvent::ExtensionsChanged => Some(HostEventWire::ExtensionsChanged(())),
         HostEvent::MemoryCaptureChanged(event) => Some(HostEventWire::MemoryCaptureChanged(event)),
         HostEvent::ExtensionStopped {
@@ -117,6 +118,7 @@ pub(crate) async fn claimed(session: &Mutex<Session>, event: &HostEventWire) -> 
         HostEventWire::RecentFoldersChanged(_)
         | HostEventWire::WorkbenchesChanged(())
         | HostEventWire::ModelsChanged(())
+        | HostEventWire::UsageChanged(())
         | HostEventWire::ExtensionsChanged(())
         | HostEventWire::MemoryCaptureChanged(_)
         | HostEventWire::ExtensionStopped { .. } => return true,
