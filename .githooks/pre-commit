@@ -1,41 +1,61 @@
-#!/usr/bin/env bash
-# Pre-commit hook: auto-format staged files before committing.
-# Frontend (prettier) + Rust (cargo fmt) + Nix (nixfmt).
+#!/usr/bin/env fish
+# Formats staged files before committing: prettier (frontend), rustfmt (Rust), nixfmt (Nix).
+#
+# Only staged files are touched. A fully staged file is formatted in place and restaged; a
+# partially staged one gets its staged content formatted in the index and its working copy
+# formatted separately, so unstaged hunks stay unstaged. Either way the commit leaves no
+# formatting diff behind. A file that fails to format is committed as staged.
 
-set -euo pipefail
+# Formats the content on stdin as `path` would be, to stdout.
+function format_stream -a path
+    switch $path
+        case '*.rs'
+            # Formats stdin rather than the file so rustfmt can't follow `mod` declarations into
+            # unstaged files. ponytail: edition mirrors the crates' Cargo.toml, which stdin mode can't read.
+            rustfmt --edition 2021
+        case '*.nix'
+            nixfmt
+        case '*'
+            bun prettier --stdin-filepath $path
+    end
+end
 
-# -- Collect staged files (Added, Copied, Modified, Renamed) --
-STAGED=$(git diff --cached --name-only --diff-filter=ACMR)
+function format_file -a path
+    set -l out (mktemp)
+    if format_stream $path <$path >$out; and not cmp -s $out $path
+        cat $out >$path
+    end
+    rm -f $out
+end
 
-if [ -z "$STAGED" ]; then
-  exit 0
-fi
+set -l prettier_files
+for path in (git diff --cached --name-only --diff-filter=ACMR -z | string split0)
+    string match -qr '\.(rs|nix|ts|js|svelte|css|json|html)$' -- $path; or continue
+    # "<mode> <blob> <stage>\t<path>"; symlinks and submodules have no content to format.
+    set -l mode (git ls-files -s -- $path | string split -f1 ' ')
+    string match -q '100*' -- $mode; or continue
 
-# -- Frontend: prettier --
-FRONTEND_FILES=$(echo "$STAGED" | grep -E '\.(ts|js|svelte|css|json|html)$' || true)
+    if git diff --quiet -- $path
+        if string match -qr '\.(rs|nix)$' -- $path
+            format_file $path
+            git add -- $path
+        else
+            # One prettier process for all of them; it starts slowly.
+            set -a prettier_files $path
+        end
+    else
+        set -l out (mktemp)
+        if git cat-file blob :$path | format_stream $path >$out
+            git update-index --cacheinfo $mode,(git hash-object -w --no-filters $out),$path
+        end
+        rm -f $out
+        test -f $path; and format_file $path
+    end
+end
 
-if [ -n "$FRONTEND_FILES" ]; then
-  echo "[pre-commit] formatting frontend files with prettier..."
-  echo "$FRONTEND_FILES" | xargs bun prettier --write --ignore-unknown 2>/dev/null || true
-  echo "$FRONTEND_FILES" | xargs git add
-fi
-
-# -- Rust: cargo fmt --
-RUST_FILES=$(echo "$STAGED" | grep -E '\.rs$' || true)
-
-if [ -n "$RUST_FILES" ]; then
-  echo "[pre-commit] formatting rust files with cargo fmt..."
-  cargo fmt --all 2>/dev/null || true
-  echo "$RUST_FILES" | xargs git add
-fi
-
-# -- Nix: nixfmt --
-NIX_FILES=$(echo "$STAGED" | grep -E '\.nix$' || true)
-
-if [ -n "$NIX_FILES" ]; then
-  echo "[pre-commit] formatting nix files with nixfmt..."
-  echo "$NIX_FILES" | xargs nixfmt 2>/dev/null || true
-  echo "$NIX_FILES" | xargs git add
-fi
+if set -q prettier_files[1]
+    bun prettier --write --ignore-unknown --log-level warn $prettier_files
+    git add -- $prettier_files
+end
 
 exit 0

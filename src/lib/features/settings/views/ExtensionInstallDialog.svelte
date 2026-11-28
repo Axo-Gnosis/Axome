@@ -310,7 +310,7 @@
                 Choose a folder on {hostLabel}, not this browser's computer.
               </p>{/if}
             <p class="text-xs text-muted">
-              Editing an extension yourself? Keep it in <span class="font-mono">~/.config/axome/extensions</span> instead.
+              Editing an extension yourself? Keep it in <span class="font-mono">~/.config/axome/axo/extensions</span> instead.
               Axome runs it from there without copying.
             </p>
           </div>

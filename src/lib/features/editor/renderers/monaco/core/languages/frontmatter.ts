@@ -120,10 +120,10 @@ const AGENT_TOLERATED: ReadonlySet<string> = new Set(['blocking', 'spawns', 'thi
 const TEAM_KEYS: ReadonlySet<string> = new Set(['name', 'description', 'members'])
 
 const KIND_PATHS: readonly [FrontmatterKind, RegExp][] = [
-  ['agent', /(?:^|\/)\.?axome\/agents\/[^/]+\.md$/],
-  ['mode', /(?:^|\/)\.?axome\/modes\/.+\.md$/],
-  ['keyword', /(?:^|\/)\.?axome\/keywords\/.+\.md$/],
-  ['skill', /(?:^|\/)(?:\.?axome|\.agents)\/skills\/.+\/SKILL\.md$/]
+  ['agent', /(?:^|\/)\.?axome\/axo\/agents\/[^/]+\.md$/],
+  ['mode', /(?:^|\/)\.?axome\/axo\/modes\/.+\.md$/],
+  ['keyword', /(?:^|\/)\.?axome\/axo\/keywords\/.+\.md$/],
+  ['skill', /(?:^|\/)(?:\.?axome\/axo|\.agents)\/skills\/.+\/SKILL\.md$/]
 ]
 
 function frontmatterKind(path: string): FrontmatterKind | null {

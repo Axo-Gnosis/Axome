@@ -450,8 +450,8 @@ Slices 1–7 run on `614089b`; slice 8 waits for the handoff.
 
     Axome adds Bun's directory to the extensions' PATH so dependency scripts that call `bun` work. Missing Bun shows "Bun unavailable" and does not stop the app. Only the bundled Bun is used ([P35](design.md#decisions)).
   - **Directories:**
-    - user authored root: `~/.config/axome/extensions`;
-    - project root: `<folder>/.axome/extensions`, trusted folders only;
+    - user authored root: `~/.config/axome/axo/extensions`;
+    - project root: `<folder>/.axome/axo/extensions`, trusted folders only;
     - store: `dirs.data/axo/extensions/packages`;
     - data: `dirs.data/axo/extensions/data`;
     - runtime: `$XDG_RUNTIME_DIR/axome/ext`, with a private `/tmp` fallback (sockets are limited to 107 bytes);
@@ -459,7 +459,7 @@ Slices 1–7 run on `614089b`; slice 8 waits for the handoff.
   - **Dependencies:** `auto_install` on, as axo's Phase 4 intends. Project roots only enter after D4 trust, so a folder can't run install scripts without trust.
   - **Lifetime:** one manager per host, owned by the engine next to `Axo` (P21), reconfigured from the settings watcher, attached on every root create/open/fork. It runs the same way on `axome-server`. No `Lifecycle` hook for now ([P36](design.md#decisions)).
   - **Project extensions (F, landed):** one `ExtensionScope` per trusted folder, created when the folder is opened and trusted, shut down when it closes or loses trust.
-    - Roots: `<folder>/.axome/extensions`. Data: `dirs.data/axo/extensions/scopes/<key>`. The scope's `configure` gets the same user-only enabled list.
+    - Roots: `<folder>/.axome/axo/extensions`. Data: `dirs.data/axo/extensions/scopes/<key>`. The scope's `configure` gets the same user-only enabled list.
     - `key` is a stable hash of the canonical folder path, so credentials survive restarts.
     - Root sessions in that folder are composed and attached through the scope. Their model catalog, picker and change signal come from `scope.models()`, so a project extension's provider shows only in that folder.
     - Untrusted folders use the host-wide manager only.

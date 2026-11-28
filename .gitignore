@@ -54,13 +54,11 @@ vite.config.ts.timestamp-*
 # Paraglide
 src/lib/paraglide
 
-# AI Agent
-.omp/settings.local.json
-
 # Axome
 .axome/*
 !.axome/*.json*
 !.axome/scripts/
+!.axome/axo/
 !.axome/*.fish
 !.axome/**/*.fish
 

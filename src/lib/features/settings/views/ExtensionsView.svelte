@@ -270,9 +270,9 @@
                 >Manage Trust</Button
               >{/if}
           </SettingRow>
-          {#if !project.rootExists}<p class="text-sm text-muted">No .axome/extensions folder in this project.</p>
+          {#if !project.rootExists}<p class="text-sm text-muted">No .axome/axo/extensions folder in this project.</p>
           {:else if !project.items.length}<p class="text-sm text-muted">
-              No extensions found in .axome/extensions.
+              No extensions found in .axome/axo/extensions.
             </p>{/if}
           {#if project.items.length}{@render rows(project.items, true, project.access)}{/if}
           <ExtensionFindings collisions={project.collisions} diagnostics={project.diagnostics} />

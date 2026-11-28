@@ -251,6 +251,7 @@ fn read_setting<T: serde::de::DeserializeOwned + Default>(
 fn project_root(folder: &Path) -> PathBuf {
     folder
         .join(crate::dirs::FOLDER_CONFIG_DIR)
+        .join(crate::dirs::AXO_DIR)
         .join("extensions")
 }
 
@@ -268,7 +269,7 @@ impl ExtensionService {
         dirs: &HostDirs,
         explicit_bun: Option<&Path>,
     ) -> Result<Self, ApiError> {
-        let root = dirs.config.join("extensions");
+        let root = dirs.config.join(crate::dirs::AXO_DIR).join("extensions");
         let base = dirs.data.join("axo/extensions");
         let data_root = base.join("data");
         let store = base.join("packages");

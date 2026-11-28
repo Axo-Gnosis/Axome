@@ -10,6 +10,9 @@ pub(crate) const SETTINGS_FILE: &str = "settings.jsonc";
 const SHORTCUTS_FILE: &str = "shortcuts.jsonc";
 const MODELS_FILE: &str = "models.jsonc";
 pub(crate) const FOLDER_CONFIG_DIR: &str = ".axome";
+/// axo's definitions (prompts, agents, modes, keywords, skills, extensions) inside a config dir,
+/// apart from Axome's own files.
+pub(crate) const AXO_DIR: &str = "axo";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostDirs {

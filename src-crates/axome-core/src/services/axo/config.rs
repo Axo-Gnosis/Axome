@@ -22,17 +22,18 @@ impl AxomeConfig {
     fn layer(&self, root: &Path, kind: SettingsLayerKind) -> Result<ConfigLayer, axo::Error> {
         let path = root.join(crate::dirs::SETTINGS_FILE);
         let settings = read_settings(&path, kind)?;
+        let axo = root.join(crate::dirs::AXO_DIR);
         let mut layer = ConfigLayer {
             origin: path.display().to_string(),
             settings,
-            skill_roots: vec![root.join("skills")],
-            agent_roots: vec![root.join("agents")],
-            mode_roots: vec![root.join("modes")],
-            keyword_roots: vec![root.join("keywords")],
+            skill_roots: vec![axo.join("skills")],
+            agent_roots: vec![axo.join("agents")],
+            mode_roots: vec![axo.join("modes")],
+            keyword_roots: vec![axo.join("keywords")],
             ..Default::default()
         };
         for name in PROMPT_NAMES {
-            let path = root.join("prompts").join(format!("{name}.md"));
+            let path = axo.join("prompts").join(format!("{name}.md"));
             if let Some(text) = read_optional(&path)? {
                 layer.prompts.insert(
                     name.to_owned(),
@@ -61,7 +62,11 @@ impl ConfigSource for AxomeConfig {
         fill_roles(&mut layer.settings, last_model.as_deref());
         Ok(UserConfig {
             layer,
-            context_files: vec![self.dirs.config.join("AGENTS.md")],
+            context_files: vec![self
+                .dirs
+                .config
+                .join(crate::dirs::AXO_DIR)
+                .join("AGENTS.md")],
         })
     }
 

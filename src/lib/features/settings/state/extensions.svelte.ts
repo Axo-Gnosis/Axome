@@ -293,7 +293,7 @@ export function extensionStateText(item: AxoExtension, access: AxoProjectAccess 
   if (extensionMissing(item))
     return access === null
       ? "Can't find its folder in your extensions folder"
-      : "Can't find its folder in .axome/extensions"
+      : "Can't find its folder in .axome/axo/extensions"
   if (item.enabled && access !== null && access !== 'trust') return 'Turned on · waits for trust'
   if (item.phase === 'restarting') return item.problem ? `Restarting… · ${item.problem.message}` : 'Restarting…'
   if (item.problem) return item.problem.message

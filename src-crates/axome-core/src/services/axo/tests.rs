@@ -40,7 +40,7 @@ impl ConfigSource for FixtureConfig {
 
     fn project(&self, cwd: &Path) -> Result<ConfigLayer, axo::Error> {
         Ok(ConfigLayer {
-            agent_roots: vec![cwd.join(".axome").join("agents")],
+            agent_roots: vec![cwd.join(".axome/axo/agents")],
             ..Default::default()
         })
     }
@@ -1927,7 +1927,7 @@ async fn summaries_follow_activity() {
 #[tokio::test(flavor = "multi_thread")]
 async fn bundled_definitions_load_and_project_agents_override() {
     let fixture = Fixture::new(vec![]).await;
-    let agents_dir = fixture.folder.join(".axome").join("agents");
+    let agents_dir = fixture.folder.join(".axome/axo/agents");
     std::fs::create_dir_all(&agents_dir).unwrap();
     std::fs::write(
         agents_dir.join("scout.md"),

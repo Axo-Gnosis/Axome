@@ -1,0 +1,5 @@
+{
+  "id": "bun-only",
+  "entry": "index.js",
+  "toolPolicy": ["before"]
+}
