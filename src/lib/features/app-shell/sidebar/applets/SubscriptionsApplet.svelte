@@ -12,9 +12,8 @@
   import UsageBar from '$lib/features/accounts/UsageBar.svelte'
   import {
     accountDisplayName,
-    formatPercent,
+    formatLimit,
     formatReset,
-    formatSpend,
     formatUpdatedAge,
     formatWindowParts,
     limitTone,
@@ -29,7 +28,9 @@
   import { openSettingsPage } from '$lib/features/settings/dialog/state.svelte'
   import { getDesktopSettings } from '$lib/features/settings/state/settings.svelte'
   import ProviderLoginDialog from '$lib/features/settings/views/ProviderLoginDialog.svelte'
+  import Icon from '$lib/icons/Icon.svelte'
   import { hostRoot } from '$lib/utils/paths'
+  import { UserAccountIcon } from '@hugeicons/core-free-icons'
 
   let { folderPath }: { folderPath: string | null } = $props()
 
@@ -75,7 +76,11 @@
 {#if enabled && leading}
   <RailApplet bind:open label="Subscriptions" status={summary.status}>
     {#snippet icon()}
-      <ProgressRing value={leading.tightest?.used ?? 0} tone={ringTone[leading.tone]} size={16} />
+      {#if leading.headline?.used === null}
+        <Icon icon={UserAccountIcon} size={16} />
+      {:else}
+        <ProgressRing value={leading.headline?.used ?? 0} tone={ringTone[leading.tone]} size={16} />
+      {/if}
     {/snippet}
 
     <div class="flex max-h-96 flex-col gap-2 overflow-y-auto">
@@ -101,27 +106,30 @@
               {#each limits as limit (limit.id)}
                 {@const parts = formatWindowParts(limit)}
                 {@const tone = limitTone(limit, warnAt)}
-                {@const isTightest = account.tightest?.id === limit.id}
+                {@const isHeadline = account.headline?.id === limit.id}
                 {@const reset = formatReset(limit.resetsAt, nowMs)}
-                {@const spend = limit.spend ? formatSpend(limit.spend) : null}
+                {@const { countOnly, value, detail } = formatLimit(limit)}
                 <div
-                  class="grid h-7 grid-cols-[minmax(0,6.25rem)_minmax(0,1fr)_2.25rem_3.75rem] items-center gap-2 rounded-sm px-2 text-xs {isTightest
+                  class="grid h-7 grid-cols-[minmax(0,6.25rem)_minmax(0,1fr)_2.25rem_3.75rem] items-center gap-2 rounded-sm px-2 text-xs {isHeadline
                     ? 'bg-surface'
                     : ''}"
                 >
-                  <span class="truncate text-fg" title={limit.label}>{parts.compact}</span>
-                  <UsageBar used={limit.used} {tone} class="h-1 bg-edge" />
+                  <span class="truncate text-fg" title={parts.compact}>{parts.compact}</span>
+                  {#if !countOnly}<UsageBar used={limit.used} {tone} class="h-1 bg-edge" />{/if}
                   <span
+                    class:col-span-2={countOnly}
+                    class:truncate={countOnly}
                     class="text-right font-mono text-2xs {tone === 'danger'
                       ? 'text-danger'
                       : tone === 'warning'
                         ? 'text-warning'
                         : 'text-fg'}"
+                    title={countOnly ? value : undefined}
                   >
-                    {spend ? spend.value : formatPercent(limit.used)}
+                    {value}
                   </span>
                   <span class="truncate text-right font-mono text-2xs text-subtle">
-                    {spend?.detail ?? reset?.compact ?? ''}
+                    {detail ?? reset?.compact ?? ''}
                   </span>
                 </div>
               {/each}

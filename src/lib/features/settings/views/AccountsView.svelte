@@ -18,9 +18,8 @@
   import {
     accountDisplayName,
     accountSubtitle,
-    formatPercent,
+    formatLimit,
     formatReset,
-    formatSpend,
     formatUpdatedAge,
     formatWindowParts,
     isExpiredAccount,
@@ -204,7 +203,7 @@
                       {@const parts = formatWindowParts(limit)}
                       {@const tone = limitTone(limit, warnAt)}
                       {@const reset = formatReset(limit.resetsAt, nowMs)}
-                      {@const spend = limit.spend ? formatSpend(limit.spend) : null}
+                      {@const { countOnly, value, detail } = formatLimit(limit)}
                       <div class="grid grid-cols-[9.5rem_minmax(0,1fr)_3.5rem_9.5rem] items-center gap-3 text-sm">
                         <div class="min-w-0">
                           <div class="truncate text-fg">{parts.title}</div>
@@ -212,18 +211,21 @@
                             <div class="truncate text-2xs text-subtle">{parts.scope}</div>
                           {/if}
                         </div>
-                        <UsageBar used={limit.used} {tone} />
+                        {#if !countOnly}<UsageBar used={limit.used} {tone} />{/if}
                         <span
+                          class:col-span-2={countOnly}
+                          class:truncate={countOnly}
                           class="text-right font-mono text-xs {tone === 'danger'
                             ? 'text-danger-bright'
                             : tone === 'warning'
                               ? 'text-warning-bright'
                               : 'text-fg'}"
+                          title={countOnly ? value : undefined}
                         >
-                          {spend ? spend.value : formatPercent(limit.used)}
+                          {value}
                         </span>
                         <span class="truncate text-xs text-muted">
-                          {spend?.detail ?? reset?.full ?? ''}
+                          {detail ?? reset?.full ?? ''}
                         </span>
                       </div>
                     {/each}
@@ -232,7 +234,7 @@
                   <p class="text-xs text-muted">
                     {accountsState.refreshing
                       ? 'Checking account limits…'
-                      : 'Limits appear after your next reply or when you refresh.'}
+                      : 'No usage reported yet. Refresh to check for limits.'}
                   </p>
                 {:else}
                   <p class="text-xs text-muted">This account does not report usage limits.</p>
@@ -244,7 +246,9 @@
                   <Alert.Root variant="warning" class="flex flex-col gap-1">
                     <p class="font-medium">{parts.title} limit reached</p>
                     <p class="text-xs">
-                      {name} models pause{reset ? ` until ${reset.compact}` : ' until the window resets'}.
+                      {hitLimit.model ?? name} requests may be limited{reset
+                        ? ` until ${reset.compact}`
+                        : ''}.
                     </p>
                   </Alert.Root>
                 {/if}
@@ -258,7 +262,7 @@
             <footer class="flex items-center gap-3 border-t border-edge px-4 py-2 text-xs text-muted">
               {#if !expired && provider.supportsUsage}
                 {@const age = formatUpdatedAge(usage, nowMs)}
-                <span class="truncate">{age ? `${age}, and after every reply` : 'Updates after every reply'}</span>
+                <span class="truncate">{age ?? 'Not updated yet'}</span>
                 <Button
                   variant="text"
                   size="xs"
@@ -360,7 +364,7 @@
 >
   <SettingRow
     label="Show the Subscriptions applet"
-    description="A usage gauge at the foot of the sidebar rail, next to Nix and Notifications. Hidden when no account is signed in."
+    description="A usage gauge at the foot of the sidebar rail, next to Nix and Notifications. Hidden when no usage-reporting account is signed in."
   >
     <Switch
       aria-label="Show the Subscriptions applet"

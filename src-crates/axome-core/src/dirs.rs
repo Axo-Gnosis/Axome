@@ -9,6 +9,7 @@ const APP_DIR: &str = "axome";
 pub(crate) const SETTINGS_FILE: &str = "settings.jsonc";
 const SHORTCUTS_FILE: &str = "shortcuts.jsonc";
 const MODELS_FILE: &str = "models.jsonc";
+const ANTIGRAVITY_CLIENT_FILE: &str = "antigravity-client.json";
 pub(crate) const FOLDER_CONFIG_DIR: &str = ".axome";
 /// axo's definitions (prompts, agents, modes, keywords, skills, extensions) inside a config dir,
 /// apart from Axome's own files.
@@ -59,6 +60,10 @@ impl HostDirs {
 
     pub fn models_path(&self) -> PathBuf {
         self.config.join(MODELS_FILE)
+    }
+
+    pub(crate) fn antigravity_client_path(&self) -> PathBuf {
+        self.config.join(ANTIGRAVITY_CLIENT_FILE)
     }
 
     pub fn shortcuts_path(&self) -> PathBuf {

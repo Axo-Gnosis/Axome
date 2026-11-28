@@ -62,6 +62,14 @@ impl Fixture {
     }
 
     async fn with_settings(turns: Vec<ScriptedTurn>, settings: Value) -> Self {
+        Self::with_registration(turns, settings, None).await
+    }
+
+    async fn with_registration(
+        turns: Vec<ScriptedTurn>,
+        settings: Value,
+        registration: Option<Value>,
+    ) -> Self {
         let host_events = Arc::new(Mutex::new(Vec::new()));
         let collected = Arc::clone(&host_events);
         let events: EventSink<HostEvent> = Arc::new(move |event| {
@@ -106,7 +114,12 @@ impl Fixture {
             .await
             .unwrap(),
         );
-        super::engine::register_providers(&models).unwrap();
+        let dirs = crate::HostDirs::under(&dir);
+        if let Some(registration) = registration {
+            std::fs::create_dir_all(&dirs.config).unwrap();
+            std::fs::write(dirs.antigravity_client_path(), registration.to_string()).unwrap();
+        }
+        super::engine::register_providers(&models, &dirs).unwrap();
         let api = Arc::new(ScriptedApi::new(turns));
         let axo = Axo::builder(
             models.clone(),
@@ -116,7 +129,6 @@ impl Fixture {
         .streamer(api.clone())
         .build();
         let db = Arc::new(DatabaseService::new(dir.join("test.db")).unwrap());
-        let dirs = crate::HostDirs::under(&dir);
         let axo = Arc::new(axo);
         let extensions = super::extensions::ExtensionService::new(axo.clone(), &dirs, None)
             .await
@@ -176,49 +188,233 @@ impl Fixture {
     }
 }
 
+fn antigravity_registration() -> Value {
+    json!({
+        "clientId": "synthetic-client",
+        "scopes": ["https://example.test/scope"],
+        "clientVersion": "0.0.1",
+        "clientChangelist": 1,
+    })
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn anthropic_auth_requires_login_without_catalog_or_api_key() {
+async fn oauth_providers_require_login_without_catalog_or_api_key() {
     use axome_protocol::axo::{AxoCredentialSource, AxoProviderStatus};
 
+    let fixture =
+        Fixture::with_registration(vec![], json!({}), Some(antigravity_registration())).await;
+    for id in ["anthropic-auth", axo_antigravity::PROVIDER] {
+        let assert_logged_out = |payload: axome_protocol::axo::AxoProvidersPayload| {
+            let provider = payload
+                .providers
+                .iter()
+                .find(|provider| provider.id == id)
+                .expect("subscription login must remain visible without catalog rows");
+            assert_eq!(provider.models, 0);
+            assert!(provider.requires_key);
+            assert!(provider.oauth_only);
+            assert!(provider.login);
+            assert!(provider.supports_usage);
+            assert!(provider.env.is_empty());
+            assert!(matches!(
+                provider.status,
+                AxoProviderStatus::NeedsCredentials
+            ));
+            assert!(matches!(provider.source, AxoCredentialSource::None));
+        };
+        assert_logged_out(fixture.service.providers(None).await.unwrap());
+        let error = fixture
+            .service
+            .provider_set_key(id, "synthetic-api-key".into(), None)
+            .await
+            .expect_err("the service must reject API keys for subscription login");
+        assert!(
+            error.to_string().contains(&format!("Log in to {id}")),
+            "{error}"
+        );
+        assert_logged_out(fixture.service.providers(None).await.unwrap());
+    }
+    assert!(fixture.service.refresh_usage().await.unwrap().is_empty());
+    assert!(fixture.service.usage().await.unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn antigravity_registration_is_optional_and_errors_do_not_echo_values() {
     let fixture = Fixture::new(vec![]).await;
-    let before = fixture.service.providers(None).await.unwrap();
-    let provider = before
-        .providers
+    let providers = fixture.service.providers(None).await.unwrap().providers;
+    assert!(providers
         .iter()
-        .find(|provider| provider.id == "anthropic-auth")
-        .expect("subscription login must remain visible without catalog rows");
-    assert_eq!(provider.models, 0);
-    assert!(provider.requires_key);
-    assert!(provider.oauth_only);
-    assert!(provider.login);
-    assert!(provider.env.is_empty());
-    assert!(matches!(
-        provider.status,
-        AxoProviderStatus::NeedsCredentials
-    ));
-    assert!(matches!(provider.source, AxoCredentialSource::None));
+        .all(|provider| provider.id != axo_antigravity::PROVIDER));
 
-    let error = fixture
-        .service
-        .provider_set_key("anthropic-auth", "synthetic-api-key".into(), None)
-        .await
-        .expect_err("the service must reject API keys for subscription login");
-    assert!(
-        error.to_string().contains("Log in to anthropic-auth"),
-        "{error}"
+    let dirs = &fixture.service.dirs;
+    std::fs::create_dir_all(&dirs.config).unwrap();
+    let path = dirs.antigravity_client_path();
+    let engine = fixture.service.engine().await.unwrap();
+    for (field, value, expected) in [
+        ("clientId", Some(json!("")), "must be nonempty"),
+        ("clientSecret", Some(json!(" ")), "must be nonempty"),
+        ("scopes", Some(json!([" "])), "must be nonempty"),
+        (
+            "clientSecret",
+            Some(json!(["redact-this"])),
+            "expected JSON",
+        ),
+        ("clientVersion", None, "expected JSON"),
+        ("clientChangelist", None, "expected JSON"),
+        ("clientVersion", Some(json!(1)), "expected JSON"),
+        (
+            "clientChangelist",
+            Some(json!("redact-this")),
+            "expected JSON",
+        ),
+        ("clientChangelist", Some(json!(-1)), "expected JSON"),
+        ("platform", Some(json!("redact-this")), "expected JSON"),
+        (
+            "clientVersion",
+            Some(json!("0.0.1 redact-this")),
+            "invalid Antigravity CLI identity",
+        ),
+        (
+            "clientChangelist",
+            Some(json!(0)),
+            "invalid Antigravity CLI identity",
+        ),
+    ] {
+        let mut contents = antigravity_registration();
+        contents["clientId"] = json!("redact-this");
+        contents["clientSecret"] = json!("redact-this");
+        if let Some(value) = value {
+            contents[field] = value;
+        } else {
+            contents.as_object_mut().unwrap().remove(field);
+        }
+        std::fs::write(&path, contents.to_string()).unwrap();
+        let error = super::engine::register_providers(&engine.models, dirs)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("antigravity-client.json") && error.contains(expected),
+            "{field}: {error}"
+        );
+        assert!(!error.contains("redact-this"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn antigravity_encodes_the_stock_axome_tool_roster() {
+    use axo_ai::{
+        Api, ApiKind, AssistantEvent, GoogleApi, Model, ModelAuth, ProviderRequest,
+        ProviderResponse, ProviderTransport, RequestContext, StreamOptions,
+    };
+    use futures_util::StreamExt;
+
+    #[derive(Default)]
+    struct OfflineTransport(Mutex<Option<Value>>);
+
+    #[async_trait::async_trait]
+    impl ProviderTransport for OfflineTransport {
+        async fn send(
+            &self,
+            model: &Model,
+            request: &ProviderRequest,
+            context: &RequestContext,
+        ) -> Result<ProviderResponse, axo_ai::Error> {
+            *self.0.lock() = Some(axo_antigravity::encode_request(
+                model,
+                request,
+                context,
+                "synthetic-request",
+            )?);
+            Ok(ProviderResponse {
+                status: 200,
+                headers: Default::default(),
+                body: Box::pin(futures_util::stream::once(async {
+                    Ok(concat!(
+                        "data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"offline\"}]},",
+                        "\"finishReason\":\"STOP\"}]}}\n\n"
+                    )
+                    .into())
+                })),
+            })
+        }
+    }
+
+    // Capture a normal Axome prompt so the roster includes core tools, host tools, and the
+    // deferred-tool dispatcher. Then send it through the real Gemini adapter, intercepting I/O.
+    let fixture = Fixture::new(vec![ScriptedTurn::Reply(reply_text("recorded"))]).await;
+    let id = fixture.create().await;
+    let events = fixture.attach(&id, "antigravity-tools").await;
+    fixture
+        .prompt(&id, "Encode the stock tools", &events, 1)
+        .await;
+    let [recorded] = fixture
+        .api
+        .requests()
+        .try_into()
+        .expect("one desktop request");
+    let stock = axo_ai::transcript::current_system_message(recorded.transcript.messages())
+        .unwrap()
+        .tools_added;
+    let names: Vec<_> = stock.iter().map(|tool| tool.name.as_str()).collect();
+    for required in ["read", "bash", "ask", "web_search", "web_fetch", "call"] {
+        assert!(
+            names.contains(&required),
+            "stock turn missing {required}: {names:?}"
+        );
+    }
+
+    let model = axo_ai::testing::fixture_model(
+        axo_antigravity::PROVIDER,
+        "fixture-wire-model",
+        "Fixture model",
+        ApiKind::GoogleGenerativeAi,
+        "https://example.test".into(),
+        200_000,
     );
-
-    let after = fixture.service.providers(None).await.unwrap();
-    let provider = after
-        .providers
-        .iter()
-        .find(|provider| provider.id == "anthropic-auth")
+    let transport = Arc::new(OfflineTransport::default());
+    let events = GoogleApi::new(reqwest::Client::new())
+        .stream(
+            &model,
+            recorded.transcript,
+            StreamOptions {
+                simple: recorded.options,
+                auth: ModelAuth {
+                    api_key: Some("synthetic-token".into()),
+                    credential_metadata: [("projectId".into(), "synthetic-project".into())].into(),
+                    ..Default::default()
+                },
+                transport: Some(transport.clone()),
+                ..Default::default()
+            },
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .collect::<Vec<_>>()
+        .await;
+    assert!(
+        matches!(events.last(), Some(AssistantEvent::Done { .. })),
+        "{events:?}"
+    );
+    let body = transport
+        .0
+        .lock()
+        .take()
+        .expect("offline Cloud Code envelope");
+    let encoded = body["request"]["tools"][0]["functionDeclarations"]
+        .as_array()
         .unwrap();
-    assert!(matches!(provider.source, AxoCredentialSource::None));
-    assert!(matches!(
-        provider.status,
-        AxoProviderStatus::NeedsCredentials
-    ));
+    assert_eq!(encoded.len(), names.len());
+    for (tool, name) in encoded.iter().zip(&names) {
+        assert_eq!(tool["name"], *name);
+        assert!(
+            tool["parameters"].is_object(),
+            "missing parameters for {name}"
+        );
+        assert!(tool.get("parametersJsonSchema").is_none());
+    }
+    assert_eq!(
+        body["request"]["toolConfig"]["functionCallingConfig"]["mode"],
+        "VALIDATED"
+    );
 }
 
 fn collector() -> (Events, EventSink<ChatEvent>) {

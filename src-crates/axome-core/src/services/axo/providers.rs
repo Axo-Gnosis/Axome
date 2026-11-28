@@ -18,6 +18,7 @@ fn convert_usage(usage: AccountUsage) -> AxoAccountUsage {
                 id: limit.id,
                 label: limit.label,
                 used: limit.used,
+                remaining: limit.remaining.map(|value| value.to_string()),
                 resets_at: limit.resets_at,
                 window_ms: limit.window_ms,
                 model: limit.model,
@@ -184,5 +185,32 @@ impl AxoService {
         drop(state);
         self.sync_models_after_credential_change().await;
         Ok(warning)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usage_projection_preserves_remaining_without_a_percentage() {
+        for (count, exact) in [
+            (0, "0"),
+            (9_007_199_254_740_993, "9007199254740993"),
+            (u64::MAX, "18446744073709551615"),
+        ] {
+            let report = convert_usage(AccountUsage {
+                limits: vec![axo_ai::UsageLimit {
+                    id: "quota".into(),
+                    label: "Quota".into(),
+                    remaining: Some(count),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            let wire = serde_json::to_value(report).unwrap();
+            assert_eq!(wire["limits"][0]["remaining"], exact);
+            assert!(wire["limits"][0]["used"].is_null());
+        }
     }
 }

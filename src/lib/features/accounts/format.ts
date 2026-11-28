@@ -1,5 +1,5 @@
 import type { ToneStatus } from '$lib/components/ui/status-dot'
-import type { AxoAccountUsage, AxoProvider, AxoUsageLimit, AxoUsageSpend } from '$lib/types/backend'
+import type { AxoAccountUsage, AxoProvider, AxoUsageLimit } from '$lib/types/backend'
 import { timeAgo } from '$lib/utils/date'
 
 export type UsageTone = 'normal' | 'warning' | 'danger'
@@ -16,9 +16,10 @@ export interface FormattedReset {
   full: string
 }
 
-export interface FormattedSpend {
+interface FormattedLimit {
   value: string
   detail: string | null
+  countOnly: boolean
 }
 
 export interface AccountSummary {
@@ -26,8 +27,8 @@ export interface AccountSummary {
   usage: AxoAccountUsage | null
   name: string
   expired: boolean
-  /** The fullest usage window; null when expired or nothing is reported. */
-  tightest: AxoUsageLimit | null
+  /** The fullest usage window, or the first reported count if no fraction is known. */
+  headline: AxoUsageLimit | null
   tone: UsageTone
 }
 
@@ -41,7 +42,8 @@ export interface AccountsSummary {
 
 const KNOWN_ACCOUNTS: Record<string, { name: string; subtitle: string }> = {
   'anthropic-auth': { name: 'Claude', subtitle: 'Claude models with your subscription' },
-  'openai-codex': { name: 'ChatGPT', subtitle: 'Codex models with your ChatGPT plan' }
+  'openai-codex': { name: 'ChatGPT', subtitle: 'Codex models with your ChatGPT plan' },
+  'google-antigravity': { name: 'Antigravity', subtitle: 'Chat models with your Antigravity subscription' }
 }
 
 const HOUR_MS = 3_600_000
@@ -72,11 +74,6 @@ export function limitTone(limit: AxoUsageLimit, warnAt: number | null): UsageTon
   return warnAt !== null && limit.used * 100 >= warnAt ? 'warning' : 'normal'
 }
 
-export function formatPercent(used: number | null): string {
-  if (used === null) return '-'
-  return `${Math.round(Math.max(0, used) * 100)}%`
-}
-
 export function formatWindowParts(limit: AxoUsageLimit): WindowLabelParts {
   const isFiveHour =
     limit.windowMs !== null
@@ -88,7 +85,9 @@ export function formatWindowParts(limit: AxoUsageLimit): WindowLabelParts {
       : limit.label.toLowerCase().includes('7 day')
 
   if (!isFiveHour && !isWeekly) {
-    return { title: limit.label, scope: limit.model, compact: limit.label, inline: limit.label }
+    const scope = limit.model === limit.label ? null : limit.model
+    const scoped = scope ? `${limit.label} · ${scope}` : limit.label
+    return { title: limit.label, scope, compact: scoped, inline: scoped }
   }
   const name = isFiveHour ? '5-hour' : 'Weekly'
   return {
@@ -120,10 +119,20 @@ function formatMoney(amount: number, currency: string): string {
   return `${plainAmount(amount)} ${currency}`
 }
 
-export function formatSpend(spend: AxoUsageSpend): FormattedSpend {
-  const value = ISO_CURRENCY.test(spend.currency) ? formatMoney(spend.used, spend.currency) : plainAmount(spend.used)
-  const detail = spend.limit !== null ? `of ${formatMoney(spend.limit, spend.currency)}` : null
-  return { value, detail }
+function remainingCount(limit: AxoUsageLimit): string | null {
+  return limit.spend === null && limit.used === null ? (limit.remaining ?? null) : null
+}
+
+export function formatLimit(limit: AxoUsageLimit): FormattedLimit {
+  const { spend, used } = limit
+  if (spend !== null) {
+    const value = ISO_CURRENCY.test(spend.currency) ? formatMoney(spend.used, spend.currency) : plainAmount(spend.used)
+    const detail = spend.limit !== null ? `of ${formatMoney(spend.limit, spend.currency)}` : null
+    return { value, detail, countOnly: false }
+  }
+  const remaining = remainingCount(limit)
+  if (remaining !== null) return { value: `${remaining} remaining`, detail: null, countOnly: true }
+  return { value: used === null ? '-' : `${Math.round(Math.max(0, used) * 100)}%`, detail: null, countOnly: false }
 }
 
 function formatCountdown(ms: number): string {
@@ -161,28 +170,31 @@ export function formatUpdatedAge(usage: AxoAccountUsage | null | undefined, nowM
   return age === 'now' ? 'Updated just now' : `Updated ${age}`
 }
 
-function tightestWindow(usage: AxoAccountUsage | null): AxoUsageLimit | null {
+function headlineLimit(usage: AxoAccountUsage | null): AxoUsageLimit | null {
   if (!usage) return null
-  let best: AxoUsageLimit | null = null
+  let fullest: AxoUsageLimit | null = null
+  let firstCount: AxoUsageLimit | null = null
   for (const limit of usage.limits) {
+    if (remainingCount(limit) !== null) firstCount ??= limit
     if (limit.spend !== null || limit.used === null) continue
-    if (best === null || limit.used > (best.used ?? -1)) best = limit
+    if (fullest === null || limit.used > (fullest.used ?? -1)) fullest = limit
   }
-  return best
+  return fullest ?? firstCount
 }
 
 function summarizeOne(provider: AxoProvider, usage: AxoAccountUsage | null, warnAt: number | null): AccountSummary {
   const expired = isExpiredAccount(provider)
-  const tightest = expired ? null : tightestWindow(usage)
-  const tone: UsageTone = expired ? 'danger' : tightest ? limitTone(tightest, warnAt) : 'normal'
-  return { provider, usage, name: accountDisplayName(provider.id), expired, tightest, tone }
+  const headline = expired ? null : headlineLimit(usage)
+  const tone: UsageTone = expired ? 'danger' : headline ? limitTone(headline, warnAt) : 'normal'
+  return { provider, usage, name: accountDisplayName(provider.id), expired, headline, tone }
 }
 
 function compareSeverity(a: AccountSummary, b: AccountSummary): number {
   if (a.expired !== b.expired) return a.expired ? -1 : 1
-  const aUsed = a.tightest?.used ?? -1
-  const bUsed = b.tightest?.used ?? -1
+  const aUsed = a.headline?.used ?? -1
+  const bUsed = b.headline?.used ?? -1
   if (aUsed !== bUsed) return bUsed - aUsed
+  if (Boolean(a.headline) !== Boolean(b.headline)) return a.headline ? -1 : 1
   return a.name.localeCompare(b.name)
 }
 
@@ -190,16 +202,17 @@ function summaryStatus(accounts: AccountSummary[], nowMs: number): ToneStatus {
   const leading = accounts[0]
   if (!leading) return { tone: 'idle', text: 'No active subscriptions' }
   if (leading.expired) return { tone: 'danger', text: `${leading.name} sign-in expired` }
-  const { name, tightest, tone } = leading
-  if (!tightest) {
+  const { name, headline, tone } = leading
+  if (!headline) {
     return { tone: 'idle', text: accounts.length === 1 ? `${name} signed in` : `${accounts.length} accounts signed in` }
   }
-  const window = formatWindowParts(tightest).inline
+  const window = formatWindowParts(headline).inline
   if (tone === 'danger') {
-    const reset = formatReset(tightest.resetsAt, nowMs)
+    const reset = formatReset(headline.resetsAt, nowMs)
     return { tone, text: `${name} ${window} limit${reset ? ` · back ${reset.compact}` : ''}` }
   }
-  return { tone: tone === 'warning' ? 'waiting' : 'idle', text: `${name} ${window} at ${formatPercent(tightest.used)}` }
+  const { value, countOnly } = formatLimit(headline)
+  return { tone: tone === 'warning' ? 'waiting' : 'idle', text: `${name} ${window}${countOnly ? ' · ' : ' at '}${value}` }
 }
 
 export function summarizeAccounts(

@@ -1,7 +1,7 @@
 import test, { describe } from 'node:test'
 import assert from 'node:assert/strict'
 import type { AxoProvider, AxoUsageLimit } from '$lib/types/backend'
-import { formatReset, formatSpend, formatUpdatedAge, summarizeAccounts } from './format'
+import { formatLimit, formatReset, formatUpdatedAge, summarizeAccounts } from './format'
 
 function makeProvider(overrides: Partial<AxoProvider> & { id: string }): AxoProvider {
   return {
@@ -88,9 +88,56 @@ describe('summarizeAccounts', () => {
       summary.accounts.map((a) => a.name),
       ['ChatGPT', 'Claude']
     )
-    assert.equal(summary.accounts[0].tightest?.used, 0.91)
+    assert.equal(summary.accounts[0].headline?.used, 0.91)
     assert.equal(summary.accounts[0].tone, 'warning')
     assert.deepEqual(summary.status, { tone: 'waiting', text: 'ChatGPT weekly at 91%' })
+  })
+
+  test('shows the tightest model quota only for a signed-in usage-capable account', () => {
+    const id = 'model-quota-provider'
+    const provider = makeProvider({ id })
+    const usage = {
+      [id]: {
+        plan: null,
+        account: null,
+        fetchedAt: NOW,
+        observedAt: null,
+        limits: [
+          makeLimit({ id: 'count', label: 'Quota', model: 'Other', remaining: '0' }),
+          makeLimit({ id: 'standard', label: 'Quota', model: 'Standard', used: 0.34 }),
+          makeLimit({ id: 'pro', label: 'Quota', model: 'Pro', used: 0.93, remaining: '5' })
+        ]
+      }
+    }
+    const summary = summarizeAccounts([provider], usage, 80, NOW)
+    assert.equal(summary.accounts[0].headline?.id, 'pro')
+    assert.deepEqual(summary.status, { tone: 'waiting', text: `${id} Quota · Pro at 93%` })
+    for (const unavailable of [
+      makeProvider({ id, source: { kind: 'none' } }),
+      makeProvider({ id, supportsUsage: false })
+    ]) {
+      assert.equal(summarizeAccounts([unavailable], usage, 80, NOW).accounts.length, 0)
+    }
+  })
+
+  test('surfaces a remaining-only quota, including zero, without a gauge or warning', () => {
+    const id = 'model-quota-provider'
+    const provider = makeProvider({ id })
+    const noReport = makeProvider({ id: 'a-no-report' })
+    for (const remaining of ['12', '0', '9007199254740993', '18446744073709551615']) {
+      const limit = makeLimit({ id: 'pro', label: 'Quota', model: 'Pro', remaining })
+      const value = `${remaining} remaining`
+      assert.deepEqual(formatLimit(limit), { value, detail: null, countOnly: true })
+      const summary = summarizeAccounts(
+        [noReport, provider],
+        { [id]: { plan: null, account: null, fetchedAt: NOW, observedAt: null, limits: [limit] } },
+        80,
+        NOW
+      )
+      assert.equal(summary.accounts[0].headline, limit)
+      assert.equal(summary.accounts[0].tone, 'normal')
+      assert.deepEqual(summary.status, { tone: 'idle', text: `${id} Quota · Pro · ${value}` })
+    }
   })
 
   test('respects null warnAt threshold while still surfacing 100% limits as danger', () => {
@@ -111,7 +158,7 @@ describe('summarizeAccounts', () => {
     })
 
     const hit = summarizeAccounts([account], report(1, resetAt), null, NOW)
-    assert.equal(hit.accounts[0].tightest?.used, 1)
+    assert.equal(hit.accounts[0].headline?.used, 1)
     assert.equal(hit.accounts[0].tone, 'danger')
     assert.equal(hit.status.tone, 'danger')
     assert.match(hit.status.text, /^Claude 5-hour limit · back /)
@@ -150,10 +197,13 @@ describe('summarizeAccounts', () => {
       ),
       'Updated 2m ago'
     )
-    assert.deepEqual(formatSpend({ used: 4.2, limit: 50, currency: 'USD' }), { value: '$4.20', detail: 'of $50' })
-    assert.deepEqual(formatSpend({ used: 12.5, limit: 50, currency: 'credits' }), {
+    const spendLimit = (used: number, currency: string) =>
+      makeLimit({ id: 'spend', label: 'Extra usage', spend: { used, limit: 50, currency }, remaining: '0' })
+    assert.deepEqual(formatLimit(spendLimit(4.2, 'USD')), { value: '$4.20', detail: 'of $50', countOnly: false })
+    assert.deepEqual(formatLimit(spendLimit(12.5, 'credits')), {
       value: '12.5',
-      detail: 'of 50 credits'
+      detail: 'of 50 credits',
+      countOnly: false
     })
     const inTwoHours = formatReset(NOW + 2 * 3_600_000 + 14 * 60_000, NOW)
     assert.match(inTwoHours?.full ?? '', /in 2h 14m/)

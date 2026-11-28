@@ -23,6 +23,7 @@ axo.workspace = true
 axo-agent.workspace = true
 axo-ai.workspace = true
 axo-extensions.workspace = true
+axo-antigravity.workspace = true
 axo-codex.workspace = true
 axo-anthropic-auth.workspace = true
 axo-predict.workspace = true

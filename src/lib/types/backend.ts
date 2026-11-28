@@ -195,6 +195,8 @@ export interface AxoUsageLimit {
   id: string
   label: string
   used: number | null
+  /** Unsigned decimal string so large counts are preserved exactly. */
+  remaining?: string | null
   resetsAt: number | null
   windowMs: number | null
   model: string | null

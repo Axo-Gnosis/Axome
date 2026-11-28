@@ -41,6 +41,8 @@ pub struct AxoUsageLimit {
     pub id: String,
     pub label: String,
     pub used: Option<f64>,
+    /// Remaining provider-defined units as a decimal string, without JS number rounding.
+    pub remaining: Option<String>,
     pub resets_at: Option<i64>,
     pub window_ms: Option<u64>,
     pub model: Option<String>,

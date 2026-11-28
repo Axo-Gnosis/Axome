@@ -1,0 +1,13 @@
+[patch."https://git.ryot.foo/toph/axo.git"]
+axo = { path = "../axo/crates/axo" }
+axo-agent = { path = "../axo/crates/axo-agent" }
+axo-ai = { path = "../axo/crates/axo-ai" }
+axo-extensions = { path = "../axo/crates/axo-extensions" }
+
+[patch."https://git.ryot.foo/toph/Axo-Extras.git"]
+axo-antigravity = { path = "../Axo-Extras/crates/axo-antigravity" }
+axo-anthropic-auth = { path = "../Axo-Extras/crates/axo-anthropic-auth" }
+axo-codex = { path = "../Axo-Extras/crates/axo-codex" }
+axo-memory = { path = "../Axo-Extras/crates/axo-memory" }
+axo-models = { path = "../Axo-Extras/crates/axo-models" }
+axo-predict = { path = "../Axo-Extras/crates/axo-predict" }
