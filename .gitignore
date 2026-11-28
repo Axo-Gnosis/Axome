@@ -72,3 +72,6 @@ src-tauri/gen/
 result
 .bak/
 .envrc.local
+
+# Local sibling-checkout patches (break sandboxed Nix builds)
+/.cargo/config.toml
