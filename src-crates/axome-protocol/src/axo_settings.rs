@@ -31,6 +31,7 @@ pub struct AxoSettings {
     pub bash: AxoBashSettings,
     pub ask: AxoAskSettings,
     pub read: AxoReadSettings,
+    pub codemode: AxoCodemodeSettings,
     pub project: AxoProjectSettings,
     pub compaction: AxoCompactionSettings,
     pub retry: AxoRetrySettings,
@@ -72,6 +73,7 @@ impl Default for AxoSettings {
             bash: AxoBashSettings::default(),
             ask: AxoAskSettings::default(),
             read: AxoReadSettings::default(),
+            codemode: AxoCodemodeSettings::default(),
             project: AxoProjectSettings::default(),
             compaction: AxoCompactionSettings::default(),
             retry: AxoRetrySettings::default(),
@@ -219,6 +221,33 @@ impl Default for AxoReadSettings {
     fn default() -> Self {
         Self {
             outline_min_bytes: 24_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub struct AxoCodemodeSettings {
+    /// Ignored until Axome builds axo with its `codemode` feature.
+    pub enabled: bool,
+    pub promote_after_ms: u64,
+    pub cpu_ms: u64,
+    pub memory_mb: u32,
+    pub max_calls: u32,
+    pub max_in_flight: u32,
+    pub max_output_tokens: u32,
+}
+
+impl Default for AxoCodemodeSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            promote_after_ms: 60_000,
+            cpu_ms: 30_000,
+            memory_mb: 256,
+            max_calls: 1000,
+            max_in_flight: 16,
+            max_output_tokens: 10_000,
         }
     }
 }

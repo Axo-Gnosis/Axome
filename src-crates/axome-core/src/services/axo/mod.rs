@@ -1801,7 +1801,11 @@ impl AxoService {
         let artifact = axo::jobs_from_entries(&header, &entries)
             .into_iter()
             .find_map(|job| match job.kind {
-                axo::JobKind::Command { artifact, .. } if job.id == job_id => Some(artifact),
+                axo::JobKind::Command { artifact, .. } | axo::JobKind::Script { artifact, .. }
+                    if job.id == job_id =>
+                {
+                    Some(artifact)
+                }
                 _ => None,
             })
             .ok_or_else(|| ApiError::NotFound(format!("command job {job_id}")))?;
@@ -2414,6 +2418,8 @@ fn parse_axo_row(info: &axo::SessionInfo, skipped: &mut usize) -> Option<History
                 | Entry::JobStart { .. }
                 | Entry::ChildStart { .. }
                 | Entry::JobEnd { .. }
+                | Entry::NestedToolCall { .. }
+                | Entry::ScriptStore { .. }
                 | Entry::Usage { .. }
                 | Entry::Compaction { .. }
                 | Entry::BranchSummary { .. }

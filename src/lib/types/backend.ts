@@ -982,6 +982,16 @@ export interface AxoReadSettings {
   outlineMinBytes: number
 }
 
+export interface AxoCodemodeSettings {
+  enabled: boolean
+  promoteAfterMs: number
+  cpuMs: number
+  memoryMb: number
+  maxCalls: number
+  maxInFlight: number
+  maxOutputTokens: number
+}
+
 export interface AxoBashSettings {
   devShell: AxoDevShellMode
   devShellRef: string
@@ -1086,6 +1096,7 @@ export interface AxoSettings {
   bash: AxoBashSettings
   ask: AxoAskSettings
   read: AxoReadSettings
+  codemode: AxoCodemodeSettings
   project: AxoProjectSettings
   compaction: AxoCompactionSettings
   retry: AxoRetrySettings

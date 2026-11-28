@@ -242,6 +242,20 @@ pub(super) fn command_exit(exit: &axo::CommandExit) -> ChatCommandExit {
     }
 }
 
+/// How a script was stopped; a script that returned or threw has no command exit.
+fn script_exit(exit: &axo::ScriptExit) -> Option<ChatCommandExit> {
+    let stop = match exit {
+        axo::ScriptExit::Returned | axo::ScriptExit::Failed => return None,
+        axo::ScriptExit::TimedOut { after_secs } => axo::CommandExit::TimedOut {
+            after_secs: *after_secs,
+        },
+        axo::ScriptExit::Killed { by } => axo::CommandExit::Killed { by: *by },
+        axo::ScriptExit::Aborted => axo::CommandExit::Aborted,
+        axo::ScriptExit::Interrupted => axo::CommandExit::Interrupted,
+    };
+    Some(command_exit(&stop))
+}
+
 pub(super) fn team_ref(team: &axo::TeamRef) -> ChatTeamRef {
     ChatTeamRef {
         id: team.id.clone(),
@@ -486,6 +500,8 @@ fn anchor<'a>(value: &'a Entry, by_id: &HashMap<&'a str, &'a Entry>) -> Option<&
             | Entry::JobStart { .. }
             | Entry::ChildStart { .. }
             | Entry::JobEnd { .. }
+            | Entry::NestedToolCall { .. }
+            | Entry::ScriptStore { .. }
             | Entry::Message {
                 message: AgentMessage::Llm(Message::System(_)),
                 ..
@@ -571,6 +587,8 @@ fn moved_blocks(entries: &[SeqEntry], at: usize) -> u32 {
                 | Entry::JobStart { .. }
                 | Entry::ChildStart { .. }
                 | Entry::JobEnd { .. }
+                | Entry::NestedToolCall { .. }
+                | Entry::ScriptStore { .. }
                 | Entry::Unknown(_) => return 0,
             };
             let Ok(content) = content else {
@@ -856,6 +874,8 @@ fn entry_with(entries: &[SeqEntry], at: usize, index: &TranscriptIndex<'_>) -> O
         | Entry::JobStart { .. }
         | Entry::ChildStart { .. }
         | Entry::JobEnd { .. }
+        | Entry::NestedToolCall { .. }
+        | Entry::ScriptStore { .. }
         | Entry::Unknown(_) => return None,
     };
     Some(ChatEntry {
@@ -1067,6 +1087,9 @@ pub(super) fn job(info: &axo::JobInfo, closed_session: bool) -> ChatJob {
                 axo::JobKind::Command {
                     exit: Some(axo::CommandExit::Interrupted),
                     ..
+                } | axo::JobKind::Script {
+                    exit: Some(axo::ScriptExit::Interrupted),
+                    ..
                 }
             )) {
         ChatJobStatus::Interrupted
@@ -1079,25 +1102,44 @@ pub(super) fn job(info: &axo::JobInfo, closed_session: bool) -> ChatJob {
             axo::JobStatus::Failed => ChatJobStatus::Failed,
         }
     };
+    let promotion = |promotion: &Option<axo::Promotion>| {
+        promotion.map(|p| match p {
+            axo::Promotion::Async => ChatPromotion::Async,
+            axo::Promotion::Timer => ChatPromotion::Timer,
+            axo::Promotion::Steer => ChatPromotion::Steer,
+            axo::Promotion::Host => ChatPromotion::Host,
+        })
+    };
     let kind = match &info.kind {
         axo::JobKind::Command {
             command,
             artifact,
-            promotion,
+            promotion: cause,
             ended_at,
             exit,
             ..
         } => ChatJobKind::Command {
             command: command.clone(),
             artifact: *artifact,
-            promotion: promotion.map(|p| match p {
-                axo::Promotion::Async => ChatPromotion::Async,
-                axo::Promotion::Timer => ChatPromotion::Timer,
-                axo::Promotion::Steer => ChatPromotion::Steer,
-                axo::Promotion::Host => ChatPromotion::Host,
-            }),
+            promotion: promotion(cause),
             ended_at: *ended_at,
             exit: exit.as_ref().map(command_exit),
+        },
+        // ponytail: Axome builds without codemode, so script rows only come from sessions
+        // another host wrote; shown as commands until Axome adopts codemode with its own kind.
+        axo::JobKind::Script {
+            label,
+            artifact,
+            promotion: cause,
+            ended_at,
+            exit,
+            ..
+        } => ChatJobKind::Command {
+            command: label.clone(),
+            artifact: *artifact,
+            promotion: promotion(cause),
+            ended_at: *ended_at,
+            exit: exit.as_ref().and_then(script_exit),
         },
         axo::JobKind::Child {
             session_id,
@@ -1784,6 +1826,7 @@ mod tests {
                 tool: Some("bash".into()),
                 cwd: None,
                 promotion: None,
+                script: false,
             },
             Entry::ChildStart {
                 base: base("cs1", Some("js1")),
@@ -1811,6 +1854,7 @@ mod tests {
                 exit: Some(axo::CommandExit::TimedOut { after_secs: 30.0 }),
                 usage: None,
                 value: None,
+                files: Vec::new(),
             },
             Entry::JobEnd {
                 base: base("je1", Some("je0")),
@@ -1823,6 +1867,7 @@ mod tests {
                 exit: None,
                 usage: None,
                 value: None,
+                files: Vec::new(),
             },
             Entry::JobEnd {
                 base: base("je2", Some("je1")),
@@ -1835,6 +1880,7 @@ mod tests {
                 exit: None,
                 usage: None,
                 value: Some(serde_json::json!({ "ok": true })),
+                files: Vec::new(),
             },
             Entry::CustomMessage {
                 base: base("wake", Some("je2")),
@@ -1908,6 +1954,7 @@ mod tests {
                 tool: None,
                 cwd: None,
                 promotion: None,
+                script: false,
             },
             Entry::JobEnd {
                 base: base("je1", Some("js1")),
@@ -1920,6 +1967,7 @@ mod tests {
                 exit: Some(axo::CommandExit::Exited { code: 0 }),
                 usage: None,
                 value: None,
+                files: Vec::new(),
             },
             Entry::Message {
                 base: base("tr_wait", Some("je1")),

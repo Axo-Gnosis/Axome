@@ -730,6 +730,8 @@ impl RelayState {
                     | Entry::JobStart { .. }
                     | Entry::RunStart { .. }
                     | Entry::RunResumed { .. }
+                    | Entry::NestedToolCall { .. }
+                    | Entry::ScriptStore { .. }
                     | Entry::JobEnd { .. }
                     | Entry::Unknown(_) => {}
                 }
@@ -757,10 +759,26 @@ impl RelayState {
                     unload = true;
                 }
             }
+            // Nested calls (made by another tool, e.g. a script) are not top-level tool rows.
+            SessionEvent::Agent(
+                AgentEvent::ToolExecutionStart {
+                    parent_call_id: Some(_),
+                    ..
+                }
+                | AgentEvent::ToolExecutionUpdate {
+                    parent_call_id: Some(_),
+                    ..
+                }
+                | AgentEvent::ToolExecutionEnd {
+                    parent_call_id: Some(_),
+                    ..
+                },
+            ) => {}
             SessionEvent::Agent(AgentEvent::ToolExecutionStart {
                 call_id,
                 name,
                 args,
+                parent_call_id: None,
             }) => {
                 if !self.live.tools.iter().any(|run| run.call_id == *call_id) {
                     self.live.tools.push(ChatToolRun {
@@ -773,7 +791,11 @@ impl RelayState {
                     changed = true;
                 }
             }
-            SessionEvent::Agent(AgentEvent::ToolExecutionUpdate { call_id, update }) => {
+            SessionEvent::Agent(AgentEvent::ToolExecutionUpdate {
+                call_id,
+                update,
+                parent_call_id: None,
+            }) => {
                 let content = convert::content(&update.content);
                 if let Some(run) = self
                     .live
