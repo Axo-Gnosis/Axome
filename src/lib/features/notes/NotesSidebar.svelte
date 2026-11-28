@@ -14,6 +14,7 @@
   import { ToggleChip } from '$lib/components/ui/toggle-chip'
   import { DisclosureChevron } from '$lib/components/ui/disclosure-chevron'
   import * as Alert from '$lib/components/ui/alert'
+  import * as Resizable from '$lib/components/ui/resizable'
   import { Button } from '$lib/components/ui/button'
   import { Delete02Icon, Edit02Icon, PlusIcon, Search01Icon } from '@hugeicons/core-free-icons'
   import Icon from '$lib/icons/Icon.svelte'
@@ -46,8 +47,10 @@
   const keys = setChatKeys(new ChatKeys())
 
   let search = $state('')
-  let archivedOpen = $state(false)
+  // Archived notes sit in a pane under the list, folded to its header until opened.
+  let archivedCollapsed = $state(true)
   let highlighted = $state<{ id: string; sequence: number } | null>(null)
+  let root: HTMLDivElement
   let list: HTMLDivElement
   let mounted = true
   onDestroy(() => (mounted = false))
@@ -66,7 +69,8 @@
     matches.filter((note) => !note.archived).toSorted((a, b) => Number(b.pinned) - Number(a.pinned) || byRecency(a, b))
   )
   const archived = $derived(matches.filter((note) => note.archived).toSorted(byRecency))
-  const showArchived = $derived(archivedOpen || (!!search.trim() && archived.length > 0))
+  // Kept by the whole folder, not the search, so typing never adds or removes the pane.
+  const hasArchived = $derived(getNotes(folderPath).some((note) => note.archived))
 
   // The one open editor: a card (`id`) or the capture card (`id: null`). Each opening is a new
   // instance, so a late end of an earlier one never closes a newer one.
@@ -116,10 +120,10 @@
     search = ''
     highlighted = target
     const found = (await ensureNotes(folderPath)) && live(target) ? getNote(folderPath, target.id) : null
-    if (found?.archived) archivedOpen = true
+    if (found?.archived) archivedCollapsed = false
     await tick()
     if (found && live(target)) {
-      list?.querySelector(`[data-note-id="${CSS.escape(target.id)}"]`)?.scrollIntoView({ block: 'nearest' })
+      root?.querySelector(`[data-note-id="${CSS.escape(target.id)}"]`)?.scrollIntoView({ block: 'nearest' })
     }
     setTimeout(
       () => {
@@ -172,7 +176,7 @@
       </div>
     </InfoTooltip>
   {/snippet}
-  <div class="flex h-full flex-col" {@attach keys.listen}>
+  <div bind:this={root} class="flex h-full flex-col" {@attach keys.listen}>
     <div class="flex flex-col gap-2 border-b border-edge p-2">
       <SearchInput bind:value={search} placeholder="Search notes or #tags" aria-label="Search notes" />
       {#if tags.length}
@@ -204,57 +208,80 @@
         </div>
       {/if}
     </div>
-    <div bind:this={list} class="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto p-2">
-      {#if error}
-        <Alert.Root variant="danger">
-          <Alert.Description>{error}</Alert.Description>
-          <Button size="xs" class="mt-1 self-start" onclick={() => void refreshNotesForFolder(folderPath)}
-            >Reload</Button
-          >
-        </Alert.Root>
-      {/if}
-      {#if capturing}
-        <NoteEditor
-          bind:this={captureEditor}
-          {folderPath}
-          note={null}
-          folderTags={tags}
-          onDone={ender(editor?.instance)}
-        />
-      {:else}
-        <button
-          type="button"
-          class={noteCardClass(
-            null,
-            'flex items-center gap-2 border-dashed bg-transparent px-3 py-2 text-left text-sm text-subtle transition-colors hover:border-edge-strong hover:text-muted focus-visible:shadow-focus-ring focus-visible:outline-none'
-          )}
-          onclick={() => startNewNote(folderPath)}
-        >
-          <Icon icon={PlusIcon} size={12} />Jot a note…
-        </button>
-      {/if}
-      {#each open as note (note.id)}
-        {@render card(note)}
-      {:else}
-        {#if search.trim()}
-          <p class="px-1 py-4 text-center text-sm text-subtle">No open notes match.</p>
-        {/if}
-      {/each}
-      {#if archived.length}
-        <button
-          type="button"
-          class="mt-2 flex items-center gap-1 px-1 text-xs font-medium tracking-wide text-muted uppercase hover:text-bright"
-          aria-expanded={showArchived}
-          onclick={() => (archivedOpen = !showArchived)}
-        >
-          <DisclosureChevron open={showArchived} size={11} />Archived<span class="text-subtle">{archived.length}</span>
-        </button>
-        {#if showArchived}
-          {#each archived as note (note.id)}
+    <Resizable.PaneGroup direction="vertical" class="min-h-0 flex-1">
+      <Resizable.Pane id="notes-open" order={1} defaultSize={70} minSize={20}>
+        <div bind:this={list} class="flex h-full flex-col gap-2 overflow-y-auto p-2">
+          {#if error}
+            <Alert.Root variant="danger">
+              <Alert.Description>{error}</Alert.Description>
+              <Button size="xs" class="mt-1 self-start" onclick={() => void refreshNotesForFolder(folderPath)}
+                >Reload</Button
+              >
+            </Alert.Root>
+          {/if}
+          {#if capturing}
+            <NoteEditor
+              bind:this={captureEditor}
+              {folderPath}
+              note={null}
+              folderTags={tags}
+              onDone={ender(editor?.instance)}
+            />
+          {:else}
+            <button
+              type="button"
+              class={noteCardClass(
+                null,
+                'flex items-center gap-2 border-dashed bg-transparent px-3 py-2 text-left text-sm text-subtle transition-colors hover:border-edge-strong hover:text-muted focus-visible:shadow-focus-ring focus-visible:outline-none'
+              )}
+              onclick={() => startNewNote(folderPath)}
+            >
+              <Icon icon={PlusIcon} size={12} />Jot a note…
+            </button>
+          {/if}
+          {#each open as note (note.id)}
             {@render card(note)}
+          {:else}
+            {#if search.trim()}
+              <p class="px-1 py-4 text-center text-sm text-subtle">No open notes match.</p>
+            {/if}
           {/each}
-        {/if}
+        </div>
+      </Resizable.Pane>
+      {#if hasArchived}
+        <Resizable.Handle />
+        <Resizable.Pane
+          id="notes-archived"
+          order={2}
+          defaultSize={30}
+          minSize={15}
+          collapsible
+          bind:collapsed={archivedCollapsed}
+        >
+          {#snippet header({ collapsed, toggle })}
+            <button
+              type="button"
+              class={[
+                'flex h-8 shrink-0 items-center gap-1.5 bg-ground px-2.5 text-xs font-semibold tracking-wide text-muted uppercase hover:text-bright',
+                !collapsed && 'border-b border-edge'
+              ]}
+              aria-expanded={!collapsed}
+              onclick={toggle}
+            >
+              <DisclosureChevron open={!collapsed} size={11} />Archived<span class="font-normal text-subtle"
+                >{archived.length}</span
+              >
+            </button>
+          {/snippet}
+          <div class="flex h-full flex-col gap-2 overflow-y-auto p-2">
+            {#each archived as note (note.id)}
+              {@render card(note)}
+            {:else}
+              <p class="px-1 py-4 text-center text-sm text-subtle">No archived notes match.</p>
+            {/each}
+          </div>
+        </Resizable.Pane>
       {/if}
-    </div>
+    </Resizable.PaneGroup>
   </div>
 </SidebarPanel>

@@ -41,7 +41,7 @@ Primitives that exist today under `src/lib/components/ui/`:
 | `magic-card/` | `MagicCard.svelte` | Keep — new-tab start options only. Cursor gradients fixed at 200px, spotlight uses `raised` at 0.8 opacity; only gradient endpoints, disabled and click action remain tunable. |
 | `menubar/` | 5 files | **Unused after AppMenuBar deletion.** Candidate for removal. |
 | `tidal-stipple/` | `TidalStipple.svelte`, `params.ts`, `shader.ts`, `StippleTuner.svelte` (dev, off via `STIPPLE_TUNER`) | Stage atmosphere only (WebGL2 stippled density wave). Reads `--color-ground`, `--color-warm`, and `--color-accent` from computed styles; pauses when hidden, zero-sized, or offscreen, and respects `prefers-reduced-motion`. |
-| `resizable/` | `ResizableHandle.svelte`, `ResizablePaneGroup.svelte` | Inventory check. |
+| `resizable/` | `ResizableHandle.svelte`, `ResizablePane.svelte`, `ResizablePaneGroup.svelte` | Pane takes an optional `header`; `collapsible` panes fold to it (`bind:collapsed`). |
 | `progress/` | `ProgressRing.svelte`, `Spinner.svelte` | Ring displays a determinate fraction; spinner indicates loading. |
 | `scroll-area/` | `ScrollArea.svelte` | Vertical scrollbar only; keeps native prop forwarding. |
 | `separator/` | `Separator.svelte` | Inventory check. |
