@@ -129,6 +129,7 @@ pub(crate) fn invoke_handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + S
         activity_map_refresh,
         session_index_get,
         session_index_refresh,
+        session_index_set_archived,
         // Chat commands
         chat::chat_attach,
         chat::chat_detach,

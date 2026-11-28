@@ -138,15 +138,6 @@ export type SessionSource = { kind: 'harness'; harnessId: string; presets: (stri
 
 export type SessionSourceKey = { kind: 'harness'; harnessId: string; preset: string | null } | { kind: 'axo' }
 
-export interface IndexedChildSession {
-  sessionId: string
-  agent: string | null
-  teamMember: string | null
-  title: string | null
-  model: string | null
-  updatedAt: string | null
-}
-
 export interface IndexedSession {
   source: SessionSource
   sessionId: string
@@ -156,7 +147,7 @@ export interface IndexedSession {
   updatedAt: string | null
   model: string | null
   gitBranch: string | null
-  children: IndexedChildSession[]
+  archived?: boolean
 }
 
 export type SessionIndexStatus = 'pending' | 'ready' | 'missing' | 'error'
@@ -553,7 +544,8 @@ export interface ChatJobOutput {
 export interface ChatLiveSummary {
   sessionId: string
   running: boolean
-  waiting: boolean
+  pendingQuestions: number
+  pendingReviews: number
   activeCommands: number
   activeChildren: number
 }

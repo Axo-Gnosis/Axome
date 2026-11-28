@@ -457,7 +457,8 @@ impl RelayState {
 
     pub(super) fn summary(&self, session_id: &str) -> ChatLiveSummary {
         let running = self.live.running || self.live.maintenance.is_some();
-        let waiting = !self.live.questions.is_empty() || !self.live.reviews.is_empty();
+        let pending_questions = self.live.questions.len() as u32;
+        let pending_reviews = self.live.reviews.len() as u32;
         let mut active_commands = 0;
         let mut active_children = 0;
         for job in self.live.jobs.iter().filter(|job| job.status.is_active()) {
@@ -469,7 +470,8 @@ impl RelayState {
         ChatLiveSummary {
             session_id: session_id.to_owned(),
             running,
-            waiting,
+            pending_questions,
+            pending_reviews,
             active_commands,
             active_children,
         }

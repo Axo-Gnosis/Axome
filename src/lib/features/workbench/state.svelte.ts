@@ -171,7 +171,7 @@ function commit(next: { tabs?: Tab[]; activeTabId?: TabId | null } = {}, persist
   // Activating a chat tab marks its finished run as seen.
   workbench = {
     tabs: tabs.map((tab) =>
-      tab.id === activeTabId && tab.kind === 'chat' && tab.unread ? { ...tab, unread: false } : tab
+      tab.id === activeTabId && tab.kind === 'chat' && tab.unreadAt !== null ? { ...tab, unreadAt: null } : tab
     ),
     activeTabId
   }
@@ -552,7 +552,7 @@ export function addChatTab(folderPath: string, init: { sessionId: string | null;
     title: init.title,
     sessionId: init.sessionId,
     status: 'dormant',
-    unread: false,
+    unreadAt: null,
     locked: false
   })
 }
@@ -570,7 +570,8 @@ export function setChatTabStatus(tabId: TabId, status: ChatStatus): void {
   updateTab(tabId, (t) => {
     if (t.kind !== 'chat' || t.status === status) return t
     const finished = t.status === 'running' && (status === 'idle' || status === 'failed')
-    return { ...t, status, unread: t.unread || (finished && workbench.activeTabId !== tabId) }
+    const unreadAt = t.unreadAt ?? (finished && workbench.activeTabId !== tabId ? Date.now() : null)
+    return { ...t, status, unreadAt }
   })
 }
 

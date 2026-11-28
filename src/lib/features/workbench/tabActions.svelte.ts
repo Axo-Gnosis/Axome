@@ -12,8 +12,9 @@ import { formatCount } from '$lib/features/chat/format'
 import { isActiveJob } from '$lib/features/chat/jobs'
 import { getChatLiveSummary } from '$lib/features/chat/summaries.svelte'
 import { confirmAsync } from '$lib/features/confirm/service.svelte'
+import { runNotifiedTask } from '$lib/features/notifications/runNotifiedTask'
 import { notify } from '$lib/features/notifications/state.svelte'
-import { isProcessLive, type ChatTab, type TabId } from '$lib/features/workbench/model'
+import { isProcessLive, type ChatTab, type Tab, type TabId } from '$lib/features/workbench/model'
 import { closeTab, getActiveTab, getTabs, releaseClosedWorktreeFolders } from '$lib/features/workbench/state.svelte'
 import {
   clearTextSurfaceDirty,
@@ -240,4 +241,49 @@ export async function closeFocusedTab(): Promise<boolean> {
   const active = getActiveTab()
   if (!active) return false
   return closeTabWithChecks(active.id)
+}
+
+/** Whether a tab can currently be closed from menus or controls. */
+export function canCloseTab(tab: Tab): boolean {
+  return !tab.locked && !isTabInert(tab)
+}
+
+/** Whether a tab currently has a live run that can be stopped without closing the tab. */
+export function canStopTab(tab: Tab): boolean {
+  if (isTabInert(tab)) return false
+  if (tab.kind === 'chat') {
+    const controller = chats.get(tab.id)
+    return controller?.state ? controller.busy : Boolean(getChatLiveSummary(tab.folderPath, tab.sessionId)?.running)
+  }
+  if (tab.kind === 'session' || tab.kind === 'shell' || tab.kind === 'task') {
+    return isProcessLive(tab.status)
+  }
+  return false
+}
+
+/** Stop a tab's live run without closing the tab. */
+export async function stopTab(tab: Tab): Promise<void> {
+  if (!canStopTab(tab)) return
+  if (tab.kind === 'chat') {
+    const controller = chats.get(tab.id)
+    const action = controller?.state
+      ? () => controller.stop()
+      : tab.sessionId
+        ? () => backend.chat.abort(tab.folderPath, tab.sessionId!)
+        : null
+    if (!action) return
+    await runNotifiedTask(action, {
+      loading: { title: 'Stopping chat', description: tab.title },
+      error: { title: 'Stop chat failed' }
+    })
+    return
+  }
+  if (tab.kind === 'session' || tab.kind === 'shell' || tab.kind === 'task') {
+    const label = tab.kind === 'task' ? 'task' : tab.kind === 'shell' ? 'terminal' : 'session'
+    const description = tab.kind === 'task' ? tab.label : tab.title
+    await runNotifiedTask(() => stopTerminalProcess(tab), {
+      loading: { title: `Stopping ${label}`, description },
+      error: { title: `Stop ${label} failed` }
+    })
+  }
 }

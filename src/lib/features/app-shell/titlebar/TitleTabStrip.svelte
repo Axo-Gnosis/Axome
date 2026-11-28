@@ -18,7 +18,6 @@
   import * as DropdownMenu from '$lib/components/ui/dropdown-menu'
   import {
     canLockTab,
-    isProcessLive,
     tabServer,
     type SessionTab,
     type ShellTab,
@@ -56,13 +55,12 @@
   import { groupDragSource, tabDragSource } from '$lib/features/dnd/adapters/tab-strip'
   import { LocalTransfer } from '$lib/features/dnd/transfer.svelte'
   import { dropFromOtherWindow, isTabTransferring } from '$lib/features/workbench/transferService.svelte'
-  import { restartTerminalProcess, stopTerminalProcess } from '$lib/features/terminal/lifecycle'
-  import * as chats from '$lib/features/chat/registry'
+  import { restartTerminalProcess } from '$lib/features/terminal/lifecycle'
   import { StatusDot, type StatusTone } from '$lib/components/ui/status-dot'
   import { chatTabTone } from '$lib/features/chat/summaries.svelte'
   import { cn } from '$lib/utils/cn'
   import HarnessIcon from '$lib/features/sessions/harnesses/HarnessIcon.svelte'
-  import { closeTabWithChecks } from '$lib/features/workbench/tabActions.svelte'
+  import { canStopTab, closeTabWithChecks, stopTab } from '$lib/features/workbench/tabActions.svelte'
   import {
     FileDiffIcon,
     LockKeyholeIcon,
@@ -259,14 +257,6 @@
   }
 
   // SESSION / SHELL MENU //
-  async function stopTerminal(tab: SessionTab | ShellTab) {
-    await runNotifiedTask(() => stopTerminalProcess(tab), {
-      loading: { title: tab.kind === 'shell' ? 'Stopping terminal' : 'Stopping session', description: tab.title },
-      success: { title: tab.kind === 'shell' ? 'Terminal stopped' : 'Session stopped', description: tab.title },
-      error: { title: tab.kind === 'shell' ? 'Stop terminal failed' : 'Stop session failed' }
-    })
-  }
-
   async function restartTerminal(tab: SessionTab | ShellTab) {
     setActiveTab(tab.id)
     await tick()
@@ -278,14 +268,6 @@
   }
 
   // TASK MENU //
-  async function handleTaskStop(tab: Tab) {
-    if (tab.kind !== 'task') return
-    await runNotifiedTask(() => stopTerminalProcess(tab), {
-      loading: { title: 'Stopping task', description: tab.label },
-      error: { title: 'Stop task failed' }
-    })
-  }
-
   async function handleTaskRestart(tab: Tab) {
     if (tab.kind !== 'task') return
     await runNotifiedTask(() => restartTerminalProcess(tab), {
@@ -297,7 +279,7 @@
 
 {#snippet tabItem(tab: Tab, i: number)}
   {@const presentation = getTabPresentation(tab)}
-  {@const terminalLive = (tab.kind === 'session' || tab.kind === 'shell') && isProcessLive(tab.status)}
+  {@const stoppable = canStopTab(tab)}
   {@const transferring = isTabTransferring(tab.id)}
   {@const tabColor = getPathColor(tab.folderPath)}
   {@const inert = isTabInert(tab)}
@@ -372,25 +354,16 @@
 
     <ContextMenu.Content>
       {#if tab.kind === 'session' || tab.kind === 'shell'}
-        <ContextMenu.Item onSelect={() => void (terminalLive ? stopTerminal(tab) : restartTerminal(tab))}>
-          {terminalLive ? 'Stop' : 'Restart'}
+        <ContextMenu.Item onSelect={() => void (stoppable ? stopTab(tab) : restartTerminal(tab))}>
+          {stoppable ? 'Stop' : 'Restart'}
         </ContextMenu.Item>
       {/if}
-      {#if tab.kind === 'chat' && chats.get(tab.id)?.busy}
-        <ContextMenu.Item
-          onSelect={() =>
-            void runNotifiedTask(async () => chats.get(tab.id)?.stop(), {
-              loading: { title: 'Stopping chat', description: tab.title },
-              error: { title: 'Stop chat failed' }
-            })}
-        >
-          Stop
-        </ContextMenu.Item>
+      {#if tab.kind === 'chat' && stoppable}
+        <ContextMenu.Item onSelect={() => void stopTab(tab)}>Stop</ContextMenu.Item>
       {/if}
       {#if tab.kind === 'task'}
-        {@const taskRunning = isProcessLive(tab.status)}
-        <ContextMenu.Item onSelect={() => void (taskRunning ? handleTaskStop(tab) : handleTaskRestart(tab))}>
-          {taskRunning ? 'Stop' : 'Restart'}
+        <ContextMenu.Item onSelect={() => void (stoppable ? stopTab(tab) : handleTaskRestart(tab))}>
+          {stoppable ? 'Stop' : 'Restart'}
         </ContextMenu.Item>
       {/if}
       {@const compareFile = compareFileOf(tab)}

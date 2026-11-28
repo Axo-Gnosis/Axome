@@ -690,6 +690,13 @@ macro_rules! axome_rpc_ops {
                 folder_path: String,
             ) -> $crate::session::SessionIndexSnapshot;
             #[route(folder_path)]
+            SessionIndexSetArchived => session_index_set_archived(
+                folder_path: String,
+                harness_id: Option<String>,
+                session_id: String,
+                archived: bool,
+            ) -> $crate::session::SessionIndexSnapshot;
+            #[route(folder_path)]
             ChatModels => chat_models(folder_path: String) -> $crate::chat::ChatModelCatalog;
             #[route(folder_path)]
             ChatCreate => chat_create(

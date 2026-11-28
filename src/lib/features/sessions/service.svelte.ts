@@ -1,12 +1,16 @@
 import { getHarness, launchLabel } from '$lib/features/sessions/harnesses/catalog'
 import { getHarnessListing, getLaunchOptions } from '$lib/features/sessions/harnesses/state.svelte'
 import { notify } from '$lib/features/notifications/state.svelte'
-import { isProcessLive, type ChatTab, type SessionTab, type TabId } from '$lib/features/workbench/model'
+import { isProcessLive, type SessionTab, type TabId } from '$lib/features/workbench/model'
 import { addChatTab, addSessionTab, getTabs, setActiveTab } from '$lib/features/workbench/state.svelte'
+import { closeTabWithChecks } from '$lib/features/workbench/tabActions.svelte'
 import type { ChatPart, IndexedSession } from '$lib/types/backend'
-import { getSessionIndex } from './state.svelte'
-import { getChatLiveSummary, isChatBusy } from '$lib/features/chat/summaries.svelte'
-import { getOrCreate } from '$lib/features/chat/registry'
+import { getErrorMessage } from '$lib/utils/client-error'
+import { getChatLiveSummary } from '$lib/features/chat/summaries.svelte'
+import { isChatBusy } from '$lib/features/chat/summary'
+import * as chats from '$lib/features/chat/registry'
+import type { SessionItem } from './items'
+import { setSessionArchived } from './state.svelte'
 
 /** Open a dormant tab; the terminal surface starts it on activation. */
 export function startSession(folderPath: string, harnessId: string, preset: string | null): TabId {
@@ -28,24 +32,17 @@ export function countLiveAgents(folderPath: string): number {
   }).length
 }
 
-function findIndexedSessionTab(folderPath: string, session: IndexedSession): SessionTab | ChatTab | undefined {
-  const source = session.source
+function findHarnessSessionTab(folderPath: string, harnessId: string, sessionId: string): SessionTab | undefined {
   return getTabs().find(
-    (tab): tab is SessionTab | ChatTab =>
+    (tab): tab is SessionTab =>
       tab.folderPath === folderPath &&
-      (tab.kind === 'session' || tab.kind === 'chat') &&
-      tab.sessionId === session.sessionId &&
-      (source.kind === 'axo' ? tab.kind === 'chat' : tab.kind === 'session' && tab.harnessId === source.harnessId)
+      tab.kind === 'session' &&
+      tab.harnessId === harnessId &&
+      tab.sessionId === sessionId
   )
 }
 
-export function historyRows(folderPath: string): IndexedSession[] {
-  return (getSessionIndex(folderPath).snapshot?.sessions ?? []).filter(
-    (session) => !findIndexedSessionTab(folderPath, session) || session.children.length > 0
-  )
-}
-
-export function sessionLaunchPreset(folderPath: string, session: IndexedSession): string | null {
+function sessionLaunchPreset(folderPath: string, session: IndexedSession): string | null {
   const source = session.source
   if (source.kind !== 'harness') return null
   const configured = getHarnessListing(folderPath).default_preset
@@ -58,13 +55,13 @@ export function sessionLaunchPreset(folderPath: string, session: IndexedSession)
   return source.presets[0]
 }
 
-export function openIndexedSession(folderPath: string, session: IndexedSession, preset: string | null): void {
+function openIndexedSession(folderPath: string, session: IndexedSession, preset: string | null): void {
   const source = session.source
   if (source.kind === 'axo') {
     openChatSession(folderPath, session.sessionId, session.title ?? 'Untitled Chat')
     return
   }
-  const tab = findIndexedSessionTab(folderPath, session)
+  const tab = findHarnessSessionTab(folderPath, source.harnessId, session.sessionId)
   if (tab) {
     setActiveTab(tab.id)
     return
@@ -85,10 +82,40 @@ export function openIndexedSession(folderPath: string, session: IndexedSession, 
   })
 }
 
+/** Focus an open session's tab, or open an indexed session with its resolved or explicit preset. */
+export function openSessionItem(folderPath: string, item: SessionItem, presetOverride?: string | null): void {
+  if (item.tab) {
+    setActiveTab(item.tab.id)
+    return
+  }
+  if (item.indexed) {
+    const preset = presetOverride !== undefined ? presetOverride : sessionLaunchPreset(folderPath, item.indexed)
+    openIndexedSession(folderPath, item.indexed, preset)
+  }
+}
+
+/** Archive or unarchive an indexed session; archiving an open tab closes it first. */
+export async function archiveSessionItem(folderPath: string, item: SessionItem, archived: boolean): Promise<void> {
+  if (!item.indexed || !item.sessionId) return
+  if (archived && item.tab) {
+    if (item.tab.locked) {
+      notify.warning('Tab is locked', 'Unlock the tab before archiving this session.')
+      return
+    }
+    const closed = await closeTabWithChecks(item.tab.id)
+    if (!closed) return
+  }
+  try {
+    await setSessionArchived(folderPath, item.harnessId, item.sessionId, archived)
+  } catch (err) {
+    notify.error(archived ? 'Archive session failed' : 'Unarchive session failed', getErrorMessage(err))
+  }
+}
+
 /** Opens a new chat tab; a `seed` is sent as its first message once the session attaches. */
 export function newChat(folderPath: string, seed?: ChatPart[]): TabId {
   const tabId = addChatTab(folderPath, { sessionId: null, title: 'New Chat' })
-  if (seed) getOrCreate(tabId).seed = seed
+  if (seed) chats.getOrCreate(tabId).seed = seed
   setActiveTab(tabId)
   return tabId
 }

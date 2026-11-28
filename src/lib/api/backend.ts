@@ -663,6 +663,19 @@ export const backend = {
     refresh(folderPath: string): Promise<SessionIndexSnapshot> {
       return invoke<SessionIndexSnapshot>('session_index_refresh', { folderPath })
     },
+    setArchived(
+      folderPath: string,
+      harnessId: string | null,
+      sessionId: string,
+      archived: boolean
+    ): Promise<SessionIndexSnapshot> {
+      return invoke<SessionIndexSnapshot>('session_index_set_archived', {
+        folderPath,
+        harnessId,
+        sessionId,
+        archived
+      })
+    },
     onChanged(handler: (event: { folderPath: string }) => void): Promise<Unsubscribe> {
       return getHostTransport().subscribe('sessions-changed', handler)
     }

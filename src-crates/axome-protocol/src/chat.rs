@@ -622,7 +622,8 @@ pub struct ChatJobOutput {
 pub struct ChatLiveSummary {
     pub session_id: String,
     pub running: bool,
-    pub waiting: bool,
+    pub pending_questions: u32,
+    pub pending_reviews: u32,
     pub active_commands: u32,
     pub active_children: u32,
 }

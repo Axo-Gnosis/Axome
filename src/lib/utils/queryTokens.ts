@@ -11,11 +11,17 @@ export function hasToken(query: string, token: string): boolean {
   return splitTokens(query).some((t) => t.toLowerCase() === lower)
 }
 
-export function toggleToken(query: string, token: string): string {
+export function toggleToken(query: string, token: string, exclusivePrefix?: string): string {
   const tokens = splitTokens(query)
   const lower = token.toLowerCase()
-  const idx = tokens.findIndex((t) => t.toLowerCase() === lower)
-  if (idx >= 0) tokens.splice(idx, 1)
-  else tokens.push(token)
-  return tokens.join(' ')
+  const hadExact = tokens.some((t) => t.toLowerCase() === lower)
+  const prefix = exclusivePrefix ? exclusivePrefix.toLowerCase() : null
+  const next = tokens.filter((t) => {
+    const tl = t.toLowerCase()
+    if (tl === lower) return false
+    if (prefix && tl.startsWith(prefix)) return false
+    return true
+  })
+  if (!hadExact) next.push(token)
+  return next.join(' ')
 }

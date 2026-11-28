@@ -13,17 +13,19 @@
 
   let {
     title,
+    titleExtra,
     headerActions,
     children
   }: {
     title: string
+    titleExtra?: Snippet
     headerActions?: Snippet
     children?: Snippet
   } = $props()
 </script>
 
 <aside class="flex h-full flex-col bg-ground">
-  <SidebarHeader {title} actions={headerActions} />
+  <SidebarHeader {title} {titleExtra} actions={headerActions} />
   <div class="min-h-0 flex-1 overflow-hidden">
     {@render children?.()}
   </div>

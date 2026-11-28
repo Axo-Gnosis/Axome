@@ -1509,10 +1509,6 @@ async fn list_history_excludes_spawned_child() {
             .collect::<Vec<_>>(),
         [id.as_str()]
     );
-    assert_eq!(history.rows[0].children.len(), 1);
-    let nested = &history.rows[0].children[0];
-    assert_eq!(nested.session_id, child.session.id());
-    assert_eq!(nested.agent.as_deref(), Some("scout"));
     session.shutdown().await;
 }
 

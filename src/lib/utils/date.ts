@@ -8,8 +8,10 @@ const MONTH = 30 * DAY
 const YEAR = 365 * DAY
 
 /** "now", "5m ago", "3h ago", "2d ago", etc. */
-export function timeAgo(dateStr: string): string {
-  const ms = Date.now() - new Date(dateStr).getTime()
+export function timeAgo(date: string | number, nowMs = Date.now()): string {
+  const ts = typeof date === 'number' ? date : new Date(date).getTime()
+  if (!Number.isFinite(ts)) return ''
+  const ms = nowMs - ts
   if (ms < MINUTE) return 'now'
   if (ms < HOUR) return `${Math.floor(ms / MINUTE)}m ago`
   if (ms < DAY) return `${Math.floor(ms / HOUR)}h ago`

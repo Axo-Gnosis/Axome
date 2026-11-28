@@ -31,12 +31,16 @@ export function getSessionIndex(folderPath: string): SessionIndexEntry {
   return store.get(folderPath) ?? EMPTY
 }
 
-/** Latest request wins; release (store generation) fences everything in flight. */
-async function load(folderPath: string, refresh: boolean): Promise<void> {
+function beginRequest(folderPath: string): () => boolean {
   const generation = store.generation(folderPath)
   const request = (requests.get(folderPath) ?? 0) + 1
   requests.set(folderPath, request)
-  const current = () => store.generation(folderPath) === generation && requests.get(folderPath) === request
+  return () => store.generation(folderPath) === generation && requests.get(folderPath) === request
+}
+
+/** Latest request wins; release (store generation) fences everything in flight. */
+async function load(folderPath: string, refresh: boolean): Promise<void> {
+  const current = beginRequest(folderPath)
   // Event-driven re-reads of a cached snapshot stay silent: flagging them would flicker
   // the history on every store write while an agent runs. Callers may run inside an
   // effect; reading the store there would re-trigger it.
@@ -98,6 +102,23 @@ export function activateSessionsFolder(folderPath: string): () => void {
 export function refreshLoadedSessionIndexes(affects: (folderPath: string) => boolean): void {
   for (const folderPath of [...store.keys()]) {
     if (affects(folderPath)) void load(folderPath, true)
+  }
+}
+
+/** Archive or unarchive an indexed session and apply the updated snapshot immediately. */
+export async function setSessionArchived(
+  folderPath: string,
+  harnessId: string | null,
+  sessionId: string,
+  archived: boolean
+): Promise<void> {
+  const current = beginRequest(folderPath)
+  try {
+    const snapshot = await backend.sessionIndex.setArchived(folderPath, harnessId, sessionId, archived)
+    if (current()) store.patch(folderPath, { snapshot, loading: false, error: null })
+  } catch (error) {
+    if (current()) store.patch(folderPath, { loading: false })
+    throw error
   }
 }
 

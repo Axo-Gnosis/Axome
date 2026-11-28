@@ -35,7 +35,7 @@ use axome_protocol::chat::*;
 use axome_protocol::git::DiffFileContent;
 use axome_protocol::memory::MemoryCaptureTrigger;
 use axome_protocol::server_config::Supervision;
-use axome_protocol::session::{IndexedChildSession, MessageRole};
+use axome_protocol::session::MessageRole;
 use chrono::{DateTime, SecondsFormat, Utc};
 use engine::Engine;
 use extensions::{ExtensionOwner, ExtensionState, ProviderExtensionOrigin, SessionExtensions};
@@ -2076,46 +2076,13 @@ impl AxoService {
             .block_on(listing)
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
-        let by_id: HashMap<&str, &axo::SessionInfo> =
-            infos.iter().map(|info| (info.id.as_str(), info)).collect();
         let mut listing = Listing::default();
-        let mut roots: HashMap<String, HistoryRow> = HashMap::new();
-        for info in infos.iter().filter(|info| info.spawn.is_none()) {
-            if let Some(row) = parse_axo_row(info, &mut listing.skipped) {
-                roots.insert(row.id.clone(), row);
-            }
-        }
-        for info in &infos {
-            let Some(spawn) = &info.spawn else {
-                continue;
-            };
-            let Some(root_row) = root_of(&by_id, info).and_then(|root| roots.get_mut(&root.id))
-            else {
-                continue;
-            };
-            let Some(child_row) = parse_axo_row(info, &mut listing.skipped) else {
-                continue;
-            };
-            root_row.children.push(IndexedChildSession {
-                session_id: info.id.clone(),
-                agent: spawn.agent.clone(),
-                team_member: spawn.team.as_ref().map(|t| t.member.clone()),
-                title: child_row
-                    .title
-                    .as_deref()
-                    .and_then(history::normalize_title),
-                model: child_row.model,
-                updated_at: child_row.updated_at,
-            });
-        }
-        for root_row in roots.values_mut() {
-            root_row.children.sort_by(|a, b| {
-                b.updated_at
-                    .cmp(&a.updated_at)
-                    .then_with(|| a.session_id.cmp(&b.session_id))
-            });
-        }
-        listing.rows = history::normalize(roots.into_values().collect(), Some(folder), None);
+        let rows: Vec<HistoryRow> = infos
+            .iter()
+            .filter(|info| info.spawn.is_none())
+            .filter_map(|info| parse_axo_row(info, &mut listing.skipped))
+            .collect();
+        listing.rows = history::normalize(rows, Some(folder), None);
         Ok(listing)
     }
 
