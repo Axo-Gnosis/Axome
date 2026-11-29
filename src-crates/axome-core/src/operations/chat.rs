@@ -353,6 +353,17 @@ impl Host {
         )?
     }
 
+    pub fn chat_nested_calls(
+        &self,
+        folder_path: String,
+        session_id: String,
+        root_call_id: String,
+    ) -> Result<Vec<axome_protocol::chat::ChatNestedToolCall>, ApiError> {
+        let folder = resolve_folder(&folder_path)?;
+        self.axo
+            .block_on(self.axo.nested_calls(&folder, &session_id, root_call_id))?
+    }
+
     pub fn chat_live_summaries(
         &self,
         folder_path: String,

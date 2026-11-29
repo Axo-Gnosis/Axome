@@ -1,6 +1,7 @@
 import type { StatusTone, ToneStatus } from '$lib/components/ui/status-dot'
 import type { ChatCommandExit, ChatDeliverable, ChatJob, ChatJobStatus } from '$lib/types/backend'
 import { parseBashDetails } from './elements/tool/bashOutput'
+import { firstNonBlankLine } from './elements/tool/codemodePayload'
 import { record } from './elements/tool/payload'
 import { killReceipt, spawnReceipt } from './elements/tool/receipt'
 import { firstLine } from './format'
@@ -40,14 +41,16 @@ export function pickJob<T extends ChatJob>(jobs: T[], ref: string | null): T | n
 }
 
 export function jobsStatus(jobs: ChatJob[], kind: 'command' | 'child', failedText: string): ToneStatus | null {
-  const matching = jobs.filter((job) => job.kind.kind === kind)
+  const matching = jobs.filter((job) =>
+    kind === 'command' ? job.kind.kind === 'command' || job.kind.kind === 'script' : job.kind.kind === kind
+  )
   const active = matching.filter((job) => isActiveJob(job.status)).length
   if (active > 0) return { tone: 'working', text: `${active} running` }
   if (matching.some((job) => job.status === 'failed')) return { tone: 'danger', text: failedText }
   return null
 }
 
-export type JobKind = 'child' | 'command' | 'team'
+export type JobKind = 'child' | 'command' | 'script' | 'team'
 export type JobOutcome = 'done' | 'failed' | 'stopped'
 
 /** What the transcript alone says about a job; `live.jobs` entries can disappear. */
@@ -84,7 +87,8 @@ export function isJobId(id: string): boolean {
 
 export function jobDurationMs(job: TranscriptJob | undefined, live: ChatJob | undefined, now: number): number | null {
   if (live && isActiveJob(live.status)) return Math.max(0, now - live.startedAt)
-  if (live?.kind.kind === 'command' && live.kind.endedAt != null) return live.kind.endedAt - live.startedAt
+  if ((live?.kind.kind === 'command' || live?.kind.kind === 'script') && live.kind.endedAt != null)
+    return live.kind.endedAt - live.startedAt
   if (job?.startedAt && job.endedAt) return Date.parse(job.endedAt) - Date.parse(job.startedAt)
   return null
 }
@@ -115,6 +119,12 @@ export function transcriptJobs(turns: Turn[]): Map<string, TranscriptJob> {
     const job = entry(item.jobId, item.kind, turnId)
     if (item.kind === 'command') {
       job.title ||= item.command
+      job.endedAt = endedAt
+      job.exit = item.exit
+      job.outcome = item.exit?.type === 'killed' ? 'stopped' : item.isError ? 'failed' : 'done'
+    } else if (item.kind === 'script') {
+      job.kind = 'script'
+      job.title ||= item.label
       job.endedAt = endedAt
       job.exit = item.exit
       job.outcome = item.exit?.type === 'killed' ? 'stopped' : item.isError ? 'failed' : 'done'
@@ -166,6 +176,13 @@ export function transcriptJobs(turns: Turn[]): Map<string, TranscriptJob> {
         if (id !== null)
           Object.assign(entry(id, 'command', turn.id), {
             title: typeof args.command === 'string' ? args.command : '',
+            startedAt: step.endedAt
+          })
+      } else if (step.name === 'codemode') {
+        const id = parseBashDetails(step.details).job
+        if (id !== null)
+          Object.assign(entry(id, 'script', turn.id), {
+            title: typeof args.code === 'string' ? firstNonBlankLine(args.code) : '',
             startedAt: step.endedAt
           })
       } else if (step.name === 'kill') {

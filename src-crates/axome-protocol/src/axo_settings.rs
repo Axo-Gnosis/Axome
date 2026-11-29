@@ -228,7 +228,7 @@ impl Default for AxoReadSettings {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct AxoCodemodeSettings {
-    /// Ignored until Axome builds axo with its `codemode` feature.
+    /// Offer axo's `codemode` JavaScript sandbox tool; on by default.
     pub enabled: bool,
     pub promote_after_ms: u64,
     pub cpu_ms: u64,
@@ -241,7 +241,7 @@ pub struct AxoCodemodeSettings {
 impl Default for AxoCodemodeSettings {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             promote_after_ms: 60_000,
             cpu_ms: 30_000,
             memory_mb: 256,

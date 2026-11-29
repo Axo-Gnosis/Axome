@@ -12,6 +12,7 @@ const RECEIPT_TOOLS: Record<string, true> = {
 }
 
 export function isReceiptTool(call: ToolStep): boolean {
+  if (call.name === 'codemode' && parseBashDetails(call.details).job !== null) return true
   const receipt =
     (call.name === 'bash' && parseBashDetails(call.details).job !== null) || RECEIPT_TOOLS[call.name] === true
   return receipt && fileRecords(call.result?.details).length === 0

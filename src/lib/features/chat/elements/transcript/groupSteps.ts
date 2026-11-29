@@ -215,7 +215,7 @@ function foldJobs(segmentId: string, steps: GroupedStep[], jobs: ReadonlyMap<str
           job: spawned.kind === 'child' ? spawned.job : spawned.team,
           event: { kind: 'spawn', member: null, call }
         }
-    } else if (call.name === 'bash') {
+    } else if (call.name === 'bash' || call.name === 'codemode') {
       const job = parseBashDetails(call.details).job
       if (job) event = { job, event: { kind: 'spawn', member: null, call } }
     } else if (call.name === 'send') {

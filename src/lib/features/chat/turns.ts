@@ -11,7 +11,7 @@ export type ToolStep = StepBase & {
   callId: string
   name: string
   arguments: unknown
-  status: 'running' | 'done' | 'error'
+  status: 'writing' | 'running' | 'done' | 'error'
   result: ToolResult | null
   /** The tool-result entry's timestamp. */
   endedAt: string | null
@@ -100,7 +100,7 @@ export function transcriptTurns(entries: ChatEntry[], streaming: ChatBlock[] | n
           callId: block.id,
           name,
           arguments: arguments_,
-          status: result ? (result.isError ? 'error' : 'done') : 'running',
+          status: result ? (result.isError ? 'error' : 'done') : block.partial ? 'writing' : 'running',
           result,
           endedAt: resultEntry?.timestamp ?? null,
           details: result?.details ?? run?.details,

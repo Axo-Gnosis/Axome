@@ -369,7 +369,6 @@ dependencies = [
 [[package]]
 name = "axo"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/axo.git?rev=2764137262a9e8bdf538689d5c0fe8683fd3fe2a#2764137262a9e8bdf538689d5c0fe8683fd3fe2a"
 dependencies = [
  "async-trait",
  "axo-agent",
@@ -389,6 +388,7 @@ dependencies = [
  "landlock",
  "rand 0.10.3",
  "regex",
+ "rquickjs",
  "rustix",
  "schemars 1.2.3",
  "serde",
@@ -411,7 +411,6 @@ dependencies = [
 [[package]]
 name = "axo-agent"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/axo.git?rev=2764137262a9e8bdf538689d5c0fe8683fd3fe2a#2764137262a9e8bdf538689d5c0fe8683fd3fe2a"
 dependencies = [
  "async-trait",
  "axo-ai",
@@ -429,7 +428,6 @@ dependencies = [
 [[package]]
 name = "axo-ai"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/axo.git?rev=2764137262a9e8bdf538689d5c0fe8683fd3fe2a#2764137262a9e8bdf538689d5c0fe8683fd3fe2a"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -456,7 +454,6 @@ dependencies = [
 [[package]]
 name = "axo-anthropic-auth"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/Axo-Extras.git?rev=32d4c1ca1bd28865114e8acc9c268bd690437bcd#32d4c1ca1bd28865114e8acc9c268bd690437bcd"
 dependencies = [
  "async-trait",
  "axo-ai",
@@ -474,7 +471,6 @@ dependencies = [
 [[package]]
 name = "axo-antigravity"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/Axo-Extras.git?rev=32d4c1ca1bd28865114e8acc9c268bd690437bcd#32d4c1ca1bd28865114e8acc9c268bd690437bcd"
 dependencies = [
  "async-trait",
  "axo-ai",
@@ -496,7 +492,6 @@ dependencies = [
 [[package]]
 name = "axo-codex"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/Axo-Extras.git?rev=32d4c1ca1bd28865114e8acc9c268bd690437bcd#32d4c1ca1bd28865114e8acc9c268bd690437bcd"
 dependencies = [
  "async-trait",
  "axo-ai",
@@ -515,7 +510,6 @@ dependencies = [
 [[package]]
 name = "axo-extensions"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/axo.git?rev=2764137262a9e8bdf538689d5c0fe8683fd3fe2a#2764137262a9e8bdf538689d5c0fe8683fd3fe2a"
 dependencies = [
  "async-trait",
  "axo",
@@ -543,7 +537,6 @@ dependencies = [
 [[package]]
 name = "axo-macros"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/axo.git?rev=2764137262a9e8bdf538689d5c0fe8683fd3fe2a#2764137262a9e8bdf538689d5c0fe8683fd3fe2a"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -553,7 +546,6 @@ dependencies = [
 [[package]]
 name = "axo-memory"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/Axo-Extras.git?rev=32d4c1ca1bd28865114e8acc9c268bd690437bcd#32d4c1ca1bd28865114e8acc9c268bd690437bcd"
 dependencies = [
  "async-trait",
  "axo",
@@ -583,7 +575,6 @@ dependencies = [
 [[package]]
 name = "axo-models"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/Axo-Extras.git?rev=32d4c1ca1bd28865114e8acc9c268bd690437bcd#32d4c1ca1bd28865114e8acc9c268bd690437bcd"
 dependencies = [
  "reqwest",
  "sha2 0.11.1",
@@ -593,7 +584,6 @@ dependencies = [
 [[package]]
 name = "axo-predict"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/Axo-Extras.git?rev=32d4c1ca1bd28865114e8acc9c268bd690437bcd#32d4c1ca1bd28865114e8acc9c268bd690437bcd"
 dependencies = [
  "anyhow",
  "axo-models",
@@ -5348,6 +5338,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
+name = "relative-path"
+version = "2.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "860463dbb4c1d8d2df5b9938771d671ec6f30a8acea945add969ad74987b2ff0"
+dependencies = [
+ "serde_core",
+]
+
+[[package]]
 name = "reqwest"
 version = "0.13.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5425,6 +5424,35 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "rquickjs"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a0a22bf72f515cc4189dd7c63d016f6de92a11eee98ddf7dd64794198f6eb34e"
+dependencies = [
+ "rquickjs-core",
+]
+
+[[package]]
+name = "rquickjs-core"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6657979a24d543e5fc66f32cef2f47ca82ce8eb55cec5f7d59a12b7b570bbf24"
+dependencies = [
+ "hashbrown 0.17.1",
+ "relative-path",
+ "rquickjs-sys",
+]
+
+[[package]]
+name = "rquickjs-sys"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cee271d0eeba64f0915b846cb7ae02e16faf3dfdffdca91731101d9d30fe3423"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

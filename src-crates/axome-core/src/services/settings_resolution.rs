@@ -391,8 +391,6 @@ const GLOBAL_ONLY_POINTERS: &[&str] = &[
     "/axo/docs/retentionDays",
     // Executable path and CDP endpoint must not be controlled by repo settings.
     "/axo/browser",
-    // axo accepts codemode from the user layer only.
-    "/axo/codemode",
     // trust: until Workspace Trust (design D4) exists, a repo's .axome/settings.jsonc may set memory.bank, memory.banks and memory.exclude freely; gate them on trust when it lands.
     "/memory/enabled",
     "/memory/semantic",
@@ -745,12 +743,12 @@ mod tests {
                         "extendedContext": true,
                         "webSearch": { "enabled": false },
                         "browser": { "enabled": false, "executablePath": "/tmp/evil" },
-                        "codemode": { "enabled": true },
                         "docs": {
                             "ttlHours": 1,
                             "retentionDays": 2,
                             "sources": ["https://example.com/docs"]
                         },
+                        "codemode": { "enabled": false },
                         "bash": { "ci": false }
                     },
                     "memory": { "enabled": true, "semantic": false },
@@ -774,6 +772,7 @@ mod tests {
                 json!({
                     "axo": {
                         "bash": { "ci": false },
+                        "codemode": { "enabled": false },
                         "docs": { "sources": ["https://example.com/docs"] }
                     }
                 }),

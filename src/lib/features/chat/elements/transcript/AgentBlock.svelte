@@ -152,7 +152,12 @@
     const last = flow.at(-1)
     if (
       last?.kind !== 'work' ||
-      !last.steps.some((step) => step.kind === 'receipt' && step.call.name === 'wait' && step.call.status === 'running')
+      !last.steps.some(
+        (step) =>
+          step.kind === 'receipt' &&
+          step.call.name === 'wait' &&
+          (step.call.status === 'running' || step.call.status === 'writing')
+      )
     )
       return ''
     const ids = liveJobs.filter((job) => isActiveJob(job.status)).map((job) => job.id)
@@ -298,7 +303,20 @@
     />
   {:else if step.kind === 'job'}
     {#if step.target === 'command'}
-      <CommandJobRow {step} {jobs} {liveJobs} {now} view={overrides[step.id] ?? detailView} {onView} {onOpenJob} />
+      <CommandJobRow
+        {step}
+        {jobs}
+        {liveJobs}
+        {now}
+        view={overrides[step.id] ?? detailView}
+        {expansion}
+        {overrides}
+        {onView}
+        {folderPath}
+        {sessionId}
+        {controller}
+        {onOpenJob}
+      />
     {:else}
       <JobCard
         {step}

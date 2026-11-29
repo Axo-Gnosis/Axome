@@ -187,6 +187,52 @@
   />
 </SettingsSection>
 
+<SettingsSection title="Codemode" description="Run multi-step tool scripts in an isolated QuickJS sandbox.">
+  <AxoToggleRow
+    {fields}
+    path={['codemode', 'enabled']}
+    label="Enable codemode"
+    description="Offer the codemode JavaScript tool to sessions and subagents."
+    checked={settings?.codemode.enabled ?? true}
+  />
+  <AxoNumberRow
+    {fields}
+    path={['codemode', 'promoteAfterMs']}
+    label="Background after (ms, 0 = off)"
+    value={settings?.codemode.promoteAfterMs ?? null}
+  />
+  <AxoNumberRow
+    {fields}
+    path={['codemode', 'cpuMs']}
+    label="CPU budget (ms)"
+    value={settings?.codemode.cpuMs ?? null}
+  />
+  <AxoNumberRow
+    {fields}
+    path={['codemode', 'memoryMb']}
+    label="Memory limit (MiB)"
+    value={settings?.codemode.memoryMb ?? null}
+  />
+  <AxoNumberRow
+    {fields}
+    path={['codemode', 'maxCalls']}
+    label="Max tool calls"
+    value={settings?.codemode.maxCalls ?? null}
+  />
+  <AxoNumberRow
+    {fields}
+    path={['codemode', 'maxInFlight']}
+    label="Max concurrent calls"
+    value={settings?.codemode.maxInFlight ?? null}
+  />
+  <AxoNumberRow
+    {fields}
+    path={['codemode', 'maxOutputTokens']}
+    label="Max inline output tokens"
+    value={settings?.codemode.maxOutputTokens ?? null}
+  />
+</SettingsSection>
+
 <SettingsSection title="Subagents">
   <AxoNumberRow
     {fields}

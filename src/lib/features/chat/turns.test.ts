@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import type { ChatEntry, ChatEntryBody, ChatLive } from '$lib/types/backend'
+import { computeCodeWindow, splitCodemodeOutput } from './elements/tool/codemodePayload'
 import { compactionTokensAfter, pendingSetup, transcriptTurns, turnDurationMs, turnEndNotice, turnSetup } from './turns'
 
 const live: ChatLive = {
@@ -505,4 +506,56 @@ test('turnEndNotice gives one line per ended turn', () => {
   assert.deepEqual(turnEndNotice(failed), { kind: 'failed', text: 'Provider refused' })
   const [done] = transcriptTurns([user, message, end], null, live)
   assert.equal(turnEndNotice(done), null)
+})
+
+test('streaming partial tool call projects as writing until complete', () => {
+  const [writingTurn] = transcriptTurns(
+    [user],
+    [{ type: 'toolCall', id: 'c1', name: 'codemode', arguments: { code: 'const a = 1;' }, partial: true }],
+    { ...live, running: true }
+  )
+  const writing = writingTurn.steps[0]
+  assert.equal(writing.kind, 'tool')
+  if (writing.kind === 'tool') assert.equal(writing.status, 'writing')
+
+  const [runningTurn] = transcriptTurns(
+    [user],
+    [{ type: 'toolCall', id: 'c1', name: 'codemode', arguments: { code: 'const a = 1;' }, partial: false }],
+    { ...live, running: true }
+  )
+  const running = runningTurn.steps[0]
+  assert.equal(running.kind, 'tool')
+  if (running.kind === 'tool') assert.equal(running.status, 'running')
+})
+
+test('codemode code windowing folds to 4 lines and centers around errorLine', () => {
+  const code = ['l1', 'l2', 'l3', 'l4', 'l5', 'l6', 'l7', 'l8'].join('\n')
+  const folded = computeCodeWindow(code, { streaming: false, expanded: false, errorLine: null })
+  assert.deepEqual(folded.lines, ['l1', 'l2', 'l3', 'l4'])
+  assert.equal(folded.startLine, 1)
+  assert.equal(folded.hiddenCount, 4)
+
+  const aroundErr = computeCodeWindow(code, { streaming: false, expanded: false, errorLine: 6 })
+  assert.deepEqual(aroundErr.lines, ['l4', 'l5', 'l6', 'l7'])
+  assert.equal(aroundErr.startLine, 4)
+  assert.equal(aroundErr.clampedErrorLine, 6)
+
+  const liveStream = computeCodeWindow(code, { streaming: true, expanded: false, errorLine: null })
+  assert.equal(liveStream.lines.length, 8)
+  assert.equal(liveStream.hiddenCount, 0)
+})
+
+test('splitCodemodeOutput keeps print output separate from trailing error block', () => {
+  assert.deepEqual(splitCodemodeOutput('(no output)', false, null), {
+    body: '',
+    errorBlock: '',
+    notice: null
+  })
+  const err = splitCodemodeOutput(
+    'hello\nworld\n\nScript failed: boom (line 3)\nCompleted before the failure: read ×2.',
+    true,
+    null
+  )
+  assert.equal(err.body, 'hello\nworld')
+  assert.equal(err.errorBlock, 'Script failed: boom (line 3)\nCompleted before the failure: read ×2.')
 })

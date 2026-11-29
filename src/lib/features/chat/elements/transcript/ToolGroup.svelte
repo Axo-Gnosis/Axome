@@ -1,8 +1,9 @@
 <script lang="ts">
   import { NetLineChange } from '$lib/components/ui/net-line-change'
   import type { ChatController } from '$lib/features/chat/controller.svelte'
-  import { firstLine } from '$lib/features/chat/format'
+  import { firstLine, formatCount } from '$lib/features/chat/format'
   import type { BlockView } from '$lib/features/chat/view'
+  import MoreButton from '../tool/MoreButton.svelte'
   import { groupVerb, toolHeader, toolIcon } from '../tool/toolHeader'
   import { toolGroupFoldId, type ToolGroupStep } from './groupSteps'
   import RailRow from './RailRow.svelte'
@@ -33,8 +34,14 @@
   const viewId = $derived(toolGroupFoldId(group))
   const name = $derived(group.calls[0].name)
   const headers = $derived(group.calls.map((call) => toolHeader(call, folderPath)))
+  const INITIAL_VISIBLE = 50
+  let showAll = $state(false)
   const failed = $derived(group.calls.filter((call) => call.status === 'error').length)
-  const running = $derived(group.calls.filter((call) => call.status === 'running').length)
+  const running = $derived(group.calls.filter((call) => call.status === 'running' || call.status === 'writing').length)
+  const visibleCalls = $derived(
+    showAll || group.calls.length <= INITIAL_VISIBLE ? group.calls : group.calls.slice(0, INITIAL_VISIBLE)
+  )
+  const hiddenCount = $derived(group.calls.length - visibleCalls.length)
   const targets = $derived(
     headers
       .map((header) => header.pathLabel || header.summary || firstLine(header.command))
@@ -77,7 +84,7 @@
   {aside}
 >
   <div class="ml-1 flex min-w-0 flex-col border-l border-edge pl-3.5">
-    {#each group.calls as call (call.id)}
+    {#each visibleCalls as call (call.id)}
       <ToolBlock
         {call}
         {expansion}
@@ -91,5 +98,10 @@
         {onOpenJob}
       />
     {/each}
+    {#if hiddenCount > 0}
+      <div class="py-1">
+        <MoreButton label={`show remaining ${formatCount(hiddenCount, 'call')}`} onExpand={() => (showAll = true)} />
+      </div>
+    {/if}
   </div>
 </RailRow>

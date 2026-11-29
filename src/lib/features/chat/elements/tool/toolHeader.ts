@@ -1,5 +1,6 @@
 import {
   BookOpen01Icon,
+  BracesIcon,
   BrainIcon,
   FileCodeIcon,
   FileDiffIcon,
@@ -24,6 +25,7 @@ import { parseMemorySearch } from './memoryOutput'
 import { parseNoteComment } from './noteOutput'
 import { parseAskBlocks } from '../ask/askDocument'
 import { formatCommandExit, parseBashDetails } from './bashOutput'
+import { codeLineCount, firstNonBlankLine, parseCodemodeData } from './codemodePayload'
 import { readArgPath, readOutput, readPath, readSelector, renderRanges } from './readOutput'
 import { blockedToolResult, displayFilePath, fileRecords, record, type ToolFileRecord } from './payload'
 import { grepMode, searchOutput } from './searchOutput'
@@ -53,6 +55,7 @@ export type ToolHeader = {
 
 const tools: Record<string, { verbs: [done: string, running: string]; icon: IconData; noun?: string }> = {
   bash: { verbs: ['Ran', 'Running'], icon: TerminalIcon, noun: 'command' },
+  codemode: { verbs: ['Ran', 'Running'], icon: BracesIcon, noun: 'script' },
   read: { verbs: ['Read', 'Reading'], icon: FileCodeIcon, noun: 'file' },
   edit: { verbs: ['Edited', 'Editing'], icon: FileDiffIcon, noun: 'file' },
   write: { verbs: ['Wrote', 'Writing'], icon: FilePlusCornerIcon, noun: 'file' },
@@ -166,7 +169,8 @@ export function toolHeader(
     firstOutput.text === 'Operation aborted'
   let line = single?.change?.diff?.firstChangedLine
   let durationMs = call.result?.durationMs ?? null
-  let tone: StatusTone = failed ? 'danger' : call.status === 'running' ? 'working' : 'success'
+  const active = call.status === 'running' || call.status === 'writing'
+  let tone: StatusTone = failed ? 'danger' : active ? 'working' : 'success'
   let status: ToolHeader['status'] = failed ? { label: 'Failed', tone: 'danger' } : null
   switch (call.name) {
     case 'bash': {
@@ -182,6 +186,35 @@ export function toolHeader(
       } else if (failed) {
         tone = 'danger'
         status = { label: 'Aborted', tone: 'danger' }
+      }
+      break
+    }
+    case 'codemode': {
+      const data = parseCodemodeData(call)
+      summary = firstNonBlankLine(data.code)
+      durationMs = data.durationMs ?? durationMs
+      if (call.status === 'writing') {
+        verbOverride = 'Writing'
+        const n = codeLineCount(data.code)
+        if (n > 0) detail = formatCount(n, 'line')
+      } else if (call.status === 'done') {
+        if (data.calls > 0) detail = formatCount(data.calls, 'call')
+      } else if (call.status === 'error') {
+        if (data.toolCounts.length > 0) {
+          detail = data.toolCounts.map(([tool, n]) => `${tool} ${n}`).join(' · ')
+        } else if (data.calls > 0) {
+          detail = formatCount(data.calls, 'call')
+        }
+        if (data.exit !== null) {
+          const exitInfo = formatCommandExit(data.exit)
+          if (exitInfo.failed) {
+            tone = 'danger'
+            status = { label: exitInfo.label, tone: 'danger' }
+          }
+        } else {
+          tone = 'danger'
+          status = { label: 'Failed', tone: 'danger' }
+        }
       }
       break
     }
@@ -282,7 +315,7 @@ export function toolHeader(
       if (!multi) summary = JSON.stringify(call.arguments) ?? ''
   }
   const name = call.name || 'tool'
-  const verb = verbOverride ?? tools[name]?.verbs?.[call.status === 'running' ? 1 : 0]
+  const verb = verbOverride ?? tools[name]?.verbs?.[active ? 1 : 0]
   if (multi) summary = [`${records.length} files`, summary].filter(Boolean).join(' · ')
   if (marker && (!verb || (!summary && path === null && !command))) {
     summary = summary ? `${name} · ${summary}` : name

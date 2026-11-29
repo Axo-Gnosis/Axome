@@ -28,7 +28,7 @@
 
   const output = $derived(bashOutput(call, view === 'preview' ? 12 : null))
   const hasContent = $derived(output.parts.some((part) => part.type === 'image' || part.text.length > 0))
-  const running = $derived(call.status === 'running')
+  const running = $derived(call.status === 'running' || call.status === 'writing')
 </script>
 
 <TerminalOutput output={call.output}>

@@ -220,6 +220,7 @@ pub(super) fn block(value: &AssistantBlock) -> ChatBlock {
             id: call.id.clone(),
             name: call.name.clone(),
             arguments: serde_json::Value::Object(call.arguments.clone()),
+            partial: false,
         },
     }
 }
@@ -401,6 +402,14 @@ impl<'a> TranscriptIndex<'a> {
             unreachable!()
         };
         match &self.entries[*index.starts.get(job_id)?].entry {
+            Entry::JobStart {
+                command, script, ..
+            } if *script => Some(ChatDeliverable::Script {
+                job_id: job_id.to_owned(),
+                label: command.clone(),
+                exit: exit.as_ref().map(command_exit),
+                is_error: *is_error,
+            }),
             Entry::JobStart { command, .. } => Some(ChatDeliverable::Command {
                 job_id: job_id.to_owned(),
                 command: command.clone(),
@@ -1125,8 +1134,6 @@ pub(super) fn job(info: &axo::JobInfo, closed_session: bool) -> ChatJob {
             ended_at: *ended_at,
             exit: exit.as_ref().map(command_exit),
         },
-        // ponytail: Axome builds without codemode, so script rows only come from sessions
-        // another host wrote; shown as commands until Axome adopts codemode with its own kind.
         axo::JobKind::Script {
             label,
             artifact,
@@ -1134,8 +1141,8 @@ pub(super) fn job(info: &axo::JobInfo, closed_session: bool) -> ChatJob {
             ended_at,
             exit,
             ..
-        } => ChatJobKind::Command {
-            command: label.clone(),
+        } => ChatJobKind::Script {
+            label: label.clone(),
             artifact: *artifact,
             promotion: promotion(cause),
             ended_at: *ended_at,
@@ -1174,6 +1181,40 @@ pub(super) fn job(info: &axo::JobInfo, closed_session: bool) -> ChatJob {
             .count() as u32,
         kind,
     }
+}
+
+pub(super) fn nested_calls(
+    entries: &[SeqEntry],
+    path: &[usize],
+    root_call_id: &str,
+) -> Vec<ChatNestedToolCall> {
+    path.iter()
+        .filter_map(|&index| match &entries[index].entry {
+            Entry::NestedToolCall {
+                base,
+                root_call_id: root,
+                call_id,
+                name,
+                arguments,
+                result,
+                is_error,
+                duration_ms,
+                details,
+                ..
+            } if root == root_call_id => Some(ChatNestedToolCall {
+                id: base.id.to_string(),
+                call_id: call_id.clone(),
+                name: name.clone(),
+                arguments: serde_json::Value::Object(arguments.clone()),
+                text: result.clone(),
+                is_error: *is_error,
+                duration_ms: *duration_ms,
+                details: details.clone(),
+                timestamp: base.timestamp.clone(),
+            }),
+            _ => None,
+        })
+        .collect()
 }
 
 pub(super) fn tool_origins(tools: &[axo::SessionToolInfo]) -> BTreeMap<String, String> {

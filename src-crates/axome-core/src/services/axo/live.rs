@@ -22,6 +22,85 @@ use super::{axo_error, convert, AxoService};
 use crate::{errors::ApiError, events::EventSink};
 
 pub(super) const MAX_JOB_SCROLLBACK_BYTES: u64 = 128 * 1024;
+const MAX_STRIP_CELLS: usize = 120;
+const TOOL_ARG_DELTA_THROTTLE: std::time::Duration = std::time::Duration::from_millis(50);
+const NESTED_LIVE_THROTTLE: std::time::Duration = std::time::Duration::from_millis(50);
+
+#[derive(Default)]
+struct NestedTracker {
+    total: u32,
+    running: u32,
+    failed: u32,
+    peak_in_flight: u32,
+    tool_counts: Vec<(String, u32)>,
+    cells: Vec<ChatNestedCellState>,
+    cell_index: HashMap<String, usize>,
+}
+
+impl NestedTracker {
+    fn bump_tool(&mut self, name: &str) {
+        if let Some((_, count)) = self.tool_counts.iter_mut().find(|(n, _)| n == name) {
+            *count += 1;
+        } else {
+            self.tool_counts.push((name.to_owned(), 1));
+        }
+    }
+
+    fn record_completed(&mut self, name: &str, is_error: bool) {
+        self.total += 1;
+        if is_error {
+            self.failed += 1;
+        }
+        self.bump_tool(name);
+        if self.cells.len() < MAX_STRIP_CELLS {
+            self.cells.push(if is_error {
+                ChatNestedCellState::Error
+            } else {
+                ChatNestedCellState::Done
+            });
+        }
+    }
+
+    fn start(&mut self, call_id: &str, name: &str) {
+        self.total += 1;
+        self.running += 1;
+        self.peak_in_flight = self.peak_in_flight.max(self.running);
+        self.bump_tool(name);
+        if self.cells.len() < MAX_STRIP_CELLS {
+            let idx = self.cells.len();
+            self.cells.push(ChatNestedCellState::Running);
+            self.cell_index.insert(call_id.to_owned(), idx);
+        }
+    }
+
+    fn finish(&mut self, call_id: &str, is_error: bool) {
+        self.running = self.running.saturating_sub(1);
+        if is_error {
+            self.failed += 1;
+        }
+        if let Some(&idx) = self.cell_index.get(call_id) {
+            if let Some(cell) = self.cells.get_mut(idx) {
+                *cell = if is_error {
+                    ChatNestedCellState::Error
+                } else {
+                    ChatNestedCellState::Done
+                };
+            }
+        }
+    }
+
+    fn to_progress(&self, root_call_id: &str) -> ChatNestedProgress {
+        ChatNestedProgress {
+            root_call_id: root_call_id.to_owned(),
+            total: self.total,
+            running: self.running,
+            failed: self.failed,
+            peak_in_flight: self.peak_in_flight,
+            tool_counts: self.tool_counts.clone(),
+            cells: self.cells.clone(),
+        }
+    }
+}
 
 pub(super) fn same_sink(a: &EventSink<ChatEvent>, b: &EventSink<ChatEvent>) -> bool {
     std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b))
@@ -141,6 +220,10 @@ struct RelayState {
     entries: Vec<SeqEntry>,
     path: Vec<usize>,
     streaming: Option<Vec<ChatBlock>>,
+    tool_arg_buffers: HashMap<usize, (String, String, String, Option<std::time::Instant>)>,
+    nested_runs: BTreeMap<String, NestedTracker>,
+    last_nested_broadcast: Option<tokio::time::Instant>,
+    nested_dirty: bool,
     live: ChatLive,
     commands: Vec<ChatCommand>,
     tool_origins: BTreeMap<String, String>,
@@ -219,10 +302,47 @@ impl RelayState {
             has_children.then_some(&snapshot.tree_usage),
         );
         let queue = convert::queued(&snapshot.queued);
-        let jobs = snapshot
+        let jobs: Vec<ChatJob> = snapshot
             .jobs
             .iter()
             .map(|job| convert::job(job, false))
+            .collect();
+        let active_roots: HashSet<&str> = snapshot
+            .pending_tool_calls
+            .iter()
+            .map(|c| c.id.as_str())
+            .chain(jobs.iter().filter_map(|j| {
+                (j.status.is_active() && matches!(j.kind, ChatJobKind::Script { .. }))
+                    .then_some(j.call_id.as_deref())
+                    .flatten()
+            }))
+            .collect();
+        let mut nested_runs: BTreeMap<String, NestedTracker> = BTreeMap::new();
+        for &idx in &path {
+            if let Entry::NestedToolCall {
+                root_call_id,
+                name,
+                is_error,
+                ..
+            } = &entries[idx].entry
+            {
+                if active_roots.contains(root_call_id.as_str()) {
+                    nested_runs
+                        .entry(root_call_id.clone())
+                        .or_default()
+                        .record_completed(name, *is_error);
+                }
+            }
+        }
+        for pending in &snapshot.pending_nested_calls {
+            nested_runs
+                .entry(pending.parent_call_id.clone())
+                .or_default()
+                .start(&pending.call.id, &pending.call.name);
+        }
+        let nested_calls = nested_runs
+            .iter()
+            .map(|(root, tracker)| tracker.to_progress(root))
             .collect();
         let modes = session.modes();
         let live = ChatLive {
@@ -246,6 +366,7 @@ impl RelayState {
                     details: None,
                 })
                 .collect(),
+            nested_calls,
             queue,
             questions: snapshot
                 .pending_questions
@@ -279,6 +400,10 @@ impl RelayState {
                 .streaming
                 .as_ref()
                 .map(|m| m.content.iter().map(convert::block).collect()),
+            tool_arg_buffers: HashMap::new(),
+            nested_runs,
+            last_nested_broadcast: None,
+            nested_dirty: false,
             live,
             commands,
             tool_origins,
@@ -463,7 +588,7 @@ impl RelayState {
         let mut active_children = 0;
         for job in self.live.jobs.iter().filter(|job| job.status.is_active()) {
             match job.kind {
-                ChatJobKind::Command { .. } => active_commands += 1,
+                ChatJobKind::Command { .. } | ChatJobKind::Script { .. } => active_commands += 1,
                 ChatJobKind::Child { .. } => active_children += 1,
             }
         }
@@ -496,7 +621,33 @@ impl RelayState {
         self.broadcast(ChatEvent::Snapshot { state });
     }
 
+    fn sync_nested_calls(&mut self) {
+        self.live.nested_calls = self
+            .nested_runs
+            .iter()
+            .map(|(root, tracker)| tracker.to_progress(root))
+            .collect();
+    }
+
+    fn prune_nested_runs(&mut self) -> bool {
+        let before = self.nested_runs.len();
+        self.nested_runs.retain(|root, _| {
+            self.live.tools.iter().any(|run| run.call_id == *root)
+                || self.live.jobs.iter().any(|job| {
+                    job.status.is_active() && job.call_id.as_deref() == Some(root.as_str())
+                })
+        });
+        if self.nested_runs.len() != before {
+            self.sync_nested_calls();
+            true
+        } else {
+            false
+        }
+    }
+
     fn broadcast_live(&mut self) {
+        self.nested_dirty = false;
+        self.last_nested_broadcast = Some(tokio::time::Instant::now());
         self.broadcast(ChatEvent::Live {
             live: Box::new(self.live.clone()),
         });
@@ -515,6 +666,7 @@ impl RelayState {
         match event {
             AssistantEvent::Start { .. } => {
                 self.streaming = Some(Vec::new());
+                self.tool_arg_buffers.clear();
                 let retry = self.live.retry.take().is_some();
                 self.broadcast(ChatEvent::Delta {
                     delta: ChatDelta::Start,
@@ -582,12 +734,17 @@ impl RelayState {
                 id,
                 name,
             } => {
+                self.tool_arg_buffers.insert(
+                    *content_index,
+                    (id.clone(), name.clone(), String::new(), None),
+                );
                 self.set_block(
                     *content_index,
                     ChatBlock::ToolCall {
                         id: id.clone(),
                         name: name.clone(),
                         arguments: serde_json::Value::Null,
+                        partial: true,
                     },
                 );
                 self.broadcast(ChatEvent::Delta {
@@ -596,13 +753,54 @@ impl RelayState {
                         id: id.clone(),
                         name: name.clone(),
                         arguments: None,
+                        partial: true,
                     },
                 });
+            }
+            AssistantEvent::ToolCallDelta {
+                content_index,
+                delta,
+            } => {
+                let emit = if let Some((id, name, raw_json, last_emit)) =
+                    self.tool_arg_buffers.get_mut(content_index)
+                {
+                    raw_json.push_str(delta);
+                    if last_emit.is_none_or(|t| t.elapsed() >= TOOL_ARG_DELTA_THROTTLE) {
+                        *last_emit = Some(std::time::Instant::now());
+                        let parsed = serde_json::Value::Object(axo_ai::parse_streaming(raw_json));
+                        Some((id.clone(), name.clone(), parsed))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some((id, name, arguments)) = emit {
+                    self.set_block(
+                        *content_index,
+                        ChatBlock::ToolCall {
+                            id: id.clone(),
+                            name: name.clone(),
+                            arguments: arguments.clone(),
+                            partial: true,
+                        },
+                    );
+                    self.broadcast(ChatEvent::Delta {
+                        delta: ChatDelta::ToolCall {
+                            index: *content_index,
+                            id,
+                            name,
+                            arguments: Some(arguments),
+                            partial: true,
+                        },
+                    });
+                }
             }
             AssistantEvent::ToolCallEnd {
                 content_index,
                 block: block @ AssistantBlock::ToolCall(call),
             } => {
+                self.tool_arg_buffers.remove(content_index);
                 self.set_block(*content_index, convert::block(block));
                 self.broadcast(ChatEvent::Delta {
                     delta: ChatDelta::ToolCall {
@@ -610,12 +808,12 @@ impl RelayState {
                         id: call.id.clone(),
                         name: call.name.clone(),
                         arguments: Some(serde_json::Value::Object(call.arguments.clone())),
+                        partial: false,
                     },
                 });
             }
             AssistantEvent::TextEnd { .. }
             | AssistantEvent::ThinkingEnd { .. }
-            | AssistantEvent::ToolCallDelta { .. }
             | AssistantEvent::ToolCallEnd {
                 block: AssistantBlock::Text { .. } | AssistantBlock::Thinking { .. },
                 ..
@@ -625,7 +823,7 @@ impl RelayState {
         }
     }
 
-    // Returns refresh/unload flags; registry work must happen after releasing this lock.
+    // Returns (refresh, unload, deferred_nested); registry work must happen after releasing this lock.
     fn apply(
         &mut self,
         event: &SessionEvent,
@@ -633,10 +831,11 @@ impl RelayState {
         session: &axo::Session,
         models: &axo_ai::Models,
         queue: Option<Vec<ChatQueued>>,
-    ) -> (bool, bool) {
+    ) -> (bool, bool, bool) {
         let mut refresh = false;
         let mut unload = false;
         let mut changed = false;
+        let mut nested_changed = false;
         if let Some(queue) = queue {
             changed = self.live.queue != queue;
             self.live.queue = queue;
@@ -674,12 +873,15 @@ impl RelayState {
                     Entry::Message { message, .. } => match message {
                         AgentMessage::Llm(Message::Assistant(_)) => {
                             self.streaming = None;
+                            self.tool_arg_buffers.clear();
                             self.refresh_stats(self.live.stats.context_window);
                         }
-                        AgentMessage::Llm(Message::ToolResult(result)) => self
-                            .live
-                            .tools
-                            .retain(|run| run.call_id != result.tool_call_id),
+                        AgentMessage::Llm(Message::ToolResult(result)) => {
+                            self.live
+                                .tools
+                                .retain(|run| run.call_id != result.tool_call_id);
+                            self.prune_nested_runs();
+                        }
                         AgentMessage::Custom(custom) if custom.custom_type == "tool_catalog" => {
                             self.refresh_catalog(session, None);
                         }
@@ -695,7 +897,9 @@ impl RelayState {
                     }
                     Entry::RunEnd { .. } => {
                         self.live.tools.clear();
+                        self.prune_nested_runs();
                         self.streaming = None;
+                        self.tool_arg_buffers.clear();
                         refresh = true;
                     }
                     Entry::SessionInfo { .. } => {
@@ -759,21 +963,6 @@ impl RelayState {
                     unload = true;
                 }
             }
-            // Nested calls (made by another tool, e.g. a script) are not top-level tool rows.
-            SessionEvent::Agent(
-                AgentEvent::ToolExecutionStart {
-                    parent_call_id: Some(_),
-                    ..
-                }
-                | AgentEvent::ToolExecutionUpdate {
-                    parent_call_id: Some(_),
-                    ..
-                }
-                | AgentEvent::ToolExecutionEnd {
-                    parent_call_id: Some(_),
-                    ..
-                },
-            ) => {}
             SessionEvent::Agent(AgentEvent::ToolExecutionStart {
                 call_id,
                 name,
@@ -790,6 +979,19 @@ impl RelayState {
                     });
                     changed = true;
                 }
+            }
+            SessionEvent::Agent(AgentEvent::ToolExecutionStart {
+                call_id,
+                name,
+                parent_call_id: Some(root),
+                ..
+            }) => {
+                self.nested_runs
+                    .entry(root.clone())
+                    .or_default()
+                    .start(call_id, name);
+                self.sync_nested_calls();
+                nested_changed = true;
             }
             SessionEvent::Agent(AgentEvent::ToolExecutionUpdate {
                 call_id,
@@ -814,10 +1016,31 @@ impl RelayState {
                     },
                 });
             }
-            SessionEvent::Agent(AgentEvent::ToolExecutionEnd { call_id, .. }) => {
+            SessionEvent::Agent(AgentEvent::ToolExecutionUpdate {
+                parent_call_id: Some(_),
+                ..
+            }) => {}
+            SessionEvent::Agent(AgentEvent::ToolExecutionEnd {
+                call_id,
+                result,
+                parent_call_id: Some(root),
+                ..
+            }) => {
+                if let Some(tracker) = self.nested_runs.get_mut(root) {
+                    tracker.finish(call_id, result.is_error);
+                    self.sync_nested_calls();
+                    nested_changed = true;
+                }
+            }
+            SessionEvent::Agent(AgentEvent::ToolExecutionEnd {
+                call_id,
+                parent_call_id: None,
+                ..
+            }) => {
                 let before = self.live.tools.len();
                 self.live.tools.retain(|run| run.call_id != *call_id);
                 changed = before != self.live.tools.len();
+                changed |= self.prune_nested_runs();
             }
             SessionEvent::Agent(AgentEvent::MessageUpdate { event }) => self.streaming_event(event),
             SessionEvent::QuestionPending { call_id, blocks } => {
@@ -885,10 +1108,12 @@ impl RelayState {
                 if !active {
                     unload = true;
                 }
+                self.prune_nested_runs();
                 changed = true;
             }
             SessionEvent::JobGone { id } => {
                 self.live.jobs.retain(|j| j.id != *id);
+                self.prune_nested_runs();
                 changed = true;
                 unload = true;
             }
@@ -967,10 +1192,21 @@ impl RelayState {
                 | AgentEvent::MessageEnd { .. },
             ) => {}
         }
+        let mut deferred_nested = false;
         if changed {
             self.broadcast_live();
+        } else if nested_changed {
+            if self
+                .last_nested_broadcast
+                .is_none_or(|t| t.elapsed() >= NESTED_LIVE_THROTTLE)
+            {
+                self.broadcast_live();
+            } else {
+                self.nested_dirty = true;
+                deferred_nested = true;
+            }
         }
-        (refresh, unload)
+        (refresh, unload, deferred_nested)
     }
 }
 
@@ -1019,8 +1255,28 @@ impl LiveSession {
         let session = live.session.clone();
         let relay = live.tasks.spawn(async move {
             let mut events = attach.events;
+            let mut nested_flush: Option<tokio::time::Instant> = None;
             loop {
-                match events.recv().await {
+                let recv = tokio::select! {
+                    biased;
+                    () = async {
+                        match nested_flush {
+                            Some(deadline) => tokio::time::sleep_until(deadline).await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        nested_flush = None;
+                        if let Some(live) = weak.upgrade() {
+                            let mut state = live.state.lock();
+                            if state.nested_dirty {
+                                state.broadcast_live();
+                            }
+                        }
+                        continue;
+                    }
+                    event = events.recv() => event,
+                };
+                match recv {
                     Ok(event) => {
                         let Some(live) = weak.upgrade() else {
                             break;
@@ -1059,13 +1315,20 @@ impl LiveSession {
                             SessionEvent::Entry(seq) => live.landed(std::iter::once(seq)),
                             _ => None,
                         };
-                        let (refresh, unload, summary_changed) = {
+                        let (refresh, unload, summary_changed, deferred_nested) = {
                             let mut state = live.state.lock();
-                            let (refresh, unload) =
+                            let (refresh, unload, deferred_nested) =
                                 state.apply(event, &live.id, &live.session, &live.models, queue);
                             let summary_changed = state.take_summary_change(&live.id);
-                            (refresh, unload, summary_changed)
+                            (refresh, unload, summary_changed, deferred_nested)
                         };
+                        if deferred_nested {
+                            nested_flush.get_or_insert_with(|| {
+                                tokio::time::Instant::now() + NESTED_LIVE_THROTTLE
+                            });
+                        } else if nested_flush.is_some() && !live.state.lock().nested_dirty {
+                            nested_flush = None;
+                        }
                         if let Some(anchor) = compaction {
                             if let Some(service) = service.upgrade() {
                                 service.memory_capture(
@@ -1276,9 +1539,18 @@ impl LiveSession {
             .jobs
             .iter()
             .find_map(|job| match &job.kind {
-                ChatJobKind::Command { artifact, .. } if job.id == job_id => Some(*artifact),
+                ChatJobKind::Command { artifact, .. } | ChatJobKind::Script { artifact, .. }
+                    if job.id == job_id =>
+                {
+                    Some(*artifact)
+                }
                 _ => None,
             })
+    }
+
+    pub(super) fn nested_calls(&self, root_call_id: &str) -> Vec<ChatNestedToolCall> {
+        let state = self.state.lock();
+        convert::nested_calls(&state.entries, &state.path, root_call_id)
     }
 
     pub(super) fn unwatch_job(&self, attach_id: &str) {

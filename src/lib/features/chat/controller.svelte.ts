@@ -258,7 +258,8 @@ export class ChatController {
               type: 'toolCall',
               id: delta.id,
               name: delta.name,
-              arguments: delta.arguments
+              arguments: delta.arguments,
+              partial: delta.partial ?? false
             }
             if (delta.index === blocks.length) blocks.push(block)
             else blocks[delta.index] = block

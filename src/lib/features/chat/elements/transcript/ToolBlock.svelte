@@ -16,6 +16,9 @@
   import BashCommand from '../tool/BashCommand.svelte'
   import BashOutput from '../tool/BashOutput.svelte'
   import BrowserOutput from '../tool/BrowserOutput.svelte'
+  import CodemodeCalls from '../tool/CodemodeCalls.svelte'
+  import CodemodeCode from '../tool/CodemodeCode.svelte'
+  import CodemodeOutput from '../tool/CodemodeOutput.svelte'
   import DocsSearchOutput from '../tool/DocsSearchOutput.svelte'
   import MemorySearchOutput from '../tool/MemorySearchOutput.svelte'
   import ReadOutput from '../tool/ReadOutput.svelte'
@@ -30,6 +33,7 @@
   import { parseNoteComment } from '../tool/noteOutput'
   import { toolHeader } from '../tool/toolHeader'
   import { parseBrowserOutput } from '../tool/browserOutput'
+  import { parseCodemodeData } from '../tool/codemodePayload'
   import { fileRecords } from '../tool/payload'
   import { parseSearchDocs, parseWebFetch, parseWebSearch } from '../tool/webOutput'
   import RailRow from './RailRow.svelte'
@@ -75,11 +79,23 @@
       : null
   )
   const failed = $derived(call.status === 'error')
-  // Bulk expansion opens calls; only their More control reveals unabridged output.
-  const view = $derived(overrides[call.id] ?? (expansion === 'collapsed' ? 'collapsed' : 'preview'))
+  const liveCodemode = $derived(call.name === 'codemode' && (call.status === 'writing' || call.status === 'running'))
+  // Bulk expansion opens calls; foreground codemode auto-opens while live unless manually toggled.
+  const view = $derived(
+    overrides[call.id] ?? (liveCodemode ? 'preview' : expansion === 'collapsed' ? 'collapsed' : 'preview')
+  )
+  const liveNested = $derived(
+    call.name === 'codemode'
+      ? (controller.state?.live.nestedCalls?.find((entry) => entry.rootCallId === call.callId) ?? null)
+      : null
+  )
+  const codemode = $derived(call.name === 'codemode' ? parseCodemodeData(call, liveNested) : null)
+  const codeExpanded = $derived(view === 'full' || overrides[`${call.id}:code`] === 'full')
+  const outExpanded = $derived(view === 'full' || overrides[`${call.id}:out`] === 'full')
   const showFields = $derived(
     ![
       'bash',
+      'codemode',
       'read',
       'edit',
       'write',
@@ -106,7 +122,9 @@
   })
   const toggle = () => onView(call.id, view === 'collapsed' ? 'preview' : 'collapsed')
   const expand = () => onView(call.id, 'full')
-  const canBackground = $derived(call.name === 'bash' && call.status === 'running' && !controller.readOnly)
+  const canBackground = $derived(
+    (call.name === 'bash' || call.name === 'codemode') && call.status === 'running' && !controller.readOnly
+  )
   let backgrounding = $state(false)
   async function sendToBackground() {
     if (backgrounding) return
@@ -195,7 +213,7 @@
 {#if asking}
   <AskDocument pending={asking} {controller} {folderPath} {sessionId} {now} />
   {@render fileOutput()}
-{:else if !header.blocked && call.name === 'ask' && call.status !== 'running'}
+{:else if !header.blocked && call.name === 'ask' && call.status !== 'running' && call.status !== 'writing'}
   <AskSummary {call} {folderPath} {sessionId} />
   {@render fileOutput()}
 {:else}
@@ -218,6 +236,39 @@
     {:else if call.name === 'bash'}
       <div class="px-3 py-2"><BashCommand command={header.command ?? ''} /></div>
       <BashOutput {call} {view} failed={header.tone === 'danger'} onExpand={expand} {folderPath} {sessionId} />
+    {:else if call.name === 'codemode' && codemode}
+      <CodemodeCode
+        code={codemode.code}
+        streaming={call.status === 'writing'}
+        errorLine={codemode.errorLine}
+        expanded={codeExpanded}
+        onExpand={() => onView(`${call.id}:code`, 'full')}
+        onCollapse={() => onView(`${call.id}:code`, 'preview')}
+      />
+      <CodemodeCalls
+        {folderPath}
+        {sessionId}
+        rootCallId={call.callId}
+        {controller}
+        status={call.status}
+        calls={codemode.calls}
+        failedCalls={codemode.failedCalls}
+        peakInFlight={codemode.peakInFlight}
+        toolCounts={codemode.toolCounts}
+        liveProgress={liveNested}
+        {expansion}
+        {overrides}
+        {onView}
+        {now}
+        {onOpenJob}
+      />
+      <CodemodeOutput
+        {call}
+        {folderPath}
+        {sessionId}
+        expanded={outExpanded}
+        onExpand={() => onView(`${call.id}:out`, 'full')}
+      />
     {:else if call.name === 'grep' || call.name === 'find'}
       <SearchOutput
         {call}
@@ -228,7 +279,12 @@
     {:else if memory}
       <MemorySearchOutput data={memory} {view} onExpand={expand} {folderPath} {sessionId} />
     {:else if webSearch}
-      <WebSearchOutput data={webSearch} running={call.status === 'running'} {view} onExpand={expand} />
+      <WebSearchOutput
+        data={webSearch}
+        running={call.status === 'running' || call.status === 'writing'}
+        {view}
+        onExpand={expand}
+      />
     {:else if webFetch}
       <WebFetchOutput data={webFetch} output={call.output} {view} {folderPath} {sessionId} onExpand={expand} />
     {:else if browser}

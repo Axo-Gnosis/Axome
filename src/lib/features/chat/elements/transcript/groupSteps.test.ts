@@ -409,3 +409,46 @@ test('the reply starts after the last step with calls, and a finished turn alway
 test('step titles drop Markdown markers', () => {
   assert.equal(narrationTitle('## Now the **table** in `spec.ts`:\n\nmore'), 'Now the table in spec.ts:')
 })
+
+test('promoted codemode script folds into a command JobStep even with pre-promotion files', () => {
+  const promoted = done(
+    'cm1',
+    'codemode',
+    { code: 'const x = 1;\nawait tools.edit({});' },
+    {
+      job: 'bg_1',
+      fullOutput: 'artifact://1',
+      files: [
+        {
+          ledger: { path: '/repo/a.ts', sha256: 'abc', access: 'modify' },
+          change: null
+        }
+      ]
+    }
+  )
+  const wake: Step = {
+    id: 'w1',
+    entryId: 'w1',
+    ...times,
+    kind: 'notice',
+    notice: {
+      kind: 'jobWake',
+      jobs: ['bg_1'],
+      deliverables: [{ kind: 'script', jobId: 'bg_1', label: 'const x = 1;', exit: null, isError: false }]
+    }
+  }
+  const [segment] = segmentSteps(groupSteps([promoted, wake]), none)
+  assert.equal(segment.kind, 'work')
+  if (segment.kind !== 'work') throw new Error('Expected work segment')
+  assert.equal(segment.steps.length, 1)
+  const jobStep = segment.steps[0]
+  assert.equal(jobStep.kind, 'job')
+  if (jobStep.kind === 'job') {
+    assert.equal(jobStep.job, 'bg_1')
+    assert.equal(jobStep.target, 'command')
+    assert.deepEqual(
+      jobStep.events.map((e) => e.kind),
+      ['spawn', 'deliverable']
+    )
+  }
+})

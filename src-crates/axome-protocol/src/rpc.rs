@@ -772,6 +772,12 @@ macro_rules! axome_rpc_ops {
             #[route(folder_path)]
             ChatTurnDiffFile => chat_turn_diff_file(folder_path: String, session_id: String, before_sha: Option<String>, after_sha: String) -> $crate::git::DiffFileContent;
             #[route(folder_path)]
+            ChatNestedCalls => chat_nested_calls(
+                folder_path: String,
+                session_id: String,
+                root_call_id: String,
+            ) -> Vec<$crate::chat::ChatNestedToolCall>;
+            #[route(folder_path)]
             ShellStart => shell_start(
                 run_id: String,
                 folder_path: String,

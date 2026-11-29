@@ -146,6 +146,9 @@ pub enum ChatBlock {
         id: String,
         name: String,
         arguments: serde_json::Value,
+        /// `true` while the model is still streaming arguments for this call.
+        #[serde(default)]
+        partial: bool,
     },
 }
 
@@ -229,6 +232,12 @@ pub enum ChatDeliverable {
     Command {
         job_id: String,
         command: String,
+        exit: Option<ChatCommandExit>,
+        is_error: bool,
+    },
+    Script {
+        job_id: String,
+        label: String,
         exit: Option<ChatCommandExit>,
         is_error: bool,
     },
@@ -552,6 +561,13 @@ pub enum ChatJobKind {
         ended_at: Option<i64>,
         exit: Option<ChatCommandExit>,
     },
+    Script {
+        label: String,
+        artifact: u64,
+        promotion: Option<ChatPromotion>,
+        ended_at: Option<i64>,
+        exit: Option<ChatCommandExit>,
+    },
     Child {
         session_id: String,
         agent: Option<String>,
@@ -635,6 +651,42 @@ pub struct ChatSummariesChangedEvent {
     pub summaries: Vec<ChatLiveSummary>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ChatNestedCellState {
+    Running,
+    Done,
+    Error,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatNestedProgress {
+    pub root_call_id: String,
+    pub total: u32,
+    pub running: u32,
+    pub failed: u32,
+    pub peak_in_flight: u32,
+    /// Per-tool call counts in first-seen order: `(name, count)`.
+    pub tool_counts: Vec<(String, u32)>,
+    /// Up to 120 individual call states in start order for the 2-row live strip.
+    pub cells: Vec<ChatNestedCellState>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatNestedToolCall {
+    pub id: String,
+    pub call_id: String,
+    pub name: String,
+    pub arguments: serde_json::Value,
+    pub text: String,
+    pub is_error: bool,
+    pub duration_ms: Option<u64>,
+    pub details: Option<serde_json::Value>,
+    pub timestamp: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatLive {
@@ -647,6 +699,8 @@ pub struct ChatLive {
     pub service_tier: ChatServiceTier,
     pub effective_service_tier: ChatServiceTier,
     pub tools: Vec<ChatToolRun>,
+    #[serde(default)]
+    pub nested_calls: Vec<ChatNestedProgress>,
     pub queue: Vec<ChatQueued>,
     pub questions: Vec<ChatQuestions>,
     pub retry: Option<ChatRetry>,
@@ -877,12 +931,14 @@ pub enum ChatDelta {
     Text { index: usize, text: String },
     /// Appends to block `index` (creating a thinking block when `index == blocks.len()`).
     Thinking { index: usize, text: String },
-    /// Sets tool-call block `index`; `arguments` is `None` until the call is complete.
+    /// Sets tool-call block `index`; `partial` is `true` until `ToolCallEnd`.
     ToolCall {
         index: usize,
         id: String,
         name: String,
         arguments: Option<serde_json::Value>,
+        #[serde(default)]
+        partial: bool,
     },
     /// Replaces running tool `call_id`'s output.
     ToolOutput {

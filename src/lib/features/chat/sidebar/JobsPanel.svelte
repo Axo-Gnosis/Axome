@@ -9,12 +9,14 @@
   import { formatDuration } from '$lib/features/chat/format'
   import { jobTone, pickJob } from '$lib/features/chat/jobs'
   import { openLink } from '$lib/features/workbench/links/openLink'
+  import { BracesIcon } from '@hugeicons/core-free-icons'
+  import Icon from '$lib/icons/Icon.svelte'
   import type { ChatJob, ChatJobKind, ChatPromotion } from '$lib/types/backend'
   import { cn } from '$lib/utils/cn'
   import JobRow from './JobRow.svelte'
   import type { SessionSidebarState } from './state.svelte'
 
-  type CommandJob = ChatJob & { kind: Extract<ChatJobKind, { kind: 'command' }> }
+  type BackgroundJob = ChatJob & { kind: Extract<ChatJobKind, { kind: 'command' | 'script' }> }
 
   let {
     controller,
@@ -31,7 +33,9 @@
   } = $props()
 
   const commandJobs = $derived(
-    (controller.state?.live.jobs ?? []).filter((j): j is CommandJob => j.kind.kind === 'command')
+    (controller.state?.live.jobs ?? []).filter(
+      (j): j is BackgroundJob => j.kind.kind === 'command' || j.kind.kind === 'script'
+    )
   )
 
   const selectedJob = $derived(pickJob(commandJobs, sidebar.selectedJob))
@@ -53,7 +57,7 @@
     return promotion ?? 'helpers'
   }
 
-  function statusSummary(job: CommandJob): { text: string; toneClass: string } {
+  function statusSummary(job: BackgroundJob): { text: string; toneClass: string } {
     if (job.status === 'running') return { text: 'Running', toneClass: 'text-muted' }
     if (job.status === 'queued') return { text: 'Queued', toneClass: 'text-muted' }
     if (job.status === 'helpersRunning') return { text: 'Helpers running', toneClass: 'text-muted' }
@@ -87,9 +91,12 @@
               onStop={() => void controller.killJob(job.id)}
             >
               <StatusDot size="sm" tone={jobTone(job.status)} />
+              {#if job.kind.kind === 'script'}
+                <Icon icon={BracesIcon} size={12} class="shrink-0 text-muted" aria-hidden="true" />
+              {/if}
               <span class="shrink-0 font-mono text-xs text-muted">{job.id}</span>
               <span class={cn('min-w-0 flex-1 truncate font-mono text-xs', selected ? 'text-bright' : 'text-fg')}
-                >{job.kind.command}</span
+                >{job.kind.kind === 'script' ? job.kind.label : job.kind.command}</span
               >
               <span class="shrink-0 font-mono text-2xs text-subtle tabular-nums"
                 >{promotionLabel(job.kind.promotion)} · {elapsed}</span

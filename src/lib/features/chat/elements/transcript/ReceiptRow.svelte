@@ -20,7 +20,7 @@
 
   const args = $derived(record(call.arguments))
   const failed = $derived(call.status === 'error')
-  const running = $derived(call.status === 'running')
+  const running = $derived(call.status === 'running' || call.status === 'writing')
   const outputText = $derived(
     call.output
       .flatMap((part: ChatContent) => (part.type === 'text' ? [part.text] : []))

@@ -299,7 +299,7 @@ export type ChatContent = { type: 'text'; text: string } | { type: 'image'; mime
 export type ChatBlock =
   | { type: 'text'; text: string }
   | { type: 'thinking'; text: string; redacted: boolean }
-  | { type: 'toolCall'; id: string; name: string; arguments: unknown }
+  | { type: 'toolCall'; id: string; name: string; arguments: unknown; partial?: boolean }
 
 export interface ChatUsage {
   input: number
@@ -348,6 +348,13 @@ export type ChatDeliverable =
       kind: 'command'
       jobId: string
       command: string
+      exit: ChatCommandExit | null
+      isError: boolean
+    }
+  | {
+      kind: 'script'
+      jobId: string
+      label: string
       exit: ChatCommandExit | null
       isError: boolean
     }
@@ -523,6 +530,14 @@ export type ChatJobKind =
       exit: ChatCommandExit | null
     }
   | {
+      kind: 'script'
+      label: string
+      artifact: number
+      promotion: ChatPromotion | null
+      endedAt: number | null
+      exit: ChatCommandExit | null
+    }
+  | {
       kind: 'child'
       sessionId: string
       agent: string | null
@@ -582,6 +597,30 @@ export interface ChatSummariesChangedEvent {
   summaries: ChatLiveSummary[]
 }
 
+export type ChatNestedCellState = 'running' | 'done' | 'error'
+
+export interface ChatNestedProgress {
+  rootCallId: string
+  total: number
+  running: number
+  failed: number
+  peakInFlight: number
+  toolCounts: [string, number][]
+  cells: ChatNestedCellState[]
+}
+
+export interface ChatNestedToolCall {
+  id: string
+  callId: string
+  name: string
+  arguments: unknown
+  text: string
+  isError: boolean
+  durationMs: number | null
+  details: unknown | null
+  timestamp: string
+}
+
 export interface ChatLive {
   title: string | null
   running: boolean
@@ -591,6 +630,7 @@ export interface ChatLive {
   serviceTier: ChatServiceTier
   effectiveServiceTier: ChatServiceTier
   tools: ChatToolRun[]
+  nestedCalls?: ChatNestedProgress[]
   queue: ChatQueued[]
   questions: ChatQuestions[]
   retry: ChatRetry | null
@@ -747,7 +787,7 @@ export type ChatDelta =
   | { type: 'start' }
   | { type: 'text'; index: number; text: string }
   | { type: 'thinking'; index: number; text: string }
-  | { type: 'toolCall'; index: number; id: string; name: string; arguments: unknown | null }
+  | { type: 'toolCall'; index: number; id: string; name: string; arguments: unknown | null; partial?: boolean }
   | { type: 'toolOutput'; callId: string; content: ChatContent[]; details: unknown | null }
 
 export type ChatEvent =

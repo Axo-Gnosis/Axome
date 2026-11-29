@@ -38,6 +38,7 @@ import type {
   ChatModel,
   ChatPart,
   ChatPlanThen,
+  ChatNestedToolCall,
   ChatSquashedChange,
   ChatSummariesChangedEvent,
   ChatServiceTier,
@@ -332,6 +333,9 @@ export const backend = {
       afterSha: string
     ): Promise<DiffFileContent> {
       return invoke<DiffFileContent>('chat_turn_diff_file', { folderPath, sessionId, beforeSha, afterSha })
+    },
+    nestedCalls(folderPath: string, sessionId: string, rootCallId: string): Promise<ChatNestedToolCall[]> {
+      return invoke<ChatNestedToolCall[]>('chat_nested_calls', { folderPath, sessionId, rootCallId })
     },
     /** Switches the persona; null selects Default. */
     setAgent(folderPath: string, sessionId: string, agent: string | null): Promise<void> {

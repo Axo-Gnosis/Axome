@@ -1776,6 +1776,22 @@ impl AxoService {
         Ok(diff_content(before_res, after_res))
     }
 
+    pub(crate) async fn nested_calls(
+        &self,
+        folder: &Path,
+        id: &str,
+        root_call_id: String,
+    ) -> Result<Vec<ChatNestedToolCall>, ApiError> {
+        match self.target(folder, id).await? {
+            SessionTarget::Live(live) => Ok(live.nested_calls(&root_call_id)),
+            SessionTarget::Closed(axo, path) => {
+                let (_, entries) = axo.open_session_read(&path).await.map_err(axo_error)?;
+                let branch = convert::branch(&entries);
+                Ok(convert::nested_calls(&entries, &branch, &root_call_id))
+            }
+        }
+    }
+
     pub(crate) async fn watch_job(
         &self,
         folder: &Path,
@@ -2315,6 +2331,7 @@ async fn build_readonly_state(
             service_tier: convert::service_tier_to_wire(tier),
             effective_service_tier: convert::service_tier_to_wire(effective),
             tools: Vec::new(),
+            nested_calls: Vec::new(),
             queue: Vec::new(),
             questions: Vec::new(),
             retry: None,

@@ -24,7 +24,7 @@
   const hasContent = $derived(
     output.parts.some((part) => part.type === 'image' || part.lines.length > 0 || part.suffix.length > 0)
   )
-  const running = $derived(call.status === 'running')
+  const running = $derived(call.status === 'running' || call.status === 'writing')
 </script>
 
 <TerminalOutput output={call.output}>

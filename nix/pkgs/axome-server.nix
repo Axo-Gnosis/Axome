@@ -16,8 +16,11 @@ let
       filter = workspaceSourceFilter craneLib;
     };
     strictDeps = true;
-    # axome-browser's playwright-rs pulls native-tls/openssl-sys.
-    nativeBuildInputs = [ pkgs.pkg-config ];
+    # axome-browser's playwright-rs pulls native-tls/openssl-sys; rquickjs-sys compiles QuickJS C sources.
+    nativeBuildInputs = with pkgs; [
+      clang
+      pkg-config
+    ];
     buildInputs = [ pkgs.openssl ];
     doCheck = false;
     nativeCheckInputs = [ pkgs.git ];
