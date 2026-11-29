@@ -70,8 +70,10 @@ export type TranscriptJob = {
   endedAt: string | null
   exit: ChatCommandExit | null
   outcome: JobOutcome | null
+  script: { callId: string; calls: number; failedCalls: number; toolCounts: [string, number][] } | null
 }
 
+/** Row family from the id; scripts share `bg_` with commands. Use `TranscriptJob.kind` or `ChatJob.kind` to tell them apart. */
 export function jobKind(id: string): JobKind {
   return id.startsWith('bg_') ? 'command' : id.startsWith('team_') ? 'team' : 'child'
 }
@@ -109,7 +111,8 @@ export function transcriptJobs(turns: Turn[]): Map<string, TranscriptJob> {
         startedAt: null,
         endedAt: null,
         exit: null,
-        outcome: null
+        outcome: null,
+        script: null
       }
       jobs.set(id, job)
     }
@@ -117,17 +120,20 @@ export function transcriptJobs(turns: Turn[]): Map<string, TranscriptJob> {
   }
   function deliver(item: ChatDeliverable, turnId: string, endedAt: string | null) {
     const job = entry(item.jobId, item.kind, turnId)
-    if (item.kind === 'command') {
-      job.title ||= item.command
+    if (item.kind === 'command' || item.kind === 'script') {
+      job.title ||= item.kind === 'command' ? item.command : item.label
       job.endedAt = endedAt
       job.exit = item.exit
       job.outcome = item.exit?.type === 'killed' ? 'stopped' : item.isError ? 'failed' : 'done'
-    } else if (item.kind === 'script') {
-      job.kind = 'script'
-      job.title ||= item.label
-      job.endedAt = endedAt
-      job.exit = item.exit
-      job.outcome = item.exit?.type === 'killed' ? 'stopped' : item.isError ? 'failed' : 'done'
+      if (item.kind === 'script') {
+        job.kind = 'script'
+        job.script = {
+          callId: item.callId,
+          calls: item.calls,
+          failedCalls: item.failedCalls,
+          toolCounts: item.toolCounts
+        }
+      }
     } else {
       job.team ??= item.team && { id: item.team.id, member: item.team.member }
       job.agent ??= item.agent
@@ -182,6 +188,7 @@ export function transcriptJobs(turns: Turn[]): Map<string, TranscriptJob> {
         const id = parseBashDetails(step.details).job
         if (id !== null)
           Object.assign(entry(id, 'script', turn.id), {
+            kind: 'script' as const,
             title: typeof args.code === 'string' ? firstNonBlankLine(args.code) : '',
             startedAt: step.endedAt
           })

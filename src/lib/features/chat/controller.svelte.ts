@@ -250,6 +250,11 @@ export class ChatController {
             tool.output = delta.content
             tool.details = delta.details
           }
+        } else if (delta.type === 'nestedProgress') {
+          const list = this.state.live.nestedCalls
+          const idx = list.findIndex((item) => item.rootCallId === delta.progress.rootCallId)
+          if (idx >= 0) list[idx] = delta.progress
+          else list.push(delta.progress)
         } else {
           const blocks = this.state.streaming
           if (!blocks || delta.index > blocks.length) break
@@ -259,7 +264,7 @@ export class ChatController {
               id: delta.id,
               name: delta.name,
               arguments: delta.arguments,
-              partial: delta.partial ?? false
+              partial: delta.partial
             }
             if (delta.index === blocks.length) blocks.push(block)
             else blocks[delta.index] = block

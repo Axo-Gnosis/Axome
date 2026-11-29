@@ -4,13 +4,13 @@
   import { Spinner } from '$lib/components/ui/progress'
   import type { ChatController } from '$lib/features/chat/controller.svelte'
   import { formatCount } from '$lib/features/chat/format'
-  import type { ToolStep } from '$lib/features/chat/turns'
+  import { nestedToolStep, type ToolStep } from '$lib/features/chat/turns'
   import type { BlockView } from '$lib/features/chat/view'
   import type { ChatNestedProgress, ChatNestedToolCall } from '$lib/types/backend'
   import { cn } from '$lib/utils/cn'
-  import { groupSteps, type GroupedStep } from '../transcript/groupSteps'
-  import ToolBlock from '../transcript/ToolBlock.svelte'
-  import ToolGroup from '../transcript/ToolGroup.svelte'
+  import { groupSteps, type GroupedStep } from './groupSteps'
+  import ToolBlock from './ToolBlock.svelte'
+  import ToolGroup from './ToolGroup.svelte'
 
   let {
     folderPath,
@@ -48,10 +48,9 @@
     onOpenJob?: (ref?: string) => void
   } = $props()
 
-  const isLive = $derived(status === 'running' || (background && liveProgress !== null))
+  const isLive = $derived(status === 'running')
   const totalCalls = $derived(liveProgress?.total ?? calls)
   const failed = $derived(liveProgress?.failed ?? failedCalls)
-  const peak = $derived(liveProgress?.peakInFlight ?? peakInFlight)
   const counts = $derived(liveProgress?.toolCounts ?? toolCounts)
   const visible = $derived(
     status !== 'writing' && (isLive ? totalCalls > 0 || (liveProgress?.cells.length ?? 0) > 0 : totalCalls > 0)
@@ -62,34 +61,9 @@
   let loadError = $state<string | null>(null)
   let loaded = $state<ChatNestedToolCall[] | null>(null)
 
-  function toToolStep(item: ChatNestedToolCall): ToolStep {
-    const content = item.text ? [{ type: 'text' as const, text: item.text }] : []
-    return {
-      kind: 'tool',
-      id: `nested:${rootCallId}:${item.id}`,
-      entryId: item.id,
-      timestamp: item.timestamp,
-      callId: item.callId,
-      name: item.name,
-      arguments: item.arguments,
-      status: item.isError ? 'error' : 'done',
-      result: {
-        kind: 'toolResult',
-        callId: item.callId,
-        toolName: item.name,
-        content,
-        isError: item.isError,
-        details: item.details,
-        deliverables: [],
-        durationMs: item.durationMs
-      },
-      endedAt: item.timestamp,
-      output: content,
-      details: item.details
-    }
-  }
-
-  const grouped = $derived<GroupedStep[]>(loaded ? groupSteps(loaded.map(toToolStep)) : [])
+  const grouped = $derived<GroupedStep[]>(
+    loaded ? groupSteps(loaded.map((item) => nestedToolStep(rootCallId, item))) : []
+  )
 
   async function toggleCalls() {
     callsOpen = !callsOpen
@@ -110,7 +84,7 @@
   <div data-slot="codemode-calls" class="flex min-w-0 flex-col bg-surface">
     <div class="flex min-w-0 flex-col gap-1.5 px-3 py-1.5">
       {#if isLive && liveProgress && liveProgress.cells.length > 0}
-        <div class="flex max-h-4 flex-wrap gap-0.5 overflow-hidden" aria-hidden="true">
+        <div class="flex flex-wrap gap-0.5" aria-hidden="true">
           {#each liveProgress.cells as cell, i (i)}
             <span
               class={cn(
@@ -143,9 +117,9 @@
             <span class="text-subtle">·</span>
             <span class="text-danger-bright tabular-nums">{failed} failed</span>
           {/if}
-          {#if !isLive && peak > 1}
+          {#if !isLive && peakInFlight > 1}
             <span class="text-subtle">·</span>
-            <span class="tabular-nums">peak {peak} at once</span>
+            <span class="tabular-nums">peak {peakInFlight} at once</span>
           {/if}
         </div>
         {#if !isLive && sessionId}

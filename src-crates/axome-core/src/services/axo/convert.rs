@@ -271,6 +271,7 @@ struct TranscriptIndex<'a> {
     jobs: std::cell::OnceCell<JobIndex<'a>>,
     submissions: std::cell::OnceCell<HashMap<&'a str, &'a Entry>>,
     siblings: std::cell::OnceCell<SiblingIndex<'a>>,
+    nested_summaries: std::cell::OnceCell<HashMap<&'a str, (u32, u32, Vec<(String, u32)>)>>,
 }
 
 struct JobIndex<'a> {
@@ -290,7 +291,35 @@ impl<'a> TranscriptIndex<'a> {
             jobs: std::cell::OnceCell::new(),
             submissions: std::cell::OnceCell::new(),
             siblings: std::cell::OnceCell::new(),
+            nested_summaries: std::cell::OnceCell::new(),
         }
+    }
+
+    fn nested_summaries(&self) -> &HashMap<&'a str, (u32, u32, Vec<(String, u32)>)> {
+        self.nested_summaries.get_or_init(|| {
+            let mut map: HashMap<&'a str, (u32, u32, Vec<(String, u32)>)> = HashMap::new();
+            for seq in self.entries {
+                if let Entry::NestedToolCall {
+                    root_call_id,
+                    name,
+                    is_error,
+                    ..
+                } = &seq.entry
+                {
+                    let (calls, failed, counts) = map.entry(root_call_id.as_str()).or_default();
+                    *calls += 1;
+                    if *is_error {
+                        *failed += 1;
+                    }
+                    if let Some((_, count)) = counts.iter_mut().find(|(n, _)| n == name) {
+                        *count += 1;
+                    } else {
+                        counts.push((name.clone(), 1));
+                    }
+                }
+            }
+            map
+        })
     }
 
     fn jobs(&self) -> &JobIndex<'a> {
@@ -403,13 +432,27 @@ impl<'a> TranscriptIndex<'a> {
         };
         match &self.entries[*index.starts.get(job_id)?].entry {
             Entry::JobStart {
-                command, script, ..
-            } if *script => Some(ChatDeliverable::Script {
-                job_id: job_id.to_owned(),
-                label: command.clone(),
-                exit: exit.as_ref().map(command_exit),
-                is_error: *is_error,
-            }),
+                command,
+                call_id,
+                script,
+                ..
+            } if *script => {
+                let (calls, failed_calls, tool_counts) = self
+                    .nested_summaries()
+                    .get(call_id.as_str())
+                    .cloned()
+                    .unwrap_or_default();
+                Some(ChatDeliverable::Script {
+                    job_id: job_id.to_owned(),
+                    label: command.clone(),
+                    call_id: call_id.clone(),
+                    calls,
+                    failed_calls,
+                    tool_counts,
+                    exit: exit.as_ref().map(command_exit),
+                    is_error: *is_error,
+                })
+            }
             Entry::JobStart { command, .. } => Some(ChatDeliverable::Command {
                 job_id: job_id.to_owned(),
                 command: command.clone(),
@@ -2330,5 +2373,100 @@ mod tests {
             job(&interrupted_failed, false).status,
             ChatJobStatus::Interrupted
         );
+    }
+
+    #[test]
+    fn promoted_script_deliverable_summarizes_nested_calls_and_branch_includes_them() {
+        let base = |id: &str, parent: Option<&str>| EntryBase {
+            id: EntryId::from(id.to_owned()),
+            parent_id: parent.map(|p| EntryId::from(p.to_owned())),
+            timestamp: "2026-01-01T00:00:00Z".into(),
+        };
+        let entries = vec![
+            SeqEntry {
+                seq: 1,
+                entry: Entry::JobStart {
+                    base: base("e1", None),
+                    job_id: "bg_1".into(),
+                    command: "codemode".into(),
+                    tool: Some("codemode".into()),
+                    cwd: Some(std::path::PathBuf::from("/tmp")),
+                    artifact: 1,
+                    call_id: "root_1".into(),
+                    promotion: Some(axo::Promotion::Timer),
+                    script: true,
+                    session_id: "s1".into(),
+                    started_at: 100,
+                },
+            },
+            SeqEntry {
+                seq: 2,
+                entry: Entry::NestedToolCall {
+                    base: base("e2", Some("e1")),
+                    root_call_id: "root_1".into(),
+                    call_id: "n1".into(),
+                    name: "read".into(),
+                    arguments: serde_json::Map::new(),
+                    result: "ok".into(),
+                    details: None,
+                    is_error: false,
+                    duration_ms: Some(10),
+                    admitted_jobs: vec![],
+                    delivered_jobs: vec![],
+                },
+            },
+            SeqEntry {
+                seq: 3,
+                entry: Entry::NestedToolCall {
+                    base: base("e3", Some("e2")),
+                    root_call_id: "root_1".into(),
+                    call_id: "n2".into(),
+                    name: "bash".into(),
+                    arguments: serde_json::Map::new(),
+                    result: "err".into(),
+                    details: None,
+                    is_error: true,
+                    duration_ms: Some(20),
+                    admitted_jobs: vec![],
+                    delivered_jobs: vec![],
+                },
+            },
+            SeqEntry {
+                seq: 4,
+                entry: Entry::JobEnd {
+                    base: base("e4", Some("e3")),
+                    job_id: "bg_1".into(),
+                    text: "done".into(),
+                    is_error: false,
+                    partial: false,
+                    note: false,
+                    exit: Some(axo::CommandExit::Exited { code: 0 }),
+                    value: None,
+                    files: vec![],
+                    run_id: None,
+                    usage: None,
+                },
+            },
+        ];
+        let index = TranscriptIndex::new(&entries);
+        let deliverable = index.deliverable("bg_1").expect("script deliverable");
+        assert_eq!(
+            deliverable,
+            ChatDeliverable::Script {
+                job_id: "bg_1".into(),
+                label: "codemode".into(),
+                call_id: "root_1".into(),
+                calls: 2,
+                failed_calls: 1,
+                tool_counts: vec![("read".into(), 1), ("bash".into(), 1)],
+                exit: Some(ChatCommandExit::Exited { code: 0 }),
+                is_error: false,
+            }
+        );
+        let path = branch(&entries);
+        let nested = nested_calls(&entries, &path, "root_1");
+        assert_eq!(nested.len(), 2);
+        assert_eq!(nested[0].call_id, "n1");
+        assert_eq!(nested[1].call_id, "n2");
     }
 }

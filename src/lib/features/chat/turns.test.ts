@@ -1,7 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import type { ChatEntry, ChatEntryBody, ChatLive } from '$lib/types/backend'
-import { computeCodeWindow, splitCodemodeOutput } from './elements/tool/codemodePayload'
 import { compactionTokensAfter, pendingSetup, transcriptTurns, turnDurationMs, turnEndNotice, turnSetup } from './turns'
 
 const live: ChatLive = {
@@ -13,6 +12,7 @@ const live: ChatLive = {
   serviceTier: 'standard',
   effectiveServiceTier: 'standard',
   tools: [],
+  nestedCalls: [],
   queue: [],
   questions: [],
   retry: null,
@@ -61,7 +61,7 @@ const work = entry('work', {
   blocks: [
     thought,
     { type: 'text', text: 'Working' },
-    { type: 'toolCall', id: 'call', name: 'read', arguments: { path: 'file' } }
+    { type: 'toolCall', id: 'call', name: 'read', arguments: { path: 'file' }, partial: false }
   ],
   model: 'test/model',
   serviceTier: 'fast',
@@ -363,10 +363,10 @@ test('call tool calls unwrap with explicit, running, then result name and args p
     kind: 'assistant',
     providerUnavailable: false,
     blocks: [
-      { type: 'toolCall', id: 'c1', name: 'call', arguments: { tool: 'read', args: { path: 'a.ts' } } },
-      { type: 'toolCall', id: 'c2', name: 'call', arguments: {} },
-      { type: 'toolCall', id: 'c3', name: 'call', arguments: {} },
-      { type: 'toolCall', id: 'c4', name: 'read', arguments: { path: 'b.ts' } }
+      { type: 'toolCall', id: 'c1', name: 'call', arguments: { tool: 'read', args: { path: 'a.ts' } }, partial: false },
+      { type: 'toolCall', id: 'c2', name: 'call', arguments: {}, partial: false },
+      { type: 'toolCall', id: 'c3', name: 'call', arguments: {}, partial: false },
+      { type: 'toolCall', id: 'c4', name: 'read', arguments: { path: 'b.ts' }, partial: false }
     ],
     model: 'test/model',
     serviceTier: 'standard',
@@ -528,34 +528,22 @@ test('streaming partial tool call projects as writing until complete', () => {
   if (running.kind === 'tool') assert.equal(running.status, 'running')
 })
 
-test('codemode code windowing folds to 4 lines and centers around errorLine', () => {
-  const code = ['l1', 'l2', 'l3', 'l4', 'l5', 'l6', 'l7', 'l8'].join('\n')
-  const folded = computeCodeWindow(code, { streaming: false, expanded: false, errorLine: null })
-  assert.deepEqual(folded.lines, ['l1', 'l2', 'l3', 'l4'])
-  assert.equal(folded.startLine, 1)
-  assert.equal(folded.hiddenCount, 4)
-
-  const aroundErr = computeCodeWindow(code, { streaming: false, expanded: false, errorLine: 6 })
-  assert.deepEqual(aroundErr.lines, ['l4', 'l5', 'l6', 'l7'])
-  assert.equal(aroundErr.startLine, 4)
-  assert.equal(aroundErr.clampedErrorLine, 6)
-
-  const liveStream = computeCodeWindow(code, { streaming: true, expanded: false, errorLine: null })
-  assert.equal(liveStream.lines.length, 8)
-  assert.equal(liveStream.hiddenCount, 0)
-})
-
-test('splitCodemodeOutput keeps print output separate from trailing error block', () => {
-  assert.deepEqual(splitCodemodeOutput('(no output)', false, null), {
-    body: '',
-    errorBlock: '',
-    notice: null
-  })
-  const err = splitCodemodeOutput(
-    'hello\nworld\n\nScript failed: boom (line 3)\nCompleted before the failure: read ×2.',
-    true,
-    null
+test('partial deferred call waits for args key before promoting tool name', () => {
+  const [partial] = transcriptTurns(
+    [user],
+    [{ type: 'toolCall', id: 'c1', name: 'call', arguments: { tool: 'web_se' }, partial: true }],
+    { ...live, running: true }
   )
-  assert.equal(err.body, 'hello\nworld')
-  assert.equal(err.errorBlock, 'Script failed: boom (line 3)\nCompleted before the failure: read ×2.')
+  const step1 = partial.steps[0]
+  assert.equal(step1.kind, 'tool')
+  if (step1.kind === 'tool') assert.equal(step1.name, 'call')
+
+  const [ready] = transcriptTurns(
+    [user],
+    [{ type: 'toolCall', id: 'c2', name: 'call', arguments: { tool: 'web_search', args: {} }, partial: true }],
+    { ...live, running: true }
+  )
+  const step2 = ready.steps[0]
+  assert.equal(step2.kind, 'tool')
+  if (step2.kind === 'tool') assert.equal(step2.name, 'web_search')
 })

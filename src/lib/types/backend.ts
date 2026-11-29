@@ -299,7 +299,7 @@ export type ChatContent = { type: 'text'; text: string } | { type: 'image'; mime
 export type ChatBlock =
   | { type: 'text'; text: string }
   | { type: 'thinking'; text: string; redacted: boolean }
-  | { type: 'toolCall'; id: string; name: string; arguments: unknown; partial?: boolean }
+  | { type: 'toolCall'; id: string; name: string; arguments: unknown; partial: boolean }
 
 export interface ChatUsage {
   input: number
@@ -355,6 +355,10 @@ export type ChatDeliverable =
       kind: 'script'
       jobId: string
       label: string
+      callId: string
+      calls: number
+      failedCalls: number
+      toolCounts: [string, number][]
       exit: ChatCommandExit | null
       isError: boolean
     }
@@ -604,7 +608,6 @@ export interface ChatNestedProgress {
   total: number
   running: number
   failed: number
-  peakInFlight: number
   toolCounts: [string, number][]
   cells: ChatNestedCellState[]
 }
@@ -630,7 +633,7 @@ export interface ChatLive {
   serviceTier: ChatServiceTier
   effectiveServiceTier: ChatServiceTier
   tools: ChatToolRun[]
-  nestedCalls?: ChatNestedProgress[]
+  nestedCalls: ChatNestedProgress[]
   queue: ChatQueued[]
   questions: ChatQuestions[]
   retry: ChatRetry | null
@@ -787,8 +790,9 @@ export type ChatDelta =
   | { type: 'start' }
   | { type: 'text'; index: number; text: string }
   | { type: 'thinking'; index: number; text: string }
-  | { type: 'toolCall'; index: number; id: string; name: string; arguments: unknown | null; partial?: boolean }
+  | { type: 'toolCall'; index: number; id: string; name: string; arguments: unknown | null; partial: boolean }
   | { type: 'toolOutput'; callId: string; content: ChatContent[]; details: unknown | null }
+  | { type: 'nestedProgress'; progress: ChatNestedProgress }
 
 export type ChatEvent =
   | { type: 'snapshot'; state: ChatState }

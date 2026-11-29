@@ -434,7 +434,19 @@ test('promoted codemode script folds into a command JobStep even with pre-promot
     notice: {
       kind: 'jobWake',
       jobs: ['bg_1'],
-      deliverables: [{ kind: 'script', jobId: 'bg_1', label: 'const x = 1;', exit: null, isError: false }]
+      deliverables: [
+        {
+          kind: 'script',
+          jobId: 'bg_1',
+          label: 'const x = 1;',
+          callId: 'cm1',
+          calls: 2,
+          failedCalls: 0,
+          toolCounts: [['edit', 2]],
+          exit: null,
+          isError: false
+        }
+      ]
     }
   }
   const [segment] = segmentSteps(groupSteps([promoted, wake]), none)
@@ -451,4 +463,54 @@ test('promoted codemode script folds into a command JobStep even with pre-promot
       ['spawn', 'deliverable']
     )
   }
+})
+
+test('transcriptJobs corrects kind to script after earlier kill mention and records script summary', () => {
+  const killStep = done('k1', 'kill', { id: 'bg_1' }, { id: 'bg_1', stopped: true })
+  const spawnStep = done('cm1', 'codemode', { code: 'await tools.read({path:"a"});' }, { job: 'bg_1' })
+  const wake: Step = {
+    id: 'w1',
+    entryId: 'w1',
+    ...times,
+    kind: 'notice',
+    notice: {
+      kind: 'jobWake',
+      jobs: ['bg_1'],
+      deliverables: [
+        {
+          kind: 'script',
+          jobId: 'bg_1',
+          label: 'codemode',
+          callId: 'cm1',
+          calls: 3,
+          failedCalls: 1,
+          toolCounts: [['read', 3]],
+          exit: null,
+          isError: false
+        }
+      ]
+    }
+  }
+  const turn: Turn = {
+    id: 't1',
+    user: null,
+    steps: [killStep, spawnStep, wake],
+    assistants: [],
+    end: null,
+    running: false,
+    startedAt: times.timestamp,
+    endedAt: null,
+    personas: [],
+    modes: []
+  }
+  const jobs = transcriptJobs([turn])
+  const bg = jobs.get('bg_1')
+  assert.ok(bg)
+  assert.equal(bg.kind, 'script')
+  assert.deepEqual(bg.script, {
+    callId: 'cm1',
+    calls: 3,
+    failedCalls: 1,
+    toolCounts: [['read', 3]]
+  })
 })

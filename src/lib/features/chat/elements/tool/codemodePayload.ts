@@ -11,6 +11,7 @@ export interface CodemodeData {
   peakInFlight: number
   toolCounts: [string, number][]
   errorLine: number | null
+  failure: string | null
   exit: ChatCommandExit | null
   durationMs: number | null
   fullOutput: string | null
@@ -29,7 +30,6 @@ export interface CodeWindow {
 export interface CodemodeOutputParts {
   body: string
   errorBlock: string
-  notice: string | null
 }
 
 export function splitCodeLines(code: string): string[] {
@@ -98,14 +98,16 @@ function parseToolCounts(value: unknown): [string, number][] {
 export function parseCodemodeData(call: ToolStep, liveNested?: ChatNestedProgress | null): CodemodeData {
   const args = record(call.arguments)
   const details = record(call.details)
+  // `details.exit` is a serialized ScriptExit; parseBashDetails returns null for returned/failed and the right shape for timedOut/killed/aborted/interrupted.
   const base = parseBashDetails(call.details)
   const code = typeof args.code === 'string' ? args.code : ''
   const isAsync = args.async === true
   const calls = liveNested?.total ?? (integer(details.calls) ? details.calls : 0)
   const failedCalls = liveNested?.failed ?? (integer(details.failedCalls) ? details.failedCalls : 0)
-  const peakInFlight = liveNested?.peakInFlight ?? (integer(details.peakInFlight) ? details.peakInFlight : 0)
+  const peakInFlight = integer(details.peakInFlight) ? details.peakInFlight : 0
   const toolCounts = liveNested?.toolCounts ?? parseToolCounts(details.toolCounts)
   const errorLine = integer(details.errorLine) && details.errorLine > 0 ? details.errorLine : null
+  const failure = typeof details.failure === 'string' && details.failure.length > 0 ? details.failure : null
   return {
     code,
     isAsync,
@@ -114,6 +116,7 @@ export function parseCodemodeData(call: ToolStep, liveNested?: ChatNestedProgres
     peakInFlight,
     toolCounts,
     errorLine,
+    failure,
     exit: base.exit,
     durationMs: base.durationMs ?? call.result?.durationMs ?? null,
     fullOutput: base.fullOutput,
@@ -121,30 +124,20 @@ export function parseCodemodeData(call: ToolStep, liveNested?: ChatNestedProgres
   }
 }
 
-const ERROR_BLOCK_RE =
-  /(?:^|\n\n)((?:Script failed:|Script timed out|Script was stopped|Script output could not be fully recorded|Script task crashed|Script aborted|SyntaxError:|ReferenceError:|TypeError:)[\s\S]*)$/
-
-const TRUNCATION_NOTICE_RE = /\n?(\[… \d+ bytes omitted; full output: artifact:\/\/\d+ …\])\n?/
-
-export function splitCodemodeOutput(rawText: string, isError: boolean, fullOutput: string | null): CodemodeOutputParts {
-  let text = rawText
-  if (text === '(no output)' && !fullOutput) {
-    return { body: '', errorBlock: '', notice: null }
+export function splitCodemodeOutput(
+  rawText: string,
+  isError: boolean,
+  failure: string | null,
+  fullOutput: string | null
+): CodemodeOutputParts {
+  if (rawText === '(no output)' && !fullOutput) {
+    return { body: '', errorBlock: '' }
   }
-  let errorBlock = ''
-  if (isError && text.length > 0) {
-    const match = ERROR_BLOCK_RE.exec(text)
-    if (match) {
-      errorBlock = match[1].trim()
-      text = text.slice(0, match.index).trimEnd()
-    } else {
-      return { body: '', errorBlock: text, notice: null }
-    }
+  if (failure && rawText.endsWith(failure)) {
+    return { body: rawText.slice(0, -failure.length).trimEnd(), errorBlock: failure }
   }
-  let notice: string | null = null
-  const trunc = TRUNCATION_NOTICE_RE.exec(text)
-  if (trunc) {
-    notice = trunc[1]
+  if (isError) {
+    return { body: '', errorBlock: rawText }
   }
-  return { body: text, errorBlock, notice }
+  return { body: rawText, errorBlock: '' }
 }

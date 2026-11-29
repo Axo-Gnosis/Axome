@@ -16,7 +16,7 @@
   import BashCommand from '../tool/BashCommand.svelte'
   import BashOutput from '../tool/BashOutput.svelte'
   import BrowserOutput from '../tool/BrowserOutput.svelte'
-  import CodemodeCalls from '../tool/CodemodeCalls.svelte'
+  import NestedCalls from './NestedCalls.svelte'
   import CodemodeCode from '../tool/CodemodeCode.svelte'
   import CodemodeOutput from '../tool/CodemodeOutput.svelte'
   import DocsSearchOutput from '../tool/DocsSearchOutput.svelte'
@@ -86,7 +86,7 @@
   )
   const liveNested = $derived(
     call.name === 'codemode'
-      ? (controller.state?.live.nestedCalls?.find((entry) => entry.rootCallId === call.callId) ?? null)
+      ? (controller.state?.live.nestedCalls.find((entry) => entry.rootCallId === call.callId) ?? null)
       : null
   )
   const codemode = $derived(call.name === 'codemode' ? parseCodemodeData(call, liveNested) : null)
@@ -245,7 +245,7 @@
         onExpand={() => onView(`${call.id}:code`, 'full')}
         onCollapse={() => onView(`${call.id}:code`, 'preview')}
       />
-      <CodemodeCalls
+      <NestedCalls
         {folderPath}
         {sessionId}
         rootCallId={call.callId}

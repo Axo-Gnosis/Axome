@@ -37,7 +37,7 @@ async function confirmStopChatWork(tab: ChatTab): Promise<'none' | 'confirmed' |
   if (liveJobs !== undefined) {
     for (const job of liveJobs) {
       if (!isActiveJob(job.status)) continue
-      if (job.kind.kind === 'command') commands += 1
+      if (job.kind.kind === 'command' || job.kind.kind === 'script') commands += 1
       else children += 1
     }
   } else {

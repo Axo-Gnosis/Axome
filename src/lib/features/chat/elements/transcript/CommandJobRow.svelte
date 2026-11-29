@@ -15,12 +15,12 @@
   import { BracesIcon, TerminalIcon } from '@hugeicons/core-free-icons'
   import BashCommand from '../tool/BashCommand.svelte'
   import { formatCommandExit } from '../tool/bashOutput'
-  import CodemodeCalls from '../tool/CodemodeCalls.svelte'
   import CodemodeCode from '../tool/CodemodeCode.svelte'
-  import { firstNonBlankLine, parseCodemodeData } from '../tool/codemodePayload'
+  import { firstNonBlankLine } from '../tool/codemodePayload'
   import { fileRecords, record } from '../tool/payload'
   import ToolDiff from '../tool/ToolDiff.svelte'
   import type { JobStep } from './groupSteps'
+  import NestedCalls from './NestedCalls.svelte'
   import RailRow from './RailRow.svelte'
 
   let {
@@ -63,12 +63,7 @@
   const deliveredScript = $derived(
     step.events.flatMap((event) => (event.kind === 'deliverable' && event.item.kind === 'script' ? [event.item] : []))
   )
-  const isScript = $derived(
-    spawn?.call.name === 'codemode' ||
-      index?.kind === 'script' ||
-      live?.kind.kind === 'script' ||
-      deliveredScript.length > 0
-  )
+  const isScript = $derived(index?.kind === 'script' || live?.kind.kind === 'script')
   const exit = $derived(
     deliveredScript.at(-1)?.exit ?? deliveredCommand.at(-1)?.exit ?? index?.exit ?? liveBg?.exit ?? null
   )
@@ -101,13 +96,12 @@
       (live?.kind.kind === 'script' ? live.kind.label : '') ||
       step.job
   )
-  const rootCallId = $derived(spawn?.call.callId ?? live?.callId ?? null)
+  const rootCallId = $derived(spawn?.call.callId ?? live?.callId ?? index?.script?.callId ?? null)
   const liveNested = $derived(
     isScript && rootCallId
-      ? (controller.state?.live.nestedCalls?.find((entry) => entry.rootCallId === rootCallId) ?? null)
+      ? (controller.state?.live.nestedCalls.find((entry) => entry.rootCallId === rootCallId) ?? null)
       : null
   )
-  const spawnCodemode = $derived(isScript && spawn ? parseCodemodeData(spawn.call, liveNested) : null)
   const preFiles = $derived(isScript && spawn ? fileRecords(spawn.call.details) : [])
   const codeExpanded = $derived(view === 'full' || overrides[`${step.id}:code`] === 'full')
   const duration = $derived(jobDurationMs(index, live, now))
@@ -165,17 +159,17 @@
         onCollapse={() => onView(`${step.id}:code`, 'preview')}
       />
     {/if}
-    {#if rootCallId && (liveNested || (spawnCodemode && spawnCodemode.calls > 0))}
-      <CodemodeCalls
+    {#if rootCallId && (liveNested || (index?.script?.calls ?? 0) > 0)}
+      <NestedCalls
         {folderPath}
         {sessionId}
         {rootCallId}
         {controller}
         status={active ? 'running' : exitFailed ? 'error' : 'done'}
-        calls={spawnCodemode?.calls ?? liveNested?.total ?? 0}
-        failedCalls={spawnCodemode?.failedCalls ?? liveNested?.failed ?? 0}
-        peakInFlight={spawnCodemode?.peakInFlight ?? liveNested?.peakInFlight ?? 0}
-        toolCounts={spawnCodemode?.toolCounts ?? liveNested?.toolCounts ?? []}
+        calls={liveNested?.total ?? index?.script?.calls ?? 0}
+        failedCalls={liveNested?.failed ?? index?.script?.failedCalls ?? 0}
+        peakInFlight={0}
+        toolCounts={liveNested?.toolCounts ?? index?.script?.toolCounts ?? []}
         liveProgress={liveNested}
         background
         {expansion}

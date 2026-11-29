@@ -1,4 +1,4 @@
-import type { ChatBlock, ChatContent, ChatEntry, ChatEntryBody, ChatLive } from '$lib/types/backend'
+import type { ChatBlock, ChatContent, ChatEntry, ChatEntryBody, ChatLive, ChatNestedToolCall } from '$lib/types/backend'
 import { record } from './elements/tool/payload'
 
 export type UserEntry = ChatEntry & { body: Extract<ChatEntryBody, { kind: 'user' }> }
@@ -79,8 +79,9 @@ export function transcriptTurns(entries: ChatEntry[], streaming: ChatBlock[] | n
         let arguments_ = block.arguments
         if (name === 'call') {
           const args = record(block.arguments)
+          const toolNameComplete = !block.partial || 'args' in args
           name =
-            typeof args.tool === 'string' && args.tool.length > 0
+            toolNameComplete && typeof args.tool === 'string' && args.tool.length > 0
               ? args.tool
               : run && run.name !== 'call'
                 ? run.name
@@ -298,4 +299,31 @@ export function compactionTokensAfter(
   }
 
   return liveContextTokens && liveContextTokens > 0 ? liveContextTokens : null
+}
+
+export function nestedToolStep(rootCallId: string, item: ChatNestedToolCall): ToolStep {
+  const content = item.text ? [{ type: 'text' as const, text: item.text }] : []
+  return {
+    kind: 'tool',
+    id: `nested:${rootCallId}:${item.id}`,
+    entryId: item.id,
+    timestamp: item.timestamp,
+    callId: item.callId,
+    name: item.name,
+    arguments: item.arguments,
+    status: item.isError ? 'error' : 'done',
+    result: {
+      kind: 'toolResult',
+      callId: item.callId,
+      toolName: item.name,
+      content,
+      isError: item.isError,
+      details: item.details,
+      deliverables: [],
+      durationMs: item.durationMs
+    },
+    endedAt: item.timestamp,
+    output: content,
+    details: item.details
+  }
 }

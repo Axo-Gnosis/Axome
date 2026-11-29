@@ -187,7 +187,10 @@
   />
 </SettingsSection>
 
-<SettingsSection title="Codemode" description="Run multi-step tool scripts in an isolated QuickJS sandbox.">
+<SettingsSection
+  title="Codemode"
+  description="Run multi-step tool scripts in an isolated QuickJS sandbox. Configured at the user level only."
+>
   <AxoToggleRow
     {fields}
     path={['codemode', 'enabled']}

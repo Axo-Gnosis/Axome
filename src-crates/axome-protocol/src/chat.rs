@@ -238,6 +238,10 @@ pub enum ChatDeliverable {
     Script {
         job_id: String,
         label: String,
+        call_id: String,
+        calls: u32,
+        failed_calls: u32,
+        tool_counts: Vec<(String, u32)>,
         exit: Option<ChatCommandExit>,
         is_error: bool,
     },
@@ -666,10 +670,10 @@ pub struct ChatNestedProgress {
     pub total: u32,
     pub running: u32,
     pub failed: u32,
-    pub peak_in_flight: u32,
-    /// Per-tool call counts in first-seen order: `(name, count)`.
+    /// Per-tool call counts, first seen first.
     pub tool_counts: Vec<(String, u32)>,
-    /// Up to 120 individual call states in start order for the 2-row live strip.
+    /// The latest 120 call states, oldest first. After an attach or a lag rebuild,
+    /// calls that already finished precede the ones still running.
     pub cells: Vec<ChatNestedCellState>,
 }
 
@@ -946,6 +950,8 @@ pub enum ChatDelta {
         content: Vec<ChatContent>,
         details: Option<serde_json::Value>,
     },
+    /// Replaces nested-call progress for one running root tool call.
+    NestedProgress { progress: ChatNestedProgress },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

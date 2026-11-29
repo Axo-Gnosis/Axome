@@ -27,25 +27,22 @@
   } = $props()
 
   const window = $derived(computeCodeWindow(code, { streaming, expanded, errorLine }))
-  let tokens = $state<ThemedToken[][] | null>(null)
-  let tokenizedCode = ''
+  let highlighted = $state.raw<{ code: string; tokens: ThemedToken[][] } | null>(null)
 
   $effect(() => {
     const source = code
     if (!source) {
-      tokens = null
-      tokenizedCode = ''
+      highlighted = null
       return
     }
-    if (source === tokenizedCode) return
     let cancelled = false
     const delay = streaming ? 120 : 0
     const run = () => {
-      void codeTokens(source, 'javascript').then((result) => {
-        if (cancelled) return
-        tokens = result
-        tokenizedCode = source
-      })
+      void codeTokens(source, 'javascript')
+        .then((tokens) => {
+          if (!cancelled) highlighted = tokens ? { code: source, tokens } : null
+        })
+        .catch((cause) => console.warn('Codemode syntax highlighting failed', cause))
     }
     if (delay > 0) {
       const timer = setTimeout(run, delay)
@@ -61,8 +58,7 @@
   })
 
   function tokensForLine(lineIndex0: number): ThemedToken[] | null {
-    if (!tokens || tokenizedCode !== code) return null
-    return tokens[lineIndex0] ?? null
+    return highlighted?.code === code ? (highlighted.tokens[lineIndex0] ?? null) : null
   }
 </script>
 

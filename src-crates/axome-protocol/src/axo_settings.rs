@@ -228,7 +228,7 @@ impl Default for AxoReadSettings {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct AxoCodemodeSettings {
-    /// Offer axo's `codemode` JavaScript sandbox tool; on by default.
+    /// Offer axo's `codemode` JavaScript sandbox tool; on by default (user-only setting).
     pub enabled: bool,
     pub promote_after_ms: u64,
     pub cpu_ms: u64,

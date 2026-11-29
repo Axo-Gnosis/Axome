@@ -62,6 +62,13 @@ export function formatCommandExit(exit: ChatCommandExit): { label: string; faile
   }
 }
 
+export function outputLines(text: string): string[] {
+  if (!text) return []
+  const lines = text.split('\n')
+  if (lines.at(-1) === '') lines.pop()
+  return lines
+}
+
 export function bashOutput(
   call: ToolStep,
   limit: number | null = null
@@ -71,7 +78,7 @@ export function bashOutput(
   let hidden = 0
   if (limit !== null) {
     const chunks = parts.map((part) => (part.type === 'text' && part.text ? part.text.split('\n') : []))
-    const counts = chunks.map((lines) => lines.length - (lines.at(-1) === '' ? 1 : 0))
+    const counts = parts.map((part) => (part.type === 'text' ? outputLines(part.text).length : 0))
     hidden = Math.max(0, counts.reduce((sum, count) => sum + count, 0) - limit)
     let skip = hidden
     parts = parts.flatMap((part, index): ChatContent[] => {
