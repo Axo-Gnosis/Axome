@@ -33,12 +33,12 @@ axo = { git = "https://git.ryot.foo/toph/axo.git", rev = "0756573de9a01a7cebacf0
 axo-agent = { git = "https://git.ryot.foo/toph/axo.git", rev = "0756573de9a01a7cebacf000fbe5eca3c2ccfe2d" }
 axo-ai = { git = "https://git.ryot.foo/toph/axo.git", rev = "0756573de9a01a7cebacf000fbe5eca3c2ccfe2d" }
 axo-extensions = { git = "https://git.ryot.foo/toph/axo.git", rev = "0756573de9a01a7cebacf000fbe5eca3c2ccfe2d" }
-axo-codex = { git = "https://git.ryot.foo/toph/Axo-Extras.git", rev = "809aae870deec8ad11548d228133ef8491e56ee2" }
-axo-anthropic-auth = { git = "https://git.ryot.foo/toph/Axo-Extras.git", rev = "809aae870deec8ad11548d228133ef8491e56ee2" }
-axo-predict = { git = "https://git.ryot.foo/toph/Axo-Extras.git", rev = "809aae870deec8ad11548d228133ef8491e56ee2" }
-axo-models = { git = "https://git.ryot.foo/toph/Axo-Extras.git", rev = "809aae870deec8ad11548d228133ef8491e56ee2" }
-axo-memory = { git = "https://git.ryot.foo/toph/Axo-Extras.git", rev = "809aae870deec8ad11548d228133ef8491e56ee2" }
-axo-antigravity = { git = "https://git.ryot.foo/toph/Axo-Extras.git", rev = "809aae870deec8ad11548d228133ef8491e56ee2" }
+axo-codex = { git = "https://git.ryot.foo/toph/Axo-Extras.git", rev = "a039697fe1fe67a343a6b90d0eff0fee415e31b5" }
+axo-anthropic-auth = { git = "https://git.ryot.foo/toph/Axo-Extras.git", rev = "a039697fe1fe67a343a6b90d0eff0fee415e31b5" }
+axo-predict = { git = "https://git.ryot.foo/toph/Axo-Extras.git", rev = "a039697fe1fe67a343a6b90d0eff0fee415e31b5" }
+axo-models = { git = "https://git.ryot.foo/toph/Axo-Extras.git", rev = "a039697fe1fe67a343a6b90d0eff0fee415e31b5" }
+axo-memory = { git = "https://git.ryot.foo/toph/Axo-Extras.git", rev = "a039697fe1fe67a343a6b90d0eff0fee415e31b5" }
+axo-antigravity = { git = "https://git.ryot.foo/toph/Axo-Extras.git", rev = "a039697fe1fe67a343a6b90d0eff0fee415e31b5" }
 async-trait = "0.1"
 tokio-util = { version = "0.7", features = ["rt"] }
 futures-util = "0.3"
