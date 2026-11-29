@@ -107,7 +107,8 @@ export function transcriptTurns(entries: ChatEntry[], streaming: ChatBlock[] | n
           output: result?.content ?? run?.output ?? []
         })
       } else if (block.type === 'text') {
-        turn.steps.push({ ...base, kind: 'text', text: block.text })
+        // A blank block (e.g. one that only carries a provider signature) has nothing to show.
+        if (block.text.trim()) turn.steps.push({ ...base, kind: 'text', text: block.text })
       } else {
         turn.steps.push({ ...base, kind: 'thinking', text: block.text, redacted: block.redacted })
       }
