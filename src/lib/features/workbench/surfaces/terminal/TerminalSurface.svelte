@@ -1,9 +1,10 @@
 <script lang="ts">
   import '@xterm/xterm/css/xterm.css'
   import { Button } from '$lib/components/ui/button'
-  import { StatusDot } from '$lib/components/ui/status-dot'
+  import { StatusDot, statusToneText } from '$lib/components/ui/status-dot'
   import { isTerminalDropActive, terminalDropObserver } from '$lib/features/dnd/adapters/terminal.svelte'
   import { projectName } from '$lib/features/projects/state.svelte'
+  import { describeTerminalStatus } from '$lib/features/sessions/items'
   import type { OpenTerminalItem } from '$lib/features/sessions/openItem'
   import { restartShell } from '$lib/features/shells/service.svelte'
   import { restartTaskRun } from '$lib/features/tasks/service.svelte'
@@ -13,7 +14,9 @@
   import { getTerminalManager } from './manager'
 
   let { item }: { item: OpenTerminalItem } = $props()
-  const { key, runId, folderPath, terminalKind, label, preset, taskId, live, exitCode } = $derived(item)
+  const { key, runId, folderPath, terminalKind, label, preset, taskId, status } = $derived(item)
+  const live = $derived(status === 'running')
+  const terminalStatus = $derived(describeTerminalStatus(item))
 
   let error = $state<string | null>(null)
   let reconnecting = $state(false)
@@ -52,7 +55,7 @@
       .then((ready) => {
         if (cancelled || !ready) return
         mounted = true
-        if (!live) attachRun() // Replay a completed run when opening its retained row.
+        if (!live && status !== 'failed') attachRun() // Replay any available output for a retained run.
         requestAnimationFrame(() => {
           if (!cancelled) manager.focus()
         })
@@ -115,16 +118,8 @@
   <!-- Bottom status bar -->
   <div class="flex h-8 shrink-0 items-center justify-between border-t border-edge bg-surface px-3 text-xs">
     <div class="flex min-w-0 items-center gap-2">
-      <StatusDot tone={live ? 'working' : 'idle'} size="sm" />
-      <span class={live ? 'font-medium text-accent' : 'text-muted'}>
-        {#if live}
-          Running
-        {:else if exitCode !== null}
-          Exited ({exitCode})
-        {:else}
-          Exited
-        {/if}
-      </span>
+      <StatusDot tone={terminalStatus.tone} size="sm" />
+      <span class={statusToneText[terminalStatus.tone]}>{terminalStatus.label}</span>
       <span class="truncate font-mono text-fg">{label}</span>
       <span class="text-subtle">·</span>
       <span class="shrink-0 font-mono text-muted">{projectName(folderPath)}</span>

@@ -10,7 +10,6 @@
   import { disposeOsDrop, initOsDrop } from '$lib/features/dnd/os-drop'
   import { platform } from '$lib/platform'
   import { activateGitFolder } from '$lib/features/git/state.svelte'
-  import { activateSessionsFolder } from '$lib/features/sessions/state.svelte'
   import MainSurface from './MainSurface.svelte'
   import LeftSidebar from '$lib/features/app-shell/sidebar/LeftSidebar.svelte'
   import UnifiedRightRail from '$lib/features/app-shell/sidebar/UnifiedRightRail.svelte'
@@ -79,11 +78,6 @@
   $effect(() => {
     const path = focusedFolderPath
     if (path) return untrack(() => activateGitFolder(path))
-  })
-
-  $effect(() => {
-    const path = focusedFolderPath
-    if (path) return untrack(() => activateSessionsFolder(path))
   })
 
   $effect(() => {

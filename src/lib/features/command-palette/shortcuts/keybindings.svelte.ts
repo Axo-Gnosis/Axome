@@ -1,6 +1,7 @@
 // One capture-phase listener dispatches effective app command bindings.
 
 import {
+  canRunAppCommand,
   getAppCommandDefinitions,
   type AppCommandDefinition
 } from '$lib/features/command-palette/commands/registry.svelte'
@@ -37,7 +38,7 @@ function clearPendingChord(): void {
 function hasChordPrefix(sequence: string): boolean {
   const prefix = `${sequence} `
   for (const [key, binding] of bindings) {
-    if (key.startsWith(prefix) && binding.canRun?.() !== false) return true
+    if (key.startsWith(prefix) && canRunAppCommand(binding)) return true
   }
   return false
 }
@@ -64,7 +65,7 @@ function installKeybindingListener(): () => void {
 
     const sequence = pendingChord ? `${pendingChord.sequence} ${stroke}` : stroke
     const binding = bindings.get(sequence)
-    const entry = binding?.canRun?.() === false ? undefined : binding
+    const entry = binding && canRunAppCommand(binding) ? binding : undefined
     const hasPrefix = hasChordPrefix(sequence)
 
     if (!entry && !hasPrefix) {
@@ -116,10 +117,10 @@ function installKeybindingListener(): () => void {
 function rebuild(): void {
   clearPendingChord()
   bindings.clear()
-  for (const { id, defaultKeybindings, ...command } of getAppCommandDefinitions()) {
+  for (const { id, defaultKeybindings, canRun, terminalPolicy, run } of getAppCommandDefinitions()) {
     for (const spec of getEffectiveBindings(id, defaultKeybindings ?? [])) {
       const key = normalizeShortcut(spec)
-      if (key) bindings.set(key, command)
+      if (key) bindings.set(key, { canRun, terminalPolicy, run })
     }
   }
 }

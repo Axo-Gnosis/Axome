@@ -16,7 +16,8 @@ export function getTerminalManager(init: TerminalSessionInit) {
 
 export async function launchTerminal(
   init: TerminalSessionInit,
-  ...[open, options]: Parameters<ReturnType<typeof getTerminalManager>['launch']>
+  open: Parameters<ReturnType<typeof getTerminalManager>['launch']>[0],
+  options?: Parameters<ReturnType<typeof getTerminalManager>['launch']>[1]
 ): Promise<void> {
   let finish: (() => void) | undefined
   try {
@@ -28,7 +29,7 @@ export async function launchTerminal(
     if (finish) {
       finish()
       // A prompt run may have started and exited while its initial view was detached.
-      void refreshActiveWork().catch(() => {})
+      void refreshActiveWork(init.folderPath).catch(() => {})
     }
   }
 }

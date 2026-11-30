@@ -16,17 +16,16 @@
   import { openBrowser } from '$lib/features/browser/state.svelte'
   import { notify } from '$lib/features/notifications/state.svelte'
   import { getServers, watchServers } from '$lib/features/remotes/servers.svelte'
-  import { buildLiveChatItem, buildLiveTerminalItem, type SessionItem } from '$lib/features/sessions/items'
+  import { buildSessionItems, EMPTY_INDEX, type SessionItem } from '$lib/features/sessions/items'
+  import { getSessionWorkByFolder } from '$lib/features/sessions/work.svelte'
   import SessionRow from '$lib/features/sessions/SessionRow.svelte'
-  import { terminalItemKey } from '$lib/features/terminal/identity'
-  import { getOpenChatForSession, getOpenItem } from '$lib/features/workbench/openItems.svelte'
   import { openFolder } from '$lib/features/workbench/state.svelte'
   import Icon from '$lib/icons/Icon.svelte'
   import appIconUrl from '$lib/assets/axome.svg?url'
   import type { GitBrief, SavedProject } from '$lib/types/backend'
   import { getErrorMessage } from '$lib/utils/client-error'
   import { timeAgo } from '$lib/utils/date'
-  import { normalizeAbsolutePath, splitRemotePath } from '$lib/utils/paths'
+  import { splitRemotePath } from '$lib/utils/paths'
   import { FolderOpenIcon, RefreshCwIcon } from '@hugeicons/core-free-icons'
   import { getProjectActivity, isActivityMapLoading, loadActivityMap, refreshActivityMap } from './activity.svelte'
   import { buildProjectCards } from './cards'
@@ -43,25 +42,11 @@
   let scanning = $derived(isActivityMapLoading())
 
   const activeItems = $derived.by(() => {
-    // Group before filtering so an idle chat can still establish its folder's tie order.
-    const folders = Map.groupBy([...activeWork.chats, ...activeWork.terminals], ({ folderPath }) =>
-      normalizeAbsolutePath(folderPath)
-    )
+    const work = getSessionWorkByFolder()
     const items: SessionItem[] = []
-    for (const [folderPath, work] of folders) {
-      for (const entry of work) {
-        let item: SessionItem
-        if ('sessionId' in entry) {
-          const retained = getOpenChatForSession(folderPath, entry.sessionId)
-          item = buildLiveChatItem(entry, retained)
-        } else {
-          const retained = getOpenItem(terminalItemKey(folderPath, entry.runId))
-          item = buildLiveTerminalItem(
-            entry,
-            retained?.kind === 'terminal' && retained.folderPath === folderPath ? retained : undefined
-          )
-        }
-        if (item.isActive) items.push(item)
+    for (const folderPath of work.liveFolders) {
+      for (const row of buildSessionItems({ folderPath, ...work.forFolder(folderPath), indexed: EMPTY_INDEX })) {
+        if (row.isActive) items.push(row)
       }
     }
     return items.sort((a, b) => b.updatedMs - a.updatedMs)
@@ -99,44 +84,39 @@
 
   const briefs = new SvelteMap<string, GitBrief | null>()
   const requested = new Set<string>()
-  const queue: string[] = []
   let inFlight = 0
+  let disposed = false
 
-  function drainQueue(): void {
-    while (inFlight < MAX_BRIEF_REQUESTS) {
-      const path = queue.shift()
-      if (path === undefined) return
+  function probeVisibleProjects(): void {
+    if (disposed) return
+    for (const { path } of visibleProjects) {
+      if (inFlight >= MAX_BRIEF_REQUESTS) break
+      if (requested.has(path)) continue
+      requested.add(path)
       inFlight++
-      backend.git
+      void backend.git
         .getBrief(path)
-        .then(
-          (brief) => briefs.set(path, brief),
-          () => briefs.set(path, null)
-        )
+        .catch(() => null)
+        .then((brief) => {
+          if (!disposed) briefs.set(path, brief)
+        })
         .finally(() => {
           inFlight--
-          drainQueue()
+          probeVisibleProjects()
         })
     }
   }
 
-  $effect(() => {
-    for (const { path } of localProjects) {
-      if (requested.has(path)) continue
-      requested.add(path)
-      queue.push(path)
-    }
-    drainQueue()
-  })
+  $effect(probeVisibleProjects)
 
   onMount(() => {
     const stopServers = watchServers()
     void loadActivityMap()
     const timer = setInterval(() => (nowMs = Date.now()), 60_000)
     return () => {
+      disposed = true
       clearInterval(timer)
       stopServers()
-      queue.length = 0
     }
   })
 

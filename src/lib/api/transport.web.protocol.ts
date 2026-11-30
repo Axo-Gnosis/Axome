@@ -47,6 +47,8 @@ function field(value: Record<string, unknown>, key: string): string {
 export function normalizeWireError(value: unknown): Error | Record<string, unknown> {
   if (!record(value) || typeof value.kind !== 'string') return new Error('Remote error: malformed wire error')
   switch (value.kind) {
+    case 'run_launch_rejected':
+      return { kind: 'runLaunchRejected', message: field(value, 'message') }
     case 'branch_unmerged':
       return { kind: 'branchUnmerged', branch: field(value, 'branch'), message: field(value, 'message') }
     case 'dirty_worktree':

@@ -290,9 +290,9 @@ impl RunGuard<'_> {
             }
         }
         let completed = self.archive(run_id, expected)?;
-        completed
-            .replay_native(&subscriber.subscriber)
-            .map_err(ApiError::Pty)?;
+        for frame in completed.replay(subscriber.cursor) {
+            (subscriber.sink)(frame).map_err(ApiError::Pty)?;
+        }
         Ok(next_attachment()) // The replay is finite; there is no live subscription to release.
     }
 
@@ -425,8 +425,9 @@ impl RunGuard<'_> {
             return Err(conflict(run_id));
         }
         pty.kill(run_id).map_err(ApiError::Pty)?;
-        // The run gate prevents late archive publication after explicit stop.
-        self.release(run_id);
+        // Finalize only after archive cleanup. Until then, the record still
+        // authorizes retry even if the PTY has already been reaped.
+        self.release(run_id)?;
         let mut state = self.coordinator.state.lock();
         const RECENT_STOPS: usize = 256;
         if state.stopped.len() == RECENT_STOPS {
@@ -436,16 +437,23 @@ impl RunGuard<'_> {
         Ok(())
     }
 
-    pub(crate) fn release(&mut self, run_id: &str) -> bool {
-        let (record_removed, store) = {
-            let mut state = self.coordinator.state.lock();
-            (
-                state.records.remove(run_id).is_some(),
-                state.completed.clone(),
-            )
+    pub(crate) fn release(&mut self, run_id: &str) -> Result<bool, ApiError> {
+        // Archive publication takes the same run gate; don't hold the metadata
+        // lock during database I/O or drop identity on a failed delete.
+        let archive_removed = match self.store() {
+            Some(store) => store.delete(run_id).map_err(|error| {
+                ApiError::Database(format!("delete completed run {run_id}: {error}"))
+            })?,
+            None => false,
         };
-        let archive_removed = store.is_some_and(|store| store.delete(run_id));
-        record_removed || archive_removed
+        let record_removed = self
+            .coordinator
+            .state
+            .lock()
+            .records
+            .remove(run_id)
+            .is_some();
+        Ok(record_removed || archive_removed)
     }
 }
 
@@ -461,10 +469,12 @@ fn unavailable(run_id: &str) -> ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::events::EventSink;
     use crate::events::HostEvent;
     use crate::host::{Host, PtyStreamAttachment};
-    use crate::services::pty::{PtySubscriber, PtyView, PtyWindow};
+    use crate::services::pty::{PtyView, PtyWindow};
     use axome_protocol::pty::PtyEvent;
+    use axome_protocol::pty::PtyReplay;
     use axome_protocol::rpc::PtyCursor;
     use std::fs;
     use std::time::{Duration, Instant};
@@ -509,24 +519,19 @@ mod tests {
         }
     }
 
-    fn view(window: PtyWindow, subscriber: PtySubscriber) -> PtyViewSubscriber {
+    fn view(window: PtyWindow, sink: EventSink<PtyReplay>) -> PtyViewSubscriber {
         PtyViewSubscriber {
             view: PtyView {
                 window,
                 id: "terminal".into(),
             },
-            subscriber,
+            cursor: PtyCursor::default(),
+            sink,
         }
     }
 
     fn subscriber() -> PtyViewSubscriber {
-        view(
-            PtyWindow::new("window".into()),
-            PtySubscriber {
-                output: Arc::new(|_| Ok(())),
-                events: Arc::new(|_| Ok(())),
-            },
-        )
+        view(PtyWindow::new("window".into()), Arc::new(|_| Ok(())))
     }
 
     fn task() -> RunKind {
@@ -622,7 +627,7 @@ mod tests {
         };
         assert!(matches!(
             launch_shell("failed", "bad"),
-            Err(ApiError::Pty(_))
+            Err(ApiError::RunLaunchRejected(_))
         ));
         no_signal();
 
@@ -662,24 +667,22 @@ mod tests {
         host.runs
             .with_start("drained", |runs| {
                 let completed = runs.reserve("drained", root.clone(), shell());
-                host.pty
-                    .spawn(
-                        "drained".into(),
-                        &root,
-                        "/bin/sh",
-                        &["-c", "exit 0"],
-                        None,
-                        None,
-                        80,
-                        24,
-                        None,
-                        Some(Box::new(move |_, _| {
-                            exiting.send(()).unwrap();
-                            let _ = continue_exit.recv_timeout(Duration::from_secs(5));
-                        })),
-                        completed,
-                    )
-                    .map_err(ApiError::Pty)
+                host.pty.spawn(
+                    "drained".into(),
+                    &root,
+                    "/bin/sh",
+                    &["-c", "exit 0"],
+                    None,
+                    None,
+                    80,
+                    24,
+                    None,
+                    Some(Box::new(move |_, _| {
+                        exiting.send(()).unwrap();
+                        let _ = continue_exit.recv_timeout(Duration::from_secs(5));
+                    })),
+                    completed,
+                )
             })
             .unwrap();
         assert_eq!(observed(), ["drained"]);
@@ -998,16 +1001,14 @@ mod tests {
         let seen_output = Arc::clone(&output);
         let events = Arc::new(Mutex::new(Vec::new()));
         let seen_events = Arc::clone(&events);
-        let subscriber = PtySubscriber {
-            output: Arc::new(move |bytes| {
-                seen_output.lock().extend(bytes);
-                Ok(())
-            }),
-            events: Arc::new(move |event| {
-                seen_events.lock().push(event);
-                Ok(())
-            }),
-        };
+        let subscriber = Arc::new(move |frame| {
+            match frame {
+                PtyReplay::Output { bytes, .. } => seen_output.lock().extend(bytes),
+                PtyReplay::Event { event, .. } => seen_events.lock().push(event),
+                _ => {}
+            }
+            Ok(())
+        });
         fixture
             .host
             .pty_attach_view(
@@ -1065,7 +1066,7 @@ mod tests {
             serde_json::json!({
                 "shell": {
                     "binaryPathOverride": "/bin/sh",
-                    "extraArgs": ["-c", "printf x >> spawned; exec sleep 30"]
+                    "extraArgs": ["-c", "printf output; printf x >> spawned; exec sleep 30"]
                 }
             })
             .to_string(),
@@ -1077,6 +1078,9 @@ mod tests {
         wait_until(|| fs::read(fixture.folder.join("spawned")).is_ok_and(|bytes| bytes == b"x"));
         assert!(host.run_status("discarded").unwrap().live);
         assert!(host.runs.state.lock().records.contains_key("discarded"));
+        let run_cursor = || host.pty.cursor("discarded").unwrap().unwrap();
+        wait_until(|| run_cursor().output_offset == 6);
+        let old_cursor = run_cursor();
 
         host.discard_run("discarded").unwrap();
         let status = host.run_status("discarded").unwrap();
@@ -1087,6 +1091,31 @@ mod tests {
         start().expect("discarded id must spawn, not reuse a missing transcript");
         wait_until(|| fs::read(fixture.folder.join("spawned")).is_ok_and(|bytes| bytes == b"xx"));
         assert!(host.run_status("discarded").unwrap().live);
+        wait_until(|| run_cursor().output_offset == old_cursor.output_offset);
+        let new_cursor = run_cursor();
+        assert_ne!(new_cursor.incarnation, old_cursor.incarnation);
+
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        let frames = Arc::clone(&delivered);
+        let mut subscriber = view(
+            PtyWindow::new("window".into()),
+            Arc::new(move |frame| {
+                frames.lock().push(frame);
+                Ok(())
+            }),
+        );
+        subscriber.cursor = old_cursor;
+        host.pty_attach_view("discarded", &fixture.path(), shell(), 80, 24, subscriber)
+            .unwrap();
+        assert!(matches!(
+            delivered.lock().as_slice(),
+            [PtyReplay::Reset { cursor, lost_bytes: 0 },
+             PtyReplay::Event { sequence: 1, event: PtyEvent::Started { .. } },
+             PtyReplay::Output { start_offset: 0, bytes },
+             PtyReplay::Event { sequence: 1, event: PtyEvent::Synced { exited: false, .. } }]
+             if cursor.incarnation == new_cursor.incarnation && cursor.output_offset == 0
+                && cursor.event_sequence == 0 && bytes == b"output"
+        ));
         host.discard_run("discarded").unwrap();
     }
 
@@ -1129,16 +1158,14 @@ mod tests {
                 let lifecycle = Arc::clone(&events);
                 let subscriber = view(
                     window,
-                    PtySubscriber {
-                        output: Arc::new(move |bytes| {
-                            seen.lock().extend(bytes);
-                            Ok(())
-                        }),
-                        events: Arc::new(move |event| {
-                            lifecycle.lock().push(event);
-                            Ok(())
-                        }),
-                    },
+                    Arc::new(move |frame| {
+                        match frame {
+                            PtyReplay::Output { bytes, .. } => seen.lock().extend(bytes),
+                            PtyReplay::Event { event, .. } => lifecycle.lock().push(event),
+                            _ => {}
+                        }
+                        Ok(())
+                    }),
                 );
                 (subscriber, output, events)
             };
@@ -1242,19 +1269,22 @@ mod tests {
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let release_rx = Mutex::new(release_rx);
-        let subscriber = PtySubscriber {
-            output: Arc::new(|_| Ok(())),
-            events: Arc::new(move |event| {
-                if matches!(event, PtyEvent::Started { .. }) {
-                    entered_tx.send(()).unwrap();
-                    release_rx
-                        .lock()
-                        .recv_timeout(Duration::from_secs(5))
-                        .unwrap();
+        let subscriber = Arc::new(move |frame| {
+            if matches!(
+                frame,
+                PtyReplay::Event {
+                    event: PtyEvent::Started { .. },
+                    ..
                 }
-                Ok(())
-            }),
-        };
+            ) {
+                entered_tx.send(()).unwrap();
+                release_rx
+                    .lock()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+            }
+            Ok(())
+        });
         std::thread::scope(|scope| {
             let host = &fixture.host;
             let folder = fixture.path();
@@ -1355,6 +1385,7 @@ mod tests {
             completion(CompletedRun {
                 identity: None,
                 run_id: id.into(),
+                incarnation: uuid::Uuid::new_v4(),
                 exit_code: Some(0),
                 output_start: 0,
                 output: id.as_bytes().to_vec(),
@@ -1418,6 +1449,7 @@ mod tests {
         old(CompletedRun {
             identity: None,
             run_id: "old".into(),
+            incarnation: uuid::Uuid::new_v4(),
             exit_code: Some(0),
             output_start: 0,
             output: Vec::new(),
@@ -1449,6 +1481,7 @@ mod tests {
                 new(CompletedRun {
                     identity: None,
                     run_id: "new".into(),
+                    incarnation: uuid::Uuid::new_v4(),
                     exit_code: Some(0),
                     output_start: 0,
                     output: Vec::new(),
@@ -1503,6 +1536,7 @@ mod tests {
                 completion(CompletedRun {
                     identity: None,
                     run_id: "archive".into(),
+                    incarnation: uuid::Uuid::new_v4(),
                     exit_code: Some(0),
                     output_start: 0,
                     output: b"tail".to_vec(),
@@ -1520,6 +1554,69 @@ mod tests {
                 .output,
             b"tail"
         );
+    }
+
+    #[test]
+    fn failed_archive_delete_preserves_identity_and_can_be_retried() {
+        let fixture = Fixture::new("printf archived");
+        fixture
+            .host
+            .configure_completed_runs(Arc::new(CompletedRunStore::new(
+                Arc::clone(&fixture.host.db),
+                2,
+                chrono::Duration::days(7),
+            )));
+        let host = &fixture.host;
+        let folder = fixture.path();
+        host.tasks_start(
+            "run".into(),
+            folder.clone(),
+            "once".into(),
+            None,
+            80,
+            24,
+            None,
+        )
+        .unwrap();
+        wait_until(|| {
+            host.pty.run_state("run").is_none() && host.run_status("run").unwrap().exited.is_some()
+        });
+        host.db
+            .write()
+            .conn()
+            .execute_batch(
+                "CREATE TRIGGER reject_archive_delete BEFORE DELETE ON completed_runs
+             BEGIN SELECT RAISE(ABORT, 'archive delete failed'); END;",
+            )
+            .unwrap();
+
+        let stop = || host.tasks_stop("run".into(), folder.clone());
+        assert!(
+            matches!(stop(), Err(ApiError::Database(message)) if message.contains("archive delete failed"))
+        );
+        assert!(host.runs.state.lock().records.contains_key("run"));
+        assert_eq!(
+            archived(host, "run", &folder, task()).unwrap().output,
+            b"archived"
+        );
+        assert!(matches!(
+            host.shell_stop("run".into(), folder.clone()),
+            Err(ApiError::InvalidArgument(_))
+        ));
+
+        host.db
+            .write()
+            .conn()
+            .execute_batch("DROP TRIGGER reject_archive_delete")
+            .unwrap();
+        stop().unwrap();
+        assert!(host.runs.state.lock().records.is_empty());
+        assert_eq!(host.run_status("run").unwrap().exited, None);
+        stop().unwrap();
+        assert!(matches!(
+            host.tasks_stop("unknown".into(), folder),
+            Err(ApiError::NotFound(_))
+        ));
     }
 
     #[test]
@@ -1558,6 +1655,7 @@ mod tests {
         completion(CompletedRun {
             identity: None,
             run_id: "closed".into(),
+            incarnation: uuid::Uuid::new_v4(),
             exit_code: Some(0),
             output_start: 0,
             output: b"should-not-reappear".to_vec(),

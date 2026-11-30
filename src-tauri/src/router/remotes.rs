@@ -120,58 +120,67 @@ pub(super) struct SettingsCache {
 }
 
 impl WorkspaceRouter {
-    pub async fn active_work_list(&self) -> Result<ActiveWorkSnapshot, ApiError> {
-        let mut snapshot = self.local(|host| host.active_work_list()).await?;
+    pub async fn active_work_servers(&self) -> Result<Vec<String>, ApiError> {
         self.inner.refresh_settings().await?;
-        let mut configured = self.inner.settings.lock().await.remotes.clone();
-        // Keep the existing slot order for rows. Configured hosts without
-        // a slot are unreachable; this query must not create one.
-        let slots: Vec<_> = self
+        let mut servers: Vec<_> = self
             .inner
-            .remotes
+            .settings
             .lock()
-            .iter()
-            .filter_map(|(server, slot)| {
-                let config = configured.remove(server)?;
-                Some((server.clone(), config, Arc::clone(slot)))
-            })
+            .await
+            .remotes
+            .keys()
+            .cloned()
             .collect();
-        snapshot.unreachable.extend(configured.into_keys());
+        servers.sort_unstable();
+        Ok(servers)
+    }
 
-        for (server, config, slot) in slots {
-            let client = slot
-                .cached
-                .lock()
-                .await
-                .as_ref()
-                .filter(|entry| entry.config == config && !entry.client.is_closed())
-                .map(|entry| Arc::clone(&entry.client));
-            let Some(client) = client else {
-                snapshot.unreachable.push(server);
-                continue;
-            };
-            let remote = match client
-                .call_as(&Request::ActiveWorkList {}, Reply::active_work_list)
-                .await
-            {
-                Ok(work) => work,
-                Err(error) => {
-                    tracing::warn!(%server, %error, "remote active_work_list failed");
-                    snapshot.unreachable.push(server);
-                    continue;
-                }
-            };
-            for mut chat in remote.chats {
-                chat.folder_path = Target::remote_uri(&server, &chat.folder_path);
-                snapshot.chats.push(chat);
-            }
-            for mut terminal in remote.terminals {
-                terminal.folder_path = Target::remote_uri(&server, &terminal.folder_path);
-                snapshot.terminals.push(terminal);
-            }
+    /// Each authority has its own request and deadline. `None` means no observation,
+    /// not an empty host. Listing does not initiate a connection.
+    pub async fn active_work_list(
+        &self,
+        server: Option<&str>,
+    ) -> Result<Option<ActiveWorkSnapshot>, ApiError> {
+        let Some(server) = server else {
+            return self.local(|host| host.active_work_list()).await.map(Some);
+        };
+        self.inner.refresh_settings().await?;
+        let config = self
+            .inner
+            .settings
+            .lock()
+            .await
+            .remotes
+            .get(server)
+            .cloned();
+        let slot = self.inner.remotes.lock().get(server).cloned();
+        let (Some(config), Some(slot)) = (config, slot) else {
+            return Ok(None);
+        };
+        let client = slot
+            .cached
+            .lock()
+            .await
+            .as_ref()
+            .filter(|entry| entry.config == config && !entry.client.is_closed())
+            .map(|entry| Arc::clone(&entry.client));
+        let Some(client) = client else {
+            return Ok(None);
+        };
+        let mut snapshot = client
+            .call_as(&Request::ActiveWorkList {}, Reply::active_work_list)
+            .await
+            .map_err(|error| remote_error(server, error))?;
+        if client.is_closed() {
+            return Ok(None);
         }
-        snapshot.unreachable.sort_unstable();
-        Ok(snapshot)
+        for chat in &mut snapshot.chats {
+            chat.folder_path = Target::remote_uri(server, &chat.folder_path);
+        }
+        for terminal in &mut snapshot.terminals {
+            terminal.folder_path = Target::remote_uri(server, &terminal.folder_path);
+        }
+        Ok(Some(snapshot))
     }
 
     pub async fn remote_status(&self, server: &str) -> Result<RemoteStatus, ApiError> {
@@ -456,7 +465,7 @@ impl RouterInner {
         let dirs = self.host.dirs.clone();
         let remotes = tokio::task::spawn_blocking(move || resolve_remote_configs(&dirs)).await?;
         settings.generation = generation;
-        settings.remotes = remotes.clone();
+        let previous = std::mem::replace(&mut settings.remotes, remotes.clone());
         drop(settings);
 
         let slots: Vec<_> = self
@@ -467,6 +476,9 @@ impl RouterInner {
             .collect();
         for (server, slot) in slots {
             let expected = remotes.get(&server);
+            if expected.is_some() && previous.get(&server) == expected {
+                continue;
+            }
             if expected.is_none() {
                 self.remotes.lock().remove(&server);
                 slot.stop_events();
@@ -566,6 +578,10 @@ async fn run_events(router: Weak<RouterInner>, slot: Weak<RemoteSlot>, server: S
         restore_claims(&server, &slot_now, &client).await;
         backoff.reset();
         let _ = (router_now.events)(DesktopEvent::ExtensionsChanged {
+            server: server.clone(),
+        });
+        // Read again once events can cover changes made during subscription setup.
+        let _ = (router_now.events)(DesktopEvent::ActiveWorkChanged {
             server: server.clone(),
         });
         drop(router_now);
@@ -680,7 +696,11 @@ fn remote_host_event(server: &str, event: HostEventWire) -> Option<DesktopEvent>
         HostEventWire::NotesChanged(folder) => {
             HostEvent::NotesChanged(Target::remote_uri(server, &folder))
         }
-        HostEventWire::ActiveWorkChanged(()) => HostEvent::ActiveWorkChanged,
+        HostEventWire::ActiveWorkChanged(()) => {
+            return Some(DesktopEvent::ActiveWorkChanged {
+                server: server.into(),
+            });
+        }
         HostEventWire::ModelsChanged(()) => {
             return Some(DesktopEvent::ModelsChanged {
                 server: server.into(),

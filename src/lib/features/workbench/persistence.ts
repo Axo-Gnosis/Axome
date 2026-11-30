@@ -10,13 +10,14 @@ import {
   generateTabId,
   newChatItemId,
   type ChatItemId,
+  type CompareFileSide,
   type DiffSource,
   type OpenItem,
   type PersistedOpenChatItem,
   type PersistedRightTab,
   type ProjectRightPane,
   type RightTab,
-  type TabId
+  type TurnDiffFile
 } from '$lib/features/workbench/model'
 import { platform } from '$lib/platform'
 import { getErrorMessage } from '$lib/utils/client-error'
@@ -150,66 +151,116 @@ function rightTabToPersisted(tab: RightTab): PersistedRightTab | null {
   }
 }
 
-function persistedToRightTab(persisted: PersistedRightTab, id: TabId): RightTab {
-  switch (persisted.kind) {
-    case 'text':
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function isFileSide(value: unknown): value is CompareFileSide {
+  return isRecord(value) && value.kind === 'file' && typeof value.path === 'string'
+}
+
+function isCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+}
+
+function isTurnDiffFile(value: unknown): value is TurnDiffFile {
+  return (
+    isRecord(value) &&
+    typeof value.path === 'string' &&
+    typeof value.created === 'boolean' &&
+    (value.beforeSha === null || typeof value.beforeSha === 'string') &&
+    typeof value.afterSha === 'string' &&
+    typeof value.binary === 'boolean' &&
+    typeof value.omitted === 'boolean' &&
+    (value.additions === null || isCount(value.additions)) &&
+    (value.deletions === null || isCount(value.deletions)) &&
+    typeof value.unfinished === 'boolean'
+  )
+}
+
+function decodeDiffSource(value: unknown): DiffSource | null {
+  if (!isRecord(value)) return null
+  switch (value.kind) {
+    case 'working': {
+      const { staged, scopePath } = value
+      return typeof staged === 'boolean' && (scopePath == null || typeof scopePath === 'string')
+        ? { kind: 'working', staged, scopePath: scopePath ?? null, revealNonce: 0 }
+        : null
+    }
+    case 'commit': {
+      const { commitHash, shortHash, message } = value
+      return typeof commitHash === 'string' && typeof shortHash === 'string' && typeof message === 'string'
+        ? { kind: 'commit', commitHash, shortHash, message }
+        : null
+    }
+    case 'stash': {
+      const { stashIndex, message } = value
+      return isCount(stashIndex) && typeof message === 'string' ? { kind: 'stash', stashIndex, message } : null
+    }
+    case 'range': {
+      const { base, baseLabel, target, targetLabel } = value
+      return typeof base === 'string' &&
+        typeof baseLabel === 'string' &&
+        (target === null || typeof target === 'string') &&
+        typeof targetLabel === 'string'
+        ? { kind: 'range', base, baseLabel, target, targetLabel }
+        : null
+    }
+    case 'compare': {
+      const { left, right } = value
+      // Clipboard comparisons are not persisted.
+      return isFileSide(left) && isFileSide(right) ? { kind: 'compare', left, right } : null
+    }
+    case 'turn': {
+      const { sessionId, turnId, label, files } = value
+      return typeof sessionId === 'string' &&
+        typeof turnId === 'string' &&
+        typeof label === 'string' &&
+        Array.isArray(files) &&
+        files.every(isTurnDiffFile)
+        ? { kind: 'turn', sessionId, turnId, label, files, revealNonce: 0 }
+        : null
+    }
+    default:
+      return null
+  }
+}
+
+function decodeRightTab(value: unknown): RightTab | null {
+  if (!isRecord(value)) return null
+  const folderPath = persistedFolderPath(value.folderPath)
+  if (!folderPath) return null
+  const temporary = value.temporary === true
+  switch (value.kind) {
+    case 'text': {
+      const { filePath, gitRef, refLabel } = value
+      if (
+        typeof filePath !== 'string' ||
+        (gitRef !== undefined && typeof gitRef !== 'string') ||
+        (refLabel !== undefined && typeof refLabel !== 'string')
+      ) {
+        return null
+      }
       return {
         kind: 'text',
-        id,
-        folderPath: persisted.folderPath,
-        filePath: persisted.filePath,
-        fileName: basename(persisted.filePath),
-        temporary: persisted.temporary,
-        gitRef: persisted.gitRef,
-        refLabel: persisted.refLabel
+        id: generateTabId(),
+        folderPath,
+        filePath,
+        fileName: basename(filePath),
+        temporary,
+        gitRef,
+        refLabel
       }
+    }
     case 'diff': {
-      let source: DiffSource
-      switch (persisted.source.kind) {
-        case 'working':
-          source = {
-            kind: 'working',
-            staged: persisted.source.staged,
-            scopePath: persisted.source.scopePath ?? null,
-            revealNonce: 0
-          }
-          break
-        case 'commit':
-          source = { ...persisted.source }
-          break
-        case 'stash':
-          source = { ...persisted.source }
-          break
-        case 'range':
-          source = { ...persisted.source }
-          break
-        case 'compare':
-          source = { kind: 'compare', left: persisted.source.left, right: persisted.source.right }
-          break
-        case 'turn':
-          source = {
-            kind: 'turn',
-            sessionId: persisted.source.sessionId,
-            turnId: persisted.source.turnId,
-            label: persisted.source.label,
-            files: persisted.source.files,
-            revealNonce: 0
-          }
-          break
-      }
-      return {
-        kind: 'diff',
-        id,
-        folderPath: persisted.folderPath,
-        source,
-        initialFile: persisted.initialFile,
-        temporary: persisted.temporary
-      }
+      const source = decodeDiffSource(value.source)
+      const initialFile = value.initialFile ?? null
+      return source && (initialFile === null || typeof initialFile === 'string')
+        ? { kind: 'diff', id: generateTabId(), folderPath, source, initialFile, temporary }
+        : null
     }
-    default: {
-      const _exhaustive: never = persisted
-      return _exhaustive
-    }
+    default:
+      return null
   }
 }
 
@@ -226,26 +277,6 @@ function serializeRightPane(pane: ProjectRightPane): PersistedProjectRightPane {
   }
 }
 
-function deserializeRightPane(persisted: PersistedProjectRightPane): ProjectRightPane {
-  const tabs: RightTab[] = []
-  for (const item of persisted.tabs) {
-    if (item?.kind === 'text') {
-      if (typeof item.filePath !== 'string') continue
-    } else if (item?.kind === 'diff') {
-      if (!item.source || (item.source.kind === 'compare' && item.source.left?.kind === 'clipboard')) continue
-    } else {
-      continue
-    }
-    tabs.push(persistedToRightTab(item, generateTabId()))
-  }
-  return {
-    tabs,
-    activeTabId: tabs.at(-1)?.id ?? null,
-    splitOpen: Boolean(persisted.splitOpen) && tabs.length > 0,
-    workMode: Boolean(persisted.workMode)
-  }
-}
-
 function persistedFolderPath(value: unknown): string | null {
   if (typeof value !== 'string' || (!value.startsWith('/') && !splitRemotePath(value))) return null
   return normalizeAbsolutePath(value)
@@ -254,26 +285,28 @@ function persistedFolderPath(value: unknown): string | null {
 export function loadRightPanes(): Record<string, ProjectRightPane> {
   try {
     const parsed = readRestoreField('rightPanes')
-    if (!parsed || typeof parsed !== 'object') return {}
+    if (!isRecord(parsed)) return {}
     const result: Record<string, ProjectRightPane> = {}
-    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
-      if (!value || typeof value !== 'object') continue
-      const entry = value as Partial<PersistedProjectRightPane>
-      if (!Array.isArray(entry.tabs)) continue
+    for (const [key, value] of Object.entries(parsed)) {
+      if (!isRecord(value) || !Array.isArray(value.tabs)) continue
+      const storedTabs: unknown[] = value.tabs
+      const firstTab = storedTabs[0]
       // Old scoped snapshots used `host:/path`; the tab path also disambiguates a remote named `local`.
       const legacy = /^([^:]+):(\/.*)$/s.exec(key)
       const path =
         persistedFolderPath(key) ??
         (legacy
-          ? (persistedFolderPath(entry.tabs[0]?.folderPath) ??
+          ? ((isRecord(firstTab) ? persistedFolderPath(firstTab.folderPath) : null) ??
             normalizeAbsolutePath(legacy[1] === 'local' ? legacy[2] : `axome://${legacy[1]}${legacy[2]}`))
           : null)
       if (!path) continue
-      result[path] = deserializeRightPane({
-        tabs: entry.tabs,
-        splitOpen: Boolean(entry.splitOpen),
-        workMode: Boolean(entry.workMode)
-      })
+      const tabs = storedTabs.map(decodeRightTab).filter((tab) => tab !== null)
+      result[path] = {
+        tabs,
+        activeTabId: tabs.at(-1)?.id ?? null,
+        splitOpen: Boolean(value.splitOpen) && tabs.length > 0,
+        workMode: Boolean(value.workMode)
+      }
     }
     return result
   } catch {

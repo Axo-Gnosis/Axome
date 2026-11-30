@@ -17,6 +17,9 @@ pub enum DesktopEvent {
         run_id: String,
         state: String,
     },
+    ActiveWorkChanged {
+        server: String,
+    },
     /// `server`'s model registry changed; the desktop refetches its model lists.
     ModelsChanged {
         server: String,
@@ -52,40 +55,83 @@ pub fn desktop_event_sink(
 ) -> EventSink<DesktopEvent> {
     Arc::new(move |event| {
         let result = match event {
-            DesktopEvent::RemoteStatus { server, connected, last_error, state } =>
-                app.emit("remote-status", json!({ "server": server, "connected": connected, "last_error": last_error, "state": state })),
-            DesktopEvent::ModelsChanged { server } =>
-                app.emit("models-changed", json!({ "server": server })),
-            DesktopEvent::Host(HostEvent::ModelsChanged) =>
-                app.emit("models-changed", json!({ "server": null })),
-            DesktopEvent::UsageChanged { server } =>
-                app.emit("usage-changed", json!({ "server": server })),
-            DesktopEvent::Host(HostEvent::UsageChanged) =>
-                app.emit("usage-changed", json!({ "server": null })),
-            DesktopEvent::ExtensionsChanged { server } =>
-                app.emit("extensions-changed", json!({ "server": server })),
-            DesktopEvent::Host(HostEvent::ExtensionsChanged) =>
-                app.emit("extensions-changed", json!({ "server": null })),
-            DesktopEvent::MemoryCaptureChanged { server, event } =>
-                app.emit("memory-capture-changed", json!({ "server": server, "capture": event.capture, "notify": event.notify })),
-            DesktopEvent::Host(HostEvent::MemoryCaptureChanged(event)) =>
-                app.emit("memory-capture-changed", json!({ "server": null, "capture": event.capture, "notify": event.notify })),
-            DesktopEvent::ExtensionStopped { server, id, folder, problem } =>
-                app.emit("extension-stopped", json!({ "server": server, "id": id, "folder": folder, "problem": problem })),
-            DesktopEvent::Host(HostEvent::ExtensionStopped { id, folder, problem }) =>
-                app.emit("extension-stopped", json!({ "server": null, "id": id, "folder": folder, "problem": problem })),
-            DesktopEvent::RemoteRunStatus { run_id, state } =>
-                app.emit("remote-run-status", json!({ "runId": run_id, "state": state })),
-            DesktopEvent::Host(HostEvent::FilesChanged(payload)) => app.emit("files-changed", payload),
+            DesktopEvent::RemoteStatus {
+                server,
+                connected,
+                last_error,
+                state,
+            } => {
+                let status = app.emit("remote-status", json!({ "server": server, "connected": connected, "last_error": last_error, "state": state }));
+                let work = app.emit(
+                    "active-work-changed",
+                    json!({ "server": server, "connected": connected }),
+                );
+                status.and(work)
+            }
+            DesktopEvent::ActiveWorkChanged { server } => {
+                app.emit("active-work-changed", json!({ "server": server }))
+            }
+            DesktopEvent::ModelsChanged { server } => {
+                app.emit("models-changed", json!({ "server": server }))
+            }
+            DesktopEvent::Host(HostEvent::ModelsChanged) => {
+                app.emit("models-changed", json!({ "server": null }))
+            }
+            DesktopEvent::UsageChanged { server } => {
+                app.emit("usage-changed", json!({ "server": server }))
+            }
+            DesktopEvent::Host(HostEvent::UsageChanged) => {
+                app.emit("usage-changed", json!({ "server": null }))
+            }
+            DesktopEvent::ExtensionsChanged { server } => {
+                app.emit("extensions-changed", json!({ "server": server }))
+            }
+            DesktopEvent::Host(HostEvent::ExtensionsChanged) => {
+                app.emit("extensions-changed", json!({ "server": null }))
+            }
+            DesktopEvent::MemoryCaptureChanged { server, event } => app.emit(
+                "memory-capture-changed",
+                json!({ "server": server, "capture": event.capture, "notify": event.notify }),
+            ),
+            DesktopEvent::Host(HostEvent::MemoryCaptureChanged(event)) => app.emit(
+                "memory-capture-changed",
+                json!({ "server": null, "capture": event.capture, "notify": event.notify }),
+            ),
+            DesktopEvent::ExtensionStopped {
+                server,
+                id,
+                folder,
+                problem,
+            } => app.emit(
+                "extension-stopped",
+                json!({ "server": server, "id": id, "folder": folder, "problem": problem }),
+            ),
+            DesktopEvent::Host(HostEvent::ExtensionStopped {
+                id,
+                folder,
+                problem,
+            }) => app.emit(
+                "extension-stopped",
+                json!({ "server": null, "id": id, "folder": folder, "problem": problem }),
+            ),
+            DesktopEvent::RemoteRunStatus { run_id, state } => app.emit(
+                "remote-run-status",
+                json!({ "runId": run_id, "state": state }),
+            ),
+            DesktopEvent::Host(HostEvent::FilesChanged(payload)) => {
+                app.emit("files-changed", payload)
+            }
             DesktopEvent::Host(HostEvent::GitChanged(payload)) => app.emit("git-changed", payload),
-            DesktopEvent::Host(HostEvent::SettingsChanged(payload)) => app.emit("settings-changed", payload),
+            DesktopEvent::Host(HostEvent::SettingsChanged(payload)) => {
+                app.emit("settings-changed", payload)
+            }
             DesktopEvent::Host(HostEvent::ProjectsChanged(projects)) => {
                 app.emit("projects-changed", projects)
             }
-            DesktopEvent::Host(HostEvent::ActiveWorkChanged) => {
-                app.emit("active-work-changed", ())
+            DesktopEvent::Host(HostEvent::ActiveWorkChanged) => app.emit("active-work-changed", ()),
+            DesktopEvent::Host(HostEvent::TasksChanged(folder)) => {
+                app.emit("tasks-changed", folder)
             }
-            DesktopEvent::Host(HostEvent::TasksChanged(folder)) => app.emit("tasks-changed", folder),
             DesktopEvent::Host(HostEvent::NixChanged(folder)) => {
                 app.emit("nix-changed", json!({ "folderPath": folder }))
             }
@@ -101,7 +147,8 @@ pub fn desktop_event_sink(
                 new_path,
                 replace_destination,
             }) => {
-                let claims = windows.rename_claims_under(&old_path, &new_path, replace_destination)?;
+                let claims =
+                    windows.rename_claims_under(&old_path, &new_path, replace_destination)?;
                 if !claims.replaced.is_empty() {
                     let _ = app.emit(
                         "file-deleted",

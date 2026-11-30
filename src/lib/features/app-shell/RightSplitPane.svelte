@@ -72,7 +72,6 @@
     </TabStrip>
   </div>
 
-  <!-- Active right-pane surface -->
   <div class="relative flex min-h-0 flex-1 flex-col overflow-hidden">
     {#if activeTab?.kind === 'text'}
       <TextSurface tab={activeTab} folderPath={activeTab.folderPath} />

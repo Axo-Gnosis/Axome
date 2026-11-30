@@ -1,4 +1,4 @@
-import { refreshActiveWork } from '$lib/features/active-work/state.svelte'
+import { markActiveWorkDisconnected, refreshActiveWork } from '$lib/features/active-work/state.svelte'
 import { invalidateLspServerEntries, restartLspServerDefinition } from '$lib/features/editor/lsp/registry'
 import { markProjectFilesStale } from '$lib/features/files/projectFiles.svelte'
 import { retryBranchPrefs } from '$lib/features/git/branches.svelte'
@@ -7,6 +7,7 @@ import { ensureGitWatch } from '$lib/features/git/state.svelte'
 import { refreshNotesForFolder } from '$lib/features/notes/state.svelte'
 import { notify } from '$lib/features/notifications/state.svelte'
 import { refreshProjects } from '$lib/features/projects/state.svelte'
+import { refreshLoadedSessionIndexes } from '$lib/features/sessions/state.svelte'
 import { loadShells, loadShellsForFolder } from '$lib/features/shells/state.svelte'
 import { detectNix, getNixDetection } from '$lib/features/settings/state/nix.svelte'
 import { getSettingsLoadFolder } from '$lib/features/settings/dialog/state.svelte'
@@ -29,6 +30,7 @@ export function createWebRecovery() {
   function onDisconnected(): void {
     generation++
     connected = false
+    markActiveWorkDisconnected()
     window.clearTimeout(lspTimer)
     lspTimer = undefined
   }
@@ -90,6 +92,7 @@ export function createWebRecovery() {
     // Launch discovery is opportunistic and logs failures; the cache reset is synchronous.
     void loadShells().catch(() => {})
     invalidateLspServerEntries()
+    refreshLoadedSessionIndexes(() => true)
 
     if (folder) {
       const open = () => active() && getActiveFolderPath() === folder

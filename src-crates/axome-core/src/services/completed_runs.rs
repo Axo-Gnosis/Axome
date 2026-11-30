@@ -6,7 +6,10 @@
 //! while desktop Hosts retain completed runs in memory for their own lifetime.
 
 use crate::services::db::DatabaseService;
-use axome_protocol::pty::{PtyEvent, PtyKind};
+use axome_protocol::{
+    pty::{PtyEvent, PtyKind, PtyReplay},
+    rpc::PtyCursor,
+};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -17,11 +20,11 @@ pub(crate) struct RunIdentity {
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::{Connection, OptionalExtension};
 use std::sync::Arc;
-use tracing::warn;
 
 /// Everything a reconnecting desktop needs to replay a finished run.
 pub struct CompletedRun {
     pub run_id: String,
+    pub incarnation: uuid::Uuid,
     pub(crate) identity: Option<RunIdentity>,
     pub exit_code: Option<i32>,
     /// Offset of the first retained output byte. Earlier bytes were trimmed
@@ -33,37 +36,44 @@ pub struct CompletedRun {
 }
 
 impl CompletedRun {
-    pub(crate) fn replay_native(
-        &self,
-        subscriber: &crate::services::pty::PtySubscriber,
-    ) -> Result<(), String> {
-        use crate::services::pty::PtyReplay;
-        let sink = crate::services::pty::native_replay_sink(&self.run_id, subscriber.clone());
-        if self.output_start > 0 {
-            sink(PtyReplay::Gap {
-                lost_bytes: self.output_start,
-            })?;
-        }
-        if !self.output.is_empty() {
-            sink(PtyReplay::Output {
-                start_offset: self.output_start,
-                bytes: self.output.clone(),
-            })?;
-        }
-        for (sequence, event) in &self.events {
-            sink(PtyReplay::Event {
-                sequence: *sequence,
-                event: event.clone(),
-            })?;
-        }
-        let sequence = self.events.last().map_or(0, |(sequence, _)| *sequence);
-        sink(PtyReplay::Event {
-            sequence,
-            event: PtyEvent::Synced {
-                run_id: self.run_id.clone(),
-                sequence,
-            },
-        })
+    pub fn replay(mut self, mut cursor: PtyCursor) -> impl Iterator<Item = PtyReplay> {
+        let end = PtyCursor {
+            incarnation: Some(self.incarnation),
+            output_offset: self.output_start + self.output.len() as u64,
+            event_sequence: self.events.last().map_or(0, |(sequence, _)| *sequence),
+        };
+        let reset = cursor
+            .resync(end, self.output_start)
+            .map(|(next, lost_bytes)| {
+                cursor = next;
+                PtyReplay::Reset { cursor, lost_bytes }
+            });
+        let skip = (cursor.output_offset - self.output_start) as usize;
+        let output = (skip < self.output.len()).then(|| {
+            self.output.drain(..skip);
+            PtyReplay::Output {
+                start_offset: cursor.output_offset,
+                bytes: self.output,
+            }
+        });
+        reset
+            .into_iter()
+            .chain(output)
+            .chain(
+                self.events
+                    .into_iter()
+                    .filter_map(move |(sequence, event)| {
+                        (sequence > cursor.event_sequence)
+                            .then_some(PtyReplay::Event { sequence, event })
+                    }),
+            )
+            .chain(std::iter::once(PtyReplay::Event {
+                sequence: end.event_sequence,
+                event: PtyEvent::Synced {
+                    run_id: self.run_id,
+                    exited: true,
+                },
+            }))
     }
 }
 
@@ -93,15 +103,16 @@ impl CompletedRunStore {
         db.conn()
             .execute(
                 "INSERT INTO completed_runs
-                   (run_id, exit_code, output_start, output, events_json, finished_at, identity_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                   (run_id, exit_code, output_start, output, events_json, finished_at, identity_json, incarnation)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                  ON CONFLICT(run_id) DO UPDATE SET
                    exit_code = excluded.exit_code,
                    output_start = excluded.output_start,
                    output = excluded.output,
                    events_json = excluded.events_json,
                    finished_at = excluded.finished_at,
-                   identity_json = excluded.identity_json",
+                   identity_json = excluded.identity_json,
+                   incarnation = excluded.incarnation",
                 rusqlite::params![
                     run.run_id,
                     run.exit_code,
@@ -110,6 +121,7 @@ impl CompletedRunStore {
                     events,
                     Utc::now().to_rfc3339(),
                     identity,
+                    run.incarnation.to_string(),
                 ],
             )
             .map_err(|error| format!("store completed run: {error}"))?;
@@ -123,7 +135,7 @@ impl CompletedRunStore {
         let row = db
             .conn()
             .query_row(
-                "SELECT exit_code, output_start, output, events_json, identity_json
+                "SELECT exit_code, output_start, output, events_json, identity_json, incarnation
                    FROM completed_runs WHERE run_id = ?1",
                 rusqlite::params![run_id],
                 |row| {
@@ -133,12 +145,14 @@ impl CompletedRunStore {
                         row.get::<_, Vec<u8>>(2)?,
                         row.get::<_, String>(3)?,
                         row.get::<_, Option<String>>(4)?,
+                        row.get::<_, String>(5)?,
                     ))
                 },
             )
             .optional()
             .map_err(|error| format!("read completed run: {error}"))?;
-        let Some((exit_code, output_start, output, events_json, identity)) = row else {
+        let Some((exit_code, output_start, output, events_json, identity, incarnation)) = row
+        else {
             return Ok(None);
         };
         let events = serde_json::from_str(&events_json)
@@ -146,8 +160,11 @@ impl CompletedRunStore {
         Ok(Some(CompletedRun {
             run_id: run_id.to_owned(),
             identity: decode_identity(identity)?,
+            incarnation: uuid::Uuid::parse_str(&incarnation)
+                .map_err(|error| format!("decode completed run incarnation: {error}"))?,
             exit_code: exit_code.map(|code| code as i32),
-            output_start: output_start as u64,
+            output_start: u64::try_from(output_start)
+                .map_err(|error| format!("decode completed run output offset: {error}"))?,
             output,
             events,
         }))
@@ -206,18 +223,12 @@ impl CompletedRunStore {
     }
 
     /// Drop a transcript whose run was removed; report whether a row was deleted.
-    pub fn delete(&self, run_id: &str) -> bool {
-        let db = self.db.write();
-        match db.conn().execute(
-            "DELETE FROM completed_runs WHERE run_id = ?1",
-            rusqlite::params![run_id],
-        ) {
-            Ok(rows) => rows != 0,
-            Err(error) => {
-                warn!("Failed to delete completed run {run_id}: {error}");
-                false
-            }
-        }
+    pub fn delete(&self, run_id: &str) -> rusqlite::Result<bool> {
+        self.db
+            .write()
+            .conn()
+            .execute("DELETE FROM completed_runs WHERE run_id = ?1", [run_id])
+            .map(|rows| rows != 0)
     }
 
     fn prune(&self, conn: &Connection) -> Result<Vec<String>, String> {
@@ -273,6 +284,7 @@ mod tests {
     fn run(run_id: &str) -> CompletedRun {
         CompletedRun {
             run_id: run_id.to_owned(),
+            incarnation: uuid::Uuid::new_v4(),
             identity: Some(RunIdentity {
                 folder: "/repo".into(),
                 kind: PtyKind::Shell { preset: None },
@@ -293,15 +305,30 @@ mod tests {
     #[test]
     fn stores_and_reads_a_transcript() {
         let (_dir, store) = store(8, Duration::days(7));
-        store.put(&run("one"), |_| {}).expect("put");
+        let original = run("one");
+        store.put(&original, |_| {}).expect("put");
 
         let stored = store.get("one").expect("get").expect("stored run");
         assert_eq!(stored.exit_code, Some(7));
         assert_eq!(stored.output_start, 4);
         assert_eq!(stored.output, b"tail");
 
-        assert!(store.delete("one"));
-        assert!(!store.delete("one"));
+        let cursor = PtyCursor {
+            incarnation: Some(original.incarnation),
+            output_offset: 6,
+            event_sequence: 2,
+        };
+        let frames: Vec<_> = stored.replay(cursor).collect();
+        assert!(matches!(
+            frames.as_slice(),
+            [PtyReplay::Output { start_offset: 6, bytes },
+             PtyReplay::Event { sequence: 3, event: PtyEvent::Exit { code: Some(7), .. } },
+             PtyReplay::Event { sequence: 3, event: PtyEvent::Synced { exited: true, .. } }]
+             if bytes == b"il"
+        ));
+
+        assert!(store.delete("one").unwrap());
+        assert!(!store.delete("one").unwrap());
         assert!(store.get("one").expect("get").is_none());
     }
 

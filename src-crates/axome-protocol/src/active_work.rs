@@ -24,7 +24,4 @@ pub struct ActiveTerminalItem {
 pub struct ActiveWorkSnapshot {
     pub chats: Vec<ActiveChatItem>,
     pub terminals: Vec<ActiveTerminalItem>,
-    /// Configured remote authorities whose work could not be observed.
-    #[serde(default)]
-    pub unreachable: Vec<String>,
 }

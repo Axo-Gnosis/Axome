@@ -45,9 +45,9 @@ struct DispatchRuntime<'a> {
 
 /// One daemon-side method per operation.
 ///
-/// Path-routed work claims a folder here; host-global work does not. Handwritten
-/// exceptions handle browsing, explicit ownership, process metadata, streams,
-/// and pairing. Missing implementations fail compilation at `dispatch`.
+/// The route distinguishes workspace claims from admitted reads and host
+/// selection. Handwritten exceptions handle browsing, explicit ownership,
+/// process metadata, streams, and pairing.
 macro_rules! dispatch_operation {
     (#[route($route:ident)] FileWrite => $($rest:tt)*) => {};
     (#[route($route:ident)] FolderClaim => $($rest:tt)*) => {};
@@ -108,6 +108,29 @@ macro_rules! dispatch_operation {
     ) => {
         async fn $method(&self, $($argument: $argument_type),*) -> Result<$return_type, WireError> {
             self.on_host(move |host| host.$method($($argument),*)).await
+        }
+    };
+    (
+        #[route(folder_read)]
+        $variant:ident => $method:ident(
+            $folder_path:ident: $folder_path_type:ty $(,)?
+        ) -> $return_type:ty;
+    ) => {
+        async fn $method(&self, $folder_path: $folder_path_type) -> Result<$return_type, WireError> {
+            require_absolute(&$folder_path, stringify!($folder_path))?;
+            self.on_host(move |host| host.$method($folder_path)).await
+        }
+    };
+    (
+        #[route(folder_host)]
+        $variant:ident => $method:ident(
+            $folder_path:ident: $folder_path_type:ty,
+            $($argument:ident: $argument_type:ty),+ $(,)?
+        ) -> $return_type:ty;
+    ) => {
+        async fn $method(&self, $folder_path: $folder_path_type, $($argument: $argument_type),+) -> Result<$return_type, WireError> {
+            require_absolute(&$folder_path, stringify!($folder_path))?;
+            self.on_host(move |host| host.$method($($argument),+)).await
         }
     };
     (
@@ -734,6 +757,22 @@ mod tests {
                         path: fixture.linked.clone(),
                     },
                 ));
+                let mut get_index = Box::pin(handle(
+                    &fixture.host,
+                    &fixture.context,
+                    &observer,
+                    Request::SessionIndexGet {
+                        folder_path: fixture.linked.clone(),
+                    },
+                ));
+                let mut refresh_index = Box::pin(handle(
+                    &fixture.host,
+                    &fixture.context,
+                    &observer,
+                    Request::SessionIndexRefresh {
+                        folder_path: fixture.linked.clone(),
+                    },
+                ));
                 assert!(
                     pending(&mut brief).await,
                     "Git metadata bypassed exclusive admission"
@@ -742,10 +781,27 @@ mod tests {
                     pending(&mut resolve).await,
                     "folder resolution bypassed exclusive admission"
                 );
+                assert!(
+                    pending(&mut get_index).await,
+                    "index read bypassed exclusive admission"
+                );
+                assert!(
+                    pending(&mut refresh_index).await,
+                    "index refresh bypassed exclusive admission"
+                );
                 drop(writer);
-                let (brief, resolve) = tokio::join!(brief, resolve);
+                let (brief, resolve, get_index, refresh_index) =
+                    tokio::join!(brief, resolve, get_index, refresh_index);
                 assert!(matches!(brief.unwrap(), Reply::GitGetBrief(_)));
                 assert!(matches!(resolve.unwrap(), Reply::FolderResolve(_)));
+                assert!(matches!(get_index.unwrap(), Reply::SessionIndexGet(_)));
+                assert!(matches!(
+                    refresh_index.unwrap(),
+                    Reply::SessionIndexRefresh(_)
+                ));
+                assert!(!fixture
+                    .host
+                    .settings_paths_watched(Path::new(&fixture.linked)));
                 let parent = fixture.scratch.path().to_str().unwrap().to_owned();
                 let op = GitWorktreeOp::Remove {
                     worktree_path: fixture.linked.clone(),
@@ -1005,7 +1061,7 @@ mod tests {
                 // destructive admission never subtracts the requesting client.
                 assert!(matches!(runtime.tasks_start("missing".into(), fixture.linked.clone(),
                     "absent".into(), None, 80, 24).await,
-                    Err(WireError::NotFound { .. })));
+                    Err(WireError::RunLaunchRejected { .. })));
                 assert!(matches!(runtime.git_worktree(fixture.main.clone(), op.clone()).await,
                     Err(WireError::InvalidArgument { .. })));
                 assert_eq!(fixture.host.pty.run_state("retained"),

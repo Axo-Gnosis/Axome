@@ -1,17 +1,20 @@
 use crate::{app_state::AppState, host_events::channel_sink};
 use axome_core::{
     errors::ApiError,
-    services::pty::{PtySubscriber, PtyView, PtyViewSubscriber},
+    services::pty::{PtyView, PtyViewSubscriber},
 };
-use axome_protocol::pty::{PtyEvent, PtyKind};
+use axome_protocol::{
+    pty::{PtyKind, PtyReplay},
+    rpc::PtyCursor,
+};
 use tauri::{ipc::Channel, State, WebviewWindow};
 
 pub(super) fn view_subscriber(
     state: &AppState,
     window: &WebviewWindow,
     view_id: String,
-    output: Channel<Vec<u8>>,
-    events: Channel<PtyEvent>,
+    cursor: PtyCursor,
+    delivery: Channel<PtyReplay>,
 ) -> Result<PtyViewSubscriber, ApiError> {
     if view_id.is_empty() {
         return Err(ApiError::InvalidArgument(
@@ -24,10 +27,8 @@ pub(super) fn view_subscriber(
             window,
             id: view_id,
         },
-        subscriber: PtySubscriber {
-            output: channel_sink(output),
-            events: channel_sink(events),
-        },
+        cursor,
+        sink: channel_sink(delivery),
     })
 }
 
@@ -39,12 +40,12 @@ pub async fn pty_attach_view(
     view_id: String,
     cols: u16,
     rows: u16,
-    output: Channel<Vec<u8>>,
-    events: Channel<PtyEvent>,
+    cursor: PtyCursor,
+    delivery: Channel<PtyReplay>,
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<u64, ApiError> {
-    let subscriber = view_subscriber(&state, &window, view_id, output, events)?;
+    let subscriber = view_subscriber(&state, &window, view_id, cursor, delivery)?;
     state
         .router
         .pty_attach_view(run_id, folder_path, terminal, cols, rows, subscriber)

@@ -6,7 +6,7 @@ use axome_core::{
     Host,
 };
 use axome_protocol::{
-    pty::{PtyEvent, PtyKind},
+    pty::{PtyEvent, PtyKind, PtyReplay},
     rpc::{Open, PtyCursor, PtyDown, PtyUp, Request},
 };
 use axome_remote::wire::{read_tagged_frame, write_frame, write_raw_frame, Frame};
@@ -134,7 +134,8 @@ impl RemoteRunService {
                 &task_run_id,
                 &terminal,
                 token,
-                subscriber.subscriber,
+                subscriber.sink,
+                subscriber.cursor,
                 up_rx,
                 dimensions,
                 ready,
@@ -332,7 +333,8 @@ async fn run_view_stream(
     run_id: &str,
     terminal: &RemoteTerminal,
     token: u64,
-    subscriber: axome_core::services::pty::PtySubscriber,
+    sink: EventSink<PtyReplay>,
+    cursor: PtyCursor,
     mut up: mpsc::Receiver<Upstream>,
     (cols, rows): (u16, u16),
     ready: oneshot::Sender<Result<(), ApiError>>,
@@ -343,8 +345,8 @@ async fn run_view_stream(
         run_id,
         terminal,
         token,
-        &subscriber.output,
-        &subscriber.events,
+        &sink,
+        cursor,
         &mut up,
         (cols, rows),
         &mut ready,
@@ -355,8 +357,7 @@ async fn run_view_stream(
         return Ok(());
     }
     if let Err(error) = &result {
-        let _ = (subscriber.events)(PtyEvent::Error {
-            run_id: run_id.to_owned(),
+        let _ = sink(PtyReplay::Closed {
             message: error.to_string(),
         });
     }
@@ -369,14 +370,13 @@ async fn stream_loop(
     run_id: &str,
     terminal: &RemoteTerminal,
     token: u64,
-    output: &EventSink<Vec<u8>>,
-    events: &EventSink<PtyEvent>,
+    sink: &EventSink<PtyReplay>,
+    mut cursor: PtyCursor,
     up: &mut mpsc::Receiver<Upstream>,
     (cols, rows): (u16, u16),
     ready: &mut Option<oneshot::Sender<Result<(), ApiError>>>,
 ) -> Result<(), ApiError> {
     let server = &terminal.server;
-    let mut cursor = PtyCursor::default();
     let mut pending = None;
     let mut backoff = Backoff::default();
     let closed = || ApiError::NotFound("Terminal view is closed".into());
@@ -422,35 +422,38 @@ async fn stream_loop(
                     if send_upstream(&mut send, &message).await.is_err() { pending = Some(message); break; }
                 }
                 frame = read_tagged_frame::<PtyDown>(&mut recv) => match frame {
-                    Ok(Frame::Raw(body)) => consume_output(run_id, &mut cursor, output, events, body),
-                    Ok(Frame::Json(PtyDown::Gap { lost_bytes })) => {
-                        cursor.output_offset = cursor.output_offset.saturating_add(lost_bytes);
-                        let _ = events(PtyEvent::Error { run_id: run_id.to_owned(), message: format!("{lost_bytes} bytes of output were lost while disconnected") });
+                    Ok(Frame::Raw(body)) => consume_output(&mut cursor, sink, body)?,
+                    Ok(Frame::Json(PtyDown::Reset { cursor: next, lost_bytes })) => {
+                        if cursor.incarnation.is_some() && cursor.incarnation != next.incarnation {
+                            // Input queued for the old process must not reach its replacement.
+                            pending = None;
+                            while up.try_recv().is_ok() {}
+                        }
+                        sink(PtyReplay::Reset { cursor: next, lost_bytes }).map_err(ApiError::Pty)?;
+                        cursor = next;
                     }
                     Ok(Frame::Json(PtyDown::Event { sequence, event })) => {
-                        if matches!(event, PtyEvent::Synced { .. }) {
-                            if ready.is_some() {
-                                // Resize only on the first attach; reconnect must not undo another view's newer resize.
-                                if let Err(error) = write_frame(&mut send, &PtyUp::Resize { cols, rows }).await {
-                                    return Err(super::remote_error(server, error));
-                                }
+                        if let PtyEvent::Synced { exited, .. } = event {
+                            if !exited && ready.is_some() {
+                                // Resize only on first attach; reconnect must not undo another view's newer resize.
+                                write_frame(&mut send, &PtyUp::Resize { cols, rows }).await
+                                    .map_err(|error| super::remote_error(server, error))?;
                             }
-                            cursor.event_sequence = cursor.event_sequence.max(sequence);
+                            sink(PtyReplay::Event { sequence, event }).map_err(ApiError::Pty)?;
+                            acknowledge(router, run_id, token, ready)?;
+                            if exited { return Ok(()); }
                             synced = true;
                             backoff.reset();
-                            let _ = events(event);
-                            acknowledge(router, run_id, token, ready)?;
                         } else if sequence > cursor.event_sequence {
+                            let exit = if let PtyEvent::Exit { code, .. } = event { Some(code) } else { None };
+                            sink(PtyReplay::Event { sequence, event }).map_err(ApiError::Pty)?;
                             cursor.event_sequence = sequence;
-                            if let PtyEvent::Exit { code, .. } = event {
+                            if let Some(code) = exit {
                                 if let Some(inner) = router.upgrade() {
                                     inner.remote_runs.complete_from_view(&inner.host, run_id, token, code);
                                 }
-                                let _ = events(event);
-                                acknowledge(router, run_id, token, ready)?;
-                                return Ok(());
+                                if synced { return Ok(()); }
                             }
-                            let _ = events(event);
                         }
                     }
                     Ok(Frame::Json(PtyDown::Closed { error })) => return Err(error.into()),
@@ -504,41 +507,24 @@ async fn send_upstream(
 }
 
 fn consume_output(
-    run_id: &str,
     cursor: &mut PtyCursor,
-    output: &EventSink<Vec<u8>>,
-    events: &EventSink<PtyEvent>,
+    sink: &EventSink<PtyReplay>,
     mut body: Vec<u8>,
-) {
-    if body.len() < 8 {
-        let _ = events(PtyEvent::Error {
-            run_id: run_id.to_owned(),
-            message: "remote PTY sent an output frame without an offset".to_owned(),
-        });
-        return;
+) -> Result<(), ApiError> {
+    let invalid = || ApiError::Pty("Invalid remote PTY output offset".into());
+    let start = u64::from_be_bytes(body.get(..8).ok_or_else(invalid)?.try_into().unwrap());
+    if cursor.incarnation.is_none() || start != cursor.output_offset {
+        return Err(invalid());
     }
-    let start = u64::from_be_bytes(body[..8].try_into().expect("eight-byte slice"));
-    let output_len = body.len() - 8;
-    let end = start.saturating_add(output_len as u64);
-    if end <= cursor.output_offset {
-        return;
-    }
-    if start > cursor.output_offset {
-        let lost = start - cursor.output_offset;
-        let _ = events(PtyEvent::Error {
-            run_id: run_id.to_owned(),
-            message: format!("{lost} bytes of output were lost while disconnected"),
-        });
-        cursor.output_offset = start;
-    }
-    let skip = usize::try_from(cursor.output_offset.saturating_sub(start))
-        .unwrap_or(usize::MAX)
-        .min(output_len);
-    body.drain(..8 + skip);
+    body.drain(..8);
+    let end = start.checked_add(body.len() as u64).ok_or_else(invalid)?;
+    sink(PtyReplay::Output {
+        start_offset: start,
+        bytes: body,
+    })
+    .map_err(ApiError::Pty)?;
     cursor.output_offset = end;
-    if !body.is_empty() {
-        let _ = output(body);
-    }
+    Ok(())
 }
 
 async fn evict_failed(

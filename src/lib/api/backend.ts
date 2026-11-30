@@ -129,6 +129,11 @@ function invoke<T>(method: string, params: object = {}): Promise<T> {
   return getHostTransport().call<T>(method, params)
 }
 
+// Host selection belongs to the desktop router, not to the daemon RPC payload.
+function invokeOnHost<T>(method: string, hostFolder: string | null | undefined, params: object = {}): Promise<T> {
+  return getHostTransport().call<T>(method, params, hostFolder ?? null)
+}
+
 export const backend = {
   activityMap: {
     get(): Promise<ActivityMapSnapshot> {
@@ -170,11 +175,18 @@ export const backend = {
   },
 
   activeWork: {
-    list(): Promise<ActiveWorkSnapshot> {
-      return invoke<ActiveWorkSnapshot>('active_work_list')
+    list(server: string | null): Promise<ActiveWorkSnapshot | null> {
+      return invoke<ActiveWorkSnapshot | null>('active_work_list', server === null ? {} : { server })
     },
-    onChanged(handler: () => void): Promise<Unsubscribe> {
-      return getHostTransport().subscribe('active-work-changed', () => handler())
+    /** Desktop only: paired authorities to probe independently. */
+    servers(): Promise<string[]> {
+      return invoke<string[]>('active_work_servers')
+    },
+    onChanged(handler: (server: string | null, connected?: boolean) => void): Promise<Unsubscribe> {
+      return getHostTransport().subscribe<{ server: string; connected?: boolean } | null>(
+        'active-work-changed',
+        (change) => handler(change?.server ?? null, change?.connected)
+      )
     }
   },
 
@@ -195,14 +207,12 @@ export const backend = {
     },
     /** Canonical home folder of `server`, or of this host when omitted. */
     async home(server?: string | null): Promise<string> {
-      const home = await invoke<string>('folder_home', { folderPath: server ? remotePath(server, '/') : null })
+      const home = await invokeOnHost<string>('folder_home', server ? remotePath(server, '/') : null)
       return remotePath(server, home)
     },
     /** Canonical process working folder of `server`, or of this host when omitted. */
     async workingDirectory(server?: string | null): Promise<string> {
-      const path = await invoke<string>('folder_working_directory', {
-        folderPath: server ? remotePath(server, '/') : null
-      })
+      const path = await invokeOnHost<string>('folder_working_directory', server ? remotePath(server, '/') : null)
       return remotePath(server, path)
     },
     /** Drop this client's host resources scoped to a folder. */
@@ -654,10 +664,10 @@ export const backend = {
 
   axo: {
     models(folderPath?: string | null): Promise<ChatModel[]> {
-      return invoke('axo_models', { folderPath: folderPath ?? null })
+      return invokeOnHost('axo_models', folderPath)
     },
     providers(scopeFolder: string | null = null, folderPath?: string | null): Promise<AxoProvidersPayload> {
-      return invoke('axo_providers', { folderPath: folderPath ?? null, scopeFolder })
+      return invokeOnHost('axo_providers', folderPath, { scopeFolder })
     },
     setProviderKey(
       provider: string,
@@ -665,24 +675,24 @@ export const backend = {
       scopeFolder: string | null = null,
       folderPath?: string | null
     ): Promise<void> {
-      return invoke('axo_provider_set_key', { provider, key, folderPath: folderPath ?? null, scopeFolder })
+      return invokeOnHost('axo_provider_set_key', folderPath, { provider, key, scopeFolder })
     },
     removeProvider(
       provider: string,
       scopeFolder: string | null = null,
       folderPath?: string | null
     ): Promise<string | null> {
-      return invoke('axo_provider_remove', { provider, folderPath: folderPath ?? null, scopeFolder })
+      return invokeOnHost('axo_provider_remove', folderPath, { provider, scopeFolder })
     },
     refreshModels(folderPath?: string | null): Promise<void> {
-      return invoke('axo_models_refresh', { folderPath: folderPath ?? null })
+      return invokeOnHost('axo_models_refresh', folderPath)
     },
     usage(folderPath?: string | null): Promise<Record<string, AxoAccountUsage>> {
-      return invoke('axo_usage', { folderPath: folderPath ?? null })
+      return invokeOnHost('axo_usage', folderPath)
     },
     /** Asks the host for fresh usage reports; resolves to the failures by provider id. */
     refreshUsage(folderPath?: string | null): Promise<Record<string, string>> {
-      return invoke('axo_usage_refresh', { folderPath: folderPath ?? null })
+      return invokeOnHost('axo_usage_refresh', folderPath)
     },
     onModelsChanged(handler: (event: { server: string | null }) => void): Promise<Unsubscribe> {
       return getHostTransport().subscribe('models-changed', handler)
@@ -691,47 +701,47 @@ export const backend = {
       return getHostTransport().subscribe('usage-changed', handler)
     },
     extensions(scopeFolder: string | null, folderPath?: string | null): Promise<AxoExtensions> {
-      return invoke('axo_extensions_get', { scopeFolder, folderPath: folderPath ?? null })
+      return invokeOnHost('axo_extensions_get', folderPath, { scopeFolder })
     },
     setExtensionsEnabled(enabled: AxoEnabledExtension[], folderPath?: string | null): Promise<void> {
-      return invoke('axo_extensions_set_enabled', { enabled, folderPath: folderPath ?? null })
+      return invokeOnHost('axo_extensions_set_enabled', folderPath, { enabled })
     },
     setProjectExtensionsEnabled(
       scopeFolder: string,
       enabled: AxoEnabledExtension[],
       folderPath?: string | null
     ): Promise<void> {
-      return invoke('axo_project_extensions_set_enabled', { scopeFolder, enabled, folderPath: folderPath ?? null })
+      return invokeOnHost('axo_project_extensions_set_enabled', folderPath, { scopeFolder, enabled })
     },
     retryExtension(id: string, scopeFolder: string | null, folderPath?: string | null): Promise<void> {
-      return invoke('axo_extension_retry', { id, scopeFolder, folderPath: folderPath ?? null })
+      return invokeOnHost('axo_extension_retry', folderPath, { id, scopeFolder })
     },
     reloadExtension(id: string, scopeFolder: string | null, folderPath?: string | null): Promise<void> {
-      return invoke('axo_extension_reload', { id, scopeFolder, folderPath: folderPath ?? null })
+      return invokeOnHost('axo_extension_reload', folderPath, { id, scopeFolder })
     },
     installExtensionDependencies(id: string, scopeFolder: string | null, folderPath?: string | null): Promise<void> {
-      return invoke('axo_extension_install_dependencies', { id, scopeFolder, folderPath: folderPath ?? null })
+      return invokeOnHost('axo_extension_install_dependencies', folderPath, { id, scopeFolder })
     },
     inspectExtension(source: AxoExtensionSource, folderPath?: string | null): Promise<AxoExtensionStage> {
-      return invoke('axo_extension_inspect', { source, folderPath: folderPath ?? null })
+      return invokeOnHost('axo_extension_inspect', folderPath, { source })
     },
     discardExtensionStage(stageId: string, folderPath?: string | null): Promise<void> {
-      return invoke('axo_extension_stage_discard', { stageId, folderPath: folderPath ?? null })
+      return invokeOnHost('axo_extension_stage_discard', folderPath, { stageId })
     },
     installExtension(stageId: string, replaceOrigin: boolean, folderPath?: string | null): Promise<AxoInstallOutcome> {
-      return invoke('axo_extension_install', { stageId, replaceOrigin, folderPath: folderPath ?? null })
+      return invokeOnHost('axo_extension_install', folderPath, { stageId, replaceOrigin })
     },
     rollbackExtension(id: string, folderPath?: string | null): Promise<void> {
-      return invoke('axo_extension_rollback', { id, folderPath: folderPath ?? null })
+      return invokeOnHost('axo_extension_rollback', folderPath, { id })
     },
     uninstallExtension(id: string, deleteData: boolean, folderPath?: string | null): Promise<void> {
-      return invoke('axo_extension_uninstall', { id, deleteData, folderPath: folderPath ?? null })
+      return invokeOnHost('axo_extension_uninstall', folderPath, { id, deleteData })
     },
     extensionsMemory(scopeFolder: string | null, folderPath?: string | null): Promise<AxoRunnerMemory[]> {
-      return invoke('axo_extensions_memory', { scopeFolder, folderPath: folderPath ?? null })
+      return invokeOnHost('axo_extensions_memory', folderPath, { scopeFolder })
     },
     checkExtensionsBun(folderPath?: string | null): Promise<void> {
-      return invoke('axo_extensions_check_bun', { folderPath: folderPath ?? null })
+      return invokeOnHost('axo_extensions_check_bun', folderPath)
     },
     onExtensionsChanged(handler: (event: { server: string | null }) => void): Promise<Unsubscribe> {
       return getHostTransport().subscribe('extensions-changed', handler)
@@ -751,57 +761,57 @@ export const backend = {
       scopeFolder: string | null = null,
       folderPath?: string | null
     ): Promise<AxoLoginStarted> {
-      return invoke('axo_login_start', { provider, folderPath: folderPath ?? null, scopeFolder })
+      return invokeOnHost('axo_login_start', folderPath, { provider, scopeFolder })
     },
     loginSubmit(loginId: string, questionId: number, answer: string, folderPath?: string | null): Promise<void> {
-      return invoke('axo_login_submit', { loginId, questionId, answer, folderPath: folderPath ?? null })
+      return invokeOnHost('axo_login_submit', folderPath, { loginId, questionId, answer })
     },
     loginStatus(loginId: string, folderPath?: string | null): Promise<AxoLoginStatus> {
-      return invoke('axo_login_status', { loginId, folderPath: folderPath ?? null })
+      return invokeOnHost('axo_login_status', folderPath, { loginId })
     },
     loginCancel(loginId: string, folderPath?: string | null): Promise<void> {
-      return invoke('axo_login_cancel', { loginId, folderPath: folderPath ?? null })
+      return invokeOnHost('axo_login_cancel', folderPath, { loginId })
     },
     keywords(folderPath?: string | null): Promise<AxoKeywordInfo[]> {
-      return invoke('axo_keywords', { folderPath: folderPath ?? null })
+      return invokeOnHost('axo_keywords', folderPath)
     },
     webToolsStatus(folderPath?: string | null): Promise<AxoWebToolsStatusPayload> {
-      return invoke('axo_web_tools_status', { folderPath: folderPath ?? null })
+      return invokeOnHost('axo_web_tools_status', folderPath)
     },
     setSearchKey(provider: string, key: string, folderPath?: string | null): Promise<void> {
-      return invoke('axo_search_key_set', { provider, key, folderPath: folderPath ?? null })
+      return invokeOnHost('axo_search_key_set', folderPath, { provider, key })
     },
     removeSearchKey(provider: string, folderPath?: string | null): Promise<void> {
-      return invoke('axo_search_key_remove', { provider, folderPath: folderPath ?? null })
+      return invokeOnHost('axo_search_key_remove', folderPath, { provider })
     },
     refreshDocs(source: string | null, folderPath?: string | null): Promise<void> {
-      return invoke('axo_docs_refresh', { source, folderPath: folderPath ?? null })
+      return invokeOnHost('axo_docs_refresh', folderPath, { source })
     },
     removeDocs(source: string | null, folderPath?: string | null): Promise<void> {
-      return invoke('axo_docs_remove', { source, folderPath: folderPath ?? null })
+      return invokeOnHost('axo_docs_remove', folderPath, { source })
     }
   },
 
   memory: {
     status(folderPath?: string | null): Promise<MemoryStatus> {
-      return invoke('memory_status', { folderPath: folderPath ?? null })
+      return invokeOnHost('memory_status', folderPath)
     },
     retryDownload(folderPath?: string | null): Promise<void> {
-      return invoke('memory_retry_download', { folderPath: folderPath ?? null })
+      return invokeOnHost('memory_retry_download', folderPath)
     },
     ensureBank(name: string, folderPath?: string | null): Promise<string> {
-      return invoke('memory_ensure_bank', { name, folderPath: folderPath ?? null })
+      return invokeOnHost('memory_ensure_bank', folderPath, { name })
     },
     captures(query: MemoryCaptureQuery, folderPath?: string | null): Promise<MemoryCaptureRun[]> {
-      return invoke('memory_captures', { query, folderPath: folderPath ?? null })
+      return invokeOnHost('memory_captures', folderPath, { query })
     },
     revertFact(factId: number, folderPath?: string | null): Promise<MemoryCaptureRun> {
-      return invoke('memory_capture_revert', { factId, folderPath: folderPath ?? null })
+      return invokeOnHost('memory_capture_revert', folderPath, { factId })
     },
     /** The active bank name for a folder; `null` when memory is off for it. */
     folder(folderPath: string): Promise<string | null> {
       const scopeFolder = splitRemotePath(folderPath)?.path ?? folderPath
-      return invoke('memory_folder', { scopeFolder, folderPath })
+      return invokeOnHost('memory_folder', folderPath, { scopeFolder })
     },
     onCaptureChanged(
       handler: (event: { server: string | null; capture: MemoryCaptureRun; notify: boolean }) => void
@@ -831,17 +841,17 @@ export const backend = {
 
   settings: {
     setMemory(settings: MemorySettings, folderPath?: string): Promise<MemorySettings> {
-      return invoke<MemorySettings>('settings_set_memory', { settings, folderPath: folderPath ?? null })
+      return invokeOnHost<MemorySettings>('settings_set_memory', folderPath, { settings })
     },
     setPredict(settings: PredictSettings): Promise<PredictSettings> {
       return invoke('settings_set_predict', { settings })
     },
     setAxo(patch: Record<string, unknown>, folderPath?: string): Promise<AxoSettings> {
-      return invoke('settings_set_axo', { patch, folderPath: folderPath ?? null })
+      return invokeOnHost('settings_set_axo', folderPath, { patch })
     },
     // Resolved global settings for the host that owns `folderPath`, without project overrides.
     get(folderPath?: string): Promise<SettingsPayload> {
-      return invoke<SettingsPayload>('settings_get', { folderPath: folderPath ?? null })
+      return invokeOnHost<SettingsPayload>('settings_get', folderPath)
     },
     getEffective(folderPath?: string): Promise<EffectiveSettingsPayload> {
       return invoke<EffectiveSettingsPayload>('settings_get_effective', { folderPath: folderPath ?? null })
@@ -859,16 +869,13 @@ export const backend = {
       return invoke<TypographySettings>('settings_set_typography', { settings })
     },
     setNix(settings: NixSettings, folderPath?: string): Promise<NixSettings> {
-      return invoke<NixSettings>('settings_set_nix', { settings, folderPath: folderPath ?? null })
+      return invokeOnHost<NixSettings>('settings_set_nix', folderPath, { settings })
     },
     setFormatting(formatting: FormattingSettings, folderPath?: string): Promise<FormattingSettings> {
-      return invoke<FormattingSettings>('settings_set_formatting', {
-        formatting,
-        folderPath: folderPath ?? null
-      })
+      return invokeOnHost<FormattingSettings>('settings_set_formatting', folderPath, { formatting })
     },
     setShellConfig(config: ShellConfig, folderPath?: string): Promise<ShellConfig> {
-      return invoke<ShellConfig>('settings_set_shell_config', { config, folderPath: folderPath ?? null })
+      return invokeOnHost<ShellConfig>('settings_set_shell_config', folderPath, { config })
     }
   },
 
@@ -883,25 +890,25 @@ export const backend = {
 
   integrations: {
     getCatalog(folderPath?: string | null): Promise<IntegrationCatalog> {
-      return invoke<IntegrationCatalog>('integrations_get_catalog', { folderPath: folderPath ?? null })
+      return invokeOnHost<IntegrationCatalog>('integrations_get_catalog', folderPath)
     },
     getGrammars(folderPath?: string | null): Promise<IntegrationGrammar[]> {
-      return invoke<IntegrationGrammar[]>('integrations_get_grammars', { folderPath: folderPath ?? null })
+      return invokeOnHost<IntegrationGrammar[]>('integrations_get_grammars', folderPath)
     },
     reload(folderPath?: string | null): Promise<void> {
-      return invoke<void>('integrations_reload', { folderPath: folderPath ?? null })
+      return invokeOnHost<void>('integrations_reload', folderPath)
     }
   },
 
   environment: {
     reload(folderPath?: string | null): Promise<void> {
-      return invoke<void>('environment_reload', { folderPath: folderPath ?? null })
+      return invokeOnHost<void>('environment_reload', folderPath)
     }
   },
 
   configSchemas: {
     list(folderPath?: string | null): Promise<ConfigSchemaEntry[]> {
-      return invoke<ConfigSchemaEntry[]>('config_schemas_list', { folderPath: folderPath ?? null })
+      return invokeOnHost<ConfigSchemaEntry[]>('config_schemas_list', folderPath)
     }
   },
 
@@ -962,10 +969,7 @@ export const backend = {
       })
     },
     setServerConfig(config: LspServerConfig, folderPath?: string): Promise<LspServerConfig> {
-      return invoke<LspServerConfig>('lsp_set_server_config', {
-        config,
-        folderPath: folderPath ?? null
-      })
+      return invokeOnHost<LspServerConfig>('lsp_set_server_config', folderPath, { config })
     },
     start(
       sessionId: string,

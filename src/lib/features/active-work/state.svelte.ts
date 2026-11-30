@@ -1,30 +1,30 @@
+import { SvelteMap, SvelteSet } from 'svelte/reactivity'
 import { backend } from '$lib/api/backend'
 import { getHostConnection } from '$lib/api/hostConnection.svelte'
+import type { Unsubscribe } from '$lib/api/transport'
 import { chatHostKey } from '$lib/features/chat/identity'
+import { platform } from '$lib/platform'
 import type { ActiveTerminalItem, ActiveWorkSnapshot } from '$lib/types/backend'
 import { logClientError } from '$lib/utils/client-error'
-import { isUnreachableFolder, projectActiveChats, retainUnreachableWork, type ActiveChat } from './projection'
+import { serverOf } from '$lib/utils/paths'
+import { projectActiveChats, type ActiveChat } from './projection'
 
-const EMPTY_ACTIVE_WORK: ActiveWorkSnapshot = { chats: [], terminals: [], unreachable: [] }
+type Host = string | null
+type HostRead = { revision: number; queued: boolean; pending?: Promise<void> }
 
-let observedWork = $state.raw<ActiveWorkSnapshot | null>(null)
+const snapshots = new SvelteMap<Host, ActiveWorkSnapshot>()
+const available = new SvelteSet<Host>()
 const activeWork = $derived.by(() => {
-  const { chats, terminals, unreachable } = observedWork ?? EMPTY_ACTIVE_WORK
-  const chatsByHostKey = projectActiveChats(chats)
-  return { chats: [...chatsByHostKey.values()], chatsByHostKey, terminals, unreachable }
+  const work = [...snapshots.values()]
+  const chatsByHostKey = projectActiveChats(work.flatMap(({ chats }) => chats))
+  return { chats: [...chatsByHostKey.values()], chatsByHostKey, terminals: work.flatMap(({ terminals }) => terminals) }
 })
 
-let feed: { onSnapshot?: (snapshot: ActiveWorkSnapshot) => void; dispose(): void } | null = null
-let refreshInFlight: Promise<void> | null = null
-let refreshQueued = false
+let feed: { refresh(server: Host): Promise<void>; invalidate(server: Host): void; dispose(): void } | null = null
 
 export function canObserveActiveWork(folderPath: string): boolean {
   const connection = getHostConnection()
-  return (
-    (connection === null || connection === 'connected') &&
-    observedWork !== null &&
-    !isUnreachableFolder(folderPath, observedWork.unreachable)
-  )
+  return (connection === null || connection === 'connected') && available.has(serverOf(folderPath))
 }
 
 export function getActiveWork() {
@@ -40,74 +40,173 @@ export function getActiveChats(): ActiveChat[] {
 }
 
 export function getActiveTerminals(): ActiveTerminalItem[] {
-  return getActiveWork().terminals
+  return activeWork.terminals
 }
 
-export function refreshActiveWork(): Promise<void> {
-  if (!feed) return Promise.resolve()
-  refreshQueued = true
-  return (refreshInFlight ??= Promise.resolve().then(drainRefreshes))
+export function refreshActiveWork(folderPath?: string): Promise<void> {
+  return feed?.refresh(serverOf(folderPath)) ?? Promise.resolve()
 }
 
-async function drainRefreshes(): Promise<void> {
-  try {
-    while (feed && refreshQueued) {
-      const current = feed
-      refreshQueued = false
-
-      let snapshot: ActiveWorkSnapshot
-      try {
-        snapshot = await backend.activeWork.list()
-      } catch (error) {
-        // A newer refresh still gets its read, even if the preceding one failed.
-        if (feed === current && !refreshQueued) throw error
-        continue
-      }
-
-      if (feed !== current) continue
-      observedWork = retainUnreachableWork(snapshot, observedWork)
-      try {
-        current.onSnapshot?.(snapshot)
-      } catch (error) {
-        logClientError('active work snapshot callback failed', { error })
-      }
-    }
-  } finally {
-    refreshInFlight = null
-  }
+export function markActiveWorkDisconnected(): void {
+  feed?.invalidate(null)
 }
 
-/** Delivers each commit synchronously; `ready` only signals completion of the initial refresh. */
-export function initActiveWorkState(onSnapshot?: (snapshot: ActiveWorkSnapshot) => void) {
+/** Observe each authority independently; only its successful read is evidence of absence. */
+export function initActiveWorkState(onSnapshot: (server: Host, snapshot: ActiveWorkSnapshot) => void) {
   feed?.dispose()
-  let unsubscribe: (() => void) | undefined
-  const current = { onSnapshot, dispose }
+  const reads = new Map<Host, HostRead>()
+  const cleanups: Unsubscribe[] = []
+  const current = { refresh, invalidate, dispose }
   feed = current
+  const isCurrent = () => feed === current
+  let inventoryRevision = 0
 
   function dispose(): void {
-    if (feed !== current) return
+    if (!isCurrent()) return
     feed = null
-    refreshQueued = false
-    observedWork = null
-    unsubscribe?.()
+    snapshots.clear()
+    available.clear()
+    for (const cleanup of cleanups) cleanup()
   }
 
-  const ready = (async () => {
-    try {
-      const stop = await backend.activeWork.onChanged(() => {
-        if (feed === current) void refreshActiveWork().catch(() => {})
-      })
-      if (feed !== current) {
-        stop()
-        return
-      }
-      unsubscribe = stop
-      await refreshActiveWork()
-    } catch (error) {
-      dispose()
-      throw error
+  function invalidate(server: Host): void {
+    available.delete(server)
+    const read = reads.get(server)
+    if (read) {
+      read.revision++
+      read.queued = false
     }
-  })()
+  }
 
-  return { ready, dispose }
+  function refresh(server: Host): Promise<void> {
+    if (!isCurrent()) return Promise.resolve()
+    let read = reads.get(server)
+    if (!read) {
+      read = { revision: 0, queued: false }
+      reads.set(server, read)
+    }
+    read.queued = true
+    return (read.pending ??= Promise.resolve().then(() => drain(server, read)))
+  }
+
+  async function drain(server: Host, read: HostRead): Promise<void> {
+    try {
+      while (isCurrent() && read.queued) {
+        read.queued = false
+        const revision = read.revision
+        let snapshot: ActiveWorkSnapshot | null
+        try {
+          snapshot = await backend.activeWork.list(server)
+        } catch (error) {
+          if (!isCurrent() || revision !== read.revision) continue
+          available.delete(server)
+          if (!read.queued) throw error
+          reportReadFailure(server, error)
+          continue
+        }
+        if (!isCurrent() || revision !== read.revision) continue
+        if (snapshot === null) {
+          available.delete(server)
+          continue
+        }
+        snapshots.set(server, snapshot)
+        available.add(server)
+        try {
+          onSnapshot(server, snapshot)
+        } catch (error) {
+          logClientError('active work reconciliation failed', { server, error })
+        }
+      }
+    } finally {
+      read.pending = undefined
+    }
+  }
+
+  function reportReadFailure(server: Host, error: unknown): void {
+    if (isCurrent()) logClientError('active work refresh failed', { server, error })
+  }
+
+  function request(server: Host): void {
+    void refresh(server).catch((error) => reportReadFailure(server, error))
+  }
+
+  async function refreshServers(): Promise<void> {
+    const revision = ++inventoryRevision
+    try {
+      const servers = new Set(await backend.activeWork.servers())
+      if (!isCurrent() || revision !== inventoryRevision) return
+      for (const server of reads.keys()) {
+        if (server === null || servers.has(server)) continue
+        invalidate(server)
+        // Removing a pairing removes its discovery rows, not its retained views or dismissals.
+        snapshots.delete(server)
+        reads.delete(server)
+      }
+      for (const server of servers) request(server)
+    } catch (error) {
+      if (isCurrent() && revision === inventoryRevision) logClientError('active work server list failed', { error })
+    }
+  }
+
+  function watch(
+    label: string,
+    subscribe: () => Promise<Unsubscribe>,
+    resync: (initial: boolean) => void
+  ): Promise<void> {
+    let delay = 1_000
+    let retry: ReturnType<typeof setTimeout> | undefined
+    let unsubscribe: Unsubscribe | undefined
+    cleanups.push(() => {
+      clearTimeout(retry)
+      unsubscribe?.()
+    })
+    async function connect(initial: boolean): Promise<void> {
+      try {
+        const stop = await subscribe()
+        if (!isCurrent()) {
+          stop()
+          return
+        }
+        unsubscribe = stop
+      } catch (error) {
+        if (!isCurrent()) return
+        logClientError(`active work ${label} listener failed`, { error })
+        retry = setTimeout(() => void connect(false), delay)
+        delay = Math.min(delay * 2, 30_000)
+      }
+      if (isCurrent()) resync(initial)
+    }
+    return connect(true)
+  }
+
+  const native = platform.native
+  const changes = watch(
+    'change',
+    () =>
+      backend.activeWork.onChanged((server, connected) => {
+        if (!isCurrent()) return
+        if (connected === false) invalidate(server)
+        else request(server)
+      }),
+    (initial) => {
+      request(null)
+      if (native && !initial) void refreshServers()
+    }
+  )
+  if (native) {
+    const settings = watch(
+      'settings',
+      () =>
+        backend.settings.onChanged(({ layer }) => {
+          if (isCurrent() && layer === 'global') void refreshServers()
+        }),
+      (initial) => {
+        if (!initial) void refreshServers()
+      }
+    )
+    void Promise.all([changes, settings]).then(() => {
+      if (isCurrent()) void refreshServers()
+    })
+  }
+  return current
 }

@@ -12,6 +12,10 @@ pub enum ApiError {
     #[error("PTY error: {0}")]
     Pty(String),
 
+    /// The owning host rejected a new run before spawning a process.
+    #[error("Terminal launch rejected: {0}")]
+    RunLaunchRejected(String),
+
     #[error("IO error: {0}")]
     Io(String),
 
@@ -169,6 +173,13 @@ impl Serialize for ApiError {
             return state.end();
         }
 
+        if let ApiError::RunLaunchRejected(message) = self {
+            let mut state = serializer.serialize_struct("ApiError", 2)?;
+            state.serialize_field("kind", "runLaunchRejected")?;
+            state.serialize_field("message", message)?;
+            return state.end();
+        }
+
         if let ApiError::LspAlreadyActive { session_id } = self {
             let mut state = serializer.serialize_struct("ApiError", 2)?;
             state.serialize_field("kind", "lspAlreadyActive")?;
@@ -196,6 +207,7 @@ impl From<ApiError> for WireError {
         match error {
             ApiError::Database(message) => WireError::Database { message },
             ApiError::Pty(message) => WireError::Pty { message },
+            ApiError::RunLaunchRejected(message) => WireError::RunLaunchRejected { message },
             ApiError::Io(message) => WireError::Io { message },
             ApiError::NotFound(message) => WireError::NotFound { message },
             ApiError::InvalidArgument(message) => WireError::InvalidArgument { message },
@@ -229,6 +241,7 @@ impl From<WireError> for ApiError {
         match error {
             WireError::Database { message } => ApiError::Database(message),
             WireError::Pty { message } => ApiError::Pty(message),
+            WireError::RunLaunchRejected { message } => ApiError::RunLaunchRejected(message),
             WireError::Io { message } => ApiError::Io(message),
             WireError::NotFound { message } => ApiError::NotFound(message),
             WireError::InvalidArgument { message } => ApiError::InvalidArgument(message),

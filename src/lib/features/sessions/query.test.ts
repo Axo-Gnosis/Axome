@@ -1,6 +1,6 @@
 import test, { describe } from 'node:test'
 import assert from 'node:assert/strict'
-import { projectActiveChats, retainUnreachableWork } from '$lib/features/active-work/projection'
+import { projectActiveChats } from '$lib/features/active-work/projection'
 import { chatHostKey, type OpenChatItem } from '$lib/features/chat/identity'
 import { terminalItemKey } from '$lib/features/terminal/identity'
 import type { ActiveChatItem, ActiveTerminalItem, ChatLiveSummary, IndexedSession } from '$lib/types/backend'
@@ -8,13 +8,27 @@ import { toggleToken } from '$lib/utils/queryTokens'
 import {
   buildOpenSessionItem,
   buildSessionItems,
+  createSessionItemProjection,
+  EMPTY_INDEX,
+  findIndexedSession,
   formatRowTime,
+  indexSessionWork,
   isSessionSelected,
   openListStatus,
   type SessionItem
 } from './items'
 import type { OpenItem, OpenTerminalItem } from './openItem'
-import { highlightSegments, matchesSessionItem, parseSessionQuery, sortSessionItems } from './query'
+import {
+  DEFAULT_SESSION_SORT,
+  highlightSegments,
+  isFlatSessionView,
+  matchesSessionItem,
+  parseSessionQuery,
+  sessionHistoryAvailability,
+  sessionHistoryFolders,
+  sortSessionItems,
+  type SessionSort
+} from './query'
 
 const FOLDER = '/repo/axome'
 // 2026-11-27 18:00:00 local time
@@ -72,13 +86,12 @@ function build(
   indexed: ReadonlyArray<IndexedSession>,
   openItems: ReadonlyArray<OpenItem> = []
 ): SessionItem[] {
-  return buildSessionItems({
-    folderPath: FOLDER,
+  const work = indexSessionWork({
     activeChats: [...projectActiveChats(activeChats).values()],
     activeTerminals,
-    openItems,
-    indexed
+    openItems
   })
+  return buildSessionItems({ folderPath: FOLDER, ...work.forFolder(FOLDER), indexed })
 }
 
 const sessionIdOf = ({ target }: SessionItem) => (target.kind === 'chat' ? target.sessionId : null)
@@ -148,14 +161,18 @@ describe('buildSessionItems', () => {
 
     const chatsByHostKey = projectActiveChats(activeChats)
     assert.equal(chatsByHostKey.get(chatHostKey(otherRemote, sessionId))?.summary.waitingDetail, 'a review is waiting')
-    const ctx = {
-      chatsByHostKey,
-      indexedByHostKey: new Map([
-        [chatHostKey(FOLDER, sessionId), localIndex],
-        [chatHostKey(remoteFolder, sessionId), remoteIndex]
-      ])
-    }
-    const rows = [local, remote].map((item) => buildOpenSessionItem(item, ctx))
+    const rows = (
+      [
+        [local, localIndex],
+        [remote, remoteIndex]
+      ] as const
+    ).map(([item, index]) =>
+      buildOpenSessionItem(
+        item,
+        chatsByHostKey.get(chatHostKey(item.folderPath, sessionId)),
+        findIndexedSession([index], sessionId)
+      )
+    )
     assert.deepEqual(
       rows.map((row) => [row.key, row.title, row.tone, isSessionSelected(row, remote)]),
       [
@@ -218,12 +235,11 @@ describe('buildSessionItems', () => {
       label: 'Build',
       preset: null,
       taskId: 'build',
-      live: false,
+      status: 'exited',
       exitCode: 3
     }
-    const ctx = { chatsByHostKey: new Map(), indexedByHostKey: new Map() }
-    const draftRow = buildOpenSessionItem(draft, ctx)
-    const terminalRow = buildOpenSessionItem(terminal, ctx)
+    const draftRow = buildOpenSessionItem(draft)
+    const terminalRow = buildOpenSessionItem(terminal)
     assert.equal(draftRow.target, draft)
     assert.equal(terminalRow.target, terminal)
     assert.equal(isSessionSelected(draftRow, draft), true)
@@ -248,32 +264,101 @@ describe('buildSessionItems', () => {
     const sessionId = 'idle'
     const item: OpenChatItem = { kind: 'chat', key: 'chat:idle', folderPath: FOLDER, sessionId, title: 'Idle chat' }
     const indexed = makeIndexed({ sessionId })
-    const row = buildOpenSessionItem(item, {
-      chatsByHostKey: new Map(),
-      indexedByHostKey: new Map([[chatHostKey(FOLDER, sessionId), indexed]])
-    })
+    const row = buildOpenSessionItem(item, null, indexed)
     assert.equal(openListStatus(row, NOW).label, formatRowTime(indexed.updatedAt, NOW))
     assert.equal(openListStatus(row, Date.parse(isoAt(1, 9))).label, 'Yesterday')
     const [history] = build([], [], [indexed], [item])
     assert.equal(history.activeStatus, null)
     assert.equal(matchesSessionItem(history, parseSessionQuery('is:open'), NOW), true)
   })
+})
 
-  test('retains live work only from the hosts missing from a new snapshot', () => {
-    const folderPath = 'axome://remote/repo/axome'
-    const chat = makeActiveChat({ sessionId: 'same', folderPath }, { activeCommands: 1 })
-    const terminal = makeActiveTerminal({ folderPath })
-    const previous = {
-      chats: [makeActiveChat({ sessionId: 'same' }), chat],
-      terminals: [makeActiveTerminal({ runId: 'local' }), terminal],
-      unreachable: []
+describe('navigator history', () => {
+  test('query and alternate sort observe collapsed projects; clearing returns to the tree population', () => {
+    const collapsed = 'axome://peer/repo/other-project'
+    const retainedOnly = '/repo/not-saved'
+    const liveOnly = 'axome://peer/repo/live-only'
+    const projection = createSessionItemProjection()
+    const work = indexSessionWork({
+      activeChats: [],
+      activeTerminals: [makeActiveTerminal({ folderPath: `${liveOnly}/` })],
+      openItems: [
+        { kind: 'chat', key: 'chat:only-draft', folderPath: retainedOnly, sessionId: null, title: 'Retained draft' }
+      ]
+    })
+    const indexes = new Map([
+      [FOLDER, [makeIndexed({ sessionId: 'newer' })]],
+      [
+        collapsed,
+        [
+          makeIndexed({ sessionId: 'known', title: 'Exact known title', updatedAt: isoAt(-2, 9) }),
+          makeIndexed({ sessionId: 'archived', title: 'Exact known title', archived: true })
+        ]
+      ]
+    ])
+    const navigate = (query: string, sort: SessionSort = DEFAULT_SESSION_SORT) => {
+      const flat = isFlatSessionView(query, sort)
+      const { observed, searchable } = sessionHistoryFolders({
+        projects: [FOLDER, collapsed, `${collapsed}/`],
+        liveFolders: work.liveFolders,
+        openFolders: work.openFolders,
+        expanded: (folder) => folder === FOLDER,
+        flat
+      })
+      const parsed = parseSessionQuery(query)
+      const rows = flat
+        ? [...searchable].flatMap((folder) =>
+            projection.get(
+              folder,
+              work.forFolder(folder),
+              observed.has(folder) ? (indexes.get(folder) ?? EMPTY_INDEX) : EMPTY_INDEX
+            )
+          )
+        : []
+      return {
+        observed: [...observed],
+        results: sortSessionItems(
+          rows.filter((item) => matchesSessionItem(item, parsed, NOW)),
+          sort
+        )
+      }
     }
-    const disconnected = retainUnreachableWork({ chats: [], terminals: [], unreachable: ['remote'] }, previous)
-    assert.deepEqual(disconnected.chats, [chat])
-    assert.deepEqual(disconnected.terminals, [terminal])
-    const reconnected = retainUnreachableWork({ chats: [], terminals: [], unreachable: [] }, disconnected)
-    assert.deepEqual(reconnected.chats, [])
-    assert.deepEqual(reconnected.terminals, [])
+
+    assert.deepEqual(navigate('').observed, [retainedOnly, FOLDER])
+    const known = navigate('Exact known title project:other-proj')
+    assert.deepEqual(known.observed, [retainedOnly, FOLDER, collapsed, liveOnly])
+    assert.deepEqual(known.results.map(sessionIdOf), ['known'])
+    assert.deepEqual(navigate('is:archived Exact known title').results.map(sessionIdOf), ['archived'])
+    assert.deepEqual(navigate('', 'updated:asc').results.map(sessionIdOf), ['known', 'newer', null])
+    assert.deepEqual(navigate('   ').observed, [retainedOnly, FOLDER])
+  })
+
+  test('one changed folder index rebuilds exactly one history projection', () => {
+    const paths = [FOLDER, 'axome://peer/repo/axome', 'axome://other/repo/axome']
+    const work = indexSessionWork({ activeChats: [], activeTerminals: [], openItems: [] })
+    const projection = createSessionItemProjection()
+    const indexes = paths.map(() => [makeIndexed({ sessionId: 'same' })])
+    const rows = () => paths.map((folder, i) => projection.get(folder, work.forFolder(folder), indexes[i]))
+    const before = rows()
+    indexes[1] = [makeIndexed({ sessionId: 'same', title: 'New title' })]
+    const after = rows()
+    assert.equal(after.filter((history, i) => history !== before[i]).length, 1)
+    assert.equal(after[1][0].title, 'New title')
+  })
+
+  test('uncached, refreshing, failed, or offline history is not an empty result', () => {
+    const empty = { sessions: [], refreshing: false, lastRefreshedAt: null, error: null, warning: null }
+    const loaded = { snapshot: { ...empty, lastRefreshedAt: isoAt(0, 9) }, loading: false, error: null }
+    assert.equal(sessionHistoryAvailability({ ...loaded, snapshot: null, loading: true }), 'pending')
+    assert.equal(sessionHistoryAvailability({ ...loaded, snapshot: { ...empty, refreshing: true } }), 'pending')
+    assert.equal(sessionHistoryAvailability({ ...loaded, snapshot: empty }), 'unavailable')
+    assert.equal(sessionHistoryAvailability({ ...loaded, error: 'RPC failed' }), 'unavailable')
+    assert.equal(
+      sessionHistoryAvailability({ ...loaded, snapshot: { ...loaded.snapshot, warning: 'Some entries skipped' } }),
+      'unavailable'
+    )
+    assert.equal(sessionHistoryAvailability(loaded, false), 'unavailable')
+    assert.equal(sessionHistoryAvailability(loaded), 'ready')
   })
 })
 

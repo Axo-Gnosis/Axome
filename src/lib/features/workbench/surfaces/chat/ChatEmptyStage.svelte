@@ -1,39 +1,46 @@
 <script lang="ts">
+  import { untrack } from 'svelte'
   import * as Alert from '$lib/components/ui/alert'
   import { BlurFade } from '$lib/components/ui/blur-fade'
   import { Button } from '$lib/components/ui/button'
   import { Kbd, KbdGroup } from '$lib/components/ui/kbd'
   import { MagicCard } from '$lib/components/ui/magic-card'
-  import { StatusDot, statusToneText } from '$lib/components/ui/status-dot'
-  import { getActiveWork } from '$lib/features/active-work/state.svelte'
-  import { setLeftSidebarPinned } from '$lib/features/app-shell/leftSidebar.svelte'
+  import { StatusDot } from '$lib/components/ui/status-dot'
+  import * as Tooltip from '$lib/components/ui/tooltip'
+  import { revealProjectSessions } from '$lib/features/app-shell/leftSidebar.svelte'
   import { openRightPanel } from '$lib/features/app-shell/rightPanel.svelte'
   import { DEFAULT_PERSONA_DESCRIPTION } from '$lib/features/chat/format'
   import { getCommandShortcut } from '$lib/features/command-palette/shortcuts/registry.svelte'
   import { splitShortcut } from '$lib/features/command-palette/shortcuts/spec'
   import { getGitSummary, gitChangedCount } from '$lib/features/git/state.svelte'
   import { projectName } from '$lib/features/projects/state.svelte'
-  import { buildSessionItems, formatRowTime, isSessionSelected, type SessionItem } from '$lib/features/sessions/items'
-  import { getSessionIndex } from '$lib/features/sessions/state.svelte'
+  import {
+    buildSessionItems,
+    EMPTY_INDEX,
+    formatRowTime,
+    isSessionSelected,
+    type SessionItem
+  } from '$lib/features/sessions/items'
+  import SessionRow from '$lib/features/sessions/SessionRow.svelte'
+  import { activateSessionsFolder, getSessionIndex } from '$lib/features/sessions/state.svelte'
+  import { getSessionWorkByFolder } from '$lib/features/sessions/work.svelte'
   import { startDefaultShell } from '$lib/features/shells/service.svelte'
   import { getDefaultShellLabel } from '$lib/features/shells/state.svelte'
   import { openTaskRun } from '$lib/features/tasks/service.svelte'
   import { getTasksReactive } from '$lib/features/tasks/state.svelte'
-  import { openSessionItem } from '$lib/features/workbench/actions.svelte'
-  import { getOpenItems, getSelectedItem } from '$lib/features/workbench/openItems.svelte'
+  import { getSelectedItem } from '$lib/features/workbench/openItems.svelte'
   import { createUntitledTextTab } from '$lib/features/workbench/rightPane.svelte'
   import Icon from '$lib/icons/Icon.svelte'
   import NamedIcon from '$lib/icons/NamedIcon.svelte'
   import type { ChatAgentInfo } from '$lib/types/backend'
   import { cn } from '$lib/utils/cn'
   import { getPathColor } from '$lib/utils/pathColor'
-  import { splitRemotePath } from '$lib/utils/paths'
+  import { normalizeAbsolutePath, splitRemotePath } from '$lib/utils/paths'
   import {
     ChevronRightIcon,
     ComputerIcon,
     FilePlusCornerIcon,
     GitBranchIcon,
-    MessagesSquareIcon,
     PlayIcon,
     ServerStack01Icon,
     TerminalIcon,
@@ -74,15 +81,17 @@
     ...personas.map((agent) => ({ name: agent.name, label: agent.name, description: agent.description }))
   ])
 
+  const folder = $derived(normalizeAbsolutePath(folderPath))
+  $effect(() => {
+    const path = folder
+    return untrack(() => activateSessionsFolder(path))
+  })
+
   const allContinueItems = $derived.by((): SessionItem[] => {
-    const activeWork = getActiveWork()
-    const indexed = getSessionIndex(folderPath).snapshot?.sessions ?? []
     return buildSessionItems({
-      folderPath,
-      activeChats: activeWork.chats,
-      activeTerminals: activeWork.terminals,
-      openItems: getOpenItems(),
-      indexed
+      folderPath: folder,
+      ...getSessionWorkByFolder().forFolder(folder),
+      indexed: getSessionIndex(folder).snapshot?.sessions ?? EMPTY_INDEX
     })
       .filter((item) => !item.isArchived)
       .sort((a, b) => {
@@ -99,15 +108,6 @@
   const defaultShellLabel = $derived(getDefaultShellLabel(folderPath))
   const terminalShortcutKeys = $derived(splitShortcut(getCommandShortcut('new-terminal')))
   const tasks = $derived(getTasksReactive(folderPath))
-
-  function itemPreview(item: SessionItem): string | null {
-    if (item.activeStatus?.detail) return item.activeStatus.detail
-    if (item.lastMessage) {
-      const prefix = item.lastMessage.role === 'user' ? 'You' : 'axo'
-      return `${prefix}: ${item.lastMessage.text}`
-    }
-    return null
-  }
 
   function itemTime(item: SessionItem): string | null {
     if (item.tone === 'working') return 'now'
@@ -209,51 +209,19 @@
             variant="text"
             size="xs"
             class="px-0 font-mono text-xs text-subtle hover:text-bright"
-            onclick={() => setLeftSidebarPinned(true)}
+            onclick={() => revealProjectSessions(folderPath)}
           >
             All {continueCandidates.length} Sessions
           </Button>
         </div>
 
-        <div class="divide-y divide-edge overflow-hidden rounded-xl border border-edge bg-surface/85">
-          {#each continueItems as item (item.key)}
-            {@const preview = itemPreview(item)}
-            {@const time = itemTime(item)}
-            <Button
-              type="button"
-              variant="text"
-              class="flex w-full flex-col items-stretch justify-start gap-1 border-solid py-3 text-left text-[length:inherit] font-normal whitespace-normal text-inherit transition-none hover:bg-raised/60 hover:text-inherit"
-              onclick={() => void openSessionItem(item.target)}
-            >
-              <div class="flex w-full min-w-0 items-center gap-2">
-                <Icon
-                  icon={item.target.kind === 'terminal' ? TerminalIcon : MessagesSquareIcon}
-                  size={13}
-                  class="shrink-0 text-muted"
-                />
-                <span class="min-w-0 flex-1 truncate text-sm font-medium text-bright">{item.title}</span>
-                {#if item.activeStatus}
-                  <span
-                    class={cn('inline-flex shrink-0 items-center gap-1.5 font-mono text-xs', statusToneText[item.tone])}
-                  >
-                    <StatusDot
-                      tone={item.tone}
-                      size="sm"
-                      pulse={item.target.kind === 'chat' && item.tone === 'working'}
-                    />
-                    <span>{item.activeStatus.label}</span>
-                  </span>
-                {/if}
-                {#if time}
-                  <span class="shrink-0 font-mono text-xs text-subtle">{time}</span>
-                {/if}
-              </div>
-              {#if preview}
-                <p class="w-full truncate pl-5 font-mono text-xs text-muted">{preview}</p>
-              {/if}
-            </Button>
-          {/each}
-        </div>
+        <Tooltip.Provider delayDuration={400} skipDelayDuration={100}>
+          <div class="divide-y divide-edge overflow-hidden rounded-xl border border-edge bg-surface">
+            {#each continueItems as item (item.key)}
+              <SessionRow {item} variant="continue" timeLabel={itemTime(item)} {nowMs} />
+            {/each}
+          </div>
+        </Tooltip.Provider>
       </section>
     </BlurFade>
   {/if}

@@ -3,7 +3,7 @@ use crate::events::{deliver, EventSink, HostEvent};
 use crate::services::completed_runs::{CompletedRun, RunIdentity};
 use crate::services::folders::resolve_folder;
 use crate::services::integrations::IntegrationService;
-use crate::services::pty::{validate_dimensions, PtyReplay, PtyViewSubscriber, PtyWindow};
+use crate::services::pty::{validate_dimensions, PtyViewSubscriber, PtyWindow};
 use crate::services::{
     axo::AxoService, db::DatabaseService, env::EnvironmentService,
     file_watcher::FileWatcherService, files::FileService, git::GitService,
@@ -13,7 +13,10 @@ use crate::services::{
 };
 use crate::HostDirs;
 use axome_protocol::server_config::Supervision;
-use axome_protocol::{pty::PtyKind, rpc::PtyCursor};
+use axome_protocol::{
+    pty::{PtyKind, PtyReplay},
+    rpc::PtyCursor,
+};
 use parking_lot::Mutex;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -84,8 +87,13 @@ impl Host {
             Arc::clone(&events),
             Arc::clone(&notes),
         );
-        let session_index =
-            SessionIndexService::new(Arc::clone(&db), Arc::clone(&events), Arc::clone(&axo));
+        let admission = Arc::new(tokio::sync::RwLock::new(()));
+        let session_index = SessionIndexService::new(
+            Arc::clone(&db),
+            Arc::clone(&events),
+            Arc::clone(&axo),
+            Arc::clone(&admission),
+        );
         axo.bind_index(&session_index);
         let on_models_file: Arc<dyn Fn() + Send + Sync> = {
             let axo = Arc::downgrade(&axo);
@@ -114,7 +122,7 @@ impl Host {
             })
         };
         Ok(Self {
-            admission: Arc::new(tokio::sync::RwLock::new(())),
+            admission,
             db,
             pty: PtyService::with_live_change({
                 let events = Arc::clone(&events);
@@ -180,10 +188,10 @@ impl Host {
 
             for run_id in self.runs.ids_in_roots(&roots)? {
                 let released = self.runs.with_run(&run_id, |runs| {
-                    let released = runs.release(&run_id);
+                    let released = runs.release(&run_id)?;
                     self.forget_run(&run_id);
-                    released
-                });
+                    Ok::<_, ApiError>(released)
+                })?;
                 if released {
                     removed.insert(run_id);
                 }
@@ -210,7 +218,7 @@ impl Host {
     pub fn discard_run(&self, run_id: &str) -> Result<(), ApiError> {
         self.runs.with_run(run_id, |runs| {
             self.pty.kill(run_id).map_err(ApiError::Pty)?;
-            runs.release(run_id);
+            runs.release(run_id)?;
             self.forget_run(run_id);
             Ok(())
         })
@@ -250,14 +258,7 @@ impl Host {
         };
         self.runs.with_start(run_id, |runs| {
             runs.check_attach(run_id, &expected, &self.pty)?;
-            if let Some(end) = self.pty.cursor(run_id).map_err(ApiError::Pty)? {
-                if cursor.output_offset > end.output_offset
-                    || cursor.event_sequence > end.event_sequence
-                {
-                    return Err(ApiError::InvalidArgument(format!(
-                        "PTY cursor is ahead of run {run_id}"
-                    )));
-                }
+            if self.pty.run_state(run_id).is_some() {
                 match self.pty.attach_from(run_id, sink, cursor) {
                     Ok(token) => return Ok(PtyStreamAttachment::Live(token)),
                     Err(error) if self.pty.run_state(run_id).is_some() => {
@@ -266,15 +267,9 @@ impl Host {
                     Err(_) => {} // The run may have moved to its archive.
                 }
             }
-            let run = runs.archive(run_id, &expected)?;
-            if cursor.output_offset > run.output_start + run.output.len() as u64
-                || cursor.event_sequence > run.events.last().map_or(0, |(seq, _)| *seq)
-            {
-                return Err(ApiError::InvalidArgument(format!(
-                    "PTY cursor is ahead of run {run_id}"
-                )));
-            }
-            Ok(PtyStreamAttachment::Archived(run))
+            Ok(PtyStreamAttachment::Archived(
+                runs.archive(run_id, &expected)?,
+            ))
         })
     }
 

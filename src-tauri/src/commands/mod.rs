@@ -53,6 +53,7 @@ macro_rules! forward_command {
     (#[route($route:ident)] TasksStart => $($row:tt)*) => {};
     (#[route($route:ident)] LspStart => $($row:tt)*) => {};
     (#[route($route:ident)] AppRuntimeInfo => $($row:tt)*) => {};
+    (#[route($route:ident)] ActiveWorkList => $($row:tt)*) => {};
     (#[route($route:ident)] RunStatus => $($row:tt)*) => {};
     (#[route(connection)] $($row:tt)*) => {};
     (#[route(server)] $variant:ident => $method:ident(
@@ -119,7 +120,8 @@ pub(crate) fn invoke_handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + S
         project_add,
         project_remove,
         project_touch,
-        active_work_list,
+        remote::active_work_list,
+        remote::active_work_servers,
         // Activity map commands
         activity_map_get,
         session_index_get,

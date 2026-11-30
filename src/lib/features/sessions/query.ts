@@ -1,10 +1,10 @@
 // Filter DSL and sort helpers for the Sessions sidebar.
 //
 // Free text matches title, last message, ID, labels (including axo/shell), model, and folder.
-// Operators match exact values:
+// Operators:
 //   is:active|open|archived
 //   kind:chat|terminal
-//   project:NAME   matches project basename or folder path (case-insensitive)
+//   project:NAME   substring of project basename or folder path (case-insensitive)
 //   model:NAME     model display name lowercased without spaces
 //   when:today|week|month
 //
@@ -13,6 +13,8 @@
 // Menus toggle tokens via $lib/utils/queryTokens.
 
 import { modelName } from '$lib/features/chat/format'
+import type { SessionIndexSnapshot } from '$lib/types/backend'
+import { normalizeAbsolutePath } from '$lib/utils/paths'
 import { splitTokens } from '$lib/utils/queryTokens'
 import { calendarBoundaries, isSessionOpen, type SessionItem, type SessionItemKind } from './items'
 
@@ -30,6 +32,48 @@ export interface SessionQuery {
 }
 
 export type SessionSort = 'updated:desc' | 'updated:asc' | 'messages:desc'
+export const DEFAULT_SESSION_SORT: SessionSort = 'updated:desc'
+
+export function isFlatSessionView(query: string, sort: SessionSort): boolean {
+  return query.trim() !== '' || sort !== DEFAULT_SESSION_SORT
+}
+
+export function sessionHistoryFolders({
+  projects,
+  liveFolders,
+  openFolders,
+  expanded,
+  flat
+}: {
+  projects: readonly string[]
+  liveFolders: Iterable<string>
+  openFolders: Iterable<string>
+  expanded: (folderPath: string) => boolean
+  flat: boolean
+}) {
+  const searchable = new Set([...projects, ...liveFolders].map(normalizeAbsolutePath))
+  const observed = new Set([...openFolders].map(normalizeAbsolutePath))
+  if (flat) {
+    for (const folder of searchable) observed.add(folder)
+  } else {
+    for (const path of projects) {
+      const folder = normalizeAbsolutePath(path)
+      if (expanded(folder)) observed.add(folder)
+    }
+  }
+  return { searchable, observed }
+}
+
+export function sessionHistoryAvailability(
+  { snapshot, loading, error }: { snapshot: SessionIndexSnapshot | null; loading: boolean; error: string | null },
+  connected = true
+): 'ready' | 'pending' | 'unavailable' {
+  if (!connected) return 'unavailable'
+  if (loading) return 'pending'
+  if (error !== null || snapshot?.warning != null) return 'unavailable'
+  if (snapshot?.refreshing) return 'pending'
+  return snapshot?.lastRefreshedAt != null ? 'ready' : 'unavailable'
+}
 
 export function parseSessionQuery(raw: string): SessionQuery {
   const query: SessionQuery = { statuses: [], kinds: [], projects: [], models: [], whens: [], texts: [] }

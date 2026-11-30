@@ -7,12 +7,28 @@ export interface StreamHandle<T> {
   dispose(): void
 }
 
+export type PtyCursor = {
+  incarnation: string | null
+  output_offset: number
+  event_sequence: number
+}
+
+export const EMPTY_PTY_CURSOR: PtyCursor = { incarnation: null, output_offset: 0, event_sequence: 0 }
+
+export type PtyReplay =
+  | { kind: 'reset'; cursor: PtyCursor; lost_bytes: number }
+  | { kind: 'output'; start_offset: number; bytes: Uint8Array }
+  | { kind: 'event'; sequence: number; event: PtyEvent }
+  | { kind: 'closed'; message: string }
+
 export type PtySinks = {
-  onOutput: (bytes: Uint8Array) => void
-  onEvent: (event: PtyEvent) => void
+  /** False means this registration no longer accepts deliveries. */
+  onReplay: (frame: PtyReplay) => boolean
 }
 
 export interface PtyStreamHandle extends StreamHandle<void> {
+  /** Web start acknowledgement, before its separate replay socket is ready. */
+  readonly started?: Promise<void>
   write(data: Uint8Array): Promise<void>
   resize(cols: number, rows: number): Promise<void>
 }
@@ -37,7 +53,7 @@ export type TaskStreamRequest = {
 
 export type PtyAttachRequest = {
   method: 'pty_attach_view'
-  params: PtyViewParams & { terminal: TerminalIdentity }
+  params: PtyViewParams & { terminal: TerminalIdentity; cursor: PtyCursor }
 }
 
 export type PtyStreamRequest = ShellStreamRequest | TaskStreamRequest | PtyAttachRequest
@@ -62,7 +78,8 @@ export type ChatSinks = {
 }
 
 export interface HostTransport {
-  call<T>(method: string, params: object): Promise<T>
+  /** Host-global calls can select a desktop host without adding to the daemon's params. */
+  call<T>(method: string, params: object, hostFolder?: string | null): Promise<T>
   subscribe<T>(event: string, handler: (payload: T) => void): Promise<Unsubscribe>
   openStream(request: PtyStreamRequest, sinks: PtySinks): PtyStreamHandle
   openStream(request: ChatStreamRequest, sinks: ChatSinks): StreamHandle<void>

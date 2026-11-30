@@ -1,7 +1,6 @@
 import { chatHostKey } from '$lib/features/chat/identity'
 import type { TerminalDescriptor } from '$lib/features/sessions/openItem'
-import type { ActiveChatItem, ActiveTerminalItem, ActiveWorkSnapshot, ChatLiveSummary } from '$lib/types/backend'
-import { splitRemotePath } from '$lib/utils/paths'
+import type { ActiveChatItem, ActiveTerminalItem, ChatLiveSummary } from '$lib/types/backend'
 
 export interface ActiveChatSummary extends ChatLiveSummary {
   tone: 'waiting' | 'working' | 'idle'
@@ -38,25 +37,6 @@ export function projectActiveChats(chats: readonly ActiveChatItem[]): Map<string
   )
 }
 
-export function isUnreachableFolder(folderPath: string, unreachable: readonly string[]): boolean {
-  const host = splitRemotePath(folderPath)?.server
-  return host !== undefined && unreachable.includes(host)
-}
-
-/** Missing rows are authoritative only for hosts that answered this request. */
-export function retainUnreachableWork(
-  snapshot: ActiveWorkSnapshot,
-  previous: ActiveWorkSnapshot | null
-): ActiveWorkSnapshot {
-  if (!previous || snapshot.unreachable.length === 0) return snapshot
-  const retain = (row: { folderPath: string }) => isUnreachableFolder(row.folderPath, snapshot.unreachable)
-  return {
-    ...snapshot,
-    chats: [...snapshot.chats, ...previous.chats.filter(retain)],
-    terminals: [...snapshot.terminals, ...previous.terminals.filter(retain)]
-  }
-}
-
 export function activeTerminalView({ runId, folderPath, kind }: ActiveTerminalItem): TerminalDescriptor {
   return {
     kind: 'terminal',
@@ -66,7 +46,7 @@ export function activeTerminalView({ runId, folderPath, kind }: ActiveTerminalIt
     label: kind.type === 'task' ? kind.taskId : kind.preset || 'Shell',
     preset: kind.type === 'shell' ? (kind.preset ?? null) : null,
     taskId: kind.type === 'task' ? kind.taskId : null,
-    live: true,
+    status: 'running',
     exitCode: null
   }
 }

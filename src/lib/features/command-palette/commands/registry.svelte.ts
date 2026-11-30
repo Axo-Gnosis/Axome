@@ -24,7 +24,7 @@ import { zoomIn, zoomOut, zoomReset } from '$lib/features/app-shell/zoom/state.s
 import { openBrowser } from '$lib/features/browser/state.svelte'
 import { getServers, localHostLabel } from '$lib/features/remotes/servers.svelte'
 import { openRemoteManager } from '$lib/features/remotes/actions'
-import { openCommandPaletteWithSearch, toggleCommandPalette } from '$lib/features/command-palette/state.svelte'
+import { toggleCommandPalette } from '$lib/features/command-palette/state.svelte'
 import {
   isIndentRainbowEnabled,
   toggleIndentRainbow
@@ -54,7 +54,7 @@ import {
 import { getTasksReactive } from '$lib/features/tasks/state.svelte'
 import { getLastTaskId } from '$lib/features/tasks/service.svelte'
 import { closeActiveRightTab } from '$lib/features/workbench/actions.svelte'
-import { getSelectedItem } from '$lib/features/workbench/openItems.svelte'
+import { getSelectedItem, getVisibleProjectFolder } from '$lib/features/workbench/openItems.svelte'
 import { getActiveRightTab, isSplitOpen, toggleSplit, toggleWorkMode } from '$lib/features/workbench/rightPane.svelte'
 import {
   activeCompareFile,
@@ -129,8 +129,16 @@ function resolve<T>(value: Dynamic<T>): T {
   return typeof value === 'function' ? (value as () => T)() : value
 }
 
-function activeFolderVisible(): boolean {
-  return getSelectedItem() !== undefined
+function projectVisible(): boolean {
+  return getVisibleProjectFolder() !== null
+}
+
+function editorVisible(): boolean {
+  return projectVisible() && isSplitOpen()
+}
+
+function canCompareActiveFile(): boolean {
+  return editorVisible() && activeCompareFile() !== null
 }
 
 function selectedRightPanelAvailable(): boolean {
@@ -138,7 +146,7 @@ function selectedRightPanelAvailable(): boolean {
 }
 
 function lastTaskLabel(): string | null {
-  const folderPath = getSelectedItem()?.folderPath
+  const folderPath = getVisibleProjectFolder()
   if (!folderPath) return null
   const lastId = getLastTaskId(folderPath)
   if (!lastId) return null
@@ -150,15 +158,25 @@ function appCommand(definition: AppCommandDefinition): AppCommandDefinition {
   return definition
 }
 
+function projectCommand({
+  when = projectVisible,
+  ...definition
+}: Omit<AppCommandDefinition, 'visible' | 'canRun'> & { when?: () => boolean }): AppCommandDefinition {
+  return { ...definition, visible: when, canRun: when }
+}
+
+export function canRunAppCommand(command: Pick<AppCommandDefinition, 'canRun'>): boolean {
+  return command.canRun?.() ?? true
+}
+
 export function getAppCommandDefinitions(): AppCommandDefinition[] {
-  const shellCommands = getShellListing(getSelectedItem()?.folderPath ?? null).presets.map(({ name }) =>
-    appCommand({
+  const shellCommands = getShellListing(getVisibleProjectFolder()).presets.map(({ name }) =>
+    projectCommand({
       id: `new-terminal:${name}`,
       label: `New Terminal · ${name}`,
       group: 'Sessions',
       icon: TerminalIcon,
       keywords: ['terminal', 'shell', name],
-      visible: activeFolderVisible,
       run: () => newTerminalWithPreset(name)
     })
   )
@@ -186,7 +204,7 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
       showInPalette: false,
       run: toggleCommandPalette
     }),
-    appCommand({
+    projectCommand({
       id: 'new-file',
       label: 'New File',
       group: 'File',
@@ -194,7 +212,6 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
       keywords: ['new', 'empty', 'untitled', 'file', 'create'],
       native: true,
       defaultKeybindings: ['Ctrl+N'],
-      visible: activeFolderVisible,
       run: newEmptyFile
     }),
     appCommand({
@@ -279,13 +296,12 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
       native: true,
       run: openGlobalSettingsFile
     }),
-    appCommand({
+    projectCommand({
       id: 'open-folder-settings',
       label: 'Open Folder Settings',
       group: 'General',
       icon: Settings01Icon,
       keywords: ['settings', 'preferences', 'jsonc', 'folder', 'axome'],
-      visible: activeFolderVisible,
       run: openFolderSettingsFile
     }),
     appCommand({
@@ -306,39 +322,37 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
       terminalPolicy: 'skip-shell',
       run: reloadEnvironment
     }),
-    appCommand({
+    projectCommand({
       id: 'reveal-in-file-manager',
       label: 'Reveal in File Manager',
       group: 'File',
       icon: SquareArrowOutUpRightIcon,
       keywords: ['open', 'folder', 'explorer', 'finder', 'nautilus', 'files'],
       native: true,
-      visible: () => {
-        const item = getSelectedItem()
-        return item !== undefined && !serverOf(item.folderPath)
+      when: () => {
+        const folder = getVisibleProjectFolder()
+        return folder !== null && !serverOf(folder)
       },
       run: revealActiveFolderInFileManager
     }),
-    appCommand({
+    projectCommand({
       id: 'open-in-external-terminal',
       label: 'Open in External Terminal',
       group: 'File',
       icon: TerminalIcon,
       keywords: ['terminal', 'shell', 'external', 'launch', 'kitty', 'alacritty', 'wezterm', 'gnome', 'konsole'],
       native: true,
-      visible: activeFolderVisible,
       run: openActiveFolderInExternalTerminal
     }),
-    appCommand({
+    projectCommand({
       id: 'new-chat',
       label: 'New Chat',
       group: 'Sessions',
       icon: MessagesSquareIcon,
       keywords: ['new', 'chat', 'axo', 'agent'],
-      visible: activeFolderVisible,
       run: newChatInActiveFolder
     }),
-    appCommand({
+    projectCommand({
       id: 'new-note',
       label: 'New Note',
       group: 'Notes',
@@ -346,10 +360,9 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
       keywords: ['note', 'jot', 'capture', 'remember'],
       defaultKeybindings: ['Ctrl+Alt+N'],
       terminalPolicy: 'skip-shell',
-      visible: activeFolderVisible,
       run: newNoteInActiveFolder
     }),
-    appCommand({
+    projectCommand({
       id: 'new-terminal',
       label: 'New Terminal',
       group: 'Sessions',
@@ -357,11 +370,10 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
       keywords: ['terminal', 'shell', 'console'],
       // Web: Ctrl+T/W/Shift+T belong to browser tab management.
       defaultKeybindings: platform.native ? ['Ctrl+T'] : [],
-      visible: activeFolderVisible,
       run: newTerminalSession
     }),
     ...shellCommands,
-    appCommand({
+    projectCommand({
       id: 'files.show',
       label: 'Go to File',
       group: 'File',
@@ -369,43 +381,41 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
       keywords: ['files', 'file', 'search', 'open', 'goto', 'quick', '/'],
       defaultKeybindings: ['Ctrl+P'],
       terminalPolicy: 'skip-shell-keeps-modals',
-      visible: activeFolderVisible,
       run: showFiles
     }),
-    appCommand({
+    projectCommand({
       id: 'compare-active-file-with',
       label: 'Compare Active File With…',
       group: 'File',
       icon: GitCompareIcon,
       keywords: ['compare', 'diff', 'file', 'with', 'active'],
-      visible: () => activeCompareFile() !== null,
+      when: canCompareActiveFile,
       run: () => {
         const file = activeCompareFile()
         if (file) return compareFileWith(file)
       }
     }),
-    appCommand({
+    projectCommand({
       id: 'compare-active-file-with-clipboard',
       label: 'Compare Active File with Clipboard',
       group: 'File',
       icon: ClipboardPasteIcon,
       keywords: ['compare', 'diff', 'clipboard', 'paste', 'file', 'active'],
-      visible: () => activeCompareFile() !== null,
+      when: canCompareActiveFile,
       run: () => {
         const file = activeCompareFile()
         if (file) return compareWithClipboard(file)
       }
     }),
-    appCommand({
+    projectCommand({
       id: 'tasks.show',
       label: 'Show Tasks',
       group: 'Tasks',
       icon: PlayIcon,
       keywords: ['tasks', 'task', 'run', '!'],
-      visible: activeFolderVisible,
       run: showTasks
     }),
-    appCommand({
+    projectCommand({
       id: 'tasks.rerun-last',
       label: 'Re-run Last Task',
       group: 'Tasks',
@@ -414,7 +424,7 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
         const label = lastTaskLabel()
         return ['tasks', 'rerun', 'repeat', 'last', label ?? '']
       },
-      visible: () => lastTaskLabel() !== null,
+      when: () => lastTaskLabel() !== null,
       subtitle: () => lastTaskLabel() ?? undefined,
       run: rerunLastFolderTask
     }),
@@ -429,38 +439,34 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
       canRun: () => !isAnyModalOpen(),
       run: toggleLeftSidebarPinned
     }),
-    appCommand({
+    projectCommand({
       id: 'toggle-right-panel',
       label: () => `${isRightPanelOpen() && selectedRightPanelAvailable() ? 'Hide' : 'Show'} Right Panel`,
       group: 'View',
       icon: PanelRightIcon,
       keywords: ['sidebar', 'panel', 'files', 'git', 'notes', 'show', 'hide'],
-      visible: activeFolderVisible,
-      canRun: activeFolderVisible,
       run: () => {
         if (selectedRightPanelAvailable()) toggleRightPanelOpen()
         else openRightPanel('files')
       }
     }),
-    appCommand({
+    projectCommand({
       id: 'toggle-split',
       label: () => `${isSplitOpen() ? 'Hide' : 'Show'} Editor Split`,
       group: 'View',
       icon: PanelLeftIcon,
       keywords: ['split', 'editor', 'files', 'pane', 'toggle'],
-      visible: activeFolderVisible,
       run: toggleSplit
     }),
-    appCommand({
+    projectCommand({
       id: 'toggle-work-mode',
       label: 'Toggle Work Mode',
       group: 'View',
       icon: PanelLeftIcon,
       keywords: ['work', 'mode', 'split', 'editor', 'layout'],
-      visible: activeFolderVisible,
       run: toggleWorkMode
     }),
-    appCommand({
+    projectCommand({
       id: 'close-tab',
       label: 'Close Tab',
       group: 'View',
@@ -468,7 +474,7 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
       keywords: ['close', 'tab', 'dismiss'],
       defaultKeybindings: platform.native ? ['Ctrl+W'] : [],
       terminalPolicy: 'skip-shell-keeps-modals',
-      visible: () => getActiveRightTab() !== null,
+      when: () => editorVisible() && getActiveRightTab() !== null,
       run: closeActiveRightTab
     }),
     appCommand({
@@ -582,7 +588,7 @@ function toPaletteCommand(definition: AppCommandDefinition): Command {
     keywords: resolve(definition.keywords),
     defaultKeybindings: definition.defaultKeybindings ?? [],
     onSelect: () => {
-      if (definition.canRun?.() !== false) void definition.run()
+      if (canRunAppCommand(definition)) void definition.run()
     }
   }
 }
@@ -599,12 +605,15 @@ export function getAppCommandGroups(): CommandGroup[] {
 }
 
 export function getEditorCommandGroups(): CommandGroup[] {
+  if (!editorVisible()) return []
   const commands = getTextEditorActions().map((action) => ({
     id: `editor:${action.id}`,
     label: action.label,
     keywords: action.id.split('.'),
     defaultKeybindings: action.defaultKeybindings,
-    onSelect: action.run
+    onSelect: () => {
+      if (editorVisible() && getTextEditorActions().includes(action)) action.run()
+    }
   }))
   return commands.length ? [{ heading: 'Editor', commands }] : []
 }

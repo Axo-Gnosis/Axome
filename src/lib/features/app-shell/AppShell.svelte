@@ -30,7 +30,7 @@
   import { openExtensionSettings } from '$lib/features/settings/dialog/actions'
   import { closeSettings, getSettingsLoadFolder, isSettingsOpen } from '$lib/features/settings/dialog/state.svelte'
   import { isAnyModalOpen } from '$lib/utils/modalRegistry.svelte'
-  import { splitRemotePath } from '$lib/utils/paths'
+  import { serverOf, splitRemotePath } from '$lib/utils/paths'
   import { setupGlobalShortcuts } from '$lib/features/command-palette/shortcuts/keybindings.svelte'
   import { confirmDiscardDirtyText } from '$lib/features/workbench/actions.svelte'
   import { flushWorkbench, stopWorkbenchPersistence } from '$lib/features/workbench/persistence'
@@ -103,6 +103,13 @@
     let disposed = false
 
     const listeners = [
+      ...(native
+        ? [
+            native.remotes.onStatus(({ server, connected }) => {
+              if (connected) refreshLoadedSessionIndexes((path) => serverOf(path) === server)
+            })
+          ]
+        : []),
       backend.settings.onChanged((event) => {
         if (event.layer === 'global') void reloadSettings()
         refreshChatModels(event)

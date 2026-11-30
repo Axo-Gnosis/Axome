@@ -1,3 +1,4 @@
+use crate::rpc::PtyCursor;
 use serde::{Deserialize, Serialize};
 
 /// Identity expected by an attaching client, independent of its view or transport.
@@ -12,9 +13,7 @@ pub enum PtyKind {
     Task { task_id: String },
 }
 
-/// Events emitted over the lifecycle channel. `run_id` is the ephemeral
-/// PTY identity minted by the frontend for one spawn; the durable tab
-/// identity never reaches this layer.
+/// Events for a host run. A shell can reuse its run ID across process incarnations.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum PtyEvent {
@@ -30,9 +29,31 @@ pub enum PtyEvent {
         run_id: String,
         message: String,
     },
-    /// Marks the end of replay for this attachment.
+    /// Marks the end of replay. Not a retained lifecycle event.
     Synced {
         run_id: String,
+        exited: bool,
+    },
+}
+
+/// Ordered delivery shared by native IPC and the adapters for remote streams.
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PtyReplay {
+    Reset {
+        cursor: PtyCursor,
+        lost_bytes: u64,
+    },
+    Output {
+        start_offset: u64,
+        bytes: Vec<u8>,
+    },
+    Event {
         sequence: u64,
+        event: PtyEvent,
+    },
+    /// Transport failure, separate from the host's retained lifecycle events.
+    Closed {
+        message: String,
     },
 }

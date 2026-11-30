@@ -2,6 +2,8 @@ use super::{remote_runs::RemoteRunKind, remotes::Backoff, RouterInner};
 use axome_core::{errors::ApiError, services::app_state_kv::AppStateKvService, Host};
 use axome_protocol::rpc::Request;
 use parking_lot::Mutex;
+use serde::Deserialize;
+use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Weak},
@@ -29,6 +31,9 @@ impl PendingStop {
 pub(super) struct PendingStops {
     pub(super) map: Mutex<HashMap<(String, String), PendingStop>>,
     running: Mutex<HashSet<String>>,
+    // Preserve individual undecodable records. If the whole queue could not be
+    // read, its contents are unknown and must not be replaced at all.
+    unreadable_records: Option<Vec<Value>>,
 }
 
 impl PendingStops {
@@ -36,41 +41,65 @@ impl PendingStops {
     pub(super) fn load(host: &Host) -> Self {
         let stored = {
             let db = host.db.read();
-            AppStateKvService::get(db.conn(), PENDING_STOPS_KEY)
+            AppStateKvService::get_json::<Vec<Value>>(db.conn(), PENDING_STOPS_KEY)
         };
-        let entries: Vec<PendingStop> = match stored {
-            Ok(Some(json)) => serde_json::from_str(&json).unwrap_or_else(|error| {
-                tracing::error!(%error, "failed to decode pending remote stops");
-                Vec::new()
-            }),
-            Ok(None) => Vec::new(),
+        let mut pending = HashMap::new();
+        let mut retired_legacy = false;
+        let unreadable_records = match stored {
+            Ok(records) => {
+                let mut unreadable = Vec::new();
+                for (index, record) in records.unwrap_or_default().into_iter().enumerate() {
+                    if record.get("kind").and_then(Value::as_str) == Some("session") {
+                        // Session PTYs no longer exist. This kind is disk-only.
+                        retired_legacy = true;
+                        continue;
+                    }
+                    match PendingStop::deserialize(&record) {
+                        Ok(stop) => {
+                            pending.insert(stop.key(), stop);
+                        }
+                        Err(error) => {
+                            tracing::error!(index, %error, "failed to decode pending remote stop");
+                            unreadable.push(record);
+                        }
+                    }
+                }
+                Some(unreadable)
+            }
             Err(error) => {
                 tracing::error!(%error, "failed to read pending remote stops");
-                Vec::new()
+                None
             }
         };
-        Self {
-            map: Mutex::new(
-                entries
-                    .into_iter()
-                    .map(|entry| (entry.key(), entry))
-                    .collect(),
-            ),
+        let queue = Self {
+            map: Mutex::new(pending),
             running: Mutex::new(HashSet::new()),
+            unreadable_records,
+        };
+        if retired_legacy {
+            queue.persist(host, &queue.map.lock());
         }
+        queue
     }
 
     pub(super) fn persist(&self, host: &Host, pending: &HashMap<(String, String), PendingStop>) {
-        let entries: Vec<&PendingStop> = pending.values().collect();
-        let json = match serde_json::to_string(&entries) {
-            Ok(json) => json,
-            Err(error) => {
-                tracing::error!(%error, "failed to encode pending remote stops");
-                return;
-            }
+        let Some(unreadable) = &self.unreadable_records else {
+            tracing::error!("cannot persist pending remote stops over an unreadable queue");
+            return;
         };
+        #[derive(serde::Serialize)]
+        #[serde(untagged)]
+        enum StoredStop<'a> {
+            Pending(&'a PendingStop),
+            Unreadable(&'a Value),
+        }
+        let entries: Vec<_> = pending
+            .values()
+            .map(StoredStop::Pending)
+            .chain(unreadable.iter().map(StoredStop::Unreadable))
+            .collect();
         let db = host.db.write();
-        if let Err(error) = AppStateKvService::put(db.conn(), PENDING_STOPS_KEY, &json) {
+        if let Err(error) = AppStateKvService::put_json(db.conn(), PENDING_STOPS_KEY, &entries) {
             tracing::error!(%error, "failed to persist pending remote stops");
         }
     }

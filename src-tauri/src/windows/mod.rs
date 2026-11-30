@@ -119,7 +119,6 @@ impl WindowCoordinatorService {
         let builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::App("index.html".into()))
             .data_directory(state.host.dirs.data.join(webview_dir))
             .title(app.package_info().name.clone())
-            .decorations(false)
             .on_page_load(|window, payload| {
                 if payload.event() == tauri::webview::PageLoadEvent::Started {
                     if let Some(state) = window.try_state::<AppState>() {

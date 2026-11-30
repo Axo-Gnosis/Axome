@@ -1,8 +1,7 @@
 <!--
   @component
-  SessionRow — one session in the unified Sessions sidebar, rendered in
-  `active` (two-line status), `compact` (one-line timeline), or `search`
-  (highlighted snippet) layout. Includes right-side hover peek and right-click
+  SessionRow — a session in the navigator or Continue list. Includes right-side
+  hover peek and right-click
   context menu (Close, Stop, Archive/Unarchive, Copy Session ID).
 -->
 
@@ -58,7 +57,7 @@
     onContextMenuOpenChange
   }: {
     item: SessionItem
-    variant?: 'active' | 'compact' | 'search'
+    variant?: 'active' | 'compact' | 'search' | 'continue'
     inOpenList?: boolean
     on?: 'ground' | 'surface'
     timeLabel?: string | null
@@ -78,7 +77,7 @@
   const activeStatus = $derived(inOpenList ? openListStatus(item, nowMs) : item.activeStatus)
   const hasPeek = $derived(item.indexed !== null || activeStatus !== null)
   const canStop = $derived(
-    item.target.kind === 'terminal' ? item.target.live : item.activeChat !== null && sessionId !== null
+    item.target.kind === 'terminal' ? item.target.status === 'running' : item.activeChat !== null && sessionId !== null
   )
   const canArchive = $derived(item.indexed !== null && sessionId !== null)
   const hasMenuActionsBeforeCopy = $derived(Boolean(onClose) || canStop || canArchive)
@@ -99,7 +98,9 @@
   const peekUpdated = $derived(formatSessionTimestamp(item.updatedAt, nowMs))
   const titleSegments = $derived(variant === 'search' ? highlightSegments(item.title, needles) : null)
   const lastMsgSegments = $derived(
-    variant === 'search' && item.lastMessage ? highlightSegments(item.lastMessage.text, needles) : null
+    item.lastMessage && (variant === 'search' || (variant === 'continue' && !activeStatus?.detail))
+      ? highlightSegments(item.lastMessage.text, needles)
+      : null
   )
   const beamColor = $derived(isOpen ? getPathColor(folderPath) : undefined)
   const rowLayout = $derived(variant === 'compact' ? 'h-6 items-center gap-1.5' : 'items-start gap-2 py-1.5')
@@ -158,12 +159,17 @@
         {#if (variant === 'active' || item.isActive) && item.tone !== 'idle'}
           <StatusDot tone={item.tone} size="sm" pulse={item.target.kind === 'chat' && item.tone === 'working'} />
         {/if}
+        {#if variant === 'continue' && activeStatus}
+          <span class={cn('shrink-0 text-xs', statusToneText[activeStatus.tone])}>{activeStatus.label}</span>
+        {/if}
       </span>
       {#if item.lastMessage && lastMsgSegments}
         <span class="truncate text-xs text-muted">
           <span class="text-subtle">{item.lastMessage.role === 'user' ? 'You:' : 'Agent:'}</span>
           {' '}{@render highlighted(lastMsgSegments)}
         </span>
+      {:else if variant === 'continue'}
+        {#if activeStatus?.detail}<span class="truncate text-xs text-muted">{activeStatus.detail}</span>{/if}
       {:else if activeStatus || (variant === 'active' && projectLabel)}
         <span class="flex min-w-0 items-center justify-between text-xs text-muted">
           <span class="min-w-0 flex-1 truncate">
@@ -202,6 +208,9 @@
         </span>
       {/if}
     </span>
+    {#if variant === 'continue' && timeLabel}
+      <span class="shrink-0 font-mono text-xs text-subtle">{timeLabel}</span>
+    {/if}
   {/if}
 {/snippet}
 

@@ -1,5 +1,12 @@
 import { backend } from '$lib/api/backend'
-import type { PtySinks, PtyStreamHandle, PtyViewParams } from '$lib/api/transport'
+import {
+  EMPTY_PTY_CURSOR,
+  type PtyCursor,
+  type PtyReplay,
+  type PtySinks,
+  type PtyStreamHandle,
+  type PtyViewParams
+} from '$lib/api/transport'
 import { resolveTerminalKey } from './terminalKeymap'
 import type { TerminalBehavior, TerminalViewBindings } from './behaviors'
 import { TerminalTitleParser } from './terminalTitle'
@@ -12,6 +19,7 @@ import { ImageAddon } from '@xterm/addon-image'
 import { TerminalLinkProvider } from './TerminalLinkProvider'
 import { WebglAddon } from '@xterm/addon-webgl'
 import { Terminal, type IDisposable } from '@xterm/xterm'
+import { getErrorMessage } from '$lib/utils/client-error'
 import { splitRemotePath } from '$lib/utils/paths'
 
 const textEncoder = new TextEncoder()
@@ -19,6 +27,17 @@ const textEncoder = new TextEncoder()
 type ErrorListener = (message: string | null) => void
 type OpenPty = (params: PtyViewParams, sinks: PtySinks) => PtyStreamHandle
 type SurfaceMount = { container: HTMLElement }
+
+function isLaunchRejected(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'kind' in error &&
+    error.kind === 'runLaunchRejected' &&
+    'message' in error &&
+    typeof error.message === 'string'
+  )
+}
 
 export class TerminalManager {
   private terminal: Terminal | null = null
@@ -36,15 +55,17 @@ export class TerminalManager {
   private stream: PtyStreamHandle | null = null
   // A restart may reuse the run ID; callbacks belong to one stream, not just that ID.
   private streamGeneration = 0
-  private openedRun = false
   private runState: 'idle' | 'starting' | 'running' = 'idle'
-  // A manager can represent an existing host run before it has opened a stream.
-  private stopNeeded = true
+  // Lack of a stream or a live process does not prove the host has no run to release.
+  private hostRun: 'unobserved' | 'possible' | 'absent' = 'unobserved'
   private disposed = false
   private lastError: string | null = null
-  // Keep explicit starts single-flight, even if the surface changes during setup.
+  // Keep explicit starts single-flight, but don't make Stop wait for stream replay.
   private startPromise: Promise<void> | null = null
-  private stopPromise: Promise<void> | null = null
+  private startPending: Promise<void> | null = null
+  private stopPromise: Promise<boolean> | null = null
+  private replayCursor: PtyCursor | null = null
+  private rendererDirty = false
   private textDecoder = new TextDecoder()
   private readonly titleParser = new TerminalTitleParser()
   private readonly errorListeners = new Set<ErrorListener>()
@@ -52,10 +73,8 @@ export class TerminalManager {
   private readonly reconnectListeners = new Set<(reconnecting: boolean) => void>()
   private stopRemoteStatus: (() => void) | null = null
 
-  // Hidden sessions defer xterm parsing until attached again.
-  private static readonly DEFERRED_BYTES_CAP = 4 * 1024 * 1024
-  private deferredOutput: Uint8Array[] = []
-  private deferredByteCount = 0
+  // Startup can fail before a renderer exists; host bytes instead replay from the host.
+  private pendingNotice: Uint8Array | null = null
 
   constructor(
     readonly id: string,
@@ -120,9 +139,10 @@ export class TerminalManager {
     this.detach()
     const mount = { container }
     this.mount = mount
+    const ready = this.mountTerminal(mount)
     return {
-      ready: this.mountTerminal(mount),
-      attachRun: () => this.attachRun(mount),
+      ready,
+      attachRun: () => this.attachRun(mount, ready),
       dispose: () => {
         if (this.mount === mount) this.detach()
       }
@@ -153,10 +173,9 @@ export class TerminalManager {
     })
     this.resizeObserver.observe(container)
 
-    // Drain bytes that arrived while we were detached. One concatenated
-    // write minimizes xterm parser overhead vs. per-chunk replay; xterm
-    // chunks the work internally across frames anyway.
-    this.flushDeferredBytes()
+    const notice = this.pendingNotice
+    this.pendingNotice = null
+    if (notice) this.renderOutput(notice)
 
     requestAnimationFrame(() => {
       if (this.mount !== mount || !this.terminal) return
@@ -181,17 +200,23 @@ export class TerminalManager {
     if (this.hostEl?.parentElement === container) container.removeChild(this.hostEl)
   }
 
-  private async attachRun(mount: SurfaceMount): Promise<void> {
+  private async attachRun(mount: SurfaceMount, ready: Promise<boolean>): Promise<void> {
     // A successful local stop removes the run and its archive; there is nothing to replay.
-    const canAttach = () =>
-      this.mount === mount && !this.disposed && !this.stream && !this.stopPromise && this.stopNeeded
-    if (!canAttach()) return
-    if (this.startPromise) {
-      await this.startPromise
-      if (!canAttach()) return
-    }
+    const canAttach = () => this.mount === mount && !this.disposed && !this.stopPromise && this.hostRun !== 'absent'
+    if (!canAttach() || !(await ready) || !canAttach()) return
+    // A launch without a renderer owns a temporary registration until startup finishes.
+    if (this.startPromise) await this.startPromise
+    if (!canAttach() || this.stream) return
     await this.openStream(
-      (params, sinks) => backend.pty.attach({ ...params, terminal: this.behavior.identity }, sinks),
+      (params, sinks) =>
+        backend.pty.attach(
+          {
+            ...params,
+            terminal: this.behavior.identity,
+            cursor: this.replayCursor ?? EMPTY_PTY_CURSOR
+          },
+          sinks
+        ),
       {
         replay: true
       }
@@ -199,22 +224,26 @@ export class TerminalManager {
   }
 
   /** Launch authority comes from the current action, never from a retained manager or a view. */
-  async launch(open: OpenPty, { clear = false } = {}): Promise<void> {
+  async launch(open: OpenPty, { replace = false } = {}): Promise<void> {
     if (this.disposed) return
     if (this.startPromise) return this.startPromise
+    const started = Promise.withResolvers<void>()
+    this.startPending = started.promise
     const promise = (async () => {
-      if ((this.openedRun && this.stopNeeded) || this.stopPromise) await this.stopPty(false)
+      if (replace || this.hostRun === 'possible' || this.stopPromise) await this.stopCurrentRun()
       if (this.disposed) return
       try {
-        await this.openStream(open, { clear })
+        await this.openStream(open, { settleStart: started.resolve })
       } catch (error) {
-        if (!this.disposed && !this.stopPromise) {
+        const rejected = this.hostRun === 'absent' && isLaunchRejected(error)
+        if (!this.disposed && (rejected || this.hostRun !== 'absent')) {
+          const message = getErrorMessage(error)
           if (this.behavior.renderErrors && this.lastError === null) {
-            this.renderOutput(textEncoder.encode(`\r\n\x1b[31m${String(error)}\x1b[0m\r\n`))
+            this.renderOutput(textEncoder.encode(`\r\n\x1b[31m${message}\x1b[0m\r\n`))
           }
-          this.lastError = String(error)
-          this.emitError(this.lastError)
-          this.behavior.onEvent({ type: 'error', run_id: this.id, message: this.lastError })
+          this.lastError = message
+          this.emitError(message)
+          this.view.update({ status: rejected ? 'failed' : 'unknown' })
         }
         throw error
       }
@@ -223,57 +252,56 @@ export class TerminalManager {
     try {
       await promise
     } finally {
-      if (this.startPromise === promise) this.startPromise = null
+      started.resolve()
+      if (this.startPromise === promise) {
+        this.startPromise = null
+        this.startPending = null
+      }
     }
   }
 
-  private async openStream(open: OpenPty, options: { replay?: boolean; clear?: boolean }): Promise<void> {
+  private async openStream(open: OpenPty, options: { replay?: boolean; settleStart?: () => void } = {}): Promise<void> {
     this.releaseStream()
-    if (options.clear) this.terminal?.clear()
-    this.textDecoder = new TextDecoder()
-    this.titleParser.reset()
     this.lastError = null
     this.emitError(null)
-    this.stopNeeded = true
+    this.hostRun = 'possible'
     this.runState = 'starting'
     const generation = this.streamGeneration
     const isCurrent = () => !this.disposed && generation === this.streamGeneration
+    const canRender = this.mount !== null && this.terminal !== null
+    if (!canRender) this.replayCursor = null
     const cols = this.terminal?.cols ?? 80
     const rows = this.terminal?.rows ?? 24
-    let replaceTranscript = options.replay
-    const prepareReplay = () => {
-      if (!replaceTranscript) return
-      replaceTranscript = false
-      // New registrations replay from zero. Queue a reset ahead of the replay bytes.
-      this.terminal?.write('\x1bc')
-      this.deferredOutput = []
-      this.deferredByteCount = 0
-    }
     try {
       // Use a new view ID per registration: an invoke still in flight after detach must not replace its successor.
       const stream = open(
         { folderPath: this.folderPath, runId: this.id, viewId: crypto.randomUUID(), cols, rows },
         {
-          onOutput: (data) => {
-            if (!isCurrent()) return
-            prepareReplay()
-            this.handleOutput(data)
-          },
-          onEvent: (event) => {
-            if (!isCurrent() || event.run_id !== this.id) return
-            if (event.type !== 'error') prepareReplay()
-            if (event.type !== 'synced') this.handlePtyEvent(event)
+          onReplay: (frame) => {
+            if (!isCurrent()) return false
+            // Web startup still needs to consume the initial replay through Synced. The
+            // renderer needs a separate replay from empty even if it mounts in the meantime.
+            if (!canRender && (frame.kind === 'reset' || frame.kind === 'output')) return true
+            return this.acceptReplay(frame)
           }
         }
       )
       if (isCurrent()) this.stream = stream
       else stream.dispose()
-      await stream.ready
-      if (!options.replay) this.openedRun = true
+      if (options.settleStart) {
+        const acknowledged = (stream.started ?? stream.ready)
+          .catch((error) => {
+            if (isLaunchRejected(error)) this.hostRun = 'absent'
+            throw error
+          })
+          .finally(options.settleStart)
+        await Promise.all([stream.ready, acknowledged])
+      } else {
+        await stream.ready
+      }
       if (!isCurrent()) return
-      this.openedRun = true
       if (this.runState === 'starting') this.runState = 'running'
-      if (!this.mount) this.releaseStream()
+      if (!canRender) this.releaseStream()
       else if (this.terminal && (this.terminal.cols !== cols || this.terminal.rows !== rows)) this.fitAndSyncSize()
     } catch (error) {
       if (isCurrent()) {
@@ -282,25 +310,77 @@ export class TerminalManager {
         return
       } else if (error instanceof DOMException && error.name === 'AbortError') {
         // The web view was cancelled after its start RPC succeeded.
-        this.openedRun = true
         return
       }
       throw error
     }
   }
 
-  private handleOutput(bytes: Uint8Array): void {
-    const text = this.textDecoder.decode(bytes, { stream: true })
-    const title = this.titleParser.push(text)
-    if (title !== null) {
-      this.behavior.onTitle?.(title)
+  private acceptReplay(frame: PtyReplay): boolean {
+    switch (frame.kind) {
+      case 'reset':
+        this.resetRenderer()
+        this.replayCursor = frame.cursor
+        if (frame.lost_bytes > 0) {
+          this.renderOutput(textEncoder.encode(`\r\n[${frame.lost_bytes} bytes of terminal history were lost]\r\n`))
+        }
+        return true
+      case 'output': {
+        const cursor = this.replayCursor
+        if (!cursor || cursor.output_offset !== frame.start_offset) return false
+        this.renderOutput(frame.bytes)
+        this.replayCursor = { ...cursor, output_offset: frame.start_offset + frame.bytes.length }
+        const title = this.titleParser.push(this.textDecoder.decode(frame.bytes, { stream: true }))
+        if (title !== null) this.behavior.onTitle?.(title)
+        return true
+      }
+      case 'event': {
+        const { sequence, event } = frame
+        if (event.run_id !== this.id) return false
+        if (event.type === 'synced') {
+          this.runState = event.exited ? 'idle' : 'running'
+          if (!event.exited) this.view.update({ status: 'running' })
+          this.setReconnecting(false)
+        } else {
+          const cursor = this.replayCursor
+          if (cursor) {
+            if (sequence <= cursor.event_sequence) return true
+            this.replayCursor = { ...cursor, event_sequence: sequence }
+          }
+          this.handlePtyEvent(event)
+        }
+        return true
+      }
+      case 'closed':
+        if (this.runState !== 'idle') this.view.update({ status: 'unknown' })
+        this.releaseStream()
+        this.handlePtyEvent({ type: 'error', run_id: this.id, message: frame.message })
+        return true
     }
-    this.renderOutput(bytes)
+  }
+
+  private resetRenderer(): void {
+    this.replayCursor = null
+    this.textDecoder = new TextDecoder()
+    this.titleParser.reset()
+    this.pendingNotice = null
+    if (!this.rendererDirty) return
+    const container = this.mount?.container
+    const hadFocus = container && this.hostEl?.contains(document.activeElement)
+    // xterm.reset() leaves parser and partial UTF-8 state intact, so a
+    // discontinuity needs a new renderer, not a queued escape sequence.
+    this.disposeRenderer()
+    this.initializeTerminal()
+    if (container && this.hostEl) {
+      container.append(this.hostEl)
+      this.fitTerminal()
+      this.enableWebglRenderer()
+      if (hadFocus) this.focus()
+    }
   }
 
   private handlePtyEvent(event: PtyEvent): void {
     if (event.type === 'started') {
-      this.openedRun = true
       this.setReconnecting(false)
       this.lastError = null
       this.emitError(null)
@@ -327,30 +407,26 @@ export class TerminalManager {
     this.disposeSurface()
   }
 
-  stopPty(waitForStart = true): Promise<void> {
-    if (this.stopPromise) return this.stopPromise
-    const pendingStart = waitForStart ? this.startPromise : null
-    const stop = (async () => {
-      await pendingStart?.catch(() => {})
-      if (!this.stopNeeded) return
-      await this.behavior.stop(this.id)
-      this.stopNeeded = false
-      this.openedRun = false
-      this.releaseStream()
-      if (!this.disposed) this.behavior.onEvent({ type: 'exit', run_id: this.id })
-    })()
-    this.stopPromise = stop.finally(() => {
-      this.stopPromise = null
-    })
-    return this.stopPromise
+  stopPty(): Promise<boolean> {
+    // A concurrent restart may be stopping the previous process before dispatching its launch.
+    return this.startPending ? this.startPending.then(() => this.stopCurrentRun()) : this.stopCurrentRun()
   }
 
-  dispose(): void {
-    if (this.disposed) return
-    this.disposed = true
-    if (this.stopNeeded || this.startPromise) void this.stopPty().catch(() => {})
-    this.releaseStream()
-    this.disposeSurface()
+  private stopCurrentRun(): Promise<boolean> {
+    if (this.stopPromise) return this.stopPromise
+    if (this.hostRun === 'absent') return Promise.resolve(false)
+    this.stopPromise = this.behavior
+      .stop(this.id)
+      .then(() => {
+        this.hostRun = 'absent'
+        this.releaseStream()
+        if (!this.disposed) this.behavior.onEvent({ type: 'exit', run_id: this.id })
+        return true
+      })
+      .finally(() => {
+        this.stopPromise = null
+      })
+    return this.stopPromise
   }
 
   private disposeSurface(): void {
@@ -359,12 +435,19 @@ export class TerminalManager {
     this.setReconnecting(false)
     this.reconnectListeners.clear()
     this.detach()
+    this.disposeRenderer()
+    this.errorListeners.clear()
+    this.pendingNotice = null
+  }
+
+  private disposeRenderer(): void {
     this.inputDisposable?.dispose()
     this.inputDisposable = null
     this.oscDisposable?.dispose()
     this.oscDisposable = null
     this.webglContextLossDisposable?.dispose()
     this.webglContextLossDisposable = null
+    this.webglAddon?.dispose()
     this.linkProviderDisposable?.dispose()
     this.linkProviderDisposable = null
     this.fontDisposable?.dispose()
@@ -374,10 +457,10 @@ export class TerminalManager {
     this.fitAddon = null
     this.imageAddon = null
     this.webglAddon = null
+    this.hostEl?.remove()
     this.hostEl = null
-    this.errorListeners.clear()
-    this.deferredOutput = []
-    this.deferredByteCount = 0
+    this.replayCursor = null
+    this.rendererDirty = false
   }
 
   sendText(text: string): void {
@@ -385,29 +468,12 @@ export class TerminalManager {
   }
 
   private renderOutput(bytes: Uint8Array): void {
-    if (this.mount && this.terminal) {
+    if (this.terminal) {
       this.terminal.write(bytes)
-      return
+      this.rendererDirty = true
+    } else {
+      this.pendingNotice = bytes
     }
-    this.deferredOutput.push(bytes)
-    this.deferredByteCount += bytes.byteLength
-    // Drop oldest chunks to stay within the cap, but always keep the newest.
-    while (this.deferredByteCount > TerminalManager.DEFERRED_BYTES_CAP && this.deferredOutput.length > 1) {
-      this.deferredByteCount -= this.deferredOutput.shift()!.byteLength
-    }
-  }
-
-  private flushDeferredBytes(): void {
-    if (this.deferredOutput.length === 0 || !this.terminal) return
-    const merged = new Uint8Array(this.deferredByteCount)
-    let offset = 0
-    for (const chunk of this.deferredOutput) {
-      merged.set(chunk, offset)
-      offset += chunk.byteLength
-    }
-    this.deferredOutput = []
-    this.deferredByteCount = 0
-    this.terminal.write(merged)
   }
 
   private enableWebglRenderer(): void {

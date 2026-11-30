@@ -49,32 +49,30 @@ impl Host {
                     self.folder_env(&folder),
                     &EnvironmentService::current().detected_shell,
                 )
-                .map_err(ApiError::InvalidArgument)?;
+                .map_err(ApiError::RunLaunchRejected)?;
                 let args: Vec<&str> = launch.args.iter().map(String::as_str).collect();
-                let token = self
-                    .pty
-                    .spawn(
-                        run_id.clone(),
-                        &folder,
-                        &launch.cmd,
-                        &args,
-                        Some(&folder.to_string_lossy()),
-                        Some(&launch.env),
-                        cols,
-                        rows,
-                        subscriber,
-                        None,
-                        completed,
-                    )
-                    .map_err(ApiError::Pty)?;
+                let token = self.pty.spawn(
+                    run_id.clone(),
+                    &folder,
+                    &launch.cmd,
+                    &args,
+                    Some(&folder.to_string_lossy()),
+                    Some(&launch.env),
+                    cols,
+                    rows,
+                    subscriber,
+                    None,
+                    completed,
+                )?;
                 Ok((launch.startup, token))
             })();
             let (startup, token) = match result {
                 Ok(startup) => startup,
-                Err(error) => {
+                Err(error @ (ApiError::RunLaunchRejected(_) | ApiError::InvalidArgument(_))) => {
                     runs.abort(&run_id);
                     return Err(error);
                 }
+                Err(error) => return Err(error),
             };
             if let Some(startup) = startup {
                 if let Err(error) = self.pty.write(&run_id, format!("{startup}\n").as_bytes()) {

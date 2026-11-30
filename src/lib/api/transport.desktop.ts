@@ -6,6 +6,7 @@ import type {
   ChatStreamRequest,
   HostTransport,
   LspStreamRequest,
+  PtyReplay,
   PtySinks,
   PtyStreamHandle,
   PtyStreamRequest,
@@ -39,9 +40,11 @@ function openChannels<T>(
 
 function openDesktopPtyStream(request: PtyStreamRequest, sinks: PtySinks): PtyStreamHandle {
   const { runId } = request.params
+  type NativeDelivery =
+    Exclude<PtyReplay, { kind: 'output' }> | { kind: 'output'; start_offset: number; bytes: number[] }
   const handle = openChannels<number>(request.method, request.params, {
-    output: (bytes: number[]) => sinks.onOutput(new Uint8Array(bytes)),
-    events: sinks.onEvent
+    delivery: (frame: NativeDelivery) =>
+      sinks.onReplay(frame.kind === 'output' ? { ...frame, bytes: new Uint8Array(frame.bytes) } : frame)
   })
   let disposed = false
 
@@ -86,13 +89,15 @@ function openStream(
     }
   }
   return request.method === 'lsp_start'
-    ? openChannels(request.method, request.params, { events: sinks.onEvent })
+    ? openChannels(request.method, request.params, {
+        events: (sinks as { onEvent: (event: LspEvent) => void }).onEvent
+      })
     : openDesktopPtyStream(request, sinks as PtySinks)
 }
 
 export const desktopHostTransport: HostTransport = {
-  call<T>(method: string, params: Record<string, unknown>): Promise<T> {
-    return invoke<T>(method, params)
+  call<T>(method: string, params: Record<string, unknown>, hostFolder?: string | null): Promise<T> {
+    return invoke<T>(method, hostFolder === undefined ? params : { ...params, folderPath: hostFolder })
   },
   subscribe<T>(event: string, handler: (payload: T) => void): Promise<() => void> {
     return listen<T>(event, ({ payload }) => handler(payload))

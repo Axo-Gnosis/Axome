@@ -4,14 +4,15 @@
   visible line stays thin while a before: pseudo-element extends the
   grab area to a comfortable hit target. `onResizeStart` fires on grab
   so callers can cache layout reads once; `onResize` fires per pointer
-  move with the live event and owns the size math.
+  move with the live event and owns the size math. `onResizeEnd` fires
+  once on release, cancel or removal.
 -->
 
 <script lang="ts" module>
   import { tv, type VariantProps } from 'tailwind-variants'
 
   export const resizeDividerVariants = tv({
-    base: 'relative z-10 shrink-0 bg-edge transition-colors before:absolute hover:bg-accent/40',
+    base: 'relative z-10 shrink-0 touch-none bg-edge transition-colors before:absolute hover:bg-accent/40',
     variants: {
       direction: {
         col: 'w-px cursor-col-resize before:inset-y-0 before:-inset-x-1.5',
@@ -24,6 +25,9 @@
   })
 
   export type ResizeDividerDirection = NonNullable<VariantProps<typeof resizeDividerVariants>['direction']>
+
+  // All dividers in the workbench share the body's cursor and selection styles.
+  let dragging = false
 </script>
 
 <script lang="ts">
@@ -45,30 +49,52 @@
     [key: string]: unknown
   } = $props()
 
-  // Window-level move/up listeners keep the drag alive once grabbed,
-  // even when the pointer leaves the thin hit area.
   function dragHandle(element: HTMLElement) {
-    function onPointerDown(e: PointerEvent) {
-      e.preventDefault()
-      onResizeStart?.(e)
-      document.body.style.cursor = direction === 'col' ? 'col-resize' : 'row-resize'
-      document.body.style.userSelect = 'none'
+    let finishDrag: (() => void) | undefined
 
-      function onMove(e: PointerEvent) {
-        onResize(e)
+    // Window listeners keep the drag alive outside the thin hit area.
+    function onPointerDown(e: PointerEvent) {
+      if (e.button !== 0 || dragging) return
+      e.preventDefault()
+      dragging = true
+      const { pointerId } = e
+      const style = document.body.style
+      const cursor = style.getPropertyValue('cursor')
+      const cursorPriority = style.getPropertyPriority('cursor')
+      const userSelect = style.getPropertyValue('user-select')
+      const userSelectPriority = style.getPropertyPriority('user-select')
+      style.cursor = direction === 'col' ? 'col-resize' : 'row-resize'
+      style.userSelect = 'none'
+
+      function onMove(event: PointerEvent) {
+        if (event.pointerId === pointerId) onResize(event)
       }
-      function onUp() {
-        document.body.style.cursor = ''
-        document.body.style.userSelect = ''
+
+      function onEnd(event: PointerEvent) {
+        if (event.pointerId === pointerId) finishDrag?.()
+      }
+
+      finishDrag = () => {
+        finishDrag = undefined
+        dragging = false
         window.removeEventListener('pointermove', onMove)
-        window.removeEventListener('pointerup', onUp)
+        window.removeEventListener('pointerup', onEnd)
+        window.removeEventListener('pointercancel', onEnd)
+        style.setProperty('cursor', cursor, cursorPriority)
+        style.setProperty('user-select', userSelect, userSelectPriority)
         onResizeEnd?.()
       }
       window.addEventListener('pointermove', onMove)
-      window.addEventListener('pointerup', onUp)
+      window.addEventListener('pointerup', onEnd)
+      window.addEventListener('pointercancel', onEnd)
+      onResizeStart?.(e)
     }
+
     element.addEventListener('pointerdown', onPointerDown)
-    return () => element.removeEventListener('pointerdown', onPointerDown)
+    return () => {
+      element.removeEventListener('pointerdown', onPointerDown)
+      finishDrag?.()
+    }
   }
 </script>
 

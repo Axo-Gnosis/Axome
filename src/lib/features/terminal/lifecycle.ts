@@ -6,7 +6,7 @@ export async function stopTerminalProcess(
   folderPath: string,
   runId: string,
   kind: TerminalSessionInit['kind']
-): Promise<void> {
+): Promise<boolean> {
   const manager = terminals.get(folderPath, runId)
   if (
     manager &&
@@ -16,4 +16,5 @@ export async function stopTerminalProcess(
     return manager.stopPty()
   }
   await stopTerminalOnHost(folderPath, runId, kind)
+  return true
 }

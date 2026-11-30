@@ -15,6 +15,7 @@ import { startNewNote } from '$lib/features/notes/navigation.svelte'
 import { confirmDiscardDirtyText, newChat } from '$lib/features/workbench/actions.svelte'
 import { openTextFile } from '$lib/features/workbench/surfaces/text/service.svelte'
 import { flushWorkbench } from '$lib/features/workbench/persistence'
+import { getVisibleProjectFolder } from '$lib/features/workbench/openItems.svelte'
 import { createUntitledTextTab } from '$lib/features/workbench/rightPane.svelte'
 import { getActiveFolderPath, openFolder } from '$lib/features/workbench/state.svelte'
 import { splitRemotePath } from '$lib/utils/paths'
@@ -61,7 +62,7 @@ export async function newWindow(): Promise<void> {
 }
 
 export function newEmptyFile(): void {
-  const folderPath = getActiveFolderPath()
+  const folderPath = getVisibleProjectFolder()
   if (!folderPath) return
   createUntitledTextTab(folderPath)
 }
@@ -89,22 +90,21 @@ export async function openGlobalSettingsFile(): Promise<void> {
 }
 
 export async function openFolderSettingsFile(): Promise<void> {
-  const folderPath = getActiveFolderPath()
-  if (!folderPath) {
-    notify.error('No active folder', 'Open a folder before opening folder settings.')
-    return
-  }
+  const folderPath = getVisibleProjectFolder()
+  if (!folderPath) return
 
   try {
     await backend.settings.openFolderFile(folderPath)
-    await openTextFile(folderPath, '.axome/settings.jsonc', { temporary: false })
+    if (getVisibleProjectFolder() === folderPath) {
+      await openTextFile(folderPath, '.axome/settings.jsonc', { temporary: false })
+    }
   } catch (error) {
     notify.error('Open Folder Settings failed', getErrorMessage(error))
   }
 }
 
 export function revealActiveFolderInFileManager(): void {
-  const folderPath = getActiveFolderPath()
+  const folderPath = getVisibleProjectFolder()
   if (!folderPath || splitRemotePath(folderPath)) return
   void requireNative()
     .files.reveal(folderPath)
@@ -114,7 +114,7 @@ export function revealActiveFolderInFileManager(): void {
 }
 
 export function openActiveFolderInExternalTerminal(): void {
-  const folderPath = getActiveFolderPath()
+  const folderPath = getVisibleProjectFolder()
   if (!folderPath) return
   void requireNative()
     .files.openInTerminal(folderPath)
@@ -124,7 +124,7 @@ export function openActiveFolderInExternalTerminal(): void {
 }
 
 export function newChatInActiveFolder(): void {
-  const folderPath = getActiveFolderPath()
+  const folderPath = getVisibleProjectFolder()
   if (!folderPath) return
   void newChat(folderPath).catch((error) => {
     notify.error('Open chat failed', getErrorMessage(error))
@@ -132,12 +132,12 @@ export function newChatInActiveFolder(): void {
 }
 
 export function newNoteInActiveFolder(): void {
-  const folderPath = getActiveFolderPath()
+  const folderPath = getVisibleProjectFolder()
   if (folderPath) startNewNote(folderPath)
 }
 
 export function newTerminalSession(): void {
-  const folderPath = getActiveFolderPath()
+  const folderPath = getVisibleProjectFolder()
   if (!folderPath) return
   void startDefaultShell(folderPath).catch((error) => {
     notify.error('Open terminal failed', getErrorMessage(error))
@@ -145,7 +145,7 @@ export function newTerminalSession(): void {
 }
 
 export function newTerminalWithPreset(preset: string): void {
-  const folderPath = getActiveFolderPath()
+  const folderPath = getVisibleProjectFolder()
   if (!folderPath) return
   void startShell(folderPath, preset).catch((error) => {
     notify.error('Open terminal failed', getErrorMessage(error))
@@ -156,16 +156,12 @@ export function showTasks(): void {
   openCommandPaletteWithSearch('! ')
 }
 
-/**
- * Opens the command palette in file-search mode. Bound to Ctrl+P,
- * matching VS Code's Quick Open.
- */
 export function showFiles(): void {
   openCommandPaletteWithSearch('/ ')
 }
 
 export async function rerunLastFolderTask(): Promise<void> {
-  const folderPath = getActiveFolderPath()
+  const folderPath = getVisibleProjectFolder()
   if (!folderPath) return
   if (!getLastTaskId(folderPath)) return
   const runId = await rerunLastTask(folderPath)

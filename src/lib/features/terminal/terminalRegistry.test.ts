@@ -1,4 +1,5 @@
 import { backend } from '$lib/api/backend'
+import type { PtyStreamHandle } from '$lib/api/transport'
 import { installPlatform, type Platform } from '$lib/platform'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
@@ -47,30 +48,37 @@ test('equal run IDs on different hosts keep separate managers', () => {
   }
 })
 
-test('explicit disposal stops a pending start once', async (t) => {
-  const terminal = terminals.getOrCreate(shell, view)
-  const starting = Promise.withResolvers<void>()
-  const stop = t.mock.method(terminal.behavior, 'stop', async () => {})
+function registration(ready = Promise.resolve()): PtyStreamHandle {
+  return { ready, dispose() {}, async write() {}, async resize() {} }
+}
 
-  const started = terminal.launch(() => ({
-    ready: starting.promise,
-    dispose() {},
-    async write() {},
-    async resize() {}
-  }))
-  terminals.dispose(terminal.folderPath, terminal.id)
-  assert.equal(terminals.get(terminal.folderPath, terminal.id), undefined)
-  assert.equal(stop.mock.callCount(), 0)
+test(
+  'explicit stop waits for the start RPC, not the browser replay, and sends one stop',
+  { timeout: 1000 },
+  async (t) => {
+    const terminal = terminals.getOrCreate(shell, view)
+    t.after(terminals.releaseAll)
+    const started = Promise.withResolvers<void>()
+    const ready = Promise.withResolvers<void>()
+    const stop = t.mock.method(terminal.behavior, 'stop', async () => {})
+    const launch = terminal.launch(() => ({
+      ...registration(ready.promise),
+      started: started.promise,
+      dispose: () => ready.reject(new DOMException('Detached', 'AbortError'))
+    }))
+    const first = stopTerminalProcess(shell.folderPath, shell.runId, 'shell')
+    const second = stopTerminalProcess(shell.folderPath, shell.runId, 'shell')
+    assert.equal(stop.mock.callCount(), 0)
 
-  starting.resolve()
-  await started
-  await terminal.stopPty()
-  await terminal.stopPty()
-  assert.deepEqual(
-    stop.mock.calls.map((call) => call.arguments),
-    [[terminal.id]]
-  )
-})
+    started.resolve()
+    await Promise.all([launch, first, second])
+    assert.equal(await terminal.stopPty(), false)
+    assert.deepEqual(
+      stop.mock.calls.map((call) => call.arguments),
+      [[terminal.id]]
+    )
+  }
+)
 
 test('folder-routed stop shares one manager request; failure leaves the view unchanged and allows retry', async (t) => {
   const patches: unknown[] = []
@@ -93,7 +101,7 @@ test('folder-routed stop shares one manager request; failure leaves the view unc
     stop.mock.mockImplementation(async () => {})
     await stopTerminalProcess(shell.folderPath, shell.runId, 'shell')
     assert.equal(stop.mock.callCount(), 2)
-    assert.deepEqual(patches, [{ live: false, exitCode: null }])
+    assert.deepEqual(patches, [{ status: 'exited', exitCode: null }])
   } finally {
     terminals.releaseAll()
   }
@@ -120,29 +128,6 @@ test('stop without a matching view routes to the requested folder and terminal k
       [[remoteFolder, shell.runId]]
     )
     assert.equal(managerStop.mock.callCount(), 0)
-  } finally {
-    terminals.releaseAll()
-  }
-})
-
-test('restart does not update the view or launch a replacement if stopping the old run fails', async (t) => {
-  const patches: unknown[] = []
-  const terminal = terminals.getOrCreate(shell, { ...view, update: (patch) => patches.push(patch) })
-  const launch = () => ({ ready: Promise.resolve(), dispose() {}, async write() {}, async resize() {} })
-  const failure = new Error('host refused stop')
-  t.mock.method(terminal.behavior, 'stop', async () => {
-    throw failure
-  })
-  try {
-    await terminal.launch(launch)
-    patches.length = 0
-    await assert.rejects(
-      terminal.launch(() => {
-        throw new Error('replacement should not start')
-      }),
-      failure
-    )
-    assert.deepEqual(patches, [])
   } finally {
     terminals.releaseAll()
   }

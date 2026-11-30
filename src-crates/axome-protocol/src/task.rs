@@ -68,14 +68,9 @@ pub struct TaskDefinition {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
 
-    /// If true, rerunning an active task reuses its existing terminal.
+    /// Allow only one active run of this task per folder. Rerunning stops it before launching a fresh terminal.
     #[serde(default)]
     pub singleton: bool,
-
-    /// If true, terminal scrollback is cleared on rerun. Only
-    /// meaningful for singleton tasks.
-    #[serde(default)]
-    pub clear_on_rerun: bool,
 
     /// If true, prompt the user for confirmation before running.
     /// Use for destructive or expensive commands.

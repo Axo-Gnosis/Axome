@@ -105,6 +105,8 @@ impl FolderRegistry {
         operation.release(Arc::clone(host), subscriber).await
     }
 
+    /// Publish a connection owner and register its settings watches. A passive
+    /// filesystem read instead needs only the host's shared admission guard.
     pub(crate) async fn claim(
         self: &Arc<Self>,
         host: &Arc<Host>,

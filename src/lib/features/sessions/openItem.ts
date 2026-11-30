@@ -1,4 +1,5 @@
 import type { OpenChatItem } from '$lib/features/chat/identity'
+import type { TerminalStatus } from '$lib/features/terminal/behaviors'
 
 export interface TerminalDescriptor {
   kind: 'terminal'
@@ -9,7 +10,7 @@ export interface TerminalDescriptor {
   label: string
   preset: string | null
   taskId: string | null
-  live: boolean
+  status: TerminalStatus
   exitCode: number | null
 }
 

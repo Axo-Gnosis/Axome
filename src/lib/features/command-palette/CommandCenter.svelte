@@ -24,7 +24,7 @@
     settlePaletteFilePick
   } from '$lib/features/command-palette/state.svelte'
   import { ensureProjectFiles } from '$lib/features/files/projectFiles.svelte'
-  import { getActiveFolderPath } from '$lib/features/workbench/state.svelte'
+  import { getVisibleProjectFolder } from '$lib/features/workbench/openItems.svelte'
   import { isTextEditorFocused } from '$lib/features/editor/renderers/monaco/text/actions.svelte'
   import { getEffectiveBindings } from '$lib/features/command-palette/shortcuts/overrides.svelte'
   import ShortcutPreview from '$lib/features/command-palette/shortcuts/ShortcutPreview.svelte'
@@ -80,8 +80,7 @@
   let appGroups = $derived(getAppCommandGroups())
   let editorGroups = $derived(getEditorCommandGroups())
   let taskGroups = $derived(getTaskPaletteGroups())
-  let activeFolderPath = $derived(getActiveFolderPath())
-  const fileFolderPath = $derived(filePick?.folderPath ?? activeFolderPath)
+  const fileFolderPath = $derived(filePick?.folderPath ?? getVisibleProjectFolder())
   let fileGroups = $derived(
     paletteMode === 'files'
       ? getFilePaletteGroups(fileFolderPath, filterQuery, filePick ? settlePaletteFilePick : undefined)

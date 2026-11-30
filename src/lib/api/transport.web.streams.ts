@@ -5,6 +5,7 @@ import type {
   HostTransport,
   LspStreamRequest,
   PtyAttachRequest,
+  PtyCursor,
   PtySinks,
   PtyStreamHandle,
   PtyStreamRequest,
@@ -12,6 +13,7 @@ import type {
   StreamHandle,
   TaskStreamRequest
 } from './transport'
+import { EMPTY_PTY_CURSOR } from './transport'
 import { FileAssembly, MAX_FILE_BYTES, type FileBytes, type FileReadRequest } from './transport.web.files'
 import { DISCONNECTED, MAX_FRAME_BYTES, normalizeWireError, OUTCOME_UNKNOWN } from './transport.web.protocol'
 
@@ -147,7 +149,7 @@ type PtyOwner = {
   disposed: boolean
   socket: LiveSocket | null
   generation: number | undefined
-  cursor: { output_offset: number; event_sequence: number }
+  cursor: PtyCursor
   pendingSize: { cols: number; rows: number } | null
   canConnect: boolean
   synced: boolean
@@ -258,15 +260,19 @@ export function createWebStreams(options: WebStreamsOptions): WebStreams {
           return
         if (tag === 1) {
           const full = new Uint8Array(body.buffer, body.byteOffset - 1, body.byteLength + 1)
-          const bytes = parsePtyRaw(full, owner.cursor.output_offset)
-          owner.sinks.onOutput(bytes)
-          owner.cursor.output_offset += bytes.length
+          const start_offset = owner.cursor.output_offset
+          if (!owner.cursor.incarnation) throw new Error('PTY output arrived before replay reset')
+          const bytes = parsePtyRaw(full, start_offset)
+          if (owner.sinks.onReplay({ kind: 'output', start_offset, bytes })) {
+            owner.cursor = { ...owner.cursor, output_offset: start_offset + bytes.length }
+          }
           return
         }
         const frame = JSON.parse(decoder.decode(body)) as {
           kind: string
           sequence?: number
           event?: PtyEvent
+          cursor?: PtyCursor
           lost_bytes?: number
           error?: unknown
         }
@@ -275,37 +281,44 @@ export function createWebStreams(options: WebStreamsOptions): WebStreams {
           const error = normalizeWireError(frame.error)
           owner.pendingReplay?.reject(error)
           owner.socket?.close()
-          owner.sinks.onEvent({
-            type: 'error',
-            run_id: owner.runId,
+          owner.sinks.onReplay({
+            kind: 'closed',
             message: error instanceof Error ? error.message : String(error.message ?? error.kind)
           })
           return
         }
-        if (frame.kind === 'gap') {
-          const lost = checkedInteger(frame.lost_bytes, 'PTY gap')
-          if (lost > Number.MAX_SAFE_INTEGER - owner.cursor.output_offset) throw new Error('PTY output cursor overflow')
-          owner.cursor.output_offset += lost
-          owner.sinks.onOutput(encoder.encode(`\r\n[${lost} bytes of terminal history were lost]\r\n`))
+        if (frame.kind === 'reset') {
+          const cursor = frame.cursor
+          if (!cursor || typeof cursor.incarnation !== 'string' || !cursor.incarnation || cursor.event_sequence !== 0) {
+            throw new Error('Invalid PTY reset cursor')
+          }
+          checkedInteger(cursor.output_offset, 'PTY reset offset')
+          const lost_bytes = checkedInteger(frame.lost_bytes, 'PTY gap')
+          if (owner.sinks.onReplay({ kind: 'reset', cursor, lost_bytes })) owner.cursor = cursor
           return
         }
         if (frame.kind !== 'event' || frame.event?.run_id !== owner.runId) throw new Error('Invalid PTY event')
         const event = frame.event
         const sequence = checkedInteger(frame.sequence, 'PTY event sequence')
         if (event.type === 'synced') {
-          owner.synced = true
+          if (!owner.sinks.onReplay({ kind: 'event', sequence, event })) return
+          const exited = event.exited === true
+          owner.synced = !exited
           owner.attempts = 0
-          void sendPtyDimensions(owner).catch(() => {})
           owner.pendingReplay?.resolve()
-          owner.sinks.onEvent(event)
-        } else if (sequence > owner.cursor.event_sequence) {
-          owner.cursor.event_sequence = sequence
-          if (event.type === 'exit') {
+          if (exited) {
             owner.terminal = true
-            owner.pendingReplay?.resolve()
+            owner.socket?.close()
+          } else {
+            void sendPtyDimensions(owner).catch(() => {})
+          }
+        } else if (sequence > owner.cursor.event_sequence) {
+          if (!owner.sinks.onReplay({ kind: 'event', sequence, event })) return
+          owner.cursor = { ...owner.cursor, event_sequence: sequence }
+          if (event.type === 'exit' && owner.synced) {
+            owner.terminal = true
             owner.socket?.close()
           }
-          owner.sinks.onEvent(event)
         }
       },
       () => {
@@ -345,11 +358,11 @@ export function createWebStreams(options: WebStreamsOptions): WebStreams {
       'preset' in params ? { type: 'shell', preset: params.preset } : { type: 'task', taskId: params.taskId }
     // Only an explicit start sends this RPC. The daemon does not take a native view ID.
     const started = options.rpc<void>(request.method, params)
-    return attachPty({ ...params, terminal }, sinks, started)
+    return attachPty({ ...params, terminal, cursor: EMPTY_PTY_CURSOR }, sinks, started)
   }
 
   function attachPty(
-    { runId, folderPath, terminal, cols, rows }: Omit<PtyAttachRequest['params'], 'viewId'>,
+    { runId, folderPath, terminal, cursor, cols, rows }: Omit<PtyAttachRequest['params'], 'viewId'>,
     sinks: PtySinks,
     started = Promise.resolve()
   ): PtyStreamHandle {
@@ -360,7 +373,7 @@ export function createWebStreams(options: WebStreamsOptions): WebStreams {
       disposed: false,
       socket: null,
       generation: undefined,
-      cursor: { output_offset: 0, event_sequence: 0 },
+      cursor,
       pendingSize: { cols, rows },
       canConnect: false,
       synced: false,
@@ -385,6 +398,7 @@ export function createWebStreams(options: WebStreamsOptions): WebStreams {
     })
     return {
       ready,
+      started,
       write(data) {
         if (
           owner.disposed ||

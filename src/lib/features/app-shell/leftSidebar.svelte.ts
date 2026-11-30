@@ -27,6 +27,7 @@ function load(): { pinned: boolean; width: number } {
 const initial = load()
 let pinned = $state(initial.pinned)
 let width = $state(initial.width)
+let revealSessions: ((folderPath: string) => void) | undefined
 
 function save(): void {
   try {
@@ -44,6 +45,18 @@ export function setLeftSidebarPinned(next: boolean): void {
   if (next === pinned) return
   pinned = next
   save()
+}
+
+export function bindProjectSessionsReveal(reveal: (folderPath: string) => void): () => void {
+  revealSessions = reveal
+  return () => {
+    if (revealSessions === reveal) revealSessions = undefined
+  }
+}
+
+export function revealProjectSessions(folderPath: string): void {
+  setLeftSidebarPinned(true)
+  revealSessions?.(folderPath)
 }
 
 export function toggleLeftSidebarPinned(): void {

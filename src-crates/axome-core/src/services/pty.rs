@@ -1,7 +1,8 @@
+use crate::errors::ApiError;
 use crate::events::EventSink;
 use crate::services::completed_runs::CompletedRun;
 use crate::services::env::EnvironmentService;
-use axome_protocol::pty::PtyEvent;
+use axome_protocol::pty::{PtyEvent, PtyReplay};
 use axome_protocol::rpc::PtyCursor;
 use parking_lot::{Condvar, Mutex};
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
@@ -271,7 +272,8 @@ impl PtyView {
 #[derive(Clone)]
 pub struct PtyViewSubscriber {
     pub view: PtyView,
-    pub subscriber: PtySubscriber,
+    pub cursor: PtyCursor,
+    pub sink: EventSink<PtyReplay>,
 }
 
 pub fn next_attachment() -> u64 {
@@ -289,23 +291,6 @@ pub fn validate_dimensions(cols: u16, rows: u16) -> Result<(), String> {
     Ok(())
 }
 
-#[derive(Clone)]
-pub struct PtySubscriber {
-    pub output: EventSink<Vec<u8>>,
-    pub events: EventSink<PtyEvent>,
-}
-
-/// An ordered PTY delivery with its wire replay cursor attached.
-///
-/// A single sink receives every variant so a caller can enqueue a gap,
-/// replay, and subsequent live traffic without inferring cursors after send.
-#[derive(Clone)]
-pub enum PtyReplay {
-    Gap { lost_bytes: u64 },
-    Output { start_offset: u64, bytes: Vec<u8> },
-    Event { sequence: u64, event: PtyEvent },
-}
-
 struct Attachment {
     // Native views use this for replacement, window release and input authorization.
     view: Option<PtyView>,
@@ -313,10 +298,10 @@ struct Attachment {
 }
 
 impl Attachment {
-    fn native(run_id: &str, subscriber: PtyViewSubscriber) -> Self {
+    fn native(subscriber: PtyViewSubscriber) -> Self {
         Self {
             view: Some(subscriber.view),
-            sink: native_replay_sink(run_id, subscriber.subscriber),
+            sink: subscriber.sink,
         }
     }
 
@@ -359,18 +344,6 @@ impl Payload {
     }
 }
 
-pub(crate) fn native_replay_sink(run_id: &str, subscriber: PtySubscriber) -> EventSink<PtyReplay> {
-    let run_id = run_id.to_owned();
-    Arc::new(move |frame| match frame {
-        PtyReplay::Gap { lost_bytes } => (subscriber.events)(PtyEvent::Error {
-            run_id: run_id.clone(),
-            message: format!("{lost_bytes} bytes of output were lost while disconnected"),
-        }),
-        PtyReplay::Output { bytes, .. } => (subscriber.output)(bytes),
-        PtyReplay::Event { event, .. } => (subscriber.events)(event),
-    })
-}
-
 struct Retained {
     start_offset: u64,
     event_sequence: u64,
@@ -382,7 +355,6 @@ struct PtyStreamState {
     retained: Vec<Retained>,
     retained_bytes: usize,
     overflow_warned: bool,
-    sync_watermark: u64,
     output_offset: u64,
     event_sequence: u64,
     exit_code: Option<Option<i32>>,
@@ -465,6 +437,7 @@ impl PtyStreamState {
 /// Delivers and retains local output and lifecycle events in one order.
 struct PtyStream {
     run_id: String,
+    incarnation: uuid::Uuid,
     state: Mutex<PtyStreamState>,
 }
 
@@ -472,12 +445,12 @@ impl PtyStream {
     fn new(run_id: String) -> Self {
         Self {
             run_id,
+            incarnation: uuid::Uuid::new_v4(),
             state: Mutex::new(PtyStreamState {
                 attachments: HashMap::new(),
                 retained: Vec::new(),
                 retained_bytes: 0,
                 overflow_warned: false,
-                sync_watermark: 0,
                 output_offset: 0,
                 event_sequence: 0,
                 exit_code: None,
@@ -499,10 +472,6 @@ impl PtyStream {
     }
 
     fn emit_payload_locked(&self, state: &mut PtyStreamState, payload: Payload) {
-        state.sync_watermark = state
-            .sync_watermark
-            .checked_add(1)
-            .expect("PTY sequence overflow");
         let (start_offset, event_sequence) = match &payload {
             Payload::Output(bytes) => {
                 let start_offset = state.output_offset;
@@ -573,7 +542,7 @@ impl PtyStream {
             sequence: state.event_sequence,
             event: PtyEvent::Synced {
                 run_id: self.run_id.clone(),
-                sequence: state.sync_watermark,
+                exited: state.exit_code.is_some(),
             },
         })
         .map_err(|_| "PTY event channel closed while syncing".to_string())
@@ -585,16 +554,25 @@ impl PtyStream {
         sink: &EventSink<PtyReplay>,
         mut cursor: PtyCursor,
     ) -> Result<(), String> {
-        if let Some(first_offset) = state.retained.iter().find_map(|entry| {
-            matches!(&entry.payload, Payload::Output(bytes) if !bytes.is_empty())
-                .then_some(entry.start_offset)
-        }) {
-            if cursor.output_offset < first_offset {
-                let lost_bytes = first_offset - cursor.output_offset;
-                sink(PtyReplay::Gap { lost_bytes })
-                    .map_err(|_| "PTY channel closed while sending gap".to_string())?;
-                cursor.output_offset = first_offset;
-            }
+        let first_offset = state
+            .retained
+            .iter()
+            .find_map(|entry| {
+                matches!(&entry.payload, Payload::Output(bytes) if !bytes.is_empty())
+                    .then_some(entry.start_offset)
+            })
+            .unwrap_or(state.output_offset);
+        let end = PtyCursor {
+            incarnation: Some(self.incarnation),
+            output_offset: state.output_offset,
+            event_sequence: state.event_sequence,
+        };
+        if let Some((reset, lost_bytes)) = cursor.resync(end, first_offset) {
+            sink(PtyReplay::Reset {
+                cursor: reset,
+                lost_bytes,
+            })?;
+            cursor = reset;
         }
         for entry in &state.retained {
             match &entry.payload {
@@ -667,6 +645,7 @@ impl PtyStream {
         CompletedRun {
             identity: None,
             run_id: self.run_id.clone(),
+            incarnation: self.incarnation,
             exit_code: state.exit_code.flatten(),
             // A run without output starts where its output cursor ended.
             output_start: output_start.unwrap_or(state.output_offset),
@@ -1058,12 +1037,15 @@ impl PtyService {
         subscriber: Option<PtyViewSubscriber>,
         on_exit: Option<Box<dyn FnOnce(&str, Option<i32>) + Send>>,
         completed: Option<CompletedRunSink>,
-    ) -> Result<Option<u64>, String> {
-        validate_dimensions(cols, rows)?;
-        let project_root = project_root
-            .canonicalize()
-            .map_err(|error| format!("Failed to resolve PTY project folder: {error}"))?;
-        let entry = self.runs.reserve(&run_id)?;
+    ) -> Result<Option<u64>, ApiError> {
+        validate_dimensions(cols, rows).map_err(ApiError::RunLaunchRejected)?;
+        let project_root = project_root.canonicalize().map_err(|error| {
+            ApiError::RunLaunchRejected(format!("Failed to resolve PTY project folder: {error}"))
+        })?;
+        let entry = self
+            .runs
+            .reserve(&run_id)
+            .map_err(ApiError::InvalidArgument)?;
         entry.state.lock().project_root = Some(project_root.clone());
         let reservation = StartupReservation {
             runs: &self.runs,
@@ -1084,16 +1066,14 @@ impl PtyService {
                 pixel_width: 0,
                 pixel_height: 0,
             })
-            .map_err(|error| format!("Failed to open PTY: {error}"))?;
+            .map_err(|error| ApiError::RunLaunchRejected(format!("Failed to open PTY: {error}")))?;
         // Resolve all fallible PTY handles before there is a child to orphan.
-        let writer = pair
-            .master
-            .take_writer()
-            .map_err(|error| format!("Failed to get PTY writer: {error}"))?;
-        let mut reader = pair
-            .master
-            .try_clone_reader()
-            .map_err(|error| format!("Failed to clone PTY reader: {error}"))?;
+        let writer = pair.master.take_writer().map_err(|error| {
+            ApiError::RunLaunchRejected(format!("Failed to get PTY writer: {error}"))
+        })?;
+        let mut reader = pair.master.try_clone_reader().map_err(|error| {
+            ApiError::RunLaunchRejected(format!("Failed to clone PTY reader: {error}"))
+        })?;
 
         let mut cmd_builder = CommandBuilder::new(cmd);
         cmd_builder.env_clear();
@@ -1118,10 +1098,9 @@ impl PtyService {
         cmd_builder.env("TERM", "xterm-256color");
         cmd_builder.env("COLORTERM", "truecolor");
 
-        let child = pair
-            .slave
-            .spawn_command(cmd_builder)
-            .map_err(|error| format!("Failed to spawn process: {error}"))?;
+        let child = pair.slave.spawn_command(cmd_builder).map_err(|error| {
+            ApiError::RunLaunchRejected(format!("Failed to spawn process: {error}"))
+        })?;
         let pid = child.process_id();
         #[cfg(unix)]
         let leader_group = pid.and_then(|pid| {
@@ -1174,17 +1153,21 @@ impl PtyService {
             if stopped.is_ok() {
                 self.pending_exits.lock().remove(&child_id);
             }
-            return Err(format!(
+            return Err(ApiError::Pty(format!(
                 "Failed to spawn PTY wait thread: {error}; cleanup: {stopped:?}"
-            ));
+            )));
         }
 
         let stream = PtyStream::new(run_id.clone());
         let token = subscriber.and_then(|subscriber| {
+            let mut state = stream.state.lock();
+            if subscriber.view.window.is_revoked() {
+                return None;
+            }
             stream
-                .state
-                .lock()
-                .register(Attachment::native(&run_id, subscriber))
+                .replay_to(&state, &subscriber.sink, subscriber.cursor)
+                .ok()?;
+            state.register(Attachment::native(subscriber))
         });
         let local = Arc::new(LocalRun {
             backend: Arc::clone(&backend),
@@ -1302,9 +1285,9 @@ impl PtyService {
             if stopped.is_ok() {
                 self.pending_exits.lock().remove(&child_id);
             }
-            return Err(format!(
+            return Err(ApiError::Pty(format!(
                 "Failed to spawn reader thread: {error}; cleanup: {stopped:?}"
-            ));
+            )));
         }
         if let Err(error) = self
             .runs
@@ -1315,7 +1298,7 @@ impl PtyService {
             if stopped.is_ok() {
                 self.pending_exits.lock().remove(&child_id);
             }
-            return Err(error);
+            return Err(ApiError::Pty(format!("{error}; cleanup: {stopped:?}")));
         }
         drop(reservation);
         local.stream.emit(PtyEvent::Started { run_id, pid });
@@ -1369,11 +1352,8 @@ impl PtyService {
         {
             return Err(format!("PTY run was retired: {run_id}"));
         }
-        stream.replay_attachment(
-            &mut state,
-            Attachment::native(run_id, subscriber),
-            PtyCursor::default(),
-        )
+        let cursor = subscriber.cursor;
+        stream.replay_attachment(&mut state, Attachment::native(subscriber), cursor)
     }
 
     pub fn detach_view(&self, run_id: &str, window: &str, token: u64) -> Result<bool, String> {
@@ -1406,7 +1386,7 @@ impl PtyService {
 
     /// Attach a cursor-aware subscriber to a retained run.
     ///
-    /// Gap, replay, Synced, and live deliveries all use one ordered sink while
+    /// Reset, replay, Synced, and live deliveries all use one ordered sink while
     /// stream state is locked. The sink may therefore update its cursor from
     /// each delivery without sampling mutable PTY state after the send.
     pub fn attach_from(
@@ -1430,6 +1410,7 @@ impl PtyService {
         Ok(entry.local(run_id)?.map(|local| {
             let state = local.stream.state.lock();
             PtyCursor {
+                incarnation: Some(local.stream.incarnation),
                 output_offset: state.output_offset,
                 event_sequence: state.event_sequence,
             }
@@ -1621,7 +1602,7 @@ impl PtyService {
 mod tests {
     use super::*;
 
-    fn spawn_sh(service: &PtyService, id: &str, script: &str) -> Result<(), String> {
+    fn spawn_sh(service: &PtyService, id: &str, script: &str) -> Result<(), ApiError> {
         service
             .spawn(
                 id.to_string(),
@@ -1957,26 +1938,27 @@ mod tests {
         }
     }
 
-    fn channels(deliveries: Arc<Mutex<Vec<Delivery>>>) -> PtySubscriber {
-        let output_deliveries = Arc::clone(&deliveries);
-        let output = Arc::new(move |bytes| {
-            output_deliveries.lock().push(Delivery::Output(bytes));
+    fn channels(deliveries: Arc<Mutex<Vec<Delivery>>>) -> EventSink<PtyReplay> {
+        Arc::new(move |frame| {
+            match frame {
+                PtyReplay::Output { bytes, .. } => deliveries.lock().push(Delivery::Output(bytes)),
+                PtyReplay::Event { event, .. } => {
+                    deliveries.lock().push(Delivery::Event(event_kind(&event)))
+                }
+                _ => {}
+            }
             Ok(())
-        });
-        let events = Arc::new(move |event: PtyEvent| {
-            deliveries.lock().push(Delivery::Event(event_kind(&event)));
-            Ok(())
-        });
-        PtySubscriber { output, events }
+        })
     }
 
-    fn view(window: PtyWindow, subscriber: PtySubscriber) -> PtyViewSubscriber {
+    fn view(window: PtyWindow, sink: EventSink<PtyReplay>) -> PtyViewSubscriber {
         PtyViewSubscriber {
             view: PtyView {
                 window,
                 id: "terminal".into(),
             },
-            subscriber,
+            cursor: PtyCursor::default(),
+            sink,
         }
     }
 
@@ -1986,14 +1968,14 @@ mod tests {
         stream
             .state
             .lock()
-            .register(Attachment::native("run", subscriber))
+            .register(Attachment::native(subscriber))
             .unwrap();
         stream
     }
 
     #[derive(Debug, PartialEq)]
     enum ReplayDelivery {
-        Gap(u64),
+        Reset(PtyCursor, u64),
         Output(u64, Vec<u8>),
         Event(u64, &'static str),
     }
@@ -2001,7 +1983,9 @@ mod tests {
     fn replay_sink(deliveries: Arc<Mutex<Vec<ReplayDelivery>>>) -> EventSink<PtyReplay> {
         Arc::new(move |delivery| {
             deliveries.lock().push(match delivery {
-                PtyReplay::Gap { lost_bytes } => ReplayDelivery::Gap(lost_bytes),
+                PtyReplay::Reset { cursor, lost_bytes } => {
+                    ReplayDelivery::Reset(cursor, lost_bytes)
+                }
                 PtyReplay::Output {
                     start_offset,
                     bytes,
@@ -2009,6 +1993,7 @@ mod tests {
                 PtyReplay::Event { sequence, event } => {
                     ReplayDelivery::Event(sequence, event_kind(&event))
                 }
+                PtyReplay::Closed { message } => panic!("unexpected PTY close: {message}"),
             });
             Ok(())
         })
@@ -2085,6 +2070,7 @@ mod tests {
         sink.attach_from(
             replay_sink(Arc::clone(&replay)),
             PtyCursor {
+                incarnation: Some(sink.incarnation),
                 output_offset: 1,
                 event_sequence: 0,
             },
@@ -2110,6 +2096,7 @@ mod tests {
         sink.attach_from(
             replay_sink(Arc::clone(&replay)),
             PtyCursor {
+                incarnation: Some(sink.incarnation),
                 output_offset: 4,
                 event_sequence: 0,
             },
@@ -2136,6 +2123,7 @@ mod tests {
         sink.attach_from(
             replay_sink(Arc::clone(&output_replay)),
             PtyCursor {
+                incarnation: Some(sink.incarnation),
                 output_offset: 1,
                 event_sequence: 1,
             },
@@ -2153,6 +2141,7 @@ mod tests {
         sink.attach_from(
             replay_sink(Arc::clone(&event_replay)),
             PtyCursor {
+                incarnation: Some(sink.incarnation),
                 output_offset: 2,
                 event_sequence: 0,
             },
@@ -2180,6 +2169,13 @@ mod tests {
         assert_eq!(
             *replay.lock(),
             vec![
+                ReplayDelivery::Reset(
+                    PtyCursor {
+                        incarnation: Some(sink.incarnation),
+                        ..PtyCursor::default()
+                    },
+                    0
+                ),
                 ReplayDelivery::Event(1, "error"),
                 ReplayDelivery::Event(1, "synced"),
             ]
@@ -2192,10 +2188,24 @@ mod tests {
         sink.emit_output(vec![7; RETAINED_OUTPUT_CAP + 4]);
 
         let replay = Arc::new(Mutex::new(Vec::new()));
-        sink.attach_from(replay_sink(Arc::clone(&replay)), PtyCursor::default())
+        let retained = PtyCursor {
+            incarnation: Some(sink.incarnation),
+            output_offset: 2,
+            event_sequence: 0,
+        };
+        sink.attach_from(replay_sink(Arc::clone(&replay)), retained)
             .unwrap();
         let deliveries = replay.lock();
-        assert_eq!(deliveries.first(), Some(&ReplayDelivery::Gap(4)));
+        assert_eq!(
+            deliveries.first(),
+            Some(&ReplayDelivery::Reset(
+                PtyCursor {
+                    output_offset: 4,
+                    ..retained
+                },
+                2
+            ))
+        );
         assert_eq!(
             deliveries.get(1),
             Some(&ReplayDelivery::Output(4, vec![7; RETAINED_OUTPUT_CAP]))
@@ -2215,6 +2225,13 @@ mod tests {
         assert_eq!(
             *replay.lock(),
             vec![
+                ReplayDelivery::Reset(
+                    PtyCursor {
+                        incarnation: Some(sink.incarnation),
+                        ..PtyCursor::default()
+                    },
+                    0
+                ),
                 ReplayDelivery::Output(0, b"tail".to_vec()),
                 ReplayDelivery::Event(1, "exit"),
                 ReplayDelivery::Event(1, "synced"),
@@ -2249,18 +2266,17 @@ mod tests {
                     "replay",
                     view(
                         PtyWindow::new("window".into()),
-                        PtySubscriber {
-                            output: Arc::new(move |bytes| {
+                        Arc::new(move |frame| {
+                            if let PtyReplay::Output { bytes, .. } = frame {
                                 assert_eq!(bytes, b"retained");
                                 entered_tx.send(()).unwrap();
                                 release_rx
                                     .lock()
                                     .recv_timeout(std::time::Duration::from_secs(5))
                                     .unwrap();
-                                Ok(())
-                            }),
-                            events: Arc::new(|_| Ok(())),
-                        },
+                            }
+                            Ok(())
+                        }),
                     ),
                     80,
                     24,
@@ -2526,7 +2542,7 @@ mod tests {
             let service = &service;
             scope.spawn(move || {
                 let result = (|| {
-                    spawn_sh(service, "other", "sleep 60")?;
+                    spawn_sh(service, "other", "sleep 60").map_err(|error| error.to_string())?;
                     let operations = (|| {
                         service.write("other", b"echo independent\n")?;
                         service.resize("other", 100, 30)
@@ -2796,24 +2812,10 @@ mod tests {
         local.stream.emit_output(b"before".to_vec());
 
         let network = Arc::new(Mutex::new(Vec::new()));
-        let network_sink = replay_sink(Arc::clone(&network));
         let token = service
             .attach_from(
                 "shared",
-                Arc::new(move |frame| {
-                    if let PtyReplay::Event {
-                        sequence,
-                        event:
-                            PtyEvent::Synced {
-                                sequence: watermark,
-                                ..
-                            },
-                    } = &frame
-                    {
-                        assert_eq!((*sequence, *watermark), (1, 2));
-                    }
-                    network_sink(frame)
-                }),
+                replay_sink(Arc::clone(&network)),
                 PtyCursor::default(),
             )
             .unwrap();
@@ -2823,10 +2825,10 @@ mod tests {
             .detach_view("shared", window.label(), token)
             .unwrap());
 
-        let broken = PtySubscriber {
-            output: Arc::new(|_| Err("closed".into())),
-            events: Arc::new(|_| Ok(())),
-        };
+        let broken = Arc::new(|frame| match frame {
+            PtyReplay::Output { .. } => Err("closed".into()),
+            _ => Ok(()),
+        });
         assert!(service
             .attach_view("shared", view(window.clone(), broken), 90, 25)
             .is_err());
@@ -2835,14 +2837,9 @@ mod tests {
             .is_ok());
 
         let replacement = Arc::new(Mutex::new(Vec::new()));
-        let new = service
-            .attach_view(
-                "shared",
-                view(window.clone(), channels(Arc::clone(&replacement))),
-                100,
-                30,
-            )
-            .unwrap();
+        let mut resumed = view(window.clone(), replay_sink(Arc::clone(&replacement)));
+        resumed.cursor = service.cursor("shared").unwrap().unwrap();
+        let new = service.attach_view("shared", resumed, 100, 30).unwrap();
         assert_ne!(old, new);
         assert!(!service.detach_view("shared", window.label(), old).unwrap());
         let net_backend = service.attachment_backend("shared", token, None).unwrap();
@@ -2867,15 +2864,20 @@ mod tests {
         assert_eq!(
             *replacement.lock(),
             [
-                Delivery::Event("started"),
-                Delivery::Output(b"before".to_vec()),
-                Delivery::Event("synced"),
-                Delivery::Output(b"live".to_vec()),
+                ReplayDelivery::Event(1, "synced"),
+                ReplayDelivery::Output(6, b"live".to_vec()),
             ]
         );
         assert_eq!(
             *network.lock(),
             [
+                ReplayDelivery::Reset(
+                    PtyCursor {
+                        incarnation: Some(local.stream.incarnation),
+                        ..PtyCursor::default()
+                    },
+                    0
+                ),
                 ReplayDelivery::Event(1, "started"),
                 ReplayDelivery::Output(0, b"before".to_vec()),
                 ReplayDelivery::Event(1, "synced"),

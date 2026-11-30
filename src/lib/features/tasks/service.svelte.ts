@@ -11,6 +11,7 @@ import { notify } from '$lib/features/notifications/state.svelte'
 import { findTask } from '$lib/features/tasks/state.svelte'
 import { terminalItemKey } from '$lib/features/terminal/identity'
 import { dismissOpenItem, stopTerminalRun } from '$lib/features/workbench/actions.svelte'
+import { getOpenItem } from '$lib/features/workbench/openItems.svelte'
 import { getActiveTextFilePath } from '$lib/features/workbench/rightPane.svelte'
 import { openTerminalView } from '$lib/features/workbench/state.svelte'
 import { launchTerminal } from '$lib/features/workbench/surfaces/terminal/manager'
@@ -60,10 +61,11 @@ async function launchTaskRun(
   folderPath: string,
   task: TaskDefinition,
   activeFilePath: string | null,
-  stoppedRunId?: string
+  replaceRunId?: string
 ): Promise<string | null> {
-  const { id: taskId, label, singleton, clearOnRerun } = task
+  const { id: taskId, label, singleton } = task
   const runId = crypto.randomUUID()
+  const replacedKey = replaceRunId === undefined ? null : terminalItemKey(folderPath, replaceRunId)
   const opened = await openTerminalView(
     {
       runId,
@@ -73,25 +75,32 @@ async function launchTaskRun(
       taskId
     },
     {
-      prepare: singleton
-        ? async (path) => {
-            const existing = getActiveTerminals().find(
-              (t) =>
-                t.kind.type === 'task' &&
-                t.kind.taskId === taskId &&
-                t.runId !== stoppedRunId &&
-                normalizeAbsolutePath(t.folderPath) === path
-            )
-            return existing ? stopTerminalRun(path, existing.runId, 'task') : true
-          }
-        : undefined,
+      prepare:
+        singleton || replaceRunId !== undefined
+          ? async (path) => {
+              if (replaceRunId !== undefined) {
+                if (replacedKey === null || !getOpenItem(replacedKey)) return false
+                if (!(await stopTerminalRun(path, replaceRunId, 'task'))) return false
+              }
+              if (singleton) {
+                const existing = getActiveTerminals().find(
+                  (t) =>
+                    t.kind.type === 'task' &&
+                    t.kind.taskId === taskId &&
+                    t.runId !== replaceRunId &&
+                    normalizeAbsolutePath(t.folderPath) === path
+                )
+                if (existing && !(await stopTerminalRun(path, existing.runId, 'task'))) return false
+              }
+              return replacedKey === null || getOpenItem(replacedKey) !== undefined
+            }
+          : undefined,
       onOpen: (path) => {
+        if (replacedKey !== null) void dismissOpenItem(replacedKey)
         rememberLastTask(path, taskId)
         // Submit inside the claimed action, without waiting for a surface or for stream replay.
-        void launchTerminal(
-          { kind: 'task', runId, folderPath: path, taskId },
-          (params, sinks) => backend.tasks.start({ ...params, taskId, activeFilePath }, sinks),
-          { clear: clearOnRerun }
+        void launchTerminal({ kind: 'task', runId, folderPath: path, taskId }, (params, sinks) =>
+          backend.tasks.start({ ...params, taskId, activeFilePath }, sinks)
         ).catch(() => {})
       }
     }
@@ -107,10 +116,7 @@ export async function restartTaskRun(folderPath: string, runId: string, taskId: 
   }
   const activeFilePath = getActiveTextFilePath(folderPath)
   if (!(await confirmIfRequired(task))) return
-  if (!(await stopTerminalRun(folderPath, runId, 'task'))) return
-  if (await launchTaskRun(folderPath, task, activeFilePath, runId)) {
-    await dismissOpenItem(terminalItemKey(folderPath, runId))
-  }
+  await launchTaskRun(folderPath, task, activeFilePath, runId)
 }
 
 /**

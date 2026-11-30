@@ -658,7 +658,33 @@ macro_rules! define_router_operation {
         }
     };
     (
+        #[route(folder_read)]
+        $variant:ident => $method:ident($folder_path:ident: $folder_path_type:ty $(,)?) -> $return_type:ty;
+    ) => {
+        define_router_operation!(@path $folder_path, false, [$folder_path],
+            $variant => $method($folder_path: $folder_path_type) -> $return_type;);
+    };
+    (
+        #[route(folder_host)]
+        $variant:ident => $method:ident(
+            $folder_path:ident: $folder_path_type:ty,
+            $($argument:ident: $argument_type:ty),+ $(,)?
+        ) -> $return_type:ty;
+    ) => {
+        define_router_operation!(@path $folder_path, false, [$($argument),+],
+            $variant => $method($folder_path: $folder_path_type, $($argument: $argument_type),+) -> $return_type;);
+    };
+    (
         #[route($route:ident)]
+        $variant:ident => $method:ident(
+            $($argument:ident: $argument_type:ty),* $(,)?
+        ) -> $return_type:ty;
+    ) => {
+        define_router_operation!(@path $route, true, [$($argument),*],
+            $variant => $method($($argument: $argument_type),*) -> $return_type;);
+    };
+    (
+        @path $route:ident, $claim:literal, [$($host_arg:ident),*],
         $variant:ident => $method:ident(
             $($argument:ident: $argument_type:ty),* $(,)?
         ) -> $return_type:ty;
@@ -668,7 +694,9 @@ macro_rules! define_router_operation {
             $($argument: $argument_type),*
         ) -> Result<$return_type, ApiError> {
             if let Target::Remote { server, path } = Target::parse(&$route)? {
-                self.inner.remember_claim(server, path, None, false);
+                if $claim {
+                    self.inner.remember_claim(server, path, None, false);
+                }
                 let $route = path.to_owned();
                 return self
                     .call_reply(server, Request::$variant { $($argument),* })
@@ -676,7 +704,7 @@ macro_rules! define_router_operation {
                     .$method()
                     .map_err(ApiError::from);
             }
-            self.local(move |host| host.$method($($argument),*)).await
+            self.local(move |host| host.$method($($host_arg),*)).await
         }
     };
 }

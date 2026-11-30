@@ -6,7 +6,7 @@ use crate::services::folders::{resolve_folder, split_remote_path};
 use axome_protocol::folder::SavedProject;
 use rusqlite::Connection;
 
-const SAVED_PROJECTS_KEY: &str = "saved_projects";
+pub(super) const SAVED_PROJECTS_KEY: &str = "saved_projects";
 
 impl Host {
     pub fn projects_list(&self) -> Result<Vec<SavedProject>, ApiError> {

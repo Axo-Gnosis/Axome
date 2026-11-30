@@ -1,8 +1,23 @@
 use crate::{app_state::AppState, router::RemoteStatus};
 use axome_core::errors::ApiError;
-use axome_protocol::settings::RemoteSettings;
+use axome_protocol::{active_work::ActiveWorkSnapshot, settings::RemoteSettings};
 
 const REMOTE_IN_USE: &str = "Cannot rename or remove this remote while a window is using it, an open is pending, or a worktree is reserved.";
+
+#[tauri::command]
+pub async fn active_work_list(
+    state: tauri::State<'_, AppState>,
+    server: Option<String>,
+) -> Result<Option<ActiveWorkSnapshot>, ApiError> {
+    state.router.active_work_list(server.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn active_work_servers(
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<String>, ApiError> {
+    state.router.active_work_servers().await
+}
 
 #[tauri::command]
 pub async fn pair_remote(

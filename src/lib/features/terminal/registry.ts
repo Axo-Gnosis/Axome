@@ -22,12 +22,6 @@ export function focus(folderPath: string, runId: string): void {
   get(folderPath, runId)?.focus()
 }
 
-export function dispose(folderPath: string, runId: string): void {
-  const key = terminalItemKey(folderPath, runId)
-  terminals.get(key)?.dispose()
-  terminals.delete(key)
-}
-
 export function release(folderPath: string, runId: string): void {
   const key = terminalItemKey(folderPath, runId)
   terminals.get(key)?.release()

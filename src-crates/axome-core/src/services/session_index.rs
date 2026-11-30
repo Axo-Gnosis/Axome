@@ -10,7 +10,11 @@ use axome_protocol::session::{IndexedSession, LastMessage, MessageRole, SessionI
 use chrono::{SecondsFormat, Utc};
 use parking_lot::Mutex;
 use rusqlite::{params, Connection, OptionalExtension, Row};
-use tokio::{runtime::Handle, sync::Semaphore, task::AbortHandle};
+use tokio::{
+    runtime::Handle,
+    sync::{RwLock, Semaphore},
+    task::AbortHandle,
+};
 
 use crate::{
     errors::ApiError,
@@ -18,6 +22,7 @@ use crate::{
     services::{
         axo::{history::HistoryRow, AxoService},
         db::DatabaseService,
+        folders::resolve_folder,
     },
 };
 
@@ -168,6 +173,7 @@ pub(crate) struct SessionIndexService {
     db: Arc<DatabaseService>,
     events: EventSink<HostEvent>,
     axo: Arc<AxoService>,
+    admission: Arc<RwLock<()>>,
     runtime: OnceLock<Handle>,
     permits: Semaphore,
     jobs: Mutex<Jobs>,
@@ -178,11 +184,13 @@ impl SessionIndexService {
         db: Arc<DatabaseService>,
         events: EventSink<HostEvent>,
         axo: Arc<AxoService>,
+        admission: Arc<RwLock<()>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             db,
             events,
             axo,
+            admission,
             runtime: OnceLock::new(),
             permits: Semaphore::new(2),
             jobs: Mutex::new(Jobs::default()),
@@ -245,9 +253,17 @@ impl SessionIndexService {
             let Ok(permit) = self.permits.acquire().await else {
                 return;
             };
+            // The refresh RPC can finish before this pass starts. Keep admission
+            // with the blocking scan even if the waiting task is cancelled.
+            let admission = Arc::clone(&self.admission).read_owned().await;
             let this = Arc::clone(&self);
             let target = folder.clone();
-            match tokio::task::spawn_blocking(move || this.pass(&target)).await {
+            match tokio::task::spawn_blocking(move || {
+                let _admission = admission;
+                this.pass(&target)
+            })
+            .await
+            {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
                     tracing::warn!(folder = %folder.display(), %error, "session index refresh failed")
@@ -279,7 +295,11 @@ impl SessionIndexService {
         if self.jobs.lock().closed {
             return Ok(());
         }
-        let listing = self.axo.list_history(folder);
+        let listing = match resolve_folder(&folder.to_string_lossy()) {
+            Ok(current) if current == folder => self.axo.list_history(folder),
+            Ok(_) => Err(format!("Folder changed: {}", folder.display())),
+            Err(error) => Err(error.to_string()),
+        };
         self.save_pass(folder, listing)
     }
 
@@ -431,7 +451,8 @@ mod tests {
             Arc::clone(&events),
             NotesService::new(Arc::clone(&events)),
         );
-        let service = SessionIndexService::new(db, events, axo);
+        let admission = Arc::new(RwLock::new(()));
+        let service = SessionIndexService::new(db, events, axo, Arc::clone(&admission));
 
         // Hold the worker at entry so both requests overlap deterministically.
         let permits = service.permits.acquire_many(2).await.unwrap();
@@ -458,6 +479,24 @@ mod tests {
         let failed = service.folder_snapshot(&folder).unwrap();
         assert_eq!(failed.last_refreshed_at, completed.last_refreshed_at);
         assert_eq!(failed.error.as_deref(), Some("journal is unreadable"));
+
+        // Model removal winning admission after the RPC scheduled its scan.
+        let removal = admission.write().await;
+        assert!(service.refresh_folder(&folder).unwrap().refreshing);
+        std::fs::remove_dir(&folder).unwrap();
+        drop(removal);
+        let event = tokio::time::timeout(std::time::Duration::from_secs(10), receive.recv())
+            .await
+            .unwrap();
+        assert_eq!(event.as_deref(), folder.to_str());
+        let failed = service.folder_snapshot(&folder).unwrap();
+        assert!(!failed.refreshing);
+        assert_eq!(failed.last_refreshed_at, completed.last_refreshed_at);
+        assert!(failed
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("Folder not found"));
 
         service.shutdown();
         service

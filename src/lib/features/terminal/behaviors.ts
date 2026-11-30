@@ -5,7 +5,10 @@ type RunAddress = { runId: string; folderPath: string }
 export type TerminalSessionInit = RunAddress &
   ({ kind: 'shell'; preset: string | null } | { kind: 'task'; taskId: string })
 
-export type TerminalViewPatch = { label: string } | { live: false; exitCode: number | null }
+export type TerminalStatus = 'running' | 'exited' | 'failed' | 'unknown'
+
+export type TerminalViewPatch =
+  { label: string } | { status: Exclude<TerminalStatus, 'exited'> } | { status: 'exited'; exitCode: number | null }
 
 export type TerminalViewBindings = {
   update(patch: TerminalViewPatch): void
@@ -40,11 +43,12 @@ export function behaviorFor(init: TerminalSessionInit, update: TerminalViewBindi
     onTitle: task ? null : (title) => update({ label: title }),
     stop: (runId) => stopTerminalOnHost(init.folderPath, runId, init.kind),
     onEvent(event) {
-      if (event.type === 'started') {
+      if (event.type === 'started' || (event.type === 'synced' && !event.exited)) {
         running = true
-      } else if (event.type === 'exit' || event.type === 'error') {
+        update({ status: 'running' })
+      } else if (event.type === 'exit') {
         running = false
-        update({ live: false, exitCode: event.type === 'exit' ? (event.code ?? null) : null })
+        update({ status: 'exited', exitCode: event.code ?? null })
       }
     }
   }

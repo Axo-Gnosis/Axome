@@ -222,34 +222,35 @@ export async function archiveSession(folderPath: string, sessionId: string, arch
   }
 }
 
-/** Close an item from the sidebar OPEN list, stopping live host work first. */
+/** Close an item from the sidebar OPEN list, releasing any retained terminal on its host. */
 export async function closeOpenItem(item: OpenItem): Promise<boolean> {
   const current = getOpenItem(item.key)
   if (!current) return false
   if (current.kind === 'chat') {
     const { folderPath, sessionId } = current
     if (current.isChild !== true && sessionId && !(await closeChatIfLive(folderPath, sessionId))) return false
-  } else if (current.live && !(await stopTerminalRun(current.folderPath, current.runId, current.terminalKind))) {
+  } else if (!(await stopTerminalRun(current.folderPath, current.runId, current.terminalKind))) {
     return false
   }
   await dismissOpenItem(current.key)
   return true
 }
 
-/** Explicitly stop a running shell or task PTY on the backend. */
+/** Explicitly release a shell or task, including completed output, on its owning host. */
 export async function stopTerminalRun(
   folderPath: string,
   runId: string,
   terminalKind: 'shell' | 'task'
 ): Promise<boolean> {
   try {
-    await stopTerminalProcess(folderPath, runId, terminalKind)
+    if (await stopTerminalProcess(folderPath, runId, terminalKind)) {
+      updateTerminalItem(folderPath, runId, { status: 'exited', exitCode: null })
+    }
+    return true
   } catch (error) {
     notify.error(terminalKind === 'task' ? 'Stop task failed' : 'Stop terminal failed', getErrorMessage(error))
     return false
   }
-  updateTerminalItem(folderPath, runId, { live: false, exitCode: null })
-  return true
 }
 
 /** Gather consent and release blockers before the RPC; only dismiss the checked snapshot on success. */

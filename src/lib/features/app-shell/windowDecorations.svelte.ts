@@ -7,12 +7,12 @@ function loadSystemDecorations(): boolean {
     const raw = globalThis.localStorage?.getItem(STORAGE_KEY)
     if (raw) {
       const stored = JSON.parse(raw) as { useSystemDecorations?: unknown } | null
-      return stored?.useSystemDecorations === true
+      return typeof stored?.useSystemDecorations === 'boolean' ? stored.useSystemDecorations : true
     }
   } catch {
     // Ignore unavailable or corrupt storage.
   }
-  return false
+  return true
 }
 
 let systemDecorations = $state(loadSystemDecorations())
@@ -36,9 +36,11 @@ export function setSystemDecorations(on: boolean): void {
 }
 
 export function initWindowDecorations(): () => void {
-  if (systemDecorations) applyDecorations(true)
+  if (!platform.native) return () => {}
+  systemDecorations = loadSystemDecorations()
+  applyDecorations(systemDecorations)
   const onStorage = (event: StorageEvent) => {
-    if (event.key !== STORAGE_KEY) return
+    if (event.key !== STORAGE_KEY && event.key !== null) return
     systemDecorations = loadSystemDecorations()
     applyDecorations(systemDecorations)
   }

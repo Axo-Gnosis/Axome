@@ -9,7 +9,7 @@ export interface PtyEvent {
   pid?: number | null
   code?: number | null
   message?: string
-  sequence?: number
+  exited?: boolean
 }
 
 export interface FilePathChangedPayload {
@@ -80,7 +80,6 @@ export interface ActiveTerminalItem {
 export interface ActiveWorkSnapshot {
   chats: ActiveChatItem[]
   terminals: ActiveTerminalItem[]
-  unreachable: string[]
 }
 
 export interface IndexedSession {
@@ -1655,7 +1654,6 @@ export interface TaskDefinition {
   icon?: string
   group?: string
   singleton?: boolean
-  clearOnRerun?: boolean
   confirm?: boolean
   runOn?: 'worktreeCreated'
 }

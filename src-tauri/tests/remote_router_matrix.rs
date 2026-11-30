@@ -5,14 +5,14 @@ use crate::common;
 use axome_core::{
     errors::ApiError,
     events::{EventSink, HostEvent},
-    services::pty::{PtySubscriber, PtyView, PtyViewSubscriber, PtyWindow},
+    services::pty::{PtyView, PtyViewSubscriber, PtyWindow},
     Host,
 };
 use axome_lib::host_events::DesktopEvent;
 use axome_lib::router::{Target, WorkspaceRouter};
 use axome_protocol::folder::{PathRootKind, SavedProject};
 use axome_protocol::rpc::{Open, Reply, Request, Response, WireError};
-use axome_protocol::{lsp::LspEvent, pty::PtyKind, settings::TypographySettings};
+use axome_protocol::{chat::ChatEvent, lsp::LspEvent, pty::PtyKind, settings::TypographySettings};
 use axome_remote::{
     tls::server_config,
     wire::{read_frame, write_frame},
@@ -24,6 +24,10 @@ use std::{
 };
 use tempfile::TempDir;
 use tokio::sync::mpsc;
+
+#[path = "../../src-crates/axome-server/tests/support/chat_worktree.rs"]
+mod chat_worktree;
+use chat_worktree::{add_linked_worktree, seed_chat, SESSION_ID};
 
 /// Names nothing that exists. A routed operation therefore fails on the daemon
 /// instead of mutating a real workspace, and a fall-through to the desktop's
@@ -199,6 +203,10 @@ matrix_test!(
     passive_discovery_does_not_claim_remote_worktrees
 );
 matrix_test!(
+    matrix_remote_chat_close_after_worktree_removal,
+    remote_chat_close_after_worktree_removal
+);
+matrix_test!(
     matrix_remote_spawn_arms_and_workspace_uris,
     remote_spawn_arms_and_workspace_uris
 );
@@ -299,6 +307,119 @@ async fn passive_discovery_does_not_claim_remote_worktrees(
     Ok(())
 }
 
+async fn remote_chat_close_after_worktree_removal(fixture: &Fixture) -> anyhow::Result<()> {
+    use axome_protocol::git::{GitWorktreeOp, GitWorktreeResult};
+
+    async fn attach(
+        router: &WorkspaceRouter,
+        id: &str,
+        folder_path: &str,
+    ) -> anyhow::Result<mpsc::UnboundedReceiver<ChatEvent>> {
+        let (send, mut events) = mpsc::unbounded_channel();
+        router
+            .chat_attach(
+                id.into(),
+                folder_path.into(),
+                SESSION_ID.into(),
+                Arc::new(move |event| send.send(event).map_err(|error| error.to_string())),
+                "workbench".into(),
+            )
+            .await?;
+        let attached = bounded("attached chat snapshot", events.recv()).await;
+        assert!(
+            matches!(&attached, Some(ChatEvent::Snapshot { state }) if !state.read_only && state.session_id == SESSION_ID),
+            "expected live chat snapshot, got {attached:?}"
+        );
+        Ok(events)
+    }
+
+    async fn listed(router: &WorkspaceRouter, server: Option<&str>) -> anyhow::Result<bool> {
+        Ok(router
+            .active_work_list(server)
+            .await?
+            .expect("connected host")
+            .chats
+            .iter()
+            .any(|row| row.session_id == SESSION_ID))
+    }
+
+    async fn close(
+        router: &WorkspaceRouter,
+        folder: String,
+        events: &mut mpsc::UnboundedReceiver<ChatEvent>,
+    ) -> anyhow::Result<()> {
+        router.chat_close(folder, SESSION_ID.into()).await?;
+        bounded("explicit close reached the attached chat", async {
+            while let Some(event) = events.recv().await {
+                if let ChatEvent::Closed { message, missing } = event {
+                    assert!(!missing);
+                    assert_eq!(message, "Session closed");
+                    return Ok(());
+                }
+            }
+            anyhow::bail!("chat stream ended without host close event")
+        })
+        .await
+    }
+
+    let workspace = fixture.workspace("chat-close")?;
+    let root = fixture.root.path();
+    let linked = root.join("chat-close-linked");
+    add_linked_worktree(&workspace.path, &linked)?;
+    let desktop_dirs = axome_core::HostDirs::under(root);
+    seed_chat(
+        &desktop_dirs.config,
+        &desktop_dirs.data.join("chat-close"),
+        &workspace.path,
+    )?;
+    seed_chat(
+        &root.join("server-config"),
+        &root.join("server-data"),
+        &linked,
+    )?;
+    let folder = fs::canonicalize(&linked)?.to_str().unwrap().to_owned();
+    let local = fs::canonicalize(&workspace.path)?
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let remote = Target::remote_uri("loop", &folder);
+    let router = &workspace.router;
+    let mut remote_chat = attach(router, "remote-chat-view", &remote).await?;
+    let mut local_chat = attach(router, "local-chat-view", &local).await?;
+
+    // Release the owning desktop connection's claim without detaching the chat.
+    // A second paired client then removes the worktree through the daemon.
+    router.release_folder_strict(remote.clone()).await?;
+    let remover = fixture.client().await?;
+    let request = Request::GitWorktree {
+        path: local.clone(),
+        op: GitWorktreeOp::Remove {
+            worktree_path: folder,
+            force: false,
+        },
+    };
+    assert!(matches!(
+        remover.call_as(&request, Reply::git_worktree).await?,
+        GitWorktreeResult::Removed
+    ));
+    assert!(!linked.exists());
+    assert!(
+        listed(router, Some("loop")).await?,
+        "removing the worktree stopped the chat"
+    );
+
+    close(router, remote, &mut remote_chat).await?;
+    assert!(
+        !listed(router, Some("loop")).await?,
+        "the daemon still lists the closed chat"
+    );
+    assert!(
+        listed(router, None).await?,
+        "remote close affected the desktop's same-ID chat"
+    );
+    close(router, local, &mut local_chat).await
+}
+
 async fn projects_and_active_work_list(fixture: &Fixture) -> anyhow::Result<()> {
     let unconnected = UdpSocket::bind("127.0.0.1:0")?;
     unconnected.set_nonblocking(true)?;
@@ -328,22 +449,27 @@ async fn projects_and_active_work_list(fixture: &Fixture) -> anyhow::Result<()> 
     let after_remove = router.project_remove(remote_project.clone()).await?;
     assert!(!after_remove.iter().any(|p| p.path == remote_project));
 
+    assert_eq!(router.active_work_servers().await?, ["loop", "unconnected"]);
     // `loop` starts out unconnected, then answers successfully with no work.
-    let snapshot = bounded("unconnected active_work_list", router.active_work_list()).await?;
-    assert_eq!(snapshot.unreachable, ["loop", "unconnected"]);
+    assert!(
+        bounded("unconnected loop", router.active_work_list(Some("loop")))
+            .await?
+            .is_none()
+    );
     bounded("connect loop", router.file_read(remote, "hello.txt".into())).await?;
-    let snapshot = bounded("empty active_work_list", router.active_work_list()).await?;
+    let snapshot = bounded(
+        "empty active_work_list",
+        router.active_work_list(Some("loop")),
+    )
+    .await?
+    .expect("connected peer replies with an empty snapshot");
     assert!(snapshot.chats.is_empty() && snapshot.terminals.is_empty());
-    assert_eq!(snapshot.unreachable, ["unconnected"]);
     let direct = fixture
         .client()
         .await?
         .call_as(&Request::ActiveWorkList {}, Reply::active_work_list)
         .await?;
-    assert!(
-        direct.unreachable.is_empty(),
-        "daemon only observes its own work"
-    );
+    assert!(direct.chats.is_empty() && direct.terminals.is_empty());
 
     // Pairing caches a live connection without subscribing to events. The
     // peer stays connected while returning an error and then a wrong variant.
@@ -398,25 +524,34 @@ async fn projects_and_active_work_list(fixture: &Fixture) -> anyhow::Result<()> 
     assert!(workspace.host.pty.run_state("remote-shell").is_some());
     assert_eq!(workspace.host.pty.live_run_ids(), ["local-shell"]);
     for query in ["failed reply", "invalid reply"] {
-        let snapshot = bounded(query, router.active_work_list()).await?;
-        assert_eq!(snapshot.unreachable, ["failing", "unconnected"]);
+        assert!(bounded(query, router.active_work_list(Some("failing")))
+            .await
+            .is_err());
+    }
+    for (server, run_id, folder) in [
+        (None, "local-shell", &local_str),
+        (Some("loop"), "remote-shell", &remote_project),
+    ] {
+        let snapshot = bounded("healthy active_work_list", router.active_work_list(server))
+            .await?
+            .expect("connected authority replies");
         let rows: Vec<_> = snapshot
             .terminals
             .iter()
             .map(|row| (row.run_id.as_str(), row.folder_path.as_str()))
             .collect();
-        assert_eq!(
-            rows,
-            [
-                ("local-shell", local_str.as_str()),
-                ("remote-shell", remote_project.as_str())
-            ]
-        );
+        assert_eq!(rows, [(run_id, folder.as_str())]);
     }
     assert!(router.close_remote_for_test("failing").await);
     bounded("failing peer shutdown", failing_peer).await??;
-    let snapshot = bounded("closed client active_work_list", router.active_work_list()).await?;
-    assert_eq!(snapshot.unreachable, ["failing", "unconnected"]);
+    for server in ["failing", "unconnected"] {
+        assert!(bounded(
+            "unreachable authority",
+            router.active_work_list(Some(server))
+        )
+        .await?
+        .is_none());
+    }
     assert_eq!(
         unconnected.recv(&mut [0]).unwrap_err().kind(),
         ErrorKind::WouldBlock,
@@ -436,10 +571,8 @@ fn terminal_view() -> PtyViewSubscriber {
             window: PtyWindow::new("matrix-window".into()),
             id: "terminal".into(),
         },
-        subscriber: PtySubscriber {
-            output: Arc::new(|_| Ok(())),
-            events: Arc::new(|_| Ok(())),
-        },
+        cursor: Default::default(),
+        sink: Arc::new(|_| Ok(())),
     }
 }
 

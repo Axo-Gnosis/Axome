@@ -21,10 +21,37 @@ pub const MAX_STREAMS_PER_CONNECTION: u32 = 256;
 /// Cursor for independently replaying terminal bytes and lifecycle events.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PtyCursor {
+    /// Identifies one process's transcript, even when a client reuses its run ID.
+    pub incarnation: Option<uuid::Uuid>,
     /// Total output bytes already consumed.
     pub output_offset: u64,
     /// Highest lifecycle event sequence already consumed.
     pub event_sequence: u64,
+}
+
+impl PtyCursor {
+    /// Reset to the retained window if the renderer cannot continue from its cursor.
+    pub fn resync(self, end: Self, output_start: u64) -> Option<(Self, u64)> {
+        let same_history = self.incarnation == end.incarnation
+            && self.output_offset <= end.output_offset
+            && self.event_sequence <= end.event_sequence;
+        if same_history && self.output_offset >= output_start {
+            return None;
+        }
+        let lost_bytes = if same_history {
+            output_start - self.output_offset
+        } else {
+            output_start
+        };
+        Some((
+            Self {
+                output_offset: output_start,
+                event_sequence: 0,
+                ..end
+            },
+            lost_bytes,
+        ))
+    }
 }
 
 /// Whether a run can still be attached, and its exit state when known.
@@ -54,6 +81,8 @@ fn deserialize_exit<'de, D: serde::Deserializer<'de>>(
 ///
 /// Route keys name how the desktop router picks a host for the call:
 /// - `project_path`, `path`, `folder_path`: that argument is a workspace path.
+/// - `folder_read`: `folder_path` selects the host; its filesystem read is admitted without a claim.
+/// - `folder_host`: `folder_path` only selects the host and is not passed to the host operation.
 /// - `opt_folder_path`: an optional `folder_path`; `None` is local.
 /// - `server`: no path at all; the caller passes the server explicitly.
 /// - `run`: keyed by a registered run id.
@@ -538,11 +567,11 @@ macro_rules! axome_rpc_ops {
             TasksList => tasks_list(
                 folder_path: String,
             ) -> Vec<$crate::task::TaskDefinition>;
-            #[route(folder_path)]
+            #[route(folder_read)]
             SessionIndexGet => session_index_get(
                 folder_path: String,
             ) -> $crate::session::SessionIndexSnapshot;
-            #[route(folder_path)]
+            #[route(folder_read)]
             SessionIndexRefresh => session_index_refresh(
                 folder_path: String,
             ) -> $crate::session::SessionIndexSnapshot;
@@ -573,7 +602,7 @@ macro_rules! axome_rpc_ops {
             ChatSendNow => chat_send_now(folder_path: String, session_id: String) -> ();
             #[route(folder_path)]
             ChatAbort => chat_abort(folder_path: String, session_id: String) -> ();
-            #[route(folder_path)]
+            #[route(folder_host)]
             ChatClose => chat_close(folder_path: String, session_id: String) -> ();
             #[route(folder_path)]
             ChatResume => chat_resume(folder_path: String, session_id: String) -> ();
@@ -820,7 +849,8 @@ pub enum PtyDown {
         sequence: u64,
         event: crate::pty::PtyEvent,
     },
-    Gap {
+    Reset {
+        cursor: PtyCursor,
         lost_bytes: u64,
     },
     /// Terminal frame: the daemon cannot serve this run, so the desktop must
@@ -880,6 +910,10 @@ pub enum WireError {
         message: String,
     },
     Pty {
+        message: String,
+    },
+    /// The host verified the run was not spawned.
+    RunLaunchRejected {
         message: String,
     },
     Io {

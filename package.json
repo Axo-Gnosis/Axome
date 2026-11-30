@@ -9,7 +9,7 @@
     "build:web": "AXOME_TARGET=web vite build",
     "preview": "vite preview",
     "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
-    "check:layering": "sh scripts/check-layering.sh",
+    "check:layering": "fish scripts/check-layering.fish",
     "tauri": "tauri",
     "app:dev": "tauri dev --config src-tauri/tauri.dev.conf.json",
     "app:build": "tauri build",

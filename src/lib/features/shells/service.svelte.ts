@@ -5,9 +5,11 @@ import { openTerminalView } from '$lib/features/workbench/state.svelte'
 import { launchTerminal } from '$lib/features/workbench/surfaces/terminal/manager'
 import { getErrorMessage } from '$lib/utils/client-error'
 
-function launchShell(folderPath: string, runId: string, preset: string | null) {
-  return launchTerminal({ kind: 'shell', runId, folderPath, preset }, (params, sinks) =>
-    backend.shells.start({ ...params, preset }, sinks)
+function launchShell(folderPath: string, runId: string, preset: string | null, replace = false) {
+  return launchTerminal(
+    { kind: 'shell', runId, folderPath, preset },
+    (params, sinks) => backend.shells.start({ ...params, preset }, sinks),
+    { replace }
   )
 }
 
@@ -42,5 +44,5 @@ export async function startDefaultShell(folderPath: string): Promise<string | nu
 }
 
 export function restartShell(folderPath: string, runId: string, preset: string | null): Promise<void> {
-  return launchShell(folderPath, runId, preset)
+  return launchShell(folderPath, runId, preset, true)
 }

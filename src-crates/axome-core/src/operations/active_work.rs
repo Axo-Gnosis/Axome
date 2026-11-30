@@ -7,10 +7,6 @@ impl Host {
         let chats = self.axo.active_chats();
         let run_ids = self.pty.live_run_ids();
         let terminals = self.runs.describe_active(&run_ids);
-        Ok(ActiveWorkSnapshot {
-            chats,
-            terminals,
-            unreachable: Vec::new(),
-        })
+        Ok(ActiveWorkSnapshot { chats, terminals })
     }
 }

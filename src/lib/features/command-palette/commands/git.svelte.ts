@@ -9,7 +9,7 @@ import { describeOperation } from '$lib/features/git/operation'
 import { getGitSummary } from '$lib/features/git/state.svelte'
 import { confirmDiscardAll } from '$lib/features/git/treeActions'
 import { notify } from '$lib/features/notifications/state.svelte'
-import { getActiveFolderPath } from '$lib/features/workbench/state.svelte'
+import { getVisibleProjectFolder } from '$lib/features/workbench/openItems.svelte'
 import { openWorkingTreeDiff } from '$lib/features/workbench/surfaces/diff/service.svelte'
 import type { GitSummary, GitWorktree } from '$lib/types/backend'
 import { getErrorMessage } from '$lib/utils/client-error'
@@ -41,28 +41,31 @@ import {
 } from '@hugeicons/core-free-icons'
 
 function activeRepo(): { folderPath: string; summary: GitSummary } | null {
-  const folderPath = getActiveFolderPath()
+  const folderPath = getVisibleProjectFolder()
   const summary = folderPath !== null ? getGitSummary(folderPath) : null
   return folderPath !== null && summary?.is_repo ? { folderPath, summary } : null
 }
 
 function gitCommand(
-  definition: Omit<AppCommandDefinition, 'group' | 'visible' | 'run'> & {
+  definition: Omit<AppCommandDefinition, 'group' | 'visible' | 'canRun' | 'run'> & {
     when?: (summary: GitSummary) => boolean
     run: (folderPath: string, summary: GitSummary) => unknown
   }
 ): AppCommandDefinition {
   const { when, run, ...command } = definition
+  const target = () => {
+    const repo = activeRepo()
+    return repo && (when?.(repo.summary) ?? true) ? repo : null
+  }
+  const available = () => target() !== null
   return {
     ...command,
     group: 'Git',
-    visible: () => {
-      const repo = activeRepo()
-      return repo !== null && (when?.(repo.summary) ?? true)
-    },
+    visible: available,
+    canRun: available,
     run: () => {
-      const repo = activeRepo()
-      if (repo && (when?.(repo.summary) ?? true)) return Promise.resolve(run(repo.folderPath, repo.summary))
+      const repo = target()
+      if (repo) return Promise.resolve(run(repo.folderPath, repo.summary))
     }
   }
 }

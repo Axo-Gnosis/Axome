@@ -31,7 +31,7 @@ Primitives that exist today under `src/lib/components/ui/`:
 | `blur-fade/` | `BlurFade.svelte` | CSS stage entrance: fixed 6px blur and upward Y motion; `duration=0.4`, `offset=8`, `delay=0`. Headers retain `duration=0.5`, `offset=10`; no direction/blur props. |
 | `button/` | `Button.svelte`, `IconButton.svelte` | Size variants use `text-[0.82rem]`, `text-[0.72rem]`, `text-[0.68rem]`. **Migrate.** Missing focus-ring. IconButton needs `shape` variant for flat chrome. |
 | `button-group/` | `ButtonGroup.svelte` | Horizontal-only `ButtonGroup`; forwards native attributes and preserves `role="group"`. |
-| `tab-strip/` | `TabStrip.svelte`, `TabButton.svelte` | Right-pane tab list with arrow-key focus and hover-to-close tabs. |
+| `tab-strip/` | `TabStrip.svelte`, `TabButton.svelte` | Right-pane tab list with arrow-key focus. Each `TabButton` has a leading snippet, selected state and optional keyboard-accessible close control. Both the tab and close control use the focus ring. |
 | `command/` | command components, palette dialog/search/footer | Named scale. `PaletteDialog` imports Bits UI directly inside `ui/`; features use the palette wrapper. |
 | `context-menu/` | content, item, separator | Shared `menu-recipe.ts` owns content, item tone/disabled states and separator classes. |
 | `dialog/` | content, description, footer, header, overlay, title | Public root and styled parts only; content forwards dismissal policies and `aria-busy`. |
@@ -72,7 +72,6 @@ No behavioral change. Just swap every `text-[…]` literal in `ui/*` for the mat
 | `badge/Badge.svelte` | `text-[0.68rem]` → `text-xs` |
 | `button/Button.svelte` | `default: text-[0.82rem] → text-base`, `sm: text-[0.72rem] → text-sm`, `xs: text-[0.68rem] → text-xs` |
 | `button/IconButton.svelte` | tooltip shortcut kbd `text-[0.68rem]` → `text-xs` |
-| `tab-strip/TabButton.svelte` | pane variant `text-[0.75rem]` → `text-sm` |
 | `command/` (all) | `text-[0.8rem]` → `text-base` (13.1px is closer to the intended ~13px reading size than `text-md`'s 13.6px) |
 | `context-menu/ContextMenuContent.svelte` | `text-[0.8rem]` → `text-base` |
 | `dropdown-menu/DropdownMenuContent.svelte` | `text-[0.8rem]` → `text-base` |
@@ -121,7 +120,6 @@ Currently, most buttons have no visible focus state. The Input primitive does bo
 | `dropdown-menu/DropdownMenuItem.svelte` | Replace `focus:bg-surface` alone with `focus:bg-surface focus-visible:shadow-focus-ring`. |
 | `context-menu/ContextMenuItem.svelte` | Same. |
 | `menubar/menubar-trigger.svelte` | Same. |
-| `tab-strip/TabButton.svelte` | Already has `focus-visible:outline-*`. Swap to `focus-visible:shadow-focus-ring`. |
 
 Input / Textarea stay on border-swap — that's the spec (§8.1).
 

@@ -4,12 +4,15 @@ use anyhow::Context;
 use axome_core::{
     errors::ApiError,
     events::{EventSink, HostEvent},
-    services::pty::{PtySubscriber, PtyView, PtyViewSubscriber, PtyWindow},
+    services::pty::{PtyView, PtyViewSubscriber, PtyWindow},
     Host,
 };
 use axome_lib::host_events::DesktopEvent;
 use axome_lib::router::{Target, WorkspaceRouter};
-use axome_protocol::pty::{PtyEvent, PtyKind};
+use axome_protocol::{
+    pty::{PtyEvent, PtyKind, PtyReplay},
+    rpc::PtyCursor,
+};
 use axome_remote::Identity;
 use axome_server::{serve, ServeOptions};
 use serde_json::json;
@@ -23,23 +26,17 @@ enum PtyDelivery {
     Event(PtyEvent),
 }
 
-fn pty_sinks() -> (
-    EventSink<Vec<u8>>,
-    EventSink<PtyEvent>,
-    mpsc::UnboundedReceiver<PtyDelivery>,
-) {
+fn pty_sinks() -> (EventSink<PtyReplay>, mpsc::UnboundedReceiver<PtyDelivery>) {
     let (send, receive) = mpsc::unbounded_channel();
-    let output_send = send.clone();
-    let output = Arc::new(move |bytes| {
-        output_send
-            .send(PtyDelivery::Output(bytes))
-            .map_err(|error| error.to_string())
+    let sink = Arc::new(move |frame| {
+        let delivery = match frame {
+            PtyReplay::Output { bytes, .. } => PtyDelivery::Output(bytes),
+            PtyReplay::Event { event, .. } => PtyDelivery::Event(event),
+            _ => return Ok(()),
+        };
+        send.send(delivery).map_err(|error| error.to_string())
     });
-    let events = Arc::new(move |event| {
-        send.send(PtyDelivery::Event(event))
-            .map_err(|error| error.to_string())
-    });
-    (output, events, receive)
+    (sink, receive)
 }
 
 async fn terminal_view(
@@ -49,13 +46,14 @@ async fn terminal_view(
     window: &str,
     launch: bool,
 ) -> (Result<u64, ApiError>, mpsc::UnboundedReceiver<PtyDelivery>) {
-    let (output, events, receive) = pty_sinks();
+    let (sink, receive) = pty_sinks();
     let subscriber = PtyViewSubscriber {
         view: PtyView {
             window: PtyWindow::new(window.into()),
             id: "terminal".into(),
         },
-        subscriber: PtySubscriber { output, events },
+        cursor: PtyCursor::default(),
+        sink,
     };
     let result = if launch {
         router
@@ -375,8 +373,9 @@ async fn desktop_remote_router_loopback_inner() -> anyhow::Result<()> {
         .await?;
     assert!(
         router
-            .active_work_list()
+            .active_work_list(Some("loop"))
             .await?
+            .expect("loop remains connected")
             .terminals
             .iter()
             .any(|term| term.run_id == "window-close-run"),
@@ -844,8 +843,9 @@ async fn desktop_remote_router_loopback_inner() -> anyhow::Result<()> {
     assert!(router.server_for_run("last-owner-run").is_none());
     assert!(
         router
-            .active_work_list()
+            .active_work_list(Some("loop"))
             .await?
+            .expect("loop remains connected")
             .terminals
             .iter()
             .any(|term| term.run_id == "last-owner-run"),

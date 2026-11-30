@@ -4,6 +4,8 @@ use crate::support;
 
 use anyhow::{bail, Context, Result};
 use axome_protocol::{
+    chat::ChatEvent,
+    git::{GitWorktreeOp, GitWorktreeResult},
     lsp::LspEvent,
     pty::{PtyEvent, PtyKind},
     rpc::{
@@ -32,6 +34,10 @@ use tokio_tungstenite::{
     tungstenite::{client::IntoClientRequest, Message},
     MaybeTlsStream, WebSocketStream,
 };
+
+#[path = "support/chat_worktree.rs"]
+mod chat_worktree;
+use chat_worktree::{add_linked_worktree, seed_chat, SESSION_ID};
 
 const WAIT: Duration = Duration::from_secs(8);
 const STATE_KEY: &str = "test:opaque";
@@ -680,6 +686,7 @@ async fn events_and_correlation(f: &Fixture) -> Result<()> {
 }
 
 enum PtyFrame {
+    Reset,
     Output(Vec<u8>),
     Event(PtyEvent),
 }
@@ -696,11 +703,22 @@ async fn pty_frame(ws: &mut Socket, cursor: &mut PtyCursor) -> Result<PtyFrame> 
             Ok(PtyFrame::Output(bytes[8..].to_vec()))
         }
         Tagged::Json(PtyDown::Event { sequence, event }) => {
-            cursor.event_sequence = cursor.event_sequence.max(sequence);
+            if !matches!(event, PtyEvent::Synced { .. }) {
+                cursor.event_sequence = cursor.event_sequence.max(sequence);
+            }
             Ok(PtyFrame::Event(event))
         }
-        Tagged::Json(PtyDown::Gap { lost_bytes }) => {
-            bail!("unexpected PTY history gap of {lost_bytes} bytes")
+        Tagged::Json(PtyDown::Reset {
+            cursor: next,
+            lost_bytes,
+        }) => {
+            anyhow::ensure!(
+                lost_bytes == 0,
+                "unexpected PTY history gap of {lost_bytes} bytes"
+            );
+            assert!(next.incarnation.is_some());
+            *cursor = next;
+            Ok(PtyFrame::Reset)
         }
         Tagged::Json(PtyDown::Closed { error }) => bail!("PTY attachment rejected: {error:?}"),
     }
@@ -713,7 +731,7 @@ async fn pty_synced(ws: &mut Socket, cursor: &mut PtyCursor) -> Result<Vec<u8>> 
             match pty_frame(ws, cursor).await? {
                 PtyFrame::Output(bytes) => replay.extend(bytes),
                 PtyFrame::Event(PtyEvent::Synced { .. }) => return Ok(replay),
-                PtyFrame::Event(_) => {}
+                PtyFrame::Event(_) | PtyFrame::Reset => {}
             }
         }
     })
@@ -1230,6 +1248,148 @@ async fn multi_client_pty_and_chat_fanout(f: &Fixture) -> Result<()> {
     client_a.close(None).await?;
     client_b.close(None).await?;
     Ok(())
+}
+
+#[test]
+fn browser_closes_attached_chat_after_worktree_removal() -> Result<()> {
+    if !support::test_support::isolated(
+        "web_transport::browser_closes_attached_chat_after_worktree_removal",
+    ) {
+        return Ok(());
+    }
+    let home = PathBuf::from(std::env::var_os("HOME").context("isolated HOME missing")?);
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let host = Fixture::start(&home.join("owning-host")).await?;
+            let other = Fixture::start(&home.join("other-host")).await?;
+            let result = browser_chat_worktree_scenario(&host, &other).await;
+            host.handle.shutdown().await;
+            other.handle.shutdown().await;
+            result
+        })
+}
+
+async fn browser_chat_worktree_scenario(host: &Fixture, other: &Fixture) -> Result<()> {
+    async fn attach(f: &Fixture, connection: &str, folder_path: &str) -> Result<Socket> {
+        let mut chat = f
+            .stream(
+                connection,
+                Open::Chat {
+                    attach_id: "chat-view".into(),
+                    folder_path: folder_path.into(),
+                    session_id: SESSION_ID.into(),
+                },
+            )
+            .await?;
+        let attached = next_tagged::<ChatDown>(&mut chat).await?;
+        assert!(
+            matches!(&attached, Tagged::Json(ChatDown::Event { event })
+                if matches!(&**event, ChatEvent::Snapshot { state } if !state.read_only && state.session_id == SESSION_ID)),
+            "expected live chat snapshot, got {attached:?}"
+        );
+        Ok(chat)
+    }
+
+    async fn listed(ws: &mut Socket, id: u64) -> Result<bool> {
+        Ok(success(ws, id, Request::ActiveWorkList {})
+            .await?
+            .active_work_list()
+            .checked()?
+            .chats
+            .iter()
+            .any(|row| row.session_id == SESSION_ID))
+    }
+
+    async fn close(ws: &mut Socket, chat: &mut Socket, id: u64, folder_path: String) -> Result<()> {
+        success(
+            ws,
+            id,
+            Request::ChatClose {
+                folder_path,
+                session_id: SESSION_ID.into(),
+            },
+        )
+        .await?
+        .chat_close()
+        .checked()?;
+        timeout(WAIT, async {
+            loop {
+                match next_tagged::<ChatDown>(chat).await? {
+                    Tagged::Json(ChatDown::Event { event }) => {
+                        if let ChatEvent::Closed { message, missing } = *event {
+                            assert!(!missing);
+                            assert_eq!(message, "Session closed");
+                            return Ok(());
+                        }
+                    }
+                    other => bail!("expected host chat close event, got {other:?}"),
+                }
+            }
+        })
+        .await
+        .context("attached chat did not receive explicit close")?
+    }
+
+    let linked = host.home.join("linked");
+    add_linked_worktree(&host.repo, &linked)?;
+    for (f, folder) in [(host, linked.as_path()), (other, other.repo.as_path())] {
+        seed_chat(
+            &f.home.join("server-config"),
+            &f.home.join("server-data"),
+            folder,
+        )?;
+    }
+    let folder = fs::canonicalize(&linked)?.to_str().unwrap().to_owned();
+    let (mut control, connection) = host.control().await?;
+    let (mut remover, _) = host.control().await?;
+    let (mut other_control, other_connection) = other.control().await?;
+    let mut chat = attach(host, &connection, &folder).await?;
+    let mut other_chat = attach(other, &other_connection, &other.folder()).await?;
+
+    // The worktree flow releases folder ownership but doesn't close chat streams.
+    success(
+        &mut control,
+        1,
+        Request::FolderRelease {
+            folder_path: folder.clone(),
+        },
+    )
+    .await?
+    .folder_release()
+    .checked()?;
+    let removed = success(
+        &mut remover,
+        1,
+        Request::GitWorktree {
+            path: host.folder(),
+            op: GitWorktreeOp::Remove {
+                worktree_path: folder.clone(),
+                force: false,
+            },
+        },
+    )
+    .await?
+    .git_worktree()
+    .checked()?;
+    assert!(matches!(removed, GitWorktreeResult::Removed));
+    assert!(!linked.exists());
+    assert!(
+        listed(&mut control, 2).await?,
+        "removing the worktree stopped the chat"
+    );
+
+    close(&mut control, &mut chat, 3, folder).await?;
+    assert!(
+        !listed(&mut control, 4).await?,
+        "the owning host still lists the closed chat"
+    );
+    assert!(
+        listed(&mut other_control, 1).await?,
+        "close affected another host's same-ID chat"
+    );
+    close(&mut other_control, &mut other_chat, 2, other.folder()).await
 }
 
 async fn run(home: &Path) -> Result<()> {

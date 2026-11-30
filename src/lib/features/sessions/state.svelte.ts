@@ -1,13 +1,9 @@
 // Axo journal history cached on the folder's owning host.
-//
-// Activation reads the cache, then asks the host to refresh it; the host
-// announces completed refreshes through one shared `sessions-changed`
-// subscription, which only ever re-reads the cache.
 
 import { untrack } from 'svelte'
+import { SvelteMap } from 'svelte/reactivity'
 import { backend } from '$lib/api/backend'
 import type { Unsubscribe } from '$lib/api/transport'
-import { createFolderKeyedStore } from '$lib/state/folderKeyedStore.svelte'
 import type { SessionIndexSnapshot } from '$lib/types/backend'
 import { getErrorMessage } from '$lib/utils/client-error'
 import { normalizeAbsolutePath } from '$lib/utils/paths'
@@ -18,104 +14,132 @@ interface SessionIndexEntry {
   error: string | null
 }
 
+type Load = 'cache' | 'refresh' | 'changed'
+
 interface FolderObservation {
   refs: number
-  request?: symbol
-  reread?: { trailing: boolean }
+  revision: number
+  pending: Set<Load>
+  mutating: number
 }
 
-const EMPTY: SessionIndexEntry = { snapshot: null, loading: false, error: null }
-const store = createFolderKeyedStore<SessionIndexEntry>()
+const MAX_INDEX_LOADS = 4
+const EMPTY: SessionIndexEntry = { snapshot: null, loading: true, error: null }
+const entries = new SvelteMap<string, SessionIndexEntry>()
 const observations = new Map<string, FolderObservation>()
+const queued = new Set<string>()
+const inFlight = new Set<string>()
 let subscription: Promise<Unsubscribe> | null = null
 
 export function getSessionIndex(folderPath: string): SessionIndexEntry {
-  return store.get(normalizeAbsolutePath(folderPath)) ?? EMPTY
+  return entries.get(normalizeAbsolutePath(folderPath)) ?? EMPTY
 }
 
-/** Latest request wins, and replies from an evicted observation can never restore it. */
-function beginRequest(folderPath: string, observation: FolderObservation): () => boolean {
-  const request = Symbol()
-  observation.request = request
-  return () => observations.get(folderPath) === observation && observation.request === request
+function beginRequest(folder: string, observation: FolderObservation): () => boolean {
+  const revision = ++observation.revision
+  return () => observations.get(folder) === observation && observation.revision === revision
 }
 
-async function load(folderPath: string, observation: FolderObservation, refresh: boolean): Promise<void> {
-  const current = beginRequest(folderPath, observation)
-  // Event-driven re-reads of a cached snapshot stay silent: flagging them would flicker
-  // the history on every store write while an agent runs. Callers may run inside an
-  // effect; reading the store there would re-trigger it.
-  untrack(() => {
-    const entry = store.get(folderPath) ?? EMPTY
-    if (refresh || !entry.snapshot) store.set(folderPath, { ...entry, loading: true })
-  })
-  try {
-    const snapshot = await (refresh ? backend.sessionIndex.refresh(folderPath) : backend.sessionIndex.get(folderPath))
-    if (current()) store.set(folderPath, { snapshot, loading: false, error: snapshot.error })
-  } catch (error) {
-    if (current()) store.patch(folderPath, { loading: false, error: getErrorMessage(error) })
-  }
-}
-
-/** One refresh can announce many changes: keep one re-read in flight plus one trailing read. */
-function reread(folderPath: string, observation: FolderObservation): void {
-  if (observation.reread) {
-    observation.reread.trailing = true
-    return
-  }
-  const pending = { trailing: false }
-  observation.reread = pending
-  void load(folderPath, observation, false).finally(() => {
-    observation.reread = undefined
-    if (pending.trailing && observations.get(folderPath) === observation) reread(folderPath, observation)
-  })
+function setError(folder: string, error: unknown): void {
+  entries.set(folder, { ...(entries.get(folder) ?? EMPTY), loading: false, error: getErrorMessage(error) })
 }
 
 function listen(): Promise<Unsubscribe> {
   if (subscription) return subscription
-  const listening = backend.sessionIndex.onChanged(({ folderPath }) => {
-    if (subscription !== listening) return
-    const key = normalizeAbsolutePath(folderPath)
-    const observation = observations.get(key)
-    if (observation) reread(key, observation)
-  })
+  const listening = Promise.resolve().then(() =>
+    backend.sessionIndex.onChanged(({ folderPath }) => {
+      if (subscription !== listening) return
+      const folder = normalizeAbsolutePath(folderPath)
+      const observation = observations.get(folder)
+      if (observation) enqueue(folder, observation, 'changed')
+    })
+  )
   subscription = listening
+  void listening.catch(() => {
+    if (subscription === listening) subscription = null
+  })
   return listening
 }
 
-function initialize(folderPath: string, observation: FolderObservation): void {
-  // Read the cache immediately, but subscribe before starting a refresh that can finish quickly.
-  const listening = listen()
-  void Promise.all([load(folderPath, observation, false), listening]).then(
+async function load(folder: string, observation: FolderObservation, kind: Load): Promise<void> {
+  const current = beginRequest(folder, observation)
+  try {
+    const snapshot = await (kind === 'refresh'
+      ? backend.sessionIndex.refresh(folder)
+      : backend.sessionIndex.get(folder))
+    if (current()) {
+      entries.set(folder, {
+        snapshot,
+        error: snapshot.error,
+        loading: kind === 'cache' && snapshot.lastRefreshedAt === null && snapshot.error === null
+      })
+    }
+  } catch (error) {
+    if (current()) setError(folder, error)
+  } finally {
+    if (kind === 'cache' && observations.get(folder) === observation) refresh(folder, observation)
+  }
+}
+
+function drainLoads(): void {
+  for (const folder of queued) {
+    if (inFlight.size >= MAX_INDEX_LOADS) return
+    const observation = observations.get(folder)
+    if (!observation || inFlight.has(folder) || observation.mutating > 0) continue
+    const pending = observation.pending
+    const kind = pending.has('cache') ? 'cache' : pending.has('refresh') ? 'refresh' : 'changed'
+    pending.delete(kind)
+    queued.delete(folder)
+    inFlight.add(folder)
+    void load(folder, observation, kind).finally(() => {
+      inFlight.delete(folder)
+      if (observations.get(folder) === observation && pending.size > 0) queued.add(folder)
+      drainLoads()
+    })
+  }
+}
+
+function enqueue(folder: string, observation: FolderObservation, kind: Load): void {
+  observation.pending.add(kind)
+  queued.add(folder)
+  drainLoads()
+}
+
+function refresh(folder: string, observation: FolderObservation): void {
+  // Subscribe before a refresh that can finish quickly; changes only re-read the cache.
+  const revision = observation.revision
+  void listen().then(
     () => {
-      if (observations.get(folderPath) === observation) void load(folderPath, observation, true)
+      if (observations.get(folder) === observation) enqueue(folder, observation, 'refresh')
     },
     (error) => {
-      if (observations.get(folderPath) === observation) store.patch(folderPath, { error: getErrorMessage(error) })
+      if (observations.get(folder) === observation && observation.revision === revision) setError(folder, error)
     }
   )
 }
 
-/** Keep a local session index current while observed, without taking a host folder claim. */
+/** Observe history without claiming project focus. The last release drops queued work and fences replies. */
 export function activateSessionsFolder(path: string): () => void {
-  const folderPath = normalizeAbsolutePath(path)
-  const observation = observations.get(folderPath)
+  const folder = normalizeAbsolutePath(path)
+  const observation = observations.get(folder)
   if (observation) {
     observation.refs++
   } else {
-    const first = { refs: 1 }
-    observations.set(folderPath, first)
-    initialize(folderPath, first)
+    const first: FolderObservation = { refs: 1, revision: 0, pending: new Set(), mutating: 0 }
+    observations.set(folder, first)
+    void listen()
+    enqueue(folder, first, 'cache')
   }
 
   let released = false
   return () => {
     if (released) return
     released = true
-    const current = observations.get(folderPath)
+    const current = observations.get(folder)
     if (!current || --current.refs > 0) return
-    observations.delete(folderPath)
-    store.delete(folderPath)
+    observations.delete(folder)
+    queued.delete(folder)
+    entries.delete(folder)
     if (observations.size > 0 || !subscription) return
     const listening = subscription
     subscription = null
@@ -125,30 +149,37 @@ export function activateSessionsFolder(path: string): () => void {
 
 /** Refresh every observed folder `affects` selects (settings, Nix and environment changes). */
 export function refreshLoadedSessionIndexes(affects: (folderPath: string) => boolean): void {
-  for (const [folderPath, observation] of observations) {
-    if (affects(folderPath)) void load(folderPath, observation, true)
+  for (const [folder, observation] of observations) {
+    if (affects(folder)) refresh(folder, observation)
   }
 }
 
 /** Archive or unarchive an indexed session and apply the updated snapshot immediately. */
 export async function setSessionArchived(path: string, sessionId: string, archived: boolean): Promise<void> {
-  const folderPath = normalizeAbsolutePath(path)
-  const observation = observations.get(folderPath)
-  const current = observation && beginRequest(folderPath, observation)
+  const folder = normalizeAbsolutePath(path)
+  const observation = observations.get(folder)
+  const current = observation && beginRequest(folder, observation)
+  if (observation) observation.mutating++
   try {
-    const snapshot = await backend.sessionIndex.setArchived(folderPath, sessionId, archived)
-    if (current?.()) store.set(folderPath, { snapshot, loading: false, error: snapshot.error })
-  } catch (error) {
-    if (current?.()) store.patch(folderPath, { loading: false })
-    throw error
+    const snapshot = await backend.sessionIndex.setArchived(folder, sessionId, archived)
+    if (current?.()) entries.set(folder, { snapshot, loading: false, error: snapshot.error })
+  } finally {
+    if (observation) {
+      observation.mutating--
+      // A cache read fenced by a concurrent mutation must eventually see the committed archive state.
+      if (observations.get(folder) === observation) enqueue(folder, observation, 'changed')
+    }
   }
 }
 
 /** Drop invalid history and fence pending reads without releasing the local observers. */
 export function invalidateSessionIndexes(affects: (folderPath: string) => boolean): void {
-  for (const [folderPath, { refs }] of observations) {
-    if (!affects(folderPath)) continue
-    observations.set(folderPath, { refs })
-    store.delete(folderPath)
-  }
+  untrack(() => {
+    for (const [folder, observation] of observations) {
+      if (!affects(folder)) continue
+      observations.set(folder, { refs: observation.refs, revision: 0, pending: new Set(), mutating: 0 })
+      queued.delete(folder)
+      entries.set(folder, { snapshot: null, loading: false, error: null })
+    }
+  })
 }

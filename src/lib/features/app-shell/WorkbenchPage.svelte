@@ -69,9 +69,9 @@
         await restoreWorkbench()
         if (disposed) return
 
+        // Restore hydrates retained items before discovery can add or revise them.
+        // Host liveness does not gate local workspace or external-open readiness.
         activeWork = initActiveWorkState(reconcile)
-        await activeWork.ready
-        if (disposed) return
 
         if (native) {
           await native.window.ready()

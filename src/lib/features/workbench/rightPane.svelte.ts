@@ -141,18 +141,30 @@ export async function restoreRightPanes(): Promise<void> {
     return
   }
   await queueFileClaims(async () => {
-    for (const [key, pane] of Object.entries(saved)) {
+    // Restore needs no ordering between native admissions, but every successful
+    // claim still belongs to exactly one tab, even when two paths alias a file.
+    const restored = await Promise.all(
+      Object.entries(saved).map(async ([key, pane]) => {
+        const outcomes = await Promise.allSettled(
+          pane.tabs.map(async (tab): Promise<RightTab> => {
+            if (tab.kind !== 'text' || tab.filePath == null || tab.gitRef) return tab
+            const claimPath = await acquireFileClaim(fileClaimPath(tab.folderPath, tab.filePath))
+            return { ...tab, claimPath }
+          })
+        )
+        return { key, pane, outcomes }
+      })
+    )
+    for (const { key, pane, outcomes } of restored) {
       const tabs: RightTab[] = []
-      for (const tab of pane.tabs) {
-        if (tab.kind !== 'text' || tab.filePath == null || tab.gitRef) {
-          tabs.push(tab)
-          continue
-        }
-        try {
-          const claimPath = await acquireFileClaim(fileClaimPath(tab.folderPath, tab.filePath))
-          tabs.push({ ...tab, claimPath })
-        } catch (error) {
-          notify.error('Could not restore file', `${tab.fileName}: ${getErrorMessage(error)}`)
+      for (const [index, outcome] of outcomes.entries()) {
+        if (outcome.status === 'fulfilled') {
+          tabs.push(outcome.value)
+        } else {
+          const tab = pane.tabs[index]
+          if (tab.kind === 'text') {
+            notify.error('Could not restore file', `${tab.fileName}: ${getErrorMessage(outcome.reason)}`)
+          }
         }
       }
       saved[key] = {

@@ -6,7 +6,6 @@
       "label": "Tauri Dev",
       "command": "bun app:dev",
       "singleton": true,
-      "clearOnRerun": false,
       "icon": "play",
       "group": "serve"
     },
@@ -15,7 +14,6 @@
       "label": "Tauri Dev + Daemon",
       "command": "fish .axome/scripts/dev-remote.fish",
       "singleton": true,
-      "clearOnRerun": false,
       "icon": "play",
       "group": "serve"
     },
@@ -24,7 +22,6 @@
       "label": "Web + Daemon",
       "command": "fish .axome/scripts/dev-remote.fish --web-only",
       "singleton": true,
-      "clearOnRerun": false,
       "icon": "globe",
       "group": "serve"
     },

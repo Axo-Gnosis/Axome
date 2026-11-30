@@ -188,7 +188,26 @@ test('restores right-pane order and selects the last eligible tab with fresh IDs
     { kind: 'stash', stashIndex: 1, message: 'stash' },
     { kind: 'range', base: 'base', baseLabel: 'Base', target: null, targetLabel: 'Working Tree' },
     { kind: 'compare', left: { kind: 'file', path: 'left' }, right: { kind: 'file', path: 'right' } },
-    { kind: 'turn', sessionId: 'session', turnId: 'turn', label: 'Turn', files: [], revealNonce: 31 },
+    {
+      kind: 'turn',
+      sessionId: 'session',
+      turnId: 'turn',
+      label: 'Turn',
+      files: [
+        {
+          path: 'file.txt',
+          created: true,
+          beforeSha: null,
+          afterSha: 'new',
+          binary: false,
+          omitted: false,
+          additions: 2,
+          deletions: null,
+          unfinished: false
+        }
+      ],
+      revealNonce: 31
+    },
     { kind: 'compare', left: { kind: 'clipboard', content: 'not saved' }, right: { kind: 'file', path: 'right' } }
   ]
   const file: RightTab = {
@@ -246,6 +265,47 @@ test('restores right-pane order and selects the last eligible tab with fresh IDs
       ...sources.slice(0, -1).map((source) => ('revealNonce' in source ? { ...source, revealNonce: 0 } : source))
     ]
   )
+})
+
+test('skips invalid stored diffs without losing neighboring tabs', () => {
+  useClient('window', null)
+  const folderPath = '/repo'
+  const diff = (source: unknown) => ({ kind: 'diff', folderPath, source, initialFile: null, temporary: false })
+  const file = (path: string) => ({ kind: 'file', path })
+  const compare = { kind: 'compare', left: file('left.txt'), right: file('right.txt') }
+  localStorage.setItem(
+    'axome:workbench:desktop:v1:window:rightPanes',
+    JSON.stringify({
+      [folderPath]: {
+        splitOpen: true,
+        tabs: [
+          diff({ kind: 'unknown' }),
+          diff({ kind: 'working', staged: false }),
+          diff({ kind: 'working', staged: 'false' }),
+          diff({ kind: 'commit', commitHash: 'hash', message: 'Missing short hash' }),
+          diff({ kind: 'stash', stashIndex: -1, message: 'Invalid index' }),
+          { kind: 'text', folderPath, filePath: 'file.txt', temporary: false },
+          diff({ kind: 'range', base: 'base', baseLabel: 'Base', target: [], targetLabel: 'Head' }),
+          diff({ kind: 'compare', left: file('left.txt') }),
+          diff({ ...compare, left: { kind: 'clipboard', content: 'Never persisted' } }),
+          diff(compare),
+          diff({ kind: 'turn', sessionId: 'session', turnId: 'turn', label: 'Turn', files: [{ path: 'file.txt' }] }),
+          diff(null)
+        ]
+      },
+      '/other': { workMode: true, tabs: [] }
+    })
+  )
+
+  const panes = loadRightPanes()
+  const pane = panes[folderPath]
+  assert.deepEqual(
+    pane.tabs.map((tab) => (tab.kind === 'text' ? tab.filePath : tab.source)),
+    [{ kind: 'working', staged: false, scopePath: null, revealNonce: 0 }, 'file.txt', compare]
+  )
+  assert.equal(pane.activeTabId, pane.tabs.at(-1)?.id)
+  assert.equal(pane.splitOpen, true)
+  assert.equal(panes['/other'].workMode, true)
 })
 
 test('reads the previous shape from scoped storage only', () => {

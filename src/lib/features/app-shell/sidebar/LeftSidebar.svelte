@@ -4,10 +4,11 @@
 -->
 
 <script lang="ts">
-  import { onDestroy } from 'svelte'
+  import { onDestroy, onMount } from 'svelte'
   import { Button, IconButton } from '$lib/components/ui/button'
   import { ResizeDivider } from '$lib/components/ui/resize-divider'
   import {
+    bindProjectSessionsReveal,
     getLeftSidebarWidth,
     isLeftSidebarPinned,
     setLeftSidebarWidth,
@@ -116,6 +117,7 @@
     hoverOpen = false
   })
 
+  onMount(() => bindProjectSessionsReveal((folder) => void navigator?.revealProject(folder)))
   onDestroy(cancelHoverClose)
 </script>
 

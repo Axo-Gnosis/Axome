@@ -2,7 +2,10 @@
 use crate::support;
 
 use anyhow::{Context, Result};
-use axome_core::{Host, HostOptions};
+use axome_core::{
+    services::{app_state_kv::AppStateKvService, db::DatabaseService},
+    Host, HostOptions,
+};
 use axome_protocol::{
     folder::{PathRootKind, SavedProject},
     rpc::{HostEventWire, Open, Reply, Request, WireError},
@@ -218,19 +221,32 @@ async fn kv_and_projects(daemon: &mut Daemon) -> Result<()> {
     assert_eq!(added[0].path, path_string(&local.canonicalize()?));
     assert_eq!(added[0].added_at, added[0].last_opened_at);
     let path = added[0].path.clone();
-    let mut backdated = added.clone();
-    backdated[0].added_at -= 1_000;
-    backdated[0].last_opened_at -= 1_000;
-    let put_catalog = |value_json| Request::AppStatePut {
-        key: "saved_projects".into(),
-        value_json,
-    };
-    client
-        .call_as(
-            &put_catalog(serde_json::to_string(&backdated)?),
-            Reply::app_state_put,
-        )
+    let original_state = client
+        .call_as(&get_catalog_state, Reply::app_state_get)
         .await?;
+    for request in [
+        Request::AppStatePut {
+            key: "saved_projects".into(),
+            value_json: "[]".into(),
+        },
+        Request::AppStateDelete {
+            key: "saved_projects".into(),
+        },
+    ] {
+        assert_wire_error(client.call(&request).await, "invalid_argument");
+        assert_eq!(
+            client
+                .call_as(&Request::ProjectsList {}, Reply::projects_list)
+                .await?,
+            added,
+        );
+        assert_eq!(
+            client
+                .call_as(&get_catalog_state, Reply::app_state_get)
+                .await?,
+            original_state
+        );
+    }
     assert_eq!(
         client
             .call_as(
@@ -238,7 +254,7 @@ async fn kv_and_projects(daemon: &mut Daemon) -> Result<()> {
                 Reply::project_add
             )
             .await?,
-        backdated
+        added
     );
     let touched = client
         .call_as(
@@ -247,8 +263,8 @@ async fn kv_and_projects(daemon: &mut Daemon) -> Result<()> {
         )
         .await?;
     assert_eq!(touched.len(), 1);
-    assert_eq!(touched[0].added_at, backdated[0].added_at);
-    assert!(touched[0].last_opened_at > backdated[0].last_opened_at);
+    assert_eq!(touched[0].added_at, added[0].added_at);
+    assert!(touched[0].last_opened_at >= added[0].last_opened_at);
     assert_wire_error(
         client
             .call(&Request::ProjectTouch {
@@ -283,32 +299,6 @@ async fn kv_and_projects(daemon: &mut Daemon) -> Result<()> {
         "Recent display limits must not truncate storage"
     );
 
-    let malformed = "not json [";
-    client
-        .call_as(&put_catalog(malformed.into()), Reply::app_state_put)
-        .await?;
-    for request in [
-        Request::ProjectsList {},
-        Request::ProjectAdd { path: path.clone() },
-        Request::ProjectTouch { path: path.clone() },
-        Request::ProjectRemove { path: path.clone() },
-    ] {
-        assert_wire_error(client.call(&request).await, "database");
-    }
-    assert_eq!(
-        client
-            .call_as(&get_catalog_state, Reply::app_state_get)
-            .await?
-            .as_deref(),
-        Some(malformed)
-    );
-    client
-        .call_as(
-            &put_catalog(serde_json::to_string(&listed)?),
-            Reply::app_state_put,
-        )
-        .await?;
-
     let second = daemon.paired_client().await?;
     let (_first_send, mut first_events) = client.open_stream(Open::Events).await?;
     let (_second_send, mut second_events) = second.open_stream(Open::Events).await?;
@@ -333,6 +323,27 @@ async fn kv_and_projects(daemon: &mut Daemon) -> Result<()> {
     assert_eq!(removed, listed);
     assert_projects_event(&mut first_events, &removed).await?;
     assert_projects_event(&mut second_events, &removed).await?;
+
+    // Bypass the public API to simulate corrupt storage in the scratch database.
+    let db = DatabaseService::new(daemon.data.path().join("server.db"))?;
+    let malformed = "not json [";
+    AppStateKvService::put(db.write().conn(), "saved_projects", malformed)
+        .map_err(anyhow::Error::msg)?;
+    for request in [
+        Request::ProjectsList {},
+        Request::ProjectAdd { path: path.clone() },
+        Request::ProjectTouch { path: path.clone() },
+        Request::ProjectRemove { path },
+    ] {
+        assert_wire_error(client.call(&request).await, "database");
+    }
+    assert_eq!(
+        client
+            .call_as(&get_catalog_state, Reply::app_state_get)
+            .await?
+            .as_deref(),
+        Some(malformed)
+    );
     second.close();
     client.close();
     Ok(())

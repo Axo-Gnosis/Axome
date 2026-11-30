@@ -34,7 +34,7 @@ This is the live planning document for adopting axo in Axome; the pinned revisio
 | [T14](#t14-chat-ux-pass) | Setup footer, non-stopping dismiss, skill chip, Session panel, tab dot | n/a | 10 | Implemented at axo `c1b060a`; deferred items listed |
 | [T15](#t15-composer-text-view) | Editable chips, file-type icons, Monaco text view for the composer | n/a | 11 | Implemented ([P44](design.md#decisions)); deferred items listed |
 
-[P49](design.md#decisions) records the current chat-first layout, host and client lifetimes, and per-client restore rules.
+[P49 and P50](design.md#decisions) record the chat-first layout, host and client lifetimes, per-client restore rules, and the distinction between browsing a project's history and claiming its folder.
 
 ```mermaid
 flowchart LR

@@ -1,11 +1,9 @@
 use crate::stream::{Frame, StreamReader, StreamWriter};
 use axome_core::{
-    events::EventSink,
-    services::{completed_runs::CompletedRun, pty::PtyReplay},
-    Host, PtyStreamAttachment,
+    events::EventSink, services::completed_runs::CompletedRun, Host, PtyStreamAttachment,
 };
 use axome_protocol::{
-    pty::PtyKind,
+    pty::{PtyKind, PtyReplay},
     rpc::{PtyCursor, PtyDown, PtyUp, WireError},
 };
 use parking_lot::Mutex;
@@ -369,7 +367,7 @@ async fn write_loop(
 fn frame_bytes(frame: &PtyReplay) -> usize {
     match frame {
         PtyReplay::Output { bytes, .. } => bytes.len(),
-        PtyReplay::Gap { .. } | PtyReplay::Event { .. } => 0,
+        _ => 0,
     }
 }
 
@@ -380,37 +378,9 @@ async fn replay_completed(
     completed: CompletedRun,
     mut cursor: PtyCursor,
 ) -> Result<(), String> {
-    if cursor.output_offset < completed.output_start {
-        let lost_bytes = completed.output_start - cursor.output_offset;
-        write_delivery(send, PtyReplay::Gap { lost_bytes }, &mut cursor).await?;
+    for frame in completed.replay(cursor) {
+        write_delivery(send, frame, &mut cursor).await?;
     }
-    let skip = usize::try_from(cursor.output_offset.saturating_sub(completed.output_start))
-        .unwrap_or(usize::MAX)
-        .min(completed.output.len());
-    if skip < completed.output.len() {
-        write_delivery(
-            send,
-            PtyReplay::Output {
-                start_offset: completed.output_start + skip as u64,
-                bytes: completed.output[skip..].to_vec(),
-            },
-            &mut cursor,
-        )
-        .await?;
-    }
-    for (sequence, event) in completed.events {
-        if sequence > cursor.event_sequence {
-            write_delivery(send, PtyReplay::Event { sequence, event }, &mut cursor).await?;
-        }
-    }
-    send.write_json(&PtyDown::Event {
-        sequence: cursor.event_sequence,
-        event: axome_protocol::pty::PtyEvent::Synced {
-            run_id: completed.run_id,
-            sequence: cursor.event_sequence,
-        },
-    })
-    .await?;
     send.finish()
         .await
         .map_err(|error| format!("finish PTY stream: {error}"))
@@ -422,12 +392,16 @@ async fn write_delivery(
     cursor: &mut PtyCursor,
 ) -> Result<(), String> {
     match frame {
-        PtyReplay::Gap { lost_bytes } => {
-            send.write_json(&PtyDown::Gap { lost_bytes }).await?;
-            cursor.output_offset = cursor
-                .output_offset
-                .checked_add(lost_bytes)
-                .ok_or_else(|| "PTY output cursor overflow".to_owned())?;
+        PtyReplay::Reset {
+            cursor: reset,
+            lost_bytes,
+        } => {
+            send.write_json(&PtyDown::Reset {
+                cursor: reset,
+                lost_bytes,
+            })
+            .await?;
+            *cursor = reset;
         }
         PtyReplay::Output {
             start_offset,
@@ -447,9 +421,13 @@ async fn write_delivery(
             cursor.output_offset = end_offset;
         }
         PtyReplay::Event { sequence, event } => {
+            let retained = !matches!(event, axome_protocol::pty::PtyEvent::Synced { .. });
             send.write_json(&PtyDown::Event { sequence, event }).await?;
-            cursor.event_sequence = sequence;
+            if retained {
+                cursor.event_sequence = sequence;
+            }
         }
+        PtyReplay::Closed { message } => return Err(message),
     }
     Ok(())
 }

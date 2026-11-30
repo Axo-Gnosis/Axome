@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount, tick, untrack } from 'svelte'
+  import { getHostConnection } from '$lib/api/hostConnection.svelte'
   import { Button, IconButton } from '$lib/components/ui/button'
   import * as ContextMenu from '$lib/components/ui/context-menu'
   import { DisclosureChevron } from '$lib/components/ui/disclosure-chevron'
@@ -8,16 +9,15 @@
   import { SidebarNote, SidebarRow } from '$lib/components/ui/sidebar-row'
   import * as Tooltip from '$lib/components/ui/tooltip'
   import SidebarDivision from '$lib/components/layout/SidebarDivision.svelte'
-  import { getActiveWork } from '$lib/features/active-work/state.svelte'
+  import { getActiveChat } from '$lib/features/active-work/state.svelte'
+  import { getRemoteStatus, watchRemoteStatuses } from '$lib/features/remotes/status.svelte'
   import { openBrowser } from '$lib/features/browser/state.svelte'
-  import { chatHostKey } from '$lib/features/chat/identity'
   import { getSavedProjects, projectName, removeSavedProject } from '$lib/features/projects/state.svelte'
   import { startShell } from '$lib/features/shells/service.svelte'
   import { closeOpenItem, newChat, openSessionItem } from '$lib/features/workbench/actions.svelte'
   import { getActiveFolderPath } from '$lib/features/workbench/focus.svelte'
   import { getOpenItems } from '$lib/features/workbench/openItems.svelte'
   import Icon from '$lib/icons/Icon.svelte'
-  import type { IndexedSession } from '$lib/types/backend'
   import { cn } from '$lib/utils/cn'
   import { logicalKey } from '$lib/utils/keyboardEvent'
   import { normalizeAbsolutePath, splitRemotePath } from '$lib/utils/paths'
@@ -32,16 +32,28 @@
   } from '@hugeicons/core-free-icons'
   import {
     buildOpenSessionItem,
-    buildSessionItems,
+    createSessionItemProjection,
+    EMPTY_INDEX,
+    findIndexedSession,
     formatRowTime,
     formatSessionTimestamp,
     type SessionItem
   } from './items'
   import type { OpenItem } from './openItem'
-  import { matchesSessionItem, parseSessionQuery, sortSessionItems, type SessionSort } from './query'
+  import {
+    DEFAULT_SESSION_SORT,
+    isFlatSessionView,
+    matchesSessionItem,
+    parseSessionQuery,
+    sessionHistoryAvailability,
+    sessionHistoryFolders,
+    sortSessionItems,
+    type SessionSort
+  } from './query'
   import SessionFilterMenu from './SessionFilterMenu.svelte'
   import SessionRow from './SessionRow.svelte'
   import { activateSessionsFolder, getSessionIndex } from './state.svelte'
+  import { getSessionWorkByFolder } from './work.svelte'
 
   const SEARCH_PAGE = 100
   const DEFAULT_PROJECT_ROWS = 5
@@ -51,12 +63,12 @@
   let { onContextMenuOpen }: { onContextMenuOpen: () => void } = $props()
 
   let savedProjects = $derived(getSavedProjects())
-  let activeWork = $derived(getActiveWork())
+  let projectPaths = $derived(savedProjects.map(({ path }) => path))
   let activeFolderPath = $derived(getActiveFolderPath())
-  let openItems = $derived(getOpenItems())
+  let workByFolder = $derived(getSessionWorkByFolder())
 
   let query = $state('')
-  let sort = $state<SessionSort>('updated:desc')
+  let sort = $state<SessionSort>(DEFAULT_SESSION_SORT)
   let searchLimit = $state(SEARCH_PAGE)
   let searchInput = $state<HTMLInputElement | null>(null)
   let searchFocused = $state(false)
@@ -80,99 +92,103 @@
   let projectVisibleLimits = $state<Record<string, number>>({})
 
   const sessionIndexReleases = new Map<string, () => void>()
+  const projection = createSessionItemProjection()
+
+  let filtering = $derived(query.trim().length > 0)
+  let flatMode = $derived(isFlatSessionView(query, sort))
+  let history = $derived(
+    sessionHistoryFolders({
+      projects: projectPaths,
+      liveFolders: workByFolder.liveFolders,
+      openFolders: workByFolder.openFolders,
+      expanded: (folder) => expandedProjects[folder] === true,
+      flat: flatMode
+    })
+  )
 
   $effect(() => {
-    const active = activeFolderPath
-    if (active) {
-      const normalized = normalizeAbsolutePath(active)
-      const match = savedProjects.find((p) => normalizeAbsolutePath(p.path) === normalized)
-      if (match && expandedProjects[match.path] === undefined) {
-        expandedProjects = { ...expandedProjects, [match.path]: true }
-      }
+    if (!activeFolderPath) return
+    const folder = normalizeAbsolutePath(activeFolderPath)
+    if (projectPaths.some((path) => normalizeAbsolutePath(path) === folder)) {
+      untrack(() => {
+        if (expandedProjects[folder] === undefined) expandedProjects[folder] = true
+      })
     }
   })
 
   $effect(() => {
-    const wanted = new Set(openItems.map(({ folderPath }) => normalizeAbsolutePath(folderPath)))
-    for (const { path } of savedProjects) {
-      if (expandedProjects[path]) wanted.add(normalizeAbsolutePath(path))
-    }
+    const { observed, searchable } = history
+    const projected = flatMode || filterMenuOpen ? new Set([...observed, ...searchable]) : observed
     untrack(() => {
-      for (const folder of wanted) {
-        if (!sessionIndexReleases.has(folder)) {
-          sessionIndexReleases.set(folder, activateSessionsFolder(folder))
-        }
+      for (const folder of observed) {
+        if (!sessionIndexReleases.has(folder)) sessionIndexReleases.set(folder, activateSessionsFolder(folder))
       }
       for (const [folder, release] of sessionIndexReleases) {
-        if (!wanted.has(folder)) {
-          release()
-          sessionIndexReleases.delete(folder)
-        }
+        if (observed.has(folder)) continue
+        release()
+        sessionIndexReleases.delete(folder)
       }
+      projection.retain(projected)
     })
   })
 
-  // Effect reruns reconcile only the delta; unchanged folders keep their indexes and pending reads.
   onDestroy(() => {
     for (const release of sessionIndexReleases.values()) release()
-    sessionIndexReleases.clear()
   })
 
-  // Build unified SessionItems per folder across all saved projects + active work.
-  let itemsByFolder = $derived.by(() => {
-    const folders = new Map<string, string>()
-    for (const { path } of savedProjects) {
-      folders.set(normalizeAbsolutePath(path), path)
-    }
-    for (const chat of activeWork.chats) {
-      const norm = normalizeAbsolutePath(chat.folderPath)
-      if (!folders.has(norm)) folders.set(norm, chat.folderPath)
-    }
-    for (const term of activeWork.terminals) {
-      const norm = normalizeAbsolutePath(term.folderPath)
-      if (!folders.has(norm)) folders.set(norm, term.folderPath)
-    }
+  function folderItems(folder: string): SessionItem[] {
+    const indexed = getSessionIndex(folder).snapshot?.sessions ?? EMPTY_INDEX
+    return projection.get(folder, workByFolder.forFolder(folder), indexed)
+  }
 
-    const map = new Map<string, SessionItem[]>()
-    for (const [norm, folderPath] of folders) {
-      map.set(
-        norm,
-        buildSessionItems({
-          folderPath,
-          activeChats: activeWork.chats,
-          activeTerminals: activeWork.terminals,
-          openItems,
-          indexed: getSessionIndex(folderPath).snapshot?.sessions ?? []
-        })
-      )
-    }
-    return map
-  })
-
-  let allItems = $derived([...itemsByFolder.values()].flat())
-  let indexedByHostKey = $derived.by(() => {
-    const map = new Map<string, IndexedSession>()
-    for (const { target, indexed } of allItems) {
-      if (indexed) map.set(chatHostKey(target.folderPath, indexed.sessionId), indexed)
-    }
-    return map
-  })
+  let allItems = $derived(flatMode || filterMenuOpen ? [...history.searchable].flatMap(folderItems) : [])
 
   let openEntries = $derived.by((): { openItem: OpenItem; item: SessionItem }[] => {
-    return openItems.map((openItem) => ({
-      openItem,
-      item: buildOpenSessionItem(openItem, { chatsByHostKey: activeWork.chatsByHostKey, indexedByHostKey })
-    }))
+    if (flatMode) return []
+    return getOpenItems().map((openItem) => {
+      const { folderPath } = openItem
+      const id = openItem.kind === 'chat' ? openItem.sessionId : null
+      const item =
+        id === null
+          ? buildOpenSessionItem(openItem)
+          : buildOpenSessionItem(
+              openItem,
+              getActiveChat(folderPath, id),
+              findIndexedSession(getSessionIndex(folderPath).snapshot?.sessions ?? EMPTY_INDEX, id)
+            )
+      return { openItem, item }
+    })
   })
 
+  onMount(watchRemoteStatuses)
   onMount(() => {
     const timer = setInterval(() => (nowMs = Date.now()), 60_000)
     return () => clearInterval(timer)
   })
 
   let parsed = $derived(parseSessionQuery(query))
-  let filtering = $derived(query.trim().length > 0)
-  let flatMode = $derived(filtering || sort !== 'updated:desc')
+
+  function folderHistoryAvailability(folder: string) {
+    const connection = getHostConnection()
+    const remote = splitRemotePath(folder)
+    const connected =
+      (connection === null || connection === 'connected') &&
+      (!remote || getRemoteStatus(remote.server)?.connected !== false)
+    return sessionHistoryAvailability(getSessionIndex(folder), connected)
+  }
+
+  let coverage = $derived.by(() => {
+    let pending = false
+    let unavailable = false
+    if (flatMode) {
+      for (const folder of history.searchable) {
+        const availability = folderHistoryAvailability(folder)
+        pending ||= availability === 'pending'
+        unavailable ||= availability === 'unavailable'
+      }
+    }
+    return { pending, unavailable }
+  })
 
   let matches = $derived(
     flatMode
@@ -233,15 +249,25 @@
     }
   }
 
-  function toggleProjectExpand(path: string) {
-    expandedProjects = { ...expandedProjects, [path]: !expandedProjects[path] }
+  export async function revealProject(path: string): Promise<void> {
+    const folder = normalizeAbsolutePath(path)
+    query = ''
+    sort = DEFAULT_SESSION_SORT
+    resetSearchPosition()
+    filterMenuOpen = false
+    expandedProjects[folder] = true
+    await tick()
+    const trigger = listEl?.querySelector<HTMLElement>(`[data-session-project="${CSS.escape(folder)}"]`)
+    trigger?.focus({ preventScroll: true })
+    trigger?.scrollIntoView({ block: 'nearest' })
   }
 
-  function projectRecentItems(folderPath: string): SessionItem[] {
-    const items = itemsByFolder.get(normalizeAbsolutePath(folderPath))
+  function projectRecentItems(folder: string): SessionItem[] {
     return sortSessionItems(
-      items?.filter((item) => item.target.kind === 'chat' && !item.isArchived && item.target.key === undefined) ?? [],
-      'updated:desc'
+      folderItems(folder).filter(
+        (item) => item.target.kind === 'chat' && !item.isArchived && item.target.key === undefined
+      ),
+      DEFAULT_SESSION_SORT
     )
   }
 </script>
@@ -277,8 +303,14 @@
 <div bind:this={listEl} class="min-h-0 flex-1 overflow-y-auto pb-2">
   <Tooltip.Provider delayDuration={400} skipDelayDuration={100}>
     {#if flatMode}
+      {#if coverage.pending || coverage.unavailable}
+        <div role="status">
+          {#if coverage.pending}<SidebarNote>Loading session history…</SidebarNote>{/if}
+          {#if coverage.unavailable}<SidebarNote>Some session history is unavailable</SidebarNote>{/if}
+        </div>
+      {/if}
       {#if matches.length === 0}
-        <SidebarNote>No matching sessions</SidebarNote>
+        {#if !coverage.pending && !coverage.unavailable}<SidebarNote>No matching sessions</SidebarNote>{/if}
       {:else}
         <SidebarDivision title={filtering ? 'Results' : 'Sessions'} on="surface" border={false}>
           {#snippet titleExtra()}
@@ -350,17 +382,24 @@
           </div>
         {:else}
           {#each savedProjects as { path: folderPath }, index (folderPath)}
-            {@const isFocused =
-              activeFolderPath !== null &&
-              normalizeAbsolutePath(activeFolderPath) === normalizeAbsolutePath(folderPath)}
-            {@const isExpanded = !!expandedProjects[folderPath]}
+            {@const folder = normalizeAbsolutePath(folderPath)}
+            {@const isFocused = activeFolderPath !== null && normalizeAbsolutePath(activeFolderPath) === folder}
+            {@const isExpanded = !!expandedProjects[folder]}
             {@const isRemote = splitRemotePath(folderPath) !== null}
-            {@const recent = isExpanded ? projectRecentItems(folderPath) : []}
+            {@const availability = isExpanded ? folderHistoryAvailability(folder) : null}
+            {@const recent = isExpanded ? projectRecentItems(folder) : []}
             {@const limit = projectVisibleLimits[folderPath] ?? DEFAULT_PROJECT_ROWS}
             {@const visibleRecent = recent.slice(0, limit)}
             {@const hiddenCount = Math.max(0, recent.length - visibleRecent.length)}
 
             {#snippet projectChildren()}
+              {#if availability && availability !== 'ready'}
+                <div role="status">
+                  <SidebarNote>
+                    {availability === 'pending' ? 'Loading session history…' : 'Session history is unavailable'}
+                  </SidebarNote>
+                </div>
+              {/if}
               {#if visibleRecent.length === 0}
                 <SidebarRow
                   density="compact"
@@ -413,7 +452,8 @@
                     pressed={isFocused}
                     expanded={isExpanded}
                     content={projectChildren}
-                    onclick={() => toggleProjectExpand(folderPath)}
+                    data-session-project={folder}
+                    onclick={() => (expandedProjects[folder] = !isExpanded)}
                   >
                     {#if isRemote}
                       <Icon icon={ServerIcon} size={12} class="shrink-0 text-muted" />

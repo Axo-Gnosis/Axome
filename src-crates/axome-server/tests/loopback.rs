@@ -236,13 +236,20 @@ async fn next_pty(recv: &mut quinn::RecvStream, cursor: &mut PtyCursor) -> Resul
             cursor.output_offset += bytes.len() as u64;
             Ok(ObservedPty::Output(bytes))
         }
-        Frame::Json(PtyDown::Gap { lost_bytes }) => {
-            cursor.output_offset += lost_bytes;
+        Frame::Json(PtyDown::Reset {
+            cursor: next,
+            lost_bytes,
+        }) => {
+            assert!(next.incarnation.is_some());
+            assert_eq!(next.event_sequence, 0);
+            *cursor = next;
             Ok(ObservedPty::Gap(lost_bytes))
         }
         Frame::Json(PtyDown::Event { sequence, event }) => {
             assert!(sequence >= cursor.event_sequence);
-            cursor.event_sequence = sequence;
+            if !matches!(event, PtyEvent::Synced { .. }) {
+                cursor.event_sequence = sequence;
+            }
             Ok(ObservedPty::Event(event))
         }
         Frame::Json(PtyDown::Closed { error }) => bail!("PTY stream closed: {error:?}"),
@@ -272,7 +279,8 @@ async fn read_until_occurrences(
                         return Ok::<Vec<u8>, anyhow::Error>(output);
                     }
                 }
-                ObservedPty::Gap(lost) => bail!("unexpected {lost}-byte PTY gap"),
+                ObservedPty::Gap(lost) if lost > 0 => bail!("unexpected {lost}-byte PTY gap"),
+                ObservedPty::Gap(_) => {}
                 ObservedPty::Event(PtyEvent::Error { message, .. }) => {
                     bail!("PTY error before marker: {message}")
                 }
@@ -336,7 +344,10 @@ async fn wait_for_exit(
                     run_id: exited_run,
                     code,
                 }) if exited_run == run_id => return Ok::<Option<i32>, anyhow::Error>(code),
-                ObservedPty::Gap(lost) => bail!("unexpected {lost}-byte gap before PTY exit"),
+                ObservedPty::Gap(lost) if lost > 0 => {
+                    bail!("unexpected {lost}-byte gap before PTY exit")
+                }
+                ObservedPty::Gap(_) => {}
                 ObservedPty::Event(PtyEvent::Error { message, .. }) => {
                     bail!("PTY error before exit: {message}")
                 }
@@ -1620,57 +1631,85 @@ async fn stop_during_stalled_start_invalidates_the_published_run() -> Result<()>
 
 #[tokio::test(flavor = "multi_thread")]
 async fn pty_stream_replays_from_cursor_without_killing_run() -> Result<()> {
-    const READY: &[u8] = b"REPLAY-READY-2f73a1";
-    const AGAIN: &[u8] = b"REPLAY-AGAIN-c6840d";
+    const PREFIX: &[u8] = b"history:\xe2";
+    const SUFFIX: &[u8] = b"\x82\xac";
     let fixture = Daemon::start(None).await?;
     let repo = tempfile::tempdir()?;
     init_repo(repo.path())?;
+    fs::write(
+        repo.path().join(".axome/settings.jsonc"),
+        serde_json::json!({"shell": {
+            "binaryPathOverride": "/bin/sh",
+            "extraArgs": ["-c", r"stty -echo; printf 'history:\342'; read -r line; printf '\202\254'; read -r line"]
+        }}).to_string(),
+    )?;
     let client = fixture.paired_client().await?;
     let run_id = "loopback-cursor-replay";
-    start_terminal(&client, run_id, &repo.path().to_string_lossy()).await?;
-
-    let (mut first_send, mut first_recv, mut cursor) = open_shell(
-        &client,
-        run_id,
-        &repo.path().to_string_lossy(),
-        PtyCursor::default(),
-    )
-    .await?;
-    write_raw_frame(
-        &mut first_send,
-        b"printf '%s%s\\n' 'REPLAY-READY-' '2f73a1'\n",
-    )
-    .await?;
-    read_until_occurrences(&mut first_recv, &mut cursor, READY, 1).await?;
-    drop(first_send);
-    drop(first_recv);
-
-    assert!(run_status(&client, run_id).await?.live);
-    let (mut second_send, mut second_recv) = client
-        .open_stream(Open::Pty {
+    let folder = repo.path().to_string_lossy().into_owned();
+    start_terminal(&client, run_id, &folder).await?;
+    let open = |cursor| {
+        client.open_stream(Open::Pty {
             run_id: run_id.to_owned(),
-            folder_path: repo.path().to_string_lossy().into_owned(),
+            folder_path: folder.clone(),
             terminal: PtyKind::Shell { preset: None },
             cursor,
         })
-        .await?;
-    wait_synced(&mut second_recv, &mut cursor).await?;
-    write_raw_frame(
-        &mut second_send,
-        b"printf '%s%s\\n' 'REPLAY-AGAIN-' 'c6840d'\n",
-    )
-    .await?;
-    let replayed = read_until_occurrences(&mut second_recv, &mut cursor, AGAIN, 1).await?;
-    assert!(
-        !replayed.windows(READY.len()).any(|window| window == READY),
-        "cursor replay repeated output already consumed"
+    };
+
+    let mut cursor = PtyCursor::default();
+    let (send, mut recv) = open(cursor).await?;
+    assert_eq!(
+        read_until_occurrences(&mut recv, &mut cursor, PREFIX, 1).await?,
+        PREFIX
     );
+    drop((send, recv));
+
+    // The child is waiting on input, so the first frame must be Synced: zero
+    // bytes, no reset, and no retained lifecycle events before it.
+    let saved = cursor;
+    let (send, mut recv) = open(saved).await?;
+    assert!(matches!(
+        timeout(SHORT_TIMEOUT, next_pty(&mut recv, &mut cursor)).await??,
+        ObservedPty::Event(PtyEvent::Synced { exited: false, .. })
+    ));
+    assert_eq!(cursor, saved);
+    drop((send, recv));
+
+    // A fresh second view has its own history. Let it drive output while the
+    // original view is detached, splitting one UTF-8 character across detach.
+    let mut other_cursor = PtyCursor::default();
+    let (mut other_send, mut other_recv) = open(other_cursor).await?;
+    assert_eq!(
+        read_until_occurrences(&mut other_recv, &mut other_cursor, PREFIX, 1).await?,
+        PREFIX
+    );
+    write_raw_frame(&mut other_send, b"continue\n").await?;
+    assert_eq!(
+        read_until_occurrences(&mut other_recv, &mut other_cursor, SUFFIX, 1).await?,
+        SUFFIX
+    );
+    assert!(run_status(&client, run_id).await?.live);
+
+    let (_send, mut recv) = open(saved).await?;
+    assert_eq!(
+        read_until_occurrences(&mut recv, &mut cursor, SUFFIX, 1).await?,
+        SUFFIX
+    );
+    assert_eq!(cursor, other_cursor);
+    assert_eq!(
+        cursor.output_offset - saved.output_offset,
+        SUFFIX.len() as u64
+    );
+    assert!(matches!(
+        timeout(SHORT_TIMEOUT, next_pty(&mut recv, &mut cursor)).await??,
+        ObservedPty::Event(PtyEvent::Synced { exited: false, .. })
+    ));
 
     client
         .call_as(
             &Request::ShellStop {
-                run_id: (run_id).to_owned(),
-                folder_path: repo.path().to_string_lossy().into_owned(),
+                run_id: run_id.to_owned(),
+                folder_path: folder,
             },
             Reply::shell_stop,
         )
@@ -1706,6 +1745,7 @@ async fn completed_run_replays_from_disk_after_daemon_restart() -> Result<()> {
         wait_for_exit(&mut recv, &mut cursor, run_id).await?,
         Some(7)
     );
+    let finished_cursor = cursor;
     drop(send);
     drop(recv);
 
@@ -1718,6 +1758,21 @@ async fn completed_run_replays_from_disk_after_daemon_restart() -> Result<()> {
         Some(Some(7)),
         "a restarted daemon must still know how the run ended"
     );
+
+    let (_send, mut resumed) = client
+        .open_stream(Open::Pty {
+            run_id: run_id.to_owned(),
+            folder_path: repo.path().to_string_lossy().into_owned(),
+            terminal: PtyKind::Shell { preset: None },
+            cursor: finished_cursor,
+        })
+        .await?;
+    let mut cursor = finished_cursor;
+    assert!(matches!(
+        timeout(SHORT_TIMEOUT, next_pty(&mut resumed, &mut cursor)).await??,
+        ObservedPty::Event(PtyEvent::Synced { exited: true, .. })
+    ));
+    assert_eq!(cursor, finished_cursor);
 
     let (_send, mut recv) = client
         .open_stream(Open::Pty {

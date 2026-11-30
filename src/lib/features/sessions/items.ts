@@ -35,12 +35,71 @@ export interface SessionItem {
   updatedMs: number
 }
 
-export interface BuildSessionItemsInput {
-  folderPath: string
+export interface SessionWork {
   activeChats: readonly ActiveChat[]
   activeTerminals: readonly ActiveTerminalItem[]
   openItems: readonly OpenItem[]
+}
+
+interface BuildSessionItemsInput extends SessionWork {
+  folderPath: string
   indexed: readonly IndexedSession[]
+}
+
+export const EMPTY_INDEX: readonly IndexedSession[] = []
+const EMPTY_WORK: SessionWork = { activeChats: [], activeTerminals: [], openItems: [] }
+const indexLookups = new WeakMap<readonly IndexedSession[], Map<string, IndexedSession>>()
+
+export function findIndexedSession(indexed: readonly IndexedSession[], sessionId: string): IndexedSession | null {
+  let lookup = indexLookups.get(indexed)
+  if (!lookup) {
+    lookup = new Map(indexed.map((session) => [session.sessionId, session]))
+    indexLookups.set(indexed, lookup)
+  }
+  return lookup.get(sessionId) ?? null
+}
+
+export function indexSessionWork({ activeChats, activeTerminals, openItems }: SessionWork) {
+  const folderOf = ({ folderPath }: { folderPath: string }) => normalizeAbsolutePath(folderPath)
+  const chats = Map.groupBy(activeChats, folderOf)
+  const terminals = Map.groupBy(activeTerminals, folderOf)
+  const retained = Map.groupBy(openItems, folderOf)
+  return {
+    liveFolders: new Set([...chats.keys(), ...terminals.keys()]),
+    openFolders: new Set(retained.keys()),
+    forFolder(folder: string): SessionWork {
+      return {
+        activeChats: chats.get(folder) ?? EMPTY_WORK.activeChats,
+        activeTerminals: terminals.get(folder) ?? EMPTY_WORK.activeTerminals,
+        openItems: retained.get(folder) ?? EMPTY_WORK.openItems
+      }
+    }
+  }
+}
+
+/** Keep row identity and avoid rebuilding histories when an unrelated folder's index changes. */
+export function createSessionItemProjection() {
+  const cached = new Map<string, { input: BuildSessionItemsInput; rows: SessionItem[] }>()
+  return {
+    get(folderPath: string, work: SessionWork, indexed: readonly IndexedSession[]): SessionItem[] {
+      const previous = cached.get(folderPath)
+      if (
+        previous &&
+        previous.input.activeChats === work.activeChats &&
+        previous.input.activeTerminals === work.activeTerminals &&
+        previous.input.openItems === work.openItems &&
+        previous.input.indexed === indexed
+      )
+        return previous.rows
+      const input = { folderPath, ...work, indexed }
+      const rows = buildSessionItems(input)
+      cached.set(folderPath, { input, rows })
+      return rows
+    },
+    retain(folders: ReadonlySet<string>) {
+      for (const key of cached.keys()) if (!folders.has(key)) cached.delete(key)
+    }
+  }
 }
 
 interface CalendarBoundaries {
@@ -127,20 +186,33 @@ function buildChatItem(
   return sessionRow(destination, key, title, 'axo', describeChatStatus(activeChat), activeChat, indexed)
 }
 
+export function describeTerminalStatus({
+  status,
+  exitCode
+}: Pick<TerminalDescriptor, 'status' | 'exitCode'>): Omit<ActiveStatusDisplay, 'detail'> {
+  switch (status) {
+    case 'running':
+      return { tone: 'working', label: 'Running' }
+    case 'failed':
+      return { tone: 'danger', label: 'Failed to start' }
+    case 'unknown':
+      return { tone: 'waiting', label: 'Status unknown' }
+    case 'exited':
+      return {
+        tone: exitCode !== null && exitCode !== 0 ? 'danger' : 'idle',
+        label: exitCode === null ? 'Exited' : `Exited (${exitCode})`
+      }
+  }
+}
+
 function buildTerminalItem(terminal: TerminalDescriptor, list: 'history' | 'open'): SessionItem {
   const source = terminal.terminalKind === 'task' ? 'Task' : 'Terminal'
-  const exitCode = terminal.exitCode
-  let status: ActiveStatusDisplay | null = null
-  if (list === 'open') {
-    const detail = terminal.preset ?? source
-    status = terminal.live
-      ? { tone: 'working', label: 'Running', detail }
-      : exitCode !== null && exitCode !== 0
-        ? { tone: 'danger', label: `Exited (${exitCode})`, detail }
-        : { tone: 'idle', label: 'Exited', detail }
-  } else if (terminal.live) {
-    status = { tone: 'working', label: 'Running', detail: terminal.preset ? `${source} · ${terminal.preset}` : source }
-  }
+  const status =
+    list === 'open'
+      ? { ...describeTerminalStatus(terminal), detail: terminal.preset ?? source }
+      : terminal.status === 'running'
+        ? { ...describeTerminalStatus(terminal), detail: terminal.preset ? `${source} · ${terminal.preset}` : source }
+        : null
   return sessionRow(
     terminal,
     terminal.key ?? terminalItemKey(terminal.folderPath, terminal.runId),
@@ -150,17 +222,17 @@ function buildTerminalItem(terminal: TerminalDescriptor, list: 'history' | 'open
   )
 }
 
-export function buildLiveChatItem(chat: ActiveChat, retained?: OpenChatItem): SessionItem {
+function buildLiveChatItem(chat: ActiveChat, retained?: OpenChatItem): SessionItem {
   const { folderPath, sessionId } = chat
   const target = retained ?? { kind: 'chat', folderPath: normalizeAbsolutePath(folderPath), sessionId }
   return buildChatItem(target, chat, null)
 }
 
-export function buildLiveTerminalItem(terminal: ActiveTerminalItem, retained?: OpenTerminalItem): SessionItem {
+function buildLiveTerminalItem(terminal: ActiveTerminalItem, retained?: OpenTerminalItem): SessionItem {
   return buildTerminalItem(retained ?? activeTerminalView(terminal), 'history')
 }
 
-/** History membership comes from the folder index and host activity; retained items only enrich matching rows. */
+/** Project inputs already scoped to one routed folder. Retained items only enrich matching history rows. */
 export function buildSessionItems({
   folderPath,
   activeChats,
@@ -168,49 +240,40 @@ export function buildSessionItems({
   openItems,
   indexed
 }: BuildSessionItemsInput): SessionItem[] {
-  const folder = normalizeAbsolutePath(folderPath)
-  const folderChats = activeChats.filter((chat) => normalizeAbsolutePath(chat.folderPath) === folder)
-  const chatsBySession = new Map(folderChats.map((chat) => [chat.sessionId, chat]))
+  const chatsBySession = new Map(activeChats.map((chat) => [chat.sessionId, chat]))
   const retainedChats = new Map<string, OpenChatItem>()
   const retainedTerminals = new Map<string, OpenTerminalItem>()
   for (const item of openItems) {
-    if (item.folderPath !== folder) continue
     if (item.kind === 'terminal') retainedTerminals.set(item.key, item)
     else if (item.sessionId !== null) retainedChats.set(item.sessionId, item)
   }
 
-  const chatTarget = (sessionId: string): ChatSessionTarget =>
-    retainedChats.get(sessionId) ?? { kind: 'chat', folderPath: folder, sessionId }
-  const items = indexed.map((session) =>
-    buildChatItem(chatTarget(session.sessionId), chatsBySession.get(session.sessionId) ?? null, session)
-  )
-  const indexedIds = new Set(indexed.map(({ sessionId }) => sessionId))
-  for (const chat of folderChats) {
-    if (!indexedIds.has(chat.sessionId)) items.push(buildLiveChatItem(chat, retainedChats.get(chat.sessionId)))
+  const items = indexed.map((session) => {
+    const { sessionId } = session
+    const target = retainedChats.get(sessionId) ?? { kind: 'chat', folderPath, sessionId }
+    const activeChat = chatsBySession.get(sessionId) ?? null
+    chatsBySession.delete(sessionId)
+    return buildChatItem(target, activeChat, session)
+  })
+  for (const chat of chatsBySession.values()) {
+    items.push(buildLiveChatItem(chat, retainedChats.get(chat.sessionId)))
   }
   for (const term of activeTerminals) {
-    if (normalizeAbsolutePath(term.folderPath) !== folder) continue
-    const retained = retainedTerminals.get(terminalItemKey(folder, term.runId))
+    const retained = retainedTerminals.get(terminalItemKey(folderPath, term.runId))
     items.push(buildLiveTerminalItem(term, retained))
   }
   return items
 }
 
-export interface BuildOpenSessionItemContext {
-  chatsByHostKey: ReadonlyMap<string, ActiveChat>
-  indexedByHostKey: ReadonlyMap<string, IndexedSession>
-}
-
 /** Build a row from the client's retained items, including drafts and exited terminal runs. */
-export function buildOpenSessionItem(openItem: OpenItem, ctx: BuildOpenSessionItemContext): SessionItem {
-  if (openItem.kind === 'terminal') return buildTerminalItem(openItem, 'open')
-  const { folderPath, sessionId } = openItem
-  const hostKey = sessionId === null ? null : chatHostKey(folderPath, sessionId)
-  return buildChatItem(
-    openItem,
-    hostKey ? (ctx.chatsByHostKey.get(hostKey) ?? null) : null,
-    hostKey ? (ctx.indexedByHostKey.get(hostKey) ?? null) : null
-  )
+export function buildOpenSessionItem(
+  openItem: OpenItem,
+  activeChat: ActiveChat | null = null,
+  indexed: IndexedSession | null = null
+): SessionItem {
+  return openItem.kind === 'terminal'
+    ? buildTerminalItem(openItem, 'open')
+    : buildChatItem(openItem, activeChat, indexed)
 }
 
 export function openListStatus(item: SessionItem, nowMs: number): ActiveStatusDisplay {

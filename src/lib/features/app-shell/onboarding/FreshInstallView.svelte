@@ -3,34 +3,28 @@
   FreshInstallView — onboarding entry state shown when no saved projects exist.
 -->
 <script lang="ts">
-  import { onMount } from 'svelte'
-  import { backend } from '$lib/api/backend'
   import { Button } from '$lib/components/ui/button'
-  import { Kbd, KbdGroup } from '$lib/components/ui/kbd'
   import { StatusDot } from '$lib/components/ui/status-dot'
+  import { getHostAccountsState, watchHostAccounts } from '$lib/features/accounts/state.svelte'
   import { openBrowser } from '$lib/features/browser/state.svelte'
   import { getCommandShortcut } from '$lib/features/command-palette/shortcuts/registry.svelte'
-  import { formatShortcutPart, splitShortcutSequence } from '$lib/features/command-palette/shortcuts/spec'
+  import ShortcutPreview from '$lib/features/command-palette/shortcuts/ShortcutPreview.svelte'
   import { openRemoteManager } from '$lib/features/remotes/actions'
   import { openSettingsPage } from '$lib/features/settings/dialog/actions'
+  import { getActiveFolderPath } from '$lib/features/workbench/focus.svelte'
+  import { hostRoot } from '$lib/utils/paths'
   import appIconUrl from '$lib/assets/axome.svg?url'
 
-  let hasReadyProvider = $state(false)
-  const sidebarShortcut = $derived(splitShortcutSequence(getCommandShortcut('toggle-sidebar')))
+  const host = $derived(hostRoot(getActiveFolderPath()))
+  // Resolve the lazily created state separately so the readiness check tracks its first provider read.
+  const accounts = $derived(getHostAccountsState(host))
+  const hasReadyProvider = $derived(accounts.providers.some((provider) => provider.status.kind === 'ready'))
+  const shortcuts = [
+    { command: 'toggle-sidebar', label: 'Sidebar' },
+    { command: 'toggle-command-palette', label: 'Command Palette' }
+  ]
 
-  onMount(() => {
-    let active = true
-    void backend.axo
-      .providers(null)
-      .then((payload) => {
-        if (!active) return
-        hasReadyProvider = payload.providers.some((provider) => provider.status.kind === 'ready')
-      })
-      .catch(() => {})
-    return () => {
-      active = false
-    }
-  })
+  $effect(() => watchHostAccounts(host))
 </script>
 
 <div class="h-full overflow-y-auto bg-ground">
@@ -96,26 +90,15 @@
     </ol>
 
     <footer class="flex flex-wrap items-center gap-5 pt-1 text-sm text-muted">
-      {#if sidebarShortcut.length > 0}
-        <span class="inline-flex items-center gap-2">
-          {#each sidebarShortcut as stroke, i (i)}
-            {#if i > 0}<span class="text-2xs text-subtle">then</span>{/if}
-            <KbdGroup>
-              {#each stroke as key}
-                <Kbd>{formatShortcutPart(key)}</Kbd>
-              {/each}
-            </KbdGroup>
-          {/each}
-          <span>Sidebar</span>
-        </span>
-      {/if}
-      <span class="inline-flex items-center gap-2">
-        <KbdGroup>
-          <Kbd>Ctrl</Kbd>
-          <Kbd>K</Kbd>
-        </KbdGroup>
-        <span>Command Palette</span>
-      </span>
+      {#each shortcuts as { command, label } (command)}
+        {@const shortcut = getCommandShortcut(command)}
+        {#if shortcut}
+          <span class="inline-flex items-center gap-2">
+            <ShortcutPreview spec={shortcut} />
+            <span>{label}</span>
+          </span>
+        {/if}
+      {/each}
     </footer>
   </div>
 </div>

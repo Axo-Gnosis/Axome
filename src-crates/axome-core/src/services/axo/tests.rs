@@ -1746,7 +1746,7 @@ fn chat_close_succeeds_after_folder_is_deleted() {
     assert_eq!(host.axo.loaded(), 1);
     std::fs::remove_dir_all(&folder).unwrap();
     assert!(!folder.exists());
-    host.chat_close(folder_str, session_id).unwrap();
+    host.chat_close(session_id).unwrap();
     assert_eq!(host.axo.loaded(), 0);
     host.axo.shutdown();
     let _ = std::fs::remove_dir_all(&dir);

@@ -70,7 +70,12 @@ impl Host {
                 subscriber,
                 completed,
             );
-            if result.is_err() {
+            // A PTY error after spawn retains the run and singleton so a
+            // routed stop can reap a child whose startup cleanup did not finish.
+            if matches!(
+                &result,
+                Err(ApiError::RunLaunchRejected(_) | ApiError::InvalidArgument(_))
+            ) {
                 runs.abort(&run_id);
             }
             result
@@ -91,8 +96,8 @@ impl Host {
         let task = self
             .tasks
             .find(&folder, &task_id)
-            .map_err(ApiError::Internal)?
-            .ok_or_else(|| ApiError::NotFound(format!("Task not found: {task_id}")))?;
+            .map_err(ApiError::RunLaunchRejected)?
+            .ok_or_else(|| ApiError::RunLaunchRejected(format!("Task not found: {task_id}")))?;
 
         let base_env = self.folder_env(&folder);
         let resolved = self
@@ -122,7 +127,7 @@ impl Host {
                 resolved.env,
                 &environment.detected_shell,
             )
-            .map_err(ApiError::InvalidArgument)?;
+            .map_err(ApiError::RunLaunchRejected)?;
             let script = match launch.startup {
                 Some(startup) => format!("{startup}\n{}", resolved.command),
                 None => resolved.command,
@@ -144,7 +149,7 @@ impl Host {
             let lease = self
                 .tasks
                 .register_singleton(folder.clone(), task_id.clone(), run_id.clone())
-                .map_err(ApiError::Internal)?;
+                .map_err(ApiError::RunLaunchRejected)?;
             let tasks = self.tasks.clone();
             let singleton_folder = folder.clone();
             let singleton_task_id = task_id.clone();
@@ -155,7 +160,7 @@ impl Host {
             None
         };
 
-        let token = match self.pty.spawn(
+        let result = self.pty.spawn(
             run_id.clone(),
             &folder,
             &shell,
@@ -167,14 +172,14 @@ impl Host {
             subscriber,
             on_exit,
             completed,
+        );
+        if matches!(
+            &result,
+            Err(ApiError::RunLaunchRejected(_) | ApiError::InvalidArgument(_))
         ) {
-            Ok(spawned) => spawned,
-            Err(error) => {
-                self.tasks.release_singleton_by_run_id(&run_id);
-                return Err(ApiError::Pty(error));
-            }
-        };
-        Ok(token)
+            self.tasks.release_singleton_by_run_id(&run_id);
+        }
+        result
     }
 
     pub fn tasks_stop(&self, run_id: String, folder_path: String) -> Result<(), ApiError> {

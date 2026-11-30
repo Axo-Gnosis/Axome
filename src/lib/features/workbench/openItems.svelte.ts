@@ -1,4 +1,4 @@
-import { activeTerminalView, isUnreachableFolder, projectActiveChats } from '$lib/features/active-work/projection'
+import { activeTerminalView, projectActiveChats } from '$lib/features/active-work/projection'
 import {
   chatHostKey,
   meaningfulChatTitle,
@@ -11,7 +11,7 @@ import type { OpenItem, OpenTerminalItem, TerminalDescriptor } from '$lib/featur
 import type { TerminalViewPatch } from '$lib/features/terminal/behaviors'
 import { terminalItemKey } from '$lib/features/terminal/identity'
 import type { ActiveWorkSnapshot } from '$lib/types/backend'
-import { normalizeAbsolutePath } from '$lib/utils/paths'
+import { normalizeAbsolutePath, serverOf } from '$lib/utils/paths'
 import { commitActivation } from './activation.svelte'
 import type { MainSurface } from './model'
 import { loadOpenItems, saveOpenItems } from './persistence'
@@ -47,6 +47,11 @@ export function getOpenItem(key: string): OpenItem | undefined {
 
 export function getSelectedItem(): OpenItem | undefined {
   return selectedItem
+}
+
+/** The picker hides the project without releasing its focus claim. */
+export function getVisibleProjectFolder(): string | null {
+  return selectedItem?.folderPath ?? null
 }
 
 export function getMainSurface(): MainSurface {
@@ -158,7 +163,7 @@ export function bindChatSession(itemId: ChatItemId, sessionId: string | null): C
 }
 
 export type TerminalOpenInput = Pick<TerminalDescriptor, 'runId' | 'folderPath' | 'terminalKind' | 'label'> &
-  Partial<Pick<TerminalDescriptor, 'preset' | 'taskId' | 'live' | 'exitCode'>>
+  Partial<Pick<TerminalDescriptor, 'preset' | 'taskId' | 'status' | 'exitCode'>>
 
 export function retainTerminal(folderPath: string, input: TerminalOpenInput): OpenTerminalItem {
   hydrateOpenItems()
@@ -172,7 +177,7 @@ export function retainTerminal(folderPath: string, input: TerminalOpenInput): Op
     folderPath,
     preset: input.preset ?? null,
     taskId: input.taskId ?? null,
-    live: input.live ?? true,
+    status: input.status ?? 'running',
     exitCode: input.exitCode ?? null
   }
   replaceItem(undefined, item)
@@ -187,10 +192,12 @@ export function updateTerminalItem(folderPath: string, runId: string, patch: Ter
     if (item.label !== patch.label) replaceItem(item, { ...item, label: patch.label })
     return
   }
-  locallyExited.add(key)
-  const exitCode = patch.exitCode ?? item.exitCode
-  if (item.live || item.exitCode !== exitCode) {
-    replaceItem(item, { ...item, live: false, exitCode })
+  const { status } = patch
+  if (status === 'exited') locallyExited.add(key)
+  else if (status === 'running') locallyExited.delete(key)
+  const exitCode = status === 'exited' ? (patch.exitCode ?? item.exitCode) : null
+  if (item.status !== status || item.exitCode !== exitCode) {
+    replaceItem(item, { ...item, status, exitCode })
   }
 }
 
@@ -200,22 +207,20 @@ export function beginTerminalLaunch(folderPath: string, runId: string): () => vo
   const item = getOpenItem(key)
   launching.add(key)
   locallyExited.delete(key)
-  if (item?.kind === 'terminal' && (!item.live || item.exitCode !== null)) {
-    replaceItem(item, { ...item, live: true, exitCode: null })
+  if (item?.kind === 'terminal' && item.status !== 'running') {
+    replaceItem(item, { ...item, status: 'running', exitCode: null })
   }
   return () => launching.delete(key)
 }
 
 /** Apply one successful host listing; an unreachable authority says nothing about absence. */
-export function reconcile(snapshot: ActiveWorkSnapshot): void {
+export function reconcile(server: string | null, snapshot: ActiveWorkSnapshot): void {
   hydrateOpenItems()
-  const responds = (folderPath: string) => !isUnreachableFolder(folderPath, snapshot.unreachable)
+  const responds = (folderPath: string) => serverOf(folderPath) === server
   const terminals = new Map(
-    snapshot.terminals
-      .filter(({ folderPath }) => responds(folderPath))
-      .map((row) => [terminalItemKey(row.folderPath, row.runId), activeTerminalView(row)])
+    snapshot.terminals.map((row) => [terminalItemKey(row.folderPath, row.runId), activeTerminalView(row)])
   )
-  const chats = projectActiveChats(snapshot.chats.filter(({ folderPath }) => responds(folderPath)))
+  const chats = projectActiveChats(snapshot.chats)
   for (const [key, folderPath] of dismissed) {
     if (responds(folderPath) && !terminals.has(key) && !chats.has(key)) dismissed.delete(key)
   }
@@ -237,13 +242,13 @@ export function reconcile(snapshot: ActiveWorkSnapshot): void {
     const terminal = terminals.get(key)
     if (!terminal) {
       locallyExited.delete(key)
-      return item.live && !launching.has(key) ? { ...item, live: false } : item
+      return item.status === 'running' && !launching.has(key) ? { ...item, status: 'unknown' } : item
     }
-    if (locallyExited.has(key)) return item
+    if (locallyExited.has(key) || item.status === 'failed') return item
     const preset = terminal.preset ?? item.preset
     const taskId = terminal.taskId ?? item.taskId
-    if (item.live && preset === item.preset && taskId === item.taskId) return item
-    return { ...item, preset, taskId, live: true, exitCode: null }
+    if (item.status === 'running' && preset === item.preset && taskId === item.taskId) return item
+    return { ...item, preset, taskId, status: 'running', exitCode: null }
   })
 
   for (const [key, terminal] of terminals) {
@@ -280,8 +285,7 @@ export function removeOpenItems(matches: (item: OpenItem) => boolean): {
     removed.push(item)
     if (i === index) selectedRemoved = true
     const key = hostKey(item)
-    if (key !== null && (item.kind === 'chat' || item.live || locallyExited.has(key)))
-      dismissed.set(key, item.folderPath)
+    if (key !== null && (item.kind === 'chat' || item.status !== 'failed')) dismissed.set(key, item.folderPath)
     locallyExited.delete(item.key)
     launching.delete(item.key)
   }
