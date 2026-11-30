@@ -6,7 +6,7 @@
 
   Every rail-foot applet follows one contract:
   - It renders nothing when it has nothing to offer.
-  - It exposes its state as one `ToneStatus`. The corner dot (unless idle),
+  - It exposes its state as one `ToneStatus`. The optional corner dot (unless idle),
     the aria name and the panel's status line all derive from it, so state is
     never shown by colour alone.
   - It stays cheap while closed: work it owns runs only while `open`.
@@ -55,6 +55,7 @@
   let {
     label,
     status,
+    showStatusDot = true,
     icon,
     children,
     actions,
@@ -64,6 +65,7 @@
   }: {
     label: string
     status: ToneStatus
+    showStatusDot?: boolean
     icon: Snippet
     children?: Snippet
     actions?: Snippet
@@ -170,6 +172,7 @@
         {...triggerProps}
         {label}
         {status}
+        {showStatusDot}
         suppressTooltip
         active={open}
         onclick={handleTriggerClick}

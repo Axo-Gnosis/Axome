@@ -83,16 +83,16 @@
 </script>
 
 {#if enabled && leading}
-  <RailApplet bind:open label="Subscriptions" status={summary.status} {side} {anchor}>
+  <RailApplet bind:open label="Subscriptions" status={summary.status} showStatusDot={false} {side} {anchor}>
     {#snippet icon()}
-      {#if leading.headline?.used === null}
-        <Icon icon={UserAccountIcon} size={16} />
+      {#if leading.expired || leading.headline?.used === null}
+        <Icon icon={UserAccountIcon} size={16} class={leading.expired ? 'text-danger' : undefined} />
       {:else}
         <ProgressRing value={leading.headline?.used ?? 0} tone={ringTone[leading.tone]} size={16} />
       {/if}
     {/snippet}
 
-    <div class="flex max-h-96 flex-col gap-2 overflow-y-auto">
+    <div class="@container flex max-h-[min(32rem,55dvh)] flex-col gap-2 overflow-y-auto">
       {#each summary.accounts as account (account.provider.id)}
         {@const limits = account.usage?.limits ?? []}
         {@const refreshError = accountsState.refreshErrors[account.provider.id] ?? null}
@@ -115,31 +115,43 @@
               {#each limits as limit (limit.id)}
                 {@const parts = formatWindowParts(limit)}
                 {@const tone = limitTone(limit, warnAt)}
-                {@const isHeadline = account.headline?.id === limit.id}
+                {@const scope = limit.model && parts.scope}
+                {@const label = scope ? `${parts.shortTitle} · ${scope}` : parts.shortTitle}
                 {@const reset = formatReset(limit.resetsAt, nowMs)}
                 {@const { countOnly, value, detail } = formatLimit(limit)}
+                {@const annotation = detail ?? reset?.compact}
                 <div
-                  class="grid h-7 grid-cols-[minmax(0,1fr)_minmax(1.75rem,3.25rem)_auto_auto] items-center gap-1.5 rounded-sm px-2 text-xs {isHeadline
-                    ? 'bg-surface'
-                    : ''}"
+                  class="grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-2 gap-y-1.5 px-2 py-1.5 text-sm @min-[26rem]:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(4ch,max-content)_10ch]"
                 >
-                  <span class="truncate text-fg" title={parts.compact}>{parts.compact}</span>
-                  {#if !countOnly}<UsageBar used={limit.used} {tone} class="h-1 bg-edge" />{/if}
+                  <span class="col-start-1 row-start-1 truncate text-fg" title={label}>
+                    {parts.shortTitle}{#if scope}<span class="text-muted"> · {scope}</span>{/if}
+                  </span>
+                  {#if !countOnly}
+                    <UsageBar
+                      used={limit.used}
+                      {tone}
+                      class="col-span-full row-start-2 h-1 bg-edge @min-[26rem]:col-span-1 @min-[26rem]:col-start-2 @min-[26rem]:row-start-1"
+                    />
+                  {/if}
                   <span
-                    class:col-span-2={countOnly}
-                    class:truncate={countOnly}
-                    class="text-right font-mono text-2xs {tone === 'danger'
-                      ? 'text-danger'
-                      : tone === 'warning'
-                        ? 'text-warning'
-                        : 'text-fg'}"
-                    title={countOnly ? value : undefined}
+                    class={[
+                      'col-start-2 row-start-1 max-w-32 truncate text-right font-mono text-2xs',
+                      countOnly ? '@min-[26rem]:col-end-4 @min-[26rem]:max-w-none' : '@min-[26rem]:col-start-3',
+                      !annotation && '@max-[26rem]:col-end-4',
+                      tone === 'danger' ? 'text-danger' : tone === 'warning' ? 'text-warning' : 'text-fg'
+                    ]}
+                    title={value}
                   >
                     {value}
                   </span>
-                  <span class="truncate text-right font-mono text-2xs text-subtle">
-                    {detail ?? reset?.compact ?? ''}
-                  </span>
+                  {#if annotation}
+                    <span
+                      class="col-start-3 row-start-1 max-w-24 truncate text-right font-mono text-2xs text-subtle @min-[26rem]:col-start-4"
+                      title={detail ?? reset?.full}
+                    >
+                      {annotation}
+                    </span>
+                  {/if}
                 </div>
               {/each}
             </div>
@@ -177,11 +189,7 @@
         <Button variant="accent" size="xs" onclick={() => startLogin(leading.provider.id)}>Log In</Button>
       {:else}
         <span class="mr-auto truncate text-2xs text-subtle">
-          {#if summary.accounts.length > 1}
-            Worst first
-          {:else}
-            {formatUpdatedAge(leading.usage, nowMs) ?? 'Not updated yet'}
-          {/if}
+          {formatUpdatedAge(leading.usage, nowMs) ?? 'Not updated yet'}
         </span>
         <Button
           variant="ghost"

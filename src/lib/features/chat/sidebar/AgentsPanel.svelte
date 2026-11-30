@@ -15,6 +15,7 @@
   import ExtensionDiagnostics from '$lib/features/chat/elements/transcript/ExtensionDiagnostics.svelte'
   import { isActiveJob, jobTone, pickJob, transcriptJobs } from '$lib/features/chat/jobs'
   import { getChatModels } from '$lib/features/chat/models.svelte'
+  import { ChatKeys, setChatKeys } from '$lib/features/chat/keymap/router.svelte'
   import { TranscriptNav } from '$lib/features/chat/keymap/nav.svelte'
   import type { BlockView } from '$lib/features/chat/view'
   import { modelName } from '$lib/features/chat/format'
@@ -52,6 +53,8 @@
   const collapsedTeams = new SvelteSet<string>()
   let overrides = $state<Record<string, BlockView>>({})
   let childComposer = $state<PromptInput>()
+  // The sidebar mounts outside the main chat; its child transcript and composer share a separate router.
+  const childKeys = setChatKeys(new ChatKeys())
   const childNav = new TranscriptNav(() => childComposer?.focus())
   let childAskTime = $state<number | null>(null)
 
@@ -165,7 +168,12 @@
         </div>
       </Resizable.Pane>
       <Resizable.Handle />
-      <Resizable.Pane defaultSize={60} minSize={25} class="flex h-full min-h-0 flex-col bg-ground">
+      <Resizable.Pane
+        defaultSize={60}
+        minSize={25}
+        class="flex h-full min-h-0 flex-col bg-ground"
+        {@attach childKeys.listen}
+      >
         {#if selectedChild && childController}
           <div class="flex shrink-0 items-center gap-2 border-b border-edge bg-surface px-2.5 py-1.5 text-xs">
             <span class="font-mono text-bright">{selectedChild.id}</span>

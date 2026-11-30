@@ -7,7 +7,7 @@ export type UsageTone = 'normal' | 'warning' | 'danger'
 export interface WindowLabelParts {
   title: string
   scope: string | null
-  compact: string
+  shortTitle: string
   inline: string
 }
 
@@ -87,13 +87,13 @@ export function formatWindowParts(limit: AxoUsageLimit): WindowLabelParts {
   if (!isFiveHour && !isWeekly) {
     const scope = limit.model === limit.label ? null : limit.model
     const scoped = scope ? `${limit.label} · ${scope}` : limit.label
-    return { title: limit.label, scope, compact: scoped, inline: scoped }
+    return { title: limit.label, scope, shortTitle: limit.label, inline: scoped }
   }
   const name = isFiveHour ? '5-hour' : 'Weekly'
   return {
     title: isFiveHour ? '5-hour window' : 'Weekly',
     scope: limit.model ?? 'all models',
-    compact: limit.model ? `${name} · ${limit.model}` : name,
+    shortTitle: name,
     inline: limit.model ? `${limit.model} ${name.toLowerCase()}` : name.toLowerCase()
   }
 }
@@ -212,7 +212,10 @@ function summaryStatus(accounts: AccountSummary[], nowMs: number): ToneStatus {
     return { tone, text: `${name} ${window} limit${reset ? ` · back ${reset.compact}` : ''}` }
   }
   const { value, countOnly } = formatLimit(headline)
-  return { tone: tone === 'warning' ? 'waiting' : 'idle', text: `${name} ${window}${countOnly ? ' · ' : ' at '}${value}` }
+  return {
+    tone: tone === 'warning' ? 'waiting' : 'idle',
+    text: `${name} ${window}${countOnly ? ' · ' : ' at '}${value}`
+  }
 }
 
 export function summarizeAccounts(

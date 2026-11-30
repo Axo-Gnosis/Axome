@@ -14,6 +14,7 @@
   let {
     label,
     status = null,
+    showStatusDot = true,
     active = false,
     tooltipSide = 'right',
     suppressTooltip = false,
@@ -22,6 +23,7 @@
   }: {
     label: string
     status?: ToneStatus | null
+    showStatusDot?: boolean
     active?: boolean
     tooltipSide?: 'top' | 'bottom' | 'left' | 'right'
     suppressTooltip?: boolean
@@ -42,5 +44,5 @@
   {...rest}
 >
   {@render children()}
-  {#if status && status.tone !== 'idle'}<StatusDot tone={status.tone} size="sm" corner />{/if}
+  {#if showStatusDot && status && status.tone !== 'idle'}<StatusDot tone={status.tone} size="sm" corner />{/if}
 </IconButton>
