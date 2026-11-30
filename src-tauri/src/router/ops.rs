@@ -1,20 +1,20 @@
 use super::{
-    remote_runs::RemoteRunKind,
+    remote_runs::{RemoteRunKind, RemoteTerminal, Upstream},
     remotes::merge_desktop_sections,
     target::{
-        daemon_root_path, reject_remote, reject_remote_sources, remote_child_uri,
-        remote_paste_source, remote_paste_sources, Target,
+        daemon_root_path, reject_remote_sources, remote_child_uri, remote_paste_source,
+        remote_paste_sources, Target,
     },
     WorkspaceRouter,
 };
 use axome_core::{
     errors::ApiError,
     events::{EventSink, HostEvent},
-    services::pty::PtySubscriber,
+    services::pty::{validate_dimensions, PtyViewSubscriber},
 };
 use axome_protocol::{
-    pty::PtyEvent,
-    rpc::{Reply, Request, RunStatus},
+    pty::PtyKind,
+    rpc::{PtyUp, Reply, Request, RunStatus},
 };
 use std::{
     collections::HashMap,
@@ -23,6 +23,7 @@ use std::{
 };
 
 macro_rules! define_router_operation {
+    (#[route(none)] ActiveWorkList => $($row:tt)*) => {};
     (#[route(path)] GitWorktreeList => $($row:tt)*) => {};
     (#[route(path)] GitWorktreeDefaultPath => $($row:tt)*) => {};
     (#[route(path)] GitWorktree => $($row:tt)*) => {};
@@ -33,7 +34,7 @@ macro_rules! define_router_operation {
     ) => {
         pub async fn $method(&self, $path: $path_type) -> Result<$return_type, ApiError> {
             if let Target::Remote { server, path } = Target::parse(&$path)? {
-                // Home probes recent/discovered repositories without opening them.
+                // Project discovery reads repository status without claiming the folder.
                 return self.call_reply(server, Request::GitGetBrief { path: path.to_owned() })
                     .await?.$method().map_err(ApiError::from);
             }
@@ -188,187 +189,10 @@ macro_rules! define_router_operation {
             self.local(move |host| host.$method($path)).await
         }
     };
-    (
-        #[route(folder_path)]
-        SessionStart => $method:ident(
-            $run_id:ident: $run_id_type:ty,
-            $folder_path:ident: $folder_path_type:ty,
-            $harness_id:ident: $harness_id_type:ty,
-            $preset:ident: $preset_type:ty,
-            $session_id:ident: $session_id_type:ty,
-            $cols:ident: $cols_type:ty,
-            $rows:ident: $rows_type:ty $(,)?
-        ) -> $return_type:ty;
-    ) => {
-        #[allow(clippy::too_many_arguments)]
-        pub async fn $method(
-            &self,
-            $run_id: $run_id_type,
-            $folder_path: $folder_path_type,
-            $harness_id: $harness_id_type,
-            $preset: $preset_type,
-            $session_id: $session_id_type,
-            $cols: $cols_type,
-            $rows: $rows_type,
-            output: EventSink<Vec<u8>>,
-            events: EventSink<PtyEvent>,
-            owner_id: Option<String>,
-        ) -> Result<$return_type, ApiError> {
-            if let Target::Remote { server, path } = Target::parse(&$folder_path)? {
-                return self.start_remote_run(
-                    RemoteRunKind::Session, $run_id.clone(), server, path, owner_id,
-                        Request::SessionStart {
-                            run_id: $run_id.clone(),
-                            folder_path: path.to_owned(),
-                            harness_id: $harness_id,
-                            preset: $preset,
-                            session_id: $session_id,
-                            cols: $cols,
-                            rows: $rows,
-                        },
-                    output, events, Reply::$method,
-                ).await;
-            }
-            self.local(move |host| host.$method(
-                    $run_id,
-                    $folder_path,
-                    $harness_id,
-                    $preset,
-                    $session_id,
-                    $cols,
-                    $rows,
-                    Some(PtySubscriber { output, events }),
-                    owner_id,
-                ))
-                .await
-        }
-    };
-    (
-        #[route(folder_path)]
-        ShellStart => $method:ident(
-            $run_id:ident: $run_id_type:ty,
-            $folder_path:ident: $folder_path_type:ty,
-            $preset:ident: $preset_type:ty,
-            $cols:ident: $cols_type:ty,
-            $rows:ident: $rows_type:ty $(,)?
-        ) -> $return_type:ty;
-    ) => {
-        #[allow(clippy::too_many_arguments)]
-        pub async fn $method(
-            &self,
-            $run_id: $run_id_type,
-            $folder_path: $folder_path_type,
-            $preset: $preset_type,
-            $cols: $cols_type,
-            $rows: $rows_type,
-            output: EventSink<Vec<u8>>,
-            events: EventSink<PtyEvent>,
-            owner_id: Option<String>,
-        ) -> Result<$return_type, ApiError> {
-            if let Target::Remote { server, path } = Target::parse(&$folder_path)? {
-                return self.start_remote_run(
-                    RemoteRunKind::Shell, $run_id.clone(), server, path, owner_id,
-                        Request::ShellStart {
-                            run_id: $run_id.clone(),
-                            folder_path: path.to_owned(),
-                            preset: $preset,
-                            cols: $cols,
-                            rows: $rows,
-                        },
-                    output, events, Reply::$method,
-                ).await;
-            }
-            self.local(move |host| host.$method(
-                    $run_id,
-                    $folder_path,
-                    $preset,
-                    $cols,
-                    $rows,
-                    Some(PtySubscriber { output, events }),
-                    owner_id,
-                ))
-                .await
-        }
-    };
-    (
-        #[route(folder_path)]
-        TasksStart => $method:ident(
-            $run_id:ident: $run_id_type:ty,
-            $folder_path:ident: $folder_path_type:ty,
-            $task_id:ident: $task_id_type:ty,
-            $active_file_path:ident: $active_file_path_type:ty,
-            $cols:ident: $cols_type:ty,
-            $rows:ident: $rows_type:ty,
-            $attach_only:ident: $attach_only_type:ty $(,)?
-        ) -> $return_type:ty;
-    ) => {
-        #[allow(clippy::too_many_arguments)]
-        pub async fn $method(
-            &self,
-            $run_id: $run_id_type,
-            $folder_path: $folder_path_type,
-            $task_id: $task_id_type,
-            $active_file_path: $active_file_path_type,
-            $cols: $cols_type,
-            $rows: $rows_type,
-            $attach_only: $attach_only_type,
-            output: EventSink<Vec<u8>>,
-            events: EventSink<PtyEvent>,
-            owner_id: Option<String>,
-        ) -> Result<$return_type, ApiError> {
-            if let Target::Remote { server, path } = Target::parse(&$folder_path)? {
-                return self.start_remote_run(
-                    RemoteRunKind::Task, $run_id.clone(), server, path, owner_id,
-                        Request::TasksStart {
-                            run_id: $run_id.clone(),
-                            folder_path: path.to_owned(),
-                            task_id: $task_id,
-                            active_file_path: $active_file_path,
-                            cols: $cols,
-                            rows: $rows,
-                            attach_only: $attach_only,
-                        },
-                    output, events, Reply::$method,
-                ).await;
-            }
-            self.local(move |host| host.$method(
-                    $run_id,
-                    $folder_path,
-                    $task_id,
-                    $active_file_path,
-                    $cols,
-                    $rows,
-                    Some(PtySubscriber { output, events }),
-                    owner_id,
-                    $attach_only,
-                ))
-                .await
-        }
-    };
-    (
-        #[route(run)]
-        SessionStop => $method:ident($run_id:ident: $run_id_type:ty $(,)?) -> $return_type:ty;
-    ) => {
-        pub async fn $method(&self, $run_id: $run_id_type) -> Result<$return_type, ApiError> {
-            self.stop_registered($run_id, RemoteRunKind::Session).await
-        }
-    };
-    (
-        #[route(run)]
-        ShellStop => $method:ident($run_id:ident: $run_id_type:ty $(,)?) -> $return_type:ty;
-    ) => {
-        pub async fn $method(&self, $run_id: $run_id_type) -> Result<$return_type, ApiError> {
-            self.stop_registered($run_id, RemoteRunKind::Shell).await
-        }
-    };
-    (
-        #[route(run)]
-        TasksStop => $method:ident($run_id:ident: $run_id_type:ty $(,)?) -> $return_type:ty;
-    ) => {
-        pub async fn $method(&self, $run_id: $run_id_type) -> Result<$return_type, ApiError> {
-            self.stop_registered($run_id, RemoteRunKind::Task).await
-        }
-    };
+    (#[route(folder_path)] ShellStart => $($row:tt)*) => {};
+    (#[route(folder_path)] TasksStart => $($row:tt)*) => {};
+    (#[route(folder_path)] ShellStop => $($row:tt)*) => {};
+    (#[route(folder_path)] TasksStop => $($row:tt)*) => {};
     (
         #[route(run)]
         RunStatus => $method:ident($run_id:ident: $run_id_type:ty $(,)?) -> $return_type:ty;
@@ -404,33 +228,6 @@ macro_rules! define_router_operation {
         FolderRelease => $method:ident($folder_path:ident: $folder_path_type:ty $(,)?) -> $return_type:ty;
     ) => {};
     (#[route(connection)] $($rest:tt)*) => {};
-    (
-        #[route(none)]
-        FolderPathRoot => $method:ident($path:ident: $path_type:ty $(,)?) -> $return_type:ty;
-    ) => {
-        pub async fn $method(&self, $path: $path_type) -> Result<$return_type, ApiError> {
-            reject_remote("folder_path_root", &$path)?;
-            self.local(move |host| host.$method($path)).await
-        }
-    };
-    (
-        #[route(none)]
-        OmpResolveUri => $method:ident(
-            $uri:ident: $uri_type:ty,
-            $cwd:ident: $cwd_type:ty $(,)?
-        ) -> $return_type:ty;
-    ) => {
-        pub async fn $method(
-            &self,
-            $uri: $uri_type,
-            $cwd: $cwd_type,
-        ) -> Result<$return_type, ApiError> {
-            if let Some(cwd) = &$cwd {
-                reject_remote("omp_resolve_uri", cwd)?;
-            }
-            self.local(move |host| host.$method($uri, $cwd)).await
-        }
-    };
     (
         #[route(folder_path)]
         ChatResolveLink => $method:ident(
@@ -828,9 +625,8 @@ macro_rules! define_router_operation {
             let Some(server) = self.inner.remote_lsp.server_for(&$session_id) else {
                 return self.local(move |host| host.$method($session_id)).await;
             };
-            // The stream is this session's lease: once it is gone the daemon
-            // already killed the server, and a stop for the id could only reach
-            // the session that replaced this one.
+            // The daemon stops this LSP server when its stream ends. A stop
+            // for the same ID could then reach a replacement session.
             if self.inner.remote_lsp.cancel_if_ended(&$session_id) {
                 return Ok(Default::default());
             }
@@ -910,94 +706,296 @@ macro_rules! define_router_operations {
 axome_protocol::axome_rpc_ops!(define_router_operations);
 
 impl WorkspaceRouter {
-    async fn stop_registered(
+    pub async fn shell_start(
         &self,
         run_id: String,
-        local_kind: RemoteRunKind,
+        folder_path: String,
+        preset: Option<String>,
+        cols: u16,
+        rows: u16,
+        subscriber: PtyViewSubscriber,
+    ) -> Result<u64, ApiError> {
+        if let Target::Remote { server, path } = Target::parse(&folder_path)? {
+            let terminal = remote_terminal(
+                server,
+                path,
+                PtyKind::Shell {
+                    preset: preset.clone(),
+                },
+            )?;
+            let request = Request::ShellStart {
+                run_id: run_id.clone(),
+                folder_path: terminal.folder_path.clone(),
+                preset,
+                cols,
+                rows,
+            };
+            return self
+                .start_remote_run(
+                    run_id,
+                    terminal,
+                    request,
+                    Reply::shell_start,
+                    (cols, rows),
+                    subscriber,
+                )
+                .await;
+        }
+        self.local(move |host| {
+            attachment(host.shell_start(
+                run_id,
+                folder_path,
+                preset,
+                cols,
+                rows,
+                Some(subscriber),
+            )?)
+        })
+        .await
+    }
+
+    pub async fn tasks_start(
+        &self,
+        run_id: String,
+        folder_path: String,
+        task_id: String,
+        active_file_path: Option<String>,
+        cols: u16,
+        rows: u16,
+        subscriber: PtyViewSubscriber,
+    ) -> Result<u64, ApiError> {
+        if let Target::Remote { server, path } = Target::parse(&folder_path)? {
+            let terminal = remote_terminal(
+                server,
+                path,
+                PtyKind::Task {
+                    task_id: task_id.clone(),
+                },
+            )?;
+            let request = Request::TasksStart {
+                run_id: run_id.clone(),
+                folder_path: terminal.folder_path.clone(),
+                task_id,
+                active_file_path,
+                cols,
+                rows,
+            };
+            return self
+                .start_remote_run(
+                    run_id,
+                    terminal,
+                    request,
+                    Reply::tasks_start,
+                    (cols, rows),
+                    subscriber,
+                )
+                .await;
+        }
+        self.local(move |host| {
+            attachment(host.tasks_start(
+                run_id,
+                folder_path,
+                task_id,
+                active_file_path,
+                cols,
+                rows,
+                Some(subscriber),
+            )?)
+        })
+        .await
+    }
+
+    pub async fn pty_attach_view(
+        &self,
+        run_id: String,
+        folder_path: String,
+        terminal: PtyKind,
+        cols: u16,
+        rows: u16,
+        subscriber: PtyViewSubscriber,
+    ) -> Result<u64, ApiError> {
+        validate_dimensions(cols, rows).map_err(ApiError::InvalidArgument)?;
+        if let Target::Remote { server, path } = Target::parse(&folder_path)? {
+            let terminal = remote_terminal(server, path, terminal)?;
+            return self
+                .attach_remote_run(run_id, terminal, (cols, rows), subscriber)
+                .await;
+        }
+        self.local(move |host| {
+            host.pty_attach_view(&run_id, &folder_path, terminal, cols, rows, subscriber)
+        })
+        .await
+    }
+
+    pub async fn pty_detach_view(
+        &self,
+        run_id: String,
+        window: String,
+        token: u64,
     ) -> Result<(), ApiError> {
-        let Some(info) = self.inner.remote_runs.begin_stop(&run_id) else {
-            return self.stop_local(local_kind, run_id).await;
-        };
-        let local_run_id = run_id.clone();
-        let kind = info.kind;
-        let (remote_result, local_result) = tokio::join!(
-            self.inner
-                .stop_backend_on(&info.server, &info.workbench, &run_id, info.kind),
-            self.stop_local(kind, local_run_id)
-        );
-        self.inner.remote_runs.cancel(&run_id, info.generation);
-        remote_result.and(local_result)
+        let inner = Arc::clone(&self.inner);
+        self.local(move |host| {
+            if !inner.remote_runs.detach_view(host, &run_id, &window, token) {
+                // An expired remote token is still an idempotent detach, not a local request.
+                let _ = host.pty.detach_view(&run_id, &window, token);
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn run_write(
+        &self,
+        run_id: String,
+        window: String,
+        token: u64,
+        data: Vec<u8>,
+    ) -> Result<(), ApiError> {
+        self.input(&run_id, &window, token, Upstream::Bytes(data))
+            .await
+    }
+
+    pub async fn run_resize(
+        &self,
+        run_id: String,
+        window: String,
+        token: u64,
+        cols: u16,
+        rows: u16,
+    ) -> Result<(), ApiError> {
+        validate_dimensions(cols, rows).map_err(ApiError::InvalidArgument)?;
+        self.input(
+            &run_id,
+            &window,
+            token,
+            Upstream::Control(PtyUp::Resize { cols, rows }),
+        )
+        .await
+    }
+
+    async fn input(
+        &self,
+        id: &str,
+        label: &str,
+        token: u64,
+        input: Upstream,
+    ) -> Result<(), ApiError> {
+        let inner = Arc::clone(&self.inner);
+        let (id, label) = (id.to_owned(), label.to_owned());
+        self.local(move |host| {
+            if inner.remote_runs.server_for(&id).is_some() {
+                return inner
+                    .remote_runs
+                    .input(&id, &label, token, input)
+                    .unwrap_or_else(|| {
+                        Err(ApiError::Pty("No active remote PTY attachment".into()))
+                    });
+            }
+            let backend = host
+                .pty
+                .attachment_backend(&id, token, Some(&label))
+                .map_err(ApiError::Pty)?;
+            match input {
+                Upstream::Bytes(data) => backend.write(&data),
+                Upstream::Control(PtyUp::Resize { cols, rows }) => backend.resize(cols, rows),
+            }
+            .map_err(ApiError::Pty)
+        })
+        .await
+    }
+
+    pub async fn shell_stop(&self, run_id: String, folder_path: String) -> Result<(), ApiError> {
+        self.stop_run(run_id, folder_path, RemoteRunKind::Shell)
+            .await
+    }
+
+    pub async fn tasks_stop(&self, run_id: String, folder_path: String) -> Result<(), ApiError> {
+        self.stop_run(run_id, folder_path, RemoteRunKind::Task)
+            .await
+    }
+
+    async fn stop_run(
+        &self,
+        run_id: String,
+        folder_path: String,
+        kind: RemoteRunKind,
+    ) -> Result<(), ApiError> {
+        if let Target::Remote { server, path } = Target::parse(&folder_path)? {
+            return self
+                .inner
+                .stop_backend_on(server, &run_id, &Target::normalize_remote_path(path)?, kind)
+                .await;
+        }
+        self.local(move |host| match kind {
+            RemoteRunKind::Shell => host.shell_stop(run_id, folder_path),
+            RemoteRunKind::Task => host.tasks_stop(run_id, folder_path),
+        })
+        .await
     }
 
     async fn local_run_status(&self, run_id: String) -> Result<RunStatus, ApiError> {
         self.local(move |host| host.run_status(&run_id)).await
     }
+
+    async fn start_remote_run(
+        &self,
+        run_id: String,
+        terminal: RemoteTerminal,
+        request: Request,
+        decode: impl FnOnce(Reply) -> Result<(), axome_protocol::rpc::WireError>,
+        dimensions: (u16, u16),
+        subscriber: PtyViewSubscriber,
+    ) -> Result<u64, ApiError> {
+        self.inner
+            .remote_runs
+            .validate_start(&self.inner.host, &run_id, &terminal)?;
+        self.inner
+            .remember_claim(&terminal.server, &terminal.folder_path, None, false);
+        let reply = self.inner.call_reply(&terminal.server, request).await?;
+        decode(reply).map_err(ApiError::from)?;
+        self.attach_remote_run(run_id, terminal, dimensions, subscriber)
+            .await
+    }
+
+    async fn attach_remote_run(
+        &self,
+        run_id: String,
+        terminal: RemoteTerminal,
+        dimensions: (u16, u16),
+        subscriber: PtyViewSubscriber,
+    ) -> Result<u64, ApiError> {
+        let window = subscriber.view.window.label().to_owned();
+        let (token, ready) = {
+            let _admission = self.inner.host.admission.read().await;
+            self.inner.remote_runs.adopt(
+                &self.inner,
+                run_id.clone(),
+                terminal,
+                subscriber,
+                dimensions,
+            )?
+        };
+        match tokio::time::timeout(std::time::Duration::from_secs(15), ready).await {
+            Ok(Ok(result)) => result.map(|()| token),
+            Ok(Err(_)) => Err(ApiError::NotFound("Terminal view is closed".into())),
+            Err(_) => {
+                self.pty_detach_view(run_id, window, token).await?;
+                Err(ApiError::Pty(
+                    "Timed out waiting for daemon PTY replay".into(),
+                ))
+            }
+        }
+    }
 }
 
-impl WorkspaceRouter {
-    #[allow(clippy::too_many_arguments)]
-    async fn start_remote_run<T>(
-        &self,
-        kind: RemoteRunKind,
-        run_id: String,
-        server: &str,
-        path: &str,
-        owner_id: Option<String>,
-        request: Request,
-        output: EventSink<Vec<u8>>,
-        events: EventSink<PtyEvent>,
-        decode: impl FnOnce(Reply) -> Result<T, axome_protocol::rpc::WireError>,
-    ) -> Result<T, ApiError> {
-        self.inner.remote_runs.validate_start(
-            &self.inner.host,
-            &run_id,
-            server,
-            kind,
-            owner_id.as_deref(),
-        )?;
-        self.inner.remember_claim(server, path, None, false);
-        let _guard = self.inner.transition(server).lock_owned().await;
-        let workbench = owner_id
-            .as_deref()
-            .and_then(|owner| {
-                self.inner
-                    .leases
-                    .lock()
-                    .0
-                    .get(&(owner.to_owned(), server.to_owned()))
-                    .map(|lease| lease.id.clone())
-            })
-            .ok_or_else(|| {
-                ApiError::InvalidArgument(format!(
-                    "Window has no attached workbench on remote `{server}`"
-                ))
-            })?;
-        let reply = self
-            .inner
-            .call_reply_for(server, Some(&workbench), request)
-            .await?;
-        let result = decode(reply).map_err(ApiError::from)?;
-        let _admission = Arc::clone(&self.inner.host.admission).read_owned().await;
-        self.inner.remote_runs.adopt(
-            Arc::downgrade(&self.inner),
-            &self.inner.host,
-            run_id,
-            server.to_owned(),
-            workbench,
-            kind,
-            output,
-            events,
-            owner_id,
-        )?;
-        Ok(result)
-    }
+fn attachment(token: Option<u64>) -> Result<u64, ApiError> {
+    token.ok_or_else(|| ApiError::NotFound("Terminal view is closed".into()))
+}
 
-    async fn stop_local(&self, kind: RemoteRunKind, run_id: String) -> Result<(), ApiError> {
-        self.local(move |host| match kind {
-            RemoteRunKind::Session => host.session_stop(run_id),
-            RemoteRunKind::Shell => host.shell_stop(run_id),
-            RemoteRunKind::Task => host.tasks_stop(run_id),
-        })
-        .await
-    }
+fn remote_terminal(server: &str, path: &str, kind: PtyKind) -> Result<RemoteTerminal, ApiError> {
+    Ok(RemoteTerminal {
+        server: server.to_owned(),
+        folder_path: Target::normalize_remote_path(path)?,
+        kind,
+    })
 }

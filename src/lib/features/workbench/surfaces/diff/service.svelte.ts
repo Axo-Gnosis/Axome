@@ -1,19 +1,12 @@
 import { backend } from '$lib/api/backend'
 import { notify } from '$lib/features/notifications/state.svelte'
 import type { CompareFileSide, CompareSide, DiffTab, TabId, TurnDiffFile } from '$lib/features/workbench/model'
-import {
-  addChangesTab,
-  addCommitTab,
-  addCompareTab,
-  addRangeTab,
-  addStashTab,
-  addTurnDiffTab
-} from '$lib/features/workbench/state.svelte'
+import { openDiffTab } from '$lib/features/workbench/rightPane.svelte'
 import { openTextSnapshot } from '$lib/features/workbench/surfaces/text/service.svelte'
 import { getErrorMessage } from '$lib/utils/client-error'
 import { basename } from '$lib/utils/paths'
 
-export interface OpenDiffOptions {
+interface OpenDiffOptions {
   temporary?: boolean
 }
 
@@ -24,7 +17,7 @@ export async function openWorkingTreeDiff(
   initialFile: string | null = null,
   options: OpenDiffOptions = {}
 ): Promise<TabId> {
-  return addChangesTab(folderPath, staged, scopePath, initialFile, options.temporary ?? true)
+  return openDiffTab(folderPath, { kind: 'working', staged, scopePath }, initialFile, options.temporary)
 }
 
 export async function openCommitDiff(
@@ -35,7 +28,7 @@ export async function openCommitDiff(
   initialFile: string | null = null,
   options: OpenDiffOptions = {}
 ): Promise<TabId> {
-  return addCommitTab(folderPath, commitHash, shortHash, message, initialFile, options.temporary ?? true)
+  return openDiffTab(folderPath, { kind: 'commit', commitHash, shortHash, message }, initialFile, options.temporary)
 }
 
 export async function openStashDiff(
@@ -45,7 +38,7 @@ export async function openStashDiff(
   initialFile: string | null = null,
   options: OpenDiffOptions = {}
 ): Promise<TabId> {
-  return addStashTab(folderPath, stashIndex, message, initialFile, options.temporary ?? true)
+  return openDiffTab(folderPath, { kind: 'stash', stashIndex, message }, initialFile, options.temporary)
 }
 
 export async function openRangeDiff(
@@ -63,13 +56,17 @@ export async function openRangeDiff(
         return hash
       })
     )
-    return addRangeTab(
+    return openDiffTab(
       folderPath,
-      hashes[0],
-      base.label,
-      target ? hashes[1] : null,
-      target?.label ?? 'Working Tree',
-      options.temporary ?? true
+      {
+        kind: 'range',
+        base: hashes[0],
+        baseLabel: base.label,
+        target: target ? hashes[1] : null,
+        targetLabel: target?.label ?? 'Working Tree'
+      },
+      null,
+      options.temporary
     )
   } catch (error) {
     notify.error('Compare failed', getErrorMessage(error))
@@ -78,7 +75,7 @@ export async function openRangeDiff(
 }
 
 export function openCompareDiff(folderPath: string, left: CompareSide, right: CompareFileSide): TabId {
-  return addCompareTab(folderPath, left, right)
+  return openDiffTab(folderPath, { kind: 'compare', left, right })
 }
 
 export function openTurnDiff(
@@ -90,7 +87,7 @@ export function openTurnDiff(
   initialFile: string | null = null,
   options: OpenDiffOptions = {}
 ): TabId {
-  return addTurnDiffTab(folderPath, sessionId, turnId, label, files, initialFile, options.temporary ?? true)
+  return openDiffTab(folderPath, { kind: 'turn', sessionId, turnId, label, files }, initialFile, options.temporary)
 }
 
 export function compareSideLabel(side: CompareSide): string {

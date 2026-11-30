@@ -17,7 +17,7 @@
   import type { ChatChildProgress, ChatDeliverable, ChatJob } from '$lib/types/backend'
   import { cn } from '$lib/utils/cn'
   import { UserGroupIcon } from '@hugeicons/core-free-icons'
-  import { record } from '../tool/payload'
+  import { record } from '$lib/utils/record'
   import { spawnReceipt } from '../tool/receipt'
   import { disclose } from './disclose'
   import type { JobEvent, JobStep } from './groupSteps'

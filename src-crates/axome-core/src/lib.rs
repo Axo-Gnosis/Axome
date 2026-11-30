@@ -4,10 +4,9 @@ pub mod events;
 mod host;
 mod operations;
 pub mod services;
-pub mod workbench_snapshot;
 
 pub use dirs::HostDirs;
-pub use host::{Host, HostOptions};
+pub use host::{Host, HostOptions, PtyStreamAttachment};
 
 /// Encodes raw digest bytes as lowercase hexadecimal.
 pub fn encode_hex(bytes: &[u8]) -> String {

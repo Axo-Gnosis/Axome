@@ -113,10 +113,11 @@
   --text-5xl: 2rem;
   --text-5xl--line-height: 1.1;
 
-  /* EASING // utilities ease-out-expo, ease-out-quart, ease-default. */
+  /* EASING // utilities ease-out-expo, ease-out-quart, ease-default, ease-drawer. */
   --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
   --ease-out-quart: cubic-bezier(0.25, 1, 0.5, 1);
   --ease-default: cubic-bezier(0.2, 0, 0, 1);
+  --ease-drawer: cubic-bezier(0.22, 1, 0.36, 1);
 
   /* DURATIONS // utilities duration-instant, duration-fast, duration-med, duration-slow. */
   --duration-instant: 80ms;
@@ -220,7 +221,7 @@
     @apply underline;
   }
 
-  /* Hide scrollbar for tab bars */
+  /* Hide scrollbars without disabling scrolling. */
   .scrollbar-none {
     scrollbar-width: none;
     &::-webkit-scrollbar {

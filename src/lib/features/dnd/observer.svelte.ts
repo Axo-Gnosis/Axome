@@ -90,8 +90,7 @@ export function dragObserver(options: DragObserverOptions) {
         // Fallback initializer. Some webviews (WebKitGTK in particular)
         // skip dragenter on the observed element when the drag starts
         // inside it — the source element gets the initial enter but the
-        // ancestor observer never sees it. Lazily begin hover from the
-        // first dragover so tab-strip drags still register.
+        // ancestor observer never sees it. Begin hover on the first dragover instead.
         const payload = LocalTransfer.peek()
         const types = dragTypes(event)
         if (!options.accept(payload, types)) return

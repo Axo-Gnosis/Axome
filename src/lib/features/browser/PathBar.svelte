@@ -4,8 +4,8 @@
   import { HardDriveIcon, Home01Icon, MonitorIcon, ServerIcon } from '@hugeicons/core-free-icons'
   import Icon from '$lib/icons/Icon.svelte'
   import type { PathRoot } from '$lib/types/backend'
-  import { isEqualOrParent, normalizeAbsolutePath, splitRemotePath } from '$lib/utils/paths'
-  import { localHostLabel } from './state.svelte'
+  import { localHostLabel } from '$lib/features/remotes/servers.svelte'
+  import { isEqualOrParent, normalizeAbsolutePath, remotePath, serverOf } from '$lib/utils/paths'
 
   let {
     path,
@@ -19,8 +19,8 @@
     hostPinned?: boolean
   } = $props()
 
-  let remote = $derived(splitRemotePath(path))
-  let root = $derived(remote ? `axome://${remote.server}/` : '/')
+  let server = $derived(serverOf(path))
+  let root = $derived(remotePath(server, '/'))
   let pathRoot = $state<PathRoot | null>(null)
   let anchor = $derived(pathRoot && pathRoot.path !== root && isEqualOrParent(pathRoot.path, path) ? pathRoot : null)
   let crumbs = $derived.by(() => {
@@ -68,8 +68,8 @@
     title={hostPinned ? 'Selection stays on this server' : 'Choose Server'}
     onclick={onhosts}
   >
-    {#if remote}<Icon icon={ServerIcon} size={12} />{:else}<Icon icon={MonitorIcon} size={12} />{/if}
-    {remote?.server ?? localHostLabel()}
+    {#if server}<Icon icon={ServerIcon} size={12} />{:else}<Icon icon={MonitorIcon} size={12} />{/if}
+    {server ?? localHostLabel()}
   </Button>
   <Button variant="ghost" size="xs" class="shrink-0 font-mono" title={root} onclick={() => onnavigate(root)}>/</Button>
   {#if anchor}

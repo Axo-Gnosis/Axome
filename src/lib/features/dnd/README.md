@@ -5,9 +5,8 @@ Unified drag-and-drop runtime for Axome.
 ## Payload Schema
 
 - Internal drags stamp the serialized payload as `application/vnd.axome.item+json`.
-- They also stamp an empty kind marker: `application/vnd.axome.kind.tab`,
-  `application/vnd.axome.kind.workbench`, `application/vnd.axome.kind.file`, or
-  `application/vnd.axome.kind.git-change`.
+- They also stamp an empty kind marker for each file or Git-change kind present:
+  `application/vnd.axome.kind.file` or `application/vnd.axome.kind.git-change`.
 - Same-window drags additionally write to `LocalTransfer` for synchronous payload access.
 - External Tauri OS drops are converted into the same payload shape.
 
@@ -15,8 +14,6 @@ Unified drag-and-drop runtime for Axome.
 type DragPayload = {
   source: 'internal' | 'external'
   items: Array<
-    | { kind: 'tab'; tabId: string; sourceWindowLabel?: string }
-    | { kind: 'workbench'; server: string; workbenchId: string; sourceWindowLabel: string }
     | { kind: 'file'; path: string; isDir: boolean; folderPath: string }
     | { kind: 'git-change'; path: string; staged: boolean; folderPath: string }
     | { kind: 'os-files'; paths: string[] }
@@ -47,7 +44,6 @@ by remote webviews as `text/plain`.
 
 ## Active Adapters
 
-- `adapters/tab-strip.ts`: tab and whole-workbench group drag sources.
 - `adapters/file-tree.svelte.ts`: file explorer source + folder/root targets with delayed expand.
 - `adapters/git.svelte.ts`: git change drag sources + staged/unstaged drop zones.
 - `adapters/terminal.svelte.ts`: terminal drops (file paths + image temp-save path insert).

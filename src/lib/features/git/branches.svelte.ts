@@ -1,21 +1,16 @@
 // Folder-keyed branches state using Svelte 5 runes.
 //
 // Owns the Branches view list, preferences, recents,
-// and dirty checkout handling. Preferences persist per workbench and folder
-// under the app_state key `branchesView:<id>:<folderPath>`.
+// and fetch state. Preferences persist per folder in Host KV,
+// shared by browser tabs and scoped by window label on desktop.
 
 import { backend } from '$lib/api/backend'
-import { getGitSummary, onRepoRefresh, refreshGit, runGitAction } from '$lib/features/git/state.svelte'
-import { isGitError, type GitError } from '$lib/features/git/errors'
-import { confirmAsync, pickAsync, type PickOption } from '$lib/features/confirm/service.svelte'
-import { openFolder } from '$lib/features/workbench/state.svelte'
-import { splitRemotePath } from '$lib/utils/paths'
+import { createGitPrefs } from '$lib/features/git/prefs'
+import { onRepoRefresh, runGitAction } from '$lib/features/git/state.svelte'
 import { createFolderKeyedStore } from '$lib/state/folderKeyedStore.svelte'
 import { platform } from '$lib/platform'
-import type { BranchSummary, GitSummary, GitWorktree } from '$lib/types/backend'
-import { localNameForRemoteRef } from '$lib/features/git/gitRefs'
-import { notify } from '$lib/features/notifications/state.svelte'
-import { getErrorMessage } from '$lib/utils/client-error'
+import type { BranchSummary } from '$lib/types/backend'
+import { record } from '$lib/utils/record'
 
 // TYPES //
 
@@ -75,55 +70,33 @@ export const byFolder = {
 /** Forget the folder's branch state; called when the workbench releases the folder. */
 export function releaseBranchFolder(folderPath: string) {
   branchStore.delete(folderPath)
+  preferences.release(folderPath)
   inFlightLoads.delete(folderPath)
   inFlightFetches.delete(folderPath)
 }
 
 // PERSISTENCE //
 
-async function loadPrefs(folderPath: string): Promise<BranchesViewPrefs> {
-  const key = `branchesView:${platform.workbench.id}:${folderPath}`
-  let raw: string | null
-  try {
-    raw = await backend.app.stateGet(key)
-  } catch {
-    return { ...DEFAULT_PREFS, recent: [] }
-  }
-  if (!raw) {
-    const legacyKey = `branchesView:${folderPath}`
-    try {
-      raw = await backend.app.stateGet(legacyKey)
-      if (raw) {
-        await backend.app.statePut(key, raw)
-        await backend.app.stateDelete(legacyKey)
-      }
-    } catch (error) {
-      console.warn('Failed to migrate branchesView prefs:', error)
-    }
-  }
-  if (!raw) return { ...DEFAULT_PREFS, recent: [] }
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(raw)
-  } catch {
-    return { ...DEFAULT_PREFS, recent: [] }
-  }
-  return extractPrefs(parsed)
+function prefsKey(folderPath: string): string {
+  const scope = platform.native ? platform.clientId : 'web'
+  return `branchesView:${scope}:${folderPath}`
 }
 
-async function persistPrefs(folderPath: string, prefs: BranchesViewPrefs): Promise<void> {
+const preferences = createGitPrefs(prefsKey, extractPrefs, (folderPath, prefs) =>
+  branchStore.patch(folderPath, { prefs })
+)
+export const retryBranchPrefs = preferences.retry
+
+async function loadPrefs(folderPath: string): Promise<void> {
   try {
-    await backend.app.statePut(`branchesView:${platform.workbench.id}:${folderPath}`, JSON.stringify(prefs))
-  } catch (e) {
-    console.error('Failed to persist branchesView prefs:', e)
+    await preferences.load(folderPath)
+  } catch (error) {
+    console.warn(`Failed to load branch preferences for ${folderPath}:`, error)
   }
 }
 
 function extractPrefs(blob: unknown): BranchesViewPrefs {
-  if (!blob || typeof blob !== 'object' || Array.isArray(blob)) {
-    return { ...DEFAULT_PREFS, recent: [] }
-  }
-  const v = blob as Record<string, unknown>
+  const v = record(blob)
   const layout: BranchLayout = v.layout === 'list' ? 'list' : 'tree'
   const sort: BranchSort = v.sort === 'alpha' ? 'alpha' : 'date'
   const showRemote = typeof v.showRemote === 'boolean' ? v.showRemote : false
@@ -139,30 +112,29 @@ function patchPrefs(folderPath: string, patch: Partial<BranchesViewPrefs>) {
   if (!current) return
   const nextPrefs = { ...current.prefs, ...patch }
   branchStore.set(folderPath, { ...current, prefs: nextPrefs })
-  void persistPrefs(folderPath, { ...nextPrefs, recent: [...nextPrefs.recent] })
+  preferences.edit(folderPath, patch, nextPrefs)
 }
 
 // LIFECYCLE //
 
-/** Idempotent load. Concurrent callers join the same in-flight
- * promise. Subsequent calls after the first successful load return
- * immediately; use `refresh` to force a re-fetch. */
+/** Load the branch list once, and retry any preference read that failed. */
 export function loadFor(folderPath: string, options: LoadOptions = {}): Promise<void> {
   const autoFetch = options.autoFetch ?? true
   const generation = branchStore.generation(folderPath)
   const existing = inFlightLoads.get(folderPath)
   if (existing) {
     if (!autoFetch) return existing
-    return existing.then(() => autoFetchOnce(folderPath))
+    return existing.then(() => {
+      if (branchStore.generation(folderPath) === generation) return autoFetchOnce(folderPath)
+    })
   }
   if (branchStore.has(folderPath)) {
     if (autoFetch) void autoFetchOnce(folderPath)
-    return Promise.resolve()
+    return loadPrefs(folderPath)
   }
 
   let promise: Promise<void>
   promise = (async () => {
-    const prefs = await loadPrefs(folderPath)
     let list: BranchSummary[] = []
     try {
       list = await backend.git.listBranches(folderPath)
@@ -172,12 +144,13 @@ export function loadFor(folderPath: string, options: LoadOptions = {}): Promise<
     if (branchStore.generation(folderPath) !== generation) return
     branchStore.set(folderPath, {
       list,
-      prefs,
+      prefs: { ...DEFAULT_PREFS, recent: [] },
       fetching: false,
       fetchedThisSession: false,
       lastFetchedAt: null
     })
-    if (autoFetch) void autoFetchOnce(folderPath)
+    await loadPrefs(folderPath)
+    if (autoFetch && branchStore.generation(folderPath) === generation) void autoFetchOnce(folderPath)
   })().finally(() => {
     if (inFlightLoads.get(folderPath) === promise) inFlightLoads.delete(folderPath)
   })
@@ -262,227 +235,4 @@ async function autoFetchOnce(folderPath: string) {
   } catch (e) {
     console.error(`Failed to auto-fetch branches for ${folderPath}:`, e)
   }
-}
-
-// DIRTY CHECKOUT //
-
-/** The live linked checkout holding `branchName`, other than this one. Throws when the inventory is unavailable. */
-async function findOccupyingWorktree(folderPath: string, branchName: string): Promise<GitWorktree | undefined> {
-  const inventory = await backend.git.listWorktrees(folderPath)
-  return inventory.worktrees.find(
-    (worktree) => worktree.branch === branchName && !worktree.isCurrent && worktree.prunable === null && !worktree.bare
-  )
-}
-
-/**
- * Occupied checkout is handled by opening (or declining) its existing worktree, never stashing here.
- * Inventory failures skip the offer; Git's own occupancy refusal still routes through handleOccupiedWorktreeError.
- */
-export async function offerOccupiedWorktree(folderPath: string, branchName: string): Promise<boolean> {
-  let occupied: GitWorktree | undefined
-  try {
-    occupied = await findOccupyingWorktree(folderPath, branchName)
-  } catch (e) {
-    console.error(`Worktree inventory unavailable for ${folderPath}:`, e)
-    return false
-  }
-  if (!occupied) return false
-  const proceed = await confirmAsync({
-    title: 'Open Worktree?',
-    message: `The branch "${branchName}" is checked out in ${occupied.path}.\n\nOpen that worktree? Changes in this checkout will not be stashed or switched.`,
-    confirmLabel: 'Open Worktree'
-  })
-  if (proceed) await openFolder(occupied.path)
-  return true
-}
-
-/** A late occupancy race still offers the owning host's checkout and retains any existing stash. */
-export async function handleOccupiedWorktreeError(folderPath: string, error: unknown): Promise<boolean> {
-  if (!isGitError(error, 'branchInWorktree')) return false
-  let occupied: GitWorktree | undefined
-  try {
-    occupied = await findOccupyingWorktree(folderPath, error.branch)
-  } catch (e) {
-    console.error(`Worktree inventory unavailable for ${folderPath}:`, e)
-  }
-  const host = splitRemotePath(folderPath)
-  const occupiedPath =
-    occupied?.path ?? (host && !splitRemotePath(error.path) ? `axome://${host.server}${error.path}` : error.path)
-  const proceed = await confirmAsync({
-    title: 'Open Worktree?',
-    message: `The branch "${error.branch}" is checked out in ${occupiedPath}.\n\nOpen that worktree? Any recovery stash already created is retained.`,
-    confirmLabel: 'Open Worktree'
-  })
-  if (proceed) await openFolder(occupiedPath)
-  return true
-}
-
-/** Refresh the summary before deciding whether checkout needs a recovery stash. */
-async function dirtyCheck(folderPath: string): Promise<{ dirty: boolean; summary: GitSummary | null }> {
-  await refreshGit(folderPath)
-  const summary = getGitSummary(folderPath)
-  if (!summary || !summary.is_repo) return { dirty: false, summary }
-  const dirty = summary.staged_count > 0 || summary.unstaged_count > 0 || summary.untracked_count > 0
-  return { dirty, summary }
-}
-
-export type CheckoutTarget =
-  | { kind: 'branch'; name: string }
-  | { kind: 'remote'; remoteName: string; localName: string }
-  | { kind: 'detached'; rev: string; label: string }
-
-/** Check out a branch, remote branch (as tracking local) or detached revision; notifies failures. True when HEAD moved. */
-export async function checkoutRef(folderPath: string, target: CheckoutTarget): Promise<boolean> {
-  try {
-    if (target.kind === 'remote') {
-      const { localName } = target
-      const list = await backend.git.listBranches(folderPath)
-      if (list.some((branch) => branch.kind === 'local' && branch.name === localName)) {
-        target = { kind: 'branch', name: localName }
-      }
-    }
-    // A remote ref can resolve to the branch already checked out; nothing to switch.
-    if (target.kind === 'branch' && getGitSummary(folderPath)?.branch === target.name) return false
-    const localName = target.kind === 'branch' ? target.name : target.kind === 'remote' ? target.localName : null
-    if (localName !== null && (await offerOccupiedWorktree(folderPath, localName))) return false
-    const label = target.kind === 'detached' ? target.label : target.kind === 'branch' ? target.name : target.localName
-    const op =
-      target.kind === 'branch'
-        ? { kind: 'checkout' as const, name: target.name }
-        : target.kind === 'remote'
-          ? { kind: 'checkout_remote' as const, remoteName: target.remoteName, localName: target.localName }
-          : { kind: 'checkout_detached' as const, rev: target.rev }
-    let { dirty, summary } = await dirtyCheck(folderPath)
-    if (!dirty) {
-      try {
-        await runGitAction(folderPath, (path) => backend.git.branch(path, op))
-        if (localName !== null) markRecent(folderPath, localName)
-        return true
-      } catch (error) {
-        if (!isGitError(error, 'dirtyWorktree')) throw error
-        await refreshGit(folderPath)
-        summary = getGitSummary(folderPath)
-      }
-    }
-    const staged = summary?.staged_count ?? 0
-    const unstaged = summary?.unstaged_count ?? 0
-    const untracked = summary?.untracked_count ?? 0
-    const moved = await confirmAsync({
-      title: `Checkout ${label}?`,
-      message: `This working tree has ${staged} staged, ${unstaged} unstaged and ${untracked} untracked changes. Stash them, including untracked files, and switch? They stay recoverable from the Stashes tab.\n\nOther sessions in this folder share this working tree, so switching affects them too.`,
-      confirmLabel: 'Stash & Checkout',
-      run: () =>
-        runGitAction(folderPath, async (path) => {
-          if (localName !== null) {
-            const occupied = await findOccupyingWorktree(folderPath, localName).catch(() => undefined)
-            if (occupied) {
-              const error: GitError = {
-                kind: 'branchInWorktree',
-                branch: localName,
-                path: occupied.path,
-                message: `Branch '${localName}' is checked out in the worktree at ${occupied.path}`
-              }
-              throw error
-            }
-          }
-          await backend.git.stash(path, {
-            kind: 'push',
-            message: `auto-stash before switch to ${label}`,
-            scope: { kind: 'all', includeUntracked: true }
-          })
-          await backend.git.branch(path, op)
-        })
-    })
-    if (moved && localName !== null) markRecent(folderPath, localName)
-    return moved
-  } catch (error) {
-    if (await handleOccupiedWorktreeError(folderPath, error)) return false
-    notify.error('Checkout failed', getErrorMessage(error))
-    return false
-  }
-}
-
-/** `rev` is what git should resolve: `name`, or the fully qualified ref when a ref of another kind shares the name (git resolves bare names tag-first). */
-export type RefPick = { kind: 'branch' | 'remote' | 'tag'; name: string; rev: string }
-
-/** Filterable picker over local branches, remote branches and tags; a tag-list failure notifies `errorTitle` only when tags are included. */
-export async function pickRef(
-  folderPath: string,
-  options: {
-    title: string
-    placeholder: string
-    errorTitle: string
-    includeCurrent?: boolean
-    remotes?: boolean
-    tags?: boolean
-  }
-): Promise<RefPick | null> {
-  const { includeCurrent = false, remotes = true, tags: includeTags = true } = options
-  const [, tagList] = await Promise.all([
-    loadFor(folderPath, { autoFetch: false }),
-    backend.git.listTags(folderPath).catch((error) => {
-      if (includeTags) {
-        notify.error(options.errorTitle, getErrorMessage(error))
-        return null
-      }
-      return []
-    })
-  ])
-  if (!tagList) return null
-  const list = byFolder.get(folderPath)?.list ?? []
-  const kindsByName = new Map<string, Set<RefPick['kind']>>()
-  for (const branch of list) {
-    const kind = branch.kind === 'local' ? 'branch' : 'remote'
-    kindsByName.set(branch.name, (kindsByName.get(branch.name) ?? new Set()).add(kind))
-  }
-  for (const tag of tagList) {
-    kindsByName.set(tag.name, (kindsByName.get(tag.name) ?? new Set()).add('tag'))
-  }
-  const collides = (name: string) => (kindsByName.get(name)?.size ?? 0) > 1
-  const picks: PickOption[] = [
-    ...list.filter((branch) => branch.kind === 'local' && (includeCurrent || !branch.isCurrent)),
-    ...list.filter((branch) => remotes && branch.kind === 'remote')
-  ].map((branch) => ({
-    value: `${branch.kind === 'local' ? 'branch' : 'remote'}:${branch.name}`,
-    label: branch.name,
-    description: `${branch.kind === 'local' ? 'Branch' : 'Remote Branch'} · ${branch.tip.shortHash}`
-  }))
-  if (includeTags) {
-    picks.push(
-      ...tagList.map((tag) => ({
-        value: `tag:${tag.name}`,
-        label: tag.name,
-        description: `Tag · ${tag.shortHash}`
-      }))
-    )
-  }
-  const value = await pickAsync({
-    title: options.title,
-    filterPlaceholder: options.placeholder,
-    options: picks
-  })
-  if (value === null) return null
-  const separator = value.indexOf(':')
-  const kind = value.slice(0, separator) as RefPick['kind']
-  const name = value.slice(separator + 1)
-  const qualified =
-    kind === 'branch' ? `refs/heads/${name}` : kind === 'remote' ? `refs/remotes/${name}` : `refs/tags/${name}`
-  return { kind, name, rev: collides(name) ? qualified : name }
-}
-
-export async function checkoutTo(folderPath: string): Promise<void> {
-  const ref = await pickRef(folderPath, {
-    title: 'Checkout to',
-    placeholder: 'Select a ref to checkout',
-    errorTitle: 'Checkout failed'
-  })
-  if (!ref) return
-  const { kind, name, rev } = ref
-  const target: CheckoutTarget =
-    kind === 'branch'
-      ? { kind: 'branch', name }
-      : kind === 'remote'
-        ? { kind: 'remote', remoteName: rev, localName: localNameForRemoteRef(name) }
-        : { kind: 'detached', rev, label: rev }
-  await checkoutRef(folderPath, target)
 }

@@ -1,175 +1,130 @@
-//! Home activity aggregated from cached session-index observations.
+//! Project activity read directly from the session cache, independent of refresh jobs.
 
-use crate::services::{
-    folders::folder_name,
-    session_index::{Observation, SourceId},
-};
-use axome_protocol::activity_map::{DiscoveredHarnessActivity, DiscoveredProject};
-use chrono::{DateTime, Local, TimeZone};
-use std::{
-    collections::{BTreeMap, HashMap},
-    path::Path,
-};
+use axome_protocol::activity_map::{ActivityMapSnapshot, ProjectActivity};
+use chrono::{DateTime, FixedOffset, Local, TimeZone};
+use rusqlite::Connection;
+use std::{collections::BTreeMap, path::Path};
 
 const MAX_RESULTS: usize = 50;
 const WINDOW_DAYS: usize = 7;
 
-#[derive(Default)]
-struct Tally<'a> {
-    last: &'a str,
+struct Tally {
+    last: DateTime<FixedOffset>,
     daily: [u32; WINDOW_DAYS],
 }
 
-fn rank(observation: &Observation) -> (bool, Option<&str>) {
-    (
-        observation.key.scope == observation.folder_path,
-        observation.updated_at.as_deref(),
-    )
+pub(crate) fn read(conn: &Connection) -> rusqlite::Result<ActivityMapSnapshot> {
+    aggregate(conn, Local::now())
 }
 
-pub(crate) fn aggregate(observations: &[Observation]) -> Vec<DiscoveredProject> {
-    let mut sessions: HashMap<(&str, &str, &str), &Observation> = HashMap::new();
-    for observation in observations {
-        let SourceId::Harness(harness_id) = &observation.key.source else {
+fn aggregate<Tz: TimeZone>(
+    conn: &Connection,
+    now: DateTime<Tz>,
+) -> rusqlite::Result<ActivityMapSnapshot> {
+    let timezone = now.timezone();
+    let today = now.date_naive();
+    let mut projects = BTreeMap::new();
+    let mut statement = conn.prepare(
+        "SELECT folder_path, updated_at FROM indexed_sessions WHERE updated_at IS NOT NULL",
+    )?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let path = row.get_ref(0)?;
+        let stamp = row.get_ref(1)?;
+        let (Ok(path), Ok(stamp)) = (path.as_str(), stamp.as_str()) else {
             continue;
         };
-        if observation.updated_at.is_none() {
+        let Ok(time) = DateTime::parse_from_rfc3339(stamp) else {
+            continue;
+        };
+        if !Path::new(path).is_absolute() {
             continue;
         }
-        sessions
-            .entry((
-                observation.folder_path.as_str(),
-                harness_id.as_str(),
-                observation.session_id.as_str(),
-            ))
-            .and_modify(|best| {
-                if rank(observation) > rank(best) {
-                    *best = observation;
-                }
-            })
-            .or_insert(observation);
-    }
-    let day_starts = day_boundaries();
-    let mut projects: BTreeMap<&str, BTreeMap<&str, Tally>> = BTreeMap::new();
-    for ((folder, harness, _), observation) in sessions {
-        let Some(updated_at) = observation.updated_at.as_deref() else {
-            continue;
-        };
-        let Ok(time) = DateTime::parse_from_rfc3339(updated_at) else {
-            continue;
-        };
-        let tally = projects
-            .entry(folder)
-            .or_default()
-            .entry(harness)
-            .or_default();
-        tally.last = tally.last.max(updated_at);
-        if let Some(day) = bucket_timestamp(time.timestamp(), &day_starts) {
-            tally.daily[day] += 1;
+        let tally = projects.entry(path.to_owned()).or_insert(Tally {
+            last: time,
+            daily: [0; WINDOW_DAYS],
+        });
+        tally.last = tally.last.max(time);
+        // Date differences, not elapsed hours: daylight-saving transitions can shorten a day.
+        let days_ago = (today - time.with_timezone(&timezone).date_naive()).num_days();
+        if (0..WINDOW_DAYS as i64).contains(&days_ago) {
+            let day = WINDOW_DAYS - 1 - days_ago as usize;
+            tally.daily[day] = tally.daily[day].saturating_add(1);
         }
     }
-    let mut results: Vec<DiscoveredProject> = projects
+    let mut projects: Vec<_> = projects.into_iter().collect();
+    // Stable sort preserves path order when projects share a last-active time.
+    projects.sort_by(|(_, a), (_, b)| b.last.cmp(&a.last));
+    Ok(projects
         .into_iter()
-        .map(|(path, harnesses)| {
-            let harnesses: Vec<DiscoveredHarnessActivity> = harnesses
-                .into_iter()
-                .map(|(harness_id, tally)| DiscoveredHarnessActivity {
-                    harness_id: harness_id.to_owned(),
-                    last_active: tally.last.to_owned(),
-                    daily_counts: tally.daily,
-                })
-                .collect();
-            DiscoveredProject {
-                path: path.to_owned(),
-                name: folder_name(Path::new(path)),
-                path_exists: Path::new(path).is_dir(),
-                last_active: harnesses
-                    .iter()
-                    .map(|harness| harness.last_active.as_str())
-                    .max()
-                    .unwrap_or_default()
-                    .to_owned(),
-                harnesses,
-            }
+        .take(MAX_RESULTS)
+        .map(|(path, tally)| ProjectActivity {
+            path,
+            last_active: tally
+                .last
+                .to_utc()
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            daily_counts: tally.daily,
         })
-        .collect();
-    results.sort_by(|a, b| b.last_active.cmp(&a.last_active));
-    results.truncate(MAX_RESULTS);
-    results
-}
-
-/// day_starts[0] is six days ago and day_starts[6] is today, in the local timezone.
-fn day_boundaries() -> [i64; WINDOW_DAYS] {
-    let today = Local::now().date_naive();
-    let mut starts = [0i64; WINDOW_DAYS];
-    for (i, start) in starts.iter_mut().enumerate() {
-        let date = today - chrono::Duration::days((WINDOW_DAYS - 1 - i) as i64);
-        if let Some(dt) = date.and_hms_opt(0, 0, 0) {
-            if let Some(local) = Local.from_local_datetime(&dt).earliest() {
-                *start = local.timestamp();
-            }
-        }
-    }
-    starts
-}
-
-fn bucket_timestamp(ts: i64, day_starts: &[i64; WINDOW_DAYS]) -> Option<usize> {
-    day_starts.iter().rposition(|&start| ts >= start)
+        .collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::session_index::SourceKey;
-    use chrono::{SecondsFormat, Utc};
+    use crate::services::{
+        axo::history::HistoryRow, db::DatabaseService, session_index::commit_listing,
+    };
 
-    fn observation(
-        scope: Option<&str>,
-        preset: Option<&str>,
-        folder: &str,
-        id: &str,
-        updated_at: Option<&str>,
-    ) -> Observation {
-        Observation {
-            key: SourceKey::new(
-                scope.map(Path::new),
-                SourceId::Harness("omp".into()),
-                preset,
-            ),
-            session_id: id.into(),
-            folder_path: folder.into(),
-            title: None,
-            last_message: None,
-            message_count: None,
-            updated_at: updated_at.map(Into::into),
-            model: None,
-            git_branch: None,
-            archived: false,
+    #[test]
+    fn uses_local_calendar_days_and_a_stable_top_fifty() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DatabaseService::new(dir.path().join("test.db")).unwrap();
+        let writer = db.write();
+        let make_row = |id: &str, stamp: &str| HistoryRow {
+            id: id.into(),
+            updated_at: Some(stamp.into()),
+            ..Default::default()
+        };
+        commit_listing(
+            writer.conn(),
+            "/recent",
+            "t1",
+            &[
+                make_row("old", "2026-11-23T22:59:59Z"),
+                make_row("first-day", "2026-11-23T23:00:00Z"),
+                make_row("yesterday", "2026-11-29T22:59:59Z"),
+                make_row("today", "2026-11-29T23:00:00Z"),
+            ],
+            None,
+        )
+        .unwrap();
+        commit_listing(
+            writer.conn(),
+            "/invalid",
+            "t1",
+            &[make_row("invalid", "not a timestamp")],
+            None,
+        )
+        .unwrap();
+        for index in 0..51 {
+            commit_listing(
+                writer.conn(),
+                &format!("/older-{index:02}"),
+                "t1",
+                &[make_row("same-id", "2026-11-10T10:00:00Z")],
+                None,
+            )
+            .unwrap();
         }
-    }
-
-    #[test]
-    fn bucket_timestamp_edges() {
-        let starts = day_boundaries();
-        assert_eq!(bucket_timestamp(0, &starts), None);
-        assert_eq!(bucket_timestamp(starts[6], &starts), Some(6));
-    }
-
-    #[test]
-    fn duplicate_observations_count_once() {
-        let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
-        let project = "/work/project";
-        let projects = aggregate(&[
-            observation(Some(project), None, project, "a", Some(&now)),
-            observation(Some(project), Some("work"), project, "a", Some(&now)),
-            observation(None, None, project, "a", Some(&now)),
-            observation(None, Some("work"), project, "a", Some(&now)),
-            observation(Some(project), None, project, "undated", None),
-            observation(None, None, "/work/other", "b", None),
-        ]);
-        assert_eq!(projects.len(), 1);
-        assert_eq!(projects[0].path, project);
-        assert_eq!(projects[0].last_active, now);
-        assert_eq!(projects[0].harnesses[0].daily_counts.iter().sum::<u32>(), 1);
+        let now = DateTime::parse_from_rfc3339("2026-11-30T14:30:00+01:00").unwrap();
+        let projects = aggregate(db.read().conn(), now).unwrap();
+        assert_eq!(projects.len(), 50);
+        assert_eq!(projects[0].path, "/recent");
+        assert_eq!(projects[0].daily_counts, [1, 0, 0, 0, 0, 1, 1]);
+        assert_eq!(projects[0].last_active, "2026-11-29T23:00:00.000Z");
+        assert_eq!(projects[1].path, "/older-00");
+        assert_eq!(projects[49].path, "/older-48");
+        assert_eq!(projects[49].daily_counts, [0; 7]);
     }
 }

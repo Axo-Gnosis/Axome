@@ -52,7 +52,8 @@
   const busy = $derived(localBusy || isOperationPending(folderPath))
 
   $effect(() => {
-    void loadCommitPrefs(folderPath)
+    const path = folderPath
+    void loadCommitPrefs(path).catch((error) => console.warn(`Failed to load commit preferences for ${path}:`, error))
   })
 
   async function run(task: () => unknown | Promise<unknown>) {
@@ -79,7 +80,7 @@
         if (current.enabled) return run(() => continueOperation(path))
         return
       case 'commit':
-        if (current.enabled) return runCommit({ kind: 'commit', post: current.post })
+        if (current.enabled) return runCommit({ kind: 'commit', post: current.post, fromPrimary: true })
         return
       case 'publish':
         return run(() => publishBranch(path, current.branch))

@@ -24,7 +24,7 @@
   } from '$lib/features/settings/state/nix.svelte'
   import { timeAgo } from '$lib/utils/date'
 
-  let { folderPath }: { folderPath: string } = $props()
+  let { folderPath, side }: { folderPath: string; side: 'left' | 'right' } = $props()
 
   let status = $derived(getNixStatus(folderPath))
   let detection = $derived(getNixDetection(folderPath))
@@ -34,7 +34,7 @@
 </script>
 
 {#if status && detection}
-  <RailApplet label="Nix environment" {status}>
+  <RailApplet label="Nix environment" {status} {side}>
     {#snippet icon()}
       <MaskIcon src={nixosUrl} width={16} />
     {/snippet}

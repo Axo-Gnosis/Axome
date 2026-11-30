@@ -35,7 +35,7 @@
 <nav
   bind:this={navEl}
   aria-label="Turn navigation"
-  class="pointer-events-none absolute inset-y-3 left-1.5 z-20 flex items-center"
+  class="pointer-events-none absolute inset-y-3 right-1.5 z-20 flex items-center"
 >
   <div class="pointer-events-auto flex max-h-full scrollbar-none flex-col items-center overflow-y-auto py-1">
     {#each turns as turn, index (turn.id)}
@@ -74,7 +74,7 @@
     <div
       role="tooltip"
       style:top={`${clampedTop}px`}
-      class="pointer-events-none absolute left-6 w-72 max-w-[min(18rem,calc(100vw-6rem))] -translate-y-1/2 rounded-xl border border-edge-strong bg-surface/95 px-3.5 py-2.5 shadow-popover backdrop-blur-sm"
+      class="pointer-events-none absolute right-6 w-72 max-w-[min(18rem,calc(100vw-6rem))] -translate-y-1/2 rounded-xl border border-edge-strong bg-surface/95 px-3.5 py-2.5 shadow-popover backdrop-blur-sm"
     >
       <p class="line-clamp-2 text-sm leading-snug font-semibold text-bright">{preview.user}</p>
       {#if preview.agent}

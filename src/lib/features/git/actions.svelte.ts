@@ -1,20 +1,24 @@
 import { backend } from '$lib/api/backend'
-import { revealGitChanges } from '$lib/features/app-shell/sidebar/state.svelte'
-import { confirmAsync, pickAsync, promptAsync } from '$lib/features/confirm/service.svelte'
+import { openRightPanel } from '$lib/features/app-shell/rightPanel.svelte'
+import { confirmAsync, pickAsync, promptAsync, type PickOption } from '$lib/features/confirm/service.svelte'
+import { byFolder as branchesByFolder, loadFor as loadBranches, markRecent } from '$lib/features/git/branches.svelte'
 import {
   getCommitState,
   getEditedCommitMessage,
   loadCommitPrefs,
   setCommitDraft,
   setSkipHooks,
-  syncCommitTemplate
+  syncCommitTemplate,
+  type CommitState
 } from '$lib/features/git/commit.svelte'
-import type { PostCommit } from '$lib/features/git/commitButton'
-import { isGitError } from '$lib/features/git/errors'
+import { resolvePrimaryAction, type PostCommit } from '$lib/features/git/commitButton'
+import { isGitError, type GitError } from '$lib/features/git/errors'
+import { localNameForRemoteRef } from '$lib/features/git/gitRefs'
 import { describeOperation, type OperationDisplay } from '$lib/features/git/operation'
 import {
   discardAll,
   getGitSummary,
+  refreshGit,
   runGitAction,
   stageAll,
   stageFiles,
@@ -22,16 +26,12 @@ import {
 } from '$lib/features/git/state.svelte'
 import { runNotifiedTask, type RunNotifiedTaskOptions } from '$lib/features/notifications/runNotifiedTask'
 import { notify } from '$lib/features/notifications/state.svelte'
-import { forgetRecentWorktree } from '$lib/features/folders/state.svelte'
 import { forgetWorktree, refreshWorktreeRepository, refreshWorktrees } from '$lib/features/git/worktrees.svelte'
-import { openTaskTab, startTaskTab } from '$lib/features/tasks/service.svelte'
-import { closeWorktreeTabs } from '$lib/features/workbench/tabActions.svelte'
-import {
-  forgetClosedWorktreeTabs,
-  getActiveFolderPath,
-  getTabs,
-  openFolder
-} from '$lib/features/workbench/state.svelte'
+import { removeSavedProject } from '$lib/features/projects/state.svelte'
+import { openTaskRun } from '$lib/features/tasks/service.svelte'
+import { runWithWorktreeClose } from '$lib/features/workbench/actions.svelte'
+import { getActiveTextFilePath } from '$lib/features/workbench/rightPane.svelte'
+import { getActiveFolderPath, openFolder } from '$lib/features/workbench/state.svelte'
 import type {
   GitConflict,
   GitConflictSide,
@@ -39,11 +39,13 @@ import type {
   GitResetMode,
   GitSequencerAction,
   GitStashScope,
+  GitSummary,
+  GitWorktree,
   GitWorktreeCheckout,
   GitWorktreeResult
 } from '$lib/types/backend'
 import { getErrorMessage } from '$lib/utils/client-error'
-import { basename, isPathWithin } from '$lib/utils/paths'
+import { basename, isPathWithin, remotePath, serverOf } from '$lib/utils/paths'
 import { SvelteSet } from 'svelte/reactivity'
 
 const GIT_ACTION_NOTIFICATIONS = {
@@ -257,7 +259,7 @@ function gitRecovery(folderPath: string, error: unknown): (() => Promise<unknown
 }
 
 export function showMergeConflicts(detail: string): void {
-  revealGitChanges()
+  openRightPanel('git')
   notify.warning('Merge conflicts', `Resolve the conflicts in Source Control, then continue.\n${detail}`)
 }
 
@@ -573,11 +575,11 @@ export function syncFolder(folderPath: string, rebase = false): Promise<void | u
   )
 }
 
-export type CommitVariant = { kind: 'commit'; post: PostCommit } | { kind: 'amend' } | { kind: 'all' }
+export type CommitVariant =
+  { kind: 'commit'; post: PostCommit; fromPrimary?: true } | { kind: 'amend' } | { kind: 'all' }
 
 /** Palette commit: uses the draft, prompting for a message when it is empty (amend keeps the previous message). */
 export async function commitWithPrompt(folderPath: string, variant: CommitVariant): Promise<void> {
-  await loadCommitPrefs(folderPath)
   if (variant.kind !== 'amend' && !getCommitState(folderPath).draft.trim()) {
     const title =
       variant.kind === 'all'
@@ -601,9 +603,21 @@ export async function commitWithPrompt(folderPath: string, variant: CommitVarian
 
 /** Commit the folder's draft with its Sign Off / Skip Hooks flags; offers to stage everything when nothing is staged. */
 export async function commitFolder(folderPath: string, variant: CommitVariant): Promise<void> {
+  if (!getGitSummary(folderPath)) return
+  let state: CommitState | null
+  try {
+    state = await loadCommitPrefs(folderPath)
+  } catch (error) {
+    notify.error('Could not load commit preferences', getErrorMessage(error))
+    return
+  }
   const summary = getGitSummary(folderPath)
-  const state = getCommitState(folderPath)
-  if (!summary) return
+  if (!summary || !state || getCommitState(folderPath) !== state) return
+  if (variant.kind === 'commit' && variant.fromPrimary) {
+    // A retry can change the button label. Never push or sync from a click on the old label.
+    const current = resolvePrimaryAction(summary, state.draft, state.postCommit)
+    if (current.kind !== 'commit' || current.post !== variant.post) return
+  }
   // Capture the exact draft with its message before any prompt lets the user edit it.
   const submitted = state.draft
   const message = submitted.trim()
@@ -617,7 +631,7 @@ export async function commitFolder(folderPath: string, variant: CommitVariant): 
         'There are no staged changes to commit. Would you like to stage all your changes and commit them directly?',
       confirmLabel: 'Stage All & Commit'
     })
-    if (!proceed) return
+    if (!proceed || getCommitState(folderPath) !== state) return
     all = true
   }
   const hash = await runNotifiedGitAction(folderPath, GIT_ACTION_NOTIFICATIONS.commit, () =>
@@ -631,8 +645,10 @@ export async function commitFolder(folderPath: string, variant: CommitVariant): 
     )
   )
   if (!hash) return
-  if (getCommitState(folderPath).draft === submitted) setCommitDraft(folderPath, '')
-  setSkipHooks(folderPath, false)
+  if (getCommitState(folderPath) === state) {
+    if (state.draft === submitted) setCommitDraft(folderPath, '')
+    setSkipHooks(folderPath, false)
+  }
   if (variant.kind === 'commit' && variant.post === 'push') await pushFolder(folderPath)
   else if (variant.kind === 'commit' && variant.post === 'sync') await syncFolder(folderPath)
 }
@@ -1007,8 +1023,8 @@ export async function createWorktree(
         `${result.path}\n${result.warnings.join('\n')}${!result.copyComplete ? '\nAutomatic setup tasks were skipped.' : ''}`
       )
     }
-    await openFolder(result.path)
-    if (!getTabs().some((tab) => tab.folderPath === result.path)) {
+    const opened = await openFolder(result.path)
+    if (!opened) {
       notify.error(
         'Worktree created but not opened',
         `Open ${result.path} from Worktrees. Git creation will not be retried.`
@@ -1018,12 +1034,12 @@ export async function createWorktree(
     notify.success('Worktree created', result.path)
     if (!result.copyComplete) return result
     try {
-      const tasks = await backend.tasks.list(result.path)
+      const activeFilePath = getActiveTextFilePath(opened)
+      const tasks = await backend.tasks.list(opened)
       for (const task of tasks) {
         if (task.runOn !== 'worktreeCreated') continue
         try {
-          const tabId = await openTaskTab(result.path, task)
-          if (tabId !== null) await startTaskTab(tabId, task.clearOnRerun ?? false)
+          await openTaskRun(opened, task, { activeFilePath })
         } catch (error) {
           notify.error(`Setup task failed: ${task.label}`, getErrorMessage(error))
         }
@@ -1051,41 +1067,55 @@ export async function removeWorktree(folderPath: string, worktreePath: string): 
       if (!member || member.isMain || member.locked !== null || member.prunable !== null || member.bare) {
         throw new Error('Only a live, unlocked linked worktree can be removed. Use Prune for stale registrations.')
       }
-      const wasActive = isPathWithin(worktreePath, getActiveFolderPath() ?? '')
       const proceed = await confirmAsync({
         title: 'Remove Worktree?',
-        message: `${worktreePath}\n\nAssociated tabs, sessions and tasks will close. The branch is retained. Axome stops its managed processes only; stop external terminals and independently daemonized commands before continuing.`,
+        message: `${worktreePath}\n\nAssociated tabs and local session views will close. The branch is retained. Axome stops its managed terminals and tasks, not live chats or external processes. Stop external terminals and independently daemonized commands before continuing.`,
         confirmLabel: 'Remove Worktree'
       })
-      if (!proceed || !(await closeWorktreeTabs([worktreePath]))) return
-      try {
-        await runGitAction(folderPath, (path) =>
-          backend.git.worktree(path, { kind: 'remove', worktreePath, force: false })
-        )
-      } catch (error) {
-        if (!isGitError(error, 'worktreeHasChanges')) throw error
-        const force = await confirmAsync({
-          title: 'Force Delete Worktree?',
-          message: `${worktreePath}\n\nTracked, untracked and ignored files in this worktree will be permanently deleted. The branch is retained. This cannot be undone.`,
-          confirmLabel: 'Force Delete'
-        })
-        if (!force) return
-        if (!(await closeWorktreeTabs([worktreePath]))) return
-        await runGitAction(folderPath, (path) =>
-          backend.git.worktree(path, { kind: 'remove', worktreePath, force: true })
-        )
-      }
-      forgetClosedWorktreeTabs(worktreePath)
+      if (!proceed) return
+      const wasActive = isPathWithin(worktreePath, getActiveFolderPath() ?? '')
+      const removed = await runWithWorktreeClose(
+        [worktreePath],
+        async (force) => {
+          const result = await backend.git.worktree(folderPath, { kind: 'remove', worktreePath, force })
+          if (result.kind !== 'removed') throw new Error('The host did not confirm worktree removal.')
+          return result
+        },
+        {
+          removing: true,
+          retry: (error) =>
+            !isGitError(error, 'worktreeHasChanges')
+              ? Promise.resolve(null)
+              : confirmAsync({
+                  title: 'Force Delete Worktree?',
+                  message: `${worktreePath}\n\nTracked, untracked and ignored files in this worktree will be permanently deleted. The branch is retained. This cannot be undone.`,
+                  confirmLabel: 'Force Delete'
+                })
+        }
+      )
+      if (!removed) return
       forgetWorktree(worktreePath)
+      const cleanupErrors: string[] = []
       try {
-        await forgetRecentWorktree(worktreePath)
+        const projects = await backend.projects.list()
+        for (const { path } of projects) {
+          if (!isPathWithin(worktreePath, path)) continue
+          try {
+            await removeSavedProject(path)
+          } catch (error) {
+            cleanupErrors.push(`${path}: ${getErrorMessage(error)}`)
+          }
+        }
       } catch (error) {
-        notify.warning('Worktree removed; recents cleanup failed', getErrorMessage(error))
+        cleanupErrors.push(getErrorMessage(error))
+      }
+      if (cleanupErrors.length > 0) {
+        notify.warning('Worktree removed; project cleanup failed', cleanupErrors.join('\n'))
       }
       await refreshWorktreeRepository(inventory)
-      if (wasActive && inventory.mainPath) {
-        await openFolder(inventory.mainPath)
-        if (!getTabs().some((tab) => tab.folderPath === inventory.mainPath)) {
+      if (wasActive && inventory.mainPath && getActiveFolderPath() === null) {
+        const opened = await openFolder(inventory.mainPath)
+        if (!opened) {
           notify.error(
             'Open primary checkout failed',
             `The worktree was removed. The primary checkout remains at ${inventory.mainPath}.`
@@ -1124,15 +1154,19 @@ export async function migrateWorktreeChanges(folderPath: string, worktreePath: s
       }
       const proceed = await confirmAsync({
         title: 'Migrate Changes to Main?',
-        message: `Source: ${worktreePath}\nMain: ${mainPath}\n\nCaller-owned tabs, sessions and tasks in both folders will close. Main must be clean. Staged, unstaged and nonignored untracked changes move to main; ignored files stay behind. The source worktree stays and a named recovery stash is retained, including on success.\n\nStop external terminals and independently daemonized commands first. Axome can stop only its managed processes.`,
+        message: `Source: ${worktreePath}\nMain: ${mainPath}\n\nOpen tabs and local session views in both folders will close. Main must be clean. Staged, unstaged and nonignored untracked changes move to main; ignored files stay behind. The source worktree stays and a named recovery stash is retained, including on success.\n\nAxome stops its managed terminals and tasks, not live chats or external processes. Stop external terminals and independently daemonized commands first.`,
         confirmLabel: 'Migrate Changes'
       })
-      if (!proceed || !(await closeWorktreeTabs([worktreePath, mainPath]))) return
+      if (!proceed) return
       try {
-        const result = await runGitAction(folderPath, (path) =>
-          backend.git.worktree(path, { kind: 'migrate', worktreePath })
-        )
-        if (result.kind !== 'migrated') throw new Error('The host returned an unexpected migration result.')
+        const result = await runWithWorktreeClose([worktreePath, mainPath], async () => {
+          const result = await backend.git.worktree(folderPath, { kind: 'migrate', worktreePath })
+          if (result.kind !== 'migrated') throw new Error('The host returned an unexpected migration result.')
+          return result
+        })
+        if (!result) return
+        const opened = await openFolder(mainPath, () => openRightPanel('git'))
+        if (!opened) notify.error('Open primary checkout failed', `Open ${mainPath} to inspect migration state.`)
         notify.success(
           'Changes migrated to main',
           result.recoveryStash
@@ -1140,12 +1174,231 @@ export async function migrateWorktreeChanges(folderPath: string, worktreePath: s
             : 'The source worktree had no changes to migrate.'
         )
       } finally {
-        await openFolder(mainPath)
-        if (getTabs().some((tab) => tab.folderPath === mainPath)) revealGitChanges()
-        else notify.error('Open primary checkout failed', `Open ${mainPath} to inspect migration state.`)
         await refreshWorktreeRepository(inventory)
       }
     },
     { loading: { title: 'Migrating worktree changes' }, error: { title: 'Worktree migration failed' } }
   )
+}
+
+// CHECKOUT //
+
+/** The live linked checkout holding `branchName`, other than this one. Throws when the inventory is unavailable. */
+async function findOccupyingWorktree(folderPath: string, branchName: string): Promise<GitWorktree | undefined> {
+  const inventory = await backend.git.listWorktrees(folderPath)
+  return inventory.worktrees.find(
+    (worktree) => worktree.branch === branchName && !worktree.isCurrent && worktree.prunable === null && !worktree.bare
+  )
+}
+
+/**
+ * An occupied checkout is handled even if opening its worktree is declined or fails. Never stash here.
+ * Inventory failures skip the offer; Git's own occupancy refusal still routes through handleOccupiedWorktreeError.
+ */
+async function offerOccupiedWorktree(folderPath: string, branchName: string): Promise<boolean> {
+  let occupied: GitWorktree | undefined
+  try {
+    occupied = await findOccupyingWorktree(folderPath, branchName)
+  } catch (e) {
+    console.error(`Worktree inventory unavailable for ${folderPath}:`, e)
+    return false
+  }
+  if (!occupied) return false
+  const proceed = await confirmAsync({
+    title: 'Open Worktree?',
+    message: `The branch "${branchName}" is checked out in ${occupied.path}.\n\nOpen that worktree? Changes in this checkout will not be stashed or switched.`,
+    confirmLabel: 'Open Worktree'
+  })
+  if (proceed) await openFolder(occupied.path)
+  return true
+}
+
+/** A late occupancy race still offers the owning host's checkout and retains any existing stash. */
+async function handleOccupiedWorktreeError(folderPath: string, error: unknown): Promise<boolean> {
+  if (!isGitError(error, 'branchInWorktree')) return false
+  let occupied: GitWorktree | undefined
+  try {
+    occupied = await findOccupyingWorktree(folderPath, error.branch)
+  } catch (e) {
+    console.error(`Worktree inventory unavailable for ${folderPath}:`, e)
+  }
+  const occupiedPath =
+    occupied?.path ?? (serverOf(error.path) ? error.path : remotePath(serverOf(folderPath), error.path))
+  const proceed = await confirmAsync({
+    title: 'Open Worktree?',
+    message: `The branch "${error.branch}" is checked out in ${occupiedPath}.\n\nOpen that worktree? Any recovery stash already created is retained.`,
+    confirmLabel: 'Open Worktree'
+  })
+  if (proceed) await openFolder(occupiedPath)
+  return true
+}
+
+/** Refresh the summary before deciding whether checkout needs a recovery stash. */
+async function dirtyCheck(folderPath: string): Promise<{ dirty: boolean; summary: GitSummary | null }> {
+  await refreshGit(folderPath)
+  const summary = getGitSummary(folderPath)
+  if (!summary || !summary.is_repo) return { dirty: false, summary }
+  const dirty = summary.staged_count > 0 || summary.unstaged_count > 0 || summary.untracked_count > 0
+  return { dirty, summary }
+}
+
+export type CheckoutTarget =
+  | { kind: 'branch'; name: string }
+  | { kind: 'remote'; remoteName: string; localName: string }
+  | { kind: 'detached'; rev: string; label: string }
+
+/** Check out a branch, remote branch (as tracking local) or detached revision; notifies failures. True when HEAD moved. */
+export async function checkoutRef(folderPath: string, target: CheckoutTarget): Promise<boolean> {
+  try {
+    if (target.kind === 'remote') {
+      const { localName } = target
+      const list = await backend.git.listBranches(folderPath)
+      if (list.some((branch) => branch.kind === 'local' && branch.name === localName)) {
+        target = { kind: 'branch', name: localName }
+      }
+    }
+    // A remote ref can resolve to the branch already checked out; nothing to switch.
+    if (target.kind === 'branch' && getGitSummary(folderPath)?.branch === target.name) return false
+    const localName = target.kind === 'branch' ? target.name : target.kind === 'remote' ? target.localName : null
+    if (localName !== null && (await offerOccupiedWorktree(folderPath, localName))) return false
+    const label = target.kind === 'detached' ? target.label : target.kind === 'branch' ? target.name : target.localName
+    const op =
+      target.kind === 'branch'
+        ? { kind: 'checkout' as const, name: target.name }
+        : target.kind === 'remote'
+          ? { kind: 'checkout_remote' as const, remoteName: target.remoteName, localName: target.localName }
+          : { kind: 'checkout_detached' as const, rev: target.rev }
+    let { dirty, summary } = await dirtyCheck(folderPath)
+    if (!dirty) {
+      try {
+        await runGitAction(folderPath, (path) => backend.git.branch(path, op))
+        if (localName !== null) markRecent(folderPath, localName)
+        return true
+      } catch (error) {
+        if (!isGitError(error, 'dirtyWorktree')) throw error
+        await refreshGit(folderPath)
+        summary = getGitSummary(folderPath)
+      }
+    }
+    const staged = summary?.staged_count ?? 0
+    const unstaged = summary?.unstaged_count ?? 0
+    const untracked = summary?.untracked_count ?? 0
+    const moved = await confirmAsync({
+      title: `Checkout ${label}?`,
+      message: `This working tree has ${staged} staged, ${unstaged} unstaged and ${untracked} untracked changes. Stash them, including untracked files, and switch? They stay recoverable from the Stashes tab.\n\nOther sessions in this folder share this working tree, so switching affects them too.`,
+      confirmLabel: 'Stash & Checkout',
+      run: () =>
+        runGitAction(folderPath, async (path) => {
+          if (localName !== null) {
+            const occupied = await findOccupyingWorktree(folderPath, localName).catch(() => undefined)
+            if (occupied) {
+              const error: GitError = {
+                kind: 'branchInWorktree',
+                branch: localName,
+                path: occupied.path,
+                message: `Branch '${localName}' is checked out in the worktree at ${occupied.path}`
+              }
+              throw error
+            }
+          }
+          await backend.git.stash(path, {
+            kind: 'push',
+            message: `auto-stash before switch to ${label}`,
+            scope: { kind: 'all', includeUntracked: true }
+          })
+          await backend.git.branch(path, op)
+        })
+    })
+    if (moved && localName !== null) markRecent(folderPath, localName)
+    return moved
+  } catch (error) {
+    if (await handleOccupiedWorktreeError(folderPath, error)) return false
+    notify.error('Checkout failed', getErrorMessage(error))
+    return false
+  }
+}
+
+/** `rev` is what git should resolve: `name`, or the fully qualified ref when a ref of another kind shares the name (git resolves bare names tag-first). */
+export type RefPick = { kind: 'branch' | 'remote' | 'tag'; name: string; rev: string }
+
+/** Filterable picker over local branches, remote branches and tags; a tag-list failure notifies `errorTitle` only when tags are included. */
+export async function pickRef(
+  folderPath: string,
+  options: {
+    title: string
+    placeholder: string
+    errorTitle: string
+    includeCurrent?: boolean
+    remotes?: boolean
+    tags?: boolean
+  }
+): Promise<RefPick | null> {
+  const { includeCurrent = false, remotes = true, tags: includeTags = true } = options
+  const [, tagList] = await Promise.all([
+    loadBranches(folderPath, { autoFetch: false }),
+    backend.git.listTags(folderPath).catch((error) => {
+      if (includeTags) {
+        notify.error(options.errorTitle, getErrorMessage(error))
+        return null
+      }
+      return []
+    })
+  ])
+  if (!tagList) return null
+  const list = branchesByFolder.get(folderPath)?.list ?? []
+  const kindsByName = new Map<string, Set<RefPick['kind']>>()
+  for (const branch of list) {
+    const kind = branch.kind === 'local' ? 'branch' : 'remote'
+    kindsByName.set(branch.name, (kindsByName.get(branch.name) ?? new Set()).add(kind))
+  }
+  for (const tag of tagList) {
+    kindsByName.set(tag.name, (kindsByName.get(tag.name) ?? new Set()).add('tag'))
+  }
+  const collides = (name: string) => (kindsByName.get(name)?.size ?? 0) > 1
+  const picks: PickOption[] = [
+    ...list.filter((branch) => branch.kind === 'local' && (includeCurrent || !branch.isCurrent)),
+    ...list.filter((branch) => remotes && branch.kind === 'remote')
+  ].map((branch) => ({
+    value: `${branch.kind === 'local' ? 'branch' : 'remote'}:${branch.name}`,
+    label: branch.name,
+    description: `${branch.kind === 'local' ? 'Branch' : 'Remote Branch'} · ${branch.tip.shortHash}`
+  }))
+  if (includeTags) {
+    picks.push(
+      ...tagList.map((tag) => ({
+        value: `tag:${tag.name}`,
+        label: tag.name,
+        description: `Tag · ${tag.shortHash}`
+      }))
+    )
+  }
+  const value = await pickAsync({
+    title: options.title,
+    filterPlaceholder: options.placeholder,
+    options: picks
+  })
+  if (value === null) return null
+  const separator = value.indexOf(':')
+  const kind = value.slice(0, separator) as RefPick['kind']
+  const name = value.slice(separator + 1)
+  const qualified =
+    kind === 'branch' ? `refs/heads/${name}` : kind === 'remote' ? `refs/remotes/${name}` : `refs/tags/${name}`
+  return { kind, name, rev: collides(name) ? qualified : name }
+}
+
+export async function checkoutTo(folderPath: string): Promise<void> {
+  const ref = await pickRef(folderPath, {
+    title: 'Checkout to',
+    placeholder: 'Select a ref to checkout',
+    errorTitle: 'Checkout failed'
+  })
+  if (!ref) return
+  const { kind, name, rev } = ref
+  const target: CheckoutTarget =
+    kind === 'branch'
+      ? { kind: 'branch', name }
+      : kind === 'remote'
+        ? { kind: 'remote', remoteName: rev, localName: localNameForRemoteRef(name) }
+        : { kind: 'detached', rev, label: rev }
+  await checkoutRef(folderPath, target)
 }

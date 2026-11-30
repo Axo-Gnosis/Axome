@@ -1,11 +1,10 @@
 use crate::common;
 
-use axome_core::{errors::ApiError, Host};
+use axome_core::{errors::ApiError, Host, HostDirs, HostOptions};
 use axome_lib::router::WorkspaceRouter;
-use axome_protocol::settings::PatchSettingsSectionInput;
 use axome_remote::Identity;
 use serde_json::json;
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashSet, fs, sync::Arc};
 use tempfile::tempdir;
 
 /// The retry loop resolves a stop's server by name and reads an unknown name
@@ -25,32 +24,27 @@ fn pending_stops_follow_remote_renames() -> anyhow::Result<()> {
             let temporary = tempdir()?;
 
             let fingerprint = Identity::load_or_generate(temporary.path(), "server")?.fingerprint();
+            let dirs = HostDirs::under(temporary.path());
+            fs::create_dir_all(&dirs.config)?;
+            fs::write(
+                dirs.settings_path(),
+                json!({"remotes": {
+                    "old": {
+                        "address": "axome-unreachable.invalid:7420",
+                        "fingerprint": fingerprint.to_string(),
+                    }
+                }})
+                .to_string(),
+            )?;
             let host = Arc::new(Host::new(
-                axome_core::HostOptions::new(
-                    axome_core::HostDirs::under(temporary.path()),
-                    "test.db",
-                ),
+                HostOptions::new(dirs, "test.db"),
                 Arc::new(|_| Ok(())),
             )?);
             let router = WorkspaceRouter::new(Arc::clone(&host));
-            router
-                .settings_patch_global_section(
-                    None,
-                    PatchSettingsSectionInput {
-                        section: "remotes".into(),
-                        value: json!({
-                            "old": {
-                                "address": "axome-unreachable.invalid:7420",
-                                "fingerprint": fingerprint.to_string(),
-                            }
-                        }),
-                    },
-                )
-                .await?;
 
             router.queue_stop_for_test("old", "orphan-run");
             router.change_remote("old", Some("new")).await?;
-            let expected = HashMap::from([("orphan-run".to_owned(), "new".to_owned())]);
+            let expected = HashSet::from([("new".to_owned(), "orphan-run".to_owned())]);
             assert_eq!(router.pending_stops_for_test(), expected);
             assert_eq!(
                 WorkspaceRouter::new(Arc::clone(&host)).pending_stops_for_test(),
@@ -66,4 +60,33 @@ fn pending_stops_follow_remote_renames() -> anyhow::Result<()> {
             assert_eq!(router.pending_stops_for_test(), expected);
             Ok(())
         })
+}
+
+#[test]
+fn pending_stops_keep_equal_run_ids_on_different_hosts() -> anyhow::Result<()> {
+    let Some(_) = common::isolated_home(
+        "remote_pending_stops::pending_stops_keep_equal_run_ids_on_different_hosts",
+    ) else {
+        return Ok(());
+    };
+    let temporary = tempdir()?;
+    let host = Arc::new(Host::new(
+        HostOptions::new(HostDirs::under(temporary.path()), "test.db"),
+        Arc::new(|_| Ok(())),
+    )?);
+    let router = WorkspaceRouter::new(Arc::clone(&host));
+
+    router.queue_stop_for_test("first", "orphan-run");
+    router.queue_stop_for_test("second", "orphan-run");
+    let expected = HashSet::from([
+        ("first".to_owned(), "orphan-run".to_owned()),
+        ("second".to_owned(), "orphan-run".to_owned()),
+    ]);
+    assert_eq!(router.pending_stops_for_test(), expected);
+    drop(router);
+    assert_eq!(
+        WorkspaceRouter::new(host).pending_stops_for_test(),
+        expected
+    );
+    Ok(())
 }

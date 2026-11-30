@@ -11,19 +11,16 @@
   import TabBeam from '$lib/components/ui/TabBeam.svelte'
   import { XIcon } from '@hugeicons/core-free-icons'
   import Icon from '$lib/icons/Icon.svelte'
-  import { notify, type Notification, type NotificationAction, type NotificationTone } from './state.svelte'
-  import { cn } from '$lib/utils/cn'
+  import {
+    dismissNotification,
+    notify,
+    type Notification,
+    type NotificationAction,
+    type NotificationTone
+  } from './state.svelte'
   import { getErrorMessage } from '$lib/utils/client-error'
 
-  let {
-    notification,
-    onDismiss,
-    showTimestamp = true
-  }: {
-    notification: Notification
-    onDismiss: (id: string) => void
-    showTimestamp?: boolean
-  } = $props()
+  let { notification }: { notification: Notification } = $props()
 
   async function runAction(action: NotificationAction) {
     const id = notification.id
@@ -76,12 +73,12 @@
       </div>
     {/if}
 
-    <div class={cn('text-2xs leading-none text-subtle', !showTimestamp && 'invisible')} aria-hidden={!showTimestamp}>
+    <div class="text-2xs leading-none text-subtle">
       {formatNotificationTimestamp(notification.timestamp)}
     </div>
   </div>
 
-  <IconButton tooltip="Dismiss" class="absolute top-2 right-2" onclick={() => onDismiss(notification.id)}>
+  <IconButton tooltip="Dismiss" class="absolute top-2 right-2" onclick={() => dismissNotification(notification.id)}>
     <Icon icon={XIcon} size={10} />
   </IconButton>
 </Alert.Root>

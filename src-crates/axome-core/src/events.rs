@@ -1,7 +1,6 @@
-use axome_protocol::chat::ChatSummariesChangedEvent;
 use axome_protocol::files::FilesChangedEvent;
+use axome_protocol::folder::SavedProject;
 use axome_protocol::git::GitChangedEvent;
-use axome_protocol::rpc::RecentFolder;
 use axome_protocol::settings::SettingsChangedEvent;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -22,12 +21,12 @@ pub enum HostEvent {
     FilesChanged(FilesChangedEvent),
     GitChanged(GitChangedEvent),
     SettingsChanged(SettingsChangedEvent),
-    RecentFoldersChanged(Vec<RecentFolder>),
+    ProjectsChanged(Vec<SavedProject>),
+    ActiveWorkChanged,
     TasksChanged(String),
     NixChanged(String),
     SessionsChanged(String),
     NotesChanged(String),
-    ChatSummariesChanged(ChatSummariesChangedEvent),
     FileMoved {
         folder_path: PathBuf,
         old_path: PathBuf,

@@ -1,13 +1,7 @@
 use crate::errors::ApiError;
-use crate::events::HostEvent;
 use crate::host::Host;
-use crate::services::app_state_kv::AppStateKvService;
 use crate::services::folders::{find_path_root, folder_name, home_dir, resolve_folder};
 use axome_protocol::folder::{FolderEntry, FolderInfo, PathRoot};
-use axome_protocol::rpc::RecentFolder;
-use rusqlite::Connection;
-
-const RECENT_FOLDERS_KEY: &str = "recent_folders";
 
 impl Host {
     /// Canonicalize a folder path and return its display name.
@@ -40,37 +34,6 @@ impl Host {
             .into_owned())
     }
 
-    pub fn recent_folders_list(&self) -> Result<Vec<RecentFolder>, ApiError> {
-        let db = self.db.read();
-        read_recent_folders(db.conn())
-    }
-
-    pub fn recent_folders_touch(&self, path: String) -> Result<Vec<RecentFolder>, ApiError> {
-        let db = self.db.write();
-        let mut folders = read_recent_folders(db.conn())?;
-        folders.retain(|folder| folder.path != path);
-        folders.insert(
-            0,
-            RecentFolder {
-                path,
-                opened_at: chrono::Utc::now().to_rfc3339(),
-            },
-        );
-        folders.truncate(12);
-        save_recent_folders(db.conn(), &folders)?;
-        self.emit(HostEvent::RecentFoldersChanged(folders.clone()));
-        Ok(folders)
-    }
-
-    pub fn recent_folders_remove(&self, paths: Vec<String>) -> Result<Vec<RecentFolder>, ApiError> {
-        let db = self.db.write();
-        let mut folders = read_recent_folders(db.conn())?;
-        folders.retain(|folder| !paths.contains(&folder.path));
-        save_recent_folders(db.conn(), &folders)?;
-        self.emit(HostEvent::RecentFoldersChanged(folders.clone()));
-        Ok(folders)
-    }
-
     /// Immediate children of a canonicalized directory; directories first, then
     /// case-insensitive by name.
     pub fn folder_list_entries(
@@ -80,22 +43,6 @@ impl Host {
     ) -> Result<Vec<FolderEntry>, ApiError> {
         list_entries(&path, show_hidden)
     }
-}
-
-fn read_recent_folders(conn: &Connection) -> Result<Vec<RecentFolder>, ApiError> {
-    AppStateKvService::get(conn, RECENT_FOLDERS_KEY)
-        .map_err(ApiError::Database)?
-        .map(|json| {
-            serde_json::from_str(&json).map_err(|error| ApiError::Database(error.to_string()))
-        })
-        .transpose()
-        .map(Option::unwrap_or_default)
-}
-
-fn save_recent_folders(conn: &Connection, folders: &[RecentFolder]) -> Result<(), ApiError> {
-    let json =
-        serde_json::to_string(folders).map_err(|error| ApiError::Internal(error.to_string()))?;
-    AppStateKvService::put(conn, RECENT_FOLDERS_KEY, &json).map_err(ApiError::Database)
 }
 
 fn list_entries(path: &str, show_hidden: bool) -> Result<Vec<FolderEntry>, ApiError> {

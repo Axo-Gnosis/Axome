@@ -3,7 +3,7 @@
   import { Button, IconButton } from '$lib/components/ui/button'
   import type { ChatController } from '$lib/features/chat/controller.svelte'
   import { chatExtensionTarget, commandClash } from '$lib/features/chat/extensions'
-  import { openExtensionSettings } from '$lib/features/settings/dialog/state.svelte'
+  import { openExtensionSettings } from '$lib/features/settings/dialog/actions'
   import Icon from '$lib/icons/Icon.svelte'
   import { XIcon } from '@hugeicons/core-free-icons'
 

@@ -109,14 +109,10 @@ export function normalizeWireError(value: unknown): Error | Record<string, unkno
 }
 
 export type ControlMessage =
-  | { ready: { connection_id: string; controller_token: string } }
-  | { busy: true }
-  | { revoked: true }
-  | { closed: true }
-  | { error: Record<string, unknown> & { kind: string } }
+  | { ready: { connection_id: string } }
   | { ping: number }
   | { id: number; response: { Ok: { method: string; params: unknown } } | { Err: unknown } }
-  | { event: { kind: 'workbenches_changed'; payload: null } | { kind: string; payload: unknown } }
+  | { event: { kind: string; payload: unknown } }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
@@ -141,26 +137,12 @@ export function decodeControlMessage(raw: string): ControlMessage {
     if (
       Object.keys(value).length !== 1 ||
       !record(ready) ||
-      Object.keys(ready).length !== 2 ||
+      Object.keys(ready).length !== 1 ||
       typeof ready.connection_id !== 'string' ||
-      !UUID.test(ready.connection_id) ||
-      typeof ready.controller_token !== 'string' ||
-      !UUID.test(ready.controller_token)
+      !UUID.test(ready.connection_id)
     ) {
       throw new Error('Invalid control ready message')
     }
-    return value as ControlMessage
-  }
-  for (const terminal of ['busy', 'revoked', 'closed'] as const) {
-    if (terminal in value) {
-      if (Object.keys(value).length !== 1 || value[terminal] !== true)
-        throw new Error(`Invalid control ${terminal} message`)
-      return value as ControlMessage
-    }
-  }
-  if ('error' in value) {
-    if (Object.keys(value).length !== 1 || !record(value.error) || typeof value.error.kind !== 'string')
-      throw new Error('Invalid control error message')
     return value as ControlMessage
   }
   if ('id' in value) {

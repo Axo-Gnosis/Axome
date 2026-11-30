@@ -1,6 +1,6 @@
 import type { ChatPart } from '$lib/types/backend'
 import { openFileLocation, openLink } from '$lib/features/workbench/links/openLink'
-import { isSchemeUrl } from '$lib/features/workbench/links/parseLink'
+import { isSchemeUrl } from '$lib/utils/urls'
 
 /** Opens what a file or saved part points at; other parts have nothing to open. */
 export function openPart(part: ChatPart, owner: { folderPath: string; sessionId: string | null }): void {

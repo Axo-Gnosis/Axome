@@ -1,11 +1,13 @@
-import type { ChatEvent, FileContent, LspEvent, PtyEvent, SessionStartInfo } from '$lib/types/backend'
+import type { ChatEvent, FileContent, LspEvent, PtyEvent, TerminalIdentity } from '$lib/types/backend'
 import type {
   ChatSinks,
   ChatStreamRequest,
   HostTransport,
   LspStreamRequest,
+  PtyAttachRequest,
   PtySinks,
-  SessionStreamRequest,
+  PtyStreamHandle,
+  PtyStreamRequest,
   ShellStreamRequest,
   StreamHandle,
   TaskStreamRequest
@@ -17,6 +19,7 @@ const MAX_OPEN_BYTES = 64 * 1024
 const MAX_BUFFERED_BYTES = MAX_FRAME_BYTES
 const disconnected = () => new Error(OUTCOME_UNKNOWN)
 const cancelled = () => new Error('Invalid argument: File read cancelled')
+const ptyDetached = () => new DOMException('Terminal view detached', 'AbortError')
 const encoder = new TextEncoder()
 const decoder = new TextDecoder('utf-8', { fatal: true })
 const fileTextDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
@@ -139,18 +142,20 @@ function connect(
 
 type PtyOwner = {
   runId: string
+  folderPath: string
+  identity: TerminalIdentity
   disposed: boolean
   socket: LiveSocket | null
   generation: number | undefined
   cursor: { output_offset: number; event_sequence: number }
-  dimensions: { cols: number; rows: number }
-  exited: boolean
-  started: boolean
+  pendingSize: { cols: number; rows: number } | null
+  canConnect: boolean
+  synced: boolean
   terminal: boolean
   retry: ReturnType<typeof setTimeout> | undefined
   attempts: number
   sinks: PtySinks
-  pendingStartup: PromiseWithResolvers<void> | null
+  pendingReplay: PromiseWithResolvers<void> | null
 }
 
 type ChatOwner = {
@@ -208,7 +213,7 @@ export interface WebStreams {
 }
 
 export function createWebStreams(options: WebStreamsOptions): WebStreams {
-  const ptys = new Map<string, PtyOwner>()
+  const ptys = new Set<PtyOwner>()
   const chats = new Map<string, ChatOwner>()
   const lsps = new Map<string, LspOwner>()
   const stoppedLsps = new Map<string, Promise<void>>()
@@ -219,17 +224,34 @@ export function createWebStreams(options: WebStreamsOptions): WebStreams {
   let notifyingLoss = false
   let disposed = false
 
-  function sendPtyDimensions(owner: PtyOwner): void {
-    if (!owner.socket) return
-    void owner.socket.send(jsonFrame({ kind: 'resize', ...owner.dimensions }), 0).catch(() => owner.socket?.close())
+  async function sendPtyDimensions(owner: PtyOwner): Promise<void> {
+    const { socket, pendingSize } = owner
+    if (!pendingSize || !socket || !owner.synced || owner.generation !== currentGeneration) return
+    owner.pendingSize = null
+    try {
+      await socket.send(jsonFrame({ kind: 'resize', ...pendingSize }), 0)
+    } catch (error) {
+      if (owner.socket === socket) {
+        owner.pendingSize ??= pendingSize
+        socket.close()
+      }
+      throw error
+    }
   }
 
-  function attachPty(owner: PtyOwner): Promise<void> {
+  function connectPty(owner: PtyOwner): void {
+    if (!owner.canConnect || owner.disposed || owner.terminal || owner.socket || currentGeneration === undefined) return
     let created: LiveSocket | null = null
-    // Every retry opens only a PTY attachment, never repeats the start RPC.
-    return connect(
+    // Every connection opens only an attachment, never repeats the start RPC.
+    void connect(
       options,
-      { kind: 'pty', run_id: owner.runId, cursor: owner.cursor },
+      {
+        kind: 'pty',
+        run_id: owner.runId,
+        folder_path: owner.folderPath,
+        terminal: owner.identity,
+        cursor: owner.cursor
+      },
       currentGeneration,
       ({ tag, body }) => {
         if (owner.disposed || owner.terminal || owner.socket !== created || owner.generation !== currentGeneration)
@@ -251,13 +273,13 @@ export function createWebStreams(options: WebStreamsOptions): WebStreams {
         if (frame.kind === 'closed') {
           owner.terminal = true
           const error = normalizeWireError(frame.error)
+          owner.pendingReplay?.reject(error)
+          owner.socket?.close()
           owner.sinks.onEvent({
             type: 'error',
             run_id: owner.runId,
             message: error instanceof Error ? error.message : String(error.message ?? error.kind)
           })
-          owner.pendingStartup?.reject(error)
-          owner.socket?.close()
           return
         }
         if (frame.kind === 'gap') {
@@ -267,106 +289,129 @@ export function createWebStreams(options: WebStreamsOptions): WebStreams {
           owner.sinks.onOutput(encoder.encode(`\r\n[${lost} bytes of terminal history were lost]\r\n`))
           return
         }
-        if (frame.kind !== 'event' || !frame.event) throw new Error('Invalid PTY event')
+        if (frame.kind !== 'event' || frame.event?.run_id !== owner.runId) throw new Error('Invalid PTY event')
+        const event = frame.event
         const sequence = checkedInteger(frame.sequence, 'PTY event sequence')
-        if (frame.event.type === 'synced') {
+        if (event.type === 'synced') {
+          owner.synced = true
           owner.attempts = 0
-          owner.pendingStartup?.resolve()
-          owner.sinks.onEvent(frame.event)
-          if (owner.exited) {
+          void sendPtyDimensions(owner).catch(() => {})
+          owner.pendingReplay?.resolve()
+          owner.sinks.onEvent(event)
+        } else if (sequence > owner.cursor.event_sequence) {
+          owner.cursor.event_sequence = sequence
+          if (event.type === 'exit') {
             owner.terminal = true
+            owner.pendingReplay?.resolve()
             owner.socket?.close()
           }
-        } else if (sequence > owner.cursor.event_sequence) {
-          owner.sinks.onEvent(frame.event)
-          owner.cursor.event_sequence = sequence
-          if (frame.event.type === 'exit') owner.exited = true
+          owner.sinks.onEvent(event)
         }
       },
       () => {
         if (owner.socket !== created) return
         owner.socket = null
-        if (owner.disposed || disposed) owner.pendingStartup?.resolve()
-        else if (!owner.terminal) schedulePty(owner)
+        owner.synced = false
+        schedulePty(owner)
       },
       (socket) => {
         created = socket
         owner.socket = socket
         owner.generation = socket.generation
       }
-    ).then((socket) => {
-      if (owner.disposed || owner.terminal || owner.socket !== socket || socket.generation !== currentGeneration) {
-        socket.close()
-        return
-      }
-      sendPtyDimensions(owner)
-    })
+    ).catch(() => schedulePty(owner))
   }
 
   function schedulePty(owner: PtyOwner): void {
-    if (owner.retry || !owner.started || owner.disposed || owner.terminal || currentGeneration === undefined) return
+    if (
+      owner.retry ||
+      !owner.canConnect ||
+      owner.disposed ||
+      owner.terminal ||
+      owner.socket ||
+      currentGeneration === undefined
+    )
+      return
     const seconds = Math.min(2 ** owner.attempts++, 30)
     owner.retry = setTimeout(() => {
       owner.retry = undefined
-      if (!owner.disposed && !owner.terminal && currentGeneration !== undefined)
-        void attachPty(owner).catch(() => schedulePty(owner))
+      connectPty(owner)
     }, seconds * 1000)
   }
 
-  function openPty(
-    request: SessionStreamRequest | ShellStreamRequest | TaskStreamRequest,
-    sinks: PtySinks
-  ): StreamHandle<SessionStartInfo | void> {
+  function openPty(request: ShellStreamRequest | TaskStreamRequest, sinks: PtySinks): PtyStreamHandle {
+    const { viewId: _viewId, ...params } = request.params
+    const terminal: TerminalIdentity =
+      'preset' in params ? { type: 'shell', preset: params.preset } : { type: 'task', taskId: params.taskId }
+    // Only an explicit start sends this RPC. The daemon does not take a native view ID.
+    const started = options.rpc<void>(request.method, params)
+    return attachPty({ ...params, terminal }, sinks, started)
+  }
+
+  function attachPty(
+    { runId, folderPath, terminal, cols, rows }: Omit<PtyAttachRequest['params'], 'viewId'>,
+    sinks: PtySinks,
+    started = Promise.resolve()
+  ): PtyStreamHandle {
     const owner: PtyOwner = {
-      runId: request.params.runId,
+      runId,
+      folderPath,
+      identity: terminal,
       disposed: false,
       socket: null,
       generation: undefined,
       cursor: { output_offset: 0, event_sequence: 0 },
-      dimensions: { cols: request.params.cols, rows: request.params.rows },
-      exited: false,
-      started: false,
+      pendingSize: { cols, rows },
+      canConnect: false,
+      synced: false,
       terminal: false,
       retry: undefined,
       attempts: 0,
       sinks,
-      pendingStartup: null
+      pendingReplay: null
     }
-    const replaced = ptys.get(owner.runId)
-    if (replaced) {
-      replaced.disposed = true
-      replaced.pendingStartup?.resolve()
-      clearTimeout(replaced.retry)
-      replaced.socket?.close()
-    }
-    ptys.set(owner.runId, owner)
-    // Start is admitted immediately. Disposal never replaces its original metadata or error.
-    const startup = options.rpc<SessionStartInfo | void>(request.method, request.params)
-    const ready = startup.then(async (result) => {
-      if (!owner.disposed && !disposed) {
-        owner.started = true
-        const attached = Promise.withResolvers<void>()
-        owner.pendingStartup = attached
-        void attachPty(owner).catch(() => schedulePty(owner))
-        try {
-          await attached.promise
-        } finally {
-          owner.pendingStartup = null
-        }
+    ptys.add(owner)
+    const ready = started.then(async () => {
+      if (owner.disposed) throw ptyDetached()
+      owner.canConnect = true
+      const attached = Promise.withResolvers<void>()
+      owner.pendingReplay = attached
+      connectPty(owner)
+      try {
+        await attached.promise
+      } finally {
+        owner.pendingReplay = null
       }
-      return result
     })
     return {
       ready,
-      dispose() {
-        if (owner.disposed) return
-        owner.disposed = true
-        owner.pendingStartup?.resolve()
-        clearTimeout(owner.retry)
-        owner.socket?.close()
-        if (ptys.get(owner.runId) === owner) ptys.delete(owner.runId)
-      }
+      write(data) {
+        if (
+          owner.disposed ||
+          owner.terminal ||
+          !owner.socket ||
+          !owner.synced ||
+          owner.generation !== currentGeneration
+        )
+          return Promise.reject(disconnected())
+        return owner.socket.send(data, 1)
+      },
+      resize(cols, rows) {
+        if (owner.disposed || owner.terminal) return Promise.resolve()
+        owner.pendingSize = { cols, rows }
+        return sendPtyDimensions(owner)
+      },
+      dispose: () => disposePty(owner)
     }
+  }
+
+  function disposePty(owner: PtyOwner): void {
+    if (owner.disposed) return
+    owner.disposed = true
+    owner.pendingReplay?.reject(ptyDetached())
+    clearTimeout(owner.retry)
+    owner.socket?.close()
+    ptys.delete(owner)
   }
 
   function attachChat(owner: ChatOwner): Promise<void> {
@@ -790,36 +835,20 @@ export function createWebStreams(options: WebStreamsOptions): WebStreams {
         .send(jsonFrame({ kind: 'message', payload_json: (params as { messageJson: string }).messageJson }), 0)
         .then(() => undefined as T)
     }
-    if (method !== 'run_write' && method !== 'run_resize') return undefined
-    const { runId } = params as { runId: string }
-    const owner = ptys.get(runId)
-    if (!owner || owner.disposed) return Promise.reject(disconnected())
-    if (method === 'run_resize') {
-      const { cols, rows } = params as { cols: number; rows: number }
-      owner.dimensions = { cols, rows }
-      if (currentGeneration === undefined) return Promise.reject(disconnected())
-      if (!owner.socket || owner.socket.socket.readyState !== WebSocket.OPEN) return Promise.resolve(undefined as T)
-      if (owner.generation !== currentGeneration) return Promise.reject(disconnected())
-      return owner.socket
-        .send(jsonFrame({ kind: 'resize', cols: owner.dimensions.cols, rows: owner.dimensions.rows }), 0)
-        .then(() => undefined as T)
-    }
-    if (!owner.socket || owner.generation !== currentGeneration) return Promise.reject(disconnected())
-    return owner.socket.send(new Uint8Array((params as { data: number[] }).data), 1).then(() => undefined as T)
+    return undefined
   }
 
-  function openStream(request: SessionStreamRequest, sinks: PtySinks): StreamHandle<SessionStartInfo>
-  function openStream(request: TaskStreamRequest, sinks: PtySinks): StreamHandle<void>
-  function openStream(request: ShellStreamRequest, sinks: PtySinks): StreamHandle<void>
+  function openStream(request: PtyStreamRequest, sinks: PtySinks): PtyStreamHandle
   function openStream(request: ChatStreamRequest, sinks: ChatSinks): StreamHandle<void>
   function openStream(request: LspStreamRequest, sinks: { onEvent: (event: LspEvent) => void }): StreamHandle<void>
   function openStream(
-    request: SessionStreamRequest | ShellStreamRequest | TaskStreamRequest | ChatStreamRequest | LspStreamRequest,
+    request: PtyStreamRequest | ChatStreamRequest | LspStreamRequest,
     sinks: PtySinks | ChatSinks | { onEvent: (event: LspEvent) => void }
-  ): StreamHandle<SessionStartInfo | void> {
+  ): StreamHandle<void> {
     if (disposed) throw new Error(DISCONNECTED)
     if (request.method === 'lsp_start') return openLsp(request, sinks as { onEvent: (event: LspEvent) => void })
     if (request.method === 'chat_attach') return openChat(request, sinks as ChatSinks)
+    if (request.method === 'pty_attach_view') return attachPty(request.params, sinks as PtySinks)
     return openPty(request, sinks as PtySinks)
   }
 
@@ -834,10 +863,11 @@ export function createWebStreams(options: WebStreamsOptions): WebStreams {
       notifyingLoss = true
       for (const owner of affected) lostLsp(owner, disconnected(), false)
       notifyingLoss = false
-      for (const owner of ptys.values()) {
+      for (const owner of ptys) {
         if (owner.generation !== generation) continue
         owner.socket?.close()
         owner.socket = null
+        owner.synced = false
         if (owner.retry !== undefined) {
           clearTimeout(owner.retry)
           owner.retry = undefined
@@ -859,19 +889,14 @@ export function createWebStreams(options: WebStreamsOptions): WebStreams {
     controlReady(generation) {
       if (disposed) return
       currentGeneration = generation
-      for (const owner of ptys.values()) if (!owner.socket && !owner.disposed && !owner.terminal) schedulePty(owner)
+      for (const owner of ptys) schedulePty(owner)
       for (const owner of chats.values()) if (!owner.socket && !owner.disposed && !owner.terminal) scheduleChat(owner)
     },
     dispose() {
       if (disposed) return
       disposed = true
       currentGeneration = undefined
-      for (const owner of ptys.values()) {
-        owner.pendingStartup?.resolve()
-        owner.disposed = true
-        clearTimeout(owner.retry)
-        owner.socket?.close()
-      }
+      for (const owner of ptys) disposePty(owner)
       for (const owner of chats.values()) {
         owner.pendingStartup.resolve()
         owner.disposed = true
@@ -887,7 +912,6 @@ export function createWebStreams(options: WebStreamsOptions): WebStreams {
         owner.assembly?.cancel()
         rejectFile(owner, cancelled())
       }
-      ptys.clear()
       chats.clear()
       lsps.clear()
       files.clear()

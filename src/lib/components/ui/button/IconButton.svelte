@@ -64,6 +64,7 @@
 
   let {
     tooltip,
+    tooltipDisabled = false,
     ariaLabel,
     shortcut,
     tooltipSide = 'bottom' as const,
@@ -78,6 +79,7 @@
   }: Pick<HTMLButtonAttributes, 'aria-expanded' | 'aria-haspopup' | 'aria-controls'> & {
     [key: `data-${string}`]: string | undefined
     tooltip?: string
+    tooltipDisabled?: boolean
     ariaLabel?: string
     shortcut?: string
     tooltipSide?: 'top' | 'right' | 'bottom' | 'left'
@@ -96,7 +98,7 @@
 </script>
 
 {#if tooltip}
-  <Tooltip.Root>
+  <Tooltip.Root disabled={tooltipDisabled}>
     <Tooltip.Trigger class={classes} aria-label={label} aria-pressed={active} {onclick} {disabled} {...rest}>
       {#if children}{@render children()}{/if}
     </Tooltip.Trigger>

@@ -1,6 +1,6 @@
 # Axome
 
-Axome is a Linux-first desktop workspace for coding agents in local git repositories: native chats built on axo and Axo-Extras, alongside external agent CLIs in terminals.
+Axome is a Linux-first desktop workspace for coding agents in local git repositories: native chats built on axo and Axo-Extras, alongside plain terminals for shells and tasks.
 
 ## The Axo Family
 
@@ -56,7 +56,7 @@ Axophyte ("Axo") may also be the persona you are running as. Its instructions go
   - desktop logic in `src-tauri/src/` modules (`router/`, `windows/`); business logic in `src-crates/axome-core`
   - serialized models in `src-crates/axome-protocol`
 - Frontend rules (Svelte 5, SvelteKit, UI component wrappers, Tailwind styling) live in `src/AGENTS.md`; read it before writing or editing anything under `src/`.
-- Keep sessions folder-scoped; tabs drive the workbench, and a folder is open exactly while it has a tab.
+- Keep sessions and active work host-managed; the focused project owns folder-scoped claims (Git, LSP, files, notes, tasks, Nix), while switching chats or projects never closes live chats or stops running terminals, and right-pane file/diff tabs stay per-project, per-client local UI state.
 
 ## Living Documentation
 

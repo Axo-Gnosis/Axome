@@ -5,8 +5,8 @@
   import { Spinner } from '$lib/components/ui/progress'
   import * as Resizable from '$lib/components/ui/resizable'
   import { SidebarNote, SidebarRow } from '$lib/components/ui/sidebar-row'
-  import SidebarDivision from '$lib/features/app-shell/sidebar/SidebarDivision.svelte'
-  import SidebarPanel from '$lib/features/app-shell/sidebar/SidebarPanel.svelte'
+  import SidebarDivision from '$lib/components/layout/SidebarDivision.svelte'
+  import SidebarPanel from '$lib/components/layout/SidebarPanel.svelte'
   import {
     isShown,
     loadCaptures,
@@ -38,8 +38,8 @@
   }: {
     owner: { folderPath: string; sessionId: string | null }
     turns: Turn[]
-    /** The folder's active bank; `null` when memory is off for it. */
-    bank: string | null
+    /** `undefined` during lookup; `null` when memory is off for this folder. */
+    bank: string | null | undefined
     onJump: (stepId: string) => void
   } = $props()
 
@@ -59,10 +59,11 @@
   const savedFacts = $derived(saved.flatMap((run) => run.facts.map((fact) => ({ run, fact }))))
   const running = $derived(saved.find((run) => run.endedAt === null) ?? null)
   const failed = $derived(saved[0]?.error ? saved[0] : null)
+  const recentBank = $derived(allBanks ? null : bank)
   const recent = $derived(
-    recentCaptures(owner.folderPath, allBanks ? null : bank).filter(
-      (run) => run.sessionId !== owner.sessionId && isShown(run)
-    )
+    recentBank === undefined
+      ? []
+      : recentCaptures(owner.folderPath, recentBank).filter((run) => run.sessionId !== owner.sessionId && isShown(run))
   )
   const days = $derived.by(() => {
     const groups: { label: string; runs: CaptureRun[] }[] = []
@@ -82,7 +83,9 @@
   })
 
   $effect(() => {
-    void loadCaptures(owner.folderPath, { sessionId: null, bank: allBanks ? null : bank, limit: 30 })
+    if (recentBank !== undefined) {
+      void loadCaptures(owner.folderPath, { sessionId: null, bank: recentBank, limit: 30 })
+    }
   })
 
   function dayLabel(timestamp: string) {
@@ -190,6 +193,9 @@
           >
         {/if}
       {/snippet}
+      {#if recentBank === undefined}
+        <SidebarNote>Loading recent memory…</SidebarNote>
+      {/if}
       {#each days as day (day.label)}
         <div class="px-2.5 pt-2 pb-1 text-xs text-subtle">{day.label}</div>
         {#each day.runs as run (run.id)}

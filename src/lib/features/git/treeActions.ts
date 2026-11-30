@@ -1,12 +1,12 @@
 import { backend } from '$lib/api/backend'
-import { revealGitChanges, setSidebarCollapsed, setSidebarView } from '$lib/features/app-shell/sidebar/state.svelte'
+import { openRightPanel } from '$lib/features/app-shell/rightPanel.svelte'
 import { confirmAsync } from '$lib/features/confirm/service.svelte'
 import { revealInExplorer } from '$lib/features/files/explorer.svelte'
 import { discardAllFolder } from '$lib/features/git/actions.svelte'
 import { discardFiles, stageFiles, unstageFiles } from '$lib/features/git/state.svelte'
 import { requestGitTreeReveal } from '$lib/features/git/treeReveal.svelte'
 import { notify } from '$lib/features/notifications/state.svelte'
-import { getActivationSeq } from '$lib/features/workbench/state.svelte'
+import { getActivationSeq } from '$lib/features/workbench/rightPane.svelte'
 import { openHeadSnapshot } from '$lib/features/workbench/surfaces/diff/service.svelte'
 import { openTextFile } from '$lib/features/workbench/surfaces/text/service.svelte'
 import { platform } from '$lib/platform'
@@ -136,15 +136,14 @@ export async function revealInFileManager(folderPath: string, path: string): Pro
 }
 
 export function revealInExplorerView(folderPath: string, path: string): void {
-  setSidebarCollapsed(false)
-  setSidebarView('files')
+  openRightPanel('files')
   void revealInExplorer(folderPath, path, getActivationSeq()).catch((error) =>
     notify.error('Reveal in Explorer failed', getErrorMessage(error))
   )
 }
 
 export function revealInSourceControl(folderPath: string, path: string): void {
-  revealGitChanges()
+  openRightPanel('git')
   requestGitTreeReveal(folderPath, path, getActivationSeq())
 }
 

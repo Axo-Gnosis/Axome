@@ -1,22 +1,27 @@
-//! Remote spawn failures, workbench leases, file URIs and breadcrumb roots stay
-//! on the daemon; desktop settings and recent folders stay local.
+//! Routed operations use the daemon; desktop settings and catalog stay local.
 
 use crate::common;
 
 use axome_core::{
     errors::ApiError,
     events::{EventSink, HostEvent},
+    services::pty::{PtySubscriber, PtyView, PtyViewSubscriber, PtyWindow},
     Host,
 };
 use axome_lib::host_events::DesktopEvent;
 use axome_lib::router::{Target, WorkspaceRouter};
-use axome_protocol::folder::PathRootKind;
-use axome_protocol::rpc::{AttachMode, RecentFolder, Request};
-use axome_protocol::{lsp::LspEvent, pty::PtyEvent, settings::PatchSettingsSectionInput};
-use axome_remote::{Identity, RemoteClient};
+use axome_protocol::folder::{PathRootKind, SavedProject};
+use axome_protocol::rpc::{Open, Reply, Request, Response, WireError};
+use axome_protocol::{lsp::LspEvent, pty::PtyKind, settings::TypographySettings};
+use axome_remote::{
+    tls::server_config,
+    wire::{read_frame, write_frame},
+    Identity, RemoteClient,
+};
 use axome_server::ServerHandle;
-use serde_json::json;
-use std::{fs, future::Future, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    fs, future::Future, io::ErrorKind, net::UdpSocket, path::PathBuf, sync::Arc, time::Duration,
+};
 use tempfile::TempDir;
 use tokio::sync::mpsc;
 
@@ -186,16 +191,8 @@ macro_rules! matrix_test {
 }
 
 matrix_test!(
-    matrix_lease_receives_registry_events_without_folder_claims,
-    lease_receives_registry_events_without_folder_claims
-);
-matrix_test!(
-    matrix_local_leases_follow_authority_and_transfer_identity,
-    local_leases_follow_authority_and_transfer_identity
-);
-matrix_test!(
-    matrix_independent_servers_do_not_share_transition_gates,
-    independent_servers_do_not_share_transition_gates
+    matrix_projects_and_active_work_list,
+    projects_and_active_work_list
 );
 matrix_test!(
     matrix_passive_discovery_does_not_claim_remote_worktrees,
@@ -279,8 +276,8 @@ async fn passive_discovery_does_not_claim_remote_worktrees(
             force: false,
         },
     };
-    // A real tab declaration remains ownership even though passive Home and
-    // picker queries on another connection must not retain any claims.
+    // An explicit folder claim blocks removal from another connection;
+    // passive project discovery must not retain a claim.
     router.claim_folder(remote_linked.clone()).await?;
     assert!(matches!(
         client.call(&request()).await,
@@ -302,318 +299,263 @@ async fn passive_discovery_does_not_claim_remote_worktrees(
     Ok(())
 }
 
-async fn local_leases_follow_authority_and_transfer_identity(
-    fixture: &Fixture,
-) -> anyhow::Result<()> {
-    use axome_protocol::rpc::WorkbenchAttached;
-    let workspace = fixture.workspace("lease-identities")?;
-    let router = &workspace.router;
-    let id = "lease-identities".to_owned();
-    let Some(WorkbenchAttached::Ready { .. }) = router
-        .workbench_attach(
-            "source",
-            "loop",
-            id.clone(),
-            AttachMode::Open {},
-            "old".into(),
-        )
-        .await?
-    else {
-        panic!("source attach refused")
-    };
-    let Some(WorkbenchAttached::Ready {
-        controller_token, ..
-    }) = router
-        .workbench_attach(
-            "source",
-            "loop",
-            id.clone(),
-            AttachMode::Takeover {},
-            "current".into(),
-        )
-        .await?
-    else {
-        panic!("source replacement refused")
-    };
-    router
-        .workbench_detach("source", "loop", id.clone(), "old".into())
-        .await?;
-    assert!(router.workbench_owned("source", "loop", &id, "current"));
-    let snapshot = r#"{"version":4,"activeTabIndex":-1,"tabs":[]}"#;
-    router
-        .workbench_save("loop", id.clone(), snapshot.into())
-        .await?;
-    assert!(router
-        .workbench_transfer("source", "target", "loop", id.clone(), "old".into())
-        .await
-        .is_err());
-    let (started_send, mut started_receive) = tokio::sync::mpsc::unbounded_channel();
-    let started_events: EventSink<PtyEvent> = Arc::new(move |event| {
-        if let PtyEvent::Started { pid, .. } = event {
-            started_send.send(pid).map_err(|error| error.to_string())?;
-        }
-        Ok(())
+async fn projects_and_active_work_list(fixture: &Fixture) -> anyhow::Result<()> {
+    let unconnected = UdpSocket::bind("127.0.0.1:0")?;
+    unconnected.set_nonblocking(true)?;
+    let settings_path = axome_core::HostDirs::under(fixture.root.path())
+        .config
+        .join("settings.jsonc");
+    let mut settings: serde_json::Value = serde_json::from_slice(&fs::read(&settings_path)?)?;
+    settings["remotes"]["unconnected"] = serde_json::json!({
+        "address": unconnected.local_addr()?.to_string(),
+        "fingerprint": fixture.server.fingerprint.to_string(),
     });
-    router
-        .shell_start(
-            "transferred-proxy".into(),
-            workspace.remote.clone(),
-            None,
-            80,
-            24,
-            Arc::new(|_| Ok(())),
-            Arc::clone(&started_events),
-            Some("source".into()),
-        )
-        .await?;
-    let original_pid = tokio::time::timeout(Duration::from_secs(15), started_receive.recv())
-        .await?
-        .flatten()
-        .expect("original shell started");
-    router
-        .workbench_attach(
-            "target",
-            "loop",
-            "occupied-target".into(),
-            AttachMode::Open {},
-            "occupied".into(),
-        )
-        .await?;
-    assert!(router
-        .workbench_transfer("source", "target", "loop", id.clone(), "current".into())
-        .await
-        .is_err());
-    router
-        .workbench_close("loop", "occupied-target".into())
-        .await?;
-    let transferred = router
-        .workbench_transfer("source", "target", "loop", id.clone(), "current".into())
-        .await?;
-    assert_eq!(
-        transferred,
-        WorkbenchAttached::Ready {
-            attachment_id: "current".into(),
-            controller_token: controller_token.clone(),
-            snapshot: snapshot.into(),
-        }
-    );
-    router
-        .workbench_detach("source", "loop", id.clone(), "current".into())
-        .await?;
-    assert!(router.workbench_owned("target", "loop", &id, "current"));
-    workspace
-        .host
-        .pty
-        .ensure_owner("transferred-proxy", Some("target"))
-        .unwrap();
-    assert!(router
-        .remote_runs_release("source", &["transferred-proxy".into()])
-        .await
-        .is_err());
-    assert!(!workspace
-        .host
-        .pty
-        .stop_owned_run("transferred-proxy", "source")
-        .unwrap());
-    router
-        .shell_start(
-            "transferred-proxy".into(),
-            workspace.remote.clone(),
-            None,
-            80,
-            24,
-            Arc::new(|_| Ok(())),
-            started_events,
-            Some("target".into()),
-        )
-        .await?;
-    let adopted_pid = tokio::time::timeout(Duration::from_secs(15), started_receive.recv())
-        .await?
-        .flatten()
-        .expect("adopted shell started");
-    assert_eq!(
-        adopted_pid, original_pid,
-        "window transfer must retain the daemon process"
-    );
-    assert!(
-        !router
-            .workbench_list_for_owner("source", "loop")
-            .await?
-            .iter()
-            .find(|row| row.id == id)
-            .unwrap()
-            .yours
-    );
-    assert!(
-        router
-            .workbench_list_for_owner("target", "loop")
-            .await?
-            .iter()
-            .find(|row| row.id == id)
-            .unwrap()
-            .yours
-    );
-    router
-        .workbench_transfer("target", "source", "loop", id.clone(), "current".into())
-        .await?;
-    assert!(router.workbench_owned("source", "loop", &id, "current"));
-    workspace
-        .host
-        .pty
-        .ensure_owner("transferred-proxy", Some("source"))
-        .unwrap();
-    router.shell_stop("transferred-proxy".into()).await?;
+    fs::write(&settings_path, serde_json::to_vec(&settings)?)?;
 
-    let outsider = fixture.client().await?;
-    outsider
-        .call(&Request::WorkbenchAttach {
-            id: id.clone(),
-            attachment_id: "outsider".into(),
-            mode: AttachMode::Takeover {},
-            client: "outsider".into(),
-        })
+    let workspace = fixture.workspace("projects-active-work")?;
+    let router = &workspace.router;
+    let local_dir = fs::canonicalize(&workspace.path)?;
+    let local_str = local_dir.to_string_lossy().into_owned();
+    let remote = workspace.remote.clone();
+
+    let remote_project = format!("axome://loop{local_str}");
+    let added = router.project_add(local_str.clone()).await?;
+    assert!(added.iter().any(|p| p.path == local_str));
+    let added = router.project_add(remote_project.clone()).await?;
+    assert!(added.iter().any(|p| p.path == remote_project));
+    let listed = router.projects_list().await?;
+    assert!(listed.len() >= 2);
+    let after_remove = router.project_remove(remote_project.clone()).await?;
+    assert!(!after_remove.iter().any(|p| p.path == remote_project));
+
+    // `loop` starts out unconnected, then answers successfully with no work.
+    let snapshot = bounded("unconnected active_work_list", router.active_work_list()).await?;
+    assert_eq!(snapshot.unreachable, ["loop", "unconnected"]);
+    bounded("connect loop", router.file_read(remote, "hello.txt".into())).await?;
+    let snapshot = bounded("empty active_work_list", router.active_work_list()).await?;
+    assert!(snapshot.chats.is_empty() && snapshot.terminals.is_empty());
+    assert_eq!(snapshot.unreachable, ["unconnected"]);
+    let direct = fixture
+        .client()
         .await?
-        .workbench_attach()
-        .unwrap();
-    // A stale local cache must not redirect the requester to the old window.
-    let redirected = router
-        .workbench_attach(
-            "requester",
-            "loop",
-            id.clone(),
-            AttachMode::Open {},
-            "requester".into(),
-        )
+        .call_as(&Request::ActiveWorkList {}, Reply::active_work_list)
         .await?;
-    assert!(matches!(redirected, Some(WorkbenchAttached::Busy { .. })));
-    assert!(!router.workbench_owned("source", "loop", &id, "current"));
-    outsider
-        .call(&Request::WorkbenchDetach {
-            id: id.clone(),
-            attachment_id: "outsider".into(),
-        })
-        .await?
-        .workbench_detach()
-        .unwrap();
-    router.workbench_close("loop", id).await?;
+    assert!(
+        direct.unreachable.is_empty(),
+        "daemon only observes its own work"
+    );
+
+    // Pairing caches a live connection without subscribing to events. The
+    // peer stays connected while returning an error and then a wrong variant.
+    let identity = Identity::load_or_generate(&fixture.root.path().join("failing"), "server")?;
+    let endpoint = quinn::Endpoint::server(server_config(&identity)?, "127.0.0.1:0".parse()?)?;
+    let link = format!(
+        "axome-pair://{}/{}/token",
+        endpoint.local_addr()?,
+        identity.fingerprint()
+    );
+    let failing_peer = tokio::spawn(async move {
+        let connection = endpoint.accept().await.expect("pairing connection").await?;
+        let replies: [Response; 3] = [
+            Ok(Reply::Pair(())),
+            Err(WireError::Internal {
+                message: "list failed".into(),
+            }),
+            Ok(Reply::Pair(())),
+        ];
+        for (index, reply) in replies.iter().enumerate() {
+            let (mut send, mut recv) = connection.accept_bi().await?;
+            let open = read_frame::<Open>(&mut recv).await?;
+            if index == 0 {
+                assert!(matches!(open, Open::Rpc(Request::Pair { .. })));
+            } else {
+                assert!(matches!(open, Open::Rpc(Request::ActiveWorkList {})));
+            }
+            write_frame(&mut send, reply).await?;
+            send.finish()?;
+        }
+        connection.closed().await;
+        Ok::<_, anyhow::Error>(())
+    });
+    bounded(
+        "pair failing peer",
+        router.pair_remote(&link, "failing", false),
+    )
+    .await?;
+
+    // Keep the local path unchanged and qualify the daemon's path.
+    for (run_id, folder) in [
+        ("local-shell", &local_str),
+        ("remote-shell", &remote_project),
+    ] {
+        router
+            .shell_start(run_id.into(), folder.clone(), None, 80, 24, terminal_view())
+            .await?;
+    }
+
+    // The desktop reserves the remote run ID for input routing, but only the
+    // daemon lists it as active work.
+    assert!(workspace.host.pty.run_state("remote-shell").is_some());
+    assert_eq!(workspace.host.pty.live_run_ids(), ["local-shell"]);
+    for query in ["failed reply", "invalid reply"] {
+        let snapshot = bounded(query, router.active_work_list()).await?;
+        assert_eq!(snapshot.unreachable, ["failing", "unconnected"]);
+        let rows: Vec<_> = snapshot
+            .terminals
+            .iter()
+            .map(|row| (row.run_id.as_str(), row.folder_path.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("local-shell", local_str.as_str()),
+                ("remote-shell", remote_project.as_str())
+            ]
+        );
+    }
+    assert!(router.close_remote_for_test("failing").await);
+    bounded("failing peer shutdown", failing_peer).await??;
+    let snapshot = bounded("closed client active_work_list", router.active_work_list()).await?;
+    assert_eq!(snapshot.unreachable, ["failing", "unconnected"]);
+    assert_eq!(
+        unconnected.recv(&mut [0]).unwrap_err().kind(),
+        ErrorKind::WouldBlock,
+        "listing active work must not send any packets to the unconnected peer"
+    );
+
+    router.shell_stop("local-shell".into(), local_str).await?;
+    router
+        .shell_stop("remote-shell".into(), remote_project)
+        .await?;
     Ok(())
 }
 
-async fn independent_servers_do_not_share_transition_gates(
-    fixture: &Fixture,
-) -> anyhow::Result<()> {
-    let workspace = fixture.workspace("server-gates")?;
-    // Bound UDP socket absorbs QUIC traffic without replying, keeping the
-    // first server's connect pending rather than depending on DNS timing.
-    let stalled = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
-    workspace.router.settings_patch_global_section(None, PatchSettingsSectionInput {
-        section: "remotes".into(),
-        value: json!({
-            "loop": { "address": format!("localhost:{}", fixture.server.local_addr.port()), "fingerprint": fixture.server.fingerprint.to_string() },
-            "stalled": { "address": stalled.local_addr()?.to_string(), "fingerprint": fixture.server.fingerprint.to_string() },
-        }),
-    }).await?;
-    let router = workspace.router.clone();
-    let blocked = tokio::spawn(async move {
-        router
-            .workbench_attach(
-                "slow",
-                "stalled",
-                "slow".into(),
-                AttachMode::Open {},
-                "slow".into(),
-            )
-            .await
-    });
-    let mut packet = [0u8; 2048];
-    bounded("waiting_for_stalled_server", stalled.recv_from(&mut packet)).await?;
-    let attached = tokio::time::timeout(
-        Duration::from_secs(2),
-        workspace.router.workbench_attach(
-            "fast",
-            "loop",
-            "fast".into(),
-            AttachMode::Open {},
-            "fast".into(),
+fn terminal_view() -> PtyViewSubscriber {
+    PtyViewSubscriber {
+        view: PtyView {
+            window: PtyWindow::new("matrix-window".into()),
+            id: "terminal".into(),
+        },
+        subscriber: PtySubscriber {
+            output: Arc::new(|_| Ok(())),
+            events: Arc::new(|_| Ok(())),
+        },
+    }
+}
+
+matrix_test!(matrix_remote_stop_without_proxy, remote_stop_without_proxy);
+
+async fn remote_stop_without_proxy(fixture: &Fixture) -> anyhow::Result<()> {
+    let workspace = fixture.workspace("stop-without-proxy")?;
+    let folder = workspace.path.to_string_lossy().into_owned();
+    let router = &workspace.router;
+    let client = fixture.client().await?;
+    let id = "remote-stop-no-proxy";
+    let daemon_lists_run = || async {
+        let work = bounded(
+            "daemon active_work_list",
+            client.call_as(&Request::ActiveWorkList {}, Reply::active_work_list),
+        )
+        .await?;
+        Ok::<_, anyhow::Error>(work.terminals.iter().any(|terminal| terminal.run_id == id))
+    };
+    let unknown = bounded(
+        "stop unknown remote shell",
+        router.shell_stop(id.into(), workspace.remote.clone()),
+    )
+    .await;
+    assert!(
+        matches!(unknown, Err(ApiError::NotFound(_))),
+        "unknown stop returned {unknown:?}"
+    );
+    bounded(
+        "daemon shell_start",
+        client.call_as(
+            &Request::ShellStart {
+                run_id: id.into(),
+                folder_path: folder.clone(),
+                preset: None,
+                cols: 80,
+                rows: 24,
+            },
+            Reply::shell_start,
         ),
     )
-    .await
-    .expect("healthy server waited behind stalled server")?;
-    assert!(matches!(
-        attached,
-        Some(axome_protocol::rpc::WorkbenchAttached::Ready { .. })
-    ));
+    .await?;
     assert!(
-        !blocked.is_finished(),
-        "stalled server must still be pending during healthy attach"
+        daemon_lists_run().await?,
+        "the shell must start on the daemon"
     );
-    blocked.abort();
-    let _ = blocked.await;
-    workspace
-        .router
-        .workbench_close("loop", "fast".into())
+    assert_eq!(router.server_for_run(id), None);
+    let wrong_folder = fixture.root.path().join("wrong-stop-folder");
+    fs::create_dir(&wrong_folder)?;
+    let error = bounded(
+        "stop remote shell in wrong folder",
+        router.shell_stop(
+            id.into(),
+            Target::remote_uri("loop", &wrong_folder.to_string_lossy()),
+        ),
+    )
+    .await;
+    assert!(
+        matches!(error, Err(ApiError::InvalidArgument(_))),
+        "wrong folder returned {error:?}"
+    );
+    assert!(
+        daemon_lists_run().await?,
+        "wrong folder must leave the daemon run live"
+    );
+    let error = bounded(
+        "stop remote shell as task",
+        router.tasks_stop(id.into(), workspace.remote.clone()),
+    )
+    .await;
+    assert!(
+        matches!(error, Err(ApiError::InvalidArgument(_))),
+        "wrong kind returned {error:?}"
+    );
+    assert!(
+        daemon_lists_run().await?,
+        "wrong kind must leave the daemon run live"
+    );
+    router
+        .shell_start(id.into(), folder.clone(), None, 80, 24, terminal_view())
         .await?;
-    workspace.router.settings_patch_global_section(None, PatchSettingsSectionInput {
-        section: "remotes".into(),
-        value: json!({
-            "loop": { "address": format!("localhost:{}", fixture.server.local_addr.port()), "fingerprint": fixture.server.fingerprint.to_string() },
-        }),
-    }).await?;
-    Ok(())
-}
-
-async fn lease_receives_registry_events_without_folder_claims(
-    fixture: &Fixture,
-) -> anyhow::Result<()> {
-    let mut workspace = fixture.workspace("lease-events")?;
-    let id = "lease-events".to_owned();
-    workspace
-        .router
-        .workbench_attach(
-            "first-window",
-            "loop",
-            id.clone(),
-            AttachMode::Open {},
-            "first-window-attachment".into(),
+    bounded(
+        "stop unattached remote shell",
+        router.shell_stop(id.into(), workspace.remote.clone()),
+    )
+    .await?;
+    // RunStatus would wait for the per-run gate and could hide an early reply.
+    assert!(
+        !daemon_lists_run().await?,
+        "stop returned before the daemon removed the shell"
+    );
+    assert_eq!(
+        router.server_for_run(id),
+        None,
+        "stop must not create a proxy"
+    );
+    assert!(router.pending_stops_for_test().is_empty());
+    assert!(
+        router.run_status(id.into()).await?.live,
+        "stop must not hit the same ID on desktop"
+    );
+    router.shell_stop(id.into(), folder).await?;
+    let attach = router
+        .pty_attach_view(
+            id.into(),
+            workspace.remote,
+            PtyKind::Shell { preset: None },
+            80,
+            24,
+            terminal_view(),
         )
-        .await?;
-    let mut received = false;
-    for attempt in 0..20 {
-        workspace
-            .router
-            .workbench_attach(
-                "first-window",
-                "loop",
-                id.clone(),
-                AttachMode::Takeover {},
-                format!("first-window-attachment-{attempt}"),
-            )
-            .await?;
-        if tokio::time::timeout(Duration::from_millis(250), async {
-            loop {
-                let event = workspace
-                    .events
-                    .recv()
-                    .await
-                    .expect("host event sink closed");
-                if let DesktopEvent::WorkbenchesChanged { server } = event {
-                    assert_eq!(server, "loop");
-                    break;
-                }
-            }
-        })
-        .await
-        .is_ok()
-        {
-            received = true;
-            break;
-        }
-    }
+        .await;
     assert!(
-        received,
-        "a workbench lease must open the server event stream without folder claims"
+        matches!(attach, Err(ApiError::NotFound(_))),
+        "stopped remote attach returned {attach:?}"
     );
-    workspace.router.workbench_close("loop", id).await?;
     Ok(())
 }
 
@@ -648,114 +590,6 @@ async fn remote_spawn_arms_and_workspace_uris(fixture: &Fixture) -> anyhow::Resu
         fs::read_dir(workspace.path.join(".axome")).is_ok(),
         "the daemon must have created the folder settings file"
     );
-    let workbench_id = "matrix-workbench".to_owned();
-    let attached = bounded(
-        "workbench_attach",
-        router.workbench_attach(
-            "matrix-window",
-            "loop",
-            workbench_id.clone(),
-            AttachMode::Open {},
-            "matrix-window-attachment".into(),
-        ),
-    )
-    .await?;
-    assert!(matches!(
-        attached,
-        Some(axome_protocol::rpc::WorkbenchAttached::Ready { .. })
-    ));
-    assert!(bounded("workbench_list", router.workbench_list("loop"))
-        .await?
-        .iter()
-        .any(|workbench| workbench.id == workbench_id && workbench.yours));
-    bounded(
-        "workbench_save",
-        router.workbench_save(
-            "loop",
-            workbench_id.clone(),
-            r#"{"version":4,"activeTabIndex":-1,"tabs":[]}"#.into(),
-        ),
-    )
-    .await?;
-    let second = bounded(
-        "workbench_second_window",
-        router.workbench_attach(
-            "matrix-second",
-            "loop",
-            workbench_id.clone(),
-            AttachMode::Takeover {},
-            "matrix-second-attachment".into(),
-        ),
-    )
-    .await?;
-    assert!(
-        second.is_none(),
-        "opening an occupied workbench must reuse its window"
-    );
-    bounded(
-        "stale_window_detach",
-        router.workbench_detach(
-            "matrix-second",
-            "loop",
-            workbench_id.clone(),
-            "matrix-second-attachment".into(),
-        ),
-    )
-    .await?;
-    assert!(bounded(
-        "workbench_list_after_takeover",
-        router.workbench_list("loop")
-    )
-    .await?
-    .iter()
-    .any(|workbench| workbench.id == workbench_id && workbench.yours));
-    bounded(
-        "workbench_close",
-        router.workbench_close("loop", workbench_id),
-    )
-    .await?;
-
-    let detached_id = "matrix-detach".to_owned();
-    bounded(
-        "workbench_attach",
-        router.workbench_attach(
-            "matrix-window",
-            "loop",
-            detached_id.clone(),
-            AttachMode::Open {},
-            "matrix-window-attachment".into(),
-        ),
-    )
-    .await?;
-    let replacement_id = "matrix-replacement".to_owned();
-    bounded(
-        "workbench_replace",
-        router.workbench_attach(
-            "matrix-window",
-            "loop",
-            replacement_id.clone(),
-            AttachMode::Open {},
-            "matrix-window-attachment".into(),
-        ),
-    )
-    .await?;
-    bounded(
-        "stale_same_window_detach",
-        router.workbench_detach(
-            "matrix-window",
-            "loop",
-            detached_id,
-            "matrix-window-attachment".into(),
-        ),
-    )
-    .await?;
-    assert!(bounded(
-        "workbench_list_after_replace",
-        router.workbench_list("loop")
-    )
-    .await?
-    .iter()
-    .any(|workbench| workbench.id == replacement_id && workbench.yours));
     // Watchers are subscriptions, not probes: they must succeed on the daemon.
     // Releasing the folder afterwards drops the claim, so a reconnect does not
     // re-subscribe watchers nothing is listening to.
@@ -772,33 +606,10 @@ async fn remote_spawn_arms_and_workspace_uris(fixture: &Fixture) -> anyhow::Resu
     bounded("git_watch", router.git_watch(remote.clone(), |_| true)).await?;
     router.release_folder(&remote);
 
-    // Starts name a harness, a task and a language server that exist on no
+    // Starts name a task and a language server that exist on no
     // host, so the daemon refuses each before it spawns anything: the routing
     // is proven without leaking a process.
-    let discard_bytes: EventSink<Vec<u8>> = Arc::new(|_| Ok(()));
-    let discard_pty: EventSink<PtyEvent> = Arc::new(|_| Ok(()));
     let discard_lsp: EventSink<LspEvent> = Arc::new(|_| Ok(()));
-    let session = bounded(
-        "session_start",
-        router.session_start(
-            format!("{PROBE}-session"),
-            remote.clone(),
-            PROBE.to_owned(),
-            None,
-            None,
-            80,
-            24,
-            Arc::clone(&discard_bytes),
-            Arc::clone(&discard_pty),
-            Some("matrix-window".into()),
-        ),
-    )
-    .await;
-    assert!(
-        session.is_err(),
-        "an unknown harness must not spawn a session on the daemon"
-    );
-    assert_routed("session_start", session);
     let task = bounded(
         "tasks_start",
         router.tasks_start(
@@ -808,10 +619,7 @@ async fn remote_spawn_arms_and_workspace_uris(fixture: &Fixture) -> anyhow::Resu
             None,
             80,
             24,
-            false,
-            discard_bytes,
-            discard_pty,
-            Some("matrix-window".into()),
+            terminal_view(),
         ),
     )
     .await;
@@ -820,16 +628,6 @@ async fn remote_spawn_arms_and_workspace_uris(fixture: &Fixture) -> anyhow::Resu
         "an unknown task must not spawn a run on the daemon"
     );
     assert_routed("tasks_start", task);
-    bounded(
-        "workbench_detach",
-        router.workbench_detach(
-            "matrix-window",
-            "loop",
-            replacement_id,
-            "matrix-window-attachment".into(),
-        ),
-    )
-    .await?;
     let language_server = bounded(
         "lsp_start",
         router.lsp_start(
@@ -1016,14 +814,13 @@ async fn settings_effective_merges_desktop_sections(fixture: &Fixture) -> anyhow
         r#"{"typography":{"codeFontSize":11},"nix":{"evalTimeoutSecs":123}}"#,
     )?;
     bounded(
-        "settings_patch_global_section",
-        workspace.router.settings_patch_global_section(
-            None,
-            PatchSettingsSectionInput {
-                section: "typography".into(),
-                value: json!({ "codeFontSize": 17 }),
-            },
-        ),
+        "settings_set_typography",
+        workspace
+            .router
+            .settings_set_typography(TypographySettings {
+                code_font_size: 17,
+                ..TypographySettings::default()
+            }),
     )
     .await?;
 
@@ -1048,15 +845,15 @@ async fn settings_effective_merges_desktop_sections(fixture: &Fixture) -> anyhow
     Ok(())
 }
 
-/// A second daemon event on a distinct folder brackets the recent mutation in
+/// A second daemon event on a distinct folder brackets the catalog mutation in
 /// its broadcast stream. Observing it proves the desktop sink has processed
 /// the intervening remote event; no sleep-based absence check is needed.
 async fn local_only_ops_stay_on_desktop(fixture: &Fixture) -> anyhow::Result<()> {
     let mut workspace = fixture.workspace("local-only-repo")?;
     let router = &workspace.router;
     let client = fixture.client().await?;
-    let key = "workbench:desktop-matrix".to_owned();
-    let formatted = "{\n  \"tabs\": [ ],\n  \"marker\": \"desktop\"\n}\n".to_owned();
+    let key = "desktop-matrix".to_owned();
+    let formatted = "{\n  \"marker\": \"desktop\"\n}\n".to_owned();
     bounded(
         "app_state_put",
         router.app_state_put(key.clone(), formatted.clone()),
@@ -1100,37 +897,42 @@ async fn local_only_ops_stay_on_desktop(fixture: &Fixture) -> anyhow::Result<()>
     );
 
     let local_uri = "axome://loop/srv/opaque folder/%2F?literal".to_owned();
-    let paths = |folders: Vec<RecentFolder>| -> Vec<String> {
+    let paths = |folders: Vec<SavedProject>| -> Vec<String> {
         folders.into_iter().map(|folder| folder.path).collect()
     };
     assert_eq!(
-        bounded("recent_folders_list", router.recent_folders_list()).await?,
-        Vec::<RecentFolder>::new()
+        bounded("projects_list", router.projects_list()).await?,
+        Vec::<SavedProject>::new()
     );
-    let touched = bounded(
-        "recent_folders_touch",
-        router.recent_folders_touch(local_uri.clone()),
-    )
-    .await?;
-    assert!(chrono::DateTime::parse_from_rfc3339(&touched[0].opened_at).is_ok());
+    let touched = bounded("project_touch", router.project_touch(local_uri.clone())).await?;
+    assert_eq!(touched[0].added_at, touched[0].last_opened_at);
     assert_eq!(paths(touched.clone()), vec![local_uri.clone()]);
-    match bounded("desktop recent event", workspace.events.recv()).await {
-        Some(DesktopEvent::Host(HostEvent::RecentFoldersChanged(folders))) => {
+    match bounded("desktop project event", workspace.events.recv()).await {
+        Some(DesktopEvent::Host(HostEvent::ProjectsChanged(folders))) => {
             assert_eq!(folders, touched)
         }
-        Some(_) => panic!("desktop recent mutation emitted wrong event"),
+        Some(_) => panic!("desktop project mutation emitted wrong event"),
         None => panic!("desktop event sink closed"),
     }
     assert_eq!(
         bounded(
-            "recent_folders_list persisted",
+            "projects_list persisted",
             tokio::task::spawn_blocking({
                 let host = Arc::clone(&workspace.host);
-                move || host.recent_folders_list()
+                move || host.projects_list()
             })
         )
         .await??,
         touched
+    );
+    assert!(
+        client
+            .call(&Request::ProjectsList {})
+            .await?
+            .projects_list()
+            .map_err(axome_remote::RemoteError::Wire)?
+            .is_empty(),
+        "desktop touch must not reach the daemon"
     );
 
     let home = PathBuf::from(std::env::var_os("HOME").expect("isolated HOME missing"));
@@ -1154,13 +956,6 @@ async fn local_only_ops_stay_on_desktop(fixture: &Fixture) -> anyhow::Result<()>
     );
     assert!(matches!(root.kind, PathRootKind::Home));
     assert_eq!(root.label, "Home");
-    let error = bounded(
-        "omp_resolve_uri remote cwd",
-        router.omp_resolve_uri("local://probe.md".into(), Some(workspace.remote.clone())),
-    )
-    .await
-    .expect_err("remote OMP lookup context must be rejected");
-    assert!(matches!(error, ApiError::Remote(_)));
 
     // NixClear synchronously publishes a folder-scoped remote event. Retry
     // readiness while the router's event subscription opens, then use a
@@ -1188,21 +983,21 @@ async fn local_only_ops_stay_on_desktop(fixture: &Fixture) -> anyhow::Result<()>
         }
     })
     .await?;
-    let remote_recent = "axome://remote-only/not-a-desktop-path".to_owned();
+    let remote_project = "axome://remote-only/not-a-desktop-path".to_owned();
     assert_eq!(
         bounded(
-            "daemon recent_folders_touch",
-            client.call(&Request::RecentFoldersTouch {
-                path: remote_recent.clone(),
+            "daemon project_touch",
+            client.call(&Request::ProjectTouch {
+                path: remote_project.clone(),
             }),
         )
         .await?
-        .recent_folders_touch()
+        .project_touch()
         .map_err(axome_remote::RemoteError::Wire)?
         .into_iter()
         .map(|folder| folder.path)
         .collect::<Vec<_>>(),
-        vec![remote_recent]
+        vec![remote_project]
     );
     let marker_folder = fixture.root.path().join("second-event-marker");
     fs::create_dir(&marker_folder)?;
@@ -1216,8 +1011,8 @@ async fn local_only_ops_stay_on_desktop(fixture: &Fixture) -> anyhow::Result<()>
                 .await
                 .expect("desktop event sink closed")
             {
-                DesktopEvent::Host(HostEvent::RecentFoldersChanged(paths)) => {
-                    panic!("daemon recent folders leaked into desktop sink: {paths:?}")
+                DesktopEvent::Host(HostEvent::ProjectsChanged(paths)) => {
+                    panic!("daemon projects leaked into desktop sink: {paths:?}")
                 }
                 DesktopEvent::Host(HostEvent::NixChanged(path)) if path == marker_uri => break,
                 _ => {}
@@ -1226,23 +1021,19 @@ async fn local_only_ops_stay_on_desktop(fixture: &Fixture) -> anyhow::Result<()>
     })
     .await;
     assert_eq!(
-        paths(bounded("desktop recent_folders_list", router.recent_folders_list()).await?),
+        paths(bounded("desktop projects_list", router.projects_list()).await?),
         vec![local_uri.clone()],
-        "daemon's recent list must not overwrite desktop's list"
+        "daemon's catalog must not overwrite desktop's list"
     );
     assert_eq!(
-        bounded(
-            "recent_folders_remove",
-            router.recent_folders_remove(vec![local_uri])
-        )
-        .await?,
-        Vec::<RecentFolder>::new()
+        bounded("project_remove", router.project_remove(local_uri)).await?,
+        Vec::<SavedProject>::new()
     );
-    match bounded("desktop recent removal event", workspace.events.recv()).await {
-        Some(DesktopEvent::Host(HostEvent::RecentFoldersChanged(paths))) => {
+    match bounded("desktop project removal event", workspace.events.recv()).await {
+        Some(DesktopEvent::Host(HostEvent::ProjectsChanged(paths))) => {
             assert!(paths.is_empty())
         }
-        Some(_) => panic!("desktop recent removal emitted wrong event"),
+        Some(_) => panic!("desktop project removal emitted wrong event"),
         None => panic!("desktop event sink closed"),
     }
     Ok(())

@@ -246,6 +246,7 @@ Elevation shadow is reserved for **floating surfaces only**. Cards, buttons, inp
 | `ease-out-expo`  | `cubic-bezier(0.16, 1, 0.3, 1)` | Dramatic entrances — dialog appear, command palette drop.     |
 | `ease-out-quart` | `cubic-bezier(0.25, 1, 0.5, 1)` | Default for everything else.                                  |
 | `ease-default`   | `cubic-bezier(0.2, 0, 0, 1)`    | Pane-level transitions where `ease-out-quart` feels too soft. |
+| `ease-drawer`    | `cubic-bezier(0.22, 1, 0.36, 1)` | Left drawer docking/sliding and right panel opening/closing. |
 
 ### 7.2 Duration
 

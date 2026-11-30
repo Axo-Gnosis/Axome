@@ -4,13 +4,24 @@ pub mod config;
 mod dispatch;
 mod events;
 mod file_stream;
+mod folders;
 mod lsp_stream;
+mod open;
 mod pty_stream;
+mod runs;
 mod server;
+mod session;
 mod stream;
+#[cfg(test)]
+mod test_future {
+    use std::{future::Future, pin::Pin, task::Poll};
+
+    pub async fn pending(future: &mut (impl Future + Unpin)) -> bool {
+        std::future::poll_fn(|cx| Poll::Ready(Pin::new(&mut *future).poll(cx).is_pending())).await
+    }
+}
 #[cfg(test)]
 pub(crate) mod test_support;
 mod web;
-mod workbenches;
 
 pub use server::{serve, ServeOptions, ServerHandle};

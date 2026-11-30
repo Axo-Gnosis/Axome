@@ -160,6 +160,11 @@ export function getGitSummary(folderPath: string): GitSummary | null {
   return gitStore.get(folderPath)?.summary ?? null
 }
 
+/** A path can appear in both staged and unstaged changes. */
+export function gitChangedCount(summary: GitSummary | null): number {
+  return summary ? new Set(summary.changes.map(({ path }) => path)).size : 0
+}
+
 const healthyFreshness: GitFreshness = { readError: null, watchError: null }
 
 export function getGitFreshness(folderPath: string): GitFreshness {
@@ -369,10 +374,11 @@ export function refreshGit(folderPath: string): Promise<void> {
   return refreshRepo(folderPath, 'summary')
 }
 
-/** Full refresh for sibling checkout mutations, including loaded branch/worktree views. */
-export function refreshRepository(folderPath: string): Promise<void> {
-  ensureEntry(folderPath)
-  return refreshRepo(folderPath, 'all')
+/** Refresh matching cache entries, including their hooks, without creating any new entries. */
+export async function refreshLoadedRepositories(affects: (folderPath: string) => boolean): Promise<Set<string>> {
+  const refreshed = new Set([...gitStore.keys()].filter(affects))
+  await Promise.all([...refreshed].map((folderPath) => refreshRepo(folderPath, 'all')))
+  return refreshed
 }
 
 // MUTATE //

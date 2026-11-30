@@ -1,6 +1,5 @@
 import { untrack } from 'svelte'
 import type { Attachment } from 'svelte/attachments'
-import { getActiveFolderPath } from '$lib/features/workbench/state.svelte'
 import { invalidateSettingsLoad } from '../state/settings.svelte'
 import { hostRoot } from '$lib/utils/paths'
 
@@ -50,12 +49,12 @@ export function getExtensionContextFolder(): string | null {
   return extensionContext ? extensionContext.projectFolder : openingFolder
 }
 
-export function getSettingsLoadFolder(): string | null {
-  return hostRoot(extensionContext ? extensionContext.host : settingsOpen ? openingFolder : getActiveFolderPath())
+export function getSettingsLoadFolder(activeFolder: string | null): string | null {
+  return hostRoot(extensionContext ? extensionContext.host : settingsOpen ? openingFolder : activeFolder)
 }
 
-export function openExtensionSettings(target: ExtensionSettingsTarget): void {
-  setSettingsOpen(true)
+export function openExtensionSettings(target: ExtensionSettingsTarget, folderPath: string | null): void {
+  openSettings(folderPath)
   const host = hostRoot(target.hostFolder ?? target.projectFolder)
   const currentFolder = getExtensionContextFolder()
   const projectFolder =
@@ -67,9 +66,9 @@ export function openExtensionSettings(target: ExtensionSettingsTarget): void {
 }
 
 /** Opens the settings dialog on `page`. */
-export function openSettingsPage(page: string): void {
+export function openSettingsPage(page: string, folderPath: string | null): void {
   setSettingsPage(page)
-  setSettingsOpen(true)
+  openSettings(folderPath)
 }
 
 export function getSettingsPage(): string {
@@ -89,17 +88,20 @@ export function isSettingsOpen(): boolean {
   return settingsOpen
 }
 
-export function setSettingsOpen(open: boolean) {
-  if (settingsOpen === open) return
-  if (open) openingFolder = getActiveFolderPath()
-  else {
-    invalidateSettingsLoad()
-    extensionContext = null
-    extensionDetail = null
-    scrollToProject = false
-    openingFolder = null
-  }
-  settingsOpen = open
+export function openSettings(folderPath: string | null): void {
+  if (settingsOpen) return
+  openingFolder = folderPath
+  settingsOpen = true
+}
+
+export function closeSettings(): void {
+  if (!settingsOpen) return
+  invalidateSettingsLoad()
+  extensionContext = null
+  extensionDetail = null
+  scrollToProject = false
+  openingFolder = null
+  settingsOpen = false
 }
 
 /** A section of the open settings page, listed under its sidebar entry. */

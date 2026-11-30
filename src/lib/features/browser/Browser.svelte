@@ -1,7 +1,8 @@
 <script lang="ts">
   import { tick, untrack } from 'svelte'
-  import { SvelteMap } from 'svelte/reactivity'
+  import { SvelteMap, SvelteSet } from 'svelte/reactivity'
   import { backend } from '$lib/api/backend'
+  import { getHostConnection } from '$lib/api/hostConnection.svelte'
   import { Button, IconButton } from '$lib/components/ui/button'
   import {
     PaletteDialog,
@@ -11,11 +12,12 @@
     commandGroupHeadingVariants
   } from '$lib/components/ui/command'
   import { openFolderPicker } from '$lib/features/app-actions/actions.svelte'
-  import { getRecentFolders } from '$lib/features/folders/state.svelte'
+  import { getRecentProjects, projectName } from '$lib/features/projects/state.svelte'
   import { getErrorMessage } from '$lib/utils/client-error'
   import { remoteTone } from '$lib/features/remotes/remoteTone'
+  import { getServers, localHostLabel, watchServers, type ServerState } from '$lib/features/remotes/servers.svelte'
   import { StatusDot } from '$lib/components/ui/status-dot'
-  import { openRemoteManager } from '$lib/features/remotes/state.svelte'
+  import { openRemoteManager } from '$lib/features/remotes/actions'
   import { getDesktopSettings } from '$lib/features/settings/state/settings.svelte'
   import { getActiveFolderPath } from '$lib/features/workbench/state.svelte'
   import FileIcon from '$lib/icons/FileIcon.svelte'
@@ -26,41 +28,31 @@
     EyeIcon,
     EyeOffIcon,
     FolderOpenIcon,
-    Layers01Icon,
     MonitorIcon,
     ServerIcon,
     Settings01Icon
   } from '@hugeicons/core-free-icons'
   import Icon from '$lib/icons/Icon.svelte'
   import { platform } from '$lib/platform'
-  import type { FolderEntry, WorkbenchInfo } from '$lib/types/backend'
+  import type { FolderEntry } from '$lib/types/backend'
   import { cn } from '$lib/utils/cn'
   import { logicalKey } from '$lib/utils/keyboardEvent'
-  import { basename, dirname, normalizeAbsolutePath, splitRemotePath } from '$lib/utils/paths'
+  import {
+    basename,
+    normalizeAbsolutePath,
+    parentFolder,
+    remotePath,
+    serverOf,
+    splitRemotePath
+  } from '$lib/utils/paths'
   import { createTrackedAsyncLoad } from '$lib/utils/trackedAsyncLoad.svelte'
   import PathBar from './PathBar.svelte'
-  import {
-    getServers,
-    getWorkbenchSections,
-    watchPlaces,
-    workbenchDetail,
-    workbenchTitle,
-    type ServerState
-  } from './places.svelte'
-  import {
-    localHostLabel,
-    closeBrowser,
-    completeSelection,
-    getBrowserRequest,
-    goToFolder,
-    goToWorkbench,
-    isSelection
-  } from './state.svelte'
+  import { goToFolder } from './actions'
+  import { closeBrowser, completeSelection, getBrowserRequest, isSelection } from './state.svelte'
 
   type Location = { key: string; label: string; detail: string; section: string } & (
     | { kind: 'folder'; path: string }
     | { kind: 'file'; path: string }
-    | { kind: 'workbench'; workbench: WorkbenchInfo; server?: string }
     | { kind: 'server'; server: string | null; state: ServerState }
     | { kind: 'manage' }
   )
@@ -76,7 +68,6 @@
   let selection = $derived(request && isSelection(request) ? request : null)
   // Picking a file lists files beside folders; Enter browses folders and Ctrl+Enter picks the open one.
   let pickingFiles = $derived(selection?.kind === 'select-file')
-  let replaceTabId = $derived(request && !isSelection(request) ? request.replaceTabId : undefined)
   let open = $derived(request !== null)
   let input = $state<HTMLInputElement | null>(null)
   let list = $state<HTMLDivElement | null>(null)
@@ -100,10 +91,11 @@
   let pointerPosition: { x: number; y: number } | null = null
 
   let currentFolder = $derived(getActiveFolderPath())
+  const missingRecentPaths = new SvelteSet<string>()
+  const servers = $derived(getServers())
+  const recentProjects = $derived(getRecentProjects(platform.native ? undefined : null, currentFolder))
   let currentServer = $derived(
-    selection
-      ? selection.server
-      : (splitRemotePath((editOrigin ? editOrigin.path : path) ?? currentFolder ?? '')?.server ?? null)
+    selection ? selection.server : serverOf((editOrigin ? editOrigin.path : path) ?? currentFolder)
   )
   let editing = $derived(editOrigin !== null)
   let parsed = $derived(editing ? parseLocation(search) : null)
@@ -117,7 +109,7 @@
       kind: 'folder',
       section,
       path: folderPath,
-      label: basename(local) || '/',
+      label: projectName(folderPath),
       detail: `${remote?.server ?? localHostLabel()} · ${local}`
     }
   }
@@ -127,21 +119,10 @@
       ? []
       : [
           ...(currentFolder ? [folderLocation(currentFolder, 'Current')] : []),
-          ...getRecentFolders()
-            .filter(({ path: recent }) => recent !== currentFolder)
+          ...recentProjects
+            .filter(({ path }) => !missingRecentPaths.has(path))
             .slice(0, term ? undefined : 8)
-            .map(({ path: recent }) => folderLocation(recent, 'Recent')),
-          ...getWorkbenchSections().flatMap(({ server, workbenches }) =>
-            workbenches.map((workbench): Location => ({
-              key: `workbench:${server ?? ''}:${workbench.id}`,
-              kind: 'workbench',
-              section: 'Workbenches',
-              label: workbenchTitle(workbench),
-              detail: workbenchDetail(workbench, server),
-              workbench,
-              server
-            }))
-          ),
+            .map(({ path }) => folderLocation(path, 'Recent')),
           {
             key: 'server:',
             kind: 'server',
@@ -151,7 +132,7 @@
             server: null,
             state: 'connected'
           },
-          ...getServers().map(({ name, state, lastError }): Location => ({
+          ...servers.map(({ name, state, lastError }): Location => ({
             key: `server:${name}`,
             kind: 'server',
             section: 'Servers',
@@ -226,7 +207,7 @@
   }
 
   function isPinnedHost(folderPath: string): boolean {
-    return !selection || (splitRemotePath(folderPath)?.server ?? null) === selection.server
+    return !selection || serverOf(folderPath) === selection.server
   }
 
   function browse(folderPath: string, selectedFolderKey: string | null = null): void {
@@ -248,14 +229,11 @@
   async function complete(chosen: string, folder = true): Promise<void> {
     const opening = request
     if (!opening || choosingFolder || systemPickerOpen) return
-    if (!isSelection(opening)) {
-      await goToFolder(chosen, opening.replaceTabId)
-      return
-    }
     choosingFolder = true
     pathError = null
     try {
-      await completeSelection(chosen, folder, opening)
+      if (isSelection(opening)) await completeSelection(chosen, folder, opening)
+      else await goToFolder(chosen)
     } catch (error) {
       if (opening === request) pathError = getErrorMessage(error)
     } finally {
@@ -269,7 +247,7 @@
     if (!opening || !native || currentServer !== null || choosingFolder || systemPickerOpen) return
     if (!isSelection(opening)) {
       closeBrowser()
-      await openFolderPicker(opening.replaceTabId)
+      await openFolderPicker()
       return
     }
     systemPickerOpen = true
@@ -287,22 +265,17 @@
     }
   }
 
-  function parentOf(folderPath: string): string {
-    const remote = splitRemotePath(folderPath)
-    return remote ? `axome://${remote.server}${dirname(remote.path) || '/'}` : dirname(folderPath) || '/'
-  }
-
   function goUp(): void {
     if (!path) return
-    const parent = parentOf(path)
+    const parent = parentFolder(path)
     if (parent !== path) browse(parent, `folder:${path}`)
   }
 
   /** The home folder when it lives on `server` (null = this host), else that host's working directory. */
   async function startPath(server: string | null): Promise<string> {
     const home = getDesktopSettings()?.window.homeFolder
-    if (home && (splitRemotePath(home)?.server ?? null) === server) return home
-    return backend.folders.workingDirectory(server ?? undefined)
+    if (home && serverOf(home) === server) return home
+    return backend.folders.workingDirectory(server)
   }
 
   async function enterServer(server: string | null): Promise<void> {
@@ -334,9 +307,6 @@
       case 'server':
         void enterServer(row.server)
         break
-      case 'workbench':
-        if (!drill) void goToWorkbench(row.workbench, row.server, false, replaceTabId)
-        break
       case 'manage':
         if (!drill) {
           closeBrowser()
@@ -353,7 +323,7 @@
     let lookup = homeLookups.get(key)
     if (!lookup) {
       lookup = backend.folders
-        .home(server ?? undefined)
+        .home(server)
         .then((home) => {
           homes.set(key, home)
           return home
@@ -378,10 +348,9 @@
     const slash = local.lastIndexOf('/')
     const server = remote?.server ?? currentServer
     if (selection && server !== selection.server) return null
-    const prefix = server ? `axome://${server}` : ''
     return {
       servers: false,
-      dir: normalizeAbsolutePath(prefix + (local.slice(0, slash) || '/')),
+      dir: normalizeAbsolutePath(remotePath(server, local.slice(0, slash) || '/')),
       leaf: local.slice(slash + 1)
     }
   }
@@ -538,7 +507,46 @@
   })
 
   $effect(() => {
-    if (open && !selection) return watchPlaces()
+    if (open && !selection) return watchServers()
+  })
+
+  $effect(() => {
+    if (!request || selection || path !== null) return
+    const connection = getHostConnection()
+    if (connection !== null && connection !== 'connected') return
+
+    const candidates = new Set(recentProjects.map(({ path }) => path))
+    const offline = new Set(servers.filter(({ state }) => state !== 'connected').map(({ name }) => name))
+    untrack(() => {
+      for (const missing of missingRecentPaths) {
+        if (!candidates.has(missing)) missingRecentPaths.delete(missing)
+      }
+    })
+
+    let cancelled = false
+    for (const candidate of candidates) {
+      const server = serverOf(candidate)
+      if (server && offline.has(server)) continue
+      void backend.folders.resolve(candidate).then(
+        () => {
+          if (!cancelled) missingRecentPaths.delete(candidate)
+        },
+        (error: unknown) => {
+          if (cancelled) return
+          // Only a filesystem response can hide a Recent row. Retry on reconnect.
+          const message = getErrorMessage(error)
+          if (
+            message.startsWith('Not found: Folder not found: ') ||
+            message.startsWith('Invalid argument: Not a directory: ')
+          ) {
+            missingRecentPaths.add(candidate)
+          }
+        }
+      )
+    }
+    return () => {
+      cancelled = true
+    }
   })
 
   $effect(() => {
@@ -594,7 +602,6 @@
   {#if row.kind === 'folder'}
     <FileIcon filename={row.label} folder expanded={selected?.key === row.key} size={16} />
   {:else if row.kind === 'file'}<FileIcon filename={row.label} size={16} />
-  {:else if row.kind === 'workbench'}<Icon icon={Layers01Icon} />
   {:else if row.kind === 'server'}
     {#if row.server}<Icon icon={ServerIcon} />{:else}<Icon icon={MonitorIcon} />{/if}
   {:else}<Icon icon={Settings01Icon} />{/if}
@@ -661,7 +668,13 @@
         >
       {/if}
       {#if path}
-        <IconButton size="md" tooltip="Parent Folder" shortcut="Left" disabled={parentOf(path) === path} onclick={goUp}>
+        <IconButton
+          size="md"
+          tooltip="Parent Folder"
+          shortcut="Left"
+          disabled={parentFolder(path) === path}
+          onclick={goUp}
+        >
           <Icon icon={ArrowUp02Icon} size={14} />
         </IconButton>
         <IconButton size="md" tooltip="Edit Location" shortcut="Ctrl+L" onclick={() => void editLocation()}>

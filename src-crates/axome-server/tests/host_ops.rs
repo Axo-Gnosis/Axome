@@ -2,23 +2,22 @@
 use crate::support;
 
 use anyhow::{Context, Result};
+use axome_core::{Host, HostOptions};
 use axome_protocol::{
-    folder::PathRootKind,
-    harness::HarnessConnectionStatus,
-    rpc::{HostEventWire, Open, RecentFolder, Reply, Request, WireError},
+    folder::{PathRootKind, SavedProject},
+    rpc::{HostEventWire, Open, Reply, Request, WireError},
     settings::{
-        EffectiveSettings, ExternalFileOpenMode, ExternalFolderOpenMode, PatchSettingsSectionInput,
-        SettingsLayerKind, TabBeamPosition, TypographySettings, WindowSettings,
+        EffectiveSettings, ExternalFileOpenMode, ExternalFolderOpenMode, NixSettings,
+        SettingsLayerKind, TypographySettings, WindowSettings,
     },
 };
 use axome_remote::{wire::read_frame, RemoteClient, RemoteError};
-use chrono::DateTime;
-use std::{fs, os::unix::fs::PermissionsExt, path::Path, time::Duration};
+use std::{fs, path::Path, time::Duration};
 use support::Daemon;
 use tokio::time::timeout;
 
 const WAIT: Duration = Duration::from_secs(5);
-const KEY: &str = "workbench:state";
+const KEY: &str = "test:opaque";
 
 fn path_string(path: &Path) -> String {
     path.to_str().expect("scratch path is UTF-8").to_owned()
@@ -43,32 +42,26 @@ fn assert_wire_error<T: std::fmt::Debug>(result: Result<T, RemoteError>, expecte
     );
 }
 
-fn recent_paths(folders: &[RecentFolder]) -> Vec<String> {
-    folders.iter().map(|folder| folder.path.clone()).collect()
-}
-
-async fn next_event(recv: &mut quinn::RecvStream) -> Result<HostEventWire> {
-    Ok(read_frame::<HostEventWire>(recv).await?)
-}
-
-async fn assert_recent_event(
+async fn assert_projects_event(
     recv: &mut quinn::RecvStream,
-    expected: &[RecentFolder],
+    expected: &[SavedProject],
 ) -> Result<()> {
     timeout(WAIT, async {
         loop {
-            if let HostEventWire::RecentFoldersChanged(folders) = next_event(recv).await? {
-                assert_eq!(folders, expected, "event must carry committed recent list");
+            if let HostEventWire::ProjectsChanged { projects } =
+                read_frame::<HostEventWire>(recv).await?
+            {
+                assert_eq!(projects, expected, "event must carry the committed catalog");
                 return Ok::<(), anyhow::Error>(());
             }
         }
     })
     .await
-    .context("missing recent-folders event")??;
+    .context("missing projects-changed event")??;
     Ok(())
 }
 
-async fn kv_and_recent(daemon: &mut Daemon) -> Result<()> {
+async fn kv_and_projects(daemon: &mut Daemon) -> Result<()> {
     let unpaired = daemon.client().await?;
     assert_wire_error(
         unpaired
@@ -99,7 +92,7 @@ async fn kv_and_recent(daemon: &mut Daemon) -> Result<()> {
         .call_as(
             &Request::AppStatePut {
                 key: (KEY).to_owned(),
-                value_json: ("{  \"tabs\": [1]  }").to_owned(),
+                value_json: ("{  \"values\": [1]  }").to_owned(),
             },
             Reply::app_state_put,
         )
@@ -114,9 +107,9 @@ async fn kv_and_recent(daemon: &mut Daemon) -> Result<()> {
             )
             .await?
             .as_deref(),
-        Some("{  \"tabs\": [1]  }")
+        Some("{  \"values\": [1]  }")
     );
-    let latest = "{\n  \"tabs\": [2],\n  \"mark\": \"latest\"\n}";
+    let latest = "{\n  \"values\": [2],\n  \"mark\": \"latest\"\n}";
     client
         .call_as(
             &Request::AppStatePut {
@@ -198,202 +191,176 @@ async fn kv_and_recent(daemon: &mut Daemon) -> Result<()> {
         None
     );
 
+    let get_catalog_state = Request::AppStateGet {
+        key: "saved_projects".into(),
+    };
+    assert!(client
+        .call_as(&Request::ProjectsList {}, Reply::projects_list)
+        .await?
+        .is_empty());
     assert_eq!(
         client
-            .call_as(&Request::RecentFoldersList {}, Reply::recent_folders_list)
+            .call_as(&get_catalog_state, Reply::app_state_get)
             .await?,
-        Vec::<RecentFolder>::new()
-    );
-    let touched = client
-        .call_as(
-            &Request::RecentFoldersTouch {
-                path: ("A").to_owned(),
-            },
-            Reply::recent_folders_touch,
-        )
-        .await?;
-    assert_eq!(recent_paths(&touched), ["A"]);
-    let first_opened = DateTime::parse_from_rfc3339(&touched[0].opened_at)?;
-    assert_eq!(
-        recent_paths(
-            &client
-                .call_as(
-                    &Request::RecentFoldersTouch {
-                        path: "B".to_owned()
-                    },
-                    Reply::recent_folders_touch
-                )
-                .await?
-        ),
-        ["B", "A"]
-    );
-    let touched = client
-        .call_as(
-            &Request::RecentFoldersTouch {
-                path: ("A").to_owned(),
-            },
-            Reply::recent_folders_touch,
-        )
-        .await?;
-    assert_eq!(recent_paths(&touched), ["A", "B"]);
-    assert!(DateTime::parse_from_rfc3339(&touched[0].opened_at)? >= first_opened);
-    let mut expected = vec!["A".to_owned(), "B".to_owned()];
-    for n in 0..13 {
-        let entry = format!("scratch-{n}");
-        expected.retain(|path| path != &entry);
-        expected.insert(0, entry.clone());
-        expected.truncate(12);
-        assert_eq!(
-            recent_paths(
-                &client
-                    .call_as(
-                        &Request::RecentFoldersTouch {
-                            path: entry.clone()
-                        },
-                        Reply::recent_folders_touch
-                    )
-                    .await?
-            ),
-            expected
-        );
-    }
-    let mut listed = client
-        .call_as(&Request::RecentFoldersList {}, Reply::recent_folders_list)
-        .await?;
-    assert_eq!(recent_paths(&listed), expected);
-    let removed = vec!["scratch-12".into(), "scratch-5".into(), "unknown".into()];
-    listed.retain(|folder| !removed.contains(&folder.path));
-    assert_eq!(
-        client
-            .call_as(
-                &Request::RecentFoldersRemove { paths: removed },
-                Reply::recent_folders_remove
-            )
-            .await?,
-        listed
-    );
-    assert_eq!(
-        client
-            .call_as(&Request::RecentFoldersList {}, Reply::recent_folders_list)
-            .await?,
-        listed
+        None
     );
 
-    let saved = serde_json::to_string(&listed)?;
+    let local = daemon.data.path().join("catalog-project");
+    fs::create_dir(&local)?;
+    let added = client
+        .call_as(
+            &Request::ProjectAdd {
+                path: path_string(&local.join(".")),
+            },
+            Reply::project_add,
+        )
+        .await?;
+    assert_eq!(added[0].path, path_string(&local.canonicalize()?));
+    assert_eq!(added[0].added_at, added[0].last_opened_at);
+    let path = added[0].path.clone();
+    let mut backdated = added.clone();
+    backdated[0].added_at -= 1_000;
+    backdated[0].last_opened_at -= 1_000;
+    let put_catalog = |value_json| Request::AppStatePut {
+        key: "saved_projects".into(),
+        value_json,
+    };
     client
         .call_as(
-            &Request::AppStatePut {
-                key: ("recent_folders").to_owned(),
-                value_json: ("not json [").to_owned(),
-            },
+            &put_catalog(serde_json::to_string(&backdated)?),
             Reply::app_state_put,
         )
         .await?;
-    assert_wire_error(
-        client
-            .call_as(&Request::RecentFoldersList {}, Reply::recent_folders_list)
-            .await,
-        "database",
-    );
-    assert_wire_error(
-        client
-            .call_as(
-                &Request::RecentFoldersTouch {
-                    path: ("new").to_owned(),
-                },
-                Reply::recent_folders_touch,
-            )
-            .await,
-        "database",
-    );
-    assert_wire_error(
-        client
-            .call_as(
-                &Request::RecentFoldersRemove {
-                    paths: vec!["scratch-1".into()],
-                },
-                Reply::recent_folders_remove,
-            )
-            .await,
-        "database",
-    );
     assert_eq!(
         client
             .call_as(
-                &Request::AppStateGet {
-                    key: "recent_folders".to_owned()
-                },
-                Reply::app_state_get
+                &Request::ProjectAdd { path: path.clone() },
+                Reply::project_add
             )
+            .await?,
+        backdated
+    );
+    let touched = client
+        .call_as(
+            &Request::ProjectTouch { path: path.clone() },
+            Reply::project_touch,
+        )
+        .await?;
+    assert_eq!(touched.len(), 1);
+    assert_eq!(touched[0].added_at, backdated[0].added_at);
+    assert!(touched[0].last_opened_at > backdated[0].last_opened_at);
+    assert_wire_error(
+        client
+            .call(&Request::ProjectTouch {
+                path: "axome:///bad".into(),
+            })
+            .await,
+        "invalid_argument",
+    );
+
+    for n in 0..13 {
+        let entry = format!("scratch-{n}"); // Retained verbatim even if the local folder does not exist.
+        let touched = client
+            .call_as(
+                &Request::ProjectTouch {
+                    path: entry.clone(),
+                },
+                Reply::project_touch,
+            )
+            .await?;
+        assert_eq!(touched.last().unwrap().path, entry);
+        assert_eq!(
+            touched.last().unwrap().added_at,
+            touched.last().unwrap().last_opened_at
+        );
+    }
+    let listed = client
+        .call_as(&Request::ProjectsList {}, Reply::projects_list)
+        .await?;
+    assert_eq!(
+        listed.len(),
+        14,
+        "Recent display limits must not truncate storage"
+    );
+
+    let malformed = "not json [";
+    client
+        .call_as(&put_catalog(malformed.into()), Reply::app_state_put)
+        .await?;
+    for request in [
+        Request::ProjectsList {},
+        Request::ProjectAdd { path: path.clone() },
+        Request::ProjectTouch { path: path.clone() },
+        Request::ProjectRemove { path: path.clone() },
+    ] {
+        assert_wire_error(client.call(&request).await, "database");
+    }
+    assert_eq!(
+        client
+            .call_as(&get_catalog_state, Reply::app_state_get)
             .await?
             .as_deref(),
-        Some("not json [")
+        Some(malformed)
     );
     client
         .call_as(
-            &Request::AppStatePut {
-                key: ("recent_folders").to_owned(),
-                value_json: saved.to_owned(),
-            },
+            &put_catalog(serde_json::to_string(&listed)?),
             Reply::app_state_put,
         )
         .await?;
-    assert_eq!(
-        client
-            .call_as(&Request::RecentFoldersList {}, Reply::recent_folders_list)
-            .await?,
-        listed
-    );
 
     let second = daemon.paired_client().await?;
     let (_first_send, mut first_events) = client.open_stream(Open::Events).await?;
     let (_second_send, mut second_events) = second.open_stream(Open::Events).await?;
     settings_barrier(&client, &mut first_events, Some(&mut second_events)).await?;
-    let entry = "axome://remote/opaque";
+    let entry = "axome://remote//opaque/%2F";
     let touched = client
         .call_as(
-            &Request::RecentFoldersTouch {
-                path: (entry).to_owned(),
-            },
-            Reply::recent_folders_touch,
+            &Request::ProjectTouch { path: entry.into() },
+            Reply::project_touch,
         )
         .await?;
-    assert_eq!(touched[0].path, entry);
-    assert_eq!(touched[1..], listed[..]);
-    assert_recent_event(&mut first_events, &touched).await?;
-    assert_recent_event(&mut second_events, &touched).await?;
+    assert_eq!(touched.last().unwrap().path, entry);
+    assert_eq!(touched[..listed.len()], listed);
+    assert_projects_event(&mut first_events, &touched).await?;
+    assert_projects_event(&mut second_events, &touched).await?;
     let removed = client
         .call_as(
-            &Request::RecentFoldersRemove {
-                paths: vec![entry.into()],
-            },
-            Reply::recent_folders_remove,
+            &Request::ProjectRemove { path: entry.into() },
+            Reply::project_remove,
         )
         .await?;
-    assert_eq!(removed, touched[1..]);
-    assert_recent_event(&mut first_events, &removed).await?;
-    assert_recent_event(&mut second_events, &removed).await?;
+    assert_eq!(removed, listed);
+    assert_projects_event(&mut first_events, &removed).await?;
+    assert_projects_event(&mut second_events, &removed).await?;
     second.close();
     client.close();
     Ok(())
 }
 
-async fn shortcuts(client: &RemoteClient, config: &Path) -> Result<()> {
+// File creation is native-only; use a local Host sharing the daemon's test config.
+fn file_fixture(daemon: &Daemon) -> Result<Host> {
+    Host::new(
+        HostOptions::new(
+            support::serve_dirs(daemon.config.path(), daemon.data.path()).dirs,
+            "fixture.db",
+        ),
+        std::sync::Arc::new(|_| Ok(())),
+    )
+}
+
+async fn shortcuts(client: &RemoteClient, daemon: &Daemon) -> Result<()> {
     let missing = client
         .call_as(&Request::ShortcutsGetGlobal {}, Reply::shortcuts_get_global)
         .await?;
-    let path = config.join("shortcuts.jsonc");
+    let path = daemon.config.path().join("shortcuts.jsonc");
     assert_eq!(missing.path, path_string(&path));
     assert!(!missing.loaded);
     assert_eq!(missing.value, serde_json::json!({}));
     assert!(!path.exists());
 
-    let created = client
-        .call_as(
-            &Request::ShortcutsCreateGlobalFile {},
-            Reply::shortcuts_create_global_file,
-        )
-        .await?;
+    let fixture = file_fixture(daemon)?;
+    let created = fixture.shortcuts_create_global_file()?;
     assert_eq!(created.path, path_string(&path));
     let template = fs::read_to_string(&path)?;
     assert_eq!(
@@ -409,13 +376,7 @@ async fn shortcuts(client: &RemoteClient, config: &Path) -> Result<()> {
         serde_json::from_str::<serde_json::Value>(&template)?
     );
     assert_eq!(
-        client
-            .call_as(
-                &Request::ShortcutsCreateGlobalFile {},
-                Reply::shortcuts_create_global_file
-            )
-            .await?
-            .path,
+        fixture.shortcuts_create_global_file()?.path,
         path_string(&path)
     );
     assert_eq!(fs::read_to_string(&path)?, template);
@@ -438,13 +399,7 @@ async fn shortcuts(client: &RemoteClient, config: &Path) -> Result<()> {
         format!("{}\n", serde_json::to_string_pretty(&value)?)
     );
     assert_eq!(
-        client
-            .call_as(
-                &Request::ShortcutsCreateGlobalFile {},
-                Reply::shortcuts_create_global_file
-            )
-            .await?
-            .path,
+        fixture.shortcuts_create_global_file()?.path,
         path_string(&path)
     );
     assert_eq!(
@@ -481,7 +436,7 @@ async fn shortcuts(client: &RemoteClient, config: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn catalogs_and_harnesses(client: &RemoteClient, home: &Path) -> Result<()> {
+async fn integration_catalog(client: &RemoteClient) -> Result<()> {
     let catalog = client
         .call_as(
             &Request::IntegrationsGetCatalog {},
@@ -497,58 +452,6 @@ async fn catalogs_and_harnesses(client: &RemoteClient, home: &Path) -> Result<()
         .server_definition_ids
         .iter()
         .any(|id| id == "dev.axome.nix::nil")));
-    assert_eq!(
-        catalog
-            .runtime
-            .harnesses
-            .iter()
-            .map(|harness| harness.id.as_str())
-            .collect::<Vec<_>>(),
-        ["claude_code", "codex", "omp", "antigravity"]
-    );
-
-    let binary = home.join("test-omp");
-    fs::write(&binary, "#!/bin/sh\nprintf 'test-omp 1.0\\n'\n")?;
-    let mut permissions = fs::metadata(&binary)?.permissions();
-    permissions.set_mode(0o700);
-    fs::set_permissions(&binary, permissions)?;
-    let absent = path_string(&home.join("no-such-cli"));
-    let config = serde_json::json!({
-        "omp": {"binaryPathOverride": path_string(&binary)},
-        "claude_code": {"binaryPathOverride": absent},
-        "codex": {"binaryPathOverride": absent},
-        "antigravity": {"binaryPathOverride": absent}
-    });
-    client
-        .call_as(
-            &Request::SettingsPatchGlobalSection {
-                input: PatchSettingsSectionInput {
-                    section: "harnesses".into(),
-                    value: config,
-                },
-            },
-            Reply::settings_patch_global_section,
-        )
-        .await?;
-    let statuses = client
-        .call_as(&Request::HarnessList {}, Reply::harness_list)
-        .await?
-        .harnesses;
-    let omp = statuses
-        .iter()
-        .find(|status| status.id == "omp")
-        .context("missing OMP harness")?;
-    assert!(matches!(omp.status, HarnessConnectionStatus::Connected));
-    assert_eq!(omp.version.as_deref(), Some("test-omp 1.0"));
-    assert_eq!(omp.resolved_path.as_deref(), Some(binary.to_str().unwrap()));
-    for harness_id in ["claude_code", "codex", "antigravity"] {
-        let harness = statuses
-            .iter()
-            .find(|status| status.id == harness_id)
-            .context("missing harness")?;
-        assert!(matches!(harness.status, HarnessConnectionStatus::Error));
-        assert_eq!(harness.resolved_path.as_deref(), Some(absent.as_str()));
-    }
     Ok(())
 }
 
@@ -557,65 +460,6 @@ async fn activity_and_root(client: &RemoteClient, home: &Path) -> Result<()> {
     fs::create_dir(&project)?;
     assert!(client
         .call_as(&Request::ActivityMapGet {}, Reply::activity_map_get)
-        .await?
-        .is_empty());
-    let session_dir = home.join(".omp/agent/sessions/-project");
-    fs::create_dir_all(&session_dir)?;
-    let stem = "2026-01-01T00-00-00-000Z_activity";
-    let jsonl = session_dir.join(format!("{stem}.jsonl"));
-    fs::write(
-        &jsonl,
-        format!(
-            "{}\n",
-            serde_json::json!({"type":"session","cwd":path_string(&project)})
-        ),
-    )?;
-    let artifact = session_dir.join(stem).join("local/probe.md");
-    fs::create_dir_all(artifact.parent().unwrap())?;
-    fs::write(&artifact, "probe\n")?;
-    let projects = client
-        .call_as(&Request::ActivityMapRefresh {}, Reply::activity_map_refresh)
-        .await?;
-    assert_eq!(projects.len(), 1);
-    assert_eq!(projects[0].path, path_string(&project));
-    assert_eq!(projects[0].name, "project");
-    assert!(projects[0].path_exists);
-    assert_eq!(projects[0].harnesses.len(), 1);
-    assert_eq!(projects[0].harnesses[0].harness_id, "omp");
-
-    let target = client
-        .call_as(
-            &Request::OmpResolveUri {
-                uri: "local://probe.md".into(),
-                cwd: Some(path_string(&project)),
-            },
-            Reply::omp_resolve_uri,
-        )
-        .await?;
-    assert_eq!(target.path, path_string(&artifact));
-    assert!(!target.is_dir);
-    assert!(matches!(
-        client
-            .call_as(
-                &Request::OmpResolveUri {
-                    uri: "unsupported://probe".into(),
-                    cwd: Some(path_string(&project)),
-                },
-                Reply::omp_resolve_uri
-            )
-            .await,
-        Err(RemoteError::Wire(WireError::InvalidArgument { .. }))
-    ));
-    fs::remove_file(jsonl)?;
-    assert_eq!(
-        client
-            .call_as(&Request::ActivityMapGet {}, Reply::activity_map_get)
-            .await?[0]
-            .path,
-        path_string(&project)
-    );
-    assert!(client
-        .call_as(&Request::ActivityMapRefresh {}, Reply::activity_map_refresh)
         .await?
         .is_empty());
 
@@ -644,8 +488,8 @@ async fn activity_and_root(client: &RemoteClient, home: &Path) -> Result<()> {
 }
 
 #[test]
-fn workbench_operations_over_paired_quic() -> Result<()> {
-    if !support::test_support::isolated("host_ops::workbench_operations_over_paired_quic") {
+fn host_operations_over_paired_quic() -> Result<()> {
+    if !support::test_support::isolated("host_ops::host_operations_over_paired_quic") {
         return Ok(());
     }
     let home = std::path::PathBuf::from(std::env::var_os("HOME").context("missing HOME")?);
@@ -657,7 +501,7 @@ fn workbench_operations_over_paired_quic() -> Result<()> {
         .build()?;
     runtime.block_on(async {
         let mut daemon = Daemon::start(None).await?;
-        kv_and_recent(&mut daemon).await?;
+        kv_and_projects(&mut daemon).await?;
         let client = daemon.paired_client().await?;
         let actual_home = client
             .call_as(&Request::FolderHome {}, Reply::folder_home)
@@ -674,8 +518,8 @@ fn workbench_operations_over_paired_quic() -> Result<()> {
             path_string(&fs::canonicalize(&working_directory)?)
         );
         assert_ne!(actual_working_directory, actual_home);
-        shortcuts(&client, daemon.config.path()).await?;
-        catalogs_and_harnesses(&client, home.as_path()).await?;
+        shortcuts(&client, &daemon).await?;
+        integration_catalog(&client).await?;
         activity_and_root(&client, home.as_path()).await?;
         client.close();
         daemon.handle.shutdown().await;
@@ -691,46 +535,12 @@ fn session_index_over_quic() -> Result<()> {
     let home = std::path::PathBuf::from(std::env::var_os("HOME").context("missing HOME")?);
     let project = home.join("project");
     support::init_repo(&project)?;
-    let session_dir = home.join(".omp/agent/sessions/-project");
-    fs::create_dir_all(&session_dir)?;
-    let id = "indexed";
-    fs::write(
-        session_dir.join(format!("2026-01-01T00-00-00-000Z_{id}.jsonl")),
-        format!(
-            "{}\n{}\n",
-            serde_json::json!({"type":"title","title":"Indexed session"}),
-            serde_json::json!({
-                "type":"session",
-                "id":id,
-                "timestamp":"2026-01-01T00:00:00Z",
-                "cwd":path_string(&fs::canonicalize(&project)?)
-            })
-        ),
-    )?;
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
         .block_on(async {
             let daemon = Daemon::start(None).await?;
             let client = daemon.paired_client().await?;
-            client
-                .call_as(
-                    &Request::SettingsPatchGlobalSection {
-                        input: PatchSettingsSectionInput {
-                            section: "harnesses".into(),
-                            value: serde_json::json!({
-                                "omp": {
-                                    "enabled": true,
-                                    "binaryPathOverride": path_string(&home.join("no-such-omp")),
-                                    // Ignore inherited omp profile and store overrides.
-                                    "extraArgs": ["--session-dir", path_string(&session_dir)]
-                                }
-                            }),
-                        },
-                    },
-                    Reply::settings_patch_global_section,
-                )
-                .await?;
             let folder = client
                 .call_as(
                     &Request::FolderResolve {
@@ -759,7 +569,9 @@ fn session_index_over_quic() -> Result<()> {
                 .await?;
             let snapshot = timeout(WAIT, async {
                 loop {
-                    if let HostEventWire::SessionsChanged(path) = next_event(&mut events).await? {
+                    if let HostEventWire::SessionsChanged(path) =
+                        read_frame::<HostEventWire>(&mut events).await?
+                    {
                         if path != folder.path {
                             continue;
                         }
@@ -771,24 +583,17 @@ fn session_index_over_quic() -> Result<()> {
                                 Reply::session_index_get,
                             )
                             .await?;
-                        if !snapshot.sessions.is_empty() {
+                        if !snapshot.refreshing {
                             return Ok::<_, anyhow::Error>(snapshot);
                         }
                     }
                 }
             })
             .await
-            .context("missing indexed session after sessions-changed event")??;
-            assert_eq!(snapshot.sessions.len(), 1);
-            let session = &snapshot.sessions[0];
-            assert_eq!(session.title.as_deref(), Some("Indexed session"));
-            assert_eq!(
-                session.source,
-                axome_protocol::session::SessionSource::Harness {
-                    harness_id: "omp".into(),
-                    presets: vec![None],
-                }
-            );
+            .context("missing session index refresh completion after sessions-changed event")??;
+            assert!(snapshot.last_refreshed_at.is_some(), "{snapshot:?}");
+            assert_eq!(snapshot.error, None);
+            assert!(snapshot.sessions.is_empty());
             client.close();
             daemon.handle.shutdown().await;
             Ok(())
@@ -796,10 +601,8 @@ fn session_index_over_quic() -> Result<()> {
 }
 
 #[test]
-fn daemon_persists_presentation_sections_but_rejects_remotes() -> Result<()> {
-    if !support::test_support::isolated(
-        "host_ops::daemon_persists_presentation_sections_but_rejects_remotes",
-    ) {
+fn daemon_persists_presentation_sections() -> Result<()> {
+    if !support::test_support::isolated("host_ops::daemon_persists_presentation_sections") {
         return Ok(());
     }
     tokio::runtime::Builder::new_multi_thread()
@@ -816,55 +619,31 @@ async fn settings_scenarios() -> Result<()> {
 
     let missing = client
         .call_as(
-            &Request::SettingsGetGlobalLayer {},
-            Reply::settings_get_global_layer,
+            &Request::SettingsGetEffective { folder_path: None },
+            Reply::settings_get_effective,
         )
         .await?;
-    assert_eq!(Path::new(&missing.path), path);
-    assert!(!missing.loaded);
-    assert_eq!(missing.value, serde_json::json!({}));
+    assert!(missing.settings.window.show_subscriptions_applet);
     assert!(missing.diagnostics.is_empty());
     assert!(!path.exists(), "reading a missing layer must not create it");
 
-    let created = client
-        .call_as(
-            &Request::SettingsCreateGlobalFile {},
-            Reply::settings_create_global_file,
-        )
-        .await?;
+    let fixture = file_fixture(&daemon)?;
+    let created = fixture.settings_create_global_file()?;
     assert_eq!(Path::new(&created.path), path);
     assert_eq!(fs::read_to_string(&path)?, "{\n}\n");
-    let existing = "{\n  \"nix\": { \"evalTimeoutSecs\": 41 }\n}\n";
+    let existing = "{\n  \"explorer\": { \"compactFolders\": false }\n}\n";
     fs::write(&path, existing)?;
-    let again = client
-        .call_as(
-            &Request::SettingsCreateGlobalFile {},
-            Reply::settings_create_global_file,
-        )
-        .await?;
-    assert_eq!(again.path, created.path);
+    assert_eq!(fixture.settings_create_global_file()?.path, created.path);
     assert_eq!(fs::read_to_string(&path)?, existing);
-    let layer = client
-        .call_as(
-            &Request::SettingsGetGlobalLayer {},
-            Reply::settings_get_global_layer,
-        )
-        .await?;
-    assert!(layer.loaded);
-    assert_eq!(
-        layer.value,
-        serde_json::json!({"nix":{"evalTimeoutSecs":41}})
-    );
-    assert!(layer.diagnostics.is_empty());
+    assert!(!daemon_effective(&client).await?.explorer.compact_folders);
 
     let (_events_send, mut events) = client.open_stream(Open::Events).await?;
-    let mut generation = settings_barrier(&client, &mut events, None).await?;
+    let generation = settings_barrier(&client, &mut events, None).await?;
 
     let window = WindowSettings {
         theme: "test-theme".to_owned(),
         external_folder_open_mode: ExternalFolderOpenMode::FocusedWindow,
         external_file_open_mode: ExternalFileOpenMode::NewWindow,
-        tab_beam_position: TabBeamPosition::Bottom,
         home_folder: Some("/tmp/home-folder".to_owned()),
         show_subscriptions_applet: false,
         subscriptions_warn_at: Some(90),
@@ -878,7 +657,7 @@ async fn settings_scenarios() -> Result<()> {
         )
         .await?;
     assert_eq!(set_window, window);
-    generation = next_global_settings_event(&mut events, generation).await?;
+    let generation = next_global_settings_event(&mut events, generation).await?;
     assert_eq!(daemon_effective(&client).await?.window, window);
     assert_eq!(
         disk_settings(&path)?["window"],
@@ -901,98 +680,20 @@ async fn settings_scenarios() -> Result<()> {
         )
         .await?;
     assert_eq!(set_typography, typography);
-    generation = next_global_settings_event(&mut events, generation).await?;
+    next_global_settings_event(&mut events, generation).await?;
     assert_eq!(daemon_effective(&client).await?.typography, typography);
     assert_eq!(
         disk_settings(&path)?["typography"],
         serde_json::to_value(&typography)?
     );
 
-    let patched_window = serde_json::json!({
-        "theme": "patched-theme",
-        "externalFolderOpenMode": "newWindow",
-        "externalFileOpenMode": "focusedWindow",
-        "tabBeamPosition": "top",
-        "homeFolder": "/tmp/patched-home",
-        "showSubscriptionsApplet": false,
-        "subscriptionsWarnAt": 70
-    });
-    let result = client
-        .call_as(
-            &Request::SettingsPatchGlobalSection {
-                input: PatchSettingsSectionInput {
-                    section: "window".to_owned(),
-                    value: patched_window.clone(),
-                },
-            },
-            Reply::settings_patch_global_section,
-        )
-        .await?;
-    assert_eq!(result.value["window"], patched_window);
-    generation = next_global_settings_event(&mut events, generation).await?;
-    assert_eq!(
-        serde_json::to_value(&daemon_effective(&client).await?.window)?,
-        patched_window
-    );
-    assert_eq!(disk_settings(&path)?["window"], patched_window);
-
-    let patched_typography = serde_json::json!({
-        "uiFontFamily": "Lexend",
-        "codeFontFamily": "Monaspace",
-        "codeFontSize": 19,
-        "terminalFontFamily": null,
-        "terminalFontSize": 15
-    });
-    let result = client
-        .call_as(
-            &Request::SettingsPatchGlobalSection {
-                input: PatchSettingsSectionInput {
-                    section: "typography".to_owned(),
-                    value: patched_typography.clone(),
-                },
-            },
-            Reply::settings_patch_global_section,
-        )
-        .await?;
-    assert_eq!(result.value["typography"], patched_typography);
-    next_global_settings_event(&mut events, generation).await?;
     let effective = daemon_effective(&client).await?;
-    assert_eq!(serde_json::to_value(&effective.window)?, patched_window);
-    assert_eq!(
-        serde_json::to_value(&effective.typography)?,
-        patched_typography
-    );
+    assert_eq!(effective.window, window);
     assert_eq!(effective.nix.eval_timeout_secs, 41);
     assert!(!effective.explorer.compact_folders);
-    let disk_before_rejection = fs::read(&path)?;
     let disk = disk_settings(&path)?;
-    assert_eq!(disk["window"], patched_window);
-    assert_eq!(disk["typography"], patched_typography);
+    assert_eq!(disk["window"], serde_json::to_value(&window)?);
     assert_eq!(disk["nix"]["evalTimeoutSecs"], 41);
-
-    let rejection = client
-        .call_as(
-            &Request::SettingsPatchGlobalSection {
-                input: PatchSettingsSectionInput {
-                    section: "remotes".to_owned(),
-                    value: serde_json::json!({
-                        "probe": {"address":"127.0.0.1:1", "fingerprint":"SHA256:probe"}
-                    }),
-                },
-            },
-            Reply::settings_patch_global_section,
-        )
-        .await;
-    assert!(matches!(
-        rejection,
-        Err(RemoteError::Wire(WireError::InvalidArgument { .. }))
-    ));
-    assert_eq!(
-        fs::read(&path)?,
-        disk_before_rejection,
-        "rejection changed disk"
-    );
-    assert_eq!(daemon_effective(&client).await?, effective);
 
     client.close();
     daemon.handle.shutdown().await;
@@ -1017,7 +718,7 @@ async fn next_global_settings_event(recv: &mut quinn::RecvStream, after: u64) ->
         }
     })
     .await
-    .context("no global settings event after patch")?
+    .context("no global settings event after update")?
 }
 
 async fn daemon_effective(client: &RemoteClient) -> Result<EffectiveSettings> {
@@ -1036,7 +737,7 @@ async fn settings_barrier(
     second: Option<&mut quinn::RecvStream>,
 ) -> Result<u64> {
     timeout(WAIT, async {
-        // Never cancel a partial frame read between readiness patches.
+        // Never cancel a partial frame read between readiness updates.
         let first = next_global_settings_event(first, 0);
         let second = async {
             match second {
@@ -1059,13 +760,11 @@ async fn settings_barrier(
                     observed[1] = true;
                 }
                 _ = attempts.tick() => {
-                    let ready = client.call_as(&Request::SettingsPatchGlobalSection {
-                        input: PatchSettingsSectionInput {
-                            section: "explorer".into(),
-                            value: serde_json::json!({"compactFolders": false}),
-                        },
-                    }, Reply::settings_patch_global_section).await?;
-                    assert_eq!(ready.value["explorer"]["compactFolders"], false);
+                    let settings = NixSettings { eval_timeout_secs: 41 };
+                    let ready = client.call_as(&Request::SettingsSetNix {
+                        settings: settings.clone(),
+                    }, Reply::settings_set_nix).await?;
+                    assert_eq!(ready, settings);
                 }
             }
         }

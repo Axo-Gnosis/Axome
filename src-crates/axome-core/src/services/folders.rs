@@ -2,6 +2,20 @@ use crate::errors::ApiError;
 use axome_protocol::folder::{PathRoot, PathRootKind};
 use std::path::{Component, Path, PathBuf};
 
+/// Parse a routed folder path without normalizing its authority or path.
+/// An ordinary filesystem path has no remote route.
+pub fn split_remote_path(path: &str) -> Result<Option<(&str, &str)>, ApiError> {
+    let Some(remote) = path.strip_prefix("axome://") else {
+        return Ok(None);
+    };
+    if let Some(separator) = remote.find('/').filter(|separator| *separator > 0) {
+        return Ok(Some((&remote[..separator], &remote[separator..])));
+    }
+    Err(ApiError::InvalidArgument(format!(
+        "Invalid remote path: {path}"
+    )))
+}
+
 /// Canonicalize a user-supplied folder path and require it to be a directory.
 pub fn resolve_folder(path: &str) -> Result<PathBuf, ApiError> {
     let canonical = std::fs::canonicalize(path)

@@ -3,16 +3,13 @@ import { MAX_FILE_BYTES, type FileBytes, type FileReadRequest } from '$lib/api/t
 import { mediaMimeType } from '$lib/features/editor/languageMap'
 import type { Platform } from './index'
 
-export function createWebPlatform(
-  workbenchId: string,
-  options: {
-    closeCurrent: () => Promise<void>
-    takeOver: (id: string) => Promise<void>
-    readFileBytes: (request: FileReadRequest) => Promise<FileBytes>
-  }
-): Platform {
+let documentClientId: string | undefined
+
+export function createWebPlatform(options: {
+  readFileBytes: (request: FileReadRequest) => Promise<FileBytes>
+}): Platform {
   return {
-    workbench: { id: workbenchId, closeCurrent: options.closeCurrent, takeOver: options.takeOver },
+    clientId: (documentClientId ??= crypto.randomUUID()),
     app: { version: async () => (await backend.app.runtimeInfo()).version },
     clipboard: {
       readText: () => navigator.clipboard.readText(),

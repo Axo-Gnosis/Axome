@@ -12,7 +12,8 @@ import {
 import { eventStroke, normalizeShortcut } from '$lib/features/command-palette/shortcuts/spec'
 import { closeTransientModals } from '$lib/utils/modalRegistry.svelte'
 
-const bindings = new Map<string, Pick<AppCommandDefinition, 'run' | 'terminalPolicy'>>()
+type AppBinding = Pick<AppCommandDefinition, 'run' | 'terminalPolicy' | 'canRun'>
+const bindings = new Map<string, AppBinding>()
 
 let suspendCount = 0
 let pendingChord: { sequence: string; timer: ReturnType<typeof setTimeout> } | null = null
@@ -35,8 +36,8 @@ function clearPendingChord(): void {
 
 function hasChordPrefix(sequence: string): boolean {
   const prefix = `${sequence} `
-  for (const key of bindings.keys()) {
-    if (key.startsWith(prefix)) return true
+  for (const [key, binding] of bindings) {
+    if (key.startsWith(prefix) && binding.canRun?.() !== false) return true
   }
   return false
 }
@@ -46,7 +47,7 @@ function isTerminalFocused(): boolean {
   return !!el?.closest('[data-terminal-focus-scope]')
 }
 
-function dispatchBinding(entry: Pick<AppCommandDefinition, 'run' | 'terminalPolicy'>, event: KeyboardEvent): void {
+function dispatchBinding(entry: AppBinding, event: KeyboardEvent): void {
   event.preventDefault()
   event.stopPropagation()
   clearPendingChord()
@@ -62,7 +63,8 @@ function installKeybindingListener(): () => void {
     if (!stroke) return
 
     const sequence = pendingChord ? `${pendingChord.sequence} ${stroke}` : stroke
-    const entry = bindings.get(sequence)
+    const binding = bindings.get(sequence)
+    const entry = binding?.canRun?.() === false ? undefined : binding
     const hasPrefix = hasChordPrefix(sequence)
 
     if (!entry && !hasPrefix) {
@@ -114,10 +116,10 @@ function installKeybindingListener(): () => void {
 function rebuild(): void {
   clearPendingChord()
   bindings.clear()
-  for (const { id, defaultKeybindings, run, terminalPolicy } of getAppCommandDefinitions()) {
+  for (const { id, defaultKeybindings, ...command } of getAppCommandDefinitions()) {
     for (const spec of getEffectiveBindings(id, defaultKeybindings ?? [])) {
       const key = normalizeShortcut(spec)
-      if (key) bindings.set(key, { run, terminalPolicy })
+      if (key) bindings.set(key, command)
     }
   }
 }

@@ -2,9 +2,9 @@ import { backend } from '$lib/api/backend'
 import type { ToolStep } from '$lib/features/chat/turns'
 import { notify } from '$lib/features/notifications/state.svelte'
 import { openOwnedPath, resolveFileLocationPath } from '$lib/features/workbench/links/openLink'
-import { isSchemeUrl } from '$lib/features/workbench/links/parseLink'
+import { isSchemeUrl } from '$lib/utils/urls'
 import { getErrorMessage } from '$lib/utils/client-error'
-import { record } from './payload'
+import { record } from '$lib/utils/record'
 
 /** find paths are relative to the tool root; grep headers are relative to the chat folder, absolute, or URLs. */
 export async function openReferenceResult(

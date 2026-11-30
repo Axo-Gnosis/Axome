@@ -1,4 +1,4 @@
-use std::{fs, future::Future, process::Command, task::Poll};
+use std::{fs, process::Command};
 
 pub fn isolated(test_path: &str) -> bool {
     const MARKER: &str = "AXOME_ISOLATED_TEST";
@@ -21,9 +21,4 @@ pub fn isolated(test_path: &str) -> bool {
         "isolated test {test_path} failed: {status}"
     );
     false
-}
-
-pub async fn pending(future: &mut (impl Future + Unpin)) -> bool {
-    std::future::poll_fn(|cx| Poll::Ready(std::pin::Pin::new(&mut *future).poll(cx).is_pending()))
-        .await
 }

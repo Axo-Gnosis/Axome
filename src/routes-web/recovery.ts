@@ -1,18 +1,20 @@
+import { refreshActiveWork } from '$lib/features/active-work/state.svelte'
 import { invalidateLspServerEntries, restartLspServerDefinition } from '$lib/features/editor/lsp/registry'
 import { markProjectFilesStale } from '$lib/features/files/projectFiles.svelte'
-import { loadRecentFolders } from '$lib/features/folders/state.svelte'
+import { retryBranchPrefs } from '$lib/features/git/branches.svelte'
+import { retryCommitPrefs } from '$lib/features/git/commit.svelte'
 import { ensureGitWatch } from '$lib/features/git/state.svelte'
 import { refreshNotesForFolder } from '$lib/features/notes/state.svelte'
 import { notify } from '$lib/features/notifications/state.svelte'
-import { getErrorMessage } from '$lib/utils/client-error'
-import { loadHarnesses, loadHarnessesForFolder } from '$lib/features/sessions/harnesses/state.svelte'
+import { refreshProjects } from '$lib/features/projects/state.svelte'
 import { loadShells, loadShellsForFolder } from '$lib/features/shells/state.svelte'
 import { detectNix, getNixDetection } from '$lib/features/settings/state/nix.svelte'
+import { getSettingsLoadFolder } from '$lib/features/settings/dialog/state.svelte'
 import { loadSettings } from '$lib/features/settings/state/settings.svelte'
 import { refreshExtensionsForServer } from '$lib/features/settings/state/extensions.svelte'
 import { refreshTasks } from '$lib/features/tasks/state.svelte'
-import { flushWorkbench, getTabs } from '$lib/features/workbench/state.svelte'
-import { logClientError } from '$lib/utils/client-error'
+import { getActiveFolderPath } from '$lib/features/workbench/state.svelte'
+import { getErrorMessage, logClientError } from '$lib/utils/client-error'
 
 export function createWebRecovery() {
   const lostLspDefinitions = new Map<string, number>()
@@ -76,23 +78,30 @@ export function createWebRecovery() {
     scheduleLspRecovery()
     const current = ++generation
     const active = () => !disposed && current === generation
-    const folders = [...new Set(getTabs().map((tab) => tab.folderPath))]
+    const folder = getActiveFolderPath()
+
     const jobs: { label: string; run: () => Promise<unknown> | void }[] = [
-      { label: 'settings', run: () => loadSettings() },
+      { label: 'settings', run: () => loadSettings(getSettingsLoadFolder(folder)) },
       { label: 'extensions', run: () => refreshExtensionsForServer(null) },
-      { label: 'recent folders', run: () => loadRecentFolders() },
-      { label: 'workbench layout', run: () => flushWorkbench() }
+      { label: 'projects', run: () => refreshProjects() },
+      { label: 'active work', run: () => refreshActiveWork() }
     ]
 
     // Launch discovery is opportunistic and logs failures; the cache reset is synchronous.
-    void loadHarnesses().catch(() => {})
     void loadShells().catch(() => {})
     invalidateLspServerEntries()
 
-    for (const folder of folders) {
-      const open = () => active() && getTabs().some((tab) => tab.folderPath === folder)
+    if (folder) {
+      const open = () => active() && getActiveFolderPath() === folder
       jobs.push(
-        { label: `Git for ${folder}`, run: () => (open() ? ensureGitWatch(folder, 'all') : undefined) },
+        {
+          label: `Git for ${folder}`,
+          run: () => {
+            if (open()) {
+              return Promise.all([ensureGitWatch(folder, 'all'), retryCommitPrefs(folder), retryBranchPrefs(folder)])
+            }
+          }
+        },
         {
           label: `files for ${folder}`,
           run: () => {
@@ -105,7 +114,7 @@ export function createWebRecovery() {
           run: async () => {
             if (!open()) return
             if (getNixDetection(folder)) await detectNix(folder)
-            if (open()) await Promise.all([loadHarnessesForFolder(folder, open), loadShellsForFolder(folder, open)])
+            if (open()) await loadShellsForFolder(folder, open)
           }
         },
         {

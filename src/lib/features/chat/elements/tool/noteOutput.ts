@@ -1,5 +1,5 @@
 import type { ToolStep } from '$lib/features/chat/turns'
-import { record } from './payload'
+import { record } from '$lib/utils/record'
 
 /** What a `note` call commented on, from its result details; null while running or when malformed. */
 export function parseNoteComment(call: ToolStep): { noteId: string; title: string; closed: boolean } | null {

@@ -1,16 +1,15 @@
 import { Channel, invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
-import type { LspEvent, SessionStartInfo } from '$lib/types/backend'
+import type { LspEvent } from '$lib/types/backend'
 import type {
   ChatSinks,
   ChatStreamRequest,
   HostTransport,
   LspStreamRequest,
   PtySinks,
-  SessionStreamRequest,
-  ShellStreamRequest,
-  StreamHandle,
-  TaskStreamRequest
+  PtyStreamHandle,
+  PtyStreamRequest,
+  StreamHandle
 } from './transport'
 
 /** Channels exist before invoke so startup output cannot arrive ahead of its listeners. */
@@ -38,22 +37,41 @@ function openChannels<T>(
   }
 }
 
-export function openDesktopPtyStream<T>(command: string, params: object, sinks: PtySinks): StreamHandle<T> {
-  return openChannels<T>(command, params, {
+function openDesktopPtyStream(request: PtyStreamRequest, sinks: PtySinks): PtyStreamHandle {
+  const { runId } = request.params
+  const handle = openChannels<number>(request.method, request.params, {
     output: (bytes: number[]) => sinks.onOutput(new Uint8Array(bytes)),
     events: sinks.onEvent
   })
+  let disposed = false
+
+  async function send(method: 'run_write' | 'run_resize', params: object): Promise<void> {
+    if (disposed) return
+    const attachmentToken = await handle.ready
+    if (!disposed) await invoke<void>(method, { ...params, runId, attachmentToken })
+  }
+
+  return {
+    ready: handle.ready.then(() => {}),
+    write: (data) => send('run_write', { data: Array.from(data) }),
+    resize: (cols, rows) => send('run_resize', { cols, rows }),
+    dispose() {
+      if (disposed) return
+      disposed = true
+      handle.dispose()
+      // Disposal may happen before invoke returns the registration to release.
+      void handle.ready.then((attachmentToken) => invoke('pty_detach_view', { runId, attachmentToken })).catch(() => {})
+    }
+  }
 }
 
-function openStream(request: SessionStreamRequest, sinks: PtySinks): StreamHandle<SessionStartInfo>
-function openStream(request: TaskStreamRequest, sinks: PtySinks): StreamHandle<void>
-function openStream(request: ShellStreamRequest, sinks: PtySinks): StreamHandle<void>
+function openStream(request: PtyStreamRequest, sinks: PtySinks): PtyStreamHandle
 function openStream(request: ChatStreamRequest, sinks: ChatSinks): StreamHandle<void>
 function openStream(request: LspStreamRequest, sinks: { onEvent: (event: LspEvent) => void }): StreamHandle<void>
 function openStream(
-  request: SessionStreamRequest | ShellStreamRequest | TaskStreamRequest | ChatStreamRequest | LspStreamRequest,
+  request: PtyStreamRequest | ChatStreamRequest | LspStreamRequest,
   sinks: PtySinks | ChatSinks | { onEvent: (event: LspEvent) => void }
-): StreamHandle<SessionStartInfo | void> {
+): StreamHandle<void> {
   if (request.method === 'chat_attach') {
     const handle = openChannels<void>(request.method, request.params, { events: (sinks as ChatSinks).onEvent })
     let disposed = false
@@ -69,7 +87,7 @@ function openStream(
   }
   return request.method === 'lsp_start'
     ? openChannels(request.method, request.params, { events: sinks.onEvent })
-    : openDesktopPtyStream(request.method, request.params, sinks as PtySinks)
+    : openDesktopPtyStream(request, sinks as PtySinks)
 }
 
 export const desktopHostTransport: HostTransport = {

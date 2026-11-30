@@ -14,7 +14,7 @@
     CommandGroup as CommandGroupType
   } from '$lib/features/command-palette/commands/types'
   import { getFilePaletteGroups } from '$lib/features/command-palette/commands/files.svelte'
-  import { refreshPlaces } from '$lib/features/browser/places.svelte'
+  import { refreshServers } from '$lib/features/remotes/servers.svelte'
   import { getRecentCommandIds, recordRecentCommand } from '$lib/features/command-palette/commands/recents.svelte'
   import {
     consumePendingInitialSearch,
@@ -90,7 +90,7 @@
 
   $effect(() => {
     if (!open) return
-    if (paletteMode === 'default') void refreshPlaces()
+    if (paletteMode === 'default') void refreshServers()
   })
 
   // Files mode reads from a per-folder cache; warm it on entry so the
@@ -316,8 +316,6 @@
             <Command.Item value={cmd.id} keywords={cmd.keywords} onSelect={() => run(cmd)} class="group">
               {#if cmd.icon}
                 <Icon icon={cmd.icon} />
-              {:else if cmd.iconSrc}
-                <img src={cmd.iconSrc} alt="" class="h-4 w-4 shrink-0 opacity-60" />
               {:else if cmd.iconName}
                 <NamedIcon name={cmd.iconName} fallback={TerminalIcon} size={16} class="shrink-0" />
               {/if}

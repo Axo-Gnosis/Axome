@@ -1,7 +1,7 @@
 use crate::{errors::ApiError, events::EventSink, services::folders::resolve_folder, Host};
 use axome_protocol::chat::{
-    ChatAnswer, ChatEvent, ChatForkInfo, ChatJobOutput, ChatLinkTarget, ChatLiveSummary,
-    ChatModelCatalog, ChatPart, ChatServiceTier, ChatThinking,
+    ChatAnswer, ChatEvent, ChatForkInfo, ChatJobOutput, ChatLinkTarget, ChatModelCatalog, ChatPart,
+    ChatServiceTier, ChatThinking,
 };
 
 impl Host {
@@ -87,17 +87,6 @@ impl Host {
     pub fn chat_resume(&self, folder_path: String, session_id: String) -> Result<(), ApiError> {
         let folder = resolve_folder(&folder_path)?;
         self.axo.block_on(self.axo.resume(&folder, &session_id))?
-    }
-
-    pub fn chat_close_snapshot(&self, snapshot: &str) {
-        for session_id in crate::workbench_snapshot::chat_session_ids(snapshot) {
-            match self.axo.block_on(self.axo.close(&session_id)) {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) | Err(error) => {
-                    tracing::warn!(%session_id, %error, "Failed to close workbench chat");
-                }
-            }
-        }
     }
 
     pub fn chat_answer(
@@ -362,14 +351,6 @@ impl Host {
         let folder = resolve_folder(&folder_path)?;
         self.axo
             .block_on(self.axo.nested_calls(&folder, &session_id, root_call_id))?
-    }
-
-    pub fn chat_live_summaries(
-        &self,
-        folder_path: String,
-    ) -> Result<Vec<ChatLiveSummary>, ApiError> {
-        let folder = resolve_folder(&folder_path)?;
-        Ok(self.axo.live_summaries(&folder))
     }
 
     pub fn chat_attach(

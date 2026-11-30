@@ -113,7 +113,10 @@
 
 <RemotePairForm {remotes} />
 
-<SettingsSection title="Saved Servers" description="Close their tabs in every window before renaming or removing.">
+<SettingsSection
+  title="Saved Servers"
+  description="A server cannot be renamed or removed while windows are using it or it has pending opens or worktree reservations. If stops are pending, reconnect the server and let them finish before removing it."
+>
   {#if error}<p class="text-sm text-danger" role="alert">{error}</p>{/if}
   {#if !loaded}<p class="text-sm text-muted">Loading servers…</p>
   {:else if !Object.keys(remotes).length}<p class="text-sm text-muted">No servers paired yet.</p>{/if}

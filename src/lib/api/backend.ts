@@ -1,16 +1,22 @@
-// Typed host API. Desktop and future web transports provide the same calls.
+// Typed host API shared by the desktop and web transports.
 
 import {
   getHostTransport,
   type ChatSinks,
   type ChatStreamRequest,
+  type PtyAttachRequest,
   type PtySinks,
+  type PtyStreamHandle,
+  type ShellStreamRequest,
   type StreamHandle,
+  type TaskStreamRequest,
   type Unsubscribe
 } from './transport'
-import { splitRemotePath } from '$lib/utils/paths'
+import { remotePath, splitRemotePath } from '$lib/utils/paths'
 import type {
+  ActiveWorkSnapshot,
   AxoSettings,
+  SavedProject,
   AxoExtensions,
   AxoEnabledExtension,
   AxoExtensionProblem,
@@ -30,7 +36,6 @@ import type {
   ChatContextDetails,
   ChatForkInfo,
   ChatJobOutput,
-  ChatLiveSummary,
   ChatLinkTarget,
   ChatKeywordMatch,
   ChatLocalFiles,
@@ -40,7 +45,6 @@ import type {
   ChatPlanThen,
   ChatNestedToolCall,
   ChatSquashedChange,
-  ChatSummariesChangedEvent,
   ChatServiceTier,
   ChatThinking,
   IntegrationCatalog,
@@ -50,7 +54,7 @@ import type {
   ConfigSchemaEntry,
   DiffFileContent,
   DiffSource,
-  DiscoveredProject,
+  ActivityMapSnapshot,
   EffectiveSettingsPayload,
   ExplorerDirEntry,
   ExplorerPathList,
@@ -60,6 +64,7 @@ import type {
   FileDiff,
   FilePasteMapping,
   FilePasteCollision,
+  FileDeletedPayload,
   FilePathChangedPayload,
   FilesChangedEvent,
   FormattingSettings,
@@ -108,23 +113,15 @@ import type {
   FolderEntry,
   FolderInfo,
   PathRoot,
-  HarnessConfig,
-  HarnessListing,
   ShellConfig,
   ShellListing,
-  SessionSpec,
-  SessionStartInfo,
   SessionIndexSnapshot,
   SettingsChangedEvent,
   SettingsFileResult,
   SettingsPayload,
   ShortcutsFilePayload,
   StashEntry,
-  TaskDefinition,
-  RecentFolder,
-  AttachMode,
-  WorkbenchAttached,
-  WorkbenchInfo
+  TaskDefinition
 } from '$lib/types/backend'
 
 // Keep the command names and argument shapes at the host facade boundary.
@@ -134,11 +131,8 @@ function invoke<T>(method: string, params: object = {}): Promise<T> {
 
 export const backend = {
   activityMap: {
-    get(): Promise<DiscoveredProject[]> {
-      return invoke<DiscoveredProject[]>('activity_map_get')
-    },
-    refresh(): Promise<DiscoveredProject[]> {
-      return invoke<DiscoveredProject[]>('activity_map_refresh')
+    get(): Promise<ActivityMapSnapshot> {
+      return invoke<ActivityMapSnapshot>('activity_map_get')
     }
   },
 
@@ -157,42 +151,34 @@ export const backend = {
     }
   },
 
-  /** Server-owned workbench registry; attaching to an unknown id creates it. */
-  workbenches: {
-    list(server?: string): Promise<WorkbenchInfo[]> {
-      return invoke<WorkbenchInfo[]>('workbench_list', { server })
+  projects: {
+    list(): Promise<SavedProject[]> {
+      return invoke<SavedProject[]>('projects_list')
     },
-    /** Stops the workbench's sessions/tasks and deletes its saved state. */
-    close(id: string, server?: string): Promise<void> {
-      return invoke<void>('workbench_close', { id, server })
+    add(path: string): Promise<SavedProject[]> {
+      return invoke<SavedProject[]>('project_add', { path })
     },
-    attach(server: string, id: string, mode: AttachMode, attachmentId: string): Promise<WorkbenchAttached | null> {
-      return invoke<WorkbenchAttached | null>('workbench_attach', { server, id, mode, attachmentId })
+    remove(path: string): Promise<SavedProject[]> {
+      return invoke<SavedProject[]>('project_remove', { path })
     },
-    detach(server: string, id: string, attachmentId: string): Promise<void> {
-      return invoke<void>('workbench_detach', { server, id, attachmentId })
+    touch(path: string): Promise<SavedProject[]> {
+      return invoke<SavedProject[]>('project_touch', { path })
     },
-    save(server: string, id: string, snapshot: string): Promise<void> {
-      return invoke<void>('workbench_save', { server, id, snapshot })
+    onChanged(handler: (projects: SavedProject[]) => void): Promise<Unsubscribe> {
+      return getHostTransport().subscribe('projects-changed', handler)
+    }
+  },
+
+  activeWork: {
+    list(): Promise<ActiveWorkSnapshot> {
+      return invoke<ActiveWorkSnapshot>('active_work_list')
     },
-    onChanged(handler: (event: { server: string | null }) => void): Promise<Unsubscribe> {
-      return getHostTransport().subscribe('workbenches-changed', handler)
+    onChanged(handler: () => void): Promise<Unsubscribe> {
+      return getHostTransport().subscribe('active-work-changed', () => handler())
     }
   },
 
   folders: {
-    recentList(): Promise<RecentFolder[]> {
-      return invoke<RecentFolder[]>('recent_folders_list')
-    },
-    recentTouch(path: string): Promise<RecentFolder[]> {
-      return invoke<RecentFolder[]>('recent_folders_touch', { path })
-    },
-    recentRemove(paths: string[]): Promise<RecentFolder[]> {
-      return invoke<RecentFolder[]>('recent_folders_remove', { paths })
-    },
-    onRecentFoldersChanged(handler: (folders: RecentFolder[]) => void): Promise<Unsubscribe> {
-      return getHostTransport().subscribe('recent-folders-changed', handler)
-    },
     claim(folderPath: string): Promise<void> {
       return invoke<void>('folder_claim', { folderPath })
     },
@@ -208,42 +194,20 @@ export const backend = {
       return invoke<PathRoot>('folder_path_root', { path })
     },
     /** Canonical home folder of `server`, or of this host when omitted. */
-    async home(server?: string): Promise<string> {
-      const home = await invoke<string>('folder_home', { folderPath: server ? `axome://${server}/` : null })
-      return server ? `axome://${server}${home}` : home
+    async home(server?: string | null): Promise<string> {
+      const home = await invoke<string>('folder_home', { folderPath: server ? remotePath(server, '/') : null })
+      return remotePath(server, home)
     },
     /** Canonical process working folder of `server`, or of this host when omitted. */
-    async workingDirectory(server?: string): Promise<string> {
+    async workingDirectory(server?: string | null): Promise<string> {
       const path = await invoke<string>('folder_working_directory', {
-        folderPath: server ? `axome://${server}/` : null
+        folderPath: server ? remotePath(server, '/') : null
       })
-      return server ? `axome://${server}${path}` : path
+      return remotePath(server, path)
     },
-    /** Drop backend resources scoped to a folder that no longer has any open tab. */
+    /** Drop this client's host resources scoped to a folder. */
     release(folderPath: string): Promise<void> {
       return invoke<void>('folder_release', { folderPath })
-    }
-  },
-
-  harnesses: {
-    list(): Promise<HarnessListing> {
-      return invoke<HarnessListing>('harness_list')
-    },
-    listForFolder(folderPath: string): Promise<HarnessListing> {
-      return invoke<HarnessListing>('harness_list_for_folder', { folderPath })
-    }
-  },
-
-  sessions: {
-    /** Reattach a matching retained run, or start a new run using harness resume policy. */
-    start(spec: SessionSpec, cols: number, rows: number, sinks: PtySinks): StreamHandle<SessionStartInfo> {
-      return getHostTransport().openStream({ method: 'session_start', params: { ...spec, cols, rows } }, sinks)
-    },
-    stop(runId: string): Promise<void> {
-      return invoke<void>('session_stop', { runId })
-    },
-    ompResolveUri(uri: string, cwd?: string | null): Promise<{ path: string; is_dir: boolean }> {
-      return invoke<{ path: string; is_dir: boolean }>('omp_resolve_uri', { uri, cwd: cwd ?? null })
     }
   },
 
@@ -369,12 +333,6 @@ export const backend = {
     ): Promise<string> {
       return invoke<string>('chat_accept_plan', { folderPath, sessionId, callId, saveAs, then })
     },
-    liveSummaries(folderPath: string): Promise<ChatLiveSummary[]> {
-      return invoke<ChatLiveSummary[]>('chat_live_summaries', { folderPath })
-    },
-    onSummariesChanged(handler: (event: ChatSummariesChangedEvent) => void): Promise<Unsubscribe> {
-      return getHostTransport().subscribe('chat-summaries-changed', handler)
-    },
     attach(params: ChatStreamRequest['params'], sinks: ChatSinks): StreamHandle<void> {
       return getHostTransport().openStream({ method: 'chat_attach', params }, sinks)
     }
@@ -387,25 +345,18 @@ export const backend = {
     listForFolder(folderPath: string): Promise<ShellListing> {
       return invoke<ShellListing>('shell_list_for_folder', { folderPath })
     },
-    start(
-      spec: { runId: string; folderPath: string; preset: string | null },
-      cols: number,
-      rows: number,
-      sinks: PtySinks
-    ): StreamHandle<void> {
-      return getHostTransport().openStream({ method: 'shell_start', params: { ...spec, cols, rows } }, sinks)
+    start(params: ShellStreamRequest['params'], sinks: PtySinks): PtyStreamHandle {
+      return getHostTransport().openStream({ method: 'shell_start', params }, sinks)
     },
-    stop(runId: string): Promise<void> {
-      return invoke<void>('shell_stop', { runId })
+    stop(folderPath: string, runId: string): Promise<void> {
+      return invoke<void>('shell_stop', { folderPath, runId })
     }
   },
 
-  runs: {
-    write(runId: string, data: Uint8Array): Promise<void> {
-      return invoke<void>('run_write', { runId, data: Array.from(data) })
-    },
-    resize(runId: string, cols: number, rows: number): Promise<void> {
-      return invoke<void>('run_resize', { runId, cols, rows })
+  pty: {
+    /** Subscribe to an existing terminal without launching a process. */
+    attach(params: PtyAttachRequest['params'], sinks: PtySinks): PtyStreamHandle {
+      return getHostTransport().openStream({ method: 'pty_attach_view', params }, sinks)
     }
   },
 
@@ -422,7 +373,7 @@ export const backend = {
     getSummary(path: string): Promise<GitSummary> {
       return invoke<GitSummary>('git_get_summary', { path })
     },
-    /** Branch, changed-path count and ahead/behind from one `git status`; for Home cards. */
+    /** Branch, changed-path count and ahead/behind from one `git status`; for project cards. */
     getBrief(path: string): Promise<GitBrief> {
       return invoke<GitBrief>('git_get_brief', { path })
     },
@@ -600,7 +551,7 @@ export const backend = {
     onPathChanged(handler: (event: FilePathChangedPayload) => void): Promise<Unsubscribe> {
       return getHostTransport().subscribe('file-path-changed', handler)
     },
-    onDeleted(handler: (event: { filePath: string }) => void): Promise<Unsubscribe> {
+    onDeleted(handler: (event: FileDeletedPayload) => void): Promise<Unsubscribe> {
       return getHostTransport().subscribe('file-deleted', handler)
     },
     /**
@@ -668,15 +619,9 @@ export const backend = {
     refresh(folderPath: string): Promise<SessionIndexSnapshot> {
       return invoke<SessionIndexSnapshot>('session_index_refresh', { folderPath })
     },
-    setArchived(
-      folderPath: string,
-      harnessId: string | null,
-      sessionId: string,
-      archived: boolean
-    ): Promise<SessionIndexSnapshot> {
+    setArchived(folderPath: string, sessionId: string, archived: boolean): Promise<SessionIndexSnapshot> {
       return invoke<SessionIndexSnapshot>('session_index_set_archived', {
         folderPath,
-        harnessId,
         sessionId,
         archived
       })
@@ -894,8 +839,7 @@ export const backend = {
     setAxo(patch: Record<string, unknown>, folderPath?: string): Promise<AxoSettings> {
       return invoke('settings_set_axo', { patch, folderPath: folderPath ?? null })
     },
-    // The global layer of the host that runs `folderPath` — the exact layer
-    // the setters below write. Omit it for this desktop.
+    // Resolved global settings for the host that owns `folderPath`, without project overrides.
     get(folderPath?: string): Promise<SettingsPayload> {
       return invoke<SettingsPayload>('settings_get', { folderPath: folderPath ?? null })
     },
@@ -922,9 +866,6 @@ export const backend = {
         formatting,
         folderPath: folderPath ?? null
       })
-    },
-    setHarnessConfig(config: HarnessConfig, folderPath?: string): Promise<HarnessConfig> {
-      return invoke<HarnessConfig>('settings_set_harness_config', { config, folderPath: folderPath ?? null })
     },
     setShellConfig(config: ShellConfig, folderPath?: string): Promise<ShellConfig> {
       return invoke<ShellConfig>('settings_set_shell_config', { config, folderPath: folderPath ?? null })
@@ -997,30 +938,11 @@ export const backend = {
     list(folderPath: string): Promise<TaskDefinition[]> {
       return invoke<TaskDefinition[]>('tasks_list', { folderPath })
     },
-    /**
-     * Start or attach a task PTY. `attachOnly` rejects unknown IDs instead of
-     * executing again; `runId` identifies write/resize/stop calls.
-     */
-    start(
-      runId: string,
-      folderPath: string,
-      taskId: string,
-      activeFilePath: string | null,
-      cols: number,
-      rows: number,
-      attachOnly: boolean,
-      sinks: PtySinks
-    ): StreamHandle<void> {
-      return getHostTransport().openStream(
-        {
-          method: 'tasks_start',
-          params: { runId, folderPath, taskId, activeFilePath, cols, rows, attachOnly }
-        },
-        sinks
-      )
+    start(params: TaskStreamRequest['params'], sinks: PtySinks): PtyStreamHandle {
+      return getHostTransport().openStream({ method: 'tasks_start', params }, sinks)
     },
-    stop(runId: string): Promise<void> {
-      return invoke<void>('tasks_stop', { runId })
+    stop(folderPath: string, runId: string): Promise<void> {
+      return invoke<void>('tasks_stop', { folderPath, runId })
     }
   },
 

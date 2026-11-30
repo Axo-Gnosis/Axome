@@ -1,7 +1,7 @@
 <script lang="ts">
   import GitGraph from '$lib/features/git/GitGraph.svelte'
   import GitFileTree from '$lib/features/git/GitFileTree.svelte'
-  import SidebarPanel from '$lib/features/app-shell/sidebar/SidebarPanel.svelte'
+  import SidebarPanel from '$lib/components/layout/SidebarPanel.svelte'
   import { Button } from '$lib/components/ui/button'
   import * as Alert from '$lib/components/ui/alert'
   import { Input } from '$lib/components/ui/input'

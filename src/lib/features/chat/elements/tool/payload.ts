@@ -1,9 +1,7 @@
 import { patchRows, type DiffResult } from '$lib/features/chat/lineDiff'
 import { isPathWithin, splitRemotePath } from '$lib/utils/paths'
+import { record } from '$lib/utils/record'
 import type { ToolStep } from '../../turns'
-
-export const record = (value: unknown): Record<string, unknown> =>
-  value !== null && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : {}
 
 export const integer = (value: unknown): value is number =>
   typeof value === 'number' && Number.isSafeInteger(value) && value >= 0

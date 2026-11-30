@@ -2,7 +2,6 @@ import { backend } from '$lib/api/backend'
 import type { StreamHandle } from '$lib/api/transport'
 import { filePathToLanguage, isBinaryFile } from '$lib/features/editor/languageMap'
 import { modelWorkspacePath, REMOTE_MODEL_SCHEME } from '$lib/features/editor/renderers/monaco/text/modelCache'
-import { openTextFile } from '$lib/features/workbench/surfaces/text/service.svelte'
 import type { LspDocumentSelector, LspEvent, LspServerSettingsEntry } from '$lib/types/backend'
 import { basename, splitRemotePath, toProjectRelativePath } from '$lib/utils/paths'
 import { platform } from '$lib/platform'
@@ -25,6 +24,13 @@ type MonacoTextEdit = import('monaco-editor').languages.TextEdit
 type MonacoDisposable = import('monaco-editor').IDisposable
 type MonacoContentChangeEvent = import('monaco-editor').editor.IModelContentChangedEvent
 type MonacoSelectionOrPosition = import('monaco-editor').IRange | import('monaco-editor').IPosition
+
+type OpenLspText = (
+  folderPath: string,
+  filePath: string,
+  reveal: ReturnType<typeof toEditorRevealTarget> | null
+) => Promise<unknown>
+let openLspText: OpenLspText | null = null
 
 type JsonRpcId = number
 
@@ -189,7 +195,7 @@ class LspRegistry {
   }
 
   /** Forget the folder and stop its servers; called when the workbench releases the folder. */
-  async releaseFolder(folderPath: string, strict = false): Promise<void> {
+  async releaseFolder(folderPath: string): Promise<void> {
     this.knownFolders.delete(folderPath)
     this.serverEntriesByFolder.delete(folderPath)
     const instances = new Set(
@@ -197,7 +203,7 @@ class LspRegistry {
         (instance) => instance.folderPath === folderPath
       )
     )
-    await Promise.all([...instances].map((instance) => this.stopInstance(instance, strict)))
+    await Promise.all([...instances].map((instance) => this.stopInstance(instance)))
   }
 
   async restartServerDefinition(serverDefinitionId: string, isActive: () => boolean): Promise<void> {
@@ -347,15 +353,17 @@ class LspRegistry {
         if (!context) return false
 
         const relativePath = toProjectRelativePath(context.folderPath, targetPath) || null
-        if (!relativePath) return false
+        const openText = openLspText
+        if (!relativePath || !openText) return false
 
         const modelReady = await this.ensureFileModel(resource, context)
-        if (!modelReady) return false
+        if (!modelReady || openText !== openLspText) return false
 
-        await openTextFile(context.folderPath, relativePath, {
-          temporary: true,
-          reveal: selectionOrPosition ? toEditorRevealTarget(selectionOrPosition) : null
-        })
+        await openText(
+          context.folderPath,
+          relativePath,
+          selectionOrPosition ? toEditorRevealTarget(selectionOrPosition) : null
+        )
         return true
       }
     })
@@ -384,9 +392,9 @@ class LspRegistry {
     const settings = entry.config.settings ?? null
     const instance: ServerInstance = {
       key,
-      // Per workbench: two views on one folder share this key, and the host
-      // grants a session id to exactly one stream at a time.
-      sessionId: `${key}@${platform.workbench.id}`,
+      // Views of the same folder share one session within this client, but a
+      // different window or browser tab needs its own stream lease.
+      sessionId: `${key}@${platform.clientId}`,
       folderPath: context.folderPath,
       remoteServer: remote?.server ?? null,
       rootLspPath: remote?.path ?? context.folderPath,
@@ -469,9 +477,9 @@ class LspRegistry {
       instance.stream = null
       if (this.serverInstances.get(instance.key) !== instance) return
       if (replaceOrphan && isLspAlreadyActive(error)) {
-        // A reloaded view forgets its instances but leaves the host's servers
-        // running under the same session ids. Session ids are scoped to this
-        // workbench, so the orphan is ours to replace.
+        // A desktop reload keeps the window label and can leave an orphan to
+        // replace. Web reconnects reuse this document's ID, but a reload gets a
+        // new ID and the host cleans up sessions when their control socket closes.
         try {
           await backend.lsp.stop(instance.sessionId)
         } catch (stopError) {
@@ -488,18 +496,12 @@ class LspRegistry {
     }
   }
 
-  private stopInstance(instance: ServerInstance, strict = false): Promise<void> {
+  private stopInstance(instance: ServerInstance): Promise<void> {
     this.cancelIdleStop(instance)
     // Only give up the key while this instance still holds it: a late exit event
     // or idle timer must never unregister the instance that replaced it.
     if (this.serverInstances.get(instance.key) === instance) this.serverInstances.delete(instance.key)
-    if (instance.stopPromise) {
-      return strict
-        ? instance.stopPromise
-        : instance.stopPromise.catch((error) => {
-            console.warn(`Failed to stop LSP server ${instance.sessionId}`, error)
-          })
-    }
+    if (instance.stopPromise) return instance.stopPromise
     this.stoppingInstances.add(instance)
 
     const stop = (async () => {
@@ -519,25 +521,20 @@ class LspRegistry {
       await backend.lsp.stop(instance.sessionId)
       this.stoppingInstances.delete(instance)
     })()
-    instance.stopPromise = stop
-
     // The session id outlives the instance, so the next start for this key waits
     // here for the backend to release the lease.
     this.stopsByKey.set(instance.key, stop)
-    void stop.then(
+    instance.stopPromise = stop.then(
       () => {
         if (this.stopsByKey.get(instance.key) === stop) this.stopsByKey.delete(instance.key)
       },
-      () => {
-        // Keep the instance reachable for a strict retry after an exit/stop failure.
+      (error) => {
+        // A later folder release can retry a failed stop.
         instance.stopPromise = null
+        console.warn(`Failed to stop LSP server ${instance.sessionId}`, error)
       }
     )
-    return strict
-      ? stop
-      : stop.catch((error) => {
-          console.warn(`Failed to stop LSP server ${instance.sessionId}`, error)
-        })
+    return instance.stopPromise
   }
 
   private async attachMatchingServers(
@@ -935,6 +932,13 @@ class LspRegistry {
 
 const registry = new LspRegistry()
 
+export function bindLspTextOpener(open: OpenLspText): () => void {
+  openLspText = open
+  return () => {
+    if (openLspText === open) openLspText = null
+  }
+}
+
 export function ensureMonacoLsp(monaco: Monaco) {
   return registry.ensureMonaco(monaco)
 }
@@ -967,8 +971,8 @@ export function refreshAllLspFolderEnvironments() {
   return registry.refreshAllFolders()
 }
 
-export function releaseLspFolder(folderPath: string, strict = false) {
-  return registry.releaseFolder(folderPath, strict)
+export function releaseLspFolder(folderPath: string) {
+  return registry.releaseFolder(folderPath)
 }
 
 export function formatDocumentWithLsp(model: MonacoModel) {

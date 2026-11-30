@@ -1,6 +1,6 @@
 import { formatCount } from '$lib/features/chat/format'
 import type { ToolStep } from '$lib/features/chat/turns'
-import { record } from './payload'
+import { record } from '$lib/utils/record'
 import { urlDisplay } from './webOutput'
 
 export interface BrowserConsoleError {

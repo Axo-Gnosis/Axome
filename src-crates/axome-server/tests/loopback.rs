@@ -4,7 +4,7 @@ use axome_protocol::{
     files::DirEntry,
     git::GitSummary,
     lsp::LspEvent,
-    pty::PtyEvent,
+    pty::{PtyEvent, PtyKind},
     rpc::{
         HostEventWire, LspDown, LspUp, Open, PtyCursor, PtyDown, Reply, Request, Response,
         RunStatus, WireError, MAX_REQUEST_FRAME_BYTES, MAX_STREAMS_PER_CONNECTION,
@@ -171,7 +171,6 @@ async fn start_task(
     client: &RemoteClient,
     run_id: &str,
     folder_path: &str,
-    attach_only: bool,
 ) -> Result<(), RemoteError> {
     client
         .call_as(
@@ -182,11 +181,37 @@ async fn start_task(
                 active_file_path: None,
                 cols: 80,
                 rows: 24,
-                attach_only,
             },
             Reply::tasks_start,
         )
         .await
+}
+
+async fn attach_task(
+    client: &RemoteClient,
+    run_id: &str,
+    folder_path: &str,
+) -> Result<(), RemoteError> {
+    let (_send, mut recv) = client
+        .open_stream(Open::Pty {
+            run_id: run_id.to_owned(),
+            folder_path: folder_path.to_owned(),
+            terminal: PtyKind::Task {
+                task_id: "once".into(),
+            },
+            cursor: PtyCursor::default(),
+        })
+        .await?;
+    loop {
+        match read_tagged_frame::<PtyDown>(&mut recv).await? {
+            Frame::Json(PtyDown::Event {
+                event: PtyEvent::Synced { .. },
+                ..
+            }) => return Ok(()),
+            Frame::Json(PtyDown::Closed { error }) => return Err(RemoteError::Wire(error)),
+            _ => {}
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -259,17 +284,36 @@ async fn read_until_occurrences(
     .context("PTY marker timed out")?
 }
 
+async fn wait_synced(recv: &mut quinn::RecvStream, cursor: &mut PtyCursor) -> Result<()> {
+    timeout(SHORT_TIMEOUT, async {
+        loop {
+            if matches!(
+                next_pty(recv, cursor).await?,
+                ObservedPty::Event(PtyEvent::Synced { .. })
+            ) {
+                return Ok(());
+            }
+        }
+    })
+    .await
+    .context("PTY did not acknowledge replay")?
+}
+
 async fn open_shell(
     client: &RemoteClient,
     run_id: &str,
+    folder_path: &str,
     mut cursor: PtyCursor,
 ) -> Result<(quinn::SendStream, quinn::RecvStream, PtyCursor)> {
     let (mut send, mut recv) = client
         .open_stream(Open::Pty {
             run_id: run_id.to_owned(),
+            folder_path: folder_path.to_owned(),
+            terminal: PtyKind::Shell { preset: None },
             cursor,
         })
         .await?;
+    wait_synced(&mut recv, &mut cursor).await?;
     const MARKER: &[u8] = b"AXOME-ECHO-OFF-6a314f";
     write_raw_frame(
         &mut send,
@@ -280,18 +324,6 @@ async fn open_shell(
     Ok((send, recv, cursor))
 }
 
-async fn wait_for_stream_end(recv: &mut quinn::RecvStream) -> Result<()> {
-    timeout(SHORT_TIMEOUT, async {
-        loop {
-            if read_tagged_frame::<PtyDown>(recv).await.is_err() {
-                return;
-            }
-        }
-    })
-    .await
-    .context("replaced PTY stream stayed open")?;
-    Ok(())
-}
 async fn wait_for_exit(
     recv: &mut quinn::RecvStream,
     cursor: &mut PtyCursor,
@@ -351,6 +383,22 @@ async fn pairing_persists_and_dispatches_host_operations() -> Result<()> {
             )
             .await,
     );
+    wait_closed(&unpaired).await;
+
+    let unpaired = fixture.client().await?;
+    let (_send, mut recv) = unpaired
+        .open_stream(Open::FileRead {
+            project_path: "relative-path".into(),
+            file_path: "unused".into(),
+            version: String::new(),
+        })
+        .await?;
+    assert!(matches!(
+        timeout(SHORT_TIMEOUT, read_frame(&mut recv)).await??,
+        axome_protocol::rpc::FileReadDown::Error {
+            error: WireError::Unauthorized { .. }
+        }
+    ));
     wait_closed(&unpaired).await;
 
     let bad_token = fixture.client().await?;
@@ -541,7 +589,7 @@ async fn file_read_stream_assembles_and_caps() -> Result<()> {
     init_repo(repo.path())?;
     let client = fixture.paired_client().await?;
     let path = repo.path().join("large.txt");
-    let contents = vec![b'x'; 20 * 1024 * 1024];
+    let contents: Vec<u8> = (0..20 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
     fs::write(&path, &contents)?;
     let expected_version = axome_core::encode_hex(&sha2::Sha256::digest(&contents));
     let stat = client
@@ -1185,7 +1233,7 @@ async fn shell_start_status_and_stop_are_idempotent() -> Result<()> {
     );
     start_terminal(&client, run_id, &project_path).await?;
     let (mut original_send, mut original_recv, mut original_cursor) =
-        open_shell(&client, run_id, PtyCursor::default()).await?;
+        open_shell(&client, run_id, &project_path, PtyCursor::default()).await?;
     assert_eq!(
         run_status(&client, run_id).await?,
         RunStatus {
@@ -1213,7 +1261,7 @@ async fn shell_start_status_and_stop_are_idempotent() -> Result<()> {
     second?;
     assert!(run_status(&client, concurrent_id).await?.live);
     let (_concurrent_send, _concurrent_recv, _) =
-        open_shell(&client, concurrent_id, PtyCursor::default()).await?;
+        open_shell(&client, concurrent_id, &project_path, PtyCursor::default()).await?;
     assert_eq!(
         fs::read(repo.path().join("shell-starts"))?,
         b"xx",
@@ -1223,6 +1271,7 @@ async fn shell_start_status_and_stop_are_idempotent() -> Result<()> {
         .call_as(
             &Request::ShellStop {
                 run_id: (concurrent_id).to_owned(),
+                folder_path: project_path.clone(),
             },
             Reply::shell_stop,
         )
@@ -1255,7 +1304,6 @@ async fn shell_start_status_and_stop_are_idempotent() -> Result<()> {
                 active_file_path: None,
                 cols: 80,
                 rows: 24,
-                attach_only: false,
             },
             Reply::tasks_start,
         )
@@ -1266,7 +1314,7 @@ async fn shell_start_status_and_stop_are_idempotent() -> Result<()> {
     ));
     assert!(run_status(&client, run_id).await?.live);
     let (mut send, mut recv, mut cursor) =
-        open_shell(&client, run_id, PtyCursor::default()).await?;
+        open_shell(&client, run_id, &project_path, PtyCursor::default()).await?;
     write_raw_frame(&mut send, b"exit 7\n").await?;
     assert_eq!(
         wait_for_exit(&mut recv, &mut cursor, run_id).await?,
@@ -1284,6 +1332,7 @@ async fn shell_start_status_and_stop_are_idempotent() -> Result<()> {
         .call_as(
             &Request::ShellStop {
                 run_id: (run_id).to_owned(),
+                folder_path: project_path.clone(),
             },
             Reply::shell_stop,
         )
@@ -1292,6 +1341,7 @@ async fn shell_start_status_and_stop_are_idempotent() -> Result<()> {
         .call_as(
             &Request::ShellStop {
                 run_id: (run_id).to_owned(),
+                folder_path: project_path.clone(),
             },
             Reply::shell_stop,
         )
@@ -1307,7 +1357,7 @@ async fn shell_start_status_and_stop_are_idempotent() -> Result<()> {
     // A canceled lease cannot operate on a new incarnation with the same ID.
     start_terminal(&client, run_id, &project_path).await?;
     let (mut fresh_send, mut fresh_recv, mut fresh_cursor) =
-        open_shell(&client, run_id, PtyCursor::default()).await?;
+        open_shell(&client, run_id, &project_path, PtyCursor::default()).await?;
     let _ = write_raw_frame(&mut send, b"touch stale-incarnation-command\n").await;
     write_raw_frame(
         &mut fresh_send,
@@ -1326,6 +1376,7 @@ async fn shell_start_status_and_stop_are_idempotent() -> Result<()> {
         .call_as(
             &Request::ShellStop {
                 run_id: (run_id).to_owned(),
+                folder_path: project_path.clone(),
             },
             Reply::shell_stop,
         )
@@ -1351,7 +1402,7 @@ async fn restored_task_never_executes_unknown_run_and_reuses_existing_one() -> R
     let counter = repo.path().join("task-counter");
 
     assert!(matches!(
-        start_task(&client, run_id, &folder, true).await,
+        attach_task(&client, run_id, &folder).await,
         Err(RemoteError::Wire(WireError::NotFound { .. }))
     ));
     assert!(
@@ -1360,7 +1411,7 @@ async fn restored_task_never_executes_unknown_run_and_reuses_existing_one() -> R
     );
     assert!(!run_status(&client, run_id).await?.live);
 
-    start_task(&client, run_id, &folder, false).await?;
+    start_task(&client, run_id, &folder).await?;
     timeout(SHORT_TIMEOUT, async {
         loop {
             if fs::read(&counter).is_ok_and(|bytes| bytes == b"x") {
@@ -1371,7 +1422,7 @@ async fn restored_task_never_executes_unknown_run_and_reuses_existing_one() -> R
     })
     .await
     .context("fresh task did not execute")?;
-    start_task(&client, run_id, &folder, true).await?;
+    attach_task(&client, run_id, &folder).await?;
     assert!(run_status(&client, run_id).await?.live);
     assert_eq!(fs::read(&counter)?, b"x", "restoration restarted task");
 
@@ -1379,12 +1430,13 @@ async fn restored_task_never_executes_unknown_run_and_reuses_existing_one() -> R
         .call_as(
             &Request::TasksStop {
                 run_id: run_id.into(),
+                folder_path: folder.clone(),
             },
             Reply::tasks_stop,
         )
         .await?;
     assert!(matches!(
-        start_task(&client, run_id, &folder, true).await,
+        attach_task(&client, run_id, &folder).await,
         Err(RemoteError::Wire(WireError::NotFound { .. }))
     ));
     assert_eq!(
@@ -1392,7 +1444,7 @@ async fn restored_task_never_executes_unknown_run_and_reuses_existing_one() -> R
         b"x",
         "stopped task restarted on restore"
     );
-    start_task(&client, run_id, &folder, false).await?;
+    start_task(&client, run_id, &folder).await?;
     timeout(SHORT_TIMEOUT, async {
         loop {
             if fs::read(&counter).is_ok_and(|bytes| bytes == b"xx") {
@@ -1407,6 +1459,7 @@ async fn restored_task_never_executes_unknown_run_and_reuses_existing_one() -> R
         .call_as(
             &Request::TasksStop {
                 run_id: run_id.into(),
+                folder_path: folder.clone(),
             },
             Reply::tasks_stop,
         )
@@ -1431,8 +1484,7 @@ async fn stalled_start_does_not_block_unrelated_rpc_or_pty_input() -> Result<()>
         "printf x >> task-counter; sleep 30",
     )?;
     let first_folder = folder.clone();
-    let pending =
-        tokio::spawn(async move { start_task(&first, run_id, &first_folder, false).await });
+    let pending = tokio::spawn(async move { start_task(&first, run_id, &first_folder).await });
     timeout(SHORT_TIMEOUT, reached)
         .await
         .context("task start never opened the FIFO")??;
@@ -1443,7 +1495,8 @@ async fn stalled_start_does_not_block_unrelated_rpc_or_pty_input() -> Result<()>
     timeout(SHORT_TIMEOUT, start_terminal(&other, b, &folder))
         .await
         .context("unrelated start waited on blocked run")??;
-    let (mut send, mut recv, mut cursor) = open_shell(&other, b, PtyCursor::default()).await?;
+    let (mut send, mut recv, mut cursor) =
+        open_shell(&other, b, &folder, PtyCursor::default()).await?;
     write_frame(
         &mut send,
         &axome_protocol::rpc::PtyUp::Resize { cols: 81, rows: 25 },
@@ -1456,6 +1509,7 @@ async fn stalled_start_does_not_block_unrelated_rpc_or_pty_input() -> Result<()>
         other.call_as(
             &Request::ShellStop {
                 run_id: (b).to_owned(),
+                folder_path: folder.clone(),
             },
             Reply::shell_stop,
         ),
@@ -1467,8 +1521,7 @@ async fn stalled_start_does_not_block_unrelated_rpc_or_pty_input() -> Result<()>
     // Same-ID fresh requests must not spawn twice once A is released.
     let repeated = fixture.client().await?;
     let repeated_folder = folder.clone();
-    let second =
-        tokio::spawn(async move { start_task(&repeated, run_id, &repeated_folder, false).await });
+    let second = tokio::spawn(async move { start_task(&repeated, run_id, &repeated_folder).await });
 
     stalled.unblock()?;
     pending.await??;
@@ -1484,7 +1537,7 @@ async fn stalled_start_does_not_block_unrelated_rpc_or_pty_input() -> Result<()>
     })
     .await
     .context("stalled task failed to execute once")?;
-    start_task(&other, run_id, &folder, true).await?;
+    attach_task(&other, run_id, &folder).await?;
     assert_eq!(
         fs::read(counter)?,
         b"x",
@@ -1494,6 +1547,7 @@ async fn stalled_start_does_not_block_unrelated_rpc_or_pty_input() -> Result<()>
         .call_as(
             &Request::TasksStop {
                 run_id: run_id.into(),
+                folder_path: folder.clone(),
             },
             Reply::tasks_stop,
         )
@@ -1517,8 +1571,7 @@ async fn stop_during_stalled_start_invalidates_the_published_run() -> Result<()>
         "printf x >> task-counter; sleep 30",
     )?;
     let started_folder = folder.clone();
-    let pending =
-        tokio::spawn(async move { start_task(&starter, run_id, &started_folder, false).await });
+    let pending = tokio::spawn(async move { start_task(&starter, run_id, &started_folder).await });
     timeout(SHORT_TIMEOUT, reached)
         .await
         .context("start did not enter task read")??;
@@ -1528,6 +1581,7 @@ async fn stop_during_stalled_start_invalidates_the_published_run() -> Result<()>
     let (mut stop_send, mut stop_recv) = stopper
         .open_stream(Open::Rpc(Request::TasksStop {
             run_id: run_id.to_owned(),
+            folder_path: folder.clone(),
         }))
         .await?;
     stop_send.finish()?;
@@ -1539,6 +1593,7 @@ async fn stop_during_stalled_start_invalidates_the_published_run() -> Result<()>
         .call_as(
             &Request::ShellStop {
                 run_id: (b).to_owned(),
+                folder_path: folder.clone(),
             },
             Reply::shell_stop,
         )
@@ -1555,7 +1610,7 @@ async fn stop_during_stalled_start_invalidates_the_published_run() -> Result<()>
         "stop left a live process"
     );
     assert!(matches!(
-        start_task(&stopper, run_id, &folder, true).await,
+        attach_task(&stopper, run_id, &folder).await,
         Err(RemoteError::Wire(WireError::NotFound { .. }))
     ));
     stopper.close();
@@ -1574,8 +1629,13 @@ async fn pty_stream_replays_from_cursor_without_killing_run() -> Result<()> {
     let run_id = "loopback-cursor-replay";
     start_terminal(&client, run_id, &repo.path().to_string_lossy()).await?;
 
-    let (mut first_send, mut first_recv, mut cursor) =
-        open_shell(&client, run_id, PtyCursor::default()).await?;
+    let (mut first_send, mut first_recv, mut cursor) = open_shell(
+        &client,
+        run_id,
+        &repo.path().to_string_lossy(),
+        PtyCursor::default(),
+    )
+    .await?;
     write_raw_frame(
         &mut first_send,
         b"printf '%s%s\\n' 'REPLAY-READY-' '2f73a1'\n",
@@ -1589,9 +1649,12 @@ async fn pty_stream_replays_from_cursor_without_killing_run() -> Result<()> {
     let (mut second_send, mut second_recv) = client
         .open_stream(Open::Pty {
             run_id: run_id.to_owned(),
+            folder_path: repo.path().to_string_lossy().into_owned(),
+            terminal: PtyKind::Shell { preset: None },
             cursor,
         })
         .await?;
+    wait_synced(&mut second_recv, &mut cursor).await?;
     write_raw_frame(
         &mut second_send,
         b"printf '%s%s\\n' 'REPLAY-AGAIN-' 'c6840d'\n",
@@ -1607,78 +1670,7 @@ async fn pty_stream_replays_from_cursor_without_killing_run() -> Result<()> {
         .call_as(
             &Request::ShellStop {
                 run_id: (run_id).to_owned(),
-            },
-            Reply::shell_stop,
-        )
-        .await?;
-    fixture.handle.shutdown().await;
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn folder_release_and_disconnect_preserve_session() -> Result<()> {
-    const BEFORE: &[u8] = b"PID-BEFORE-";
-    const AFTER: &[u8] = b"FRESH-AFTER-7df621";
-    let fixture = Daemon::start(None).await?;
-    let repo = tempfile::tempdir()?;
-    init_repo(repo.path())?;
-    let client = fixture.paired_client().await?;
-    let run_id = "loopback-folder-release-retention";
-    let folder_path = repo.path().to_string_lossy().into_owned();
-    start_terminal(&client, run_id, &folder_path).await?;
-
-    let (mut send, mut recv, mut cursor) =
-        open_shell(&client, run_id, PtyCursor::default()).await?;
-    write_raw_frame(&mut send, b"printf 'PID-BEFORE-%s-END\\n' \"$$\"\n").await?;
-    let recorded = read_until_occurrences(&mut recv, &mut cursor, b"-END", 1).await?;
-    let pid: u32 = String::from_utf8_lossy(&recorded)
-        .split_once("PID-BEFORE-")
-        .context("shell PID marker absent")?
-        .1
-        .split_once("-END")
-        .context("shell PID terminator absent")?
-        .0
-        .parse()?;
-
-    client
-        .call_as(
-            &Request::FolderRelease {
-                folder_path: folder_path.to_owned(),
-            },
-            Reply::folder_release,
-        )
-        .await?;
-    client.close();
-    wait_closed(&client).await;
-    drop(send);
-    drop(recv);
-
-    let reconnected = fixture.client().await?;
-    assert!(run_status(&reconnected, run_id).await?.live);
-    let (mut send, mut recv) = reconnected
-        .open_stream(Open::Pty {
-            run_id: run_id.to_owned(),
-            cursor,
-        })
-        .await?;
-    write_raw_frame(
-        &mut send,
-        b"printf 'PID-AFTER-%s;FRESH-AFTER-7df621\\n' \"$$\"\n",
-    )
-    .await?;
-    let resumed = read_until_occurrences(&mut recv, &mut cursor, AFTER, 1).await?;
-    assert!(
-        String::from_utf8_lossy(&resumed).contains(&format!("PID-AFTER-{pid};FRESH-AFTER-7df621")),
-        "reconnected shell has a different PID"
-    );
-    assert!(
-        !resumed.windows(BEFORE.len()).any(|part| part == BEFORE),
-        "saved cursor replayed consumed PID marker"
-    );
-    reconnected
-        .call_as(
-            &Request::ShellStop {
-                run_id: (run_id).to_owned(),
+                folder_path: repo.path().to_string_lossy().into_owned(),
             },
             Reply::shell_stop,
         )
@@ -1697,8 +1689,13 @@ async fn completed_run_replays_from_disk_after_daemon_restart() -> Result<()> {
     let run_id = "loopback-completed-transcript";
     start_terminal(&client, run_id, &repo.path().to_string_lossy()).await?;
 
-    let (mut send, mut recv, mut cursor) =
-        open_shell(&client, run_id, PtyCursor::default()).await?;
+    let (mut send, mut recv, mut cursor) = open_shell(
+        &client,
+        run_id,
+        &repo.path().to_string_lossy(),
+        PtyCursor::default(),
+    )
+    .await?;
     write_raw_frame(
         &mut send,
         b"printf '%s%s\\n' 'TRANSCRIPT-TAIL-' '4be71c'; exit 7\n",
@@ -1725,6 +1722,8 @@ async fn completed_run_replays_from_disk_after_daemon_restart() -> Result<()> {
     let (_send, mut recv) = client
         .open_stream(Open::Pty {
             run_id: run_id.to_owned(),
+            folder_path: repo.path().to_string_lossy().into_owned(),
+            terminal: PtyKind::Shell { preset: None },
             cursor: PtyCursor::default(),
         })
         .await?;
@@ -1739,6 +1738,7 @@ async fn completed_run_replays_from_disk_after_daemon_restart() -> Result<()> {
         .call_as(
             &Request::ShellStop {
                 run_id: (run_id).to_owned(),
+                folder_path: repo.path().to_string_lossy().into_owned(),
             },
             Reply::shell_stop,
         )
@@ -1746,6 +1746,8 @@ async fn completed_run_replays_from_disk_after_daemon_restart() -> Result<()> {
     let (_send, mut recv) = client
         .open_stream(Open::Pty {
             run_id: run_id.to_owned(),
+            folder_path: repo.path().to_string_lossy().into_owned(),
+            terminal: PtyKind::Shell { preset: None },
             cursor: PtyCursor::default(),
         })
         .await?;
@@ -1762,41 +1764,60 @@ async fn completed_run_replays_from_disk_after_daemon_restart() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn pty_stream_reopen_replaces_previous_stream() -> Result<()> {
-    const LIVE: &[u8] = b"REPLACEMENT-LIVE-d17b39";
+async fn pty_stream_reopen_fans_out_to_both_streams() -> Result<()> {
+    const LIVE_BOTH: &[u8] = b"FANOUT-BOTH-d17b39";
+    const LIVE_SECOND_ONLY: &[u8] = b"FANOUT-SECOND-9a4c12";
     let fixture = Daemon::start(None).await?;
     let repo = tempfile::tempdir()?;
     init_repo(repo.path())?;
     let client = fixture.paired_client().await?;
-    let run_id = "loopback-stream-replacement";
+    let run_id = "loopback-stream-fanout";
     start_terminal(&client, run_id, &repo.path().to_string_lossy()).await?;
 
-    let (mut first_send, mut first_recv, mut cursor) =
-        open_shell(&client, run_id, PtyCursor::default()).await?;
-    let (mut replacement_send, mut replacement_recv) = client
-        .open_stream(Open::Pty {
-            run_id: run_id.to_owned(),
-            cursor,
-        })
-        .await?;
-
-    wait_for_stream_end(&mut first_recv).await?;
-    // The old send side may reject this frame immediately; if it accepts it,
-    // generation fencing must still keep it off the replacement process.
-    let _ = write_raw_frame(&mut first_send, b"touch stale-stream-command\n").await;
-    write_raw_frame(
-        &mut replacement_send,
-        b"printf '%s%s\\n' 'REPLACEMENT-LIVE-' 'd17b39'\n",
+    let (mut first_send, mut first_recv, mut cursor_a) = open_shell(
+        &client,
+        run_id,
+        &repo.path().to_string_lossy(),
+        PtyCursor::default(),
     )
     .await?;
-    read_until_occurrences(&mut replacement_recv, &mut cursor, LIVE, 1).await?;
-    assert!(!repo.path().join("stale-stream-command").exists());
+    let mut cursor_b = cursor_a;
+    let (mut second_send, mut second_recv) = client
+        .open_stream(Open::Pty {
+            run_id: run_id.to_owned(),
+            folder_path: repo.path().to_string_lossy().into_owned(),
+            terminal: PtyKind::Shell { preset: None },
+            cursor: cursor_b,
+        })
+        .await?;
+    wait_synced(&mut second_recv, &mut cursor_b).await?;
+
+    write_raw_frame(
+        &mut second_send,
+        b"printf '%s%s\\n' 'FANOUT-BOTH-' 'd17b39'\n",
+    )
+    .await?;
+    read_until_occurrences(&mut first_recv, &mut cursor_a, LIVE_BOTH, 1).await?;
+    read_until_occurrences(&mut second_recv, &mut cursor_b, LIVE_BOTH, 1).await?;
+
+    // Closing the first stream leaves the second stream receiving live output.
+    let _ = first_send.finish();
+    drop(first_send);
+    drop(first_recv);
+
+    write_raw_frame(
+        &mut second_send,
+        b"printf '%s%s\\n' 'FANOUT-SECOND-' '9a4c12'\n",
+    )
+    .await?;
+    read_until_occurrences(&mut second_recv, &mut cursor_b, LIVE_SECOND_ONLY, 1).await?;
     assert!(run_status(&client, run_id).await?.live);
 
     client
         .call_as(
             &Request::ShellStop {
                 run_id: (run_id).to_owned(),
+                folder_path: repo.path().to_string_lossy().into_owned(),
             },
             Reply::shell_stop,
         )
@@ -1806,60 +1827,91 @@ async fn pty_stream_reopen_replaces_previous_stream() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn pty_stream_survives_quic_connection_drop() -> Result<()> {
-    const BEFORE: &[u8] = b"DROP-BEFORE-f594c8";
-    const AFTER: &[u8] = b"DROP-AFTER-0b7e26";
+async fn pty_stream_resumes_after_folder_release_and_quic_disconnect() -> Result<()> {
+    const BEFORE: &[u8] = b"PID-BEFORE-";
+    const DETACHED: &[u8] = b"OUTPUT-WHILE-DETACHED-0b7e26";
+    const AFTER: &[u8] = b"AFTER-RECONNECT-7df621";
     let fixture = Daemon::start(None).await?;
     let repo = tempfile::tempdir()?;
     init_repo(repo.path())?;
     let client = fixture.paired_client().await?;
-    let run_id = "loopback-connection-drop";
-    let trigger = repo.path().join("drop-trigger");
-    mkfifo(&trigger)?;
-    start_terminal(&client, run_id, &repo.path().to_string_lossy()).await?;
+    let run_id = "loopback-reconnect";
+    let folder_path = repo.path().to_string_lossy().into_owned();
+    start_terminal(&client, run_id, &folder_path).await?;
 
     let (mut send, mut recv, mut cursor) =
-        open_shell(&client, run_id, PtyCursor::default()).await?;
+        open_shell(&client, run_id, &folder_path, PtyCursor::default()).await?;
     write_raw_frame(
         &mut send,
-        b"printf '%s%s\\n' 'DROP-BEFORE-' 'f594c8'; read _ < drop-trigger; printf '%s%s\\n' 'DROP-AFTER-' '0b7e26'\n",
+        b"printf 'PID-BEFORE-%s-END\\n' \"$$\"; \
+          while [ ! -f reconnect-trigger ]; do sleep 0.02; done; \
+          printf 'OUTPUT-WHILE-DETACHED-0b7e26\\n'; touch reconnect-produced\n",
     )
     .await?;
-    read_until_occurrences(&mut recv, &mut cursor, BEFORE, 1).await?;
+    let recorded = read_until_occurrences(&mut recv, &mut cursor, b"-END", 1).await?;
+    let pid: u32 = String::from_utf8_lossy(&recorded)
+        .split_once("PID-BEFORE-")
+        .context("shell PID marker absent")?
+        .1
+        .split_once("-END")
+        .context("shell PID terminator absent")?
+        .0
+        .parse()?;
 
+    client
+        .call_as(
+            &Request::FolderRelease {
+                folder_path: folder_path.clone(),
+            },
+            Reply::folder_release,
+        )
+        .await?;
     client.close();
     wait_closed(&client).await;
     drop(send);
     drop(recv);
-    let write_result = timeout(
-        SHORT_TIMEOUT,
-        tokio::task::spawn_blocking(move || fs::write(trigger, "continue\n")),
-    )
+    fs::write(repo.path().join("reconnect-trigger"), "continue\n")?;
+    let produced = repo.path().join("reconnect-produced");
+    timeout(SHORT_TIMEOUT, async {
+        while !produced.is_file() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
     .await
-    .context("shell did not open connection-drop FIFO")??;
-    write_result?;
+    .context("shell did not produce output after folder release and disconnect")?;
 
     let reconnected = fixture.client().await?;
     assert!(run_status(&reconnected, run_id).await?.live);
-    let (reconnected_send, mut reconnected_recv) = reconnected
+    let (mut send, mut recv) = reconnected
         .open_stream(Open::Pty {
             run_id: run_id.to_owned(),
+            folder_path: folder_path.clone(),
+            terminal: PtyKind::Shell { preset: None },
             cursor,
         })
         .await?;
-    let replayed = read_until_occurrences(&mut reconnected_recv, &mut cursor, AFTER, 1).await?;
+    let mut output = read_until_occurrences(&mut recv, &mut cursor, DETACHED, 1).await?;
+    write_raw_frame(
+        &mut send,
+        b"printf 'PID-AFTER-%s;AFTER-RECONNECT-7df621\\n' \"$$\"\n",
+    )
+    .await?;
+    output.extend(read_until_occurrences(&mut recv, &mut cursor, AFTER, 1).await?);
     assert!(
-        !replayed
-            .windows(BEFORE.len())
-            .any(|window| window == BEFORE),
-        "reconnect replay repeated output already consumed"
+        String::from_utf8_lossy(&output)
+            .contains(&format!("PID-AFTER-{pid};AFTER-RECONNECT-7df621")),
+        "reconnected shell has a different PID"
     );
-    drop(reconnected_send);
-
+    assert_eq!(
+        occurrences(&output, BEFORE),
+        0,
+        "saved cursor replayed consumed PID marker"
+    );
     reconnected
         .call_as(
             &Request::ShellStop {
-                run_id: (run_id).to_owned(),
+                run_id: run_id.to_owned(),
+                folder_path,
             },
             Reply::shell_stop,
         )
@@ -1891,7 +1943,7 @@ async fn slow_client_recovers_twenty_mebibytes_with_contiguous_offsets() -> Resu
     start_terminal(&client, run_id, &project_path).await?;
 
     let (mut send, mut recv, mut cursor) =
-        open_shell(&client, run_id, PtyCursor::default()).await?;
+        open_shell(&client, run_id, &project_path, PtyCursor::default()).await?;
     let output_start = cursor.output_offset;
     write_raw_frame(
         &mut send,
@@ -1957,6 +2009,7 @@ async fn slow_client_recovers_twenty_mebibytes_with_contiguous_offsets() -> Resu
         .call_as(
             &Request::ShellStop {
                 run_id: (run_id).to_owned(),
+                folder_path: project_path.clone(),
             },
             Reply::shell_stop,
         )
@@ -2152,6 +2205,7 @@ async fn connection_drop_kills_lsp_and_keeps_pty_alive() -> Result<()> {
         .call_as(
             &Request::ShellStop {
                 run_id: (run_id).to_owned(),
+                folder_path: repo.path().to_string_lossy().into_owned(),
             },
             Reply::shell_stop,
         )

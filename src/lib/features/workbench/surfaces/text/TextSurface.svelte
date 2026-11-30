@@ -4,14 +4,12 @@
 
   let {
     tab = null,
-    folderPath,
-    locked = false
+    folderPath
   }: {
-    // SurfaceHost can clear the active tab before this branch fully tears
+    // RightSplitPane can clear the active tab before this branch fully tears
     // down, so tolerate a transient null during close.
     tab: TextTab | null
     folderPath: string
-    locked?: boolean
   } = $props()
 
   interface RenderedTextTab extends Pick<TextTab, 'id' | 'filePath' | 'gitRef' | 'refLabel'> {
@@ -54,7 +52,6 @@
       gitRef={renderedTab.gitRef}
       refLabel={renderedTab.refLabel}
       initialTemporary={renderedTab.initialTemporary}
-      {locked}
     />
   {/key}
 {/if}

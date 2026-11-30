@@ -39,9 +39,9 @@
   } from '@hugeicons/core-free-icons'
   import Icon, { type IconData } from '$lib/icons/Icon.svelte'
   import { loadSettings } from '$lib/features/settings/state/settings.svelte'
-  import { localHostLabel } from '$lib/features/browser/state.svelte'
+  import { localHostLabel } from '$lib/features/remotes/servers.svelte'
   import { getErrorMessage } from '$lib/utils/client-error'
-  import { hostRoot, splitRemotePath } from '$lib/utils/paths'
+  import { hostRoot, serverOf } from '$lib/utils/paths'
   import { platform } from '$lib/platform'
   import { onMount, untrack, type Component } from 'svelte'
 
@@ -49,7 +49,6 @@
   import KeyboardShortcutsView from '$lib/features/settings/views/KeyboardShortcutsView.svelte'
   import LanguageSettingsView from '$lib/features/settings/views/LanguageSettingsView.svelte'
   import NixView from '$lib/features/settings/views/NixView.svelte'
-  import HarnessesView from '$lib/features/settings/views/HarnessesView.svelte'
   import ShellView from '$lib/features/settings/views/ShellView.svelte'
   import WindowView from '$lib/features/settings/views/WindowView.svelte'
   import RemoteServersView from '$lib/features/settings/views/RemoteServersView.svelte'
@@ -62,6 +61,7 @@
   import MemoryView from '$lib/features/settings/views/MemoryView.svelte'
   import PredictView from '$lib/features/settings/views/PredictView.svelte'
   import ProjectAccessView from '$lib/features/settings/views/ProjectAccessView.svelte'
+  import { getActiveFolderPath } from '$lib/features/workbench/focus.svelte'
   import { getSaveStatus } from '../views/autoSaver.svelte'
   import {
     closeExtensionDetail,
@@ -109,7 +109,7 @@
           id: 'window',
           view: WindowView,
           label: 'Window',
-          description: 'Startup, title bar, and how files and folders open from outside Axome.',
+          description: 'Default folder for browsing, system title bar, and where external files and folders open.',
           icon: icon(AppWindowIcon),
           native: true
         },
@@ -212,14 +212,6 @@
       title: 'Workspace',
       items: [
         {
-          id: 'harnesses',
-          view: HarnessesView,
-          host: true,
-          label: 'Harnesses',
-          description: 'Coding-agent CLIs offered in New Session.',
-          icon: icon(PackageIcon)
-        },
-        {
           id: 'shell',
           view: ShellView,
           host: true,
@@ -231,8 +223,8 @@
     }
   ]
 
-  const loadFolder = $derived(getSettingsLoadFolder())
-  const server = $derived(loadFolder ? (splitRemotePath(loadFolder)?.server ?? null) : null)
+  const loadFolder = $derived(getSettingsLoadFolder(getActiveFolderPath()))
+  const server = $derived(serverOf(loadFolder))
   const host = $derived(hostRoot(loadFolder))
   const hostLabel = $derived(server ?? localHostLabel().toLowerCase())
   let languagePages = $derived(getSettingsPages(host))

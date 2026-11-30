@@ -1,6 +1,6 @@
 <!--
   @component
-  WindowView — startup, window chrome and external-open routing preferences.
+  WindowView — folder browsing, window chrome and external-open routing preferences.
 -->
 
 <script lang="ts">
@@ -9,7 +9,7 @@
   import { selectFolder } from '$lib/features/browser/state.svelte'
   import { Select } from '$lib/components/ui/select'
   import { Switch } from '$lib/components/ui/switch'
-  import { getWindowControls, setWindowControls } from '$lib/features/app-shell/window-controls/state.svelte'
+  import { setSystemDecorations, usesSystemDecorations } from '$lib/features/app-shell/windowDecorations.svelte'
   import { notify } from '$lib/features/notifications/state.svelte'
   import type { WindowSettings } from '$lib/types/backend'
   import { getErrorMessage } from '$lib/utils/client-error'
@@ -17,16 +17,7 @@
   import SettingRow from '../dialog/SettingRow.svelte'
   import SettingsSection from '../dialog/SettingsSection.svelte'
 
-  let wc = $derived(getWindowControls())
   let desktop = $derived(getDesktopSettings())
-
-  function toggleSystemDecorations(useSystemDecorations: boolean) {
-    setWindowControls({ useSystemDecorations })
-  }
-
-  function toggleButton(key: 'showMinimize' | 'showMaximize' | 'showClose', value: boolean) {
-    setWindowControls({ [key]: value })
-  }
 
   function saveWindowSettings(patch: Partial<WindowSettings>): void {
     void patchWindowSettings(patch).catch((cause) =>
@@ -35,10 +26,10 @@
   }
 </script>
 
-<SettingsSection title="Startup">
+<SettingsSection title="Folder Browser">
   <SettingRow label="Home Folder" as="div">
     {#snippet description()}
-      <span class="block">New windows open a New Tab on this folder, and the folder browser starts here.</span>
+      <span class="block">The folder browser starts here by default.</span>
       <span class="block truncate font-mono">{desktop?.window.homeFolder ?? 'Not set'}</span>
     {/snippet}
     <Button
@@ -96,41 +87,8 @@
   </SettingRow>
 </SettingsSection>
 
-<SettingsSection title="Title Bar">
-  <SettingRow label="Use system window decorations" description="Revert to the OS-provided title bar and controls.">
-    <Switch checked={wc.useSystemDecorations} disabled={!desktop} onCheckedChange={toggleSystemDecorations} />
-  </SettingRow>
-
-  <SettingRow
-    label="Active tab bar position"
-    description="Position the animated indicator bar above or under the active tab."
-  >
-    <Select
-      class="w-48 shrink-0"
-      value={desktop?.window.tabBeamPosition ?? 'top'}
-      disabled={!desktop}
-      onValueChange={(next) =>
-        void saveWindowSettings({
-          tabBeamPosition: next
-        })}
-      items={[
-        { value: 'top', label: 'Top (above tab)' },
-        { value: 'bottom', label: 'Bottom (under tab)' }
-      ]}
-    />
+<SettingsSection title="Window">
+  <SettingRow label="Use system window decorations" description="Show the OS-provided title bar and window controls.">
+    <Switch checked={usesSystemDecorations()} disabled={!desktop} onCheckedChange={setSystemDecorations} />
   </SettingRow>
 </SettingsSection>
-
-{#if !wc.useSystemDecorations}
-  <SettingsSection title="Buttons" description="Hide individual custom-chrome buttons.">
-    <SettingRow label="Minimize">
-      <Switch checked={wc.showMinimize} disabled={!desktop} onCheckedChange={(v) => toggleButton('showMinimize', v)} />
-    </SettingRow>
-    <SettingRow label="Maximize">
-      <Switch checked={wc.showMaximize} disabled={!desktop} onCheckedChange={(v) => toggleButton('showMaximize', v)} />
-    </SettingRow>
-    <SettingRow label="Close">
-      <Switch checked={wc.showClose} disabled={!desktop} onCheckedChange={(v) => toggleButton('showClose', v)} />
-    </SettingRow>
-  </SettingsSection>
-{/if}

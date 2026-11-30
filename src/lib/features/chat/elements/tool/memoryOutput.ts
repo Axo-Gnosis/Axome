@@ -1,5 +1,5 @@
 import type { ToolStep } from '$lib/features/chat/turns'
-import { record } from './payload'
+import { record } from '$lib/utils/record'
 
 export interface MemoryHit {
   rowType: string

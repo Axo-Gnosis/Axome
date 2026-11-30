@@ -1,5 +1,5 @@
 use crate::{
-    dispatch::FolderOperation,
+    folders::FolderOperation,
     stream::{StreamReader, StreamWriter},
 };
 use axome_core::{errors::ApiError, Host};

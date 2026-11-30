@@ -1,27 +1,40 @@
-import { backend } from '$lib/api/backend'
 import type { PostCommit } from '$lib/features/git/commitButton'
+import { createGitPrefs } from '$lib/features/git/prefs'
 import type { GitSummary } from '$lib/types/backend'
+import { record } from '$lib/utils/record'
 import { SvelteMap } from 'svelte/reactivity'
 
-export interface CommitState {
-  draft: string
+interface CommitPrefs {
   postCommit: PostCommit
   signOff: boolean
+}
+
+export interface CommitState extends CommitPrefs {
+  draft: string
   skipHooks: boolean
 }
 
+const DEFAULT_PREFS: CommitPrefs = { postCommit: 'none', signOff: false }
 /** Never mutated; writers go through stateFor. */
-const DEFAULT_STATE: CommitState = { draft: '', postCommit: 'none', signOff: false, skipHooks: false }
+const DEFAULT_STATE: CommitState = { ...DEFAULT_PREFS, draft: '', skipHooks: false }
 const states = new SvelteMap<string, CommitState>()
-const prefsLoaded = new Set<string>()
-const prefsTouched = new Set<string>()
 const appliedTemplates = new Map<string, string>()
+const preferences = createGitPrefs(
+  (folderPath) => `gitCommit:${folderPath}`,
+  (value): CommitPrefs => {
+    const { postCommit, signOff } = record(value)
+    return {
+      postCommit: postCommit === 'push' || postCommit === 'sync' ? postCommit : 'none',
+      signOff: signOff === true
+    }
+  },
+  (folderPath, prefs) => Object.assign(stateFor(folderPath), prefs)
+)
 
 /** Folder teardown; post-commit and sign-off preferences reload from app state. */
 export function releaseCommitFolder(folderPath: string): void {
   states.delete(folderPath)
-  prefsLoaded.delete(folderPath)
-  prefsTouched.delete(folderPath)
+  preferences.release(folderPath)
   appliedTemplates.delete(folderPath)
 }
 
@@ -69,47 +82,22 @@ export function setSkipHooks(folderPath: string, value: boolean): void {
 }
 
 export function setPostCommit(folderPath: string, value: PostCommit): void {
-  stateFor(folderPath).postCommit = value
-  prefsTouched.add(folderPath)
-  persist(folderPath)
+  patchPrefs(folderPath, { postCommit: value })
 }
 
 export function setSignOff(folderPath: string, value: boolean): void {
-  stateFor(folderPath).signOff = value
-  prefsTouched.add(folderPath)
-  persist(folderPath)
+  patchPrefs(folderPath, { signOff: value })
 }
 
-function persist(folderPath: string): void {
-  const { postCommit, signOff } = getCommitState(folderPath)
-  void backend.app.statePut(`gitCommit:${folderPath}`, JSON.stringify({ postCommit, signOff })).catch((e) => {
-    console.error('Failed to persist commit prefs:', e)
-  })
+function patchPrefs(folderPath: string, patch: Partial<CommitPrefs>): void {
+  const { postCommit, signOff } = Object.assign(stateFor(folderPath), patch)
+  preferences.edit(folderPath, patch, { postCommit, signOff })
 }
 
-export async function loadCommitPrefs(folderPath: string): Promise<void> {
-  if (prefsLoaded.has(folderPath)) return
-  prefsLoaded.add(folderPath)
-  let raw: string | null
-  try {
-    raw = await backend.app.stateGet(`gitCommit:${folderPath}`)
-  } catch {
-    return
-  }
-  // Released folders stay released; edits made during the load take precedence.
-  if (!prefsLoaded.has(folderPath) || prefsTouched.has(folderPath) || raw === null) return
-  try {
-    const prefs: unknown = JSON.parse(raw)
-    if (!prefs || typeof prefs !== 'object' || Array.isArray(prefs)) return
-    const state = stateFor(folderPath)
-    if (
-      'postCommit' in prefs &&
-      (prefs.postCommit === 'none' || prefs.postCommit === 'push' || prefs.postCommit === 'sync')
-    ) {
-      state.postCommit = prefs.postCommit
-    }
-    if ('signOff' in prefs && typeof prefs.signOff === 'boolean') state.signOff = prefs.signOff
-  } catch {
-    // Invalid persisted preferences leave the defaults intact.
-  }
+export async function loadCommitPrefs(folderPath: string): Promise<CommitState | null> {
+  const state = stateFor(folderPath)
+  const loaded = await preferences.load(folderPath)
+  return loaded && states.get(folderPath) === state ? state : null
 }
+
+export const retryCommitPrefs = preferences.retry

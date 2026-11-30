@@ -7,7 +7,7 @@
 
 <script lang="ts">
   import { onDestroy, tick, untrack } from 'svelte'
-  import SidebarPanel from '$lib/features/app-shell/sidebar/SidebarPanel.svelte'
+  import SidebarPanel from '$lib/components/layout/SidebarPanel.svelte'
   import { InfoTooltip } from '$lib/components/ui/tooltip'
   import * as ContextMenu from '$lib/components/ui/context-menu'
   import { SearchInput } from '$lib/components/ui/input'

@@ -58,7 +58,7 @@ impl FileStreams {
 
     pub(super) async fn read(
         &self,
-        inner: &RouterInner,
+        inner: &std::sync::Arc<RouterInner>,
         owner: &str,
         request_id: &str,
         project_path: String,
@@ -124,7 +124,7 @@ impl FileStreams {
     /// chunk, so nothing here stats again.
     async fn assemble(
         &self,
-        inner: &RouterInner,
+        inner: &std::sync::Arc<RouterInner>,
         project_path: String,
         file_path: String,
         version: String,

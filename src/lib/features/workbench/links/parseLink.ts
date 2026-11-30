@@ -1,4 +1,5 @@
 import type { TextRevealTarget } from '$lib/features/workbench/surfaces/text/service.svelte'
+import { schemeOfUrl } from '$lib/utils/urls'
 
 export interface ParsedLinkTarget {
   raw: string
@@ -7,13 +8,6 @@ export interface ParsedLinkTarget {
   scheme?: string
   path?: string
   reveal?: TextRevealTarget | null
-}
-
-const SCHEME_REGEX = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\/(.*)$/
-
-/** A literal `<scheme>://…` URL as tools and chips carry it: no sanitizing, no mailto/tel special cases. */
-export function isSchemeUrl(value: string): boolean {
-  return SCHEME_REGEX.test(value)
 }
 
 /**
@@ -169,9 +163,8 @@ export function parseLinkTarget(raw: string): ParsedLinkTarget {
     }
   }
 
-  const schemeMatch = sanitized.match(SCHEME_REGEX)
-  if (schemeMatch) {
-    const scheme = schemeMatch[1].toLowerCase()
+  const scheme = schemeOfUrl(sanitized)
+  if (scheme) {
     return {
       raw,
       kind: 'uri',

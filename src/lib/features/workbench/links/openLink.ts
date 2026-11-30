@@ -1,12 +1,13 @@
 import { backend } from '$lib/api/backend'
 import { notify } from '$lib/features/notifications/state.svelte'
 import { getErrorMessage } from '$lib/utils/client-error'
-import { basename, dirname, isPathWithin, splitRemotePath, toProjectRelativePath } from '$lib/utils/paths'
+import { isPathWithin, remotePath, serverOf, toProjectRelativePath } from '$lib/utils/paths'
 import { revealPath } from '$lib/features/files/explorer.svelte'
-import { openFolder } from '$lib/features/workbench/state.svelte'
+import { openFolder, openInProject } from '$lib/features/workbench/state.svelte'
 import { openTextFile, type TextRevealTarget } from '$lib/features/workbench/surfaces/text/service.svelte'
 import { platform } from '$lib/platform'
-import { isSchemeUrl, parseFilePathAndLocation, parseLinkTarget, type ParsedLinkTarget } from './parseLink'
+import { parseFilePathAndLocation, parseLinkTarget, type ParsedLinkTarget } from './parseLink'
+import { isSchemeUrl } from '$lib/utils/urls'
 import { NOTE_SCHEME, parseNoteUrl } from '$lib/features/chat/parts/parts'
 import { revealNote } from '$lib/features/notes/navigation.svelte'
 
@@ -14,26 +15,25 @@ import { revealNote } from '$lib/features/notes/navigation.svelte'
  * `note://<id>` shows the note in the Notes sidebar; `note://<id>/<name>` opens a file stored with it.
  * Note links never reach the external opener: one without a folder or a valid shape is an error.
  */
-async function openNoteLink(url: string, folderPath: string | undefined, reveal?: TextRevealTarget): Promise<void> {
+async function openNoteLink(url: string, folderPath: string | undefined, reveal?: TextRevealTarget): Promise<boolean> {
   const note = parseNoteUrl(url)
   if (!folderPath || !note) throw new Error(`Cannot open ${url} outside its project`)
-  if (note.name === null) return revealNote(folderPath, note.id)
-  const path = await backend.notes.resolveAttachment(folderPath, note.id, note.name)
-  await openTextFile(folderPath, path, { temporary: false, reveal })
+  return (
+    (await openInProject(folderPath, async (folder) => {
+      if (note.name === null) {
+        revealNote(folder, note.id)
+      } else {
+        const path = await backend.notes.resolveAttachment(folder, note.id, note.name)
+        await openTextFile(folder, path, { temporary: false, reveal })
+      }
+      return true
+    })) === true
+  )
 }
 const GITHUB_REMOTE_REGEX = /(?:github\.com[:/])([^/\s]+)\/([^/\s]+?)(?:\.git)?(?:\s|$)/
 const MAX_GIT_CACHE_ENTRIES = 16
 const gitRepoCache = new Map<string, { owner: string; repo: string } | null>()
 
-const OMP_SCHEMES: Record<string, true> = {
-  omp: true,
-  skill: true,
-  rule: true,
-  local: true,
-  artifact: true,
-  history: true,
-  agent: true
-}
 async function getGitHubRepo(folderPath: string): Promise<{ owner: string; repo: string } | null> {
   if (gitRepoCache.has(folderPath)) {
     return gitRepoCache.get(folderPath) ?? null
@@ -59,13 +59,14 @@ export interface LinkOwner {
   sessionId?: string | null
 }
 
-/** Open a link in the context of the surface that owns it. */
-export async function openLink(rawTarget: string, owner?: LinkOwner | null): Promise<boolean> {
+export type LinkOpenResult = { handled: true; opened: boolean } | { handled: false; opened: false }
+
+/** A handled link may have failed to open, or have no separate destination. */
+export async function openLink(rawTarget: string, owner?: LinkOwner | null): Promise<LinkOpenResult> {
   const folderPath = owner?.folderPath
   try {
     if (rawTarget.startsWith(NOTE_SCHEME)) {
-      await openNoteLink(rawTarget, folderPath)
-      return true
+      return { handled: true, opened: await openNoteLink(rawTarget, folderPath) }
     }
     const target = parseLinkTarget(rawTarget)
     const scheme = target.scheme
@@ -78,40 +79,39 @@ export async function openLink(rawTarget: string, owner?: LinkOwner | null): Pro
         location.reveal ? location.filePath : url
       )
       if (resolved.kind === 'file') {
-        const path = await resolveFileLocationPath(resolved.path, folderPath)
-        if (resolved.isDir) await openFolder(path)
-        else await openTextFile(dirname(path), basename(path), { temporary: false, reveal: location.reveal })
-        return true
+        const opened = resolved.isDir
+          ? (await openFolder(await resolveFileLocationPath(resolved.path, folderPath))) !== null
+          : await openFileLocation(resolved.path, location.reveal, folderPath)
+        return { handled: true, opened }
       }
       if (resolved.kind === 'virtual') {
         notify.info(rawTarget, resolved.text)
-        return true
+        return { handled: true, opened: true }
       }
     }
     if (target.kind === 'anchor') {
-      // Fragment-only link (#section); handled within document or no-op
-      return true
+      // Fragment-only link (#section); handled within document or no-op.
+      return { handled: true, opened: false }
     }
 
     if (target.kind === 'web' && target.url) {
       await platform.links.openExternal(target.url)
-      return true
+      return { handled: true, opened: true }
     }
 
     if (target.kind === 'uri') {
-      // A chat's scheme links resolve only through its own axo session (above); OMP's resolver would answer from OMP's workspace instead.
-      return await handleUriLink(target, folderPath, !owner?.sessionId)
+      return { handled: true, opened: await handleUriLink(target, folderPath) }
     }
 
     if (target.kind === 'file') {
-      return await openFileLocation(target.path ?? rawTarget, target.reveal, folderPath)
+      return { handled: true, opened: await openFileLocation(target.path ?? rawTarget, target.reveal, folderPath) }
     }
   } catch (error) {
     notify.error('Failed to open link', getErrorMessage(error))
-    return false
+    return { handled: true, opened: false }
   }
 
-  return false
+  return { handled: false, opened: false }
 }
 
 /** Opens a tool- or panel-supplied path for a session: scheme URLs through openLink, anything else as a file. */
@@ -134,7 +134,7 @@ export async function openOwnedPath(path: string, line: number | undefined, owne
   }
 }
 
-async function handleUriLink(target: ParsedLinkTarget, folderPath?: string | null, allowOmp = true): Promise<boolean> {
+async function handleUriLink(target: ParsedLinkTarget, folderPath?: string | null): Promise<boolean> {
   const scheme = target.scheme
   const fullUrl = target.url ?? target.raw
 
@@ -143,16 +143,11 @@ async function handleUriLink(target: ParsedLinkTarget, folderPath?: string | nul
   }
 
   if (scheme === 'axome') {
-    await openFolder(fullUrl)
-    return true
+    return (await openFolder(fullUrl)) !== null
   }
 
   if (scheme === 'issue' || scheme === 'pr') {
     return handleIssueOrPrScheme(scheme, fullUrl, folderPath)
-  }
-
-  if (allowOmp && scheme && OMP_SCHEMES[scheme]) {
-    return handleOmpScheme(fullUrl, target.reveal, folderPath)
   }
 
   // Fallback: try opening with system opener
@@ -163,30 +158,6 @@ async function handleUriLink(target: ParsedLinkTarget, folderPath?: string | nul
     notify.error('Unsupported link', `Scheme "${scheme}://" is not supported.`)
     return false
   }
-}
-
-async function handleOmpScheme(
-  fullUrl: string,
-  reveal?: TextRevealTarget | null,
-  folderPath?: string | null
-): Promise<boolean> {
-  try {
-    const resolved = await backend.sessions.ompResolveUri(fullUrl, folderPath)
-    if (resolved.is_dir) {
-      await openFolder(resolved.path)
-      return true
-    }
-    const dir = dirname(resolved.path)
-    const file = basename(resolved.path)
-    if (dir && file) {
-      await openTextFile(dir, file, { temporary: false, reveal })
-      return true
-    }
-  } catch (err) {
-    notify.error('Cannot open link', getErrorMessage(err))
-    return false
-  }
-  return false
 }
 
 async function handleFileScheme(fullUrl: string, folderPath?: string | null): Promise<boolean> {
@@ -252,13 +223,13 @@ async function handleIssueOrPrScheme(
 
 /** Resolve a literal filesystem path on the active folder's host, without URL or location parsing. */
 export async function resolveFileLocationPath(filePath: string, folderPath?: string | null): Promise<string> {
-  if (filePath.startsWith('axome://') && splitRemotePath(filePath)) return filePath
-  const server = folderPath ? splitRemotePath(folderPath)?.server : undefined
+  if (serverOf(filePath) !== null) return filePath
+  const server = serverOf(folderPath)
   if (filePath === '~' || filePath.startsWith('~/')) {
     const home = await backend.folders.home(server)
     return `${home}${filePath.slice(1)}`
   }
-  if (filePath.startsWith('/')) return server ? `axome://${server}${filePath}` : filePath
+  if (filePath.startsWith('/')) return remotePath(server, filePath)
   if (!folderPath) throw new Error(`No active project folder to resolve relative path "${filePath}"`)
   // Leave .. and symlinks to the filesystem; lexical normalization changes their meaning.
   return `${folderPath.replace(/\/+$/, '')}/${filePath}`
@@ -277,12 +248,10 @@ export async function openFileLocation(
       if (folderPath && isPathWithin(folderPath, directory.path)) {
         const relative = toProjectRelativePath(folderPath, directory.path)
         if (relative) {
-          await revealPath(folderPath, relative)
-          return true
+          return (await openInProject(folderPath, (folder) => revealPath(folder, relative))) !== null
         }
       }
-      await openFolder(directory.path)
-      return true
+      return (await openFolder(directory.path)) !== null
     }
 
     // Canonicalize the parent, not the filename: preserve .. through symlink parents
@@ -295,11 +264,15 @@ export async function openFileLocation(
     if (!stat.regular) throw new Error(`Not a regular file: "${filePath}"`)
     const absolutePath = `${parent.path.replace(/\/+$/, '')}/${file}`
     const relative = folderPath ? toProjectRelativePath(folderPath, absolutePath) : null
-    await openTextFile(relative !== null && folderPath ? folderPath : parent.path, relative ?? file, {
-      temporary: false,
-      reveal
-    })
-    return true
+    const project = relative !== null && folderPath ? folderPath : parent.path
+    return (
+      (await openInProject(project, (folder) =>
+        openTextFile(folder, relative ?? file, {
+          temporary: false,
+          reveal
+        })
+      )) !== null
+    )
   } catch (error) {
     notify.error('Cannot open file', getErrorMessage(error))
     return false

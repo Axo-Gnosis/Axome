@@ -41,91 +41,6 @@ pub struct RunStatus {
     pub exited: Option<Option<i32>>,
 }
 
-/// A durable workbench as Home lists it. `connected` and `running` are live
-/// observations, never persisted.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WorkbenchInfo {
-    pub id: String,
-    pub created_at: String,
-    pub last_seen_at: String,
-    pub connected: bool,
-    /// Label of the client that last attached (`"browser"` or a desktop's
-    /// host name); with `connected`, the one controlling it now.
-    pub client: Option<String>,
-    /// The caller itself holds the live lease.
-    pub yours: bool,
-    /// Distinct tab folder paths from the saved V4 snapshot: the active tab's
-    /// folder first, then tab order. Empty when malformed/unrecognized.
-    pub folders: Vec<String>,
-    /// Live, noncompleted runs owned by this workbench.
-    pub running: Vec<WorkbenchRun>,
-}
-
-/// How a client asks for a workbench's controller lease. Braced variants so
-/// `deny_unknown_fields` rejects a token sent with `open`/`takeover`.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum AttachMode {
-    /// Take control if nobody holds it; otherwise Busy.
-    Open {},
-    /// Reclaim this client's own lease after a reconnect; Revoked if superseded.
-    Resume { controller_token: String },
-    /// Revoke the current controller. A taker has no authority to prove.
-    Takeover {},
-}
-
-/// Outcome of a desktop's workbench attach. Every outcome carries the saved
-/// V4 snapshot, so a window can show the tabs it does not control.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum WorkbenchAttached {
-    Ready {
-        /// Caller-generated identity of this connection's attach operation.
-        attachment_id: String,
-        controller_token: String,
-        snapshot: String,
-    },
-    /// Another client holds the lease; Takeover revokes it.
-    Busy {
-        client: Option<String>,
-        snapshot: String,
-    },
-    /// The supplied lease token was superseded while this client was away.
-    Revoked {
-        client: Option<String>,
-        snapshot: String,
-    },
-}
-
-/// A live run owned by a durable web workbench.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum WorkbenchRun {
-    Session {
-        folder: String,
-        harness_id: String,
-        preset: Option<String>,
-    },
-    Shell {
-        folder: String,
-        preset: Option<String>,
-    },
-    Task {
-        folder: String,
-        task_id: String,
-    },
-    Chat {
-        folder: String,
-    },
-}
-
-/// A recently opened folder; `opened_at` is RFC 3339 UTC.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct RecentFolder {
-    pub path: String,
-    pub opened_at: String,
-}
-
 fn deserialize_exit<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Option<i32>>, D::Error> {
@@ -143,7 +58,7 @@ fn deserialize_exit<'de, D: serde::Deserializer<'de>>(
 /// - `server`: no path at all; the caller passes the server explicitly.
 /// - `run`: keyed by a registered run id.
 /// - `lsp`: keyed by a registered LSP session id.
-/// - `connection`: handled by the connection/workbench-registry layer; never reaches Host.
+/// - `connection`: handled by the daemon connection rather than routed to a host.
 /// - `none`: host-global; always the local host.
 #[macro_export]
 macro_rules! axome_rpc_ops {
@@ -155,46 +70,18 @@ macro_rules! axome_rpc_ops {
             AppStatePut => app_state_put(key: String, value_json: String) -> ();
             #[route(none)]
             AppStateDelete => app_state_delete(key: String) -> ();
-            #[route(connection)]
-            WorkbenchList => workbench_list() -> Vec<$crate::rpc::WorkbenchInfo>;
-            #[route(connection)]
-            WorkbenchClose => workbench_close(id: String) -> ();
-            // Desktop lease: binds `id` to this QUIC connection until
-            // matching `workbench_detach`, a takeover, Close, or disconnect.
-            // Use a fresh attachment_id per operation; recover a lost response
-            // on this same connection instead of replaying the attach.
-            // Web pages attach through their socket hello instead.
-            #[route(connection)]
-            WorkbenchAttach => workbench_attach(
-                id: String,
-                attachment_id: String,
-                mode: $crate::rpc::AttachMode,
-                client: String,
-            ) -> $crate::rpc::WorkbenchAttached;
-            #[route(connection)]
-            WorkbenchDetach => workbench_detach(id: String, attachment_id: String) -> ();
-            // Wait for the matching pending attempt. Return Ready with the
-            // current snapshot only while its control remains admitted;
-            // unknown, superseded or retired attempts return None. Never attach.
-            // Unknown recovery fences that exact late attach on this connection.
-            // Bounded cancellation state never evicts identities: reconnect if
-            // its capacity error rejects new attaches or unknown recovery.
-            #[route(connection)]
-            WorkbenchRecover => workbench_recover(
-                id: String,
-                attachment_id: String,
-            ) -> Option<$crate::rpc::WorkbenchAttached>;
-            // Store the snapshot of a workbench this connection controls.
-            #[route(connection)]
-            WorkbenchSave => workbench_save(id: String, snapshot: String) -> ();
             #[route(none)]
             AppRuntimeInfo => app_runtime_info() -> $crate::app::AppRuntimeInfo;
             #[route(none)]
-            RecentFoldersList => recent_folders_list() -> Vec<$crate::rpc::RecentFolder>;
+            ProjectsList => projects_list() -> Vec<$crate::folder::SavedProject>;
             #[route(none)]
-            RecentFoldersTouch => recent_folders_touch(path: String) -> Vec<$crate::rpc::RecentFolder>;
+            ProjectAdd => project_add(path: String) -> Vec<$crate::folder::SavedProject>;
             #[route(none)]
-            RecentFoldersRemove => recent_folders_remove(paths: Vec<String>) -> Vec<$crate::rpc::RecentFolder>;
+            ProjectRemove => project_remove(path: String) -> Vec<$crate::folder::SavedProject>;
+            #[route(none)]
+            ProjectTouch => project_touch(path: String) -> Vec<$crate::folder::SavedProject>;
+            #[route(none)]
+            ActiveWorkList => active_work_list() -> $crate::active_work::ActiveWorkSnapshot;
             #[route(folder_path)]
             FolderClaim => folder_claim(folder_path: String) -> ();
             #[route(folder_path)]
@@ -206,13 +93,9 @@ macro_rules! axome_rpc_ops {
             #[route(server)]
             FolderWorkingDirectory => folder_working_directory() -> String;
             #[route(none)]
-            HarnessList => harness_list() -> $crate::harness::HarnessListing;
-            #[route(none)]
             ShellList => shell_list() -> $crate::shell::ShellListing;
             #[route(none)]
-            ActivityMapGet => activity_map_get() -> Vec<$crate::activity_map::DiscoveredProject>;
-            #[route(none)]
-            ActivityMapRefresh => activity_map_refresh() -> Vec<$crate::activity_map::DiscoveredProject>;
+            ActivityMapGet => activity_map_get() -> $crate::activity_map::ActivityMapSnapshot;
             #[route(server)]
             IntegrationsGetCatalog => integrations_get_catalog() -> $crate::integrations::IntegrationCatalog;
             #[route(server)]
@@ -224,12 +107,6 @@ macro_rules! axome_rpc_ops {
             #[route(server)]
             ConfigSchemasList => config_schemas_list() -> Vec<$crate::config_schemas::ConfigSchemaEntry>;
             #[route(none)]
-            OmpResolveUri => omp_resolve_uri(uri: String, cwd: Option<String>) -> $crate::omp::OmpResolvedTarget;
-            #[route(none)]
-            SettingsGetGlobalLayer => settings_get_global_layer() -> $crate::settings::SettingsLayerPayload;
-            #[route(none)]
-            SettingsCreateGlobalFile => settings_create_global_file() -> $crate::settings::SettingsFileResult;
-            #[route(none)]
             SettingsSetWindow => settings_set_window(settings: $crate::settings::WindowSettings) -> $crate::settings::WindowSettings;
             #[route(none)]
             SettingsSetTypography => settings_set_typography(settings: $crate::settings::TypographySettings) -> $crate::settings::TypographySettings;
@@ -237,8 +114,6 @@ macro_rules! axome_rpc_ops {
             ShortcutsGetGlobal => shortcuts_get_global() -> $crate::settings::ShortcutsFilePayload;
             #[route(none)]
             ShortcutsSetGlobal => shortcuts_set_global(value: serde_json::Value) -> $crate::settings::ShortcutsFilePayload;
-            #[route(none)]
-            ShortcutsCreateGlobalFile => shortcuts_create_global_file() -> $crate::settings::SettingsFileResult;
             #[route(project_path)]
             FilesReadDir => files_read_dir(
                 project_path: String,
@@ -514,10 +389,6 @@ macro_rules! axome_rpc_ops {
                 file_path: String,
             ) -> Vec<$crate::nix_env::NixDiagnostic>;
             #[route(folder_path)]
-            HarnessListForFolder => harness_list_for_folder(
-                folder_path: String,
-            ) -> $crate::harness::HarnessListing;
-            #[route(folder_path)]
             ShellListForFolder => shell_list_for_folder(
                 folder_path: String,
             ) -> $crate::shell::ShellListing;
@@ -625,10 +496,6 @@ macro_rules! axome_rpc_ops {
             #[route(server)]
             SettingsSetAxo => settings_set_axo(patch: serde_json::Value) -> $crate::axo_settings::AxoSettings;
             #[route(server)]
-            SettingsPatchGlobalSection => settings_patch_global_section(
-                input: $crate::settings::PatchSettingsSectionInput,
-            ) -> $crate::settings::SettingsLayerPayload;
-            #[route(server)]
             SettingsSetNix => settings_set_nix(
                 settings: $crate::settings::NixSettings,
             ) -> $crate::settings::NixSettings;
@@ -640,10 +507,6 @@ macro_rules! axome_rpc_ops {
             SettingsSetFormatting => settings_set_formatting(
                 formatting: $crate::settings::FormattingSettings,
             ) -> $crate::settings::FormattingSettings;
-            #[route(server)]
-            SettingsSetHarnessConfig => settings_set_harness_config(
-                config: $crate::settings::HarnessConfigRecord,
-            ) -> $crate::settings::HarnessConfigRecord;
             #[route(server)]
             SettingsSetShellConfig => settings_set_shell_config(
                 config: $crate::settings::ShellConfigRecord,
@@ -676,16 +539,6 @@ macro_rules! axome_rpc_ops {
                 folder_path: String,
             ) -> Vec<$crate::task::TaskDefinition>;
             #[route(folder_path)]
-            SessionStart => session_start(
-                run_id: String,
-                folder_path: String,
-                harness_id: String,
-                preset: Option<String>,
-                session_id: Option<String>,
-                cols: u16,
-                rows: u16,
-            ) -> $crate::session::SessionStartInfo;
-            #[route(folder_path)]
             SessionIndexGet => session_index_get(
                 folder_path: String,
             ) -> $crate::session::SessionIndexSnapshot;
@@ -696,7 +549,6 @@ macro_rules! axome_rpc_ops {
             #[route(folder_path)]
             SessionIndexSetArchived => session_index_set_archived(
                 folder_path: String,
-                harness_id: Option<String>,
                 session_id: String,
                 archived: bool,
             ) -> $crate::session::SessionIndexSnapshot;
@@ -748,8 +600,6 @@ macro_rules! axome_rpc_ops {
             #[route(folder_path)]
             ChatWatchJob => chat_watch_job(folder_path: String, session_id: String, attach_id: String, job_id: Option<String>) -> Option<$crate::chat::ChatJobOutput>;
             #[route(folder_path)]
-            ChatLiveSummaries => chat_live_summaries(folder_path: String) -> Vec<$crate::chat::ChatLiveSummary>;
-            #[route(folder_path)]
             ChatContextDetails => chat_context_details(folder_path: String, session_id: String) -> $crate::chat::ChatContextDetails;
             #[route(folder_path)]
             ChatLocalFiles => chat_local_files(folder_path: String, session_id: String) -> $crate::chat::ChatLocalFiles;
@@ -793,19 +643,16 @@ macro_rules! axome_rpc_ops {
                 active_file_path: Option<String>,
                 cols: u16,
                 rows: u16,
-                attach_only: bool,
             ) -> ();
-            #[route(run)]
-            SessionStop => session_stop(
-                run_id: String,
-            ) -> ();
-            #[route(run)]
+            #[route(folder_path)]
             ShellStop => shell_stop(
                 run_id: String,
+                folder_path: String,
             ) -> ();
-            #[route(run)]
+            #[route(folder_path)]
             TasksStop => tasks_stop(
                 run_id: String,
+                folder_path: String,
             ) -> ();
             #[route(run)]
             RunStatus => run_status(
@@ -835,7 +682,7 @@ macro_rules! define_rpc {
         /// derives no equality: comparing requests is not something the
         /// transport needs, and every payload type would have to opt in.
         #[derive(Debug, Clone, Serialize, Deserialize)]
-        #[serde(tag = "method", content = "params", rename_all = "snake_case")]
+        #[serde(tag = "method", content = "params", rename_all = "snake_case", deny_unknown_fields)]
         pub enum Request {
             $(
                 $variant {
@@ -882,15 +729,11 @@ pub type Response = Result<Reply, WireError>;
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Open {
     Rpc(Request),
-    /// An RPC under a workbench lease this connection holds: runs it starts
-    /// belong to that workbench.
-    WorkbenchRpc {
-        workbench: String,
-        request: Request,
-    },
     Events,
     Pty {
         run_id: String,
+        folder_path: String,
+        terminal: crate::pty::PtyKind,
         cursor: PtyCursor,
     },
     Lsp {
@@ -932,24 +775,6 @@ impl<'a> OpenRpc<'a> {
     pub fn new(request: &'a Request) -> Self {
         Self {
             kind: "rpc",
-            request,
-        }
-    }
-}
-
-/// `Open::WorkbenchRpc` without owning the request; same bytes as the owned frame.
-#[derive(Debug, Serialize)]
-pub struct OpenWorkbenchRpc<'a> {
-    kind: &'static str,
-    workbench: &'a str,
-    request: &'a Request,
-}
-
-impl<'a> OpenWorkbenchRpc<'a> {
-    pub fn new(workbench: &'a str, request: &'a Request) -> Self {
-        Self {
-            kind: "workbench_rpc",
-            workbench,
             request,
         }
     }
@@ -1029,10 +854,11 @@ pub enum HostEventWire {
     NixChanged(String),
     SessionsChanged(String),
     NotesChanged(String),
-    ChatSummariesChanged(crate::chat::ChatSummariesChangedEvent),
-    RecentFoldersChanged(Vec<RecentFolder>),
-    /// The workbench registry changed: an attach, takeover, detach, or Close.
-    WorkbenchesChanged(()),
+    ProjectsChanged {
+        projects: Vec<crate::folder::SavedProject>,
+    },
+    /// Active chats or terminals changed; clients should refresh `active_work_list`.
+    ActiveWorkChanged(()),
     /// The model registry changed: models, providers, or credentials.
     ModelsChanged(()),
     /// Account usage limits changed (refresh or observed response headers).
@@ -1129,40 +955,11 @@ pub enum WireError {
         size: u64,
         limit: u64,
     },
-    /// A workbench-scoped request found no live lease for `workbench` on this
-    /// connection: it was taken over, closed, or never attached.
-    NotController {
-        workbench: String,
-    },
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn attach_identity_is_required_at_control_boundaries() {
-        for method in ["workbench_attach", "workbench_detach", "workbench_recover"] {
-            let mut params = serde_json::json!({ "id": "workbench" });
-            if method == "workbench_attach" {
-                params["mode"] = serde_json::json!({ "kind": "open" });
-                params["client"] = serde_json::json!("desktop");
-            }
-            let mut request = serde_json::json!({ "method": method, "params": params });
-            assert!(serde_json::from_value::<Request>(request.clone()).is_err());
-            request["params"]["attachment_id"] = serde_json::json!("operation");
-            assert!(serde_json::from_value::<Request>(request).is_ok());
-        }
-        let mut ready = serde_json::json!({
-            "kind": "ready", "controller_token": "token", "snapshot": "{}"
-        });
-        assert!(serde_json::from_value::<WorkbenchAttached>(ready.clone()).is_err());
-        ready["attachment_id"] = serde_json::json!("operation");
-        assert!(matches!(
-            serde_json::from_value::<WorkbenchAttached>(ready).unwrap(),
-            WorkbenchAttached::Ready { attachment_id, .. } if attachment_id == "operation"
-        ));
-    }
 
     #[test]
     fn run_status_preserves_unknown_and_completed_without_exit_code() {
@@ -1209,34 +1006,38 @@ mod tests {
     }
 
     #[test]
-    fn recent_folders_event_serializes_as_host_global_payload() {
-        let folders = vec![
-            RecentFolder {
-                path: "axome://host/repo".to_owned(),
-                opened_at: "2026-01-02T03:04:05+00:00".to_owned(),
-            },
-            RecentFolder {
-                path: "/local/repo".to_owned(),
-                opened_at: "2026-01-01T03:04:05+00:00".to_owned(),
-            },
-        ];
-        let encoded =
-            serde_json::to_value(HostEventWire::RecentFoldersChanged(folders.clone())).unwrap();
+    fn project_catalog_uses_routed_paths_and_epoch_milliseconds() {
+        let projects = vec![crate::folder::SavedProject {
+            path: "axome://host/repo".to_owned(),
+            added_at: 1234,
+            last_opened_at: 5678,
+        }];
+        let encoded = serde_json::to_value(HostEventWire::ProjectsChanged {
+            projects: projects.clone(),
+        })
+        .unwrap();
         assert_eq!(
             encoded,
             serde_json::json!({
-                "kind": "recent_folders_changed",
-                "payload": [
-                    { "path": "axome://host/repo", "opened_at": "2026-01-02T03:04:05+00:00" },
-                    { "path": "/local/repo", "opened_at": "2026-01-01T03:04:05+00:00" },
-                ],
+                "kind": "projects_changed",
+                "payload": { "projects": [
+                    { "path": "axome://host/repo", "addedAt": 1234, "lastOpenedAt": 5678 },
+                ] },
             })
         );
-        let HostEventWire::RecentFoldersChanged(decoded) = serde_json::from_value(encoded).unwrap()
+        let HostEventWire::ProjectsChanged { projects: decoded } =
+            serde_json::from_value(encoded).unwrap()
         else {
             panic!("decoded event kind changed");
         };
-        assert_eq!(decoded, folders);
+        assert_eq!(decoded, projects);
+        assert_eq!(
+            serde_json::to_value(Request::ProjectTouch {
+                path: projects[0].path.clone()
+            })
+            .unwrap(),
+            serde_json::json!({ "method": "project_touch", "params": { "path": "axome://host/repo" } })
+        );
     }
 
     #[test]
@@ -1257,31 +1058,22 @@ mod tests {
     }
 
     #[test]
-    fn task_start_requires_explicit_restoration_intent() {
-        let request = Request::TasksStart {
+    fn pty_open_requires_a_folder_and_terminal_identity() {
+        let open = Open::Pty {
             run_id: "saved-run".into(),
             folder_path: "/repo".into(),
-            task_id: "build".into(),
-            active_file_path: None,
-            cols: 80,
-            rows: 24,
-            attach_only: true,
+            terminal: crate::pty::PtyKind::Task {
+                task_id: "build".into(),
+            },
+            cursor: PtyCursor::default(),
         };
-        let encoded = serde_json::to_value(&request).unwrap();
-        assert_eq!(encoded["params"]["attach_only"], true);
-        assert!(matches!(
-            serde_json::from_value::<Request>(encoded.clone()).unwrap(),
-            Request::TasksStart {
-                attach_only: true,
-                ..
-            }
-        ));
-        let mut old_request = encoded;
-        old_request["params"]
-            .as_object_mut()
-            .unwrap()
-            .remove("attach_only");
-        assert!(serde_json::from_value::<Request>(old_request).is_err());
+        let mut encoded = serde_json::to_value(&open).unwrap();
+        assert_eq!(
+            encoded["terminal"],
+            serde_json::json!({ "type": "task", "taskId": "build" })
+        );
+        encoded.as_object_mut().unwrap().remove("folder_path");
+        assert!(serde_json::from_value::<Open>(encoded).is_err());
     }
 
     #[test]
@@ -1315,24 +1107,6 @@ mod tests {
             encoded,
             "the borrowed envelope the client writes must match the owned frame"
         );
-    }
-
-    #[test]
-    fn open_workbench_rpc_borrowed_envelope_matches_owned_frame() {
-        let request = Request::WorkbenchList {};
-        let open = Open::WorkbenchRpc {
-            workbench: "wb-1".to_owned(),
-            request: request.clone(),
-        };
-        let encoded = serde_json::to_value(&open).unwrap();
-        assert_eq!(
-            serde_json::to_value(OpenWorkbenchRpc::new("wb-1", &request)).unwrap(),
-            encoded
-        );
-        assert!(matches!(
-            serde_json::from_value::<Open>(encoded).unwrap(),
-            Open::WorkbenchRpc { workbench, request: Request::WorkbenchList {} } if workbench == "wb-1"
-        ));
     }
 
     #[test]

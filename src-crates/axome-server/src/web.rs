@@ -1,13 +1,13 @@
 use crate::{
-    chat_stream, dispatch, events, file_stream, lsp_stream, pty_stream,
-    server::cleanup_session,
+    dispatch, events,
+    open::serve_open,
+    session::{cleanup_session, unauthorized, Session},
     stream::{StreamReader, StreamWriter},
-    workbenches::{self, Attach, ControlLease, Terminal},
 };
 use axome_core::Host;
 use axome_protocol::rpc::{
-    ChatDown, FileReadDown, Open, PtyDown, Request, Response as RpcResponse, WireError,
-    MAX_FRAME_BYTES, MAX_REQUEST_FRAME_BYTES, MAX_STREAMS_PER_CONNECTION,
+    Open, Request, Response as RpcResponse, MAX_FRAME_BYTES, MAX_REQUEST_FRAME_BYTES,
+    MAX_STREAMS_PER_CONNECTION,
 };
 use axum::{
     extract::{
@@ -52,9 +52,9 @@ pub(crate) struct WebState {
     context: Arc<dispatch::ServerContext>,
     connections: Arc<Semaphore>,
     requests: Arc<Semaphore>,
-    controls: Arc<StdMutex<Registry>>,
+    controls: Arc<StdMutex<HashMap<String, Arc<Control>>>>,
     upgrades: TaskTracker,
-    /// Wakes sockets still waiting for their hello when the server stops.
+    /// Wakes pending hellos. Admission checks and updates hold the controls lock.
     closing: Arc<watch::Sender<bool>>,
     allowed_origins: Arc<[Origin]>,
 }
@@ -62,33 +62,49 @@ pub(crate) struct WebState {
 /// `(scheme, host, port)` of an `http(s)://host[:port]` origin.
 pub(crate) type Origin = (String, String, u16);
 
-#[derive(Default)]
-struct Registry {
-    closing: bool,
-    controls: HashMap<String, Arc<Control>>,
-}
-
-pub(crate) struct Control {
-    session: Arc<Mutex<dispatch::Session>>,
-    lease: Arc<ControlLease>,
-    admitted: Arc<Semaphore>,
+/// A web control socket and the requests and streams admitted under its ID.
+struct Control {
+    session: Arc<Mutex<Session>>,
+    budget: Arc<Semaphore>,
     live_ids: StdMutex<HashSet<u64>>,
     close_code: AtomicU16,
+    tasks: TaskTracker,
+    stop: watch::Sender<bool>,
+    retired: parking_lot::Mutex<bool>,
 }
 
 impl Control {
-    fn new(id: String, owner: String, lease: Arc<ControlLease>) -> Arc<Self> {
+    fn new() -> Arc<Self> {
         Arc::new(Self {
-            session: Arc::new(Mutex::new(dispatch::Session::new(
-                None,
-                true,
-                dispatch::SessionScope::Workbench { id, owner },
-            ))),
-            lease,
-            admitted: Arc::new(Semaphore::new(MAX_STREAMS_PER_CONNECTION as usize)),
+            session: Arc::new(Mutex::new(Session::new(None, true))),
+            budget: Arc::new(Semaphore::new(MAX_STREAMS_PER_CONNECTION as usize)),
             live_ids: StdMutex::new(HashSet::new()),
             close_code: AtomicU16::new(close_code::NORMAL),
+            tasks: TaskTracker::new(),
+            stop: watch::channel(false).0,
+            retired: parking_lot::Mutex::new(false),
         })
+    }
+
+    fn retire(&self) {
+        *self.retired.lock() = true;
+        self.tasks.close();
+        self.stop.send_replace(true);
+    }
+
+    fn admitted(&self) -> bool {
+        !*self.retired.lock()
+    }
+
+    fn admit<T>(&self, track: impl FnOnce(&TaskTracker) -> T) -> Option<T> {
+        // Closing the tracker doesn't prevent new tokens. Hold the retirement
+        // lock through tracking so teardown cannot miss an admitted task.
+        let retired = self.retired.lock();
+        (!*retired).then(|| track(&self.tasks))
+    }
+
+    async fn drained(&self) {
+        self.tasks.wait().await;
     }
 }
 
@@ -96,11 +112,6 @@ struct Outgoing {
     message: Message,
     id: Option<u64>,
     _admission: Option<OwnedSemaphorePermit>,
-}
-
-struct RequestEnvelope {
-    id: u64,
-    request: Request,
 }
 
 #[derive(Deserialize)]
@@ -119,10 +130,7 @@ struct HelloEnvelope {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Hello {
-    workbench_id: String,
-    mode: axome_protocol::rpc::AttachMode,
-}
+struct Hello {}
 
 #[derive(Serialize)]
 struct Ready<'a> {
@@ -132,12 +140,6 @@ struct Ready<'a> {
 #[derive(Serialize)]
 struct ReadyId<'a> {
     connection_id: &'a str,
-    controller_token: &'a str,
-}
-
-#[derive(Serialize)]
-struct HandshakeError<'a> {
-    error: &'a WireError,
 }
 
 #[derive(Serialize)]
@@ -150,10 +152,6 @@ struct ReplyEnvelope<'a> {
 struct EventEnvelope<'a> {
     event: &'a axome_protocol::rpc::HostEventWire,
 }
-
-const BUSY: &str = r#"{"busy":true}"#;
-const REVOKED: &str = r#"{"revoked":true}"#;
-const CLOSED: &str = r#"{"closed":true}"#;
 
 impl WebState {
     pub(crate) fn new(
@@ -168,7 +166,7 @@ impl WebState {
             context,
             connections,
             requests,
-            controls: Arc::new(StdMutex::new(Registry::default())),
+            controls: Arc::new(StdMutex::new(HashMap::new())),
             upgrades: TaskTracker::new(),
             closing: Arc::new(watch::channel(false).0),
             allowed_origins: allowed_origins.into(),
@@ -176,11 +174,10 @@ impl WebState {
     }
 
     fn stop_all(&self) {
-        let mut registry = self.controls.lock().expect("web registry poisoned");
-        registry.closing = true;
+        let controls = self.controls.lock().expect("web controls poisoned");
         self.closing.send_replace(true);
-        for control in registry.controls.values() {
-            control.lease.retire(Terminal::Disconnected);
+        for control in controls.values() {
+            control.retire();
         }
     }
 }
@@ -293,18 +290,16 @@ async fn control_upgrade(
     if !trusted_origin(&headers, &state.allowed_origins) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    if state
-        .controls
-        .lock()
-        .expect("web registry poisoned")
-        .closing
-    {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    }
-    let Ok(permit) = Arc::clone(&state.connections).try_acquire_owned() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    let (permit, token) = {
+        let _controls = state.controls.lock().expect("web controls poisoned");
+        if *state.closing.borrow() {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        let Ok(permit) = Arc::clone(&state.connections).try_acquire_owned() else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        (permit, state.upgrades.token())
     };
-    let token = state.upgrades.token();
     upgrade_limits(ws)
         .on_upgrade(move |socket| async move {
             let _tracking = token;
@@ -329,18 +324,18 @@ async fn stream_upgrade(
     // Admission and retirement share the control's authority lock: teardown
     // cannot miss a late upgrade, and retired controls get 403.
     let (control, permit, token) = {
-        let registry = state.controls.lock().expect("web registry poisoned");
-        if registry.closing {
+        let controls = state.controls.lock().expect("web controls poisoned");
+        if *state.closing.borrow() {
             return StatusCode::FORBIDDEN.into_response();
         }
-        let Some(control) = registry.controls.get(id).cloned() else {
+        let Some(control) = controls.get(id).cloned() else {
             return StatusCode::FORBIDDEN.into_response();
         };
-        let admitted = control.lease.admit(|tasks| {
-            if *control.lease.stop.borrow() {
+        let admitted = control.admit(|tasks| {
+            if *control.stop.borrow() {
                 return Err(StatusCode::FORBIDDEN);
             }
-            let permit = Arc::clone(&control.admitted)
+            let permit = Arc::clone(&control.budget)
                 .try_acquire_owned()
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
             Ok((permit, tasks.token()))
@@ -397,67 +392,28 @@ async fn read_hello(
         .map_err(|_| close_code::POLICY)
 }
 
-/// A terminal frame precedes a best-effort policy close.
-async fn terminate(mut sink: futures_util::stream::SplitSink<WebSocket, Message>, frame: String) {
-    if matches!(
-        timeout(IO_TIMEOUT, sink.send(Message::Text(frame.into()))).await,
-        Ok(Ok(()))
-    ) {
-        let _ = timeout(IO_TIMEOUT, sink.send(close(close_code::POLICY, "terminal"))).await;
-    }
-}
-
 async fn control_socket(socket: WebSocket, state: WebState) {
     let (mut sink, mut stream) = socket.split();
-    let hello = match read_hello(&mut stream, state.closing.subscribe()).await {
-        Ok(hello) => hello,
-        Err(code) => {
-            let _ = timeout(IO_TIMEOUT, sink.send(close(code, "invalid hello"))).await;
-            return;
-        }
-    };
-    let workbench = hello.workbench_id;
-    let (token, control) = match workbenches::attach(
-        &state.host,
-        &state.context,
-        workbench.clone(),
-        hello.mode,
-        "browser".to_owned(),
-    )
-    .await
-    {
-        Ok(Attach::Ready {
-            token,
-            lease,
-            owner,
-            ..
-        }) => (token, Control::new(workbench.clone(), owner, lease)),
-        Ok(Attach::Busy { .. }) => return terminate(sink, BUSY.to_owned()).await,
-        Ok(Attach::Revoked { .. }) => return terminate(sink, REVOKED.to_owned()).await,
-        Err(error) => {
-            let frame = serde_json::to_string(&HandshakeError { error: &error })
-                .expect("handshake error is serializable");
-            return terminate(sink, frame).await;
-        }
-    };
+    if let Err(code) = read_hello(&mut stream, state.closing.subscribe()).await {
+        let _ = timeout(IO_TIMEOUT, sink.send(close(code, "invalid hello"))).await;
+        return;
+    }
+    let control = Control::new();
     let id = uuid::Uuid::new_v4().to_string();
     {
-        let mut registry = state.controls.lock().expect("web registry poisoned");
-        if registry.closing {
-            control.lease.retire(Terminal::Disconnected);
+        let mut controls = state.controls.lock().expect("web controls poisoned");
+        if *state.closing.borrow() {
+            control.retire();
         } else {
-            registry.controls.insert(id.clone(), Arc::clone(&control));
+            controls.insert(id.clone(), Arc::clone(&control));
         }
     }
     let events = state.context.host_events.subscribe();
     let ready = serde_json::to_string(&Ready {
-        ready: ReadyId {
-            connection_id: &id,
-            controller_token: &token,
-        },
+        ready: ReadyId { connection_id: &id },
     })
     .expect("ready is serializable");
-    let mut stop_rx = control.lease.stop.subscribe();
+    let mut stop_rx = control.stop.subscribe();
     let ready_sent = if *stop_rx.borrow() {
         false
     } else {
@@ -480,34 +436,18 @@ async fn control_socket(socket: WebSocket, state: WebState) {
     } else {
         None
     };
-    // Retirement closes admission and stream lookup before the drain; late
-    // cleanup removes only this connection's entry.
-    control.lease.retire(Terminal::Disconnected);
+    // Fence admission and close stream lookup before draining tracked work.
+    control.retire();
+    state
+        .controls
+        .lock()
+        .expect("web controls poisoned")
+        .remove(&id);
+    control.drained().await;
+    if let Err(error) = cleanup_session(&state.host, &state.context.folders, &control.session).await
     {
-        let mut registry = state.controls.lock().expect("web registry poisoned");
-        if registry
-            .controls
-            .get(&id)
-            .is_some_and(|current| Arc::ptr_eq(current, &control))
-        {
-            registry.controls.remove(&id);
-        }
-    }
-    control.lease.drained().await;
-    let result = cleanup_session(&state.host, &state.context, &control.session).await;
-    if let Err(error) = &result {
         tracing::error!(?error, "web connection cleanup failed");
     }
-    control.lease.complete(result);
-    workbenches::detach(
-        &state.host,
-        &state.context,
-        workbench,
-        token,
-        &control.lease,
-    )
-    .await;
-    // The old browser's acknowledgement never gates replacement readiness.
     if let Some(writer) = writer {
         if let Err(error) = writer.await {
             tracing::warn!(%error, "web writer task failed");
@@ -550,18 +490,8 @@ async fn write_control(
             break;
         }
     }
-    control.lease.stop.send_replace(true);
-    // Terminal state outranks the ordinary queue: queued events and replies
-    // are discarded and their senders fail fast.
+    control.stop.send_replace(true);
     drop(rx);
-    let terminal = match control.lease.terminal() {
-        Some(Terminal::Revoked) => Some(REVOKED),
-        Some(Terminal::Closed) => Some(CLOSED),
-        Some(Terminal::Disconnected) | None => None,
-    };
-    if let Some(frame) = terminal {
-        return terminate(sink, frame.to_owned()).await;
-    }
     let code = control.close_code.load(Ordering::Relaxed);
     let _ = timeout(IO_TIMEOUT, sink.send(close(code, "closing"))).await;
 }
@@ -575,8 +505,8 @@ async fn execute(
     request: impl Future<Output = RpcResponse>,
 ) -> Option<RpcResponse> {
     let _execution = requests.acquire_owned().await.ok()?;
-    if !control.lease.admitted() {
-        return Some(Err(dispatch::unauthorized("Workbench control was retired")));
+    if !control.admitted() {
+        return Some(Err(unauthorized("Connection was retired")));
     }
     Some(request.await)
 }
@@ -588,7 +518,7 @@ async fn read_control(
     state: &WebState,
     control: &Arc<Control>,
 ) -> u16 {
-    let mut stop = control.lease.stop.subscribe();
+    let mut stop = control.stop.subscribe();
     if *stop.borrow() {
         return close_code::NORMAL;
     }
@@ -632,7 +562,7 @@ async fn read_control(
                     Message::Binary(_) => break close_code::POLICY,
                 };
                 if text.len() > MAX_FRAME_BYTES { break close_code::SIZE; }
-                let envelope = match serde_json::from_str::<Incoming>(&text) {
+                let (id, request) = match serde_json::from_str::<Incoming>(&text) {
                     Ok(Incoming { id: None, request: None, pong: Some(pong) }) => {
                         if awaiting_pong == Some(pong) {
                             awaiting_pong = None;
@@ -641,31 +571,31 @@ async fn read_control(
                         }
                         continue;
                     }
-                    Ok(Incoming { id: Some(id), request: Some(request), pong: None }) => RequestEnvelope { id, request },
+                    Ok(Incoming { id: Some(id), request: Some(request), pong: None }) => (id, request),
                     _ => break close_code::POLICY,
                 };
-                let Ok(admission) = Arc::clone(&control.admitted).try_acquire_owned() else { break close_code::POLICY; };
-                if !control.live_ids.lock().expect("request IDs poisoned").insert(envelope.id) { break close_code::POLICY; }
+                let Ok(admission) = Arc::clone(&control.budget).try_acquire_owned() else { break close_code::POLICY; };
+                if !control.live_ids.lock().expect("request IDs poisoned").insert(id) { break close_code::POLICY; }
                 let host = Arc::clone(&state.host);
                 let context = Arc::clone(&state.context);
                 let session = Arc::clone(&control.session);
                 let requests = Arc::clone(&state.requests);
                 let tx = tx.clone();
                 let reply_control = Arc::clone(control);
-                let admitted = control.lease.admit(|tasks| tasks.spawn(async move {
-                    let dispatched = dispatch::handle(&host, &context, &session, envelope.request);
+                let admitted = control.admit(|tasks| tasks.spawn(async move {
+                    let dispatched = dispatch::handle(&host, &context, &session, request);
                     let Some(response) = execute(&reply_control, requests, dispatched).await else { return; };
-                    match serde_json::to_string(&ReplyEnvelope { id: envelope.id, response: &response }) {
+                    match serde_json::to_string(&ReplyEnvelope { id, response: &response }) {
                         Ok(text) if text.len() <= MAX_FRAME_BYTES => {
-                            let _ = tx.send(Outgoing { message: Message::Text(text.into()), id: Some(envelope.id), _admission: Some(admission) }).await;
+                            let _ = tx.send(Outgoing { message: Message::Text(text.into()), id: Some(id), _admission: Some(admission) }).await;
                         }
                         Ok(_) => {
                             reply_control.close_code.store(close_code::SIZE, Ordering::Relaxed);
-                            reply_control.lease.stop.send_replace(true);
+                            reply_control.stop.send_replace(true);
                         }
                         Err(_) => {
                             reply_control.close_code.store(close_code::ERROR, Ordering::Relaxed);
-                            reply_control.lease.stop.send_replace(true);
+                            reply_control.stop.send_replace(true);
                         }
                     }
                 }));
@@ -676,7 +606,7 @@ async fn read_control(
 }
 
 async fn stream_socket(mut socket: WebSocket, state: WebState, control: Arc<Control>) {
-    let mut stop = control.lease.stop.subscribe();
+    let mut stop = control.stop.subscribe();
     if *stop.borrow() {
         return;
     }
@@ -694,7 +624,7 @@ async fn stream_socket(mut socket: WebSocket, state: WebState, control: Arc<Cont
     let open: Result<Open, (u16, &'static str)> = match first {
         Ok(Some(Ok(Message::Binary(body)))) if body.len() <= MAX_REQUEST_FRAME_BYTES => {
             match serde_json::from_slice::<Open>(&body) {
-                Ok(Open::Rpc(_) | Open::WorkbenchRpc { .. } | Open::Events) => {
+                Ok(Open::Rpc(_) | Open::Events) => {
                     Err((close_code::POLICY, "unsupported stream open"))
                 }
                 Ok(open) => Ok(open),
@@ -716,136 +646,33 @@ async fn stream_socket(mut socket: WebSocket, state: WebState, control: Arc<Cont
         }
     };
     // Authority may have been retired while the open frame was in flight.
-    if *stop.borrow() || !control.lease.admitted() {
+    if *stop.borrow() || !control.admitted() {
         return;
     }
     let (sink, stream) = socket.split();
     let (stream_stop, stream_rx) = watch::channel(None);
-    let mut writer = StreamWriter::web(sink, stream_rx);
-    let reader = StreamReader::web(stream, stream_stop);
-    match open {
-        Open::Pty { run_id, cursor } => {
-            if let Err(error) =
-                dispatch::authorize_run(&state.host, &state.context, &control.session, &run_id)
-                    .await
-            {
-                let _ = timeout(IO_TIMEOUT, writer.write_json(&PtyDown::Closed { error })).await;
-                let _ = timeout(IO_TIMEOUT, writer.finish()).await;
-                return;
-            }
-            pty_stream::run(
-                state.host,
-                state.context,
-                run_id,
-                cursor,
-                writer,
-                reader,
-                stop,
-            )
-            .await;
-        }
-        Open::Chat {
-            attach_id,
-            folder_path,
-            session_id,
-        } => {
-            let folder = match dispatch::claim_stream_folder(
-                &state.host,
-                &state.context,
-                &control.session,
-                &folder_path,
-                "folder_path",
-            )
-            .await
-            {
-                Ok(folder) => folder,
-                Err(error) => {
-                    let _ =
-                        timeout(IO_TIMEOUT, writer.write_json(&ChatDown::Closed { error })).await;
-                    let _ = timeout(IO_TIMEOUT, writer.finish()).await;
-                    return;
-                }
-            };
-            drop(folder);
-            chat_stream::run(
-                state.host,
-                attach_id,
-                folder_path,
-                session_id,
-                writer,
-                reader,
-                stop,
-            )
-            .await;
-        }
-        Open::Lsp { session_id } => {
-            let owner = control.session.lock().await.subscriber_id.clone();
-            lsp_stream::run(
-                state.host,
-                state.context,
-                session_id,
-                owner,
-                writer,
-                reader,
-                stop,
-            )
-            .await;
-        }
-        Open::FileRead {
-            project_path,
-            file_path,
-            version,
-        } => {
-            let folder = match dispatch::claim_stream_folder(
-                &state.host,
-                &state.context,
-                &control.session,
-                &project_path,
-                "project_path",
-            )
-            .await
-            {
-                Ok(folder) => folder,
-                Err(error) => {
-                    let _ = timeout(
-                        IO_TIMEOUT,
-                        writer.write_json(&FileReadDown::Error { error }),
-                    )
-                    .await;
-                    let _ = timeout(IO_TIMEOUT, writer.finish()).await;
-                    return;
-                }
-            };
-            file_stream::run(
-                state.host,
-                folder,
-                project_path,
-                file_path,
-                version,
-                writer,
-                reader,
-                stop,
-            )
-            .await;
-        }
-        Open::Rpc(_) | Open::WorkbenchRpc { .. } | Open::Events => unreachable!(),
-    }
+    serve_open(
+        open,
+        state.host,
+        state.context,
+        &control.session,
+        StreamWriter::web(sink, stream_rx),
+        StreamReader::web(stream, stream_stop),
+        stop,
+    )
+    .await;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::pending;
-    use axome_protocol::rpc::Reply;
+    use crate::test_future::pending;
+    use axome_protocol::rpc::{Reply, WireError};
     use std::sync::atomic::AtomicBool;
-
-    fn workbench_control() -> Arc<Control> {
-        Control::new("a".into(), "a".into(), ControlLease::new())
-    }
 
     #[tokio::test]
     async fn retirement_fences_queued_requests_but_not_dispatched_ones() {
-        let control = workbench_control();
+        let control = Control::new();
         let requests = Arc::new(Semaphore::new(0));
 
         // Queued behind the shared execution permit when retirement happens.
@@ -853,37 +680,36 @@ mod tests {
         let effect = Arc::clone(&entered);
         let mut queued = Box::pin(execute(&control, Arc::clone(&requests), async move {
             effect.store(true, Ordering::SeqCst);
-            Ok(Reply::WorkbenchClose(()))
+            Ok(Reply::AppStateDelete(()))
         }));
         assert!(pending(&mut queued).await, "request was not queued");
 
         // Already inside dispatch when retirement happens.
-        let other = workbench_control();
+        let other = Control::new();
         let (release, resume) = tokio::sync::oneshot::channel::<()>();
         let finished = Arc::new(AtomicBool::new(false));
         let effect = Arc::clone(&finished);
-        let mut running = Box::pin(execute(&other, Arc::new(Semaphore::new(1)), async move {
+        let dispatched = execute(&other, Arc::new(Semaphore::new(1)), async move {
             resume.await.unwrap();
             effect.store(true, Ordering::SeqCst);
-            Ok(Reply::WorkbenchClose(()))
-        }));
+            Ok(Reply::AppStateDelete(()))
+        });
+        let mut running = Box::pin(other.admit(|tasks| tasks.track_future(dispatched)).unwrap());
         assert!(
             pending(&mut running).await,
             "request did not enter dispatch"
         );
 
-        control.lease.retire(Terminal::Revoked);
-        other.lease.retire(Terminal::Revoked);
+        control.retire();
+        other.retire();
         assert!(
-            control.lease.admit(|_| ()).is_none(),
+            other.admit(TaskTracker::token).is_none(),
             "retired control admitted work"
         );
-        assert_eq!(control.lease.terminal(), Some(Terminal::Revoked));
-        control.lease.retire(Terminal::Disconnected);
-        assert_eq!(
-            control.lease.terminal(),
-            Some(Terminal::Revoked),
-            "first reason must win"
+        let mut drained = Box::pin(other.drained());
+        assert!(
+            pending(&mut drained).await,
+            "control drained during dispatch"
         );
 
         requests.add_permits(1);
@@ -898,23 +724,10 @@ mod tests {
 
         release.send(()).unwrap();
         assert!(matches!(running.await, Some(Ok(_))));
+        drained.await;
         assert!(
             finished.load(Ordering::SeqCst),
             "dispatched request was abandoned"
         );
-    }
-
-    #[tokio::test]
-    async fn completion_is_retained_for_every_waiter() {
-        let lease = ControlLease::new();
-        let mut early = Box::pin(lease.completion());
-        assert!(pending(&mut early).await);
-        let failure = WireError::Internal {
-            message: "folder operation task failed".into(),
-        };
-        lease.complete(Err(failure.clone()));
-        assert_eq!(early.await, Err(failure.clone()));
-        // A retried Close observes the same result rather than a consumed signal.
-        assert_eq!(lease.completion().await, Err(failure));
     }
 }

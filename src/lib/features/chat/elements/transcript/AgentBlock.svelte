@@ -6,7 +6,7 @@
   import { DisclosureChevron } from '$lib/components/ui/disclosure-chevron'
   import type { ChatController } from '$lib/features/chat/controller.svelte'
   import { chatExtensionTarget, findExtension } from '$lib/features/chat/extensions'
-  import { openExtensionSettings } from '$lib/features/settings/dialog/state.svelte'
+  import { openExtensionSettings } from '$lib/features/settings/dialog/actions'
   import * as Message from '$lib/features/chat/elements/message'
   import { TIER_LABELS } from '$lib/features/chat/elements/model-picker/selector'
   import {
@@ -81,6 +81,7 @@
     folderPath,
     sessionId,
     canBranch,
+    onFork,
     now,
     expansion,
     overrides,
@@ -99,6 +100,7 @@
     folderPath: string
     sessionId: string | null
     canBranch: boolean
+    onFork?: (entryId: string) => void
     now: number
     expansion: BlockView
     overrides: Record<string, BlockView>
@@ -498,8 +500,8 @@
         <IconButton
           tooltip="Fork"
           class="shrink-0 text-subtle"
-          disabled={!canBranch}
-          onclick={() => void controller.fork(lastAssistant.id)}><Icon icon={GitForkIcon} size={14} /></IconButton
+          disabled={!canBranch || !onFork}
+          onclick={() => onFork?.(lastAssistant.id)}><Icon icon={GitForkIcon} size={14} /></IconButton
         >
       {/if}
       {#if duration !== null || usage}

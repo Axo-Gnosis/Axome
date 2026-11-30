@@ -1,6 +1,6 @@
 # axo Chat: Turn Activity & Ask Panel Redesign
 
-- **Status:** Designed, not started.
+- **Status:** Historical design record. Work blocks and the ask UI shipped; see [T13/Q78](../plan.md#t13-axo-deda8e6-extensions-definitions-service-tiers) for ask documents, [T14](../plan.md#t14-chat-ux-pass) for the shipped chat UX, and [P43](../design.md#decisions) for narration-derived steps.
 - **Target repository:** `/repo/rust/Axome` (frontend only; no `axo` changes required)
 - **Design canvas (Toph, private):** https://claude.ai/code/artifact/3808c4c7-631d-4fdc-9069-528823a9e986
 - **Source discussion:** Chat transcript legibility after `resume` turns with agents and background jobs (2026-11-17)

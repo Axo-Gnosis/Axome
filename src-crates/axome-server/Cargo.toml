@@ -38,7 +38,6 @@ tokio-util = { version = "0.7", features = ["rt"] }
 jsonc-parser.workspace = true
 clap = { version = "4", features = ["derive"] }
 chrono.workspace = true
-rusqlite.workspace = true
 libc = "0.2"
 
 [dev-dependencies]

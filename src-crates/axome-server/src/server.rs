@@ -1,5 +1,7 @@
 use crate::{
-    chat_stream, config, dispatch, events, lsp_stream, pty_stream,
+    config, dispatch, events,
+    open::{serve_open, OpenOutcome},
+    session::{cleanup_session, Session},
     stream::{StreamReader, StreamWriter},
     web,
 };
@@ -95,17 +97,8 @@ pub async fn serve(options: ServeOptions) -> anyhow::Result<ServerHandle> {
     let host = Arc::new(Host::new(
         host_options,
         Arc::new(move |event| {
-            let summaries_changed = matches!(
-                &event,
-                axome_core::events::HostEvent::ChatSummariesChanged(_)
-            );
             if let Some(event) = events::to_wire(event) {
                 let _ = event_sender.send(Arc::new(event));
-            }
-            if summaries_changed {
-                let _ = event_sender.send(Arc::new(
-                    axome_protocol::rpc::HostEventWire::WorkbenchesChanged(()),
-                ));
             }
             Ok(())
         }),
@@ -205,8 +198,6 @@ async fn supervise(
     } else if let Err(error) = quic.await {
         tracing::error!(%error, "QUIC listener failed");
     }
-    // Registry transitions started by any socket or RPC finish before the Host stops.
-    context.workbenches.shutdown().await;
     let admission = Arc::clone(&host.admission).write_owned().await;
     if let Err(error) = tokio::task::spawn_blocking(move || {
         let _admission = admission;
@@ -314,11 +305,7 @@ async fn run_connection(
     if !authorized {
         tracing::info!(%fingerprint, "unpaired client connected; pair it or add this fingerprint to authorized keys");
     }
-    let session = Arc::new(Mutex::new(dispatch::Session::new(
-        Some(fingerprint),
-        authorized,
-        dispatch::SessionScope::Quic,
-    )));
+    let session = Arc::new(Mutex::new(Session::new(Some(fingerprint), authorized)));
     let mut streams = JoinSet::new();
 
     loop {
@@ -363,74 +350,17 @@ async fn run_connection(
             tracing::error!(%error, "request stream task failed during connection shutdown");
         }
     }
-    let (leases, watchers) = {
-        let session = session.lock().await;
-        (session.leases.clone(), session.lease_watchers.clone())
-    };
-    let controls: Vec<_> = leases
-        .lock()
-        .await
-        .values()
-        .map(|lease| Arc::clone(&lease.control))
-        .collect();
-    for control in controls {
-        control.retire(crate::workbenches::Terminal::Disconnected);
-    }
-    watchers.close();
-    watchers.wait().await;
 
-    if let Err(error) = cleanup_session(&host, &context, &session).await {
+    if let Err(error) = cleanup_session(&host, &context.folders, &session).await {
         tracing::error!(?error, "connection cleanup failed");
     }
-}
-
-/// Attempts every release and reports the first failure. Released folders
-/// leave the Session first, so a failure is never retried blindly: a
-/// JoinError may follow a partially applied reference-count decrement.
-pub(crate) async fn cleanup_session(
-    host: &Arc<Host>,
-    context: &Arc<dispatch::ServerContext>,
-    session: &Arc<Mutex<dispatch::Session>>,
-) -> Result<(), WireError> {
-    let (folders, subscriber_id) = {
-        let mut session = session.lock().await;
-        if let Some((_, stop)) = session.events.take() {
-            let _ = stop.send(true);
-        }
-        (
-            std::mem::take(&mut session.folders),
-            session.subscriber_id.clone(),
-        )
-    };
-    let mut result = Ok(());
-    for folder in folders {
-        if let Err(error) = context
-            .release_folder(host, folder, subscriber_id.clone())
-            .await
-        {
-            result = result.and(Err(error));
-        }
-    }
-    let admission = Arc::clone(&host.admission).read_owned().await;
-    let host = Arc::clone(host);
-    if let Err(error) = tokio::task::spawn_blocking(move || {
-        let _admission = admission;
-        host.file_watchers.release_subscriber(&subscriber_id);
-    })
-    .await
-    {
-        result = result.and(Err(WireError::Internal {
-            message: format!("connection resource release task failed: {error}"),
-        }));
-    }
-    result
 }
 
 async fn process_stream(
     connection: quinn::Connection,
     host: Arc<Host>,
     context: Arc<dispatch::ServerContext>,
-    session: Arc<Mutex<dispatch::Session>>,
+    session: Arc<Mutex<Session>>,
     request_permits: Arc<Semaphore>,
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
@@ -461,98 +391,23 @@ async fn process_stream(
             return;
         }
     };
-    if !matches!(
-        open,
-        Open::Rpc(_) | Open::FileRead { .. } | Open::Chat { .. }
-    ) && !session.lock().await.authorized
-    {
-        let response: Response = Err(dispatch::unauthorized(
-            "client is not paired with this server",
-        ));
-        if write_response(&mut send, &response).await {
-            close_unauthorized(&connection, &mut send).await;
+    if matches!(open, Open::Pty { .. } | Open::Lsp { .. } | Open::Events) {
+        let paired = session.lock().await.require_paired();
+        if let Err(error) = paired {
+            if write_response(&mut send, &Err(error)).await {
+                close_unauthorized(&connection, &mut send).await;
+            }
+            return;
         }
-        return;
     }
 
     let response = match open {
-        Open::FileRead {
-            project_path,
-            file_path,
-            version,
-        } => {
-            let folder = match dispatch::claim_stream_folder(
-                &host,
-                &context,
-                &session,
-                &project_path,
-                "project_path",
-            )
-            .await
-            {
-                Ok(folder) => folder,
-                Err(error) => {
-                    let unauthorized = matches!(error, WireError::Unauthorized { .. });
-                    let frame = axome_protocol::rpc::FileReadDown::Error { error };
-                    let _ = timeout(STREAM_WRITE_TIMEOUT, write_frame(&mut send, &frame)).await;
-                    let _ = send.finish();
-                    if unauthorized {
-                        close_unauthorized(&connection, &mut send).await;
-                    }
-                    return;
-                }
-            };
-            crate::file_stream::run(
-                host,
-                folder,
-                project_path,
-                file_path,
-                version,
-                StreamWriter::quic(send, connection),
-                StreamReader::quic(recv),
-                shutdown,
-            )
-            .await;
-            return;
-        }
         Open::Rpc(request) => {
             // Bound RPC execution only. Stream intake and response backpressure hold no permit.
             let Ok(_permit) = request_permits.acquire_owned().await else {
                 return;
             };
             dispatch::handle(&host, &context, &session, request).await
-        }
-        Open::WorkbenchRpc { workbench, request } => {
-            if matches!(request, axome_protocol::rpc::Request::WorkbenchClose { .. }) {
-                // Close cannot wait for its own admitted work to drain.
-                dispatch::handle(&host, &context, &session, request).await
-            } else {
-                let leases = session.lock().await.leases.clone();
-                let admitted = leases.lock().await.get(&workbench).and_then(|lease| {
-                    lease
-                        .control
-                        .track()
-                        .map(|tracking| (lease.owner.clone(), tracking))
-                });
-                if let Some((owner, _tracking)) = admitted {
-                    let Ok(_permit) = request_permits.acquire_owned().await else {
-                        return;
-                    };
-                    dispatch::handle_scoped(
-                        &host,
-                        &context,
-                        &session,
-                        dispatch::SessionScope::Workbench {
-                            id: workbench.clone(),
-                            owner,
-                        },
-                        request,
-                    )
-                    .await
-                } else {
-                    Err(WireError::NotController { workbench })
-                }
-            }
         }
         Open::Events => {
             events::run(
@@ -565,72 +420,20 @@ async fn process_stream(
             .await;
             return;
         }
-        Open::Pty { run_id, cursor } => {
-            pty_stream::run(
+        open => {
+            let outcome = serve_open(
+                open,
                 host,
                 context,
-                run_id,
-                cursor,
-                StreamWriter::quic(send, connection),
-                StreamReader::quic(recv),
-                shutdown,
-            )
-            .await;
-            return;
-        }
-        Open::Chat {
-            attach_id,
-            folder_path,
-            session_id,
-        } => {
-            let folder = match dispatch::claim_stream_folder(
-                &host,
-                &context,
                 &session,
-                &folder_path,
-                "folder_path",
-            )
-            .await
-            {
-                Ok(folder) => folder,
-                Err(error) => {
-                    let unauthorized = matches!(error, WireError::Unauthorized { .. });
-                    let frame = axome_protocol::rpc::ChatDown::Closed { error };
-                    let _ = timeout(STREAM_WRITE_TIMEOUT, write_frame(&mut send, &frame)).await;
-                    let _ = send.finish();
-                    if unauthorized {
-                        close_unauthorized(&connection, &mut send).await;
-                    }
-                    return;
-                }
-            };
-            drop(folder);
-            chat_stream::run(
-                host,
-                attach_id,
-                folder_path,
-                session_id,
-                StreamWriter::quic(send, connection),
+                StreamWriter::quic(send, connection.clone()),
                 StreamReader::quic(recv),
                 shutdown,
             )
             .await;
-            return;
-        }
-        Open::Lsp { session_id } => {
-            // The lease an LSP stream claims is bound to this connection, so
-            // the session's owner travels with the stream.
-            let owner = session.lock().await.subscriber_id.clone();
-            lsp_stream::run(
-                host,
-                context,
-                session_id,
-                owner,
-                StreamWriter::quic(send, connection),
-                StreamReader::quic(recv),
-                shutdown,
-            )
-            .await;
+            if let OpenOutcome::Unauthorized = outcome {
+                connection.close(1u32.into(), b"unauthorized");
+            }
             return;
         }
     };

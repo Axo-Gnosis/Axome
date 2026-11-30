@@ -1,10 +1,10 @@
 <script lang="ts">
   import { Button } from '$lib/components/ui/button'
   import { Input, Textarea } from '$lib/components/ui/input'
-  import SidebarDivision from '$lib/features/app-shell/sidebar/SidebarDivision.svelte'
+  import SidebarDivision from '$lib/components/layout/SidebarDivision.svelte'
   import type { ChatController } from '$lib/features/chat/controller.svelte'
-  import { record } from '$lib/features/chat/elements/tool/payload'
-  import { newChat } from '$lib/features/sessions/service.svelte'
+  import { record } from '$lib/utils/record'
+  import { newChat } from '$lib/features/workbench/actions.svelte'
   import type { ChatPlanThen, ChatReview } from '$lib/types/backend'
 
   let {
@@ -52,10 +52,13 @@
       const outcome = await controller.acceptPlan(review.callId, path, then)
       if ('error' in outcome) return outcome.error
       if (newSession) {
-        newChat(owner.folderPath, [
-          { type: 'text', text: 'Implement the plan in ' },
-          { type: 'file', path: outcome.path }
-        ])
+        await newChat(owner.folderPath, {
+          kind: 'send',
+          parts: [
+            { type: 'text', text: 'Implement the plan in ' },
+            { type: 'file', path: outcome.path }
+          ]
+        })
       }
       return null
     })

@@ -2,7 +2,7 @@
 name = "axome"
 version = "0.0.0"
 edition = "2021"
-description = "Axome - Linux-first desktop app for coding-agent CLIs"
+description = "Axome - Linux-first desktop workspace for coding agents"
 license = "AGPL-3.0-or-later"
 autotests = false
 
@@ -27,7 +27,6 @@ tauri-plugin-deep-link = "2"
 tauri-plugin-opener = "2"
 serde.workspace = true
 serde_json.workspace = true
-gethostname = "1"
 sha2.workspace = true
 uuid.workspace = true
 tokio.workspace = true

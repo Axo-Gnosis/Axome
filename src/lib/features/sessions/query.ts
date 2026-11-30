@@ -1,9 +1,10 @@
 // Filter DSL and sort helpers for the Sessions sidebar.
 //
-// Free text matches a session's title, last message, id, agent/presets, model,
-// and git branch. Operators match exact values:
-//   is:active|open|unread|archived
-//   agent:ID       `axo`, harness id (e.g. `claude_code`, `codex`, `omp`), or `shell`
+// Free text matches title, last message, ID, labels (including axo/shell), model, and folder.
+// Operators match exact values:
+//   is:active|open|archived
+//   kind:chat|terminal
+//   project:NAME   matches project basename or folder path (case-insensitive)
 //   model:NAME     model display name lowercased without spaces
 //   when:today|week|month
 //
@@ -13,15 +14,16 @@
 
 import { modelName } from '$lib/features/chat/format'
 import { splitTokens } from '$lib/utils/queryTokens'
-import { calendarBoundaries, type SessionItem } from './items'
+import { calendarBoundaries, isSessionOpen, type SessionItem, type SessionItemKind } from './items'
 
-export type SessionStatusFilter = 'active' | 'open' | 'unread' | 'archived'
+export type SessionStatusFilter = 'active' | 'open' | 'archived'
 export type SessionWhenFilter = 'today' | 'week' | 'month'
 
 /** A parsed search: same-kind values OR together, kinds AND. */
 export interface SessionQuery {
   statuses: SessionStatusFilter[]
-  agents: string[]
+  kinds: SessionItemKind[]
+  projects: string[]
   models: string[]
   whens: SessionWhenFilter[]
   texts: string[]
@@ -30,17 +32,24 @@ export interface SessionQuery {
 export type SessionSort = 'updated:desc' | 'updated:asc' | 'messages:desc'
 
 export function parseSessionQuery(raw: string): SessionQuery {
-  const query: SessionQuery = { statuses: [], agents: [], models: [], whens: [], texts: [] }
+  const query: SessionQuery = { statuses: [], kinds: [], projects: [], models: [], whens: [], texts: [] }
   for (const tok of splitTokens(raw.toLowerCase())) {
     if (tok.startsWith('is:')) {
       const value = tok.slice(3)
-      if (value === 'active' || value === 'open' || value === 'unread' || value === 'archived') {
+      if (value === 'active' || value === 'open' || value === 'archived') {
         query.statuses.push(value)
         continue
       }
     }
-    if (tok.startsWith('agent:') && tok.length > 6) {
-      query.agents.push(tok.slice(6))
+    if (tok.startsWith('kind:')) {
+      const value = tok.slice(5)
+      if (value === 'chat' || value === 'terminal') {
+        query.kinds.push(value)
+        continue
+      }
+    }
+    if (tok.startsWith('project:') && tok.length > 8) {
+      query.projects.push(tok.slice(8))
       continue
     }
     if (tok.startsWith('model:') && tok.length > 6) {
@@ -66,8 +75,7 @@ export function modelKey(model: string): string {
 
 function matchesStatus(item: SessionItem, status: SessionStatusFilter): boolean {
   if (status === 'active') return item.isActive
-  if (status === 'open') return item.isOpen
-  if (status === 'unread') return item.tone === 'unread'
+  if (status === 'open') return isSessionOpen(item)
   return item.isArchived
 }
 
@@ -80,27 +88,37 @@ function matchesWhen(item: SessionItem, when: SessionWhenFilter, nowMs: number):
   return effectiveMs >= startOfMonth
 }
 
+function matchesProject(projectFolder: string, needle: string): boolean {
+  const lower = projectFolder.toLowerCase()
+  const base =
+    lower
+      .replace(/[\\/]+$/, '')
+      .split(/[\\/]/)
+      .pop() ?? lower
+  return base.includes(needle) || lower.includes(needle)
+}
+
 function searchText(item: SessionItem): string {
   return [
     item.title,
     item.lastMessage?.text ?? '',
-    item.sessionId ?? '',
+    item.target.kind === 'chat' ? (item.target.sessionId ?? '') : '',
     item.sourceLabel,
-    item.agentId,
-    ...item.presets.map((preset) => preset ?? ''),
+    item.target.kind === 'terminal' ? 'shell' : '',
     item.model ?? '',
-    item.gitBranch ?? ''
+    item.target.folderPath
   ]
     .join('\n')
     .toLowerCase()
 }
 
 export function matchesSessionItem(item: SessionItem, query: SessionQuery, nowMs = Date.now()): boolean {
-  const { statuses, agents, models, whens, texts } = query
+  const { statuses, kinds, projects, models, whens, texts } = query
   const includeArchived = statuses.includes('archived')
   if (item.isArchived && !includeArchived) return false
   if (statuses.length > 0 && !statuses.some((status) => matchesStatus(item, status))) return false
-  if (agents.length > 0 && !agents.includes(item.agentId)) return false
+  if (kinds.length > 0 && !kinds.includes(item.target.kind)) return false
+  if (projects.length > 0 && !projects.some((project) => matchesProject(item.target.folderPath, project))) return false
   if (models.length > 0 && (item.model === null || !models.includes(modelKey(item.model)))) return false
   if (whens.length > 0 && !whens.some((when) => matchesWhen(item, when, nowMs))) return false
   if (texts.length === 0) return true

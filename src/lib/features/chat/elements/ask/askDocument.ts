@@ -1,5 +1,5 @@
 import type { ChatAnswer, ChatAskBlock, ChatAskOption } from '$lib/types/backend'
-import { record } from '../tool/payload'
+import { record } from '$lib/utils/record'
 
 export type AskQuestion = Exclude<ChatAskBlock, { type: 'markdown' }>
 

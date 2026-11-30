@@ -923,12 +923,13 @@ async fn list_history_reads_title_and_model() {
         .unwrap();
     let service = Arc::clone(&fixture.service);
     let folder = fixture.folder.clone();
-    let listing = tokio::task::spawn_blocking(move || service.list_history(&folder))
+    let (rows, skipped) = tokio::task::spawn_blocking(move || service.list_history(&folder))
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(listing.rows.len(), 1);
-    let row = &listing.rows[0];
+    assert_eq!(skipped, 0);
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
     assert_eq!(row.id, id);
     assert_eq!(row.title.as_deref(), Some("hi"));
     assert_eq!(
@@ -940,7 +941,6 @@ async fn list_history_reads_title_and_model() {
     );
     assert_eq!(row.message_count, Some(2));
     assert_eq!(row.model.as_deref(), Some("test/m"));
-    assert!(row.created_at.is_some());
     assert!(row.updated_at.is_some());
 }
 
@@ -1693,16 +1693,12 @@ async fn list_history_excludes_spawned_child() {
         .any(|info| info.id == child.session.id() && info.spawn.is_some()));
     let service = fixture.service.clone();
     let folder = fixture.folder.clone();
-    let history = tokio::task::spawn_blocking(move || service.list_history(&folder))
+    let (rows, _) = tokio::task::spawn_blocking(move || service.list_history(&folder))
         .await
         .unwrap()
         .unwrap();
     assert_eq!(
-        history
-            .rows
-            .iter()
-            .map(|row| row.id.as_str())
-            .collect::<Vec<_>>(),
+        rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
         [id.as_str()]
     );
     session.shutdown().await;
@@ -1754,6 +1750,55 @@ fn chat_close_succeeds_after_folder_is_deleted() {
     assert_eq!(host.axo.loaded(), 0);
     host.axo.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn active_work_notification_refetches_a_title_only_change() {
+    let fixture = Fixture::new(vec![ScriptedTurn::Reply(reply_text("hello"))]).await;
+    let id = fixture.create().await;
+    let events = fixture.attach(&id, "view").await;
+    assert!(
+        fixture.service.active_chats().is_empty(),
+        "unwritten draft must not be listed"
+    );
+
+    fixture.prompt(&id, "hi", &events, 1).await;
+    let before = fixture.service.active_chats();
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].session_id, id);
+    let initial_summary = before[0].summary.clone();
+    let initial_updated_at = before[0].updated_at;
+
+    fixture.host_events.lock().clear();
+    fixture
+        .service
+        .set_title(&fixture.folder, &id, Some("Renamed without sending".into()))
+        .await
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let notified = fixture
+            .host_events
+            .lock()
+            .iter()
+            .any(|event| matches!(event, HostEvent::ActiveWorkChanged));
+        if notified {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for ActiveWorkChanged after title-only rename"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let after = fixture.service.active_chats();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].session_id, id);
+    assert_eq!(after[0].title, "Renamed without sending");
+    assert_eq!(after[0].summary, initial_summary);
+    assert!(initial_updated_at <= after[0].updated_at);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2044,7 +2089,7 @@ async fn background_watch_job_live_and_unloaded_and_kill_job() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn summaries_follow_activity() {
+async fn active_work_follows_chat_activity() {
     let fixture = Fixture::new(vec![
         ScriptedTurn::Reply(reply_tool_calls(&[(
             "call_1",
@@ -2054,17 +2099,20 @@ async fn summaries_follow_activity() {
         ScriptedTurn::Reply(reply_text("done")),
     ])
     .await;
-    let host_events = &fixture.host_events;
-
     let id = fixture.create().await;
     let events = fixture.attach(&id, "a").await;
-    {
-        let guard = events.lock();
-        let Some(ChatEvent::Snapshot { state }) = guard.first() else {
-            panic!("expected Snapshot event");
-        };
-        assert!(!state.read_only);
-    }
+    let has_active_work_event = || {
+        fixture
+            .host_events
+            .lock()
+            .iter()
+            .any(|event| matches!(event, HostEvent::ActiveWorkChanged))
+    };
+    assert!(
+        fixture.service.active_chats().is_empty(),
+        "unwritten idle draft"
+    );
+    assert!(!has_active_work_event());
 
     fixture
         .service
@@ -2072,52 +2120,30 @@ async fn summaries_follow_activity() {
         .await
         .unwrap();
     wait_until(|| {
-        host_events.lock().iter().any(|event| {
-            matches!(
-                event,
-                HostEvent::ChatSummariesChanged(changed)
-                    if changed.summaries.iter().any(|s| s.session_id == id && s.running)
-            )
-        })
+        has_active_work_event()
+            && fixture
+                .service
+                .active_chats()
+                .iter()
+                .any(|chat| chat.session_id == id && chat.summary.running)
     })
     .await;
-    assert!(fixture.service.active_folder(&id).is_some());
 
+    fixture.host_events.lock().clear();
     std::fs::write(fixture.folder.join("sum-release"), "").unwrap();
     wait_settled(&events, 1).await;
     wait_until(|| {
-        host_events
-            .lock()
-            .iter()
-            .rev()
-            .find_map(|event| match event {
-                HostEvent::ChatSummariesChanged(changed) => Some(changed),
-                _ => None,
-            })
-            .is_some_and(|changed| {
-                changed
-                    .summaries
-                    .iter()
-                    .any(|s| s.session_id == id && !s.running)
+        has_active_work_event()
+            && fixture.service.active_chats().iter().any(|chat| {
+                chat.session_id == id && !chat.summary.running && chat.summary.active_commands == 0
             })
     })
     .await;
-    assert_eq!(fixture.service.active_folder(&id), None);
 
+    fixture.host_events.lock().clear();
     fixture.service.detach(&id, "a");
-    wait_until(|| fixture.service.loaded() == 0).await;
-    wait_until(|| {
-        host_events
-            .lock()
-            .iter()
-            .rev()
-            .find_map(|event| match event {
-                HostEvent::ChatSummariesChanged(changed) => Some(changed),
-                _ => None,
-            })
-            .is_some_and(|changed| changed.summaries.is_empty())
-    })
-    .await;
+    wait_until(|| has_active_work_event() && fixture.service.active_chats().is_empty()).await;
+    assert_eq!(fixture.service.loaded(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2304,9 +2330,9 @@ async fn child_readonly_resume_pinning_and_close_lifecycle() {
         assert!(!live_snapshot.read_only);
         assert!(live_snapshot.is_child);
     }
-    let summaries = fixture.service.live_summaries(&fixture.folder);
-    assert_eq!(summaries.len(), 1);
-    assert_eq!(summaries[0].session_id, root_id);
+    let active = fixture.service.active_chats();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].session_id, root_id);
 
     let _root_events2 = fixture.attach(&root_id, "a2").await;
     fixture.service.detach(&root_id, "a2");

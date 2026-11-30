@@ -8,7 +8,8 @@
   import { openOwnedPath } from '$lib/features/workbench/links/openLink'
   import FileIcon from '$lib/icons/FileIcon.svelte'
   import { wordHighlights } from './diffHighlight'
-  import { displayFilePath, editDiff, record, type ToolFileRecord } from './payload'
+  import { displayFilePath, editDiff, type ToolFileRecord } from './payload'
+  import { record } from '$lib/utils/record'
   import ToolCode from './ToolCode.svelte'
 
   let {

@@ -5,6 +5,7 @@ mod convert;
 mod engine;
 mod env;
 pub(crate) mod extensions;
+pub(crate) mod history;
 mod live;
 mod login;
 mod plan;
@@ -14,9 +15,9 @@ mod tests;
 mod web;
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     future::Future,
-    ops::{ControlFlow, Deref},
+    ops::Deref,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -35,8 +36,6 @@ use axome_protocol::chat::*;
 use axome_protocol::git::DiffFileContent;
 use axome_protocol::memory::MemoryCaptureTrigger;
 use axome_protocol::server_config::Supervision;
-use axome_protocol::session::MessageRole;
-use chrono::{DateTime, SecondsFormat, Utc};
 use engine::Engine;
 use extensions::{ExtensionOwner, ExtensionState, ProviderExtensionOrigin, SessionExtensions};
 use parking_lot::Mutex;
@@ -45,12 +44,7 @@ use tokio::runtime::Handle;
 use crate::{
     errors::ApiError,
     events::{deliver, EventSink, HostEvent},
-    services::{
-        db::DatabaseService,
-        history::{self, HistoryRow, Listing},
-        notes::NotesService,
-        session_index::{SessionIndexService, SourceId},
-    },
+    services::{db::DatabaseService, notes::NotesService, session_index::SessionIndexService},
 };
 use live::LiveSession;
 
@@ -663,7 +657,6 @@ impl AxoService {
         selection: (SessionExtensions, Arc<axo_ai::Models>),
         owner: Option<ExtensionOwner<'_>>,
     ) -> Result<Held<'_>, ApiError> {
-        let is_root = root_id.is_none();
         if let Some(owner) = &owner {
             owner.attach(&session).await;
         }
@@ -705,54 +698,46 @@ impl AxoService {
             live.release_detached().await;
             return Err(error);
         }
-        if is_root {
-            self.emit_summaries(&folder);
-        }
+        self.emit_session_membership_change(&live);
         Ok(Held {
             service: self,
             live,
         })
     }
 
-    pub(crate) fn live_summaries(&self, folder: &Path) -> Vec<ChatLiveSummary> {
-        let lives: Vec<_> = self
-            .sessions
-            .lock()
-            .values()
-            .filter(|live| live.folder == folder && live.root_id.is_none())
-            .cloned()
+    fn emit_active_work(&self) {
+        deliver(&self.events, HostEvent::ActiveWorkChanged);
+    }
+
+    fn emit_session_membership_change(&self, live: &LiveSession) {
+        if live.is_listed() {
+            self.emit_active_work();
+        }
+    }
+
+    pub fn active_chats(&self) -> Vec<axome_protocol::active_work::ActiveChatItem> {
+        let lives: Vec<_> = self.sessions.lock().values().cloned().collect();
+        let mut items: Vec<_> = lives
+            .into_iter()
+            .filter_map(|live| live.active_chat_item())
             .collect();
-        let mut summaries: Vec<_> = lives.into_iter().map(|live| live.summary()).collect();
-        summaries.sort_by(|a, b| a.session_id.cmp(&b.session_id));
-        summaries
-    }
-
-    pub(crate) fn emit_summaries(&self, folder: &Path) {
-        let summaries = self.live_summaries(folder);
-        deliver(
-            &self.events,
-            HostEvent::ChatSummariesChanged(ChatSummariesChangedEvent {
-                folder_path: folder.to_string_lossy().into_owned(),
-                summaries,
-            }),
-        );
-    }
-
-    pub(crate) fn active_folder(&self, session_id: &str) -> Option<String> {
-        let live = self.sessions.lock().get(session_id).cloned()?;
-        (live.root_id.is_none() && live.is_active())
-            .then(|| live.folder.to_string_lossy().into_owned())
+        items.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
+        items
     }
 
     fn schedule_refresh(&self, folder: &Path) {
         if let Some(index) = self.index.get().and_then(Weak::upgrade) {
-            index.schedule(folder, SourceId::Axo, None);
+            index.schedule(folder);
         }
     }
 
     fn maybe_unload(&self, id: &str) {
         let mut parent_to_check = None;
-        let retired_folder = {
+        let retired = {
             let mut sessions = self.sessions.lock();
             let Some(live) = sessions.get(id) else { return };
             if let Some(root_id) = live.root_id.clone() {
@@ -773,9 +758,8 @@ impl AxoService {
                     let Some(live) = sessions.remove(id) else {
                         return;
                     };
-                    let folder = live.folder.clone();
-                    self.retire(live, false);
-                    Some(folder)
+                    self.retire(live.clone(), false);
+                    Some(live)
                 } else {
                     drop(sessions);
                     // axo creates the session file on the first submission; a session without one cannot be reopened once retired, so its owner gets UNWRITTEN_GRACE to reattach.
@@ -787,8 +771,8 @@ impl AxoService {
         if let Some(root_id) = parent_to_check {
             self.maybe_unload(&root_id);
         }
-        if let Some(folder) = retired_folder {
-            self.emit_summaries(&folder);
+        if let Some(live) = retired {
+            self.emit_session_membership_change(&live);
         }
     }
 
@@ -803,24 +787,22 @@ impl AxoService {
             let Some(service) = this.upgrade() else {
                 return;
             };
-            let retired_folder = {
+            let retired = {
                 let mut sessions = service.sessions.lock();
                 if sessions
                     .get(&id)
                     .is_some_and(|live| live.idle_and_unattached())
                     && children_of(&sessions, &id).next().is_none()
                 {
-                    sessions.remove(&id).map(|live| {
-                        let folder = live.folder.clone();
-                        service.retire(live, false);
-                        folder
-                    })
+                    sessions
+                        .remove(&id)
+                        .inspect(|live| service.retire(live.clone(), false))
                 } else {
                     None
                 }
             };
-            if let Some(folder) = retired_folder {
-                service.emit_summaries(&folder);
+            if let Some(live) = retired {
+                service.emit_session_membership_change(&live);
             }
         });
     }
@@ -911,8 +893,8 @@ impl AxoService {
     fn crashed(&self, id: &str, message: String) {
         let notice = format!("axo session stopped unexpectedly: {message}");
         let evicted = self.evict(id, &notice, false);
-        if let Some(target) = evicted.last().filter(|live| live.root_id.is_none()) {
-            self.emit_summaries(&target.folder);
+        if let Some(target) = evicted.last() {
+            self.emit_session_membership_change(target);
         }
     }
 
@@ -1348,8 +1330,8 @@ impl AxoService {
             });
         }
         let evicted = self.evict(id, "Session closed", true);
-        if let Some(target) = evicted.last().filter(|live| live.root_id.is_none()) {
-            self.emit_summaries(&target.folder);
+        if let Some(target) = evicted.last() {
+            self.emit_session_membership_change(target);
         }
         for live in &evicted {
             self.wait_retiring(&live.id).await;
@@ -2085,7 +2067,10 @@ impl AxoService {
         }
     }
 
-    pub(crate) fn list_history(&self, folder: &Path) -> Result<Listing, String> {
+    pub(crate) fn list_history(
+        &self,
+        folder: &Path,
+    ) -> Result<(Vec<history::HistoryRow>, usize), String> {
         let runtime = self.runtime().ok_or("axo has no runtime")?;
         let service = self.this.upgrade().ok_or("axo service dropped")?;
         let listing_folder = folder.to_owned();
@@ -2103,14 +2088,7 @@ impl AxoService {
             .block_on(listing)
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
-        let mut listing = Listing::default();
-        let rows: Vec<HistoryRow> = infos
-            .iter()
-            .filter(|info| info.spawn.is_none())
-            .filter_map(|info| parse_axo_row(info, &mut listing.skipped))
-            .collect();
-        listing.rows = history::normalize(rows, Some(folder), None);
-        Ok(listing)
+        Ok(history::summarize(infos, folder))
     }
 
     pub(crate) fn shutdown(&self) {
@@ -2125,6 +2103,9 @@ impl AxoService {
                 live
             })
             .collect();
+        if sessions.iter().any(|live| live.is_listed()) {
+            self.emit_active_work();
+        }
         let retiring: Vec<_> = self.retiring.lock().drain().map(|(_, slot)| slot).collect();
         let Some(runtime) = self.runtime().cloned() else {
             return;
@@ -2351,131 +2332,6 @@ async fn build_readonly_state(
         read_only: true,
         is_child: header.spawn.is_some(),
     })
-}
-
-fn message_text(message: &axo_ai::Message) -> impl Iterator<Item = &str> {
-    let (user, assistant) = match message {
-        axo_ai::Message::User(user) => (Some(user), None),
-        axo_ai::Message::Assistant(assistant) => (None, Some(assistant)),
-        axo_ai::Message::System(_) | axo_ai::Message::ToolResult(_) => (None, None),
-    };
-    user.into_iter()
-        .flat_map(|user| &user.content)
-        .filter_map(|block| match block {
-            axo_ai::UserBlock::Text { text } => Some(text.as_str()),
-            axo_ai::UserBlock::Image { .. } => None,
-        })
-        .chain(
-            assistant
-                .into_iter()
-                .flat_map(|assistant| &assistant.content)
-                .filter_map(|block| match block {
-                    axo_ai::AssistantBlock::Text { text, .. } => Some(text.as_str()),
-                    axo_ai::AssistantBlock::Thinking { .. }
-                    | axo_ai::AssistantBlock::ToolCall(_) => None,
-                }),
-        )
-}
-
-fn parse_axo_row(info: &axo::SessionInfo, skipped: &mut usize) -> Option<HistoryRow> {
-    let read = || -> std::io::Result<Option<HistoryRow>> {
-        let mut entries = Vec::new();
-        let mut notices = HashSet::new();
-        let mut row = HistoryRow {
-            message_count: Some(0),
-            ..HistoryRow::default()
-        };
-        let mut header = true;
-        history::each_line(std::fs::File::open(&info.path)?, |line| {
-            if std::mem::take(&mut header)
-                || ![
-                    "\"type\":\"submission\"",
-                    "\"type\":\"message\"",
-                    "\"type\":\"session_info\"",
-                ]
-                .iter()
-                .any(|kind| line.contains(kind))
-            {
-                return ControlFlow::Continue(());
-            }
-            let Ok(entry) = serde_json::from_str::<Entry>(line) else {
-                return ControlFlow::Continue(());
-            };
-            // Count stored user/assistant messages with text, not submissions,
-            // tool-only replies, system messages, or branch/navigation records.
-            match entry {
-                Entry::Submission {
-                    submission_id,
-                    kind: axo::SubmissionKind::Quiet | axo::SubmissionKind::Mail,
-                    ..
-                } => {
-                    notices.insert(submission_id);
-                }
-                Entry::Message {
-                    message: axo_agent::AgentMessage::Llm(message @ axo_ai::Message::User(_)),
-                    submission_id,
-                    ..
-                } if !submission_id
-                    .as_ref()
-                    .is_some_and(|id| notices.contains(id)) =>
-                {
-                    row.push_message(MessageRole::User, message_text(&message))
-                }
-                Entry::Message {
-                    message: axo_agent::AgentMessage::Llm(message @ axo_ai::Message::Assistant(_)),
-                    ..
-                } => {
-                    if let axo_ai::Message::Assistant(assistant) = &message {
-                        row.model = Some(format!("{}/{}", assistant.provider, assistant.model));
-                    }
-                    row.push_message(MessageRole::Agent, message_text(&message));
-                }
-                entry @ (Entry::Submission { .. } | Entry::SessionInfo { .. }) => {
-                    entries.push(entry)
-                }
-                Entry::Message { .. }
-                | Entry::ThinkingLevelChange { .. }
-                | Entry::ServiceTierChange { .. }
-                | Entry::ModelChange { .. }
-                | Entry::AgentChange { .. }
-                | Entry::ModeChange { .. }
-                | Entry::JobStart { .. }
-                | Entry::ChildStart { .. }
-                | Entry::JobEnd { .. }
-                | Entry::NestedToolCall { .. }
-                | Entry::ScriptStore { .. }
-                | Entry::Usage { .. }
-                | Entry::Compaction { .. }
-                | Entry::BranchSummary { .. }
-                | Entry::Custom { .. }
-                | Entry::CustomMessage { .. }
-                | Entry::ContextEdit { .. }
-                | Entry::Label { .. }
-                | Entry::Leaf { .. }
-                | Entry::RunStart { .. }
-                | Entry::RunEnd { .. }
-                | Entry::RunResumed { .. }
-                | Entry::SubmissionWithdrawn { .. }
-                | Entry::Unknown(_) => {}
-            }
-            ControlFlow::Continue(())
-        })?;
-        row.title = convert::title_of(entries.iter());
-        Ok(Some(row))
-    };
-    let Some(Some(mut row)) = history::readable(
-        std::fs::metadata(&info.path)
-            .and_then(|metadata| history::parsed("axo", &info.path, &metadata, read)),
-        skipped,
-    ) else {
-        return None;
-    };
-    row.id = info.id.clone();
-    row.cwd = Some(info.cwd.to_string_lossy().into_owned());
-    row.created_at = Some(info.timestamp.clone());
-    row.updated_at = DateTime::<Utc>::from_timestamp_millis(info.modified_at)
-        .map(|time| time.to_rfc3339_opts(SecondsFormat::Millis, true));
-    Some(row)
 }
 
 struct Held<'a> {

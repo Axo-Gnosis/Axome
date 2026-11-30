@@ -472,7 +472,7 @@
       bind:this={viewport}
       class={cn(
         'min-h-0 flex-1 scrollbar-none overflow-y-auto px-4 [overflow-anchor:none]',
-        showRail && viewportWidth < 1080 && 'pl-7'
+        showRail && viewportWidth < 1080 && 'pr-7'
       )}
       onscroll={updateAtBottom}
     >

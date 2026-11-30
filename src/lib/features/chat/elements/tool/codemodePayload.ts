@@ -1,7 +1,8 @@
 import type { ChatCommandExit, ChatNestedProgress } from '$lib/types/backend'
 import type { ToolStep } from '../../turns'
 import { parseBashDetails } from './bashOutput'
-import { integer, record } from './payload'
+import { integer } from './payload'
+import { record } from '$lib/utils/record'
 
 export interface CodemodeData {
   code: string

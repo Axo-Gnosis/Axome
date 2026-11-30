@@ -1,5 +1,5 @@
 import type { ChatBlock, ChatContent, ChatEntry, ChatEntryBody, ChatLive, ChatNestedToolCall } from '$lib/types/backend'
-import { record } from './elements/tool/payload'
+import { record } from '$lib/utils/record'
 
 export type UserEntry = ChatEntry & { body: Extract<ChatEntryBody, { kind: 'user' }> }
 export type AssistantEntry = ChatEntry & { body: Extract<ChatEntryBody, { kind: 'assistant' }> }

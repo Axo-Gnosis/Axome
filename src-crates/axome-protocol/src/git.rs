@@ -91,7 +91,7 @@ pub struct GitConflict {
     pub kind: GitConflictKind,
 }
 
-/// Cheap git state for a Home project card: one `git status` pass.
+/// Cheap git state for a project card: one `git status` pass.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GitBrief {
     pub is_repo: bool,

@@ -1,4 +1,4 @@
-// App-wide notification store surfaced by a single bottom-right notification surface.
+// App-wide notification store shared by the center and toast stack.
 //
 // Notifications stay in `notifications` until explicitly dismissed.
 // `active` controls whether a notification is currently visible in the collapsed view.
@@ -10,13 +10,13 @@ export type NotificationAction = {
   run: () => void | Promise<void>
 }
 
-export interface NotificationOptions {
+interface NotificationOptions {
   description?: string
   loading?: boolean
   actions?: NotificationAction[]
 }
 
-export interface NotificationUpdate {
+interface NotificationUpdate {
   tone?: NotificationTone
   title?: string
   description?: string
@@ -128,10 +128,6 @@ export function isNotificationCenterOpen(): boolean {
 
 export function setNotificationCenterOpen(open: boolean): void {
   notificationCenterOpen = open
-}
-
-export function toggleNotificationCenter(): void {
-  notificationCenterOpen = !notificationCenterOpen
 }
 
 export function dismissNotification(id: string): void {

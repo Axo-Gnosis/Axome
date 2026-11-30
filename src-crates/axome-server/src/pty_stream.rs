@@ -1,17 +1,20 @@
-use crate::{
-    dispatch::ServerContext,
-    stream::{Frame, StreamReader, StreamWriter},
-};
+use crate::stream::{Frame, StreamReader, StreamWriter};
 use axome_core::{
     events::EventSink,
     services::{completed_runs::CompletedRun, pty::PtyReplay},
-    Host,
+    Host, PtyStreamAttachment,
 };
-use axome_protocol::rpc::{PtyCursor, PtyDown, PtyUp, WireError};
+use axome_protocol::{
+    pty::PtyKind,
+    rpc::{PtyCursor, PtyDown, PtyUp, WireError},
+};
 use parking_lot::Mutex;
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Arc,
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
 };
 use tokio::sync::{mpsc, watch};
 
@@ -20,123 +23,145 @@ const STREAM_QUEUE_CAPACITY: usize = 4096;
 /// a stalled reader must not let the queue grow past a bounded window.
 const STREAM_QUEUE_BYTES: usize = 16 * 1024 * 1024;
 
-struct StreamOwner {
-    generation: u64,
+struct StreamEntry {
     attachment: Option<u64>,
-    stop: Option<watch::Sender<bool>>,
+    stop: watch::Sender<bool>,
+}
+
+struct FanoutState {
     // Invalidated before a run id can be reused, preventing attachment-id ABA.
     active: bool,
+    next_stream_id: u64,
+    streams: HashMap<u64, StreamEntry>,
 }
 
 pub(crate) struct RunFanout {
-    owner: Mutex<StreamOwner>,
+    state: Mutex<FanoutState>,
 }
 
 impl RunFanout {
     pub(crate) fn new() -> Self {
         Self {
-            owner: Mutex::new(StreamOwner {
-                generation: 0,
-                attachment: None,
-                stop: None,
+            state: Mutex::new(FanoutState {
                 active: true,
+                next_stream_id: 0,
+                streams: HashMap::new(),
             }),
         }
     }
 
-    fn begin(&self) -> Option<(u64, watch::Receiver<bool>)> {
-        let mut owner = self.owner.lock();
-        if !owner.active {
+    pub(crate) fn begin(&self) -> Option<(u64, watch::Receiver<bool>)> {
+        let mut state = self.state.lock();
+        if !state.active {
             return None;
         }
-        if let Some(stop) = owner.stop.take() {
-            let _ = stop.send(true);
-        }
-        owner.generation = owner
-            .generation
+        state.next_stream_id = state
+            .next_stream_id
             .checked_add(1)
-            .expect("PTY stream generation overflow");
-        owner.attachment = None;
-        let generation = owner.generation;
+            .expect("PTY stream id overflow");
+        let stream_id = state.next_stream_id;
         let (stop, receiver) = watch::channel(false);
-        owner.stop = Some(stop);
-        Some((generation, receiver))
+        state.streams.insert(
+            stream_id,
+            StreamEntry {
+                attachment: None,
+                stop,
+            },
+        );
+        Some((stream_id, receiver))
     }
 
     fn attach(
         &self,
         host: &Host,
-        run_id: &str,
-        generation: u64,
+        expected: &ExpectedRun,
+        stream_id: u64,
         sink: EventSink<PtyReplay>,
         cursor: PtyCursor,
     ) -> AttachOutcome {
-        let mut owner = self.owner.lock();
-        if !owner.active || owner.generation != generation {
-            return AttachOutcome::Replaced;
+        let mut state = self.state.lock();
+        if !state.active {
+            return AttachOutcome::Closed;
         }
-        owner.attachment = None;
-        if host.pty.run_state(run_id).is_none() {
-            return AttachOutcome::Gone;
+        let Some(entry) = state.streams.get_mut(&stream_id) else {
+            return AttachOutcome::Closed;
+        };
+        if let Some(previous) = entry.attachment.take() {
+            let _ = host.pty.detach_attachment(&expected.run_id, previous);
         }
-        match host.pty.attach_from(run_id, sink, cursor) {
-            Ok(attachment) => {
-                owner.attachment = Some(attachment);
+        match host.pty_attach_stream(
+            &expected.run_id,
+            &expected.folder_path,
+            expected.kind.clone(),
+            sink,
+            cursor,
+        ) {
+            Ok(PtyStreamAttachment::Live(token)) => {
+                entry.attachment = Some(token);
                 AttachOutcome::Attached
             }
-            Err(error) if host.pty.run_state(run_id).is_some() => {
-                AttachOutcome::Backpressured(error)
-            }
-            Err(_) => AttachOutcome::Gone,
+            Ok(PtyStreamAttachment::Archived(run)) => AttachOutcome::Archived(run),
+            Err(axome_core::errors::ApiError::Pty(error)) => AttachOutcome::Backpressured(error),
+            Err(error) => AttachOutcome::Rejected(error.into()),
         }
     }
 
-    /// Fences this stream's queued input without closing the run: a blocking
-    /// write already holding the owner lock completes first, a later `begin`
-    /// still attaches, and a stale finish cannot fence a newer attachment.
-    fn finish(&self, host: &Host, run_id: &str, generation: u64) {
-        let mut owner = self.owner.lock();
-        if !owner.active || owner.generation != generation {
+    /// Fences this stream's queued input without closing the run or affecting
+    /// other attached streams: a blocking write already holding the fanout lock
+    /// completes first, and a stale finish cannot fence another stream.
+    fn finish(&self, host: &Host, run_id: &str, stream_id: u64) {
+        let mut state = self.state.lock();
+        let Some(entry) = state.streams.remove(&stream_id) else {
             return;
+        };
+        if state.active {
+            if let Some(attachment) = entry.attachment {
+                let _ = host.pty.detach_attachment(run_id, attachment);
+            }
         }
-        owner.generation = owner
-            .generation
-            .checked_add(1)
-            .expect("PTY stream generation overflow");
-        if let Some(attachment) = owner.attachment.take() {
-            let _ = host.pty.pause_attachment(run_id, attachment);
-        }
-        owner.stop = None;
     }
 
     fn input(
         &self,
         host: &Host,
         run_id: &str,
-        generation: u64,
+        stream_id: u64,
         input: Frame<PtyUp>,
     ) -> Result<(), String> {
-        let owner = self.owner.lock();
-        if !owner.active || owner.generation != generation {
-            return Ok(());
+        self.with_input(stream_id, |entry| {
+            let Some(token) = entry.attachment else {
+                return Ok(());
+            };
+            let backend = host.pty.attachment_backend(run_id, token, None)?;
+            match input {
+                Frame::Raw(bytes) => backend.write(&bytes),
+                Frame::Json(PtyUp::Resize { cols, rows }) => {
+                    axome_core::services::pty::validate_dimensions(cols, rows)?;
+                    backend.resize(cols, rows)
+                }
+            }
+        })
+    }
+
+    fn with_input(
+        &self,
+        stream_id: u64,
+        input: impl FnOnce(&StreamEntry) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let state = self.state.lock();
+        if state.active {
+            if let Some(entry) = state.streams.get(&stream_id) {
+                return input(entry);
+            }
         }
-        // Old stream input cannot reach the replacement incarnation.
-        match input {
-            Frame::Raw(bytes) => host.pty.write(run_id, &bytes),
-            Frame::Json(PtyUp::Resize { cols, rows }) => host.pty.resize(run_id, cols, rows),
-        }
+        Ok(())
     }
 
     pub(crate) fn cancel(&self) {
-        let mut owner = self.owner.lock();
-        owner.active = false;
-        owner.generation = owner
-            .generation
-            .checked_add(1)
-            .expect("PTY stream generation overflow");
-        owner.attachment = None;
-        if let Some(stop) = owner.stop.take() {
-            let _ = stop.send(true);
+        let mut state = self.state.lock();
+        state.active = false;
+        for (_, entry) in state.streams.drain() {
+            let _ = entry.stop.send(true);
         }
     }
 }
@@ -144,100 +169,36 @@ impl RunFanout {
 enum AttachOutcome {
     Attached,
     Backpressured(String),
-    Gone,
-    Replaced,
+    Archived(CompletedRun),
+    Rejected(WireError),
+    Closed,
+}
+
+#[derive(Clone)]
+struct ExpectedRun {
+    run_id: String,
+    folder_path: String,
+    kind: PtyKind,
 }
 
 pub(crate) async fn run(
     host: Arc<Host>,
-    context: Arc<ServerContext>,
+    fanout: Option<Arc<RunFanout>>,
     run_id: String,
+    folder_path: String,
+    terminal: PtyKind,
     cursor: PtyCursor,
     mut send: StreamWriter,
     mut recv: StreamReader,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let fanout = context.run_fanout(&run_id);
-    let live = if let Some(fanout) = fanout {
-        let admission = Arc::clone(&host.admission).read_owned().await;
-        let host = Arc::clone(&host);
-        let id = run_id.clone();
-        match tokio::task::spawn_blocking(move || {
-            let _admission = admission;
-            host.pty.cursor(&id)
-        })
-        .await
-        {
-            Ok(end) => end.map(|end| (fanout, end)),
-            Err(error) => {
-                write_stream_error(
-                    &mut send,
-                    WireError::Internal {
-                        message: format!("PTY cursor task failed: {error}"),
-                    },
-                )
-                .await;
-                return;
-            }
-        }
-    } else {
-        None
+    // An archived run may have no in-memory fanout after daemon restart.
+    let fanout = fanout.unwrap_or_else(|| Arc::new(RunFanout::new()));
+    let expected = ExpectedRun {
+        run_id: run_id.clone(),
+        folder_path,
+        kind: terminal,
     };
-    let Some((fanout, end)) = live else {
-        // The process is gone from memory; its transcript may still be on disk.
-        let admission = Arc::clone(&host.admission).read_owned().await;
-        let archived_host = Arc::clone(&host);
-        let archived_id = run_id.clone();
-        let archived = match tokio::task::spawn_blocking(move || {
-            let _admission = admission;
-            archived_host.completed_run(&archived_id)
-        })
-        .await
-        {
-            Ok(archived) => archived,
-            Err(error) => {
-                write_stream_error(
-                    &mut send,
-                    WireError::Internal {
-                        message: format!("PTY archive task failed: {error}"),
-                    },
-                )
-                .await;
-                return;
-            }
-        };
-        match archived {
-            Ok(Some(completed)) => {
-                if let Err(error) = replay_completed(&mut send, completed, cursor).await {
-                    tracing::debug!(%error, run_id, "stored PTY replay failed");
-                }
-            }
-            Ok(None) => {
-                write_stream_error(
-                    &mut send,
-                    WireError::NotFound {
-                        message: format!("PTY run not found: {run_id}"),
-                    },
-                )
-                .await;
-            }
-            Err(error) => {
-                write_stream_error(&mut send, error.into()).await;
-            }
-        }
-        return;
-    };
-    if cursor.output_offset > end.output_offset || cursor.event_sequence > end.event_sequence {
-        write_stream_error(
-            &mut send,
-            WireError::InvalidArgument {
-                message: format!("PTY cursor is ahead of run {run_id}"),
-            },
-        )
-        .await;
-        return;
-    }
-
     let opening = Arc::clone(&fanout);
     let opened = match tokio::task::spawn_blocking(move || opening.begin()).await {
         Ok(opened) => opened,
@@ -245,18 +206,18 @@ pub(crate) async fn run(
             write_stream_error(
                 &mut send,
                 WireError::Internal {
-                    message: format!("PTY lease task failed: {error}"),
+                    message: format!("PTY stream open task failed: {error}"),
                 },
             )
             .await;
             return;
         }
     };
-    let Some((generation, replaced)) = opened else {
+    let Some((stream_id, cancelled)) = opened else {
         write_stream_error(
             &mut send,
             WireError::NotFound {
-                message: format!("PTY run not found: {run_id}"),
+                message: format!("PTY stream closed for run: {run_id}"),
             },
         )
         .await;
@@ -265,16 +226,15 @@ pub(crate) async fn run(
     let (local_stop, local_stopped) = watch::channel(false);
     let writer_host = Arc::clone(&host);
     let writer_fanout = Arc::clone(&fanout);
-    let writer_run_id = run_id.clone();
     let mut writer = tokio::spawn(async move {
         write_loop(
             writer_host,
             writer_fanout,
-            writer_run_id,
-            generation,
+            expected,
+            stream_id,
             cursor,
             send,
-            replaced,
+            cancelled,
             local_stopped,
         )
         .await
@@ -288,7 +248,7 @@ pub(crate) async fn run(
                 Err(error) => tracing::warn!(%error, run_id, "PTY writer task failed"),
             }
         }
-        result = read_input(Arc::clone(&host), Arc::clone(&fanout), run_id.clone(), generation, &mut recv) => {
+        result = read_input(Arc::clone(&host), Arc::clone(&fanout), run_id.clone(), stream_id, &mut recv) => {
             if let Err(error) = result {
                 tracing::debug!(%error, run_id, "PTY reader stopped");
             }
@@ -305,26 +265,27 @@ pub(crate) async fn run(
 
     if let Err(error) = tokio::task::spawn_blocking(move || {
         let _admission = admission;
-        fanout.finish(&host, &run_id, generation)
+        fanout.finish(&host, &run_id, stream_id)
     })
     .await
     {
-        tracing::warn!(%error, "PTY lease detachment task failed");
+        tracing::warn!(%error, "PTY stream close task failed");
     }
 }
 
 async fn write_loop(
     host: Arc<Host>,
     fanout: Arc<RunFanout>,
-    run_id: String,
-    generation: u64,
+    expected: ExpectedRun,
+    stream_id: u64,
     mut cursor: PtyCursor,
     mut send: StreamWriter,
-    mut replaced: watch::Receiver<bool>,
+    mut cancelled: watch::Receiver<bool>,
     mut stopped: watch::Receiver<bool>,
 ) -> Result<(), String> {
+    let run_id = &expected.run_id;
     'reattach: loop {
-        if *replaced.borrow() || *stopped.borrow() {
+        if *cancelled.borrow() || *stopped.borrow() {
             break;
         }
         let (sender, mut receiver) = mpsc::channel(STREAM_QUEUE_CAPACITY);
@@ -344,10 +305,10 @@ async fn write_loop(
         let admission = Arc::clone(&host.admission).read_owned().await;
         let attaching = Arc::clone(&fanout);
         let attach_host = Arc::clone(&host);
-        let attach_id = run_id.clone();
+        let expected = expected.clone();
         let outcome = tokio::task::spawn_blocking(move || {
             let _admission = admission;
-            attaching.attach(&attach_host, &attach_id, generation, sink, cursor)
+            attaching.attach(&attach_host, &expected, stream_id, sink, cursor)
         })
         .await
         .map_err(|error| format!("PTY replay task failed: {error}"))?;
@@ -355,8 +316,8 @@ async fn write_loop(
 
         loop {
             let frame = tokio::select! {
-                changed = replaced.changed() => {
-                    if changed.is_err() || *replaced.borrow() {
+                changed = cancelled.changed() => {
+                    if changed.is_err() || *cancelled.borrow() {
                         break 'reattach;
                     }
                     continue;
@@ -377,20 +338,17 @@ async fn write_loop(
         }
 
         match outcome {
-            AttachOutcome::Attached => {
-                let admission = Arc::clone(&host.admission).read_owned().await;
-                let state_host = Arc::clone(&host);
-                let state_id = run_id.clone();
-                let gone = tokio::task::spawn_blocking(move || {
-                    let _admission = admission;
-                    state_host.pty.run_state(&state_id).is_none()
-                })
-                .await
-                .map_err(|error| format!("PTY state task failed: {error}"))?;
-                if gone {
-                    break;
+            AttachOutcome::Attached => continue 'reattach,
+            AttachOutcome::Archived(run) => {
+                tokio::select! {
+                    biased;
+                    _ = cancelled.changed() => break,
+                    result = replay_completed(&mut send, run, cursor) => return result,
                 }
-                continue 'reattach;
+            }
+            AttachOutcome::Rejected(error) => {
+                write_stream_error(&mut send, error).await;
+                return Ok(());
             }
             AttachOutcome::Backpressured(_error) if wrote => {
                 tracing::debug!(
@@ -400,7 +358,7 @@ async fn write_loop(
                 continue 'reattach;
             }
             AttachOutcome::Backpressured(error) => return Err(error),
-            AttachOutcome::Gone | AttachOutcome::Replaced => break,
+            AttachOutcome::Closed => break,
         }
     }
     send.finish()
@@ -500,7 +458,7 @@ async fn read_input(
     host: Arc<Host>,
     fanout: Arc<RunFanout>,
     run_id: String,
-    generation: u64,
+    stream_id: u64,
     recv: &mut StreamReader,
 ) -> Result<(), String> {
     let run_id: Arc<str> = Arc::from(run_id);
@@ -513,7 +471,7 @@ async fn read_input(
         // PTY I/O may block. Do not pin QUIC workers to this run's backend.
         let result = tokio::task::spawn_blocking(move || {
             let _admission = admission;
-            fanout.input(&host, &id, generation, input)
+            fanout.input(&host, &id, stream_id, input)
         })
         .await
         .map_err(|error| format!("PTY input task failed: {error}"))?;
@@ -535,7 +493,6 @@ async fn write_stream_error(send: &mut StreamWriter, error: WireError) {
 mod tests {
     use super::*;
     use axome_core::services::pty::RunBackend;
-    use axum::body::Bytes;
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -558,13 +515,10 @@ mod tests {
         fn kill(&self) -> Result<(), String> {
             Ok(())
         }
-        fn detaches_on_shutdown(&self) -> bool {
-            false
-        }
     }
 
-    fn raw(bytes: &'static [u8]) -> Frame<PtyUp> {
-        Frame::Raw(Bytes::from_static(bytes))
+    fn input(fanout: &RunFanout, host: &Host, stream: u64, bytes: &[u8]) -> Result<(), String> {
+        fanout.with_input(stream, |_| host.pty.write("run", bytes))
     }
 
     #[test]
@@ -592,8 +546,6 @@ mod tests {
                     entered: entered_tx,
                     release: Mutex::new(release_rx),
                 }),
-                None,
-                Some("workbench".into()),
             )
             .unwrap();
         let fanout = Arc::new(RunFanout::new());
@@ -601,7 +553,7 @@ mod tests {
 
         let writing = {
             let (host, fanout) = (Arc::clone(&host), Arc::clone(&fanout));
-            std::thread::spawn(move || fanout.input(&host, "run", old, raw(b"accepted")))
+            std::thread::spawn(move || input(&fanout, &host, old, b"accepted"))
         };
         entered.recv_timeout(Duration::from_secs(5)).unwrap();
         let (finished_tx, finished) = mpsc::channel();
@@ -620,8 +572,8 @@ mod tests {
         writing.join().unwrap().unwrap();
         finishing.join().unwrap();
 
-        // A queued old-generation input observes the fence and never reaches the backend.
-        fanout.input(&host, "run", old, raw(b"queued")).unwrap();
+        // Queued input for the closed stream never reaches the backend.
+        input(&fanout, &host, old, b"queued").unwrap();
         assert!(
             entered.try_recv().is_err(),
             "fenced input reached the backend"
@@ -633,7 +585,7 @@ mod tests {
         fanout.finish(&host, "run", old);
         let writing = {
             let (host, fanout) = (Arc::clone(&host), Arc::clone(&fanout));
-            std::thread::spawn(move || fanout.input(&host, "run", current, raw(b"current")))
+            std::thread::spawn(move || input(&fanout, &host, current, b"current"))
         };
         entered.recv_timeout(Duration::from_secs(5)).unwrap();
         release.send(()).unwrap();

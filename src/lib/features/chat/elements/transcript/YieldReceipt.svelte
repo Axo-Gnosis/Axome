@@ -5,7 +5,7 @@
   import { openOwnedPath } from '$lib/features/workbench/links/openLink'
   import type { ChatReview } from '$lib/types/backend'
   import { cn } from '$lib/utils/cn'
-  import { record } from '../tool/payload'
+  import { record } from '$lib/utils/record'
 
   let {
     call,

@@ -1,5 +1,5 @@
 import { resolveProjectFile } from '$lib/utils/paths'
-import type { AttachMode, FilePasteMapping } from '$lib/types/backend'
+import type { FilePasteMapping } from '$lib/types/backend'
 import type { HostTransport } from './transport'
 import {
   decodeControlMessage,
@@ -13,20 +13,11 @@ import {
 import type { FileBytes, FileReadRequest } from './transport.web.files'
 import { createWebStreams } from './transport.web.streams'
 
-export type WebConnectionState = 'connecting' | 'connected' | 'reconnecting' | 'busy' | 'revoked' | 'closed' | 'error'
-
-/** Handshake `error` frame: normalized message plus the raw wire kind (`invalid_argument`, ...). */
-export interface WebHandshakeError extends Error {
-  kind: string
-}
+export type WebConnectionState = 'connecting' | 'connected' | 'reconnecting'
 
 export interface WebHostTransportOptions {
   origin: string | URL
-  workbenchId: string
-  /** Sent on the first connection attempt only; never replayed by reconnect backoff. */
-  takeover?: boolean
-  /** Terminal states fire once, after every call/stream/waiter has been rejected; `error` carries its cause. */
-  onConnectionState(state: WebConnectionState, error?: WebHandshakeError): void
+  onConnectionState(state: WebConnectionState): void
   onReconnected(): void
   onLspDisconnected(serverDefinitionId: string): void
 }
@@ -40,8 +31,6 @@ export interface WebHostTransport extends HostTransport {
 
 type Pending = {
   method: string
-  /** Own `workbench_close`: this page's `closed` frame is its accepted outcome. */
-  selfClose: boolean
   resolve(value: unknown): void
   reject(reason: unknown): void
 }
@@ -60,18 +49,17 @@ const eventNames: Record<string, string> = {
   files_changed: 'files-changed',
   git_changed: 'git-changed',
   settings_changed: 'settings-changed',
-  recent_folders_changed: 'recent-folders-changed',
   tasks_changed: 'tasks-changed',
   nix_changed: 'nix-changed',
   sessions_changed: 'sessions-changed',
   notes_changed: 'notes-changed',
-  workbenches_changed: 'workbenches-changed',
+  projects_changed: 'projects-changed',
+  active_work_changed: 'active-work-changed',
   models_changed: 'models-changed',
   usage_changed: 'usage-changed',
   extensions_changed: 'extensions-changed',
   extension_stopped: 'extension-stopped',
-  memory_capture_changed: 'memory-capture-changed',
-  chat_summaries_changed: 'chat-summaries-changed'
+  memory_capture_changed: 'memory-capture-changed'
 }
 
 export function createWebHostTransport(options: WebHostTransportOptions): WebHostTransport {
@@ -81,7 +69,6 @@ export function createWebHostTransport(options: WebHostTransportOptions): WebHos
   const listeners = new Map<string, Set<(payload: unknown) => void>>()
   const folders = new Map<string, FolderIntent>()
   const pending = new Map<number, Pending>()
-  const waiting = new Set<{ resolve(): void; reject(reason: unknown): void }>()
   let nextId = 1
   let generation = 0
   let socket: WebSocket | null = null
@@ -92,15 +79,6 @@ export function createWebHostTransport(options: WebHostTransportOptions): WebHos
   let retries = 0
   let disposed = false
   let everReady = false
-  // Memory only: a duplicated tab or reload must not inherit automatic-controller authority.
-  let controllerToken: string | null = null
-  let takeover = options.takeover ?? false
-  const lostErrors = new WeakSet<Error>()
-  function lostError(message: string): Error {
-    const error = new Error(message)
-    lostErrors.add(error)
-    return error
-  }
   const { promise: ready, resolve: readyResolve, reject: readyReject } = Promise.withResolvers<void>()
 
   function emitLocal(event: string, payload: unknown): void {
@@ -122,7 +100,7 @@ export function createWebHostTransport(options: WebHostTransportOptions): WebHos
       connection.socket.readyState !== WebSocket.OPEN ||
       (expectedGeneration !== undefined && connection.generation !== expectedGeneration)
     ) {
-      return Promise.reject(lostError(DISCONNECTED))
+      return Promise.reject(new Error(DISCONNECTED))
     }
     if (!Number.isSafeInteger(nextId)) return Promise.reject(new Error('RPC request ID exhausted'))
     if (pending.size >= MAX_PENDING) return Promise.reject(new Error('Too many pending host requests'))
@@ -140,7 +118,6 @@ export function createWebHostTransport(options: WebHostTransportOptions): WebHos
     return new Promise<T>((resolve, reject) => {
       pending.set(id, {
         method,
-        selfClose: method === 'workbench_close' && 'id' in params && params.id === options.workbenchId,
         resolve: (value) => resolve(value as T),
         reject
       })
@@ -174,27 +151,6 @@ export function createWebHostTransport(options: WebHostTransportOptions): WebHos
     },
     emitLocal
   })
-
-  function waitForReady(): Promise<void> {
-    if (disposed) return Promise.reject(lostError(DISCONNECTED))
-    if (active?.socket.readyState === WebSocket.OPEN) return Promise.resolve()
-    return new Promise<void>((resolve, reject) => {
-      waiting.add({ resolve, reject })
-    })
-  }
-
-  async function snapshotGet<T>(params: object): Promise<T> {
-    while (!disposed) {
-      await waitForReady()
-      const current = active?.generation
-      try {
-        return await rawRpc<T>('app_state_get', params, current)
-      } catch (error) {
-        if (disposed || !(error instanceof Error && lostErrors.has(error))) throw error
-      }
-    }
-    throw new Error(DISCONNECTED)
-  }
 
   function folder(path: string): FolderIntent {
     let intent = folders.get(path)
@@ -346,8 +302,7 @@ export function createWebHostTransport(options: WebHostTransportOptions): WebHos
     active = null
     if (wasActive) streams.controlLost(token)
     socket = null
-    for (const operation of pending.values()) operation.reject(lostError(OUTCOME_UNKNOWN))
-    pending.clear()
+    rejectPending()
     current.close()
     if (!disposed) options.onConnectionState('reconnecting')
     retry()
@@ -361,13 +316,7 @@ export function createWebHostTransport(options: WebHostTransportOptions): WebHos
   function connect(): void {
     if (disposed || socket) return
     const token = ++generation
-    const mode: AttachMode = takeover
-      ? { kind: 'takeover' }
-      : controllerToken
-        ? { kind: 'resume', controller_token: controllerToken }
-        : { kind: 'open' }
-    const hello = JSON.stringify({ hello: { workbench_id: options.workbenchId, mode } })
-    takeover = false
+    const hello = JSON.stringify({ hello: {} })
     let ws: WebSocket
     try {
       ws = new WebSocket(controlUrl)
@@ -395,23 +344,8 @@ export function createWebHostTransport(options: WebHostTransportOptions): WebHos
       }
       try {
         const frame = decodeControlMessage(message.data)
-        if ('revoked' in frame) return terminate('revoked', new Error('Another page controls this workbench'))
-        if ('closed' in frame) return terminate('closed', new Error('Workbench closed'))
-        if ('busy' in frame || 'error' in frame) {
-          if (active) throw new Error('Handshake result after ready')
-          if ('busy' in frame) return terminate('busy', new Error('This workbench is controlled by another page'))
-          const normalized = normalizeWireError(frame.error)
-          const error = (
-            normalized instanceof Error ? normalized : new Error(`Remote error: ${frame.error.kind}`)
-          ) as WebHandshakeError
-          error.kind = frame.error.kind
-          return terminate('error', error)
-        }
         if ('ready' in frame) {
           if (active) throw new Error('Duplicate control ready message')
-          // A mismatched lease is refused as revoked, so a new token here means the
-          // workbench was pruned or closed while offline and recreated: adopt it.
-          controllerToken = frame.ready.controller_token
           const wasReady = everReady
           active = { socket: ws, generation: token, connectionId: frame.ready.connection_id }
           expectHeartbeat(ws, token)
@@ -422,8 +356,6 @@ export function createWebHostTransport(options: WebHostTransportOptions): WebHos
             everReady = true
             readyResolve()
           }
-          for (const waiter of waiting) waiter.resolve()
-          waiting.clear()
           streams.controlReady(token)
           void restoreDeclarations(token, wasReady)
           return
@@ -436,20 +368,47 @@ export function createWebHostTransport(options: WebHostTransportOptions): WebHos
           return
         }
         if ('event' in frame) {
-          const name = eventNames[frame.event.kind]
-          if (!name) throw new Error(`Unknown host event: ${frame.event.kind}`)
-          const payload =
-            frame.event.kind === 'workbenches_changed' ||
-            frame.event.kind === 'models_changed' ||
-            frame.event.kind === 'extensions_changed'
-              ? { server: null }
-              : frame.event.kind === 'extension_stopped' || frame.event.kind === 'memory_capture_changed'
-                ? { ...(frame.event.payload as object), server: null }
-                : frame.event.kind === 'nix_changed' ||
-                    frame.event.kind === 'sessions_changed' ||
-                    frame.event.kind === 'notes_changed'
-                  ? { folderPath: frame.event.payload }
-                  : frame.event.payload
+          const { kind } = frame.event
+          const name = eventNames[kind]
+          if (!name) throw new Error(`Unknown host event: ${kind}`)
+          let { payload } = frame.event
+          switch (kind) {
+            case 'projects_changed': {
+              if (payload === null || typeof payload !== 'object' || !('projects' in payload)) return
+              const { projects } = payload
+              if (
+                !Array.isArray(projects) ||
+                !projects.every(
+                  (project: unknown) =>
+                    project !== null &&
+                    typeof project === 'object' &&
+                    'path' in project &&
+                    typeof project.path === 'string' &&
+                    'addedAt' in project &&
+                    Number.isInteger(project.addedAt) &&
+                    'lastOpenedAt' in project &&
+                    Number.isInteger(project.lastOpenedAt)
+                )
+              ) {
+                return
+              }
+              payload = projects
+              break
+            }
+            case 'models_changed':
+            case 'extensions_changed':
+              payload = { server: null }
+              break
+            case 'extension_stopped':
+            case 'memory_capture_changed':
+              payload = { ...(payload as object), server: null }
+              break
+            case 'nix_changed':
+            case 'sessions_changed':
+            case 'notes_changed':
+              payload = { folderPath: payload }
+              break
+          }
           emitLocal(name, payload)
           return
         }
@@ -478,13 +437,14 @@ export function createWebHostTransport(options: WebHostTransportOptions): WebHos
     ws.onclose = () => lose(ws, token)
   }
 
-  /**
-   * The single inert end state for dispose and terminal frames: nothing can
-   * reconnect, recover, or reach the server afterwards. Only a `closed` frame
-   * accepts this page's own Close, whose reply retirement may discard.
-   */
-  function shutdown(callReason: Error, reason: Error, closed = false): boolean {
-    if (disposed) return false
+  function rejectPending(): void {
+    const reason = new Error(OUTCOME_UNKNOWN)
+    for (const operation of pending.values()) operation.reject(reason)
+    pending.clear()
+  }
+
+  function dispose(): void {
+    if (disposed) return
     disposed = true
     clearTimeout(timer)
     clearTimeout(livenessTimer)
@@ -495,22 +455,10 @@ export function createWebHostTransport(options: WebHostTransportOptions): WebHos
     active = null
     streams.dispose()
     old?.close()
-    for (const operation of pending.values()) {
-      if (closed && operation.selfClose) operation.resolve(undefined)
-      else operation.reject(callReason)
-    }
-    pending.clear()
-    for (const waiter of waiting) waiter.reject(reason)
-    waiting.clear()
-    if (!everReady) readyReject(reason)
+    rejectPending()
+    if (!everReady) readyReject(new Error(DISCONNECTED))
     folders.clear()
     listeners.clear()
-    return true
-  }
-
-  function terminate(state: 'busy' | 'revoked' | 'closed' | 'error', reason: Error): void {
-    if (shutdown(reason, reason, state === 'closed'))
-      options.onConnectionState(state, state === 'error' ? (reason as WebHandshakeError) : undefined)
   }
 
   function subscribe<T>(event: string, handler: (payload: T) => void): Promise<() => void> {
@@ -532,7 +480,6 @@ export function createWebHostTransport(options: WebHostTransportOptions): WebHos
   }
 
   async function call<T>(method: string, params: object): Promise<T> {
-    if (method === 'app_state_get') return snapshotGet<T>(params)
     const streamCall = streams.call<T>(method, params)
     if (streamCall !== undefined) return streamCall
     if (method === 'folder_claim' || method === 'folder_release' || method === 'files_watch_dirs') {
@@ -588,8 +535,6 @@ export function createWebHostTransport(options: WebHostTransportOptions): WebHos
     subscribe,
     openStream: streams.openStream,
     readFileBytes: streams.readFileBytes,
-    dispose() {
-      shutdown(lostError(OUTCOME_UNKNOWN), new Error(DISCONNECTED))
-    }
+    dispose
   }
 }

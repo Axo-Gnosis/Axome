@@ -1,22 +1,14 @@
 use crate::{
     errors::ApiError,
     services::{
-        env::EnvironmentService,
-        harnesses,
-        integrations::IntegrationService,
-        settings::SettingsService,
-        settings_resolution::{
-            harness_config_record, load_settings_layer, parse_error_diagnostic,
-            resolve_effective_settings_for_folder_path, SettingsLayerLoad,
-        },
+        settings::SettingsService, settings_resolution::resolve_effective_settings_for_folder_path,
     },
     Host,
 };
 use axome_protocol::settings::{
-    EffectiveSettingsPayload, FormattingSettings, HarnessConfigRecord, HarnessSettingsEntry,
-    MemorySettings, NixSettings, PatchSettingsSectionInput, PredictSettings, SettingsFileResult,
-    SettingsLayerKind, SettingsLayerPayload, SettingsPayload, ShellConfigRecord,
-    TypographySettings, WindowSettings,
+    EffectiveSettingsPayload, FormattingSettings, MemorySettings, NixSettings, PredictSettings,
+    SettingsFileResult, SettingsLayerKind, SettingsPayload, ShellConfigRecord, TypographySettings,
+    WindowSettings,
 };
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -25,18 +17,6 @@ impl Host {
     pub fn settings_get(&self) -> Result<SettingsPayload, ApiError> {
         self.watch_settings_paths(None);
         let resolved = resolve_effective_settings_for_folder_path(&self.dirs, None);
-        let harnesses = harnesses::detect_all(
-            &IntegrationService::current(),
-            &resolved.settings,
-            &EnvironmentService::current().base,
-        )
-        .into_iter()
-        .map(|harness| {
-            let config = harness_config_record(&resolved.settings, &harness.id);
-            HarnessSettingsEntry { harness, config }
-        })
-        .collect();
-        let lsp = resolved.settings.lsp;
 
         Ok(SettingsPayload {
             axo: resolved.settings.axo,
@@ -46,8 +26,7 @@ impl Host {
             typography: resolved.settings.typography,
             nix: resolved.settings.nix,
             formatting: resolved.settings.formatting,
-            lsp,
-            harnesses,
+            lsp: resolved.settings.lsp,
             shell: resolved.settings.shell,
         })
     }
@@ -70,32 +49,17 @@ impl Host {
         })
     }
 
-    pub fn settings_get_global_layer(&self) -> Result<SettingsLayerPayload, ApiError> {
-        self.watch_settings_paths(None);
-        Ok(layer_payload(load_settings_layer(
-            SettingsLayerKind::Global,
-            self.dirs.settings_path(),
-        )))
-    }
-
-    pub fn settings_patch_global_section(
-        &self,
-        input: PatchSettingsSectionInput,
-    ) -> Result<SettingsLayerPayload, ApiError> {
-        self.settings_update_global_section(&input.section, |_| Ok(input.value))
-    }
-
     /// Atomically update a section against its latest committed value.
     pub fn settings_update_global_section(
         &self,
         section: &str,
         update: impl FnOnce(Value) -> Result<Value, ApiError>,
-    ) -> Result<SettingsLayerPayload, ApiError> {
+    ) -> Result<(), ApiError> {
         let path = self.dirs.settings_path();
-        let payload = SettingsService::update_section(&path, section, update)?;
+        SettingsService::update_section(&path, section, update)?;
         self.settings_watchers
             .notify(SettingsLayerKind::Global, None);
-        Ok(payload)
+        Ok(())
     }
 
     pub fn settings_create_global_file(&self) -> Result<SettingsFileResult, ApiError> {
@@ -189,25 +153,6 @@ impl Host {
         Ok(formatting)
     }
 
-    pub fn settings_set_harness_config(
-        &self,
-        config: HarnessConfigRecord,
-    ) -> Result<HarnessConfigRecord, ApiError> {
-        self.settings_update_global_section("harnesses", |harnesses| {
-            let mut root = json!({ "harnesses": harnesses });
-            let map = SettingsService::object_property(&mut root, "harnesses")?;
-            let entry = map.entry(config.harness_id.clone()).or_insert(json!({}));
-            if !entry.is_object() {
-                *entry = json!({});
-            }
-            entry["enabled"] = json!(config.enabled);
-            entry["binaryPathOverride"] = json!(config.binary_path_override);
-            entry["extraArgs"] = json!(config.extra_args);
-            Ok(Value::Object(std::mem::take(map)))
-        })?;
-        Ok(config)
-    }
-
     pub fn settings_paths_watched(&self, folder_path: &Path) -> bool {
         self.settings_watchers.is_watching(folder_path)
     }
@@ -222,27 +167,6 @@ impl Host {
                 tracing::warn!("settings folder watcher failed: {error}");
             }
         }
-    }
-}
-
-fn layer_payload(layer: SettingsLayerLoad) -> SettingsLayerPayload {
-    match layer {
-        SettingsLayerLoad::Loaded(layer) => SettingsLayerPayload {
-            path: layer.path.to_string_lossy().into_owned(),
-            loaded: layer.loaded,
-            value: layer.value,
-            diagnostics: Vec::new(),
-        },
-        SettingsLayerLoad::Invalid {
-            layer,
-            path,
-            message,
-        } => SettingsLayerPayload {
-            path: path.to_string_lossy().into_owned(),
-            loaded: false,
-            value: json!({}),
-            diagnostics: vec![parse_error_diagnostic(layer, &path, message)],
-        },
     }
 }
 
@@ -266,15 +190,19 @@ mod tests {
             "env": { "DEV": "1" },
             "startup": "echo ready"
         });
-        host.settings_update_global_section("shell", |_| {
-            Ok(json!({
+        let path = host.dirs.settings_path();
+        fs::create_dir_all(&host.dirs.config).unwrap();
+        fs::write(
+            &path,
+            json!({ "shell": {
                 "binaryPathOverride": "/old/shell",
                 "extraArgs": ["--old"],
                 "presets": { "dev": preset },
                 "defaultPreset": "dev",
                 "future_key": true
-            }))
-        })
+            } })
+            .to_string(),
+        )
         .unwrap();
         for binary_path_override in [Some("/new/shell".to_string()), None] {
             let config = ShellConfigRecord {
@@ -285,7 +213,8 @@ mod tests {
                 host.settings_set_shell_config(config.clone()).unwrap(),
                 config
             );
-            let shell = host.settings_get_global_layer().unwrap().value["shell"].clone();
+            let layer = SettingsService::read_jsonc_layer_or_empty(&path).unwrap();
+            let shell = &layer.value["shell"];
             assert_eq!(shell["presets"]["dev"], preset);
             assert_eq!(shell["defaultPreset"], "dev");
             assert_eq!(shell["future_key"], true);

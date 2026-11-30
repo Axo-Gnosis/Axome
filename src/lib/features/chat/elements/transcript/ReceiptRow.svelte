@@ -10,7 +10,7 @@
   import type { ToolStep } from '$lib/features/chat/turns'
   import type { ChatContent } from '$lib/types/backend'
   import { Clock01Icon, InfoIcon, Navigation03Icon, UserGroupIcon } from '@hugeicons/core-free-icons'
-  import { record } from '../tool/payload'
+  import { record } from '$lib/utils/record'
   import { killReceipt, sendReceipt, waitReceipt } from '../tool/receipt'
   import JobRef from './JobRef.svelte'
   import type { StatusTone } from '$lib/components/ui/status-dot'

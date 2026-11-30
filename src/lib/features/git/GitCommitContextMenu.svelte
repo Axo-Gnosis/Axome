@@ -3,7 +3,7 @@
   import { backend } from '$lib/api/backend'
   import * as ContextMenu from '$lib/components/ui/context-menu'
   import { cherryPickCommit, createTag, deleteTag, resetToCommit, revertCommit } from '$lib/features/git/actions.svelte'
-  import { checkoutRef } from '$lib/features/git/branches.svelte'
+  import { checkoutRef } from '$lib/features/git/actions.svelte'
   import { openGitDialog } from './dialogs/host.svelte'
   import { localNameForRemoteRef } from '$lib/features/git/gitRefs'
   import { getGitSummary } from '$lib/features/git/state.svelte'

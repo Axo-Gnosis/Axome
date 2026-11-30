@@ -3,7 +3,7 @@
   import { NetLineChange } from '$lib/components/ui/net-line-change'
   import type { ChatController } from '$lib/features/chat/controller.svelte'
   import { chatExtensionTarget, findExtension } from '$lib/features/chat/extensions'
-  import { openExtensionSettings } from '$lib/features/settings/dialog/state.svelte'
+  import { openExtensionSettings } from '$lib/features/settings/dialog/actions'
   import { formatDuration } from '$lib/features/chat/format'
   import type { ToolStep } from '$lib/features/chat/turns'
   import type { BlockView } from '$lib/features/chat/view'

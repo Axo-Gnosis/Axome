@@ -1,73 +1,32 @@
 // Typed interfaces for the Rust backend IPC responses.
 // Keep in sync with types in src-crates/axome-protocol/src/.
 
-import type { TextRevealTarget } from '$lib/features/workbench/surfaces/text/service.svelte'
+export type TerminalIdentity = { type: 'shell'; preset?: string | null } | { type: 'task'; taskId: string }
 
 export interface PtyEvent {
-  type: 'started' | 'exit' | 'error' | 'sessionIdBound' | 'synced'
+  type: 'started' | 'exit' | 'error' | 'synced'
   run_id: string
   pid?: number | null
   code?: number | null
   message?: string
-  session_id?: string
   sequence?: number
-}
-
-export interface TerminalTransferState {
-  runId: string | null
-  harnessId?: string
-  serializedBuffer: string
-  cols: number
-  rows: number
-  viewportPosition: number
-  lastSequence: number
-  status?: string
-}
-
-export interface TextModelTransferState {
-  tabId: string
-  folderPath: string | null
-  filePath: string | null
-  value: string
-  savedValue: string
-  language: string
-  viewState: unknown | null
-}
-export interface TabTransferInitiateParams {
-  sourceWindow: string
-  targetWindow: string
-  tabId: string
-  targetIndex: number
-}
-
-export interface TabTransferExportPayload {
-  transferId: string
-  tab: unknown
-  terminalState: TerminalTransferState | null
-  modelState: TextModelTransferState | null
-}
-
-export interface TabTransferAbortedPayload {
-  transferId: string
-  reason: string
-  ptyLost: boolean
-}
-
-export interface FocusTabPayload {
-  tabId: string
-  reveal: TextRevealTarget | null
 }
 
 export interface FilePathChangedPayload {
   oldPath: string
   newPath: string
   folderPath: string
+  /** Logical paths retargeted by the desktop's canonical claim table. */
+  movedClaims?: Record<string, string>
+}
+
+export interface FileDeletedPayload {
+  filePath: string
+  releasedClaims?: string[]
 }
 
 export type OpenTarget =
-  | { type: 'folder'; folder_path: string }
-  | { type: 'file'; folder_path: string; file_path: string }
-  | { type: 'workbench'; server: string; workbench_id: string }
+  { type: 'folder'; folder_path: string } | { type: 'file'; folder_path: string; file_path: string }
 
 export interface FolderInfo {
   path: string
@@ -96,73 +55,50 @@ export interface AppRuntimeInfo {
   file_descriptor_count: number | null
 }
 
-/** Server-owned durable workbench; `connected`/`running` are live observations. */
-export interface WorkbenchInfo {
-  id: string
-  created_at: string
-  last_seen_at: string
-  connected: boolean
-  client: string | null
-  yours: boolean
-  /** Tab folders from the saved layout, active tab's folder first. */
-  folders: string[]
-  running: WorkbenchRun[]
-}
-
-export type AttachMode = { kind: 'open' } | { kind: 'resume'; controller_token: string } | { kind: 'takeover' }
-
-export type WorkbenchAttached =
-  | { kind: 'ready'; attachment_id: string; controller_token: string; snapshot: string }
-  | { kind: 'busy' | 'revoked'; client: string | null; snapshot: string }
-
-/** A live process a workbench left running. */
-export type WorkbenchRun =
-  | { kind: 'session'; folder: string; harness_id: string; preset: string | null }
-  | { kind: 'shell'; folder: string; preset: string | null }
-  | { kind: 'task'; folder: string; task_id: string }
-  | { kind: 'chat'; folder: string }
-
-/** A folder opened in Axome, most recent first. */
-export interface RecentFolder {
+/** A local or host-qualified project path, with timestamps in epoch milliseconds. */
+export interface SavedProject {
   path: string
-  opened_at: string
+  addedAt: number
+  lastOpenedAt: number
 }
 
-export interface SessionStartInfo {
-  resumed: boolean
-  /** Session id the process is known to own at spawn time; null until discovery binds one. */
-  sessionId: string | null
+export interface ActiveChatItem {
+  sessionId: string
+  folderPath: string
+  title: string
+  updatedAt: number
+  summary: ChatLiveSummary
 }
 
-export type SessionSource = { kind: 'harness'; harnessId: string; presets: (string | null)[] } | { kind: 'axo' }
+export interface ActiveTerminalItem {
+  runId: string
+  folderPath: string
+  kind: TerminalIdentity
+  startedAt: number
+}
 
-export type SessionSourceKey = { kind: 'harness'; harnessId: string; preset: string | null } | { kind: 'axo' }
+export interface ActiveWorkSnapshot {
+  chats: ActiveChatItem[]
+  terminals: ActiveTerminalItem[]
+  unreachable: string[]
+}
 
 export interface IndexedSession {
-  source: SessionSource
   sessionId: string
   title: string | null
   lastMessage: { role: 'user' | 'agent'; text: string } | null
   messageCount: number | null
   updatedAt: string | null
   model: string | null
-  gitBranch: string | null
   archived?: boolean
-}
-
-export type SessionIndexStatus = 'pending' | 'ready' | 'missing' | 'error'
-
-export interface SessionIndexSource {
-  source: SessionSourceKey
-  status: SessionIndexStatus
-  refreshing: boolean
-  refreshedAt: string | null
-  message: string | null
 }
 
 export interface SessionIndexSnapshot {
   sessions: IndexedSession[]
-  sources: SessionIndexSource[]
+  refreshing: boolean
+  lastRefreshedAt: string | null
+  error: string | null
+  warning: string | null
 }
 
 export type ChatThinking = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
@@ -588,17 +524,11 @@ export interface ChatJobOutput {
 }
 
 export interface ChatLiveSummary {
-  sessionId: string
   running: boolean
   pendingQuestions: number
   pendingReviews: number
   activeCommands: number
   activeChildren: number
-}
-
-export interface ChatSummariesChangedEvent {
-  folderPath: string
-  summaries: ChatLiveSummary[]
 }
 
 export type ChatNestedCellState = 'running' | 'done' | 'error'
@@ -835,44 +765,13 @@ export interface ChatSquashedChange {
   deletions: number | null
 }
 
-/** Everything the backend needs to spawn a session tab's process under an ephemeral run id. */
-export interface SessionSpec {
-  runId: string
-  folderPath: string
-  harnessId: string
-  preset: string | null
-  sessionId: string | null
-}
-
-export type HarnessConnectionStatus = 'connected' | 'missing' | 'error'
-
-export interface HarnessStatus {
-  id: string
-  label: string
-  status: HarnessConnectionStatus
-  enabled: boolean
-  presets: string[]
-  version: string | null
-  resolved_path: string | null
-  message: string | null
-  install_hint: string
-}
-
-/** One host's harnesses and the scope's configured default preset. */
-export interface HarnessListing {
-  harnesses: HarnessStatus[]
-  default_preset: string | null
-}
-
 export type ExternalFolderOpenMode = 'newWindow' | 'focusedWindow'
 export type ExternalFileOpenMode = 'preferFolder' | 'focusedWindow' | 'newWindow'
-export type TabBeamPosition = 'top' | 'bottom'
 
 export interface WindowSettings {
   theme: string
   externalFolderOpenMode?: ExternalFolderOpenMode
   externalFileOpenMode?: ExternalFileOpenMode
-  tabBeamPosition?: TabBeamPosition
   homeFolder?: string | null
   showSubscriptionsApplet?: boolean
   subscriptionsWarnAt?: number | null
@@ -938,25 +837,6 @@ export interface FormattingLanguageSettings {
 
 export type FormattingSettings = Record<string, FormattingLanguageSettings>
 
-export interface HarnessConfig {
-  harnessId: string
-  enabled: boolean
-  binaryPathOverride: string | null
-  extraArgs: string[]
-}
-
-export interface HarnessSettings {
-  enabled: boolean
-  binaryPathOverride: string | null
-  extraArgs: string[]
-  presets: Record<string, PresetSettings>
-}
-
-export interface PresetSettings {
-  args: string[]
-  env: Record<string, string>
-}
-
 export interface ShellPresetSettings {
   command?: string | null
   args: string[]
@@ -985,11 +865,6 @@ export interface ShellListing {
   shell: string
   presets: ShellPresetEntry[]
   default_preset: string | null
-}
-
-export interface SessionsSettings {
-  /** `<harness_id>` or `<harness_id>/<preset>`; launched by New Session and listed first. */
-  defaultPreset: string | null
 }
 
 export interface RemoteSettings {
@@ -1289,9 +1164,7 @@ export interface EffectiveSettings {
   explorer: ExplorerSettings
   git: GitSettings
   formatting: FormattingSettings
-  sessions: SessionsSettings
   shell: ShellSettings
-  harnesses: Record<string, HarnessSettings>
   lsp: { servers: Record<string, EffectiveLspServerSettings> }
   remotes: Record<string, RemoteSettings>
 }
@@ -1338,11 +1211,6 @@ export interface SettingsChangedEvent {
   diagnostics: SettingsDiagnostic[]
 }
 
-export interface HarnessSettingsEntry {
-  harness: HarnessStatus
-  config: HarnessConfig
-}
-
 export interface SettingsPayload {
   axo: AxoSettings
   memory: MemorySettings
@@ -1352,7 +1220,6 @@ export interface SettingsPayload {
   nix: NixSettings
   formatting: FormattingSettings
   lsp: EffectiveSettings['lsp']
-  harnesses: HarnessSettingsEntry[]
   shell: ShellSettings
 }
 
@@ -1407,26 +1274,9 @@ export interface SettingsPage {
   server_definition_ids: string[]
 }
 
-export type ShiftEncoding = 'legacy' | 'kitty'
-
-export interface HarnessDescriptor {
-  id: string
-  label: string
-  integration_id: string
-  /** SVG markup. */
-  icon: string
-  wordmark: string | null
-  wordmark_aspect: number | null
-  wordmark_font: string | null
-  gradient: [string, string]
-  shift_encoding: ShiftEncoding
-  title_prefixes: string[]
-}
-
 export interface IntegrationRuntimeCatalog {
   languages: LanguageContribution[]
   formatter_policies: LanguageFormatterPolicy[]
-  harnesses: HarnessDescriptor[]
 }
 
 export interface IntegrationSettingsCatalog {
@@ -1773,8 +1623,6 @@ export interface DiffFileContent {
   binary: boolean
 }
 
-export type ClaimFileResult = { status: 'claimed' } | { status: 'redirect'; owner_label: string; tab_id: string }
-
 export interface FilePasteMapping {
   source: string
   destination: string
@@ -1898,18 +1746,12 @@ export interface BranchSummary {
 
 // ACTIVITY MAP //
 
-export interface DiscoveredHarnessActivity {
-  harness_id: string
+export type ActivityMapSnapshot = ProjectActivity[]
+
+export interface ProjectActivity {
+  path: string
   last_active: string
   daily_counts: [number, number, number, number, number, number, number]
-}
-
-export interface DiscoveredProject {
-  path: string
-  name: string
-  path_exists: boolean
-  last_active: string
-  harnesses: DiscoveredHarnessActivity[]
 }
 
 // NIX ENVIRONMENT //

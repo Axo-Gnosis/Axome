@@ -2,7 +2,7 @@ import type { FolderEntry } from '$lib/types/backend'
 import { backend } from '$lib/api/backend'
 import { ensureProjectFiles, getProjectFilePaths } from '$lib/features/files/projectFiles.svelte'
 import { rankPaths } from '$lib/features/command-palette/commands/files.svelte'
-import { basename, dirname, splitRemotePath } from '$lib/utils/paths'
+import { basename, dirname, remotePath, serverOf, splitRemotePath } from '$lib/utils/paths'
 import { fileReference } from './attachments'
 
 /** The `@mention` being typed at the end of the text before the caret; group 1 is what follows `@`. */
@@ -50,19 +50,17 @@ function joinHostPath(base: string, relative: string): string {
     if (segment === '..') segments.pop()
     else if (segment && segment !== '.') segments.push(segment)
   }
-  return `${remote ? `axome://${remote.server}` : ''}/${segments.join('/')}`
+  return remotePath(remote?.server, `/${segments.join('/')}`)
 }
 
 /** What the folder `typed` names on the chat's host holds; nothing when it doesn't exist. */
 async function outsideEntries(folder: string, typed: string, hidden: boolean): Promise<FolderEntry[]> {
   try {
-    const server = splitRemotePath(folder)?.server
+    const server = serverOf(folder)
     const base = typed.startsWith('~/')
       ? await backend.folders.home(server)
       : typed.startsWith('/')
-        ? server
-          ? `axome://${server}/`
-          : '/'
+        ? remotePath(server, '/')
         : folder
     return await backend.folders.listEntries(joinHostPath(base, typed.replace(/^~\//, '')), hidden)
   } catch {

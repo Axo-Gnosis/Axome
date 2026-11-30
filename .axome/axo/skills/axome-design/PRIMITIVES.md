@@ -11,7 +11,7 @@ Phases 1–6 and 7a/7c/7d **landed**:
 - Hand-rolled popover `shadow-[…]` → `shadow-popover`; kbd → `shadow-kbd-inset`.
 - `focus-visible:shadow-focus-ring` rolled out to Button, Tabs.Trigger, DropdownMenu.Item, ContextMenu.Item, TabButton, Checkbox, and the titlebar palette trigger.
 - New primitive: `Checkbox`. The single-consumer palette trigger now lives in `TitleBar.svelte`, not `ui/`. `IconButton` gained `shape: 'rounded' | 'flat'` + `tone: 'default' | 'danger'`.
-- `TabBeam` accepts only horizontal `position: 'top' | 'bottom'`; `TabButton` lost `beamVariant` (status dots carry state).
+- `TabBeam` accepts `position: 'top' | 'left'`; `TabButton` lost `beamVariant` (status dots carry state).
 - TitleBar live-reads `getCommandShortcut('toggle-command-palette')` and `getCommandShortcut('open-folder')` for palette and browser hints.
 - SettingsDialog migrated to `<Input>` + `<Checkbox>`. TitleBar/WindowControls migrated to `<IconButton shape="flat">`.
 - Legacy `.btn-sm`, `.field-input`, `.btn-ghost` removed from `src/app.css`. Unused `ui/menubar/` folder deleted.
@@ -31,7 +31,7 @@ Primitives that exist today under `src/lib/components/ui/`:
 | `blur-fade/` | `BlurFade.svelte` | CSS stage entrance: fixed 6px blur and upward Y motion; `duration=0.4`, `offset=8`, `delay=0`. Headers retain `duration=0.5`, `offset=10`; no direction/blur props. |
 | `button/` | `Button.svelte`, `IconButton.svelte` | Size variants use `text-[0.82rem]`, `text-[0.72rem]`, `text-[0.68rem]`. **Migrate.** Missing focus-ring. IconButton needs `shape` variant for flat chrome. |
 | `button-group/` | `ButtonGroup.svelte` | Horizontal-only `ButtonGroup`; forwards native attributes and preserves `role="group"`. |
-| `chrome-tabs/` | `TabStrip.svelte`, `TabButton.svelte` | `pane` variant still uses `text-[0.75rem]` → `text-sm`. `TabBeam` variant prop drops `warning/success/danger` (dots carry state). |
+| `tab-strip/` | `TabStrip.svelte`, `TabButton.svelte` | Right-pane tab list with arrow-key focus and hover-to-close tabs. |
 | `command/` | command components, palette dialog/search/footer | Named scale. `PaletteDialog` imports Bits UI directly inside `ui/`; features use the palette wrapper. |
 | `context-menu/` | content, item, separator | Shared `menu-recipe.ts` owns content, item tone/disabled states and separator classes. |
 | `dialog/` | content, description, footer, header, overlay, title | Public root and styled parts only; content forwards dismissal policies and `aria-busy`. |
@@ -45,7 +45,7 @@ Primitives that exist today under `src/lib/components/ui/`:
 | `progress/` | `ProgressRing.svelte`, `Spinner.svelte` | Ring displays a determinate fraction; spinner indicates loading. |
 | `scroll-area/` | `ScrollArea.svelte` | Vertical scrollbar only; keeps native prop forwarding. |
 | `separator/` | `Separator.svelte` | Inventory check. |
-| `TabBeam.svelte` | single file | Horizontal top/bottom sweep only; local `BeamPosition` union, accent default with optional custom project color. No semantic color variants or vertical mode. |
+| `TabBeam.svelte` | single file | Horizontal top or vertical left sweep; local `BeamPosition` union, accent default with optional custom project color. No semantic color variants. |
 | `tabs/` | `TabsList.svelte`, `TabsTrigger.svelte` | `text-[0.72rem]`. Migrate. |
 | `tooltip/` | `TooltipContent.svelte`, `InfoTooltip.svelte` | `text-[0.72rem]`, `text-[0.68rem]`, hand-rolled shadow → `shadow-popover`. |
 
@@ -72,7 +72,7 @@ No behavioral change. Just swap every `text-[…]` literal in `ui/*` for the mat
 | `badge/Badge.svelte` | `text-[0.68rem]` → `text-xs` |
 | `button/Button.svelte` | `default: text-[0.82rem] → text-base`, `sm: text-[0.72rem] → text-sm`, `xs: text-[0.68rem] → text-xs` |
 | `button/IconButton.svelte` | tooltip shortcut kbd `text-[0.68rem]` → `text-xs` |
-| `chrome-tabs/TabButton.svelte` | pane variant `text-[0.75rem]` → `text-sm` |
+| `tab-strip/TabButton.svelte` | pane variant `text-[0.75rem]` → `text-sm` |
 | `command/` (all) | `text-[0.8rem]` → `text-base` (13.1px is closer to the intended ~13px reading size than `text-md`'s 13.6px) |
 | `context-menu/ContextMenuContent.svelte` | `text-[0.8rem]` → `text-base` |
 | `dropdown-menu/DropdownMenuContent.svelte` | `text-[0.8rem]` → `text-base` |
@@ -121,7 +121,7 @@ Currently, most buttons have no visible focus state. The Input primitive does bo
 | `dropdown-menu/DropdownMenuItem.svelte` | Replace `focus:bg-surface` alone with `focus:bg-surface focus-visible:shadow-focus-ring`. |
 | `context-menu/ContextMenuItem.svelte` | Same. |
 | `menubar/menubar-trigger.svelte` | Same. |
-| `chrome-tabs/TabButton.svelte` | Already has `focus-visible:outline-*`. Swap to `focus-visible:shadow-focus-ring`. |
+| `tab-strip/TabButton.svelte` | Already has `focus-visible:outline-*`. Swap to `focus-visible:shadow-focus-ring`. |
 
 Input / Textarea stay on border-swap — that's the spec (§8.1).
 
@@ -150,8 +150,8 @@ The title bar's Commands button is an `IconButton size="md"` with `getCommandSho
 Session state lives on status dots, not beam colors. `TabBeam` retains the accent default and custom project-path color.
 
 - Semantic color variants and `TabButton.beamVariant` are removed.
-- Local `BeamPosition = 'top' | 'bottom'` selects the horizontal edge; no backend type dependency.
-- Horizontal sweep lives directly on `::after`; no orientation attribute or vertical animation remains.
+- Local `BeamPosition = 'top' | 'left'` selects the edge without a backend type dependency.
+- The top beam sweeps horizontally; the left beam sweeps vertically.
 - `class` overrides remain for loading-track height/rounding.
 
 ---

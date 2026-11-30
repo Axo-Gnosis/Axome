@@ -3,16 +3,16 @@
   import { getErrorMessage } from '$lib/utils/client-error'
   import { Button, IconButton } from '$lib/components/ui/button'
   import { Input } from '$lib/components/ui/input'
-  import SidebarDivision from '$lib/features/app-shell/sidebar/SidebarDivision.svelte'
+  import SidebarDivision from '$lib/components/layout/SidebarDivision.svelte'
   import { SidebarNote, SidebarRow } from '$lib/components/ui/sidebar-row'
   import { cn } from '$lib/utils/cn'
   import { StatusDot, type ToneStatus } from '$lib/components/ui/status-dot'
   import { InfoTooltip } from '$lib/components/ui/tooltip'
-  import SidebarPanel from '$lib/features/app-shell/sidebar/SidebarPanel.svelte'
+  import SidebarPanel from '$lib/components/layout/SidebarPanel.svelte'
   import type { ChatController } from '$lib/features/chat/controller.svelte'
   import { Select } from '$lib/components/ui/select'
-  import { DEFAULT_PERSONA_DESCRIPTION } from '$lib/features/chat/elements/persona-cards/PersonaCards.svelte'
   import {
+    DEFAULT_PERSONA_DESCRIPTION,
     cacheHitPercent,
     contextUsage,
     formatCost,
@@ -21,12 +21,12 @@
     modelName
   } from '$lib/features/chat/format'
   import { isActiveJob } from '$lib/features/chat/jobs'
-  import { pendingSetup, turnEndNotice, type Turn } from '$lib/features/chat/turns'
+  import { pendingSetup, turnEndNotice } from '$lib/features/chat/turns'
   import { notify } from '$lib/features/notifications/state.svelte'
   import { openOwnedPath } from '$lib/features/workbench/links/openLink'
   import FileIcon from '$lib/icons/FileIcon.svelte'
   import Icon, { type IconData } from '$lib/icons/Icon.svelte'
-  import type { ChatAgentInfo, ChatContextDetails, ChatContextFile, ChatState } from '$lib/types/backend'
+  import type { ChatContextDetails, ChatContextFile } from '$lib/types/backend'
   import { copyToClipboard } from '$lib/utils/clipboard'
   import type { Snippet } from 'svelte'
   import {
@@ -41,19 +41,14 @@
   } from '@hugeicons/core-free-icons'
 
   let {
-    state: chat,
     controller,
-    owner,
-    turns,
-    personas
+    owner
   }: {
-    state: ChatState | null
     controller: ChatController
     owner: { folderPath: string; sessionId: string | null }
-    turns: Turn[]
-    /** Personas the root session can switch to. */
-    personas: ChatAgentInfo[]
   } = $props()
+
+  const { state: chat, turns, personas } = $derived(controller)
 
   // The title being edited; null while it shows as text.
   let editing = $state<string | null>(null)

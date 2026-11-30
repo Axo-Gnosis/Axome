@@ -11,7 +11,7 @@
   import { confirmAsync } from '$lib/features/confirm/service.svelte'
   import { withTrashFallback } from '$lib/features/files/trash'
   import PromptDialog from '$lib/components/dialogs/PromptDialog.svelte'
-  import SidebarPanel from '$lib/features/app-shell/sidebar/SidebarPanel.svelte'
+  import SidebarPanel from '$lib/components/layout/SidebarPanel.svelte'
   import { IconButton } from '$lib/components/ui/button'
   import { backend } from '$lib/api/backend'
   import { platform } from '$lib/platform'
@@ -43,13 +43,13 @@
     toggleDir
   } from '$lib/features/files/explorer.svelte'
   import type { TabId } from '$lib/features/workbench/model'
-  import { deleteTextPath, openTextFile, renameTextPath } from '$lib/features/workbench/surfaces/text/service.svelte'
+  import { openTextFile } from '$lib/features/workbench/surfaces/text/service.svelte'
   import {
     getActivationSeq,
-    getActiveTabId,
+    getActiveRightTab,
     getActiveTextFilePath,
-    promoteTabWhenReady
-  } from '$lib/features/workbench/state.svelte'
+    promoteRightTabWhenReady
+  } from '$lib/features/workbench/rightPane.svelte'
   import { notify } from '$lib/features/notifications/state.svelte'
   import { getErrorMessage } from '$lib/utils/client-error'
   import type { DragPayload } from '$lib/features/dnd/payload'
@@ -341,11 +341,12 @@
 
   function handleFileClick(filePath: string) {
     pendingFileOpen = openTextFile(folderPath, filePath)
+    void pendingFileOpen.catch((error) => notify.error('Open file failed', getErrorMessage(error)))
   }
 
   // Active file from the global active editor tab.
   let activeFilePath = $derived(getActiveTextFilePath())
-  let activeTabId = $derived(getActiveTabId())
+  let activeTabId = $derived(getActiveRightTab()?.id ?? null)
   let reveal = $derived.by(() => {
     const request = getExplorerReveal(folderPath)
     return request && request.activation === getActivationSeq() ? request : null
@@ -369,7 +370,12 @@
     if (path) {
       void untrack(() => revealPath(folder, path)).then(() => {
         // A slow directory read must not reveal the old tab in a new folder.
-        if (!cancelled && folderPath === folder && getActiveTabId() === tabId && activeFilePath === path) {
+        if (
+          !cancelled &&
+          folderPath === folder &&
+          (getActiveRightTab()?.id ?? null) === tabId &&
+          activeFilePath === path
+        ) {
           activeScroll = { path, seq: nextRevealSeq() }
         }
       })
@@ -496,7 +502,6 @@
     }
     try {
       await backend.files.rename(folderPath, renameFilePath, renameValue)
-      await renameTextPath(folderPath, renameFilePath, renameValue)
       await invalidate(dirname(renameFilePath) || '', dirname(renameValue) || '')
     } catch (e) {
       notify.error('Rename failed', getErrorMessage(e))
@@ -516,7 +521,6 @@
     if (!proceed) return
     try {
       if (!(await withTrashFallback((permanent) => backend.files.delete(folderPath, deleteFilePath, permanent)))) return
-      await deleteTextPath(folderPath, deleteFilePath)
       await invalidate(dirname(deleteFilePath) || '')
     } catch (e) {
       notify.error('Delete failed', getErrorMessage(e))
@@ -638,7 +642,7 @@
             onFileClick={(node) => {
               if (node.change?.path) handleFileClick(node.change.path)
             }}
-            onFileDblClick={() => promoteTabWhenReady(pendingFileOpen)}
+            onFileDblClick={() => promoteRightTabWhenReady(pendingFileOpen)}
             onFileContextMenu={handleFileContextMenu}
             {dndSourceAttachment}
             {dndDirectoryAttachment}

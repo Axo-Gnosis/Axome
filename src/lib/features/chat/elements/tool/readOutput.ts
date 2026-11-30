@@ -1,8 +1,9 @@
 import type { ChatContent } from '$lib/types/backend'
 import type { DiffRow } from '$lib/features/chat/lineDiff'
 import type { ToolStep } from '../../turns'
-import { isSchemeUrl } from '$lib/features/workbench/links/parseLink'
-import { fileRecords, integer, pathText, record } from './payload'
+import { isSchemeUrl } from '$lib/utils/urls'
+import { fileRecords, integer, pathText } from './payload'
+import { record } from '$lib/utils/record'
 
 export type ReadSource = {
   /** `details.reads[i].path`, as axo shows it. */

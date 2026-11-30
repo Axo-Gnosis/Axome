@@ -1,3 +1,8 @@
+<script lang="ts" module>
+  type GitSidebarTab = 'graph' | 'stashes' | 'branches' | 'tags' | 'worktrees'
+  let gitSidebarTab = $state<GitSidebarTab>('graph')
+</script>
+
 <script lang="ts">
   import { backend } from '$lib/api/backend'
   import type { CommitDetail } from '$lib/types/backend'
@@ -24,13 +29,11 @@
   import Icon from '$lib/icons/Icon.svelte'
   import { SvelteMap } from 'svelte/reactivity'
   import * as branches from '$lib/features/git/branches.svelte'
-  import { getGitSidebarTab, setGitSidebarTab } from '$lib/features/app-shell/sidebar/state.svelte'
   import { getGitGraph, getGraphHasMore, getStashCount, loadGraph, loadMoreGraph } from '$lib/features/git/state.svelte'
   import { untrack } from 'svelte'
 
   let { folderPath }: { folderPath: string } = $props()
 
-  let activeTab = $derived(getGitSidebarTab())
   let commits = $derived(getGitGraph(folderPath))
   let rows = $derived(commits ? computeGraph(commits) : [])
   let renders = $derived(rows.map(computeRowRender))
@@ -120,44 +123,48 @@
   <div class="flex shrink-0 items-center justify-between px-2.5 py-1.5">
     <span class="inline-flex items-center gap-1.5 text-xs font-semibold tracking-wide text-muted uppercase">
       <span>
-        {activeTab === 'graph'
+        {gitSidebarTab === 'graph'
           ? 'Graph'
-          : activeTab === 'stashes'
+          : gitSidebarTab === 'stashes'
             ? `Stashes${stashCount > 0 ? ` (${stashCount})` : ''}`
-            : activeTab === 'branches'
+            : gitSidebarTab === 'branches'
               ? 'Branches'
-              : activeTab === 'tags'
+              : gitSidebarTab === 'tags'
                 ? 'Tags'
                 : 'Worktrees'}
       </span>
-      {#if activeTab === 'branches' && branchEntry?.fetching}
+      {#if gitSidebarTab === 'branches' && branchEntry?.fetching}
         <Spinner size={11} class="text-muted" label="Fetching branches" />
       {/if}
     </span>
     <div class="flex items-center gap-0.5">
-      <IconButton tooltip="Commit graph" active={activeTab === 'graph'} onclick={() => setGitSidebarTab('graph')}>
+      <IconButton tooltip="Commit graph" active={gitSidebarTab === 'graph'} onclick={() => (gitSidebarTab = 'graph')}>
         <Icon icon={GitGraphIcon} size={13} />
       </IconButton>
       <IconButton
         tooltip="Stashes{stashCount > 0 ? ` (${stashCount})` : ''}"
-        active={activeTab === 'stashes'}
-        onclick={() => setGitSidebarTab('stashes')}
+        active={gitSidebarTab === 'stashes'}
+        onclick={() => (gitSidebarTab = 'stashes')}
       >
         <Icon icon={PackageIcon} size={13} />
       </IconButton>
-      <IconButton tooltip="Branches" active={activeTab === 'branches'} onclick={() => setGitSidebarTab('branches')}>
+      <IconButton tooltip="Branches" active={gitSidebarTab === 'branches'} onclick={() => (gitSidebarTab = 'branches')}>
         <Icon icon={GitBranchPlusIcon} size={13} />
       </IconButton>
-      <IconButton tooltip="Tags" active={activeTab === 'tags'} onclick={() => setGitSidebarTab('tags')}>
+      <IconButton tooltip="Tags" active={gitSidebarTab === 'tags'} onclick={() => (gitSidebarTab = 'tags')}>
         <Icon icon={Tag01Icon} size={13} />
       </IconButton>
-      <IconButton tooltip="Worktrees" active={activeTab === 'worktrees'} onclick={() => setGitSidebarTab('worktrees')}>
+      <IconButton
+        tooltip="Worktrees"
+        active={gitSidebarTab === 'worktrees'}
+        onclick={() => (gitSidebarTab = 'worktrees')}
+      >
         <Icon icon={ListTreeIcon} size={13} />
       </IconButton>
     </div>
   </div>
 
-  {#if activeTab === 'graph'}
+  {#if gitSidebarTab === 'graph'}
     {#if commits === null}
       <!-- First load in flight; rows arrive from the store. -->
     {:else if rows.length === 0}
@@ -204,11 +211,11 @@
         </div>
       </Tooltip.Provider>
     {/if}
-  {:else if activeTab === 'stashes'}
+  {:else if gitSidebarTab === 'stashes'}
     <GitStashList {folderPath} {branchColorMap} />
-  {:else if activeTab === 'branches'}
+  {:else if gitSidebarTab === 'branches'}
     <GitBranches {folderPath} {branchColorMap} />
-  {:else if activeTab === 'tags'}
+  {:else if gitSidebarTab === 'tags'}
     <GitTags {folderPath} />
   {:else}
     <GitWorktrees {folderPath} />

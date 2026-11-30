@@ -10,29 +10,30 @@ import {
   isNotificationCenterOpen,
   setNotificationCenterOpen
 } from '$lib/features/notifications/state.svelte'
-import { svgUrl } from '$lib/features/sessions/harnesses/catalog'
-import { getLaunchOptions } from '$lib/features/sessions/harnesses/state.svelte'
 import { getShellListing } from '$lib/features/shells/state.svelte'
-import { isSidebarCollapsed, toggleSidebar } from '$lib/features/app-shell/sidebar/state.svelte'
+import { isLeftSidebarPinned, toggleLeftSidebarPinned } from '$lib/features/app-shell/leftSidebar.svelte'
+import {
+  getRightPanelView,
+  isRightPanelOpen,
+  openRightPanel,
+  toggleRightPanelOpen
+} from '$lib/features/app-shell/rightPanel.svelte'
+import { isChatRightPanelView } from '$lib/features/app-shell/sidebar/panelViews'
+import { isAnyModalOpen } from '$lib/utils/modalRegistry.svelte'
 import { zoomIn, zoomOut, zoomReset } from '$lib/features/app-shell/zoom/state.svelte'
-import { localHostLabel, openBrowser } from '$lib/features/browser/state.svelte'
-import { getServers } from '$lib/features/browser/places.svelte'
-import { openRemoteManager } from '$lib/features/remotes/state.svelte'
-import { getGroups, getTabGroup, retryGroup } from '$lib/features/workbench/groups.svelte'
+import { openBrowser } from '$lib/features/browser/state.svelte'
+import { getServers, localHostLabel } from '$lib/features/remotes/servers.svelte'
+import { openRemoteManager } from '$lib/features/remotes/actions'
 import { openCommandPaletteWithSearch, toggleCommandPalette } from '$lib/features/command-palette/state.svelte'
 import {
   isIndentRainbowEnabled,
   toggleIndentRainbow
 } from '$lib/features/editor/renderers/monaco/text/indentRainbow.svelte'
-import { splitRemotePath } from '$lib/utils/paths'
-import { openSettingsPage } from '$lib/features/settings/dialog/state.svelte'
+import { serverOf } from '$lib/utils/paths'
+import { openSettingsPage } from '$lib/features/settings/dialog/actions'
 import {
-  closeActiveTab,
-  closeCurrentWorkbench,
-  createSession,
   newChatInActiveFolder,
   newNoteInActiveFolder,
-  newDefaultSession,
   newEmptyFile,
   newTerminalSession,
   newTerminalWithPreset,
@@ -45,18 +46,16 @@ import {
   reloadEnvironment,
   reloadIntegrations,
   reloadView,
-  reopenClosed,
   rerunLastFolderTask,
   revealActiveFolderInFileManager,
   showFiles,
-  showTasks,
-  takeOverServerWorkbench,
-  moveServerWorkbenchToNewWindow,
-  removeServerWorkbenchFromWindow
+  showTasks
 } from '$lib/features/app-actions/actions.svelte'
 import { getTasksReactive } from '$lib/features/tasks/state.svelte'
 import { getLastTaskId } from '$lib/features/tasks/service.svelte'
-import { getActiveFolderPath, getActiveTab, hasClosedItems } from '$lib/features/workbench/state.svelte'
+import { closeActiveRightTab } from '$lib/features/workbench/actions.svelte'
+import { getSelectedItem } from '$lib/features/workbench/openItems.svelte'
+import { getActiveRightTab, isSplitOpen, toggleSplit, toggleWorkMode } from '$lib/features/workbench/rightPane.svelte'
 import {
   activeCompareFile,
   compareFileWith,
@@ -74,8 +73,8 @@ import {
   NoteIcon,
   PaintbrushIcon,
   PanelLeftIcon,
+  PanelRightIcon,
   PlayIcon,
-  PlusIcon,
   RefreshCwIcon,
   UndoIcon,
   RefreshIcon,
@@ -84,7 +83,6 @@ import {
   SquareArrowOutUpRightIcon,
   TerminalIcon,
   ServerIcon,
-  Undo02Icon,
   XIcon,
   ZoomInIcon,
   ZoomOutIcon
@@ -101,13 +99,14 @@ export interface AppCommandDefinition {
   group: string
   keywords: Dynamic<string[]>
   icon?: IconData
-  iconSrc?: string
   defaultKeybindings?: string[]
   dangerous?: boolean
   terminalPolicy?: TerminalPolicy
   showInPalette?: boolean
   native?: true
   visible?: () => boolean
+  /** Checked at activation time; unlike visibility, this also gates keybindings. */
+  canRun?: () => boolean
   subtitle?: () => string | undefined
   run: () => void | Promise<unknown>
 }
@@ -131,11 +130,15 @@ function resolve<T>(value: Dynamic<T>): T {
 }
 
 function activeFolderVisible(): boolean {
-  return getActiveFolderPath() !== null
+  return getSelectedItem() !== undefined
+}
+
+function selectedRightPanelAvailable(): boolean {
+  return !isChatRightPanelView(getRightPanelView()) || getSelectedItem()?.kind === 'chat'
 }
 
 function lastTaskLabel(): string | null {
-  const folderPath = getActiveFolderPath()
+  const folderPath = getSelectedItem()?.folderPath
   if (!folderPath) return null
   const lastId = getLastTaskId(folderPath)
   if (!lastId) return null
@@ -148,18 +151,7 @@ function appCommand(definition: AppCommandDefinition): AppCommandDefinition {
 }
 
 export function getAppCommandDefinitions(): AppCommandDefinition[] {
-  const sessionCommands = getLaunchOptions(getActiveFolderPath()).map(({ harness, preset, label, status }) =>
-    appCommand({
-      id: `new-session-${harness.id}${preset === null ? '' : `:${preset}`}`,
-      label: `New ${label} Session`,
-      group: 'Sessions',
-      iconSrc: svgUrl(harness.icon),
-      keywords: ['new', 'session', 'agent', harness.label, preset ?? ''],
-      visible: () => activeFolderVisible() && status?.status === 'connected',
-      run: () => createSession(harness.id, preset)
-    })
-  )
-  const shellCommands = getShellListing(getActiveFolderPath()).presets.map(({ name }) =>
+  const shellCommands = getShellListing(getSelectedItem()?.folderPath ?? null).presets.map(({ name }) =>
     appCommand({
       id: `new-terminal:${name}`,
       label: `New Terminal · ${name}`,
@@ -183,45 +175,6 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
         })
       )
     : []
-  const activeTab = getActiveTab()
-  const activeGroup = activeTab ? getTabGroup(activeTab) : null
-  const groupCommands = getGroups().flatMap((group) => [
-    appCommand({
-      id: `workbench-take-over-${group.server}`,
-      label: `Take Over ${group.server} Workbench`,
-      group: 'Workbenches',
-      icon: ServerIcon,
-      keywords: ['take', 'over', 'workbench', 'remote', group.server],
-      visible: () => group.state === 'busy' || group.state === 'revoked',
-      run: () => takeOverServerWorkbench(group.server)
-    }),
-    appCommand({
-      id: `workbench-reconnect-${group.server}`,
-      label: `Reconnect ${group.server} Workbench`,
-      group: 'Workbenches',
-      icon: RefreshCwIcon,
-      keywords: ['reconnect', 'retry', 'offline', 'workbench', group.server],
-      visible: () => group.state === 'offline',
-      run: () => retryGroup(group.server)
-    }),
-    appCommand({
-      id: `workbench-move-to-new-window-${group.server}`,
-      label: `Move ${group.server} Workbench to New Window`,
-      group: 'Workbenches',
-      keywords: ['move', 'new', 'window', 'workbench', group.server],
-      visible: () => group.state === 'active' && activeGroup?.server === group.server,
-      run: () => moveServerWorkbenchToNewWindow(group.server)
-    }),
-    appCommand({
-      id: `workbench-remove-from-window-${group.server}`,
-      label: `Remove ${group.server} Workbench from Window`,
-      group: 'Workbenches',
-      icon: XIcon,
-      keywords: ['remove', 'window', 'workbench', group.server],
-      visible: () => group.state !== 'active',
-      run: () => removeServerWorkbenchFromWindow(group.server)
-    })
-  ])
   return [
     appCommand({
       id: 'toggle-command-palette',
@@ -273,19 +226,6 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
       native: true,
       run: openFolderPicker
     }),
-    ...(platform.workbench.closeCurrent
-      ? [
-          appCommand({
-            id: 'close-workbench',
-            label: 'Close Workbench',
-            group: 'File',
-            icon: XIcon,
-            keywords: ['close', 'workbench', 'stop'],
-            dangerous: true,
-            run: closeCurrentWorkbench
-          })
-        ]
-      : []),
     appCommand({
       id: 'browse-local',
       label: `Browse ${localHostLabel()}`,
@@ -295,7 +235,6 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
       run: () => openBrowser({ server: null })
     }),
     ...serverCommands,
-    ...groupCommands,
     appCommand({
       id: 'manage-servers',
       label: 'Manage Servers…',
@@ -374,7 +313,10 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
       icon: SquareArrowOutUpRightIcon,
       keywords: ['open', 'folder', 'explorer', 'finder', 'nautilus', 'files'],
       native: true,
-      visible: () => activeFolderVisible() && !splitRemotePath(getActiveFolderPath() ?? ''),
+      visible: () => {
+        const item = getSelectedItem()
+        return item !== undefined && !serverOf(item.folderPath)
+      },
       run: revealActiveFolderInFileManager
     }),
     appCommand({
@@ -407,16 +349,6 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
       visible: activeFolderVisible,
       run: newNoteInActiveFolder
     }),
-    appCommand({
-      id: 'new-session',
-      label: 'New Session',
-      group: 'Sessions',
-      icon: PlusIcon,
-      keywords: ['new', 'session', 'agent', 'default', 'preset'],
-      visible: activeFolderVisible,
-      run: newDefaultSession
-    }),
-    ...sessionCommands,
     appCommand({
       id: 'new-terminal',
       label: 'New Terminal',
@@ -488,12 +420,45 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
     }),
     appCommand({
       id: 'toggle-sidebar',
-      label: () => `${isSidebarCollapsed() ? 'Show' : 'Hide'} Sidebar`,
+      label: () => `${isLeftSidebarPinned() ? 'Unpin' : 'Pin'} Sidebar`,
       group: 'View',
       icon: PanelLeftIcon,
-      keywords: ['sidebar', 'panel', 'show', 'hide'],
+      keywords: ['sidebar', 'drawer', 'left', 'pin', 'unpin'],
+      defaultKeybindings: ['Ctrl+B'],
+      terminalPolicy: 'skip-shell-keeps-modals',
+      canRun: () => !isAnyModalOpen(),
+      run: toggleLeftSidebarPinned
+    }),
+    appCommand({
+      id: 'toggle-right-panel',
+      label: () => `${isRightPanelOpen() && selectedRightPanelAvailable() ? 'Hide' : 'Show'} Right Panel`,
+      group: 'View',
+      icon: PanelRightIcon,
+      keywords: ['sidebar', 'panel', 'files', 'git', 'notes', 'show', 'hide'],
       visible: activeFolderVisible,
-      run: toggleSidebar
+      canRun: activeFolderVisible,
+      run: () => {
+        if (selectedRightPanelAvailable()) toggleRightPanelOpen()
+        else openRightPanel('files')
+      }
+    }),
+    appCommand({
+      id: 'toggle-split',
+      label: () => `${isSplitOpen() ? 'Hide' : 'Show'} Editor Split`,
+      group: 'View',
+      icon: PanelLeftIcon,
+      keywords: ['split', 'editor', 'files', 'pane', 'toggle'],
+      visible: activeFolderVisible,
+      run: toggleSplit
+    }),
+    appCommand({
+      id: 'toggle-work-mode',
+      label: 'Toggle Work Mode',
+      group: 'View',
+      icon: PanelLeftIcon,
+      keywords: ['work', 'mode', 'split', 'editor', 'layout'],
+      visible: activeFolderVisible,
+      run: toggleWorkMode
     }),
     appCommand({
       id: 'close-tab',
@@ -502,18 +467,9 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
       icon: XIcon,
       keywords: ['close', 'tab', 'dismiss'],
       defaultKeybindings: platform.native ? ['Ctrl+W'] : [],
-      visible: activeFolderVisible,
-      run: closeActiveTab
-    }),
-    appCommand({
-      id: 'reopen-closed-tab',
-      label: platform.native ? 'Reopen Closed Tab or Window' : 'Reopen Closed Tab',
-      group: 'View',
-      icon: Undo02Icon,
-      keywords: ['reopen', 'undo', 'restore', 'tab', 'window'],
-      defaultKeybindings: platform.native ? ['Ctrl+Shift+T'] : [],
-      visible: hasClosedItems,
-      run: reopenClosed
+      terminalPolicy: 'skip-shell-keeps-modals',
+      visible: () => getActiveRightTab() !== null,
+      run: closeActiveRightTab
     }),
     appCommand({
       id: 'toggle-indent-rainbow',
@@ -623,10 +579,11 @@ function toPaletteCommand(definition: AppCommandDefinition): Command {
     label: resolve(definition.label),
     subtitle: definition.subtitle?.(),
     icon: definition.icon,
-    iconSrc: definition.iconSrc,
     keywords: resolve(definition.keywords),
     defaultKeybindings: definition.defaultKeybindings ?? [],
-    onSelect: () => void definition.run()
+    onSelect: () => {
+      if (definition.canRun?.() !== false) void definition.run()
+    }
   }
 }
 

@@ -1,35 +1,24 @@
 //! Per-host run identity, reattachment, and optional completed-transcript policy.
 
 use crate::errors::ApiError;
-use crate::services::completed_runs::{CompletedRun, CompletedRunStore};
-use crate::services::pty::{CompletedRunSink, PtyRunState, PtyService, PtySubscriber};
+use crate::services::completed_runs::{CompletedRun, CompletedRunStore, RunIdentity};
+use crate::services::pty::{
+    next_attachment, CompletedRunSink, PtyRunState, PtyService, PtyViewSubscriber,
+};
 use axome_protocol::rpc::RunStatus;
-use parking_lot::{Condvar, Mutex, RwLock};
-use std::collections::{HashMap, HashSet};
+use parking_lot::{Mutex, RwLock};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 use tracing::warn;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum RunKind {
-    Session {
-        harness_id: String,
-        preset: Option<String>,
-    },
-    Shell {
-        preset: Option<String>,
-    },
-    Task {
-        task_id: String,
-    },
-}
+pub(crate) use axome_protocol::pty::PtyKind as RunKind;
 
 struct RunRecord {
     folder: PathBuf,
     kind: RunKind,
+    started_at: i64,
     incarnation: u64,
-    /// Harness session id slot; only `RunKind::Session` runs have one.
-    session_id: Option<Arc<Mutex<Option<String>>>>,
     archived: bool,
     _gate: Arc<Mutex<()>>,
 }
@@ -40,6 +29,7 @@ struct RunState {
     gates: HashMap<String, Weak<Mutex<()>>>,
     next_incarnation: u64,
     completed: Option<Arc<CompletedRunStore>>,
+    stopped: VecDeque<(String, RunIdentity)>,
     closed: bool,
 }
 
@@ -47,81 +37,11 @@ struct RunState {
 pub(crate) struct RunCoordinator {
     state: Arc<Mutex<RunState>>,
     lifecycle: Arc<RwLock<()>>,
-    // Closed labels remain tombstoned for this Host's lifetime: dropping one
-    // would let a queued spawn_blocking start recreate an open owner gate.
-    owners: Arc<Mutex<HashMap<String, Arc<OwnerGate>>>>,
-}
-
-#[derive(Default)]
-struct OwnerGate {
-    state: Mutex<OwnerState>,
-    drained: Condvar,
-}
-
-#[derive(Default)]
-struct OwnerState {
-    closed: bool,
-    active: usize,
-}
-
-pub(crate) struct OwnerActivity(Arc<OwnerGate>);
-
-impl Drop for OwnerActivity {
-    fn drop(&mut self) {
-        let mut state = self.0.state.lock();
-        state.active -= 1;
-        if state.active == 0 {
-            self.0.drained.notify_all();
-        }
-    }
 }
 
 pub(crate) struct RunGuard<'a> {
     coordinator: &'a RunCoordinator,
     gate: Option<Arc<Mutex<()>>>,
-}
-
-impl RunCoordinator {
-    fn owner_gate(&self, owner: &str) -> Arc<OwnerGate> {
-        let mut owners = self.owners.lock();
-        Arc::clone(owners.entry(owner.to_owned()).or_default())
-    }
-
-    /// Register before startup, without holding any owner mutex during spawn.
-    /// Teardown closes registration first, then waits for existing work to drain.
-    pub(crate) fn owner_activity(
-        &self,
-        owner: Option<&str>,
-    ) -> Result<Option<OwnerActivity>, ApiError> {
-        let activity = if let Some(owner) = owner {
-            let gate = self.owner_gate(owner);
-            {
-                let mut state = gate.state.lock();
-                if state.closed {
-                    return Err(ApiError::NotFound(format!(
-                        "Run owner no longer exists: {owner}"
-                    )));
-                }
-                state.active += 1;
-            }
-            Some(OwnerActivity(gate))
-        } else {
-            None
-        };
-        Ok(activity)
-    }
-
-    pub(crate) fn close_owner<T>(&self, owner: &str, action: impl FnOnce() -> T) -> T {
-        let gate = self.owner_gate(owner);
-        {
-            let mut state = gate.state.lock();
-            state.closed = true;
-            while state.active != 0 {
-                gate.drained.wait(&mut state);
-            }
-        }
-        action()
-    }
 }
 
 impl RunCoordinator {
@@ -180,75 +100,49 @@ impl RunCoordinator {
         })
     }
 
-    pub(crate) fn release_unrestored_tasks(
+    /// Active terminal descriptors for tracked run IDs, newest first.
+    pub(crate) fn describe_active(
         &self,
-        owner: &str,
-        restored: &std::collections::HashSet<String>,
-        pty: &PtyService,
-    ) -> Result<(), ApiError> {
-        let owned = pty.owner_run_ids(owner, &HashSet::new());
-        let candidates: Vec<_> = {
-            let state = self.state.lock();
-            owned
-                .into_iter()
-                .filter(|id| {
-                    !restored.contains(id)
-                        && state
-                            .records
-                            .get(id)
-                            .is_some_and(|record| matches!(record.kind, RunKind::Task { .. }))
-                })
-                .collect()
-        };
-        let candidates = candidates
-            .into_iter()
-            .filter(|id| matches!(pty.run_state(id), Some(PtyRunState::Completed(_))));
-        for id in candidates {
-            self.with_run(&id, |runs| {
-                let retained_task = self
-                    .state
-                    .lock()
-                    .records
-                    .get(&id)
-                    .is_some_and(|record| matches!(record.kind, RunKind::Task { .. }));
-                if retained_task
-                    && matches!(pty.run_state(&id), Some(PtyRunState::Completed(_)))
-                    && pty.ensure_owner(&id, Some(owner)).is_ok()
-                {
-                    runs.stop(
-                        &id,
-                        RunKind::Task {
-                            task_id: String::new(),
-                        },
-                        pty,
-                    )?;
-                }
-                Ok::<(), ApiError>(())
-            })?;
-        }
-        Ok(())
-    }
-
-    /// Folder and kind of each tracked run, in input order; untracked ids are
-    /// skipped.
-    pub(crate) fn describe(&self, run_ids: &[String]) -> Vec<(PathBuf, RunKind)> {
+        run_ids: &[String],
+    ) -> Vec<axome_protocol::active_work::ActiveTerminalItem> {
         let state = self.state.lock();
-        run_ids
+        let mut items: Vec<_> = run_ids
             .iter()
-            .filter_map(|id| state.records.get(id))
-            .map(|record| (record.folder.clone(), record.kind.clone()))
-            .collect()
+            .filter_map(|id| {
+                let record = state.records.get(id)?;
+                let folder_path = record.folder.to_string_lossy().into_owned();
+                Some(axome_protocol::active_work::ActiveTerminalItem {
+                    run_id: id.clone(),
+                    folder_path,
+                    kind: record.kind.clone(),
+                    started_at: record.started_at,
+                })
+            })
+            .collect();
+        items.sort_by(|a, b| {
+            b.started_at
+                .cmp(&a.started_at)
+                .then_with(|| a.run_id.cmp(&b.run_id))
+        });
+        items
     }
 
-    /// Includes completed/archive-only metadata after PTY entries have gone.
-    pub(crate) fn ids_in_roots(&self, roots: &[PathBuf]) -> Vec<String> {
-        self.state
-            .lock()
-            .records
-            .iter()
-            .filter(|(_, run)| roots.iter().any(|root| run.folder.starts_with(root)))
-            .map(|(id, _)| id.clone())
-            .collect()
+    /// Includes archived runs even if the coordinator no longer has a record.
+    pub(crate) fn ids_in_roots(&self, roots: &[PathBuf]) -> Result<HashSet<String>, ApiError> {
+        let (mut ids, store) = {
+            let state = self.state.lock();
+            let ids = state
+                .records
+                .iter()
+                .filter(|(_, run)| roots.iter().any(|root| run.folder.starts_with(root)))
+                .map(|(id, _)| id.clone())
+                .collect::<HashSet<_>>();
+            (ids, state.completed.clone())
+        };
+        if let Some(store) = store {
+            ids.extend(store.ids_in_roots(roots).map_err(ApiError::Internal)?);
+        }
+        Ok(ids)
     }
 
     /// Set once, before daemon runs start. Desktop hosts leave transcripts in memory.
@@ -259,41 +153,6 @@ impl RunCoordinator {
             "completed-run policy must be configured before starts"
         );
         state.completed = Some(store);
-    }
-
-    pub(crate) fn session_id(&self, run_id: &str) -> Option<String> {
-        let token = self
-            .state
-            .lock()
-            .records
-            .get(run_id)
-            .and_then(|run| run.session_id.clone());
-        token.and_then(|token| token.lock().clone())
-    }
-
-    pub(crate) fn session_runs(&self, harness_id: &str, session_id: &str) -> Vec<String> {
-        self.state
-            .lock()
-            .records
-            .iter()
-            .filter(|(_, run)| {
-                matches!(&run.kind, RunKind::Session { harness_id: id, .. } if id == harness_id)
-                    && run
-                        .session_id
-                        .as_ref()
-                        .is_some_and(|slot| slot.lock().as_deref() == Some(session_id))
-            })
-            .map(|(id, _)| id.clone())
-            .collect()
-    }
-
-    pub(crate) fn completed_run(&self, run_id: &str) -> Result<Option<CompletedRun>, ApiError> {
-        let store = self.state.lock().completed.clone();
-        self.with_run(run_id, |_| {
-            store.as_ref().map_or(Ok(None), |store| {
-                store.get(run_id).map_err(ApiError::Internal)
-            })
-        })
     }
 
     pub(crate) fn status(&self, run_id: &str, pty: &PtyService) -> Result<RunStatus, ApiError> {
@@ -326,9 +185,52 @@ impl RunGuard<'_> {
         state.gates.retain(|_, gate| gate.strong_count() > 0);
     }
 
-    fn existing(&self, run_id: &str, folder: &PathBuf, kind: &RunKind) -> Result<bool, ApiError> {
-        match self.coordinator.state.lock().records.get(run_id) {
-            Some(run) if &run.folder == folder && &run.kind == kind => Ok(true),
+    fn store(&self) -> Option<Arc<CompletedRunStore>> {
+        self.coordinator.state.lock().completed.clone()
+    }
+
+    fn identity(&self, run_id: &str, pty: &PtyService) -> Result<Option<RunIdentity>, ApiError> {
+        let record = self
+            .coordinator
+            .state
+            .lock()
+            .records
+            .get(run_id)
+            .map(|run| RunIdentity {
+                folder: run.folder.clone(),
+                kind: run.kind.clone(),
+            });
+        if record.is_some() {
+            return Ok(record);
+        }
+        if pty.run_state(run_id).is_some() {
+            return Err(conflict(run_id));
+        }
+        if let Some(store) = self.store() {
+            let identity = store.identity(run_id).map_err(ApiError::Internal)?;
+            if identity.is_none()
+                && store
+                    .exit_status(run_id)
+                    .map_err(ApiError::Internal)?
+                    .is_some()
+            {
+                return Err(ApiError::NotFound(format!(
+                    "Run {run_id} has no verifiable identity"
+                )));
+            }
+            return Ok(identity);
+        }
+        Ok(None)
+    }
+
+    fn existing(
+        &self,
+        run_id: &str,
+        expected: &RunIdentity,
+        pty: &PtyService,
+    ) -> Result<bool, ApiError> {
+        match self.identity(run_id, pty)? {
+            Some(identity) if &identity == expected => Ok(true),
             Some(_) => Err(conflict(run_id)),
             None => Ok(false),
         }
@@ -337,51 +239,89 @@ impl RunGuard<'_> {
     pub(crate) fn reuse(
         &self,
         run_id: &str,
-        folder: &PathBuf,
-        kind: &RunKind,
+        expected: &RunIdentity,
         pty: &PtyService,
-        subscriber: Option<&PtySubscriber>,
-        owner: Option<&str>,
+        subscriber: Option<&PtyViewSubscriber>,
         cols: u16,
         rows: u16,
-    ) -> Result<bool, ApiError> {
-        let existing = self.existing(run_id, folder, kind)?;
-        let pty_state = pty.run_state(run_id);
-        let known = if pty_state.is_some() {
-            true
-        } else {
-            let store = self.coordinator.state.lock().completed.clone();
-            store.as_ref().map_or(Ok(false), |store| {
-                store
-                    .exit_status(run_id)
-                    .map(|code| code.is_some())
-                    .map_err(ApiError::Internal)
-            })?
-        };
-        if !existing && !known {
-            return Ok(false);
-        }
-        if !existing && pty_state.is_some() {
-            return Err(conflict(run_id));
-        }
-        if existing && !known {
-            return Err(ApiError::NotFound(format!(
-                "Run {run_id} has no retained transcript"
-            )));
+    ) -> Result<Option<Option<u64>>, ApiError> {
+        if !self.existing(run_id, expected, pty)? {
+            return Ok(None);
         }
         if let Some(subscriber) = subscriber {
-            if pty_state.is_some() {
-                pty.attach_same_owner(run_id, owner, subscriber.clone(), cols, rows)
-                    .map_err(ApiError::Pty)?;
-            } else {
-                return Err(ApiError::NotFound(format!(
-                    "Run {run_id} has no attachable PTY"
-                )));
+            if subscriber.view.window.is_revoked() {
+                return Ok(Some(None));
             }
-        } else if existing && pty_state.is_some() {
-            pty.ensure_owner(run_id, owner).map_err(ApiError::Pty)?;
+            return self
+                .attach_view(run_id, expected, pty, subscriber, cols, rows)
+                .map(|token| Some(Some(token)));
         }
-        Ok(true)
+        if pty.run_state(run_id).is_some()
+            || self.store().map_or(Ok(false), |store| {
+                store
+                    .exit_status(run_id)
+                    .map(|status| status.is_some())
+                    .map_err(ApiError::Internal)
+            })?
+        {
+            Ok(Some(None))
+        } else {
+            Err(unavailable(run_id))
+        }
+    }
+
+    pub(crate) fn attach_view(
+        &self,
+        run_id: &str,
+        expected: &RunIdentity,
+        pty: &PtyService,
+        subscriber: &PtyViewSubscriber,
+        cols: u16,
+        rows: u16,
+    ) -> Result<u64, ApiError> {
+        if subscriber.view.window.is_revoked() || !self.existing(run_id, expected, pty)? {
+            return Err(unavailable(run_id));
+        }
+        if pty.run_state(run_id).is_some() {
+            match pty.attach_view(run_id, subscriber.clone(), cols, rows) {
+                Ok(token) => return Ok(token),
+                Err(error) if pty.run_state(run_id).is_some() => return Err(ApiError::Pty(error)),
+                Err(_) => {} // The live entry may have moved to the archive.
+            }
+        }
+        let completed = self.archive(run_id, expected)?;
+        completed
+            .replay_native(&subscriber.subscriber)
+            .map_err(ApiError::Pty)?;
+        Ok(next_attachment()) // The replay is finite; there is no live subscription to release.
+    }
+
+    pub(crate) fn archive(
+        &self,
+        run_id: &str,
+        expected: &RunIdentity,
+    ) -> Result<CompletedRun, ApiError> {
+        let archived = self.store().map_or(Ok(None), |store| {
+            store.get(run_id).map_err(ApiError::Internal)
+        })?;
+        match archived {
+            Some(run) if run.identity.as_ref() == Some(expected) => Ok(run),
+            Some(run) if run.identity.is_some() => Err(conflict(run_id)),
+            _ => Err(unavailable(run_id)),
+        }
+    }
+
+    pub(crate) fn check_attach(
+        &self,
+        run_id: &str,
+        expected: &RunIdentity,
+        pty: &PtyService,
+    ) -> Result<(), ApiError> {
+        if self.existing(run_id, expected, pty)? {
+            Ok(())
+        } else {
+            Err(unavailable(run_id))
+        }
     }
 
     /// Reserve before spawning; a very short-lived child may exit while spawn returns.
@@ -390,18 +330,22 @@ impl RunGuard<'_> {
         run_id: &str,
         folder: PathBuf,
         kind: RunKind,
-    ) -> (Option<Arc<Mutex<Option<String>>>>, Option<CompletedRunSink>) {
+    ) -> Option<CompletedRunSink> {
+        let identity = RunIdentity {
+            folder: folder.clone(),
+            kind: kind.clone(),
+        };
         let mut state = self.coordinator.state.lock();
+        state.stopped.retain(|(id, _)| id != run_id);
         state.next_incarnation += 1;
         let incarnation = state.next_incarnation;
-        let token = matches!(kind, RunKind::Session { .. }).then(|| Arc::new(Mutex::new(None)));
         state.records.insert(
             run_id.to_owned(),
             RunRecord {
                 folder,
                 kind,
+                started_at: chrono::Utc::now().timestamp_millis(),
                 incarnation,
-                session_id: token.clone(),
                 archived: false,
                 _gate: Arc::clone(
                     self.gate
@@ -411,8 +355,9 @@ impl RunGuard<'_> {
             },
         );
         let coordinator = self.coordinator.clone();
-        let completed = state.completed.clone().map(|store| {
-            Arc::new(move |run: CompletedRun| {
+        state.completed.clone().map(|store| {
+            Arc::new(move |mut run: CompletedRun| {
+                run.identity = Some(identity.clone());
                 let pruned = coordinator.with_run(&run.run_id, |_| {
                     if coordinator
                         .state
@@ -451,8 +396,7 @@ impl RunGuard<'_> {
                     });
                 }
             }) as CompletedRunSink
-        });
-        (token, completed)
+        })
     }
 
     pub(crate) fn abort(&mut self, run_id: &str) {
@@ -462,33 +406,46 @@ impl RunGuard<'_> {
     pub(crate) fn stop(
         &mut self,
         run_id: &str,
-        kind: RunKind,
+        folder: &std::path::Path,
+        shell: bool,
         pty: &PtyService,
     ) -> Result<(), ApiError> {
-        if self
-            .coordinator
-            .state
-            .lock()
-            .records
-            .get(run_id)
-            .is_some_and(|record| {
-                std::mem::discriminant(&record.kind) != std::mem::discriminant(&kind)
-            })
-        {
+        let matches = |identity: &RunIdentity| {
+            identity.folder == folder && matches!(identity.kind, RunKind::Shell { .. }) == shell
+        };
+        let Some(identity) = self.identity(run_id, pty)? else {
+            let state = self.coordinator.state.lock();
+            return match state.stopped.iter().find(|(id, _)| id == run_id) {
+                Some((_, identity)) if matches(identity) => Ok(()),
+                Some(_) => Err(conflict(run_id)),
+                None => Err(unavailable(run_id)),
+            };
+        };
+        if !matches(&identity) {
             return Err(conflict(run_id));
         }
         pty.kill(run_id).map_err(ApiError::Pty)?;
-        // The run gate prevents a late archive callback from recreating this record.
+        // The run gate prevents late archive publication after explicit stop.
         self.release(run_id);
+        let mut state = self.coordinator.state.lock();
+        const RECENT_STOPS: usize = 256;
+        if state.stopped.len() == RECENT_STOPS {
+            state.stopped.pop_front();
+        }
+        state.stopped.push_back((run_id.to_owned(), identity));
         Ok(())
     }
 
-    pub(crate) fn release(&mut self, run_id: &str) {
-        self.abort(run_id);
-        let store = self.coordinator.state.lock().completed.clone();
-        if let Some(store) = store {
-            store.delete(run_id);
-        }
+    pub(crate) fn release(&mut self, run_id: &str) -> bool {
+        let (record_removed, store) = {
+            let mut state = self.coordinator.state.lock();
+            (
+                state.records.remove(run_id).is_some(),
+                state.completed.clone(),
+            )
+        };
+        let archive_removed = store.is_some_and(|store| store.delete(run_id));
+        record_removed || archive_removed
     }
 }
 
@@ -498,12 +455,17 @@ fn conflict(run_id: &str) -> ApiError {
     ))
 }
 
+fn unavailable(run_id: &str) -> ApiError {
+    ApiError::NotFound(format!("No attachable terminal run: {run_id}"))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::events::HostEvent;
-    use crate::host::Host;
+    use crate::host::{Host, PtyStreamAttachment};
+    use crate::services::pty::{PtySubscriber, PtyView, PtyWindow};
     use axome_protocol::pty::PtyEvent;
+    use axome_protocol::rpc::PtyCursor;
     use std::fs;
     use std::time::{Duration, Instant};
 
@@ -514,6 +476,10 @@ mod tests {
 
     impl Fixture {
         fn new(command: &str) -> Self {
+            Self::with_events(command, Arc::new(|_| Ok(())))
+        }
+
+        fn with_events(command: &str, events: crate::events::EventSink<HostEvent>) -> Self {
             let folder =
                 std::env::temp_dir().join(format!("axome-run-test-{}", uuid::Uuid::new_v4()));
             fs::create_dir_all(folder.join(".axome")).unwrap();
@@ -521,7 +487,6 @@ mod tests {
                 "version": 1,
                 "tasks": [{ "id": "once", "label": "Once", "command": command, "singleton": true }]
             }).to_string()).unwrap();
-            let events: crate::events::EventSink<HostEvent> = Arc::new(|_| Ok(()));
             let host = Arc::new(
                 Host::new(
                     crate::HostOptions::new(crate::HostDirs::under(&folder), "test.db"),
@@ -544,19 +509,52 @@ mod tests {
         }
     }
 
-    fn subscriber() -> (PtySubscriber, Arc<Mutex<Vec<PtyEvent>>>) {
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let events = Arc::clone(&seen);
-        (
+    fn view(window: PtyWindow, subscriber: PtySubscriber) -> PtyViewSubscriber {
+        PtyViewSubscriber {
+            view: PtyView {
+                window,
+                id: "terminal".into(),
+            },
+            subscriber,
+        }
+    }
+
+    fn subscriber() -> PtyViewSubscriber {
+        view(
+            PtyWindow::new("window".into()),
             PtySubscriber {
                 output: Arc::new(|_| Ok(())),
-                events: Arc::new(move |event| {
-                    events.lock().push(event);
-                    Ok(())
-                }),
+                events: Arc::new(|_| Ok(())),
             },
-            seen,
         )
+    }
+
+    fn task() -> RunKind {
+        RunKind::Task {
+            task_id: "once".into(),
+        }
+    }
+
+    fn shell() -> RunKind {
+        RunKind::Shell { preset: None }
+    }
+
+    fn archived(
+        host: &Host,
+        id: &str,
+        folder: &str,
+        kind: RunKind,
+    ) -> Result<CompletedRun, ApiError> {
+        match host.pty_attach_stream(
+            id,
+            folder,
+            kind,
+            Arc::new(|_| Ok(())),
+            PtyCursor::default(),
+        )? {
+            PtyStreamAttachment::Archived(run) => Ok(run),
+            PtyStreamAttachment::Live(_) => panic!("expected an archived run"),
+        }
     }
 
     fn wait_until(mut predicate: impl FnMut() -> bool) {
@@ -568,6 +566,138 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn active_work_notification_refetches_committed_terminal_liveness() {
+        use std::sync::{mpsc, OnceLock};
+
+        let source = Arc::new(OnceLock::<Weak<Host>>::new());
+        let requery = Arc::clone(&source);
+        let (send, notifications) = mpsc::channel();
+        let fixture = Fixture::with_events(
+            "exec sleep 60",
+            Arc::new(move |event| {
+                if matches!(event, HostEvent::ActiveWorkChanged) {
+                    let Some(host) = requery.get().and_then(Weak::upgrade) else {
+                        return Ok(());
+                    };
+                    send.send(
+                        host.active_work_list()
+                            .unwrap()
+                            .terminals
+                            .into_iter()
+                            .map(|row| row.run_id)
+                            .collect::<Vec<_>>(),
+                    )
+                    .map_err(|error| error.to_string())?;
+                }
+                Ok(())
+            }),
+        );
+        let host = &fixture.host;
+        source.set(Arc::downgrade(host)).unwrap();
+        let observed = || notifications.recv_timeout(Duration::from_secs(5)).unwrap();
+        let no_signal = || assert_eq!(notifications.try_recv(), Err(mpsc::TryRecvError::Empty));
+        let folder = fixture.path();
+        fs::write(
+            fixture.folder.join(".axome/settings.jsonc"),
+            serde_json::json!({
+                "shell": { "presets": {
+                    "bad": { "command": fixture.folder.join("absent-shell") },
+                    "exit": { "command": "/bin/sh", "args": ["-c", "exit 0"] },
+                    "task": { "command": "/bin/sh" }
+                } }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(fixture.folder.join(".axome/tasks.jsonc"), serde_json::json!({
+            "version": 1,
+            "tasks": [{ "id": "once", "label": "Once", "command": "exec sleep 60", "singleton": true, "shell": "task" }]
+        }).to_string()).unwrap();
+        let launch_shell = |id: &str, preset: &str| {
+            host.shell_start(id.into(), folder.clone(), Some(preset.into()), 80, 24, None)
+        };
+        assert!(matches!(
+            launch_shell("failed", "bad"),
+            Err(ApiError::Pty(_))
+        ));
+        no_signal();
+
+        launch_shell("natural", "exit").unwrap();
+        assert_eq!(observed(), ["natural"]);
+        assert!(observed().is_empty());
+        host.discard_run("natural").unwrap(); // Completed-only eviction.
+        no_signal();
+
+        let sub = subscriber();
+        let window = sub.view.window.clone();
+        let start = |id: &str, sub| {
+            host.tasks_start(id.into(), folder.clone(), "once".into(), None, 80, 24, sub)
+                .unwrap()
+        };
+        let token = start("stopped", Some(sub)).unwrap();
+        assert_eq!(observed(), ["stopped"]);
+        assert!(host
+            .pty
+            .detach_view("stopped", window.label(), token)
+            .unwrap());
+        host.release_window(&window);
+        assert_eq!(
+            host.active_work_list().unwrap().terminals[0].run_id,
+            "stopped"
+        );
+        no_signal();
+        host.tasks_stop("stopped".into(), folder.clone()).unwrap();
+        assert!(observed().is_empty());
+        no_signal();
+
+        // Hold natural finalization before it can complete the stream. Only the
+        // drain's fence/removal can publish the disappearance while it is blocked.
+        let (exiting, exit_entered) = mpsc::channel();
+        let (release_exit, continue_exit) = mpsc::channel();
+        let root = fixture.folder.canonicalize().unwrap();
+        host.runs
+            .with_start("drained", |runs| {
+                let completed = runs.reserve("drained", root.clone(), shell());
+                host.pty
+                    .spawn(
+                        "drained".into(),
+                        &root,
+                        "/bin/sh",
+                        &["-c", "exit 0"],
+                        None,
+                        None,
+                        80,
+                        24,
+                        None,
+                        Some(Box::new(move |_, _| {
+                            exiting.send(()).unwrap();
+                            let _ = continue_exit.recv_timeout(Duration::from_secs(5));
+                        })),
+                        completed,
+                    )
+                    .map_err(ApiError::Pty)
+            })
+            .unwrap();
+        assert_eq!(observed(), ["drained"]);
+        exit_entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        {
+            let _writer = host.admission.blocking_write();
+            let (removed, outcome) = host.drain_worktree_roots(std::slice::from_ref(&folder));
+            outcome.unwrap();
+            assert_eq!(removed, HashSet::from(["drained".into()]));
+        }
+        assert!(observed().is_empty());
+        release_exit.send(()).unwrap();
+
+        start("shutdown", None);
+        assert_eq!(observed(), ["shutdown"]);
+        assert_eq!(host.shutdown().0, 1);
+        assert!(observed().is_empty());
+        no_signal();
     }
 
     #[cfg(unix)]
@@ -623,8 +753,6 @@ mod tests {
                 80,
                 24,
                 None,
-                None,
-                false,
             )
             .unwrap();
         wait_until(|| {
@@ -663,17 +791,7 @@ mod tests {
         for (id, folder) in [("project", project.path()), ("unrelated", unrelated.path())] {
             project
                 .host
-                .tasks_start(
-                    id.into(),
-                    folder,
-                    "once".into(),
-                    None,
-                    80,
-                    24,
-                    None,
-                    Some("disconnected-owner".into()),
-                    false,
-                )
+                .tasks_start(id.into(), folder, "once".into(), None, 80, 24, None)
                 .unwrap();
         }
         wait_until(|| {
@@ -695,10 +813,9 @@ mod tests {
         project.host.release_folder(&project.folder);
         assert!(project.host.run_status("project").unwrap().live);
         let writer = project.host.admission.blocking_write();
-        project
-            .host
-            .drain_worktree_roots(&[project.path()])
-            .unwrap();
+        let (removed, outcome) = project.host.drain_worktree_roots(&[project.path()]);
+        outcome.unwrap();
+        assert_eq!(removed, HashSet::from(["project".into()]));
         drop(writer);
 
         assert_eq!(unsafe { libc::kill(project_pid, 0) }, -1);
@@ -706,7 +823,11 @@ mod tests {
             std::io::Error::last_os_error().raw_os_error(),
             Some(libc::ESRCH)
         );
-        assert!(project.host.runs.describe(&["project".into()]).is_empty());
+        assert!(project
+            .host
+            .runs
+            .describe_active(&["project".into()])
+            .is_empty());
         assert!(project.host.run_status("unrelated").unwrap().live);
         assert_eq!(unsafe { libc::kill(unrelated_pid, 0) }, 0);
         // A project singleton stopped by the barrier must release its lease.
@@ -720,12 +841,16 @@ mod tests {
                 80,
                 24,
                 None,
-                Some("disconnected-owner".into()),
-                false,
             )
             .unwrap();
-        project.host.tasks_stop("project-again".into()).unwrap();
-        project.host.tasks_stop("unrelated".into()).unwrap();
+        project
+            .host
+            .tasks_stop("project-again".into(), project.path())
+            .unwrap();
+        project
+            .host
+            .tasks_stop("unrelated".into(), unrelated.path())
+            .unwrap();
         assert_eq!(unsafe { libc::kill(unrelated_pid, 0) }, -1);
     }
 
@@ -749,132 +874,107 @@ mod tests {
                 80,
                 24,
                 None,
-                Some("disconnected-owner".into()),
-                false,
             )
             .unwrap();
         wait_until(|| {
             fixture.host.pty.run_state("archived").is_none()
-                && fixture
-                    .host
-                    .runs
-                    .completed_run("archived")
-                    .unwrap()
-                    .is_some()
+                && archived(&fixture.host, "archived", &fixture.path(), task()).is_ok()
         });
-        let canonical = fixture.folder.canonicalize().unwrap();
-        assert_eq!(
-            fixture
-                .host
-                .runs
-                .ids_in_roots(std::slice::from_ref(&canonical)),
-            ["archived"]
-        );
+        // Also cover a transcript from a previous daemon: it has no record
+        // in this coordinator and can only be discovered through its archive.
+        let store = fixture.host.runs.state.lock().completed.clone().unwrap();
+        let mut stored = store.get("archived").unwrap().unwrap();
+        stored.run_id = "persisted".into();
+        store.put(&stored, |_| {}).unwrap();
+        assert!(archived(&fixture.host, "persisted", &fixture.path(), task()).is_ok());
 
         let writer = fixture.host.admission.blocking_write();
-        fixture
-            .host
-            .drain_worktree_roots(&[fixture.path()])
-            .unwrap();
+        let (removed, outcome) = fixture.host.drain_worktree_roots(&[fixture.path()]);
+        outcome.unwrap();
+        assert_eq!(
+            removed,
+            HashSet::from(["archived".into(), "persisted".into()])
+        );
         drop(writer);
-        assert!(fixture.host.runs.describe(&["archived".into()]).is_empty());
         assert!(fixture
             .host
             .runs
-            .completed_run("archived")
-            .unwrap()
-            .is_none());
+            .describe_active(&["archived".into()])
+            .is_empty());
+        assert!(archived(&fixture.host, "archived", &fixture.path(), task()).is_err());
+        assert!(archived(&fixture.host, "persisted", &fixture.path(), task()).is_err());
     }
 
     #[test]
-    fn task_attach_only_and_reuse_never_execute_twice() {
-        let fixture = Fixture::new("printf x >> count; sleep 30");
-        let folder = fixture.path();
-        let (first, first_events) = subscriber();
-        assert!(matches!(
-            fixture.host.tasks_start(
-                "run".into(),
-                folder.clone(),
-                "once".into(),
-                None,
-                80,
-                24,
-                Some(first),
-                Some("owner".into()),
-                true
+    fn attach_is_non_spawning_and_checks_live_identity() {
+        let fixture = Fixture::new("printf x >> task-count; exec sleep 60");
+        let other = Fixture::new("true");
+        fs::write(fixture.folder.join(".axome/settings.jsonc"), serde_json::json!({
+            "shell": { "binaryPathOverride": "/bin/sh", "extraArgs": ["-c", "printf x >> shell-count; exec sleep 60"] }
+        }).to_string()).unwrap();
+        let host = &fixture.host;
+        for (kind, wrong_identity, count) in [
+            (
+                task(),
+                RunKind::Task {
+                    task_id: "other".into(),
+                },
+                "task-count",
             ),
-            Err(ApiError::NotFound(_))
-        ));
-        assert!(!fixture.folder.join("count").exists());
-        fixture
-            .host
-            .tasks_start(
-                "run".into(),
-                folder.clone(),
-                "once".into(),
-                None,
-                80,
-                24,
-                None,
-                Some("owner".into()),
-                false,
-            )
+            (
+                shell(),
+                RunKind::Shell {
+                    preset: Some("other".into()),
+                },
+                "shell-count",
+            ),
+        ] {
+            let attach = |folder: String, kind| {
+                host.pty_attach_view("run", &folder, kind, 80, 24, subscriber())
+            };
+            assert!(matches!(
+                attach(fixture.path(), kind.clone()),
+                Err(ApiError::NotFound(_))
+            ));
+            assert!(host.pty.live_run_ids().is_empty());
+            assert!(!fixture.folder.join(count).exists());
+            match kind {
+                RunKind::Shell { .. } => {
+                    host.shell_start("run".into(), fixture.path(), None, 80, 24, None)
+                }
+                RunKind::Task { .. } => host.tasks_start(
+                    "run".into(),
+                    fixture.path(),
+                    "once".into(),
+                    None,
+                    80,
+                    24,
+                    None,
+                ),
+            }
             .unwrap();
-        wait_until(|| fs::read(fixture.folder.join("count")).is_ok_and(|bytes| bytes == b"x"));
-        let (second, second_events) = subscriber();
-        fixture
-            .host
-            .tasks_start(
-                "run".into(),
-                folder.clone(),
-                "once".into(),
-                None,
-                90,
-                30,
-                Some(second),
-                Some("owner".into()),
-                true,
-            )
+            wait_until(|| fs::read(fixture.folder.join(count)).is_ok_and(|bytes| bytes == b"x"));
+            assert!(matches!(
+                attach(other.path(), kind.clone()),
+                Err(ApiError::InvalidArgument(_))
+            ));
+            assert!(matches!(
+                attach(fixture.path(), wrong_identity),
+                Err(ApiError::InvalidArgument(_))
+            ));
+            attach(fixture.path(), kind.clone()).unwrap();
+            match kind {
+                RunKind::Shell { .. } => host.shell_stop("run".into(), fixture.path()),
+                RunKind::Task { .. } => host.tasks_stop("run".into(), fixture.path()),
+            }
             .unwrap();
-        wait_until(|| {
-            second_events
-                .lock()
-                .iter()
-                .any(|event| matches!(event, PtyEvent::Started { .. }))
-        });
-        assert_eq!(fs::read(fixture.folder.join("count")).unwrap(), b"x");
-        assert!(matches!(
-            fixture.host.tasks_start(
-                "run".into(),
-                folder.clone(),
-                "different".into(),
-                None,
-                80,
-                24,
-                None,
-                Some("owner".into()),
-                false
-            ),
-            Err(ApiError::InvalidArgument(_))
-        ));
-        assert!(matches!(
-            fixture.host.tasks_start(
-                "run".into(),
-                folder,
-                "once".into(),
-                None,
-                80,
-                24,
-                None,
-                Some("other".into()),
-                true
-            ),
-            Err(ApiError::Pty(_))
-        ));
-        assert!(fixture.host.run_status("run").unwrap().live);
-        assert!(first_events.lock().is_empty());
-        fixture.host.tasks_stop("run".into()).unwrap();
-        assert!(!fixture.host.run_status("run").unwrap().live);
+            assert!(matches!(
+                attach(fixture.path(), kind),
+                Err(ApiError::NotFound(_))
+            ));
+            assert!(host.pty.live_run_ids().is_empty());
+            assert_eq!(fs::read(fixture.folder.join(count)).unwrap(), b"x");
+        }
     }
 
     #[test]
@@ -891,8 +991,6 @@ mod tests {
                 80,
                 24,
                 None,
-                Some("owner".into()),
-                false,
             )
             .unwrap();
         wait_until(|| fixture.host.run_status("run").unwrap().exited.is_some());
@@ -912,16 +1010,13 @@ mod tests {
         };
         fixture
             .host
-            .tasks_start(
-                "run".into(),
-                folder,
-                "once".into(),
-                None,
+            .pty_attach_view(
+                "run",
+                &folder,
+                task(),
                 80,
                 24,
-                Some(subscriber),
-                Some("owner".into()),
-                true,
+                view(PtyWindow::new("window".into()), subscriber),
             )
             .unwrap();
         assert!(String::from_utf8_lossy(&output.lock()).contains("retained-tail"));
@@ -930,7 +1025,10 @@ mod tests {
             .iter()
             .any(|event| matches!(event, PtyEvent::Exit { .. })));
         assert_eq!(fs::read(fixture.folder.join("count")).unwrap(), b"x");
-        fixture.host.tasks_stop("run".into()).unwrap();
+        fixture
+            .host
+            .tasks_stop("run".into(), fixture.path())
+            .unwrap();
         assert!(fixture.host.run_status("run").unwrap().exited.is_none());
     }
     #[test]
@@ -943,17 +1041,7 @@ mod tests {
                     let folder = folder.clone();
                     let host = &fixture.host;
                     scope.spawn(move || {
-                        host.tasks_start(
-                            "race".into(),
-                            folder,
-                            "once".into(),
-                            None,
-                            80,
-                            24,
-                            None,
-                            Some("owner".into()),
-                            false,
-                        )
+                        host.tasks_start("race".into(), folder, "once".into(), None, 80, 24, None)
                     })
                 })
                 .collect();
@@ -963,131 +1051,191 @@ mod tests {
         });
         wait_until(|| fs::read(fixture.folder.join("count")).is_ok_and(|bytes| bytes == b"x"));
         assert_eq!(fs::read(fixture.folder.join("count")).unwrap(), b"x");
-        fixture.host.tasks_stop("race".into()).unwrap();
+        fixture
+            .host
+            .tasks_stop("race".into(), fixture.path())
+            .unwrap();
     }
 
     #[tokio::test]
-    async fn discard_run_clears_discovery_and_record_before_same_id_restart() {
+    async fn discard_run_clears_record_before_same_id_restart() {
         let fixture = Fixture::new("true");
         fs::write(
             fixture.folder.join(".axome/settings.jsonc"),
             serde_json::json!({
-                "harnesses": {
-                    "omp": {
-                        "enabled": true,
-                        "binaryPathOverride": "/bin/sh",
-                        "extraArgs": ["-c", "printf x >> spawned; exec sleep 30"]
-                    }
+                "shell": {
+                    "binaryPathOverride": "/bin/sh",
+                    "extraArgs": ["-c", "printf x >> spawned; exec sleep 30"]
                 }
             })
             .to_string(),
         )
         .unwrap();
         let host = &fixture.host;
-        let start = || {
-            host.session_start(
-                "discarded".into(),
-                fixture.path(),
-                "omp".into(),
-                None,
-                None,
-                80,
-                24,
-                None,
-                Some("owner".into()),
-            )
-        };
-        let first = start().unwrap();
+        let start = || host.shell_start("discarded".into(), fixture.path(), None, 80, 24, None);
+        start().unwrap();
         wait_until(|| fs::read(fixture.folder.join("spawned")).is_ok_and(|bytes| bytes == b"x"));
-        assert!(!first.resumed);
-        assert_eq!(first.session_id, None);
         assert!(host.run_status("discarded").unwrap().live);
         assert!(host.runs.state.lock().records.contains_key("discarded"));
-        assert!(host.history_binder.has_pending("discarded"));
 
         host.discard_run("discarded").unwrap();
         let status = host.run_status("discarded").unwrap();
         assert!(!status.live);
         assert_eq!(status.exited, None);
         assert!(!host.runs.state.lock().records.contains_key("discarded"));
-        assert!(!host.history_binder.has_pending("discarded"));
 
-        let restarted = start().expect("discarded id must spawn, not reuse a missing transcript");
-        assert!(!restarted.resumed);
-        assert_eq!(restarted.session_id, None);
+        start().expect("discarded id must spawn, not reuse a missing transcript");
         wait_until(|| fs::read(fixture.folder.join("spawned")).is_ok_and(|bytes| bytes == b"xx"));
         assert!(host.run_status("discarded").unwrap().live);
-        assert!(host.history_binder.has_pending("discarded"));
         host.discard_run("discarded").unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
-    fn shell_reattach_preserves_started_pid_and_rejects_other_owner() {
-        let fixture = Fixture::new("true");
-        let folder = fixture.path();
-        let (first, first_events) = subscriber();
-        fixture
-            .host
-            .shell_start(
-                "terminal-run".into(),
-                folder.clone(),
-                None,
-                80,
-                24,
-                Some(first),
-                Some("owner".into()),
-            )
-            .unwrap();
-        wait_until(|| {
-            first_events
-                .lock()
-                .iter()
-                .any(|event| matches!(event, PtyEvent::Started { .. }))
-        });
-        let (second, second_events) = subscriber();
-        fixture
-            .host
-            .shell_start(
-                "terminal-run".into(),
-                folder.clone(),
-                None,
-                90,
-                30,
-                Some(second),
-                Some("owner".into()),
-            )
-            .unwrap();
-        let first_pid = first_events
-            .lock()
-            .iter()
-            .find_map(|event| match event {
-                PtyEvent::Started { pid, .. } => Some(*pid),
-                _ => None,
+    fn native_views_share_shell_and_task_until_host_shutdown() {
+        let command = r#"stty -echo; printf 'ready\n'; while IFS= read -r line; do printf 'received:%s ' "$line"; stty size; done"#;
+        let fixture = Fixture::new(command);
+        fs::write(
+            fixture.folder.join(".axome/settings.jsonc"),
+            serde_json::json!({
+                "shell": { "presets": {
+                    "shell-test": { "command": "/bin/sh", "args": ["-c", command] },
+                    "task-test": { "command": "/bin/sh" }
+                } }
             })
-            .unwrap();
-        let second_pid = second_events
-            .lock()
-            .iter()
-            .find_map(|event| match event {
-                PtyEvent::Started { pid, .. } => Some(*pid),
-                _ => None,
-            })
-            .unwrap();
-        assert_eq!(first_pid, second_pid);
-        assert!(matches!(
-            fixture.host.shell_start(
-                "terminal-run".into(),
-                folder,
-                None,
-                80,
-                24,
-                None,
-                Some("other".into()),
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(fixture.folder.join(".axome/tasks.jsonc"), serde_json::json!({
+            "version": 1, "tasks": [{ "id": "once", "label": "Once", "command": command, "shell": "task-test" }]
+        }).to_string()).unwrap();
+        let host = &fixture.host;
+        let mut pids = Vec::new();
+        for (id, kind) in [
+            (
+                "shell",
+                RunKind::Shell {
+                    preset: Some("shell-test".into()),
+                },
             ),
-            Err(ApiError::Pty(_))
-        ));
-        fixture.host.shell_stop("terminal-run".into()).unwrap();
+            ("task", task()),
+        ] {
+            let first = PtyWindow::new("first".into());
+            let second = PtyWindow::new("second".into());
+            let collect = |window| {
+                let output = Arc::new(Mutex::new(Vec::new()));
+                let seen = Arc::clone(&output);
+                let events = Arc::new(Mutex::new(Vec::new()));
+                let lifecycle = Arc::clone(&events);
+                let subscriber = view(
+                    window,
+                    PtySubscriber {
+                        output: Arc::new(move |bytes| {
+                            seen.lock().extend(bytes);
+                            Ok(())
+                        }),
+                        events: Arc::new(move |event| {
+                            lifecycle.lock().push(event);
+                            Ok(())
+                        }),
+                    },
+                );
+                (subscriber, output, events)
+            };
+            let (first_view, a_output, a_events) = collect(first.clone());
+            let a = match &kind {
+                RunKind::Shell { preset } => host.shell_start(
+                    id.into(),
+                    fixture.path(),
+                    preset.clone(),
+                    80,
+                    24,
+                    Some(first_view),
+                ),
+                RunKind::Task { .. } => host.tasks_start(
+                    id.into(),
+                    fixture.path(),
+                    "once".into(),
+                    None,
+                    80,
+                    24,
+                    Some(first_view),
+                ),
+            }
+            .unwrap()
+            .expect("start token");
+            let saw = |output: &Mutex<Vec<u8>>, text: &str| {
+                String::from_utf8_lossy(&output.lock()).contains(text)
+            };
+            wait_until(|| saw(&a_output, "ready"));
+            let (second_view, b_output, b_events) = collect(second.clone());
+            let b = host
+                .pty_attach_view(id, &fixture.path(), kind.clone(), 90, 30, second_view)
+                .unwrap();
+            let started = |events: &Mutex<Vec<PtyEvent>>| {
+                events
+                    .lock()
+                    .iter()
+                    .find_map(|event| {
+                        if let PtyEvent::Started { pid, .. } = event {
+                            *pid
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap()
+            };
+            let pid = started(&a_events);
+            assert_eq!(pid, started(&b_events));
+            pids.push(pid);
+            assert!(saw(&b_output, "ready"));
+            assert!(matches!(
+                b_events.lock().last(),
+                Some(PtyEvent::Synced { .. })
+            ));
+            let backend = |token, owner| host.pty.attachment_backend(id, token, Some(owner));
+            backend(a, "first").unwrap().resize(100, 40).unwrap();
+            backend(b, "second").unwrap().resize(110, 50).unwrap();
+            backend(a, "first").unwrap().write(b"from-first\n").unwrap();
+            wait_until(|| saw(&b_output, "received:from-first 50 110"));
+            backend(a, "first").unwrap().resize(120, 60).unwrap();
+            backend(b, "second")
+                .unwrap()
+                .write(b"from-second\n")
+                .unwrap();
+            for output in [&a_output, &b_output] {
+                wait_until(|| saw(output, "received:from-second 60 120"));
+                let output = output.lock();
+                let text = String::from_utf8_lossy(&output);
+                assert!(text.find("ready").unwrap() < text.find("received:from-first").unwrap());
+                assert!(
+                    text.find("received:from-first").unwrap()
+                        < text.find("received:from-second").unwrap()
+                );
+            }
+            host.release_window(&first);
+            assert!(backend(a, "first").is_err());
+            assert!(host
+                .pty_attach_view(id, &fixture.path(), kind, 80, 24, collect(first).0)
+                .is_err());
+            backend(b, "second")
+                .unwrap()
+                .write(b"still-running\n")
+                .unwrap();
+            wait_until(|| saw(&b_output, "received:still-running"));
+            assert!(!saw(&a_output, "still-running"));
+            assert!(host.run_status(id).unwrap().live);
+        }
+        assert_eq!(host.shutdown().0, 2);
+        for pid in pids {
+            assert_eq!(unsafe { libc::kill(pid as i32, 0) }, -1);
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ESRCH)
+            );
+        }
     }
+
     #[test]
     fn stalled_start_does_not_block_other_runs_and_same_run_stop_waits() {
         let fixture = Fixture::new("true");
@@ -1111,18 +1259,26 @@ mod tests {
             let host = &fixture.host;
             let folder = fixture.path();
             let start = scope.spawn(move || {
-                host.shell_start("slow".into(), folder, None, 80, 24, Some(subscriber), None)
+                host.shell_start(
+                    "slow".into(),
+                    folder,
+                    None,
+                    80,
+                    24,
+                    Some(view(PtyWindow::new("window".into()), subscriber)),
+                )
             });
             entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
             let (stopped_tx, stopped_rx) = std::sync::mpsc::channel();
+            let folder = fixture.path();
             scope.spawn(move || {
-                let result = host.shell_stop("slow".into());
+                let result = host.shell_stop("slow".into(), folder);
                 stopped_tx.send(result).unwrap();
             });
             let (other_tx, other_rx) = std::sync::mpsc::channel();
             let folder = fixture.path();
             scope.spawn(move || {
-                let result = host.shell_start("other".into(), folder, None, 80, 24, None, None);
+                let result = host.shell_start("other".into(), folder, None, 80, 24, None);
                 other_tx.send(result).unwrap();
             });
             let other = other_rx.recv_timeout(Duration::from_secs(2));
@@ -1138,199 +1294,6 @@ mod tests {
         });
         assert!(!fixture.host.run_status("slow").unwrap().live);
         assert!(fixture.host.run_status("other").unwrap().live);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn owner_close_waits_for_its_start_without_blocking_other_owner() {
-        let fixture = Fixture::new("true");
-        let folder = fixture.path();
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let release_rx = Mutex::new(release_rx);
-        let subscriber = PtySubscriber {
-            output: Arc::new(|_| Ok(())),
-            events: Arc::new(move |event| {
-                if matches!(event, PtyEvent::Started { .. }) {
-                    let _ = entered_tx.send(());
-                    let _ = release_rx.lock().recv_timeout(Duration::from_secs(5));
-                }
-                Ok(())
-            }),
-        };
-        let host = Arc::clone(&fixture.host);
-        let first = tokio::task::spawn_blocking(move || {
-            host.shell_start(
-                "first".into(),
-                folder,
-                None,
-                80,
-                24,
-                Some(subscriber),
-                Some("owner-a".into()),
-            )
-        });
-        tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(5)))
-            .await
-            .unwrap()
-            .unwrap();
-        let host = Arc::clone(&fixture.host);
-        let folder = fixture.path();
-        let same_owner_task = tokio::task::spawn_blocking(move || {
-            host.shell_start(
-                "same-owner".into(),
-                folder,
-                None,
-                80,
-                24,
-                None,
-                Some("owner-a".into()),
-            )?;
-            host.shell_stop("same-owner".into())
-        });
-        let same_owner = tokio::time::timeout(Duration::from_secs(2), same_owner_task).await;
-        let host = Arc::clone(&fixture.host);
-        let close =
-            tokio::task::spawn_blocking(move || host.release_owner("owner-a", &Default::default()));
-        let close_started = tokio::time::timeout(Duration::from_secs(5), async {
-            while !fixture.host.runs.owner_gate("owner-a").state.lock().closed {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .is_ok();
-        let host = Arc::clone(&fixture.host);
-        let folder = fixture.path();
-        let other_task = tokio::task::spawn_blocking(move || {
-            host.shell_start(
-                "second".into(),
-                folder,
-                None,
-                80,
-                24,
-                None,
-                Some("owner-b".into()),
-            )?;
-            host.shell_stop("second".into())
-        });
-        let other = tokio::time::timeout(Duration::from_secs(2), other_task).await;
-        let close_waited = !close.is_finished();
-        let _ = release_tx.send(());
-        first.await.unwrap().unwrap();
-        close.await.unwrap();
-        assert!(close_started, "owner close did not begin");
-        assert!(
-            close_waited,
-            "owner close must wait for its in-flight startup"
-        );
-        other.expect("unrelated owner blocked").unwrap().unwrap();
-        same_owner
-            .expect("another run for same owner blocked")
-            .unwrap()
-            .unwrap();
-        assert!(!fixture.host.run_status("first").unwrap().live);
-        assert!(matches!(
-            fixture.host.shell_start(
-                "late".into(),
-                fixture.path(),
-                None,
-                80,
-                24,
-                None,
-                Some("owner-a".into()),
-            ),
-            Err(ApiError::NotFound(_))
-        ));
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn restored_owner_reconciliation_ignores_other_owners_stalled_task() {
-        let fixture = Fixture::new("true");
-        fs::write(
-            fixture.folder.join(".axome/tasks.jsonc"),
-            serde_json::json!({
-                "version": 1,
-                "tasks": [{ "id": "once", "label": "Once", "command": "true", "singleton": false }]
-            })
-            .to_string(),
-        )
-        .unwrap();
-        fixture
-            .host
-            .tasks_start(
-                "completed".into(),
-                fixture.path(),
-                "once".into(),
-                None,
-                80,
-                24,
-                None,
-                Some("owner-b".into()),
-                false,
-            )
-            .unwrap();
-        wait_until(|| {
-            fixture
-                .host
-                .run_status("completed")
-                .unwrap()
-                .exited
-                .is_some()
-        });
-
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let release_rx = Mutex::new(release_rx);
-        let subscriber = PtySubscriber {
-            output: Arc::new(|_| Ok(())),
-            events: Arc::new(move |event| {
-                if matches!(event, PtyEvent::Started { .. }) {
-                    let _ = entered_tx.send(());
-                    let _ = release_rx.lock().recv_timeout(Duration::from_secs(5));
-                }
-                Ok(())
-            }),
-        };
-        let host = Arc::clone(&fixture.host);
-        let folder = fixture.path();
-        let first = tokio::task::spawn_blocking(move || {
-            host.tasks_start(
-                "stalled".into(),
-                folder,
-                "once".into(),
-                None,
-                80,
-                24,
-                Some(subscriber),
-                Some("owner-a".into()),
-                false,
-            )
-        });
-        tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(5)))
-            .await
-            .unwrap()
-            .unwrap();
-        let host = Arc::clone(&fixture.host);
-        let mut ready = tokio::task::spawn_blocking(move || {
-            host.release_unrestored_tasks("owner-b", &HashSet::new())
-        });
-        let independent = tokio::time::timeout(Duration::from_secs(2), &mut ready).await;
-        let finished_before_release = independent.is_ok();
-        let _ = release_tx.send(());
-        first.await.unwrap().unwrap();
-        match independent {
-            Ok(result) => result.unwrap().unwrap(),
-            Err(_) => ready.await.unwrap().unwrap(),
-        }
-        assert!(
-            finished_before_release,
-            "owner-b ready waited for owner-a task startup"
-        );
-        assert!(fixture
-            .host
-            .run_status("completed")
-            .unwrap()
-            .exited
-            .is_none());
     }
 
     #[test]
@@ -1352,17 +1315,7 @@ mod tests {
             let host = Arc::clone(&fixture.host);
             let folder = fixture.path();
             let queued = tokio::task::spawn_blocking(move || {
-                host.tasks_start(
-                    "queued".into(),
-                    folder,
-                    "once".into(),
-                    None,
-                    80,
-                    24,
-                    None,
-                    Some("owner".into()),
-                    false,
-                )
+                host.tasks_start("queued".into(), folder, "once".into(), None, 80, 24, None)
             });
             fixture.host.shutdown();
             let _ = release_tx.send(());
@@ -1397,10 +1350,10 @@ mod tests {
                         task_id: "once".into(),
                     },
                 )
-                .1
                 .unwrap()
             });
             completion(CompletedRun {
+                identity: None,
                 run_id: id.into(),
                 exit_code: Some(0),
                 output_start: 0,
@@ -1408,9 +1361,11 @@ mod tests {
                 events: Vec::new(),
             });
         }
-        assert!(fixture.host.completed_run("old").unwrap().is_none());
+        assert!(archived(&fixture.host, "old", &fixture.path(), task()).is_err());
         assert_eq!(
-            fixture.host.completed_run("new").unwrap().unwrap().output,
+            archived(&fixture.host, "new", &fixture.path(), task())
+                .unwrap()
+                .output,
             b"new"
         );
         let state = fixture.host.runs.state.lock();
@@ -1419,93 +1374,26 @@ mod tests {
         assert!(!state.records.contains_key("old"));
         drop(state);
         assert!(matches!(
-            fixture.host.tasks_start(
-                "new".into(),
-                fixture.path(),
-                "wrong-task".into(),
-                None,
-                80,
-                24,
-                None,
-                None,
-                true,
+            archived(
+                &fixture.host,
+                "new",
+                &fixture.path(),
+                RunKind::Task {
+                    task_id: "wrong-task".into()
+                }
             ),
             Err(ApiError::InvalidArgument(_))
         ));
+        let other = Fixture::new("true");
         assert!(matches!(
-            fixture.host.tasks_start(
-                "old".into(),
-                fixture.path(),
-                "once".into(),
-                None,
-                80,
-                24,
-                None,
-                None,
-                true,
-            ),
+            archived(&fixture.host, "new", &other.path(), task()),
+            Err(ApiError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            archived(&fixture.host, "old", &fixture.path(), task()),
             Err(ApiError::NotFound(_))
         ));
         assert!(!fixture.folder.join("count").exists());
-    }
-
-    #[test]
-    fn restored_view_releases_only_unrestored_completed_owned_tasks() {
-        let fixture = Fixture::new("if test -e keepalive; then sleep 30; else printf tail; fi");
-        for (id, owner) in [
-            ("discard", "owner"),
-            ("saved", "owner"),
-            ("transfer", "owner"),
-            ("foreign", "other"),
-        ] {
-            let (subscriber, _) = subscriber();
-            fixture
-                .host
-                .tasks_start(
-                    id.into(),
-                    fixture.path(),
-                    "once".into(),
-                    None,
-                    80,
-                    24,
-                    Some(subscriber),
-                    Some(owner.into()),
-                    false,
-                )
-                .unwrap();
-            wait_until(|| fixture.host.run_status(id).unwrap().exited.is_some());
-        }
-        fixture.host.pty.pause_owned("transfer", "owner").unwrap();
-        fs::write(fixture.folder.join("keepalive"), "").unwrap();
-        fixture
-            .host
-            .tasks_start(
-                "live".into(),
-                fixture.path(),
-                "once".into(),
-                None,
-                80,
-                24,
-                None,
-                Some("owner".into()),
-                false,
-            )
-            .unwrap();
-        fixture
-            .host
-            .release_unrestored_tasks("owner", &["saved".into()].into())
-            .unwrap();
-        assert!(fixture.host.run_status("discard").unwrap().exited.is_none());
-        for id in ["saved", "transfer", "foreign"] {
-            assert!(
-                fixture.host.run_status(id).unwrap().exited.is_some(),
-                "{id} must remain retained"
-            );
-        }
-        assert!(fixture.host.run_status("live").unwrap().live);
-        let state = fixture.host.runs.state.lock();
-        assert!(!state.records.contains_key("discard"));
-        assert!(!state.gates.contains_key("discard"));
     }
 
     #[test]
@@ -1525,10 +1413,10 @@ mod tests {
                     task_id: "once".into(),
                 },
             )
-            .1
             .unwrap()
         });
         old(CompletedRun {
+            identity: None,
             run_id: "old".into(),
             exit_code: Some(0),
             output_start: 0,
@@ -1544,7 +1432,6 @@ mod tests {
                     task_id: "once".into(),
                 },
             )
-            .1
             .unwrap()
         });
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
@@ -1560,6 +1447,7 @@ mod tests {
             entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
             let archive = scope.spawn(move || {
                 new(CompletedRun {
+                    identity: None,
                     run_id: "new".into(),
                     exit_code: Some(0),
                     output_start: 0,
@@ -1604,7 +1492,6 @@ mod tests {
                     task_id: "once".into(),
                 },
             )
-            .1
             .unwrap()
         });
         let gate = fixture.host.runs.state.lock().records["archive"]
@@ -1614,6 +1501,7 @@ mod tests {
         std::thread::scope(|scope| {
             let archive = scope.spawn(move || {
                 completion(CompletedRun {
+                    identity: None,
                     run_id: "archive".into(),
                     exit_code: Some(0),
                     output_start: 0,
@@ -1627,10 +1515,7 @@ mod tests {
             archive.join().unwrap();
         });
         assert_eq!(
-            fixture
-                .host
-                .completed_run("archive")
-                .unwrap()
+            archived(&fixture.host, "archive", &fixture.path(), task())
                 .unwrap()
                 .output,
             b"tail"
@@ -1648,7 +1533,7 @@ mod tests {
                 chrono::Duration::days(7),
             )));
         let completion = fixture.host.runs.with_run("closed", |runs| {
-            let (_, completion) = runs.reserve(
+            let completion = runs.reserve(
                 "closed",
                 fixture.folder.clone(),
                 RunKind::Task {
@@ -1657,7 +1542,10 @@ mod tests {
             );
             completion.unwrap()
         });
-        fixture.host.tasks_stop("closed".into()).unwrap();
+        fixture
+            .host
+            .tasks_stop("closed".into(), fixture.path())
+            .unwrap();
         fixture.host.runs.with_run("closed", |runs| {
             runs.reserve(
                 "closed",
@@ -1668,13 +1556,14 @@ mod tests {
             );
         });
         completion(CompletedRun {
+            identity: None,
             run_id: "closed".into(),
             exit_code: Some(0),
             output_start: 0,
             output: b"should-not-reappear".to_vec(),
             events: Vec::new(),
         });
-        assert!(fixture.host.completed_run("closed").unwrap().is_none());
+        assert!(archived(&fixture.host, "closed", &fixture.path(), task()).is_err());
     }
 
     struct KillOnSecondTry {
@@ -1697,79 +1586,43 @@ mod tests {
                 _ => Ok(()),
             }
         }
-        fn detaches_on_shutdown(&self) -> bool {
-            false
-        }
     }
 
     #[test]
-    fn failed_owner_stop_keeps_failed_run_retryable_and_owner_fenced() {
+    fn failed_stop_keeps_run_and_singleton_retryable() {
         let fixture = Fixture::new("true");
         let host = &fixture.host;
-        let mut attempts = Vec::new();
-        for id in ["stubborn", "plain"] {
-            let tries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let backend = KillOnSecondTry {
-                attempts: Arc::clone(&tries),
-            };
-            // The ordinary run consumes its failing attempt up front.
-            if id == "plain" {
-                tries.store(1, std::sync::atomic::Ordering::Release);
-            }
-            host.runs.with_run(id, |runs| {
-                runs.reserve(
-                    id,
-                    fixture.folder.clone(),
-                    RunKind::Task { task_id: id.into() },
-                );
-            });
-            host.tasks
-                .register_singleton(fixture.folder.clone(), id.into(), id.into())
-                .unwrap();
-            host.pty
-                .adopt(id.into(), Box::new(backend), None, Some("owner".into()))
-                .unwrap();
-            attempts.push(tries);
-        }
-        let tracked = |id: &str| host.runs.state.lock().records.contains_key(id);
-        // A probe registration succeeds only once the candidate's lease is gone.
-        let leased = |task: &str| {
-            let free = host
-                .tasks
-                .register_singleton(fixture.folder.clone(), task.into(), "probe".into())
-                .is_ok();
-            host.tasks.release_singleton_by_run_id("probe");
-            !free
-        };
-        assert!(leased("stubborn") && leased("plain"));
-
-        assert!(matches!(host.stop_owner("owner"), Err(ApiError::Pty(_))));
-        assert_eq!(host.pty.run_state("stubborn"), Some(PtyRunState::Live));
-        assert!(tracked("stubborn"), "failed run lost its metadata");
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        host.runs.with_run("stubborn", |runs| {
+            runs.reserve("stubborn", fixture.folder.clone(), task());
+        });
+        host.tasks
+            .register_singleton(fixture.folder.clone(), "once".into(), "stubborn".into())
+            .unwrap();
         host.pty
-            .write("stubborn", b"still reachable")
-            .expect("failed stop marked the run shut down");
-        assert!(host.pty.run_state("plain").is_none());
-        assert!(!tracked("plain"), "stopped run kept its metadata");
-        assert!(leased("stubborn"), "failed run lost its singleton lease");
-        assert!(!leased("plain"), "stopped run kept its singleton lease");
-        assert!(matches!(
-            host.runs.owner_activity(Some("owner")),
-            Err(ApiError::NotFound(_))
-        ));
-
-        host.stop_owner("owner").unwrap();
-        assert!(host.pty.run_state("stubborn").is_none());
-        assert!(!tracked("stubborn"));
-        assert!(!leased("stubborn"), "retry kept the singleton lease");
-        assert_eq!(
-            attempts
-                .iter()
-                .map(|tries| tries.load(std::sync::atomic::Ordering::Acquire))
-                .collect::<Vec<_>>(),
-            vec![2, 2],
-            "stopped run was killed again on retry"
-        );
-        assert!(host.runs.owner_activity(Some("owner")).is_err());
+            .adopt(
+                "stubborn".into(),
+                Box::new(KillOnSecondTry {
+                    attempts: Arc::clone(&attempts),
+                }),
+            )
+            .unwrap();
+        let stop = || host.tasks_stop("stubborn".into(), fixture.path());
+        assert!(matches!(stop(), Err(ApiError::Pty(_))));
+        assert!(host.runs.state.lock().records.contains_key("stubborn"));
+        assert!(host.run_status("stubborn").unwrap().live);
+        assert!(host
+            .tasks
+            .register_singleton(fixture.folder.clone(), "once".into(), "probe".into())
+            .is_err());
+        host.pty.write("stubborn", b"still reachable").unwrap();
+        stop().unwrap();
+        stop().unwrap(); // A lost acknowledgement can be retried without killing again.
+        assert!(!host.runs.state.lock().records.contains_key("stubborn"));
+        assert!(host
+            .tasks
+            .register_singleton(fixture.folder.clone(), "once".into(), "probe".into())
+            .is_ok());
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::Acquire), 2);
     }
 }

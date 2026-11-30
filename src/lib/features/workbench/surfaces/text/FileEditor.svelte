@@ -21,16 +21,15 @@
   import {
     approveLargeTextFile,
     isLargeTextFileApproved,
-    clearTextSurfaceDirtyIfClosed,
     discardTextSurfaceBuffer,
     getTextBaseVersion,
     isTextSurfaceDirty,
     markTextSurfaceSaved,
     setTextBaseVersion,
     setTextSurfaceDirty
-  } from '$lib/features/workbench/surfaces/text/service.svelte'
-  import { promoteTab, renameTextTab } from '$lib/features/workbench/state.svelte'
-  import { closeTabWithChecks } from '$lib/features/workbench/tabActions.svelte'
+  } from '$lib/features/workbench/surfaces/text/buffers.svelte'
+  import { getRightTab, promoteRightTab, writeTextRightTab } from '$lib/features/workbench/rightPane.svelte'
+  import { closeRightTabWithChecks } from '$lib/features/workbench/actions.svelte'
   import { getErrorMessage } from '$lib/utils/client-error'
   import { getGitSummary } from '$lib/features/git/state.svelte'
 
@@ -42,8 +41,7 @@
     folderPath,
     gitRef,
     refLabel,
-    initialTemporary = false,
-    locked = false
+    initialTemporary = false
   }: {
     tabId: string
     /** `null` = unsaved "Untitled" buffer. First save triggers save-as. */
@@ -54,7 +52,6 @@
     /** Display label for the snapshot (e.g. "abc1234"). */
     refLabel?: string
     initialTemporary?: boolean
-    locked?: boolean
   } = $props()
 
   const WHOLE_FILE_LIMIT = 16 * 1024 * 1024
@@ -239,6 +236,7 @@
       return null
     }
     const requestId = crypto.randomUUID()
+    const tab = getRightTab(tabId)
     let stop: (() => void) | undefined
     try {
       stop = await backend.files.onReadProgress((event) => {
@@ -257,7 +255,7 @@
       activeStream = requestId
       progress = { bytes: 0, total: stat.size }
       const file = await backend.files.readStream(requestId, folder, target, stat.version, stat.size)
-      if (token !== readToken) return null
+      if (token !== readToken || !tab || getRightTab(tabId) !== tab) return null
       discardTextSurfaceBuffer({ id: tabId, folderPath: folder, filePath: target })
       approveLargeTextFile(tabId, folder, target)
       streamed = true
@@ -383,15 +381,12 @@
       if (isReadonly) {
         throw new Error('Cannot write read-only files.')
       }
-      diskVersion = await backend.files.write(folderPath, targetRel, savedContent, expectedVersion)
-      markTextSurfaceSaved(folderPath, targetRel, savedContent, diskVersion)
-      content = savedContent
-      if (filePath == null) {
-        discardTextSurfaceBuffer({ id: tabId, folderPath, filePath: null })
-        // Promote the tab to the real path. The filePath effect will
-        // reload, but editContent already matches so no flash.
-        renameTextTab(tabId, targetRel)
-      }
+      await writeTextRightTab(tabId, targetRel, async () => {
+        diskVersion = await backend.files.write(folderPath, targetRel, savedContent, expectedVersion)
+        markTextSurfaceSaved(folderPath, targetRel, savedContent, diskVersion)
+        content = savedContent
+        if (filePath == null) discardTextSurfaceBuffer({ id: tabId, folderPath, filePath: null })
+      })
       if (isNix) {
         if (await shouldUseLegacyNixLint(targetRel)) {
           await lintNix()
@@ -562,13 +557,14 @@
     retainedDirtyPending = false
     if (isReadonly) return
     editContent = value
+    // A pending preview open must see edits before its claim resolves, not after the next Svelte flush.
+    setTextSurfaceDirty(tabId, dirty)
     if (initialTemporary && !promotedOnEdit) {
       promotedOnEdit = true
-      const id = tabId
-      // Keep the first edit's Monaco update isolated from the workbench
-      // commit that flips preview chrome to persistent chrome.
+      const tab = getRightTab(tabId)
+      // Keep the Monaco update isolated from the chrome update; the ID may be reused meanwhile.
       setTimeout(() => {
-        promoteTab(id)
+        if (tab && getRightTab(tab.id) === tab) promoteRightTab(tab.id)
       }, 0)
     }
   }
@@ -579,6 +575,7 @@
     void folderPath
     void gitRef
     untrack(() => {
+      promotedOnEdit = false
       streamed = !gitRef && filePath !== null && isLargeTextFileApproved(tabId, folderPath, filePath)
       mode = filePath != null && isMarkdownFile(filePath) ? 'split' : 'edit'
       lintDiagnostics = []
@@ -596,17 +593,7 @@
   // filePath yet — still participate, and so promoting an untitled to
   // a real path doesn't orphan its dirty entry under the stale key.
   //
-  // Split into two effects on purpose: a single effect that captured
-  // tabId and also depended on `dirty` would run its cleanup on every
-  // keystroke — clearing then re-setting the dirty entry — and any
-  // $derived reader of the registry would see it flicker off and back
-  // on every character typed.
-  $effect(() => {
-    const id = tabId
-    return () => {
-      clearTextSurfaceDirtyIfClosed(id)
-    }
-  })
+  // Closing or replacing the tab clears this entry; merely hiding the editor doesn't.
   $effect(() => {
     if (dirty) {
       retainedDirtyPending = false
@@ -626,7 +613,6 @@
       value={editContent}
       {language}
       readonly={isReadonly}
-      {locked}
       {wordWrap}
       onchange={handleEditorChange}
       {filePath}
@@ -729,7 +715,7 @@
               loading = false
               readBlocked = true
               error = 'File read cancelled.'
-              void closeTabWithChecks(tabId)
+              void closeRightTabWithChecks(tabId)
             }}>Cancel</Button
           >
         {:else}

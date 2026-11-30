@@ -1,6 +1,7 @@
 import type { ToolStep } from '../../turns'
 import type { ChatCommandExit, ChatContent } from '$lib/types/backend'
-import { pathText, record } from './payload'
+import { pathText } from './payload'
+import { record } from '$lib/utils/record'
 
 function parseExit(value: unknown): ChatCommandExit | null {
   const e = record(value)

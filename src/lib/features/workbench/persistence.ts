@@ -1,61 +1,119 @@
-// Workbench persistence — debounced save/restore of this window's tab list.
+// Workbench restore state is local to a desktop window or browser tab.
 //
-// Persistence is part of normal operation, not a reload-only hook, so a
-// crash or force-quit can never drop more than one debounce window of
-// state. Each workbench stores its own blob under `workbench:<id>`.
+// Stores only view-local layout preferences:
+// - Per-project right-pane tabs (text & diff only), split/work mode
+// - Last active project
+// - Open chat metadata
 
-import { backend } from '$lib/api/backend'
-import { platform } from '$lib/platform'
 import {
-  isProcessLive,
+  chatHostKey,
+  generateTabId,
+  newChatItemId,
+  type ChatItemId,
   type DiffSource,
-  type PersistedTab,
-  type PersistedWorkbenchV4,
-  type Tab,
-  type Workbench
+  type OpenItem,
+  type PersistedOpenChatItem,
+  type PersistedRightTab,
+  type ProjectRightPane,
+  type RightTab,
+  type TabId
 } from '$lib/features/workbench/model'
-import { basename } from '$lib/utils/paths'
+import { platform } from '$lib/platform'
+import { getErrorMessage } from '$lib/utils/client-error'
+import { basename, normalizeAbsolutePath, splitRemotePath } from '$lib/utils/paths'
 
-const WORKBENCH_DEBOUNCE_MS = 250
+const WEB_SESSION_KEY = 'axome:workbench:web:session:v1'
+const WEB_SEED_KEY = 'axome:workbench:web:seed:v1'
+const SAVE_DEBOUNCE_MS = 200
+let stopped = false
 
-// ---------------------------------------------------------------------------
-// Serialization
-// ---------------------------------------------------------------------------
+interface PersistedProjectRightPane {
+  tabs: PersistedRightTab[]
+  splitOpen: boolean
+  workMode: boolean
+}
 
-export function tabToPersisted(tab: Tab): PersistedTab | null {
+interface PersistedWorkbench {
+  rightPanes: Record<string, PersistedProjectRightPane>
+  openItems: PersistedOpenChatItem[]
+  activeProject: string | null
+}
+
+type RestoreField = keyof PersistedWorkbench
+type StoredSnapshot = Record<RestoreField, unknown>
+
+function requireStorage(name: 'localStorage' | 'sessionStorage'): Storage {
+  const storage = globalThis[name]
+  if (!storage) throw new Error(`${name} is unavailable`)
+  return storage
+}
+
+function desktopKey(field: RestoreField): string {
+  return `axome:workbench:desktop:v1:${platform.clientId}:${field}`
+}
+
+function parseWebSnapshot(raw: string | null): StoredSnapshot {
+  let parsed: Partial<StoredSnapshot> | null = null
+  try {
+    if (raw !== null) parsed = JSON.parse(raw)
+  } catch {
+    // A damaged record should not prevent restoring or saving this tab.
+  }
+  return {
+    rightPanes: parsed?.rightPanes ?? {},
+    openItems: parsed?.openItems ?? [],
+    activeProject: parsed?.activeProject ?? null
+  }
+}
+
+function readWebSeed(): string | null {
+  try {
+    return globalThis.localStorage?.getItem(WEB_SEED_KEY) ?? null
+  } catch {
+    return null
+  }
+}
+
+function webSnapshot(session: Storage): StoredSnapshot {
+  const raw = session.getItem(WEB_SESSION_KEY)
+  if (raw !== null) return parseWebSnapshot(raw)
+
+  // The snapshot itself marks this tab initialized, even when all fields are empty.
+  const snapshot = parseWebSnapshot(readWebSeed())
+  if (!stopped) session.setItem(WEB_SESSION_KEY, JSON.stringify(snapshot))
+  return snapshot
+}
+
+function readRestoreField(field: RestoreField): unknown {
+  if (platform.native) {
+    const raw = globalThis.localStorage?.getItem(desktopKey(field))
+    return raw ? JSON.parse(raw) : null
+  }
+  const session = globalThis.sessionStorage
+  return session ? webSnapshot(session)[field] : null
+}
+
+function writeRestoreField<K extends RestoreField>(field: K, value: PersistedWorkbench[K], updateSeed = true): void {
+  if (platform.native) {
+    const storage = requireStorage('localStorage')
+    const key = desktopKey(field)
+    if (value === null) storage.removeItem(key)
+    else storage.setItem(key, JSON.stringify(value))
+    return
+  }
+
+  const session = requireStorage('sessionStorage')
+  const snapshot = webSnapshot(session)
+  snapshot[field] = value
+  const raw = JSON.stringify(snapshot)
+  session.setItem(WEB_SESSION_KEY, raw)
+  // Replace the seed with this tab's whole snapshot, never merge across tabs.
+  if (updateSeed) requireStorage('localStorage').setItem(WEB_SEED_KEY, raw)
+}
+
+function rightTabToPersisted(tab: RightTab): PersistedRightTab | null {
   switch (tab.kind) {
-    case 'session':
-      return {
-        kind: 'session',
-        folderPath: tab.folderPath,
-        title: tab.title,
-        harnessId: tab.harnessId,
-        preset: tab.preset,
-        runId: tab.runId,
-        sessionId: tab.sessionId,
-        locked: tab.locked
-      }
-    case 'chat':
-      return {
-        kind: 'chat',
-        folderPath: tab.folderPath,
-        title: tab.title,
-        sessionId: tab.sessionId,
-        locked: tab.locked
-      }
-    case 'shell':
-      return {
-        kind: 'shell',
-        folderPath: tab.folderPath,
-        title: tab.title,
-        preset: tab.preset,
-        runId: tab.runId,
-        locked: tab.locked
-      }
     case 'text':
-      // Untitled / new-empty buffers have no filePath yet and can't be
-      // round-tripped to disk — drop them from persistence and the
-      // closed-tab stack.
       if (tab.filePath == null) return null
       return {
         kind: 'text',
@@ -63,11 +121,9 @@ export function tabToPersisted(tab: Tab): PersistedTab | null {
         filePath: tab.filePath,
         gitRef: tab.gitRef,
         refLabel: tab.refLabel,
-        temporary: tab.temporary,
-        locked: tab.locked
+        temporary: tab.temporary
       }
     case 'diff':
-      // Clipboard text stays out of storage and reopen history, like untitled buffers.
       if (tab.source.kind === 'compare' && tab.source.left.kind === 'clipboard') return null
       return {
         kind: 'diff',
@@ -85,26 +141,7 @@ export function tabToPersisted(tab: Tab): PersistedTab | null {
                 }
               : tab.source,
         initialFile: tab.initialFile,
-        temporary: tab.temporary,
-        locked: tab.locked
-      }
-    case 'new-tab':
-      // Persisted so a folder whose only tab is the new tab page survives a
-      // restart instead of silently vanishing from the tab strip.
-      return { kind: 'new-tab', folderPath: tab.folderPath, locked: tab.locked }
-    case 'task':
-      // Only active runs belong in the snapshot, regardless of host type.
-      if (!isProcessLive(tab.status)) return null
-      return {
-        kind: 'task',
-        folderPath: tab.folderPath,
-        runId: tab.runId,
-        taskId: tab.taskId,
-        activeFilePath: tab.activeFilePath,
-        label: tab.label,
-        icon: tab.icon,
-        group: tab.group,
-        locked: tab.locked
+        temporary: tab.temporary
       }
     default: {
       const _exhaustive: never = tab
@@ -113,76 +150,8 @@ export function tabToPersisted(tab: Tab): PersistedTab | null {
   }
 }
 
-export function serializeWorkbench(wb: Workbench): PersistedWorkbenchV4 {
-  const tabs: PersistedTab[] = []
-  let activeTabIndex = -1
-  for (const tab of wb.tabs) {
-    const persisted = tabToPersisted(tab)
-    if (!persisted) continue
-    if (tab.id === wb.activeTabId) activeTabIndex = tabs.length
-    tabs.push(persisted)
-  }
-  // If the active tab was dropped from persistence (for example, an
-  // untitled buffer or completed task), restore the last persisted tab.
-  if (activeTabIndex < 0 && tabs.length > 0) activeTabIndex = tabs.length - 1
-  return { version: 4, activeTabIndex, tabs }
-}
-
-export function persistedToTab(persisted: PersistedTab, id: string): Tab {
+function persistedToRightTab(persisted: PersistedRightTab, id: TabId): RightTab {
   switch (persisted.kind) {
-    case 'session':
-      return {
-        kind: 'session',
-        id,
-        folderPath: persisted.folderPath,
-        title: persisted.title,
-        harnessId: persisted.harnessId,
-        preset: persisted.preset,
-        runId: persisted.runId ?? null,
-        sessionId: persisted.sessionId,
-        // Restored processes start lazily on first activation.
-        status: 'dormant',
-        locked: persisted.locked
-      }
-    case 'chat':
-      return {
-        kind: 'chat',
-        id,
-        folderPath: persisted.folderPath,
-        title: persisted.title,
-        sessionId: persisted.sessionId,
-        status: 'dormant',
-        unreadAt: null,
-        locked: persisted.locked
-      }
-    case 'shell':
-      return {
-        kind: 'shell',
-        id,
-        folderPath: persisted.folderPath,
-        title: persisted.title,
-        preset: persisted.preset,
-        runId: persisted.runId ?? null,
-        status: 'dormant',
-        locked: persisted.locked
-      }
-    case 'task':
-      return {
-        kind: 'task',
-        id,
-        folderPath: persisted.folderPath,
-        runId: persisted.runId,
-        attachOnly: true,
-        taskId: persisted.taskId,
-        activeFilePath: persisted.activeFilePath,
-        label: persisted.label,
-        icon: persisted.icon,
-        group: persisted.group,
-        // Restored runs reattach or fail; a missing run never executes again.
-        status: 'starting',
-        exitCode: null,
-        locked: persisted.locked
-      }
     case 'text':
       return {
         kind: 'text',
@@ -191,7 +160,6 @@ export function persistedToTab(persisted: PersistedTab, id: string): Tab {
         filePath: persisted.filePath,
         fileName: basename(persisted.filePath),
         temporary: persisted.temporary,
-        locked: persisted.locked,
         gitRef: persisted.gitRef,
         refLabel: persisted.refLabel
       }
@@ -207,28 +175,13 @@ export function persistedToTab(persisted: PersistedTab, id: string): Tab {
           }
           break
         case 'commit':
-          source = {
-            kind: 'commit',
-            commitHash: persisted.source.commitHash,
-            shortHash: persisted.source.shortHash,
-            message: persisted.source.message
-          }
+          source = { ...persisted.source }
           break
         case 'stash':
-          source = {
-            kind: 'stash',
-            stashIndex: persisted.source.stashIndex,
-            message: persisted.source.message
-          }
+          source = { ...persisted.source }
           break
         case 'range':
-          source = {
-            kind: 'range',
-            base: persisted.source.base,
-            baseLabel: persisted.source.baseLabel,
-            target: persisted.source.target,
-            targetLabel: persisted.source.targetLabel
-          }
+          source = { ...persisted.source }
           break
         case 'compare':
           source = { kind: 'compare', left: persisted.source.left, right: persisted.source.right }
@@ -250,12 +203,9 @@ export function persistedToTab(persisted: PersistedTab, id: string): Tab {
         folderPath: persisted.folderPath,
         source,
         initialFile: persisted.initialFile,
-        temporary: persisted.temporary,
-        locked: persisted.locked
+        temporary: persisted.temporary
       }
     }
-    case 'new-tab':
-      return { kind: 'new-tab', id, folderPath: persisted.folderPath, locked: persisted.locked, temporary: true }
     default: {
       const _exhaustive: never = persisted
       return _exhaustive
@@ -263,118 +213,225 @@ export function persistedToTab(persisted: PersistedTab, id: string): Tab {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Debounced persistence
-// ---------------------------------------------------------------------------
-
-export interface WorkbenchWriter {
-  schedule(produce: () => PersistedWorkbenchV4): void
-  flush(): Promise<void>
-  stop(): void
+function serializeRightPane(pane: ProjectRightPane): PersistedProjectRightPane {
+  const tabs: PersistedRightTab[] = []
+  for (const tab of pane.tabs) {
+    const persisted = rightTabToPersisted(tab)
+    if (persisted) tabs.push(persisted)
+  }
+  return {
+    tabs,
+    splitOpen: pane.splitOpen && tabs.length > 0,
+    workMode: pane.workMode
+  }
 }
 
-/** One ordered, deduplicated writer per persistence key. */
-export function createWorkbenchWriter(save: (json: string) => Promise<void>): WorkbenchWriter {
-  let timer: ReturnType<typeof setTimeout> | undefined
-  let pending: (() => PersistedWorkbenchV4) | null = null
-  let lastWrittenJson: string | null = null
-  let stopped = false
-  let inFlight: Promise<void> | null = null
+function deserializeRightPane(persisted: PersistedProjectRightPane): ProjectRightPane {
+  const tabs: RightTab[] = []
+  for (const item of persisted.tabs) {
+    if (item?.kind === 'text') {
+      if (typeof item.filePath !== 'string') continue
+    } else if (item?.kind === 'diff') {
+      if (!item.source || (item.source.kind === 'compare' && item.source.left?.kind === 'clipboard')) continue
+    } else {
+      continue
+    }
+    tabs.push(persistedToRightTab(item, generateTabId()))
+  }
+  return {
+    tabs,
+    activeTabId: tabs.at(-1)?.id ?? null,
+    splitOpen: Boolean(persisted.splitOpen) && tabs.length > 0,
+    workMode: Boolean(persisted.workMode)
+  }
+}
 
-  async function flush(): Promise<void> {
+function persistedFolderPath(value: unknown): string | null {
+  if (typeof value !== 'string' || (!value.startsWith('/') && !splitRemotePath(value))) return null
+  return normalizeAbsolutePath(value)
+}
+
+export function loadRightPanes(): Record<string, ProjectRightPane> {
+  try {
+    const parsed = readRestoreField('rightPanes')
+    if (!parsed || typeof parsed !== 'object') return {}
+    const result: Record<string, ProjectRightPane> = {}
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!value || typeof value !== 'object') continue
+      const entry = value as Partial<PersistedProjectRightPane>
+      if (!Array.isArray(entry.tabs)) continue
+      // Old scoped snapshots used `host:/path`; the tab path also disambiguates a remote named `local`.
+      const legacy = /^([^:]+):(\/.*)$/s.exec(key)
+      const path =
+        persistedFolderPath(key) ??
+        (legacy
+          ? (persistedFolderPath(entry.tabs[0]?.folderPath) ??
+            normalizeAbsolutePath(legacy[1] === 'local' ? legacy[2] : `axome://${legacy[1]}${legacy[2]}`))
+          : null)
+      if (!path) continue
+      result[path] = deserializeRightPane({
+        tabs: entry.tabs,
+        splitOpen: Boolean(entry.splitOpen),
+        workMode: Boolean(entry.workMode)
+      })
+    }
+    return result
+  } catch {
+    return {}
+  }
+}
+
+function debouncedWriter<T>(label: string, writeNow: (value: T) => void) {
+  let pending: (() => T) | undefined
+  let timer: ReturnType<typeof setTimeout> | undefined
+
+  function cancelTimer(): void {
     clearTimeout(timer)
     timer = undefined
-    for (;;) {
-      if (stopped) throw new Error('Workbench is no longer controlled by this window')
-      if (inFlight) {
-        await inFlight
-        continue
-      }
-      const produce = pending
-      if (!produce) return
-      pending = null
-      const json = JSON.stringify(produce())
-      if (json === lastWrittenJson) continue
-      const write = save(json).then(
-        () => {
-          lastWrittenJson = json
-        },
-        (error) => {
-          if (pending === null && !stopped) pending = produce
-          throw error
-        }
-      )
-      inFlight = write
+  }
+
+  function discard(): void {
+    cancelTimer()
+    pending = undefined
+  }
+
+  function flush(): void {
+    cancelTimer()
+    const produce = pending
+    if (!produce) return
+    try {
+      writeNow(produce())
+      pending = undefined
+    } catch (error) {
+      throw new Error(`Could not save ${label}: ${getErrorMessage(error)}`, { cause: error })
+    }
+  }
+
+  function save(produce: () => T): void {
+    if (stopped) return
+    cancelTimer()
+    pending = produce
+    timer = setTimeout(() => {
       try {
-        await write
-      } finally {
-        if (inFlight === write) inFlight = null
+        flush()
+      } catch (error) {
+        console.warn(error)
+      }
+    }, SAVE_DEBOUNCE_MS)
+  }
+
+  return { save, flush, discard }
+}
+
+function isChatItemId(value: unknown): value is ChatItemId {
+  return typeof value === 'string' && value.startsWith('chat:') && value.length > 'chat:'.length
+}
+
+export function loadOpenItems(): PersistedOpenChatItem[] {
+  try {
+    const parsed = readRestoreField('openItems')
+    if (!Array.isArray(parsed)) return []
+    const items: PersistedOpenChatItem[] = []
+    const seenHosts = new Set<string>()
+    const seenIds = new Set<ChatItemId>()
+    let migrated = false
+    for (const entry of parsed as Partial<PersistedOpenChatItem>[]) {
+      if (!entry || entry.kind !== 'chat' || typeof entry.sessionId !== 'string' || !entry.sessionId) continue
+      const folderPath = persistedFolderPath(entry.folderPath)
+      if (!folderPath) continue
+      const hostKey = chatHostKey(folderPath, entry.sessionId)
+      if (seenHosts.has(hostKey)) continue
+      seenHosts.add(hostKey)
+
+      let key = entry.key
+      if (!isChatItemId(key) || seenIds.has(key)) {
+        key = newChatItemId()
+        migrated = true
+      }
+      seenIds.add(key)
+      items.push({
+        kind: 'chat',
+        key,
+        folderPath,
+        sessionId: entry.sessionId,
+        title: typeof entry.title === 'string' && entry.title.trim() ? entry.title : 'Untitled Chat',
+        ...(entry.isChild === true ? { isChild: true } : {})
+      })
+    }
+    if (migrated && !stopped) {
+      // Give old scoped records an ID once without changing another browser tab's seed on read.
+      try {
+        writeRestoreField('openItems', items, false)
+      } catch (error) {
+        console.warn('Failed to save migrated open items:', error)
       }
     }
+    return items
+  } catch {
+    return []
   }
+}
 
-  return {
-    schedule(produce: () => PersistedWorkbenchV4) {
-      if (stopped) return
-      pending = produce
-      clearTimeout(timer)
-      timer = setTimeout(
-        () => void flush().catch((error) => console.warn('Workbench persist failed:', error)),
-        WORKBENCH_DEBOUNCE_MS
-      )
-    },
-    flush,
-    stop() {
-      stopped = true
-      pending = null
-      clearTimeout(timer)
-      timer = undefined
+function writeOpenItemsNow(items: readonly OpenItem[]): void {
+  const serialized: PersistedOpenChatItem[] = []
+  for (const item of items) {
+    if (item.kind !== 'chat' || !item.sessionId) continue
+    serialized.push({ ...item, sessionId: item.sessionId })
+  }
+  writeRestoreField('openItems', serialized)
+}
+
+function writeRightPanesNow(panes: Record<string, ProjectRightPane>): void {
+  const serialized: Record<string, PersistedProjectRightPane> = {}
+  for (const [key, pane] of Object.entries(panes)) {
+    const entry = serializeRightPane(pane)
+    if (entry.tabs.length > 0 || entry.workMode) {
+      serialized[key] = entry
     }
   }
+  writeRestoreField('rightPanes', serialized)
 }
 
-const localWriter = createWorkbenchWriter((json) => backend.app.statePut(`workbench:${platform.workbench.id}`, json))
+const rightPanesWriter = debouncedWriter('right panes', writeRightPanesNow)
+const openItemsWriter = debouncedWriter('open items', writeOpenItemsNow)
 
-export function schedulePersistWorkbench(produce: () => PersistedWorkbenchV4): void {
-  localWriter.schedule(produce)
+export const saveRightPanes = rightPanesWriter.save
+export const saveOpenItems = openItemsWriter.save
+
+export function flushWorkbench(): void {
+  const errors: unknown[] = []
+  for (const writer of [rightPanesWriter, openItemsWriter]) {
+    try {
+      writer.flush()
+    } catch (error) {
+      errors.push(error)
+    }
+  }
+  if (errors.length === 1) throw errors[0]
+  if (errors.length > 1) throw new AggregateError(errors, errors.map(getErrorMessage).join('\n'))
 }
 
-export async function flushLocalWorkbench(): Promise<void> {
-  await localWriter.flush()
-}
-
-/** Permanently suspend this document's persistence after web takeover/Close. */
 export function stopWorkbenchPersistence(): void {
-  localWriter.stop()
+  stopped = true
+  rightPanesWriter.discard()
+  openItemsWriter.discard()
 }
 
-// ---------------------------------------------------------------------------
-// Restore
-// ---------------------------------------------------------------------------
-
-// Pre-release: any other version is treated as absent, no migration.
-export function parsePersistedWorkbench(value: unknown): PersistedWorkbenchV4 | null {
-  if (!value || typeof value !== 'object') return null
-  const obj = value as Record<string, unknown>
-  if (obj.version !== 4 || !Array.isArray(obj.tabs) || typeof obj.activeTabIndex !== 'number') return null
-  const snapshot = obj as unknown as PersistedWorkbenchV4
-  // Drop unknown tab kinds at the shared local/server restore boundary.
-  // Preserve the active tab, or choose its next surviving neighbour.
-  let activeTabIndex = snapshot.activeTabIndex < 0 ? -1 : 0
-  const tabs = snapshot.tabs.filter((tab, index) => {
-    if (!tab || !['session', 'chat', 'shell', 'task', 'text', 'diff', 'new-tab'].includes(tab.kind)) return false
-    // Session tabs without a harness (pre-split shells, pre-harness tabs) are dropped: clean cutover.
-    if (tab.kind === 'session' && typeof tab.harnessId !== 'string') return false
-    if (index < snapshot.activeTabIndex) activeTabIndex += 1
-    return true
-  })
-  return { ...snapshot, tabs, activeTabIndex: Math.min(activeTabIndex, tabs.length - 1) }
+export function loadLastActiveProject(): string | null {
+  try {
+    const saved = readRestoreField('activeProject')
+    // Accept the prior shape only from the existing per-client storage.
+    return persistedFolderPath(saved && typeof saved === 'object' && 'folderPath' in saved ? saved.folderPath : saved)
+  } catch {
+    return null
+  }
 }
 
-export async function loadPersistedWorkbench(): Promise<PersistedWorkbenchV4 | null> {
-  // A failed read is not a fresh window. Let bootstrap report it rather than
-  // saving the initial empty tab list over a snapshot we couldn't load.
-  const raw = await backend.app.stateGet(`workbench:${platform.workbench.id}`)
-  if (!raw) return null
-  return parsePersistedWorkbench(JSON.parse(raw))
+export function saveLastActiveProject(folderPath: string | null): void {
+  if (stopped) return
+  try {
+    writeRestoreField('activeProject', folderPath)
+  } catch (error) {
+    console.warn('Failed to save active project:', error)
+  }
 }

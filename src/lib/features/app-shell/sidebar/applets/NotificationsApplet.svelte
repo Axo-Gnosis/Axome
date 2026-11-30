@@ -1,31 +1,64 @@
 <!--
   @component
-  NotificationsApplet — rail toggle for the notification surface, which
-  anchors beside the rail foot; the dot marks pending notifications.
+  NotificationsApplet — sidebar footer applet for notifications; opens inside
+  the sidebar above the footer when anchored, with a dot marking pending items.
 -->
 
 <script lang="ts">
-  import RailButton from '../RailButton.svelte'
-  import { BellIcon } from '@hugeicons/core-free-icons'
-  import Icon from '$lib/icons/Icon.svelte'
+  import RailApplet, { type AppletSide } from './RailApplet.svelte'
+  import { Button } from '$lib/components/ui/button'
+  import type { ToneStatus } from '$lib/components/ui/status-dot'
+  import NotificationItem from '$lib/features/notifications/NotificationItem.svelte'
   import {
+    clearAllNotifications,
     getNotifications,
     isNotificationCenterOpen,
-    toggleNotificationCenter
+    setNotificationCenterOpen
   } from '$lib/features/notifications/state.svelte'
+  import Icon from '$lib/icons/Icon.svelte'
+  import { BellIcon } from '@hugeicons/core-free-icons'
 
-  let count = $derived(getNotifications().length)
-  let expanded = $derived(isNotificationCenterOpen())
+  let {
+    side,
+    anchor = null
+  }: {
+    side: AppletSide
+    anchor?: HTMLElement | null
+  } = $props()
+
+  let notifications = $derived(getNotifications())
+  let count = $derived(notifications.length)
+  let status = $derived<ToneStatus>(
+    count > 0
+      ? { tone: 'working', text: `${count} notification${count === 1 ? '' : 's'}` }
+      : { tone: 'idle', text: 'All caught up' }
+  )
 </script>
 
-<RailButton
+<RailApplet
+  bind:open={() => isNotificationCenterOpen(), (next) => setNotificationCenterOpen(next)}
   label="Notifications"
-  status={count ? { tone: 'working', text: `${count} notification${count === 1 ? '' : 's'}` } : null}
-  active={expanded}
-  aria-controls="notifications-surface"
-  aria-expanded={expanded}
-  data-notifications-toggle="true"
-  onclick={toggleNotificationCenter}
+  {status}
+  {side}
+  {anchor}
 >
-  <Icon icon={BellIcon} size={16} />
-</RailButton>
+  {#snippet icon()}
+    <Icon icon={BellIcon} size={16} />
+  {/snippet}
+
+  <div class="flex max-h-80 flex-col gap-1.5 overflow-y-auto">
+    {#if count === 0}
+      <div class="px-2 py-4 text-center text-xs text-subtle">No notifications.</div>
+    {:else}
+      {#each notifications as notification (notification.id)}
+        <NotificationItem {notification} />
+      {/each}
+    {/if}
+  </div>
+
+  {#snippet actions()}
+    {#if count > 0}
+      <Button variant="ghost" size="xs" onclick={clearAllNotifications}>Clear all</Button>
+    {/if}
+  {/snippet}
+</RailApplet>

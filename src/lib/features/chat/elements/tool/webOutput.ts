@@ -1,5 +1,6 @@
 import type { ToolStep } from '$lib/features/chat/turns'
-import { integer, record } from './payload'
+import { integer } from './payload'
+import { record } from '$lib/utils/record'
 
 export interface WebSearchHit {
   title: string

@@ -6,7 +6,7 @@
   import * as Resizable from '$lib/components/ui/resizable'
   import { SidebarNote, SidebarRow } from '$lib/components/ui/sidebar-row'
   import { StatusDot } from '$lib/components/ui/status-dot'
-  import SidebarPanel from '$lib/features/app-shell/sidebar/SidebarPanel.svelte'
+  import SidebarPanel from '$lib/components/layout/SidebarPanel.svelte'
   import { ChatController } from '$lib/features/chat/controller.svelte'
   import { Conversation } from '$lib/features/chat/elements/conversation'
   import { PromptInput } from '$lib/features/chat/elements/prompt-input'
@@ -15,18 +15,17 @@
   import ExtensionDiagnostics from '$lib/features/chat/elements/transcript/ExtensionDiagnostics.svelte'
   import { isActiveJob, jobTone, pickJob, transcriptJobs } from '$lib/features/chat/jobs'
   import { getChatModels } from '$lib/features/chat/models.svelte'
-  import { transcriptTurns } from '$lib/features/chat/turns'
   import { TranscriptNav } from '$lib/features/chat/keymap/nav.svelte'
   import type { BlockView } from '$lib/features/chat/view'
   import { modelName } from '$lib/features/chat/format'
-  import { openChatSession } from '$lib/features/sessions/service.svelte'
+  import { openSessionItem } from '$lib/features/workbench/actions.svelte'
   import { notify } from '$lib/features/notifications/state.svelte'
   import type { ChatJob, ChatJobKind } from '$lib/types/backend'
   import { getErrorMessage } from '$lib/utils/client-error'
   import { cn } from '$lib/utils/cn'
   import { untrack } from 'svelte'
   import { SvelteSet } from 'svelte/reactivity'
-  import type { SessionSidebarState } from './state.svelte'
+  import type { ChatViewState } from '../viewState.svelte'
   import JobRow from './JobRow.svelte'
 
   type ChildJob = ChatJob & { kind: Extract<ChatJobKind, { kind: 'child' }> }
@@ -40,12 +39,12 @@
 
   let {
     controller,
-    sidebar,
+    viewState,
     folderPath,
     now
   }: {
     controller: ChatController
-    sidebar: SessionSidebarState
+    viewState: ChatViewState
     folderPath: string
     now: number
   } = $props()
@@ -78,13 +77,13 @@
     return { teams: [...teamsById.values()], standalone }
   })
 
-  const selectedChild = $derived(pickJob(childJobs, sidebar.selectedAgent))
+  const selectedChild = $derived(pickJob(childJobs, viewState.selectedAgent))
 
   // Key controller identity on primitive sessionId so live progress updates don't thrash the child stream.
   const selectedChildSessionId = $derived(selectedChild?.kind.sessionId ?? null)
   const childController = $derived(
     selectedChildSessionId
-      ? new ChatController({ kind: 'session', folderPath, sessionId: selectedChildSessionId })
+      ? new ChatController({ kind: 'observe-existing', folderPath, sessionId: selectedChildSessionId })
       : null
   )
 
@@ -111,9 +110,7 @@
     const timer = setInterval(() => (childAskTime = Date.now()), 1000)
     return () => clearInterval(timer)
   })
-  const childTurns = $derived(
-    childState ? transcriptTurns(childState.entries, childState.streaming, childState.live) : []
-  )
+  const childTurns = $derived(childController?.turns ?? [])
   const jobIndex = $derived(transcriptJobs(childTurns))
 
   // Claim the Stop command here even while idle, so a child's composer never stops the root chat.
@@ -180,20 +177,24 @@
                 variant="ghost"
                 size="xs"
                 onclick={() =>
-                  openChatSession(
+                  openSessionItem({
+                    kind: 'chat',
                     folderPath,
-                    selectedChild.kind.sessionId,
-                    selectedChild.kind.agent ? `${selectedChild.kind.agent} (${selectedChild.id})` : selectedChild.id
-                  )}>Open in Tab</Button
+                    sessionId: selectedChild.kind.sessionId,
+                    title: selectedChild.kind.agent
+                      ? `${selectedChild.kind.agent} (${selectedChild.id})`
+                      : selectedChild.id,
+                    isChild: true
+                  })}>Open Chat</Button
               >
             </div>
           </div>
           <ExtensionDiagnostics controller={childController} />
           <Conversation nav={childNav}>
-            {#if !childState}
+            {#if childController.connection === 'closed' || !childState}
               <div class="py-4 text-center text-xs text-muted">
                 {childController.connection === 'closed'
-                  ? (childController.error ?? 'Failed to load subagent transcript.')
+                  ? (childController.error ?? 'The subagent connection closed.')
                   : 'Loading subagent transcript…'}
               </div>
             {/if}
@@ -232,7 +233,7 @@
               </div>
             {/each}
             {#snippet footer()}
-              {#if !controller.readOnly && !childController.readOnly}
+              {#if childController.connection !== 'closed' && !controller.readOnly && !childController.readOnly}
                 <QueuedMessages
                   controller={childController}
                   owner={{ folderPath, sessionId: selectedChild.kind.sessionId }}
@@ -273,7 +274,7 @@
     {job}
     {selected}
     class={cn('flex-col gap-0.5', indented ? 'ps-5 pe-2.5' : 'px-2.5')}
-    onSelect={() => (sidebar.selectedAgent = job.id)}
+    onSelect={() => (viewState.selectedAgent = job.id)}
     onStop={() => void controller.killJob(job.id)}
   >
     <div class="flex min-w-0 items-center gap-1.5">

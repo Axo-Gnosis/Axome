@@ -194,13 +194,6 @@ impl WorkspaceRouter {
             let router = self.clone();
             return tokio::spawn(async move {
                 let _reservation = reservation;
-                let workbench = router
-                    .inner
-                    .leases
-                    .lock()
-                    .0
-                    .get(&(owner, server.clone()))
-                    .map(|lease| lease.id.clone());
                 // Never replay a mutation after a transport failure: Git may
                 // already have completed it without delivering its response.
                 let client = router.inner.client(&server).await?;
@@ -208,11 +201,10 @@ impl WorkspaceRouter {
                     path: native_path,
                     op: native_op,
                 };
-                let reply = match workbench {
-                    Some(id) => client.call_workbench(&id, &request).await,
-                    None => client.call(&request).await,
-                }
-                .map_err(|error| remote_error(&server, error))?;
+                let reply = client
+                    .call(&request)
+                    .await
+                    .map_err(|error| remote_error(&server, error))?;
                 let mut result = reply.git_worktree().map_err(ApiError::from)?;
                 match &mut result {
                     GitWorktreeResult::Added { path, .. } => {
@@ -252,7 +244,8 @@ impl WorkspaceRouter {
                         "Worktree ownership roots changed; refresh and try again".into(),
                     ));
                 }
-                host.drain_worktree_roots(&current)?;
+                let (_, outcome) = host.drain_worktree_roots(&current);
+                outcome?;
                 host.git_worktree(&path, native_op)
             })
             .await?

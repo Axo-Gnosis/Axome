@@ -23,6 +23,8 @@
   import { openRangeDiff } from '$lib/features/workbench/surfaces/diff/service.svelte'
   import {
     addRemote,
+    checkoutRef,
+    checkoutTo,
     createTag,
     deleteMergedBranches,
     fastForwardBranch,
@@ -298,7 +300,7 @@
   }
 
   function checkoutBranch(branch: BranchSummary) {
-    void branches.checkoutRef(
+    void checkoutRef(
       folderPath,
       branch.kind === 'remote'
         ? { kind: 'remote', remoteName: branch.name, localName: localNameForRemoteRef(branch.name) }
@@ -328,7 +330,7 @@
           <Icon icon={PlusIcon} size={14} />
           <span>Create Branch…</span>
         </DropdownMenu.Item>
-        <DropdownMenu.Item onSelect={() => void branches.checkoutTo(folderPath)}>
+        <DropdownMenu.Item onSelect={() => void checkoutTo(folderPath)}>
           <Icon icon={CheckIcon} size={14} />
           <span>Checkout to…</span>
         </DropdownMenu.Item>
@@ -673,21 +675,21 @@
     </ContextMenu.Trigger>
 
     <ContextMenu.Content>
+      {@const worktreePath = branch.worktreePath}
       {#if !branch.isCurrent}
         <ContextMenu.Item onSelect={() => checkoutBranch(branch)}>
           <Icon icon={CheckIcon} size={14} />
           <span>Checkout</span>
         </ContextMenu.Item>
       {/if}
-      {#if branch.worktreePath && !branch.isCurrent}
-        <ContextMenu.Item onSelect={() => void openFolder(branch.worktreePath!)}>
+      {#if worktreePath && !branch.isCurrent}
+        <ContextMenu.Item onSelect={() => void openFolder(worktreePath)}>
           <Icon icon={FolderOpenIcon} size={14} />
           <span>Open Worktree</span>
         </ContextMenu.Item>
       {/if}
       <ContextMenu.Item
-        onSelect={() =>
-          void branches.checkoutRef(folderPath, { kind: 'detached', rev: branch.name, label: branch.name })}
+        onSelect={() => void checkoutRef(folderPath, { kind: 'detached', rev: branch.name, label: branch.name })}
       >
         <Icon icon={GitBranchIcon} size={14} />
         <span>Checkout (Detached)</span>

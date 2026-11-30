@@ -1,4 +1,4 @@
-use crate::dispatch::Session;
+use crate::session::Session;
 use axome_core::events::HostEvent;
 use axome_protocol::rpc::HostEventWire;
 use axome_remote::wire::write_frame;
@@ -12,14 +12,12 @@ pub(crate) fn to_wire(event: HostEvent) -> Option<HostEventWire> {
         HostEvent::FilesChanged(event) => Some(HostEventWire::FilesChanged(event)),
         HostEvent::GitChanged(event) => Some(HostEventWire::GitChanged(event)),
         HostEvent::SettingsChanged(event) => Some(HostEventWire::SettingsChanged(event)),
-        HostEvent::RecentFoldersChanged(folders) => {
-            Some(HostEventWire::RecentFoldersChanged(folders))
-        }
+        HostEvent::ProjectsChanged(projects) => Some(HostEventWire::ProjectsChanged { projects }),
+        HostEvent::ActiveWorkChanged => Some(HostEventWire::ActiveWorkChanged(())),
         HostEvent::TasksChanged(folder) => Some(HostEventWire::TasksChanged(folder)),
         HostEvent::NixChanged(folder) => Some(HostEventWire::NixChanged(folder)),
         HostEvent::SessionsChanged(folder) => Some(HostEventWire::SessionsChanged(folder)),
         HostEvent::NotesChanged(folder) => Some(HostEventWire::NotesChanged(folder)),
-        HostEvent::ChatSummariesChanged(event) => Some(HostEventWire::ChatSummariesChanged(event)),
         HostEvent::ModelsChanged => Some(HostEventWire::ModelsChanged(())),
         HostEvent::UsageChanged => Some(HostEventWire::UsageChanged(())),
         HostEvent::ExtensionsChanged => Some(HostEventWire::ExtensionsChanged(())),
@@ -115,8 +113,9 @@ pub(crate) async fn run(
 
 pub(crate) async fn claimed(session: &Mutex<Session>, event: &HostEventWire) -> bool {
     let folder = match event {
-        HostEventWire::RecentFoldersChanged(_)
-        | HostEventWire::WorkbenchesChanged(())
+        HostEventWire::ProjectsChanged { .. }
+        | HostEventWire::ActiveWorkChanged(())
+        | HostEventWire::SessionsChanged(_)
         | HostEventWire::ModelsChanged(())
         | HostEventWire::UsageChanged(())
         | HostEventWire::ExtensionsChanged(())
@@ -124,14 +123,12 @@ pub(crate) async fn claimed(session: &Mutex<Session>, event: &HostEventWire) -> 
         | HostEventWire::ExtensionStopped { .. } => return true,
         HostEventWire::FilesChanged(event) => Some(event.folder_path.as_str()),
         HostEventWire::GitChanged(event) => Some(event.folder_path.as_str()),
-        HostEventWire::ChatSummariesChanged(event) => Some(event.folder_path.as_str()),
         HostEventWire::SettingsChanged(event) => match event.folder_path.as_deref() {
             Some(folder) => Some(folder),
             None => return true,
         },
         HostEventWire::TasksChanged(folder)
         | HostEventWire::NixChanged(folder)
-        | HostEventWire::SessionsChanged(folder)
         | HostEventWire::NotesChanged(folder) => Some(folder.as_str()),
     };
     let session = session.lock().await;

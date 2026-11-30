@@ -1,7 +1,8 @@
 import type { ToolStep } from '../../turns'
 import type { ChatContent } from '$lib/types/backend'
-import { pathText, record } from './payload'
-import { isSchemeUrl } from '$lib/features/workbench/links/parseLink'
+import { pathText } from './payload'
+import { record } from '$lib/utils/record'
+import { isSchemeUrl } from '$lib/utils/urls'
 
 export type SearchLine = { text: string; link?: { path: string; line?: number; length: number; matches?: number } }
 type SearchPart = { type: 'text'; lines: SearchLine[]; suffix: string } | Extract<ChatContent, { type: 'image' }>

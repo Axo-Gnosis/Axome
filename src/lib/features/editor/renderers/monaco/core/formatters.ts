@@ -2,7 +2,7 @@ import { backend } from '$lib/api/backend'
 import { getFormatterPolicy } from '$lib/features/integrations/catalog.svelte'
 import { formatDocumentWithLsp, getLspDocumentContext } from '$lib/features/editor/lsp/registry'
 import { modelHostPath } from '$lib/features/editor/renderers/monaco/text/modelCache'
-import { getSettings, loadSettings } from '$lib/features/settings/state/settings.svelte'
+import { getSettings } from '$lib/features/settings/state/settings.svelte'
 import type { LanguageFormatterPolicy, FormattingSettings } from '$lib/types/backend'
 
 type Monaco = typeof import('monaco-editor')
@@ -17,7 +17,6 @@ export function ensureFormattingProviders(monaco: Monaco, languageIds: string[])
   if (!initialized) {
     initialized = true
     ensureFormatterSettingsCacheInvalidation()
-    if (!getSettings()) void loadSettings()
   }
 
   for (const languageId of languageIds) {

@@ -17,7 +17,7 @@ pub struct TasksFile {
     /// Schema version. Current: 1.
     pub version: u32,
 
-    /// Task entries shown in the new tab page, command palette, and title-bar menu.
+    /// Task entries available in the command palette.
     pub tasks: Vec<TaskDefinition>,
 }
 
@@ -37,7 +37,7 @@ pub struct TaskDefinition {
     /// Keep it URL-safe (letters, digits, dashes).
     pub id: String,
 
-    /// Display name shown on the tab and in menus.
+    /// Display name shown for the task and its terminal.
     pub label: String,
 
     /// Shell command to execute. Runs via `$SHELL -c`, so pipes,
@@ -58,7 +58,7 @@ pub struct TaskDefinition {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env: Option<HashMap<String, String>>,
 
-    /// Hugeicons icon slug used on the tab, as in hugeicons.com icon URLs
+    /// Hugeicons icon slug used for the task, as in hugeicons.com icon URLs
     /// (e.g. "play", "search-01"). Unknown names fall back to a default task icon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
@@ -68,8 +68,7 @@ pub struct TaskDefinition {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
 
-    /// If true, rerunning the task while it is active focuses the
-    /// existing tab instead of opening a new one.
+    /// If true, rerunning an active task reuses its existing terminal.
     #[serde(default)]
     pub singleton: bool,
 

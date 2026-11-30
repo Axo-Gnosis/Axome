@@ -7,13 +7,11 @@ pub mod git;
 pub mod lsp;
 pub mod remote;
 pub mod runs;
-pub mod sessions;
 pub mod settings;
 pub mod shells;
 pub mod shortcuts;
 pub mod tasks;
 pub mod window;
-pub mod workbench;
 
 use crate::app_state::AppState;
 use axome_core::errors::ApiError;
@@ -51,7 +49,6 @@ macro_rules! forward_command {
     (#[route($route:ident)] FilesWatchDirs => $($row:tt)*) => {};
     (#[route($route:ident)] GitWatch => $($row:tt)*) => {};
     (#[route($route:ident)] GitWorktree => $($row:tt)*) => {};
-    (#[route($route:ident)] SessionStart => $($row:tt)*) => {};
     (#[route($route:ident)] ShellStart => $($row:tt)*) => {};
     (#[route($route:ident)] TasksStart => $($row:tt)*) => {};
     (#[route($route:ident)] LspStart => $($row:tt)*) => {};
@@ -113,20 +110,18 @@ pub(crate) fn invoke_handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + S
         remote::repair_remote,
         remote::remote_client_fingerprint,
         remote::remote_status,
-        workbench::workbench_list,
-        workbench::workbench_close,
-        workbench::workbench_attach,
-        workbench::workbench_detach,
-        workbench::workbench_transfer,
-        workbench::workbench_save,
-        remote::remote_runs_release,
         remote::rename_remote,
         remote::remove_remote,
         files::file_read_stream,
         files::file_read_stream_cancel,
+        // Projects & global active work commands
+        projects_list,
+        project_add,
+        project_remove,
+        project_touch,
+        active_work_list,
         // Activity map commands
         activity_map_get,
-        activity_map_refresh,
         session_index_get,
         session_index_refresh,
         session_index_set_archived,
@@ -154,7 +149,6 @@ pub(crate) fn invoke_handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + S
         chat_kill_job,
         chat_resume_wakes,
         chat_watch_job,
-        chat_live_summaries,
         chat_context_details,
         chat_local_files,
         chat_set_agent,
@@ -178,22 +172,8 @@ pub(crate) fn invoke_handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + S
         window::window_create,
         window::window_ready,
         window::window_open_target_finished,
-        window::window_close,
-        window::window_tab_closed,
-        window::window_closed_available,
-        window::window_reopen_closed,
         window::window_claim_file,
         window::window_release_file,
-        window::window_transfer_initiate,
-        window::window_transfer_source_exported,
-        window::window_transfer_target_staged,
-        window::window_transfer_abort,
-        window::window_group_handoff,
-        window::window_group_exported,
-        window::window_group_staged,
-        window::window_group_abort,
-        window::pty_pause,
-        window::pty_attach,
         // Integration commands
         integrations_get_catalog,
         integrations_get_grammars,
@@ -212,19 +192,11 @@ pub(crate) fn invoke_handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + S
         folder_home,
         folder_working_directory,
         folders::folder_open_in_terminal,
-        recent_folders_list,
-        recent_folders_touch,
-        recent_folders_remove,
         folders::folder_claim,
         folders::folder_release,
-        // Harness commands
-        harness_list,
         // Settings commands
         settings_get,
         settings_get_effective,
-        settings_get_global_layer,
-        settings_patch_global_section,
-        settings_create_global_file,
         settings::settings_open_global_file,
         settings::axo_open_models_file,
         axo_providers,
@@ -275,12 +247,10 @@ pub(crate) fn invoke_handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + S
         settings_set_memory,
         settings_set_predict,
         settings_set_formatting,
-        settings_set_harness_config,
         settings_set_shell_config,
         // Shortcut commands
         shortcuts_get_global,
         shortcuts_set_global,
-        shortcuts_create_global_file,
         shortcuts::shortcuts_open_global_file,
         // Formatter commands
         formatting_format,
@@ -302,7 +272,6 @@ pub(crate) fn invoke_handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + S
         nix_evaluate,
         nix_clear,
         nix_lint,
-        harness_list_for_folder,
         // File commands
         app::file_reveal,
         file_read,
@@ -361,16 +330,14 @@ pub(crate) fn invoke_handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + S
         lsp::lsp_start,
         lsp::lsp_send,
         lsp_stop,
-        // Session commands (process-only; resume identity lives in the tab)
-        sessions::session_start,
-        session_stop,
-        omp_resolve_uri,
         // Shell commands
         shells::shell_start,
         shell_stop,
         shell_list,
         shell_list_for_folder,
         // Run commands
+        runs::pty_attach_view,
+        runs::pty_detach_view,
         runs::run_write,
         runs::run_resize,
     ]

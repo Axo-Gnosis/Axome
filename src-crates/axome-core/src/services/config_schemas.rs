@@ -154,7 +154,6 @@ mod tests {
             SettingsLayerKind::Global,
             &SettingsCatalogIds {
                 lsp_server_ids: vec!["dev.axome.vtsls::vtsls".to_string()],
-                harness_ids: vec!["omp".into()],
                 ..SettingsCatalogIds::default()
             },
         )
@@ -168,8 +167,6 @@ mod tests {
             "excludeGitignore",
             "compactFolders",
             "formatting",
-            "harnesses",
-            "sessions",
             "shell",
             "lsp",
             "remotes",
@@ -177,7 +174,6 @@ mod tests {
         ] {
             assert!(rendered.contains(section), "schema includes {section}");
         }
-        assert!(rendered.contains("\"omp\""));
         assert!(rendered.contains("dev.axome.vtsls::vtsls"));
     }
 
@@ -187,7 +183,6 @@ mod tests {
             SettingsLayerKind::Global,
             &SettingsCatalogIds {
                 lsp_server_ids: vec!["dev.axome.vtsls::vtsls".to_string()],
-                harness_ids: vec!["omp".into()],
                 ..SettingsCatalogIds::default()
             },
         );

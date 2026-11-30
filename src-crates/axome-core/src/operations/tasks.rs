@@ -1,8 +1,9 @@
 use crate::errors::ApiError;
 use crate::host::Host;
+use crate::services::completed_runs::RunIdentity;
 use crate::services::env::EnvironmentService;
 use crate::services::folders::resolve_folder;
-use crate::services::pty::{CompletedRunSink, PtySubscriber};
+use crate::services::pty::{validate_dimensions, CompletedRunSink, PtyViewSubscriber};
 use crate::services::runs::RunKind;
 use crate::services::settings_resolution::resolve_effective_settings_for_folder_path;
 use crate::services::shells;
@@ -36,32 +37,29 @@ impl Host {
         active_file_path: Option<String>,
         cols: u16,
         rows: u16,
-        subscriber: Option<PtySubscriber>,
-        owner_id: Option<String>,
-        attach_only: bool,
-    ) -> Result<(), ApiError> {
-        let _owner = self.runs.owner_activity(owner_id.as_deref())?;
+        subscriber: Option<PtyViewSubscriber>,
+    ) -> Result<Option<u64>, ApiError> {
+        validate_dimensions(cols, rows).map_err(ApiError::InvalidArgument)?;
         let folder = resolve_folder(&folder_path)?;
         let kind = RunKind::Task {
             task_id: task_id.clone(),
         };
+        let expected = RunIdentity {
+            folder: folder.clone(),
+            kind: kind.clone(),
+        };
         self.runs.with_start(&run_id, |runs| {
-            if runs.reuse(
+            if let Some(token) = runs.reuse(
                 &run_id,
-                &folder,
-                &kind,
+                &expected,
                 &self.pty,
                 subscriber.as_ref(),
-                owner_id.as_deref(),
                 cols,
                 rows,
             )? {
-                return Ok(());
+                return Ok(token);
             }
-            if attach_only {
-                return Err(ApiError::NotFound(format!("Run not found: {run_id}")));
-            }
-            let (_, completed) = runs.reserve(&run_id, folder.clone(), kind);
+            let completed = runs.reserve(&run_id, folder.clone(), kind);
             let result = self.spawn_task(
                 run_id.clone(),
                 folder,
@@ -70,7 +68,6 @@ impl Host {
                 cols,
                 rows,
                 subscriber,
-                owner_id,
                 completed,
             );
             if result.is_err() {
@@ -88,10 +85,9 @@ impl Host {
         active_file_path: Option<String>,
         cols: u16,
         rows: u16,
-        subscriber: Option<PtySubscriber>,
-        owner_id: Option<String>,
+        subscriber: Option<PtyViewSubscriber>,
         completed: Option<CompletedRunSink>,
-    ) -> Result<(), ApiError> {
+    ) -> Result<Option<u64>, ApiError> {
         let task = self
             .tasks
             .find(&folder, &task_id)
@@ -159,7 +155,7 @@ impl Host {
             None
         };
 
-        if let Err(error) = self.pty.spawn(
+        let token = match self.pty.spawn(
             run_id.clone(),
             &folder,
             &shell,
@@ -169,25 +165,22 @@ impl Host {
             cols,
             rows,
             subscriber,
-            owner_id,
             on_exit,
             completed,
         ) {
-            self.tasks.release_singleton_by_run_id(&run_id);
-            return Err(ApiError::Pty(error));
-        }
-        Ok(())
+            Ok(spawned) => spawned,
+            Err(error) => {
+                self.tasks.release_singleton_by_run_id(&run_id);
+                return Err(ApiError::Pty(error));
+            }
+        };
+        Ok(token)
     }
 
-    pub fn tasks_stop(&self, run_id: String) -> Result<(), ApiError> {
+    pub fn tasks_stop(&self, run_id: String, folder_path: String) -> Result<(), ApiError> {
+        let folder = resolve_folder(&folder_path)?;
         self.runs.with_run(&run_id, |runs| {
-            runs.stop(
-                &run_id,
-                RunKind::Task {
-                    task_id: String::new(),
-                },
-                &self.pty,
-            )?;
+            runs.stop(&run_id, &folder, false, &self.pty)?;
             self.forget_run(&run_id);
             Ok(())
         })

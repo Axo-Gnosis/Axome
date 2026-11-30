@@ -5,7 +5,6 @@ export interface Command {
   label: string
   subtitle?: string
   icon?: IconData
-  iconSrc?: string
   /** Hugeicons kebab slug from user config (e.g. tasks), rendered lazily via NamedIcon; unknown slugs render TerminalIcon. */
   iconName?: string
   keywords: string[]

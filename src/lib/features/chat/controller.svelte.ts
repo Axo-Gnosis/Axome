@@ -2,20 +2,12 @@ import { backend } from '$lib/api/backend'
 import type { StreamHandle } from '$lib/api/transport'
 import { notify } from '$lib/features/notifications/state.svelte'
 import { createExtensionsState, type ExtensionsState } from '$lib/features/settings/state/extensions.svelte'
-import type { ChatTab, TabId } from '$lib/features/workbench/model'
-import {
-  addChatTab,
-  getTabs,
-  requestFocusTab,
-  setChatTabSessionId,
-  setChatTabStatus,
-  setChatTabTitle
-} from '$lib/features/workbench/state.svelte'
 import type {
   ChatAnswer,
   ChatBlock,
   ChatEntry,
   ChatEvent,
+  ChatForkInfo,
   ChatJobOutput,
   ChatPart,
   ChatPlanThen,
@@ -24,13 +16,20 @@ import type {
 } from '$lib/types/backend'
 import { getErrorMessage } from '$lib/utils/client-error'
 import { hostRoot } from '$lib/utils/paths'
-import { getOrCreate } from './registry'
-import type { SetupChange } from './turns'
+import { transcriptTurns, type SetupChange } from './turns'
 import { askKey, createAskDraft, validAskBlocks, type AskDraft } from './elements/ask/askDocument'
 import { getChatModels, loadChatModels, MODELS_HINT } from './models.svelte'
 import { CONTENT_LIMIT, CONTENT_LIMIT_MESSAGE, contentBytes, hasContent, prependQueuedParts } from './parts/parts'
 
-export type ChatTarget = { kind: 'tab'; tabId: TabId } | { kind: 'session'; folderPath: string; sessionId: string }
+type ChatTarget =
+  | { kind: 'create-or-recover'; folderPath: string; sessionId: string | null }
+  | { kind: 'observe-existing'; folderPath: string; sessionId: string }
+
+export interface ChatCallbacks {
+  onSessionId: (sessionId: string | null) => void
+  onTitle: (title: string | null) => void
+  onChild: () => void
+}
 
 type JobOutputEvent = Extract<ChatEvent, { type: 'jobOutput' }>
 
@@ -65,8 +64,22 @@ function mergeJobOutput(prev: ChatJobOutput | undefined, event: JobOutputEvent):
 }
 
 export class ChatController {
-  readonly #target: ChatTarget
+  readonly folderPath: string
+  readonly #callbacks: ChatCallbacks | undefined
+  #sessionId = $state<string | null>(null)
+  #observeExisting: boolean
+  #creating: Promise<string> | null = null
   state = $state<ChatState | null>(null)
+  readonly turns = $derived.by(() => {
+    const chat = this.state
+    return chat ? transcriptTurns(chat.entries, chat.streaming, chat.live) : []
+  })
+  readonly personas = $derived.by(() => {
+    const chat = this.state
+    return chat && !chat.isChild
+      ? chat.toolbox.agents.filter((agent) => !agent.team && (agent.runAs === 'root' || agent.runAs === 'any'))
+      : []
+  })
   connection = $state<'detached' | 'attaching' | 'live' | 'reconnecting' | 'closed'>('detached')
   error = $state<string | null>(null)
   draft = $state<ChatPart[]>([])
@@ -74,11 +87,11 @@ export class ChatController {
   jobOutputs = $state<Record<string, ChatJobOutput>>({})
   askDrafts = $state<Record<string, AskDraft>>({})
   #extensions = $state.raw<ExtensionsState | null>(null)
-  readonly #extensionsFolder = $derived(this.state && !this.readOnly ? this.folderPath : null)
+  readonly #extensionsFolder = $derived.by(() => (this.state && !this.readOnly ? this.folderPath : null))
   #dismissedDiagnostics = $state.raw<string[]>([])
   #askSessionId: string | null = null
-  /** Parts sent as the first message once the first attach succeeds; `newChat` sets it. */
-  seed: ChatPart[] | null = null
+  #seed: ChatPart[] | null = null
+  #ready = false
   #handle: StreamHandle<void> | null = null
   #generation = 0
   #closing = false
@@ -88,23 +101,36 @@ export class ChatController {
   // The job this attachment watches; `pending` buffers deltas until the tail response lands.
   #watch: { jobId: string; pending: JobOutputEvent[] | null } | null = null
 
-  constructor(target: ChatTarget) {
-    this.#target = target
-  }
-
-  get #tab(): ChatTab | undefined {
-    const target = this.#target
-    if (target.kind !== 'tab') return undefined
-    const tab = getTabs().find((candidate) => candidate.id === target.tabId)
-    return tab?.kind === 'chat' ? tab : undefined
-  }
-
-  get folderPath(): string | null {
-    return this.#target.kind === 'tab' ? (this.#tab?.folderPath ?? null) : this.#target.folderPath
+  constructor(target: ChatTarget, callbacks?: ChatCallbacks) {
+    this.folderPath = target.folderPath
+    this.#sessionId = target.sessionId
+    this.#observeExisting = target.kind === 'observe-existing'
+    this.#callbacks = callbacks
   }
 
   get sessionId(): string | null {
-    return this.#target.kind === 'tab' ? (this.#tab?.sessionId ?? null) : this.#target.sessionId
+    return this.#sessionId
+  }
+
+  observeAsChild(): void {
+    if (this.#observeExisting) return
+    this.#observeExisting = true
+    this.#callbacks?.onChild()
+  }
+
+  /** Send once after attach; never overwrite a seed that is still pending. */
+  offerSeed(parts: ChatPart[]): void {
+    this.#seed ??= parts
+    void this.#sendSeedIfReady()
+  }
+
+  async #sendSeedIfReady(): Promise<void> {
+    // The transport can become ready before or after the snapshot arrives.
+    const parts = this.#seed
+    if (!parts || !this.#ready || this.connection !== 'live') return
+    this.#seed = null
+    this.draft = parts
+    await this.send()
   }
 
   get busy(): boolean {
@@ -155,7 +181,6 @@ export class ChatController {
     const folderPath = this.folderPath
     if (!folderPath) return
     let sessionId = this.sessionId
-    if (this.#target.kind === 'session' && !sessionId) return
     this.error = null
     // A reconnect keeps the transcript it shows until the new snapshot replaces it.
     if (this.state?.sessionId !== sessionId) this.state = null
@@ -169,9 +194,16 @@ export class ChatController {
         const { catalog, error } = getChatModels(folderPath)
         const model = catalog?.defaultModel ?? catalog?.models[0]?.selector
         if (!catalog || !model) throw new Error(error ?? `No axo models are available. ${MODELS_HINT}`)
-        sessionId = await backend.chat.create(folderPath, model, catalog.defaultThinking, catalog.defaultServiceTier)
-        // Kept even when superseded: the next attach reuses it, and the backend reclaims an unattached one.
-        if (this.#target.kind === 'tab') setChatTabSessionId(this.#target.tabId, sessionId)
+        this.#creating ??= backend.chat
+          .create(folderPath, model, catalog.defaultThinking, catalog.defaultServiceTier)
+          .then((id) => {
+            // Even a superseded attach binds the session to the controller that created it.
+            this.#sessionId = id
+            this.#callbacks?.onSessionId(id)
+            return id
+          })
+          .finally(() => (this.#creating = null))
+        sessionId = await this.#creating
         if (generation !== this.#generation) return
       }
       const attachId = crypto.randomUUID()
@@ -186,19 +218,15 @@ export class ChatController {
       )
       this.#handle = handle
       await handle.ready
-      const seed = this.seed
-      if (seed && generation === this.#generation) {
-        // Taken before sending so a reattach never repeats it; `send` keeps the draft when it fails.
-        this.seed = null
-        this.draft = seed
-        await this.send()
+      if (generation === this.#generation) {
+        this.#ready = true
+        await this.#sendSeedIfReady()
       }
     } catch (error) {
       if (generation !== this.#generation) return
       this.#attachId = null
       this.connection = 'closed'
       this.error = getErrorMessage(error)
-      if (this.#target.kind === 'tab') setChatTabStatus(this.#target.tabId, 'failed')
       throw error
     }
   }
@@ -212,7 +240,9 @@ export class ChatController {
         this.#reconcileExtensionDiagnostics()
         this.connection = 'live'
         this.error = null
-        if (this.#target.kind === 'tab') setChatTabTitle(this.#target.tabId, event.state.live.title ?? 'New Chat')
+        if (event.state.isChild) this.observeAsChild()
+        this.#callbacks?.onTitle(event.state.live.title)
+        void this.#sendSeedIfReady()
         break
       case 'entry':
         if (this.state) {
@@ -225,7 +255,7 @@ export class ChatController {
           this.state.live = event.live
           this.#reconcileAsks()
         }
-        if (this.#target.kind === 'tab') setChatTabTitle(this.#target.tabId, event.live.title ?? 'New Chat')
+        this.#callbacks?.onTitle(event.live.title)
         break
       case 'sessionTools':
         if (this.state) this.state.sessionTools = event.tools
@@ -296,8 +326,9 @@ export class ChatController {
       case 'closed':
         if (this.#closing) return
         if (event.missing) {
-          if (this.#target.kind === 'tab') {
-            setChatTabSessionId(this.#target.tabId, null)
+          if (!this.#observeExisting) {
+            this.#sessionId = null
+            this.#callbacks?.onSessionId(null)
             this.state = null
             this.#reconcileAsks()
             this.editing = null
@@ -316,25 +347,6 @@ export class ChatController {
       case 'reconnecting':
         this.connection = 'reconnecting'
         break
-    }
-    if (this.#target.kind === 'tab') {
-      // A new user message is the later of the two kinds, so a failed turn clears as the next one starts.
-      const lastRun = this.state?.entries.findLast(
-        (entry) => entry.body.kind === 'runEnd' || entry.body.kind === 'user'
-      )
-      const turnFailed = lastRun?.body.kind === 'runEnd' && lastRun.body.outcome === 'failed'
-      setChatTabStatus(
-        this.#target.tabId,
-        this.connection === 'closed'
-          ? 'failed'
-          : this.state?.live.questions.length || this.state?.live.reviews.length
-            ? 'waiting'
-            : this.busy
-              ? 'running'
-              : turnFailed
-                ? 'failed'
-                : 'idle'
-      )
     }
   }
 
@@ -383,8 +395,8 @@ export class ChatController {
     const parts = this.draft
     if (!this.#validateParts(parts)) return
     const generation = this.#generation
-    const succeeded = await this.#withSession((folder, id) => operation(folder, id, parts))
-    if (succeeded && generation === this.#generation && this.draft === parts) this.draft = []
+    const result = await this.#withSession((folder, id) => operation(folder, id, parts))
+    if (result && generation === this.#generation && this.draft === parts) this.draft = []
   }
 
   #validateParts(parts: ChatPart[]): boolean {
@@ -463,16 +475,17 @@ export class ChatController {
     }
   }
 
-  async #withSession(operation: (folderPath: string, sessionId: string) => Promise<unknown>): Promise<boolean> {
+  async #withSession<T>(
+    operation: (folderPath: string, sessionId: string) => Promise<T>
+  ): Promise<{ value: T } | null> {
     const folderPath = this.folderPath
     const sessionId = this.sessionId
-    if (!folderPath || !sessionId) return false
+    if (!folderPath || !sessionId) return null
     try {
-      await operation(folderPath, sessionId)
-      return true
+      return { value: await operation(folderPath, sessionId) }
     } catch (error) {
       notify.error('axo', getErrorMessage(error))
-      return false
+      return null
     }
   }
 
@@ -518,7 +531,7 @@ export class ChatController {
   async stop(): Promise<void> {
     const folderPath = this.folderPath
     const sessionId = this.sessionId
-    // Closing a tab must observe abort failures and keep the tab open.
+    // The caller handles abort failures.
     if (folderPath && sessionId) await backend.chat.abort(folderPath, sessionId)
   }
 
@@ -609,28 +622,25 @@ export class ChatController {
   async submitEdit(): Promise<void> {
     const editing = this.editing
     if (!editing || !this.#validateParts(editing.parts)) return
-    const succeeded = await this.#withSession(async (folder, id) => {
+    const result = await this.#withSession(async (folder, id) => {
       await backend.chat.navigate(folder, id, editing.anchor)
       await backend.chat.prompt(folder, id, crypto.randomUUID(), editing.parts)
     })
-    if (succeeded && this.editing === editing) this.editing = null
+    if (result && this.editing === editing) this.editing = null
   }
 
   async selectBranch(entryId: string): Promise<void> {
     await this.#withSession((folder, id) => backend.chat.selectBranch(folder, id, entryId))
   }
 
-  async fork(entryId: string): Promise<void> {
-    await this.#withSession(async (folderPath, sessionId) => {
-      const fork = await backend.chat.fork(folderPath, sessionId, entryId)
-      const tabId = addChatTab(folderPath, { sessionId: fork.sessionId, title: this.state?.live.title ?? 'New Chat' })
-      getOrCreate(tabId).draft = fork.editable ?? []
-      requestFocusTab(tabId)
-    })
+  async fork(entryId: string): Promise<ChatForkInfo | null> {
+    const result = await this.#withSession((folder, id) => backend.chat.fork(folder, id, entryId))
+    return result?.value ?? null
   }
 
   release(): void {
     this.#generation++
+    this.#ready = false
     this.#handle?.dispose()
     this.#handle = null
     this.#attachId = null

@@ -1,9 +1,19 @@
 import test, { describe } from 'node:test'
 import assert from 'node:assert/strict'
-import type { ChatTab, SessionTab, ShellTab } from '$lib/features/workbench/model'
-import type { ChatLiveSummary, IndexedSession } from '$lib/types/backend'
+import { projectActiveChats, retainUnreachableWork } from '$lib/features/active-work/projection'
+import { chatHostKey, type OpenChatItem } from '$lib/features/chat/identity'
+import { terminalItemKey } from '$lib/features/terminal/identity'
+import type { ActiveChatItem, ActiveTerminalItem, ChatLiveSummary, IndexedSession } from '$lib/types/backend'
 import { toggleToken } from '$lib/utils/queryTokens'
-import { bucketTimelineItems, buildSessionItems, type SessionItem } from './items'
+import {
+  buildOpenSessionItem,
+  buildSessionItems,
+  formatRowTime,
+  isSessionSelected,
+  openListStatus,
+  type SessionItem
+} from './items'
+import type { OpenItem, OpenTerminalItem } from './openItem'
 import { highlightSegments, matchesSessionItem, parseSessionQuery, sortSessionItems } from './query'
 
 const FOLDER = '/repo/axome'
@@ -16,208 +26,151 @@ function isoAt(dayOffset: number, hour: number, minute = 0): string {
 
 function makeIndexed(overrides: Partial<IndexedSession> & Pick<IndexedSession, 'sessionId'>): IndexedSession {
   return {
-    source: { kind: 'axo' },
     title: 'Session',
     lastMessage: null,
     messageCount: 10,
     updatedAt: isoAt(0, 14, 0),
+    archived: false,
     model: 'anthropic/claude-opus-5-5',
-    gitBranch: 'main',
     ...overrides
   }
 }
 
-function makeChatTab(overrides: Partial<ChatTab> = {}): ChatTab {
+function makeActiveChat(
+  overrides: Partial<Omit<ActiveChatItem, 'summary'>> & Pick<ActiveChatItem, 'sessionId'>,
+  summary: Partial<ChatLiveSummary> = {}
+): ActiveChatItem {
   return {
-    kind: 'chat',
-    id: 'tab-chat-1',
     folderPath: FOLDER,
     title: 'New Chat',
-    sessionId: null,
-    status: 'idle',
-    unreadAt: null,
-    locked: false,
+    updatedAt: NOW,
+    summary: {
+      running: false,
+      pendingQuestions: 0,
+      pendingReviews: 0,
+      activeCommands: 0,
+      activeChildren: 0,
+      ...summary
+    },
     ...overrides
   }
 }
 
-function makeCliTab(overrides: Partial<SessionTab> = {}): SessionTab {
+function makeActiveTerminal(overrides: Partial<ActiveTerminalItem> = {}): ActiveTerminalItem {
   return {
-    kind: 'session',
-    id: 'tab-cli-1',
-    folderPath: FOLDER,
-    title: 'Claude Code',
-    harnessId: 'claude_code',
-    preset: null,
-    runId: 'run-1',
-    sessionId: null,
-    status: 'running',
-    locked: false,
-    ...overrides
-  }
-}
-
-function makeShellTab(overrides: Partial<ShellTab> = {}): ShellTab {
-  return {
-    kind: 'shell',
-    id: 'tab-shell-1',
-    folderPath: FOLDER,
-    title: 'zsh',
-    preset: null,
     runId: 'run-shell',
-    status: 'running',
-    locked: false,
+    folderPath: FOLDER,
+    kind: { type: 'shell', preset: 'zsh' },
+    startedAt: NOW,
     ...overrides
   }
 }
 
 function build(
-  tabs: ReadonlyArray<ChatTab | SessionTab | ShellTab>,
+  activeChats: ReadonlyArray<ActiveChatItem>,
+  activeTerminals: ReadonlyArray<ActiveTerminalItem>,
   indexed: ReadonlyArray<IndexedSession>,
-  summaries: Record<string, ChatLiveSummary> = {},
-  activeTabId: string | null = null
+  openItems: ReadonlyArray<OpenItem> = []
 ): SessionItem[] {
   return buildSessionItems({
     folderPath: FOLDER,
-    tabs,
-    activeTabId,
-    indexed,
-    getLiveSummary: (id) => summaries[id],
-    resolveBrand: (id) => ({
-      label: id === 'claude_code' ? 'Claude Code' : id === 'codex' ? 'Codex' : id,
-      icon: null
-    }),
-    nowMs: NOW
+    activeChats: [...projectActiveChats(activeChats).values()],
+    activeTerminals,
+    openItems,
+    indexed
   })
 }
 
-describe('buildSessionItems & bucketTimelineItems', () => {
-  test('deduplicates open tabs with indexed sessions and separates Active from chronological buckets', () => {
+const sessionIdOf = ({ target }: SessionItem) => (target.kind === 'chat' ? target.sessionId : null)
+
+describe('buildSessionItems', () => {
+  test('deduplicates open chats with indexed sessions and retains their live statuses', () => {
     const items = build(
       [
-        makeChatTab({ id: 't-work', sessionId: 's-work', title: 'Chat keymap', status: 'running' }),
-        makeChatTab({ id: 't-wait', sessionId: 's-wait', title: 'Pause menu crash', status: 'waiting' }),
-        makeChatTab({
-          id: 't-unread',
-          sessionId: 's-unread',
-          title: 'Release notes',
-          status: 'idle',
-          unreadAt: NOW - 4 * 60_000
-        }),
-        makeChatTab({ id: 't-open-idle', sessionId: 's-today', title: 'Persona work', status: 'idle' }),
-        makeChatTab({ id: 't-blank', sessionId: null, title: 'New Chat', status: 'dormant' }),
-        makeChatTab({
-          id: 't-attached-new',
-          sessionId: 's-new-unindexed',
-          title: 'New Chat (attached)',
-          status: 'idle'
-        }),
-        makeCliTab({ id: 't-cli-live', sessionId: 'c-live', title: 'Flaky e2e', status: 'running' }),
-        makeShellTab({ id: 't-shell-live', title: 'zsh', status: 'running' }),
-        makeShellTab({ id: 't-shell-exited', title: 'fish', status: 'exited' })
+        makeActiveChat({ sessionId: 's-work', title: 'Chat keymap' }, { running: true, activeCommands: 1 }),
+        makeActiveChat({ sessionId: 's-wait', title: 'Pause menu crash' }, { pendingQuestions: 1, activeChildren: 1 }),
+        makeActiveChat({ sessionId: 's-idle', title: 'Persona work' })
       ],
+      [],
       [
-        makeIndexed({ sessionId: 's-work', title: 'Chat keymap', updatedAt: isoAt(0, 17, 30) }),
-        makeIndexed({ sessionId: 's-wait', title: 'Pause menu crash', updatedAt: isoAt(0, 17, 0) }),
-        makeIndexed({ sessionId: 's-unread', title: 'Release notes', updatedAt: isoAt(0, 17, 50) }),
-        makeIndexed({ sessionId: 's-today', title: 'Persona work', updatedAt: isoAt(0, 14, 20) }),
-        makeIndexed({
-          sessionId: 'c-today',
-          source: { kind: 'harness', harnessId: 'claude_code', presets: [null, 'yolo'] },
-          title: 'Port settings dialog',
-          updatedAt: isoAt(0, 12, 40)
-        }),
-        makeIndexed({ sessionId: 's-yest', title: 'Session index refresh', updatedAt: isoAt(-1, 18, 30) }),
-        makeIndexed({
-          sessionId: 'c-week',
-          source: { kind: 'harness', harnessId: 'codex', presets: [null] },
-          title: 'Refactor index',
-          updatedAt: isoAt(-3, 10, 0)
-        }),
-        makeIndexed({ sessionId: 's-old', title: 'Ancient work', updatedAt: isoAt(-12, 9, 0) })
-      ],
-      {
-        's-work': {
-          sessionId: 's-work',
-          running: true,
-          pendingQuestions: 0,
-          pendingReviews: 0,
-          activeCommands: 1,
-          activeChildren: 0
-        },
-        's-wait': {
-          sessionId: 's-wait',
-          running: false,
-          pendingQuestions: 1,
-          pendingReviews: 0,
-          activeCommands: 0,
-          activeChildren: 0
-        }
-      },
-      't-work'
+        makeIndexed({ sessionId: 's-work', title: 'Chat keymap' }),
+        makeIndexed({ sessionId: 's-wait', title: 'Pause menu crash' }),
+        makeIndexed({ sessionId: 's-idle', title: 'Persona work' }),
+        makeIndexed({ sessionId: 's-indexed', title: 'Port settings dialog' })
+      ]
     )
 
-    // Exited shell is dropped; open indexed sessions are not duplicated.
-    assert.equal(
-      items.find((i) => i.title === 'fish'),
-      undefined
-    )
-    assert.equal(items.filter((i) => i.sessionId === 's-today').length, 1)
-
-    const buckets = bucketTimelineItems(items, NOW)
-
-    // Active holds live work before unread.
-    assert.deepEqual(
-      buckets.active.map((i) => i.title),
-      ['Chat keymap', 'Pause menu crash', 'Flaky e2e', 'zsh', 'Release notes']
-    )
-    assert.deepEqual(buckets.active[0].activeStatus, {
+    assert.deepEqual(items.find((item) => sessionIdOf(item) === 's-work')?.activeStatus, {
       tone: 'working',
       label: 'Working',
       detail: '1 background job'
     })
-    assert.deepEqual(buckets.active[1].activeStatus, {
+    assert.deepEqual(items.find((item) => sessionIdOf(item) === 's-wait')?.activeStatus, {
       tone: 'waiting',
       label: 'Needs you',
       detail: 'a question is waiting'
     })
-    assert.deepEqual(buckets.active[4].activeStatus, {
-      tone: 'unread',
-      label: 'Done',
-      detail: 'unread · 4m ago'
-    })
 
-    // Today puts unindexed open chats (blank and attached) first, then interleaves axo + CLI newest-first.
+    assert.equal(items.find((item) => sessionIdOf(item) === 's-wait')?.activeChat?.summary.activeChildren, 1)
+
+    const open = parseSessionQuery('is:open')
+    assert.deepEqual(items.filter((item) => matchesSessionItem(item, open, NOW)).map(sessionIdOf), [
+      's-work',
+      's-wait',
+      's-idle'
+    ])
+    assert.equal(items.length, 4)
+  })
+
+  test('scopes chat rows with equal host session IDs by folder', () => {
+    const remoteFolder = 'axome://remote/repo/axome'
+    const otherRemote = 'axome://other/repo/axome'
+    const sessionId = 'same'
+    const local: OpenChatItem = { kind: 'chat', key: 'chat:local', folderPath: FOLDER, sessionId, title: 'New Chat' }
+    const remote: OpenChatItem = { ...local, key: 'chat:remote', folderPath: remoteFolder }
+    const localIndex = makeIndexed({ sessionId, title: 'Local chat' })
+    const remoteIndex = makeIndexed({ sessionId, title: 'Remote chat' })
+    const activeChats = [
+      makeActiveChat({ sessionId }, { pendingQuestions: 1 }),
+      makeActiveChat({ sessionId, folderPath: `${remoteFolder}/` }, { running: true }),
+      makeActiveChat({ sessionId, folderPath: otherRemote }, { pendingReviews: 1 })
+    ]
+
+    const [history] = build(activeChats, [], [localIndex], [local, remote])
+    assert.equal(history.key, local.key)
+    assert.equal(history.target, local)
+    assert.equal(isSessionSelected(history, remote), false)
+    assert.equal(history.tone, 'waiting')
+
+    const [unretained] = build(activeChats, [], [localIndex])
+    assert.equal(isSessionSelected(unretained, local), true)
+    assert.equal(isSessionSelected(unretained, remote), false)
+
+    const chatsByHostKey = projectActiveChats(activeChats)
+    assert.equal(chatsByHostKey.get(chatHostKey(otherRemote, sessionId))?.summary.waitingDetail, 'a review is waiting')
+    const ctx = {
+      chatsByHostKey,
+      indexedByHostKey: new Map([
+        [chatHostKey(FOLDER, sessionId), localIndex],
+        [chatHostKey(remoteFolder, sessionId), remoteIndex]
+      ])
+    }
+    const rows = [local, remote].map((item) => buildOpenSessionItem(item, ctx))
     assert.deepEqual(
-      buckets.today.map((i) => i.title),
-      ['New Chat', 'New Chat (attached)', 'Persona work', 'Port settings dialog']
-    )
-    assert.equal(buckets.today[2].isOpen, true)
-    assert.deepEqual(
-      buckets.yesterday.map((i) => i.title),
-      ['Session index refresh']
-    )
-    assert.deepEqual(
-      buckets.thisWeek.map((i) => i.title),
-      ['Refactor index']
-    )
-    assert.deepEqual(
-      buckets.older.map((i) => i.title),
-      ['Ancient work']
+      rows.map((row) => [row.key, row.title, row.tone, isSessionSelected(row, remote)]),
+      [
+        [local.key, localIndex.title, 'waiting', false],
+        [remote.key, remoteIndex.title, 'working', true]
+      ]
     )
   })
 
   test('distinguishes review vs question waiting summaries', () => {
-    const [reviewItem] = build([], [makeIndexed({ sessionId: 's-rev', title: 'Plan review' })], {
-      's-rev': {
-        sessionId: 's-rev',
-        running: false,
-        pendingQuestions: 0,
-        pendingReviews: 1,
-        activeCommands: 0,
-        activeChildren: 0
-      }
-    })
+    const [reviewItem] = build(
+      [makeActiveChat({ sessionId: 's-rev' }, { pendingReviews: 1 })],
+      [],
+      [makeIndexed({ sessionId: 's-rev', title: 'Plan review' })]
+    )
     assert.equal(reviewItem.isActive, true)
     assert.deepEqual(reviewItem.activeStatus, {
       tone: 'waiting',
@@ -225,14 +178,112 @@ describe('buildSessionItems & bucketTimelineItems', () => {
       detail: 'a review is waiting'
     })
   })
+
+  test('labels live shell and task rows from their terminal kind', () => {
+    const items = build(
+      [],
+      [
+        makeActiveTerminal({ runId: 'shell-default', kind: { type: 'shell', preset: null } }),
+        makeActiveTerminal({ runId: 'shell-empty', kind: { type: 'shell', preset: '' } }),
+        makeActiveTerminal(),
+        makeActiveTerminal({ runId: 'task', kind: { type: 'task', taskId: 'build' } })
+      ],
+      []
+    )
+    assert.deepEqual(
+      items.map(({ title, target }) => [title, target.kind === 'terminal' && target.terminalKind]),
+      [
+        ['Shell', 'shell'],
+        ['Shell', 'shell'],
+        ['zsh', 'shell'],
+        ['build', 'task']
+      ]
+    )
+  })
+
+  test('retained drafts and exited terminals keep their exact open targets without extending search', () => {
+    const draft: OpenChatItem = {
+      kind: 'chat',
+      key: 'chat:draft',
+      folderPath: FOLDER,
+      sessionId: null,
+      title: 'New Chat'
+    }
+    const terminal: OpenTerminalItem = {
+      kind: 'terminal',
+      key: terminalItemKey(FOLDER, 'task'),
+      folderPath: FOLDER,
+      runId: 'task',
+      terminalKind: 'task',
+      label: 'Build',
+      preset: null,
+      taskId: 'build',
+      live: false,
+      exitCode: 3
+    }
+    const ctx = { chatsByHostKey: new Map(), indexedByHostKey: new Map() }
+    const draftRow = buildOpenSessionItem(draft, ctx)
+    const terminalRow = buildOpenSessionItem(terminal, ctx)
+    assert.equal(draftRow.target, draft)
+    assert.equal(terminalRow.target, terminal)
+    assert.equal(isSessionSelected(draftRow, draft), true)
+    assert.equal(isSessionSelected(terminalRow, terminal), true)
+    assert.equal(openListStatus(draftRow, NOW).label, 'New chat')
+    assert.deepEqual(terminalRow.activeStatus, { tone: 'danger', label: 'Exited (3)', detail: 'Task' })
+    assert.deepEqual(build([], [], [], [draft, terminal]), [])
+
+    // A stale host snapshot must not overwrite the stopped run's retained metadata.
+    const [history] = build(
+      [],
+      [makeActiveTerminal({ runId: 'task', kind: { type: 'task', taskId: 'build' } })],
+      [],
+      [terminal]
+    )
+    assert.equal(history.target, terminal)
+    assert.equal(history.tone, 'idle')
+    assert.equal(matchesSessionItem(history, parseSessionQuery('is:open'), NOW), true)
+  })
+
+  test('idle OPEN labels reflect the presentation clock without rebuilding history', () => {
+    const sessionId = 'idle'
+    const item: OpenChatItem = { kind: 'chat', key: 'chat:idle', folderPath: FOLDER, sessionId, title: 'Idle chat' }
+    const indexed = makeIndexed({ sessionId })
+    const row = buildOpenSessionItem(item, {
+      chatsByHostKey: new Map(),
+      indexedByHostKey: new Map([[chatHostKey(FOLDER, sessionId), indexed]])
+    })
+    assert.equal(openListStatus(row, NOW).label, formatRowTime(indexed.updatedAt, NOW))
+    assert.equal(openListStatus(row, Date.parse(isoAt(1, 9))).label, 'Yesterday')
+    const [history] = build([], [], [indexed], [item])
+    assert.equal(history.activeStatus, null)
+    assert.equal(matchesSessionItem(history, parseSessionQuery('is:open'), NOW), true)
+  })
+
+  test('retains live work only from the hosts missing from a new snapshot', () => {
+    const folderPath = 'axome://remote/repo/axome'
+    const chat = makeActiveChat({ sessionId: 'same', folderPath }, { activeCommands: 1 })
+    const terminal = makeActiveTerminal({ folderPath })
+    const previous = {
+      chats: [makeActiveChat({ sessionId: 'same' }), chat],
+      terminals: [makeActiveTerminal({ runId: 'local' }), terminal],
+      unreachable: []
+    }
+    const disconnected = retainUnreachableWork({ chats: [], terminals: [], unreachable: ['remote'] }, previous)
+    assert.deepEqual(disconnected.chats, [chat])
+    assert.deepEqual(disconnected.terminals, [terminal])
+    const reconnected = retainUnreachableWork({ chats: [], terminals: [], unreachable: [] }, disconnected)
+    assert.deepEqual(reconnected.chats, [])
+    assert.deepEqual(reconnected.terminals, [])
+  })
 })
 
 describe('query DSL, filtering, sorting, and highlights', () => {
   const sample = build(
     [
-      makeChatTab({ id: 't1', sessionId: 'a1', title: 'Chat keymap', status: 'running' }),
-      makeChatTab({ id: 't2', sessionId: 'a2', title: 'Release notes', status: 'idle', unreadAt: NOW - 60_000 })
+      makeActiveChat({ sessionId: 'a1', title: 'Chat keymap' }, { running: true }),
+      makeActiveChat({ sessionId: 'a2', title: 'Release notes' }, { pendingQuestions: 1 })
     ],
+    [],
     [
       makeIndexed({
         sessionId: 'a1',
@@ -251,7 +302,6 @@ describe('query DSL, filtering, sorting, and highlights', () => {
       }),
       makeIndexed({
         sessionId: 'c1',
-        source: { kind: 'harness', harnessId: 'claude_code', presets: [null] },
         title: 'Vim bindings',
         lastMessage: { role: 'user', text: 'reuse the keymap spec' },
         messageCount: 6,
@@ -262,54 +312,34 @@ describe('query DSL, filtering, sorting, and highlights', () => {
   )
 
   test('same-kind tokens OR together and cross-kind tokens AND together', () => {
-    const q1 = parseSessionQuery('keymap agent:axo')
-    assert.deepEqual(
-      sample.filter((i) => matchesSessionItem(i, q1, NOW)).map((i) => i.sessionId),
-      ['a1']
-    )
+    const q1 = parseSessionQuery('keymap kind:chat')
+    assert.deepEqual(sample.filter((i) => matchesSessionItem(i, q1, NOW)).map(sessionIdOf), ['a1', 'c1'])
 
-    const q2 = parseSessionQuery('is:active is:unread when:week')
-    assert.deepEqual(
-      sample.filter((i) => matchesSessionItem(i, q2, NOW)).map((i) => i.sessionId),
-      ['a1', 'a2']
-    )
+    const q2 = parseSessionQuery('is:active when:week')
+    assert.deepEqual(sample.filter((i) => matchesSessionItem(i, q2, NOW)).map(sessionIdOf), ['a1', 'a2'])
 
     const q3 = parseSessionQuery('when:today')
-    assert.deepEqual(
-      sample.filter((i) => matchesSessionItem(i, q3, NOW)).map((i) => i.sessionId),
-      ['a1']
-    )
+    assert.deepEqual(sample.filter((i) => matchesSessionItem(i, q3, NOW)).map(sessionIdOf), ['a1'])
 
-    const q4 = parseSessionQuery('model:claude-sonnet-4-5 agent:claude_code when:month')
-    assert.deepEqual(
-      sample.filter((i) => matchesSessionItem(i, q4, NOW)).map((i) => i.sessionId),
-      ['c1']
-    )
+    const q4 = parseSessionQuery('model:claude-sonnet-4-5 keymap when:month')
+    assert.deepEqual(sample.filter((i) => matchesSessionItem(i, q4, NOW)).map(sessionIdOf), ['c1'])
   })
 
   test('toggleToken replaces sibling prefix tokens when exclusivePrefix is set', () => {
-    assert.equal(toggleToken('agent:axo when:today', 'when:week', 'when:'), 'agent:axo when:week')
-    assert.equal(toggleToken('agent:axo when:week', 'when:week', 'when:'), 'agent:axo')
+    assert.equal(toggleToken('kind:chat when:today', 'when:week', 'when:'), 'kind:chat when:week')
+    assert.equal(toggleToken('kind:chat when:week', 'when:week', 'when:'), 'kind:chat')
     assert.equal(toggleToken('keymap', 'when:month', 'when:'), 'keymap when:month')
   })
 
   test('sortSessionItems supports updated:desc, updated:asc, and messages:desc', () => {
-    assert.deepEqual(
-      sortSessionItems(sample, 'updated:desc').map((i) => i.sessionId),
-      ['a1', 'a2', 'c1']
-    )
-    assert.deepEqual(
-      sortSessionItems(sample, 'updated:asc').map((i) => i.sessionId),
-      ['c1', 'a2', 'a1']
-    )
-    assert.deepEqual(
-      sortSessionItems(sample, 'messages:desc').map((i) => i.sessionId),
-      ['a2', 'a1', 'c1']
-    )
+    assert.deepEqual(sortSessionItems(sample, 'updated:desc').map(sessionIdOf), ['a1', 'a2', 'c1'])
+    assert.deepEqual(sortSessionItems(sample, 'updated:asc').map(sessionIdOf), ['c1', 'a2', 'a1'])
+    assert.deepEqual(sortSessionItems(sample, 'messages:desc').map(sessionIdOf), ['a2', 'a1', 'c1'])
 
-    // Unindexed live tabs stay pinned ahead of dated indexed sessions in updated:desc.
+    // Unindexed live terminals stay pinned ahead of dated indexed sessions in updated:desc.
     const withLiveShell = build(
-      [makeShellTab({ id: 't-live-shell', title: 'zsh', status: 'running' })],
+      [],
+      [makeActiveTerminal({ runId: 't-live-shell' })],
       [makeIndexed({ sessionId: 'a1', title: 'Chat keymap', updatedAt: isoAt(0, 17, 0) })]
     )
     assert.deepEqual(
@@ -329,29 +359,65 @@ describe('query DSL, filtering, sorting, and highlights', () => {
   test('archived sessions stay hidden by default and appear when is:archived is set', () => {
     const items = build(
       [],
+      [],
       [
         makeIndexed({ sessionId: 'live-1', title: 'Visible keymap', archived: false }),
         makeIndexed({ sessionId: 'arch-1', title: 'Archived keymap', archived: true })
       ]
     )
-    const buckets = bucketTimelineItems(items, NOW)
-    assert.deepEqual(
-      buckets.today.map((i) => i.sessionId),
-      ['live-1']
-    )
-
     // Default search excludes archived items.
     const plain = parseSessionQuery('keymap')
-    assert.deepEqual(
-      items.filter((i) => matchesSessionItem(i, plain, NOW)).map((i) => i.sessionId),
-      ['live-1']
-    )
+    assert.deepEqual(items.filter((i) => matchesSessionItem(i, plain, NOW)).map(sessionIdOf), ['live-1'])
 
     // Explicit `is:archived` searches archived items.
     const archivedOnly = parseSessionQuery('is:archived keymap')
-    assert.deepEqual(
-      items.filter((i) => matchesSessionItem(i, archivedOnly, NOW)).map((i) => i.sessionId),
-      ['arch-1']
+    assert.deepEqual(items.filter((i) => matchesSessionItem(i, archivedOnly, NOW)).map(sessionIdOf), ['arch-1'])
+  })
+
+  test('supports kind:chat, kind:terminal, and project:<name> operators', () => {
+    const items = build(
+      [makeActiveChat({ sessionId: 'c-live', title: 'Live chat' }, { running: true })],
+      [makeActiveTerminal({ runId: 't-live' })],
+      [makeIndexed({ sessionId: 'c-live', title: 'Live chat' })]
     )
+
+    const chatOnly = parseSessionQuery('kind:chat')
+    assert.deepEqual(
+      items.filter((i) => matchesSessionItem(i, chatOnly, NOW)).map((i) => i.target.kind),
+      ['chat']
+    )
+
+    const termOnly = parseSessionQuery('kind:terminal')
+    assert.deepEqual(
+      items.filter((i) => matchesSessionItem(i, termOnly, NOW)).map((i) => i.target.kind),
+      ['terminal']
+    )
+
+    const byProject = parseSessionQuery('project:axome')
+    assert.equal(matchesSessionItem(items[0], byProject, NOW), true)
+    assert.equal(matchesSessionItem(items[0], parseSessionQuery('project:other'), NOW), false)
+  })
+
+  test('kind filters use the target while plain text still matches source labels and shell', () => {
+    const folderPath = '/repo/demo'
+    const items = buildSessionItems({
+      folderPath,
+      activeChats: [],
+      activeTerminals: [
+        makeActiveTerminal({ folderPath, runId: 'run-1' }),
+        makeActiveTerminal({ folderPath, runId: 'run-2', kind: { type: 'task', taskId: 'build' } })
+      ],
+      openItems: [],
+      indexed: [makeIndexed({ sessionId: 'c1' })]
+    })
+    const sourcesFor = (query: string) =>
+      items.filter((item) => matchesSessionItem(item, parseSessionQuery(query), NOW)).map((item) => item.sourceLabel)
+
+    assert.deepEqual(sourcesFor('kind:chat kind:terminal'), ['axo', 'Terminal', 'Task'])
+    assert.deepEqual(sourcesFor('kind:terminal shell'), ['Terminal', 'Task'])
+    assert.deepEqual(sourcesFor('axo'), ['axo'])
+    assert.deepEqual(sourcesFor('shell'), ['Terminal', 'Task'])
+    assert.deepEqual(sourcesFor('kind:chat shell'), [])
+    assert.deepEqual(parseSessionQuery('agent:axo').texts, ['agent:axo'])
   })
 })

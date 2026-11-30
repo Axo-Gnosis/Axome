@@ -9,8 +9,7 @@
         working: 'bg-accent',
         waiting: 'bg-warning',
         success: 'bg-success',
-        danger: 'bg-danger',
-        unread: 'bg-bright'
+        danger: 'bg-danger'
       },
       size: {
         sm: 'size-1.5',
@@ -46,8 +45,7 @@
     working: 'text-accent',
     waiting: 'text-warning',
     success: 'text-success',
-    danger: 'text-danger',
-    unread: 'text-bright'
+    danger: 'text-danger'
   }
 </script>
 

@@ -21,7 +21,7 @@
     takePendingTextReveal,
     unregisterMountedTextSurface,
     type MountedTextSurfaceController
-  } from '$lib/features/workbench/surfaces/text/service.svelte'
+  } from '$lib/features/workbench/surfaces/text/buffers.svelte'
   import { AXOME_THEME_NAME } from '$lib/features/editor/renderers/monaco/core/monacoTheme'
   import { loadMonaco } from '$lib/features/editor/renderers/monaco/core/monaco'
   import { ensureFolderLanguageSupport } from '$lib/features/editor/renderers/monaco/core/languageSupport'
@@ -34,7 +34,6 @@
     value = '',
     language = 'plaintext',
     readonly = false,
-    locked = false,
     largeFile = false,
     wordWrap = false,
     onchange,
@@ -48,7 +47,6 @@
     value?: string
     language?: string
     readonly?: boolean
-    locked?: boolean
     largeFile?: boolean
     wordWrap?: boolean
     onchange?: (value: string) => void
@@ -107,7 +105,7 @@
       editor = m.editor.create(containerEl, {
         model,
         theme: AXOME_THEME_NAME,
-        readOnly: readonly || locked || largeFile,
+        readOnly: readonly || largeFile,
         minimap: { enabled: false },
         folding: !largeFile,
         codeLens: !largeFile,
@@ -160,10 +158,7 @@
       }
 
       mountedController = {
-        focus: () => {
-          if (locked) return
-          editor?.focus()
-        },
+        focus: () => editor?.focus(),
         reveal: (target) => {
           if (!editor) return
           if (target.kind === 'range') {
@@ -210,10 +205,10 @@
       // Double-try: immediate focus covers the fast path, the rAF
       // retry covers the case where Monaco's textarea isn't attached
       // until after the next layout tick.
-      if (!disposed && !locked && !isAnyModalOpen()) {
+      if (!disposed && !isAnyModalOpen()) {
         editor.focus()
         requestAnimationFrame(() => {
-          if (disposed || locked) return
+          if (disposed) return
           editor?.focus()
         })
       }
@@ -275,7 +270,7 @@
   })
 
   $effect(() => {
-    editor?.updateOptions({ readOnly: readonly || locked || largeFile })
+    editor?.updateOptions({ readOnly: readonly || largeFile })
   })
 
   $effect(() => {
@@ -287,7 +282,7 @@
   })
 
   $effect(() => {
-    if (!editor || !monaco || !model || readonly || locked || largeFile) return
+    if (!editor || !monaco || !model || readonly || largeFile) return
     const review = attachGitConflictReview({ monaco, editor, model })
     gitConflictReview = review
     return () => {

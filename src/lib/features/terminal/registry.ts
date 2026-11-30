@@ -1,20 +1,40 @@
 import { TerminalManager } from './TerminalManager'
-import { behaviorFor } from './behaviors'
-import { createTerminalRegistry } from './terminalRegistry'
-import type { TerminalTab } from '$lib/features/workbench/model'
+import { behaviorFor, type TerminalSessionInit, type TerminalViewBindings } from './behaviors'
+import { terminalItemKey } from './identity'
 
-export const {
-  getOrCreate,
-  get,
-  detach,
-  focus,
-  release,
-  dispose,
-  releaseAll,
-  exportTransferState,
-  importTransferState
-} = createTerminalRegistry<TerminalTab, TerminalManager>(
-  'terminal',
-  (tab) => tab.id,
-  (tab) => new TerminalManager(tab.id, behaviorFor(tab))
-)
+const terminals = new Map<string, TerminalManager>()
+
+export function getOrCreate(init: TerminalSessionInit, view: TerminalViewBindings): TerminalManager {
+  const key = terminalItemKey(init.folderPath, init.runId)
+  let terminal = terminals.get(key)
+  if (!terminal) {
+    terminal = new TerminalManager(init.runId, init.folderPath, behaviorFor(init, view.update), view)
+    terminals.set(key, terminal)
+  }
+  return terminal
+}
+
+export function get(folderPath: string, runId: string): TerminalManager | undefined {
+  return terminals.get(terminalItemKey(folderPath, runId))
+}
+
+export function focus(folderPath: string, runId: string): void {
+  get(folderPath, runId)?.focus()
+}
+
+export function dispose(folderPath: string, runId: string): void {
+  const key = terminalItemKey(folderPath, runId)
+  terminals.get(key)?.dispose()
+  terminals.delete(key)
+}
+
+export function release(folderPath: string, runId: string): void {
+  const key = terminalItemKey(folderPath, runId)
+  terminals.get(key)?.release()
+  terminals.delete(key)
+}
+
+export function releaseAll(): void {
+  for (const terminal of terminals.values()) terminal.release()
+  terminals.clear()
+}

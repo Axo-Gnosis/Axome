@@ -1,5 +1,7 @@
 import type { ChatRetry, ChatStats, ChatUsage } from '$lib/types/backend'
 
+export const DEFAULT_PERSONA_DESCRIPTION = "Axome's own agent with every tool."
+
 export function firstLine(text: unknown): string {
   return typeof text === 'string' ? text.trim().split('\n', 1)[0] : ''
 }

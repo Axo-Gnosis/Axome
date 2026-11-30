@@ -6,7 +6,14 @@
 //! while desktop Hosts retain completed runs in memory for their own lifetime.
 
 use crate::services::db::DatabaseService;
-use axome_protocol::pty::PtyEvent;
+use axome_protocol::pty::{PtyEvent, PtyKind};
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct RunIdentity {
+    pub folder: PathBuf,
+    pub kind: PtyKind,
+}
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::{Connection, OptionalExtension};
 use std::sync::Arc;
@@ -15,6 +22,7 @@ use tracing::warn;
 /// Everything a reconnecting desktop needs to replay a finished run.
 pub struct CompletedRun {
     pub run_id: String,
+    pub(crate) identity: Option<RunIdentity>,
     pub exit_code: Option<i32>,
     /// Offset of the first retained output byte. Earlier bytes were trimmed
     /// out of the rolling window before the run exited.
@@ -22,6 +30,41 @@ pub struct CompletedRun {
     pub output: Vec<u8>,
     /// Lifecycle events with the sequence numbers the run assigned them.
     pub events: Vec<(u64, PtyEvent)>,
+}
+
+impl CompletedRun {
+    pub(crate) fn replay_native(
+        &self,
+        subscriber: &crate::services::pty::PtySubscriber,
+    ) -> Result<(), String> {
+        use crate::services::pty::PtyReplay;
+        let sink = crate::services::pty::native_replay_sink(&self.run_id, subscriber.clone());
+        if self.output_start > 0 {
+            sink(PtyReplay::Gap {
+                lost_bytes: self.output_start,
+            })?;
+        }
+        if !self.output.is_empty() {
+            sink(PtyReplay::Output {
+                start_offset: self.output_start,
+                bytes: self.output.clone(),
+            })?;
+        }
+        for (sequence, event) in &self.events {
+            sink(PtyReplay::Event {
+                sequence: *sequence,
+                event: event.clone(),
+            })?;
+        }
+        let sequence = self.events.last().map_or(0, |(sequence, _)| *sequence);
+        sink(PtyReplay::Event {
+            sequence,
+            event: PtyEvent::Synced {
+                run_id: self.run_id.clone(),
+                sequence,
+            },
+        })
+    }
 }
 
 /// Transcript store, pruned by age and count on every insert.
@@ -40,18 +83,25 @@ impl CompletedRunStore {
     pub fn put(&self, run: &CompletedRun, published: impl FnOnce(&[String])) -> Result<(), String> {
         let events = serde_json::to_string(&run.events)
             .map_err(|error| format!("encode completed run events: {error}"))?;
+        let identity = run
+            .identity
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|error| format!("encode completed run identity: {error}"))?;
         let db = self.db.write();
         db.conn()
             .execute(
                 "INSERT INTO completed_runs
-                   (run_id, exit_code, output_start, output, events_json, finished_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                   (run_id, exit_code, output_start, output, events_json, finished_at, identity_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                  ON CONFLICT(run_id) DO UPDATE SET
                    exit_code = excluded.exit_code,
                    output_start = excluded.output_start,
                    output = excluded.output,
                    events_json = excluded.events_json,
-                   finished_at = excluded.finished_at",
+                   finished_at = excluded.finished_at,
+                   identity_json = excluded.identity_json",
                 rusqlite::params![
                     run.run_id,
                     run.exit_code,
@@ -59,6 +109,7 @@ impl CompletedRunStore {
                     run.output,
                     events,
                     Utc::now().to_rfc3339(),
+                    identity,
                 ],
             )
             .map_err(|error| format!("store completed run: {error}"))?;
@@ -72,7 +123,7 @@ impl CompletedRunStore {
         let row = db
             .conn()
             .query_row(
-                "SELECT exit_code, output_start, output, events_json
+                "SELECT exit_code, output_start, output, events_json, identity_json
                    FROM completed_runs WHERE run_id = ?1",
                 rusqlite::params![run_id],
                 |row| {
@@ -81,23 +132,40 @@ impl CompletedRunStore {
                         row.get::<_, i64>(1)?,
                         row.get::<_, Vec<u8>>(2)?,
                         row.get::<_, String>(3)?,
+                        row.get::<_, Option<String>>(4)?,
                     ))
                 },
             )
             .optional()
             .map_err(|error| format!("read completed run: {error}"))?;
-        let Some((exit_code, output_start, output, events_json)) = row else {
+        let Some((exit_code, output_start, output, events_json, identity)) = row else {
             return Ok(None);
         };
         let events = serde_json::from_str(&events_json)
             .map_err(|error| format!("decode completed run events: {error}"))?;
         Ok(Some(CompletedRun {
             run_id: run_id.to_owned(),
+            identity: decode_identity(identity)?,
             exit_code: exit_code.map(|code| code as i32),
             output_start: output_start as u64,
             output,
             events,
         }))
+    }
+
+    pub(crate) fn identity(&self, run_id: &str) -> Result<Option<RunIdentity>, String> {
+        let raw: Option<Option<String>> = self
+            .db
+            .read()
+            .conn()
+            .query_row(
+                "SELECT identity_json FROM completed_runs WHERE run_id = ?1",
+                [run_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| format!("read completed run identity: {error}"))?;
+        decode_identity(raw.flatten())
     }
 
     /// Read only the exit marker for status/identity checks, without copying
@@ -115,14 +183,40 @@ impl CompletedRunStore {
             .map_err(|error| format!("read completed run status: {error}"))
     }
 
-    /// Drop a transcript whose run was explicitly stopped.
-    pub fn delete(&self, run_id: &str) {
+    /// Find archived runs by their verified project root, including after restart.
+    pub(crate) fn ids_in_roots(&self, roots: &[PathBuf]) -> Result<Vec<String>, String> {
+        let matches = |folder: &Path| roots.iter().any(|root| folder.starts_with(root));
+        let db = self.db.read();
+        let read_error = |error| format!("read completed run identities: {error}");
+        let mut statement = db
+            .conn()
+            .prepare(
+                "SELECT run_id, identity_json FROM completed_runs WHERE identity_json IS NOT NULL",
+            )
+            .map_err(read_error)?;
+        let mut rows = statement.query([]).map_err(read_error)?;
+        let mut ids = Vec::new();
+        while let Some(row) = rows.next().map_err(read_error)? {
+            let raw: String = row.get(1).map_err(read_error)?;
+            if decode_identity(Some(raw))?.is_some_and(|identity| matches(&identity.folder)) {
+                ids.push(row.get(0).map_err(read_error)?);
+            }
+        }
+        Ok(ids)
+    }
+
+    /// Drop a transcript whose run was removed; report whether a row was deleted.
+    pub fn delete(&self, run_id: &str) -> bool {
         let db = self.db.write();
-        if let Err(error) = db.conn().execute(
+        match db.conn().execute(
             "DELETE FROM completed_runs WHERE run_id = ?1",
             rusqlite::params![run_id],
         ) {
-            warn!("Failed to delete completed run {run_id}: {error}");
+            Ok(rows) => rows != 0,
+            Err(error) => {
+                warn!("Failed to delete completed run {run_id}: {error}");
+                false
+            }
         }
     }
 
@@ -146,6 +240,13 @@ impl CompletedRunStore {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| format!("read pruned completed runs: {error}"))
     }
+}
+
+fn decode_identity(raw: Option<String>) -> Result<Option<RunIdentity>, String> {
+    raw.as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|error| format!("decode completed run identity: {error}"))
 }
 
 #[cfg(test)]
@@ -172,6 +273,10 @@ mod tests {
     fn run(run_id: &str) -> CompletedRun {
         CompletedRun {
             run_id: run_id.to_owned(),
+            identity: Some(RunIdentity {
+                folder: "/repo".into(),
+                kind: PtyKind::Shell { preset: None },
+            }),
             exit_code: Some(7),
             output_start: 4,
             output: b"tail".to_vec(),
@@ -195,7 +300,8 @@ mod tests {
         assert_eq!(stored.output_start, 4);
         assert_eq!(stored.output, b"tail");
 
-        store.delete("one");
+        assert!(store.delete("one"));
+        assert!(!store.delete("one"));
         assert!(store.get("one").expect("get").is_none());
     }
 

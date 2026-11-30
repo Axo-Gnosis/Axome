@@ -16,21 +16,26 @@
     status = null,
     active = false,
     tooltipSide = 'right',
+    suppressTooltip = false,
     children,
     ...rest
   }: {
     label: string
     status?: ToneStatus | null
     active?: boolean
-    tooltipSide?: 'left' | 'right'
+    tooltipSide?: 'top' | 'bottom' | 'left' | 'right'
+    suppressTooltip?: boolean
     children: Snippet
     [key: string]: unknown
   } = $props()
+
+  const accessibleLabel = $derived(status ? `${label} · ${status.text}` : label)
 </script>
 
 <IconButton
   size="md"
-  tooltip={status ? `${label} · ${status.text}` : label}
+  tooltip={suppressTooltip ? undefined : accessibleLabel}
+  ariaLabel={accessibleLabel}
   {tooltipSide}
   {active}
   class="relative"

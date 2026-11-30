@@ -34,6 +34,8 @@ This is the live planning document for adopting axo in Axome; the pinned revisio
 | [T14](#t14-chat-ux-pass) | Setup footer, non-stopping dismiss, skill chip, Session panel, tab dot | n/a | 10 | Implemented at axo `c1b060a`; deferred items listed |
 | [T15](#t15-composer-text-view) | Editable chips, file-type icons, Monaco text view for the composer | n/a | 11 | Implemented ([P44](design.md#decisions)); deferred items listed |
 
+[P49](design.md#decisions) records the current chat-first layout, host and client lifetimes, and per-client restore rules.
+
 ```mermaid
 flowchart LR
   T1[T1 Foundation] --> T567[T5 Personas · T6 Modes · T7 Roles]
@@ -507,8 +509,8 @@ Slices 1–7 run on `614089b`; slice 8 waits for the handoff.
 
 **Open**
 
-1. **Extensions opening or closing chats (Q73).** Deferred; no realistic extension needs it yet. Without a hook, axo answers `no_lifecycle` and nothing happens. Adding a hook means deciding:
-   - where a chat appears when it targets a folder with no tab, or another window;
+1. **Extensions opening or closing chats (Q73).** Deferred; no realistic extension needs it yet. Without a hook, axo answers `no_lifecycle` and nothing happens. The sidebar’s **Active** filter (`is:active`) shows qualifying work across projects, but being listed does not decide placement, ownership or close consent. Adding a hook means deciding:
+   - where a chat opens and whether it takes focus when the target project is unfocused or the chat is already open in another window;
    - who sees and owns a chat nobody is looking at;
    - how a close asks for consent when the chat has running work or an unsent draft.
 2. ~~Logging in to a project extension's provider.~~ Settled (Toph): in the **This Project** section of Settings → Extensions, next to the extension that adds the provider ([P38](design.md#decisions)).
@@ -517,12 +519,12 @@ Slices 1–7 run on `614089b`; slice 8 waits for the handoff.
 
 **Status:** Implemented · **Evidence:** [`.axome/research/chat-ux-boards-review.md`](../../.axome/research/chat-ux-boards-review.md), boards in `.bak/board2.html`, issues in `.bak/ISSUES.md`
 
-**Shipped:** setup changes show in the answer footer instead of transcript lines; a pending-change bar above the composer; inline keyword marks; dismissing a question continues the run; the paused-wakes banner only when something is held; skill icon and chip; persona cards, the Session panel and `/persona`; the tab status dot at the end of the tab with a done-unread state; manual chat rename; steps derived from narration, with a per-turn summary.
+**Shipped:** setup changes show in the answer footer instead of transcript lines; a pending-change bar above the composer; inline keyword marks; dismissing a question continues the run; the paused-wakes banner only when something is held; skill icon and chip; persona cards, the Session panel and `/persona`; the tab status dot at the end of the tab with a done-unread state; manual chat rename; steps derived from narration, with a per-turn summary. That dot placement and unread state are historical: [P49](design.md#decisions) moved the status dot to the chat’s left-sidebar row and removed unread tracking.
 
 **Deferred or pinned (decide before building):**
 
-- **Agent-generated chat titles.** axo should own generation; the host may supply a guideline prompt; extensions must be able to shape or replace the result. Open: which model writes it and when. Until then a title is the first message or a manual rename. The muted "first words while generating" tab state from board 8 + 9 depends on this.
-- **A generated icon per chat tab.** The icon set is a host concern, so the host has to hand its icon vocabulary to whatever picks one. Mechanism undecided.
+- **Agent-generated chat titles.** axo should own generation; the host may supply a guideline prompt; extensions must be able to shape or replace the result. Open: which model writes it and when. Until then a title is the first message or a manual rename. The muted "first words while generating" state from board 8 + 9 depends on this and would now appear on the sidebar row.
+- **A generated icon per chat row.** The icon set is a host concern, so the host has to hand its icon vocabulary to whatever picks one. Mechanism undecided.
 - **Event-based pending bar.** The bar is a diff of the session's current persona, model and effort against the last committed reply, with no notion of who made a change or whether the in-flight request already uses it. While a request is in flight it can therefore name a persona, model or effort that request already uses, including changes the user did not make (a keyword's model switch on send, effort moved automatically by a model switch), and the same misattribution recurs between requests later in a turn until the next reply commits. Cancel is withheld while a turn runs so it cannot revert a running turn's setup; the text can still be wrong in that window. Proper fix: derive the bar from what is actually pending, either because axo exposes effective persona, model and effort as it does `effective_mode`, or by building it from change entries journaled after the latest request began, skipping automatic ones. Known gaps for the journal route: only `thinkingChange` carries `automatic` today (`modelChange` and `agentChange` do not), and axo's journaling order relative to request start is unverified. Needs its own plan.
 - **Keyword match offsets from the backend.** Sent-message keyword marks are fetched per message through `keywordMatches` and cached in `UserBlock.svelte` for the app's lifetime. The proper shape is for the user entry to carry its match offsets, removing the cache and the call. Open points: `keyword_matches` currently requires a live session (`services/axo/mod.rs:1499`), and the frontend strips a leading skill name from the first text part, which shifts offsets. Needs its own plan.
 - **Held teammate mail and quiet host messages** are not counted by the paused-wakes banner; axo does not expose them per session.
@@ -540,5 +542,5 @@ Slices 1–7 run on `614089b`; slice 8 waits for the handoff.
 - **The text view in the subagent composer and inline message edit.**
 - **A squiggle in the chat input** for an `@path` that did not resolve (board 5d state 6). It stays plain text there.
 - **File-type icons inside Monaco's suggest list** (it shows Monaco's file and folder glyphs) and an image thumbnail in the text view.
-- **Remembering that the text view was open** across tab switches.
+- **Remembering that the text view was open** when switching between chats.
 - **Known ceilings:** a paste region whose text is cut and pasted elsewhere, or deleted and restored with Undo, comes back as plain text; a single-line or two-line paste cannot fold; a path with whitespace gets no picker in the chat input; a hand-typed path outside the project (`/…`, `~/…`, `../…`) stays text unless picked from completion; an attachment and a project file with the same name can swap chip kinds across a round trip (the text is unchanged).

@@ -22,7 +22,8 @@
   import { chipVariants } from '$lib/components/ui/chip'
   import { notify } from '$lib/features/notifications/state.svelte'
   import { stoppedCommandTarget } from '$lib/features/chat/extensions'
-  import { openExtensionSettings, type ExtensionSettingsTarget } from '$lib/features/settings/dialog/state.svelte'
+  import { openExtensionSettings } from '$lib/features/settings/dialog/actions'
+  import type { ExtensionSettingsTarget } from '$lib/features/settings/dialog/state.svelte'
   import type { ExtensionsState } from '$lib/features/settings/state/extensions.svelte'
   import PartChip from '$lib/features/chat/parts/PartChip.svelte'
   import {

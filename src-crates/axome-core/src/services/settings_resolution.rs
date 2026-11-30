@@ -4,9 +4,9 @@ use crate::services::{
 };
 use axome_protocol::integrations::{FORMATTER_DISABLED, FORMATTER_LSP};
 use axome_protocol::settings::{
-    EffectiveSettings, HarnessConfigRecord, HarnessSettings, LspServerConfigRecord,
-    LspServerSettings, SettingsDiagnostic, SettingsDiagnosticCode, SettingsDiagnosticSeverity,
-    SettingsLayerKind, SettingsOrigin, MEMORY_BANK_NAME_PATTERN,
+    EffectiveSettings, LspServerConfigRecord, LspServerSettings, SettingsDiagnostic,
+    SettingsDiagnosticCode, SettingsDiagnosticSeverity, SettingsLayerKind, SettingsOrigin,
+    MEMORY_BANK_NAME_PATTERN,
 };
 use jsonschema::{error::ValidationErrorKind, Validator};
 use schemars::schema_for;
@@ -21,7 +21,6 @@ pub struct SettingsCatalogIds {
     pub lsp_server_ids: Vec<String>,
     pub formatter_ids: Vec<String>,
     pub formatting_defaults: BTreeMap<String, String>,
-    pub harness_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -65,23 +64,6 @@ pub fn lsp_config_record(settings: &EffectiveSettings, server_id: &str) -> LspSe
     }
 }
 
-pub fn harness_config_record(
-    settings: &EffectiveSettings,
-    harness_id: &str,
-) -> HarnessConfigRecord {
-    let config = settings
-        .harnesses
-        .get(harness_id)
-        .cloned()
-        .unwrap_or_else(HarnessSettings::default);
-    HarnessConfigRecord {
-        harness_id: harness_id.to_string(),
-        enabled: config.enabled,
-        binary_path_override: config.binary_path_override,
-        extra_args: config.extra_args,
-    }
-}
-
 pub(crate) fn load_settings_layer(layer: SettingsLayerKind, path: PathBuf) -> SettingsLayerLoad {
     match SettingsService::read_jsonc_layer_or_empty(&path) {
         Ok(layer) => SettingsLayerLoad::Loaded(layer),
@@ -93,7 +75,7 @@ pub(crate) fn load_settings_layer(layer: SettingsLayerKind, path: PathBuf) -> Se
     }
 }
 
-pub fn parse_error_diagnostic(
+fn parse_error_diagnostic(
     layer: SettingsLayerKind,
     path: &Path,
     message: String,
@@ -114,8 +96,8 @@ pub fn parse_error_diagnostic(
 /// Resolves defaults <- global <- folder. Each layer is validated against the
 /// schema derived from `EffectiveSettings`; rejected nodes are stripped and
 /// reported, so one bad field never poisons its siblings or the other layer.
-/// Defaults <- global is validated once; folder layers then resolve on top without
-/// re-reading global settings or rebuilding the global schema.
+/// Global settings are validated once and merged into the defaults. Each folder
+/// resolves on top of that base without re-reading the global file.
 pub struct SettingsResolver<'a> {
     ids: &'a SettingsCatalogIds,
     base: Value,
@@ -132,7 +114,6 @@ impl<'a> SettingsResolver<'a> {
         let mut base = serde_json::to_value(EffectiveSettings::with_catalog_defaults(
             &ids.lsp_server_ids,
             &ids.formatting_defaults,
-            &ids.harness_ids,
         ))
         .expect("default settings serialize");
         if let Some(value) = validate_layer(
@@ -184,11 +165,7 @@ impl<'a> SettingsResolver<'a> {
                 Path::new(""),
                 format!("Settings model rejected validated layers: {error}"),
             ));
-            EffectiveSettings::with_catalog_defaults(
-                &ids.lsp_server_ids,
-                &ids.formatting_defaults,
-                &ids.harness_ids,
-            )
+            EffectiveSettings::with_catalog_defaults(&ids.lsp_server_ids, &ids.formatting_defaults)
         });
 
         ResolvedSettings {
@@ -274,9 +251,7 @@ fn validate_layer(
                     ));
                     continue;
                 }
-                let noun = if at == "/harnesses" {
-                    "harness"
-                } else if at == "/formatting" {
+                let noun = if at == "/formatting" {
                     "formatting language"
                 } else {
                     "LSP server"
@@ -416,20 +391,15 @@ fn is_global_only_pointer(pointer: &str) -> bool {
 pub(crate) fn settings_layer_schema(layer: SettingsLayerKind, ids: &SettingsCatalogIds) -> Value {
     let mut schema =
         serde_json::to_value(schema_for!(EffectiveSettings)).expect("settings schema serializes");
-    restrict_map_keys(&mut schema, &["harnesses"], ids.harness_ids.clone());
-    for presets_pointer in [
-        "/definitions/HarnessSettings/properties/presets",
-        "/definitions/ShellSettings/properties/presets",
-    ] {
-        schema
-            .pointer_mut(presets_pointer)
-            .and_then(Value::as_object_mut)
-            .unwrap_or_else(|| panic!("settings schema exposes {presets_pointer}"))
-            .insert(
-                "propertyNames".to_string(),
-                json!({ "pattern": "^[A-Za-z0-9_-]+$" }),
-            );
-    }
+    let presets_pointer = "/definitions/ShellSettings/properties/presets";
+    schema
+        .pointer_mut(presets_pointer)
+        .and_then(Value::as_object_mut)
+        .unwrap_or_else(|| panic!("settings schema exposes {presets_pointer}"))
+        .insert(
+            "propertyNames".to_string(),
+            json!({ "pattern": "^[A-Za-z0-9_-]+$" }),
+        );
     for (pointer, key, value) in [
         (
             "/definitions/MemorySettings/properties/banks",
@@ -520,7 +490,6 @@ fn field_ref(node: &Value) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axome_protocol::settings::TabBeamPosition;
     use serde_json::json;
     #[test]
     fn global_schema_includes_global_only_settings() {
@@ -579,7 +548,6 @@ mod tests {
     fn resolve(global: SettingsLayerLoad, project: Option<SettingsLayerLoad>) -> ResolvedSettings {
         let ids = SettingsCatalogIds {
             lsp_server_ids: vec!["dev.axome.vtsls::vtsls".to_string()],
-            harness_ids: vec!["claude_code".into()],
             formatter_ids: vec![
                 "dev.axome.biome::biome".to_string(),
                 "dev.axome.nix::nixfmt".to_string(),
@@ -691,21 +659,22 @@ mod tests {
     }
 
     #[test]
-    fn window_tab_beam_position_round_trips_in_global() {
+    fn removed_beam_preference_is_an_unknown_setting() {
         let resolved = resolve(
             loaded(
                 SettingsLayerKind::Global,
                 "global",
-                json!({ "window": { "tabBeamPosition": "bottom" } }),
+                json!({ "window": { "tabBeamPosition": "bottom", "showSubscriptionsApplet": false } }),
             ),
             None,
         );
 
-        assert_eq!(
-            resolved.settings.window.tab_beam_position,
-            TabBeamPosition::Bottom
-        );
-        assert!(resolved.diagnostics.is_empty());
+        assert!(!resolved.settings.window.show_subscriptions_applet);
+        let [diagnostic] = resolved.diagnostics.as_slice() else {
+            panic!("expected one diagnostic: {:?}", resolved.diagnostics);
+        };
+        assert_eq!(diagnostic.pointer, "/window/tabBeamPosition");
+        assert_eq!(diagnostic.code, SettingsDiagnosticCode::UnknownKey);
     }
 
     #[test]
@@ -715,7 +684,7 @@ mod tests {
                 SettingsLayerKind::Global,
                 "global",
                 json!({
-                    "window": { "tabBeamPosition": "bottom" },
+                    "window": { "showSubscriptionsApplet": false },
                     "typography": { "codeFontSize": 15 },
                     "remotes": {
                         "home": {
@@ -755,7 +724,7 @@ mod tests {
                     },
                     "memory": { "enabled": true, "semantic": false },
                     "predict": { "enabled": false },
-                    "window": { "tabBeamPosition": "top" },
+                    "window": { "showSubscriptionsApplet": true },
                     "typography": { "codeFontSize": 20 },
                     "remotes": {
                         "home": {
@@ -780,10 +749,7 @@ mod tests {
             )),
         );
 
-        assert_eq!(
-            resolved.settings.window.tab_beam_position,
-            TabBeamPosition::Bottom
-        );
+        assert!(!resolved.settings.window.show_subscriptions_applet);
         assert_eq!(resolved.settings.typography.code_font_size, 15);
         assert!(resolved.settings.predict.enabled);
         let remote = &resolved.settings.remotes["home"];
@@ -858,9 +824,7 @@ mod tests {
                 SettingsLayerKind::Global,
                 "global",
                 json!({
-                    "harnesses": {
-                        "claude_code": { "extraArgs": ["--global"] }
-                    },
+                    "shell": { "extraArgs": ["--global"] },
                     "lsp": {
                         "servers": {
                             "dev.axome.vtsls::vtsls": {
@@ -877,9 +841,7 @@ mod tests {
                 SettingsLayerKind::Folder,
                 "folder",
                 json!({
-                    "harnesses": {
-                        "claude_code": { "extraArgs": ["--project"] }
-                    },
+                    "shell": { "extraArgs": ["--project"] },
                     "lsp": {
                         "servers": {
                             "dev.axome.vtsls::vtsls": {
@@ -894,10 +856,7 @@ mod tests {
             )),
         );
 
-        assert_eq!(
-            resolved.settings.harnesses["claude_code"].extra_args,
-            vec!["--project"]
-        );
+        assert_eq!(resolved.settings.shell.extra_args, vec!["--project"]);
         let lsp_settings = resolved.settings.lsp.servers["dev.axome.vtsls::vtsls"]
             .settings
             .as_ref()
@@ -921,10 +880,12 @@ mod tests {
                 SettingsLayerKind::Global,
                 "global",
                 json!({
-                    "harnesses": {
-                        "claude_code": {
-                            "enabled": null,
-                            "binaryPathOverride": "/bin/claude"
+                    "lsp": {
+                        "servers": {
+                            "dev.axome.vtsls::vtsls": {
+                                "enabled": null,
+                                "binaryPathOverride": "/bin/vtsls"
+                            }
                         }
                     }
                 }),
@@ -933,54 +894,51 @@ mod tests {
                 SettingsLayerKind::Folder,
                 "folder",
                 json!({
-                    "harnesses": {
-                        "claude_code": {
-                            "binaryPathOverride": null
+                    "lsp": {
+                        "servers": {
+                            "dev.axome.vtsls::vtsls": {
+                                "binaryPathOverride": null
+                            }
                         }
                     }
                 }),
             )),
         );
 
-        let harness = &resolved.settings.harnesses["claude_code"];
-        assert!(harness.enabled);
-        assert_eq!(harness.binary_path_override, None);
+        let server = &resolved.settings.lsp.servers["dev.axome.vtsls::vtsls"];
+        assert!(server.enabled);
+        assert_eq!(server.binary_path_override, None);
         assert!(resolved.diagnostics.iter().any(|diagnostic| diagnostic.code
             == SettingsDiagnosticCode::InvalidValue
-            && diagnostic.pointer == "/harnesses/claude_code/enabled"));
+            && diagnostic.pointer == "/lsp/servers/dev.axome.vtsls::vtsls/enabled"));
     }
 
     #[test]
-    fn unknown_harness_and_lsp_ids_emit_diagnostics_and_are_ignored() {
+    fn unknown_lsp_ids_emit_diagnostics_and_are_ignored() {
         let resolved = resolve(
             loaded(
                 SettingsLayerKind::Global,
                 "global",
                 json!({
-                    "harnesses": { "missing_harness": { "enabled": false } },
                     "lsp": { "servers": { "missing::server": { "enabled": false } } }
                 }),
             ),
             None,
         );
 
-        assert!(resolved.settings.harnesses["claude_code"].enabled);
         assert!(resolved.settings.lsp.servers["dev.axome.vtsls::vtsls"].enabled);
-        assert!(!resolved.settings.harnesses.contains_key("missing_harness"));
         assert!(!resolved
             .settings
             .lsp
             .servers
             .contains_key("missing::server"));
-        for pointer in ["/harnesses/missing_harness", "/lsp/servers/missing::server"] {
-            assert!(
-                resolved.diagnostics.iter().any(|diagnostic| {
-                    diagnostic.code == SettingsDiagnosticCode::UnknownKey
-                        && diagnostic.pointer == pointer
-                }),
-                "diagnostic for {pointer}"
-            );
-        }
+        assert!(
+            resolved.diagnostics.iter().any(|diagnostic| {
+                diagnostic.code == SettingsDiagnosticCode::UnknownKey
+                    && diagnostic.pointer == "/lsp/servers/missing::server"
+            }),
+            "diagnostic for /lsp/servers/missing::server"
+        );
     }
 
     #[test]
@@ -1120,31 +1078,28 @@ mod tests {
     }
     #[test]
     fn invalid_preset_name_is_rejected() {
-        let ids = SettingsCatalogIds {
-            harness_ids: vec!["omp".into()],
-            ..Default::default()
-        };
+        let ids = SettingsCatalogIds::default();
         let resolved = SettingsResolver::new(missing(SettingsLayerKind::Global, "global"), &ids)
             .resolve(Some(loaded(
                 SettingsLayerKind::Folder,
                 "folder",
-                json!({ "harnesses": { "omp": { "presets": {
+                json!({ "shell": { "presets": {
                     "bad name": {},
                     "web": { "args": ["--profile", "web"] }
-                } } } }),
+                } } }),
             )));
         assert_eq!(resolved.diagnostics.len(), 1);
         let diagnostic = &resolved.diagnostics[0];
         assert_eq!(diagnostic.code, SettingsDiagnosticCode::InvalidValue);
         assert_eq!(
             diagnostic.pointer,
-            json_pointer(&["harnesses", "omp", "presets", "bad name"])
+            json_pointer(&["shell", "presets", "bad name"])
         );
         assert_eq!(
             diagnostic.message,
             "Invalid preset name `bad name`: use letters, digits, '-' and '_'"
         );
-        let presets = &resolved.settings.harnesses["omp"].presets;
+        let presets = &resolved.settings.shell.presets;
         assert!(!presets.contains_key("bad name"));
         assert_eq!(presets["web"].args, vec!["--profile", "web"]);
     }

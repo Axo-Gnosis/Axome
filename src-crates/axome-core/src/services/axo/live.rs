@@ -251,7 +251,14 @@ struct RelayState {
     tree_usage: axo_ai::Usage,
     has_children: bool,
     job_watchers: HashMap<String, tokio::task::AbortHandle>,
-    last_summary: Option<ChatLiveSummary>,
+    last_projection: Option<LiveProjection>,
+    updated_at: i64,
+}
+
+#[derive(PartialEq, Eq)]
+struct LiveProjection {
+    summary: ChatLiveSummary,
+    title: String,
 }
 
 fn maintenance(kind: MaintenanceKind) -> ChatMaintenance {
@@ -451,7 +458,8 @@ impl RelayState {
             tree_usage: snapshot.tree_usage,
             has_children,
             job_watchers: HashMap::new(),
-            last_summary: None,
+            last_projection: None,
+            updated_at: chrono::Utc::now().timestamp_millis(),
         }
     }
 
@@ -613,7 +621,7 @@ impl RelayState {
             || self.live.jobs.iter().any(|job| job.status.is_active())
     }
 
-    pub(super) fn summary(&self, session_id: &str) -> ChatLiveSummary {
+    fn summary(&self) -> ChatLiveSummary {
         let running = self.live.running || self.live.maintenance.is_some();
         let pending_questions = self.live.questions.len() as u32;
         let pending_reviews = self.live.reviews.len() as u32;
@@ -626,7 +634,6 @@ impl RelayState {
             }
         }
         ChatLiveSummary {
-            session_id: session_id.to_owned(),
             running,
             pending_questions,
             pending_reviews,
@@ -635,16 +642,23 @@ impl RelayState {
         }
     }
 
-    fn take_summary_change(&mut self, id: &str) -> bool {
-        let summary = self.summary(id);
-        if self.last_summary.as_ref() == Some(&summary) {
-            return false;
-        }
-        self.last_summary = Some(summary);
-        true
+    fn active_title(&self, session: &axo::Session) -> Option<&str> {
+        (!self.is_child && (self.busy() || session.path().exists()))
+            .then_some(self.live.title.as_deref().unwrap_or_default())
+    }
+
+    fn take_projection_change(&mut self, session: &axo::Session) -> bool {
+        let projection = self.active_title(session).map(|title| LiveProjection {
+            summary: self.summary(),
+            title: title.to_owned(),
+        });
+        let changed = self.last_projection != projection;
+        self.last_projection = projection;
+        changed
     }
 
     fn broadcast(&mut self, event: ChatEvent) {
+        self.updated_at = chrono::Utc::now().timestamp_millis();
         self.subscribers
             .retain(|(_, sink)| sink(event.clone()).is_ok());
     }
@@ -1296,7 +1310,7 @@ impl LiveSession {
             is_child,
             &session,
         );
-        initial_state.last_summary = Some(initial_state.summary(&id));
+        initial_state.take_projection_change(&session);
         let live = Arc::new(Self {
             id,
             folder,
@@ -1379,12 +1393,21 @@ impl LiveSession {
                             SessionEvent::Entry(seq) => live.landed(std::iter::once(seq)),
                             _ => None,
                         };
-                        let (refresh, unload, summary_changed, deferred_nested) = {
+                        let (refresh, unload, projection_change, deferred_nested) = {
                             let mut state = live.state.lock();
+                            let is_stream_delta = matches!(
+                                event,
+                                SessionEvent::Agent(
+                                    AgentEvent::MessageUpdate { .. }
+                                        | AgentEvent::ToolExecutionUpdate { .. }
+                                )
+                            );
                             let (refresh, unload, deferred_nested) =
                                 state.apply(event, &live.id, &live.session, &live.models, queue);
-                            let summary_changed = state.take_summary_change(&live.id);
-                            (refresh, unload, summary_changed, deferred_nested)
+                            // Stream deltas update recency, not title, membership or summary.
+                            let projection_change =
+                                !is_stream_delta && state.take_projection_change(&session);
+                            (refresh, unload, projection_change, deferred_nested)
                         };
                         if deferred_nested {
                             nested_flush.get_or_insert_with(|| {
@@ -1407,7 +1430,7 @@ impl LiveSession {
                         if started {
                             live.maintenance_starts.send_modify(|starts| *starts += 1);
                         }
-                        live.notify(summary_changed, refresh, unload);
+                        live.notify(projection_change, refresh, unload);
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         let Some(live) = weak.upgrade() else {
@@ -1416,7 +1439,7 @@ impl LiveSession {
                         let last_seq = live.state.lock().entries.last().map(|seq| seq.seq);
                         let attach = session.attach(last_seq).await;
                         let compaction = live.landed(attach.missed.iter());
-                        let (maintaining, summary_changed) = {
+                        let (maintaining, projection_change) = {
                             let mut state = live.state.lock();
                             state.entries.extend(attach.missed);
                             let entries = std::mem::take(&mut state.entries);
@@ -1441,7 +1464,7 @@ impl LiveSession {
                             rebuilt.subscribers = std::mem::take(&mut state.subscribers);
                             rebuilt.waiters = std::mem::take(&mut state.waiters);
                             rebuilt.job_watchers = std::mem::take(&mut state.job_watchers);
-                            rebuilt.last_summary = state.last_summary.take();
+                            rebuilt.last_projection = state.last_projection.take();
                             // The missed durable entries may include the submission a caller is awaiting.
                             for seq in &rebuilt.entries {
                                 if let Entry::Submission {
@@ -1455,10 +1478,10 @@ impl LiveSession {
                                 }
                             }
                             let maintaining = rebuilt.live.maintenance.is_some();
-                            let summary_changed = rebuilt.take_summary_change(&live.id);
+                            let projection_change = rebuilt.take_projection_change(&session);
                             *state = rebuilt;
                             state.broadcast_snapshot(&live.id);
-                            (maintaining, summary_changed)
+                            (maintaining, projection_change)
                         };
                         if let Some(anchor) = compaction {
                             if let Some(service) = service.upgrade() {
@@ -1473,7 +1496,7 @@ impl LiveSession {
                             live.maintenance_starts.send_modify(|starts| *starts += 1);
                         }
                         events = attach.events;
-                        live.notify(summary_changed, true, true);
+                        live.notify(projection_change, true, true);
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
@@ -1483,14 +1506,21 @@ impl LiveSession {
         live
     }
 
-    fn notify(&self, summary_changed: bool, refresh: bool, unload: bool) {
+    fn notify(&self, projection_changed: bool, refresh: bool, unload: bool) {
         // `unload` covers every transition to idle (Activity) and every rebuild (Lagged).
         if unload {
             self.idle.notify_waiters();
         }
         if let Some(service) = self.service.upgrade() {
-            if summary_changed && self.root_id.is_none() {
-                service.emit_summaries(&self.folder);
+            if projection_changed {
+                let registered = service
+                    .sessions
+                    .lock()
+                    .get(&self.id)
+                    .is_some_and(|live| std::ptr::eq(Arc::as_ptr(live), self));
+                if registered {
+                    service.emit_active_work();
+                }
             }
             if refresh {
                 service.schedule_refresh(&self.folder);
@@ -1586,16 +1616,23 @@ impl LiveSession {
         }
     }
 
-    pub(super) fn summary(&self) -> ChatLiveSummary {
-        self.state.lock().summary(&self.id)
+    pub(super) fn active_chat_item(&self) -> Option<axome_protocol::active_work::ActiveChatItem> {
+        let state = self.state.lock();
+        Some(axome_protocol::active_work::ActiveChatItem {
+            session_id: self.id.clone(),
+            folder_path: self.folder.to_string_lossy().into_owned(),
+            title: state.active_title(&self.session)?.to_owned(),
+            updated_at: state.updated_at,
+            summary: state.summary(),
+        })
     }
 
     pub(super) fn title(&self) -> Option<String> {
         self.state.lock().live.title.clone()
     }
 
-    pub(super) fn is_active(&self) -> bool {
-        self.state.lock().busy()
+    pub(super) fn is_listed(&self) -> bool {
+        self.state.lock().active_title(&self.session).is_some()
     }
 
     pub(super) fn command_job(&self, job_id: &str) -> Option<u64> {

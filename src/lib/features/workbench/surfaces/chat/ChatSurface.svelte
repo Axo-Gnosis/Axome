@@ -1,19 +1,19 @@
 <script lang="ts">
-  import { onMount, tick } from 'svelte'
-  import FolderHero from '$lib/components/layout/FolderHero.svelte'
+  import { onMount, tick, untrack } from 'svelte'
   import * as Alert from '$lib/components/ui/alert'
-  import { BlurFade } from '$lib/components/ui/blur-fade'
   import { Button, IconButton } from '$lib/components/ui/button'
   import { TidalStipple, type StippleParams } from '$lib/components/ui/tidal-stipple'
-  import * as chats from '$lib/features/chat/registry'
+  import ChatEmptyStage from './ChatEmptyStage.svelte'
+  import type { ChatRegistryEntry } from '$lib/features/chat/registry'
+  import { forkAndOpenChat } from '$lib/features/workbench/actions.svelte'
   import { getChatModels, MODELS_HINT } from '$lib/features/chat/models.svelte'
   import { chatShortcut } from '$lib/features/chat/keymap/bindings.svelte'
   import { ChatKeys, setChatKeys, type KeyScope } from '$lib/features/chat/keymap/router.svelte'
   import { TranscriptNav } from '$lib/features/chat/keymap/nav.svelte'
   import { ASK_ENTRY } from '$lib/features/chat/elements/ask/askDocument'
   import { modelName } from '$lib/features/chat/format'
-  import { pendingSetup, transcriptTurns } from '$lib/features/chat/turns'
-  import { isActiveJob, transcriptJobs } from '$lib/features/chat/jobs'
+  import { pendingSetup } from '$lib/features/chat/turns'
+  import { jobKind, transcriptJobs } from '$lib/features/chat/jobs'
   import type { BlockView } from '$lib/features/chat/view'
   import { Conversation } from '$lib/features/chat/elements/conversation'
   import { UserBlock, AgentBlock } from '$lib/features/chat/elements/transcript'
@@ -40,32 +40,32 @@
   import { fileReference } from '$lib/features/chat/elements/prompt-input/attachments'
   import { ModelPicker, EffortPicker, THINKING_LEVELS } from '$lib/features/chat/elements/model-picker'
   import { ComposerNote } from '$lib/features/chat/elements/composer-note'
-  import { PersonaCards } from '$lib/features/chat/elements/persona-cards'
   import { backend } from '$lib/api/backend'
   import { hasContent } from '$lib/features/chat/parts/parts'
   import { isImagePart } from '$lib/features/chat/parts/image'
   import { selectFile } from '$lib/features/browser/state.svelte'
   import { notify } from '$lib/features/notifications/state.svelte'
   import { ensureNotes, pickNotes } from '$lib/features/notes/state.svelte'
-  import type { ChatTab } from '$lib/features/workbench/model'
+  import { openRightPanel } from '$lib/features/app-shell/rightPanel.svelte'
+  import { toRightPanelView } from '$lib/features/app-shell/sidebar/panelViews'
   import { PaperclipIcon } from '@hugeicons/core-free-icons'
   import Icon from '$lib/icons/Icon.svelte'
   import { getErrorMessage } from '$lib/utils/client-error'
-  import SessionSidebar from '$lib/features/chat/sidebar/SessionSidebar.svelte'
 
-  let { tab }: { tab: ChatTab } = $props()
-  const tabChat = $derived(chats.getOrCreateTab(tab.id))
-  const controller = $derived(tabChat.controller)
-  const view = $derived(tabChat.view)
-  const sidebar = $derived(view.sidebar)
+  let { entry, now }: { entry: ChatRegistryEntry; now: number } = $props()
+
+  const { controller, view } = $derived(entry)
+  const folderPath = $derived(controller.folderPath)
+  const sessionId = $derived(controller.sessionId)
+  const onFork = (entryId: string) => void forkAndOpenChat(controller, entryId)
   const chat = $derived(controller.state)
   $effect(() => controller.holdExtensions())
-  const models = $derived(getChatModels(tab.folderPath))
+  const models = $derived(getChatModels(folderPath))
   const catalog = $derived(models.catalog)
   const available = $derived(catalog?.models ?? [])
-  const turns = $derived(chat ? transcriptTurns(chat.entries, chat.streaming, chat.live) : [])
+  const { turns, personas } = $derived(controller)
   const jobIndex = $derived(transcriptJobs(turns))
-  const captures = $derived(sessionCaptures(tab.folderPath, tab.sessionId).filter(isShown))
+  const captures = $derived(sessionCaptures(folderPath, sessionId).filter(isShown))
   // Compaction captures join their compaction's band; the rest sit after the last turn that started before them.
   const placedCaptures = $derived.by(() => {
     const compactions = new Map<string, string>()
@@ -96,18 +96,15 @@
   const modelDisabled = $derived(disabled || !available.length)
   const canSend = $derived(!disabled && !modelUnavailable && hasContent(controller.draft))
   const imageWarning = $derived(current?.images === false && controller.draft.some(isImagePart))
-  const owner = $derived({ folderPath: tab.folderPath, sessionId: tab.sessionId })
+  const owner = $derived({ folderPath, sessionId })
   const canBranch = $derived(controller.connection === 'live' && !controller.busy)
-  // Personas and keywords belong to the root session; a child transcript offers neither.
   const root = $derived(!!chat && !chat.isChild)
-  const personas = $derived(
-    root ? (chat?.toolbox.agents ?? []).filter((a) => !a.team && (a.runAs === 'root' || a.runAs === 'any')) : []
-  )
   const keywordNames = $derived(root ? (chat?.toolbox.keywords ?? []).map((k) => k.name) : [])
   const keywordMatches = $derived.by(() => {
-    const { folderPath, sessionId } = tab
     if (!root || !sessionId) return undefined
-    return (texts: string[]) => backend.chat.keywordMatches(folderPath, sessionId, texts)
+    const sid = sessionId
+    const folder = folderPath
+    return (texts: string[]) => backend.chat.keywordMatches(folder, sid, texts)
   })
   const catalogMessage = $derived(
     models.error
@@ -145,7 +142,6 @@
   )
   const onAskVisibility = (ids: string[]) => (visibleAskIds = ids)
   let modelOpen = $state(false)
-  let now = $state(Date.now())
   // Calmer field once a conversation has turns. Module-stable: TidalStipple transitions when this identity appears or goes.
   const ACTIVE_STIPPLE: Partial<StippleParams> = {
     intensity: 30,
@@ -162,30 +158,20 @@
     if (controller.connection === 'detached') void reconnect()
   })
 
-  $effect(() => void ensureNotes(tab.folderPath))
+  $effect(() => void ensureNotes(folderPath))
 
   $effect(() => {
-    if (tab.sessionId) void loadCaptures(tab.folderPath, { sessionId: tab.sessionId, bank: null, limit: 500 })
+    if (sessionId) void loadCaptures(folderPath, { sessionId, bank: null, limit: 500 })
   })
 
-  $effect(() => {
-    if (
-      !running &&
-      !(chat?.live.jobs ?? []).some((j) => isActiveJob(j.status)) &&
-      !pendingAsks.some((ask) => ask.deadlineMs !== null)
-    )
-      return
-    now = Date.now()
-    const timer = setInterval(() => (now = Date.now()), 1000)
-    return () => clearInterval(timer)
-  })
   async function reconnect() {
     // attach stores the failure for the closed-connection status line.
     await controller.attach().catch(() => {})
   }
 
   function onSubmit() {
-    if (canSend) return controller.send().then(() => conversation?.scrollToBottom())
+    if (!canSend) return
+    return controller.send().then(() => conversation?.scrollToBottom())
   }
 
   // Operations resolve to an error message; show it like any other axo failure.
@@ -209,18 +195,35 @@
 
   // `@` covers project files; the paperclip browses the whole machine the chat runs on.
   async function attachFile() {
-    const picked = await selectFile({ path: tab.folderPath })
-    if (picked) composer?.insertPart({ type: 'file', path: fileReference(picked.path, tab.folderPath, picked.folder) })
+    const picked = await selectFile({ path: folderPath })
+    if (picked) composer?.insertPart({ type: 'file', path: fileReference(picked.path, folderPath, picked.folder) })
   }
 
   function onOpenMemory() {
-    sidebar.view = 'memory'
+    openRightPanel(toRightPanelView('memory'))
   }
+
+  function onOpenJob(ref?: string) {
+    if (!ref || jobKind(ref) === 'command') {
+      if (ref) view.selectedJob = ref
+      openRightPanel(toRightPanelView('jobs'))
+    } else {
+      view.selectedAgent = ref
+      openRightPanel(toRightPanelView('agents'))
+    }
+  }
+
+  $effect(() => {
+    const request = view.jump
+    if (!request) return
+    view.jump = null
+    untrack(() => void revealStep(request.stepId))
+  })
 
   // Review of one of this chat's captures: open its band and scroll to it. A request that can't resolve to a band
   // yet (turns or captures still loading) stays pending until it can.
   $effect(() => {
-    const captureId = revealsIn(tab.folderPath, tab.sessionId)
+    const captureId = revealsIn(folderPath, sessionId)
     const run = captureId === null ? undefined : captures.find((run) => run.id === captureId)
     const id = run && bandOf(run)
     if (!id) return
@@ -324,28 +327,15 @@
       <ExtensionDiagnostics {controller} />
       <Conversation bind:this={conversation} {nav} {turns} {onAskVisibility} scrollState={view.scroll}>
         {#if !turns.length}
-          <div class="flex flex-1 flex-col items-center justify-center gap-6 py-10">
-            <FolderHero folderPath={tab.folderPath}>
-              <p class="mt-3 text-sm text-muted">
-                Ask anything, or type <span class="font-mono">/</span> for commands.
-              </p>
-            </FolderHero>
-            {#if personas.length}
-              <PersonaCards
-                agents={personas}
-                value={chat?.live.agent ?? null}
-                disabled={controller.connection !== 'live' || controller.readOnly}
-                onSelect={(agent) => report(controller.setAgent(agent))}
-              />
-            {/if}
-            {#if catalogMessage}
-              <BlurFade delay={0.15} class="w-full max-w-xl">
-                <Alert.Root variant={models.error ? 'danger' : 'info'}>
-                  <Alert.Description>{catalogMessage}</Alert.Description>
-                </Alert.Root>
-              </BlurFade>
-            {/if}
-          </div>
+          <ChatEmptyStage
+            {folderPath}
+            {personas}
+            selectedAgent={chat?.live.agent ?? null}
+            personaDisabled={controller.connection !== 'live' || controller.readOnly}
+            onSelectPersona={(agent) => report(controller.setAgent(agent))}
+            {catalogMessage}
+            catalogError={Boolean(models.error)}
+          />
         {/if}
         {#each turns as turn, turnIndex (turn.id)}
           <div data-turn-id={turn.id} {@attach nav.stop(`turn:${turn.id}`)} class="flex min-w-0 flex-col gap-4">
@@ -353,6 +343,7 @@
                 entry={turn.user}
                 {controller}
                 {canBranch}
+                {onFork}
                 {owner}
                 commands={chat?.commands ?? []}
                 models={available}
@@ -364,15 +355,16 @@
                 jobs={jobIndex}
                 {turnIndex}
                 {controller}
-                folderPath={tab.folderPath}
-                sessionId={tab.sessionId}
+                {folderPath}
+                {sessionId}
                 {canBranch}
+                {onFork}
                 {now}
                 {expansion}
                 {overrides}
                 {onView}
-                onOpenJob={(ref) => sidebar.openJob(ref)}
-                onOpenPlan={() => (sidebar.view = 'plan')}
+                {onOpenJob}
+                onOpenPlan={() => openRightPanel(toRightPanelView('plan'))}
                 captures={placedCaptures.anchored.get(turn.id) ?? []}
                 {onOpenMemory}
               />
@@ -384,8 +376,8 @@
                 captures={placedCaptures.after.get(turn.id)}
                 view={overrides[id] ?? (expansion === 'full' ? 'preview' : 'collapsed')}
                 {onView}
-                folderPath={tab.folderPath}
-                sessionId={tab.sessionId}
+                {folderPath}
+                {sessionId}
                 {onOpenMemory}
               />
             {/if}
@@ -398,15 +390,20 @@
             contextTokens={chat.live.stats.contextTokens}
             view={overrides['band:live'] ?? 'collapsed'}
             {onView}
-            folderPath={tab.folderPath}
-            sessionId={tab.sessionId}
+            {folderPath}
+            {sessionId}
           />
         {/if}
         {#if chat && chat.live.maintenance !== null && chat.live.retry && !(turns.at(-1)?.running ?? false)}
           <RetryRow retry={chat.live.retry} class="py-2" />
         {/if}
         {#snippet footer()}
-          {#if controller.readOnly}
+          {#if controller.connection === 'closed'}
+            <Alert.Root variant="danger" class="flex items-center justify-between gap-3">
+              <Alert.Description>{controller.error ?? 'The axo connection closed.'}</Alert.Description>
+              <Button size="xs" onclick={() => void reconnect()}>Reconnect</Button>
+            </Alert.Root>
+          {:else if controller.readOnly}
             <div
               class="flex items-center justify-center gap-2 rounded-lg border border-edge bg-surface px-3 py-2 text-xs text-muted"
             >
@@ -415,11 +412,6 @@
                 <Button variant="outline" size="xs" onclick={() => void controller.resume()}>Resume</Button>
               {/if}
             </div>
-          {:else if controller.connection === 'closed'}
-            <Alert.Root variant="danger" class="flex items-center justify-between gap-3">
-              <Alert.Description>{controller.error ?? 'The axo connection closed.'}</Alert.Description>
-              <Button size="xs" onclick={() => void reconnect()}>Reconnect</Button>
-            </Alert.Root>
           {:else}
             <QueuedMessages {controller} {owner} onEdited={() => composer?.focus()} />
             {#if hiddenAsk}
@@ -469,7 +461,7 @@
               bind:this={composer}
               bind:parts={controller.draft}
               textView
-              notes={(query) => pickNotes(tab.folderPath, query)}
+              notes={(query) => pickNotes(folderPath, query)}
               {owner}
               models={available}
               extensions={controller.extensions}
@@ -547,14 +539,5 @@
         {/snippet}
       </Conversation>
     </div>
-    <SessionSidebar
-      {controller}
-      {sidebar}
-      {owner}
-      {now}
-      {turns}
-      {personas}
-      onJump={(stepId) => void revealStep(stepId)}
-    />
   </div>
 </div>

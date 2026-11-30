@@ -33,7 +33,7 @@
   import { getGitTreeReveal } from '$lib/features/git/treeReveal.svelte'
   import { openWorkingTreeDiff } from '$lib/features/workbench/surfaces/diff/service.svelte'
   import { openTextFile } from '$lib/features/workbench/surfaces/text/service.svelte'
-  import { getActivationSeq, promoteTabWhenReady } from '$lib/features/workbench/state.svelte'
+  import { getActivationSeq, promoteRightTabWhenReady } from '$lib/features/workbench/rightPane.svelte'
   import type { GitChange, GitConflict, GitSummary } from '$lib/types/backend'
   import { notify } from '$lib/features/notifications/state.svelte'
   import { getErrorMessage } from '$lib/utils/client-error'
@@ -355,8 +355,9 @@
             onFileClick={(node) => {
               if (!node.change) return
               pendingOpenedTab = openWorkingTreeDiff(folderPath, node.change.staged, null, node.change.path)
+              void pendingOpenedTab.catch((error) => notify.error('Open diff failed', getErrorMessage(error)))
             }}
-            onFileDblClick={() => promoteTabWhenReady(pendingOpenedTab)}
+            onFileDblClick={() => promoteRightTabWhenReady(pendingOpenedTab)}
             onFileContextMenu={(e, node) => handleContextMenu(e, node, isStaged)}
             {fileTrailing}
             {rowActions}
@@ -436,7 +437,7 @@
         onToggleDir={(path) => toggleDir('merge', path)}
         onFileClick={openConflict}
         onFileDblClick={(node) => {
-          if (node.change?.kind !== 'both_deleted') promoteTabWhenReady(pendingOpenedTab)
+          if (node.change?.kind !== 'both_deleted') promoteRightTabWhenReady(pendingOpenedTab)
         }}
         onFileContextMenu={handleConflictContextMenu}
         fileTrailing={conflictTrailing}

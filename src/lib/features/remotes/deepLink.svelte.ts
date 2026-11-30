@@ -1,6 +1,7 @@
 import { requireNative } from '$lib/platform'
 import { notify } from '$lib/features/notifications/state.svelte'
-import { openPairLink, parsePairLink } from './state.svelte'
+import { openPairLink } from './actions'
+import { parsePairLink } from './state.svelte'
 
 let resolveReady: () => void
 const ready = new Promise<void>((resolve) => {

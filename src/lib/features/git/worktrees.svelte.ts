@@ -1,6 +1,5 @@
 import { backend } from '$lib/api/backend'
-import { onRepoRefresh, refreshRepository } from '$lib/features/git/state.svelte'
-import { getTabs } from '$lib/features/workbench/state.svelte'
+import { onRepoRefresh, refreshLoadedRepositories } from '$lib/features/git/state.svelte'
 import { createFolderKeyedStore } from '$lib/state/folderKeyedStore.svelte'
 import type { GitWorktreeList } from '$lib/types/backend'
 import { getErrorMessage } from '$lib/utils/client-error'
@@ -13,7 +12,6 @@ interface WorktreeEntry {
 }
 
 const store = createFolderKeyedStore<WorktreeEntry>()
-const loadedFolders = new Set<string>()
 const inFlight = new Map<string, Promise<GitWorktreeList | null>>()
 const requests = new Map<string, number>()
 
@@ -21,7 +19,6 @@ export const byFolder = { get: store.get }
 
 export function releaseWorktreeFolder(folderPath: string): void {
   store.delete(folderPath)
-  loadedFolders.delete(folderPath)
   inFlight.delete(folderPath)
   requests.delete(folderPath)
 }
@@ -39,7 +36,6 @@ export function refreshWorktrees(folderPath: string): Promise<GitWorktreeList | 
   const generation = store.generation(folderPath)
   const request = (requests.get(folderPath) ?? 0) + 1
   requests.set(folderPath, request)
-  loadedFolders.add(folderPath)
   store.set(folderPath, { inventory: store.get(folderPath)?.inventory ?? null, loading: true, error: null })
   let pending: Promise<GitWorktreeList | null>
   pending = backend.git
@@ -68,24 +64,22 @@ onRepoRefresh((folderPath) => (store.has(folderPath) ? refreshWorktrees(folderPa
 
 /** Refresh sibling views independently of whether Worktrees is currently mounted. */
 export async function refreshWorktreeRepository(inventory: GitWorktreeList): Promise<void> {
-  const openFolders = new Set(
-    getTabs()
-      .map((tab) => tab.folderPath)
-      .filter((folderPath) => inventory.worktrees.some((worktree) => isPathWithin(worktree.path, folderPath)))
+  const refreshedRepos = await refreshLoadedRepositories((folderPath) =>
+    inventory.worktrees.some((worktree) => isPathWithin(worktree.path, folderPath))
   )
-  await Promise.all([
-    ...[...openFolders].map((folderPath) => refreshRepository(folderPath)),
-    ...[...loadedFolders]
+  // The full repo refresh already ran our hook. Lists loaded without a repo entry still need a read.
+  await Promise.all(
+    [...store.keys()]
       .filter(
         (folderPath) =>
-          !openFolders.has(folderPath) && store.get(folderPath)?.inventory?.commonDir === inventory.commonDir
+          !refreshedRepos.has(folderPath) && store.get(folderPath)?.inventory?.commonDir === inventory.commonDir
       )
-      .map((folderPath) => refreshWorktrees(folderPath))
-  ])
+      .map(refreshWorktrees)
+  )
 }
 
 export function forgetWorktree(rootPath: string): void {
-  for (const folderPath of loadedFolders) {
+  for (const folderPath of store.keys()) {
     if (isPathWithin(rootPath, folderPath)) releaseWorktreeFolder(folderPath)
   }
 }

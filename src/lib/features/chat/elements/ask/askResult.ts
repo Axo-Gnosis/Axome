@@ -1,7 +1,7 @@
 import type { ChatAnswer, ChatAskBlock } from '$lib/types/backend'
 import { partsText } from '../../parts/parts'
 import type { ToolStep } from '../../turns'
-import { record } from '../tool/payload'
+import { record } from '$lib/utils/record'
 import { answerError, askAnswerText, askKey, parseAskBlocks } from './askDocument'
 
 export type AskOutcome = 'answered' | 'timedOut' | 'dismissed' | 'cancelled' | 'steered' | 'failed' | 'unavailable'

@@ -1,22 +1,9 @@
-import { openSettingsPage } from '$lib/features/settings/dialog/state.svelte'
-
 /**
  * The pairing form on the Remote Servers settings page. Module state so a
  * `axome-pair:` deep link can fill it in before the page mounts. `name` is
  * null until the user picks one; the form suggests one from the link.
  */
 export const pairForm = $state<{ input: string; name: string | null }>({ input: '', name: null })
-
-export function openRemoteManager(): void {
-  openSettingsPage('remote-servers')
-}
-
-/** Show the Remote Servers page with a received pairing link filled in. */
-export function openPairLink(link: string): void {
-  pairForm.input = link
-  pairForm.name = null
-  openRemoteManager()
-}
 
 /** Preview only. The backend validates the original link before connecting. */
 export function parsePairLink(link: string): { host: string; port: number; fingerprint: string; name: string } | null {

@@ -1,5 +1,5 @@
+use super::runs::view_subscriber;
 use crate::app_state::AppState;
-use crate::host_events::channel_sink;
 use axome_core::errors::ApiError;
 use axome_protocol::pty::PtyEvent;
 
@@ -11,30 +11,23 @@ pub async fn tasks_start(
     active_file_path: Option<String>,
     cols: u16,
     rows: u16,
-    attach_only: bool,
+    view_id: String,
     output: tauri::ipc::Channel<Vec<u8>>,
     events: tauri::ipc::Channel<PtyEvent>,
     window: tauri::WebviewWindow,
     state: tauri::State<'_, AppState>,
-) -> Result<(), ApiError> {
-    let owner = window.label().to_string();
+) -> Result<u64, ApiError> {
+    let subscriber = view_subscriber(&state, &window, view_id, output, events)?;
     state
         .router
         .tasks_start(
-            run_id.clone(),
+            run_id,
             folder_path,
             task_id,
             active_file_path,
             cols,
             rows,
-            attach_only,
-            channel_sink(output),
-            channel_sink(events),
-            Some(owner.clone()),
+            subscriber,
         )
-        .await?;
-    if state.windows.owner_closed(&owner) {
-        state.router.tasks_stop(run_id).await?;
-    }
-    Ok(())
+        .await
 }

@@ -1,6 +1,7 @@
 import type { ToolStep } from '../../turns'
 import { parseBashDetails } from './bashOutput'
-import { fileRecords, record } from './payload'
+import { fileRecords } from './payload'
+import { record } from '$lib/utils/record'
 
 const RECEIPT_TOOLS: Record<string, true> = {
   spawn: true,

@@ -640,19 +640,11 @@ pub struct ChatJobOutput {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatLiveSummary {
-    pub session_id: String,
     pub running: bool,
     pub pending_questions: u32,
     pub pending_reviews: u32,
     pub active_commands: u32,
     pub active_children: u32,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct ChatSummariesChangedEvent {
-    pub folder_path: String,
-    pub summaries: Vec<ChatLiveSummary>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

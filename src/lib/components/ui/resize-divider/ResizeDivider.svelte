@@ -33,12 +33,14 @@
     direction = 'col' as ResizeDividerDirection,
     onResizeStart,
     onResize,
+    onResizeEnd,
     class: className,
     ...rest
   }: {
     direction?: ResizeDividerDirection
     onResizeStart?: (e: PointerEvent) => void
     onResize: (e: PointerEvent) => void
+    onResizeEnd?: () => void
     class?: string
     [key: string]: unknown
   } = $props()
@@ -60,6 +62,7 @@
         document.body.style.userSelect = ''
         window.removeEventListener('pointermove', onMove)
         window.removeEventListener('pointerup', onUp)
+        onResizeEnd?.()
       }
       window.addEventListener('pointermove', onMove)
       window.addEventListener('pointerup', onUp)

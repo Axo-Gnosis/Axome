@@ -325,7 +325,7 @@ export function getGitCommandDefinitions(): AppCommandDefinition[] {
       icon: CheckIcon,
       keywords: ['git', 'checkout', 'switch', 'branch', 'ref'],
       when: idle,
-      run: (folderPath) => branches.checkoutTo(folderPath)
+      run: (folderPath) => actions.checkoutTo(folderPath)
     }),
     gitCommand({
       id: 'git-checkout-detached',
@@ -334,13 +334,13 @@ export function getGitCommandDefinitions(): AppCommandDefinition[] {
       keywords: ['git', 'checkout', 'detached', 'head', 'ref'],
       when: idle,
       run: async (folderPath) => {
-        const ref = await branches.pickRef(folderPath, {
+        const ref = await actions.pickRef(folderPath, {
           title: 'Checkout to (Detached)',
           placeholder: 'Select a ref to checkout in detached mode',
           errorTitle: 'Checkout failed',
           includeCurrent: true
         })
-        if (ref) await branches.checkoutRef(folderPath, { kind: 'detached', rev: ref.rev, label: ref.rev })
+        if (ref) await actions.checkoutRef(folderPath, { kind: 'detached', rev: ref.rev, label: ref.rev })
       }
     }),
     gitCommand({
@@ -358,7 +358,7 @@ export function getGitCommandDefinitions(): AppCommandDefinition[] {
       keywords: ['git', 'create', 'branch', 'from', 'ref', 'new'],
       when: born,
       run: async (folderPath) => {
-        const ref = await branches.pickRef(folderPath, {
+        const ref = await actions.pickRef(folderPath, {
           title: 'Create Branch From',
           placeholder: 'Select a ref to create the branch from',
           errorTitle: 'Create branch failed',
@@ -382,7 +382,7 @@ export function getGitCommandDefinitions(): AppCommandDefinition[] {
       keywords: ['git', 'delete', 'branch', 'remove'],
       dangerous: true,
       run: async (folderPath) => {
-        const ref = await branches.pickRef(folderPath, {
+        const ref = await actions.pickRef(folderPath, {
           title: 'Delete Branch',
           placeholder: 'Select a branch to delete',
           errorTitle: 'Delete branch failed',
@@ -403,7 +403,7 @@ export function getGitCommandDefinitions(): AppCommandDefinition[] {
       keywords: ['git', 'merge', 'branch', 'tag'],
       when: (summary) => attached(summary) && idle(summary),
       run: async (folderPath, summary) => {
-        const ref = await branches.pickRef(folderPath, {
+        const ref = await actions.pickRef(folderPath, {
           title: 'Merge',
           placeholder: `Select a branch or tag to merge into ${summary.branch}`,
           errorTitle: 'Merge failed'
@@ -418,7 +418,7 @@ export function getGitCommandDefinitions(): AppCommandDefinition[] {
       keywords: ['git', 'rebase', 'branch', 'onto', 'rewrite'],
       when: (summary) => attached(summary) && idle(summary),
       run: async (folderPath, summary) => {
-        const ref = await branches.pickRef(folderPath, {
+        const ref = await actions.pickRef(folderPath, {
           title: 'Rebase Branch',
           placeholder: `Select a branch to rebase ${summary.branch} onto`,
           errorTitle: 'Rebase failed',

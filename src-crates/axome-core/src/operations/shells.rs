@@ -1,8 +1,9 @@
 use crate::errors::ApiError;
 use crate::host::Host;
+use crate::services::completed_runs::RunIdentity;
 use crate::services::env::EnvironmentService;
 use crate::services::folders::resolve_folder;
-use crate::services::pty::PtySubscriber;
+use crate::services::pty::{validate_dimensions, PtyViewSubscriber};
 use crate::services::runs::RunKind;
 use crate::services::settings_resolution::resolve_effective_settings_for_folder_path;
 use crate::services::shells;
@@ -16,28 +17,29 @@ impl Host {
         preset: Option<String>,
         cols: u16,
         rows: u16,
-        subscriber: Option<PtySubscriber>,
-        owner_id: Option<String>,
-    ) -> Result<(), ApiError> {
-        let _owner = self.runs.owner_activity(owner_id.as_deref())?;
+        subscriber: Option<PtyViewSubscriber>,
+    ) -> Result<Option<u64>, ApiError> {
+        validate_dimensions(cols, rows).map_err(ApiError::InvalidArgument)?;
         let folder = resolve_folder(&folder_path)?;
         let kind = RunKind::Shell {
             preset: preset.clone(),
         };
+        let expected = RunIdentity {
+            folder: folder.clone(),
+            kind: kind.clone(),
+        };
         self.runs.with_start(&run_id, |runs| {
-            if runs.reuse(
+            if let Some(token) = runs.reuse(
                 &run_id,
-                &folder,
-                &kind,
+                &expected,
                 &self.pty,
                 subscriber.as_ref(),
-                owner_id.as_deref(),
                 cols,
                 rows,
             )? {
-                return Ok(());
+                return Ok(token);
             }
-            let (_, completed) = runs.reserve(&run_id, folder.clone(), kind);
+            let completed = runs.reserve(&run_id, folder.clone(), kind);
             let result = (|| {
                 let effective =
                     resolve_effective_settings_for_folder_path(&self.dirs, Some(&folder));
@@ -49,7 +51,8 @@ impl Host {
                 )
                 .map_err(ApiError::InvalidArgument)?;
                 let args: Vec<&str> = launch.args.iter().map(String::as_str).collect();
-                self.pty
+                let token = self
+                    .pty
                     .spawn(
                         run_id.clone(),
                         &folder,
@@ -60,14 +63,13 @@ impl Host {
                         cols,
                         rows,
                         subscriber,
-                        owner_id,
                         None,
                         completed,
                     )
                     .map_err(ApiError::Pty)?;
-                Ok(launch.startup)
+                Ok((launch.startup, token))
             })();
-            let startup = match result {
+            let (startup, token) = match result {
                 Ok(startup) => startup,
                 Err(error) => {
                     runs.abort(&run_id);
@@ -77,17 +79,18 @@ impl Host {
             if let Some(startup) = startup {
                 if let Err(error) = self.pty.write(&run_id, format!("{startup}\n").as_bytes()) {
                     // Retain the record if cleanup fails, so the live shell remains stoppable.
-                    runs.stop(&run_id, RunKind::Shell { preset: None }, &self.pty)?;
+                    runs.stop(&run_id, &folder, true, &self.pty)?;
                     return Err(ApiError::Pty(error));
                 }
             }
-            Ok(())
+            Ok(token)
         })
     }
 
-    pub fn shell_stop(&self, run_id: String) -> Result<(), ApiError> {
+    pub fn shell_stop(&self, run_id: String, folder_path: String) -> Result<(), ApiError> {
+        let folder = resolve_folder(&folder_path)?;
         self.runs.with_run(&run_id, |runs| {
-            runs.stop(&run_id, RunKind::Shell { preset: None }, &self.pty)?;
+            runs.stop(&run_id, &folder, true, &self.pty)?;
             self.forget_run(&run_id);
             Ok(())
         })

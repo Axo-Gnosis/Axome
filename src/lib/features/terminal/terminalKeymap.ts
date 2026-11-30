@@ -1,4 +1,3 @@
-import type { ShiftEncoding } from '$lib/types/backend'
 import { logicalKey } from '$lib/utils/keyboardEvent'
 
 // Terminal keymap — single source of truth for keys consumed inside a
@@ -17,8 +16,6 @@ import { logicalKey } from '$lib/utils/keyboardEvent'
 // `attachCustomKeyEventHandler` calls `resolveTerminalKey()`. The
 // returned `KeyAction` tells `TerminalManager` exactly what to
 // do — never split the decision between the keymap and the manager.
-//
-// Harness contributions declare their Shift encoding; the manager stays untouched.
 
 /**
  * Outcome of inspecting a single keydown event. The terminal manager
@@ -46,20 +43,16 @@ const BROWSER: KeyAction = { kind: 'browser' }
  *      let xterm send SIGINT. Manager inspects the terminal state.
  *   4. Ctrl/Cmd+V        → clipboard paste, with image-fallback.
  *      Ctrl/Cmd+Shift+V  → clipboard paste, text only.
- *   5. Shift+Tab / Shift+Enter → encoded per the harness's `shift_encoding`.
+ *   5. Shift+Tab / Shift+Enter → `\x1b[Z` / `\x1b\r`.
  *   6. Anything else passes through to xterm's default handling.
  *
  * Tier 1 skipShell shortcuts (Ctrl+Shift+P, zoom, …) never reach this
  * function — the global capture listener claims them first. Tier 1
- * non-skipShell shortcuts (Ctrl+W, Ctrl+N, Ctrl+T) DO reach here when
+ * non-skipShell shortcuts (Ctrl+N, Ctrl+T) DO reach here when
  * the terminal is focused, fall through to `PASS`, and xterm forwards
  * the native bytes to the PTY so readline/tmux see them.
- *
- * @param shiftEncoding How to encode shift-modified Tab and Enter:
- * 'legacy' — `\x1b[Z` and `\x1b\r` for classic terminfo agents;
- * 'kitty' — `\x1b[9;2u` and `\x1b[13;2u` for agents negotiating the kitty keyboard protocol.
  */
-export function resolveTerminalKey(ev: KeyboardEvent, shiftEncoding: ShiftEncoding): KeyAction {
+export function resolveTerminalKey(ev: KeyboardEvent): KeyAction {
   if (ev.type !== 'keydown') return PASS
 
   // Match on `ev.code` (physical key) instead of `ev.key` (produced
@@ -90,22 +83,12 @@ export function resolveTerminalKey(ev: KeyboardEvent, shiftEncoding: ShiftEncodi
   const key = logicalKey(ev)
 
   if (key === 'Tab' && ev.shiftKey && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
-    if (shiftEncoding === 'kitty') return { kind: 'send-pty', bytes: '\x1b[9;2u' }
     return { kind: 'send-pty', bytes: '\x1b[Z' }
   }
 
   if (key === 'Enter' && ev.shiftKey && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
-    if (shiftEncoding === 'kitty') return { kind: 'send-pty', bytes: '\x1b[13;2u' }
     return { kind: 'send-pty', bytes: '\x1b\r' }
   }
 
   return PASS
-}
-
-export function stripTitlePrefixes(title: string, prefixes: readonly string[]): string {
-  for (const prefix of prefixes) {
-    if (!title.startsWith(prefix)) break
-    title = title.slice(prefix.length).trimStart()
-  }
-  return title
 }

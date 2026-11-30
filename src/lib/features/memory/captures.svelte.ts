@@ -1,14 +1,16 @@
 import { SvelteMap } from 'svelte/reactivity'
 import { backend } from '$lib/api/backend'
 import type { Unsubscribe } from '$lib/api/transport'
+import { chatHostKey } from '$lib/features/chat/identity'
 import { notify } from '$lib/features/notifications/state.svelte'
-import { openChatSession } from '$lib/features/sessions/service.svelte'
-import { openSettingsPage, setSettingsOpen } from '$lib/features/settings/dialog/state.svelte'
+import { openSettingsPage } from '$lib/features/settings/dialog/actions'
+import { closeSettings } from '$lib/features/settings/dialog/state.svelte'
+import { openSessionItem } from '$lib/features/workbench/actions.svelte'
 import { openFileLocation } from '$lib/features/workbench/links/openLink'
 import { openFolder } from '$lib/features/workbench/state.svelte'
 import type { MemoryCaptureQuery, MemoryCaptureRun, MemoryCapturedFact } from '$lib/types/backend'
 import { getErrorMessage } from '$lib/utils/client-error'
-import { splitRemotePath } from '$lib/utils/paths'
+import { remotePath, serverOf } from '$lib/utils/paths'
 
 /** A capture run tagged with the host it ran on (`null`: this desktop). */
 export type CaptureRun = MemoryCaptureRun & { server: string | null }
@@ -17,27 +19,18 @@ export type CaptureRun = MemoryCaptureRun & { server: string | null }
 const runs = new SvelteMap<string, CaptureRun>()
 
 /** Set by Review; the chat holding the run claims it (see `revealsIn`), opens its band, and clears it. */
-export const reveal = $state<{ current: { server: string | null; sessionId: string; captureId: number } | null }>({
-  current: null
-})
-
-function serverOf(folderPath: string | null): string | null {
-  return folderPath ? (splitRemotePath(folderPath)?.server ?? null) : null
-}
-
-function hostPath(server: string | null, path: string): string {
-  return server ? `axome://${server}${path}` : path
-}
+export const reveal = $state<{ current: { hostKey: string; captureId: number } | null }>({ current: null })
+let reviewRevision = 0
 
 /** The UI path of the folder a run belongs to. */
 function uiFolder(run: CaptureRun): string {
-  return hostPath(run.server, run.folderPath)
+  return remotePath(run.server, run.folderPath)
 }
 
 /** The capture id a pending Review asks this chat to reveal; `null` when it targets another chat. */
 export function revealsIn(folderPath: string, sessionId: string | null): number | null {
   const target = reveal.current
-  return target && target.sessionId === sessionId && target.server === serverOf(folderPath) ? target.captureId : null
+  return target && sessionId !== null && target.hostKey === chatHostKey(folderPath, sessionId) ? target.captureId : null
 }
 
 function upsert(server: string | null, run: MemoryCaptureRun): CaptureRun {
@@ -127,7 +120,7 @@ export async function openNote(hostFolder: string | null, fact: MemoryCapturedFa
 export async function openBank(hostFolder: string | null, bank: string): Promise<void> {
   try {
     const directory = await backend.memory.ensureBank(bank, hostFolder)
-    await openFolder(hostPath(serverOf(hostFolder), directory))
+    await openFolder(remotePath(serverOf(hostFolder), directory))
   } catch (error) {
     notify.error('Open memory bank failed', getErrorMessage(error))
   }
@@ -138,14 +131,22 @@ export function openModels(): void {
 }
 
 /** Reopen the run's chat, opening its folder if needed; the chat then opens the run's band. */
-export function reviewCapture(run: CaptureRun): void {
-  setSettingsOpen(false)
-  reveal.current = { server: run.server, sessionId: run.sessionId, captureId: run.id }
+export async function reviewCapture(run: CaptureRun): Promise<void> {
+  const revision = ++reviewRevision
+  const folderPath = uiFolder(run)
+  // A failed or superseded navigation must not leave a reveal for a later visit.
+  reveal.current = null
   try {
-    // A chat tab opens its folder; `uiFolder` is the path form `sessionCaptures` matches tabs against.
-    openChatSession(uiFolder(run), run.sessionId, run.title ?? 'Chat')
+    const itemId = await openSessionItem({
+      kind: 'chat',
+      folderPath,
+      sessionId: run.sessionId,
+      title: run.title ?? 'Chat'
+    })
+    if (!itemId || revision !== reviewRevision) return
+    reveal.current = { hostKey: chatHostKey(folderPath, run.sessionId), captureId: run.id }
+    closeSettings()
   } catch (error) {
-    reveal.current = null
     notify.error('Open chat failed', getErrorMessage(error))
   }
 }

@@ -5,7 +5,8 @@
   import * as Dialog from '$lib/components/ui/dialog'
   import { Input } from '$lib/components/ui/input'
   import { Select } from '$lib/components/ui/select'
-  import { localHostLabel, selectFolder } from '$lib/features/browser/state.svelte'
+  import { selectFolder } from '$lib/features/browser/state.svelte'
+  import { localHostLabel } from '$lib/features/remotes/servers.svelte'
   import { createWorktree } from '$lib/features/git/actions.svelte'
   import * as branches from '$lib/features/git/branches.svelte'
   import DialogError from '$lib/features/git/dialogs/DialogError.svelte'
@@ -15,7 +16,7 @@
   import type { GitWorktreeCheckout } from '$lib/types/backend'
   import { getErrorMessage } from '$lib/utils/client-error'
   import { validateBranchName } from '$lib/utils/git/branchValidation'
-  import { splitRemotePath } from '$lib/utils/paths'
+  import { serverOf } from '$lib/utils/paths'
 
   let {
     open = $bindable(false),
@@ -31,7 +32,7 @@
   // never redirect an already-open draft or an awaited folder selection.
   const initiatingRootPath = untrack(() => folderPath)
   const initial = untrack(() => initialCheckout ?? ({ kind: 'new_branch', name: '', base: 'HEAD' } as const))
-  const host = splitRemotePath(initiatingRootPath)?.server ?? localHostLabel()
+  const host = serverOf(initiatingRootPath) ?? localHostLabel()
   const refChoicesId = $props.id()
 
   let mode = $state<GitWorktreeCheckout['kind']>(initial.kind)

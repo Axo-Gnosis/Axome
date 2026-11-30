@@ -221,7 +221,7 @@ export function setShowHidden(folderPath: string, showHidden: boolean): void {
 }
 
 /** Re-read every listing this folder currently holds. */
-export function refreshFolderTree(folderPath: string): Promise<void> {
+function refreshFolderTree(folderPath: string): Promise<void> {
   const tree = folders.get(folderPath)
   if (!tree) return Promise.resolve()
   return Promise.all([...tree.children.keys()].map((dir) => loadDir(folderPath, dir, true))).then(() => undefined)

@@ -28,3 +28,12 @@ pub struct FolderEntry {
     pub path: String,
     pub is_dir: bool,
 }
+
+/// A folder in this host’s project catalog. Both timestamps are Unix epoch milliseconds.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedProject {
+    pub path: String,
+    pub added_at: i64,
+    pub last_opened_at: i64,
+}

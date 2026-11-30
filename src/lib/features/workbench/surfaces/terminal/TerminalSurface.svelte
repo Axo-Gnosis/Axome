@@ -1,127 +1,85 @@
 <script lang="ts">
   import '@xterm/xterm/css/xterm.css'
-  import { onMount, untrack } from 'svelte'
   import { Button } from '$lib/components/ui/button'
+  import { StatusDot } from '$lib/components/ui/status-dot'
   import { isTerminalDropActive, terminalDropObserver } from '$lib/features/dnd/adapters/terminal.svelte'
-  import type { TerminalTab } from '$lib/features/workbench/model'
+  import { projectName } from '$lib/features/projects/state.svelte'
+  import type { OpenTerminalItem } from '$lib/features/sessions/openItem'
+  import { restartShell } from '$lib/features/shells/service.svelte'
+  import { restartTaskRun } from '$lib/features/tasks/service.svelte'
+  import { focus } from '$lib/features/terminal/registry'
+  import { stopTerminalRun } from '$lib/features/workbench/actions.svelte'
   import { getErrorMessage } from '$lib/utils/client-error'
-  import * as terminals from '$lib/features/terminal/registry'
-  import type { TerminalManager } from '$lib/features/terminal/TerminalManager'
-  import { restartTerminalProcess } from '$lib/features/terminal/lifecycle'
-  import { getActiveTerminalTabId } from '$lib/features/workbench/state.svelte'
-  import { isTabTransferring } from '$lib/features/workbench/transferService.svelte'
-  import { isAnyModalOpen } from '$lib/utils/modalRegistry.svelte'
+  import { getTerminalManager } from './manager'
 
-  const START_DELAY_MS = 300
-  let { tab }: { tab: TerminalTab } = $props()
-  let containerEl: HTMLDivElement | undefined = $state(undefined)
-  let manager: TerminalManager | null = $state(null)
+  let { item }: { item: OpenTerminalItem } = $props()
+  const { key, runId, folderPath, terminalKind, label, preset, taskId, live, exitCode } = $derived(item)
+
   let error = $state<string | null>(null)
   let reconnecting = $state(false)
-  let ended = $derived(tab.status === 'exited' || tab.status === 'failed')
-  let canAcceptDrop = $derived(!tab.locked && tab.status === 'running')
-  let dropActive = $derived(canAcceptDrop && isTerminalDropActive(tab.id))
-  let attachedKey: string | null = null
-  let attachedTabId: string | null = null
-  let attachGen = 0
-  let cleanupErrorListener: (() => void) | null = null
-  let cleanupReconnectListener: (() => void) | null = null
+  const dropActive = $derived(live && isTerminalDropActive(key))
 
-  function clearManagerListeners() {
-    cleanupErrorListener?.()
-    cleanupErrorListener = null
-    cleanupReconnectListener?.()
-    cleanupReconnectListener = null
-    reconnecting = false
-  }
-
-  function focusIfCurrent(current: TerminalManager) {
-    if (isAnyModalOpen() || current.tabId !== getActiveTerminalTabId()) return
-    current.focus()
-    requestAnimationFrame(() => {
-      if (!isAnyModalOpen() && current.tabId === getActiveTerminalTabId()) current.focus()
+  function attachTerminal(container: HTMLDivElement) {
+    const manager = getTerminalManager(
+      terminalKind === 'task'
+        ? { kind: 'task', runId, folderPath, taskId: taskId ?? '' }
+        : { kind: 'shell', runId, folderPath, preset }
+    )
+    let mounted = $state(false)
+    let cancelled = false
+    const onError = (cause: unknown) => {
+      if (!cancelled) error = getErrorMessage(cause)
+    }
+    error = manager.getLastError()
+    const offError = manager.registerErrorListener((message) => {
+      error = message
     })
-  }
+    const offReconnect = manager.registerReconnectListener((value) => {
+      reconnecting = value
+    })
+    const mount = manager.attach(container)
+    const attachRun = () => void mount.attachRun().catch(onError)
+    const offDrop = terminalDropObserver({
+      runKey: key,
+      folderPath,
+      canAcceptDrop: () => live,
+      onInsertText: (text) => {
+        if (!cancelled) manager.sendText(text)
+      }
+    })(container)
 
-  async function attachTerminal(key: string) {
-    if (!containerEl) return
-    const gen = ++attachGen
-    if (attachedTabId) terminals.detach(attachedTabId)
-    clearManagerListeners()
-    manager = null
-    const next = terminals.getOrCreate(tab)
-    try {
-      await next.attach(containerEl)
-      if (gen !== attachGen) return
-      attachedKey = key
-      attachedTabId = tab.id
-      manager = next
-      next.setInputEnabled(!tab.locked && !isTabTransferring(tab.id))
-      error = next.getLastError()
-      cleanupErrorListener = next.registerErrorListener((message) => {
-        error = message
+    void mount.ready
+      .then((ready) => {
+        if (cancelled || !ready) return
+        mounted = true
+        if (!live) attachRun() // Replay a completed run when opening its retained row.
+        requestAnimationFrame(() => {
+          if (!cancelled) manager.focus()
+        })
       })
-      cleanupReconnectListener = next.registerReconnectListener((value) => {
-        reconnecting = value
-      })
-      focusIfCurrent(next)
-    } catch (cause) {
-      if (gen === attachGen) error = getErrorMessage(cause)
-    }
-  }
+      .catch(onError)
 
-  async function startProcess(current: TerminalManager) {
-    error = null
-    try {
-      await current.start()
-      focusIfCurrent(current)
-    } catch (cause) {
-      if (manager === current) error = getErrorMessage(cause)
-    }
-  }
+    $effect(() => {
+      if (mounted && live) attachRun()
+    })
 
-  // Task singleton reruns replace their manager; other runs retain the same terminal.
-  $effect(() => {
-    const key = tab.kind === 'task' ? `${tab.id}:${tab.runId}` : tab.id
-    if (!containerEl || key === attachedKey) return
-    untrack(() => void attachTerminal(key))
     return () => {
-      attachGen++
+      cancelled = true
+      offDrop()
+      offError()
+      offReconnect()
+      mount.dispose()
     }
-  })
-
-  $effect(() => {
-    const current = manager
-    const id = tab.id
-    if (!current || current.tabId !== id || ended || isTabTransferring(id)) return
-    if (untrack(() => current.isPtyActive())) return
-    if (current.behavior.startPolicy === 'immediate') {
-      untrack(() => void startProcess(current))
-      return
-    }
-    if (tab.status !== 'dormant') return
-    // Avoid spawning every dormant run when quickly flicking through tabs.
-    const timer = setTimeout(() => {
-      if (tab.id === id && tab.status === 'dormant' && !isTabTransferring(id)) void startProcess(current)
-    }, START_DELAY_MS)
-    return () => clearTimeout(timer)
-  })
-
-  $effect(() => {
-    manager?.setInputEnabled(!tab.locked && !isTabTransferring(tab.id))
-  })
-
-  onMount(() => () => {
-    attachGen++
-    if (attachedTabId) terminals.detach(attachedTabId)
-    clearManagerListeners()
-  })
+  }
 
   async function restart() {
     error = null
     try {
-      await restartTerminalProcess(tab)
-      if (manager) focusIfCurrent(manager)
+      if (terminalKind === 'task') await restartTaskRun(folderPath, runId, taskId ?? '')
+      else {
+        await restartShell(folderPath, runId, preset)
+        requestAnimationFrame(() => focus(folderPath, runId))
+      }
     } catch (cause) {
       error = getErrorMessage(cause)
     }
@@ -134,32 +92,14 @@
       role="status"
       class="pointer-events-none absolute top-2 right-2 z-20 flex items-center gap-1.5 rounded border border-edge bg-raised px-2 py-1 text-xs text-muted"
     >
-      <span class="h-1.5 w-1.5 rounded-full bg-warning"></span>
+      <StatusDot tone="waiting" size="sm" />
       Reconnecting…
     </div>
   {/if}
   {#if error}
     <div class="border-b border-danger-border bg-danger-bg px-2.5 py-1.5 text-base text-danger">{error}</div>
   {/if}
-  {#if ended}
-    <div
-      class="flex items-center justify-between gap-2 border-b border-edge bg-raised px-2.5 py-1.5 text-base text-muted"
-    >
-      <span>{tab.status === 'failed' ? 'Process failed to start.' : 'Process exited.'}</span>
-      <Button size="xs" onclick={restart}>Restart</Button>
-    </div>
-  {/if}
-  <div
-    class="relative min-h-0 flex-1"
-    data-terminal-focus-scope
-    bind:this={containerEl}
-    {@attach terminalDropObserver({
-      tabId: tab.id,
-      folderPath: tab.folderPath,
-      canAcceptDrop: () => canAcceptDrop,
-      onInsertText: (text) => manager?.sendText(text)
-    })}
-  >
+  <div class="relative min-h-0 flex-1" data-terminal-focus-scope {@attach attachTerminal}>
     {#if dropActive}
       <div class="pointer-events-none absolute inset-1 z-20 rounded-lg border border-accent/60 bg-accent/10">
         <div class="absolute inset-0 flex items-center justify-center">
@@ -170,5 +110,39 @@
         </div>
       </div>
     {/if}
+  </div>
+
+  <!-- Bottom status bar -->
+  <div class="flex h-8 shrink-0 items-center justify-between border-t border-edge bg-surface px-3 text-xs">
+    <div class="flex min-w-0 items-center gap-2">
+      <StatusDot tone={live ? 'working' : 'idle'} size="sm" />
+      <span class={live ? 'font-medium text-accent' : 'text-muted'}>
+        {#if live}
+          Running
+        {:else if exitCode !== null}
+          Exited ({exitCode})
+        {:else}
+          Exited
+        {/if}
+      </span>
+      <span class="truncate font-mono text-fg">{label}</span>
+      <span class="text-subtle">·</span>
+      <span class="shrink-0 font-mono text-muted">{projectName(folderPath)}</span>
+    </div>
+
+    <div class="flex shrink-0 items-center gap-2">
+      {#if live}
+        <Button
+          variant="ghost"
+          size="xs"
+          class="h-6 px-2 text-xs text-muted hover:text-danger"
+          onclick={() => void stopTerminalRun(folderPath, runId, terminalKind)}
+        >
+          Stop
+        </Button>
+      {:else}
+        <Button variant="default" size="xs" class="h-6 px-2 text-xs" onclick={restart}>Restart</Button>
+      {/if}
+    </div>
   </div>
 </div>

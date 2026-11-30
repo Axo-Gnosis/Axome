@@ -1,13 +1,13 @@
 <!--
-  TabBeam: accent or custom-color glow along a horizontal active tab edge or loading track.
-  @param position - which edge to pin the beam to: 'top' (default) / 'bottom'.
+  TabBeam: accent or custom-color glow for an active row or loading track.
+  @param position - which edge to pin the beam to: 'top' (default) or 'left'.
 -->
 <script lang="ts" module>
-  export type BeamPosition = 'top' | 'bottom'
+  type BeamPosition = 'top' | 'left'
 
-  export const POSITION_CLASS: Record<BeamPosition, string> = {
+  const POSITION_CLASS: Record<BeamPosition, string> = {
     top: 'inset-x-0 top-0 h-[2px]',
-    bottom: 'inset-x-0 bottom-0 h-[2px]'
+    left: 'inset-y-0 left-0 w-[2px]'
   }
 </script>
 
@@ -15,7 +15,7 @@
   import { cn } from '$lib/utils/cn'
 
   let {
-    position = 'top' as BeamPosition,
+    position = 'top',
     color,
     class: className
   }: {
@@ -23,6 +23,8 @@
     color?: string
     class?: string
   } = $props()
+
+  const vertical = $derived(position === 'left')
 </script>
 
 <span
@@ -32,6 +34,7 @@
   <span
     class="tab-beam-gradient"
     data-variant={color ? 'custom' : 'accent'}
+    data-orientation={vertical ? 'vertical' : 'horizontal'}
     style={color ? `--beam-color: ${color};` : undefined}
   ></span>
 </span>
@@ -63,6 +66,22 @@
     animation: beam-sweep-x 3s ease-in-out infinite;
   }
 
+  .tab-beam-gradient[data-orientation='vertical']::after {
+    width: 100%;
+    height: 200%;
+    background: linear-gradient(
+      180deg,
+      transparent 0%,
+      var(--beam-dim) 20%,
+      var(--beam-bright) 40%,
+      var(--beam-peak) 50%,
+      var(--beam-bright) 60%,
+      var(--beam-dim) 80%,
+      transparent 100%
+    );
+    animation: beam-sweep-y 3s ease-in-out infinite;
+  }
+
   /* -- Accent (default peach) -- */
   .tab-beam-gradient[data-variant='accent'] {
     --beam-base: var(--color-accent);
@@ -85,6 +104,15 @@
     }
     100% {
       transform: translateX(0%);
+    }
+  }
+
+  @keyframes beam-sweep-y {
+    0% {
+      transform: translateY(-50%);
+    }
+    100% {
+      transform: translateY(0%);
     }
   }
 </style>

@@ -1,18 +1,8 @@
-use crate::{errors::ApiError, Host};
-use axome_protocol::activity_map::DiscoveredProject;
+use crate::{errors::ApiError, services::activity_map, Host};
+use axome_protocol::ActivityMapSnapshot;
 
 impl Host {
-    pub fn activity_map_get(&self) -> Result<Vec<DiscoveredProject>, ApiError> {
-        self.session_index.bind_runtime();
-        if !self.session_index.has_global_rows()? {
-            self.session_index.refresh_global()?;
-        }
-        self.session_index.activity_map()
-    }
-
-    pub fn activity_map_refresh(&self) -> Result<Vec<DiscoveredProject>, ApiError> {
-        self.session_index.bind_runtime();
-        self.session_index.refresh_global()?;
-        self.session_index.activity_map()
+    pub fn activity_map_get(&self) -> Result<ActivityMapSnapshot, ApiError> {
+        Ok(activity_map::read(self.db.read().conn())?)
     }
 }

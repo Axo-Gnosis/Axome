@@ -1,24 +1,24 @@
 import type { editor, Uri } from 'monaco-editor'
-import type { TextModelTransferState } from '$lib/types/backend'
-import type { TextTab } from '$lib/features/workbench/model'
 import { resolveProjectFile, splitRemotePath } from '$lib/utils/paths'
 
 type Monaco = typeof import('monaco-editor')
 type MonacoModel = editor.ITextModel
 type MonacoViewState = editor.ICodeEditorViewState
-type TextTabRef = Pick<TextTab, 'id' | 'folderPath' | 'filePath' | 'gitRef'>
+type TextModelOwner = {
+  id: string
+  folderPath: string
+  filePath: string | null
+  gitRef?: string
+}
 
 interface TextModelEntry {
   key: string
-  folderPath: string | null
-  filePath: string | null
   model: MonacoModel
   savedValue: string
   refs: number
   discardOnRelease: boolean
   viewState: MonacoViewState | null
   liveViewState: (() => MonacoViewState | null) | null
-  skipNextReconcile: boolean
   lastAccess: number
 }
 
@@ -112,7 +112,7 @@ function isDirty(entry: TextModelEntry): boolean {
 
 function trimRetainedModels(): void {
   const candidates = [...entries.values()]
-    .filter((entry) => entry.refs === 0 && !entry.discardOnRelease && !entry.skipNextReconcile && !isDirty(entry))
+    .filter((entry) => entry.refs === 0 && !entry.discardOnRelease && !isDirty(entry))
     .sort((a, b) => a.lastAccess - b.lastAccess)
 
   let retainedBytes = [...entries.values()].reduce((sum, entry) => sum + modelSizeBytes(entry), 0)
@@ -183,11 +183,7 @@ export function acquireTextModel(options: AcquireTextModelOptions): TextModelHan
   const existing = entries.get(key)
   if (existing && !existing.model.isDisposed()) {
     existing.discardOnRelease = false
-    if (existing.skipNextReconcile) {
-      existing.skipNextReconcile = false
-    } else {
-      reconcileWithDisk(existing, value)
-    }
+    reconcileWithDisk(existing, value)
     touchEntry(existing)
     existing.refs += 1
     return makeHandle(existing)
@@ -205,15 +201,12 @@ export function acquireTextModel(options: AcquireTextModelOptions): TextModelHan
 
   const entry: TextModelEntry = {
     key,
-    filePath,
-    folderPath,
     model,
     savedValue: value,
     refs: 1,
     discardOnRelease: false,
     viewState: null,
     liveViewState: null,
-    skipNextReconcile: false,
     lastAccess: Date.now()
   }
   entries.set(key, entry)
@@ -255,8 +248,6 @@ export function renameTextModelBuffer(
   if (!nextModel) {
     entries.delete(oldKey)
     entry.key = newKey
-    entry.folderPath = targetFolder
-    entry.filePath = newFilePath
     touchEntry(entry)
     entries.set(newKey, entry)
     return
@@ -267,8 +258,6 @@ export function renameTextModelBuffer(
     entries.set(newKey, {
       ...entry,
       key: newKey,
-      folderPath: targetFolder,
-      filePath: newFilePath,
       model: nextModel,
       refs: 0,
       discardOnRelease: false,
@@ -283,8 +272,6 @@ export function renameTextModelBuffer(
   entries.delete(oldKey)
   if (nextModel !== entry.model && !entry.model.isDisposed()) entry.model.dispose()
   entry.key = newKey
-  entry.folderPath = targetFolder
-  entry.filePath = newFilePath
   entry.model = nextModel
   touchEntry(entry)
   entries.set(newKey, entry)
@@ -326,7 +313,7 @@ export function discardUntitledTextModelBuffer(folderPath: string, tabId: string
   disposeEntry(entry)
 }
 
-function transferEntry(tab: TextTabRef): TextModelEntry | undefined {
+function entryForTab(tab: TextModelOwner): TextModelEntry | undefined {
   if (tab.gitRef) return undefined
   return entries.get(tab.filePath != null ? fileKey(tab.folderPath, tab.filePath) : untitledKey(tab.folderPath, tab.id))
 }
@@ -337,69 +324,8 @@ export interface TextModelRevision {
 }
 
 /** Unsaved-close consent applies only to this exact model and edit generation. */
-export function textModelRevision(tab: TextTabRef): TextModelRevision | null {
-  const entry = transferEntry(tab)
+export function textModelRevision(tab: TextModelOwner): TextModelRevision | null {
+  const entry = entryForTab(tab)
   if (!entry || entry.model.isDisposed()) return null
   return { model: entry.model, version: entry.model.getVersionId() }
-}
-
-export function exportModelTransfer(tab: TextTabRef): TextModelTransferState | null {
-  const entry = transferEntry(tab)
-  if (!entry || entry.model.isDisposed()) return null
-  return {
-    tabId: tab.id,
-    folderPath: entry.folderPath,
-    filePath: entry.filePath,
-    value: entry.model.getValue(),
-    savedValue: entry.savedValue,
-    language: entry.model.getLanguageId(),
-    viewState: entry.liveViewState?.() ?? entry.viewState
-  }
-}
-
-export function importModelTransfer(state: TextModelTransferState, monaco: Monaco): void {
-  monacoRef = monaco
-  const key =
-    state.filePath != null && state.folderPath != null
-      ? fileKey(state.folderPath, state.filePath)
-      : untitledKey(state.folderPath ?? '', state.tabId)
-  const cached = entries.get(key)
-  if (cached?.refs) throw new Error(`Text model ${state.tabId} is already mounted`)
-  if (cached) disposeEntry(cached)
-
-  const uri =
-    state.filePath != null && state.folderPath != null ? fileModelUri(monaco, state.folderPath, state.filePath) : null
-  const model = uri ? monaco.editor.getModel(uri) : null
-  // setValue clears Monaco's local undo/redo stack; cross-realm history is unsupported.
-  const transferredModel = model ?? monaco.editor.createModel(state.value, state.language, uri ?? undefined)
-  if (model) {
-    transferredModel.setValue(state.value)
-  }
-  monaco.editor.setModelLanguage(transferredModel, state.language)
-
-  entries.set(key, {
-    key,
-    folderPath: state.folderPath,
-    filePath: state.filePath,
-    model: transferredModel,
-    savedValue: state.savedValue,
-    refs: 0,
-    discardOnRelease: false,
-    viewState: state.viewState as MonacoViewState | null,
-    liveViewState: null,
-    skipNextReconcile: true,
-    lastAccess: Date.now()
-  })
-  trimRetainedModels()
-}
-
-export function detachForTransfer(tab: TextTabRef): void {
-  const entry = transferEntry(tab)
-  if (!entry) return
-  entry.discardOnRelease = true
-  if (entry.refs > 0) {
-    detachEntry(entry)
-  } else {
-    disposeEntry(entry)
-  }
 }

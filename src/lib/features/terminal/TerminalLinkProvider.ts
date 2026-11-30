@@ -3,10 +3,9 @@ import type { IBufferLine, ILink, ILinkProvider, Terminal } from '@xterm/xterm'
 
 // Web URLs
 const URL_REGEX = /https?:\/\/[^\s"'!*(){}|\\^<>`]+[^\s"':,.!?{}|\\^~\[\]`()<>]/gi
-// Harness URI schemes: skill://, rule://, local://, issue://, pr://, file://, etc.
+// URI schemes: file://, issue://, pr://, etc.
 // Exclude trailing interpunction (. , ; : ] ) )
-const URI_REGEX =
-  /\b(?:file|skill|rule|local|issue|pr|artifact|history|omp|agent):\/\/(?:[^\s"'`<>)]*[^^\s"'`<>).,;:\]\\])?/gi
+const URI_REGEX = /\b(?:file|issue|pr):\/\/(?:[^\s"'`<>)]*[^^\s"'`<>).,;:\]\\])?/gi
 // File paths with optional line/col or range, anchored on a token boundary:
 // - src/foo.ts:42:15-80
 // - src/foo.ts:42:10

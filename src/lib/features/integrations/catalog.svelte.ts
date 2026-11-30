@@ -34,7 +34,7 @@ export function loadIntegrationCatalog(folderPath?: string | null): Promise<Inte
   return load
 }
 
-export function getIntegrationCatalog(folderPath?: string | null): IntegrationCatalog | null {
+function getIntegrationCatalog(folderPath?: string | null): IntegrationCatalog | null {
   const key = integrationHostKey(folderPath)
   return Object.hasOwn(catalogs, key) ? catalogs[key] : null
 }

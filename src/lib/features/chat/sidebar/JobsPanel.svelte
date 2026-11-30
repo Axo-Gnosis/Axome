@@ -3,7 +3,7 @@
   import * as Resizable from '$lib/components/ui/resizable'
   import { SidebarNote } from '$lib/components/ui/sidebar-row'
   import { StatusDot } from '$lib/components/ui/status-dot'
-  import SidebarPanel from '$lib/features/app-shell/sidebar/SidebarPanel.svelte'
+  import SidebarPanel from '$lib/components/layout/SidebarPanel.svelte'
   import type { ChatController } from '$lib/features/chat/controller.svelte'
   import { formatCommandExit } from '$lib/features/chat/elements/tool/bashOutput'
   import { formatDuration } from '$lib/features/chat/format'
@@ -14,19 +14,19 @@
   import type { ChatJob, ChatJobKind, ChatPromotion } from '$lib/types/backend'
   import { cn } from '$lib/utils/cn'
   import JobRow from './JobRow.svelte'
-  import type { SessionSidebarState } from './state.svelte'
+  import type { ChatViewState } from '../viewState.svelte'
 
   type BackgroundJob = ChatJob & { kind: Extract<ChatJobKind, { kind: 'command' | 'script' }> }
 
   let {
     controller,
-    sidebar,
+    viewState,
     folderPath,
     sessionId,
     now
   }: {
     controller: ChatController
-    sidebar: SessionSidebarState
+    viewState: ChatViewState
     folderPath: string
     sessionId: string | null
     now: number
@@ -38,7 +38,7 @@
     )
   )
 
-  const selectedJob = $derived(pickJob(commandJobs, sidebar.selectedJob))
+  const selectedJob = $derived(pickJob(commandJobs, viewState.selectedJob))
 
   // Key the watch on the primitive id so live updates don't restart it.
   const selectedJobId = $derived(selectedJob?.id ?? null)
@@ -87,7 +87,7 @@
               {job}
               {selected}
               class="items-center gap-1.5 px-2.5"
-              onSelect={() => (sidebar.selectedJob = job.id)}
+              onSelect={() => (viewState.selectedJob = job.id)}
               onStop={() => void controller.killJob(job.id)}
             >
               <StatusDot size="sm" tone={jobTone(job.status)} />

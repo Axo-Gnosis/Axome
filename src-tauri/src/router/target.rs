@@ -1,4 +1,4 @@
-use axome_core::errors::ApiError;
+use axome_core::{errors::ApiError, services::folders::split_remote_path};
 use axome_remote::RemoteError;
 use std::path::PathBuf;
 
@@ -10,23 +10,9 @@ pub enum Target<'a> {
 impl<'a> Target<'a> {
     /// Parse a remote workspace URI; ordinary filesystem paths stay local.
     pub fn parse(project_path: &'a str) -> Result<Self, ApiError> {
-        let Some(remote_path) = project_path.strip_prefix("axome://") else {
-            return Ok(Self::Local);
-        };
-        let Some(separator) = remote_path.find('/') else {
-            return Err(ApiError::InvalidArgument(format!(
-                "Invalid remote path: {project_path}"
-            )));
-        };
-        let server = &remote_path[..separator];
-        if server.is_empty() {
-            return Err(ApiError::InvalidArgument(format!(
-                "Invalid remote path: {project_path}"
-            )));
-        }
-        Ok(Self::Remote {
-            server,
-            path: &remote_path[separator..],
+        Ok(match split_remote_path(project_path)? {
+            Some((server, path)) => Self::Remote { server, path },
+            None => Self::Local,
         })
     }
 
@@ -127,12 +113,6 @@ pub(super) fn worktree_host_path(route: &str, nested: &str) -> Result<String, Ap
         ))),
     }
 }
-pub(super) fn not_controller(workbench: &str) -> ApiError {
-    ApiError::from(axome_protocol::rpc::WireError::NotController {
-        workbench: workbench.to_owned(),
-    })
-}
-
 pub(crate) fn remote_error(server: &str, error: RemoteError) -> ApiError {
     match error {
         RemoteError::Wire(error) => {

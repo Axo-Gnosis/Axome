@@ -12,7 +12,7 @@
   import { loadMonaco } from '$lib/features/editor/renderers/monaco/core/monaco'
   import { CODE_LINE_HEIGHT, getCodeFontFamily, getCodeFontSize } from '$lib/features/settings/state/typography.svelte'
   import { ensureProjectFiles } from '$lib/features/files/projectFiles.svelte'
-  import { isSchemeUrl } from '$lib/features/workbench/links/parseLink'
+  import { isSchemeUrl } from '$lib/utils/urls'
   import { notify } from '$lib/features/notifications/state.svelte'
   import { getErrorMessage } from '$lib/utils/client-error'
   import { chatShortcut } from '$lib/features/chat/keymap/bindings.svelte'

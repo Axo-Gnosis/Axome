@@ -10,6 +10,7 @@ use axome_core::{
     HostDirs,
 };
 use axome_protocol::{
+    active_work::ActiveWorkSnapshot,
     rpc::{HostEventWire, Open, Reply, Request},
     settings::{EffectiveSettingsPayload, RemoteSettings, SettingsDiagnostic, SettingsOrigin},
 };
@@ -119,6 +120,60 @@ pub(super) struct SettingsCache {
 }
 
 impl WorkspaceRouter {
+    pub async fn active_work_list(&self) -> Result<ActiveWorkSnapshot, ApiError> {
+        let mut snapshot = self.local(|host| host.active_work_list()).await?;
+        self.inner.refresh_settings().await?;
+        let mut configured = self.inner.settings.lock().await.remotes.clone();
+        // Keep the existing slot order for rows. Configured hosts without
+        // a slot are unreachable; this query must not create one.
+        let slots: Vec<_> = self
+            .inner
+            .remotes
+            .lock()
+            .iter()
+            .filter_map(|(server, slot)| {
+                let config = configured.remove(server)?;
+                Some((server.clone(), config, Arc::clone(slot)))
+            })
+            .collect();
+        snapshot.unreachable.extend(configured.into_keys());
+
+        for (server, config, slot) in slots {
+            let client = slot
+                .cached
+                .lock()
+                .await
+                .as_ref()
+                .filter(|entry| entry.config == config && !entry.client.is_closed())
+                .map(|entry| Arc::clone(&entry.client));
+            let Some(client) = client else {
+                snapshot.unreachable.push(server);
+                continue;
+            };
+            let remote = match client
+                .call_as(&Request::ActiveWorkList {}, Reply::active_work_list)
+                .await
+            {
+                Ok(work) => work,
+                Err(error) => {
+                    tracing::warn!(%server, %error, "remote active_work_list failed");
+                    snapshot.unreachable.push(server);
+                    continue;
+                }
+            };
+            for mut chat in remote.chats {
+                chat.folder_path = Target::remote_uri(&server, &chat.folder_path);
+                snapshot.chats.push(chat);
+            }
+            for mut terminal in remote.terminals {
+                terminal.folder_path = Target::remote_uri(&server, &terminal.folder_path);
+                snapshot.terminals.push(terminal);
+            }
+        }
+        snapshot.unreachable.sort_unstable();
+        Ok(snapshot)
+    }
+
     pub async fn remote_status(&self, server: &str) -> Result<RemoteStatus, ApiError> {
         self.inner.refresh_settings().await?;
         if !self
@@ -262,10 +317,16 @@ impl WorkspaceRouter {
                 Ok(serde_json::Value::Object(entries))
             })?;
             if let Some(name) = &name {
-                let mut moved = false;
-                for stop in pending.values_mut().filter(|stop| stop.server == server) {
+                let keys: Vec<_> = pending
+                    .keys()
+                    .filter(|(host, _)| host == &server)
+                    .cloned()
+                    .collect();
+                let moved = !keys.is_empty();
+                for key in keys {
+                    let mut stop = pending.remove(&key).expect("pending stop remains locked");
                     stop.server = name.to_owned();
-                    moved = true;
+                    pending.insert(stop.key(), stop);
                 }
                 if moved {
                     inner.pending_stops.persist(host, &pending);
@@ -308,7 +369,10 @@ impl RouterInner {
         )
     }
 
-    pub(crate) async fn client(&self, server: &str) -> Result<Arc<RemoteClient>, ApiError> {
+    pub(crate) async fn client(
+        self: &Arc<Self>,
+        server: &str,
+    ) -> Result<Arc<RemoteClient>, ApiError> {
         let result = self.connect_client(server).await;
         if let Err(error) = &result {
             self.set_status(server, RemoteStatus::error(error.to_string()));
@@ -316,7 +380,10 @@ impl RouterInner {
         result
     }
 
-    pub(super) async fn connect_client(&self, server: &str) -> Result<Arc<RemoteClient>, ApiError> {
+    pub(super) async fn connect_client(
+        self: &Arc<Self>,
+        server: &str,
+    ) -> Result<Arc<RemoteClient>, ApiError> {
         self.refresh_settings().await?;
         let config = {
             let settings = self.settings.lock().await;
@@ -349,6 +416,7 @@ impl RouterInner {
             client: Arc::clone(&client),
         });
         self.observe_client(server, &slot, &client);
+        self.ensure_events(server, &slot);
         Ok(client)
     }
 
@@ -411,7 +479,7 @@ impl RouterInner {
                 if let Some(stale) = cached.take() {
                     stale.client.close();
                     if expected.is_some() {
-                        self.set_status(&server, RemoteStatus::default());
+                        slot.set_status(&server, RemoteStatus::default(), &self.events);
                     }
                 }
             }
@@ -479,6 +547,7 @@ async fn run_events(router: Weak<RouterInner>, slot: Weak<RemoteSlot>, server: S
         };
         let client = match router_now.client(&server).await {
             Ok(client) => client,
+            Err(ApiError::NotFound(_)) => return,
             Err(error) => {
                 tracing::warn!(%server, %error, "remote events reconnect failed");
                 drop(router_now);
@@ -495,13 +564,6 @@ async fn run_events(router: Weak<RouterInner>, slot: Weak<RemoteSlot>, server: S
             continue;
         };
         restore_claims(&server, &slot_now, &client).await;
-        {
-            let transition = router_now.transition(&server);
-            let _guard = transition.lock().await;
-            if let Err(error) = router_now.reconcile(&server).await {
-                tracing::warn!(%server, %error, "workbench reconciliation after reconnect failed");
-            }
-        }
         backoff.reset();
         let _ = (router_now.events)(DesktopEvent::ExtensionsChanged {
             server: server.clone(),
@@ -515,13 +577,6 @@ async fn run_events(router: Weak<RouterInner>, slot: Weak<RemoteSlot>, server: S
                     Ok(event) => {
                         if let Some(event) = remote_host_event(&server, event) {
                             let Some(router_now) = router.upgrade() else { return };
-                            if matches!(&event, DesktopEvent::WorkbenchesChanged { .. }) {
-                                let transition = router_now.transition(&server);
-                                let _guard = transition.lock().await;
-                                if let Err(error) = router_now.reconcile(&server).await {
-                                    tracing::warn!(%server, %error, "workbench change reconciliation failed");
-                                }
-                            }
                             if let Err(error) = (router_now.events)(event) {
                                 tracing::warn!(%server, %error, "remote host event delivery failed");
                             }
@@ -625,15 +680,7 @@ fn remote_host_event(server: &str, event: HostEventWire) -> Option<DesktopEvent>
         HostEventWire::NotesChanged(folder) => {
             HostEvent::NotesChanged(Target::remote_uri(server, &folder))
         }
-        HostEventWire::ChatSummariesChanged(mut event) => {
-            event.folder_path = Target::remote_uri(server, &event.folder_path);
-            HostEvent::ChatSummariesChanged(event)
-        }
-        HostEventWire::WorkbenchesChanged(()) => {
-            return Some(DesktopEvent::WorkbenchesChanged {
-                server: server.into(),
-            })
-        }
+        HostEventWire::ActiveWorkChanged(()) => HostEvent::ActiveWorkChanged,
         HostEventWire::ModelsChanged(()) => {
             return Some(DesktopEvent::ModelsChanged {
                 server: server.into(),
@@ -667,7 +714,9 @@ fn remote_host_event(server: &str, event: HostEventWire) -> Option<DesktopEvent>
                 problem,
             });
         }
-        HostEventWire::RecentFoldersChanged(_) => return None,
+        HostEventWire::ProjectsChanged { .. } => {
+            return None;
+        }
     }))
 }
 
@@ -786,7 +835,6 @@ mod tests {
             diagnostics: vec![diagnostic("/srv/repo/.axome/settings.jsonc", "/explorer")],
         };
         remote.settings.typography.code_font_size = 11;
-        remote.settings.window.tab_beam_position = TabBeamPosition::Bottom;
         remote.settings.explorer.exclude = BTreeMap::from([("**/target".to_owned(), true)]);
         remote.settings.nix.eval_timeout_secs = 42;
 
@@ -798,7 +846,7 @@ mod tests {
             )],
         };
         local.settings.typography.code_font_size = 17;
-        local.settings.window.tab_beam_position = TabBeamPosition::Top;
+        local.settings.window.show_subscriptions_applet = false;
         local.settings.remotes = BTreeMap::from([(
             "loop".to_owned(),
             RemoteSettings {
@@ -811,10 +859,7 @@ mod tests {
 
         // Desktop sections win, host sections stay on the daemon's values.
         assert_eq!(remote.settings.typography.code_font_size, 17);
-        assert_eq!(
-            remote.settings.window.tab_beam_position,
-            TabBeamPosition::Top
-        );
+        assert!(!remote.settings.window.show_subscriptions_applet);
         assert!(remote.settings.remotes.contains_key("loop"));
         assert_eq!(
             remote.settings.explorer.exclude,

@@ -6,8 +6,7 @@ use crate::{
 };
 use axome_protocol::chat::ChatPart;
 use axome_protocol::rpc::{
-    Open, OpenRpc, OpenWorkbenchRpc, Reply, Request, Response, WireError, MAX_FRAME_BYTES,
-    MAX_REQUEST_FRAME_BYTES,
+    Open, OpenRpc, Reply, Request, Response, WireError, MAX_FRAME_BYTES, MAX_REQUEST_FRAME_BYTES,
 };
 use serde::Serialize;
 use std::{
@@ -117,8 +116,7 @@ impl RemoteClient {
         })
     }
 
-    /// Run one request/response exchange. Normal RPCs have a deadline; attach
-    /// recovery waits for its supervised operation or connection shutdown, and
+    /// Run one request/response exchange. Normal RPCs have a deadline;
     /// messages carrying Content attachments take as long as the upload needs.
     ///
     /// An RPC may carry a file body, so its open frame is bounded by the
@@ -127,7 +125,6 @@ impl RemoteClient {
     pub async fn call(&self, request: &Request) -> Result<Reply, RemoteError> {
         let open = OpenRpc::new(request);
         let unbounded = match request {
-            Request::WorkbenchRecover { .. } => true,
             // Attachments upload up to MAX_CONTENT_BYTES; that takes as long as the link needs.
             Request::ChatPrompt { parts, .. }
             | Request::ChatSteer { parts, .. }
@@ -139,7 +136,14 @@ impl RemoteClient {
         if unbounded {
             return self.exchange(&open).await;
         }
-        self.call_open(&open).await
+        timeout(REQUEST_TIMEOUT, self.exchange(&open))
+            .await
+            .map_err(|_| {
+                RemoteError::Timeout(format!(
+                    "remote request timed out after {} seconds",
+                    REQUEST_TIMEOUT.as_secs()
+                ))
+            })?
     }
 
     pub async fn call_as<T>(
@@ -150,27 +154,7 @@ impl RemoteClient {
         pick(self.call(request).await?).map_err(RemoteError::Wire)
     }
 
-    pub async fn call_workbench(
-        &self,
-        workbench: &str,
-        request: &Request,
-    ) -> Result<Reply, RemoteError> {
-        self.call_open(&OpenWorkbenchRpc::new(workbench, request))
-            .await
-    }
-
-    async fn call_open<T: Serialize>(&self, open: &T) -> Result<Reply, RemoteError> {
-        timeout(REQUEST_TIMEOUT, self.exchange(open))
-            .await
-            .map_err(|_| {
-                RemoteError::Timeout(format!(
-                    "remote request timed out after {} seconds",
-                    REQUEST_TIMEOUT.as_secs()
-                ))
-            })?
-    }
-
-    async fn exchange<T: Serialize>(&self, open: &T) -> Result<Reply, RemoteError> {
+    async fn exchange(&self, open: &OpenRpc<'_>) -> Result<Reply, RemoteError> {
         let (mut send, mut recv) = self.open_frame(open, MAX_FRAME_BYTES).await?;
         send.finish()
             .map_err(|error| RemoteError::transport("finish request stream", error))?;

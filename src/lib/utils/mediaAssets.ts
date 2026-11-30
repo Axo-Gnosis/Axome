@@ -5,7 +5,7 @@ export const URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/
 
 // Browser-relative URLs point at Vite/Tauri chrome; use the project loader
 // except for explicitly absolute paths in local desktop chat.
-export interface ResolvedMarkdownImage {
+interface ResolvedMarkdownImage {
   url: string | null
   local: boolean
 }

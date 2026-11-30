@@ -6,10 +6,9 @@ import { dragObserver, frameAt } from '$lib/features/dnd/observer.svelte'
 import { DropRegistry } from '$lib/features/dnd/registry.svelte'
 import { notify } from '$lib/features/notifications/state.svelte'
 import { getErrorMessage } from '$lib/utils/client-error'
-import type { TabId } from '$lib/features/workbench/model'
 
 interface TerminalDropObserverArgs {
-  tabId: TabId
+  runKey: string
   folderPath: string
   canAcceptDrop?: () => boolean
   onInsertText: (text: string) => void
@@ -17,8 +16,8 @@ interface TerminalDropObserverArgs {
 
 const hoverStore = new SvelteSet<string>()
 
-function clearHover(tabId: TabId): void {
-  hoverStore.delete(tabId)
+function clearHover(runKey: string): void {
+  hoverStore.delete(runKey)
 }
 
 /** A remote workspace's shell runs on the daemon; this desktop's files are unreachable from it. */
@@ -126,16 +125,16 @@ export function terminalDropObserver(args: TerminalDropObserverArgs) {
     },
     onOver: (_event, frame) => {
       if (!dropEnabled(args) || !isCenterDropFrame(frame)) {
-        clearHover(args.tabId)
+        clearHover(args.runKey)
         return
       }
-      hoverStore.add(args.tabId)
+      hoverStore.add(args.runKey)
     },
     onLeave: () => {
-      clearHover(args.tabId)
+      clearHover(args.runKey)
     },
     onDrop: async (event, payload, frame) => {
-      clearHover(args.tabId)
+      clearHover(args.runKey)
       if (!dropEnabled(args) || (frame && !isCenterDropFrame(frame))) return
       await insertFromPayload(args, payload, event)
     }
@@ -157,23 +156,23 @@ export function terminalDropObserver(args: TerminalDropObserverArgs) {
       const path = transfer.getData(DND_MIME.TEXT).trim()
       if (!path) return
       event.preventDefault()
-      clearHover(args.tabId)
+      clearHover(args.runKey)
       args.onInsertText(`${preparePathForShell(path)} `)
     }
     element.addEventListener('drop', onTextDrop)
     const disposeRegistry = DropRegistry.register({
-      id: `terminal:${args.tabId}`,
+      id: `terminal:${args.runKey}`,
       element,
       accept: (payload) => dropEnabled(args) && canAccept(payload, args.folderPath),
       hitTest: (_payload, clientX, clientY) => isCenterDropPoint(element, clientX, clientY),
       hover: () => {
-        hoverStore.add(args.tabId)
+        hoverStore.add(args.runKey)
       },
       leave: () => {
-        clearHover(args.tabId)
+        clearHover(args.runKey)
       },
       dispatch: async (payload) => {
-        clearHover(args.tabId)
+        clearHover(args.runKey)
         if (!dropEnabled(args)) return
         await insertFromPayload(args, payload)
       }
@@ -182,14 +181,14 @@ export function terminalDropObserver(args: TerminalDropObserverArgs) {
     return () => {
       element.removeEventListener('drop', onTextDrop)
       disposeRegistry()
-      clearHover(args.tabId)
+      clearHover(args.runKey)
       disposeObserver()
     }
   }
 }
 
-export function isTerminalDropActive(tabId: TabId): boolean {
-  return hoverStore.has(tabId)
+export function isTerminalDropActive(runKey: string): boolean {
+  return hoverStore.has(runKey)
 }
 
 function preparePathForShell(path: string): string {

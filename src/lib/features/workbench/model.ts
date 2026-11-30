@@ -1,53 +1,35 @@
 // Workbench model — shared types and pure helpers.
 //
-// Keep this module free of Svelte runes and side effects so persistence,
-// presentation, and DnD code can depend on workbench shapes without
-// importing the state store itself.
+// Keep this module free of Svelte runes and side effects so persistence
+// and feature services can depend on workbench shapes without importing
+// the state store itself.
 
-import { splitRemotePath } from '$lib/utils/paths'
+import type { OpenChatItem } from '$lib/features/chat/identity'
+import type { OpenItem } from '$lib/features/sessions/openItem'
+
+export {
+  chatHostKey,
+  meaningfulChatTitle,
+  newChatItemId,
+  type ChatItemId,
+  type OpenChatItem
+} from '$lib/features/chat/identity'
+export type { OpenItem } from '$lib/features/sessions/openItem'
 
 export type TabId = string
 
-export interface TabBase {
+export function generateTabId(): TabId {
+  return `tab-${crypto.randomUUID()}`
+}
+
+export type MainSurface = OpenItem | { kind: 'fresh-install' } | { kind: 'pick-project' }
+
+export type PersistedOpenChatItem = OpenChatItem & { sessionId: string }
+
+interface TabBase {
   id: TabId
-  /** Canonical absolute folder this tab belongs to; drives sidebar/status/commands when active. */
+  /** Canonical absolute folder this right-pane tab belongs to. */
   folderPath: string
-  locked: boolean
-}
-
-export type SessionStatus = 'dormant' | 'starting' | 'running' | 'exited' | 'failed'
-
-export interface SessionTab extends TabBase {
-  kind: 'session'
-  title: string
-  harnessId: string
-  /** null = bare harness. */
-  preset: string | null
-  /** Frontend-generated UUID used as the PTY key; retained while the run may still be live. */
-  runId: string | null
-  /** Harness-owned session id; null until known. */
-  sessionId: string | null
-  status: SessionStatus
-}
-
-export type ChatStatus = 'dormant' | 'idle' | 'running' | 'waiting' | 'failed'
-
-export interface ChatTab extends TabBase {
-  kind: 'chat'
-  title: string
-  /** axo session id; null until the first message creates it. */
-  sessionId: string | null
-  status: ChatStatus
-  /** Epoch ms when the tab finished/failed in the background; cleared when activated. Not persisted. */
-  unreadAt: number | null
-}
-
-export interface ShellTab extends TabBase {
-  kind: 'shell'
-  title: string
-  preset: string | null
-  runId: string | null
-  status: SessionStatus
 }
 
 export interface WorkingDiffSource {
@@ -118,20 +100,51 @@ export interface TurnDiffSource {
   revealNonce: number
 }
 
-export function compareSidesEqual(a: CompareSide, b: CompareSide): boolean {
+function compareSidesEqual(a: CompareSide, b: CompareSide): boolean {
   return a.kind === 'file' ? b.kind === 'file' && a.path === b.path : b.kind === 'clipboard' && a.content === b.content
 }
 
 export type DiffSource =
   WorkingDiffSource | CommitDiffSource | StashDiffSource | RangeDiffSource | CompareDiffSource | TurnDiffSource
 
-export type PersistedDiffSource =
-  | { kind: 'working'; staged: boolean; scopePath?: string | null }
+export type OpenDiffSource =
+  | Omit<WorkingDiffSource, 'revealNonce'>
   | CommitDiffSource
   | StashDiffSource
   | RangeDiffSource
   | CompareDiffSource
   | Omit<TurnDiffSource, 'revealNonce'>
+
+export type PersistedDiffSource =
+  { kind: 'working'; staged: boolean; scopePath?: string | null } | Exclude<OpenDiffSource, { kind: 'working' }>
+
+export function diffSourcesEqual(a: DiffSource, b: DiffSource): boolean {
+  if (a.kind !== b.kind) return false
+  switch (a.kind) {
+    case 'working':
+      return a.staged === (b as WorkingDiffSource).staged && a.scopePath === (b as WorkingDiffSource).scopePath
+    case 'commit':
+      return a.commitHash === (b as CommitDiffSource).commitHash
+    case 'stash':
+      return a.stashIndex === (b as StashDiffSource).stashIndex
+    case 'range': {
+      const other = b as RangeDiffSource
+      return a.base === other.base && a.target === other.target
+    }
+    case 'compare': {
+      const other = b as CompareDiffSource
+      return compareSidesEqual(a.left, other.left) && compareSidesEqual(a.right, other.right)
+    }
+    case 'turn': {
+      const other = b as TurnDiffSource
+      return a.sessionId === other.sessionId && a.turnId === other.turnId
+    }
+    default: {
+      const _exhaustive: never = a
+      return _exhaustive
+    }
+  }
+}
 
 export interface DiffTab extends TabBase {
   kind: 'diff'
@@ -143,144 +156,35 @@ export interface DiffTab extends TabBase {
 export interface TextTab extends TabBase {
   kind: 'text'
   filePath: string | null
+  /** Normalized path of this tab's native claim; not saved in the layout. */
+  claimPath?: string
   fileName: string
   temporary: boolean
   gitRef?: string
   refLabel?: string
 }
 
-export interface NewTab extends TabBase {
-  kind: 'new-tab'
-  temporary: true
-}
+export type RightTab = TextTab | DiffTab
 
-export type TaskRunStatus = 'starting' | 'running' | 'exited' | 'failed'
-
-export interface TaskTab extends TabBase {
-  kind: 'task'
-  /** Frontend-generated UUID used as the PTY key for the live run. */
-  runId: string
-  /** Restored tab reattaches only; it must never execute a missing task. */
-  attachOnly: boolean
-  /** Stable task id from .axome/tasks.jsonc; used to re-resolve on restart. */
-  taskId: string
-  /** Active editor path captured when the run was launched. */
-  activeFilePath: string | null
-  /** Cached label from the task definition (display-only; refreshes on reload). */
-  label: string
-  /** Cached Hugeicons slug from the task definition. */
-  icon: string | null
-  /** Optional group label used by the command palette and menus. */
-  group: string | null
-  status: TaskRunStatus
-  exitCode: number | null
-}
-
-export type TerminalTab = SessionTab | ShellTab | TaskTab
-export type Tab = TerminalTab | ChatTab | DiffTab | TextTab | NewTab
-
-export function isTerminalTab(tab: Tab): tab is TerminalTab {
-  return tab.kind === 'session' || tab.kind === 'shell' || tab.kind === 'task'
-}
-
-export function isTab(value: unknown): value is Tab {
-  if (!value || typeof value !== 'object') return false
-  const tab = value as { id?: unknown; kind?: unknown; folderPath?: unknown }
-  return (
-    typeof tab.id === 'string' &&
-    typeof tab.folderPath === 'string' &&
-    typeof tab.kind === 'string' &&
-    ['session', 'chat', 'shell', 'diff', 'text', 'new-tab', 'task'].includes(tab.kind)
-  )
-}
-
-export function tabServer(tab: Tab): string | null {
-  return splitRemotePath(tab.folderPath)?.server ?? null
-}
-
-export interface Workbench {
-  tabs: Tab[]
-  activeTabId: TabId | null
-}
-
-export type PersistedTab = { folderPath: string } & (
-  | {
-      kind: 'session'
-      title: string
-      harnessId: string
-      /** null = bare harness. */
-      preset: string | null
-      /** Absent in legacy blobs; hydrate as null. */
-      runId?: string | null
-      /** Harness-owned session id; null until known. */
-      sessionId: string | null
-      locked: boolean
-    }
-  | {
-      kind: 'chat'
-      title: string
-      sessionId: string | null
-      locked: boolean
-    }
-  | {
-      kind: 'shell'
-      title: string
-      preset: string | null
-      runId?: string | null
-      locked: boolean
-    }
-  | {
-      kind: 'task'
-      /** Stable PTY identity, reused to reattach without executing again. */
-      runId: string
-      taskId: string
-      activeFilePath: string | null
-      label: string
-      icon: string | null
-      group: string | null
-      locked: boolean
-    }
+export type PersistedRightTab = { folderPath: string } & (
   | {
       kind: 'text'
       filePath: string
       gitRef?: string
       refLabel?: string
       temporary: boolean
-      locked: boolean
     }
   | {
       kind: 'diff'
       source: PersistedDiffSource
       initialFile: string | null
       temporary: boolean
-      locked: boolean
-    }
-  | {
-      kind: 'new-tab'
-      locked: boolean
     }
 )
 
-export interface PersistedGroupRef {
-  server: string
-  id: string
-  controllerToken: string | null
-  index: number
-}
-
-export interface PersistedWorkbenchV4 {
-  version: 4
-  activeTabIndex: number
-  tabs: PersistedTab[]
-  groups?: PersistedGroupRef[]
-  activeGroup?: { server: string; index: number }
-}
-
-export function canLockTab(tab: Tab): boolean {
-  return isTerminalTab(tab) || tab.kind === 'chat' || tab.kind === 'text'
-}
-
-/** True while a terminal tab owns a live process (spawning or running). */
-export function isProcessLive(status: SessionStatus | TaskRunStatus): boolean {
-  return status === 'running' || status === 'starting'
+export interface ProjectRightPane {
+  tabs: RightTab[]
+  activeTabId: TabId | null
+  splitOpen: boolean
+  workMode: boolean
 }

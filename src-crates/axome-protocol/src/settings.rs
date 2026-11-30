@@ -1,5 +1,4 @@
 use crate::axo_settings::AxoSettings;
-use crate::harness::HarnessStatus;
 use indexmap::IndexMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -10,15 +9,6 @@ use std::collections::BTreeMap;
 /// 120s was too aggressive for cold stores pulling GUI deps (webkitgtk, gtk3,
 /// rust toolchain); 600s leaves headroom while still catching true hangs.
 pub const DEFAULT_NIX_EVAL_TIMEOUT_SECS: u64 = 600;
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct HarnessConfigRecord {
-    pub harness_id: String,
-    pub enabled: bool,
-    pub binary_path_override: Option<String>,
-    pub extra_args: Vec<String>,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -73,14 +63,6 @@ pub enum ExternalFileOpenMode {
     NewWindow,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Default)]
-#[serde(rename_all = "camelCase")]
-pub enum TabBeamPosition {
-    #[default]
-    Top,
-    Bottom,
-}
-
 /// One paired `axome-server`, keyed by the `<server>` segment of `axome://<server>/…`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
@@ -98,8 +80,7 @@ pub struct WindowSettings {
     pub theme: String,
     pub external_folder_open_mode: ExternalFolderOpenMode,
     pub external_file_open_mode: ExternalFileOpenMode,
-    pub tab_beam_position: TabBeamPosition,
-    /// Folder a new window or workbench opens on.
+    /// Initial directory for the project picker.
     pub home_folder: Option<String>,
     /// Show the Subscriptions usage applet at the foot of the sidebar rail.
     pub show_subscriptions_applet: bool,
@@ -114,7 +95,6 @@ impl Default for WindowSettings {
             theme: "system".to_string(),
             external_folder_open_mode: ExternalFolderOpenMode::default(),
             external_file_open_mode: ExternalFileOpenMode::default(),
-            tab_beam_position: TabBeamPosition::default(),
             home_folder: None,
             show_subscriptions_applet: true,
             subscriptions_warn_at: Some(80),
@@ -215,36 +195,6 @@ pub struct GitSettings {
     pub worktree_copy: BTreeMap<String, bool>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
-#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
-pub struct HarnessSettings {
-    pub enabled: bool,
-    /// Optional harness executable override. Project settings can change what Axome executes.
-    pub binary_path_override: Option<String>,
-    /// Additional harness CLI args. Project settings can change what Axome executes.
-    pub extra_args: Vec<String>,
-    /// Keyed by preset name ([A-Za-z0-9_-]+).
-    pub presets: BTreeMap<String, PresetSettings>,
-}
-
-impl Default for HarnessSettings {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            binary_path_override: None,
-            extra_args: Vec::new(),
-            presets: BTreeMap::new(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Default)]
-#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
-pub struct PresetSettings {
-    pub args: Vec<String>,
-    pub env: BTreeMap<String, String>,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Default)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct ShellSettings {
@@ -266,13 +216,6 @@ pub struct ShellPresetSettings {
     pub env: BTreeMap<String, String>,
     /// Typed into the shell after every start, followed by a newline.
     pub startup: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Default)]
-#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
-pub struct SessionsSettings {
-    /// `<harness_id>` or `<harness_id>/<preset>`; launched by New Session and listed first.
-    pub default_preset: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
@@ -386,7 +329,7 @@ impl Default for PredictSettings {
 
 /// # Axome settings
 ///
-/// Project settings can override executable paths and args for harnesses and LSP servers. Only trust settings from repositories you trust.
+/// Project settings can override executable paths and args for LSP servers. Only trust settings from repositories you trust.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Default)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct EffectiveSettings {
@@ -399,21 +342,17 @@ pub struct EffectiveSettings {
     pub explorer: ExplorerSettings,
     pub git: GitSettings,
     pub formatting: FormattingSettings,
-    pub sessions: SessionsSettings,
     pub shell: ShellSettings,
-    /// Keyed by harness id.
-    pub harnesses: BTreeMap<String, HarnessSettings>,
     pub lsp: LspSettings,
     pub remotes: BTreeMap<String, RemoteSettings>,
 }
 
 impl EffectiveSettings {
-    /// Builds default effective settings with LSP server IDs, formatting defaults,
-    /// and harness IDs supplied by the integration catalog (`IntegrationService`).
+    /// Builds default effective settings with LSP server IDs and formatting defaults
+    /// supplied by the integration catalog (`IntegrationService`).
     pub fn with_catalog_defaults<I, S>(
         server_definition_ids: I,
         formatting_defaults: &BTreeMap<String, String>,
-        harness_ids: &[String],
     ) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -435,10 +374,6 @@ impl EffectiveSettings {
                 )
             })
             .collect();
-        settings.harnesses = harness_ids
-            .iter()
-            .map(|id| (id.clone(), HarnessSettings::default()))
-            .collect();
         settings
     }
 }
@@ -457,7 +392,7 @@ pub enum SettingsDiagnosticCode {
     ParseError,
     /// A value was rejected: wrong type, out of range, bad enum, or null.
     InvalidValue,
-    /// An unknown property, harness id, or LSP server id.
+    /// An unknown property, formatting language, or LSP server ID.
     UnknownKey,
 }
 
@@ -501,12 +436,6 @@ pub struct SettingsChangedEvent {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HarnessSettingsEntry {
-    pub harness: HarnessStatus,
-    pub config: HarnessConfigRecord,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SettingsPayload {
     pub axo: AxoSettings,
     pub memory: MemorySettings,
@@ -516,21 +445,12 @@ pub struct SettingsPayload {
     pub nix: NixSettings,
     pub formatting: FormattingSettings,
     pub lsp: LspSettings,
-    pub harnesses: Vec<HarnessSettingsEntry>,
     pub shell: ShellSettings,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EffectiveSettingsPayload {
     pub settings: EffectiveSettings,
-    pub diagnostics: Vec<SettingsDiagnostic>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SettingsLayerPayload {
-    pub path: String,
-    pub loaded: bool,
-    pub value: Value,
     pub diagnostics: Vec<SettingsDiagnostic>,
 }
 
@@ -546,24 +466,18 @@ pub struct SettingsFileResult {
     pub path: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PatchSettingsSectionInput {
-    pub section: String,
-    pub value: Value,
-}
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn catalog_defaults_seed_lsp_servers_formatting_and_harnesses() {
+    fn catalog_defaults_seed_lsp_servers_and_formatting() {
         let settings = EffectiveSettings::with_catalog_defaults(
             ["dev.axome.vtsls::vtsls"],
             &BTreeMap::from([(
                 "typescript".to_string(),
                 "dev.axome.biome::biome".to_string(),
             )]),
-            &["omp".into()],
         );
 
         assert_eq!(
@@ -574,7 +488,6 @@ mod tests {
             settings.formatting["typescript"].formatter,
             "dev.axome.biome::biome"
         );
-        assert!(settings.harnesses["omp"].enabled);
     }
 
     #[test]
@@ -585,7 +498,6 @@ mod tests {
                 "dev.axome.rust-analyzer::rust-analyzer",
             ],
             &BTreeMap::new(),
-            &[],
         );
         settings
             .lsp
@@ -602,7 +514,6 @@ mod tests {
             nix: settings.nix,
             formatting: settings.formatting,
             lsp: settings.lsp,
-            harnesses: Vec::new(),
             shell: settings.shell,
         };
 

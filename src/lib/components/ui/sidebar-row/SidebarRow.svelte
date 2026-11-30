@@ -63,7 +63,13 @@
   import { cn } from '$lib/utils/cn'
   import { treeIndent } from '$lib/components/ui/tree-indent'
   import type { Snippet } from 'svelte'
+  import { cubicOut } from 'svelte/easing'
   import type { HTMLAttributes, HTMLButtonAttributes } from 'svelte/elements'
+  import { slide } from 'svelte/transition'
+
+  function prefersReducedMotion(): boolean {
+    return typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  }
 
   const uid = $props.id()
   let {
@@ -165,7 +171,12 @@
 {/if}
 
 {#if behavior === 'disclosure' && content && expanded}
-  <div id={`${uid}-content`} role="region" aria-labelledby={triggerId}>
+  <div
+    id={`${uid}-content`}
+    role="region"
+    aria-labelledby={triggerId}
+    transition:slide={{ duration: prefersReducedMotion() ? 0 : 160, easing: cubicOut }}
+  >
     {@render content()}
   </div>
 {/if}

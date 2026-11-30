@@ -41,8 +41,8 @@
 
 ### Diff View
 
-- [ ] Re-focus already-open diff tabs correctly
-  `addContentTab` replaces a temporary diff tab before checking for a matching pinned one, so an open preview diff causes a duplicate "Changes" tab instead of refocusing it. Commit and stash diff tabs have no reveal nonce, so clicking the same file again does not re-scroll.
+- [ ] Verify repeat reveal of the same file in commit and stash diffs without an unnecessary viewer remount.
+  Scroll away and reselect the file. Check `DiffStack.svelte` for the reveal and `DiffSurface.svelte` for whether the viewer remounts.
 - [ ] Investigate editable diff mode
 - [ ] Add a visual focus cue when opening a diff-stack file from the git tree
 
@@ -51,12 +51,12 @@
 - [ ] Interactive checklists
   `remark-gfm` already renders `- [ ]` / `- [x]` as disabled checkboxes; make them clickable and write the toggle back to the source.
 
-### Workbench Restore
+### Startup
 
-- [ ] Render the workbench before restore finishes
-  `WorkbenchPage.svelte` shows "Restoring workspace..." until the whole `restoreWorkbench` → `initGroupService` → `window.ready` chain resolves, and `restoreWorkbench` runs its steps serially.
-- [ ] Reload View: warn about running terminals and tasks
-  Reload already confirms dirty editors; it does not check live PTYs or tasks.
+- [ ] Render the workbench before all startup work finishes
+  `WorkbenchPage.svelte` starts shell and integration catalog loading in the background. The path that gates rendering registers the desktop open-target listener, waits for saved projects and text-file sync listeners, then runs `restoreWorkbench` in `workbench/state.svelte.ts`. Restore loads retained items (`openItems.svelte.ts`), restores right panes (reclaiming desktop files in `rightPane.svelte.ts`), then resolves and claims the last active project (`focus.svelte.ts`) and opens its chat, preferring a retained chat. The page then waits for active-work reconciliation and, on desktop, signals `window.ready()` and enables deep links before showing the workbench.
+- [ ] Investigate shell and task reattachment on Reload View
+  `reloadView` in `src/lib/features/app-actions/actions.svelte.ts` confirms dirty text on desktop before reloading; the web unload guard handles it on web. Check whether live shells and tasks reattach and whether task output survives a reload before deciding if users need a warning.
 
 ### File Handling & File Explorer
 
@@ -82,12 +82,12 @@
 
 ### Terminal / PTY
 
-- [ ] WebGL renderer for task terminals
-  Session terminals load `@xterm/addon-webgl`; task terminals (`tasks/terminal.ts`) still use the DOM renderer.
+- [ ] Verify that PTY input stays fenced across run ID reuse
+  Server-initiated stop and worktree root drain already invalidate fanouts. In `src-crates/axome-server/src/pty_stream.rs`, fanout `input` now resolves the Host backend using the stream's attachment token rather than calling `host.pty.write(run_id, ...)` or `host.pty.resize(run_id, ...)` by ID alone. Verify that a stale fanout cannot write to or resize a replacement run after the Host independently evicts a completed run or replaces a run under the same textual ID, including if the old stream attempts to reattach. Keep the check at the Host boundary without a core-to-server callback.
 
 ### Performance
 
 - [ ] Switch desktop PTY `Channel<Vec<u8>>` to `tauri::ipc::InvokeResponseBody::Raw`
-  Desktop session/task/window channels still send JSON number arrays (~3.5× binary size) decoded via `new Uint8Array(bytes)` in `transport.desktop.ts`. Web/remote already use raw frames.
+  Desktop shell start, task start, and PTY view attachment output channels still send JSON number arrays (~3.5× binary size), decoded via `new Uint8Array(bytes)` in `transport.desktop.ts`. Web/remote already use raw frames.
 - [ ] Revisit git reconcile polling
   `git_watcher` now pushes `GitChanged` events and invalidates the 300 ms summary cache, yet the active folder still polls every 2 s (`RECONCILE_INTERVAL_MS`). Decide whether the poll can be slowed or dropped.

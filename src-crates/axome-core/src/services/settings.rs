@@ -1,5 +1,4 @@
 use crate::errors::ApiError;
-use axome_protocol::settings::SettingsLayerPayload;
 use jsonc_parser::{
     cst::{CstInputValue, CstRootNode},
     ParseOptions,
@@ -73,7 +72,7 @@ impl SettingsService {
         path: &Path,
         section: &str,
         update: impl FnOnce(Value) -> Result<Value, ApiError>,
-    ) -> Result<SettingsLayerPayload, ApiError> {
+    ) -> Result<(), ApiError> {
         Self::validate_top_level_section(section)?;
         let _guard = Self::mutation_lock();
         let original = match std::fs::read_to_string(path) {
@@ -96,24 +95,15 @@ impl SettingsService {
             .get_mut(section)
             .map(Value::take)
             .unwrap_or(Value::Null);
-        if root.is_null() {
-            root = json!({});
-        }
         let value = update(previous)?;
         let patched =
             patch_top_level_section(&original, section, &value).map_err(ApiError::Internal)?;
-        root.as_object_mut()
-            .ok_or_else(|| {
-                ApiError::InvalidArgument("Settings root must be an object".to_string())
-            })?
-            .insert(section.to_string(), value);
-        Self::write_atomic(path, &patched).map_err(ApiError::Io)?;
-        Ok(SettingsLayerPayload {
-            path: path.to_string_lossy().into_owned(),
-            loaded: true,
-            value: root,
-            diagnostics: Vec::new(),
-        })
+        if !root.is_object() && !root.is_null() {
+            return Err(ApiError::InvalidArgument(
+                "Settings root must be an object".to_string(),
+            ));
+        }
+        Self::write_atomic(path, &patched).map_err(ApiError::Io)
     }
 
     pub fn ensure_file(path: &Path) -> Result<(), ApiError> {
@@ -152,8 +142,6 @@ impl SettingsService {
                 | "explorer"
                 | "git"
                 | "formatting"
-                | "harnesses"
-                | "sessions"
                 | "shell"
                 | "lsp"
                 | "remotes"
@@ -319,12 +307,9 @@ mod tests {
     #[test]
     fn patch_preserves_unknown_keys_and_untouched_comments() {
         let original = r#"{
-  // Harness comment must stay.
-  "harnesses": {
-    "claude_code": { "enabled": true }
-  },
+  // Untouched comment must stay.
   "future_top": { "keep": true },
-  "general": {
+  "typography": {
     // Touched-section comments may be lost.
     "terminalFontSize": 13
   }
@@ -333,7 +318,7 @@ mod tests {
 
         let patched = patch_top_level_section(
             original,
-            "general",
+            "typography",
             &json!({
                 "terminalFontFamily": "Iosevka",
                 "terminalFontSize": 15
@@ -341,7 +326,7 @@ mod tests {
         )
         .expect("patch succeeds");
 
-        assert!(patched.contains("Harness comment must stay"));
+        assert!(patched.contains("Untouched comment must stay"));
         assert!(patched.contains("future_top"));
         assert!(patched.contains("Iosevka"));
         assert!(patched.contains("terminalFontSize"));
@@ -349,7 +334,7 @@ mod tests {
         let parsed = jsonc_parser::parse_to_serde_value::<Value>(&patched, &Default::default())
             .expect("patched JSONC parses");
         assert_eq!(parsed["future_top"]["keep"], json!(true));
-        assert_eq!(parsed["general"]["terminalFontSize"], json!(15));
+        assert_eq!(parsed["typography"]["terminalFontSize"], json!(15));
     }
 
     #[test]
@@ -489,31 +474,31 @@ mod tests {
 
     #[test]
     fn object_property_update_preserves_sibling_entries() {
-        let root = temp_root("patch-harness");
+        let root = temp_root("patch-remotes");
         fs::create_dir_all(&root).expect("temp dir created");
         let path = root.join("settings.jsonc");
         fs::write(
             &path,
-            "{\n  \"harnesses\": {\n    \"codex\": { \"enabled\": false }\n  }\n}\n",
+            "{\n  \"remotes\": {\n    \"box-a\": { \"address\": \"10.0.0.1:4242\" }\n  }\n}\n",
         )
         .expect("settings file written");
-        SettingsService::update_section(&path, "harnesses", |harnesses| {
-            let mut root = json!({ "harnesses": harnesses });
-            let entries = SettingsService::object_property(&mut root, "harnesses")?;
-            entries.insert(
-                "claude_code".to_string(),
-                json!({ "binaryPathOverride": "/bin/claude" }),
-            );
+        SettingsService::update_section(&path, "remotes", |remotes| {
+            let mut root = json!({ "remotes": remotes });
+            let entries = SettingsService::object_property(&mut root, "remotes")?;
+            entries.insert("box-b".to_string(), json!({ "address": "10.0.0.2:4242" }));
             Ok(Value::Object(std::mem::take(entries)))
         })
-        .expect("harness patched");
+        .expect("remotes patched");
         let patched = fs::read_to_string(&path).expect("patched file read");
         let parsed = jsonc_parser::parse_to_serde_value::<Value>(&patched, &Default::default())
             .expect("patched parses");
-        assert_eq!(parsed["harnesses"]["codex"]["enabled"], json!(false));
         assert_eq!(
-            parsed["harnesses"]["claude_code"]["binaryPathOverride"],
-            json!("/bin/claude")
+            parsed["remotes"]["box-a"]["address"],
+            json!("10.0.0.1:4242")
+        );
+        assert_eq!(
+            parsed["remotes"]["box-b"]["address"],
+            json!("10.0.0.2:4242")
         );
         fs::remove_dir_all(root).expect("temp dir removed");
     }

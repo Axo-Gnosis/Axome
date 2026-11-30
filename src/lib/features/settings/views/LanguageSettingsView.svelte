@@ -104,6 +104,7 @@
   async function saveServer(snapshot: LspServerConfig, host: string | null) {
     try {
       await saveLspServerConfig(snapshot, host)
+      await loadLspServers(activeFolderPath)
     } catch (error) {
       notify.error('Save language server failed', getErrorMessage(error))
     }

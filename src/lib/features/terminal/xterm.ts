@@ -1,8 +1,5 @@
 import { getTerminalFontFamily, getTerminalFontSize } from '$lib/features/settings/state/typography.svelte'
 import type { IDisposable, ITerminalOptions, Terminal } from '@xterm/xterm'
-import { getActiveTab } from '$lib/features/workbench/state.svelte'
-import type { TabId } from '$lib/features/workbench/model'
-import { isAnyModalOpen } from '$lib/utils/modalRegistry.svelte'
 
 const BASE_OPTIONS: ITerminalOptions = {
   cursorBlink: true,
@@ -67,16 +64,4 @@ export async function applyTerminalFont(family: string, size: number): Promise<v
     term.options.fontSize = size
     refit()
   }
-}
-
-/** Recheck at the actual focus call: attach/start and animation frames can outlive modal/tab changes. */
-export function focusTerminal(term: Terminal | null, tabId: TabId): void {
-  if (isAnyModalOpen() || getActiveTab()?.id !== tabId) return
-  term?.focus()
-}
-
-export function writeAndWait(term: Terminal, data: string | Uint8Array): Promise<void> {
-  const { promise, resolve } = Promise.withResolvers<void>()
-  term.write(data, resolve)
-  return promise
 }

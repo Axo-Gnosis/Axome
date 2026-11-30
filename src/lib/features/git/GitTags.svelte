@@ -5,7 +5,7 @@
   import { sidebarRowVariants } from '$lib/components/ui/sidebar-row'
   import * as Tooltip from '$lib/components/ui/tooltip'
   import { createTag, deleteRemoteTag, deleteTag, pushTag } from '$lib/features/git/actions.svelte'
-  import { checkoutRef } from '$lib/features/git/branches.svelte'
+  import { checkoutRef } from '$lib/features/git/actions.svelte'
   import { openGitDialog } from './dialogs/host.svelte'
   import { getGitSummary, getTags, loadTags } from '$lib/features/git/state.svelte'
   import { openCommitDiff, openRangeDiff } from '$lib/features/workbench/surfaces/diff/service.svelte'

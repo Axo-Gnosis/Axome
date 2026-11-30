@@ -2,7 +2,7 @@
   import type { ChatKeywordMatch } from '$lib/types/backend'
 
   // Sent messages never change, so their marks are fetched once per app run, keyed by entry;
-  // remounts (scrolling, switching tabs) render them straight away.
+  // remounts (scrolling, switching chats) render them straight away.
   // ponytail: unbounded, a few bytes per message with keywords; goes away once the backend sends
   // match offsets with the user entry.
   const markCache = new Map<string, ChatKeywordMatch[][]>()
@@ -34,6 +34,7 @@
     entry,
     controller,
     canBranch,
+    onFork,
     owner,
     commands,
     models
@@ -41,6 +42,7 @@
     entry: UserEntry
     controller: ChatController
     canBranch: boolean
+    onFork?: (entryId: string) => void
     owner: { folderPath: string; sessionId: string | null }
     commands: ChatCommand[]
     models: ChatModel[]
@@ -246,11 +248,8 @@
       <IconButton tooltip="Edit" class="text-subtle" disabled={!canBranch} onclick={() => controller.startEdit(entry)}
         ><Icon icon={PencilIcon} size={14} /></IconButton
       >
-      <IconButton
-        tooltip="Fork"
-        class="text-subtle"
-        disabled={!canBranch}
-        onclick={() => void controller.fork(entry.id)}><Icon icon={GitForkIcon} size={14} /></IconButton
+      <IconButton tooltip="Fork" class="text-subtle" disabled={!canBranch || !onFork} onclick={() => onFork?.(entry.id)}
+        ><Icon icon={GitForkIcon} size={14} /></IconButton
       >
       <IconButton tooltip="Copy" class="text-subtle" onclick={() => void copyToClipboard(partsText(entry.body.parts))}
         ><Icon icon={CopyIcon} size={14} /></IconButton

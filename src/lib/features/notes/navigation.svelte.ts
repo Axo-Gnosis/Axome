@@ -1,5 +1,5 @@
 import { SvelteMap } from 'svelte/reactivity'
-import { setSidebarCollapsed, setSidebarView } from '$lib/features/app-shell/sidebar/state.svelte'
+import { openRightPanel } from '$lib/features/app-shell/rightPanel.svelte'
 
 /** What a folder's Notes view should do when it next shows: open capture, or reveal a note. */
 export type NotesCommand = { sequence: number } & ({ kind: 'capture' } | { kind: 'reveal'; id: string })
@@ -10,8 +10,7 @@ let sequence = 0
 
 function request(folderPath: string, command: NotesCommand): void {
   pending.set(folderPath, command)
-  setSidebarView('notes')
-  setSidebarCollapsed(false)
+  openRightPanel('notes')
 }
 
 /** Shows the Notes view with the capture card focused; a repeat while it is open refocuses it. */

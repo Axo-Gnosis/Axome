@@ -6,7 +6,7 @@
 -->
 
 <script lang="ts">
-  import RailApplet, { appletHeadingClass } from './RailApplet.svelte'
+  import RailApplet, { appletHeadingClass, type AppletSide } from './RailApplet.svelte'
   import { Button } from '$lib/components/ui/button'
   import { ProgressRing, Spinner } from '$lib/components/ui/progress'
   import UsageBar from '$lib/features/accounts/UsageBar.svelte'
@@ -25,16 +25,25 @@
     reloadHostAccounts,
     watchHostAccounts
   } from '$lib/features/accounts/state.svelte'
-  import { openSettingsPage } from '$lib/features/settings/dialog/state.svelte'
+  import { openSettingsPage } from '$lib/features/settings/dialog/actions'
   import { getDesktopSettings } from '$lib/features/settings/state/settings.svelte'
   import ProviderLoginDialog from '$lib/features/settings/views/ProviderLoginDialog.svelte'
   import Icon from '$lib/icons/Icon.svelte'
   import { hostRoot } from '$lib/utils/paths'
   import { UserAccountIcon } from '@hugeicons/core-free-icons'
 
-  let { folderPath }: { folderPath: string | null } = $props()
+  let {
+    folderPath,
+    side,
+    anchor = null,
+    open = $bindable(false)
+  }: {
+    folderPath: string | null
+    side: AppletSide
+    anchor?: HTMLElement | null
+    open?: boolean
+  } = $props()
 
-  let open = $state(false)
   let loginProvider = $state<string | null>(null)
   let nowMs = $state(Date.now())
 
@@ -74,7 +83,7 @@
 </script>
 
 {#if enabled && leading}
-  <RailApplet bind:open label="Subscriptions" status={summary.status}>
+  <RailApplet bind:open label="Subscriptions" status={summary.status} {side} {anchor}>
     {#snippet icon()}
       {#if leading.headline?.used === null}
         <Icon icon={UserAccountIcon} size={16} />
@@ -110,7 +119,7 @@
                 {@const reset = formatReset(limit.resetsAt, nowMs)}
                 {@const { countOnly, value, detail } = formatLimit(limit)}
                 <div
-                  class="grid h-7 grid-cols-[minmax(0,6.25rem)_minmax(0,1fr)_2.25rem_3.75rem] items-center gap-2 rounded-sm px-2 text-xs {isHeadline
+                  class="grid h-7 grid-cols-[minmax(0,1fr)_minmax(1.75rem,3.25rem)_auto_auto] items-center gap-1.5 rounded-sm px-2 text-xs {isHeadline
                     ? 'bg-surface'
                     : ''}"
                 >

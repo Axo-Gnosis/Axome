@@ -40,7 +40,7 @@
     return !worktree.bare && worktree.prunable === null
   }
 
-  async function runAction(action: (path: string) => Promise<void>) {
+  async function runAction(action: (path: string) => Promise<unknown>) {
     if (busy) return
     const path = folderPath
     busy = true
@@ -124,7 +124,7 @@
                   aria-disabled={!openable || busy}
                   aria-label={`Open ${worktree.branch ?? 'detached'} worktree: ${worktree.path}`}
                   onclick={() => {
-                    if (openable && !busy) void runAction(() => openFolder(worktree.path))
+                    if (openable) void runAction(() => openFolder(worktree.path))
                   }}
                 >
                   {#if worktree.branch}

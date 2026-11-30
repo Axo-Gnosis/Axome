@@ -1,8 +1,7 @@
 <!--
   @component
-  WorkbenchView — sidebar rail + folder-scoped sidebar panel + the active
-  tab's surface. Sidebar chrome (view, width, collapsed) is global; its
-  content follows the active tab's folder.
+  WorkbenchView — Chat-first layout shell:
+  [LeftSidebar] | [MainSurface] | [RightSplitPane] | [ResizeDivider] | [UnifiedRightRail] | [Active Right Panel]
 -->
 
 <script lang="ts">
@@ -10,73 +9,85 @@
   import { activateNixFolder } from '$lib/features/settings/state/nix.svelte'
   import { disposeOsDrop, initOsDrop } from '$lib/features/dnd/os-drop'
   import { platform } from '$lib/platform'
-  import { dragObserver } from '$lib/features/dnd/observer.svelte'
-  import { DND_MIME } from '$lib/features/dnd/payload'
-  import { LocalTransfer } from '$lib/features/dnd/transfer.svelte'
   import { activateGitFolder } from '$lib/features/git/state.svelte'
   import { activateSessionsFolder } from '$lib/features/sessions/state.svelte'
-  import { activateChatSummariesFolder } from '$lib/features/chat/summaries.svelte'
-  import SidebarRail from '$lib/features/app-shell/sidebar/SidebarRail.svelte'
-  import WorkbenchHome from '$lib/features/home/WorkbenchHome.svelte'
+  import MainSurface from './MainSurface.svelte'
+  import LeftSidebar from '$lib/features/app-shell/sidebar/LeftSidebar.svelte'
+  import UnifiedRightRail from '$lib/features/app-shell/sidebar/UnifiedRightRail.svelte'
+  import RightSplitPane from '$lib/features/app-shell/RightSplitPane.svelte'
+  import { useChatClock } from '$lib/features/chat/clock.svelte'
   import GitSidebar from '$lib/features/git/GitSidebar.svelte'
   import FilesSidebar from '$lib/features/files/FilesSidebar.svelte'
   import NotesSidebar from '$lib/features/notes/NotesSidebar.svelte'
-  import SessionsSidebar from '$lib/features/sessions/SessionsSidebar.svelte'
+  import ChatPanel from '$lib/features/chat/sidebar/ChatPanel.svelte'
+  import { useFolderMemoryBank } from '$lib/features/chat/sidebar/memoryBank.svelte'
   import { ResizeDivider } from '$lib/components/ui/resize-divider'
   import {
-    getShownSidebarFolder,
-    getSidebarWidth,
-    setSidebarWidth,
-    getSidebarView
-  } from '$lib/features/app-shell/sidebar/state.svelte'
-  import SurfaceHost from '$lib/features/workbench/SurfaceHost.svelte'
-  import { dropFromOtherWindow } from '$lib/features/workbench/transferService.svelte'
-  import { getActiveTab, getTabs } from '$lib/features/workbench/state.svelte'
+    getRightPanelView,
+    getRightPanelWidth,
+    isRightPanelOpen,
+    setRightPanelWidth
+  } from '$lib/features/app-shell/rightPanel.svelte'
+  import { toChatPanelView } from '$lib/features/app-shell/sidebar/panelViews'
+  import { cn } from '$lib/utils/cn'
+  import { getSelectedItem } from '$lib/features/workbench/openItems.svelte'
+  import { getSelectedChatEntry } from '$lib/features/workbench/state.svelte'
+  import { getActiveFolderPath } from '$lib/features/workbench/focus.svelte'
+  import { getRightTabs, isSplitOpen, isWorkMode } from '$lib/features/workbench/rightPane.svelte'
 
-  let activeTab = $derived(getActiveTab())
-  let folderPath = $derived(activeTab?.folderPath ?? null)
+  let focusedFolderPath = $derived(getActiveFolderPath())
+  let selectedItem = $derived(getSelectedItem())
+  let surfaceFolderPath = $derived(selectedItem?.folderPath ?? null)
+  let rightTabs = $derived(getRightTabs())
+  let splitOpen = $derived(isSplitOpen())
+  let workMode = $derived(isWorkMode())
 
-  let sidebarFolder = $derived(getShownSidebarFolder())
-  let sidebarWidth = $derived(getSidebarWidth())
-  let sidebarView = $derived(getSidebarView())
-  let sidebarPanelEl = $state<HTMLDivElement | null>(null)
-  let tabDropActive = $state(false)
-  const foreignTabDropObserver = dragObserver({
-    accept: (_payload, types) =>
-      platform.native !== null &&
-      !LocalTransfer.has('tab') &&
-      !LocalTransfer.has('workbench') &&
-      (types.includes(DND_MIME.AXOME_TAB) || types.includes(DND_MIME.AXOME_WORKBENCH)),
-    onEnter: () => (tabDropActive = true),
-    onOver: () => (tabDropActive = true),
-    onLeave: () => (tabDropActive = false),
-    onDrop: (event) => {
-      tabDropActive = false
-      dropFromOtherWindow(event, getTabs().length)
-    }
+  let showRightRail = $derived(surfaceFolderPath !== null)
+  let showSplitPane = $derived(showRightRail && splitOpen && rightTabs.length > 0)
+
+  let rightPanelWidth = $derived(getRightPanelWidth())
+  let rightPanelOpen = $derived(isRightPanelOpen())
+  let rightPanelView = $derived(getRightPanelView())
+  const chatEntry = $derived(getSelectedChatEntry())
+  const chatNow = useChatClock(() => chatEntry?.controller.state ?? null)
+  const memoryBank = useFolderMemoryBank(() => chatEntry?.controller.folderPath ?? null)
+
+  const chatPanelView = $derived(toChatPanelView(rightPanelView))
+  const activeChatPanelView = $derived(rightPanelOpen && chatEntry ? chatPanelView : null)
+  const activeProjectPanelFolder = $derived(rightPanelOpen && !chatPanelView ? surfaceFolderPath : null)
+  let hasRightPanel = $derived(activeProjectPanelFolder !== null || activeChatPanelView !== null)
+
+  let rightPanelEl = $state<HTMLDivElement | null>(null)
+  let rightPanelAnchor = 0
+  let resizingRightPanel = $state(false)
+
+  // Split ratio (percentage of workspace allocated to RightSplitPane).
+  let customSplitRatio = $state<number | null>(null)
+  let workspaceEl = $state<HTMLDivElement | null>(null)
+  let splitStartWidth = 0
+  let splitStartX = 0
+  let splitWorkspaceWidth = 1
+
+  let effectiveRightRatio = $derived(customSplitRatio ?? (workMode ? 65 : 52))
+
+  // Reset custom split override when toggling work mode so presets feel crisp.
+  $effect(() => {
+    void workMode
+    customSplitRatio = null
   })
-  // Panel left edge cached at drag start; it stays fixed while the
-  // width changes, so per-move layout reads are unnecessary.
-  let panelLeft = 0
 
   $effect(() => {
-    const path = folderPath
-    if (!path) return
-    // Activation reads folder stores; tracking them would re-activate on every store write.
-    return untrack(() => {
-      const releaseGit = activateGitFolder(path)
-      const releaseSessions = activateSessionsFolder(path)
-      const releaseChatSummaries = activateChatSummariesFolder(path)
-      return () => {
-        releaseGit()
-        releaseSessions()
-        releaseChatSummaries()
-      }
-    })
+    const path = focusedFolderPath
+    if (path) return untrack(() => activateGitFolder(path))
   })
 
   $effect(() => {
-    const path = folderPath
+    const path = focusedFolderPath
+    if (path) return untrack(() => activateSessionsFolder(path))
+  })
+
+  $effect(() => {
+    const path = focusedFolderPath
     if (path) untrack(() => void activateNixFolder(path))
   })
 
@@ -88,49 +99,95 @@
   })
 </script>
 
-<div class="flex min-h-0 flex-1 overflow-hidden">
-  <SidebarRail {folderPath} />
+<div class="flex min-h-0 flex-1 overflow-hidden bg-ground">
+  <LeftSidebar />
 
-  {#if sidebarFolder}
-    {#key sidebarFolder}
-      <div class="flex shrink-0 flex-col overflow-hidden" style="width: {sidebarWidth}px;" bind:this={sidebarPanelEl}>
-        {#if sidebarView === 'sessions'}
-          <SessionsSidebar folderPath={sidebarFolder} />
-        {:else if sidebarView === 'git'}
-          <GitSidebar folderPath={sidebarFolder} />
-        {:else if sidebarView === 'notes'}
-          {#key sidebarFolder}<NotesSidebar folderPath={sidebarFolder} />{/key}
-        {:else if sidebarView === 'files'}
-          <FilesSidebar folderPath={sidebarFolder} />
-        {/if}
+  <!-- Main workspace (MainSurface + optional RightSplitPane) -->
+  <div bind:this={workspaceEl} class="flex min-h-0 min-w-0 flex-1 overflow-hidden">
+    <div
+      class="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+      role="region"
+      aria-label="Workbench surface"
+    >
+      <MainSurface {chatEntry} now={chatNow()} />
+    </div>
+
+    {#if showSplitPane}
+      <ResizeDivider
+        direction="col"
+        aria-label="Resize split pane"
+        onResizeStart={(e) => {
+          const rect = workspaceEl?.getBoundingClientRect()
+          splitWorkspaceWidth = Math.max(1, rect?.width ?? 1)
+          splitStartWidth = (effectiveRightRatio / 100) * splitWorkspaceWidth
+          splitStartX = e.clientX
+        }}
+        onResize={(e) => {
+          const delta = splitStartX - e.clientX
+          const nextPct = ((splitStartWidth + delta) / splitWorkspaceWidth) * 100
+          customSplitRatio = Math.max(25, Math.min(78, nextPct))
+        }}
+      />
+      <div class="flex min-h-0 shrink-0 flex-col overflow-hidden" style:width="{effectiveRightRatio}%">
+        <RightSplitPane />
       </div>
-    {/key}
+    {/if}
+  </div>
 
-    <!-- Sidebar resize handle: full height beside the left column. -->
+  <!-- Resize divider to the left of the right rail whenever any right panel is open -->
+  {#if hasRightPanel}
     <ResizeDivider
       direction="col"
-      onResizeStart={() => (panelLeft = sidebarPanelEl?.getBoundingClientRect().left ?? 0)}
-      onResize={(e) => setSidebarWidth(e.clientX - panelLeft)}
-      aria-label="Resize sidebar"
+      aria-label="Resize right panel"
+      onResizeStart={(e) => {
+        resizingRightPanel = true
+        rightPanelAnchor = (rightPanelEl?.getBoundingClientRect().width ?? rightPanelWidth) + e.clientX
+      }}
+      onResize={(e) => {
+        setRightPanelWidth(rightPanelAnchor - e.clientX)
+      }}
+      onResizeEnd={() => {
+        resizingRightPanel = false
+      }}
     />
   {/if}
 
-  <div
-    class="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
-    role="region"
-    aria-label="Workbench surface"
-    {@attach foreignTabDropObserver}
-  >
-    {#if activeTab}
-      <SurfaceHost {activeTab} />
-    {:else}
-      <WorkbenchHome />
-    {/if}
-    {#if tabDropActive}
-      <div
-        class="pointer-events-none absolute inset-0 z-20 border-2 border-accent bg-accent/10"
-        role="presentation"
-      ></div>
-    {/if}
-  </div>
+  <!-- Unified Right Rail -->
+  {#if surfaceFolderPath}
+    <UnifiedRightRail folderPath={surfaceFolderPath} {chatEntry} memoryBank={memoryBank()} />
+  {/if}
+
+  <!-- Active Right Panel (smoothly glides open/closed to the right of the rail) -->
+  {#if showRightRail}
+    <div
+      class={cn(
+        'flex shrink-0 overflow-hidden bg-ground',
+        !resizingRightPanel && 'transition-[width] duration-200 ease-drawer motion-reduce:transition-none',
+        hasRightPanel ? 'border-l border-edge' : 'pointer-events-none'
+      )}
+      style:width="{hasRightPanel ? rightPanelWidth : 0}px"
+      inert={!hasRightPanel}
+      bind:this={rightPanelEl}
+    >
+      {#if hasRightPanel}
+        <div class="flex h-full shrink-0 flex-col overflow-hidden" style:width="{rightPanelWidth}px">
+          {#if activeProjectPanelFolder}
+            {#key activeProjectPanelFolder}
+              {#if rightPanelView === 'git'}
+                <GitSidebar folderPath={activeProjectPanelFolder} />
+              {:else if rightPanelView === 'notes'}
+                <NotesSidebar folderPath={activeProjectPanelFolder} />
+              {:else if rightPanelView === 'files'}
+                <FilesSidebar folderPath={activeProjectPanelFolder} />
+              {/if}
+            {/key}
+          {:else if activeChatPanelView && chatEntry}
+            {#key chatEntry}
+              <ChatPanel view={activeChatPanelView} entry={chatEntry} now={chatNow()} memoryBank={memoryBank()} />
+            {/key}
+          {/if}
+        </div>
+      {/if}
+    </div>
+  {/if}
 </div>

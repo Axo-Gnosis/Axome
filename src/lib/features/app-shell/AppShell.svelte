@@ -2,19 +2,18 @@
   import { onMount } from 'svelte'
   import { platform } from '$lib/platform'
   import * as terminals from '$lib/features/terminal/registry'
-  import * as chats from '$lib/features/chat/registry'
+  import { releaseAllEntries } from '$lib/features/chat/registry'
   import { backend } from '$lib/api/backend'
   import { refreshChatModels, reloadChatModels } from '$lib/features/chat/models.svelte'
   import { refreshNotesForFolder } from '$lib/features/notes/state.svelte'
   import { refreshNixForFolder } from '$lib/features/settings/state/nix.svelte'
-  import { refreshHarnessListings } from '$lib/features/sessions/harnesses/state.svelte'
   import { refreshLoadedSessionIndexes } from '$lib/features/sessions/state.svelte'
   import { refreshShellListings } from '$lib/features/shells/state.svelte'
   import CommandCenter from '$lib/features/command-palette/CommandCenter.svelte'
   import ConfirmHost from '$lib/features/confirm/ConfirmHost.svelte'
   import GitDialogHost from '$lib/features/git/dialogs/GitDialogHost.svelte'
   import { confirmAsync } from '$lib/features/confirm/service.svelte'
-  import NotificationsSurface from '$lib/features/notifications/NotificationsSurface.svelte'
+  import NotificationToasts from '$lib/features/notifications/NotificationToasts.svelte'
   import Browser from '$lib/features/browser/Browser.svelte'
   import { getErrorMessage } from '$lib/utils/client-error'
   import SettingsDialog from '$lib/features/settings/dialog/SettingsDialog.svelte'
@@ -26,67 +25,50 @@
     getUiFontFamily
   } from '$lib/features/settings/state/typography.svelte'
   import { applyTerminalFont } from '$lib/features/terminal/xterm'
-  import TitleBar from '$lib/features/app-shell/titlebar/TitleBar.svelte'
   import * as Tooltip from '$lib/components/ui/tooltip'
-  import { initWindowControls } from '$lib/features/app-shell/window-controls/state.svelte'
-  import { isSettingsOpen, openExtensionSettings, setSettingsOpen } from '$lib/features/settings/dialog/state.svelte'
+  import { initWindowDecorations } from './windowDecorations.svelte'
+  import { openExtensionSettings } from '$lib/features/settings/dialog/actions'
+  import { closeSettings, getSettingsLoadFolder, isSettingsOpen } from '$lib/features/settings/dialog/state.svelte'
   import { isAnyModalOpen } from '$lib/utils/modalRegistry.svelte'
   import { splitRemotePath } from '$lib/utils/paths'
   import { setupGlobalShortcuts } from '$lib/features/command-palette/shortcuts/keybindings.svelte'
-  import { confirmDiscardDirtyText } from '$lib/features/workbench/surfaces/text/service.svelte'
-  import {
-    closedWindowAvailabilityChanged,
-    flushWorkbench,
-    getActiveFolderPath,
-    getActiveTerminalTabId,
-    requestFocusTab
-  } from '$lib/features/workbench/state.svelte'
+  import { confirmDiscardDirtyText } from '$lib/features/workbench/actions.svelte'
+  import { flushWorkbench, stopWorkbenchPersistence } from '$lib/features/workbench/persistence'
+  import { getActiveFolderPath } from '$lib/features/workbench/focus.svelte'
+  import { getSelectedItem } from '$lib/features/workbench/openItems.svelte'
+  import { openTextFile } from '$lib/features/workbench/surfaces/text/service.svelte'
+  import { bindLspTextOpener } from '$lib/features/editor/lsp/registry'
   import { notify } from '$lib/features/notifications/state.svelte'
   import {
     ensureSettingsDiagnosticsListener,
     refreshSettingsDiagnostics
   } from '$lib/features/settings/state/diagnostics.svelte'
-  import { initTransferService } from '$lib/features/workbench/transferService.svelte'
   import type { Snippet } from 'svelte'
   import { initDeepLinks } from '$lib/features/remotes/deepLink.svelte'
   import { startMemoryCaptures } from '$lib/features/memory/captures.svelte'
 
   let { children }: { children: Snippet } = $props()
 
-  // Keep xterm's textarea focus aligned with the active terminal.
-  //
-  // Two classes of problem this solves:
-  //   1. Tab switches. When the user moves between terminals, a
-  //      different TerminalSurface becomes visible but the previously
-  //      clicked terminal keeps real DOM focus. Visible-but-unfocused
-  //      xterm means Shift+Tab falls through to the browser's focus-
-  //      navigation instead of reaching the PTY — feels like "terminal
-  //      keys stopped working on this tab."
-  //   2. Transient modals (palette, settings). bits-ui restores focus
-  //      to the activeElement captured at open time. If the command
-  //      that ran mutated the DOM (new tab, close tab, re-attach),
-  //      that reference is stale and focus falls to <body>.
-  //
-  // One effect tracks both signals. We refocus the current active
-  // terminal's xterm on any change, unless a transient modal is
-  // currently open — in which case the modal owns keyboard focus and
-  // the effect will fire again when it closes. rAF waits one frame so
-  // bits-ui's own restoration attempt completes first and we override
-  // it last.
-  const activeTerminalTabId = $derived(getActiveTerminalTabId())
+  // Keep xterm's textarea focus aligned with the active terminal view.
+  const activeTerminalKey = $derived.by(() => {
+    const item = getSelectedItem()
+    return item?.kind === 'terminal' ? item.key : null
+  })
   const anyModalOpen = $derived(isAnyModalOpen())
 
   $effect(() => {
-    const id = activeTerminalTabId
-    const open = anyModalOpen
-    if (open || !id || !document.hasFocus()) return
-    requestAnimationFrame(() => {
-      if (document.hasFocus()) terminals.focus(id)
+    const key = activeTerminalKey
+    if (anyModalOpen || !key || !document.hasFocus()) return
+    const frame = requestAnimationFrame(() => {
+      const item = getSelectedItem()
+      if (item?.kind === 'terminal' && item.key === key && document.hasFocus()) {
+        terminals.focus(item.folderPath, item.runId)
+      }
     })
+    return () => cancelAnimationFrame(frame)
   })
 
-  // Typography settings override the bundled @theme font tokens, so every
-  // `font-sans` / `font-mono` utility follows them without a reload.
+  // Typography settings override the bundled @theme font tokens.
   $effect(() => {
     const root = document.documentElement.style
     root.setProperty('--font-sans', getUiFontFamily())
@@ -95,13 +77,12 @@
 
   $effect(() => void applyTerminalFont(getTerminalFontFamily(), getTerminalFontSize()))
 
-  // Settings diagnostics are app-global: the rail's app menu shows them
-  // with or without a folder open. Re-read whenever the active folder changes.
+  // Settings diagnostics are app-global; re-read whenever the active folder changes.
   $effect(() => {
-    ensureSettingsDiagnosticsListener()
+    ensureSettingsDiagnosticsListener(getActiveFolderPath)
     const requestedFolderPath = getActiveFolderPath()
     let disposed = false
-    void refreshSettingsDiagnostics(requestedFolderPath ?? undefined).catch((error) => {
+    void refreshSettingsDiagnostics(getActiveFolderPath).catch((error) => {
       if (!disposed && requestedFolderPath === getActiveFolderPath()) {
         notify.error('Failed to load settings diagnostics', getErrorMessage(error))
       }
@@ -114,13 +95,16 @@
   onMount(() => {
     const native = platform.native
     const cleanupDeepLinks = native ? initDeepLinks() : undefined
-    const cleanupWindowControls = initWindowControls()
-    let cleanupTransfer: (() => void) | undefined
+    const cleanupWindowDecorations = initWindowDecorations()
+    const unbindLspTextOpener = bindLspTextOpener((folderPath, filePath, reveal) =>
+      openTextFile(folderPath, filePath, { temporary: true, reveal })
+    )
+    const reloadSettings = () => loadSettings(getSettingsLoadFolder(getActiveFolderPath()))
     let disposed = false
+
     const listeners = [
       backend.settings.onChanged((event) => {
-        if (event.layer === 'global') void loadSettings()
-        refreshHarnessListings(event)
+        if (event.layer === 'global') void reloadSettings()
         refreshChatModels(event)
         refreshShellListings(event)
         refreshLoadedSessionIndexes((folderPath) => event.layer === 'global' || folderPath === event.folder_path)
@@ -153,50 +137,46 @@
       backend.nix.onChanged(({ folderPath }) => {
         refreshNixForFolder(folderPath)
         refreshLoadedSessionIndexes((loaded) => loaded === folderPath)
-      }),
-      ...(native
-        ? [
-            native.window.onFocusTab((payload) => requestFocusTab(payload.tabId, payload.reveal)),
-            native.window.onClosedWindowAvailability(closedWindowAvailabilityChanged)
-          ]
-        : [])
-    ]
-    if (native) {
-      void initTransferService().then((cleanup) => {
-        if (disposed) cleanup()
-        else cleanupTransfer = cleanup
       })
-    }
-    void loadSettings()
+    ]
 
+    void reloadSettings()
+
+    let closePending = false
     const unlisten = native?.window.onCloseRequested(async (event) => {
-      // Guard before any teardown — once we've started flushing the
-      // user has effectively committed to closing.
-      if (!(await confirmDiscardDirtyText('Quit'))) {
+      if (closePending) {
         event.preventDefault()
         return
       }
+      closePending = true
 
-      // Persist pending workbench mutations before tearing down — the
-      // backend knows nothing about the frontend's debounce queue. A
-      // failed write would silently lose the layout, so let the user
-      // choose between quitting anyway and keeping the app open.
       try {
-        await flushWorkbench()
-      } catch (error) {
-        const proceed = await confirmAsync({
-          title: 'Could not save workbench layout',
-          message: `${getErrorMessage(error)}\n\nQuit anyway? Open tabs will not be restored.`,
-          confirmLabel: 'Quit',
-          cancelLabel: 'Keep working'
-        })
-        if (!proceed) {
+        if (!(await confirmDiscardDirtyText('Quit'))) {
           event.preventDefault()
           return
         }
+
+        try {
+          flushWorkbench()
+        } catch (error) {
+          const proceed = await confirmAsync({
+            title: 'Could not save workbench layout',
+            message: `${getErrorMessage(error)}\n\nSome layout changes may not be restored.`,
+            confirmLabel: 'Quit Anyway',
+            cancelLabel: 'Keep Working'
+          })
+          if (!proceed) {
+            event.preventDefault()
+            return
+          }
+        }
+
+        stopWorkbenchPersistence()
+        terminals.releaseAll()
+        releaseAllEntries()
+      } finally {
+        closePending = false
       }
-      terminals.releaseAll()
-      chats.releaseAll()
     })
 
     const cleanupShortcuts = setupGlobalShortcuts()
@@ -204,8 +184,8 @@
     return () => {
       disposed = true
       cleanupDeepLinks?.()
-      cleanupTransfer?.()
-      cleanupWindowControls()
+      cleanupWindowDecorations()
+      unbindLspTextOpener()
       cleanupShortcuts()
       for (const listener of listeners) listener.then((cleanup) => cleanup()).catch(() => {})
       unlisten?.then((cleanup) => cleanup()).catch(() => {})
@@ -215,8 +195,6 @@
 
 <Tooltip.Provider delayDuration={300}>
   <div class="flex h-screen flex-col overflow-clip">
-    <TitleBar />
-
     <main class="flex min-h-0 flex-1 flex-col overflow-clip">
       {@render children()}
     </main>
@@ -224,11 +202,10 @@
 
   <!-- Dialogs and overlays live under the same Tooltip.Provider as the
        main app so IconButtons inside them (e.g. Settings close) find a
-       provider without needing a per-surface one. Nested providers
-       confuse bits-ui's cross-tooltip coordination. -->
+       provider without needing a per-surface one. -->
   <CommandCenter />
-  <SettingsDialog open={isSettingsOpen()} onClose={() => setSettingsOpen(false)} />
-  <NotificationsSurface />
+  <SettingsDialog open={isSettingsOpen()} onClose={closeSettings} />
+  <NotificationToasts />
   <Browser />
   <GitDialogHost />
   <ConfirmHost />

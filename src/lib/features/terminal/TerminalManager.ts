@@ -1,19 +1,14 @@
 import { backend } from '$lib/api/backend'
-import type { StreamHandle } from '$lib/api/transport'
+import type { PtySinks, PtyStreamHandle, PtyViewParams } from '$lib/api/transport'
 import { resolveTerminalKey } from './terminalKeymap'
-import type { TerminalBehavior } from './behaviors'
+import type { TerminalBehavior, TerminalViewBindings } from './behaviors'
 import { TerminalTitleParser } from './terminalTitle'
-import { RenderBarrier } from './renderBarrier'
-import { focusTerminal, followTerminalFont, loadTerminalFont, terminalOptions, writeAndWait } from './xterm'
+import { followTerminalFont, loadTerminalFont, terminalOptions } from './xterm'
 import { joinLigatures } from './ligatures'
-import type { TabId } from '$lib/features/workbench/model'
-import { getActiveFolderPath, getTabs } from '$lib/features/workbench/state.svelte'
-import type { PtyEvent, TerminalTransferState } from '$lib/types/backend'
-import { platform, requireNative } from '$lib/platform'
+import type { PtyEvent } from '$lib/types/backend'
+import { platform } from '$lib/platform'
 import { FitAddon } from '@xterm/addon-fit'
 import { ImageAddon } from '@xterm/addon-image'
-import { SerializeAddon } from '@xterm/addon-serialize'
-import { openLink } from '$lib/features/workbench/links/openLink'
 import { TerminalLinkProvider } from './TerminalLinkProvider'
 import { WebglAddon } from '@xterm/addon-webgl'
 import { Terminal, type IDisposable } from '@xterm/xterm'
@@ -22,73 +17,56 @@ import { splitRemotePath } from '$lib/utils/paths'
 const textEncoder = new TextEncoder()
 
 type ErrorListener = (message: string | null) => void
-type DeferredOutput = { bytes: Uint8Array; sequence: number }
+type OpenPty = (params: PtyViewParams, sinks: PtySinks) => PtyStreamHandle
+type SurfaceMount = { container: HTMLElement }
 
 export class TerminalManager {
-  readonly tabId: TabId
-  // PTY identity mirrors the persisted tab while the run may still be live.
-  private runId: string | null = null
-  // Exit clears the restart id, but the runtime stream identity remains for
-  // trailing replay and explicit cleanup until its stream is released.
-  private streamRunId: string | null = null
-  private startingRunId: string | null = null
-
   private terminal: Terminal | null = null
   private fitAddon: FitAddon | null = null
   private imageAddon: ImageAddon | null = null
-  private serializeAddon: SerializeAddon | null = null
   private linkProviderDisposable: IDisposable | null = null
   private webglAddon: WebglAddon | null = null
   private fontDisposable: IDisposable | null = null
   private webglContextLossDisposable: IDisposable | null = null
   private hostEl: HTMLDivElement | null = null
-  private container: HTMLElement | null = null
+  private mount: SurfaceMount | null = null
   private resizeObserver: ResizeObserver | null = null
   private inputDisposable: IDisposable | null = null
   private oscDisposable: IDisposable | null = null
-  private stream: StreamHandle<unknown> | null = null
-  private ptyActive = false
-  private inputEnabled = true
+  private stream: PtyStreamHandle | null = null
+  // A restart may reuse the run ID; callbacks belong to one stream, not just that ID.
+  private streamGeneration = 0
+  private openedRun = false
+  private runState: 'idle' | 'starting' | 'running' = 'idle'
+  // A manager can represent an existing host run before it has opened a stream.
+  private stopNeeded = true
   private disposed = false
   private lastError: string | null = null
-  private readonly barrier = new RenderBarrier()
-  private transferBarrierActive = false
-  // Single-flight PTY spawn: concurrent callers (mount debounce, Restart)
-  // await the same promise instead of spawning twice.
+  // Keep explicit starts single-flight, even if the surface changes during setup.
   private startPromise: Promise<void> | null = null
-  private clearBeforeStart = false
   private stopPromise: Promise<void> | null = null
-  // Terminal creation yields while the font loads. Every entry path
-  // shares this promise so concurrent attach/load/start calls cannot
-  // create competing xterm instances or WebGL contexts.
-  private terminalPromise: Promise<void> | null = null
   private textDecoder = new TextDecoder()
   private readonly titleParser = new TerminalTitleParser()
   private readonly errorListeners = new Set<ErrorListener>()
   private reconnecting = false
   private readonly reconnectListeners = new Set<(reconnecting: boolean) => void>()
-  private remoteStatusReady: Promise<void> | null = null
   private stopRemoteStatus: (() => void) | null = null
 
-  // Hidden sessions defer xterm parsing until attach/export. Bounded to
-  // DEFERRED_BYTES_CAP, dropping oldest; dropped bytes fall outside xterm
-  // scrollback in practice.
+  // Hidden sessions defer xterm parsing until attached again.
   private static readonly DEFERRED_BYTES_CAP = 4 * 1024 * 1024
-  private deferredOutput: DeferredOutput[] = []
+  private deferredOutput: Uint8Array[] = []
   private deferredByteCount = 0
 
   constructor(
-    tabId: TabId,
-    readonly behavior: TerminalBehavior
+    readonly id: string,
+    readonly folderPath: string,
+    readonly behavior: TerminalBehavior,
+    private readonly view: TerminalViewBindings
   ) {
-    this.tabId = tabId
-    const tab = getTabs().find((tab) => tab.id === tabId)
-    this.runId = tab && 'runId' in tab ? tab.runId : null
-    const folderPath = tab?.folderPath
-    if (folderPath && splitRemotePath(folderPath) && platform.native) {
-      this.remoteStatusReady = platform.native.remotes
+    if (splitRemotePath(folderPath) && platform.native) {
+      void platform.native.remotes
         .onRunStatus((event) => {
-          if (this.disposed || event.runId !== this.runId || event.runId !== this.streamRunId) return
+          if (this.disposed || this.runState === 'idle' || event.runId !== this.id) return
           this.setReconnecting(event.state === 'reconnecting')
         })
         .then((stop) => {
@@ -99,23 +77,12 @@ export class TerminalManager {
     }
   }
 
-  isPtyActive(): boolean {
-    return this.ptyActive
+  private isPtyActive(): boolean {
+    return this.runState === 'running'
   }
 
   getLastError(): string | null {
     return this.lastError
-  }
-
-  private getFolderPath(): string | null {
-    return getTabs().find((t) => t.id === this.tabId)?.folderPath ?? getActiveFolderPath() ?? null
-  }
-
-  setInputEnabled(enabled: boolean): void {
-    this.inputEnabled = enabled
-    if (!enabled) {
-      this.terminal?.blur()
-    }
   }
 
   /**
@@ -124,8 +91,8 @@ export class TerminalManager {
    * triggering browser focus-navigation from a stale body focus.
    */
   focus(): void {
-    if (!this.inputEnabled) return
-    focusTerminal(this.terminal, this.tabId)
+    const container = this.mount?.container
+    if (container && this.hostEl?.parentElement === container && this.view.canFocus()) this.terminal?.focus()
   }
 
   registerErrorListener(listener: ErrorListener): () => void {
@@ -149,25 +116,28 @@ export class TerminalManager {
     for (const listener of this.reconnectListeners) listener(reconnecting)
   }
 
-  async attach(container: HTMLElement): Promise<void> {
-    if (this.disposed) {
-      throw new Error(`Terminal session ${this.tabId} has been disposed`)
+  attach(container: HTMLElement) {
+    this.detach()
+    const mount = { container }
+    this.mount = mount
+    return {
+      ready: this.mountTerminal(mount),
+      attachRun: () => this.attachRun(mount),
+      dispose: () => {
+        if (this.mount === mount) this.detach()
+      }
     }
+  }
 
-    await this.ensureTerminal()
-
-    if (this.container && this.container !== container) {
-      this.detach()
-    }
-
-    if (!this.hostEl || !this.terminal) {
-      return
-    }
-
-    this.container = container
-    if (this.hostEl.parentElement !== container) {
-      container.replaceChildren(this.hostEl)
-    }
+  private async mountTerminal(mount: SurfaceMount): Promise<boolean> {
+    if (this.disposed) throw new Error(`Terminal session ${this.id} has been disposed`)
+    if (!this.terminal) await loadTerminalFont()
+    // Only the newest attachment may install xterm, even if both mounts used the same element.
+    if (this.mount !== mount) return false
+    if (!this.terminal) this.initializeTerminal()
+    const { container } = mount
+    if (!this.hostEl) return false
+    container.append(this.hostEl)
     // WebGL must be initialized against connected, measured DOM. Immediate runs
     // may finish before another resize or output write can repaint the canvas.
     this.fitTerminal()
@@ -189,18 +159,18 @@ export class TerminalManager {
     this.flushDeferredBytes()
 
     requestAnimationFrame(() => {
-      if (this.container !== container || !this.terminal) return
+      if (this.mount !== mount || !this.terminal) return
       this.fitTerminal()
       this.terminal.refresh(0, this.terminal.rows - 1)
     })
+    return true
   }
 
-  detach(): void {
-    if (!this.terminal) {
-      this.container = null
-      return
-    }
-
+  private detach(): void {
+    if (!this.mount) return
+    const { container } = this.mount
+    this.mount = null
+    this.releaseStream()
     this.resizeObserver?.disconnect()
     this.resizeObserver = null
     this.webglContextLossDisposable?.dispose()
@@ -208,220 +178,145 @@ export class TerminalManager {
     this.webglAddon?.dispose()
     this.webglAddon = null
 
-    if (this.hostEl?.parentElement) {
-      this.hostEl.parentElement.removeChild(this.hostEl)
-    }
-
-    this.container = null
+    if (this.hostEl?.parentElement === container) container.removeChild(this.hostEl)
   }
 
-  async start(clearBeforeStart = false): Promise<void> {
-    if (this.disposed || this.ptyActive) return
+  private async attachRun(mount: SurfaceMount): Promise<void> {
+    // A successful local stop removes the run and its archive; there is nothing to replay.
+    const canAttach = () =>
+      this.mount === mount && !this.disposed && !this.stream && !this.stopPromise && this.stopNeeded
+    if (!canAttach()) return
+    if (this.startPromise) {
+      await this.startPromise
+      if (!canAttach()) return
+    }
+    await this.openStream(
+      (params, sinks) => backend.pty.attach({ ...params, terminal: this.behavior.identity }, sinks),
+      {
+        replay: true
+      }
+    )
+  }
+
+  /** Launch authority comes from the current action, never from a retained manager or a view. */
+  async launch(open: OpenPty, { clear = false } = {}): Promise<void> {
+    if (this.disposed) return
     if (this.startPromise) return this.startPromise
-    this.clearBeforeStart = clearBeforeStart
     const promise = (async () => {
-      if (this.streamRunId) await this.stopPty(false)
-      await this.behavior.start(this)
+      if ((this.openedRun && this.stopNeeded) || this.stopPromise) await this.stopPty(false)
+      if (this.disposed) return
+      try {
+        await this.openStream(open, { clear })
+      } catch (error) {
+        if (!this.disposed && !this.stopPromise) {
+          if (this.behavior.renderErrors && this.lastError === null) {
+            this.renderOutput(textEncoder.encode(`\r\n\x1b[31m${String(error)}\x1b[0m\r\n`))
+          }
+          this.lastError = String(error)
+          this.emitError(this.lastError)
+          this.behavior.onEvent({ type: 'error', run_id: this.id, message: this.lastError })
+        }
+        throw error
+      }
     })()
     this.startPromise = promise
     try {
       await promise
-    } catch (error) {
-      if (!this.disposed && !this.stopPromise) {
-        this.ptyActive = false
-        this.runId = null
-        if (this.behavior.renderErrors && this.lastError === null) {
-          this.writeTerminal(`\r\n\x1b[31m${String(error)}\x1b[0m\r\n`)
-        }
-        this.lastError = String(error)
-        this.emitError(this.lastError)
-        this.behavior.onEvent({ type: 'error', run_id: this.startingRunId ?? '', message: this.lastError })
-      }
-      throw error
     } finally {
       if (this.startPromise === promise) this.startPromise = null
     }
   }
 
-  async openRun<T>(
-    runId: string,
-    open: (
-      cols: number,
-      rows: number,
-      sinks: {
-        onOutput(data: Uint8Array): void
-        onEvent(event: PtyEvent): void
-      }
-    ) => StreamHandle<T>,
-    clearBeforeStart = false
-  ): Promise<T> {
+  private async openStream(open: OpenPty, options: { replay?: boolean; clear?: boolean }): Promise<void> {
+    this.releaseStream()
+    if (options.clear) this.terminal?.clear()
     this.textDecoder = new TextDecoder()
     this.titleParser.reset()
-    await this.ensureTerminal()
-    await this.remoteStatusReady
-    this.releaseStream()
-    const terminal = this.terminal
-    if (!terminal || this.disposed) throw new Error('Terminal is unavailable')
-    if (clearBeforeStart || this.clearBeforeStart) terminal.clear()
     this.lastError = null
-    this.startingRunId = runId
-    this.runId = runId
-    this.barrier.reset()
-    this.streamRunId = runId
-    const stream = open(terminal.cols, terminal.rows, {
-      onOutput: (data) => this.handleOutput(runId, data),
-      onEvent: (event) => this.handlePtyEvent(runId, event)
-    })
-    this.stream = stream
-    if (this.disposed) stream.dispose()
-    this.fitAndSyncSize()
+    this.emitError(null)
+    this.stopNeeded = true
+    this.runState = 'starting'
+    const generation = this.streamGeneration
+    const isCurrent = () => !this.disposed && generation === this.streamGeneration
+    const cols = this.terminal?.cols ?? 80
+    const rows = this.terminal?.rows ?? 24
+    let replaceTranscript = options.replay
+    const prepareReplay = () => {
+      if (!replaceTranscript) return
+      replaceTranscript = false
+      // New registrations replay from zero. Queue a reset ahead of the replay bytes.
+      this.terminal?.write('\x1bc')
+      this.deferredOutput = []
+      this.deferredByteCount = 0
+    }
     try {
-      const info = await stream.ready
-      if (this.disposed && this.stream === stream) this.releaseStream()
-      this.ptyActive = !this.disposed && this.runId === runId
-      return info
+      // Use a new view ID per registration: an invoke still in flight after detach must not replace its successor.
+      const stream = open(
+        { folderPath: this.folderPath, runId: this.id, viewId: crypto.randomUUID(), cols, rows },
+        {
+          onOutput: (data) => {
+            if (!isCurrent()) return
+            prepareReplay()
+            this.handleOutput(data)
+          },
+          onEvent: (event) => {
+            if (!isCurrent() || event.run_id !== this.id) return
+            if (event.type !== 'error') prepareReplay()
+            if (event.type !== 'synced') this.handlePtyEvent(event)
+          }
+        }
+      )
+      if (isCurrent()) this.stream = stream
+      else stream.dispose()
+      await stream.ready
+      if (!options.replay) this.openedRun = true
+      if (!isCurrent()) return
+      this.openedRun = true
+      if (this.runState === 'starting') this.runState = 'running'
+      if (!this.mount) this.releaseStream()
+      else if (this.terminal && (this.terminal.cols !== cols || this.terminal.rows !== rows)) this.fitAndSyncSize()
     } catch (error) {
-      this.ptyActive = false
-      this.releaseStream()
+      if (isCurrent()) {
+        this.releaseStream()
+      } else if (options.replay) {
+        return
+      } else if (error instanceof DOMException && error.name === 'AbortError') {
+        // The web view was cancelled after its start RPC succeeded.
+        this.openedRun = true
+        return
+      }
       throw error
     }
   }
 
-  private handleOutput(runId: string, bytes: Uint8Array): void {
-    if (this.disposed || this.streamRunId !== runId) return
-
-    const sequence = this.barrier.next()
+  private handleOutput(bytes: Uint8Array): void {
     const text = this.textDecoder.decode(bytes, { stream: true })
     const title = this.titleParser.push(text)
     if (title !== null) {
       this.behavior.onTitle?.(title)
     }
-
-    this.renderOutput(bytes, sequence)
+    this.renderOutput(bytes)
   }
 
-  private handlePtyEvent(runId: string, event: PtyEvent): void {
-    if (this.disposed || this.streamRunId !== runId) return
-    if (event.type === 'synced') {
-      if (event.run_id === runId && event.sequence !== undefined) {
-        this.barrier.seed(event.sequence)
-      }
-      return
-    }
-
-    const sequence = this.barrier.next()
-    if (event.run_id !== runId) {
-      this.barrier.markRendered(sequence)
-      return
-    }
+  private handlePtyEvent(event: PtyEvent): void {
     if (event.type === 'started') {
-      this.ptyActive = true
+      this.openedRun = true
       this.setReconnecting(false)
       this.lastError = null
       this.emitError(null)
       this.behavior.onEvent(event)
-      this.barrier.markRendered(sequence)
     } else if (event.type === 'exit') {
-      this.ptyActive = false
+      this.runState = 'idle'
       this.setReconnecting(false)
-      this.runId = null
       this.behavior.onEvent(event)
-      this.renderOutput(textEncoder.encode('\r\n\x1b[33m[Process exited]\x1b[0m\r\n'), sequence)
+      this.renderOutput(textEncoder.encode('\r\n\x1b[33m[Process exited]\x1b[0m\r\n'))
     } else if (event.type === 'error') {
       this.lastError = event.message ?? 'Unknown PTY error'
       this.emitError(this.lastError)
       if (this.behavior.renderErrors) {
-        this.renderOutput(textEncoder.encode(`\r\n\x1b[31m${this.lastError}\x1b[0m\r\n`), sequence)
-      } else {
-        this.barrier.markRendered(sequence)
+        this.renderOutput(textEncoder.encode(`\r\n\x1b[31m${this.lastError}\x1b[0m\r\n`))
       }
       this.behavior.onEvent(event)
-    } else {
-      this.barrier.markRendered(sequence)
-      this.behavior.onEvent(event)
-    }
-  }
-
-  async exportTransferState(): Promise<TerminalTransferState> {
-    const transfers = requireNative().transfers
-    const folderPath = this.getFolderPath()
-    // Without an attached stream nothing advances the render barrier; the target
-    // window reattaches from the tab's persisted runId on its own start.
-    const runId =
-      this.streamRunId === null
-        ? null
-        : (this.runId ?? (folderPath && !splitRemotePath(folderPath) ? this.streamRunId : null))
-
-    await this.ensureTerminal()
-    const terminal = this.terminal
-    const serializeAddon = this.serializeAddon
-    if (!terminal || !serializeAddon) throw new Error(`Terminal session ${this.tabId} is unavailable`)
-    let lastSequence = 0
-    this.transferBarrierActive = runId !== null
-    try {
-      this.flushDeferredBytes()
-      if (runId) {
-        lastSequence = await transfers.pause(runId)
-        await this.barrier.waitFor(lastSequence)
-      }
-      await this.writeAndWait('')
-      const tab = getTabs().find((tab) => tab.id === this.tabId)
-      return {
-        runId,
-        serializedBuffer: serializeAddon.serialize(),
-        cols: terminal.cols,
-        rows: terminal.rows,
-        viewportPosition: terminal.buffer.active.viewportY,
-        lastSequence,
-        status: tab && 'status' in tab ? tab.status : undefined
-      }
-    } finally {
-      this.transferBarrierActive = false
-    }
-  }
-
-  async importTransferState(state: TerminalTransferState, transferId: string): Promise<void> {
-    if (this.disposed) throw new Error(`Terminal session ${this.tabId} has been disposed`)
-    const transfers = requireNative().transfers
-
-    this.releaseStream()
-    this.runId = state.status === 'exited' ? null : state.runId
-    this.barrier.reset()
-    await this.ensureTerminal()
-    await this.remoteStatusReady
-
-    const terminal = this.terminal
-    if (!terminal) throw new Error(`Terminal session ${this.tabId} is unavailable`)
-    terminal.reset()
-    terminal.resize(state.cols, state.rows)
-    await this.writeAndWait(state.serializedBuffer)
-    terminal.scrollToLine(state.viewportPosition)
-    const runId = state.runId
-    if (runId == null) {
-      this.ptyActive = false
-      return
-    }
-    this.streamRunId = runId
-
-    const stream = transfers.attach(runId, transferId, {
-      onOutput: (data) => this.handleOutput(runId, data),
-      onEvent: (event) => this.handlePtyEvent(runId, event)
-    })
-    this.stream = stream
-    if (this.disposed) stream.dispose()
-    this.transferBarrierActive = true
-    try {
-      const seq = await stream.ready
-      if (!this.disposed && this.stream === stream) {
-        this.barrier.seed(seq)
-        this.ptyActive = this.runId === runId
-      }
-    } catch (error) {
-      if (this.stream === stream) this.releaseStream()
-      this.ptyActive = false
-      throw error
-    } finally {
-      this.transferBarrierActive = false
     }
   }
 
@@ -432,28 +327,17 @@ export class TerminalManager {
     this.disposeSurface()
   }
 
-  markPtyLost(): void {
-    this.ptyActive = false
-    this.runId = null
-    this.releaseStream()
-    this.writeTerminal('\r\n\x1b[31m[Connection to process lost]\x1b[0m\r\n')
-    this.behavior.onPtyLost()
-  }
-
   stopPty(waitForStart = true): Promise<void> {
     if (this.stopPromise) return this.stopPromise
     const pendingStart = waitForStart ? this.startPromise : null
-    const startedRunId = this.streamRunId ?? this.runId ?? this.startingRunId
     const stop = (async () => {
       await pendingStart?.catch(() => {})
-      const runId = this.streamRunId ?? this.runId ?? this.startingRunId ?? startedRunId
-      if (!runId) return
-      await this.behavior.stop(runId)
-      this.ptyActive = false
-      this.runId = null
-      this.startingRunId = null
+      if (!this.stopNeeded) return
+      await this.behavior.stop(this.id)
+      this.stopNeeded = false
+      this.openedRun = false
       this.releaseStream()
-      if (!this.disposed) this.behavior.onEvent({ type: 'exit', run_id: runId })
+      if (!this.disposed) this.behavior.onEvent({ type: 'exit', run_id: this.id })
     })()
     this.stopPromise = stop.finally(() => {
       this.stopPromise = null
@@ -464,7 +348,7 @@ export class TerminalManager {
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
-    if (this.startPromise || this.streamRunId || this.runId) void this.stopPty().catch(() => {})
+    if (this.stopNeeded || this.startPromise) void this.stopPty().catch(() => {})
     this.releaseStream()
     this.disposeSurface()
   }
@@ -489,65 +373,41 @@ export class TerminalManager {
     this.terminal = null
     this.fitAddon = null
     this.imageAddon = null
-    this.serializeAddon = null
     this.webglAddon = null
     this.hostEl = null
     this.errorListeners.clear()
     this.deferredOutput = []
     this.deferredByteCount = 0
-    this.barrier.reset()
   }
 
   sendText(text: string): void {
     this.writeToPty(text)
   }
 
-  private renderOutput(bytes: Uint8Array, sequence: number): void {
-    if (this.container || this.transferBarrierActive) {
-      this.writeTerminal(bytes, sequence)
-    } else {
-      this.deferDetachedBytes(bytes, sequence)
+  private renderOutput(bytes: Uint8Array): void {
+    if (this.mount && this.terminal) {
+      this.terminal.write(bytes)
+      return
     }
-  }
-
-  private deferDetachedBytes(bytes: Uint8Array, sequence: number): void {
-    this.deferredOutput.push({ bytes, sequence })
+    this.deferredOutput.push(bytes)
     this.deferredByteCount += bytes.byteLength
-    // Keep the newest chunk even when it alone exceeds the cap; dropped
-    // sequences count as rendered so the pause barrier stays consistent.
+    // Drop oldest chunks to stay within the cap, but always keep the newest.
     while (this.deferredByteCount > TerminalManager.DEFERRED_BYTES_CAP && this.deferredOutput.length > 1) {
-      const dropped = this.deferredOutput.shift()!
-      this.deferredByteCount -= dropped.bytes.byteLength
-      this.barrier.markRendered(dropped.sequence)
+      this.deferredByteCount -= this.deferredOutput.shift()!.byteLength
     }
   }
 
   private flushDeferredBytes(): void {
     if (this.deferredOutput.length === 0 || !this.terminal) return
-    const output = this.deferredOutput
     const merged = new Uint8Array(this.deferredByteCount)
     let offset = 0
-    for (const chunk of output) {
-      merged.set(chunk.bytes, offset)
-      offset += chunk.bytes.byteLength
+    for (const chunk of this.deferredOutput) {
+      merged.set(chunk, offset)
+      offset += chunk.byteLength
     }
     this.deferredOutput = []
     this.deferredByteCount = 0
-    this.terminal.write(merged, () => {
-      for (const chunk of output) this.barrier.markRendered(chunk.sequence)
-    })
-  }
-
-  private writeTerminal(data: string | Uint8Array, sequence?: number): void {
-    if (!this.terminal) {
-      if (sequence !== undefined) this.barrier.markRendered(sequence)
-      return
-    }
-    this.terminal.write(data, sequence === undefined ? undefined : () => this.barrier.markRendered(sequence))
-  }
-
-  private writeAndWait(data: string | Uint8Array): Promise<void> {
-    return this.terminal ? writeAndWait(this.terminal, data) : Promise.resolve()
+    this.terminal.write(merged)
   }
 
   private enableWebglRenderer(): void {
@@ -572,26 +432,7 @@ export class TerminalManager {
     }
   }
 
-  private async ensureTerminal(): Promise<void> {
-    if (this.terminal || this.disposed) return
-    if (this.terminalPromise) return this.terminalPromise
-
-    const promise = this.initializeTerminal()
-    this.terminalPromise = promise
-    try {
-      await promise
-    } finally {
-      if (this.terminalPromise === promise) this.terminalPromise = null
-    }
-  }
-
-  private async initializeTerminal(): Promise<void> {
-    await loadTerminalFont()
-
-    // dispose() may run while font loading yields. Never resurrect a
-    // manager after its registry owner has released it.
-    if (this.disposed || this.terminal) return
-
+  private initializeTerminal(): void {
     this.hostEl = document.createElement('div')
     this.hostEl.className = 'terminal-session-host'
     Object.assign(this.hostEl.style, {
@@ -602,8 +443,7 @@ export class TerminalManager {
     const linkHandlers = {
       activate: (event: MouseEvent, text: string) => {
         if (!(event.ctrlKey || event.metaKey)) return
-        const folderPath = this.getFolderPath()
-        void openLink(text, folderPath ? { folderPath } : undefined)
+        this.view.openLink(text)
       },
       hover: (_event: MouseEvent, text: string) => {
         if (this.hostEl) this.hostEl.title = `Ctrl+click to follow: ${text}`
@@ -622,10 +462,8 @@ export class TerminalManager {
     // Kitty stays off: the addon lacks Unicode placeholders (U=1) yet would answer
     // Kitty queries, so placement-aware CLIs would draw placeholder glyphs over text.
     this.imageAddon = new ImageAddon({ kittySupport: false })
-    this.serializeAddon = new SerializeAddon()
     this.terminal.loadAddon(this.fitAddon)
     this.terminal.loadAddon(this.imageAddon)
-    this.terminal.loadAddon(this.serializeAddon)
     this.linkProviderDisposable = this.terminal.registerLinkProvider(
       new TerminalLinkProvider(this.terminal, linkHandlers)
     )
@@ -633,13 +471,8 @@ export class TerminalManager {
     // xterm creates its joiner service in open(); registering earlier throws.
     this.terminal.registerCharacterJoiner(joinLigatures)
 
-    // All key-by-key policy lives in terminalKeymap.ts. This handler
-    // is a dumb dispatcher over the resolved KeyAction so adding a new
-    // paste mode is a one-file change; harness encoding comes from its contribution.
     this.terminal.attachCustomKeyEventHandler((ev) => {
-      const encoding = this.behavior.shiftEncoding()
-      if (encoding === null) return true
-      const action = resolveTerminalKey(ev, encoding)
+      const action = resolveTerminalKey(ev)
       switch (action.kind) {
         case 'pass':
           return true
@@ -747,17 +580,17 @@ export class TerminalManager {
   }
 
   private writeToPty(data: string): void {
-    if (!this.ptyActive || !this.inputEnabled || !this.runId || !this.behavior.canInteract()) return
+    if (!this.isPtyActive() || !this.behavior.canInteract()) return
     const encoded = textEncoder.encode(data)
-    backend.runs.write(this.runId, encoded).catch((error) => {
+    this.stream?.write(encoded).catch((error) => {
       console.error('Terminal write error:', error)
     })
   }
 
   private fitAndSyncSize(): void {
     this.fitTerminal()
-    if (this.ptyActive && this.terminal && this.runId && this.behavior.canInteract()) {
-      void backend.runs.resize(this.runId, this.terminal.cols, this.terminal.rows).catch(() => {})
+    if (this.isPtyActive() && this.terminal && this.behavior.canInteract()) {
+      void this.stream?.resize(this.terminal.cols, this.terminal.rows).catch(() => {})
     }
   }
 
@@ -770,10 +603,11 @@ export class TerminalManager {
   }
 
   private releaseStream(): void {
-    this.setReconnecting(false)
+    this.streamGeneration++
+    this.runState = 'idle'
     this.stream?.dispose()
     this.stream = null
-    this.streamRunId = null
+    this.setReconnecting(false)
   }
 
   private emitError(message: string | null): void {

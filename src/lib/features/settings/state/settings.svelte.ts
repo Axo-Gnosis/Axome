@@ -1,15 +1,11 @@
 import { backend } from '$lib/api/backend'
-import { getSettingsLoadFolder } from '../dialog/state.svelte'
-import { getActiveFolderPath } from '$lib/features/workbench/state.svelte'
 import { invalidateLspServerEntries, restartLspServerDefinition } from '$lib/features/editor/lsp/registry'
-import { loadLspServers } from './lspSettings.svelte'
 import type {
   FormattingSettings,
   LspServerConfig,
   MemorySettings,
   NixSettings,
   PredictSettings,
-  HarnessConfig,
   SettingsPayload,
   ShellConfig,
   TypographySettings,
@@ -70,7 +66,7 @@ export function invalidateSettingsLoad(): void {
   inFlightLoad = null
 }
 
-export async function loadSettings(folderPath: string | null = getSettingsLoadFolder()): Promise<SettingsPayload> {
+export async function loadSettings(folderPath: string | null): Promise<SettingsPayload> {
   // A remote folder's daemon owns its host sections; anything else is this
   // desktop's. Both are read as that host's global layer, the one the setters
   // write.
@@ -163,19 +159,6 @@ export async function saveFormattingSettings(nextSettings: FormattingSettings, h
   )
 }
 
-export async function saveHarnessConfig(nextConfig: HarnessConfig, host: string | null) {
-  return saveHostSection(
-    host,
-    (folder) => backend.settings.setHarnessConfig(nextConfig, folder),
-    (current, saved) => ({
-      ...current,
-      harnesses: current.harnesses.map((entry) =>
-        entry.harness.id === saved.harnessId ? { ...entry, config: saved } : entry
-      )
-    })
-  )
-}
-
 export async function saveShellConfig(config: ShellConfig, host: string | null) {
   return saveHostSection(
     host,
@@ -198,7 +181,6 @@ export async function saveLspServerConfig(nextConfig: LspServerConfig, host: str
   )
   invalidateLspServerEntries()
   await restartLspServerDefinition(saved.serverDefinitionId)
-  await loadLspServers(getActiveFolderPath() ?? undefined)
   return saved
 }
 

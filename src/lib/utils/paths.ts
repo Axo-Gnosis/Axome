@@ -1,21 +1,35 @@
 function normalizeSlashes(path: string): string {
   return path.replaceAll('\\', '/')
 }
-export interface RemotePath {
+
+interface RemotePath {
   server: string
   path: string
 }
 
 /** Split `axome://<server>/<absolute path>`; `null` for a local or malformed path. */
 export function splitRemotePath(value: string): RemotePath | null {
-  const match = /^axome:\/\/([^/]+)(\/.*)?$/.exec(normalizeSlashes(value))
-  return match ? { server: match[1], path: match[2] || '/' } : null
+  if (!value.startsWith('axome://')) return null
+  const separator = value.indexOf('/', 'axome://'.length)
+  return separator > 'axome://'.length
+    ? { server: value.slice('axome://'.length, separator), path: value.slice(separator) }
+    : null
+}
+
+/** The remote server of a path, or `null` for the current host. */
+export function serverOf(path: string | null | undefined): string | null {
+  return path ? (splitRemotePath(path)?.server ?? null) : null
+}
+
+/** Qualify a host-native path without changing its filesystem bytes. */
+export function remotePath(server: string | null | undefined, path: string): string {
+  return server ? `axome://${server}${path.startsWith('/') ? path : `/${path}`}` : path
 }
 
 /** Canonical `axome://<server>/` host URI for a remote path, or `null` for local. */
 export function hostRoot(folderPath: string | null | undefined): string | null {
-  const server = folderPath ? splitRemotePath(folderPath)?.server : null
-  return server ? `axome://${server}/` : null
+  const server = serverOf(folderPath)
+  return server ? remotePath(server, '/') : null
 }
 
 function normalizeLocalAbsolutePath(path: string): string {
@@ -24,7 +38,7 @@ function normalizeLocalAbsolutePath(path: string): string {
   return cleaned.replace(/\/$/, '')
 }
 
-export function normalizeRelativePath(path: string): string {
+function normalizeRelativePath(path: string): string {
   const cleaned = normalizeSlashes(path)
     .replace(/^\.\/+/, '')
     .replace(/\/+/g, '/')
@@ -36,7 +50,7 @@ export function normalizeAbsolutePath(path: string): string {
   if (!cleaned.startsWith('axome://')) return normalizeLocalAbsolutePath(cleaned)
   const remote = splitRemotePath(cleaned)
   if (!remote) return normalizeLocalAbsolutePath(cleaned)
-  return `axome://${remote.server}${normalizeLocalAbsolutePath(remote.path)}`
+  return remotePath(remote.server, normalizeLocalAbsolutePath(remote.path))
 }
 
 export function resolveProjectFile(folderPath: string, filePath: string): string {
@@ -53,11 +67,11 @@ export function isEqualOrParent(parentPath: string, childPath: string): boolean 
 /** Component-boundary containment on one host; remote and local paths never overlap. */
 export function isPathWithin(rootPath: string, candidatePath: string): boolean {
   // Inputs are canonical Linux paths: backslashes and newlines are filename bytes, not separators.
-  const rootRemote = /^axome:\/\/([^/]+)(\/[\s\S]*)?$/.exec(rootPath)
-  const candidateRemote = /^axome:\/\/([^/]+)(\/[\s\S]*)?$/.exec(candidatePath)
-  if (rootRemote?.[1] !== candidateRemote?.[1]) return false
-  const root = (rootRemote ? rootRemote[2] || '/' : rootPath).replace(/\/+$/, '') || '/'
-  const candidate = (candidateRemote ? candidateRemote[2] || '/' : candidatePath).replace(/\/+$/, '') || '/'
+  const rootRemote = splitRemotePath(rootPath)
+  const candidateRemote = splitRemotePath(candidatePath)
+  if (rootRemote?.server !== candidateRemote?.server) return false
+  const root = (rootRemote?.path ?? rootPath).replace(/\/+$/, '') || '/'
+  const candidate = (candidateRemote?.path ?? candidatePath).replace(/\/+$/, '') || '/'
   return root === '/' ? candidate.startsWith('/') : candidate === root || candidate.startsWith(`${root}/`)
 }
 
@@ -65,8 +79,9 @@ export function toProjectRelativePath(folderPath: string, absolutePath: string):
   const root = normalizeAbsolutePath(folderPath)
   const absolute = normalizeAbsolutePath(absolutePath)
   if (absolute === root) return ''
-  if (!absolute.startsWith(`${root}/`)) return null
-  const relative = absolute.slice(root.length + 1)
+  const prefix = root.endsWith('/') ? root : `${root}/`
+  if (!absolute.startsWith(prefix)) return null
+  const relative = absolute.slice(prefix.length)
   return normalizeRelativePath(relative)
 }
 
@@ -80,6 +95,12 @@ export function dirname(path: string): string {
   const normalized = normalizeRelativePath(path)
   const index = normalized.lastIndexOf('/')
   return index === -1 ? '' : normalized.slice(0, index)
+}
+
+/** Parent folder on the same host; a filesystem root is its own parent. */
+export function parentFolder(path: string): string {
+  const remote = splitRemotePath(path)
+  return remotePath(remote?.server, dirname(remote?.path ?? path) || '/')
 }
 
 function homePrefix(path: string): string {

@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
-use crate::{errors::ApiError, services::history::normalize_title};
+use super::history::normalize_title;
+use crate::errors::ApiError;
 use axo::store::{Entry, RunOutcome, SeqEntry, SubmissionKind};
 use axo_agent::AgentMessage;
 use axo_ai::{AssistantBlock, Message, ServiceTier, StopReason, ThinkingLevel, Usage, UserBlock};

@@ -1,9 +1,12 @@
-use crate::services::harnesses::binary_override;
 use crate::services::integrations::resolve_contribution_command;
 use axome_protocol::settings::{ShellPresetSettings, ShellSettings};
 use axome_protocol::shell::{ShellListing, ShellPresetEntry};
 use std::collections::HashMap;
 use std::path::Path;
+
+fn binary_override(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
+}
 
 pub(crate) struct ShellLaunch {
     pub cmd: String,

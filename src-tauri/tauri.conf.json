@@ -34,8 +34,8 @@
     "publisher": "Chris Toph <toph@ryot.foo>",
     "homepage": "https://github.com/TophC7/Axome",
     "category": "DeveloperTool",
-    "shortDescription": "Linux-first desktop app for coding-agent CLIs",
-    "longDescription": "Axome is a Linux-first desktop development environment for working with coding-agent CLIs.",
+    "shortDescription": "Linux-first desktop workspace for coding agents",
+    "longDescription": "Axome is a Linux-first desktop workspace with native coding-agent chats and terminals for shells and tasks.",
     "icon": [
       "icons/16x16.png",
       "icons/22x22.png",

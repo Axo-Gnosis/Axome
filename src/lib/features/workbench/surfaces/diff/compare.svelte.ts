@@ -1,7 +1,7 @@
 import { pickFileAsync } from '$lib/features/command-palette/state.svelte'
 import { notify } from '$lib/features/notifications/state.svelte'
-import type { Tab } from '$lib/features/workbench/model'
-import { getActiveTab } from '$lib/features/workbench/state.svelte'
+import type { RightTab } from '$lib/features/workbench/model'
+import { getActiveRightTab } from '$lib/features/workbench/rightPane.svelte'
 import { platform } from '$lib/platform'
 import { getErrorMessage } from '$lib/utils/client-error'
 import { basename } from '$lib/utils/paths'
@@ -47,13 +47,13 @@ export async function compareFileWith(file: CompareFile): Promise<void> {
   openCompareDiff(file.folderPath, { kind: 'file', path: file.path }, { kind: 'file', path })
 }
 
-/** The active tab as a compare file: a saved-path text tab that is not a git snapshot. */
+/** The active right-pane tab as a compare file: a saved-path text tab that is not a git snapshot. */
 export function activeCompareFile(): CompareFile | null {
-  const tab = getActiveTab()
+  const tab = getActiveRightTab()
   return tab ? compareFileOf(tab) : null
 }
 
-export function compareFileOf(tab: Tab): CompareFile | null {
+function compareFileOf(tab: RightTab): CompareFile | null {
   return tab.kind === 'text' && tab.filePath !== null && !tab.gitRef
     ? { folderPath: tab.folderPath, path: tab.filePath }
     : null

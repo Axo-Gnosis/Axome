@@ -1,6 +1,5 @@
 mod chats;
 mod file_streams;
-mod leases;
 mod ops;
 mod pending_stops;
 mod remote_lsp;
@@ -12,7 +11,6 @@ mod worktrees;
 use crate::host_events::DesktopEvent;
 use chats::ChatAttachments;
 use file_streams::FileStreams;
-use leases::Leases;
 use pending_stops::{PendingStop, PendingStops};
 pub use remotes::RemoteStatus;
 use remotes::{RemoteSlot, SettingsCache};
@@ -32,7 +30,7 @@ use axome_remote::{client::client_endpoint, Identity, RemoteError};
 use parking_lot::Mutex;
 use remote_runs::{RemoteRunKind, RemoteRunService};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, LazyLock},
 };
 use tokio::sync::{Mutex as AsyncMutex, OnceCell};
@@ -45,8 +43,6 @@ pub(crate) struct RouterInner {
     settings: AsyncMutex<SettingsCache>,
     identity: OnceCell<Arc<Identity>>,
     remote_management: AsyncMutex<()>,
-    leases: Mutex<Leases>,
-    transitions: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     pending_stops: PendingStops,
     file_streams: FileStreams,
     pub(crate) remote_runs: RemoteRunService,
@@ -66,7 +62,7 @@ impl WorkspaceRouter {
 
     /// Host ops are synchronous and may block on git, the filesystem or child
     /// processes; every local call leaves the async runtime here.
-    async fn local<T: Send + 'static>(
+    pub(crate) async fn local<T: Send + 'static>(
         &self,
         op: impl FnOnce(&Arc<Host>) -> Result<T, ApiError> + Send + 'static,
     ) -> Result<T, ApiError> {
@@ -86,8 +82,6 @@ impl WorkspaceRouter {
                 }),
                 identity: OnceCell::new(),
                 events,
-                leases: Mutex::new(Leases::default()),
-                transitions: Mutex::new(HashMap::new()),
                 remote_runs: RemoteRunService::new(),
                 remote_lsp: remote_lsp::RemoteLspService::new(),
                 chats: ChatAttachments::new(),
@@ -98,19 +92,9 @@ impl WorkspaceRouter {
         }
     }
 
-    /// Resume stops that never reached their daemon: an outage during a tab
-    /// close, or a crash before the retry landed.
+    /// Retry stops the daemon did not acknowledge before an outage or app exit.
     pub fn retry_pending_stops(&self) {
         self.inner.drain_pending_stops();
-    }
-
-    pub async fn run_write(&self, run_id: String, data: Vec<u8>) -> Result<(), ApiError> {
-        self.local(move |host| host.run_write(run_id, data)).await
-    }
-
-    pub async fn run_resize(&self, run_id: String, cols: u16, rows: u16) -> Result<(), ApiError> {
-        self.local(move |host| host.run_resize(run_id, cols, rows))
-            .await
     }
 
     /// Ordered client messages: a remote session's stream, a local server's
@@ -199,13 +183,13 @@ impl WorkspaceRouter {
 
     /// Stops still waiting for their daemon to acknowledge them.
     #[doc(hidden)]
-    pub fn pending_stops_for_test(&self) -> HashMap<String, String> {
+    pub fn pending_stops_for_test(&self) -> HashSet<(String, String)> {
         self.inner
             .pending_stops
             .map
             .lock()
-            .values()
-            .map(|stop| (stop.run_id.clone(), stop.server.clone()))
+            .keys()
+            .cloned()
             .collect()
     }
 
@@ -215,16 +199,15 @@ impl WorkspaceRouter {
             &self.inner.host,
             PendingStop {
                 server: server.to_owned(),
-                workbench: "test-workbench".into(),
                 run_id: run_id.to_owned(),
-                kind: RemoteRunKind::Session,
-                controller_token: String::new(),
+                kind: RemoteRunKind::Shell,
+                folder_path: None,
             },
         );
     }
 
-    /// Only an open tab declares durable ownership. Folder discovery and Home
-    /// metadata reads must never create reconnect declarations.
+    /// Explicit folder claims are restored on reconnect; discovery and project
+    /// metadata reads do not claim folders.
     pub async fn claim_folder(&self, folder_path: String) -> Result<(), ApiError> {
         let Target::Remote { server, path } = Target::parse(&folder_path)? else {
             return Ok(());
@@ -281,7 +264,6 @@ impl WorkspaceRouter {
                 .map_err(|error| remote_error(&server, error))?
                 .folder_release()
                 .map_err(ApiError::from)?;
-            router.inner.stop_events_if_idle(&server);
             Ok(())
         })
         .await?
@@ -291,48 +273,24 @@ impl WorkspaceRouter {
         self.inner.call_reply(server, request).await
     }
 
-    /// Release streams and workbench leases owned by a closing window.
+    /// Release streams and remote PTY views owned by a closing window.
     pub fn release_window(&self, owner: &str) {
+        self.release_window_streams(owner);
+        self.inner
+            .remote_runs
+            .release_owner(&self.inner.host, owner);
+    }
+
+    pub(crate) fn release_window_streams(&self, owner: &str) {
         self.inner.file_streams.release_owner(owner);
         self.inner.remote_lsp.release_owner(owner);
         self.inner.chats.release_owner(owner, &self.inner.host);
-        let leases: Vec<_> = self
-            .inner
-            .leases
-            .lock()
-            .0
-            .iter()
-            .filter(|((window, _), _)| window == owner)
-            .map(|((_, server), lease)| (server.clone(), lease.clone()))
-            .collect();
-        for (server, lease) in leases {
-            let router = self.clone();
-            let owner = owner.to_owned();
-            tauri::async_runtime::spawn(async move {
-                if let Err(error) = router
-                    .workbench_detach(&owner, &server, lease.id, lease.attachment_id)
-                    .await
-                {
-                    tracing::warn!(%server, %error, "workbench detach on window close failed");
-                }
-            });
-        }
     }
 
-    pub async fn remote_runs_release(
-        &self,
-        owner: &str,
-        run_ids: &[String],
-    ) -> Result<(), ApiError> {
-        let admission = Arc::clone(&self.inner.host.admission).read_owned().await;
-        let inner = Arc::clone(&self.inner);
-        let owner = owner.to_owned();
-        let run_ids = run_ids.to_owned();
-        tokio::task::spawn_blocking(move || {
-            let _admission = admission;
-            inner.remote_runs.release(&inner.host, &owner, &run_ids)
-        })
-        .await?
+    pub(crate) fn release_terminal_document(&self, window: &axome_core::services::pty::PtyWindow) {
+        self.inner
+            .remote_runs
+            .release_document(&self.inner.host, window);
     }
 
     /// A remote mutation runs inside the daemon's `Host`, whose `FileMoved`
@@ -377,21 +335,13 @@ impl RouterInner {
         });
     }
 
-    async fn call_reply(&self, server: &str, request: Request) -> Result<Reply, ApiError> {
-        self.call_reply_for(server, None, request).await
-    }
-
-    async fn call_reply_for(
-        &self,
+    async fn call_reply(
+        self: &Arc<Self>,
         server: &str,
-        workbench: Option<&str>,
         request: Request,
     ) -> Result<Reply, ApiError> {
         let client = self.client(server).await?;
-        let result = match workbench {
-            Some(id) => client.call_workbench(id, &request).await,
-            None => client.call(&request).await,
-        };
+        let result = client.call(&request).await;
         match result {
             Ok(value) => return Ok(value),
             Err(error) if matches!(&error, RemoteError::Connection(_)) || client.is_closed() => {
@@ -401,10 +351,7 @@ impl RouterInner {
         }
 
         let client = self.client(server).await?;
-        let result = match workbench {
-            Some(id) => client.call_workbench(id, &request).await,
-            None => client.call(&request).await,
-        };
+        let result = client.call(&request).await;
         if matches!(&result, Err(RemoteError::Connection(_))) || client.is_closed() {
             self.evict(server, &client).await;
         }

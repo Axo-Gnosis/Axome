@@ -1,5 +1,3 @@
-#![allow(dead_code)] // each test binary uses a subset
-
 use anyhow::{bail, Context, Result};
 use axome_remote::{Identity, RemoteClient, RemoteError};
 use axome_server::{auth, serve, ServeOptions, ServerHandle};
@@ -108,8 +106,9 @@ pub fn init_repo(path: &Path) -> Result<()> {
     fs::create_dir_all(path.join("src"))?;
     fs::write(path.join("src/lib.rs"), "pub fn sentinel() {}\n")?;
     fs::create_dir_all(path.join(".axome"))?;
-    // Harness configuration is not part of working-tree assertions.
+    // Keep fixture settings out of working-tree assertions.
     fs::write(path.join(".git/info/exclude"), ".axome/\n")?;
+    // Use the same non-login shell regardless of the test user's shell settings.
     fs::write(
         path.join(".axome/settings.jsonc"),
         r#"{"shell":{"binaryPathOverride":"sh","extraArgs":[]}}"#,
