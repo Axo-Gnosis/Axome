@@ -1,4 +1,4 @@
-import type { GitChange, GitConflictKind, GitStatusKind, GitSummary } from '$lib/types/backend'
+import type { FileDiff, GitChange, GitConflictKind, GitStatusKind, GitSummary } from '$lib/types/backend'
 
 interface GitStatusMeta {
   color: string
@@ -47,6 +47,42 @@ export function gitStatusMeta(status: string): GitStatusMeta {
     default:
       return { color: 'text-muted', letter: status, label: 'Changed' }
   }
+}
+
+const CODE_KIND: Record<string, GitStatusKind> = {
+  A: 'added',
+  M: 'modified',
+  D: 'deleted',
+  R: 'renamed',
+  C: 'copied',
+  U: 'unmerged',
+  '?': 'untracked'
+}
+
+/**
+ * Rows of the Staged or Changes diff, at or under `scopePath` when given; conflicted paths excluded
+ * (they belong to Merge Changes).
+ */
+export function workingDiffFiles(summary: GitSummary | null, staged: boolean, scopePath: string | null): FileDiff[] {
+  // By path, not status: a conflict such as "both added" is listed as A, not U.
+  const conflicted = new Set(summary?.conflicts.map((conflict) => conflict.path))
+  const seen = new Set<string>()
+  const files: FileDiff[] = []
+  for (const change of summary?.changes ?? []) {
+    // Untracked rows are unstaged by definition.
+    if (change.staged !== staged || conflicted.has(change.path)) continue
+    if (scopePath && change.path !== scopePath && !change.path.startsWith(scopePath + '/')) continue
+    if (seen.has(change.path)) continue
+    seen.add(change.path)
+    files.push({
+      path: change.path,
+      oldPath: change.old_path,
+      status: CODE_KIND[change.status] ?? 'unknown',
+      additions: change.additions,
+      deletions: change.deletions
+    })
+  }
+  return files
 }
 
 /** Source Control state at or under one explorer path, split like the Staged/Changes sections. */

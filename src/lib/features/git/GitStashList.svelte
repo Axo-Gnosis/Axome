@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { backend } from '$lib/api/backend'
+  import type { FileDiff } from '$lib/types/backend'
   import { parseStashMessage } from '$lib/features/git/gitRefs'
   import ChangedFilesTree from '$lib/features/git/ChangedFilesTree.svelte'
   import { openStashDiff } from '$lib/features/workbench/surfaces/diff/service.svelte'
@@ -47,6 +49,27 @@
 
   $effect(() => {
     void loadStashes(folderPath)
+  })
+
+  let expandedFiles = $state<FileDiff[] | null>(null)
+  $effect(() => {
+    const index = expandedIndex
+    // Indices shift when stashes are pushed or dropped; reload when the list changes.
+    void stashes
+    expandedFiles = null
+    if (index === null) return
+    let stale = false
+    backend.git.stashFiles(folderPath, index).then(
+      (files) => {
+        if (!stale) expandedFiles = files
+      },
+      () => {
+        if (!stale) expandedFiles = []
+      }
+    )
+    return () => {
+      stale = true
+    }
   })
 
   /** Look up a branch's color from the graph lane assignments. */
@@ -134,9 +157,6 @@
           {@const isExpanded = expandedIndex === stash.index}
           {@const parsed = parseStashMessage(stash.message)}
           {@const color = parsed.branch ? branchColor(parsed.branch) : GRAPH_COLORS[0]}
-          {@const fileCount = stash.files.length}
-          {@const totalAdds = stash.files.reduce((s, f) => s + (f.additions ?? 0), 0)}
-          {@const totalDels = stash.files.reduce((s, f) => s + (f.deletions ?? 0), 0)}
 
           <ContextMenu.Root>
             <ContextMenu.Trigger class="contents">
@@ -175,16 +195,6 @@
                         <span class="text-subtle">({formatFullDate(stash.date)})</span>
                       </div>
                       <p class="text-sm leading-snug text-fg">{stash.message}</p>
-                      {#if fileCount > 0}
-                        <p class="text-xs">
-                          <span class="text-muted">{fileCount} file{fileCount !== 1 ? 's' : ''},</span>
-                          {' '}
-                          <span class="text-success">{totalAdds} insertions(+)</span>
-                          <span class="text-muted">,</span>
-                          {' '}
-                          <span class="text-danger">{totalDels} deletions(-)</span>
-                        </p>
-                      {/if}
                       {#if parsed.branch}
                         <div class="flex items-center gap-1 text-xs">
                           <span
@@ -251,10 +261,14 @@
 
           {#if isExpanded}
             <div class="border-t border-edge/30 bg-surface py-1">
-              <ChangedFilesTree
-                files={stash.files}
-                open={(path) => openStashDiff(folderPath, stash.index, stash.message, path)}
-              />
+              {#if expandedFiles}
+                <ChangedFilesTree
+                  files={expandedFiles}
+                  open={(path) => openStashDiff(folderPath, stash.index, stash.message, path)}
+                />
+              {:else}
+                <div class="px-3 py-1 text-sm text-subtle">Loading…</div>
+              {/if}
             </div>
           {/if}
         {/each}

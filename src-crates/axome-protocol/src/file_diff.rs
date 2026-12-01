@@ -63,13 +63,25 @@ pub struct FileDiff {
     /// For renames/copies. `None` otherwise. Display as `old → new`.
     pub old_path: Option<String>,
     pub status: GitStatus,
-    /// Monaco language id (`typescript`, `rust`, `python`, …). `plaintext`
-    /// when unknown. Resolved server-side so the frontend doesn't need
-    /// a parallel extension map.
-    pub lang: String,
     /// Additions (numstat). `None` when git didn't report numstat (renames
     /// without edits, binary files).
     pub additions: Option<i32>,
     /// Deletions (numstat).
     pub deletions: Option<i32>,
+}
+
+/// One file's section of a unified patch.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffFilePatch {
+    /// The `diff --git` section. Header lines only when `omitted` is set.
+    pub patch: String,
+    pub omitted: Option<DiffPatchOmitted>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffPatchOmitted {
+    Binary,
+    TooLarge,
 }

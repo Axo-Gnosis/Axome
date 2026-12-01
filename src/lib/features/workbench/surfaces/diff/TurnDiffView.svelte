@@ -1,10 +1,9 @@
 <script lang="ts">
   import { backend } from '$lib/api/backend'
-  import { filePathToLanguage } from '$lib/features/editor/languageMap'
-  import type { DiffContentFetcher } from '$lib/features/editor/renderers/monaco/diff/diffModels.svelte'
   import type { TurnDiffSource } from '$lib/features/workbench/model'
   import DiffStack from '$lib/features/workbench/surfaces/diff/DiffStack.svelte'
-  import type { FileDiff } from '$lib/types/backend'
+  import { contentsBody, mapLimit, type DiffStackSource } from '$lib/features/workbench/surfaces/diff/diffSource'
+  import type { DiffFileContent, FileDiff } from '$lib/types/backend'
 
   let {
     source,
@@ -21,19 +20,25 @@
       path: file.path,
       oldPath: null,
       status: file.created ? 'added' : 'modified',
-      lang: filePathToLanguage(folderPath, file.path),
       additions: file.additions,
       deletions: file.deletions
     }))
   )
   const unfinished = $derived(source.files.filter((file) => file.unfinished).length)
 
-  const contentFetcher: DiffContentFetcher = async (entry) => {
+  async function loadContents(entry: FileDiff): Promise<DiffFileContent> {
     const file = source.files.find((candidate) => candidate.path === entry.path)
     if (!file || file.binary || file.omitted) {
       return { oldContent: null, newContent: null, binary: true }
     }
     return backend.chat.turnDiffFile(folderPath, source.sessionId, file.beforeSha, file.afterSha)
+  }
+
+  // ponytail: one RPC per file up front; a batched turn-patch call belongs in axo's snapshot surface.
+  const stackSource: DiffStackSource = {
+    loadContents,
+    loadBodies: async (list) =>
+      new Map((await mapLimit(list, loadContents)).map((content, index) => [list[index].path, contentsBody(content)]))
   }
 </script>
 
@@ -44,11 +49,11 @@
 {/if}
 <DiffStack
   {files}
+  source={stackSource}
+  refreshKey={source.files.map((file) => `${file.beforeSha}:${file.afterSha}`).join('|')}
   {initialFile}
   scrollNonce={source.revealNonce}
   label={source.label}
-  idPrefix="turn-file"
   {folderPath}
   sessionId={source.sessionId}
-  {contentFetcher}
 />

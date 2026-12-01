@@ -1,16 +1,10 @@
 <script lang="ts">
-  // Working-tree (staged or unstaged) diff viewer.
-  //
-  // Lazy content flow: the initial fetch pulls the cheap *index* (file
-  // list + metadata, no content) so even a 200-file working tree
-  // returns in tens of milliseconds. Per-file content is loaded on
-  // demand by `DiffModelStore`'s fetcher as rows are retained.
-  import { backend } from '$lib/api/backend'
-  import type { FileDiff } from '$lib/types/backend'
-  import { getGitSummary } from '$lib/features/git/state.svelte'
+  // Working-tree (staged or unstaged) diff. The file list is the git store's summary, so it is
+  // already loaded and already current; only the bodies are fetched here.
+  import { workingDiffFiles } from '$lib/features/git/gitStatus'
+  import { getGitRevision, getGitSummary } from '$lib/features/git/state.svelte'
   import DiffStack from '$lib/features/workbench/surfaces/diff/DiffStack.svelte'
-  import type { DiffContentFetcher } from '$lib/features/editor/renderers/monaco/diff/diffModels.svelte'
-  import { createTrackedAsyncLoad } from '$lib/utils/trackedAsyncLoad.svelte'
+  import { gitDiffSource } from '$lib/features/workbench/surfaces/diff/diffSource'
 
   let {
     folderPath,
@@ -26,51 +20,21 @@
     initialFile?: string | null
   } = $props()
 
-  // Summary drives the reload trigger; the index comes from the
-  // working-tree endpoint that returns metadata only.
-  let summary = $derived(getGitSummary(folderPath))
-  let changeSignature = $derived(
-    (summary?.changes ?? [])
-      .filter((c) => c.staged === staged)
-      .filter((c) => !scopePath || c.path === scopePath || c.path.startsWith(scopePath + '/'))
-      .map((c) => `${c.path}:${c.status}:${c.additions}:${c.deletions}`)
-      .join('\0')
-  )
-
-  let files = $state<FileDiff[]>([])
-  const indexLoad = createTrackedAsyncLoad<string>()
-  let loading = $derived(indexLoad.loading)
-
-  $effect(() => {
-    // Fold every input that affects the result into the key so
-    // a prop flip (folder switch, staged toggle, scope change) always
-    // re-runs even when changeSignature happens to collide.
-    const key = `${folderPath}|${staged}|${scopePath ?? ''}|${changeSignature}`
-    indexLoad.run(key, async (isCurrent) => {
-      const indexFiles = await backend.git.getWorkingDiffIndex(folderPath, staged)
-      if (!isCurrent()) return
-      files = scopePath
-        ? indexFiles.filter((file) => file.path === scopePath || file.path.startsWith(scopePath + '/'))
-        : indexFiles
-    })
-  })
-
-  // Content fetcher used by DiffModelStore. Each row asks for its own
-  // content the first time it's retained. Most large diffs have only
-  // a handful of rows scrolled into view at a time, so the total bytes
-  // pulled stays a tiny fraction of the eager-payload version.
-  const contentFetcher: DiffContentFetcher = (entry) =>
-    backend.git.getDiffFile(folderPath, { kind: 'working', staged }, entry.path, entry.oldPath, entry.status)
+  const summary = $derived(getGitSummary(folderPath))
+  const files = $derived(workingDiffFiles(summary, staged, scopePath))
+  const source = $derived(gitDiffSource(folderPath, { kind: 'working', staged }, scopePath))
+  // The revision catches edits that leave every count unchanged.
+  const refreshKey = $derived(String(getGitRevision(folderPath)))
 </script>
 
 <DiffStack
   {files}
-  {loading}
+  {source}
+  {refreshKey}
+  loading={summary === null}
   {initialFile}
   scrollNonce={revealNonce}
   label={scopePath ? scopePath : staged ? 'Staged' : 'Changes'}
-  idPrefix="changes-file"
   {folderPath}
   workingStaged={staged}
-  {contentFetcher}
 />

@@ -11,10 +11,7 @@
 
   Caller responsibilities:
    - Every row must be exactly `rowHeight` px tall. Variable-height
-     rows are not supported here. DiffStack uses its own measurement-
-     based pipeline; a `VariableHeightVirtualList` sibling should land
-     before any variable-height consumers share this primitive. See
-     TODO.md.
+     rows are not supported here.
    - The nearest scrollable ancestor (overflow-y: auto/scroll) is the
      viewport. Wrap this component in a sized scroller.
 

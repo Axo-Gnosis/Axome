@@ -137,34 +137,6 @@ export function applyLineChanges(
   return result.join('')
 }
 
-export function toLineSelectionRanges(
-  selections: readonly {
-    startLineNumber: number
-    endLineNumber: number
-  }[]
-): LineSelectionRange[] {
-  const sorted = selections
-    .map((selection) => ({
-      startLineNumber: Math.min(selection.startLineNumber, selection.endLineNumber),
-      endLineNumber: Math.max(selection.startLineNumber, selection.endLineNumber)
-    }))
-    .sort((a, b) => a.startLineNumber - b.startLineNumber || a.endLineNumber - b.endLineNumber)
-
-  const result: LineSelectionRange[] = []
-  for (const range of sorted) {
-    const last = result[result.length - 1]
-    if (!last || range.startLineNumber > last.endLineNumber + 1) {
-      result.push(range)
-      continue
-    }
-    result[result.length - 1] = {
-      startLineNumber: last.startLineNumber,
-      endLineNumber: Math.max(last.endLineNumber, range.endLineNumber)
-    }
-  }
-  return result
-}
-
 function modifiedRangeForLineChange(change: LineChange, modifiedLineCount: number): LineSelectionRange {
   if (change.modifiedEndLineNumber === 0) {
     const anchor = Math.min(Math.max(1, change.modifiedStartLineNumber || 1), Math.max(1, modifiedLineCount))
@@ -358,15 +330,6 @@ function refineLineChanges(changes: readonly LineChange[], content?: LineChangeC
   return changes.flatMap((change) => splitLineChangeByContent(change, original, modified)).sort(compareLineChanges)
 }
 
-export function lineChangeIntersectsRanges(
-  change: LineChange,
-  ranges: readonly LineSelectionRange[],
-  modifiedLineCount: number
-): boolean {
-  const modifiedRange = modifiedRangeForLineChange(change, modifiedLineCount)
-  return ranges.some((range) => rangesIntersect(modifiedRange, range))
-}
-
 function intersectLineChangeWithRange(
   change: LineChange,
   range: LineSelectionRange,
@@ -457,4 +420,40 @@ export function lineChangesOutsideRanges(
   }
 
   return remaining.sort(compareLineChanges)
+}
+
+interface HunkLike {
+  additionStart: number
+  additionCount: number
+  deletionStart: number
+  deletionCount: number
+  hunkContent: readonly (
+    { type: 'context'; lines: number } | { type: 'change'; additions: number; deletions: number }
+  )[]
+}
+
+/** Change blocks of parsed unified-diff hunks, in file line numbers. */
+export function lineChangesFromHunks(hunks: readonly HunkLike[]): LineChange[] {
+  const changes: LineChange[] = []
+  for (const hunk of hunks) {
+    // A zero-count side reports the line before the hunk as its start.
+    let oldLine = hunk.deletionCount === 0 ? hunk.deletionStart + 1 : hunk.deletionStart
+    let newLine = hunk.additionCount === 0 ? hunk.additionStart + 1 : hunk.additionStart
+    for (const block of hunk.hunkContent) {
+      if (block.type === 'context') {
+        oldLine += block.lines
+        newLine += block.lines
+        continue
+      }
+      changes.push({
+        originalStartLineNumber: block.deletions ? oldLine : oldLine - 1,
+        originalEndLineNumber: block.deletions ? oldLine + block.deletions - 1 : 0,
+        modifiedStartLineNumber: block.additions ? newLine : newLine - 1,
+        modifiedEndLineNumber: block.additions ? newLine + block.additions - 1 : 0
+      })
+      oldLine += block.deletions
+      newLine += block.additions
+    }
+  }
+  return changes
 }

@@ -246,10 +246,11 @@ macro_rules! axome_rpc_ops {
                 status: $crate::file_diff::GitStatus,
             ) -> $crate::git::DiffFileContent;
             #[route(path)]
-            DiffGetWorkingIndex => diff_get_working_index(
+            DiffGetPatch => diff_get_patch(
                 path: String,
-                staged: bool,
-            ) -> Vec<$crate::file_diff::FileDiff>;
+                source: $crate::file_diff::DiffSource,
+                pathspecs: Vec<String>,
+            ) -> Vec<$crate::file_diff::DiffFilePatch>;
             #[route(path)]
             GitGetGraph => git_get_graph(
                 path: String,
@@ -315,6 +316,11 @@ macro_rules! axome_rpc_ops {
             GitStashList => git_stash_list(
                 path: String,
             ) -> Vec<$crate::git::StashEntry>;
+            #[route(path)]
+            GitStashFiles => git_stash_files(
+                path: String,
+                index: usize,
+            ) -> Vec<$crate::file_diff::FileDiff>;
             #[route(project_path)]
             GitShowFile => git_show_file(
                 project_path: String,

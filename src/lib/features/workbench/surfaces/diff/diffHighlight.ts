@@ -1,0 +1,55 @@
+import { registerCustomLanguage, registerCustomTheme } from '@pierre/diffs'
+import { getOrCreateWorkerPoolSingleton, type WorkerPoolManager } from '@pierre/diffs/worker'
+import DiffsWorker from '@pierre/diffs/worker/worker.js?worker'
+import { bundledLanguages, bundledLanguagesAlias, type LanguageRegistration } from 'shiki'
+import { backend } from '$lib/api/backend'
+import { AXOME_SHIKI_THEME, AXOME_THEME_NAME } from '$lib/features/editor/renderers/monaco/core/monacoTheme'
+import { integrationHostKey, loadIntegrationCatalog } from '$lib/features/integrations/catalog.svelte'
+
+// The editor's own token and chrome colours, so code reads the same in a diff as in a file tab.
+registerCustomTheme(AXOME_THEME_NAME, async () => AXOME_SHIKI_THEME)
+
+const hostGrammars = new Map<string, Promise<void>>()
+const registered = new Set<string>()
+
+async function registerHostGrammars(folderPath: string | null): Promise<void> {
+  const [grammars, catalog] = await Promise.all([
+    backend.integrations.getGrammars(folderPath),
+    loadIntegrationCatalog(folderPath)
+  ])
+  for (const grammar of grammars) {
+    // Shiki bundles every grammar Axome ships (nix, fish, go, css, postcss, javascript, typescript,
+    // svelte); only third-party integration languages need registering.
+    if (grammar.language in bundledLanguages || grammar.language in bundledLanguagesAlias) continue
+    if (registered.has(grammar.language)) continue
+    registered.add(grammar.language)
+    const contribution = catalog.runtime.languages.find((language) => language.id === grammar.language)
+    const registration = {
+      ...grammar.grammar,
+      name: grammar.language,
+      embeddedLangs: grammar.embedded_languages
+    } as LanguageRegistration
+    registerCustomLanguage(grammar.language, async () => ({ default: [registration] }), [
+      ...(contribution?.extensions ?? []).map((extension) => extension.replace(/^\./, '')),
+      ...(contribution?.filenames ?? [])
+    ])
+  }
+}
+
+/** The shared highlighter pool, themed like the editor; resolves once `folderPath`'s host grammars are registered. */
+export async function ensureDiffHighlighter(folderPath?: string | null): Promise<WorkerPoolManager> {
+  const key = integrationHostKey(folderPath)
+  let load = hostGrammars.get(key)
+  if (!load) {
+    load = registerHostGrammars(folderPath ?? null).catch((error) => {
+      hostGrammars.delete(key)
+      console.warn('Diff grammar registration failed', error)
+    })
+    hostGrammars.set(key, load)
+  }
+  await load
+  return getOrCreateWorkerPoolSingleton({
+    poolOptions: { workerFactory: () => new DiffsWorker() },
+    highlighterOptions: { theme: AXOME_THEME_NAME }
+  })
+}

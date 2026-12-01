@@ -42,6 +42,8 @@ interface RepoState extends GitFreshness {
   stashCount: number | null
   /** null = never loaded; the list is costlier than the count, so only the stash tab loads it. */
   stashes: StashEntry[] | null
+  /** Bumped when the watcher reports a change or a mutation settles; never by the reconcile poll. */
+  revision: number
 }
 
 export type RefreshScope = 'summary' | 'all'
@@ -78,6 +80,7 @@ function ensureEntry(folderPath: string) {
       tags: null,
       stashCount: null,
       stashes: null,
+      revision: 0,
       readError: null,
       watchError: null
     })
@@ -158,6 +161,16 @@ function graphsEqual(a: GraphCommit[] | null, b: GraphCommit[]): boolean {
 // READ //
 export function getGitSummary(folderPath: string): GitSummary | null {
   return gitStore.get(folderPath)?.summary ?? null
+}
+
+/** Changes whenever content read from the repository may be stale, even when the summary is identical. */
+export function getGitRevision(folderPath: string): number {
+  return gitStore.get(folderPath)?.revision ?? 0
+}
+
+function bumpRevision(folderPath: string) {
+  const entry = gitStore.get(folderPath)
+  if (entry) gitStore.patch(folderPath, { revision: entry.revision + 1 })
 }
 
 /** A path can appear in both staged and unstaged changes. */
@@ -405,7 +418,9 @@ export async function runGitAction<T>(
     rt.epoch++
     const pendingScope = remaining > 0 ? null : rt.pendingActionScope
     if (pendingScope) rt.pendingActionScope = null
-    return refreshRepo(folderPath, scope === 'all' || pendingScope === 'all' ? 'all' : 'summary')
+    return refreshRepo(folderPath, scope === 'all' || pendingScope === 'all' ? 'all' : 'summary').finally(() =>
+      bumpRevision(folderPath)
+    )
   }
   let result: T
   try {
@@ -483,6 +498,7 @@ function ensureGitChangedListener(): Promise<void> {
     .onChanged(({ folder_path, scope, error }) => {
       const rt = runtimes.get(folder_path)
       if (!rt) return
+      bumpRevision(folder_path)
       if (error !== null) {
         if (getGitSummary(folder_path)?.is_repo !== false) {
           gitStore.patch(folder_path, { watchError: error })

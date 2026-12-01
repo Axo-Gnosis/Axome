@@ -1,14 +1,15 @@
 import test, { describe } from 'node:test'
 import assert from 'node:assert/strict'
 import type { GitChange, GitSummary } from '$lib/types/backend'
-import { pathGitState } from './gitStatus'
+import { pathGitState, workingDiffFiles } from './gitStatus'
 
 const change: GitChange = {
   path: 'f',
   status: 'M',
   staged: false,
   additions: 1,
-  deletions: 1
+  deletions: 1,
+  old_path: null
 }
 
 function summary(patch: Partial<GitSummary> = {}): GitSummary {
@@ -32,6 +33,27 @@ function summary(patch: Partial<GitSummary> = {}): GitSummary {
     ...patch
   }
 }
+
+describe('workingDiffFiles', () => {
+  // A conflicted path has no patch section in the staged diff; listing it shows a wrong body.
+  test('conflicted paths are left out of both sides', () => {
+    const state = summary({
+      changes: [
+        { ...change, path: 'ok.txt' },
+        { ...change, path: 'ok.txt', staged: true },
+        { ...change, path: 'c.txt', status: 'A' },
+        { ...change, path: 'c.txt', status: 'A', staged: true }
+      ],
+      conflicts: [{ path: 'c.txt', kind: 'both_added' }]
+    })
+    for (const staged of [true, false]) {
+      assert.deepEqual(
+        workingDiffFiles(state, staged, null).map((file) => file.path),
+        ['ok.txt']
+      )
+    }
+  })
+})
 
 describe('pathGitState', () => {
   test('folder scope includes nested changes but excludes sibling prefixes', () => {

@@ -53,6 +53,10 @@ export default defineConfig({
       // Markdown parsing uses CommonJS dependencies; discovery is disabled above.
       'unified',
       'remark-parse',
+      // The diff renderer ships CommonJS dependencies and hundreds of small modules.
+      '@pierre/diffs',
+      '@pierre/diffs/worker',
+      '@pierre/diffs/worker/worker.js',
       'monaco-editor/esm/vs/editor/editor.worker',
       'monaco-editor/esm/vs/language/typescript/ts.worker',
       'monaco-editor/esm/vs/language/json/json.worker',

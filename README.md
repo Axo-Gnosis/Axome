@@ -195,7 +195,7 @@ Memory has no Workspace Trust gate yet: any project you open can point memory at
 
 Browse files, edit code, and review changes before committing:
 
-- **Side-by-side or unified Git diffs** with hunk actions, commit and working-tree comparisons, and file or clipboard compare.
+- **Side-by-side or unified Git diffs** that stay smooth on large changes, with block and line staging from the gutter, find across the whole diff (Ctrl+F), commit and working-tree comparisons, and file or clipboard compare. Conflicted files are not listed in the Changes and Staged diffs; open them from **Merge Changes**.
 - **Full Source Control workflow** with staged and working changes, commit variants (**Commit & Push**, **Commit & Sync**, **Amend**, **Commit All**, **Sign Off**, **Skip Hooks**, **Undo Last Commit**), and branch sync.
 - **Merge, rebase, cherry-pick, and conflict resolution** with paused-operation controls (**Continue**, **Skip**, **Abort**), whole-file or per-block resolution in Monaco (**Accept Current**, **Accept Incoming**, **Accept Both**), and conflict navigation.
 - **Interactive Git graph and ref management** across **Branches**, **Tags**, **Stashes**, and **Worktrees** tabs—check out, cherry-pick, revert, reset, manage remotes, or **Stash & Checkout** when switching with uncommitted edits.

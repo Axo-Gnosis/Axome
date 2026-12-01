@@ -3,7 +3,7 @@ use crate::events::HostEvent;
 use crate::host::Host;
 use crate::services::git::validated_ref_name;
 use axome_protocol::branch::BranchSummary;
-use axome_protocol::file_diff::{DiffSource, FileDiff, GitStatus};
+use axome_protocol::file_diff::{DiffFilePatch, DiffSource, FileDiff, GitStatus};
 use axome_protocol::git::{
     CommitDetail, DiffFileContent, GitBranchOp, GitBrief, GitChangeScope, GitChangedEvent,
     GitCommitOptions, GitConflictsOp, GitHistoryOp, GitOperationKind, GitPathsOp, GitQuickDiffData,
@@ -22,6 +22,18 @@ pub(crate) fn validated_upstream_ref(upstream: &str) -> Result<(), ApiError> {
     validated_ref_name(remote)?;
     validated_ref_name(branch)?;
     Ok(())
+}
+
+/// Reject diff sources whose revisions are not plain commit hashes.
+fn validate_diff_source(source: &DiffSource) -> Result<(), ApiError> {
+    match source {
+        DiffSource::Commit { hash } => validated_git_ref(hash),
+        DiffSource::Range { base, target } => {
+            validated_git_ref(base)?;
+            target.as_deref().map_or(Ok(()), validated_git_ref)
+        }
+        DiffSource::Working { .. } | DiffSource::Stash { .. } => Ok(()),
+    }
 }
 
 /// Reject anything that isn't a hex commit hash (40-char full or 7+ short).
@@ -153,18 +165,6 @@ impl Host {
         Ok(self.git.get_commit_detail(Path::new(&path), &hash))
     }
 
-    /// Cheap working-tree diff index: file list + metadata, no content.
-    /// Pair with [`Self::diff_get_file`] to load each file's content
-    /// lazily; keeps the initial payload small even when the working
-    /// tree has hundreds of changed files.
-    pub fn diff_get_working_index(
-        &self,
-        path: String,
-        staged: bool,
-    ) -> Result<Vec<FileDiff>, ApiError> {
-        Ok(self.git.get_working_diff_index(Path::new(&path), staged))
-    }
-
     /// Load both sides of one working-tree, commit, stash, or range diff.
     ///
     /// Validates `file_path` and `old_path` stay within `path` before touching
@@ -179,16 +179,7 @@ impl Host {
         old_path: Option<String>,
         status: GitStatus,
     ) -> Result<DiffFileContent, ApiError> {
-        match &source {
-            DiffSource::Commit { hash } => validated_git_ref(hash)?,
-            DiffSource::Range { base, target } => {
-                validated_git_ref(base)?;
-                if let Some(target) = target {
-                    validated_git_ref(target)?;
-                }
-            }
-            DiffSource::Working { .. } | DiffSource::Stash { .. } => {}
-        }
+        validate_diff_source(&source)?;
         validated_project_file(&path, &file_path)?;
         if let Some(old) = &old_path {
             validated_project_file(&path, old)?;
@@ -205,6 +196,23 @@ impl Host {
             new_content,
             binary,
         })
+    }
+
+    /// Per-file patches for a whole diff source, in one git call.
+    pub fn diff_get_patch(
+        &self,
+        path: String,
+        source: DiffSource,
+        pathspecs: Vec<String>,
+    ) -> Result<Vec<DiffFilePatch>, ApiError> {
+        validate_diff_source(&source)?;
+        for pathspec in &pathspecs {
+            validated_project_file(&path, pathspec)?;
+        }
+        let pathspecs: Vec<&str> = pathspecs.iter().map(String::as_str).collect();
+        self.git
+            .get_diff_patch(Path::new(&path), &source, &pathspecs)
+            .map_err(ApiError::Internal)
     }
 
     /// Get commit graph data for visualization (all branches).
@@ -377,6 +385,11 @@ impl Host {
     /// List all stash entries.
     pub fn git_stash_list(&self, path: String) -> Result<Vec<StashEntry>, ApiError> {
         Ok(self.git.stash_list(Path::new(&path)))
+    }
+
+    /// Changed files of one stash entry.
+    pub fn git_stash_files(&self, path: String, index: usize) -> Result<Vec<FileDiff>, ApiError> {
+        Ok(self.git.stash_files(Path::new(&path), index))
     }
 
     /// Return file content at a specific git revision.

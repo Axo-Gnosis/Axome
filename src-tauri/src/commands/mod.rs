@@ -299,7 +299,7 @@ pub(crate) fn invoke_handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + S
         git_get_branch_commits,
         git_get_commit_detail,
         diff_get_file,
-        diff_get_working_index,
+        diff_get_patch,
         // Git write commands
         git_paths,
         git_get_full_patch,
@@ -312,6 +312,7 @@ pub(crate) fn invoke_handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + S
         git_stash,
         git_stash_count,
         git_stash_list,
+        git_stash_files,
         git_show_file,
         git_init,
         git_clone_in_place,

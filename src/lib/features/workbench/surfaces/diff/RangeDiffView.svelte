@@ -1,9 +1,9 @@
 <script lang="ts">
   import { backend } from '$lib/api/backend'
   import type { FileDiff } from '$lib/types/backend'
-  import { getGitSummary } from '$lib/features/git/state.svelte'
+  import { getGitRevision, getGitSummary } from '$lib/features/git/state.svelte'
   import DiffStack from '$lib/features/workbench/surfaces/diff/DiffStack.svelte'
-  import type { DiffContentFetcher } from '$lib/features/editor/renderers/monaco/diff/diffModels.svelte'
+  import { gitDiffSource } from '$lib/features/workbench/surfaces/diff/diffSource'
   import { GitCompareIcon } from '@hugeicons/core-free-icons'
   import Icon from '$lib/icons/Icon.svelte'
   import { createTrackedAsyncLoad } from '$lib/utils/trackedAsyncLoad.svelte'
@@ -32,11 +32,12 @@
     const changes = (summary?.changes ?? []).map(
       (change) => `${change.path}:${change.status}:${change.additions}:${change.deletions}`
     )
-    return [summary?.head ?? '', ...changes].join('\0')
+    return [getGitRevision(folderPath), summary?.head ?? '', ...changes].join('\0')
   })
   let files = $state<FileDiff[]>([])
   let loaded = $state(false)
   let error = $state<string | null>(null)
+  let loadedRange = ''
   const rangeLoad = createTrackedAsyncLoad<string>()
   let loading = $derived(rangeLoad.loading)
 
@@ -44,11 +45,15 @@
     const path = folderPath
     const oldRev = base
     const newRev = target
-    const key = `${path}|${oldRev}|${newRev ?? ''}|${changeSignature}`
-    rangeLoad.run(key, async (isCurrent) => {
-      loaded = false
+    const range = `${path}|${oldRev}|${newRev ?? ''}`
+    rangeLoad.run(`${range}|${changeSignature}`, async (isCurrent) => {
       error = null
-      files = []
+      // A working-tree refresh of the same range keeps the list on screen until the new one arrives.
+      if (range !== loadedRange) {
+        loadedRange = range
+        loaded = false
+        files = []
+      }
       try {
         const result = await backend.git.diffRange(path, oldRev, newRev)
         if (!isCurrent()) return
@@ -60,8 +65,7 @@
     })
   })
 
-  const contentFetcher: DiffContentFetcher = (entry) =>
-    backend.git.getDiffFile(folderPath, { kind: 'range', base, target }, entry.path, entry.oldPath, entry.status)
+  const source = $derived(gitDiffSource(folderPath, { kind: 'range', base, target }))
 </script>
 
 <div class="flex h-full flex-col overflow-hidden">
@@ -79,8 +83,6 @@
       No changes between {baseLabel} and {targetLabel}.
     </div>
   {:else}
-    {#key `${folderPath}|${base}|${target ?? ''}|${changeSignature}`}
-      <DiffStack {files} {loading} {initialFile} idPrefix="range-file" {folderPath} {contentFetcher} />
-    {/key}
+    <DiffStack {files} {source} refreshKey={changeSignature} loading={loading && !loaded} {initialFile} {folderPath} />
   {/if}
 </div>

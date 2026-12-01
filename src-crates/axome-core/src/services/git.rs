@@ -1,7 +1,7 @@
 use crate::errors::ApiError;
 use crate::services::env::EnvironmentService;
 use axome_protocol::branch::BranchCommitRef;
-use axome_protocol::file_diff::{DiffSource, FileDiff, GitStatus};
+use axome_protocol::file_diff::{DiffFilePatch, DiffPatchOmitted, DiffSource, FileDiff, GitStatus};
 use axome_protocol::git::{
     CommitDetail, GitBrief, GitChange, GitCommitOptions, GitConflict, GitConflictKind,
     GitConflictSide, GitHistoryOp, GitOperation, GitOperationKind, GitQuickDiffData, GitRef,
@@ -10,7 +10,7 @@ use axome_protocol::git::{
 };
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -53,6 +53,21 @@ pub(crate) fn validated_ref_name(name: &str) -> Result<(), ApiError> {
 }
 /// Hard limit on file content sent over IPC to prevent OOM on large files.
 const MAX_CONTENT_BYTES: usize = 2 * 1024 * 1024; // 2 MiB
+/// Cap on the kept bytes of one diff request; later files report `TooLarge`.
+const MAX_PATCH_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+/// Shared flags: stable prefixes and no user-configured rewriting, so the
+/// client parser sees plain git output.
+const PATCH_FLAGS: &[&str] = &[
+    "--patch",
+    "--no-color",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+    "--unified=3",
+];
+/// `git stash show` with untracked files, for a stash's file list and its patch alike.
+const STASH_SHOW: &[&str] = &["stash", "show", "--include-untracked"];
 
 /// TTL for the [`GitService::get_summary`] cache. Coalesces bursts of
 /// concurrent callers (status bar, sidebar, diff signature watchers,
@@ -395,9 +410,11 @@ impl GitService {
         let mut conflicts = Vec::new();
         for record in status.records {
             match record {
-                StatusRecord::Tracked { path, xy } => push_status_entries(&mut changes, &path, &xy),
+                StatusRecord::Tracked { path, xy, old_path } => {
+                    push_status_entries(&mut changes, &path, &xy, old_path.as_deref())
+                }
                 StatusRecord::Unmerged { path, xy } => {
-                    push_status_entries(&mut changes, &path, &xy);
+                    push_status_entries(&mut changes, &path, &xy, None);
                     let kind = match xy.as_str() {
                         "DD" => Some(GitConflictKind::BothDeleted),
                         "AU" => Some(GitConflictKind::AddedByUs),
@@ -418,6 +435,7 @@ impl GitService {
                     staged: false,
                     additions: None,
                     deletions: None,
+                    old_path: None,
                 }),
             }
         }
@@ -1009,7 +1027,7 @@ impl GitService {
         Ok(text.lines().filter(|l| !l.is_empty()).count())
     }
 
-    /// List all stash entries with their changed files.
+    /// List all stash entries.
     pub fn stash_list(&self, path: &Path) -> Vec<StashEntry> {
         let text = run_git_capture(path, &["stash", "list", "--format=%gd%x00%gs%x00%aI"]);
         text.lines()
@@ -1024,27 +1042,21 @@ impl GitService {
                     .and_then(|s| s.strip_suffix('}'))?;
                 let index: usize = idx_str.parse().ok()?;
 
-                let files = parse_raw_numstat(&run_git_capture(
-                    path,
-                    &[
-                        "stash",
-                        "show",
-                        "--raw",
-                        "--numstat",
-                        "-z",
-                        "--include-untracked",
-                        parts[0],
-                    ],
-                ));
-
                 Some(StashEntry {
                     index,
                     message: parts[1].to_string(),
                     date: parts[2].to_string(),
-                    files,
                 })
             })
             .collect()
+    }
+
+    /// Changed files of one stash entry, untracked included.
+    pub fn stash_files(&self, path: &Path, index: usize) -> Vec<FileDiff> {
+        let stash = format!("stash@{{{index}}}");
+        let mut args = STASH_SHOW.to_vec();
+        args.extend([stash.as_str(), "--raw", "--numstat", "-z"]);
+        parse_raw_numstat(&run_git_capture(path, &args))
     }
 
     /// Apply a stash entry, optionally dropping it after success.
@@ -1421,22 +1433,9 @@ impl GitService {
 
     /// Compare a pinned base commit with another commit or the tracked working tree.
     pub fn diff_range(&self, path: &Path, base: &str, target: Option<&str>) -> Vec<FileDiff> {
-        match target {
-            Some(target) => rev_entries(path, Some(base), target),
-            None => parse_raw_numstat(&run_git_capture(
-                path,
-                &[
-                    "--no-optional-locks",
-                    "diff",
-                    "--raw",
-                    "--numstat",
-                    "-z",
-                    "-M",
-                    "-C",
-                    base,
-                ],
-            )),
-        }
+        let mut args = range_compare_args(base, target);
+        args.extend(RAW_NUMSTAT);
+        parse_raw_numstat(&run_git_capture(path, &args))
     }
 
     /// Switch to an existing branch; the Host enforces the dirty-tree gate.
@@ -1716,29 +1715,43 @@ impl GitService {
 
     // Diff lists carry metadata only; content is read one file at a time.
 
-    /// Cheap index for the working tree: file list + metadata, no
-    /// content. Pair with [`Self::get_diff_file_content`] to
-    /// load each file lazily, avoiding a multi-megabyte payload to the
-    /// frontend before the user has expanded any row.
-    pub fn get_working_diff_index(&self, path: &Path, staged: bool) -> Vec<FileDiff> {
-        let changes = self
-            .get_summary(path)
-            .map(|summary| summary.changes)
-            .unwrap_or_default();
-        filter_working_changes(changes, staged)
-            .into_iter()
-            .map(|change| {
-                let lang = lang_from_path(&change.path).to_string();
-                FileDiff {
-                    path: change.path,
-                    old_path: None,
-                    status: GitStatus::from_code(&change.status),
-                    lang,
-                    additions: change.additions,
-                    deletions: change.deletions,
-                }
-            })
-            .collect()
+    /// Per-file patch sections for a whole diff source, from one git call.
+    /// Untracked working files are not part of it; read those with
+    /// [`Self::get_diff_file_content`].
+    pub fn get_diff_patch(
+        &self,
+        path: &Path,
+        source: &DiffSource,
+        pathspecs: &[&str],
+    ) -> Result<Vec<DiffFilePatch>, String> {
+        // Owned revision names the comparison args borrow from.
+        let parent;
+        let stash;
+        let compare: Vec<&str> = match source {
+            DiffSource::Working { staged: true } => vec!["diff", "--cached", "-M"],
+            DiffSource::Working { staged: false } => vec!["diff", "-M"],
+            DiffSource::Commit { hash } => {
+                parent = format!("{hash}^");
+                let has_parent =
+                    git_output(path, &["rev-parse", "--verify", "--quiet", &parent], "").is_ok();
+                rev_compare_args(has_parent.then_some(parent.as_str()), hash)
+            }
+            DiffSource::Stash { index } => {
+                stash = format!("stash@{{{index}}}");
+                let mut args = STASH_SHOW.to_vec();
+                args.push(&stash);
+                args
+            }
+            DiffSource::Range { base, target } => range_compare_args(base, target.as_deref()),
+        };
+        let mut args = vec!["--literal-pathspecs", "-c", "core.quotepath=off"];
+        args.extend(compare);
+        args.extend(PATCH_FLAGS);
+        if !pathspecs.is_empty() {
+            args.push("--");
+            args.extend(pathspecs);
+        }
+        read_patch_sections(path, &args)
     }
 
     /// Read one working-tree diff's content on the requested staged side.
@@ -1746,6 +1759,7 @@ impl GitService {
         &self,
         path: &Path,
         file_path: &str,
+        old_path: Option<&str>,
         status: GitStatus,
         staged: bool,
     ) -> (Option<String>, Option<String>, bool) {
@@ -1775,7 +1789,11 @@ impl GitService {
             }
             _ => {
                 if staged {
-                    let old = read_git_show_blob(path, &format!("HEAD:{}", file_path));
+                    // A staged rename's old side lives under its original name.
+                    let old = read_git_show_blob(
+                        path,
+                        &format!("HEAD:{}", old_path.unwrap_or(file_path)),
+                    );
                     let new = read_git_show_blob(path, &format!(":{}", file_path));
                     fold_both_sides(old, new)
                 } else {
@@ -1806,7 +1824,7 @@ impl GitService {
     ) -> (Option<String>, Option<String>, bool) {
         match source {
             DiffSource::Working { staged } => {
-                self.get_working_diff_file_content(path, file_path, status, *staged)
+                self.get_working_diff_file_content(path, file_path, old_path, status, *staged)
             }
             DiffSource::Commit { hash } => {
                 // Root entries are additions, so no parent probe is needed.
@@ -1934,8 +1952,16 @@ struct StatusV2 {
 }
 
 enum StatusRecord {
-    Tracked { path: String, xy: String },
-    Unmerged { path: String, xy: String },
+    Tracked {
+        path: String,
+        xy: String,
+        /// Original path of a rename or copy.
+        old_path: Option<String>,
+    },
+    Unmerged {
+        path: String,
+        xy: String,
+    },
     Untracked(String),
 }
 
@@ -1993,18 +2019,19 @@ fn status_records(path: &Path, ahead_behind: bool) -> Result<Option<StatusV2>, S
                 let mut parts = record.splitn(fields, ' ');
                 parts.next();
                 let xy = parts.next().unwrap_or_default();
+                // A rename/copy's original path is its own NUL record, never a status row.
+                let old_path = (*kind == b'2')
+                    .then(|| records.next())
+                    .flatten()
+                    .map(|bytes| String::from_utf8_lossy(bytes).into_owned());
                 if let Some(path) = parts.nth(fields - 3) {
                     let path = path.to_string();
                     let xy = xy.to_string();
                     status.records.push(if *kind == b'u' {
                         StatusRecord::Unmerged { path, xy }
                     } else {
-                        StatusRecord::Tracked { path, xy }
+                        StatusRecord::Tracked { path, xy, old_path }
                     });
-                }
-                if *kind == b'2' {
-                    // Original rename/copy path is a separate NUL record, never a status row.
-                    records.next();
                 }
             }
             Some(b'?') => {
@@ -2020,29 +2047,38 @@ fn status_records(path: &Path, ahead_behind: bool) -> Result<Option<StatusV2>, S
     Ok(Some(status))
 }
 
+/// Output options of the file-list reads, appended after the comparison args.
+const RAW_NUMSTAT: [&str; 3] = ["--raw", "--numstat", "-z"];
+
+/// The git comparison of `old` with `new`, or of a root `new` with nothing. File lists and
+/// patches both build on it, so they pair renames and name files the same way.
+fn rev_compare_args<'a>(old: Option<&'a str>, new: &'a str) -> Vec<&'a str> {
+    match old {
+        Some(old) => vec!["diff", "-M", "-C", old, new],
+        None => vec![
+            "diff-tree",
+            "--root",
+            "-r",
+            "-M",
+            "-C",
+            "--no-commit-id",
+            new,
+        ],
+    }
+}
+
+/// A range source's comparison: `base` against `target`, or against the working tree.
+fn range_compare_args<'a>(base: &'a str, target: Option<&'a str>) -> Vec<&'a str> {
+    match target {
+        Some(target) => rev_compare_args(Some(base), target),
+        None => vec!["diff", "-M", "-C", base],
+    }
+}
+
 fn rev_entries(path: &Path, old: Option<&str>, new: &str) -> Vec<FileDiff> {
-    let text = match old {
-        Some(old) => run_git_capture(
-            path,
-            &["diff", "--raw", "--numstat", "-z", "-M", "-C", old, new],
-        ),
-        None => run_git_capture(
-            path,
-            &[
-                "diff-tree",
-                "--root",
-                "-r",
-                "-z",
-                "-M",
-                "-C",
-                "--raw",
-                "--numstat",
-                "--no-commit-id",
-                new,
-            ],
-        ),
-    };
-    parse_raw_numstat(&text)
+    let mut args = rev_compare_args(old, new);
+    args.extend(RAW_NUMSTAT);
+    parse_raw_numstat(&run_git_capture(path, &args))
 }
 
 /// Outcome of reading a blob: text, binary, oversized, or missing.
@@ -2057,7 +2093,7 @@ enum BlobResult {
 
 /// Fold paired blob results into `(old, new, binary)` for `FileDiff`.
 /// Binary OR oversized on either side → `binary = true`; the frontend
-/// shows a placeholder instead of mounting Monaco.
+/// shows a placeholder instead of the content.
 fn fold_both_sides(old: BlobResult, new: BlobResult) -> (Option<String>, Option<String>, bool) {
     let binary = matches!(old, BlobResult::Binary | BlobResult::Oversized)
         || matches!(new, BlobResult::Binary | BlobResult::Oversized);
@@ -2126,6 +2162,132 @@ fn git_show_bounded(repo: &Path, args: &[&str]) -> ShowOutput {
     match status {
         Ok(status) if status.success() => ShowOutput::Bytes(bytes),
         _ => ShowOutput::Failed,
+    }
+}
+
+struct PatchSection {
+    bytes: Vec<u8>,
+    /// Length of the lines before the first hunk, once a hunk starts.
+    header_len: Option<usize>,
+    omitted: Option<DiffPatchOmitted>,
+}
+
+impl PatchSection {
+    fn header_len(&self) -> usize {
+        self.header_len.unwrap_or(self.bytes.len())
+    }
+
+    fn finish(self) -> DiffFilePatch {
+        let header_len = self.header_len();
+        match String::from_utf8(self.bytes) {
+            Ok(patch) => DiffFilePatch {
+                patch,
+                omitted: self.omitted,
+            },
+            // Text in another encoding: the client cannot show it either.
+            Err(error) => DiffFilePatch {
+                patch: String::from_utf8_lossy(&error.as_bytes()[..header_len]).into_owned(),
+                omitted: Some(DiffPatchOmitted::Binary),
+            },
+        }
+    }
+}
+
+/// Run a patch-producing git command and split its output per file, reading
+/// line by line so memory stays bounded however large the diff is. A file
+/// over [`MAX_CONTENT_BYTES`] keeps only its header lines.
+fn read_patch_sections(repo: &Path, args: &[&str]) -> Result<Vec<DiffFilePatch>, String> {
+    let mut child = git_command(repo)
+        .arg("--no-optional-locks")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("Failed to read diff: {error}"))?;
+    let stderr_thread = child.stderr.take().map(|mut stderr| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = stderr.read_to_end(&mut bytes);
+            bytes
+        })
+    });
+    let mut reader = BufReader::new(child.stdout.take().expect("piped stdout"));
+
+    let mut sections = Vec::new();
+    let mut current: Option<PatchSection> = None;
+    let mut kept_total = 0usize;
+    let mut line = Vec::new();
+    let mut read_error = None;
+    loop {
+        line.clear();
+        match (&mut reader)
+            .take(MAX_CONTENT_BYTES as u64 + 1)
+            .read_until(b'\n', &mut line)
+        {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(error) => {
+                read_error = Some(error);
+                let _ = child.kill();
+                break;
+            }
+        }
+        let overlong = line.last() != Some(&b'\n') && line.len() > MAX_CONTENT_BYTES;
+        if overlong {
+            let _ = reader.skip_until(b'\n');
+        }
+        // Hunk lines start with a space, `+`, `-` or `\`, so this prefix only opens a file.
+        if line.starts_with(b"diff --git ") {
+            if let Some(section) = current.take() {
+                kept_total += section.bytes.len();
+                sections.push(section.finish());
+            }
+            current = Some(PatchSection {
+                bytes: line.clone(),
+                header_len: None,
+                omitted: None,
+            });
+            continue;
+        }
+        let Some(section) = current.as_mut() else {
+            continue;
+        };
+        if section.omitted.is_some() {
+            continue;
+        }
+        if section.header_len.is_none() {
+            if line.starts_with(b"Binary files ") || line.starts_with(b"GIT binary patch") {
+                section.omitted = Some(DiffPatchOmitted::Binary);
+                continue;
+            }
+            if line.starts_with(b"@@") {
+                section.header_len = Some(section.bytes.len());
+            }
+        }
+        let size = section.bytes.len() + line.len();
+        if overlong || size > MAX_CONTENT_BYTES || kept_total + size > MAX_PATCH_TOTAL_BYTES {
+            section.bytes = section.bytes[..section.header_len()].to_vec();
+            section.omitted = Some(DiffPatchOmitted::TooLarge);
+        } else {
+            section.bytes.extend_from_slice(&line);
+        }
+    }
+    sections.extend(current.map(PatchSection::finish));
+
+    let status = child.wait();
+    let stderr = stderr_thread
+        .and_then(|thread| thread.join().ok())
+        .unwrap_or_default();
+    if let Some(error) = read_error {
+        return Err(format!("Failed to read diff: {error}"));
+    }
+    match status {
+        Ok(status) if status.success() => Ok(sections),
+        _ => {
+            let detail = String::from_utf8_lossy(&stderr);
+            Err(format!("Failed to read diff: {}", detail.trim()))
+        }
     }
 }
 
@@ -2227,7 +2389,6 @@ fn name_status_entry<'a>(
         _ => (fields.next()?.to_string(), None),
     };
     Some(FileDiff {
-        lang: lang_from_path(&path).to_string(),
         path,
         old_path,
         status,
@@ -2258,22 +2419,6 @@ fn parse_raw_numstat(text: &str) -> Vec<FileDiff> {
         }
     }
     entries
-}
-
-/// Restrict working-tree changes to one side and dedupe by path.
-/// Untracked files always live on the unstaged side.
-fn filter_working_changes(changes: Vec<GitChange>, staged: bool) -> Vec<GitChange> {
-    let mut seen = std::collections::HashSet::new();
-    changes
-        .into_iter()
-        .filter(|change| {
-            (if change.status == "?" {
-                !staged
-            } else {
-                change.staged == staged
-            }) && seen.insert(change.path.clone())
-        })
-        .collect()
 }
 
 fn git_show_raw_text(repo: &Path, spec: &str) -> Option<String> {
@@ -2480,80 +2625,6 @@ fn run_git_capture(path: &Path, args: &[&str]) -> String {
     git_output(path, args, "read Git output")
         .map(|output| String::from_utf8_lossy(&output).into_owned())
         .unwrap_or_default()
-}
-
-/// Resolve a Monaco language id from a file path. Falls back to
-/// `plaintext` for unknown extensions and dotfiles we don't special-case.
-/// Kept intentionally narrow; add only languages that have real support
-/// in the loaded Monaco bundle (see `src/lib/editor/monacoEnv.ts`).
-fn lang_from_path(path: &str) -> &'static str {
-    let lower = path.to_ascii_lowercase();
-    let basename = std::path::Path::new(&lower)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(&lower);
-
-    // Special-case common extensionless files before extension match.
-    match basename {
-        "dockerfile" => return "dockerfile",
-        "makefile" | "gnumakefile" => return "makefile",
-        "cmakelists.txt" => return "cmake",
-        ".gitignore" | ".gitattributes" | ".editorconfig" => return "plaintext",
-        _ => {}
-    }
-
-    let ext = std::path::Path::new(&lower)
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("");
-
-    match ext {
-        "ts" | "mts" | "cts" => "typescript",
-        "tsx" => "typescript",
-        "js" | "mjs" | "cjs" => "javascript",
-        "jsx" => "javascript",
-        "json" | "jsonc" => "json",
-        "html" | "htm" => "html",
-        "css" => "css",
-        "scss" | "sass" => "scss",
-        "less" => "less",
-        "svelte" => "svelte",
-        "vue" => "html",
-        "rs" => "rust",
-        "go" => "go",
-        "py" | "pyi" => "python",
-        "rb" => "ruby",
-        "java" => "java",
-        "kt" | "kts" => "kotlin",
-        "swift" => "swift",
-        "c" | "h" => "c",
-        "cc" | "cpp" | "cxx" | "hh" | "hpp" | "hxx" => "cpp",
-        "m" | "mm" => "objective-c",
-        "cs" => "csharp",
-        "php" => "php",
-        "sh" | "bash" | "zsh" => "shell",
-        "fish" => "fish",
-        "ps1" => "powershell",
-        "lua" => "lua",
-        "sql" => "sql",
-        "yml" | "yaml" => "yaml",
-        "toml" => "toml",
-        "ini" | "cfg" => "ini",
-        "xml" | "svg" => "xml",
-        "md" | "markdown" => "markdown",
-        "nix" => "nix",
-        "dart" => "dart",
-        "r" => "r",
-        "scala" | "sc" => "scala",
-        "ex" | "exs" => "elixir",
-        "erl" | "hrl" => "erlang",
-        "hs" => "haskell",
-        "clj" | "cljs" | "cljc" | "edn" => "clojure",
-        "proto" => "proto",
-        "graphql" | "gql" => "graphql",
-        "tex" => "latex",
-        _ => "plaintext",
-    }
 }
 
 /// Run a `git diff` variant and return stdout as a String, or `None` if empty.
@@ -2891,7 +2962,12 @@ fn mutation_error(output: &std::process::Output) -> ApiError {
     ApiError::Internal(message)
 }
 
-fn push_status_entries(changes: &mut Vec<GitChange>, file_path: &str, xy: &str) {
+fn push_status_entries(
+    changes: &mut Vec<GitChange>,
+    file_path: &str,
+    xy: &str,
+    old_path: Option<&str>,
+) {
     let mut statuses = xy.chars();
     let index = statuses.next().unwrap_or(' ');
     let worktree = statuses.next().unwrap_or(' ');
@@ -2903,6 +2979,9 @@ fn push_status_entries(changes: &mut Vec<GitChange>, file_path: &str, xy: &str) 
             staged: true,
             additions: None,
             deletions: None,
+            old_path: old_path
+                .filter(|_| matches!(index, 'R' | 'C'))
+                .map(str::to_string),
         });
     }
 
@@ -2913,6 +2992,7 @@ fn push_status_entries(changes: &mut Vec<GitChange>, file_path: &str, xy: &str) 
             staged: false,
             additions: None,
             deletions: None,
+            old_path: None,
         });
     }
 }
@@ -3102,7 +3182,7 @@ mod tests {
 
         let svc = GitService::new();
         let (old, new, binary) =
-            svc.get_working_diff_file_content(&dir, "foo.txt", GitStatus::Deleted, false);
+            svc.get_working_diff_file_content(&dir, "foo.txt", None, GitStatus::Deleted, false);
 
         std::fs::remove_dir_all(&dir).ok();
         assert_eq!(old.as_deref(), Some("alpha\nbeta\n"));
@@ -3508,6 +3588,110 @@ mod tests {
     }
 
     #[test]
+    fn patch_sections_split_cap_and_flag_binary() {
+        let repo = temp_repo("patch");
+        std::fs::write(repo.join("bin.dat"), [0u8, 1, 2, 3]).unwrap();
+        std::fs::write(repo.join("moved.txt"), "keep\nthese\nlines\n").unwrap();
+        std::fs::write(repo.join("big.txt"), "small\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "fixtures"]);
+
+        std::fs::write(repo.join("a.txt"), "one\ntwo\n").unwrap();
+        std::fs::write(repo.join("bin.dat"), [0u8, 9, 9, 9]).unwrap();
+        git(&repo, &["mv", "moved.txt", "renamed.txt"]);
+        std::fs::write(repo.join("big.txt"), "line\n".repeat(MAX_CONTENT_BYTES / 4)).unwrap();
+        git(&repo, &["add", "-A"]);
+
+        let service = GitService::new();
+        let source = DiffSource::Working { staged: true };
+        let sections = service.get_diff_patch(&repo, &source, &[]).unwrap();
+        let scoped = service.get_diff_patch(&repo, &source, &["a.txt"]).unwrap();
+        std::fs::remove_dir_all(&repo).ok();
+
+        assert_eq!(sections.len(), 4);
+        assert!(sections
+            .iter()
+            .all(|section| section.patch.starts_with("diff --git ")));
+        let find = |name: &str| {
+            sections
+                .iter()
+                .find(|section| section.patch.lines().next().unwrap().ends_with(name))
+                .unwrap_or_else(|| panic!("section for {name}"))
+        };
+        let text = find("b/a.txt");
+        assert_eq!(text.omitted, None);
+        assert!(text.patch.contains("\n@@") && text.patch.ends_with("+two\n"));
+        let binary = find("b/bin.dat");
+        assert_eq!(binary.omitted, Some(DiffPatchOmitted::Binary));
+        assert!(!binary.patch.contains("@@"));
+        let renamed = find("b/renamed.txt");
+        assert!(renamed
+            .patch
+            .contains("rename from moved.txt\nrename to renamed.txt\n"));
+        let big = find("b/big.txt");
+        assert_eq!(big.omitted, Some(DiffPatchOmitted::TooLarge));
+        assert!(big.patch.contains("+++ b/big.txt") && !big.patch.contains("@@"));
+
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].patch, text.patch);
+    }
+
+    #[test]
+    fn staged_rename_reports_old_path() {
+        let repo = temp_repo("staged-rename");
+        git(&repo, &["mv", "a.txt", "b.txt"]);
+
+        let service = GitService::new();
+        let summary = service.get_summary(&repo).unwrap();
+        let content = service.get_diff_file_content(
+            &repo,
+            &DiffSource::Working { staged: true },
+            "b.txt",
+            Some("a.txt"),
+            GitStatus::Renamed,
+        );
+        std::fs::remove_dir_all(&repo).ok();
+
+        let change = summary
+            .changes
+            .iter()
+            .find(|change| change.staged)
+            .expect("staged change");
+        assert_eq!(change.path, "b.txt");
+        assert_eq!(change.status, "R");
+        assert_eq!(change.old_path.as_deref(), Some("a.txt"));
+        assert_eq!(
+            content,
+            (Some("one\n".to_string()), Some("one\n".to_string()), false)
+        );
+    }
+
+    #[test]
+    fn scoped_patch_pairs_rename_into_scope() {
+        let repo = temp_repo("scoped-rename");
+        std::fs::create_dir_all(repo.join("d")).unwrap();
+        std::fs::write(repo.join("d/old.txt"), "one\ntwo\nthree\nfour\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "fixture"]);
+        std::fs::create_dir_all(repo.join("e")).unwrap();
+        git(&repo, &["mv", "d/old.txt", "e/new.txt"]);
+
+        let sections = GitService::new()
+            .get_diff_patch(
+                &repo,
+                &DiffSource::Working { staged: true },
+                &["e", "d/old.txt"],
+            )
+            .unwrap();
+        std::fs::remove_dir_all(&repo).ok();
+
+        assert_eq!(sections.len(), 1);
+        assert!(sections[0]
+            .patch
+            .contains("rename from d/old.txt\nrename to e/new.txt\n"));
+    }
+
+    #[test]
     fn stash_content_includes_untracked_with_stats() {
         let repo = temp_repo("stash");
         std::fs::write(repo.join("a.txt"), "one\ntwo\n").unwrap();
@@ -3515,7 +3699,8 @@ mod tests {
         git(&repo, &["stash", "push", "-u", "-q"]);
 
         let service = GitService::new();
-        let files = service.stash_list(&repo).remove(0).files;
+        assert_eq!(service.stash_list(&repo).len(), 1);
+        let files = service.stash_files(&repo, 0);
         let tracked = files
             .iter()
             .find(|file| file.path == "a.txt")

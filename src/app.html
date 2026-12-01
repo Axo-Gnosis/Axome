@@ -177,19 +177,9 @@
         // callbacks that change geometry the same observer watches. Monaco's
         // layout() legitimately does this; filtering keeps the error overlay
         // clean while real errors still surface.
-        //
-        // The root-cause fix lives in MonacoDiffBody and DiffStack, which
-        // RAF-coalesce their ResizeObserver callbacks so layout() runs
-        // AFTER the observer returns. This filter is defense in depth for
-        // any future observer we miss.
         const BENIGN_MESSAGE_PATTERNS = [
           /^ResizeObserver loop/i,
-          /^ResizeObserver loop completed with undelivered notifications/i,
-          // Monaco DiffEditor: the diff-worker promise rejects when the
-          // editor swaps or disposes its model mid-compute. Happens during
-          // normal pool churn (scroll in/out fast, collapse-all, teardown).
-          // Internal to Monaco — no API to catch it at the call site.
-          /^no diff result available/i
+          /^ResizeObserver loop completed with undelivered notifications/i
         ]
         const isBenign = (msg) => typeof msg === 'string' && BENIGN_MESSAGE_PATTERNS.some((re) => re.test(msg))
 

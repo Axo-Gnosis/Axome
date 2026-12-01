@@ -34,6 +34,7 @@
   },
   "dependencies": {
     "@hugeicons/core-free-icons": "^4.4.0",
+    "@pierre/diffs": "^1.7.2",
     "@shikijs/monaco": "^4.4.3",
     "@tauri-apps/api": "^2.11.1",
     "@tauri-apps/plugin-clipboard-manager": "^2.3.2",

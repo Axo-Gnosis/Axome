@@ -1398,6 +1398,8 @@ export interface GitChange {
   staged: boolean
   additions: number | null
   deletions: number | null
+  /** Original path of a staged rename or copy. */
+  old_path: string | null
 }
 
 export interface GitSummary {
@@ -1628,9 +1630,16 @@ export interface FileDiff {
   path: string
   oldPath: string | null
   status: GitStatusKind
-  lang: string
   additions: number | null
   deletions: number | null
+}
+
+export type DiffPatchOmitted = 'binary' | 'too_large'
+
+/** One file's `diff --git` section; header lines only when `omitted` is set. */
+export interface DiffFilePatch {
+  patch: string
+  omitted: DiffPatchOmitted | null
 }
 
 // Per-file content payload for working-tree, commit and stash diffs.
@@ -1729,7 +1738,6 @@ export interface StashEntry {
   index: number
   message: string
   date: string
-  files: FileDiff[]
 }
 
 // BRANCHES //

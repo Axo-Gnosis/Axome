@@ -37,7 +37,7 @@ export function titleForDiffGitLineAction(action: DiffGitLineAction): string {
   }
 }
 
-export async function stageDiffIndexContent(context: DiffGitLineActionContext, content: string): Promise<void> {
+async function stageDiffIndexContent(context: DiffGitLineActionContext, content: string): Promise<void> {
   await runGitAction(
     context.folderPath,
     (path) => backend.git.stageFileContent(path, context.filePath, indexContentForStatus(context.status, content)),

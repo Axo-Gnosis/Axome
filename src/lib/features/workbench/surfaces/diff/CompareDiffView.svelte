@@ -1,10 +1,10 @@
 <script lang="ts">
   import { backend } from '$lib/api/backend'
   import type { DiffFileContent, FileDiff } from '$lib/types/backend'
-  import { filePathToLanguage } from '$lib/features/editor/languageMap'
   import { watchFileDir } from '$lib/features/files/explorer.svelte'
   import type { CompareFileSide, CompareSide } from '$lib/features/workbench/model'
   import DiffStack from '$lib/features/workbench/surfaces/diff/DiffStack.svelte'
+  import { contentsBody, type DiffStackSource } from '$lib/features/workbench/surfaces/diff/diffSource'
   import { compareSideLabel } from '$lib/features/workbench/surfaces/diff/service.svelte'
   import { GitCompareIcon } from '@hugeicons/core-free-icons'
   import Icon from '$lib/icons/Icon.svelte'
@@ -18,7 +18,8 @@
   // clipboard text on characters.
   const MAX_COMPARE_BYTES = 2 * 1024 * 1024
   let diskVersion = $state(0)
-  let content = $state<DiffFileContent | null>(null)
+  let content = $state.raw<DiffFileContent | null>(null)
+  let contentVersion = $state(0)
   let error = $state<string | null>(null)
   /** Last result per file; a disk event re-reads only files whose stat identity moved. */
   const fileCache = new Map<string, { version: string; text: string | null }>()
@@ -29,10 +30,14 @@
     path: right.path,
     oldPath: null,
     status: 'modified',
-    lang: filePathToLanguage(folderPath, right.path),
     additions: null,
     deletions: null
   })
+  const missing: DiffFileContent = { oldContent: null, newContent: null, binary: false }
+  const stackSource: DiffStackSource = {
+    loadContents: async () => content ?? missing,
+    loadBodies: async () => new Map([[right.path, contentsBody(content ?? missing)]])
+  }
 
   function diffable(text: string): string | null {
     return text.length > MAX_COMPARE_BYTES || text.slice(0, 8192).includes('\0') ? null : text
@@ -97,6 +102,7 @@
           content.binary !== next.binary
         ) {
           content = next
+          contentVersion += 1
         }
         error = null
       } catch (cause) {
@@ -123,17 +129,7 @@
       {leftLabel} and {rightLabel} are identical.
     </div>
   {:else if content}
-    {#key content}
-      {@const loadedContent = content}
-      <DiffStack
-        files={[row]}
-        initialFile={right.path}
-        idPrefix="compare-file"
-        {folderPath}
-        contentFetcher={() => Promise.resolve(loadedContent)}
-        loading={false}
-      />
-    {/key}
+    <DiffStack files={[row]} source={stackSource} refreshKey={String(contentVersion)} {folderPath} />
   {:else}
     <div class="flex flex-1 items-center justify-center text-base text-subtle">Loading…</div>
   {/if}

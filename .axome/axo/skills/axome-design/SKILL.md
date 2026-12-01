@@ -601,6 +601,10 @@ Every model choice uses `ModelPicker` (`features/chat/elements/model-picker`), n
 
 `ui/slider` `Slider` is the single-value slider: `h-5` pill track in `bg-surface`, filled range `bg-accent-dim`, `bg-max` thumb with `shadow-focus-ring` focus; `ticks` dots every step (`bg-subtle`, `bg-ground/40` inside the range) for discrete scales.
 
+### 11.19 Diff stack
+
+`surfaces/diff/DiffStack.svelte` renders every multi-file diff. File header: 28px on `raised` (`overlay` on hover), status letter, file icon, mono path, `+`/`-` counts, actions right. "N unmodified lines" rows: 24px on `surface`. Code sits on `ground` in the editor theme; changed lines take `success` / `danger` washes at 8% (line), 12% (gutter) and 22% (inline emphasis). Gutter actions are solid `1lh` square buttons with `ground` icons, stacked just past the line number: `success` (stage) over `danger` (revert), or `accent` (unstage). Header actions are `IconButton`s (`sm`, 12px icon, `accent/15` hover so they read on `raised`). No padding between a header, its code and the next file. A failed first load replaces "Loading diff…" with the error in `text-danger` and a **Retry** `Button`; a failed refresh toasts and keeps the rows.
+
 ---
 
 ## 12 · Do / Don't

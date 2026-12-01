@@ -8,7 +8,8 @@ const change: GitChange = {
   status: 'M',
   staged: true,
   additions: 1,
-  deletions: 1
+  deletions: 1,
+  old_path: null
 }
 
 function summary(patch: Partial<GitSummary> = {}): GitSummary {

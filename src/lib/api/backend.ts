@@ -55,6 +55,7 @@ import type {
   CommitDetail,
   ConfigSchemaEntry,
   DiffFileContent,
+  DiffFilePatch,
   DiffSource,
   ActivityMapSnapshot,
   EffectiveSettingsPayload,
@@ -434,14 +435,9 @@ export const backend = {
     ): Promise<DiffFileContent> {
       return invoke<DiffFileContent>('diff_get_file', { path, source, filePath, oldPath, status })
     },
-    /**
-     * Cheap working-tree diff index; file list + metadata only,
-     * no content. Pair with [`getDiffFile`] to load each
-     * file lazily so a 200-file working tree doesn't ship a
-     * multi-megabyte payload before the user has expanded any row.
-     */
-    getWorkingDiffIndex(path: string, staged: boolean): Promise<FileDiff[]> {
-      return invoke<FileDiff[]>('diff_get_working_index', { path, staged })
+    /** Per-file patches for a whole diff source, in one git call. Untracked working files are not included. */
+    getDiffPatch(path: string, source: DiffSource, pathspecs: string[] = []): Promise<DiffFilePatch[]> {
+      return invoke<DiffFilePatch[]>('diff_get_patch', { path, source, pathspecs })
     },
 
     // Write operations
@@ -492,6 +488,9 @@ export const backend = {
     },
     stashList(path: string): Promise<StashEntry[]> {
       return invoke<StashEntry[]>('git_stash_list', { path })
+    },
+    stashFiles(path: string, index: number): Promise<FileDiff[]> {
+      return invoke<FileDiff[]>('git_stash_files', { path, index })
     },
     init(path: string): Promise<void> {
       return invoke<void>('git_init', { path })

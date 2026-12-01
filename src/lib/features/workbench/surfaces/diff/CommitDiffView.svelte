@@ -4,7 +4,7 @@
   import { formatFullDate } from '$lib/utils/date'
   import type { CommitDetail } from '$lib/types/backend'
   import DiffStack from '$lib/features/workbench/surfaces/diff/DiffStack.svelte'
-  import type { DiffContentFetcher } from '$lib/features/editor/renderers/monaco/diff/diffModels.svelte'
+  import { gitDiffSource } from '$lib/features/workbench/surfaces/diff/diffSource'
   import { IconButton } from '$lib/components/ui/button'
   import {
     GitCommitHorizontalIcon,
@@ -44,8 +44,7 @@
     })
   })
 
-  const contentFetcher: DiffContentFetcher = (entry) =>
-    backend.git.getDiffFile(folderPath, { kind: 'commit', hash: commitHash }, entry.path, entry.oldPath, entry.status)
+  const source = $derived(gitDiffSource(folderPath, { kind: 'commit', hash: commitHash }))
 
   async function copyHash() {
     await platform.clipboard.writeText(commitHash)
@@ -97,6 +96,6 @@
       </div>
     </div>
 
-    <DiffStack {files} {loading} {initialFile} idPrefix="commit-file" {folderPath} {commitHash} {contentFetcher} />
+    <DiffStack {files} {loading} {initialFile} {folderPath} {commitHash} {source} />
   </div>
 {/if}

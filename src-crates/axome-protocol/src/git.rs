@@ -8,6 +8,9 @@ pub struct GitChange {
     pub staged: bool,
     pub additions: Option<i32>,
     pub deletions: Option<i32>,
+    /// Original path of a staged rename or copy.
+    #[serde(default)]
+    pub old_path: Option<String>,
 }
 
 /// Summary of git state for a project path.
@@ -217,13 +220,12 @@ pub struct CommitDetail {
     pub files: Vec<crate::file_diff::FileDiff>,
 }
 
-/// A single stash entry with its file changes.
+/// A single stash entry. Its files load separately through `git_stash_files`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StashEntry {
     pub index: usize,
     pub message: String,
     pub date: String,
-    pub files: Vec<crate::file_diff::FileDiff>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
