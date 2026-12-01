@@ -4,6 +4,19 @@
   b2n,
   runtimeLibraries,
 }:
+let
+  # Workspace crates compile incrementally; every other crate goes through sccache.
+  # sccache cannot cache an incremental crate and refuses to start while CARGO_INCREMENTAL is
+  # set, so those calls go straight to rustc. The file is named `sccache` because the `cc`
+  # crate caches C objects only through a wrapper of that name.
+  rustcWrapper = pkgs.writeShellScriptBin "sccache" ''
+    for arg; do
+      case $arg in incremental=* | -Cincremental=*) exec "$@" ;; esac
+    done
+    unset CARGO_INCREMENTAL
+    exec ${pkgs.sccache}/bin/sccache "$@"
+  '';
+in
 pkgs.mkShell {
   name = "axome-dev-shell";
 
@@ -60,7 +73,8 @@ pkgs.mkShell {
     axome_export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS "-C link-arg=-fuse-ld=mold"
     axome_export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER "clang"
     axome_export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS "-C link-arg=-fuse-ld=mold"
-    axome_export RUSTC_WRAPPER "sccache"
+    axome_export RUSTC_WRAPPER "${rustcWrapper}/bin/sccache"
+    axome_export CARGO_INCREMENTAL "1"
     axome_export LD_LIBRARY_PATH "${lib.makeLibraryPath runtimeLibraries}"
     axome_export LIBCLANG_PATH "${pkgs.llvmPackages.libclang.lib}/lib"
     # Keep EGL, DRI, and GBM on this Mesa; host drivers may need a newer glibc.

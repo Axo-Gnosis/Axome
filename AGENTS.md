@@ -70,7 +70,7 @@ Plans and the user-facing reference live in dedicated files. Do not duplicate th
 
 ## Validation
 
-Run Rust checks inside `nix develop` (so `mold`, `sccache`, and `cargo-nextest` are active). Use the narrowest relevant checks that exist today:
+Run Rust checks inside `nix develop` (so `mold`, `sccache` for dependencies, incremental compilation for workspace crates, and `cargo-nextest` are active). Use the narrowest relevant checks that exist today:
 
 - `bun run check`
 - `bun run build`
