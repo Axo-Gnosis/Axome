@@ -1,13 +1,16 @@
 // Unified session rows for indexed history, host activity and retained work.
 
 import type { StatusTone } from '$lib/components/ui/status-dot'
-import { activeTerminalView, type ActiveChat } from '$lib/features/active-work/projection'
+import { describeTerminal, type ActiveChat } from '$lib/features/active-work/projection'
 import { formatClock, formatCount } from '$lib/features/chat/format'
 import { chatHostKey, meaningfulChatTitle, type OpenChatItem } from '$lib/features/chat/identity'
-import { terminalItemKey } from '$lib/features/terminal/identity'
-import type { ActiveTerminalItem, IndexedSession } from '$lib/types/backend'
+import { describeTerminalStatus } from '$lib/features/terminal/behaviors'
+import { terminalItemKey, type TerminalDescriptor } from '$lib/features/terminal/identity'
+import type { ActiveTerminalItem, CompletedTerminalItem, IndexedSession } from '$lib/types/backend'
 import { normalizeAbsolutePath } from '$lib/utils/paths'
-import type { ChatSessionTarget, OpenItem, OpenTerminalItem, SessionTarget, TerminalDescriptor } from './openItem'
+import type { ChatSessionTarget, OpenItem } from './openItem'
+
+type SessionTarget = ChatSessionTarget | TerminalDescriptor
 
 export interface ActiveStatusDisplay {
   tone: StatusTone
@@ -33,6 +36,9 @@ export interface SessionItem {
   lastMessage: { role: 'user' | 'agent'; text: string } | null
   updatedAt: string | null
   updatedMs: number
+  terminalStartedAt: number | null
+  /** Set only on finished runs, which are listed under their expanded project. */
+  completed: CompletedTerminalItem | null
 }
 
 export interface SessionWork {
@@ -152,7 +158,7 @@ function sessionRow(
   indexed: IndexedSession | null = null
 ): SessionItem {
   const tone = activeStatus?.tone ?? 'idle'
-  const updatedAt = indexed?.updatedAt ?? null
+  const updatedAt = indexed?.updatedAt ?? (activeChat ? new Date(activeChat.updatedAt).toISOString() : null)
   return {
     key,
     target,
@@ -168,7 +174,9 @@ function sessionRow(
     model: indexed?.model ?? null,
     messageCount: indexed?.messageCount ?? null,
     lastMessage: indexed?.lastMessage ?? null,
-    updatedMs: parseTimestamp(updatedAt)
+    updatedMs: parseTimestamp(updatedAt),
+    terminalStartedAt: null,
+    completed: null
   }
 }
 
@@ -186,40 +194,23 @@ function buildChatItem(
   return sessionRow(destination, key, title, 'axo', describeChatStatus(activeChat), activeChat, indexed)
 }
 
-export function describeTerminalStatus({
-  status,
-  exitCode
-}: Pick<TerminalDescriptor, 'status' | 'exitCode'>): Omit<ActiveStatusDisplay, 'detail'> {
-  switch (status) {
-    case 'running':
-      return { tone: 'working', label: 'Running' }
-    case 'failed':
-      return { tone: 'danger', label: 'Failed to start' }
-    case 'unknown':
-      return { tone: 'waiting', label: 'Status unknown' }
-    case 'exited':
-      return {
-        tone: exitCode !== null && exitCode !== 0 ? 'danger' : 'idle',
-        label: exitCode === null ? 'Exited' : `Exited (${exitCode})`
-      }
+function buildTerminalItem(terminal: ActiveTerminalItem | CompletedTerminalItem): SessionItem {
+  const target = describeTerminal(terminal)
+  const source = target.terminalKind === 'task' ? 'Task' : 'Terminal'
+  const completed = 'finishedAt' in terminal ? terminal : null
+  const status = describeTerminalStatus({
+    status: completed ? 'exited' : 'running',
+    exitCode: completed?.exitCode ?? null
+  })
+  return {
+    ...sessionRow(target, terminalItemKey(target.folderPath, target.runId), target.label, source, {
+      ...status,
+      detail: source
+    }),
+    isActive: !completed,
+    terminalStartedAt: 'startedAt' in terminal ? terminal.startedAt : null,
+    completed
   }
-}
-
-function buildTerminalItem(terminal: TerminalDescriptor, list: 'history' | 'open'): SessionItem {
-  const source = terminal.terminalKind === 'task' ? 'Task' : 'Terminal'
-  const status =
-    list === 'open'
-      ? { ...describeTerminalStatus(terminal), detail: terminal.preset ?? source }
-      : terminal.status === 'running'
-        ? { ...describeTerminalStatus(terminal), detail: terminal.preset ? `${source} · ${terminal.preset}` : source }
-        : null
-  return sessionRow(
-    terminal,
-    terminal.key ?? terminalItemKey(terminal.folderPath, terminal.runId),
-    terminal.label || source,
-    source,
-    status
-  )
 }
 
 function buildLiveChatItem(chat: ActiveChat, retained?: OpenChatItem): SessionItem {
@@ -228,11 +219,7 @@ function buildLiveChatItem(chat: ActiveChat, retained?: OpenChatItem): SessionIt
   return buildChatItem(target, chat, null)
 }
 
-function buildLiveTerminalItem(terminal: ActiveTerminalItem, retained?: OpenTerminalItem): SessionItem {
-  return buildTerminalItem(retained ?? activeTerminalView(terminal), 'history')
-}
-
-/** Project inputs already scoped to one routed folder. Retained items only enrich matching history rows. */
+/** Project inputs already scoped to one routed folder. Retained chats only enrich matching history rows. */
 export function buildSessionItems({
   folderPath,
   activeChats,
@@ -242,11 +229,7 @@ export function buildSessionItems({
 }: BuildSessionItemsInput): SessionItem[] {
   const chatsBySession = new Map(activeChats.map((chat) => [chat.sessionId, chat]))
   const retainedChats = new Map<string, OpenChatItem>()
-  const retainedTerminals = new Map<string, OpenTerminalItem>()
-  for (const item of openItems) {
-    if (item.kind === 'terminal') retainedTerminals.set(item.key, item)
-    else if (item.sessionId !== null) retainedChats.set(item.sessionId, item)
-  }
+  for (const item of openItems) if (item.sessionId !== null) retainedChats.set(item.sessionId, item)
 
   const items = indexed.map((session) => {
     const { sessionId } = session
@@ -258,22 +241,43 @@ export function buildSessionItems({
   for (const chat of chatsBySession.values()) {
     items.push(buildLiveChatItem(chat, retainedChats.get(chat.sessionId)))
   }
-  for (const term of activeTerminals) {
-    const retained = retainedTerminals.get(terminalItemKey(folderPath, term.runId))
-    items.push(buildLiveTerminalItem(term, retained))
-  }
+  for (const terminal of activeTerminals) items.push(buildTerminalItem(terminal))
   return items
 }
 
-/** Build a row from the client's retained items, including drafts and exited terminal runs. */
+/** Build a row from the client's retained chats, including drafts. */
 export function buildOpenSessionItem(
   openItem: OpenItem,
   activeChat: ActiveChat | null = null,
   indexed: IndexedSession | null = null
 ): SessionItem {
-  return openItem.kind === 'terminal'
-    ? buildTerminalItem(openItem, 'open')
-    : buildChatItem(openItem, activeChat, indexed)
+  return buildChatItem(openItem, activeChat, indexed)
+}
+
+/** An expanded project: live chats not open here and running terminals, then finished runs, then past chats. */
+export function projectSessionBands(items: readonly SessionItem[], completed: readonly CompletedTerminalItem[]) {
+  const live: SessionItem[] = []
+  const past: SessionItem[] = []
+  for (const item of items) {
+    if (item.target.kind === 'terminal') live.push(item)
+    else if (item.target.key === undefined && !item.isArchived) (item.activeChat ? live : past).push(item)
+  }
+  const isTerminal = (item: SessionItem) => Number(item.target.kind === 'terminal')
+  return {
+    live: live.sort((a, b) => isTerminal(a) - isTerminal(b) || b.updatedMs - a.updatedMs),
+    finished: completed.map(buildTerminalItem),
+    past: past.sort((a, b) => b.updatedMs - a.updatedMs)
+  }
+}
+
+/** Collapsed-row counts: live chats not open here, and every running terminal. Stale hosts count nothing. */
+export function projectLiveCounts({ activeChats, activeTerminals, openItems }: SessionWork, fresh: boolean) {
+  if (!fresh) return { chats: 0, terminals: 0 }
+  const retained = new Set(openItems.map(({ sessionId }) => sessionId))
+  return {
+    chats: activeChats.filter(({ sessionId }) => !retained.has(sessionId)).length,
+    terminals: activeTerminals.length
+  }
 }
 
 export function openListStatus(item: SessionItem, nowMs: number): ActiveStatusDisplay {
@@ -288,16 +292,14 @@ export function openListStatus(item: SessionItem, nowMs: number): ActiveStatusDi
 }
 
 /** A history row is open if this client retained it or its host still reports it. */
-export function isSessionOpen({ target, activeChat }: SessionItem): boolean {
-  return target.key !== undefined || target.kind === 'terminal' || activeChat !== null
+export function isSessionOpen({ target, activeChat, completed }: SessionItem): boolean {
+  return target.kind === 'terminal' ? !completed : target.key !== undefined || activeChat !== null
 }
 
 export function isSessionSelected({ target, key }: SessionItem, selected: OpenItem | undefined): boolean {
-  if (selected === undefined) return false
-  if (target.key !== undefined || target.kind === 'terminal') return key === selected.key
-  return (
-    selected.kind === 'chat' && selected.sessionId === target.sessionId && selected.folderPath === target.folderPath
-  )
+  if (selected === undefined || target.kind === 'terminal') return false
+  if (target.key !== undefined) return key === selected.key
+  return selected.sessionId === target.sessionId && selected.folderPath === target.folderPath
 }
 
 export function calendarBoundaries(nowMs: number): CalendarBoundaries {
@@ -311,6 +313,15 @@ export function calendarBoundaries(nowMs: number): CalendarBoundaries {
     startOfWeek: new Date(y, m, day - 6).getTime(),
     startOfMonth: new Date(y, m, day - 29).getTime()
   }
+}
+
+/** "<1m", "3m", "2h14m", "3d": run age at the navigator's minute resolution. */
+export function formatElapsed(ms: number): string {
+  const minutes = Math.floor(Math.max(0, ms) / 60_000)
+  if (minutes < 1) return '<1m'
+  if (minutes < 60) return `${minutes}m`
+  if (minutes < 24 * 60) return `${Math.floor(minutes / 60)}h${String(minutes % 60).padStart(2, '0')}m`
+  return `${Math.floor(minutes / 1440)}d`
 }
 
 /** Compact right-edge timestamp for a session row (clock time today, day/date otherwise). */

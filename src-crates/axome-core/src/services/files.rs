@@ -851,7 +851,7 @@ fn list_paths_with_filter(
 // ── Paste helpers ─────────────────────────────────────────────────
 
 /// Reject lexical paths that can escape the project root.
-fn validate_path(file_path: &str) -> Result<(), ApiError> {
+pub(crate) fn validate_path(file_path: &str) -> Result<(), ApiError> {
     if Path::new(file_path).components().any(|component| {
         matches!(
             component,

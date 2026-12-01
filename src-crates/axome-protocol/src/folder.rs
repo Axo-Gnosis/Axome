@@ -29,6 +29,16 @@ pub struct FolderEntry {
     pub is_dir: bool,
 }
 
+/// One-shot project launch options. No environment or watcher is started.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectMenuConfig {
+    pub shells: crate::shell::ShellListing,
+    pub tasks: Vec<crate::task::TaskDefinition>,
+    /// A malformed task file does not hide the shell presets.
+    pub tasks_error: Option<String>,
+}
+
 /// A folder in this host’s project catalog. Both timestamps are Unix epoch milliseconds.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]

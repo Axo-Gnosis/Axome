@@ -14,18 +14,25 @@
   import { retainedTextModelBase } from '$lib/features/editor/renderers/monaco/text/modelCache'
   import { filePathToLanguage, isBinaryFile, isMarkdownFile, mediaKind } from '$lib/features/editor/languageMap'
   import { lspSelectorsMatch } from '$lib/features/editor/lsp/registry'
-  import { basename, dirname, toProjectRelativePath } from '$lib/utils/paths'
+  import { dirname, hostRoot, splitRemotePath } from '$lib/utils/paths'
+  import { watchFileDir } from '$lib/features/files/explorer.svelte'
+  import {
+    diskLocation,
+    diskProjectRelative,
+    textProjectFile,
+    textTargetName,
+    type DiskTarget
+  } from '$lib/features/workbench/document'
+  import type { TextTab } from '$lib/features/workbench/model'
+  import { canObserveActiveWork } from '$lib/features/active-work/state.svelte'
   import MarkdownRenderer from '$lib/components/markdown/MarkdownRenderer.svelte'
   import MediaViewer from '$lib/features/workbench/surfaces/text/MediaViewer.svelte'
-  import { watchFileDir } from '$lib/features/files/explorer.svelte'
   import {
     approveLargeTextFile,
     isLargeTextFileApproved,
-    discardTextSurfaceBuffer,
-    getTextBaseVersion,
+    getTextDiskBase,
     isTextSurfaceDirty,
     markTextSurfaceSaved,
-    setTextBaseVersion,
     setTextSurfaceDirty
   } from '$lib/features/workbench/surfaces/text/buffers.svelte'
   import { getRightTab, promoteRightTab, writeTextRightTab } from '$lib/features/workbench/rightPane.svelte'
@@ -35,24 +42,17 @@
 
   type Mode = 'edit' | 'preview' | 'split'
 
-  let {
-    tabId,
-    filePath,
-    folderPath,
-    gitRef,
-    refLabel,
-    initialTemporary = false
-  }: {
-    tabId: string
-    /** `null` = unsaved "Untitled" buffer. First save triggers save-as. */
-    filePath: string | null
-    folderPath: string
-    /** If set, load content from this git ref (read-only). */
-    gitRef?: string
-    /** Display label for the snapshot (e.g. "abc1234"). */
-    refLabel?: string
-    initialTemporary?: boolean
-  } = $props()
+  let { tab }: { tab: TextTab } = $props()
+  const tabId = $derived(tab.id)
+  const folderPath = $derived(tab.folderPath)
+  const target = $derived(tab.target)
+  const diskPath = $derived(target.kind === 'disk' ? target.path : null)
+  const snapshot = $derived(target.kind === 'snapshot' ? target : null)
+  const projectFile = $derived(textProjectFile(tab))
+  const name = $derived(textTargetName(target))
+  const io = $derived(diskPath ? diskLocation(diskPath) : null)
+  const markdownFolder = $derived(diskPath ? (hostRoot(diskPath) ?? '/') : folderPath)
+  const markdownFile = $derived(diskPath ? (splitRemotePath(diskPath)?.path ?? diskPath).slice(1) : projectFile)
 
   const WHOLE_FILE_LIMIT = 16 * 1024 * 1024
   const STREAM_FILE_LIMIT = 256 * 1024 * 1024
@@ -64,43 +64,35 @@
   // Metadata identity of the last streamed read; a watcher event that leaves it
   // unchanged (a sibling changed) must not re-stream up to 256 MiB.
   let streamedStatVersion: string | null = null
-  let isReadonly = $derived(!!gitRef || streamed)
-  let isUntitled = $derived(filePath == null)
+  let isReadonly = $derived(snapshot !== null || streamed)
+  let isUntitled = $derived(target.kind === 'untitled')
 
   let content = $state('')
   let editContent = $state('')
-  // Version of the bytes `content` was read from. Passed back on save so a
-  // write that would clobber someone else's change is refused instead.
-  // `null` for untitled buffers and snapshots — nothing to check against.
-  let diskVersion = $state<string | null>(null)
+  const diskBase = $derived(diskPath ? getTextDiskBase(diskPath) : undefined)
+  const baseContent = $derived(diskBase?.value ?? content)
   let loading = $state(true)
   let saving = $state(false)
   let error = $state<string | null>(null)
   // A save the backend refused because the file moved underneath us — its
   // version changed, or it was deleted — holding what it was trying to write
   // until the user picks a resolution.
-  let conflict = $state<{ targetRel: string; content: string; kind: 'conflict' | 'deleted' } | null>(null)
+  let conflict = $state<{ target: DiskTarget; content: string; kind: 'conflict' | 'deleted' } | null>(null)
   // Untitled buffers are dirty as soon as they contain any text; without
   // this we'd treat "empty unsaved file" as clean and silently drop it
   // on tab close.
-  let dirty = $derived(!isReadonly && (isUntitled ? editContent.length > 0 : editContent !== content))
+  let dirty = $derived(!isReadonly && editContent !== baseContent)
 
-  // Language/markdown detection keys off filePath. For untitled buffers
-  // there's no extension yet, so `plaintext` is the honest default.
-  let isMarkdown = $derived(!streamed && filePath != null && isMarkdownFile(filePath))
-  let isBinary = $derived(filePath != null && isBinaryFile(filePath))
-  // Git snapshots have no on-disk path for asset:// to fetch, so media
-  // preview is gated to live (non-gitRef) files.
-  let mediaKindValue = $derived(filePath != null && !gitRef ? mediaKind(filePath) : null)
-  let language = $derived(filePath != null ? filePathToLanguage(folderPath, filePath) : 'plaintext')
+  let isMarkdown = $derived(!streamed && !isUntitled && isMarkdownFile(name))
+  let isBinary = $derived(!isUntitled && isBinaryFile(name))
+  let mediaKindValue = $derived(diskPath ? mediaKind(name) : null)
+  let language = $derived(!isUntitled ? filePathToLanguage(folderPath, projectFile ?? name) : 'plaintext')
   let isNix = $derived(language === 'nix')
-  let modelKey = $derived(filePath != null && !gitRef && !streamed ? `${folderPath}/${filePath}` : null)
-  let gitSummary = $derived(getGitSummary(folderPath))
   let gitDiffRevision = $derived(
-    filePath == null || gitRef
+    !projectFile || !diskPath
       ? ''
-      : (gitSummary?.changes ?? [])
-          .filter((change) => change.path === filePath)
+      : (getGitSummary(folderPath)?.changes ?? [])
+          .filter((change) => change.path === projectFile)
           .map((change) => `${change.status}:${change.staged}:${change.additions ?? ''}:${change.deletions ?? ''}`)
           .join('|')
   )
@@ -188,7 +180,7 @@
     }
   })
 
-  let previewSource = $derived(mode === 'preview' ? content : debouncedEdit)
+  let previewSource = $derived(mode === 'preview' ? baseContent : debouncedEdit)
 
   // Bumped by every read of this surface. A read whose token went stale lost
   // its race — a newer load started, or the tab was rebound to another path —
@@ -256,8 +248,7 @@
       progress = { bytes: 0, total: stat.size }
       const file = await backend.files.readStream(requestId, folder, target, stat.version, stat.size)
       if (token !== readToken || !tab || getRightTab(tabId) !== tab) return null
-      discardTextSurfaceBuffer({ id: tabId, folderPath: folder, filePath: target })
-      approveLargeTextFile(tabId, folder, target)
+      if (diskPath) approveLargeTextFile(tabId, diskPath)
       streamed = true
       streamedStatVersion = stat.version
       mode = 'edit'
@@ -271,7 +262,7 @@
     }
   }
 
-  function applyRead(token: number, value: string, version: string | null) {
+  function applyRead(token: number, value: string) {
     if (token !== readToken) return
     readBlocked = false
     error = null
@@ -279,39 +270,41 @@
     content = value
     editContent = value
     debouncedEdit = value
-    diskVersion = version
   }
 
   async function load(approved = false) {
     cancelRead()
     const token = readToken
-    const target = filePath
+    const path = diskPath
+    const location = io
     loading = true
     error = null
-    diskVersion = null
     readBlocked = false
     largeFileSize = null
     try {
-      if (target == null || isBinaryFile(target)) {
-        // Untitled buffer or binary file: nothing to read.
-        applyRead(token, '', null)
-      } else if (gitRef) {
-        applyRead(token, await backend.git.showFile(folderPath, gitRef, target), null)
-      } else {
-        const retainedBaseContent = retainedDirtyPending ? retainedTextModelBase(folderPath, target) : null
-        if (retainedBaseContent !== null) {
-          applyRead(token, retainedBaseContent, getTextBaseVersion(folderPath, target))
+      if (isUntitled || isBinary) {
+        applyRead(token, '')
+      } else if (snapshot) {
+        applyRead(token, await backend.git.showFile(folderPath, snapshot.gitRef, snapshot.filePath))
+      } else if (path && location) {
+        const retained = retainedTextModelBase(path)
+        if (retained !== null) {
+          applyRead(token, retained)
           return
         }
-        const file = await readDisk(token, folderPath, target, approved || streamed)
+        const priorBase = getTextDiskBase(path)
+        const file = await readDisk(token, location.folderPath, location.filePath, approved || streamed)
         if (!file || token !== readToken) return
-        // A buffer with unsaved edits keeps the version those edits were based
-        // on — retained in the Monaco model across an unmount, or still live
-        // here after an external rename. Saving them against the version just
-        // read would replace an external change instead of prompting for it.
-        const retainedBase = dirty || retainedDirtyPending ? getTextBaseVersion(folderPath, target) : null
-        applyRead(token, file.content, retainedBase ?? file.version)
-        if (retainedBase == null) setTextBaseVersion(folderPath, target, file.version)
+        // Another presentation can begin editing or save while this read is in flight.
+        const currentBase = getTextDiskBase(path)
+        const dirtyBase = retainedTextModelBase(path)
+        const newerBase = currentBase !== priorBase ? currentBase?.value : undefined
+        if (dirtyBase !== null || newerBase !== undefined) {
+          applyRead(token, dirtyBase ?? newerBase ?? file.content)
+          return
+        }
+        applyRead(token, file.content)
+        if (!streamed) markTextSurfaceSaved(path, file.content, file.version, true)
       }
     } catch (e) {
       if (token !== readToken) return
@@ -336,8 +329,8 @@
     // filePath $effect below will re-run load(), which will read back
     // the just-written file and reconcile content == editContent,
     // flipping dirty=false naturally.
-    let targetRel: string
-    if (filePath == null) {
+    let destination = target.kind === 'disk' ? target : null
+    if (!destination) {
       const native = platform.native
       if (!native) {
         error = 'Save As is unavailable on this platform.'
@@ -350,24 +343,21 @@
           saving = false
           return
         }
-        const rel = toProjectRelativePath(folderPath, chosen)
+        const rel = diskProjectRelative(folderPath, chosen)
         if (!rel) {
           error = 'File must be saved inside the folder.'
           saving = false
           return
         }
-        targetRel = rel
+        destination = { kind: 'disk', path: chosen }
       } catch (e) {
         error = getErrorMessage(e)
         saving = false
         return
       }
-    } else {
-      targetRel = filePath
-      saving = true
     }
-
-    await persist(targetRel, editContent, filePath == null ? null : diskVersion)
+    saving = true
+    await persist(destination, editContent, diskBase?.version ?? null)
   }
 
   /**
@@ -375,20 +365,25 @@
    * untitled save-as (the OS dialog already confirmed any replacement) and
    * the explicit overwrite out of the conflict prompt.
    */
-  async function persist(targetRel: string, savedContent: string, expectedVersion: string | null) {
+  async function persist(destination: DiskTarget, savedContent: string, expectedVersion: string | null) {
     error = null
     try {
       if (isReadonly) {
         throw new Error('Cannot write read-only files.')
       }
-      await writeTextRightTab(tabId, targetRel, async () => {
-        diskVersion = await backend.files.write(folderPath, targetRel, savedContent, expectedVersion)
-        markTextSurfaceSaved(folderPath, targetRel, savedContent, diskVersion)
+      await writeTextRightTab(tabId, destination, async () => {
+        if (isUntitled && retainedTextModelBase(destination.path) !== null) {
+          throw new Error('An open editor has unsaved changes to this file.')
+        }
+        // Keep Save As within the project’s validated relative-path boundary.
+        const relative = isUntitled ? diskProjectRelative(folderPath, destination.path) : null
+        const location = relative ? { folderPath, filePath: relative } : diskLocation(destination.path)
+        const version = await backend.files.write(location.folderPath, location.filePath, savedContent, expectedVersion)
+        markTextSurfaceSaved(destination.path, savedContent, version, isUntitled)
         content = savedContent
-        if (filePath == null) discardTextSurfaceBuffer({ id: tabId, folderPath, filePath: null })
       })
-      if (isNix) {
-        if (await shouldUseLegacyNixLint(targetRel)) {
+      if (isNix && projectFile && diskPath === destination.path) {
+        if (await shouldUseLegacyNixLint(projectFile)) {
           await lintNix()
         } else {
           lintDiagnostics = []
@@ -399,7 +394,7 @@
       if (kind) {
         // The file changed or vanished since we read it. Keep the buffer dirty
         // and hold the write until the user picks a resolution.
-        conflict = { targetRel, content: savedContent, kind }
+        conflict = { target: destination, content: savedContent, kind }
         return
       }
       error = getErrorMessage(e)
@@ -421,23 +416,23 @@
 
   /** Take the on-disk version, dropping the unsaved edits. */
   async function reloadFromDisk() {
-    const target = filePath
+    const path = diskPath
+    const location = io
     const pending = conflict
-    if (target == null || pending == null) return
+    if (!path || !location || !pending) return
     cancelRead()
     const token = readToken
     error = null
     try {
-      const file = await readDisk(token, folderPath, target)
+      const file = await readDisk(token, location.folderPath, location.filePath)
       if (!file) {
         if (token === readToken && conflict === pending) conflict = null
         return
       }
-      if (token !== readToken || filePath !== target || conflict !== pending) return
-      // Keep Monaco mounted: load() would reattach its retained dirty buffer.
+      if (token !== readToken || conflict !== pending) return
       retainedDirtyPending = false
-      applyRead(token, file.content, file.version)
-      markTextSurfaceSaved(folderPath, target, file.content, file.version)
+      applyRead(token, file.content)
+      markTextSurfaceSaved(path, file.content, file.version, true)
       conflict = null
     } catch (e) {
       if (token !== readToken || conflict !== pending) return
@@ -452,17 +447,18 @@
     conflict = null
     if (!pending || saving) return
     saving = true
-    await persist(pending.targetRel, pending.content, null)
+    await persist(pending.target, pending.content, null)
   }
 
   /**
    * An external change to this file. Clean buffers follow disk; dirty ones keep
-   * their edits *and* their now-stale `diskVersion`, so the next save is
+   * their edits and the version they were based on, so the next save is
    * refused and the conflict prompt — not this reload — decides what wins.
    */
   async function reloadOnDiskChange() {
-    const target = filePath
-    if (target == null) return
+    const path = diskPath
+    const location = io
+    if (!path || !location) return
     // `saving` and `conflict` are the windows where a write already owns the
     // version; `retainedDirtyPending` means unsaved edits are still parked in
     // the retained Monaco model and have not reached `editContent` yet.
@@ -470,15 +466,14 @@
     cancelRead()
     const token = readToken
     try {
-      const file = await readDisk(token, folderPath, target, streamed, true)
-      if (!file) return
-      // Our own save is the common case: the version already matches.
-      if (token !== readToken || file.version === diskVersion) return
-      // Typing during the read wins; its edits are now based on the old bytes,
-      // and the stale `diskVersion` they carry is what makes the save prompt.
-      if (filePath !== target || saving || dirty || conflict !== null) return
-      applyRead(token, file.content, file.version)
-      markTextSurfaceSaved(folderPath, target, file.content, file.version)
+      const priorBase = getTextDiskBase(path)
+      const file = await readDisk(token, location.folderPath, location.filePath, streamed, true)
+      if (!file || token !== readToken) return
+      if (saving || dirty || isTextSurfaceDirty(tabId) || conflict !== null || getTextDiskBase(path) !== priorBase)
+        return
+      if (file.version === priorBase?.version) return
+      applyRead(token, file.content)
+      if (!streamed) markTextSurfaceSaved(path, file.content, file.version, true)
     } catch (e) {
       // A delete or mid-write replace fails briefly and the next event re-reads;
       // only a failure that blocked the view needs explaining.
@@ -491,7 +486,7 @@
   // it only while the sidebar happens to render that directory.
   $effect(() => {
     const folder = folderPath
-    const dir = filePath != null && !gitRef && !isBinary && mediaKindValue == null ? dirname(filePath) : null
+    const dir = io && projectFile !== null && !isBinary && mediaKindValue == null ? dirname(projectFile) : null
     if (dir == null) return
     const unwatch = watchFileDir(folder, dir)
     let disposed = false
@@ -516,6 +511,26 @@
     }
   })
 
+  // A file outside the project has no explorer watch; it gets its own until the tab unmounts.
+  $effect(() => {
+    const location = io
+    if (!location || projectFile !== null || isBinary || mediaKindValue) return
+    if (!canObserveActiveWork(location.folderPath)) return
+    const controller = new AbortController()
+    const refresh = () => {
+      if (controller.signal.aborted) return
+      if (readBlocked && !largeFileSize && !loading) void load()
+      else void reloadOnDiskChange()
+    }
+    void backend.files
+      .watch(location.folderPath, location.filePath, controller.signal, refresh)
+      .then(refresh)
+      .catch(() => {
+        /* A failed watch does not prevent editing the file. */
+      })
+    return () => controller.abort()
+  })
+
   async function shouldUseLegacyNixLint(target: string): Promise<boolean> {
     try {
       const servers = await backend.lsp.listServers(folderPath)
@@ -523,7 +538,7 @@
         (entry) =>
           entry.config.enabled &&
           entry.server.status === 'connected' &&
-          lspSelectorsMatch(entry.server.document_selectors, 'nix', basename(target))
+          lspSelectorsMatch(entry.server.document_selectors, 'nix', target.slice(target.lastIndexOf('/') + 1))
       )
 
       return !hasConnectedNixLsp
@@ -534,15 +549,14 @@
   }
 
   async function lintNix() {
-    const target = filePath
+    const target = projectFile
     if (target == null) return
     try {
       const diagnostics = await backend.nix.lint(folderPath, target)
-      if (filePath !== target) return
-      lintDiagnostics = diagnostics
+      if (getRightTab(tabId) === tab) lintDiagnostics = diagnostics
     } catch (e) {
       console.warn('nix-lint:', e)
-      if (filePath === target) lintDiagnostics = []
+      if (getRightTab(tabId) === tab) lintDiagnostics = []
     }
   }
 
@@ -555,11 +569,11 @@
 
   function handleEditorChange(value: string) {
     retainedDirtyPending = false
-    if (isReadonly) return
+    if (isReadonly || getRightTab(tabId) !== tab) return
     editContent = value
     // A pending preview open must see edits before its claim resolves, not after the next Svelte flush.
     setTextSurfaceDirty(tabId, dirty)
-    if (initialTemporary && !promotedOnEdit) {
+    if (tab.temporary && dirty && !promotedOnEdit) {
       promotedOnEdit = true
       const tab = getRightTab(tabId)
       // Keep the Monaco update isolated from the chrome update; the ID may be reused meanwhile.
@@ -569,44 +583,18 @@
     }
   }
 
-  // Re-load when filePath or gitRef changes (including initial mount)
   $effect(() => {
-    void filePath
-    void folderPath
-    void gitRef
     untrack(() => {
-      promotedOnEdit = false
-      streamed = !gitRef && filePath !== null && isLargeTextFileApproved(tabId, folderPath, filePath)
-      mode = filePath != null && isMarkdownFile(filePath) ? 'split' : 'edit'
-      lintDiagnostics = []
-      load()
+      streamed = diskPath !== null && isLargeTextFileApproved(tabId, diskPath)
+      mode = isMarkdown ? 'split' : 'edit'
+      void load()
     })
-    return () => {
-      cancelRead()
-    }
-  })
-
-  // Mirror local dirty state into the workbench-level registry so the
-  // reload / close paths can warn the user about unsaved buffers.
-  //
-  // Keyed by tabId (not filePath) so untitled buffers — which have no
-  // filePath yet — still participate, and so promoting an untitled to
-  // a real path doesn't orphan its dirty entry under the stale key.
-  //
-  // Closing or replacing the tab clears this entry; merely hiding the editor doesn't.
-  $effect(() => {
-    if (dirty) {
-      retainedDirtyPending = false
-      setTextSurfaceDirty(tabId, true)
-      return
-    }
-    if (retainedDirtyPending) return
-    setTextSurfaceDirty(tabId, dirty)
+    return cancelRead
   })
 </script>
 
 {#snippet editor(wordWrap: boolean, onready?: (instance: editor.IStandaloneCodeEditor) => void | (() => void))}
-  {#key `${modelKey ?? `untitled:${tabId}`}:${language}`}
+  {#key language}
     <MonacoEditor
       {tabId}
       largeFile={streamed}
@@ -615,9 +603,10 @@
       readonly={isReadonly}
       {wordWrap}
       onchange={handleEditorChange}
-      {filePath}
+      {diskPath}
+      filePath={projectFile}
       {folderPath}
-      lspEnabled={!isReadonly}
+      lspEnabled={!isReadonly && projectFile !== null}
       {gitDiffRevision}
       {onready}
     />
@@ -629,9 +618,9 @@
   <PanelHeader class="text-sm">
     {#snippet left()}
       <span class="truncate text-muted">
-        {filePath ?? 'Untitled'}
-        {#if refLabel}
-          <span class="ml-1 text-accent">({refLabel})</span>
+        {projectFile ?? diskPath ?? name}
+        {#if snapshot?.refLabel}
+          <span class="ml-1 text-accent">({snapshot.refLabel})</span>
         {/if}
         {#if isReadonly}
           <span class="ml-1 text-subtle">read-only</span>
@@ -701,8 +690,8 @@
 
   <!-- Content -->
   <div class="min-h-0 flex-1">
-    {#if mediaKindValue != null && filePath != null}
-      <MediaViewer {folderPath} {filePath} kind={mediaKindValue} />
+    {#if mediaKindValue && io}
+      <MediaViewer {...io} kind={mediaKindValue} />
     {:else if loading || progress}
       <div class="flex flex-col items-start gap-2 px-4 py-3 text-sm text-muted">
         {#if progress}
@@ -735,7 +724,13 @@
       </div>
     {:else if isMarkdown && mode === 'preview'}
       <div class="h-full overflow-y-auto">
-        <MarkdownRenderer source={previewSource} {folderPath} {filePath} />
+        <MarkdownRenderer
+          source={previewSource}
+          folderPath={markdownFolder}
+          filePath={markdownFile}
+          linkOwner={folderPath}
+          documentPath={diskPath}
+        />
       </div>
     {:else if isMarkdown && mode === 'split'}
       <Resizable.PaneGroup direction="horizontal">
@@ -745,7 +740,13 @@
         <Resizable.Handle />
         <Resizable.Pane defaultSize={50} minSize={20}>
           <div bind:this={splitPreview} class="h-full overflow-y-auto border-l border-edge">
-            <MarkdownRenderer source={previewSource} {folderPath} {filePath} />
+            <MarkdownRenderer
+              source={previewSource}
+              folderPath={markdownFolder}
+              filePath={markdownFile}
+              linkOwner={folderPath}
+              documentPath={diskPath}
+            />
           </div>
         </Resizable.Pane>
       </Resizable.PaneGroup>
@@ -768,7 +769,7 @@
       <Dialog.Header>
         <Dialog.Title>{conflict.kind === 'deleted' ? 'File Deleted on Disk' : 'File Changed on Disk'}</Dialog.Title>
         <Dialog.Description>
-          <span class="font-mono text-fg">{basename(conflict.targetRel)}</span>
+          <span class="font-mono text-fg">{textTargetName(conflict.target)}</span>
           {#if conflict.kind === 'deleted'}
             was deleted on disk after it was opened. Recreate writes the unsaved edits in this editor back to that path.
           {:else}

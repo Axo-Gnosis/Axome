@@ -2,6 +2,8 @@ import type { ChatEvent, FileContent, LspEvent, PtyEvent, TerminalIdentity } fro
 import type {
   ChatSinks,
   ChatStreamRequest,
+  FileWatchRequest,
+  FileWatchSinks,
   HostTransport,
   LspStreamRequest,
   PtyAttachRequest,
@@ -221,6 +223,7 @@ export function createWebStreams(options: WebStreamsOptions): WebStreams {
   const stoppedLsps = new Map<string, Promise<void>>()
   const files = new Map<string, FileOwner>()
   const queue: FileOwner[] = []
+  const watches = new Set<LiveSocket>()
   let slots = 0
   let currentGeneration: number | undefined
   let notifyingLoss = false
@@ -852,14 +855,54 @@ export function createWebStreams(options: WebStreamsOptions): WebStreams {
     return undefined
   }
 
+  function openFileWatch(request: FileWatchRequest, sinks: FileWatchSinks): StreamHandle<void> {
+    if (currentGeneration === undefined) throw disconnected()
+    const ready = Promise.withResolvers<void>()
+    const { projectPath, filePath } = request.params
+    let live: LiveSocket | undefined
+    let closed = false
+    void connect(
+      options,
+      { kind: 'file_watch', project_path: projectPath, file_path: filePath },
+      currentGeneration,
+      ({ tag, body }) => {
+        if (closed) return
+        if (tag !== 0) throw new Error('Invalid document watch frame')
+        const frame = JSON.parse(decoder.decode(body)) as { kind: string; error?: unknown }
+        if (frame.kind === 'ready') ready.resolve()
+        else if (frame.kind === 'changed') sinks.onChanged()
+        else if (frame.kind === 'error') {
+          ready.reject(normalizeWireError(frame.error))
+          live?.close()
+        } else throw new Error('Invalid document watch frame')
+      },
+      ready.reject,
+      (socket) => {
+        live = socket
+        watches.add(socket)
+        void socket.closed.then(() => watches.delete(socket))
+      }
+    ).catch(ready.reject)
+    return {
+      ready: ready.promise,
+      dispose() {
+        closed = true
+        live?.close()
+        ready.reject(new DOMException('File watch cancelled', 'AbortError'))
+      }
+    }
+  }
+
   function openStream(request: PtyStreamRequest, sinks: PtySinks): PtyStreamHandle
   function openStream(request: ChatStreamRequest, sinks: ChatSinks): StreamHandle<void>
+  function openStream(request: FileWatchRequest, sinks: FileWatchSinks): StreamHandle<void>
   function openStream(request: LspStreamRequest, sinks: { onEvent: (event: LspEvent) => void }): StreamHandle<void>
   function openStream(
-    request: PtyStreamRequest | ChatStreamRequest | LspStreamRequest,
-    sinks: PtySinks | ChatSinks | { onEvent: (event: LspEvent) => void }
+    request: PtyStreamRequest | ChatStreamRequest | FileWatchRequest | LspStreamRequest,
+    sinks: PtySinks | ChatSinks | FileWatchSinks | { onEvent: (event: LspEvent) => void }
   ): StreamHandle<void> {
     if (disposed) throw new Error(DISCONNECTED)
+    if (request.method === 'file_watch') return openFileWatch(request, sinks as FileWatchSinks)
     if (request.method === 'lsp_start') return openLsp(request, sinks as { onEvent: (event: LspEvent) => void })
     if (request.method === 'chat_attach') return openChat(request, sinks as ChatSinks)
     if (request.method === 'pty_attach_view') return attachPty(request.params, sinks as PtySinks)
@@ -899,6 +942,7 @@ export function createWebStreams(options: WebStreamsOptions): WebStreams {
       }
       for (const owner of affected) owner.socket?.close()
       for (const owner of files.values()) rejectFile(owner, disconnected())
+      for (const socket of watches) if (socket.generation === generation) socket.close()
     },
     controlReady(generation) {
       if (disposed) return
@@ -926,6 +970,8 @@ export function createWebStreams(options: WebStreamsOptions): WebStreams {
         owner.assembly?.cancel()
         rejectFile(owner, cancelled())
       }
+      for (const socket of watches) socket.close()
+      watches.clear()
       chats.clear()
       lsps.clear()
       files.clear()

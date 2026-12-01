@@ -33,6 +33,45 @@ pub async fn file_read_stream(
 }
 
 #[tauri::command]
+pub async fn file_read_bytes(
+    state: tauri::State<'_, AppState>,
+    window: tauri::WebviewWindow,
+    request_id: String,
+    project_path: String,
+    file_path: String,
+    version: String,
+    size: u64,
+) -> Result<tauri::ipc::Response, ApiError> {
+    let bytes = state
+        .router
+        .read_file_bytes(
+            window.label(),
+            &request_id,
+            project_path,
+            file_path,
+            version,
+            size,
+        )
+        .await?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command]
+pub async fn file_watch(
+    state: tauri::State<'_, AppState>,
+    window: tauri::WebviewWindow,
+    request_id: String,
+    project_path: String,
+    file_path: String,
+    events: tauri::ipc::Channel<axome_protocol::rpc::FileWatchDown>,
+) -> Result<(), ApiError> {
+    state
+        .router
+        .watch_file(window.label(), &request_id, project_path, file_path, events)
+        .await
+}
+
+#[tauri::command]
 pub fn file_read_stream_cancel(
     state: tauri::State<'_, AppState>,
     window: tauri::WebviewWindow,

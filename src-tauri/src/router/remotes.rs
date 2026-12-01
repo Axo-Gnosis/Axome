@@ -183,6 +183,13 @@ impl WorkspaceRouter {
         Ok(Some(snapshot))
     }
 
+    /// Connect to just this paired authority without opening a folder.
+    pub async fn reconnect_remote(&self, server: &str) -> Result<(), ApiError> {
+        self.inner.client(server).await?;
+        self.inner.ensure_events(server, &self.inner.slot(server));
+        Ok(())
+    }
+
     pub async fn remote_status(&self, server: &str) -> Result<RemoteStatus, ApiError> {
         self.inner.refresh_settings().await?;
         if !self
@@ -298,18 +305,9 @@ impl WorkspaceRouter {
             validate_server_name(name)?;
         }
         let _guard = self.inner.remote_management.lock().await;
-        let inner = Arc::clone(&self.inner);
         let server = server.to_owned();
         let name = name.map(str::to_owned);
         self.local(move |host| {
-            // Held across the settings write: the retry loop resolves a stop's
-            // server by name, and an unknown name reads as "run gone".
-            let mut pending = inner.pending_stops.map.lock();
-            if name.is_none() && pending.values().any(|stop| stop.server == server) {
-                return Err(ApiError::InvalidArgument(
-                    "Reconnect this remote so its pending stops land before removing it".into(),
-                ));
-            }
             host.settings_update_global_section("remotes", |value| {
                 let mut entries = remote_entries(value)?;
                 if name.as_ref().is_some_and(|name| entries.contains_key(name)) {
@@ -325,22 +323,6 @@ impl WorkspaceRouter {
                 }
                 Ok(serde_json::Value::Object(entries))
             })?;
-            if let Some(name) = &name {
-                let keys: Vec<_> = pending
-                    .keys()
-                    .filter(|(host, _)| host == &server)
-                    .cloned()
-                    .collect();
-                let moved = !keys.is_empty();
-                for key in keys {
-                    let mut stop = pending.remove(&key).expect("pending stop remains locked");
-                    stop.server = name.to_owned();
-                    pending.insert(stop.key(), stop);
-                }
-                if moved {
-                    inner.pending_stops.persist(host, &pending);
-                }
-            }
             Ok(())
         })
         .await?;

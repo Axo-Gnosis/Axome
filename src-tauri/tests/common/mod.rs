@@ -80,3 +80,18 @@ pub async fn start_loop(root: &Path) -> anyhow::Result<(ServerHandle, Identity, 
     append_authorized(&server_config, identity.fingerprint(), "router-test")?;
     Ok((server, identity, remotes))
 }
+
+pub async fn close_shell(
+    router: &axome_lib::router::WorkspaceRouter,
+    run_id: &str,
+    folder: &str,
+) -> Result<(), axome_core::errors::ApiError> {
+    router
+        .terminal_action(
+            folder.into(),
+            run_id.into(),
+            axome_protocol::pty::PtyKind::Shell { preset: None },
+            axome_protocol::pty::TerminalAction::Close,
+        )
+        .await
+}

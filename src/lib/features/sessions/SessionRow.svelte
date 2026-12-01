@@ -22,13 +22,10 @@
   } from '@hugeicons/core-free-icons'
   import Icon from '$lib/icons/Icon.svelte'
   import { modelName } from '$lib/features/chat/format'
-  import {
-    archiveSession,
-    closeChatSession,
-    openSessionItem,
-    stopTerminalRun
-  } from '$lib/features/workbench/actions.svelte'
+  import { notify } from '$lib/features/notifications/state.svelte'
+  import { archiveSession, closeChatSession, stopTerminal } from '$lib/features/workbench/actions.svelte'
   import { getSelectedItem } from '$lib/features/workbench/openItems.svelte'
+  import { getErrorMessage } from '$lib/utils/client-error'
   import { copyToClipboard } from '$lib/utils/clipboard'
   import { cn } from '$lib/utils/cn'
   import { getPathColor } from '$lib/utils/pathColor'
@@ -41,6 +38,7 @@
     type SessionItem
   } from './items'
   import { highlightSegments, type HighlightSegment } from './query'
+  import { openSessionTarget } from './work.svelte'
 
   let {
     item,
@@ -53,6 +51,7 @@
     kbdFocused = false,
     rowIndex,
     nowMs = Date.now(),
+    offline = false,
     onClose,
     onContextMenuOpenChange
   }: {
@@ -66,6 +65,8 @@
     kbdFocused?: boolean
     rowIndex?: number
     nowMs?: number
+    /** The host is unreachable: show the last known row, dimmed, without live state or actions. */
+    offline?: boolean
     onClose?: () => void
     onContextMenuOpenChange?: (open: boolean) => void
   } = $props()
@@ -74,22 +75,23 @@
   const sessionId = $derived(item.target.kind === 'chat' ? item.target.sessionId : null)
   const isSelected = $derived(isSessionSelected(item, getSelectedItem()))
   const isOpen = $derived(isSessionOpen(item))
-  const activeStatus = $derived(inOpenList ? openListStatus(item, nowMs) : item.activeStatus)
-  const hasPeek = $derived(item.indexed !== null || activeStatus !== null)
-  const canStop = $derived(
-    item.target.kind === 'terminal' ? item.target.status === 'running' : item.activeChat !== null && sessionId !== null
+  const activeStatus = $derived(offline ? null : inOpenList ? openListStatus(item, nowMs) : item.activeStatus)
+  const live = $derived(
+    !offline && (item.target.kind === 'terminal' ? item.completed === null : item.activeChat !== null)
   )
-  const canArchive = $derived(item.indexed !== null && sessionId !== null)
+  const hasPeek = $derived(item.indexed !== null || activeStatus !== null)
+  const canStop = $derived(live && (item.target.kind === 'terminal' || sessionId !== null))
+  const canArchive = $derived(!offline && item.indexed !== null && sessionId !== null)
   const hasMenuActionsBeforeCopy = $derived(Boolean(onClose) || canStop || canArchive)
 
   function openItem(): void {
-    void openSessionItem(item.target)
+    if (!offline) openSessionTarget(item.target)
   }
 
   function stopItem(): void {
     const target = item.target
     if (target.kind === 'terminal') {
-      void stopTerminalRun(target.folderPath, target.runId, target.terminalKind)
+      stopTerminal(target).catch((error) => notify.error('Stop terminal failed', getErrorMessage(error)))
     } else if (target.sessionId !== null) {
       void closeChatSession(target.folderPath, target.sessionId)
     }
@@ -110,7 +112,8 @@
       triggerBase,
       'group/session-row relative w-full text-sm',
       rowLayout,
-      isSelected ? 'bg-raised' : on === 'surface' ? 'hover:bg-raised' : 'hover:bg-surface',
+      offline && 'cursor-default opacity-55',
+      isSelected ? 'bg-raised' : offline ? '' : on === 'surface' ? 'hover:bg-raised' : 'hover:bg-surface',
       kbdFocused && 'shadow-[inset_0_0_0_1px_var(--color-accent)]'
     )
   )
@@ -143,8 +146,22 @@
     <span class={cn('min-w-0 flex-1 truncate text-sm', isSelected ? 'text-bright' : 'text-fg')}>
       {item.title}
     </span>
-    {#if timeLabel}
-      <span class="shrink-0 font-mono text-xs text-subtle">{timeLabel}</span>
+    {#if live}
+      <StatusDot tone={item.tone} label={activeStatus?.label ?? 'Idle'} size="sm" />
+    {/if}
+    {#if item.completed || timeLabel}
+      <span
+        class={cn(
+          'flex shrink-0 gap-1.5 font-mono text-xs text-subtle',
+          onClose && 'group-hover/session-row:mr-5 group-has-[:focus-visible]/session-row:mr-5'
+        )}
+      >
+        {#if item.completed}
+          {@const code = item.completed.exitCode}
+          <span class={statusToneText[item.tone]}>{code === null ? 'Exited' : `Exit ${code}`}</span>
+        {/if}
+        {timeLabel}
+      </span>
     {/if}
   {:else}
     <span class="flex min-w-0 flex-1 flex-col gap-0.5">

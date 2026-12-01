@@ -8,6 +8,7 @@ use crate::{
 use axome_core::{errors::ApiError, Host};
 use axome_protocol::{
     git::{GitWorktreeCheckout, GitWorktreeList, GitWorktreeOp, GitWorktreeResult},
+    pty::{PtyKind, TerminalAction},
     rpc::{Reply, Request, Response, RunStatus, WireError, MAX_WHOLE_FILE_BYTES},
 };
 use std::{path::PathBuf, sync::Arc};
@@ -49,7 +50,14 @@ struct DispatchRuntime<'a> {
 /// selection. Handwritten exceptions handle browsing, explicit ownership,
 /// process metadata, streams, and pairing.
 macro_rules! dispatch_operation {
-    (#[route($route:ident)] FileWrite => $($rest:tt)*) => {};
+    (#[route(document)] FileWrite => $($rest:tt)*) => {};
+    (#[route(document)] $variant:ident => $method:ident(
+        $project_path:ident: $project_type:ty, $file_path:ident: $file_type:ty
+    ) -> $return_type:ty;) => {
+        async fn $method(&self, $project_path: $project_type, $file_path: $file_type) -> Result<$return_type, WireError> {
+            self.document_io($project_path, move |host, root| host.$method(root, $file_path)).await
+        }
+    };
     (#[route($route:ident)] FolderClaim => $($rest:tt)*) => {};
     (#[route($route:ident)] FolderRelease => $($rest:tt)*) => {};
     (#[route($route:ident)] FolderResolve => $($rest:tt)*) => {};
@@ -64,8 +72,7 @@ macro_rules! dispatch_operation {
     (#[route($route:ident)] GitWorktree => $($rest:tt)*) => {};
     (#[route($route:ident)] ShellStart => $($rest:tt)*) => {};
     (#[route($route:ident)] TasksStart => $($rest:tt)*) => {};
-    (#[route($route:ident)] ShellStop => $($rest:tt)*) => {};
-    (#[route($route:ident)] TasksStop => $($rest:tt)*) => {};
+    (#[route(folder_read)] TerminalAction => $($rest:tt)*) => {};
     (#[route($route:ident)] LspStart => $($rest:tt)*) => {};
     (#[route(connection)] $($rest:tt)*) => {};
     (#[route(run)] $($rest:tt)*) => {};
@@ -273,6 +280,21 @@ impl DispatchRuntime<'_> {
         .await
     }
 
+    /// Document I/O needs admission against destructive worktree changes, not a
+    /// settings watcher or lasting project ownership on this connection.
+    async fn document_io<T: Send + 'static>(
+        &self,
+        project_path: String,
+        op: impl FnOnce(&Host, String) -> Result<T, ApiError> + Send + 'static,
+    ) -> Result<T, WireError> {
+        require_absolute(&project_path, "project_path")?;
+        self.on_host(move |host| {
+            axome_core::services::folders::resolve_folder(&project_path)?;
+            op(host, project_path)
+        })
+        .await
+    }
+
     /// Writes mirror the read ceiling: a file too large to read back is not
     /// one the daemon will store either.
     async fn file_write(
@@ -289,9 +311,8 @@ impl DispatchRuntime<'_> {
                 ),
             });
         }
-        let folder = self.claim(&project_path, "project_path").await?;
-        self.on_host_admitted(folder, move |host| {
-            host.file_write(project_path, file_path, content, expected_version)
+        self.document_io(project_path, move |host, root| {
+            host.file_write(root, file_path, content, expected_version)
         })
         .await
     }
@@ -424,23 +445,28 @@ impl DispatchRuntime<'_> {
         .map_err(ApiError::from)?
     }
 
-    async fn stop_run(
+    /// Close retires the run's stream fanout; Stop leaves attached streams to see the exit.
+    async fn terminal_action(
         &self,
-        run_id: String,
         folder_path: String,
-        stop: impl FnOnce(&Host, String, String) -> Result<(), ApiError> + Send + 'static,
+        run_id: String,
+        terminal: PtyKind,
+        action: TerminalAction,
     ) -> Result<(), WireError> {
+        require_absolute(&folder_path, "folder_path")?;
         let host = Arc::clone(self.host);
         let context = Arc::clone(self.context);
-        // Finish invalidating the fanout even if the reply is canceled.
+        // Finish the mutation and any fanout invalidation even if the reply is canceled.
         tokio::spawn(async move {
             let _admission = Arc::clone(&host.admission).read_owned().await;
             let _operation = context.runs.operation(&run_id).await;
             let id = run_id.clone();
             let server = Arc::clone(&context);
             tokio::task::spawn_blocking(move || {
-                stop(&host, id.clone(), folder_path)?;
-                server.runs.invalidate(&id);
+                host.terminal_action(folder_path, id.clone(), terminal, action)?;
+                if action == TerminalAction::Close {
+                    server.runs.invalidate(&id);
+                }
                 Ok(())
             })
             .await
@@ -477,14 +503,6 @@ impl DispatchRuntime<'_> {
             host.tasks_start(id, folder, task_id, active_file_path, cols, rows, None)
         })
         .await
-    }
-
-    async fn shell_stop(&self, run_id: String, folder_path: String) -> Result<(), WireError> {
-        self.stop_run(run_id, folder_path, Host::shell_stop).await
-    }
-
-    async fn tasks_stop(&self, run_id: String, folder_path: String) -> Result<(), WireError> {
-        self.stop_run(run_id, folder_path, Host::tasks_stop).await
     }
 
     async fn run_status(&self, run_id: String) -> Result<RunStatus, WireError> {
@@ -1084,7 +1102,7 @@ mod tests {
                 ));
                 assert!(!*unrelated_cancelled.borrow());
                 assert!(fixture.host.run_status("unrelated").unwrap().live);
-                runtime.tasks_stop("unrelated".into(), unrelated).await.unwrap();
+                runtime.terminal_action(unrelated, "unrelated".into(), PtyKind::Task { task_id: "long".into() }, TerminalAction::Close).await.unwrap();
                 assert!(fixture.context.runs.fanout("unrelated").is_none());
                 assert!(*unrelated_cancelled.borrow());
                 assert!(unrelated_fanout.begin().is_none());
@@ -1202,14 +1220,8 @@ mod tests {
                     80,
                     24,
                 ));
-                let mut file = Box::pin(async {
-                    session.lock().await.require_paired()?;
-                    fixture
-                        .context
-                        .folders
-                        .claim(&fixture.host, &session, &fixture.linked, "project_path")
-                        .await
-                });
+                let mut file =
+                    Box::pin(runtime.file_read(fixture.linked.clone(), "tracked.txt".into()));
                 assert!(pending(&mut claim).await);
                 assert!(pending(&mut start).await);
                 assert!(pending(&mut file).await);

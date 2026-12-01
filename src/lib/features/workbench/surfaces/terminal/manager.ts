@@ -1,35 +1,56 @@
 import { refreshActiveWork } from '$lib/features/active-work/state.svelte'
-import type { TerminalSessionInit } from '$lib/features/terminal/behaviors'
-import { terminalItemKey } from '$lib/features/terminal/identity'
-import { getOrCreate } from '$lib/features/terminal/registry'
+import type { TerminalDescriptor } from '$lib/features/terminal/identity'
+import { terminalAction } from '$lib/features/terminal/lifecycle'
+import * as terminals from '$lib/features/terminal/registry'
+import type { TerminalTab } from '$lib/features/workbench/model'
 import { openLink } from '$lib/features/workbench/links/openLink'
-import { beginTerminalLaunch, getSelectedItem, updateTerminalItem } from '$lib/features/workbench/openItems.svelte'
+import { getRightTab, openTerminalTab, updateTerminalTab } from '$lib/features/workbench/rightPane.svelte'
+import { openInProject } from '$lib/features/workbench/state.svelte'
 import { isAnyModalOpen } from '$lib/utils/modalRegistry.svelte'
 
-export function getTerminalManager(init: TerminalSessionInit) {
-  return getOrCreate(init, {
-    update: (patch) => updateTerminalItem(init.folderPath, init.runId, patch),
-    openLink: (target) => void openLink(target, { folderPath: init.folderPath }),
-    canFocus: () => !isAnyModalOpen() && getSelectedItem()?.key === terminalItemKey(init.folderPath, init.runId)
-  })
+export function getTerminalManager({ folderPath, runId, terminalKind, preset, taskId }: TerminalDescriptor) {
+  return terminals.getOrCreate(
+    terminalKind === 'task'
+      ? { kind: 'task', runId, folderPath, taskId: taskId ?? '' }
+      : { kind: 'shell', runId, folderPath, preset },
+    {
+      update: (patch) => updateTerminalTab(folderPath, runId, patch),
+      openLink: (target) => void openLink(target, { folderPath }),
+      canFocus: () => !isAnyModalOpen()
+    }
+  )
 }
 
-export async function launchTerminal(
-  init: TerminalSessionInit,
+/**
+ * Publish a pinned tab for a fresh run ID, then submit the start without waiting for a surface.
+ * `replace` closes that tab's run first, then swaps the new run into the same tab.
+ */
+export function launchTerminal(
+  input: Omit<TerminalDescriptor, 'kind' | 'runId'>,
   open: Parameters<ReturnType<typeof getTerminalManager>['launch']>[0],
-  options?: Parameters<ReturnType<typeof getTerminalManager>['launch']>[1]
-): Promise<void> {
-  let finish: (() => void) | undefined
-  try {
-    await getTerminalManager(init).launch((params, sinks) => {
-      finish = beginTerminalLaunch(init.folderPath, init.runId)
-      return open(params, sinks)
-    }, options)
-  } finally {
-    if (finish) {
-      finish()
-      // A prompt run may have started and exited while its initial view was detached.
-      void refreshActiveWork(init.folderPath).catch(() => {})
+  options: { replace?: TerminalTab; prepare?: (folderPath: string) => Promise<boolean> } = {}
+): Promise<string | null> {
+  const { replace, prepare } = options
+  const current = () => !replace || getRightTab(replace.id) === replace
+  return openInProject(
+    input.folderPath,
+    (folderPath) => {
+      const descriptor: TerminalDescriptor = { ...input, kind: 'terminal', folderPath, runId: crypto.randomUUID() }
+      if (!openTerminalTab(descriptor, 'running', replace)) return null
+      if (replace) terminals.release(replace.folderPath, replace.runId)
+      void getTerminalManager(descriptor)
+        .launch(open)
+        .catch(() => {}) // The tab shows the failure.
+        // A prompt run may have started and exited while its initial view was detached.
+        .finally(() => void refreshActiveWork(folderPath).catch(() => {}))
+      return descriptor.runId
+    },
+    {
+      prepare: async (folderPath) => {
+        if (!current()) return false
+        if (replace) await terminalAction(replace, 'close')
+        return (!prepare || (await prepare(folderPath))) && current()
+      }
     }
-  }
+  )
 }

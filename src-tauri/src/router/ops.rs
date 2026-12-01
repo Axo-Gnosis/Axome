@@ -1,5 +1,5 @@
 use super::{
-    remote_runs::{RemoteRunKind, RemoteTerminal, Upstream},
+    remote_runs::{RemoteTerminal, Upstream},
     remotes::merge_desktop_sections,
     target::{
         daemon_root_path, reject_remote_sources, remote_child_uri, remote_paste_source,
@@ -13,7 +13,7 @@ use axome_core::{
     services::pty::{validate_dimensions, PtyViewSubscriber},
 };
 use axome_protocol::{
-    pty::PtyKind,
+    pty::{CompletedTerminalItem, PtyKind, TerminalAction},
     rpc::{PtyUp, Reply, Request, RunStatus},
 };
 use std::{
@@ -191,8 +191,8 @@ macro_rules! define_router_operation {
     };
     (#[route(folder_path)] ShellStart => $($row:tt)*) => {};
     (#[route(folder_path)] TasksStart => $($row:tt)*) => {};
-    (#[route(folder_path)] ShellStop => $($row:tt)*) => {};
-    (#[route(folder_path)] TasksStop => $($row:tt)*) => {};
+    (#[route(folder_read)] ListCompletedTerminals => $($row:tt)*) => {};
+    (#[route(folder_read)] TerminalAction => $($row:tt)*) => {};
     (
         #[route(run)]
         RunStatus => $method:ident($run_id:ident: $run_id_type:ty $(,)?) -> $return_type:ty;
@@ -675,6 +675,16 @@ macro_rules! define_router_operation {
             $variant => $method($folder_path: $folder_path_type, $($argument: $argument_type),+) -> $return_type;);
     };
     (
+        #[route(document)]
+        $variant:ident => $method:ident(
+            $project_path:ident: $project_type:ty,
+            $($argument:ident: $argument_type:ty),+ $(,)?
+        ) -> $return_type:ty;
+    ) => {
+        define_router_operation!(@path $project_path, false, [$project_path, $($argument),+],
+            $variant => $method($project_path: $project_type, $($argument: $argument_type),+) -> $return_type;);
+    };
+    (
         #[route($route:ident)]
         $variant:ident => $method:ident(
             $($argument:ident: $argument_type:ty),* $(,)?
@@ -932,33 +942,60 @@ impl WorkspaceRouter {
         .await
     }
 
-    pub async fn shell_stop(&self, run_id: String, folder_path: String) -> Result<(), ApiError> {
-        self.stop_run(run_id, folder_path, RemoteRunKind::Shell)
-            .await
-    }
-
-    pub async fn tasks_stop(&self, run_id: String, folder_path: String) -> Result<(), ApiError> {
-        self.stop_run(run_id, folder_path, RemoteRunKind::Task)
-            .await
-    }
-
-    async fn stop_run(
+    pub async fn list_completed_terminals(
         &self,
-        run_id: String,
         folder_path: String,
-        kind: RemoteRunKind,
+    ) -> Result<Vec<CompletedTerminalItem>, ApiError> {
+        if let Target::Remote { server, path } = Target::parse(&folder_path)? {
+            let mut items = self
+                .call_reply(
+                    server,
+                    Request::ListCompletedTerminals {
+                        folder_path: Target::normalize_remote_path(path)?,
+                    },
+                )
+                .await?
+                .list_completed_terminals()
+                .map_err(ApiError::from)?;
+            for item in &mut items {
+                item.folder_path = Target::remote_uri(server, &item.folder_path);
+            }
+            return Ok(items);
+        }
+        self.local(move |host| host.list_completed_terminals(folder_path))
+            .await
+    }
+
+    /// An unreachable daemon fails the action; nothing is queued for later.
+    pub async fn terminal_action(
+        &self,
+        folder_path: String,
+        run_id: String,
+        terminal: PtyKind,
+        action: TerminalAction,
     ) -> Result<(), ApiError> {
         if let Target::Remote { server, path } = Target::parse(&folder_path)? {
-            return self
-                .inner
-                .stop_backend_on(server, &run_id, &Target::normalize_remote_path(path)?, kind)
-                .await;
+            self.call_reply(
+                server,
+                Request::TerminalAction {
+                    folder_path: Target::normalize_remote_path(path)?,
+                    run_id: run_id.clone(),
+                    terminal: terminal.clone(),
+                    action,
+                },
+            )
+            .await?
+            .terminal_action()
+            .map_err(ApiError::from)?;
+            if action == TerminalAction::Close {
+                self.inner
+                    .remote_runs
+                    .closed(&self.inner.host, &run_id, server, &terminal);
+            }
+            return Ok(());
         }
-        self.local(move |host| match kind {
-            RemoteRunKind::Shell => host.shell_stop(run_id, folder_path),
-            RemoteRunKind::Task => host.tasks_stop(run_id, folder_path),
-        })
-        .await
+        self.local(move |host| host.terminal_action(folder_path, run_id, terminal, action))
+            .await
     }
 
     async fn local_run_status(&self, run_id: String) -> Result<RunStatus, ApiError> {

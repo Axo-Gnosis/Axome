@@ -1,7 +1,7 @@
 // Workbench restore state is local to a desktop window or browser tab.
 //
 // Stores only view-local layout preferences:
-// - Per-project right-pane tabs (text & diff only), split/work mode
+// - Per-project right-pane tabs, split/work mode
 // - Last active project
 // - Open chat metadata
 
@@ -21,7 +21,15 @@ import {
 } from '$lib/features/workbench/model'
 import { platform } from '$lib/platform'
 import { getErrorMessage } from '$lib/utils/client-error'
-import { basename, normalizeAbsolutePath, splitRemotePath } from '$lib/utils/paths'
+import { splitRemotePath } from '$lib/utils/paths'
+import {
+  isAbsoluteDocumentPath,
+  isRelativeDocumentPath,
+  projectDiskTarget,
+  textTargetName,
+  type DiskTarget,
+  type SnapshotTarget
+} from './document'
 
 const WEB_SESSION_KEY = 'axome:workbench:web:session:v1'
 const WEB_SEED_KEY = 'axome:workbench:web:seed:v1'
@@ -30,6 +38,7 @@ let stopped = false
 
 interface PersistedProjectRightPane {
   tabs: PersistedRightTab[]
+  activeIndex: number | null
   splitOpen: boolean
   workMode: boolean
 }
@@ -115,15 +124,20 @@ function writeRestoreField<K extends RestoreField>(field: K, value: PersistedWor
 function rightTabToPersisted(tab: RightTab): PersistedRightTab | null {
   switch (tab.kind) {
     case 'text':
-      if (tab.filePath == null) return null
-      return {
-        kind: 'text',
-        folderPath: tab.folderPath,
-        filePath: tab.filePath,
-        gitRef: tab.gitRef,
-        refLabel: tab.refLabel,
-        temporary: tab.temporary
-      }
+      return tab.target.kind === 'untitled'
+        ? null
+        : {
+            kind: 'text',
+            folderPath: tab.folderPath,
+            target: tab.target,
+            temporary: tab.temporary
+          }
+    case 'terminal': {
+      // Local desktop runs end with the app; only host runs can be reattached.
+      if (platform.native && !splitRemotePath(tab.folderPath)) return null
+      const { folderPath, runId, terminalKind, label, preset, taskId } = tab
+      return { kind: 'terminal', folderPath, runId, terminalKind, label, preset, taskId }
+    }
     case 'diff':
       if (tab.source.kind === 'compare' && tab.source.left.kind === 'clipboard') return null
       return {
@@ -226,6 +240,36 @@ function decodeDiffSource(value: unknown): DiffSource | null {
   }
 }
 
+function decodeTextTarget(value: Record<string, unknown>, folderPath: string): DiskTarget | SnapshotTarget | null {
+  if ('target' in value) {
+    const { target } = value
+    if (!isRecord(target)) return null
+    if (target.kind === 'disk') {
+      return isAbsoluteDocumentPath(target.path) && textTargetName({ kind: 'disk', path: target.path })
+        ? { kind: 'disk', path: target.path }
+        : null
+    }
+    if (target.kind !== 'snapshot') return null
+    return decodeSnapshot(target)
+  }
+  // Previous layouts stored a path always relative to the pane, optionally at a revision.
+  if (!isRelativeDocumentPath(value.filePath)) return null
+  if (value.gitRef !== undefined) return decodeSnapshot(value)
+  return value.refLabel === undefined ? projectDiskTarget(folderPath, value.filePath) : null
+}
+
+function decodeSnapshot(value: Record<string, unknown>): SnapshotTarget | null {
+  const { filePath, gitRef, refLabel } = value
+  if (
+    !isRelativeDocumentPath(filePath) ||
+    typeof gitRef !== 'string' ||
+    !gitRef ||
+    (refLabel !== undefined && typeof refLabel !== 'string')
+  )
+    return null
+  return { kind: 'snapshot', filePath, gitRef, refLabel }
+}
+
 function decodeRightTab(value: unknown): RightTab | null {
   if (!isRecord(value)) return null
   const folderPath = persistedFolderPath(value.folderPath)
@@ -233,23 +277,27 @@ function decodeRightTab(value: unknown): RightTab | null {
   const temporary = value.temporary === true
   switch (value.kind) {
     case 'text': {
-      const { filePath, gitRef, refLabel } = value
-      if (
-        typeof filePath !== 'string' ||
-        (gitRef !== undefined && typeof gitRef !== 'string') ||
-        (refLabel !== undefined && typeof refLabel !== 'string')
-      ) {
-        return null
-      }
+      const target = decodeTextTarget(value, folderPath)
+      return target ? { kind: 'text', id: generateTabId(), folderPath, target, temporary } : null
+    }
+    case 'terminal': {
+      const { terminalKind, runId, label, preset, taskId } = value
+      if (typeof runId !== 'string' || !runId || typeof label !== 'string') return null
+      const shell = terminalKind === 'shell' && taskId === null && (preset === null || typeof preset === 'string')
+      const task = terminalKind === 'task' && preset === null && typeof taskId === 'string' && taskId !== ''
+      if (!shell && !task) return null
       return {
-        kind: 'text',
+        kind: 'terminal',
         id: generateTabId(),
         folderPath,
-        filePath,
-        fileName: basename(filePath),
-        temporary,
-        gitRef,
-        refLabel
+        runId,
+        label,
+        terminalKind: shell ? 'shell' : 'task',
+        preset: preset as string | null,
+        taskId: taskId as string | null,
+        temporary: false,
+        status: 'unknown',
+        exitCode: null
       }
     }
     case 'diff': {
@@ -266,20 +314,25 @@ function decodeRightTab(value: unknown): RightTab | null {
 
 function serializeRightPane(pane: ProjectRightPane): PersistedProjectRightPane {
   const tabs: PersistedRightTab[] = []
+  let activeIndex: number | null = null
   for (const tab of pane.tabs) {
     const persisted = rightTabToPersisted(tab)
-    if (persisted) tabs.push(persisted)
+    if (!persisted) continue
+    if (tab.id === pane.activeTabId) activeIndex = tabs.length
+    tabs.push(persisted)
   }
   return {
     tabs,
+    activeIndex,
     splitOpen: pane.splitOpen && tabs.length > 0,
     workMode: pane.workMode
   }
 }
 
 function persistedFolderPath(value: unknown): string | null {
-  if (typeof value !== 'string' || (!value.startsWith('/') && !splitRemotePath(value))) return null
-  return normalizeAbsolutePath(value)
+  if (typeof value !== 'string') return null
+  const path = value === '/' || splitRemotePath(value)?.path === '/' ? value : value.replace(/\/$/, '')
+  return isAbsoluteDocumentPath(path) ? path : null
 }
 
 export function loadRightPanes(): Record<string, ProjectRightPane> {
@@ -297,13 +350,17 @@ export function loadRightPanes(): Record<string, ProjectRightPane> {
         persistedFolderPath(key) ??
         (legacy
           ? ((isRecord(firstTab) ? persistedFolderPath(firstTab.folderPath) : null) ??
-            normalizeAbsolutePath(legacy[1] === 'local' ? legacy[2] : `axome://${legacy[1]}${legacy[2]}`))
+            persistedFolderPath(legacy[1] === 'local' ? legacy[2] : `axome://${legacy[1]}${legacy[2]}`))
           : null)
       if (!path) continue
-      const tabs = storedTabs.map(decodeRightTab).filter((tab) => tab !== null)
+      const decoded = storedTabs.map((entry) => {
+        const tab = decodeRightTab(entry)
+        return tab?.folderPath === path ? tab : null
+      })
+      const tabs = decoded.filter((tab) => tab !== null)
       result[path] = {
         tabs,
-        activeTabId: tabs.at(-1)?.id ?? null,
+        activeTabId: (isCount(value.activeIndex) ? decoded[value.activeIndex]?.id : null) ?? tabs.at(-1)?.id ?? null,
         splitOpen: Boolean(value.splitOpen) && tabs.length > 0,
         workMode: Boolean(value.workMode)
       }

@@ -111,15 +111,19 @@ pub(crate) fn invoke_handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + S
         remote::repair_remote,
         remote::remote_client_fingerprint,
         remote::remote_status,
+        remote::remote_reconnect,
         remote::rename_remote,
         remote::remove_remote,
         files::file_read_stream,
         files::file_read_stream_cancel,
+        files::file_read_bytes,
+        files::file_watch,
         // Projects & global active work commands
         projects_list,
         project_add,
         project_remove,
         project_touch,
+        project_menu_config,
         remote::active_work_list,
         remote::active_work_servers,
         // Activity map commands
@@ -173,6 +177,7 @@ pub(crate) fn invoke_handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + S
         // Window commands
         window::window_create,
         window::window_ready,
+        window::window_set_open_folders,
         window::window_open_target_finished,
         window::window_claim_file,
         window::window_release_file,
@@ -260,7 +265,6 @@ pub(crate) fn invoke_handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + S
         // Task commands (folder-scoped .axome/tasks.jsonc)
         tasks_list,
         tasks::tasks_start,
-        tasks_stop,
         // Notes commands
         notes_list,
         notes_save,
@@ -334,10 +338,11 @@ pub(crate) fn invoke_handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + S
         lsp_stop,
         // Shell commands
         shells::shell_start,
-        shell_stop,
         shell_list,
         shell_list_for_folder,
         // Run commands
+        list_completed_terminals,
+        terminal_action,
         runs::pty_attach_view,
         runs::pty_detach_view,
         runs::run_write,

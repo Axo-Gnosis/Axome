@@ -4,34 +4,44 @@
   import { StatusDot, statusToneText } from '$lib/components/ui/status-dot'
   import { isTerminalDropActive, terminalDropObserver } from '$lib/features/dnd/adapters/terminal.svelte'
   import { projectName } from '$lib/features/projects/state.svelte'
-  import { describeTerminalStatus } from '$lib/features/sessions/items'
-  import type { OpenTerminalItem } from '$lib/features/sessions/openItem'
   import { restartShell } from '$lib/features/shells/service.svelte'
   import { restartTaskRun } from '$lib/features/tasks/service.svelte'
-  import { focus } from '$lib/features/terminal/registry'
-  import { stopTerminalRun } from '$lib/features/workbench/actions.svelte'
+  import { describeTerminalStatus } from '$lib/features/terminal/behaviors'
+  import { terminalItemKey } from '$lib/features/terminal/identity'
+  import { forgetTerminalTab, stopTerminal } from '$lib/features/workbench/actions.svelte'
+  import type { TerminalTab } from '$lib/features/workbench/model'
   import { getErrorMessage } from '$lib/utils/client-error'
   import { getTerminalManager } from './manager'
 
-  let { item }: { item: OpenTerminalItem } = $props()
-  const { key, runId, folderPath, terminalKind, label, preset, taskId, status } = $derived(item)
-  const live = $derived(status === 'running')
-  const terminalStatus = $derived(describeTerminalStatus(item))
+  let { tab }: { tab: TerminalTab } = $props()
+  const key = $derived(terminalItemKey(tab.folderPath, tab.runId))
+  const live = $derived(tab.status === 'running')
+  const terminalStatus = $derived(describeTerminalStatus(tab))
 
   let error = $state<string | null>(null)
   let reconnecting = $state(false)
   const dropActive = $derived(live && isTerminalDropActive(key))
 
-  function attachTerminal(container: HTMLDivElement) {
-    const manager = getTerminalManager(
-      terminalKind === 'task'
-        ? { kind: 'task', runId, folderPath, taskId: taskId ?? '' }
-        : { kind: 'shell', runId, folderPath, preset }
+  /** Typing elsewhere keeps its focus; otherwise a shown terminal takes it. */
+  function editingElsewhere(container: HTMLElement): boolean {
+    const active = document.activeElement
+    return (
+      active instanceof HTMLElement &&
+      !container.contains(active) &&
+      (active.isContentEditable || active.matches('input, textarea'))
     )
-    let mounted = $state(false)
+  }
+
+  // Mount attaches and unmount detaches; neither stops the run.
+  function attachTerminal(container: HTMLDivElement) {
+    const manager = getTerminalManager(tab)
     let cancelled = false
     const onError = (cause: unknown) => {
-      if (!cancelled) error = getErrorMessage(cause)
+      if (cancelled) return
+      const message = getErrorMessage(cause)
+      // Another client closed this run. A run started here keeps its diagnostics instead.
+      if (message.includes('No attachable terminal run') && !manager.launched) void forgetTerminalTab(tab)
+      else error = message
     }
     error = manager.getLastError()
     const offError = manager.registerErrorListener((message) => {
@@ -41,10 +51,9 @@
       reconnecting = value
     })
     const mount = manager.attach(container)
-    const attachRun = () => void mount.attachRun().catch(onError)
     const offDrop = terminalDropObserver({
       runKey: key,
-      folderPath,
+      folderPath: tab.folderPath,
       canAcceptDrop: () => live,
       onInsertText: (text) => {
         if (!cancelled) manager.sendText(text)
@@ -54,17 +63,12 @@
     void mount.ready
       .then((ready) => {
         if (cancelled || !ready) return
-        mounted = true
-        if (!live && status !== 'failed') attachRun() // Replay any available output for a retained run.
+        void mount.attachRun().catch(onError)
         requestAnimationFrame(() => {
-          if (!cancelled) manager.focus()
+          if (!cancelled && !editingElsewhere(container)) manager.focus()
         })
       })
       .catch(onError)
-
-    $effect(() => {
-      if (mounted && live) attachRun()
-    })
 
     return () => {
       cancelled = true
@@ -75,14 +79,10 @@
     }
   }
 
-  async function restart() {
+  async function act(action: () => Promise<void>) {
     error = null
     try {
-      if (terminalKind === 'task') await restartTaskRun(folderPath, runId, taskId ?? '')
-      else {
-        await restartShell(folderPath, runId, preset)
-        requestAnimationFrame(() => focus(folderPath, runId))
-      }
+      await action()
     } catch (cause) {
       error = getErrorMessage(cause)
     }
@@ -120,9 +120,9 @@
     <div class="flex min-w-0 items-center gap-2">
       <StatusDot tone={terminalStatus.tone} size="sm" />
       <span class={statusToneText[terminalStatus.tone]}>{terminalStatus.label}</span>
-      <span class="truncate font-mono text-fg">{label}</span>
+      <span class="truncate font-mono text-fg">{tab.label}</span>
       <span class="text-subtle">·</span>
-      <span class="shrink-0 font-mono text-muted">{projectName(folderPath)}</span>
+      <span class="shrink-0 font-mono text-muted">{projectName(tab.folderPath)}</span>
     </div>
 
     <div class="flex shrink-0 items-center gap-2">
@@ -131,12 +131,18 @@
           variant="ghost"
           size="xs"
           class="h-6 px-2 text-xs text-muted hover:text-danger"
-          onclick={() => void stopTerminalRun(folderPath, runId, terminalKind)}
+          onclick={() => act(() => stopTerminal(tab))}
         >
           Stop
         </Button>
       {:else}
-        <Button variant="default" size="xs" class="h-6 px-2 text-xs" onclick={restart}>Restart</Button>
+        <Button
+          variant="default"
+          size="xs"
+          class="h-6 px-2 text-xs"
+          onclick={() => act(() => (tab.terminalKind === 'task' ? restartTaskRun(tab) : restartShell(tab)))}
+          >Restart</Button
+        >
       {/if}
     </div>
   </div>

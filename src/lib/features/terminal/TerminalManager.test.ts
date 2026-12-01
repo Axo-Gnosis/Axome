@@ -87,7 +87,6 @@ function harness(t: TestContext, font = Promise.resolve()) {
     '/project',
     {
       identity: { type: 'shell', preset: null },
-      async stop() {},
       onTitle: (title) => titles.push(title),
       onEvent: (event) => events.push(event.type),
       renderErrors: false,

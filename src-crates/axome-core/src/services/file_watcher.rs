@@ -10,6 +10,7 @@
 //! equivalent signal by 500ms; 300ms is fine here because the payload names
 //! directories instead of forcing a whole-tree refresh.
 
+use crate::errors::ApiError;
 use crate::events::{EventSink, HostEvent};
 use axome_protocol::files::FilesChangedEvent;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
@@ -21,6 +22,56 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const FLUSH_DELAY: Duration = Duration::from_millis(300);
+
+/// Watches one document entry, independent of explorer subscriptions. Watching
+/// its directory (non-recursively) survives an editor's atomic replacements.
+/// The channel coalesces changes when the consumer is busy.
+pub struct DocumentWatch {
+    updates: tokio::sync::watch::Receiver<()>,
+    _watcher: RecommendedWatcher,
+}
+
+impl DocumentWatch {
+    pub(crate) fn open(entry: PathBuf) -> Result<Self, ApiError> {
+        let (Some(parent), Some(name)) = (entry.parent(), entry.file_name()) else {
+            return Err(ApiError::InvalidArgument("Invalid document path".into()));
+        };
+        let name = name.to_owned();
+        let (notify, updates) = tokio::sync::watch::channel(());
+        let mut watcher =
+            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+                if event.is_err()
+                    || event.is_ok_and(|event| {
+                        !matches!(event.kind, notify::EventKind::Access(_))
+                            && (event.need_rescan()
+                                || event
+                                    .paths
+                                    .iter()
+                                    .any(|path| path.file_name() == Some(&name)))
+                    })
+                {
+                    notify.send_replace(());
+                }
+            })
+            .map_err(|error| ApiError::Io(format!("Failed to create document watcher: {error}")))?;
+        watcher
+            .watch(parent, RecursiveMode::NonRecursive)
+            .map_err(|error| {
+                ApiError::Io(format!(
+                    "Failed to watch document directory {}: {error}",
+                    parent.display()
+                ))
+            })?;
+        Ok(Self {
+            updates,
+            _watcher: watcher,
+        })
+    }
+
+    pub async fn changed(&mut self) -> bool {
+        self.updates.changed().await.is_ok()
+    }
+}
 
 struct FolderWatch {
     watcher: RecommendedWatcher,

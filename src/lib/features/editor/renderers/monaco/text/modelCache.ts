@@ -1,14 +1,13 @@
 import type { editor, Uri } from 'monaco-editor'
-import { resolveProjectFile, splitRemotePath } from '$lib/utils/paths'
+import { splitRemotePath } from '$lib/utils/paths'
 
 type Monaco = typeof import('monaco-editor')
 type MonacoModel = editor.ITextModel
 type MonacoViewState = editor.ICodeEditorViewState
+/** A text tab as seen by the cache: disk models are shared by path, untitled ones by tab. */
 type TextModelOwner = {
   id: string
-  folderPath: string
-  filePath: string | null
-  gitRef?: string
+  target: { kind: 'disk'; path: string } | { kind: 'snapshot' } | { kind: 'untitled' }
 }
 
 interface TextModelEntry {
@@ -17,8 +16,8 @@ interface TextModelEntry {
   savedValue: string
   refs: number
   discardOnRelease: boolean
-  viewState: MonacoViewState | null
-  liveViewState: (() => MonacoViewState | null) | null
+  viewStates: Map<string, MonacoViewState>
+  liveViewStates: Map<string, () => MonacoViewState | null>
   lastAccess: number
 }
 
@@ -34,9 +33,8 @@ export interface TextModelHandle {
 
 interface AcquireTextModelOptions {
   monaco: Monaco
-  folderPath: string | null
   tabId: string
-  filePath: string | null
+  diskPath: string | null
   value: string
   language: string
 }
@@ -46,12 +44,8 @@ const MAX_RETAINED_TEXT_MODELS = 64
 const MAX_RETAINED_TEXT_MODEL_BYTES = 50 * 1024 * 1024
 let monacoRef: Monaco | null = null
 
-function fileKey(folderPath: string, filePath: string): string {
-  return `${folderPath}:file:${filePath}`
-}
-
-function untitledKey(folderPath: string, tabId: string): string {
-  return `${folderPath}:untitled:${tabId}`
+function untitledKey(tabId: string): string {
+  return `untitled:${tabId}`
 }
 
 /** Scheme of remote model URIs; authority identifies the server. */
@@ -64,16 +58,12 @@ export const REMOTE_MODEL_SCHEME = 'axome'
  * name as a fragment or query and silently truncates the path. */
 export function textModelUri(monaco: Monaco, absolutePath: string) {
   const remote = splitRemotePath(absolutePath)
-  if (!remote) return monaco.Uri.file(absolutePath)
+  if (!remote) return monaco.Uri.from({ scheme: 'file', path: absolutePath })
   return monaco.Uri.from({
     scheme: REMOTE_MODEL_SCHEME,
     authority: remote.server,
     path: remote.path
   })
-}
-
-function fileModelUri(monaco: Monaco, folderPath: string, filePath: string) {
-  return textModelUri(monaco, resolveProjectFile(folderPath, filePath))
 }
 
 /** Workspace-path space: the shape folderPath and openTextFile speak. */
@@ -89,7 +79,7 @@ export function modelHostPath(uri: Uri): string | null {
 }
 
 function disposeEntry(entry: TextModelEntry): void {
-  entries.delete(entry.key)
+  if (entries.get(entry.key) === entry) entries.delete(entry.key)
   if (!entry.model.isDisposed()) entry.model.dispose()
 }
 
@@ -123,7 +113,7 @@ function trimRetainedModels(): void {
   }
 }
 
-function makeHandle(entry: TextModelEntry): TextModelHandle {
+function makeHandle(entry: TextModelEntry, tabId: string): TextModelHandle {
   let released = false
   return {
     model: entry.model,
@@ -131,16 +121,17 @@ function makeHandle(entry: TextModelEntry): TextModelHandle {
       return entry.refs
     },
     restoreViewState() {
-      return entry.viewState
+      return entry.viewStates.get(tabId) ?? null
     },
     saveViewState(viewState) {
-      entry.viewState = viewState
+      if (viewState) entry.viewStates.set(tabId, viewState)
+      else entry.viewStates.delete(tabId)
     },
     attachEditor(get) {
-      entry.liveViewState = get
+      entry.liveViewStates.set(tabId, get)
     },
     detachEditor() {
-      entry.liveViewState = null
+      entry.liveViewStates.delete(tabId)
     },
     release() {
       if (released) return entry.refs
@@ -156,41 +147,26 @@ function makeHandle(entry: TextModelEntry): TextModelHandle {
   }
 }
 
-function reconcileWithDisk(entry: TextModelEntry, diskValue: string): void {
-  if (entry.savedValue === diskValue) return
-
-  const currentValue = entry.model.getValue()
-  if (currentValue === entry.savedValue) {
-    entry.model.setValue(diskValue)
-    entry.viewState = null
-  }
-
-  entry.savedValue = diskValue
-}
-
 /** Reopen dirty buffers without reading a potentially much larger replacement. */
-export function retainedTextModelBase(folderPath: string, filePath: string): string | null {
-  const entry = entries.get(fileKey(folderPath, filePath))
-  return entry && !entry.model.isDisposed() ? entry.savedValue : null
+export function retainedTextModelBase(diskPath: string): string | null {
+  const entry = entries.get(diskPath)
+  return entry && isDirty(entry) ? entry.savedValue : null
 }
 
 export function acquireTextModel(options: AcquireTextModelOptions): TextModelHandle | null {
-  const { monaco, folderPath, tabId, filePath, value, language } = options
-  if (!folderPath) return null
-
+  const { monaco, tabId, diskPath, value, language } = options
   monacoRef = monaco
-  const key = filePath != null ? fileKey(folderPath, filePath) : untitledKey(folderPath, tabId)
+  const key = diskPath ?? untitledKey(tabId)
   const existing = entries.get(key)
   if (existing && !existing.model.isDisposed()) {
     existing.discardOnRelease = false
-    reconcileWithDisk(existing, value)
     touchEntry(existing)
     existing.refs += 1
-    return makeHandle(existing)
+    return makeHandle(existing, tabId)
   }
   if (existing) entries.delete(key)
 
-  const uri = filePath != null ? fileModelUri(monaco, folderPath, filePath) : null
+  const uri = diskPath != null ? textModelUri(monaco, diskPath) : null
   const existingModel = uri ? monaco.editor.getModel(uri) : null
   if (existingModel && existingModel.getValue() !== value) {
     existingModel.setValue(value)
@@ -205,35 +181,28 @@ export function acquireTextModel(options: AcquireTextModelOptions): TextModelHan
     savedValue: value,
     refs: 1,
     discardOnRelease: false,
-    viewState: null,
-    liveViewState: null,
+    viewStates: new Map(),
+    liveViewStates: new Map(),
     lastAccess: Date.now()
   }
   entries.set(key, entry)
   trimRetainedModels()
-  return makeHandle(entry)
+  return makeHandle(entry, tabId)
 }
 
-export function markTextModelBufferSaved(folderPath: string, filePath: string, value: string): void {
-  const entry = entries.get(fileKey(folderPath, filePath))
-  if (!entry) return
+export function markTextModelBufferSaved(path: string, value: string, reload = false): boolean {
+  const entry = entries.get(path)
+  if (!entry) return false
   entry.savedValue = value
+  if (reload && entry.model.getValue() !== value) entry.model.setValue(value)
   touchEntry(entry)
   trimRetainedModels()
+  return isDirty(entry)
 }
 
-export function renameTextModelBuffer(
-  folderPath: string,
-  oldFilePath: string,
-  newFilePath: string,
-  newFolderPath?: string | null
-): void {
-  const oldKey = fileKey(folderPath, oldFilePath)
+export function renameTextModelBuffer(oldKey: string, newKey: string): void {
   const entry = entries.get(oldKey)
-  if (!entry) return
-
-  const targetFolder = newFolderPath ?? folderPath
-  const newKey = fileKey(targetFolder, newFilePath)
+  if (!entry || oldKey === newKey) return
   const existingTarget = entries.get(newKey)
   if (existingTarget && existingTarget !== entry) {
     if (existingTarget.refs > 0) {
@@ -244,7 +213,7 @@ export function renameTextModelBuffer(
     }
   }
 
-  const nextModel = createRenamedModel(entry, targetFolder, newFilePath)
+  const nextModel = createRenamedModel(entry, newKey)
   if (!nextModel) {
     entries.delete(oldKey)
     entry.key = newKey
@@ -254,15 +223,21 @@ export function renameTextModelBuffer(
   }
 
   if (entry.refs > 0) {
+    detachEntry(entry)
     entry.discardOnRelease = true
+    const viewStates = new Map(entry.viewStates)
+    for (const [tabId, get] of entry.liveViewStates) {
+      const state = get()
+      if (state) viewStates.set(tabId, state)
+    }
     entries.set(newKey, {
       ...entry,
       key: newKey,
       model: nextModel,
       refs: 0,
       discardOnRelease: false,
-      viewState: entry.liveViewState?.() ?? entry.viewState,
-      liveViewState: null,
+      viewStates,
+      liveViewStates: new Map(),
       lastAccess: Date.now()
     })
     trimRetainedModels()
@@ -278,12 +253,12 @@ export function renameTextModelBuffer(
   trimRetainedModels()
 }
 
-function createRenamedModel(entry: TextModelEntry, folderPath: string, filePath: string): MonacoModel | null {
+function createRenamedModel(entry: TextModelEntry, newPath: string): MonacoModel | null {
   if (!monacoRef) return null
 
   const value = entry.model.getValue()
   const language = entry.model.getLanguageId()
-  const uri = fileModelUri(monacoRef, folderPath, filePath)
+  const uri = textModelUri(monacoRef, newPath)
   const existing = monacoRef.editor.getModel(uri)
   if (existing) {
     if (existing.getValue() !== value) existing.setValue(value)
@@ -293,29 +268,16 @@ function createRenamedModel(entry: TextModelEntry, folderPath: string, filePath:
   return monacoRef.editor.createModel(value, language, uri)
 }
 
-export function discardTextModelBuffer(folderPath: string, filePath: string): void {
-  const entry = entries.get(fileKey(folderPath, filePath))
+export function discardTextModelBuffer(diskPath: string | null, tabId: string): void {
+  const entry = entries.get(diskPath ?? untitledKey(tabId))
   if (!entry) return
-  if (entry.refs > 0) {
-    entry.discardOnRelease = true
-    return
-  }
-  disposeEntry(entry)
-}
-
-export function discardUntitledTextModelBuffer(folderPath: string, tabId: string): void {
-  const entry = entries.get(untitledKey(folderPath, tabId))
-  if (!entry) return
-  if (entry.refs > 0) {
-    entry.discardOnRelease = true
-    return
-  }
-  disposeEntry(entry)
+  if (entry.refs > 0) entry.discardOnRelease = true
+  else disposeEntry(entry)
 }
 
 function entryForTab(tab: TextModelOwner): TextModelEntry | undefined {
-  if (tab.gitRef) return undefined
-  return entries.get(tab.filePath != null ? fileKey(tab.folderPath, tab.filePath) : untitledKey(tab.folderPath, tab.id))
+  if (tab.target.kind === 'snapshot') return undefined
+  return entries.get(tab.target.kind === 'disk' ? tab.target.path : untitledKey(tab.id))
 }
 
 export interface TextModelRevision {

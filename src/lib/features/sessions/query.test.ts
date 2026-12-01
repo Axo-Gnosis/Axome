@@ -15,9 +15,11 @@ import {
   indexSessionWork,
   isSessionSelected,
   openListStatus,
+  projectLiveCounts,
+  projectSessionBands,
   type SessionItem
 } from './items'
-import type { OpenItem, OpenTerminalItem } from './openItem'
+import type { OpenItem } from './openItem'
 import {
   DEFAULT_SESSION_SORT,
   highlightSegments,
@@ -210,15 +212,15 @@ describe('buildSessionItems', () => {
     assert.deepEqual(
       items.map(({ title, target }) => [title, target.kind === 'terminal' && target.terminalKind]),
       [
-        ['Shell', 'shell'],
-        ['Shell', 'shell'],
-        ['zsh', 'shell'],
+        ['Terminal', 'shell'],
+        ['Terminal', 'shell'],
+        ['Terminal · zsh', 'shell'],
         ['build', 'task']
       ]
     )
   })
 
-  test('retained drafts and exited terminals keep their exact open targets without extending search', () => {
+  test('retained drafts keep their exact open targets without extending search', () => {
     const draft: OpenChatItem = {
       kind: 'chat',
       key: 'chat:draft',
@@ -226,38 +228,46 @@ describe('buildSessionItems', () => {
       sessionId: null,
       title: 'New Chat'
     }
-    const terminal: OpenTerminalItem = {
-      kind: 'terminal',
-      key: terminalItemKey(FOLDER, 'task'),
-      folderPath: FOLDER,
-      runId: 'task',
-      terminalKind: 'task',
-      label: 'Build',
-      preset: null,
-      taskId: 'build',
-      status: 'exited',
-      exitCode: 3
-    }
     const draftRow = buildOpenSessionItem(draft)
-    const terminalRow = buildOpenSessionItem(terminal)
     assert.equal(draftRow.target, draft)
-    assert.equal(terminalRow.target, terminal)
     assert.equal(isSessionSelected(draftRow, draft), true)
-    assert.equal(isSessionSelected(terminalRow, terminal), true)
     assert.equal(openListStatus(draftRow, NOW).label, 'New chat')
-    assert.deepEqual(terminalRow.activeStatus, { tone: 'danger', label: 'Exited (3)', detail: 'Task' })
-    assert.deepEqual(build([], [], [], [draft, terminal]), [])
+    assert.deepEqual(build([], [], [], [draft]), [])
+  })
 
-    // A stale host snapshot must not overwrite the stopped run's retained metadata.
-    const [history] = build(
-      [],
-      [makeActiveTerminal({ runId: 'task', kind: { type: 'task', taskId: 'build' } })],
-      [],
-      [terminal]
+  test('project bands list a retained live chat nowhere and count chats and terminals apart', () => {
+    const retained: OpenChatItem = {
+      kind: 'chat',
+      key: 'chat:retained',
+      folderPath: FOLDER,
+      sessionId: 'retained',
+      title: 'Open chat'
+    }
+    const work = indexSessionWork({
+      activeChats: [
+        ...projectActiveChats([
+          makeActiveChat({ sessionId: 'retained' }),
+          makeActiveChat({ sessionId: 'other' })
+        ]).values()
+      ],
+      activeTerminals: [
+        makeActiveTerminal(),
+        makeActiveTerminal({ runId: 'task', kind: { type: 'task', taskId: 'b' } })
+      ],
+      openItems: [retained]
+    }).forFolder(FOLDER)
+    const indexed = ['retained', 'other', 'history'].map((sessionId) => makeIndexed({ sessionId }))
+    const items = buildSessionItems({ folderPath: FOLDER, ...work, indexed })
+    const { live, past } = projectSessionBands(items, [])
+
+    assert.deepEqual(
+      live.map(({ key }) => key),
+      [chatHostKey(FOLDER, 'other'), terminalItemKey(FOLDER, 'run-shell'), terminalItemKey(FOLDER, 'task')]
     )
-    assert.equal(history.target, terminal)
-    assert.equal(history.tone, 'idle')
-    assert.equal(matchesSessionItem(history, parseSessionQuery('is:open'), NOW), true)
+    assert.deepEqual(past.map(sessionIdOf), ['history'])
+    assert.deepEqual(projectLiveCounts(work, true), { chats: 1, terminals: 2 })
+    // An unreachable host's last list is not live.
+    assert.deepEqual(projectLiveCounts(work, false), { chats: 0, terminals: 0 })
   })
 
   test('idle OPEN labels reflect the presentation clock without rebuilding history', () => {
@@ -429,7 +439,7 @@ describe('query DSL, filtering, sorting, and highlights', () => {
     )
     assert.deepEqual(
       sortSessionItems(withLiveShell, 'updated:desc').map((i) => i.title),
-      ['zsh', 'Chat keymap']
+      ['Terminal · zsh', 'Chat keymap']
     )
   })
 

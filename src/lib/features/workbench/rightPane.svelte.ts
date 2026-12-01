@@ -11,12 +11,21 @@ import {
   type ProjectRightPane,
   type RightTab,
   type TabId,
+  type TerminalTab,
   type TextTab
 } from '$lib/features/workbench/model'
 import { loadRightPanes, saveRightPanes } from '$lib/features/workbench/persistence'
-import { forgetTab, isTextSurfaceDirty } from '$lib/features/workbench/surfaces/text/buffers.svelte'
+import {
+  forgetTab,
+  isTextSurfaceDirty,
+  retainTextTab,
+  moveTextBuffer
+} from '$lib/features/workbench/surfaces/text/buffers.svelte'
 import { getErrorMessage, logClientError } from '$lib/utils/client-error'
-import { basename, isPathWithin, normalizeAbsolutePath, resolveProjectFile, splitRemotePath } from '$lib/utils/paths'
+import { isPathWithin, splitRemotePath } from '$lib/utils/paths'
+import type { TerminalStatus, TerminalViewPatch } from '$lib/features/terminal/behaviors'
+import { terminalItemKey, type TerminalDescriptor } from '$lib/features/terminal/identity'
+import { isAbsoluteDocumentPath, textProjectFile, textTargetName, type DiskTarget, type TextTarget } from './document'
 import { commitActivation } from './activation.svelte'
 
 export { getActivationSeq } from './activation.svelte'
@@ -33,7 +42,7 @@ let untitledCounter = 0
 let nextRevealNonce = 0
 
 function resolvePaneKey(folderPath?: string | null): string | null {
-  return folderPath != null ? normalizeAbsolutePath(folderPath) : getActiveFolderPath()
+  return folderPath ?? getActiveFolderPath()
 }
 
 function readPane(key: string | null): ProjectRightPane {
@@ -98,23 +107,6 @@ function queueFileMutation<T>(run: () => Promise<T>): Promise<T> {
   })
 }
 
-function fileClaimPath(folderPath: string, filePath: string): string {
-  const absolute = resolveProjectFile(folderPath, filePath)
-  const remote = splitRemotePath(absolute)
-  const parts: string[] = []
-  for (const part of (remote?.path ?? absolute).split('/')) {
-    if (!part || part === '.') continue
-    if (part === '..') {
-      // Leave invalid remote paths intact for native admission to reject.
-      if (remote && parts.length === 0) return absolute
-      parts.pop()
-    } else {
-      parts.push(part)
-    }
-  }
-  return `${remote ? `axome://${remote.server}` : ''}/${parts.join('/')}`
-}
-
 async function acquireFileClaim(path: string): Promise<string | undefined> {
   const native = platform.native
   if (!native) return
@@ -136,49 +128,31 @@ export function getRightTab(tabId: TabId): RightTab | undefined {
 
 export async function restoreRightPanes(): Promise<void> {
   const saved = loadRightPanes()
-  if (!platform.native) {
-    commitPanes(saved)
-    return
-  }
   await queueFileClaims(async () => {
-    // Restore needs no ordering between native admissions, but every successful
-    // claim still belongs to exactly one tab, even when two paths alias a file.
-    const restored = await Promise.all(
-      Object.entries(saved).map(async ([key, pane]) => {
-        const outcomes = await Promise.allSettled(
-          pane.tabs.map(async (tab): Promise<RightTab> => {
-            if (tab.kind !== 'text' || tab.filePath == null || tab.gitRef) return tab
-            const claimPath = await acquireFileClaim(fileClaimPath(tab.folderPath, tab.filePath))
-            return { ...tab, claimPath }
+    await Promise.all(
+      Object.values(saved).map(async (pane) => {
+        const tabs = await Promise.all(
+          pane.tabs.map(async (tab) => {
+            if (!platform.native || tab.kind !== 'text' || tab.target.kind !== 'disk') return tab
+            try {
+              return { ...tab, claimPath: await acquireFileClaim(tab.target.path) }
+            } catch (error) {
+              notify.error('Could not restore file', `${textTargetName(tab.target)}: ${getErrorMessage(error)}`)
+              return null
+            }
           })
         )
-        return { key, pane, outcomes }
+        pane.tabs = tabs.filter((tab) => tab !== null)
+        if (!pane.tabs.some((tab) => tab.id === pane.activeTabId)) pane.activeTabId = pane.tabs.at(-1)?.id ?? null
+        pane.splitOpen &&= pane.tabs.length > 0
+        for (const tab of pane.tabs) if (tab.kind === 'text') retainTextTab(tab)
       })
     )
-    for (const { key, pane, outcomes } of restored) {
-      const tabs: RightTab[] = []
-      for (const [index, outcome] of outcomes.entries()) {
-        if (outcome.status === 'fulfilled') {
-          tabs.push(outcome.value)
-        } else {
-          const tab = pane.tabs[index]
-          if (tab.kind === 'text') {
-            notify.error('Could not restore file', `${tab.fileName}: ${getErrorMessage(outcome.reason)}`)
-          }
-        }
-      }
-      saved[key] = {
-        ...pane,
-        tabs,
-        activeTabId: tabs.at(-1)?.id ?? null,
-        splitOpen: pane.splitOpen && tabs.length > 0
-      }
-    }
     commitPanes(saved)
   })
 }
 
-function getRightPane(folderPath?: string | null): ProjectRightPane {
+export function getRightPane(folderPath?: string | null): ProjectRightPane {
   return readPane(resolvePaneKey(folderPath))
 }
 
@@ -198,7 +172,21 @@ export function getActiveRightTab(folderPath?: string | null): RightTab | null {
 
 export function getActiveTextFilePath(folderPath?: string): string | null {
   const tab = getActiveRightTab(folderPath)
-  return tab?.kind === 'text' ? tab.filePath : null
+  return tab?.kind === 'text' && tab.target.kind === 'disk' ? textProjectFile(tab) : null
+}
+
+export function getOpenPaneFolders(): string[] {
+  return Object.entries(rightPanes)
+    .filter(([, pane]) => pane.tabs.length > 0)
+    .map(([key]) => key)
+}
+
+/** A text tab in any pane of this window that edits `path`, preferring the visible project's. */
+export function findDiskTab(path: string): TextTab | undefined {
+  const tabs = getAllRightTabs().filter(
+    (tab): tab is TextTab => tab.kind === 'text' && tab.target.kind === 'disk' && tab.target.path === path
+  )
+  return tabs.find((tab) => tab.folderPath === getActiveFolderPath()) ?? tabs[0]
 }
 
 export function isSplitOpen(): boolean {
@@ -301,34 +289,37 @@ function commitTab(plan: TabPlan<RightTab>, tab: RightTab): TabId {
     if (claimPath) void queueFileClaims(() => releaseFileClaim(claimPath))
   }
   tabs[plan.index] = tab
+  if (tab.kind === 'text') retainTextTab(tab)
   writePane(plan.key, { ...plan.pane, tabs, activeTabId: tab.id, splitOpen: true }, plan.kind === 'reuse')
   return tab.id
 }
 
 export function openTextTab(
   folderPath: string,
-  filePath: string,
-  { temporary = true, gitRef, refLabel }: { temporary?: boolean; gitRef?: string; refLabel?: string } = {}
+  target: Exclude<TextTarget, { kind: 'untitled' }>,
+  { temporary = true }: { temporary?: boolean } = {}
 ): Promise<TabId> {
-  // The requested project owns the tab, even if focus moves while the claim is pending.
-  const key = normalizeAbsolutePath(folderPath)
-  const path = gitRef ? undefined : fileClaimPath(key, filePath)
+  const path = target.kind === 'disk' ? target.path : null
+  if (path !== null && (!isAbsoluteDocumentPath(path) || !textTargetName(target))) {
+    return Promise.reject(new Error(`Invalid disk file path: ${path}`))
+  }
   const matches = (tab: RightTab): tab is TextTab =>
     tab.kind === 'text' &&
-    tab.filePath !== null &&
-    (path === undefined
-      ? tab.gitRef === gitRef && tab.filePath === filePath
-      : !tab.gitRef && fileClaimPath(tab.folderPath, tab.filePath) === path)
+    (target.kind === 'disk'
+      ? tab.target.kind === 'disk' && tab.target.path === target.path
+      : tab.target.kind === 'snapshot' &&
+        tab.target.gitRef === target.gitRef &&
+        tab.target.filePath === target.filePath)
 
   return queueFileClaims(async () => {
     for (;;) {
-      let plan = planTab(key, temporary, matches)
+      let plan = planTab(folderPath, temporary, matches)
       const existing = plan.kind === 'reuse' ? plan.occupant : undefined
       let claimPath = existing?.claimPath
-      if (path !== undefined && !claimPath && platform.native) {
+      if (path !== null && !claimPath && platform.native) {
         claimPath = await acquireFileClaim(path)
-        // Other text opens are serialized; editing, promotion, close, or a diff open can still change the slot.
-        const current = planTab(key, temporary, matches)
+        // Editing, promotion, close, or a diff open can change the slot during admission.
+        const current = planTab(folderPath, temporary, matches)
         if (!samePlan(plan, current)) {
           if (claimPath) await releaseFileClaim(claimPath)
           continue
@@ -339,34 +330,76 @@ export function openTextTab(
         const promoted = !temporary && existing.temporary
         if (promoted) existing.temporary = false
         existing.claimPath = claimPath
-        activateTab(key, plan.pane, existing.id, promoted)
+        activateTab(folderPath, plan.pane, existing.id, promoted)
         return existing.id
       }
       return commitTab(plan, {
         kind: 'text',
-        id: !gitRef && plan.kind === 'replace' && plan.occupant.kind === 'text' ? plan.occupant.id : generateTabId(),
-        folderPath: key,
-        filePath,
+        id:
+          path !== null && plan.kind === 'replace' && plan.occupant.kind === 'text'
+            ? plan.occupant.id
+            : generateTabId(),
+        folderPath,
+        target,
         claimPath,
-        fileName: basename(filePath),
-        temporary,
-        gitRef,
-        refLabel
+        temporary
       })
     }
   })
 }
 
 export function createUntitledTextTab(folderPath: string): TabId {
-  const key = normalizeAbsolutePath(folderPath)
-  return commitTab(planTab(key, false), {
+  return commitTab(planTab(folderPath, false), {
     kind: 'text',
     id: generateTabId(),
-    folderPath: key,
-    filePath: null,
-    fileName: 'Untitled-' + ++untitledCounter,
+    folderPath,
+    target: { kind: 'untitled', name: 'Untitled-' + ++untitledCounter },
     temporary: false
   })
+}
+
+/** Reveal the run's tab or add one. `replace` swaps another tab's run in place; null if it is gone. */
+export function openTerminalTab(
+  descriptor: TerminalDescriptor,
+  status: TerminalStatus,
+  replace?: TerminalTab
+): TabId | null {
+  const { folderPath, runId } = descriptor
+  let plan: TabPlan<TerminalTab>
+  if (replace) {
+    const found = findPaneForTab(replace.id)
+    if (found?.tab !== replace || found.key !== folderPath) return null
+    plan = { key: found.key, pane: found.pane, index: found.index, kind: 'replace', occupant: replace }
+  } else {
+    const key = terminalItemKey(folderPath, runId)
+    plan = planTab(
+      folderPath,
+      false,
+      (tab): tab is TerminalTab => tab.kind === 'terminal' && terminalItemKey(tab.folderPath, tab.runId) === key
+    )
+    if (plan.kind === 'reuse') {
+      activateTab(folderPath, plan.pane, plan.occupant.id)
+      return plan.occupant.id
+    }
+  }
+  return commitTab(plan, {
+    ...descriptor,
+    id: replace?.id ?? generateTabId(),
+    temporary: false,
+    status,
+    exitCode: null
+  })
+}
+
+/** Apply a stream report to the tab that shows this run. */
+export function updateTerminalTab(folderPath: string, runId: string, patch: TerminalViewPatch): void {
+  const tab = readPane(folderPath).tabs.find((t): t is TerminalTab => t.kind === 'terminal' && t.runId === runId)
+  if (!tab) return
+  if ('label' in patch) tab.label = patch.label
+  else {
+    tab.exitCode = patch.status === 'exited' ? (patch.exitCode ?? tab.exitCode) : null
+    tab.status = patch.status
+  }
 }
 
 export function openDiffTab(
@@ -375,7 +408,7 @@ export function openDiffTab(
   initialFile: string | null = null,
   temporary = true
 ): TabId {
-  const key = normalizeAbsolutePath(folderPath)
+  const key = folderPath
   const source: DiffSource =
     input.kind === 'working' || input.kind === 'turn' ? { ...input, revealNonce: ++nextRevealNonce } : input
   const clipboard = source.kind === 'compare' && source.left.kind === 'clipboard'
@@ -401,31 +434,30 @@ export function openDiffTab(
   })
 }
 
-function retargetTextRightTab(found: TabLocation, folderPath: string, filePath: string, claimPath?: string): void {
-  if (found.tab.kind !== 'text') return
-  const key = normalizeAbsolutePath(folderPath)
-  if (key === found.key && filePath === found.tab.filePath) {
-    found.tab.claimPath = claimPath
+function retargetTextRightTab(found: TabLocation, target: DiskTarget, claimPath?: string, moved = false): void {
+  const tab = found.tab
+  if (tab.kind !== 'text') return
+  if (tab.target.kind === 'disk' && target.path === tab.target.path) {
+    tab.claimPath = claimPath
     return
   }
-  const nextTab: TextTab = { ...found.tab, folderPath: key, filePath, claimPath, fileName: basename(filePath) }
-  if (key === found.key) {
-    const tabs = [...found.pane.tabs]
-    tabs[found.index] = nextTab
-    writePane(found.key, { ...found.pane, tabs })
-  } else {
-    // A move carries the editor's dirty buffer and claim; this is not a close.
-    removeTabs(found.key, found.pane, (tab) => tab === found.tab, 'move')
-    commitTab(planTab(key, false), nextTab)
+  const nextTab: TextTab = { ...tab, target, claimPath }
+  if (moved) moveTextBuffer(tab, nextTab)
+  else {
+    forgetTab(tab)
+    retainTextTab(nextTab)
   }
+  const tabs = [...found.pane.tabs]
+  tabs[found.index] = nextTab
+  writePane(found.key, { ...found.pane, tabs })
 }
 
 /** Claim the destination before Save As or recreating a removed file. */
-export function writeTextRightTab(tabId: TabId, filePath: string, write: () => Promise<void>): Promise<void> {
+export function writeTextRightTab(tabId: TabId, target: DiskTarget, write: () => Promise<void>): Promise<void> {
   const source = getRightTab(tabId)
   const getCurrent = () => {
     const found = findPaneForTab(tabId)
-    if (!found || found.tab !== source || found.tab.kind !== 'text' || found.tab.gitRef) {
+    if (!found || found.tab !== source || found.tab.kind !== 'text' || found.tab.target.kind === 'snapshot') {
       throw new Error('The editor changed before the file could be saved.')
     }
     return { ...found, tab: found.tab }
@@ -433,17 +465,13 @@ export function writeTextRightTab(tabId: TabId, filePath: string, write: () => P
   return queueFileMutation(async () => {
     const { tab: current } = getCurrent()
     const previousClaim = current.claimPath
-    const path = fileClaimPath(current.folderPath, filePath)
-    const needsClaim = previousClaim !== path
-    const claimPath = needsClaim ? await acquireFileClaim(path) : previousClaim
+    const needsClaim = previousClaim !== target.path
+    const claimPath = needsClaim ? await acquireFileClaim(target.path) : previousClaim
     let saved = false
     try {
       getCurrent()
       await write()
-      const found = getCurrent()
-      if (current.filePath !== filePath || claimPath !== previousClaim) {
-        retargetTextRightTab(found, current.folderPath, filePath, claimPath)
-      }
+      retargetTextRightTab(getCurrent(), target, claimPath)
       saved = true
     } finally {
       if (saved && needsClaim && previousClaim) await releaseFileClaim(previousClaim)
@@ -452,26 +480,16 @@ export function writeTextRightTab(tabId: TabId, filePath: string, write: () => P
   })
 }
 
-type LiveTextTab = TextTab & { filePath: string }
-type TextDestination = Pick<LiveTextTab, 'folderPath' | 'filePath'>
-
-export function moveTextRightTabs(
-  getDestination: (tab: LiveTextTab) => TextDestination | null,
-  onMove: (tab: LiveTextTab, destination: TextDestination) => void
-): Promise<void> {
+export function moveTextRightTabs(getDestination: (path: string, claimPath?: string) => string | null): Promise<void> {
   return queueFileMutation(async () => {
     for (const tab of getAllRightTabs()) {
-      if (tab.kind !== 'text' || tab.filePath == null || tab.gitRef) continue
-      const source = tab as LiveTextTab
-      const destination = getDestination(source)
+      if (tab.kind !== 'text' || tab.target.kind !== 'disk') continue
+      const destination = getDestination(tab.target.path, tab.claimPath)
       if (!destination) continue
-      const { folderPath, filePath } = destination
-      // The host transferred the existing reference under its records lock
-      // before publishing the move. Retarget the tab without incrementing it.
-      const claimPath = tab.claimPath ? fileClaimPath(folderPath, filePath) : undefined
-      onMove(source, destination)
+      // The host already transferred the existing claim. The owner stays put.
       const found = findPaneForTab(tab.id)
-      if (found) retargetTextRightTab(found, folderPath, filePath, claimPath)
+      const claimPath = tab.claimPath && destination
+      if (found) retargetTextRightTab(found, { kind: 'disk', path: destination }, claimPath, true)
     }
   })
 }
@@ -484,11 +502,8 @@ export function removeTextRightTabs(root: string, releasedClaims?: string[]): Pr
         key,
         pane,
         (tab) => {
-          if (tab.kind !== 'text' || tab.filePath === null || tab.gitRef) return false
-          const matches =
-            tab.claimPath && released
-              ? released.has(tab.claimPath)
-              : isPathWithin(root, fileClaimPath(tab.folderPath, tab.filePath))
+          if (tab.kind !== 'text' || tab.target.kind !== 'disk') return false
+          const matches = tab.claimPath && released ? released.has(tab.claimPath) : isPathWithin(root, tab.target.path)
           if (!matches) return false
           // The host already dropped this claim. Dirty buffers can still recreate the file on save.
           tab.claimPath = undefined
@@ -516,7 +531,7 @@ export function closeRightTab(tab: RightTab, beforeClose: () => boolean): Promis
 
 function forgetClosedTab(tab: RightTab, deleted = false): string | undefined {
   if (tab.kind !== 'text') return
-  forgetTab(tab, deleted)
+  forgetTab(tab)
   return deleted ? undefined : tab.claimPath
 }
 
@@ -524,7 +539,7 @@ function removeTabs(
   key: string,
   pane: ProjectRightPane,
   matches: (tab: RightTab) => boolean,
-  reason: 'close' | 'delete' | 'move'
+  reason: 'close' | 'delete'
 ): string[] {
   const tabs: RightTab[] = []
   const claims: string[] = []
@@ -535,10 +550,8 @@ function removeTabs(
       continue
     }
     if (tab.id === pane.activeTabId) activeIndex = tabs.length
-    if (reason !== 'move') {
-      const claimPath = forgetClosedTab(tab, reason === 'delete')
-      if (claimPath) claims.push(claimPath)
-    }
+    const claimPath = forgetClosedTab(tab, reason === 'delete')
+    if (claimPath) claims.push(claimPath)
   }
   if (tabs.length !== pane.tabs.length) {
     writePane(key, {
@@ -570,7 +583,7 @@ export function releaseRightTabClaim(tab: TextTab): Promise<string | undefined> 
 
 export function restoreRightTabClaim(tab: TextTab, path: string): Promise<void> {
   return queueFileClaims(async () => {
-    if (getRightTab(tab.id) !== tab || tab.claimPath) return
+    if (getRightTab(tab.id) !== tab || tab.target.kind !== 'disk' || tab.claimPath) return
     const claim = await acquireFileClaim(path)
     if (getRightTab(tab.id) === tab) tab.claimPath = claim
     else if (claim) await releaseFileClaim(claim)

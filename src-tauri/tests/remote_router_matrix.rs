@@ -12,7 +12,12 @@ use axome_lib::host_events::DesktopEvent;
 use axome_lib::router::{Target, WorkspaceRouter};
 use axome_protocol::folder::{PathRootKind, SavedProject};
 use axome_protocol::rpc::{Open, Reply, Request, Response, WireError};
-use axome_protocol::{chat::ChatEvent, lsp::LspEvent, pty::PtyKind, settings::TypographySettings};
+use axome_protocol::{
+    chat::ChatEvent,
+    lsp::LspEvent,
+    pty::{PtyKind, TerminalAction},
+    settings::TypographySettings,
+};
 use axome_remote::{
     tls::server_config,
     wire::{read_frame, write_frame},
@@ -558,10 +563,8 @@ async fn projects_and_active_work_list(fixture: &Fixture) -> anyhow::Result<()> 
         "listing active work must not send any packets to the unconnected peer"
     );
 
-    router.shell_stop("local-shell".into(), local_str).await?;
-    router
-        .shell_stop("remote-shell".into(), remote_project)
-        .await?;
+    common::close_shell(&router, "local-shell", &local_str).await?;
+    common::close_shell(&router, "remote-shell", &remote_project).await?;
     Ok(())
 }
 
@@ -594,12 +597,12 @@ async fn remote_stop_without_proxy(fixture: &Fixture) -> anyhow::Result<()> {
     };
     let unknown = bounded(
         "stop unknown remote shell",
-        router.shell_stop(id.into(), workspace.remote.clone()),
+        common::close_shell(router, id, &workspace.remote),
     )
     .await;
     assert!(
-        matches!(unknown, Err(ApiError::NotFound(_))),
-        "unknown stop returned {unknown:?}"
+        unknown.is_ok(),
+        "closing an unknown run returned {unknown:?}"
     );
     bounded(
         "daemon shell_start",
@@ -624,9 +627,11 @@ async fn remote_stop_without_proxy(fixture: &Fixture) -> anyhow::Result<()> {
     fs::create_dir(&wrong_folder)?;
     let error = bounded(
         "stop remote shell in wrong folder",
-        router.shell_stop(
-            id.into(),
+        router.terminal_action(
             Target::remote_uri("loop", &wrong_folder.to_string_lossy()),
+            id.into(),
+            PtyKind::Shell { preset: None },
+            TerminalAction::Close,
         ),
     )
     .await;
@@ -640,7 +645,14 @@ async fn remote_stop_without_proxy(fixture: &Fixture) -> anyhow::Result<()> {
     );
     let error = bounded(
         "stop remote shell as task",
-        router.tasks_stop(id.into(), workspace.remote.clone()),
+        router.terminal_action(
+            workspace.remote.clone(),
+            id.into(),
+            PtyKind::Task {
+                task_id: "wrong".into(),
+            },
+            TerminalAction::Close,
+        ),
     )
     .await;
     assert!(
@@ -656,7 +668,7 @@ async fn remote_stop_without_proxy(fixture: &Fixture) -> anyhow::Result<()> {
         .await?;
     bounded(
         "stop unattached remote shell",
-        router.shell_stop(id.into(), workspace.remote.clone()),
+        common::close_shell(router, id, &workspace.remote),
     )
     .await?;
     // RunStatus would wait for the per-run gate and could hide an early reply.
@@ -669,12 +681,11 @@ async fn remote_stop_without_proxy(fixture: &Fixture) -> anyhow::Result<()> {
         None,
         "stop must not create a proxy"
     );
-    assert!(router.pending_stops_for_test().is_empty());
     assert!(
         router.run_status(id.into()).await?.live,
         "stop must not hit the same ID on desktop"
     );
-    router.shell_stop(id.into(), folder).await?;
+    common::close_shell(router, id, &folder).await?;
     let attach = router
         .pty_attach_view(
             id.into(),

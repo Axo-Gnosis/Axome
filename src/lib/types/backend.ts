@@ -26,7 +26,9 @@ export interface FileDeletedPayload {
 }
 
 export type OpenTarget =
-  { type: 'folder'; folder_path: string } | { type: 'file'; folder_path: string; file_path: string }
+  | { type: 'folder'; folder_path: string }
+  /** `path` is absolute; `folder_path` is the suggested owning pane. */
+  | { type: 'file'; folder_path: string; path: string }
 
 export interface FolderInfo {
   path: string
@@ -55,6 +57,13 @@ export interface AppRuntimeInfo {
   file_descriptor_count: number | null
 }
 
+/** Launch options for a project's menu, read without claiming the folder. */
+export interface ProjectMenuConfig {
+  shells: ShellListing
+  tasks: TaskDefinition[]
+  tasksError: string | null
+}
+
 /** A local or host-qualified project path, with timestamps in epoch milliseconds. */
 export interface SavedProject {
   path: string
@@ -80,6 +89,16 @@ export interface ActiveTerminalItem {
 export interface ActiveWorkSnapshot {
   chats: ActiveChatItem[]
   terminals: ActiveTerminalItem[]
+}
+
+/** A finished run kept until closed. `finishedAt` is epoch milliseconds. */
+export interface CompletedTerminalItem {
+  runId: string
+  folderPath: string
+  finishedAt: number
+  kind: TerminalIdentity
+  exitCode: number | null
+  outputAvailable: boolean
 }
 
 export interface IndexedSession {

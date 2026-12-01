@@ -23,7 +23,8 @@ export async function markdownImageSrc(
   }
   if (!folderPath) return { url: null, local: true }
   const assets = platform.assets
-  const nativeAssets = 'url' in assets
+  const nativeUrl = !splitRemotePath(folderPath) ? assets.url : undefined
+  const nativeAssets = Boolean(nativeUrl)
   let homePath: string | undefined
   if (trimmed.startsWith('~/') && allowsHostImagePaths(folderPath, markdownPath, nativeAssets)) {
     try {
@@ -37,7 +38,7 @@ export async function markdownImageSrc(
 
   const localPath = resolveMarkdownImagePath(trimmed, folderPath, markdownPath, nativeAssets, homePath)
   if (!localPath) return { url: null, local: true }
-  if (nativeAssets) return { url: assets.url(localPath.startsWith('/') ? '/' : folderPath, localPath), local: true }
+  if (nativeUrl) return { url: nativeUrl(localPath.startsWith('/') ? '/' : folderPath, localPath), local: true }
   return { url: loadLocalImage ? await loadLocalImage(localPath) : null, local: true }
 }
 

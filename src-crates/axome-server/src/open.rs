@@ -2,13 +2,13 @@ use crate::{
     chat_stream,
     dispatch::ServerContext,
     file_stream,
-    folders::FolderOperation,
+    folders::{require_absolute, FolderOperation},
     lsp_stream, pty_stream,
     session::Session,
     stream::{StreamReader, StreamWriter},
 };
 use axome_core::Host;
-use axome_protocol::rpc::{ChatDown, FileReadDown, Open, WireError};
+use axome_protocol::rpc::{ChatDown, FileReadDown, FileWatchDown, Open, WireError};
 use serde::Serialize;
 use std::{sync::Arc, time::Duration};
 use tokio::{
@@ -85,19 +85,12 @@ pub(crate) async fn serve_open(
             file_path,
             version,
         } => {
-            let folder =
-                match claim_folder(&host, &context, session, &project_path, "project_path").await {
-                    Ok(folder) => folder,
-                    Err(error) => {
-                        return reject_claim(writer, reader, error, |error| FileReadDown::Error {
-                            error,
-                        })
-                        .await;
-                    }
-                };
+            if let Err(error) = authorize_document(session, &project_path).await {
+                return reject_claim(writer, reader, error, |error| FileReadDown::Error { error })
+                    .await;
+            }
             file_stream::run(
                 host,
-                folder,
                 project_path,
                 file_path,
                 version,
@@ -107,9 +100,26 @@ pub(crate) async fn serve_open(
             )
             .await;
         }
+        Open::FileWatch {
+            project_path,
+            file_path,
+        } => {
+            if let Err(error) = authorize_document(session, &project_path).await {
+                return reject_claim(writer, reader, error, |error| FileWatchDown::Error {
+                    error,
+                })
+                .await;
+            }
+            file_stream::watch(host, project_path, file_path, writer, reader, shutdown).await;
+        }
         Open::Rpc(_) | Open::Events => unreachable!("not a data stream"),
     }
     OpenOutcome::Complete
+}
+
+async fn authorize_document(session: &Mutex<Session>, path: &str) -> Result<(), WireError> {
+    session.lock().await.require_paired()?;
+    require_absolute(path, "project_path")
 }
 
 async fn claim_folder(

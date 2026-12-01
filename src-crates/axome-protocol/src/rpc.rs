@@ -109,6 +109,8 @@ macro_rules! axome_rpc_ops {
             ProjectRemove => project_remove(path: String) -> Vec<$crate::folder::SavedProject>;
             #[route(none)]
             ProjectTouch => project_touch(path: String) -> Vec<$crate::folder::SavedProject>;
+            #[route(folder_read)]
+            ProjectMenuConfig => project_menu_config(folder_path: String) -> $crate::folder::ProjectMenuConfig;
             #[route(none)]
             ActiveWorkList => active_work_list() -> $crate::active_work::ActiveWorkSnapshot;
             #[route(folder_path)]
@@ -149,17 +151,17 @@ macro_rules! axome_rpc_ops {
                 dir_path: String,
                 show_hidden: bool,
             ) -> Vec<$crate::files::DirEntry>;
-            #[route(project_path)]
+            #[route(document)]
             FileRead => file_read(
                 project_path: String,
                 file_path: String,
             ) -> $crate::files::FileContent;
-            #[route(project_path)]
+            #[route(document)]
             FileStat => file_stat(
                 project_path: String,
                 file_path: String,
             ) -> $crate::files::FileStat;
-            #[route(project_path)]
+            #[route(document)]
             FileWrite => file_write(
                 project_path: String,
                 file_path: String,
@@ -673,15 +675,16 @@ macro_rules! axome_rpc_ops {
                 cols: u16,
                 rows: u16,
             ) -> ();
-            #[route(folder_path)]
-            ShellStop => shell_stop(
-                run_id: String,
+            #[route(folder_read)]
+            ListCompletedTerminals => list_completed_terminals(
                 folder_path: String,
-            ) -> ();
-            #[route(folder_path)]
-            TasksStop => tasks_stop(
-                run_id: String,
+            ) -> Vec<$crate::pty::CompletedTerminalItem>;
+            #[route(folder_read)]
+            TerminalAction => terminal_action(
                 folder_path: String,
+                run_id: String,
+                terminal: $crate::pty::PtyKind,
+                action: $crate::pty::TerminalAction,
             ) -> ();
             #[route(run)]
             RunStatus => run_status(
@@ -778,6 +781,18 @@ pub enum Open {
         file_path: String,
         version: String,
     },
+    FileWatch {
+        project_path: String,
+        file_path: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FileWatchDown {
+    Ready,
+    Changed,
+    Error { error: WireError },
 }
 
 /// Raw file chunks precede exactly one terminal JSON frame.

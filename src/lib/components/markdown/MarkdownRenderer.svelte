@@ -13,6 +13,8 @@
     folderPath,
     sessionId,
     filePath,
+    linkOwner,
+    documentPath,
     depth = 0,
     class: className
   }: {
@@ -20,6 +22,8 @@
     folderPath?: string
     sessionId?: string | null
     filePath?: string | null
+    linkOwner?: string
+    documentPath?: string | null
     depth?: number
     class?: string
   } = $props()
@@ -100,15 +104,14 @@
     const used = new Set<string>()
     const folder = folderPath
     const assets = platform.assets
-    const loadLocalImage =
-      folder && 'load' in assets
-        ? (path: string) => {
-            // A superseded render cannot start new loads.
-            if (current !== generation) return Promise.resolve(null)
-            used.add(path)
-            return (images.get(path) ?? loadImage(path, (signal) => assets.load(folder, path, signal))).url
-          }
-        : undefined
+    const loadLocalImage = folder
+      ? (path: string) => {
+          // A superseded render cannot start new loads.
+          if (current !== generation) return Promise.resolve(null)
+          used.add(path)
+          return (images.get(path) ?? loadImage(path, (signal) => assets.load(folder, path, signal))).url
+        }
+      : undefined
     // Keep displayed URLs alive until the next document replaces their nodes.
     renderMarkdown(source, folderPath, filePath, loadLocalImage).then(
       async (result) => {
@@ -201,14 +204,18 @@
     }
 
     let target = href
-    if (filePath && !URL_SCHEME_RE.test(href) && !href.startsWith('//')) {
+    if (documentPath && !URL_SCHEME_RE.test(href) && !href.startsWith('//')) {
+      // Like project documents, a query is not part of the linked file's name.
+      target = href.replace(/\?[^#]*/, '')
+    } else if (filePath && !URL_SCHEME_RE.test(href) && !href.startsWith('//')) {
       const hashIndex = href.indexOf('#')
       const pathPart = hashIndex !== -1 ? href.slice(0, hashIndex) : href
       const hashPart = hashIndex !== -1 ? href.slice(hashIndex) : ''
       const resolved = resolveMarkdownLocalPath(filePath, pathPart)
       if (resolved) target = `${resolved}${hashPart}`
     }
-    void openLink(target, folderPath ? { folderPath, sessionId } : undefined)
+    const owner = linkOwner ?? folderPath
+    void openLink(target, owner ? { folderPath: owner, sessionId, documentPath: documentPath ?? undefined } : undefined)
   }
 </script>
 

@@ -18,6 +18,8 @@ export interface NativePlatform {
   window: {
     create(): Promise<string>
     ready(): Promise<void>
+    /** Project folders this window has open, for external file routing. */
+    setOpenFolders(folders: string[]): Promise<void>
     openTargetFinished(target: OpenTarget): Promise<void>
     onCloseRequested(handler: (event: { preventDefault(): void }) => void): Promise<Unsubscribe>
     onOpenTarget(handler: (target: OpenTarget) => void): Promise<Unsubscribe>
@@ -57,6 +59,7 @@ export interface NativePlatform {
     repair(link: string, name: string): Promise<RemoteSettings>
     clientFingerprint(): Promise<string>
     status(server: string): Promise<RemoteStatus>
+    reconnect(server: string): Promise<void>
     rename(server: string, name: string): Promise<void>
     remove(server: string): Promise<void>
     onStatus(handler: (event: RemoteStatusEvent) => void): Promise<Unsubscribe>
@@ -77,10 +80,11 @@ export interface Platform {
   clipboard: { readText(): Promise<string>; writeText(text: string): Promise<void> }
   links: { openExternal(url: string): Promise<void> }
   focus: { onChanged(handler: (focused: boolean) => void): Promise<Unsubscribe> }
-  // Native assets have no allocated URL resource; web assets do.
-  assets:
-    | { url(folderPath: string, filePath: string): string }
-    | { load(folderPath: string, filePath: string, signal: AbortSignal): Promise<AssetHandle> }
+  assets: {
+    load(folderPath: string, filePath: string, signal: AbortSignal): Promise<AssetHandle>
+    /** Synchronous URL shortcut for local desktop assets only. */
+    url?(folderPath: string, filePath: string): string
+  }
   native: NativePlatform | null
 }
 

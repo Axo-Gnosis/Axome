@@ -77,12 +77,22 @@ export type ChatSinks = {
   onEvent: (event: ChatEvent) => void
 }
 
+export type FileWatchRequest = {
+  method: 'file_watch'
+  params: { projectPath: string; filePath: string }
+}
+
+export type FileWatchSinks = { onChanged: () => void }
+
 export interface HostTransport {
+  /** Retry the existing browser connection without adding any user actions to replay. */
+  reconnect?(): void
   /** Host-global calls can select a desktop host without adding to the daemon's params. */
   call<T>(method: string, params: object, hostFolder?: string | null): Promise<T>
   subscribe<T>(event: string, handler: (payload: T) => void): Promise<Unsubscribe>
   openStream(request: PtyStreamRequest, sinks: PtySinks): PtyStreamHandle
   openStream(request: ChatStreamRequest, sinks: ChatSinks): StreamHandle<void>
+  openStream(request: FileWatchRequest, sinks: FileWatchSinks): StreamHandle<void>
   openStream(request: LspStreamRequest, sinks: { onEvent: (event: LspEvent) => void }): StreamHandle<void>
 }
 

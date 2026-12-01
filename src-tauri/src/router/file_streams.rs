@@ -3,9 +3,21 @@ use super::{
     RouterInner, WorkspaceRouter,
 };
 use axome_core::errors::ApiError;
-use axome_protocol::rpc::Open;
+use axome_protocol::rpc::{FileWatchDown, Open};
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
+use tokio::sync::watch;
+
+fn cancelled() -> ApiError {
+    ApiError::InvalidArgument("File read cancelled".into())
+}
+
+struct StreamGuard<'a>(&'a FileStreams, (String, String));
+impl Drop for StreamGuard<'_> {
+    fn drop(&mut self) {
+        self.0.reads.lock().remove(&self.1);
+    }
+}
 
 /// Each streamed assembly holds up to 256 MiB; more than this queue.
 const MAX_FILE_STREAMS: usize = 2;
@@ -56,9 +68,35 @@ impl FileStreams {
         cancel.send_replace(true);
     }
 
-    pub(super) async fn read(
+    fn start(
         &self,
-        inner: &std::sync::Arc<RouterInner>,
+        owner: &str,
+        request_id: &str,
+    ) -> Result<(StreamGuard<'_>, watch::Receiver<bool>), ApiError> {
+        if request_id.is_empty() || request_id.len() > 128 {
+            return Err(ApiError::InvalidArgument(
+                "Invalid file-read request id".into(),
+            ));
+        }
+        let key = (owner.to_owned(), request_id.to_owned());
+        let mut reads = self.reads.lock();
+        if let Some(existing) = reads.get(&key) {
+            if *existing.borrow() {
+                reads.remove(&key);
+                return Err(cancelled());
+            }
+            return Err(ApiError::InvalidArgument(
+                "File-stream request id already in use".into(),
+            ));
+        }
+        let (send, recv) = watch::channel(false);
+        reads.insert(key.clone(), send);
+        Ok((StreamGuard(self, key), recv))
+    }
+
+    async fn read(
+        &self,
+        inner: &Arc<RouterInner>,
         owner: &str,
         request_id: &str,
         project_path: String,
@@ -66,52 +104,24 @@ impl FileStreams {
         version: String,
         size: u64,
         progress: impl Fn(u64, u64) + Send,
-    ) -> Result<axome_protocol::files::FileContent, ApiError> {
-        if request_id.is_empty() || request_id.len() > 128 {
-            return Err(ApiError::InvalidArgument(
-                "Invalid file-read request id".into(),
-            ));
-        }
-        let key = (owner.to_owned(), request_id.to_owned());
-        let mut cancelled = {
-            let mut reads = self.reads.lock();
-            if let Some(existing) = reads.get(&key) {
-                let cancelled = *existing.borrow();
-                if cancelled {
-                    reads.remove(&key);
-                    return Err(ApiError::InvalidArgument("File read cancelled".into()));
-                }
-                return Err(ApiError::InvalidArgument(
-                    "File-read request id already in use".into(),
-                ));
-            }
-            let (send, recv) = tokio::sync::watch::channel(false);
-            reads.insert(key.clone(), send);
-            recv
-        };
-        struct ReadGuard<'a>(&'a FileStreams, (String, String));
-        impl Drop for ReadGuard<'_> {
-            fn drop(&mut self) {
-                self.0.reads.lock().remove(&self.1);
-            }
-        }
-        let _guard = ReadGuard(self, key);
-        let cancellation = cancelled.clone();
+    ) -> Result<(Vec<u8>, String), ApiError> {
+        let (_guard, mut stop) = self.start(owner, request_id)?;
+        let cancellation = stop.clone();
         let progress = move |bytes, total| {
             progress(bytes, total);
             // Buffered frames can complete in one poll, before select! polls
             // its cancellation branch again. Stop at each chunk boundary too.
             if *cancellation.borrow() {
-                return Err(ApiError::InvalidArgument("File read cancelled".into()));
+                return Err(cancelled());
             }
             Ok(())
         };
         tokio::select! {
             biased;
-            _ = cancelled.changed() => Err(ApiError::InvalidArgument("File read cancelled".into())),
+            _ = stop.changed() => Err(cancelled()),
             result = self.assemble(inner, project_path, file_path, version, size, progress) => {
-                if *cancelled.borrow() {
-                    Err(ApiError::InvalidArgument("File read cancelled".into()))
+                if *stop.borrow() {
+                    Err(cancelled())
                 } else {
                     result
                 }
@@ -124,13 +134,13 @@ impl FileStreams {
     /// chunk, so nothing here stats again.
     async fn assemble(
         &self,
-        inner: &std::sync::Arc<RouterInner>,
+        inner: &Arc<RouterInner>,
         project_path: String,
         file_path: String,
         version: String,
         size: u64,
         progress: impl Fn(u64, u64) -> Result<(), ApiError> + Send,
-    ) -> Result<axome_protocol::files::FileContent, ApiError> {
+    ) -> Result<(Vec<u8>, String), ApiError> {
         use axome_protocol::rpc::{FileReadDown, MAX_FILE_CHUNK_BYTES, MAX_STREAM_FILE_BYTES};
         use axome_remote::wire::{read_tagged_frame_with_limit, Frame};
         use sha2::{Digest, Sha256};
@@ -204,12 +214,7 @@ impl FileStreams {
         if bytes.len() as u64 != size {
             return Err(ApiError::Remote("File stream size mismatch".into()));
         }
-        let content = String::from_utf8(bytes)
-            .map_err(|_| ApiError::InvalidArgument("File is not valid UTF-8".into()))?;
-        Ok(axome_protocol::files::FileContent {
-            content,
-            version: final_version,
-        })
+        Ok((bytes, final_version))
     }
 }
 
@@ -228,7 +233,8 @@ impl WorkspaceRouter {
         size: u64,
         progress: impl Fn(u64, u64) + Send,
     ) -> Result<axome_protocol::files::FileContent, ApiError> {
-        self.inner
+        let (bytes, version) = self
+            .inner
             .file_streams
             .read(
                 &self.inner,
@@ -240,6 +246,92 @@ impl WorkspaceRouter {
                 size,
                 progress,
             )
-            .await
+            .await?;
+        let content = String::from_utf8(bytes)
+            .map_err(|_| ApiError::InvalidArgument("File is not valid UTF-8".into()))?;
+        Ok(axome_protocol::files::FileContent { content, version })
+    }
+
+    pub async fn read_file_bytes(
+        &self,
+        owner: &str,
+        request_id: &str,
+        project_path: String,
+        file_path: String,
+        version: String,
+        size: u64,
+    ) -> Result<Vec<u8>, ApiError> {
+        let (bytes, _) = self
+            .inner
+            .file_streams
+            .read(
+                &self.inner,
+                owner,
+                request_id,
+                project_path,
+                file_path,
+                version,
+                size,
+                |_, _| {},
+            )
+            .await?;
+        Ok(bytes)
+    }
+
+    pub async fn watch_file(
+        &self,
+        owner: &str,
+        request_id: &str,
+        project_path: String,
+        file_path: String,
+        events: tauri::ipc::Channel<FileWatchDown>,
+    ) -> Result<(), ApiError> {
+        let (_guard, mut stop) = self.inner.file_streams.start(owner, request_id)?;
+        tokio::select! {
+            biased;
+            _ = stop.changed() => Ok(()),
+            result = self.watch_file_updates(project_path, file_path, events) => result,
+        }
+    }
+
+    async fn watch_file_updates(
+        &self,
+        project_path: String,
+        file_path: String,
+        events: tauri::ipc::Channel<FileWatchDown>,
+    ) -> Result<(), ApiError> {
+        let emit = |event| {
+            events
+                .send(event)
+                .map_err(|error| ApiError::Internal(error.to_string()))
+        };
+        if let Target::Remote { server, path } = Target::parse(&project_path)? {
+            let client = self.inner.client(server).await?;
+            let (mut send, mut recv) = client
+                .open_stream(Open::FileWatch {
+                    project_path: path.to_owned(),
+                    file_path,
+                })
+                .await
+                .map_err(|error| remote_error(server, error))?;
+            let _ = send.finish();
+            loop {
+                match axome_remote::wire::read_frame(&mut recv)
+                    .await
+                    .map_err(|error| remote_error(server, error))?
+                {
+                    FileWatchDown::Error { error } => return Err(error.into()),
+                    event => emit(event)?,
+                }
+            }
+        }
+        let mut watch = self
+            .local(move |host| host.file_watch(project_path, file_path))
+            .await?;
+        emit(FileWatchDown::Ready)?;
+        while watch.changed().await {
+            emit(FileWatchDown::Changed)?;
+        }
+        Ok(())
     }
 }

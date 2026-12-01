@@ -1,10 +1,11 @@
-import { SvelteSet } from 'svelte/reactivity'
+import { SvelteMap, SvelteSet } from 'svelte/reactivity'
 import {
   discardTextModelBuffer,
-  discardUntitledTextModelBuffer,
-  markTextModelBufferSaved
+  markTextModelBufferSaved,
+  renameTextModelBuffer
 } from '$lib/features/editor/renderers/monaco/text/modelCache'
 import type { TabId, TextTab } from '$lib/features/workbench/model'
+import { textDocumentKey, textTargetName } from '$lib/features/workbench/document'
 
 export type TextRevealTarget =
   | {
@@ -28,18 +29,29 @@ export interface MountedTextSurfaceController {
 const pendingReveals = new Map<TabId, TextRevealTarget>()
 const mountedControllers = new Map<TabId, MountedTextSurfaceController>()
 
-// `$state` does not proxy Set instances; SvelteSet makes add/delete/size/has reactive.
-const dirtyTabs = new SvelteSet<TabId>()
+// Retained tab references outlive mounted editors. A document can appear in several panes.
+const documentsByTab = new SvelteMap<TabId, string>()
+const dirtyDocuments = new SvelteSet<string>()
+const diskBases = new SvelteMap<string, { value: string; version: string }>()
+
+export function retainTextTab(tab: TextTab): void {
+  if (tab.target.kind !== 'snapshot') documentsByTab.set(tab.id, textDocumentKey(tab.target, tab.id))
+}
+
+export function isLastTextReference(tab: TextTab, closing?: ReadonlySet<string>): boolean {
+  const key = documentsByTab.get(tab.id)
+  return !key || ![...documentsByTab].some(([id, path]) => path === key && id !== tab.id && !closing?.has(id))
+}
 
 // Keep consent across inactive-tab unmounts without retaining streamed bytes.
 const largeFileApprovals = new Map<TabId, string>()
 
-export function approveLargeTextFile(tabId: TabId, folderPath: string, filePath: string): void {
-  largeFileApprovals.set(tabId, `${folderPath}\0${filePath}`)
+export function approveLargeTextFile(tabId: TabId, path: string): void {
+  largeFileApprovals.set(tabId, path)
 }
 
-export function isLargeTextFileApproved(tabId: TabId, folderPath: string, filePath: string): boolean {
-  return largeFileApprovals.get(tabId) === `${folderPath}\0${filePath}`
+export function isLargeTextFileApproved(tabId: TabId, path: string): boolean {
+  return largeFileApprovals.get(tabId) === path
 }
 
 export function revealTextTab(tabId: TabId, target: TextRevealTarget): void {
@@ -53,17 +65,15 @@ export function revealTextTab(tabId: TabId, target: TextRevealTarget): void {
 }
 
 /** Forget the outgoing tab, not the replacement that may adopt its ID. */
-export function forgetTab(tab: TextTab, deleted = false): void {
-  if (!tab.gitRef) {
-    if (tab.filePath === null || deleted || isTextSurfaceDirty(tab.id)) {
-      discardTextSurfaceBuffer(tab)
-    } else {
-      // A clean model can retain its view state, but the next open starts from disk.
-      setTextBaseVersion(tab.folderPath, tab.filePath, null)
-    }
+export function forgetTab(tab: TextTab): void {
+  const key = documentsByTab.get(tab.id)
+  if (key && isLastTextReference(tab)) {
+    discardTextModelBuffer(tab.target.kind === 'disk' ? tab.target.path : null, tab.id)
+    diskBases.delete(key)
+    dirtyDocuments.delete(key)
   }
+  documentsByTab.delete(tab.id)
   largeFileApprovals.delete(tab.id)
-  dirtyTabs.delete(tab.id)
   pendingReveals.delete(tab.id)
   mountedControllers.delete(tab.id)
 }
@@ -84,64 +94,49 @@ export function takePendingTextReveal(tabId: TabId): TextRevealTarget | null {
 }
 
 export function setTextSurfaceDirty(tabId: TabId, dirty: boolean): void {
-  if (dirty === dirtyTabs.has(tabId)) return
-  if (dirty) dirtyTabs.add(tabId)
-  else dirtyTabs.delete(tabId)
+  const key = documentsByTab.get(tabId)
+  if (!key) return
+  if (dirty) dirtyDocuments.add(key)
+  else dirtyDocuments.delete(key)
 }
 
 export function getDirtyTextSurfaceCount(): number {
-  return dirtyTabs.size
+  return dirtyDocuments.size
 }
 
 export function isTextSurfaceDirty(tabId: TabId): boolean {
-  return dirtyTabs.has(tabId)
+  const key = documentsByTab.get(tabId)
+  return key !== undefined && dirtyDocuments.has(key)
 }
 
-export function markTextSurfaceSaved(folderPath: string, filePath: string, value: string, version: string): void {
-  setTextBaseVersion(folderPath, filePath, version)
-  markTextModelBufferSaved(folderPath, filePath, value)
+/** Optimistic saves use the version behind the shared edits, not a fresh disk read. */
+export function getTextDiskBase(path: string): { value: string; version: string } | undefined {
+  return diskBases.get(path)
 }
 
-/**
- * Disk version behind each buffer's edits, keyed like the model cache so it
- * outlives the surface unmounting. A dirty tab that remounts after an external
- * change must still save against the version its edits were based on —
- * re-reading the file would hand it the current version, and the next save
- * would replace a change the user never saw without a conflict prompt.
- */
-const baseVersions = new Map<string, string>()
-
-function baseVersionKey(folderPath: string, filePath: string): string {
-  return `${folderPath}:${filePath}`
+export function markTextSurfaceSaved(path: string, value: string, version: string, reload = false): void {
+  diskBases.set(path, { value, version })
+  if (markTextModelBufferSaved(path, value, reload)) dirtyDocuments.add(path)
+  else dirtyDocuments.delete(path)
 }
 
-export function setTextBaseVersion(folderPath: string, filePath: string, version: string | null): void {
-  const key = baseVersionKey(folderPath, filePath)
-  if (version == null) baseVersions.delete(key)
-  else baseVersions.set(key, version)
-}
-
-export function getTextBaseVersion(folderPath: string, filePath: string): string | null {
-  return baseVersions.get(baseVersionKey(folderPath, filePath)) ?? null
-}
-
-export function moveTextBaseVersion(folderPath: string, oldPath: string, newPath: string, newFolderPath: string): void {
-  const key = baseVersionKey(folderPath, oldPath)
-  const version = baseVersions.get(key)
-  baseVersions.delete(key)
-  if (version != null) baseVersions.set(baseVersionKey(newFolderPath, newPath), version)
-}
-
-export function discardTextSurfaceBuffer(tab: Pick<TextTab, 'id' | 'folderPath' | 'filePath' | 'gitRef'>): void {
-  if (tab.gitRef) return
-  if (tab.filePath == null) {
-    discardUntitledTextModelBuffer(tab.folderPath, tab.id)
-    return
+export function moveTextBuffer(from: TextTab, to: TextTab): void {
+  if (from.target.kind !== 'disk' || to.target.kind !== 'disk') return
+  const oldPath = from.target.path
+  const newPath = to.target.path
+  renameTextModelBuffer(oldPath, newPath)
+  const base = diskBases.get(oldPath)
+  if (base) diskBases.set(newPath, base)
+  if (dirtyDocuments.has(oldPath)) dirtyDocuments.add(newPath)
+  if (isLastTextReference(from)) {
+    diskBases.delete(oldPath)
+    dirtyDocuments.delete(oldPath)
   }
-  setTextBaseVersion(tab.folderPath, tab.filePath, null)
-  discardTextModelBuffer(tab.folderPath, tab.filePath)
+  documentsByTab.set(to.id, newPath)
+  if (largeFileApprovals.get(from.id) === oldPath) largeFileApprovals.set(to.id, newPath)
 }
 
 export function getTextTabTitle(tab: TextTab): string {
-  return tab.refLabel ? `${tab.fileName} (${tab.refLabel})` : tab.fileName
+  const label = textTargetName(tab.target)
+  return tab.target.kind === 'snapshot' && tab.target.refLabel ? `${label} (${tab.target.refLabel})` : label
 }

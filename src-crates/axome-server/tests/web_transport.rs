@@ -7,7 +7,7 @@ use axome_protocol::{
     chat::ChatEvent,
     git::{GitWorktreeOp, GitWorktreeResult},
     lsp::LspEvent,
-    pty::{PtyEvent, PtyKind},
+    pty::{PtyEvent, PtyKind, TerminalAction},
     rpc::{
         ChatDown, FileReadDown, LspDown, Open, PtyCursor, PtyDown, PtyUp, Reply, Request, Response,
         WireError,
@@ -530,13 +530,17 @@ async fn disconnect_during_task_start(f: &Fixture) -> Result<()> {
     success(
         &mut replacement,
         102,
-        Request::TasksStop {
+        Request::TerminalAction {
+            terminal: PtyKind::Task {
+                task_id: "once".into(),
+            },
+            action: TerminalAction::Close,
             run_id: run.into(),
             folder_path: f.folder(),
         },
     )
     .await?
-    .tasks_stop()
+    .terminal_action()
     .checked()?;
     assert_eq!(fs::read(counter)?, b"x");
     fs::remove_file(tasks)?;
@@ -806,13 +810,15 @@ async fn terminal_resumes_after_control_loss(f: &Fixture) -> Result<()> {
     success(
         &mut replacement,
         2,
-        Request::ShellStop {
+        Request::TerminalAction {
+            terminal: PtyKind::Shell { preset: None },
+            action: TerminalAction::Close,
             run_id: run.into(),
             folder_path: f.folder(),
         },
     )
     .await?
-    .shell_stop()
+    .terminal_action()
     .checked()?;
     assert!(!run_status(&mut replacement, run).await?);
     wait_exit(pid, "explicitly stopped terminal").await?;
@@ -910,13 +916,15 @@ async fn lsp_ownership(f: &Fixture) -> Result<()> {
     success(
         &mut replacement,
         5,
-        Request::ShellStop {
+        Request::TerminalAction {
+            terminal: PtyKind::Shell { preset: None },
+            action: TerminalAction::Close,
             run_id: pty_run.into(),
             folder_path: f.folder(),
         },
     )
     .await?
-    .shell_stop()
+    .terminal_action()
     .checked()?;
     Ok(())
 }
@@ -1173,13 +1181,15 @@ async fn multi_client_pty_and_chat_fanout(f: &Fixture) -> Result<()> {
     success(
         &mut client_b,
         1,
-        Request::ShellStop {
+        Request::TerminalAction {
+            terminal: PtyKind::Shell { preset: None },
+            action: TerminalAction::Close,
             run_id: run_id.into(),
             folder_path: f.folder(),
         },
     )
     .await?
-    .shell_stop()
+    .terminal_action()
     .checked()?;
 
     // Both clients can also attach to one chat session without eviction.

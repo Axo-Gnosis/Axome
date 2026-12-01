@@ -179,7 +179,7 @@ test('local and remote folders with the same path keep separate panes and focus'
   assert.deepEqual(Object.keys(loadRightPanes()), paths)
 })
 
-test('restores right-pane order and selects the last eligible tab with fresh IDs', () => {
+test('restores pane order, selection and disk authority without persisting claims or terminal runtime state', () => {
   useClient('window', null)
   const folderPath = '/repo'
   const sources: DiffSource[] = [
@@ -214,11 +214,33 @@ test('restores right-pane order and selects the last eligible tab with fresh IDs
     kind: 'text',
     id: 'file',
     folderPath,
-    filePath: 'sub/file.txt',
-    fileName: 'old name',
+    target: { kind: 'disk', path: 'axome://elsewhere/file\\name.txt#L2:3' },
+    claimPath: 'axome://elsewhere/file\\name.txt#L2:3',
     temporary: false
   }
-  const snapshot: RightTab = { ...file, id: 'snapshot', gitRef: 'revision', refLabel: 'Snapshot' }
+  const snapshot: RightTab = {
+    kind: 'text',
+    folderPath,
+    id: 'snapshot',
+    temporary: false,
+    target: { kind: 'snapshot', filePath: 'sub/file.txt', gitRef: 'revision', refLabel: 'Snapshot' }
+  }
+  const terminal: RightTab = {
+    kind: 'terminal',
+    folderPath,
+    id: 'terminal',
+    runId: 'shell-run',
+    terminalKind: 'shell',
+    preset: 'interactive',
+    taskId: null,
+    label: 'Shell',
+    temporary: false,
+    status: 'running',
+    exitCode: 0
+  }
+  // Local desktop runs end with the app; only host runs are worth reattaching.
+  const remote = 'axome://host/repo'
+  const remoteTerminal: RightTab = { ...terminal, folderPath: remote, id: 'remote-terminal', runId: 'remote-run' }
   const tabs: RightTab[] = [
     file,
     snapshot,
@@ -230,44 +252,65 @@ test('restores right-pane order and selects the last eligible tab with fresh IDs
       initialFile: 'file.txt',
       temporary: source.kind !== 'compare'
     })),
-    { kind: 'text', id: 'untitled', folderPath, filePath: null, fileName: 'Untitled-1', temporary: false }
+    terminal,
+    { kind: 'text', id: 'untitled', folderPath, target: { kind: 'untitled', name: 'Untitled-1' }, temporary: false }
   ]
   saveRightPanes(() => ({
     [folderPath]: { tabs, activeTabId: snapshot.id, splitOpen: true, workMode: true },
-    '/empty': { tabs: [], activeTabId: null, splitOpen: true, workMode: true }
+    '/empty': { tabs: [], activeTabId: null, splitOpen: true, workMode: true },
+    [remote]: { tabs: [remoteTerminal], activeTabId: null, splitOpen: false, workMode: false }
   }))
   flushWorkbench()
 
   const raw = JSON.parse(localStorage.getItem('axome:workbench:desktop:v1:window:rightPanes')!)
   assert.equal('activeTabId' in raw[folderPath], false)
   assert.equal(raw[folderPath].tabs.length, 8)
+  assert.equal('claim' in raw[folderPath].tabs[0], false)
+  assert.deepEqual(raw[remote].tabs, [
+    {
+      kind: 'terminal',
+      folderPath: remote,
+      runId: 'remote-run',
+      terminalKind: 'shell',
+      preset: 'interactive',
+      taskId: null,
+      label: 'Shell'
+    }
+  ])
   assert.equal('revealNonce' in raw[folderPath].tabs[2].source, false)
   assert.equal('revealNonce' in raw[folderPath].tabs[7].source, false)
 
   const restored = loadRightPanes()
   const pane = restored[folderPath]
-  assert.equal(pane.activeTabId, pane.tabs.at(-1)?.id)
+  assert.equal(pane.activeTabId, pane.tabs[1].id)
   assert.equal(pane.splitOpen, true)
   assert.equal(pane.workMode, true)
   assert.equal(restored['/empty'].splitOpen, false)
   const ids = pane.tabs.map((tab) => tab.id)
-  assert.equal(new Set(ids).size, tabs.length - 2)
+  assert.equal(new Set(ids).size, tabs.length - 3)
+  const [restoredTerminal] = restored[remote].tabs
+  assert.ok(restoredTerminal.kind === 'terminal')
+  assert.deepEqual(
+    [restoredTerminal.runId, restoredTerminal.status, restoredTerminal.exitCode],
+    ['remote-run', 'unknown', null]
+  )
   assert.ok(ids.every((id) => id.startsWith('tab-') && !tabs.some((tab) => tab.id === id)))
   assert.deepEqual(
     pane.tabs.map((tab) => {
-      if (tab.kind === 'text') return [tab.fileName, tab.gitRef, tab.refLabel]
+      if (tab.kind === 'text') return tab.target
+      assert.ok(tab.kind === 'diff')
       assert.equal(tab.initialFile, 'file.txt')
       return tab.source
     }),
     [
-      ['file.txt', undefined, undefined],
-      ['file.txt', 'revision', 'Snapshot'],
+      file.target,
+      snapshot.target,
       ...sources.slice(0, -1).map((source) => ('revealNonce' in source ? { ...source, revealNonce: 0 } : source))
     ]
   )
 })
 
-test('skips invalid stored diffs without losing neighboring tabs', () => {
+test('migrates relative text and rejects malformed or cross-pane records without losing their neighbors', () => {
   useClient('window', null)
   const folderPath = '/repo'
   const diff = (source: unknown) => ({ kind: 'diff', folderPath, source, initialFile: null, temporary: false })
@@ -285,6 +328,10 @@ test('skips invalid stored diffs without losing neighboring tabs', () => {
           diff({ kind: 'commit', commitHash: 'hash', message: 'Missing short hash' }),
           diff({ kind: 'stash', stashIndex: -1, message: 'Invalid index' }),
           { kind: 'text', folderPath, filePath: 'file.txt', temporary: false },
+          { kind: 'text', folderPath, filePath: '../invalid', temporary: false },
+          { kind: 'text', folderPath, filePath: 'snapshot.txt', gitRef: 'rev', temporary: false },
+          { kind: 'text', folderPath, target: { kind: 'disk', path: 'axome:///ambiguous' } },
+          { kind: 'text', folderPath: '/other', target: { kind: 'disk', path: '/valid' } },
           diff({ kind: 'range', base: 'base', baseLabel: 'Base', target: [], targetLabel: 'Head' }),
           diff({ kind: 'compare', left: file('left.txt') }),
           diff({ ...compare, left: { kind: 'clipboard', content: 'Never persisted' } }),
@@ -300,8 +347,13 @@ test('skips invalid stored diffs without losing neighboring tabs', () => {
   const panes = loadRightPanes()
   const pane = panes[folderPath]
   assert.deepEqual(
-    pane.tabs.map((tab) => (tab.kind === 'text' ? tab.filePath : tab.source)),
-    [{ kind: 'working', staged: false, scopePath: null, revealNonce: 0 }, 'file.txt', compare]
+    pane.tabs.map((tab) => (tab.kind === 'text' ? tab.target : tab.kind === 'diff' ? tab.source : tab)),
+    [
+      { kind: 'working', staged: false, scopePath: null, revealNonce: 0 },
+      { kind: 'disk', path: '/repo/file.txt' },
+      { kind: 'snapshot', filePath: 'snapshot.txt', gitRef: 'rev', refLabel: undefined },
+      compare
+    ]
   )
   assert.equal(pane.activeTabId, pane.tabs.at(-1)?.id)
   assert.equal(pane.splitOpen, true)
@@ -315,8 +367,11 @@ test('reads the previous shape from scoped storage only', () => {
   localStorage.setItem(
     `${key}rightPanes`,
     JSON.stringify({
-      'local:/repo': { tabs: [], workMode: true },
-      'host:/repo': { tabs: [], workMode: true }
+      'local:/repo': { tabs: [{ kind: 'text', folderPath: '/repo', filePath: 'legacy.txt' }], workMode: true },
+      'host:/repo': {
+        tabs: [{ kind: 'text', folderPath: 'axome://host/repo', filePath: 'legacy.txt' }],
+        workMode: true
+      }
     })
   )
   assert.equal(loadLastActiveProject(), 'axome://host/repo')

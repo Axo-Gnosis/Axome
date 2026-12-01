@@ -1,6 +1,5 @@
 import { tick } from 'svelte'
 import { backend } from '$lib/api/backend'
-import { renameTextModelBuffer } from '$lib/features/editor/renderers/monaco/text/modelCache'
 import type { TabId } from '$lib/features/workbench/model'
 import {
   getRightTab,
@@ -9,8 +8,9 @@ import {
   removeTextRightTabs
 } from '$lib/features/workbench/rightPane.svelte'
 import { logClientError } from '$lib/utils/client-error'
-import { isPathWithin, normalizeAbsolutePath, resolveProjectFile, toProjectRelativePath } from '$lib/utils/paths'
-import { moveTextBaseVersion, revealTextTab, type TextRevealTarget } from './buffers.svelte'
+import { isPathWithin } from '$lib/utils/paths'
+import { projectDiskTarget, type DiskTarget, type SnapshotTarget } from '$lib/features/workbench/document'
+import { revealTextTab, type TextRevealTarget } from './buffers.svelte'
 
 export type { TextRevealTarget } from './buffers.svelte'
 
@@ -26,29 +26,11 @@ export function ensureTextFileSyncListeners(): Promise<void> {
   if (fileSyncListeners) return fileSyncListeners
 
   fileSyncListeners = Promise.all([
-    backend.files.onPathChanged(({ oldPath, newPath, folderPath, movedClaims }) => {
-      void moveTextRightTabs(
-        (tab) => {
-          const logicalPath = resolveProjectFile(tab.folderPath, tab.filePath)
-          const nextPath =
-            tab.claimPath && movedClaims
-              ? movedClaims[tab.claimPath]
-              : isPathWithin(oldPath, logicalPath)
-                ? `${newPath}${logicalPath.slice(oldPath.length)}`
-                : undefined
-          if (!nextPath) return null
-
-          const relative = toProjectRelativePath(tab.folderPath, nextPath)
-          if (relative !== null) return { folderPath: tab.folderPath, filePath: relative }
-          const nextFolder = normalizeAbsolutePath(folderPath)
-          const nextRelative = toProjectRelativePath(nextFolder, nextPath)
-          return nextRelative === null ? null : { folderPath: nextFolder, filePath: nextRelative }
-        },
-        (tab, destination) => {
-          renameTextModelBuffer(tab.folderPath, tab.filePath, destination.filePath, destination.folderPath)
-          moveTextBaseVersion(tab.folderPath, tab.filePath, destination.filePath, destination.folderPath)
-        }
-      ).catch((error) => logClientError('file move update failed', { oldPath, newPath, error }))
+    backend.files.onPathChanged(({ oldPath, newPath, movedClaims }) => {
+      void moveTextRightTabs((path, claimPath) => {
+        if (claimPath && movedClaims) return movedClaims[claimPath] ?? null
+        return isPathWithin(oldPath, path) ? `${newPath}${path.slice(oldPath.length)}` : null
+      }).catch((error) => logClientError('file move update failed', { oldPath, newPath, error }))
     }),
     backend.files.onDeleted(({ filePath, releasedClaims }) => {
       void removeTextRightTabs(filePath, releasedClaims).catch((error) =>
@@ -69,8 +51,16 @@ export async function openTextFile(
   filePath: string,
   options: OpenTextOptions = {}
 ): Promise<TabId> {
+  return openDiskFile(folderPath, projectDiskTarget(folderPath, filePath).path, options)
+}
+
+export async function openDiskFile(
+  ownerFolder: string,
+  absolutePath: string,
+  options: OpenTextOptions = {}
+): Promise<TabId> {
   await ensureTextFileSyncListeners()
-  return openTextFileWithReveal(folderPath, filePath, options)
+  return openTextFileWithReveal(ownerFolder, { kind: 'disk', path: absolutePath }, options)
 }
 
 export async function openTextSnapshot(
@@ -87,15 +77,15 @@ export async function openTextSnapshot(
     if (!head) throw new Error('Could not resolve HEAD')
     gitRef = head.hash
   }
-  return openTextFileWithReveal(folderPath, filePath, { ...options, gitRef, refLabel })
+  return openTextFileWithReveal(folderPath, { kind: 'snapshot', filePath, gitRef, refLabel }, options)
 }
 
 async function openTextFileWithReveal(
   folderPath: string,
-  filePath: string,
-  { reveal, ...options }: OpenTextOptions & { gitRef?: string; refLabel?: string }
+  target: DiskTarget | SnapshotTarget,
+  { reveal, ...options }: OpenTextOptions
 ): Promise<TabId> {
-  const tabId = await openTextTab(folderPath, filePath, options)
+  const tabId = await openTextTab(folderPath, target, options)
   if (reveal) {
     const tab = getRightTab(tabId)
     // Wait for a same-ID replacement's editor to rebind; don't reveal into a later occupant.

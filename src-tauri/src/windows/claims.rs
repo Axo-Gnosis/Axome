@@ -117,31 +117,7 @@ impl OpenTarget {
     pub(super) fn claim_target(&self) -> Result<ClaimTarget, String> {
         match self {
             Self::Folder { folder_path } => ClaimTarget::parse(folder_path, true),
-            Self::File {
-                folder_path,
-                file_path,
-            } => {
-                let folder = ClaimTarget::parse(folder_path, true)?;
-                let relative = Path::new(file_path);
-                if relative.is_absolute()
-                    || relative
-                        .components()
-                        .any(|part| matches!(part, std::path::Component::ParentDir))
-                {
-                    return Err("open file target must be project-relative".into());
-                }
-                let path = folder.path.join(relative);
-                let path = if folder.server.is_none() {
-                    canonical_claim_path(&path)?
-                } else {
-                    path
-                };
-                Ok(ClaimTarget {
-                    path,
-                    folder: false,
-                    ..folder
-                })
-            }
+            Self::File { path, .. } => ClaimTarget::parse(path, false),
         }
     }
 }

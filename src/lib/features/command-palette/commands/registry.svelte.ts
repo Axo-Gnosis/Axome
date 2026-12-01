@@ -54,7 +54,7 @@ import {
 import { getTasksReactive } from '$lib/features/tasks/state.svelte'
 import { getLastTaskId } from '$lib/features/tasks/service.svelte'
 import { closeActiveRightTab } from '$lib/features/workbench/actions.svelte'
-import { getSelectedItem, getVisibleProjectFolder } from '$lib/features/workbench/openItems.svelte'
+import { getVisibleProjectFolder } from '$lib/features/workbench/openItems.svelte'
 import { getActiveRightTab, isSplitOpen, toggleSplit, toggleWorkMode } from '$lib/features/workbench/rightPane.svelte'
 import {
   activeCompareFile,
@@ -133,8 +133,12 @@ function projectVisible(): boolean {
   return getVisibleProjectFolder() !== null
 }
 
-function editorVisible(): boolean {
+function splitVisible(): boolean {
   return projectVisible() && isSplitOpen()
+}
+
+function editorVisible(): boolean {
+  return splitVisible() && getActiveRightTab()?.kind === 'text'
 }
 
 function canCompareActiveFile(): boolean {
@@ -142,7 +146,7 @@ function canCompareActiveFile(): boolean {
 }
 
 function selectedRightPanelAvailable(): boolean {
-  return !isChatRightPanelView(getRightPanelView()) || getSelectedItem()?.kind === 'chat'
+  return !isChatRightPanelView(getRightPanelView()) || projectVisible()
 }
 
 function lastTaskLabel(): string | null {
@@ -452,10 +456,10 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
     }),
     projectCommand({
       id: 'toggle-split',
-      label: () => `${isSplitOpen() ? 'Hide' : 'Show'} Editor Split`,
+      label: () => `${isSplitOpen() ? 'Hide' : 'Show'} Split Pane`,
       group: 'View',
       icon: PanelLeftIcon,
-      keywords: ['split', 'editor', 'files', 'pane', 'toggle'],
+      keywords: ['split', 'editor', 'files', 'terminal', 'pane', 'toggle'],
       run: toggleSplit
     }),
     projectCommand({
@@ -474,7 +478,7 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
       keywords: ['close', 'tab', 'dismiss'],
       defaultKeybindings: platform.native ? ['Ctrl+W'] : [],
       terminalPolicy: 'skip-shell-keeps-modals',
-      when: () => editorVisible() && getActiveRightTab() !== null,
+      when: () => splitVisible() && getActiveRightTab() !== null,
       run: closeActiveRightTab
     }),
     appCommand({

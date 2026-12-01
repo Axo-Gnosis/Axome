@@ -54,6 +54,14 @@ pub async fn remote_status(
 }
 
 #[tauri::command]
+pub async fn remote_reconnect(
+    state: tauri::State<'_, AppState>,
+    server: String,
+) -> Result<(), ApiError> {
+    state.router.reconnect_remote(&server).await
+}
+
+#[tauri::command]
 pub async fn rename_remote(
     state: tauri::State<'_, AppState>,
     server: String,

@@ -5,10 +5,10 @@ use crate::services::completed_runs::{CompletedRun, CompletedRunStore, RunIdenti
 use crate::services::pty::{
     next_attachment, CompletedRunSink, PtyRunState, PtyService, PtyViewSubscriber,
 };
-use axome_protocol::rpc::RunStatus;
+use axome_protocol::{pty::CompletedTerminalItem, rpc::RunStatus};
 use parking_lot::{Mutex, RwLock};
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use tracing::warn;
 
@@ -29,7 +29,6 @@ struct RunState {
     gates: HashMap<String, Weak<Mutex<()>>>,
     next_incarnation: u64,
     completed: Option<Arc<CompletedRunStore>>,
-    stopped: VecDeque<(String, RunIdentity)>,
     closed: bool,
 }
 
@@ -125,6 +124,38 @@ impl RunCoordinator {
                 .then_with(|| a.run_id.cmp(&b.run_id))
         });
         items
+    }
+
+    /// Finished runs of a folder, newest first: the daemon's archive, else this
+    /// host's retained in-memory runs.
+    pub(crate) fn completed(
+        &self,
+        folder: &Path,
+        pty: &PtyService,
+    ) -> Result<Vec<CompletedTerminalItem>, ApiError> {
+        let state = self.state.lock();
+        if let Some(store) = state.completed.clone() {
+            drop(state);
+            return store.list(folder).map_err(ApiError::Internal);
+        }
+        let mut items: Vec<_> = state
+            .records
+            .iter()
+            .filter(|(_, record)| record.folder == folder)
+            .filter_map(|(id, record)| {
+                let (finished_at, exit_code) = pty.finished(id)?;
+                Some(CompletedTerminalItem {
+                    run_id: id.clone(),
+                    folder_path: record.folder.to_string_lossy().into_owned(),
+                    kind: record.kind.clone(),
+                    finished_at,
+                    exit_code,
+                    output_available: true,
+                })
+            })
+            .collect();
+        items.sort_by(|a, b| b.finished_at.cmp(&a.finished_at));
+        Ok(items)
     }
 
     /// Includes archived runs even if the coordinator no longer has a record.
@@ -307,7 +338,17 @@ impl RunGuard<'_> {
         match archived {
             Some(run) if run.identity.as_ref() == Some(expected) => Ok(run),
             Some(run) if run.identity.is_some() => Err(conflict(run_id)),
-            _ => Err(unavailable(run_id)),
+            Some(_) => Err(unavailable(run_id)),
+            // Pruning keeps the run and its exit but not its output.
+            None if self.store().is_some_and(|store| {
+                store
+                    .exit_status(run_id)
+                    .is_ok_and(|status| status.is_some())
+            }) =>
+            {
+                Err(ApiError::NotFound("Terminal output expired".into()))
+            }
+            None => Err(unavailable(run_id)),
         }
     }
 
@@ -336,7 +377,6 @@ impl RunGuard<'_> {
             kind: kind.clone(),
         };
         let mut state = self.coordinator.state.lock();
-        state.stopped.retain(|(id, _)| id != run_id);
         state.next_incarnation += 1;
         let incarnation = state.next_incarnation;
         state.records.insert(
@@ -385,13 +425,12 @@ impl RunGuard<'_> {
                 });
                 // Pruning another ID's metadata must take that ID's gate, but
                 // never while holding this run's gate or the archive write lock.
+                // An archived identity stays readable from the store.
                 for id in pruned {
                     coordinator.with_run(&id, |_| {
-                        if store.exit_status(&id).is_ok_and(|status| status.is_none()) {
-                            let mut state = coordinator.state.lock();
-                            if state.records.get(&id).is_some_and(|record| record.archived) {
-                                state.records.remove(&id);
-                            }
+                        let mut state = coordinator.state.lock();
+                        if state.records.get(&id).is_some_and(|record| record.archived) {
+                            state.records.remove(&id);
                         }
                     });
                 }
@@ -403,38 +442,38 @@ impl RunGuard<'_> {
         self.coordinator.state.lock().records.remove(run_id);
     }
 
-    pub(crate) fn stop(
+    /// End a live process and keep the run as finished. A finished run is unchanged.
+    pub(crate) fn finish(
         &mut self,
         run_id: &str,
-        folder: &std::path::Path,
-        shell: bool,
+        expected: &RunIdentity,
         pty: &PtyService,
     ) -> Result<(), ApiError> {
-        let matches = |identity: &RunIdentity| {
-            identity.folder == folder && matches!(identity.kind, RunKind::Shell { .. }) == shell
-        };
-        let Some(identity) = self.identity(run_id, pty)? else {
-            let state = self.coordinator.state.lock();
-            return match state.stopped.iter().find(|(id, _)| id == run_id) {
-                Some((_, identity)) if matches(identity) => Ok(()),
-                Some(_) => Err(conflict(run_id)),
-                None => Err(unavailable(run_id)),
-            };
-        };
-        if !matches(&identity) {
-            return Err(conflict(run_id));
+        if !self.existing(run_id, expected, pty)? {
+            return Err(unavailable(run_id));
+        }
+        if pty.run_state(run_id) == Some(PtyRunState::Live) {
+            pty.finish(run_id).map_err(ApiError::Pty)?;
+        }
+        Ok(())
+    }
+
+    /// Kill a live run and discard its record and output. A missing run is
+    /// already closed; returns whether a run was removed.
+    pub(crate) fn close(
+        &mut self,
+        run_id: &str,
+        expected: &RunIdentity,
+        pty: &PtyService,
+    ) -> Result<bool, ApiError> {
+        if !self.existing(run_id, expected, pty)? {
+            return Ok(false);
         }
         pty.kill(run_id).map_err(ApiError::Pty)?;
         // Finalize only after archive cleanup. Until then, the record still
         // authorizes retry even if the PTY has already been reaped.
         self.release(run_id)?;
-        let mut state = self.coordinator.state.lock();
-        const RECENT_STOPS: usize = 256;
-        if state.stopped.len() == RECENT_STOPS {
-            state.stopped.pop_front();
-        }
-        state.stopped.push_back((run_id.to_owned(), identity));
-        Ok(())
+        Ok(true)
     }
 
     pub(crate) fn release(&mut self, run_id: &str) -> Result<bool, ApiError> {
@@ -562,6 +601,15 @@ mod tests {
         }
     }
 
+    fn close(host: &Host, id: &str, folder: String, kind: RunKind) -> Result<(), ApiError> {
+        host.terminal_action(
+            folder,
+            id.into(),
+            kind,
+            axome_protocol::pty::TerminalAction::Close,
+        )
+    }
+
     fn wait_until(mut predicate: impl FnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while !predicate() {
@@ -655,7 +703,7 @@ mod tests {
             "stopped"
         );
         no_signal();
-        host.tasks_stop("stopped".into(), folder.clone()).unwrap();
+        close(host, "stopped", folder.clone(), task()).unwrap();
         assert!(observed().is_empty());
         no_signal();
 
@@ -846,14 +894,8 @@ mod tests {
                 None,
             )
             .unwrap();
-        project
-            .host
-            .tasks_stop("project-again".into(), project.path())
-            .unwrap();
-        project
-            .host
-            .tasks_stop("unrelated".into(), unrelated.path())
-            .unwrap();
+        close(&project.host, "project-again", project.path(), task()).unwrap();
+        close(&project.host, "unrelated", unrelated.path(), task()).unwrap();
         assert_eq!(unsafe { libc::kill(unrelated_pid, 0) }, -1);
     }
 
@@ -966,11 +1008,7 @@ mod tests {
                 Err(ApiError::InvalidArgument(_))
             ));
             attach(fixture.path(), kind.clone()).unwrap();
-            match kind {
-                RunKind::Shell { .. } => host.shell_stop("run".into(), fixture.path()),
-                RunKind::Task { .. } => host.tasks_stop("run".into(), fixture.path()),
-            }
-            .unwrap();
+            close(host, "run", fixture.path(), kind.clone()).unwrap();
             assert!(matches!(
                 attach(fixture.path(), kind),
                 Err(ApiError::NotFound(_))
@@ -1026,10 +1064,7 @@ mod tests {
             .iter()
             .any(|event| matches!(event, PtyEvent::Exit { .. })));
         assert_eq!(fs::read(fixture.folder.join("count")).unwrap(), b"x");
-        fixture
-            .host
-            .tasks_stop("run".into(), fixture.path())
-            .unwrap();
+        close(&fixture.host, "run", fixture.path(), task()).unwrap();
         assert!(fixture.host.run_status("run").unwrap().exited.is_none());
     }
     #[test]
@@ -1052,10 +1087,7 @@ mod tests {
         });
         wait_until(|| fs::read(fixture.folder.join("count")).is_ok_and(|bytes| bytes == b"x"));
         assert_eq!(fs::read(fixture.folder.join("count")).unwrap(), b"x");
-        fixture
-            .host
-            .tasks_stop("race".into(), fixture.path())
-            .unwrap();
+        close(&fixture.host, "race", fixture.path(), task()).unwrap();
     }
 
     #[tokio::test]
@@ -1302,7 +1334,7 @@ mod tests {
             let (stopped_tx, stopped_rx) = std::sync::mpsc::channel();
             let folder = fixture.path();
             scope.spawn(move || {
-                let result = host.shell_stop("slow".into(), folder);
+                let result = close(host, "slow", folder, shell());
                 stopped_tx.send(result).unwrap();
             });
             let (other_tx, other_rx) = std::sync::mpsc::channel();
@@ -1491,7 +1523,7 @@ mod tests {
             let deadline = Instant::now() + Duration::from_secs(4);
             let mut pruned = false;
             while Instant::now() < deadline {
-                if store.exit_status("old").unwrap().is_none() {
+                if store.get("old").unwrap().is_none() {
                     pruned = true;
                     break;
                 }
@@ -1590,7 +1622,7 @@ mod tests {
             )
             .unwrap();
 
-        let stop = || host.tasks_stop("run".into(), folder.clone());
+        let stop = || close(host, "run", folder.clone(), task());
         assert!(
             matches!(stop(), Err(ApiError::Database(message)) if message.contains("archive delete failed"))
         );
@@ -1600,7 +1632,7 @@ mod tests {
             b"archived"
         );
         assert!(matches!(
-            host.shell_stop("run".into(), folder.clone()),
+            close(host, "run", folder.clone(), shell()),
             Err(ApiError::InvalidArgument(_))
         ));
 
@@ -1613,10 +1645,7 @@ mod tests {
         assert!(host.runs.state.lock().records.is_empty());
         assert_eq!(host.run_status("run").unwrap().exited, None);
         stop().unwrap();
-        assert!(matches!(
-            host.tasks_stop("unknown".into(), folder),
-            Err(ApiError::NotFound(_))
-        ));
+        close(host, "unknown", folder, task()).unwrap(); // Close is idempotent.
     }
 
     #[test]
@@ -1639,10 +1668,7 @@ mod tests {
             );
             completion.unwrap()
         });
-        fixture
-            .host
-            .tasks_stop("closed".into(), fixture.path())
-            .unwrap();
+        close(&fixture.host, "closed", fixture.path(), task()).unwrap();
         fixture.host.runs.with_run("closed", |runs| {
             runs.reserve(
                 "closed",
@@ -1705,7 +1731,7 @@ mod tests {
                 }),
             )
             .unwrap();
-        let stop = || host.tasks_stop("stubborn".into(), fixture.path());
+        let stop = || close(host, "stubborn", fixture.path(), task());
         assert!(matches!(stop(), Err(ApiError::Pty(_))));
         assert!(host.runs.state.lock().records.contains_key("stubborn"));
         assert!(host.run_status("stubborn").unwrap().live);

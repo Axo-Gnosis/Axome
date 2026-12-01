@@ -43,9 +43,8 @@ export async function readAttachment(folder: string, path: string, limit: number
   const abort = new AbortController()
   let loaded: AssetHandle | undefined
   try {
-    const url =
-      'url' in assets ? assets.url(folder, path) : (loaded = await assets.load(folder, path, abort.signal)).url
-    const response = await fetch(url, { signal: abort.signal })
+    loaded = await assets.load(folder, path, abort.signal)
+    const response = await fetch(loaded.url, { signal: abort.signal })
     if (!response.ok || !response.body) throw new Error('Could not read dropped file.')
     const reader = response.body.getReader()
     const chunks: Uint8Array<ArrayBuffer>[] = []

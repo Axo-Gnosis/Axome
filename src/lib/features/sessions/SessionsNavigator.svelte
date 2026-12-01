@@ -1,41 +1,28 @@
 <script lang="ts">
   import { onDestroy, onMount, tick, untrack } from 'svelte'
-  import { getHostConnection } from '$lib/api/hostConnection.svelte'
   import { Button, IconButton } from '$lib/components/ui/button'
-  import * as ContextMenu from '$lib/components/ui/context-menu'
-  import { DisclosureChevron } from '$lib/components/ui/disclosure-chevron'
   import { SearchInput } from '$lib/components/ui/input'
   import { Kbd } from '$lib/components/ui/kbd'
   import { SidebarNote, SidebarRow } from '$lib/components/ui/sidebar-row'
   import * as Tooltip from '$lib/components/ui/tooltip'
   import SidebarDivision from '$lib/components/layout/SidebarDivision.svelte'
   import { getActiveChat } from '$lib/features/active-work/state.svelte'
-  import { getRemoteStatus, watchRemoteStatuses } from '$lib/features/remotes/status.svelte'
+  import { watchRemoteStatuses } from '$lib/features/remotes/status.svelte'
   import { openBrowser } from '$lib/features/browser/state.svelte'
-  import { getSavedProjects, projectName, removeSavedProject } from '$lib/features/projects/state.svelte'
-  import { startShell } from '$lib/features/shells/service.svelte'
-  import { closeOpenItem, newChat, openSessionItem } from '$lib/features/workbench/actions.svelte'
+  import { getSavedProjects, projectName } from '$lib/features/projects/state.svelte'
+  import { closeOpenItem } from '$lib/features/workbench/actions.svelte'
   import { getActiveFolderPath } from '$lib/features/workbench/focus.svelte'
   import { getOpenItems } from '$lib/features/workbench/openItems.svelte'
   import Icon from '$lib/icons/Icon.svelte'
   import { cn } from '$lib/utils/cn'
   import { logicalKey } from '$lib/utils/keyboardEvent'
-  import { normalizeAbsolutePath, splitRemotePath } from '$lib/utils/paths'
-  import {
-    Add01Icon,
-    Delete02Icon,
-    MessagesSquareIcon,
-    MoreHorizontalIcon,
-    PlusIcon,
-    ServerIcon,
-    TerminalIcon
-  } from '@hugeicons/core-free-icons'
+  import { normalizeAbsolutePath } from '$lib/utils/paths'
+  import { Add01Icon } from '@hugeicons/core-free-icons'
   import {
     buildOpenSessionItem,
     createSessionItemProjection,
     EMPTY_INDEX,
     findIndexedSession,
-    formatRowTime,
     formatSessionTimestamp,
     type SessionItem
   } from './items'
@@ -50,10 +37,11 @@
     sortSessionItems,
     type SessionSort
   } from './query'
+  import ProjectNavigatorRow from './ProjectNavigatorRow.svelte'
   import SessionFilterMenu from './SessionFilterMenu.svelte'
   import SessionRow from './SessionRow.svelte'
   import { activateSessionsFolder, getSessionIndex } from './state.svelte'
-  import { getSessionWorkByFolder } from './work.svelte'
+  import { getSessionWorkByFolder, isProjectHostConnected, openSessionTarget } from './work.svelte'
 
   const SEARCH_PAGE = 100
   const DEFAULT_PROJECT_ROWS = 5
@@ -169,12 +157,7 @@
   let parsed = $derived(parseSessionQuery(query))
 
   function folderHistoryAvailability(folder: string) {
-    const connection = getHostConnection()
-    const remote = splitRemotePath(folder)
-    const connected =
-      (connection === null || connection === 'connected') &&
-      (!remote || getRemoteStatus(remote.server)?.connected !== false)
-    return sessionHistoryAvailability(getSessionIndex(folder), connected)
+    return sessionHistoryAvailability(getSessionIndex(folder), isProjectHostConnected(folder))
   }
 
   let coverage = $derived.by(() => {
@@ -245,7 +228,7 @@
     } else if (key === 'Enter') {
       event.preventDefault()
       const item = visibleMatches[activeIndex]
-      if (item) void openSessionItem(item.target)
+      if (item) openSessionTarget(item.target)
     }
   }
 
@@ -260,15 +243,6 @@
     const trigger = listEl?.querySelector<HTMLElement>(`[data-session-project="${CSS.escape(folder)}"]`)
     trigger?.focus({ preventScroll: true })
     trigger?.scrollIntoView({ block: 'nearest' })
-  }
-
-  function projectRecentItems(folder: string): SessionItem[] {
-    return sortSessionItems(
-      folderItems(folder).filter(
-        (item) => item.target.kind === 'chat' && !item.isArchived && item.target.key === undefined
-      ),
-      DEFAULT_SESSION_SORT
-    )
   }
 </script>
 
@@ -383,103 +357,20 @@
         {:else}
           {#each savedProjects as { path: folderPath }, index (folderPath)}
             {@const folder = normalizeAbsolutePath(folderPath)}
-            {@const isFocused = activeFolderPath !== null && normalizeAbsolutePath(activeFolderPath) === folder}
-            {@const isExpanded = !!expandedProjects[folder]}
-            {@const isRemote = splitRemotePath(folderPath) !== null}
-            {@const availability = isExpanded ? folderHistoryAvailability(folder) : null}
-            {@const recent = isExpanded ? projectRecentItems(folder) : []}
             {@const limit = projectVisibleLimits[folderPath] ?? DEFAULT_PROJECT_ROWS}
-            {@const visibleRecent = recent.slice(0, limit)}
-            {@const hiddenCount = Math.max(0, recent.length - visibleRecent.length)}
-
-            {#snippet projectChildren()}
-              {#if availability && availability !== 'ready'}
-                <div role="status">
-                  <SidebarNote>
-                    {availability === 'pending' ? 'Loading session history…' : 'Session history is unavailable'}
-                  </SidebarNote>
-                </div>
-              {/if}
-              {#if visibleRecent.length === 0}
-                <SidebarRow
-                  density="compact"
-                  tone="muted"
-                  on="surface"
-                  divider={false}
-                  onclick={() => void newChat(folderPath)}
-                >
-                  <Icon icon={PlusIcon} size={12} class="shrink-0" />
-                  <span>New chat</span>
-                </SidebarRow>
-              {:else}
-                {#each visibleRecent as item (item.key)}
-                  <SessionRow
-                    {item}
-                    variant="compact"
-                    on="surface"
-                    timeLabel={formatRowTime(item.updatedAt, nowMs)}
-                    onContextMenuOpenChange={trackContextMenu}
-                    {nowMs}
-                  />
-                {/each}
-                {#if hiddenCount > 0}
-                  <SidebarRow
-                    density="compact"
-                    tone="muted"
-                    on="surface"
-                    divider={false}
-                    onclick={() =>
-                      (projectVisibleLimits = {
-                        ...projectVisibleLimits,
-                        [folderPath]: limit + PROJECT_ROWS_STEP
-                      })}
-                  >
-                    <Icon icon={MoreHorizontalIcon} size={12} class="shrink-0" />
-                    <span class="font-mono text-xs">Show more ({hiddenCount} older)</span>
-                  </SidebarRow>
-                {/if}
-              {/if}
-            {/snippet}
-
             <div class={cn(index > 0 && 'border-t border-edge')}>
-              <ContextMenu.Root onOpenChange={trackContextMenu}>
-                <ContextMenu.Trigger class="contents">
-                  <SidebarRow
-                    behavior="disclosure"
-                    density="normal"
-                    on="surface"
-                    divider={false}
-                    pressed={isFocused}
-                    expanded={isExpanded}
-                    content={projectChildren}
-                    data-session-project={folder}
-                    onclick={() => (expandedProjects[folder] = !isExpanded)}
-                  >
-                    {#if isRemote}
-                      <Icon icon={ServerIcon} size={12} class="shrink-0 text-muted" />
-                    {/if}
-                    <span class={cn('min-w-0 flex-1 truncate font-medium', isFocused ? 'text-bright' : 'text-fg')}>
-                      {projectName(folderPath)}
-                    </span>
-                    <DisclosureChevron open={isExpanded} size={12} class="text-muted" />
-                  </SidebarRow>
-                </ContextMenu.Trigger>
-                <ContextMenu.Content>
-                  <ContextMenu.Item onSelect={() => void newChat(folderPath)}>
-                    <Icon icon={MessagesSquareIcon} size={14} />
-                    <span>New Chat</span>
-                  </ContextMenu.Item>
-                  <ContextMenu.Item onSelect={() => void startShell(folderPath)}>
-                    <Icon icon={TerminalIcon} size={14} />
-                    <span>New Terminal</span>
-                  </ContextMenu.Item>
-                  <ContextMenu.Separator />
-                  <ContextMenu.Item destructive onSelect={() => void removeSavedProject(folderPath)}>
-                    <Icon icon={Delete02Icon} size={14} />
-                    <span>Remove Project</span>
-                  </ContextMenu.Item>
-                </ContextMenu.Content>
-              </ContextMenu.Root>
+              <ProjectNavigatorRow
+                {folder}
+                focused={activeFolderPath !== null && normalizeAbsolutePath(activeFolderPath) === folder}
+                expanded={!!expandedProjects[folder]}
+                visibleLimit={limit}
+                {nowMs}
+                getItems={folderItems}
+                onToggle={() => (expandedProjects[folder] = !expandedProjects[folder])}
+                onShowOlder={() =>
+                  (projectVisibleLimits = { ...projectVisibleLimits, [folderPath]: limit + PROJECT_ROWS_STEP })}
+                onContextMenuOpenChange={trackContextMenu}
+              />
             </div>
           {/each}
         {/if}

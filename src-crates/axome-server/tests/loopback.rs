@@ -4,7 +4,7 @@ use axome_protocol::{
     files::DirEntry,
     git::GitSummary,
     lsp::LspEvent,
-    pty::{PtyEvent, PtyKind},
+    pty::{PtyEvent, PtyKind, TerminalAction},
     rpc::{
         HostEventWire, LspDown, LspUp, Open, PtyCursor, PtyDown, Reply, Request, Response,
         RunStatus, WireError, MAX_REQUEST_FRAME_BYTES, MAX_STREAMS_PER_CONNECTION,
@@ -1280,11 +1280,13 @@ async fn shell_start_status_and_stop_are_idempotent() -> Result<()> {
     );
     client
         .call_as(
-            &Request::ShellStop {
+            &Request::TerminalAction {
+                terminal: PtyKind::Shell { preset: None },
+                action: TerminalAction::Close,
                 run_id: (concurrent_id).to_owned(),
                 folder_path: project_path.clone(),
             },
-            Reply::shell_stop,
+            Reply::terminal_action,
         )
         .await?;
 
@@ -1341,20 +1343,24 @@ async fn shell_start_status_and_stop_are_idempotent() -> Result<()> {
 
     client
         .call_as(
-            &Request::ShellStop {
+            &Request::TerminalAction {
+                terminal: PtyKind::Shell { preset: None },
+                action: TerminalAction::Close,
                 run_id: (run_id).to_owned(),
                 folder_path: project_path.clone(),
             },
-            Reply::shell_stop,
+            Reply::terminal_action,
         )
         .await?;
     client
         .call_as(
-            &Request::ShellStop {
+            &Request::TerminalAction {
+                terminal: PtyKind::Shell { preset: None },
+                action: TerminalAction::Close,
                 run_id: (run_id).to_owned(),
                 folder_path: project_path.clone(),
             },
-            Reply::shell_stop,
+            Reply::terminal_action,
         )
         .await?;
     assert_eq!(
@@ -1385,11 +1391,13 @@ async fn shell_start_status_and_stop_are_idempotent() -> Result<()> {
     assert!(!repo.path().join("stale-incarnation-command").exists());
     client
         .call_as(
-            &Request::ShellStop {
+            &Request::TerminalAction {
+                terminal: PtyKind::Shell { preset: None },
+                action: TerminalAction::Close,
                 run_id: (run_id).to_owned(),
                 folder_path: project_path.clone(),
             },
-            Reply::shell_stop,
+            Reply::terminal_action,
         )
         .await?;
 
@@ -1439,11 +1447,15 @@ async fn restored_task_never_executes_unknown_run_and_reuses_existing_one() -> R
 
     client
         .call_as(
-            &Request::TasksStop {
+            &Request::TerminalAction {
+                terminal: PtyKind::Task {
+                    task_id: "once".into(),
+                },
+                action: TerminalAction::Close,
                 run_id: run_id.into(),
                 folder_path: folder.clone(),
             },
-            Reply::tasks_stop,
+            Reply::terminal_action,
         )
         .await?;
     assert!(matches!(
@@ -1468,11 +1480,15 @@ async fn restored_task_never_executes_unknown_run_and_reuses_existing_one() -> R
     .context("explicit restart did not execute task")?;
     client
         .call_as(
-            &Request::TasksStop {
+            &Request::TerminalAction {
+                terminal: PtyKind::Task {
+                    task_id: "once".into(),
+                },
+                action: TerminalAction::Close,
                 run_id: run_id.into(),
                 folder_path: folder.clone(),
             },
-            Reply::tasks_stop,
+            Reply::terminal_action,
         )
         .await?;
     client.close();
@@ -1518,11 +1534,13 @@ async fn stalled_start_does_not_block_unrelated_rpc_or_pty_input() -> Result<()>
     timeout(
         SHORT_TIMEOUT,
         other.call_as(
-            &Request::ShellStop {
+            &Request::TerminalAction {
+                terminal: PtyKind::Shell { preset: None },
+                action: TerminalAction::Close,
                 run_id: (b).to_owned(),
                 folder_path: folder.clone(),
             },
-            Reply::shell_stop,
+            Reply::terminal_action,
         ),
     )
     .await
@@ -1556,11 +1574,15 @@ async fn stalled_start_does_not_block_unrelated_rpc_or_pty_input() -> Result<()>
     );
     other
         .call_as(
-            &Request::TasksStop {
+            &Request::TerminalAction {
+                terminal: PtyKind::Task {
+                    task_id: "once".into(),
+                },
+                action: TerminalAction::Close,
                 run_id: run_id.into(),
                 folder_path: folder.clone(),
             },
-            Reply::tasks_stop,
+            Reply::terminal_action,
         )
         .await?;
     other.close();
@@ -1590,7 +1612,11 @@ async fn stop_during_stalled_start_invalidates_the_published_run() -> Result<()>
     // Send Stop while startup is stalled. The gate unit test establishes
     // queued ordering; QUIC only proves the external post-stop outcome here.
     let (mut stop_send, mut stop_recv) = stopper
-        .open_stream(Open::Rpc(Request::TasksStop {
+        .open_stream(Open::Rpc(Request::TerminalAction {
+            terminal: PtyKind::Task {
+                task_id: "once".into(),
+            },
+            action: TerminalAction::Close,
             run_id: run_id.to_owned(),
             folder_path: folder.clone(),
         }))
@@ -1602,11 +1628,13 @@ async fn stop_during_stalled_start_invalidates_the_published_run() -> Result<()>
         .context("unrelated start blocked behind pending stop")??;
     stopper
         .call_as(
-            &Request::ShellStop {
+            &Request::TerminalAction {
+                terminal: PtyKind::Shell { preset: None },
+                action: TerminalAction::Close,
                 run_id: (b).to_owned(),
                 folder_path: folder.clone(),
             },
-            Reply::shell_stop,
+            Reply::terminal_action,
         )
         .await?;
     stalled.unblock()?;
@@ -1614,7 +1642,7 @@ async fn stop_during_stalled_start_invalidates_the_published_run() -> Result<()>
     timeout(SHORT_TIMEOUT, read_frame::<Response>(&mut stop_recv))
         .await
         .context("stop remained blocked after startup")??
-        .and_then(|reply| reply.tasks_stop())
+        .and_then(|reply| reply.terminal_action())
         .map_err(RemoteError::Wire)?;
     assert!(
         !run_status(&stopper, run_id).await?.live,
@@ -1707,11 +1735,13 @@ async fn pty_stream_replays_from_cursor_without_killing_run() -> Result<()> {
 
     client
         .call_as(
-            &Request::ShellStop {
+            &Request::TerminalAction {
+                terminal: PtyKind::Shell { preset: None },
+                action: TerminalAction::Close,
                 run_id: run_id.to_owned(),
                 folder_path: folder,
             },
-            Reply::shell_stop,
+            Reply::terminal_action,
         )
         .await?;
     fixture.handle.shutdown().await;
@@ -1791,11 +1821,13 @@ async fn completed_run_replays_from_disk_after_daemon_restart() -> Result<()> {
 
     client
         .call_as(
-            &Request::ShellStop {
+            &Request::TerminalAction {
+                terminal: PtyKind::Shell { preset: None },
+                action: TerminalAction::Close,
                 run_id: (run_id).to_owned(),
                 folder_path: repo.path().to_string_lossy().into_owned(),
             },
-            Reply::shell_stop,
+            Reply::terminal_action,
         )
         .await?;
     let (_send, mut recv) = client
@@ -1870,11 +1902,13 @@ async fn pty_stream_reopen_fans_out_to_both_streams() -> Result<()> {
 
     client
         .call_as(
-            &Request::ShellStop {
+            &Request::TerminalAction {
+                terminal: PtyKind::Shell { preset: None },
+                action: TerminalAction::Close,
                 run_id: (run_id).to_owned(),
                 folder_path: repo.path().to_string_lossy().into_owned(),
             },
-            Reply::shell_stop,
+            Reply::terminal_action,
         )
         .await?;
     fixture.handle.shutdown().await;
@@ -1964,11 +1998,13 @@ async fn pty_stream_resumes_after_folder_release_and_quic_disconnect() -> Result
     );
     reconnected
         .call_as(
-            &Request::ShellStop {
+            &Request::TerminalAction {
+                terminal: PtyKind::Shell { preset: None },
+                action: TerminalAction::Close,
                 run_id: run_id.to_owned(),
                 folder_path,
             },
-            Reply::shell_stop,
+            Reply::terminal_action,
         )
         .await?;
     fixture.handle.shutdown().await;
@@ -2062,11 +2098,13 @@ async fn slow_client_recovers_twenty_mebibytes_with_contiguous_offsets() -> Resu
     assert!(run_status(&client, run_id).await?.live);
     client
         .call_as(
-            &Request::ShellStop {
+            &Request::TerminalAction {
+                terminal: PtyKind::Shell { preset: None },
+                action: TerminalAction::Close,
                 run_id: (run_id).to_owned(),
                 folder_path: project_path.clone(),
             },
-            Reply::shell_stop,
+            Reply::terminal_action,
         )
         .await?;
     fixture.handle.shutdown().await;
@@ -2258,11 +2296,13 @@ async fn connection_drop_kills_lsp_and_keeps_pty_alive() -> Result<()> {
 
     reconnected
         .call_as(
-            &Request::ShellStop {
+            &Request::TerminalAction {
+                terminal: PtyKind::Shell { preset: None },
+                action: TerminalAction::Close,
                 run_id: (run_id).to_owned(),
                 folder_path: repo.path().to_string_lossy().into_owned(),
             },
-            Reply::shell_stop,
+            Reply::terminal_action,
         )
         .await?;
     fixture.handle.shutdown().await;
@@ -2410,5 +2450,83 @@ async fn foreign_connection_cannot_start_or_stop_a_leased_lsp_session() -> Resul
     intruder.close();
     client.close();
     fixture.handle.shutdown().await;
+    Ok(())
+}
+
+async fn list_completed(
+    client: &RemoteClient,
+    folder_path: &str,
+) -> Result<Vec<axome_protocol::pty::CompletedTerminalItem>> {
+    Ok(client
+        .call_as(
+            &Request::ListCompletedTerminals {
+                folder_path: folder_path.to_owned(),
+            },
+            Reply::list_completed_terminals,
+        )
+        .await?)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stopped_task_is_shared_until_any_client_closes_it() -> Result<()> {
+    let fixture = Daemon::start(None).await?;
+    let repo = tempfile::tempdir()?;
+    init_repo(repo.path())?;
+    let folder = repo.path().to_string_lossy().into_owned();
+    fs::write(
+        repo.path().join(".axome/tasks.jsonc"),
+        once_task("printf 'TAIL-%s\\n' marker; sleep 30"),
+    )?;
+    let a = fixture.paired_client().await?;
+    let b = fixture.paired_client().await?;
+    let run_id = "loopback-stopped-task";
+    let task = PtyKind::Task {
+        task_id: "once".into(),
+    };
+    let action = |action| Request::TerminalAction {
+        folder_path: folder.clone(),
+        run_id: run_id.into(),
+        terminal: task.clone(),
+        action,
+    };
+    let open = || Open::Pty {
+        run_id: run_id.into(),
+        folder_path: folder.clone(),
+        terminal: task.clone(),
+        cursor: PtyCursor::default(),
+    };
+
+    start_task(&a, run_id, &folder).await?;
+    let (_send, mut live) = a.open_stream(open()).await?;
+    let mut cursor = PtyCursor::default();
+    read_until_occurrences(&mut live, &mut cursor, b"TAIL-marker", 1).await?;
+    a.call_as(&action(TerminalAction::Stop), Reply::terminal_action)
+        .await?;
+    let code = wait_for_exit(&mut live, &mut cursor, run_id).await?;
+
+    // Client B never attached; the finished run is listed once its archive lands.
+    let listed = timeout(SHORT_TIMEOUT, async {
+        loop {
+            let items = list_completed(&b, &folder).await?;
+            if !items.is_empty() {
+                return Ok::<_, anyhow::Error>(items);
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .context("stopped task was never listed")??;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].run_id, run_id);
+    assert_eq!(listed[0].exit_code, code);
+    assert!(listed[0].output_available);
+    let (_send, mut tail) = b.open_stream(open()).await?;
+    let mut tail_cursor = PtyCursor::default();
+    read_until_occurrences(&mut tail, &mut tail_cursor, b"TAIL-marker", 1).await?;
+
+    b.call_as(&action(TerminalAction::Close), Reply::terminal_action)
+        .await?;
+    assert!(list_completed(&a, &folder).await?.is_empty());
+    assert!(list_completed(&b, &folder).await?.is_empty());
     Ok(())
 }

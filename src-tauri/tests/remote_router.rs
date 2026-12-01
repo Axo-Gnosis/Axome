@@ -368,9 +368,7 @@ async fn desktop_remote_router_loopback_inner() -> anyhow::Result<()> {
         host.pty.run_state("foreign-window-run").is_some(),
         "closing a window must leave another window's proxy attached"
     );
-    router
-        .shell_stop("foreign-window-run".into(), remote_repository.clone())
-        .await?;
+    common::close_shell(&router, "foreign-window-run", &remote_repository.clone()).await?;
     assert!(
         router
             .active_work_list(Some("loop"))
@@ -391,9 +389,7 @@ async fn desktop_remote_router_loopback_inner() -> anyhow::Result<()> {
     .await;
     reattached?;
     assert_replay_marker(&mut reattached_output, b"__BEFORE_WINDOW_CLOSE__\r\n", true).await;
-    router
-        .shell_stop("window-close-run".into(), remote_repository.clone())
-        .await?;
+    common::close_shell(&router, "window-close-run", &remote_repository.clone()).await?;
 
     assert_eq!(
         router
@@ -815,9 +811,7 @@ async fn desktop_remote_router_loopback_inner() -> anyhow::Result<()> {
         "__AFTER_RELOAD__",
     )
     .await;
-    router
-        .shell_stop("reconnect-run".into(), remote_repository.clone())
-        .await?;
+    common::close_shell(&router, "reconnect-run", &remote_repository.clone()).await?;
 
     let (started, mut last_owner_deliveries) = terminal_view(
         &router,
@@ -876,9 +870,7 @@ async fn desktop_remote_router_loopback_inner() -> anyhow::Result<()> {
         "__AFTER_OWNER_DETACH__",
     )
     .await;
-    router
-        .shell_stop("last-owner-run".into(), remote_repository.clone())
-        .await?;
+    common::close_shell(&router, "last-owner-run", &remote_repository.clone()).await?;
 
     let (started, mut detached_deliveries) = terminal_view(
         &router,
@@ -931,9 +923,7 @@ async fn desktop_remote_router_loopback_inner() -> anyhow::Result<()> {
         "__AFTER_DETACH__",
     )
     .await;
-    router
-        .shell_stop("detached-run".into(), remote_repository.clone())
-        .await?;
+    common::close_shell(&router, "detached-run", &remote_repository.clone()).await?;
 
     let (started, mut completed_deliveries) = terminal_view(
         &router,
@@ -990,9 +980,7 @@ async fn desktop_remote_router_loopback_inner() -> anyhow::Result<()> {
         delivery,
         PtyDelivery::Event(PtyEvent::Exit { code: Some(7), .. })
     )));
-    router
-        .shell_stop("completed-run".into(), remote_repository.clone())
-        .await?;
+    common::close_shell(&router, "completed-run", &remote_repository.clone()).await?;
 
     let (started, mut orphan_deliveries) = terminal_view(
         &router,
@@ -1022,44 +1010,13 @@ async fn desktop_remote_router_loopback_inner() -> anyhow::Result<()> {
     )
     .await?;
     assert!(
-        router
-            .shell_stop("orphan-run".into(), remote_repository.clone())
+        common::close_shell(&router, "orphan-run", &remote_repository)
             .await
             .is_err(),
-        "an unreachable daemon must fail the stop"
-    );
-    assert_eq!(router.pending_stops_for_test().len(), 1);
-    drop(router);
-    drop(host);
-    let host = Arc::new(Host::new(
-        axome_core::HostOptions::new(
-            axome_core::HostDirs::under(temporary.path()),
-            "axome-replayed.db",
-        ),
-        Arc::new(|_| Ok(())),
-    )?);
-    let router = WorkspaceRouter::new(Arc::clone(&host));
-    assert_eq!(
-        router.pending_stops_for_test().len(),
-        1,
-        "a pending stop must survive a desktop restart"
-    );
-    router.retry_pending_stops();
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(
-        router.pending_stops_for_test().len(),
-        1,
-        "retry must keep pending stop while daemon is unreachable"
+        "an unreachable daemon must fail the close; nothing is queued"
     );
     write_remotes(&host, remote_settings.clone()).await?;
-    router.retry_pending_stops();
-    timeout(Duration::from_secs(60), async {
-        while !router.pending_stops_for_test().is_empty() {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .expect("timed out waiting for the pending remote stop to land");
+    common::close_shell(&router, "orphan-run", &remote_repository).await?;
     let (missing, _) = terminal_view(
         &router,
         "orphan-run",
@@ -1070,34 +1027,8 @@ async fn desktop_remote_router_loopback_inner() -> anyhow::Result<()> {
     .await;
     assert!(
         matches!(missing, Err(ApiError::NotFound(_))),
-        "retry must actually stop the daemon run: {missing:?}"
+        "close must actually stop the daemon run: {missing:?}"
     );
-    let (orphan_restart, mut orphan_restart_deliveries) = terminal_view(
-        &router,
-        "orphan-run",
-        &remote_repository,
-        "replayed-window",
-        true,
-    )
-    .await;
-    let restart_token = orphan_restart?;
-    assert_replay_marker(
-        &mut orphan_restart_deliveries,
-        b"__BEFORE_ORPHAN__\r\n",
-        false,
-    )
-    .await;
-    echo(
-        &router,
-        "orphan-run",
-        ("replayed-window", restart_token),
-        &mut orphan_restart_deliveries,
-        "__AFTER_ORPHAN_RESTART__",
-    )
-    .await;
-    router
-        .shell_stop("orphan-run".into(), remote_repository.clone())
-        .await?;
 
     server.shutdown().await;
     Ok(())

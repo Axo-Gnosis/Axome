@@ -1,7 +1,7 @@
 <!--
   @component
   UnifiedRightRail — single 36px right rail combining project panels (Files, Git,
-  Notes), active chat panels, and bottom utility icons (Nix, Split).
+  Notes), active chat panels, and bottom utility icons (Terminal, Nix, Split).
 -->
 
 <script lang="ts">
@@ -14,9 +14,10 @@
   import type { ChatPanelView } from '$lib/features/chat/sidebar/panels'
   import { describeOperation } from '$lib/features/git/operation'
   import { getGitSummary, gitChangedCount } from '$lib/features/git/state.svelte'
+  import { startDefaultShell } from '$lib/features/shells/service.svelte'
   import { getRightTabs, isSplitOpen, toggleSplit } from '$lib/features/workbench/rightPane.svelte'
   import Icon, { type IconData } from '$lib/icons/Icon.svelte'
-  import { FolderOpenIcon, GitBranchIcon, Layout2ColumnIcon, NoteIcon } from '@hugeicons/core-free-icons'
+  import { FolderOpenIcon, GitBranchIcon, Layout2ColumnIcon, NoteIcon, TerminalIcon } from '@hugeicons/core-free-icons'
   import type { Snippet } from 'svelte'
   import RailButton from './RailButton.svelte'
 
@@ -91,6 +92,9 @@
   {/if}
 
   <div class="mt-auto flex flex-col items-center gap-0.5">
+    <RailButton tooltipSide="left" label="New Terminal" onclick={() => void startDefaultShell(folderPath)}>
+      <Icon icon={TerminalIcon} size={16} />
+    </RailButton>
     <NixApplet {folderPath} side="left" />
     {#if hasRightTabs}
       <RailButton

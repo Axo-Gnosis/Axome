@@ -13,6 +13,27 @@ pub enum PtyKind {
     Task { task_id: String },
 }
 
+/// A finished run kept until it is closed, even after its output tail expired.
+/// `finished_at` is Unix epoch milliseconds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompletedTerminalItem {
+    pub run_id: String,
+    pub folder_path: String,
+    pub kind: PtyKind,
+    pub finished_at: i64,
+    pub exit_code: Option<i32>,
+    pub output_available: bool,
+}
+
+/// `Stop` ends the process and keeps the finished run; `Close` discards it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TerminalAction {
+    Stop,
+    Close,
+}
+
 /// Events for a host run. A shell can reuse its run ID across process incarnations.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]

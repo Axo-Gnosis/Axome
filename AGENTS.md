@@ -56,7 +56,7 @@ Axophyte ("Axo") may also be the persona you are running as. Its instructions go
   - desktop logic in `src-tauri/src/` modules (`router/`, `windows/`); business logic in `src-crates/axome-core`
   - serialized models in `src-crates/axome-protocol`
 - Frontend rules (Svelte 5, SvelteKit, UI component wrappers, Tailwind styling) live in `src/AGENTS.md`; read it before writing or editing anything under `src/`.
-- Keep sessions and active work host-managed; the focused project owns folder-scoped claims (Git, LSP, files, notes, tasks, Nix), while switching chats or projects never closes live chats or stops running terminals, and right-pane file/diff tabs stay per-project, per-client local UI state.
+- Keep sessions and terminal runs host-managed. A client retains chats as main views and files, diffs, shells, and tasks as per-project split tabs. Switching or hiding views never stops work. Project claims own folder-scoped services (Git, LSP, explorer, notes, tasks, Nix); a file tab uses its document’s actual host and path without claiming another project.
 
 ## Living Documentation
 

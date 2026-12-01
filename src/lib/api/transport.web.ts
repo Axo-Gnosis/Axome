@@ -531,6 +531,12 @@ export function createWebHostTransport(options: WebHostTransportOptions): WebHos
   connect()
   return {
     ready,
+    reconnect() {
+      if (disposed || socket) return
+      clearTimeout(timer)
+      timer = undefined
+      connect()
+    },
     call,
     subscribe,
     openStream: streams.openStream,

@@ -1,20 +1,10 @@
-import { normalizeAbsolutePath } from '$lib/utils/paths'
-import { stopTerminalOnHost, type TerminalSessionInit } from './behaviors'
+import { backend } from '$lib/api/backend'
+import { terminalIdentity, type TerminalDescriptor } from './identity'
 import * as terminals from './registry'
 
-export async function stopTerminalProcess(
-  folderPath: string,
-  runId: string,
-  kind: TerminalSessionInit['kind']
-): Promise<boolean> {
-  const manager = terminals.get(folderPath, runId)
-  if (
-    manager &&
-    manager.behavior.identity.type === kind &&
-    normalizeAbsolutePath(manager.folderPath) === normalizeAbsolutePath(folderPath)
-  ) {
-    return manager.stopPty()
-  }
-  await stopTerminalOnHost(folderPath, runId, kind)
-  return true
+/** Stop keeps the finished run listed; close discards it. Both wait for a submitted start, never its replay. */
+export async function terminalAction(descriptor: TerminalDescriptor, action: 'stop' | 'close'): Promise<void> {
+  const { folderPath, runId } = descriptor
+  await terminals.get(folderPath, runId)?.awaitStart()
+  await backend.pty[action](folderPath, runId, terminalIdentity(descriptor))
 }

@@ -6,7 +6,8 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 import { readText, writeText } from '@tauri-apps/plugin-clipboard-manager'
 import { save } from '@tauri-apps/plugin-dialog'
 import { openUrl } from '@tauri-apps/plugin-opener'
-import { resolveProjectFile } from '$lib/utils/paths'
+import { splitRemotePath } from '$lib/utils/paths'
+import { loadStreamedAsset } from './assets'
 import type {
   OpenTarget,
   RemoteRunStatusEvent,
@@ -30,6 +31,7 @@ const native: NativePlatform = {
   window: {
     create: () => invoke<string>('window_create'),
     ready: () => invoke<void>('window_ready'),
+    setOpenFolders: (folders) => invoke<void>('window_set_open_folders', { folders }),
     openTargetFinished: (target) => invoke<void>('window_open_target_finished', { target }),
     onCloseRequested: (handler) => getCurrentWindow().onCloseRequested(handler),
     onOpenTarget: (handler) => onWindowEvent<OpenTarget>('open-target', handler),
@@ -69,12 +71,18 @@ const native: NativePlatform = {
     repair: (link, name) => invoke<RemoteSettings>('repair_remote', { link, name }),
     clientFingerprint: () => invoke<string>('remote_client_fingerprint'),
     status: (server) => invoke<RemoteStatus>('remote_status', { server }),
+    reconnect: (server) => invoke<void>('remote_reconnect', { server }),
     rename: (server, name) => invoke<void>('rename_remote', { server, name }),
     remove: (server) => invoke<void>('remove_remote', { server }),
     onStatus: (handler) => onEvent<RemoteStatusEvent>('remote-status', handler),
     onRunStatus: (handler) => onEvent<RemoteRunStatusEvent>('remote-run-status', handler)
   },
   zoom: { setZoom: (level) => getCurrentWebview().setZoom(level) }
+}
+
+function localAssetUrl(folderPath: string, filePath: string): string {
+  if (!folderPath.startsWith('/')) throw new Error('Expected a local asset folder')
+  return convertFileSrc(`${folderPath.replace(/\/+$/, '')}/${filePath.replace(/^\/+/, '')}`)
 }
 
 export const desktopPlatform: Platform = {
@@ -85,6 +93,18 @@ export const desktopPlatform: Platform = {
   clipboard: { readText, writeText },
   links: { openExternal: openUrl },
   focus: { onChanged: (handler) => getCurrentWindow().onFocusChanged(({ payload }) => handler(payload)) },
-  assets: { url: (folderPath, filePath) => convertFileSrc(resolveProjectFile(folderPath, filePath)) },
+  assets: {
+    url: localAssetUrl,
+    async load(folderPath, filePath, signal) {
+      signal.throwIfAborted()
+      if (splitRemotePath(folderPath)) {
+        return loadStreamedAsset(folderPath, filePath, signal, async (request) => {
+          const bytes = await invoke<ArrayBuffer | number[]>('file_read_bytes', { ...request })
+          return bytes instanceof ArrayBuffer ? bytes : Uint8Array.from(bytes)
+        })
+      }
+      return { url: localAssetUrl(folderPath, filePath), dispose() {} }
+    }
+  },
   native
 }

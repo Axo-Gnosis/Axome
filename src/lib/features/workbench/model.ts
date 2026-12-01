@@ -6,6 +6,11 @@
 
 import type { OpenChatItem } from '$lib/features/chat/identity'
 import type { OpenItem } from '$lib/features/sessions/openItem'
+import type { TerminalStatus } from '$lib/features/terminal/behaviors'
+import type { TerminalDescriptor } from '$lib/features/terminal/identity'
+import type { DiskTarget, SnapshotTarget, TextTarget } from './document'
+
+export { textTargetName } from './document'
 
 export {
   chatHostKey,
@@ -155,25 +160,24 @@ export interface DiffTab extends TabBase {
 
 export interface TextTab extends TabBase {
   kind: 'text'
-  filePath: string | null
-  /** Normalized path of this tab's native claim; not saved in the layout. */
+  target: TextTarget
+  /** Disk path of this tab's native claim; not saved in the layout. */
   claimPath?: string
-  fileName: string
   temporary: boolean
-  gitRef?: string
-  refLabel?: string
 }
 
-export type RightTab = TextTab | DiffTab
+export interface TerminalTab extends TabBase, TerminalDescriptor {
+  temporary: false
+  /** Reported by the attached stream; never persisted. */
+  status: TerminalStatus
+  exitCode: number | null
+}
+
+export type RightTab = TextTab | DiffTab | TerminalTab
 
 export type PersistedRightTab = { folderPath: string } & (
-  | {
-      kind: 'text'
-      filePath: string
-      gitRef?: string
-      refLabel?: string
-      temporary: boolean
-    }
+  | { kind: 'text'; target: DiskTarget | SnapshotTarget; temporary: boolean }
+  | TerminalDescriptor
   | {
       kind: 'diff'
       source: PersistedDiffSource

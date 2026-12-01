@@ -1,6 +1,6 @@
 <!--
   @component
-  RightSplitPane — per-project split pane showing open TextTab and DiffTab surfaces.
+  RightSplitPane — per-project split for files, diffs and terminals.
 -->
 
 <script lang="ts">
@@ -12,34 +12,42 @@
     setActiveRightTab
   } from '$lib/features/workbench/rightPane.svelte'
   import { closeRightTabWithChecks } from '$lib/features/workbench/actions.svelte'
-  import type { RightTab } from '$lib/features/workbench/model'
+  import { textTargetName, type RightTab } from '$lib/features/workbench/model'
   import TextSurface from '$lib/features/workbench/surfaces/text/TextSurface.svelte'
   import DiffSurface from '$lib/features/workbench/surfaces/diff/DiffSurface.svelte'
+  import TerminalSurface from '$lib/features/workbench/surfaces/terminal/TerminalSurface.svelte'
   import { getDiffTabTitle } from '$lib/features/workbench/surfaces/diff/service.svelte'
   import { getTextTabTitle } from '$lib/features/workbench/surfaces/text/buffers.svelte'
   import FileIcon from '$lib/icons/FileIcon.svelte'
   import Icon from '$lib/icons/Icon.svelte'
   import { cn } from '$lib/utils/cn'
-  import { FileDiffIcon } from '@hugeicons/core-free-icons'
+  import { FileDiffIcon, TerminalIcon } from '@hugeicons/core-free-icons'
 
   let tabs = $derived(getRightTabs())
   let activeTab = $derived(getActiveRightTab())
 
   function tabTitle(tab: RightTab): string {
-    return tab.kind === 'text' ? getTextTabTitle(tab) : getDiffTabTitle(tab)
+    switch (tab.kind) {
+      case 'text':
+        return getTextTabTitle(tab)
+      case 'diff':
+        return getDiffTabTitle(tab)
+      case 'terminal':
+        return tab.label
+    }
   }
 </script>
 
 <div data-slot="right-split-pane" class="flex min-h-0 min-w-0 flex-1 flex-col bg-ground">
   <!-- Per-project right-pane tab bar -->
   <div class="flex h-8 shrink-0 items-stretch border-b border-edge bg-surface select-none">
-    <TabStrip ariaLabel="Open files and diffs" class="gap-0">
+    <TabStrip ariaLabel="Open files, diffs and terminals" class="gap-0">
       {#each tabs as tab (tab.id)}
         {@const title = tabTitle(tab)}
         <TabButton
           active={activeTab?.id === tab.id}
           data-tab-id={tab.id}
-          title="{tab.folderPath} — {title}"
+          title={tab.kind === 'text' && tab.target.kind === 'disk' ? tab.target.path : `${tab.folderPath} — ${title}`}
           onclick={() => setActiveRightTab(tab.id)}
           ondblclick={() => {
             if (tab.temporary) promoteRightTab(tab.id)
@@ -55,8 +63,10 @@
           {#snippet leading()}
             {#if tab.kind === 'diff'}
               <Icon icon={FileDiffIcon} size={13} class="shrink-0 text-accent" />
+            {:else if tab.kind === 'terminal'}
+              <Icon icon={TerminalIcon} size={13} class="shrink-0 text-muted" />
             {:else}
-              <FileIcon filename={tab.filePath ?? tab.fileName} size={13} />
+              <FileIcon filename={textTargetName(tab.target)} size={13} />
             {/if}
           {/snippet}
           <span
@@ -74,9 +84,13 @@
 
   <div class="relative flex min-h-0 flex-1 flex-col overflow-hidden">
     {#if activeTab?.kind === 'text'}
-      <TextSurface tab={activeTab} folderPath={activeTab.folderPath} />
+      <TextSurface tab={activeTab} />
     {:else if activeTab?.kind === 'diff'}
       <DiffSurface tab={activeTab} folderPath={activeTab.folderPath} />
+    {:else if activeTab?.kind === 'terminal'}
+      {#key activeTab}
+        <TerminalSurface tab={activeTab} />
+      {/key}
     {/if}
   </div>
 </div>

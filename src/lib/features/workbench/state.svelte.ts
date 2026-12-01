@@ -1,7 +1,8 @@
 // Open-work selection. Switching views never stops live work.
 import * as chats from '$lib/features/chat/registry'
 import { setActiveProject } from '$lib/features/workbench/focus.svelte'
-import type { ChatItemId, OpenChatItem } from '$lib/features/workbench/model'
+import type { ChatItemId, OpenChatItem, TabId } from '$lib/features/workbench/model'
+import type { TerminalDescriptor } from '$lib/features/terminal/identity'
 import {
   bindChatSession,
   getOpenItem,
@@ -9,27 +10,25 @@ import {
   getSelectedItem,
   hydrateOpenItems,
   retainChat,
-  retainTerminal,
   selectOpenItem,
-  updateChatItem,
-  type TerminalOpenInput
+  updateChatItem
 } from '$lib/features/workbench/openItems.svelte'
 import { loadLastActiveProject } from '$lib/features/workbench/persistence'
-import { restoreRightPanes } from '$lib/features/workbench/rightPane.svelte'
+import { openTerminalTab, restoreRightPanes } from '$lib/features/workbench/rightPane.svelte'
 
 export { getActiveFolderPath } from '$lib/features/workbench/focus.svelte'
 
 /** Chat selection is published only after its entry exists. Reading never creates one. */
 export function getSelectedChatEntry(): chats.ChatRegistryEntry | null {
   const item = getSelectedItem()
-  return item?.kind === 'chat' ? (chats.getEntry(item.key) ?? null) : null
+  return item ? (chats.getEntry(item.key) ?? null) : null
 }
 
 function selectFolderChat(folderPath: string, preferRetained = false): void {
   const retained = preferRetained
-    ? getOpenItems().find((item) => item.kind === 'chat' && item.folderPath === folderPath)
+    ? getOpenItems().find((item) => item.folderPath === folderPath && item.sessionId !== null)
     : undefined
-  if (retained?.kind === 'chat') selectChatItem(retained)
+  if (retained) selectChatItem(retained)
   else selectChatView(folderPath, null)
 }
 
@@ -50,11 +49,19 @@ export function openFolder(
 }
 
 /** Open a destination in a known project; keep its current main view if already focused. */
-export function openInProject<T>(folderPath: string, open: (folderPath: string) => T | Promise<T>): Promise<T | null> {
-  return setActiveProject(folderPath, (path, changed) => {
-    if (changed || !getSelectedItem()) selectFolderChat(path)
-    return open(path)
-  })
+export function openInProject<T>(
+  folderPath: string,
+  open: (folderPath: string) => T | Promise<T>,
+  options?: Parameters<typeof setActiveProject<T>>[2]
+): Promise<T | null> {
+  return setActiveProject(
+    folderPath,
+    (path) => {
+      if (getSelectedItem()?.folderPath !== path) selectFolderChat(path, true)
+      return open(path)
+    },
+    options
+  )
 }
 
 export async function restoreWorkbench(): Promise<void> {
@@ -107,8 +114,7 @@ export async function activateOpenItem(key: string, when = () => true): Promise<
       () => {
         const current = getOpenItem(key)
         if (!current) return false
-        if (current.kind === 'chat') selectChatItem(current)
-        else selectOpenItem(current.key)
+        selectChatItem(current)
         return true
       },
       { prepare: () => when() && getOpenItem(key) !== undefined }
@@ -116,19 +122,7 @@ export async function activateOpenItem(key: string, when = () => true): Promise<
   )
 }
 
-export function openTerminalView(
-  item: TerminalOpenInput,
-  options?: { prepare?: (folderPath: string) => Promise<boolean>; onOpen?: (folderPath: string) => void }
-): Promise<string | null> {
-  return setActiveProject(
-    item.folderPath,
-    (path) => {
-      const { key } = retainTerminal(path, item)
-      selectOpenItem(key)
-      // Publish the row before launch can report output or an immediate failure.
-      options?.onOpen?.(path)
-      return key
-    },
-    { prepare: options?.prepare }
-  )
+/** Open or reveal the split tab for an existing run. Never launches; mounting attaches. */
+export function attachTerminal(descriptor: TerminalDescriptor): Promise<TabId | null> {
+  return openInProject(descriptor.folderPath, (folderPath) => openTerminalTab({ ...descriptor, folderPath }, 'unknown'))
 }

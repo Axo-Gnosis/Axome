@@ -1,5 +1,5 @@
 import { chatHostKey } from '$lib/features/chat/identity'
-import type { TerminalDescriptor } from '$lib/features/sessions/openItem'
+import type { TerminalDescriptor } from '$lib/features/terminal/identity'
 import type { ActiveChatItem, ActiveTerminalItem, ChatLiveSummary } from '$lib/types/backend'
 
 export interface ActiveChatSummary extends ChatLiveSummary {
@@ -37,16 +37,19 @@ export function projectActiveChats(chats: readonly ActiveChatItem[]): Map<string
   )
 }
 
-export function activeTerminalView({ runId, folderPath, kind }: ActiveTerminalItem): TerminalDescriptor {
+/** A host run, live or finished, as a split-tab descriptor. Labels match shell launches. */
+export function describeTerminal({
+  runId,
+  folderPath,
+  kind
+}: Pick<ActiveTerminalItem, 'runId' | 'folderPath' | 'kind'>): TerminalDescriptor {
   return {
     kind: 'terminal',
     runId,
     folderPath,
     terminalKind: kind.type,
-    label: kind.type === 'task' ? kind.taskId : kind.preset || 'Shell',
+    label: kind.type === 'task' ? kind.taskId : kind.preset ? `Terminal · ${kind.preset}` : 'Terminal',
     preset: kind.type === 'shell' ? (kind.preset ?? null) : null,
-    taskId: kind.type === 'task' ? kind.taskId : null,
-    status: 'running',
-    exitCode: null
+    taskId: kind.type === 'task' ? kind.taskId : null
   }
 }

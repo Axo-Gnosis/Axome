@@ -1,6 +1,6 @@
 import { backend } from '$lib/api/backend'
-import { MAX_FILE_BYTES, type FileBytes, type FileReadRequest } from '$lib/api/transport.web.files'
-import { mediaMimeType } from '$lib/features/editor/languageMap'
+import type { FileBytes, FileReadRequest } from '$lib/api/transport.web.files'
+import { loadStreamedAsset } from './assets'
 import type { Platform } from './index'
 
 let documentClientId: string | undefined
@@ -37,23 +37,13 @@ export function createWebPlatform(options: {
       }
     },
     assets: {
-      async load(folderPath: string, filePath: string, signal: AbortSignal) {
-        signal.throwIfAborted()
-        const stat = await backend.files.stat(folderPath, filePath)
-        signal.throwIfAborted()
-        if (!stat.regular) throw new Error('Not a regular file')
-        if (stat.size > MAX_FILE_BYTES)
-          throw new Error(`File exceeds the ${MAX_FILE_BYTES / (1024 * 1024)} MiB media limit`)
-
-        const requestId = crypto.randomUUID()
-        const cancel = () => void backend.files.cancelReadStream(requestId).catch(() => {})
-        signal.addEventListener('abort', cancel, { once: true })
-        const { bytes } = await options
-          .readFileBytes({ requestId, projectPath: folderPath, filePath, version: stat.version, size: stat.size })
-          .finally(() => signal.removeEventListener('abort', cancel))
-        signal.throwIfAborted()
-        const url = URL.createObjectURL(new Blob([bytes], { type: mediaMimeType(filePath) }))
-        return { url, dispose: () => URL.revokeObjectURL(url) }
+      load(folderPath, filePath, signal) {
+        return loadStreamedAsset(
+          folderPath,
+          filePath,
+          signal,
+          async (request) => (await options.readFileBytes(request)).bytes
+        )
       }
     },
     native: null

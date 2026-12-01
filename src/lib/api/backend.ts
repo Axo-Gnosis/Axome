@@ -15,6 +15,8 @@ import {
 import { remotePath, splitRemotePath } from '$lib/utils/paths'
 import type {
   ActiveWorkSnapshot,
+  CompletedTerminalItem,
+  ProjectMenuConfig,
   AxoSettings,
   SavedProject,
   AxoExtensions,
@@ -121,7 +123,8 @@ import type {
   SettingsPayload,
   ShortcutsFilePayload,
   StashEntry,
-  TaskDefinition
+  TaskDefinition,
+  TerminalIdentity
 } from '$lib/types/backend'
 
 // Keep the command names and argument shapes at the host facade boundary.
@@ -168,6 +171,9 @@ export const backend = {
     },
     touch(path: string): Promise<SavedProject[]> {
       return invoke<SavedProject[]>('project_touch', { path })
+    },
+    menuConfig(folderPath: string): Promise<ProjectMenuConfig> {
+      return invoke<ProjectMenuConfig>('project_menu_config', { folderPath })
     },
     onChanged(handler: (projects: SavedProject[]) => void): Promise<Unsubscribe> {
       return getHostTransport().subscribe('projects-changed', handler)
@@ -357,9 +363,6 @@ export const backend = {
     },
     start(params: ShellStreamRequest['params'], sinks: PtySinks): PtyStreamHandle {
       return getHostTransport().openStream({ method: 'shell_start', params }, sinks)
-    },
-    stop(folderPath: string, runId: string): Promise<void> {
-      return invoke<void>('shell_stop', { folderPath, runId })
     }
   },
 
@@ -367,6 +370,18 @@ export const backend = {
     /** Subscribe to an existing terminal without launching a process. */
     attach(params: PtyAttachRequest['params'], sinks: PtySinks): PtyStreamHandle {
       return getHostTransport().openStream({ method: 'pty_attach_view', params }, sinks)
+    },
+    /** End the process; the run stays listed as finished with its exit code and output tail. */
+    stop(folderPath: string, runId: string, identity: TerminalIdentity): Promise<void> {
+      return invoke<void>('terminal_action', { folderPath, runId, terminal: identity, action: 'stop' })
+    },
+    /** Kill if live and discard the run. Closing a missing run succeeds. */
+    close(folderPath: string, runId: string, identity: TerminalIdentity): Promise<void> {
+      return invoke<void>('terminal_action', { folderPath, runId, terminal: identity, action: 'close' })
+    },
+    /** Finished runs of one project, newest first, shared by every client of its host. */
+    listCompleted(folderPath: string): Promise<CompletedTerminalItem[]> {
+      return invoke<CompletedTerminalItem[]>('list_completed_terminals', { folderPath })
     }
   },
 
@@ -550,6 +565,23 @@ export const backend = {
     /** Flat searchable path list for Quick Open and the sidebar filter. */
     listPaths(projectPath: string, showHidden: boolean): Promise<ExplorerPathList> {
       return invoke<ExplorerPathList>('files_list_paths', { projectPath, showHidden })
+    },
+    /** This stream watches one entry without claiming, focusing, or saving its parent. */
+    async watch(projectPath: string, filePath: string, signal: AbortSignal, onChanged: () => void): Promise<void> {
+      signal.throwIfAborted()
+      const watch = getHostTransport().openStream(
+        { method: 'file_watch', params: { projectPath, filePath } },
+        { onChanged }
+      )
+      const stop = () => watch.dispose()
+      signal.addEventListener('abort', stop, { once: true })
+      try {
+        await watch.ready
+      } catch (error) {
+        signal.removeEventListener('abort', stop)
+        stop()
+        throw error
+      }
     },
     /** Watch exactly the directories currently rendered. */
     watchDirs(projectPath: string, dirs: string[]): Promise<void> {
@@ -947,9 +979,6 @@ export const backend = {
     },
     start(params: TaskStreamRequest['params'], sinks: PtySinks): PtyStreamHandle {
       return getHostTransport().openStream({ method: 'tasks_start', params }, sinks)
-    },
-    stop(folderPath: string, runId: string): Promise<void> {
-      return invoke<void>('tasks_stop', { folderPath, runId })
     }
   },
 

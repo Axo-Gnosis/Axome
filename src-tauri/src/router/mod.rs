@@ -1,7 +1,6 @@
 mod chats;
 mod file_streams;
 mod ops;
-mod pending_stops;
 mod remote_lsp;
 mod remote_runs;
 pub mod remotes;
@@ -11,7 +10,6 @@ mod worktrees;
 use crate::host_events::DesktopEvent;
 use chats::ChatAttachments;
 use file_streams::FileStreams;
-use pending_stops::{PendingStop, PendingStops};
 pub use remotes::RemoteStatus;
 use remotes::{RemoteSlot, SettingsCache};
 use target::remote_error;
@@ -28,9 +26,9 @@ use axome_protocol::{
 };
 use axome_remote::{client::client_endpoint, Identity, RemoteError};
 use parking_lot::Mutex;
-use remote_runs::{RemoteRunKind, RemoteRunService};
+use remote_runs::RemoteRunService;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     sync::{Arc, LazyLock},
 };
 use tokio::sync::{Mutex as AsyncMutex, OnceCell};
@@ -43,7 +41,6 @@ pub(crate) struct RouterInner {
     settings: AsyncMutex<SettingsCache>,
     identity: OnceCell<Arc<Identity>>,
     remote_management: AsyncMutex<()>,
-    pending_stops: PendingStops,
     file_streams: FileStreams,
     pub(crate) remote_runs: RemoteRunService,
     pub(crate) remote_lsp: remote_lsp::RemoteLspService,
@@ -70,7 +67,6 @@ impl WorkspaceRouter {
     }
 
     pub fn with_events(host: Arc<Host>, events: EventSink<DesktopEvent>) -> Self {
-        let pending_stops = PendingStops::load(&host);
         Self {
             inner: Arc::new(RouterInner {
                 host,
@@ -85,16 +81,10 @@ impl WorkspaceRouter {
                 remote_runs: RemoteRunService::new(),
                 remote_lsp: remote_lsp::RemoteLspService::new(),
                 chats: ChatAttachments::new(),
-                pending_stops,
                 remote_management: AsyncMutex::new(()),
                 file_streams: FileStreams::new(),
             }),
         }
-    }
-
-    /// Retry stops the daemon did not acknowledge before an outage or app exit.
-    pub fn retry_pending_stops(&self) {
-        self.inner.drain_pending_stops();
     }
 
     /// Ordered client messages: a remote session's stream, a local server's
@@ -179,31 +169,6 @@ impl WorkspaceRouter {
         };
         cached.client.close();
         true
-    }
-
-    /// Stops still waiting for their daemon to acknowledge them.
-    #[doc(hidden)]
-    pub fn pending_stops_for_test(&self) -> HashSet<(String, String)> {
-        self.inner
-            .pending_stops
-            .map
-            .lock()
-            .keys()
-            .cloned()
-            .collect()
-    }
-
-    #[doc(hidden)]
-    pub fn queue_stop_for_test(&self, server: &str, run_id: &str) {
-        self.inner.pending_stops.insert(
-            &self.inner.host,
-            PendingStop {
-                server: server.to_owned(),
-                run_id: run_id.to_owned(),
-                kind: RemoteRunKind::Shell,
-                folder_path: None,
-            },
-        );
     }
 
     /// Explicit folder claims are restored on reconnect; discovery and project

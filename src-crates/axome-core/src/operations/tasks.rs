@@ -181,13 +181,4 @@ impl Host {
         }
         result
     }
-
-    pub fn tasks_stop(&self, run_id: String, folder_path: String) -> Result<(), ApiError> {
-        let folder = resolve_folder(&folder_path)?;
-        self.runs.with_run(&run_id, |runs| {
-            runs.stop(&run_id, &folder, false, &self.pty)?;
-            self.forget_run(&run_id);
-            Ok(())
-        })
-    }
 }

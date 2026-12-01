@@ -77,20 +77,11 @@ impl Host {
             if let Some(startup) = startup {
                 if let Err(error) = self.pty.write(&run_id, format!("{startup}\n").as_bytes()) {
                     // Retain the record if cleanup fails, so the live shell remains stoppable.
-                    runs.stop(&run_id, &folder, true, &self.pty)?;
+                    runs.close(&run_id, &expected, &self.pty)?;
                     return Err(ApiError::Pty(error));
                 }
             }
             Ok(token)
-        })
-    }
-
-    pub fn shell_stop(&self, run_id: String, folder_path: String) -> Result<(), ApiError> {
-        let folder = resolve_folder(&folder_path)?;
-        self.runs.with_run(&run_id, |runs| {
-            runs.stop(&run_id, &folder, true, &self.pty)?;
-            self.forget_run(&run_id);
-            Ok(())
         })
     }
 

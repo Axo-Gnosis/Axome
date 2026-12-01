@@ -7,7 +7,7 @@
 
 use crate::services::db::DatabaseService;
 use axome_protocol::{
-    pty::{PtyEvent, PtyKind, PtyReplay},
+    pty::{CompletedTerminalItem, PtyEvent, PtyKind, PtyReplay},
     rpc::PtyCursor,
 };
 use std::path::{Path, PathBuf};
@@ -77,7 +77,8 @@ impl CompletedRun {
     }
 }
 
-/// Transcript store, pruned by age and count on every insert.
+/// Transcript store, pruned by age and count on every insert. Pruning clears a
+/// verified run's output but keeps its row until the run is closed.
 pub struct CompletedRunStore {
     db: Arc<DatabaseService>,
     keep: usize,
@@ -112,7 +113,8 @@ impl CompletedRunStore {
                    events_json = excluded.events_json,
                    finished_at = excluded.finished_at,
                    identity_json = excluded.identity_json,
-                   incarnation = excluded.incarnation",
+                   incarnation = excluded.incarnation,
+                   output_expired = 0",
                 rusqlite::params![
                     run.run_id,
                     run.exit_code,
@@ -136,7 +138,7 @@ impl CompletedRunStore {
             .conn()
             .query_row(
                 "SELECT exit_code, output_start, output, events_json, identity_json, incarnation
-                   FROM completed_runs WHERE run_id = ?1",
+                   FROM completed_runs WHERE run_id = ?1 AND output_expired = 0",
                 rusqlite::params![run_id],
                 |row| {
                     Ok((
@@ -200,6 +202,41 @@ impl CompletedRunStore {
             .map_err(|error| format!("read completed run status: {error}"))
     }
 
+    /// Finished runs of one folder, newest first, without reading their output.
+    pub(crate) fn list(&self, folder: &Path) -> Result<Vec<CompletedTerminalItem>, String> {
+        let db = self.db.read();
+        let read_error = |error| format!("list completed runs: {error}");
+        let mut statement = db
+            .conn()
+            .prepare(
+                "SELECT run_id, identity_json, finished_at, exit_code, output_expired
+                   FROM completed_runs WHERE json_extract(identity_json, '$.folder') = ?1
+                  ORDER BY finished_at DESC",
+            )
+            .map_err(read_error)?;
+        let mut rows = statement
+            .query([folder.to_string_lossy()])
+            .map_err(read_error)?;
+        let mut items = Vec::new();
+        while let Some(row) = rows.next().map_err(read_error)? {
+            let Some(identity) = decode_identity(row.get(1).map_err(read_error)?)? else {
+                continue;
+            };
+            let finished_at: String = row.get(2).map_err(read_error)?;
+            items.push(CompletedTerminalItem {
+                run_id: row.get(0).map_err(read_error)?,
+                folder_path: identity.folder.to_string_lossy().into_owned(),
+                kind: identity.kind,
+                finished_at: DateTime::parse_from_rfc3339(&finished_at)
+                    .map_err(|error| format!("decode completed run timestamp: {error}"))?
+                    .timestamp_millis(),
+                exit_code: row.get(3).map_err(read_error)?,
+                output_available: !row.get::<_, bool>(4).map_err(read_error)?,
+            });
+        }
+        Ok(items)
+    }
+
     /// Find archived runs by their verified project root, including after restart.
     pub(crate) fn ids_in_roots(&self, roots: &[PathBuf]) -> Result<Vec<String>, String> {
         let matches = |folder: &Path| roots.iter().any(|root| folder.starts_with(root));
@@ -231,25 +268,33 @@ impl CompletedRunStore {
             .map(|rows| rows != 0)
     }
 
+    /// Rows without a verified identity are deleted; the rest only lose their output.
     fn prune(&self, conn: &Connection) -> Result<Vec<String>, String> {
+        const STALE: &str = "(finished_at < ?1 OR run_id NOT IN (
+            SELECT run_id FROM completed_runs ORDER BY finished_at DESC LIMIT ?2))";
         let cutoff: DateTime<Utc> = Utc::now() - self.max_age;
-        let mut statement = conn
-            .prepare(
-                "DELETE FROM completed_runs
-             WHERE finished_at < ?1 OR run_id NOT IN (
-               SELECT run_id FROM completed_runs ORDER BY finished_at DESC LIMIT ?2
-             ) RETURNING run_id",
-            )
-            .map_err(|error| format!("prepare completed run pruning: {error}"))?;
-        let pruned = statement
-            .query_map(
-                rusqlite::params![cutoff.to_rfc3339(), self.keep as i64],
-                |row| row.get::<_, String>(0),
-            )
-            .map_err(|error| format!("prune completed runs: {error}"))?;
-        pruned
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| format!("read pruned completed runs: {error}"))
+        let mut pruned = Vec::new();
+        for query in [
+            format!("DELETE FROM completed_runs WHERE identity_json IS NULL AND {STALE} RETURNING run_id"),
+            format!(
+                "UPDATE completed_runs SET output = x'', events_json = '[]', output_expired = 1
+                  WHERE output_expired = 0 AND {STALE} RETURNING run_id"
+            ),
+        ] {
+            let mut statement = conn
+                .prepare(&query)
+                .map_err(|error| format!("prepare completed run pruning: {error}"))?;
+            let ids = statement
+                .query_map(
+                    rusqlite::params![cutoff.to_rfc3339(), self.keep as i64],
+                    |row| row.get::<_, String>(0),
+                )
+                .map_err(|error| format!("prune completed runs: {error}"))?;
+            for id in ids {
+                pruned.push(id.map_err(|error| format!("read pruned completed runs: {error}"))?);
+            }
+        }
+        Ok(pruned)
     }
 }
 
@@ -344,6 +389,61 @@ mod tests {
         assert!(store.get("one").expect("get").is_none());
         assert!(store.get("two").expect("get").is_some());
         assert!(store.get("three").expect("get").is_some());
+    }
+
+    #[test]
+    fn pruning_expires_output_but_keeps_the_run_until_closed() {
+        let root = std::env::temp_dir().join(format!("axome-expired-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let _cleanup = TempDb(root.clone());
+        let host = crate::Host::new(
+            crate::HostOptions::new(crate::HostDirs::under(&root), "test.db"),
+            Arc::new(|_| Ok(())),
+        )
+        .unwrap();
+        let store = Arc::new(CompletedRunStore::new(
+            Arc::clone(&host.db),
+            1,
+            Duration::days(7),
+        ));
+        let folder = root.canonicalize().unwrap();
+        let folder_path = folder.to_string_lossy().into_owned();
+        let shell = PtyKind::Shell { preset: None };
+        let mut old = run("old");
+        old.identity = Some(RunIdentity {
+            folder: folder.clone(),
+            kind: shell.clone(),
+        });
+        store.put(&old, |_| {}).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        store.put(&run("new"), |_| {}).unwrap();
+        host.configure_completed_runs(Arc::clone(&store));
+
+        let listed = host.list_completed_terminals(folder_path.clone()).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].exit_code, Some(7));
+        assert!(!listed[0].output_available);
+        let attach = host.pty_attach_stream(
+            "old",
+            &folder_path,
+            shell.clone(),
+            Arc::new(|_| Ok(())),
+            PtyCursor::default(),
+        );
+        assert!(matches!(
+            attach,
+            Err(crate::errors::ApiError::NotFound(message)) if message == "Terminal output expired"
+        ));
+
+        let close = axome_protocol::pty::TerminalAction::Close;
+        host.terminal_action(folder_path.clone(), "old".into(), shell, close)
+            .unwrap();
+        assert!(host
+            .list_completed_terminals(folder_path)
+            .unwrap()
+            .is_empty());
+        assert_eq!(store.exit_status("old").unwrap(), None);
+        host.shutdown();
     }
 
     #[test]

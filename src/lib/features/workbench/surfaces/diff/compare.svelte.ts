@@ -1,5 +1,6 @@
 import { pickFileAsync } from '$lib/features/command-palette/state.svelte'
 import { notify } from '$lib/features/notifications/state.svelte'
+import { textProjectFile } from '$lib/features/workbench/document'
 import type { RightTab } from '$lib/features/workbench/model'
 import { getActiveRightTab } from '$lib/features/workbench/rightPane.svelte'
 import { platform } from '$lib/platform'
@@ -54,7 +55,7 @@ export function activeCompareFile(): CompareFile | null {
 }
 
 function compareFileOf(tab: RightTab): CompareFile | null {
-  return tab.kind === 'text' && tab.filePath !== null && !tab.gitRef
-    ? { folderPath: tab.folderPath, path: tab.filePath }
-    : null
+  if (tab.kind !== 'text' || tab.target.kind !== 'disk') return null
+  const path = textProjectFile(tab)
+  return path ? { folderPath: tab.folderPath, path } : null
 }

@@ -7,7 +7,7 @@ use axome_core::{
 };
 use axome_protocol::{
     pty::{PtyEvent, PtyKind, PtyReplay},
-    rpc::{Open, PtyCursor, PtyDown, PtyUp, Request},
+    rpc::{Open, PtyCursor, PtyDown, PtyUp},
 };
 use axome_remote::wire::{read_tagged_frame, write_frame, write_raw_frame, Frame};
 use parking_lot::Mutex;
@@ -21,32 +21,6 @@ use tokio::{
 };
 
 const INPUT_QUEUE_CAPACITY: usize = 256;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum RemoteRunKind {
-    Shell,
-    Task,
-}
-
-impl RemoteRunKind {
-    pub(crate) fn stop_request(self, run_id: String, folder_path: String) -> Request {
-        match self {
-            Self::Shell => Request::ShellStop {
-                run_id,
-                folder_path,
-            },
-            Self::Task => Request::TasksStop {
-                run_id,
-                folder_path,
-            },
-        }
-    }
-
-    pub(crate) fn matches(self, kind: &PtyKind) -> bool {
-        (self == Self::Shell) == matches!(kind, PtyKind::Shell { .. })
-    }
-}
 
 pub(super) enum Upstream {
     Bytes(Vec<u8>),
@@ -249,11 +223,12 @@ impl RemoteRunService {
         }
     }
 
-    pub fn stopped(&self, host: &Host, run_id: &str, server: &str, kind: RemoteRunKind) {
+    /// Drop this desktop's views of a run its daemon closed.
+    pub fn closed(&self, host: &Host, run_id: &str, server: &str, kind: &PtyKind) {
         let mut runs = self.runs.lock();
         if let Some(run) = runs
             .get_mut(run_id)
-            .filter(|run| run.terminal.server == server && kind.matches(&run.terminal.kind))
+            .filter(|run| run.terminal.server == server && &run.terminal.kind == kind)
         {
             run.views.clear();
             remove_empty(&mut runs, host, run_id);

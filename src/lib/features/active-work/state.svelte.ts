@@ -51,6 +51,11 @@ export function markActiveWorkDisconnected(): void {
   feed?.invalidate(null)
 }
 
+/** The last successful read of the folder's host; a new object on every refresh. */
+export function getActiveWorkSnapshot(folderPath: string): ActiveWorkSnapshot | undefined {
+  return snapshots.get(serverOf(folderPath))
+}
+
 /** Observe each authority independently; only its successful read is evidence of absence. */
 export function initActiveWorkState(onSnapshot: (server: Host, snapshot: ActiveWorkSnapshot) => void) {
   feed?.dispose()
@@ -60,6 +65,7 @@ export function initActiveWorkState(onSnapshot: (server: Host, snapshot: ActiveW
   feed = current
   const isCurrent = () => feed === current
   let inventoryRevision = 0
+  const kicked = new Set<string>()
 
   function dispose(): void {
     if (!isCurrent()) return
@@ -142,7 +148,16 @@ export function initActiveWorkState(onSnapshot: (server: Host, snapshot: ActiveW
         snapshots.delete(server)
         reads.delete(server)
       }
-      for (const server of servers) request(server)
+      for (const server of servers) {
+        request(server)
+        // Connect a paired host once so its projects show live work before one of its folders is opened.
+        if (kicked.has(server)) continue
+        kicked.add(server)
+        void platform.native?.remotes.reconnect(server).then(
+          () => request(server),
+          () => {}
+        )
+      }
     } catch (error) {
       if (isCurrent() && revision === inventoryRevision) logClientError('active work server list failed', { error })
     }

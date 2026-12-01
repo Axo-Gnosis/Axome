@@ -6,12 +6,13 @@ import type { ChatItemId } from '$lib/features/chat/identity'
 import { isActiveJob } from '$lib/features/chat/jobs'
 import * as chats from '$lib/features/chat/registry'
 import { confirmAsync } from '$lib/features/confirm/service.svelte'
-import { textModelRevision, type TextModelRevision } from '$lib/features/editor/renderers/monaco/text/modelCache'
+import { textModelRevision } from '$lib/features/editor/renderers/monaco/text/modelCache'
 import { releaseFolder } from '$lib/features/folders/lifecycle'
 import { notify } from '$lib/features/notifications/state.svelte'
-import type { ChatSessionTarget, SessionTarget } from '$lib/features/sessions/openItem'
+import type { ChatSessionTarget } from '$lib/features/sessions/openItem'
 import { invalidateSessionIndexes, setSessionArchived } from '$lib/features/sessions/state.svelte'
-import { stopTerminalProcess } from '$lib/features/terminal/lifecycle'
+import { terminalItemKey, type TerminalDescriptor } from '$lib/features/terminal/identity'
+import { terminalAction } from '$lib/features/terminal/lifecycle'
 import * as terminals from '$lib/features/terminal/registry'
 import { platform } from '$lib/platform'
 import { getErrorMessage } from '$lib/utils/client-error'
@@ -23,8 +24,7 @@ import {
   getOpenItem,
   getOpenItems,
   getSelectionRevision,
-  removeOpenItems,
-  updateTerminalItem
+  removeOpenItems
 } from './openItems.svelte'
 import {
   closeRightTab,
@@ -35,15 +35,13 @@ import {
   releaseRightTabClaim,
   restoreRightTabClaim
 } from './rightPane.svelte'
-import { activateOpenItem, openTerminalView, selectChatView } from './state.svelte'
-import { getDirtyTextSurfaceCount, isTextSurfaceDirty } from './surfaces/text/buffers.svelte'
+import { activateOpenItem, selectChatView } from './state.svelte'
+import { getDirtyTextSurfaceCount, isLastTextReference, isTextSurfaceDirty } from './surfaces/text/buffers.svelte'
+import { textTargetName } from './document'
 
 /** Open by client ID when retained; otherwise open the host destination. Returns null on failed focus. */
-export function openSessionItem(item: ChatSessionTarget): Promise<ChatItemId | null>
-export function openSessionItem(item: SessionTarget): Promise<string | null>
-export async function openSessionItem(item: SessionTarget): Promise<string | null> {
+export async function openSessionItem(item: ChatSessionTarget): Promise<ChatItemId | null> {
   if (item.key !== undefined) return (await activateOpenItem(item.key)) ? item.key : null
-  if (item.kind === 'terminal') return openTerminalView(item)
   return setActiveProject(item.folderPath, (path) => selectChatView(path, item.sessionId, item))
 }
 
@@ -78,38 +76,43 @@ export async function confirmDiscardDirtyText(action: string, confirmLabel = act
   })
 }
 
-type DiscardConsent = Map<RightTab, TextModelRevision>
+type DiscardConsent = Map<object, number>
 
-function canDiscard(tab: RightTab, consent: DiscardConsent): boolean {
-  if (tab.kind !== 'text' || !isTextSurfaceDirty(tab.id)) return true
-  const accepted = consent.get(tab)
-  if (!accepted) return false
+function canDiscard(tab: RightTab, consent: DiscardConsent, closing?: ReadonlySet<TabId>): boolean {
+  if (tab.kind !== 'text' || !isTextSurfaceDirty(tab.id) || !isLastTextReference(tab, closing)) return true
   const current = textModelRevision(tab)
-  return current?.model === accepted.model && current.version === accepted.version
+  return current !== null && consent.get(current.model) === current.version
 }
 
 async function confirmDiscard(tab: TextTab, consent: DiscardConsent): Promise<boolean> {
   const revision = textModelRevision(tab)
   if (!revision) {
-    notify.error('Cannot close editor', `${tab.fileName} has unsaved changes whose revision could not be verified.`)
+    notify.error(
+      'Cannot close editor',
+      `${textTargetName(tab.target)} has unsaved changes whose revision could not be verified.`
+    )
     return false
   }
   if (
     !(await confirmAsync({
       title: 'Unsaved changes',
-      message: `${tab.fileName} has unsaved changes. Close and lose them?`,
+      message: `${textTargetName(tab.target)} has unsaved changes. Close and lose them?`,
       confirmLabel: 'Close',
       cancelLabel: 'Keep editing'
     }))
   )
     return false
-  consent.set(tab, revision)
+  consent.set(revision.model, revision.version)
   return true
 }
 
 async function closeCheckedTab(tab: RightTab): Promise<boolean> {
   const consent: DiscardConsent = new Map()
   try {
+    if (tab.kind === 'terminal') {
+      await closeTerminal(tab)
+      return getRightTab(tab.id) !== tab
+    }
     while (getRightTab(tab.id) === tab) {
       if (tab.kind === 'text' && !canDiscard(tab, consent) && !(await confirmDiscard(tab, consent))) return false
       if (canDiscard(tab, consent) && (await closeRightTab(tab, () => canDiscard(tab, consent)))) return true
@@ -118,6 +121,25 @@ async function closeCheckedTab(tab: RightTab): Promise<boolean> {
     notify.error('Close tab failed', getErrorMessage(error))
   }
   return false
+}
+
+/** End the process; the run stays listed as finished. */
+export function stopTerminal(descriptor: TerminalDescriptor): Promise<void> {
+  return terminalAction(descriptor, 'stop')
+}
+
+/** Discard the host run, then this client's tab for it. A failed close keeps the tab. */
+export async function closeTerminal(descriptor: TerminalDescriptor): Promise<void> {
+  await terminalAction(descriptor, 'close')
+  await forgetTerminalTab(descriptor)
+}
+
+/** Remove this client's tab for a run without any host action. */
+export async function forgetTerminalTab({ folderPath, runId }: TerminalDescriptor): Promise<void> {
+  const key = terminalItemKey(folderPath, runId)
+  const tab = getAllRightTabs().find((t) => t.kind === 'terminal' && terminalItemKey(t.folderPath, t.runId) === key)
+  if (tab) await closeRightTab(tab, () => true)
+  terminals.release(folderPath, runId)
 }
 
 export function closeRightTabWithChecks(tabId: TabId): Promise<boolean> {
@@ -168,10 +190,7 @@ async function confirmStopChatWork(folderPath: string, sessionId: string): Promi
 
 function dismissItems(matches: (item: OpenItem) => boolean) {
   const result = removeOpenItems(matches)
-  for (const item of result.removed) {
-    if (item.kind === 'chat') chats.releaseEntry(item.key)
-    else terminals.release(item.folderPath, item.runId)
-  }
+  for (const item of result.removed) chats.releaseEntry(item.key)
   return result
 }
 
@@ -222,35 +241,14 @@ export async function archiveSession(folderPath: string, sessionId: string, arch
   }
 }
 
-/** Close an item from the sidebar OPEN list, releasing any retained terminal on its host. */
+/** Close a chat from the sidebar Open list. */
 export async function closeOpenItem(item: OpenItem): Promise<boolean> {
   const current = getOpenItem(item.key)
   if (!current) return false
-  if (current.kind === 'chat') {
-    const { folderPath, sessionId } = current
-    if (current.isChild !== true && sessionId && !(await closeChatIfLive(folderPath, sessionId))) return false
-  } else if (!(await stopTerminalRun(current.folderPath, current.runId, current.terminalKind))) {
-    return false
-  }
+  const { folderPath, sessionId } = current
+  if (current.isChild !== true && sessionId && !(await closeChatIfLive(folderPath, sessionId))) return false
   await dismissOpenItem(current.key)
   return true
-}
-
-/** Explicitly release a shell or task, including completed output, on its owning host. */
-export async function stopTerminalRun(
-  folderPath: string,
-  runId: string,
-  terminalKind: 'shell' | 'task'
-): Promise<boolean> {
-  try {
-    if (await stopTerminalProcess(folderPath, runId, terminalKind)) {
-      updateTerminalItem(folderPath, runId, { status: 'exited', exitCode: null })
-    }
-    return true
-  } catch (error) {
-    notify.error(terminalKind === 'task' ? 'Stop task failed' : 'Stop terminal failed', getErrorMessage(error))
-    return false
-  }
 }
 
 /** Gather consent and release blockers before the RPC; only dismiss the checked snapshot on success. */
@@ -262,9 +260,12 @@ export async function runWithWorktreeClose<T>(
   const within = (path: string) => roots.some((root) => isPathWithin(root, path))
   const overlaps = (path: string) => within(path) || roots.some((root) => isPathWithin(path, root))
   const releasedFiles = new Map<TextTab, string>()
+  const overlapsClaim = (tab: TextTab) => tab.claimPath !== undefined && overlaps(tab.claimPath)
   const affectedTab = (tab: RightTab) =>
     within(tab.folderPath) ||
-    (tab.kind === 'text' && (releasedFiles.has(tab) || (tab.claimPath !== undefined && overlaps(tab.claimPath))))
+    (tab.kind === 'text' &&
+      tab.target.kind === 'disk' &&
+      (releasedFiles.has(tab) || overlaps(tab.target.path) || overlapsClaim(tab)))
   const consent: DiscardConsent = new Map()
   const releasedFolders = new Set<string>()
   let releasedFocus: { path: string; selection: number } | undefined
@@ -273,7 +274,8 @@ export async function runWithWorktreeClose<T>(
   async function preflight(): Promise<{ tabs: Set<RightTab>; items: Map<string, OpenItem> } | null> {
     for (;;) {
       const tabs = getAllRightTabs().filter(affectedTab)
-      const unchecked = tabs.find((tab): tab is TextTab => tab.kind === 'text' && !canDiscard(tab, consent))
+      const closing = new Set(tabs.map((tab) => tab.id))
+      const unchecked = tabs.find((tab): tab is TextTab => tab.kind === 'text' && !canDiscard(tab, consent, closing))
       if (unchecked) {
         if (!(await confirmDiscard(unchecked, consent))) return null
         continue // Tabs and edit generations can change while the dialog is open.
@@ -285,7 +287,7 @@ export async function runWithWorktreeClose<T>(
         releasedFolders.add(path)
       })
       for (const tab of tabs) {
-        if (tab.kind !== 'text' || !tab.claimPath || !overlaps(tab.claimPath)) continue
+        if (tab.kind !== 'text' || !overlapsClaim(tab)) continue
         const path = await releaseRightTabClaim(tab)
         if (path) releasedFiles.set(tab, path)
       }
@@ -294,7 +296,7 @@ export async function runWithWorktreeClose<T>(
       const items = getOpenItems().filter((item) => within(item.folderPath))
       for (const path of new Set([
         ...roots,
-        ...tabs.map((tab) => tab.folderPath),
+        ...tabs.map((tab) => tab.folderPath).filter(within),
         ...items.map((item) => item.folderPath)
       ])) {
         if (releasedFolders.has(path) || (platform.native && !splitRemotePath(path))) continue
@@ -305,10 +307,10 @@ export async function runWithWorktreeClose<T>(
       const currentTabs = getAllRightTabs().filter(affectedTab)
       const focus = getActiveFolderPath()
       if (focus && overlaps(focus)) continue
+      const currentClosing = new Set(currentTabs.map((tab) => tab.id))
       if (
         currentTabs.some(
-          (tab) =>
-            !canDiscard(tab, consent) || (tab.kind === 'text' && tab.claimPath !== undefined && overlaps(tab.claimPath))
+          (tab) => !canDiscard(tab, consent, currentClosing) || (tab.kind === 'text' && overlapsClaim(tab))
         )
       )
         continue
@@ -333,15 +335,13 @@ export async function runWithWorktreeClose<T>(
       }
       succeeded = true
       if (options?.removing) invalidateSessionIndexes(within)
-      await closeRightTabs((tab) => checked.tabs.has(tab) && canDiscard(tab, consent))
-      // The host drains PTYs, run records and LSP, not Axo chats. Only dismiss their local views.
-      dismissItems((item) => {
-        const previous = checked.items.get(item.key)
-        return (
-          previous?.kind === 'terminal' ||
-          (previous?.kind === 'chat' && item.kind === 'chat' && previous.sessionId === item.sessionId)
-        )
-      })
+      const closing = new Set([...checked.tabs].filter((tab) => getRightTab(tab.id) === tab).map((tab) => tab.id))
+      await closeRightTabs((tab) => checked.tabs.has(tab) && canDiscard(tab, consent, closing))
+      // The host drains PTYs and LSP; do not send Stop a second time from the client.
+      for (const tab of checked.tabs) {
+        if (tab.kind === 'terminal' && getRightTab(tab.id) !== tab) terminals.release(tab.folderPath, tab.runId)
+      }
+      dismissItems((item) => checked.items.get(item.key)?.sessionId === item.sessionId)
       if (getAllRightTabs().some((tab) => affectedTab(tab) && !canDiscard(tab, consent))) {
         notify.warning('Unsaved editors kept open', 'Edits made during the worktree operation were not discarded.')
       }

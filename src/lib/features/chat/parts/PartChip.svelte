@@ -8,7 +8,7 @@
   import type { ChatPart } from '$lib/types/backend'
   import { backend } from '$lib/api/backend'
   import { platform, type AssetHandle } from '$lib/platform'
-  import { basename, dirname, splitRemotePath } from '$lib/utils/paths'
+  import { basename, dirname } from '$lib/utils/paths'
   import { resolveFileLocationPath } from '$lib/features/workbench/links/openLink'
   import { imageMime, isImagePart } from './image'
   import { openPart } from './open'
@@ -74,15 +74,10 @@
         path = await resolveFileLocationPath(target.path, folderPath)
       }
       if (controller.signal.aborted) return
-      const assets = platform.assets
-      if ('load' in assets) {
-        const loaded = await assets.load(dirname(path), basename(path), controller.signal)
-        if (controller.signal.aborted) return loaded.dispose()
-        handle = loaded
-        thumbnail = loaded.url
-      } else if (!controller.signal.aborted && !splitRemotePath(path)) {
-        thumbnail = assets.url(dirname(path), basename(path))
-      }
+      const loaded = await platform.assets.load(dirname(path), basename(path), controller.signal)
+      if (controller.signal.aborted) return loaded.dispose()
+      handle = loaded
+      thumbnail = loaded.url
     })().catch(() => {
       if (!controller.signal.aborted) imageError = true
     })

@@ -53,17 +53,18 @@ export class TerminalManager {
   private inputDisposable: IDisposable | null = null
   private oscDisposable: IDisposable | null = null
   private stream: PtyStreamHandle | null = null
-  // A restart may reuse the run ID; callbacks belong to one stream, not just that ID.
+  // A detached registration may still deliver; callbacks belong to one stream, not just the run ID.
   private streamGeneration = 0
   private runState: 'idle' | 'starting' | 'running' = 'idle'
-  // Lack of a stream or a live process does not prove the host has no run to release.
-  private hostRun: 'unobserved' | 'possible' | 'absent' = 'unobserved'
+  // A rejected launch has no host run to replay.
+  private rejected = false
+  /** This client submitted the start, so a missing run is a launch failure to keep visible. */
+  launched = false
   private disposed = false
   private lastError: string | null = null
   // Keep explicit starts single-flight, but don't make Stop wait for stream replay.
   private startPromise: Promise<void> | null = null
   private startPending: Promise<void> | null = null
-  private stopPromise: Promise<boolean> | null = null
   private replayCursor: PtyCursor | null = null
   private rendererDirty = false
   private textDecoder = new TextDecoder()
@@ -201,8 +202,7 @@ export class TerminalManager {
   }
 
   private async attachRun(mount: SurfaceMount, ready: Promise<boolean>): Promise<void> {
-    // A successful local stop removes the run and its archive; there is nothing to replay.
-    const canAttach = () => this.mount === mount && !this.disposed && !this.stopPromise && this.hostRun !== 'absent'
+    const canAttach = () => this.mount === mount && !this.disposed && !this.rejected
     if (!canAttach() || !(await ready) || !canAttach()) return
     // A launch without a renderer owns a temporary registration until startup finishes.
     if (this.startPromise) await this.startPromise
@@ -224,30 +224,24 @@ export class TerminalManager {
   }
 
   /** Launch authority comes from the current action, never from a retained manager or a view. */
-  async launch(open: OpenPty, { replace = false } = {}): Promise<void> {
+  async launch(open: OpenPty): Promise<void> {
     if (this.disposed) return
     if (this.startPromise) return this.startPromise
+    this.launched = true
     const started = Promise.withResolvers<void>()
     this.startPending = started.promise
-    const promise = (async () => {
-      if (replace || this.hostRun === 'possible' || this.stopPromise) await this.stopCurrentRun()
-      if (this.disposed) return
-      try {
-        await this.openStream(open, { settleStart: started.resolve })
-      } catch (error) {
-        const rejected = this.hostRun === 'absent' && isLaunchRejected(error)
-        if (!this.disposed && (rejected || this.hostRun !== 'absent')) {
-          const message = getErrorMessage(error)
-          if (this.behavior.renderErrors && this.lastError === null) {
-            this.renderOutput(textEncoder.encode(`\r\n\x1b[31m${message}\x1b[0m\r\n`))
-          }
-          this.lastError = message
-          this.emitError(message)
-          this.view.update({ status: rejected ? 'failed' : 'unknown' })
+    const promise = this.openStream(open, { settleStart: started.resolve }).catch((error) => {
+      if (!this.disposed) {
+        const message = getErrorMessage(error)
+        if (this.behavior.renderErrors && this.lastError === null) {
+          this.renderOutput(textEncoder.encode(`\r\n\x1b[31m${message}\x1b[0m\r\n`))
         }
-        throw error
+        this.lastError = message
+        this.emitError(message)
+        this.view.update({ status: this.rejected ? 'failed' : 'unknown' })
       }
-    })()
+      throw error
+    })
     this.startPromise = promise
     try {
       await promise
@@ -264,7 +258,6 @@ export class TerminalManager {
     this.releaseStream()
     this.lastError = null
     this.emitError(null)
-    this.hostRun = 'possible'
     this.runState = 'starting'
     const generation = this.streamGeneration
     const isCurrent = () => !this.disposed && generation === this.streamGeneration
@@ -291,7 +284,7 @@ export class TerminalManager {
       if (options.settleStart) {
         const acknowledged = (stream.started ?? stream.ready)
           .catch((error) => {
-            if (isLaunchRejected(error)) this.hostRun = 'absent'
+            if (isLaunchRejected(error)) this.rejected = true
             throw error
           })
           .finally(options.settleStart)
@@ -407,26 +400,9 @@ export class TerminalManager {
     this.disposeSurface()
   }
 
-  stopPty(): Promise<boolean> {
-    // A concurrent restart may be stopping the previous process before dispatching its launch.
-    return this.startPending ? this.startPending.then(() => this.stopCurrentRun()) : this.stopCurrentRun()
-  }
-
-  private stopCurrentRun(): Promise<boolean> {
-    if (this.stopPromise) return this.stopPromise
-    if (this.hostRun === 'absent') return Promise.resolve(false)
-    this.stopPromise = this.behavior
-      .stop(this.id)
-      .then(() => {
-        this.hostRun = 'absent'
-        this.releaseStream()
-        if (!this.disposed) this.behavior.onEvent({ type: 'exit', run_id: this.id })
-        return true
-      })
-      .finally(() => {
-        this.stopPromise = null
-      })
-    return this.stopPromise
+  /** Host actions wait for a submitted start so they cannot overtake it. */
+  async awaitStart(): Promise<void> {
+    await this.startPending
   }
 
   private disposeSurface(): void {

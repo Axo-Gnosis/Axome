@@ -29,13 +29,11 @@
   import { initWindowDecorations } from './windowDecorations.svelte'
   import { openExtensionSettings } from '$lib/features/settings/dialog/actions'
   import { closeSettings, getSettingsLoadFolder, isSettingsOpen } from '$lib/features/settings/dialog/state.svelte'
-  import { isAnyModalOpen } from '$lib/utils/modalRegistry.svelte'
   import { serverOf, splitRemotePath } from '$lib/utils/paths'
   import { setupGlobalShortcuts } from '$lib/features/command-palette/shortcuts/keybindings.svelte'
   import { confirmDiscardDirtyText } from '$lib/features/workbench/actions.svelte'
   import { flushWorkbench, stopWorkbenchPersistence } from '$lib/features/workbench/persistence'
   import { getActiveFolderPath } from '$lib/features/workbench/focus.svelte'
-  import { getSelectedItem } from '$lib/features/workbench/openItems.svelte'
   import { openTextFile } from '$lib/features/workbench/surfaces/text/service.svelte'
   import { bindLspTextOpener } from '$lib/features/editor/lsp/registry'
   import { notify } from '$lib/features/notifications/state.svelte'
@@ -48,25 +46,6 @@
   import { startMemoryCaptures } from '$lib/features/memory/captures.svelte'
 
   let { children }: { children: Snippet } = $props()
-
-  // Keep xterm's textarea focus aligned with the active terminal view.
-  const activeTerminalKey = $derived.by(() => {
-    const item = getSelectedItem()
-    return item?.kind === 'terminal' ? item.key : null
-  })
-  const anyModalOpen = $derived(isAnyModalOpen())
-
-  $effect(() => {
-    const key = activeTerminalKey
-    if (anyModalOpen || !key || !document.hasFocus()) return
-    const frame = requestAnimationFrame(() => {
-      const item = getSelectedItem()
-      if (item?.kind === 'terminal' && item.key === key && document.hasFocus()) {
-        terminals.focus(item.folderPath, item.runId)
-      }
-    })
-    return () => cancelAnimationFrame(frame)
-  })
 
   // Typography settings override the bundled @theme font tokens.
   $effect(() => {

@@ -17,26 +17,22 @@
     kind: MediaKind
   } = $props()
 
-  const assets = platform.assets
-  const nativeUrl = $derived('url' in assets ? assets.url(folderPath, filePath) : null)
-  let loadedUrl = $state<string | null>(null)
+  let assetUrl = $state<string | null>(null)
   let error = $state<string | null>(null)
-  const assetUrl = $derived(nativeUrl ?? loadedUrl)
 
   $effect(() => {
     const folder = folderPath
     const file = filePath
     error = null
-    loadedUrl = null
-    if (!('load' in assets)) return
+    assetUrl = null
 
     const controller = new AbortController()
     let handle: AssetHandle | null = null
-    assets.load(folder, file, controller.signal).then(
+    platform.assets.load(folder, file, controller.signal).then(
       (loaded) => {
         if (controller.signal.aborted) return loaded.dispose()
         handle = loaded
-        loadedUrl = loaded.url
+        assetUrl = loaded.url
       },
       (cause: unknown) => {
         if (!controller.signal.aborted) error = getErrorMessage(cause)

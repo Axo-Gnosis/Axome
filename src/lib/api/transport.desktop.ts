@@ -4,6 +4,8 @@ import type { LspEvent } from '$lib/types/backend'
 import type {
   ChatSinks,
   ChatStreamRequest,
+  FileWatchRequest,
+  FileWatchSinks,
   HostTransport,
   LspStreamRequest,
   PtyReplay,
@@ -68,13 +70,42 @@ function openDesktopPtyStream(request: PtyStreamRequest, sinks: PtySinks): PtySt
   }
 }
 
+function openFileWatch(request: FileWatchRequest, sinks: FileWatchSinks): StreamHandle<void> {
+  const requestId = crypto.randomUUID()
+  const ready = Promise.withResolvers<void>()
+  const events = new Channel<{ kind: 'ready' | 'changed' }>()
+  events.onmessage = ({ kind }) => {
+    if (kind === 'ready') ready.resolve()
+    else sinks.onChanged()
+  }
+  let closed = false
+  void invoke<void>(request.method, { ...request.params, requestId, events })
+    .then(() => ready.reject(new Error('File watch closed')), ready.reject)
+    .finally(() => {
+      closed = true
+      events.onmessage = () => {}
+    })
+  return {
+    ready: ready.promise,
+    dispose() {
+      if (closed) return
+      closed = true
+      events.onmessage = () => {}
+      ready.reject(new DOMException('File watch cancelled', 'AbortError'))
+      void invoke('file_read_stream_cancel', { requestId }).catch(() => {})
+    }
+  }
+}
+
 function openStream(request: PtyStreamRequest, sinks: PtySinks): PtyStreamHandle
 function openStream(request: ChatStreamRequest, sinks: ChatSinks): StreamHandle<void>
+function openStream(request: FileWatchRequest, sinks: FileWatchSinks): StreamHandle<void>
 function openStream(request: LspStreamRequest, sinks: { onEvent: (event: LspEvent) => void }): StreamHandle<void>
 function openStream(
-  request: PtyStreamRequest | ChatStreamRequest | LspStreamRequest,
-  sinks: PtySinks | ChatSinks | { onEvent: (event: LspEvent) => void }
+  request: PtyStreamRequest | ChatStreamRequest | FileWatchRequest | LspStreamRequest,
+  sinks: PtySinks | ChatSinks | FileWatchSinks | { onEvent: (event: LspEvent) => void }
 ): StreamHandle<void> {
+  if (request.method === 'file_watch') return openFileWatch(request, sinks as FileWatchSinks)
   if (request.method === 'chat_attach') {
     const handle = openChannels<void>(request.method, request.params, { events: (sinks as ChatSinks).onEvent })
     let disposed = false

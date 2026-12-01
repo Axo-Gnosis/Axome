@@ -39,6 +39,7 @@
     onchange,
     folderPath = null,
     filePath = null,
+    diskPath = null,
     lspEnabled = true,
     gitDiffRevision = '',
     onready
@@ -52,6 +53,7 @@
     onchange?: (value: string) => void
     folderPath?: string | null
     filePath?: string | null
+    diskPath?: string | null
     lspEnabled?: boolean
     gitDiffRevision?: string
     onready?: (editor: import('monaco-editor').editor.IStandaloneCodeEditor) => void | (() => void)
@@ -89,9 +91,8 @@
           ? null
           : acquireTextModel({
               monaco: m,
-              folderPath,
               tabId,
-              filePath,
+              diskPath,
               value,
               language
             })

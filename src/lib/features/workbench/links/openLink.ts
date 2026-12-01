@@ -4,12 +4,13 @@ import { getErrorMessage } from '$lib/utils/client-error'
 import { isPathWithin, remotePath, serverOf, toProjectRelativePath } from '$lib/utils/paths'
 import { revealPath } from '$lib/features/files/explorer.svelte'
 import { openFolder, openInProject } from '$lib/features/workbench/state.svelte'
-import { openTextFile, type TextRevealTarget } from '$lib/features/workbench/surfaces/text/service.svelte'
+import { openDiskFile, openTextFile, type TextRevealTarget } from '$lib/features/workbench/surfaces/text/service.svelte'
 import { platform } from '$lib/platform'
 import { parseFilePathAndLocation, parseLinkTarget, type ParsedLinkTarget } from './parseLink'
 import { isSchemeUrl } from '$lib/utils/urls'
 import { NOTE_SCHEME, parseNoteUrl } from '$lib/features/chat/parts/parts'
 import { revealNote } from '$lib/features/notes/navigation.svelte'
+import { diskLocation } from '$lib/features/workbench/document'
 
 /**
  * `note://<id>` shows the note in the Notes sidebar; `note://<id>/<name>` opens a file stored with it.
@@ -57,6 +58,8 @@ async function getGitHubRepo(folderPath: string): Promise<{ owner: string; repo:
 export interface LinkOwner {
   folderPath: string
   sessionId?: string | null
+  /** Resolve relative references from this document, without changing pane ownership. */
+  documentPath?: string
 }
 
 export type LinkOpenResult = { handled: true; opened: boolean } | { handled: false; opened: false }
@@ -100,11 +103,22 @@ export async function openLink(rawTarget: string, owner?: LinkOwner | null): Pro
     }
 
     if (target.kind === 'uri') {
-      return { handled: true, opened: await handleUriLink(target, folderPath) }
+      return { handled: true, opened: await handleUriLink(target, folderPath, owner?.documentPath) }
     }
 
     if (target.kind === 'file') {
-      return { handled: true, opened: await openFileLocation(target.path ?? rawTarget, target.reveal, folderPath) }
+      const path = target.path ?? rawTarget
+      const documentFolder = owner?.documentPath && diskLocation(owner.documentPath).folderPath
+      let literal = path
+      if (documentFolder) {
+        // Parse the link's location before decoding its path, so %23 and %3A are literal bytes.
+        try {
+          literal = decodeURIComponent(path)
+        } catch {
+          /* Leave malformed escapes literal. */
+        }
+      }
+      return { handled: true, opened: await openFileLocation(literal, target.reveal, folderPath, documentFolder) }
     }
   } catch (error) {
     notify.error('Failed to open link', getErrorMessage(error))
@@ -134,16 +148,21 @@ export async function openOwnedPath(path: string, line: number | undefined, owne
   }
 }
 
-async function handleUriLink(target: ParsedLinkTarget, folderPath?: string | null): Promise<boolean> {
+async function handleUriLink(
+  target: ParsedLinkTarget,
+  folderPath?: string | null,
+  documentPath?: string
+): Promise<boolean> {
   const scheme = target.scheme
   const fullUrl = target.url ?? target.raw
 
   if (scheme === 'file') {
-    return handleFileScheme(fullUrl, folderPath)
+    return handleFileScheme(fullUrl, folderPath, documentPath && diskLocation(documentPath).folderPath)
   }
 
   if (scheme === 'axome') {
-    return (await openFolder(fullUrl)) !== null
+    const { filePath, reveal } = parseFilePathAndLocation(fullUrl)
+    return openFileLocation(filePath, reveal, folderPath)
   }
 
   if (scheme === 'issue' || scheme === 'pr') {
@@ -160,7 +179,11 @@ async function handleUriLink(target: ParsedLinkTarget, folderPath?: string | nul
   }
 }
 
-async function handleFileScheme(fullUrl: string, folderPath?: string | null): Promise<boolean> {
+async function handleFileScheme(
+  fullUrl: string,
+  folderPath?: string | null,
+  documentFolder?: string
+): Promise<boolean> {
   let parsedUrl: URL
   try {
     parsedUrl = new URL(fullUrl)
@@ -169,20 +192,10 @@ async function handleFileScheme(fullUrl: string, folderPath?: string | null): Pr
     return openFileLocation(rawPath, null, folderPath)
   }
 
-  let absPath = decodeURIComponent(parsedUrl.pathname)
-  let reveal: TextRevealTarget | null = null
-  if (parsedUrl.hash) {
-    const { reveal: hashReveal } = parseFilePathAndLocation(`dummy${parsedUrl.hash}`)
-    reveal = hashReveal
-  }
-
-  if (!reveal) {
-    const parsed = parseFilePathAndLocation(absPath)
-    absPath = parsed.filePath
-    reveal = parsed.reveal
-  }
-
-  return openFileLocation(absPath, reveal, folderPath)
+  const location = parsedUrl.hash
+    ? { filePath: parsedUrl.pathname, reveal: parseFilePathAndLocation(`dummy${parsedUrl.hash}`).reveal }
+    : parseFilePathAndLocation(parsedUrl.pathname)
+  return openFileLocation(decodeURIComponent(location.filePath), location.reveal, folderPath, documentFolder)
 }
 
 async function handleIssueOrPrScheme(
@@ -239,10 +252,11 @@ export async function resolveFileLocationPath(filePath: string, folderPath?: str
 export async function openFileLocation(
   filePath: string,
   reveal?: TextRevealTarget | null,
-  folderPath?: string | null
+  folderPath?: string | null,
+  resolveFrom = folderPath
 ): Promise<boolean> {
   try {
-    const targetPath = await resolveFileLocationPath(filePath, folderPath)
+    const targetPath = await resolveFileLocationPath(filePath, resolveFrom)
     const directory = await backend.folders.resolve(targetPath).catch(() => null)
     if (directory) {
       if (folderPath && isPathWithin(folderPath, directory.path)) {
@@ -256,22 +270,19 @@ export async function openFileLocation(
 
     // Canonicalize the parent, not the filename: preserve .. through symlink parents
     // and keep filenames containing URL fragments or line-like suffixes untouched.
-    const slash = targetPath.lastIndexOf('/')
-    const file = targetPath.slice(slash + 1)
-    if (!file) throw new Error(`Cannot resolve file "${filePath}"`)
-    const parent = await backend.folders.resolve(targetPath.slice(0, slash + 1))
-    const stat = await backend.files.stat(parent.path, file)
+    const entry = diskLocation(targetPath)
+    if (!entry.filePath) throw new Error(`Cannot resolve file "${filePath}"`)
+    const parent = await backend.folders.resolve(entry.folderPath)
+    const absolutePath = `${parent.path.replace(/\/$/, '')}/${entry.filePath}`
+    const stat = await backend.files.stat(parent.path, entry.filePath)
     if (!stat.regular) throw new Error(`Not a regular file: "${filePath}"`)
-    const absolutePath = `${parent.path.replace(/\/+$/, '')}/${file}`
-    const relative = folderPath ? toProjectRelativePath(folderPath, absolutePath) : null
-    const project = relative !== null && folderPath ? folderPath : parent.path
+    if (folderPath) {
+      await openDiskFile(folderPath, absolutePath, { temporary: false, reveal })
+      return true
+    }
     return (
-      (await openInProject(project, (folder) =>
-        openTextFile(folder, relative ?? file, {
-          temporary: false,
-          reveal
-        })
-      )) !== null
+      (await openInProject(parent.path, (owner) => openDiskFile(owner, absolutePath, { temporary: false, reveal }))) !==
+      null
     )
   } catch (error) {
     notify.error('Cannot open file', getErrorMessage(error))

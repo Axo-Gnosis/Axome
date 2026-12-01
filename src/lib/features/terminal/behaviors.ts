@@ -1,4 +1,4 @@
-import { backend } from '$lib/api/backend'
+import type { StatusTone } from '$lib/components/ui/status-dot'
 import type { PtyEvent, TerminalIdentity } from '$lib/types/backend'
 
 type RunAddress = { runId: string; folderPath: string }
@@ -6,6 +6,25 @@ export type TerminalSessionInit = RunAddress &
   ({ kind: 'shell'; preset: string | null } | { kind: 'task'; taskId: string })
 
 export type TerminalStatus = 'running' | 'exited' | 'failed' | 'unknown'
+
+export function describeTerminalStatus({ status, exitCode }: { status: TerminalStatus; exitCode: number | null }): {
+  tone: StatusTone
+  label: string
+} {
+  switch (status) {
+    case 'running':
+      return { tone: 'working', label: 'Running' }
+    case 'failed':
+      return { tone: 'danger', label: 'Failed to start' }
+    case 'unknown':
+      return { tone: 'waiting', label: 'Status unknown' }
+    case 'exited':
+      return {
+        tone: exitCode !== null && exitCode !== 0 ? 'danger' : 'idle',
+        label: exitCode === null ? 'Exited' : `Exited (${exitCode})`
+      }
+  }
+}
 
 export type TerminalViewPatch =
   { label: string } | { status: Exclude<TerminalStatus, 'exited'> } | { status: 'exited'; exitCode: number | null }
@@ -18,19 +37,10 @@ export type TerminalViewBindings = {
 
 export interface TerminalBehavior {
   identity: TerminalIdentity
-  stop(runId: string): Promise<void>
   onTitle: ((title: string) => void) | null
   onEvent(event: PtyEvent): void
   renderErrors: boolean
   canInteract(): boolean
-}
-
-export function stopTerminalOnHost(
-  folderPath: string,
-  runId: string,
-  kind: TerminalSessionInit['kind']
-): Promise<void> {
-  return kind === 'task' ? backend.tasks.stop(folderPath, runId) : backend.shells.stop(folderPath, runId)
 }
 
 export function behaviorFor(init: TerminalSessionInit, update: TerminalViewBindings['update']): TerminalBehavior {
@@ -41,7 +51,6 @@ export function behaviorFor(init: TerminalSessionInit, update: TerminalViewBindi
     renderErrors: task,
     canInteract: () => !task || running,
     onTitle: task ? null : (title) => update({ label: title }),
-    stop: (runId) => stopTerminalOnHost(init.folderPath, runId, init.kind),
     onEvent(event) {
       if (event.type === 'started' || (event.type === 'synced' && !event.exited)) {
         running = true

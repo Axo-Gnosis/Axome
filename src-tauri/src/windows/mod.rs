@@ -25,6 +25,8 @@ struct LiveWindowRecord {
     ready: bool,
     pending_open_targets: Vec<OpenTarget>,
     folder_claims: HashSet<PathBuf>,
+    /// Project folders with open panes or items, reported by the frontend.
+    open_folders: Vec<PathBuf>,
     // Canonical path -> logical open paths and their reference counts. A move
     // can affect an alias without moving its target (or the other way around).
     file_claims: HashMap<String, HashMap<String, usize>>,
@@ -147,6 +149,7 @@ impl WindowCoordinatorService {
                 ready: false,
                 pending_open_targets: Vec::new(),
                 folder_claims: HashSet::new(),
+                open_folders: Vec::new(),
                 file_claims: HashMap::new(),
             },
         );
@@ -411,6 +414,7 @@ mod tests {
                 ready: false,
                 pending_open_targets: Vec::new(),
                 folder_claims: HashSet::new(),
+                open_folders: Vec::new(),
                 file_claims: HashMap::new(),
             },
         );

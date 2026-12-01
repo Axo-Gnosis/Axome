@@ -192,6 +192,22 @@ impl Host {
         )
     }
 
+    /// Watch an entry without starting project services or owning its folder.
+    pub fn file_watch(
+        &self,
+        project_path: String,
+        file_path: String,
+    ) -> Result<crate::services::file_watcher::DocumentWatch, ApiError> {
+        if !Path::new(&project_path).is_absolute() || file_path.is_empty() || file_path == "." {
+            return Err(ApiError::InvalidArgument(
+                "Invalid document watch path".into(),
+            ));
+        }
+        crate::services::files::validate_path(&file_path)?;
+        let root = resolve_folder(&project_path)?;
+        crate::services::file_watcher::DocumentWatch::open(root.join(file_path))
+    }
+
     /// Watch exactly the directories the explorer currently renders. A watcher
     /// failure costs freshness, never the listing itself, so it is logged rather
     /// than surfaced.

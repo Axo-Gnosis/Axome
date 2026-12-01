@@ -10,52 +10,53 @@ CREATE TABLE folder_nix_envs (
   updated_at    TEXT NOT NULL
 );
 
--- App-shell key/value for hot-restore data: workbench tabs, recent
--- folders, and other frontend-owned state.
+-- Key/value state: the saved-project catalog, window manifest, per-window
+-- workbench layouts, and other frontend-owned preferences.
 CREATE TABLE app_state (
-  key TEXT PRIMARY KEY,
+  key        TEXT PRIMARY KEY,
   value_json TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
 
--- Transcripts of window runs whose process exited. A daemon outlives the
--- desktop, so a run can finish while nobody is attached; its output and exit
--- code wait here instead of in memory.
+-- Finished terminal runs. A daemon outlives its clients, so a run can finish
+-- while nobody is attached. Pruning clears `output` and `events_json` and sets
+-- `output_expired`; the row and its exit code stay until the run is closed.
 CREATE TABLE completed_runs (
-  run_id       TEXT PRIMARY KEY,
-  exit_code    INTEGER,
-  output_start INTEGER NOT NULL,
-  output       BLOB NOT NULL,
-  events_json  TEXT NOT NULL,
-  finished_at  TEXT NOT NULL
+  run_id         TEXT PRIMARY KEY,
+  exit_code      INTEGER,
+  output_start   INTEGER NOT NULL,
+  output         BLOB NOT NULL,
+  events_json    TEXT NOT NULL,
+  finished_at    TEXT NOT NULL,
+  identity_json  TEXT,             -- folder and kind; a row without it is never listed
+  incarnation    TEXT NOT NULL,    -- replay cursor identity
+  output_expired INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX completed_runs_finished_at ON completed_runs (finished_at);
 
-CREATE TABLE session_index_sources (
-  scope_folder TEXT NOT NULL,   -- canonical folder; '' = all folders
-  source_id    TEXT NOT NULL,   -- 'harness:<harness id>' | 'axo'
-  preset       TEXT NOT NULL,   -- '' = unnamed launch (always '' for axo)
+-- Sidebar cache of chat history, rebuilt from axo's session journals.
+CREATE TABLE session_index_folders (
+  folder_path  TEXT PRIMARY KEY NOT NULL,
   refreshed_at TEXT,
-  status       TEXT NOT NULL,   -- ready | missing | error
-  message      TEXT,
-  PRIMARY KEY (scope_folder, source_id, preset)
+  error        TEXT,
+  warning      TEXT
 );
 
 CREATE TABLE indexed_sessions (
-  scope_folder      TEXT NOT NULL,
-  source_id         TEXT NOT NULL,
-  preset            TEXT NOT NULL,
+  folder_path       TEXT NOT NULL REFERENCES session_index_folders (folder_path) ON DELETE CASCADE,
   session_id        TEXT NOT NULL,
-  folder_path       TEXT NOT NULL,
   title             TEXT,
   updated_at        TEXT,
   model             TEXT,
-  git_branch        TEXT,
   last_message      TEXT,
   last_message_role TEXT CHECK (last_message_role IN ('user', 'agent')),
   message_count     INTEGER CHECK (message_count >= 0 AND message_count <= 4294967295),
-  PRIMARY KEY (scope_folder, source_id, preset, session_id),
-  FOREIGN KEY (scope_folder, source_id, preset)
-    REFERENCES session_index_sources (scope_folder, source_id, preset) ON DELETE CASCADE
+  PRIMARY KEY (folder_path, session_id)
+);
+
+-- Keyed by journal session ID, so an index refresh never clears an archive.
+CREATE TABLE archived_sessions (
+  session_id  TEXT PRIMARY KEY NOT NULL,
+  archived_at TEXT NOT NULL
 );

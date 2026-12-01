@@ -1,4 +1,4 @@
-import { activeTerminalView, projectActiveChats } from '$lib/features/active-work/projection'
+import { projectActiveChats } from '$lib/features/active-work/projection'
 import {
   chatHostKey,
   meaningfulChatTitle,
@@ -7,22 +7,16 @@ import {
   type OpenChatItem
 } from '$lib/features/chat/identity'
 import { getSavedProjects } from '$lib/features/projects/state.svelte'
-import type { OpenItem, OpenTerminalItem, TerminalDescriptor } from '$lib/features/sessions/openItem'
-import type { TerminalViewPatch } from '$lib/features/terminal/behaviors'
-import { terminalItemKey } from '$lib/features/terminal/identity'
 import type { ActiveWorkSnapshot } from '$lib/types/backend'
-import { normalizeAbsolutePath, serverOf } from '$lib/utils/paths'
+import { serverOf } from '$lib/utils/paths'
 import { commitActivation } from './activation.svelte'
 import type { MainSurface } from './model'
 import { loadOpenItems, saveOpenItems } from './persistence'
 
-let items = $state.raw<readonly OpenItem[]>([])
+let items = $state.raw<readonly OpenChatItem[]>([])
 let selection = $state<string | null>(null)
 let selectionRevision = $state(0)
 let hydrated = false
-const dismissed = new Map<string, string>()
-const launching = new Set<string>()
-const locallyExited = new Set<string>()
 
 const freshInstall = { kind: 'fresh-install' } as const
 const pickProject = { kind: 'pick-project' } as const
@@ -37,15 +31,15 @@ export function hydrateOpenItems(): void {
   hydrated = true
 }
 
-export function getOpenItems(): readonly OpenItem[] {
+export function getOpenItems(): readonly OpenChatItem[] {
   return items
 }
 
-export function getOpenItem(key: string): OpenItem | undefined {
+export function getOpenItem(key: string): OpenChatItem | undefined {
   return items.find((item) => item.key === key)
 }
 
-export function getSelectedItem(): OpenItem | undefined {
+export function getSelectedItem(): OpenChatItem | undefined {
   return selectedItem
 }
 
@@ -70,29 +64,20 @@ function commitSelection(key: string | null, reactivate = false): void {
 }
 
 export function selectOpenItem(key: string | null): void {
-  if (key !== null && key !== 'pick-project') {
-    const item = getOpenItem(key)
-    if (!item) return
-    const scope = hostKey(item)
-    if (scope !== null) dismissed.delete(scope)
-  }
+  if (key !== null && key !== 'pick-project' && !getOpenItem(key)) return
   commitSelection(key, key !== null)
 }
 
 /** Match a session in its normalized, host-qualified folder. */
 export function getOpenChatForSession(folderPath: string, sessionId: string): OpenChatItem | undefined {
-  return items.find(
-    (item): item is OpenChatItem =>
-      item.kind === 'chat' && item.folderPath === folderPath && item.sessionId === sessionId
-  )
+  return items.find((item) => item.folderPath === folderPath && item.sessionId === sessionId)
 }
 
 function persist(): void {
   saveOpenItems(getOpenItems)
 }
 
-function hostKey(item: OpenItem): string | null {
-  if (item.kind === 'terminal') return item.key
+function hostKey(item: OpenChatItem): string | null {
   return item.sessionId === null ? null : chatHostKey(item.folderPath, item.sessionId)
 }
 
@@ -106,7 +91,7 @@ function newChat(folderPath: string, sessionId: string | null, title?: string): 
   }
 }
 
-function replaceItem(previous: OpenItem | undefined, next: OpenItem): void {
+function replaceItem(previous: OpenChatItem | undefined, next: OpenChatItem): void {
   items = previous ? items.map((item) => (item === previous ? next : item)) : [...items, next]
 }
 
@@ -120,10 +105,7 @@ export function retainChat(
     sessionId !== null
       ? getOpenChatForSession(folderPath, sessionId)
       : reuseDraft
-        ? items.find(
-            (item): item is OpenChatItem =>
-              item.kind === 'chat' && item.folderPath === folderPath && item.sessionId === null
-          )
+        ? items.find((item) => item.folderPath === folderPath && item.sessionId === null)
         : undefined
   const item = previous ?? newChat(folderPath, sessionId, meaningfulChatTitle(title))
   const nextTitle = meaningfulChatTitle(item.title) ?? meaningfulChatTitle(title) ?? item.title
@@ -138,7 +120,7 @@ export function retainChat(
 
 export function updateChatItem(itemId: ChatItemId, patch: { title?: string | null; isChild?: true }): void {
   const item = getOpenItem(itemId)
-  if (item?.kind !== 'chat') return
+  if (!item) return
   const title = meaningfulChatTitle(patch.title) ?? item.title
   const isChild = patch.isChild ?? item.isChild
   if (item.title === title && item.isChild === isChild) return
@@ -149,10 +131,7 @@ export function updateChatItem(itemId: ChatItemId, patch: { title?: string | nul
 /** Keep the draft ID and position when discovery raced the bind. */
 export function bindChatSession(itemId: ChatItemId, sessionId: string | null): ChatItemId | undefined {
   const item = getOpenItem(itemId)
-  if (item?.kind !== 'chat' || item.sessionId === sessionId) return
-  const oldKey = hostKey(item)
-  if (oldKey !== null) dismissed.set(oldKey, item.folderPath)
-  if (sessionId !== null) dismissed.delete(chatHostKey(item.folderPath, sessionId))
+  if (!item || item.sessionId === sessionId) return
   const duplicate = sessionId === null ? undefined : getOpenChatForSession(item.folderPath, sessionId)
   const title = meaningfulChatTitle(item.title) ?? meaningfulChatTitle(duplicate?.title) ?? item.title
   const next = { ...item, sessionId, title, isChild: item.isChild ?? duplicate?.isChild }
@@ -162,118 +141,33 @@ export function bindChatSession(itemId: ChatItemId, sessionId: string | null): C
   return duplicate?.key
 }
 
-export type TerminalOpenInput = Pick<TerminalDescriptor, 'runId' | 'folderPath' | 'terminalKind' | 'label'> &
-  Partial<Pick<TerminalDescriptor, 'preset' | 'taskId' | 'status' | 'exitCode'>>
-
-export function retainTerminal(folderPath: string, input: TerminalOpenInput): OpenTerminalItem {
-  hydrateOpenItems()
-  const key = terminalItemKey(folderPath, input.runId)
-  const existing = getOpenItem(key)
-  if (existing?.kind === 'terminal') return existing
-  const item: OpenTerminalItem = {
-    ...input,
-    kind: 'terminal',
-    key,
-    folderPath,
-    preset: input.preset ?? null,
-    taskId: input.taskId ?? null,
-    status: input.status ?? 'running',
-    exitCode: input.exitCode ?? null
-  }
-  replaceItem(undefined, item)
-  return item
-}
-
-export function updateTerminalItem(folderPath: string, runId: string, patch: TerminalViewPatch): void {
-  const key = terminalItemKey(folderPath, runId)
-  const item = getOpenItem(key)
-  if (item?.kind !== 'terminal') return
-  if ('label' in patch) {
-    if (item.label !== patch.label) replaceItem(item, { ...item, label: patch.label })
-    return
-  }
-  const { status } = patch
-  if (status === 'exited') locallyExited.add(key)
-  else if (status === 'running') locallyExited.delete(key)
-  const exitCode = status === 'exited' ? (patch.exitCode ?? item.exitCode) : null
-  if (item.status !== status || item.exitCode !== exitCode) {
-    replaceItem(item, { ...item, status, exitCode })
-  }
-}
-
-/** Protect an optimistic start from a listing taken before the host registered the run. */
-export function beginTerminalLaunch(folderPath: string, runId: string): () => void {
-  const key = terminalItemKey(folderPath, runId)
-  const item = getOpenItem(key)
-  launching.add(key)
-  locallyExited.delete(key)
-  if (item?.kind === 'terminal' && item.status !== 'running') {
-    replaceItem(item, { ...item, status: 'running', exitCode: null })
-  }
-  return () => launching.delete(key)
-}
-
-/** Apply one successful host listing; an unreachable authority says nothing about absence. */
+/** Host snapshots can rename retained chats, but never add one that another client started. */
 export function reconcile(server: string | null, snapshot: ActiveWorkSnapshot): void {
   hydrateOpenItems()
-  const responds = (folderPath: string) => serverOf(folderPath) === server
-  const terminals = new Map(
-    snapshot.terminals.map((row) => [terminalItemKey(row.folderPath, row.runId), activeTerminalView(row)])
-  )
   const chats = projectActiveChats(snapshot.chats)
-  for (const [key, folderPath] of dismissed) {
-    if (responds(folderPath) && !terminals.has(key) && !chats.has(key)) dismissed.delete(key)
-  }
-
-  let chatChanged = false
-  const seen = new Set<string>()
-  const next = items.map((item): OpenItem => {
-    if (!responds(item.folderPath)) return item
+  const next = items.map((item) => {
+    if (serverOf(item.folderPath) !== server) return item
     const key = hostKey(item)
     if (key === null) return item
-    seen.add(key)
-    if (item.kind === 'chat') {
-      const title = meaningfulChatTitle(chats.get(key)?.title)
-      if (!title || title === item.title) return item
-      chatChanged = true
-      return { ...item, title }
-    }
-
-    const terminal = terminals.get(key)
-    if (!terminal) {
-      locallyExited.delete(key)
-      return item.status === 'running' && !launching.has(key) ? { ...item, status: 'unknown' } : item
-    }
-    if (locallyExited.has(key) || item.status === 'failed') return item
-    const preset = terminal.preset ?? item.preset
-    const taskId = terminal.taskId ?? item.taskId
-    if (item.status === 'running' && preset === item.preset && taskId === item.taskId) return item
-    return { ...item, preset, taskId, status: 'running', exitCode: null }
+    const title = meaningfulChatTitle(chats.get(key)?.title)
+    return title && title !== item.title ? { ...item, title } : item
   })
 
-  for (const [key, terminal] of terminals) {
-    if (seen.has(key) || dismissed.has(key)) continue
-    next.push({ ...terminal, key, folderPath: normalizeAbsolutePath(terminal.folderPath) })
+  if (next.some((item, index) => item !== items[index])) {
+    items = next
+    persist()
   }
-  for (const [key, chat] of chats) {
-    if (chat.summary.tone === 'idle' || seen.has(key) || dismissed.has(key)) continue
-    next.push(newChat(normalizeAbsolutePath(chat.folderPath), chat.sessionId, meaningfulChatTitle(chat.title)))
-    chatChanged = true
-  }
-
-  if (next.length !== items.length || next.some((item, index) => item !== items[index])) items = next
-  if (chatChanged) persist()
 }
 
 /** Remove a batch together and return at most one surviving neighbor to activate. */
-export function removeOpenItems(matches: (item: OpenItem) => boolean): {
-  removed: OpenItem[]
+export function removeOpenItems(matches: (item: OpenChatItem) => boolean): {
+  removed: OpenChatItem[]
   selectedRemoved: boolean
   neighborKey: string | undefined
 } {
   const index = items.findIndex((item) => item.key === selection)
-  const removed: OpenItem[] = []
-  const remaining: OpenItem[] = []
+  const removed: OpenChatItem[] = []
+  const remaining: OpenChatItem[] = []
   let nextIndex = 0
   let selectedRemoved = false
   for (const [i, item] of items.entries()) {
@@ -284,14 +178,10 @@ export function removeOpenItems(matches: (item: OpenItem) => boolean): {
     }
     removed.push(item)
     if (i === index) selectedRemoved = true
-    const key = hostKey(item)
-    if (key !== null && (item.kind === 'chat' || item.status !== 'failed')) dismissed.set(key, item.folderPath)
-    locallyExited.delete(item.key)
-    launching.delete(item.key)
   }
   if (removed.length > 0) items = remaining
   if (selectedRemoved) commitSelection(null)
-  if (removed.some((item) => item.kind === 'chat' && item.sessionId !== null)) persist()
+  if (removed.some((item) => item.sessionId !== null)) persist()
   const neighborKey = selectedRemoved ? remaining[Math.min(nextIndex, remaining.length - 1)]?.key : undefined
   return { removed, selectedRemoved, neighborKey }
 }

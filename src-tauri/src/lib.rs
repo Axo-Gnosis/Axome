@@ -88,7 +88,6 @@ pub fn run() {
                 let db = state.host.db.write();
                 WindowCoordinatorService::load_manifest(db.conn()).map_err(std::io::Error::other)?
             };
-            state.router.retry_pending_stops();
             app.manage(state);
 
             for entry in manifest.windows {

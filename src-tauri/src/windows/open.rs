@@ -13,9 +13,10 @@ pub enum OpenTarget {
         folder_path: String,
     },
     File {
+        /// Suggested owning pane; need not contain `path`.
         folder_path: String,
-        /// Project-relative to `folder_path`.
-        file_path: String,
+        /// Absolute file path.
+        path: String,
     },
 }
 
@@ -54,40 +55,91 @@ impl WindowCoordinatorService {
             ));
         }
 
-        if let Some(label) = self.most_recent_file_window(&canonical) {
-            focus_window(app, &label);
-            let folder = self
-                .longest_claimed_folder(&canonical)
-                .map(|(_, path)| path)
-                .unwrap_or_else(|| canonical.parent().unwrap_or(Path::new("/")).to_path_buf());
-            return self.queue_open_target(&label, file_target(&folder, &canonical), app);
-        }
-
-        let claimed = self.longest_claimed_folder(&canonical);
-        let folder = claimed
-            .as_ref()
-            .map(|(_, path)| path.clone())
+        let (label, folder) = self.route_file(&canonical, window.external_file_open_mode);
+        let folder = folder
             .or_else(|| git_root(&canonical))
             .or_else(|| canonical.parent().map(Path::to_path_buf))
             .unwrap_or_else(|| PathBuf::from("/"));
-        let target = file_target(&folder, &canonical);
-        match window.external_file_open_mode {
-            ExternalFileOpenMode::PreferFolder => {
-                if let Some((label, _)) = claimed {
-                    self.queue_open_target(&label, target, app)
-                } else {
-                    self.open_window_with_target(app, target)
-                }
+        let target = OpenTarget::File {
+            folder_path: folder.to_string_lossy().into_owned(),
+            path: canonical.to_string_lossy().into_owned(),
+        };
+        match label {
+            Some(label) => {
+                focus_window(app, &label);
+                self.queue_open_target(&label, target, app)
             }
-            ExternalFileOpenMode::FocusedWindow => {
-                if let Some(label) = self.get_focused_window_label() {
-                    self.queue_open_target(&label, target, app)
-                } else {
-                    self.open_window_with_target(app, target)
-                }
-            }
-            ExternalFileOpenMode::NewWindow => self.open_window_with_target(app, target),
+            None => self.open_window_with_target(app, target),
         }
+    }
+
+    /// Window (`None` = new window) and owning folder (`None` = git root or parent) for a file.
+    /// A window that already has the file open wins in every mode.
+    fn route_file(
+        &self,
+        file: &Path,
+        mode: ExternalFileOpenMode,
+    ) -> (Option<String>, Option<PathBuf>) {
+        if let Some(label) = self.most_recent_file_window(file) {
+            let folder = self.visible_project(&label);
+            return (Some(label), folder);
+        }
+        let focused = self.get_focused_window_label();
+        let focused_project = focused
+            .as_deref()
+            .and_then(|label| self.visible_project(label));
+        match mode {
+            ExternalFileOpenMode::PreferFolder => {
+                if focused_project
+                    .as_ref()
+                    .is_some_and(|folder| file.starts_with(folder))
+                {
+                    return (focused, focused_project);
+                }
+                match self.deepest_open_folder(file) {
+                    Some((label, folder)) => (Some(label), Some(folder)),
+                    None => (None, None),
+                }
+            }
+            ExternalFileOpenMode::FocusedWindow => (focused, focused_project),
+            ExternalFileOpenMode::NewWindow => (
+                None,
+                self.deepest_open_folder(file).map(|(_, folder)| folder),
+            ),
+        }
+    }
+
+    /// The project a window shows: its folder claim (one per window outside a switch).
+    fn visible_project(&self, label: &str) -> Option<PathBuf> {
+        let records = self.records.lock();
+        records.get(label)?.folder_claims.iter().next().cloned()
+    }
+
+    /// The deepest visible or open project folder containing `file` in any window
+    /// (ties: focus order).
+    fn deepest_open_folder(&self, file: &Path) -> Option<(String, PathBuf)> {
+        let records = self.records.lock();
+        records
+            .live_windows()
+            .flat_map(|record| {
+                record
+                    .folder_claims
+                    .iter()
+                    .chain(&record.open_folders)
+                    .filter(|folder| file.starts_with(folder))
+                    .map(move |folder| (record, folder))
+            })
+            .max_by_key(|(record, folder)| (folder.components().count(), record.focus_order))
+            .map(|(record, folder)| (record.label.clone(), folder.clone()))
+    }
+
+    pub fn set_open_folders(&self, label: &str, folders: Vec<String>) -> Result<(), String> {
+        let mut records = self.records.lock();
+        let record = records
+            .get_mut(label)
+            .ok_or_else(|| format!("unknown window label: {label}"))?;
+        record.open_folders = folders.into_iter().map(PathBuf::from).collect();
+        Ok(())
     }
 
     fn route_open_folder(&self, app: &tauri::AppHandle, folder_path: String) -> Result<(), String> {
@@ -198,38 +250,6 @@ impl WindowCoordinatorService {
             .max_by_key(|record| record.focus_order)
             .map(|record| record.label.clone())
     }
-
-    fn longest_claimed_folder(&self, file: &Path) -> Option<(String, PathBuf)> {
-        self.records
-            .lock()
-            .values()
-            .flat_map(|record| {
-                record
-                    .folder_claims
-                    .iter()
-                    .filter(move |folder| file.starts_with(folder))
-                    .map(move |folder| (record.label.clone(), record.focus_order, folder.clone()))
-            })
-            .max_by(|left, right| {
-                left.2
-                    .components()
-                    .count()
-                    .cmp(&right.2.components().count())
-                    .then(left.1.cmp(&right.1))
-            })
-            .map(|(label, _, folder)| (label, folder))
-    }
-}
-
-/// `folder` is always an ancestor of `file` here (claimed folder, git root, or parent dir).
-fn file_target(folder: &Path, file: &Path) -> OpenTarget {
-    let relative = file
-        .strip_prefix(folder)
-        .expect("open-target folder is an ancestor of the file");
-    OpenTarget::File {
-        folder_path: folder.to_string_lossy().into_owned(),
-        file_path: relative.to_string_lossy().into_owned(),
-    }
 }
 
 fn git_root(file: &Path) -> Option<PathBuf> {
@@ -256,42 +276,58 @@ mod tests {
     use crate::windows::tests::add_window;
 
     #[test]
-    fn test_longest_ancestor_and_exact_file_routing() {
+    fn file_routing_order() {
+        use ExternalFileOpenMode::{FocusedWindow, NewWindow, PreferFolder};
         let service = WindowCoordinatorService::new();
-        add_window(&service, "workbench-root", 3);
-        add_window(&service, "workbench-src", 1);
-        let file = Path::new("/repo/src/lib.rs");
+        add_window(&service, "focused", 3);
+        add_window(&service, "deep", 2);
+        add_window(&service, "other", 1);
+        service.claim_folder("focused", "/repo".into()).unwrap();
+        service.claim_folder("deep", "/repo/src".into()).unwrap();
         service
-            .claim_folder("workbench-root", PathBuf::from("/repo"))
+            .set_open_folders("other", vec!["/lib".into()])
             .unwrap();
-        service
-            .claim_folder("workbench-src", PathBuf::from("/repo/src"))
-            .unwrap();
+        service.claim_file("other", "/elsewhere/notes.md").unwrap();
 
-        let (owner, folder) = service
-            .longest_claimed_folder(file)
-            .expect("folder claim matches");
-        assert_eq!(owner, "workbench-src");
-        assert_eq!(folder, Path::new("/repo/src"));
+        let route = |file: &str, mode| {
+            let (label, folder) = service.route_file(Path::new(file), mode);
+            (
+                label,
+                folder.map(|folder| folder.to_string_lossy().into_owned()),
+            )
+        };
+        let at =
+            |label: &str, folder: Option<&str>| (Some(label.to_owned()), folder.map(str::to_owned));
+        for (file, mode, expected) in [
+            // An exact claim wins everywhere, even outside every project root.
+            ("/elsewhere/notes.md", PreferFolder, at("other", None)),
+            ("/elsewhere/notes.md", NewWindow, at("other", None)),
+            // The focused visible project beats a deeper project elsewhere.
+            (
+                "/repo/src/lib.rs",
+                PreferFolder,
+                at("focused", Some("/repo")),
+            ),
+            ("/lib/mod.rs", PreferFolder, at("other", Some("/lib"))),
+            ("/tmp/x.rs", PreferFolder, (None, None)),
+            ("/tmp/x.rs", FocusedWindow, at("focused", Some("/repo"))),
+            (
+                "/repo/src/lib.rs",
+                NewWindow,
+                (None, Some("/repo/src".into())),
+            ),
+        ] {
+            assert_eq!(route(file, mode), expected, "{file} {mode:?}");
+        }
 
+        // Without the focused window's project, the deepest open project wins.
         service
-            .claim_file("workbench-root", file.to_str().unwrap())
+            .release_folder("focused", Path::new("/repo"))
             .unwrap();
         assert_eq!(
-            service.most_recent_file_window(file).as_deref(),
-            Some("workbench-root")
+            route("/repo/src/lib.rs", PreferFolder),
+            at("deep", Some("/repo/src"))
         );
-
-        match file_target(&folder, file) {
-            OpenTarget::File {
-                folder_path,
-                file_path,
-            } => {
-                assert_eq!(folder_path, "/repo/src");
-                assert_eq!(file_path, "lib.rs");
-            }
-            other => panic!("expected file target, got {other:?}"),
-        }
     }
 
     #[test]
@@ -306,7 +342,7 @@ mod tests {
         };
         let emitted = OpenTarget::File {
             folder_path: root.clone(),
-            file_path: "src/file".into(),
+            path: format!("{root}/src/file"),
         };
         assert!(!service.queue_open_record("queued", queued.clone()).unwrap());
         assert!(service.queue_open_record("ready", emitted.clone()).unwrap());
