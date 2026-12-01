@@ -54,7 +54,9 @@
 
   let { entry, now }: { entry: ChatRegistryEntry; now: number } = $props()
 
-  const { controller, view } = $derived(entry)
+  // The caller keys this surface by chat, so the entry is fixed for its lifetime. Reading the prop
+  // reactively throws when closing the chat clears it before this surface is torn down.
+  const { controller, view } = untrack(() => entry)
   const folderPath = $derived(controller.folderPath)
   const sessionId = $derived(controller.sessionId)
   const onFork = (entryId: string) => void forkAndOpenChat(controller, entryId)

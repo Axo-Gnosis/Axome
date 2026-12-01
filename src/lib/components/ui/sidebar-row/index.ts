@@ -4,6 +4,7 @@ export {
   type SidebarRowDensity,
   type SidebarRowTone,
   type SidebarRowOn,
-  sidebarRowVariants
+  sidebarRowVariants,
+  sidebarSlide
 } from './SidebarRow.svelte'
 export { default as SidebarNote } from './SidebarNote.svelte'

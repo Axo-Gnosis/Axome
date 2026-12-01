@@ -210,10 +210,10 @@ export function removeTag(folderPath: string, tag: string): Promise<void | null>
   return mutate('remove tag', () => backend.notes.renameTag(folderPath, tag, null))
 }
 
-/** The composer's `#` picker rows: matching notes, open before archived. */
+/** The composer's `#` picker rows: matching open notes. */
 export function pickNotes(folderPath: string, query: string): { id: string; label: string; detail?: string }[] {
   return searchNotes(folderPath, query)
-    .toSorted((a, b) => Number(a.archived) - Number(b.archived))
+    .filter((note) => !note.archived)
     .slice(0, 50)
     .map((note) => ({ id: note.id, label: note.title, detail: note.tags.map((tag) => '#' + tag).join(' ') }))
 }

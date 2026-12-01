@@ -69,8 +69,11 @@ export function transcriptTurns(entries: ChatEntry[], streaming: ChatBlock[] | n
     return turn
   }
   function blocks(turn: Turn, content: ChatBlock[], entryId: string | null, timestamp: string | null) {
+    // Keyed by position in the turn, not by entry: a streamed message keeps its ID when it is committed,
+    // so its blocks update in place instead of remounting (which empties them for a frame).
+    const message = turn.assistants.length - (entryId === null ? 0 : 1)
     content.forEach((block, index) => {
-      const base = { id: `${entryId ?? 'streaming'}:${index}`, entryId, timestamp }
+      const base = { id: `${turn.id}:${message}:${index}`, entryId, timestamp }
       if (block.type === 'toolCall') {
         const resultEntry = results.get(block.id)
         const result = resultEntry?.body ?? null

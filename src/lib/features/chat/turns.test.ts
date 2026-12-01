@@ -114,7 +114,7 @@ test('only the last turn runs and streaming and live output belong to it', () =>
   assert.equal(turns[0].running, false)
   assert.equal(turns[1].running, true)
   assert.deepEqual(turns[1].steps.at(-1), {
-    id: 'streaming:0',
+    id: 'user:2:1:0',
     kind: 'text',
     text: 'Continuing',
     entryId: null,
@@ -546,4 +546,14 @@ test('partial deferred call waits for args key before promoting tool name', () =
   const step2 = ready.steps[0]
   assert.equal(step2.kind, 'tool')
   if (step2.kind === 'tool') assert.equal(step2.name, 'web_search')
+})
+
+test('a streamed message keeps its step IDs when it is committed', () => {
+  const ids = (turns: ReturnType<typeof transcriptTurns>) => turns.at(-1)!.steps.map((step) => step.id)
+  const running = { ...live, running: true }
+  for (const before of [[user], [user, work], [user, message, end]]) {
+    const streamed = transcriptTurns(before, message.body.kind === 'assistant' ? message.body.blocks : [], running)
+    const committed = transcriptTurns([...before, message], null, running)
+    assert.deepEqual(ids(streamed), ids(committed))
+  }
 })

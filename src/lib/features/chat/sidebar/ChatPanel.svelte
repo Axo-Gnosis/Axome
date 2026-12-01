@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte'
   import type { ChatRegistryEntry } from '../registry'
   import AgentsPanel from './AgentsPanel.svelte'
   import FilesPanel from './FilesPanel.svelte'
@@ -21,7 +22,8 @@
     memoryBank: string | null | undefined
   } = $props()
 
-  const { controller, view: viewState } = $derived(entry)
+  // Keyed by entry in the caller; see ChatSurface for why this is not reactive.
+  const { controller, view: viewState } = untrack(() => entry)
   const chat = $derived(controller.state)
   const owner = $derived({ folderPath: controller.folderPath, sessionId: controller.sessionId })
 </script>

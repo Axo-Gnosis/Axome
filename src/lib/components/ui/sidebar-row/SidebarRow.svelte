@@ -7,6 +7,8 @@
   with its trigger, while `actions` always renders sibling controls.
 -->
 <script lang="ts" module>
+  import { cubicOut } from 'svelte/easing'
+  import { slide, type TransitionConfig } from 'svelte/transition'
   import { tv, type VariantProps } from 'tailwind-variants'
 
   export const sidebarRowVariants = tv({
@@ -53,6 +55,12 @@
     }
   })
 
+  /** The disclosure motion, shared so a row that grows with its region moves as one. */
+  export function sidebarSlide(node: Element): TransitionConfig {
+    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    return slide(node, { duration: reduced ? 0 : 160, easing: cubicOut })
+  }
+
   export type SidebarRowBehavior = NonNullable<VariantProps<typeof sidebarRowVariants>['behavior']>
   export type SidebarRowDensity = NonNullable<VariantProps<typeof sidebarRowVariants>['density']>
   export type SidebarRowTone = NonNullable<VariantProps<typeof sidebarRowVariants>['tone']>
@@ -63,13 +71,7 @@
   import { cn } from '$lib/utils/cn'
   import { treeIndent } from '$lib/components/ui/tree-indent'
   import type { Snippet } from 'svelte'
-  import { cubicOut } from 'svelte/easing'
   import type { HTMLAttributes, HTMLButtonAttributes } from 'svelte/elements'
-  import { slide } from 'svelte/transition'
-
-  function prefersReducedMotion(): boolean {
-    return typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches
-  }
 
   const uid = $props.id()
   let {
@@ -171,12 +173,7 @@
 {/if}
 
 {#if behavior === 'disclosure' && content && expanded}
-  <div
-    id={`${uid}-content`}
-    role="region"
-    aria-labelledby={triggerId}
-    transition:slide={{ duration: prefersReducedMotion() ? 0 : 160, easing: cubicOut }}
-  >
+  <div id={`${uid}-content`} role="region" aria-labelledby={triggerId} transition:sidebarSlide>
     {@render content()}
   </div>
 {/if}

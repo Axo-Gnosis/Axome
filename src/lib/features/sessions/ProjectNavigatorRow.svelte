@@ -8,7 +8,7 @@
   import { backend } from '$lib/api/backend'
   import * as ContextMenu from '$lib/components/ui/context-menu'
   import { DisclosureChevron } from '$lib/components/ui/disclosure-chevron'
-  import { SidebarNote, SidebarRow } from '$lib/components/ui/sidebar-row'
+  import { SidebarNote, SidebarRow, sidebarSlide } from '$lib/components/ui/sidebar-row'
   import { describeTerminal } from '$lib/features/active-work/projection'
   import { canObserveActiveWork, getActiveWorkSnapshot } from '$lib/features/active-work/state.svelte'
   import { getGitSummary, gitChangedCount } from '$lib/features/git/state.svelte'
@@ -69,12 +69,13 @@
     projectLiveCounts(getSessionWorkByFolder().forFolder(folder), connected && canObserveActiveWork(folder))
   )
   const details = $derived(getProjectDetails(folder))
-  const bands = $derived(expanded ? projectSessionBands(getItems(folder), details.completed) : null)
+  // Read only by the expanded region, which stays mounted while it slides shut.
+  const bands = $derived(projectSessionBands(getItems(folder), details.completed))
   const summary = $derived(getGitSummary(folder))
   const git = $derived(
     summary ? { is_repo: summary.is_repo, branch: summary.branch, changed: gitChangedCount(summary) } : details.git
   )
-  const history = $derived(expanded ? sessionHistoryAvailability(getSessionIndex(folder), connected) : null)
+  const history = $derived(sessionHistoryAvailability(getSessionIndex(folder), connected))
   let config = $state.raw<ProjectMenuConfig | null>(null)
   let reconnecting = $state(false)
 
@@ -162,7 +163,7 @@
       </SidebarRow>
     {/if}
   </div>
-  {#if bands?.live.length || bands?.finished.length}
+  {#if bands.live.length || bands.finished.length}
     <div class="border-b border-edge/60 bg-ground/55 py-0.5">
       {#each bands.live as item (item.key)}
         <SessionRow {item} offline={!connected} timeLabel={rowTime(item)} {onContextMenuOpenChange} {nowMs} />
@@ -181,13 +182,13 @@
     </div>
   {/if}
   <div class="py-0.5">
-    {#each bands?.past.slice(0, visibleLimit) ?? [] as item (item.key)}
+    {#each bands.past.slice(0, visibleLimit) as item (item.key)}
       <SessionRow {item} timeLabel={formatRowTime(item.updatedAt, nowMs)} {onContextMenuOpenChange} {nowMs} />
     {/each}
-    {#if (bands?.past.length ?? 0) > visibleLimit}
+    {#if bands.past.length > visibleLimit}
       <SidebarRow density="compact" tone="muted" on="surface" divider={false} onclick={onShowOlder}>
         <Icon icon={MoreHorizontalIcon} size={12} class="shrink-0" />
-        <span class="font-mono text-xs">Show more ({(bands?.past.length ?? 0) - visibleLimit} older)</span>
+        <span class="font-mono text-xs">Show more ({bands.past.length - visibleLimit} older)</span>
       </SidebarRow>
     {/if}
     {#if connected && history !== 'ready'}
@@ -214,13 +215,13 @@
       divider={false}
       pressed={focused || expanded}
       {expanded}
-      class={cn(expanded && 'h-auto py-1.5')}
+      class="h-auto min-h-7 py-1"
       content={projectChildren}
       data-session-project={folder}
       onclick={onToggle}
       title={folder}
     >
-      <span class="flex min-w-0 flex-1 flex-col gap-0.5">
+      <span class="flex min-w-0 flex-1 flex-col">
         <span class="flex min-w-0 items-center gap-1.5">
           {#if remote}<Icon icon={ServerIcon} size={12} class="shrink-0 text-muted" />{/if}
           <span class={cn('min-w-0 flex-1 truncate font-medium', focused ? 'text-bright' : 'text-fg')}>
@@ -228,7 +229,10 @@
           </span>
         </span>
         {#if expanded}
-          <span class="flex min-w-0 items-center gap-1.5 font-mono text-2xs whitespace-nowrap text-subtle">
+          <span
+            transition:sidebarSlide
+            class="flex min-w-0 items-center gap-1.5 pt-0.5 pb-0.5 font-mono text-2xs whitespace-nowrap text-subtle"
+          >
             <span class="min-w-0 truncate">{remote ? `${remote.server}:${remote.path}` : folder}</span>
             {#if git?.is_repo}
               <span>·</span>
