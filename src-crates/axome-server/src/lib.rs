@@ -25,3 +25,4 @@ pub(crate) mod test_support;
 mod web;
 
 pub use server::{serve, ServeOptions, ServerHandle};
+pub use web::WebHeartbeat;

@@ -98,6 +98,7 @@ async fn run() -> anyhow::Result<()> {
                 listen,
                 web_assets_dir: cli.web_assets_dir,
                 bun: cli.bun,
+                web_heartbeat: Default::default(),
             })
             .await?;
             tracing::info!("listening on {}", handle.local_addr);

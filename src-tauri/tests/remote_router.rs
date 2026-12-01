@@ -266,6 +266,7 @@ async fn desktop_remote_router_loopback_inner() -> anyhow::Result<()> {
         config_file: None,
         web_assets_dir: None,
         bun: None,
+        web_heartbeat: Default::default(),
     })
     .await?;
     let token = axome_server::auth::write_pairing_token(&pairing_config)?;
@@ -619,6 +620,7 @@ async fn desktop_remote_router_loopback_inner() -> anyhow::Result<()> {
         config_file: None,
         web_assets_dir: None,
         bun: None,
+        web_heartbeat: Default::default(),
     })
     .await?;
     let mut remotes = remote_settings.clone();

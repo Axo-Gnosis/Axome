@@ -24,6 +24,7 @@ pub fn serve_dirs(config: &Path, data: &Path) -> ServeOptions {
         config_file: None,
         web_assets_dir: None,
         bun: None,
+        web_heartbeat: Default::default(),
     }
 }
 

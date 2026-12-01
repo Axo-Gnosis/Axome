@@ -13,7 +13,7 @@ use axome_protocol::{
         WireError,
     },
 };
-use axome_server::{serve, ServerHandle};
+use axome_server::{serve, ServerHandle, WebHeartbeat};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -54,6 +54,9 @@ struct Fixture {
 
 impl Fixture {
     async fn start(home: &Path) -> Result<Self> {
+        Self::start_with(home, WebHeartbeat::default()).await
+    }
+    async fn start_with(home: &Path, heartbeat: WebHeartbeat) -> Result<Self> {
         let config = home.join("server-config");
         let data = home.join("server-data");
         let assets = home.join("assets");
@@ -76,7 +79,9 @@ impl Fixture {
             .to_string(),
         )?;
         init_repo(&repo)?;
-        let handle = serve(serve_dirs(&config, &data)).await?;
+        let mut options = serve_dirs(&config, &data);
+        options.web_heartbeat = heartbeat;
+        let handle = serve(options).await?;
         Ok(Self {
             home: home.into(),
             repo,
@@ -1028,43 +1033,74 @@ async fn file_read_and_shutdown(f: Fixture) -> Result<()> {
     Ok(())
 }
 
-async fn heartbeat_liveness(f: &Fixture) -> Result<()> {
+async fn pong(ws: &mut Socket, ping: &Value) -> Result<()> {
+    ws.send(Message::Text(json!({"pong": ping}).to_string().into()))
+        .await?;
+    Ok(())
+}
+
+/// Runs on its own server: at the real 10 s interval the contract would take most of a
+/// minute, and at this one every other scenario's sockets would have to answer pings.
+async fn heartbeat_liveness(home: &Path) -> Result<()> {
+    let f = Fixture::start_with(
+        &home.join("heartbeat"),
+        WebHeartbeat {
+            interval: Duration::from_millis(200),
+            pong_deadline: Duration::from_secs(1),
+        },
+    )
+    .await?;
     let (mut healthy, _) = f.control().await?;
     let (mut silent, id) = f.control().await?;
-    timeout(Duration::from_secs(45), async {
-        tokio::try_join!(
-            async {
-                let mut acknowledged = 0;
-                while acknowledged < 4 {
-                    let message = healthy.next().await.context("healthy control closed")??;
-                    if let Message::Text(text) = message {
+    timeout(WAIT, async {
+        let silent_dropped = async {
+            while let Some(message) = silent.next().await {
+                if matches!(message?, Message::Close(_)) {
+                    break;
+                }
+            }
+            wait_stream_refused(f.addr(), &id).await
+        };
+        tokio::pin!(silent_dropped);
+        // The healthy client keeps answering while the silent one expires, and beyond.
+        let (mut dropped, mut acknowledged) = (false, 0);
+        while !dropped || acknowledged < 4 {
+            tokio::select! {
+                result = &mut silent_dropped, if !dropped => {
+                    result?;
+                    dropped = true;
+                }
+                message = healthy.next() => {
+                    if let Message::Text(text) = message.context("healthy control closed")?? {
                         let value: Value = serde_json::from_str(&text)?;
                         if let Some(ping) = value.get("ping") {
-                            healthy
-                                .send(Message::Text(json!({"pong": ping}).to_string().into()))
-                                .await?;
+                            pong(&mut healthy, ping).await?;
                             acknowledged += 1;
                         }
                     }
                 }
-                Ok::<_, anyhow::Error>(())
-            },
-            async {
-                while let Some(message) = silent.next().await {
-                    if matches!(message?, Message::Close(_)) {
-                        break;
-                    }
-                }
-                Ok::<_, anyhow::Error>(())
-            },
-        )?;
+            }
+        }
+        healthy
+            .send(request_frame(1, Request::ProjectsList {}))
+            .await?;
+        loop {
+            let value = next_text(&mut healthy).await?;
+            if let Some(ping) = value.get("ping") {
+                pong(&mut healthy, ping).await?;
+            } else if value.get("event").is_none() {
+                assert_eq!(value["id"], 1, "response correlation failed: {value}");
+                let response: Response = serde_json::from_value(value["response"].clone())?;
+                response.map_err(|e| anyhow::anyhow!("RPC failed: {e:?}"))?;
+                break;
+            }
+        }
         Ok::<_, anyhow::Error>(())
     })
     .await
     .context("unacknowledged heartbeat did not expire within its deadline")??;
-    wait_stream_refused(f.addr(), &id).await?;
-    success(&mut healthy, 1, Request::ProjectsList {}).await?;
     healthy.close(None).await?;
+    f.handle.shutdown().await;
     Ok(())
 }
 
@@ -1486,13 +1522,13 @@ async fn run(home: &Path) -> Result<()> {
     exposed.shutdown().await;
     assert_eq!(disabled.web_addr, None);
     disabled.shutdown().await;
+    heartbeat_liveness(home)
+        .await
+        .context("scenario heartbeat_liveness")?;
     let f = Fixture::start(home).await?;
     startup_and_policy(&f)
         .await
         .context("scenario startup_and_policy")?;
-    heartbeat_liveness(&f)
-        .await
-        .context("scenario heartbeat_liveness")?;
     events_and_correlation(&f)
         .await
         .context("scenario events_and_correlation")?;

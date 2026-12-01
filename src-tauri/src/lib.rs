@@ -1,6 +1,6 @@
 mod app_state;
-mod commands;
-mod deep_links;
+pub mod commands;
+pub mod deep_links;
 mod gdk_env;
 pub mod host_events;
 pub mod router;
@@ -13,7 +13,7 @@ use std::sync::Arc;
 use tauri::Manager;
 use windows::{focus_window, WindowCoordinatorService};
 
-pub fn run() {
+pub fn run(invoke_handler: impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static) {
     axome_core::services::env::capture_launch_env();
     // Cap candle's CPU matmul thread pool to 4 unless overridden: small local
     // models (SmolLM2-135M, bge-small) lose latency to barrier overhead on
@@ -123,7 +123,7 @@ pub fn run() {
 
             Ok(())
         })
-        .invoke_handler(commands::invoke_handler())
+        .invoke_handler(invoke_handler)
         .build(tauri::generate_context!())
         .expect("error building Axome");
 

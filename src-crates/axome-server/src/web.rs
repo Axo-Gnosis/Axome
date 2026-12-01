@@ -44,7 +44,24 @@ use tower_http::{
 };
 
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
-const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
+
+/// How a web control socket checks that its client is still there.
+#[derive(Clone, Copy, Debug)]
+pub struct WebHeartbeat {
+    /// Time between pings.
+    pub interval: Duration,
+    /// How long an unanswered ping may stand before the socket is closed.
+    pub pong_deadline: Duration,
+}
+
+impl Default for WebHeartbeat {
+    fn default() -> Self {
+        Self {
+            interval: Duration::from_secs(10),
+            pong_deadline: IO_TIMEOUT,
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct WebState {
@@ -57,6 +74,7 @@ pub(crate) struct WebState {
     /// Wakes pending hellos. Admission checks and updates hold the controls lock.
     closing: Arc<watch::Sender<bool>>,
     allowed_origins: Arc<[Origin]>,
+    heartbeat: WebHeartbeat,
 }
 
 /// `(scheme, host, port)` of an `http(s)://host[:port]` origin.
@@ -160,6 +178,7 @@ impl WebState {
         connections: Arc<Semaphore>,
         requests: Arc<Semaphore>,
         allowed_origins: Vec<Origin>,
+        heartbeat: WebHeartbeat,
     ) -> Self {
         Self {
             host,
@@ -170,6 +189,7 @@ impl WebState {
             upgrades: TaskTracker::new(),
             closing: Arc::new(watch::channel(false).0),
             allowed_origins: allowed_origins.into(),
+            heartbeat,
         }
     }
 
@@ -522,11 +542,15 @@ async fn read_control(
     if *stop.borrow() {
         return close_code::NORMAL;
     }
-    let mut heartbeat = interval_at(Instant::now() + HEARTBEAT_INTERVAL, HEARTBEAT_INTERVAL);
+    let WebHeartbeat {
+        interval,
+        pong_deadline,
+    } = state.heartbeat;
+    let mut heartbeat = interval_at(Instant::now() + interval, interval);
     heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut sequence = 0_u32;
     let mut awaiting_pong = None;
-    let expiry = tokio::time::sleep(IO_TIMEOUT);
+    let expiry = tokio::time::sleep(pong_deadline);
     tokio::pin!(expiry);
     loop {
         tokio::select! {
@@ -540,7 +564,7 @@ async fn read_control(
                         break close_code::ERROR;
                     }
                     awaiting_pong = Some(sequence);
-                    expiry.as_mut().reset(Instant::now() + IO_TIMEOUT);
+                    expiry.as_mut().reset(Instant::now() + pong_deadline);
                 }
             },
             event = events.recv() => match event {

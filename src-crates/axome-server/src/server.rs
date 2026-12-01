@@ -3,7 +3,7 @@ use crate::{
     open::{serve_open, OpenOutcome},
     session::{cleanup_session, Session},
     stream::{StreamReader, StreamWriter},
-    web,
+    web::{self, WebHeartbeat},
 };
 use anyhow::Context;
 use axome_core::{services::completed_runs::CompletedRunStore, Host, HostDirs, HostOptions};
@@ -40,6 +40,8 @@ pub struct ServeOptions {
     /// Frontend used when the config sets no `web.assetsDir`.
     pub web_assets_dir: Option<PathBuf>,
     pub bun: Option<PathBuf>,
+    /// Liveness timing of web control sockets.
+    pub web_heartbeat: WebHeartbeat,
 }
 
 pub struct ServerHandle {
@@ -82,7 +84,7 @@ pub async fn serve(options: ServeOptions) -> anyhow::Result<ServerHandle> {
         let listener = tokio::net::TcpListener::bind(web_config.listen)
             .await
             .with_context(|| format!("bind web server to {}", web_config.listen))?;
-        Some((listener, assets, allowed_origins))
+        Some((listener, assets, allowed_origins, options.web_heartbeat))
     } else {
         None
     };
@@ -127,7 +129,7 @@ pub async fn serve(options: ServeOptions) -> anyhow::Result<ServerHandle> {
     let request_permits = Arc::new(Semaphore::new(MAX_ACTIVE_REQUESTS));
     let web_addr = web
         .as_ref()
-        .map(|(listener, _, _)| listener.local_addr())
+        .map(|(listener, ..)| listener.local_addr())
         .transpose()?;
     let (shutdown, shutdown_rx) = watch::channel(false);
     let task = tokio::spawn(supervise(
@@ -152,7 +154,12 @@ pub async fn serve(options: ServeOptions) -> anyhow::Result<ServerHandle> {
 
 async fn supervise(
     endpoint: quinn::Endpoint,
-    web_listener: Option<(tokio::net::TcpListener, PathBuf, Vec<web::Origin>)>,
+    web_listener: Option<(
+        tokio::net::TcpListener,
+        PathBuf,
+        Vec<web::Origin>,
+        WebHeartbeat,
+    )>,
     host: Arc<Host>,
     context: Arc<dispatch::ServerContext>,
     permits: Arc<Semaphore>,
@@ -169,7 +176,7 @@ async fn supervise(
         stop.clone(),
         shutdown.clone(),
     ));
-    if let Some((listener, assets, allowed_origins)) = web_listener {
+    if let Some((listener, assets, allowed_origins, heartbeat)) = web_listener {
         let mut web = tokio::spawn(web::run(
             listener,
             assets,
@@ -179,6 +186,7 @@ async fn supervise(
                 permits,
                 request_permits,
                 allowed_origins,
+                heartbeat,
             ),
             stop.clone(),
             shutdown,
