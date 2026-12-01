@@ -91,6 +91,18 @@ export function basename(path: string): string {
   return index === -1 ? normalized : normalized.slice(index + 1)
 }
 
+/** Lower-case extension of the file name, '' without one. */
+export function fileExtension(path: string): string {
+  const name = basename(path)
+  if (!name.includes('.')) return ''
+  return (name.split('.').pop() ?? '').toLowerCase()
+}
+
+export function isMarkdownFile(path: string): boolean {
+  const ext = fileExtension(path)
+  return ext === 'md' || ext === 'mdx'
+}
+
 export function dirname(path: string): string {
   const normalized = normalizeRelativePath(path)
   const index = normalized.lastIndexOf('/')

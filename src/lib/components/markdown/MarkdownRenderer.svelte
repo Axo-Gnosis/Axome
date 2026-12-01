@@ -2,9 +2,8 @@
   import './markdown.css'
   import { getAllContexts, mount, onDestroy, tick, unmount } from 'svelte'
   import { renderMarkdown } from './renderMarkdown'
-  import { resolveMarkdownLocalPath, URL_SCHEME_RE } from '$lib/utils/mediaAssets'
-  import { platform, type AssetHandle } from '$lib/platform'
-  import { openLink } from '$lib/features/workbench/links/openLink'
+  import { createMarkdownImageLoader, type MarkdownImageLoader } from './imageLoader'
+  import { openMarkdownTarget } from './openHref'
   import { getErrorMessage } from '$lib/utils/client-error'
   import { cn } from '$lib/utils/cn'
 
@@ -46,49 +45,15 @@
     node.replaceWith(fallback)
   }
 
-  // Document-scoped stream-backed images keyed by resolved project path; entries outlive source edits.
-  interface ImageEntry {
-    controller: AbortController
-    url: Promise<string | null>
-    handle: AssetHandle | null
-  }
-  const images = new Map<string, ImageEntry>()
+  // Document-scoped stream-backed images; replaced when the document's location changes.
+  let images: MarkdownImageLoader | null = null
   let generation = 0
   let context: string | undefined
 
-  function disposeImage(entry: ImageEntry) {
-    entry.controller.abort()
-    entry.handle?.dispose()
-    entry.handle = null
-  }
-
   function invalidateImages() {
     generation++
-    for (const entry of images.values()) disposeImage(entry)
-    images.clear()
-  }
-
-  function loadImage(path: string, load: (signal: AbortSignal) => Promise<AssetHandle>): ImageEntry {
-    const controller = new AbortController()
-    const entry: ImageEntry = { controller, url: Promise.resolve(null), handle: null }
-    entry.url = load(controller.signal).then(
-      (handle) => {
-        // Pruned or invalidated while pending: the late result is never published.
-        if (controller.signal.aborted) {
-          handle.dispose()
-          return null
-        }
-        entry.handle = handle
-        return handle.url
-      },
-      (cause) => {
-        // Failures fall back for this render only; a later render retries.
-        if (images.get(path) === entry) images.delete(path)
-        throw cause
-      }
-    )
-    images.set(path, entry)
-    return entry
+    images?.dispose()
+    images = null
   }
 
   $effect(() => {
@@ -102,14 +67,13 @@
 
     const current = ++generation
     const used = new Set<string>()
-    const folder = folderPath
-    const assets = platform.assets
-    const loadLocalImage = folder
+    const loader = folderPath ? (images ??= createMarkdownImageLoader(folderPath)) : null
+    const loadLocalImage = loader
       ? (path: string) => {
           // A superseded render cannot start new loads.
           if (current !== generation) return Promise.resolve(null)
           used.add(path)
-          return (images.get(path) ?? loadImage(path, (signal) => assets.load(folder, path, signal))).url
+          return loader.load(path)
         }
       : undefined
     // Keep displayed URLs alive until the next document replaces their nodes.
@@ -121,11 +85,7 @@
         error = null
         await tick()
         if (current !== generation) return
-        for (const [path, entry] of images) {
-          if (used.has(path)) continue
-          disposeImage(entry)
-          images.delete(path)
-        }
+        loader?.prune(used)
         if (result.codeBlocks.length > 0) {
           const { default: CodeBlock } = await import('./CodeBlock.svelte')
           if (current !== generation) return
@@ -203,19 +163,7 @@
       return
     }
 
-    let target = href
-    if (documentPath && !URL_SCHEME_RE.test(href) && !href.startsWith('//')) {
-      // Like project documents, a query is not part of the linked file's name.
-      target = href.replace(/\?[^#]*/, '')
-    } else if (filePath && !URL_SCHEME_RE.test(href) && !href.startsWith('//')) {
-      const hashIndex = href.indexOf('#')
-      const pathPart = hashIndex !== -1 ? href.slice(0, hashIndex) : href
-      const hashPart = hashIndex !== -1 ? href.slice(hashIndex) : ''
-      const resolved = resolveMarkdownLocalPath(filePath, pathPart)
-      if (resolved) target = `${resolved}${hashPart}`
-    }
-    const owner = linkOwner ?? folderPath
-    void openLink(target, owner ? { folderPath: owner, sessionId, documentPath: documentPath ?? undefined } : undefined)
+    openMarkdownTarget(href, { folderPath, filePath, linkOwner, documentPath, sessionId })
   }
 </script>
 

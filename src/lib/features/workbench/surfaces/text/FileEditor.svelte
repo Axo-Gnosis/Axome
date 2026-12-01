@@ -1,20 +1,21 @@
 <script lang="ts">
   import { untrack } from 'svelte'
-  import type { editor } from 'monaco-editor'
   import { platform } from '$lib/platform'
   import { backend } from '$lib/api/backend'
   import { Button } from '$lib/components/ui/button'
+  import * as Tabs from '$lib/components/ui/tabs'
   import { Separator } from '$lib/components/ui/separator'
   import * as Dialog from '$lib/components/ui/dialog'
-  import * as Tabs from '$lib/components/ui/tabs'
-  import * as Resizable from '$lib/components/ui/resizable'
   import * as Tooltip from '$lib/components/ui/tooltip'
   import PanelHeader from '$lib/components/layout/PanelHeader.svelte'
   import MonacoEditor from '$lib/features/editor/renderers/monaco/text/MonacoEditor.svelte'
+  import MarkdownEditor from '$lib/features/editor/renderers/codemirror/markdown/MarkdownEditor.svelte'
+  import type { MarkdownWidth } from '$lib/features/editor/renderers/codemirror/markdown/view'
+  import { parseConflictBlocks } from '$lib/features/editor/conflicts/conflictParser'
   import { retainedTextModelBase } from '$lib/features/editor/renderers/monaco/text/modelCache'
-  import { filePathToLanguage, isBinaryFile, isMarkdownFile, mediaKind } from '$lib/features/editor/languageMap'
+  import { filePathToLanguage, isBinaryFile, mediaKind } from '$lib/features/editor/languageMap'
   import { lspSelectorsMatch } from '$lib/features/editor/lsp/registry'
-  import { dirname, hostRoot, splitRemotePath } from '$lib/utils/paths'
+  import { dirname, hostRoot, isMarkdownFile, splitRemotePath } from '$lib/utils/paths'
   import { watchFileDir } from '$lib/features/files/explorer.svelte'
   import {
     diskLocation,
@@ -25,7 +26,6 @@
   } from '$lib/features/workbench/document'
   import type { TextTab } from '$lib/features/workbench/model'
   import { canObserveActiveWork } from '$lib/features/active-work/state.svelte'
-  import MarkdownRenderer from '$lib/components/markdown/MarkdownRenderer.svelte'
   import MediaViewer from '$lib/features/workbench/surfaces/text/MediaViewer.svelte'
   import {
     approveLargeTextFile,
@@ -35,12 +35,17 @@
     markTextSurfaceSaved,
     setTextSurfaceDirty
   } from '$lib/features/workbench/surfaces/text/buffers.svelte'
+  import {
+    getMarkdownMode,
+    getMarkdownWidth,
+    setMarkdownMode,
+    setMarkdownWidth,
+    type MarkdownSurfaceMode
+  } from '$lib/features/workbench/surfaces/text/markdownPrefs.svelte'
   import { getRightTab, promoteRightTab, writeTextRightTab } from '$lib/features/workbench/rightPane.svelte'
   import { closeRightTabWithChecks } from '$lib/features/workbench/actions.svelte'
   import { getErrorMessage } from '$lib/utils/client-error'
   import { getGitSummary } from '$lib/features/git/state.svelte'
-
-  type Mode = 'edit' | 'preview' | 'split'
 
   let { tab }: { tab: TextTab } = $props()
   const tabId = $derived(tab.id)
@@ -96,69 +101,14 @@
           .map((change) => `${change.status}:${change.staged}:${change.additions ?? ''}:${change.deletions ?? ''}`)
           .join('|')
   )
-  let mode = $state<Mode>('split')
-  let syncScroll = $state(false)
-  let splitEditor = $state<editor.IStandaloneCodeEditor | null>(null)
-  let splitPreview = $state<HTMLDivElement | null>(null)
+  const isMdx = $derived(name.toLowerCase().endsWith('.mdx'))
+  const mode = $derived(getMarkdownMode(isMdx))
+  // Conflict markers break Markdown parsing (`=======` reads as a heading underline), so a file
+  // with conflicts shows in Source until resolved. The regex skips the parse for ordinary edits.
+  const writingBlocked = $derived(
+    mode === 'writing' && /^<{7}/m.test(editContent) && parseConflictBlocks(editContent.split('\n')).length > 0
+  )
 
-  function onSplitEditorReady(instance: editor.IStandaloneCodeEditor) {
-    splitEditor = instance
-    return () => {
-      splitEditor = null
-    }
-  }
-
-  $effect(() => {
-    if (!syncScroll || mode !== 'split' || !splitEditor || !splitPreview) return
-    const editor = splitEditor
-    const preview = splitPreview
-    let updatingEditor = false
-    let expectedPreviewTop = -1
-
-    function syncFromEditor() {
-      if (updatingEditor) return
-      const range = editor.getScrollHeight() - editor.getLayoutInfo().height
-      if (range <= 0) return
-      const progress = Math.max(0, Math.min(1, editor.getScrollTop() / range))
-      preview.scrollTop = progress * Math.max(0, preview.scrollHeight - preview.clientHeight)
-      // DOM scroll events arrive later; ignore the echo, including pixel rounding.
-      expectedPreviewTop = preview.scrollTop
-    }
-
-    function syncFromPreview() {
-      if (Math.abs(preview.scrollTop - expectedPreviewTop) < 1) return
-      const range = preview.scrollHeight - preview.clientHeight
-      if (range <= 0) return
-      const progress = Math.max(0, Math.min(1, preview.scrollTop / range))
-      updatingEditor = true
-      try {
-        editor.setScrollTop(progress * Math.max(0, editor.getScrollHeight() - editor.getLayoutInfo().height))
-      } finally {
-        updatingEditor = false
-      }
-    }
-
-    const scrollListener = editor.onDidScrollChange((event) => {
-      if (event.scrollTopChanged || event.scrollHeightChanged) syncFromEditor()
-    })
-    preview.addEventListener('scroll', syncFromPreview, { passive: true })
-    // Re-align after pane resizing, async markdown rendering, or image loading.
-    const resizeObserver = new ResizeObserver(syncFromEditor)
-    resizeObserver.observe(preview)
-    const markdownBody = preview.querySelector('.markdown-body')
-    if (markdownBody) resizeObserver.observe(markdownBody)
-    syncFromEditor()
-    return () => {
-      scrollListener.dispose()
-      preview.removeEventListener('scroll', syncFromPreview)
-      resizeObserver.disconnect()
-    }
-  })
-
-  // Debounce preview updates in split mode so the markdown parser doesn't
-  // re-run on every keystroke.
-  let debouncedEdit = $state('')
-  let debounceTimer: ReturnType<typeof setTimeout> | null = null
   // Inactive dirty tabs remount from the retained Monaco model; don't
   // clear their dirty flag before the model has had a chance to reattach.
   let retainedDirtyPending = $state(false)
@@ -169,18 +119,6 @@
       retainedDirtyPending = isTextSurfaceDirty(id)
     })
   })
-  $effect(() => {
-    if (debounceTimer) clearTimeout(debounceTimer)
-    const snapshot = editContent
-    debounceTimer = setTimeout(() => {
-      debouncedEdit = snapshot
-    }, 150)
-    return () => {
-      if (debounceTimer) clearTimeout(debounceTimer)
-    }
-  })
-
-  let previewSource = $derived(mode === 'preview' ? baseContent : debouncedEdit)
 
   // Bumped by every read of this surface. A read whose token went stale lost
   // its race — a newer load started, or the tab was rebound to another path —
@@ -251,7 +189,6 @@
       if (diskPath) approveLargeTextFile(tabId, diskPath)
       streamed = true
       streamedStatVersion = stat.version
-      mode = 'edit'
       return file
     } finally {
       stop?.()
@@ -269,7 +206,6 @@
     largeFileSize = null
     content = value
     editContent = value
-    debouncedEdit = value
   }
 
   async function load(approved = false) {
@@ -586,14 +522,13 @@
   $effect(() => {
     untrack(() => {
       streamed = diskPath !== null && isLargeTextFileApproved(tabId, diskPath)
-      mode = isMarkdown ? 'split' : 'edit'
       void load()
     })
     return cancelRead
   })
 </script>
 
-{#snippet editor(wordWrap: boolean, onready?: (instance: editor.IStandaloneCodeEditor) => void | (() => void))}
+{#snippet editor()}
   {#key language}
     <MonacoEditor
       {tabId}
@@ -601,14 +536,13 @@
       value={editContent}
       {language}
       readonly={isReadonly}
-      {wordWrap}
+      wordWrap={isMarkdown}
       onchange={handleEditorChange}
       {diskPath}
       filePath={projectFile}
       {folderPath}
       lspEnabled={!isReadonly && projectFile !== null}
       {gitDiffRevision}
-      {onready}
     />
   {/key}
 {/snippet}
@@ -631,34 +565,32 @@
       </span>
     {/snippet}
     {#snippet right()}
-      {#if isMarkdown && !isReadonly}
+      {#if isMarkdown}
+        <!-- Writing-only controls come first so the mode tabs stay put when they hide. -->
+        {#if writingBlocked}
+          <span class="text-subtle">Resolve conflicts to return to Writing</span>
+        {:else if mode === 'writing'}
+          <Tabs.Root value={getMarkdownWidth()} onValueChange={(v) => setMarkdownWidth(v as MarkdownWidth)}>
+            <Tabs.List>
+              <Tabs.Trigger value="narrow">Narrow</Tabs.Trigger>
+              <Tabs.Trigger value="wide">Wide</Tabs.Trigger>
+              <Tabs.Trigger value="full">Full</Tabs.Trigger>
+            </Tabs.List>
+          </Tabs.Root>
+        {/if}
         <Tabs.Root
-          value={mode}
-          onValueChange={(v) => {
-            mode = v as Mode
-            if (v === 'split') {
-              debouncedEdit = editContent
-            }
-          }}
+          value={writingBlocked ? 'source' : mode}
+          onValueChange={(v) => setMarkdownMode(isMdx, v as MarkdownSurfaceMode)}
         >
           <Tabs.List>
-            <Tabs.Trigger value="edit">Edit</Tabs.Trigger>
-            <Tabs.Trigger value="split">Split</Tabs.Trigger>
-            <Tabs.Trigger value="preview">Preview</Tabs.Trigger>
+            <Tabs.Trigger value="writing" disabled={writingBlocked}>Writing</Tabs.Trigger>
+            <Tabs.Trigger value="source">Source</Tabs.Trigger>
           </Tabs.List>
         </Tabs.Root>
-        <Button
-          variant={syncScroll ? 'accent' : 'ghost'}
-          size="xs"
-          aria-pressed={syncScroll}
-          disabled={mode !== 'split'}
-          title="Sync relative scroll positions in Split view"
-          onclick={() => (syncScroll = !syncScroll)}>Sync</Button
-        >
       {/if}
 
       {#if dirty && (!isUntitled || platform.native)}
-        {#if isMarkdown && !isReadonly}
+        {#if isMarkdown}
           <Separator orientation="vertical" class="mx-0.5 h-4" />
         {/if}
         <Tooltip.Root>
@@ -722,37 +654,21 @@
       <div class="flex h-full items-center justify-center text-base text-subtle">
         Binary file &mdash; cannot display
       </div>
-    {:else if isMarkdown && mode === 'preview'}
-      <div class="h-full overflow-y-auto">
-        <MarkdownRenderer
-          source={previewSource}
-          folderPath={markdownFolder}
-          filePath={markdownFile}
-          linkOwner={folderPath}
-          documentPath={diskPath}
-        />
-      </div>
-    {:else if isMarkdown && mode === 'split'}
-      <Resizable.PaneGroup direction="horizontal">
-        <Resizable.Pane defaultSize={50} minSize={20}>
-          {@render editor(true, onSplitEditorReady)}
-        </Resizable.Pane>
-        <Resizable.Handle />
-        <Resizable.Pane defaultSize={50} minSize={20}>
-          <div bind:this={splitPreview} class="h-full overflow-y-auto border-l border-edge">
-            <MarkdownRenderer
-              source={previewSource}
-              folderPath={markdownFolder}
-              filePath={markdownFile}
-              linkOwner={folderPath}
-              documentPath={diskPath}
-            />
-          </div>
-        </Resizable.Pane>
-      </Resizable.PaneGroup>
+    {:else if isMarkdown && mode === 'writing' && !writingBlocked}
+      <MarkdownEditor
+        {tabId}
+        value={editContent}
+        readonly={isReadonly}
+        width={getMarkdownWidth()}
+        {folderPath}
+        {projectFile}
+        {diskPath}
+        {markdownFolder}
+        {markdownFile}
+        onchange={handleEditorChange}
+      />
     {:else}
-      <!-- Full-bleed editor for code files or markdown in edit-only mode -->
-      {@render editor(isMarkdown)}
+      {@render editor()}
     {/if}
   </div>
 </div>

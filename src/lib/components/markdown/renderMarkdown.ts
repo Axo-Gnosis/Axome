@@ -9,7 +9,7 @@ import rehypeSlug from 'rehype-slug'
 import rehypeSanitize, { defaultSchema, type Options } from 'rehype-sanitize'
 import rehypeStringify from 'rehype-stringify'
 import { SKIP, visit } from 'unist-util-visit'
-import { markdownImageSrc } from '$lib/utils/mediaAssets'
+import { isLoadableImageSrc, markdownImageSrc } from '$lib/utils/mediaAssets'
 import { normalizeNestedMarkdownFences } from './markdownBlocks'
 
 export interface MarkdownCodeBlock {
@@ -105,7 +105,7 @@ export async function renderMarkdown(
       visit(tree, 'element', (node, index, parent) => {
         if (node.tagName === 'img' && typeof node.properties.src === 'string') {
           const src = node.properties.src.trim()
-          if (/^data:/i.test(src.replace(/[\t\n\r]/g, '')) && !/^data:image\/[a-z0-9.+-]+(?:;[^,]*)?,/i.test(src)) {
+          if (!isLoadableImageSrc(src)) {
             delete node.properties.src
           } else {
             // Trusted URLs are applied after publication; image I/O must not block the document.

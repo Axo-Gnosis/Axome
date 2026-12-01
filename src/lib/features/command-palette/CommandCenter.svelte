@@ -25,7 +25,7 @@
   } from '$lib/features/command-palette/state.svelte'
   import { ensureProjectFiles } from '$lib/features/files/projectFiles.svelte'
   import { getVisibleProjectFolder } from '$lib/features/workbench/openItems.svelte'
-  import { isTextEditorFocused } from '$lib/features/editor/renderers/monaco/text/actions.svelte'
+  import { isTextEditorFocused } from '$lib/features/editor/actions.svelte'
   import { getEffectiveBindings } from '$lib/features/command-palette/shortcuts/overrides.svelte'
   import ShortcutPreview from '$lib/features/command-palette/shortcuts/ShortcutPreview.svelte'
 

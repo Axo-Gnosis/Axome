@@ -605,6 +605,10 @@ Every model choice uses `ModelPicker` (`features/chat/elements/model-picker`), n
 
 `surfaces/diff/DiffStack.svelte` renders every multi-file diff. File header: 28px on `raised` (`overlay` on hover), status letter, file icon, mono path, `+`/`-` counts, actions right. "N unmodified lines" rows: 24px on `surface`. Code sits on `ground` in the editor theme; changed lines take `success` / `danger` washes at 8% (line), 12% (gutter) and 22% (inline emphasis). Gutter actions are solid `1lh` square buttons with `ground` icons, stacked just past the line number: `success` (stage) over `danger` (revert), or `accent` (unstage). Header actions are `IconButton`s (`sm`, 12px icon, `accent/15` hover so they read on `raised`). No padding between a header, its code and the next file. A failed first load replaces "Loading diff…" with the error in `text-danger` and a **Retry** `Button`; a failed refresh toasts and keeps the rows.
 
+### 11.20 Markdown editor
+
+Markdown files open in **Writing**, a CodeMirror view (`renderers/codemirror/markdown/`) over the file's Monaco model; **Source** is Monaco itself. Writing's colours live in its CodeMirror themes as `var(--color-*)`, never hex. The canvas is `ground`; prose is `font-sans` at `text-base` with a 1.6 line height, and Markdown syntax is hidden away from the selection. `.mdx` opens in Source by default; the view and width are remembered per machine. The tab header carries Writing's widths as a `Tabs` group (Narrow `88ch`, Wide `120ch` default, Full), then a Writing | Source `Tabs` group, last before Save so it never moves when the widths hide. Code fences and frontmatter sit on `surface`. Alerts use the preview's semantic colours (note `accent`, tip `success`, important `pink`, warning `warning`, caution `danger`) as a 0.25em left border and title colour. Find and Go to Line are `raised` floating panels with `shadow-popover`, anchored top right, square on top and 8px on the bottom corners; their controls are `Input` and `IconButton`.
+
 ---
 
 ## 12 · Do / Don't

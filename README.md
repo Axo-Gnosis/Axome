@@ -197,10 +197,10 @@ Browse files, edit code, and review changes before committing:
 
 - **Side-by-side or unified Git diffs** that stay smooth on large changes, with block and line staging from the gutter, find across the whole diff (Ctrl+F), commit and working-tree comparisons, and file or clipboard compare. Conflicted files are not listed in the Changes and Staged diffs; open them from **Merge Changes**.
 - **Full Source Control workflow** with staged and working changes, commit variants (**Commit & Push**, **Commit & Sync**, **Amend**, **Commit All**, **Sign Off**, **Skip Hooks**, **Undo Last Commit**), and branch sync.
-- **Merge, rebase, cherry-pick, and conflict resolution** with paused-operation controls (**Continue**, **Skip**, **Abort**), whole-file or per-block resolution in Monaco (**Accept Current**, **Accept Incoming**, **Accept Both**), and conflict navigation.
+- **Merge, rebase, cherry-pick, and conflict resolution** with paused-operation controls (**Continue**, **Skip**, **Abort**), whole-file or per-block resolution in the editor (**Accept Current**, **Accept Incoming**, **Accept Both**), and conflict navigation.
 - **Interactive Git graph and ref management** across **Branches**, **Tags**, **Stashes**, and **Worktrees** tabs—check out, cherry-pick, revert, reset, manage remotes, or **Stash & Checkout** when switching with uncommitted edits.
 - **Monaco code editing** with built-in language server (LSP) support (Rust, TypeScript/JavaScript, Svelte, Python, Nix, Fish, HTML, CSS, Tailwind, Biome) and Shiki highlighting.
-- **Markdown editing** with a live preview styled to match GitHub as closely as possible.
+- **Markdown editing** in a Writing view that formats the document as you type and hides Markdown syntax away from the cursor and selection, with clickable task lists and link autocomplete. **Source** switches to the full Monaco editor on the same unsaved text, with one undo history across both.
 - **File tree** with filtering, drag-and-drop, status-aware Git actions, and safe deletion/discard to the system trash. Each project remembers its own filter when you switch projects or sidebar panels. **Reveal in Explorer** clears the filter to show the requested path.
 - **Runnable project tasks** defined in `.axome/tasks.jsonc`. A rerun starts a fresh process and terminal, without copying scrollback. With `"singleton": true`, Axome stops the previous active task before launching its replacement. The old `clearOnRerun` setting has been removed.
 
@@ -219,7 +219,7 @@ Browse files, edit code, and review changes before committing:
 
 Use `Ctrl+Shift+P` for workbench commands, `Ctrl+P` to find files, or `Ctrl+O` to open a folder or remote host. The command palette also has modes for editor commands (`>`), runnable tasks (`!`), and files (`/`), and exposes the full set of `Git` actions.
 
-`Ctrl+B` runs `toggle-sidebar` to pin or unpin the left sidebar; `toggle-right-panel` is a separate command with no default shortcut. On desktop, `Ctrl+W` runs **Close Tab**, which closes only the active split tab, never the main chat. Closing a terminal tab stops and releases its run on the host. On web, use **Close Tab** from the command palette; the browser keeps `Ctrl+W`. Shortcuts are customizable. The project picker keeps your focused project, but editor commands such as **New File** don't change its hidden pane. Desktop windows use system decorations by default; turning them off in **Settings → Window** leaves the window without a title bar.
+`Ctrl+Alt+B` runs `toggle-sidebar` to pin or unpin the left sidebar; `toggle-right-panel` is a separate command with no default shortcut. On desktop, `Ctrl+W` runs **Close Tab**, which closes only the active split tab, never the main chat. Closing a terminal tab stops and releases its run on the host. On web, use **Close Tab** from the command palette; the browser keeps `Ctrl+W`. Shortcuts are customizable. The project picker keeps your focused project, but editor commands such as **New File** don't change its hidden pane. Desktop windows use system decorations by default; turning them off in **Settings → Window** leaves the window without a title bar.
 
 A file link opens in the split of the project it came from, even when the file lives outside that project. The editor reads and saves on the file's actual host. Outside files don't participate in that project's Git, language server, file comparison, or task `${file}` substitution.
 
@@ -352,7 +352,7 @@ nix build
 nix run .
 ```
 
-Axome uses [Tauri v2](https://tauri.app/) and Rust for the desktop runtime, with the system Git CLI and SQLite. The interface is built with Svelte 5, SvelteKit, and Tailwind CSS v4; editing uses Monaco and Shiki, and terminals use xterm.js. Nix defines the development environment and packaging.
+Axome uses [Tauri v2](https://tauri.app/) and Rust for the desktop runtime, with the system Git CLI and SQLite. The interface is built with Svelte 5, SvelteKit, and Tailwind CSS v4; editing uses Monaco, CodeMirror and Shiki, and terminals use xterm.js. Nix defines the development environment and packaging.
 
 Typography is bundled: [Paper Mono](https://paper.design/mono) (OFL) is the default for the interface, editor, and terminal. The interface face enables all of its stylistic sets, including duospace and narrow spaces; code surfaces keep a fixed grid with only ligatures, small arrows, single-story a, and slashed zero. [Symbols Nerd Font Mono](https://www.nerdfonts.com/) supplies icon glyphs as a fallback. Override either family under **Settings → Appearance → Typography**.
 

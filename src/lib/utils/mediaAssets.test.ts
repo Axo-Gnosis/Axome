@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { markdownImageSrc, resolveMarkdownImagePath } from './mediaAssets'
+import { isLoadableImageSrc, markdownImageSrc, resolveMarkdownImagePath } from './mediaAssets'
 
 const local = '/repo/rust/Axome'
 const remote = 'axome://server/repo'
@@ -78,5 +78,14 @@ test('markdownImageSrc classifies external and local links before platform resol
   }
   for (const href of ['file:///tmp/a.png', './local.png', '/abs/a.png']) {
     assert.deepEqual(await markdownImageSrc(href), { url: null, local: true })
+  }
+})
+
+test('isLoadableImageSrc allows paths, http(s), file and image data URLs only', () => {
+  for (const src of ['img/a.png', 'https://x/y.png', 'FILE:///a.png', 'data:image/png;base64,AA==']) {
+    assert.equal(isLoadableImageSrc(src), true, src)
+  }
+  for (const src of ['data:text/html,<b>', 'javascript:alert(1)', 'tauri://localhost/x']) {
+    assert.equal(isLoadableImageSrc(src), false, src)
   }
 })

@@ -5,7 +5,7 @@
 // built-in Monarch tokenizers.
 
 import { getLanguageForFilePath } from '$lib/features/integrations/catalog.svelte'
-import { basename } from '$lib/utils/paths'
+import { basename, fileExtension } from '$lib/utils/paths'
 
 // Map of file extension (without dot) to Monaco language ID.
 const EXT_TO_LANG: Record<string, string> = {
@@ -215,12 +215,6 @@ const OTHER_BINARY_EXTENSIONS = new Set([
 
 const BINARY_EXTENSIONS = new Set<string>([...Object.keys(MEDIA_MIME_TYPES), ...OTHER_BINARY_EXTENSIONS])
 
-function getExtension(filePath: string): string {
-  const name = basename(filePath)
-  if (!name.includes('.')) return ''
-  return (name.split('.').pop() ?? '').toLowerCase()
-}
-
 /** Resolve a file path to a Monaco language ID. */
 export function filePathToLanguage(folderPath: string | null, filePath: string): string {
   const fileName = basename(filePath)
@@ -231,20 +225,15 @@ export function filePathToLanguage(folderPath: string | null, filePath: string):
   if (FILENAME_TO_LANG[fileName]) return FILENAME_TO_LANG[fileName]
   if (FILENAME_TO_LANG[baseName]) return FILENAME_TO_LANG[baseName]
 
-  return EXT_TO_LANG[getExtension(filePath)] ?? 'plaintext'
+  return EXT_TO_LANG[fileExtension(filePath)] ?? 'plaintext'
 }
 
 export function isBinaryFile(filePath: string): boolean {
-  return BINARY_EXTENSIONS.has(getExtension(filePath))
-}
-
-export function isMarkdownFile(filePath: string): boolean {
-  const ext = getExtension(filePath)
-  return ext === 'md' || ext === 'mdx'
+  return BINARY_EXTENSIONS.has(fileExtension(filePath))
 }
 
 export function mediaKind(filePath: string): MediaKind | null {
-  const ext = getExtension(filePath)
+  const ext = fileExtension(filePath)
   if (!Object.hasOwn(MEDIA_MIME_TYPES, ext)) return null
   const mime = MEDIA_MIME_TYPES[ext]
   if (mime.startsWith('image/')) return 'image'
@@ -255,7 +244,7 @@ export function mediaKind(filePath: string): MediaKind | null {
 
 // SVG renders as an image in markdown but stays editable XML: typed here, never a media kind or binary.
 export function mediaMimeType(filePath: string): string {
-  const ext = getExtension(filePath)
+  const ext = fileExtension(filePath)
   if (ext === 'svg') return 'image/svg+xml'
   return Object.hasOwn(MEDIA_MIME_TYPES, ext) ? MEDIA_MIME_TYPES[ext] : 'application/octet-stream'
 }

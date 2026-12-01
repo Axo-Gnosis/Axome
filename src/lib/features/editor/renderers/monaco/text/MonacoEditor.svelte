@@ -1,10 +1,11 @@
 <script lang="ts">
   import {
-    onTextEditorBlur,
-    onTextEditorDestroy,
-    onTextEditorFocus,
-    registerTextEditorActions
-  } from '$lib/features/editor/renderers/monaco/text/actions.svelte'
+    onEditorBlur,
+    onEditorDestroy,
+    onEditorFocus,
+    publishEditorActions
+  } from '$lib/features/editor/actions.svelte'
+  import { monacoEditorActions } from '$lib/features/editor/renderers/monaco/text/actions'
   import {
     attachIndentRainbow,
     isIndentRainbowEnabled
@@ -15,6 +16,7 @@
   } from '$lib/features/editor/renderers/monaco/text/gitHunkReview'
   import { attachGitConflictReview } from '$lib/features/editor/renderers/monaco/text/gitConflictReview'
   import { acquireTextModel, type TextModelHandle } from '$lib/features/editor/renderers/monaco/text/modelCache'
+  import { ModelValueSync } from '$lib/features/editor/renderers/monaco/text/valueSync'
   import { attachLspModel, detachLspModel } from '$lib/features/editor/lsp/registry'
   import {
     registerMountedTextSurface,
@@ -41,8 +43,7 @@
     filePath = null,
     diskPath = null,
     lspEnabled = true,
-    gitDiffRevision = '',
-    onready
+    gitDiffRevision = ''
   }: {
     tabId: string
     value?: string
@@ -56,7 +57,6 @@
     diskPath?: string | null
     lspEnabled?: boolean
     gitDiffRevision?: string
-    onready?: (editor: import('monaco-editor').editor.IStandaloneCodeEditor) => void | (() => void)
   } = $props()
 
   let containerEl = $state<HTMLDivElement | null>(null)
@@ -68,16 +68,12 @@
     import('$lib/features/editor/renderers/monaco/text/indentRainbow.svelte').IndentRainbowHandle | null = null
   let gitHunkReview: GitHunkReviewHandle | null = null
   let gitConflictReview: { dispose(): void } | null = null
-  // Tracks the last value reported via onchange so the sync $effect
-  // can distinguish editor-originated changes from external reloads.
-  let lastReportedValue = ''
-  let pendingAdoptedValue: string | null = null
+  const sync = new ModelValueSync((next) => onchange?.(next))
 
   onMount(() => {
     let disposed = false
     let resizeObserver: ResizeObserver | null = null
     let mountedController: MountedTextSurfaceController | null = null
-    let disposeReady: void | (() => void)
     async function init() {
       const m = await loadMonaco()
       if (disposed || !containerEl) return
@@ -176,24 +172,16 @@
       const revealTarget = takePendingTextReveal(tabId)
       if (revealTarget) mountedController.reveal(revealTarget)
 
-      lastReportedValue = largeFile ? value : model.getValue()
-      if (lastReportedValue !== value && onchange) {
-        pendingAdoptedValue = lastReportedValue
-        onchange(lastReportedValue)
-      }
+      sync.adopt(largeFile ? value : model.getValue(), value)
       editor.onDidChangeModelContent(() => {
-        if (editor && onchange && !largeFile) {
-          lastReportedValue = editor.getValue()
-          onchange(lastReportedValue)
-        }
+        if (editor && !largeFile) sync.report(editor.getValue())
       })
 
-      registerTextEditorActions(editor)
-      editor.onDidFocusEditorText(() => onTextEditorFocus(editor!))
-      editor.onDidBlurEditorText(() => onTextEditorBlur())
+      publishEditorActions(editor, monacoEditorActions(editor))
+      editor.onDidFocusEditorText(() => onEditorFocus(editor!, () => monacoEditorActions(editor!)))
+      editor.onDidBlurEditorText(() => onEditorBlur())
 
       if (!largeFile) indentRainbow = attachIndentRainbow(editor)
-      disposeReady = onready?.(editor)
 
       // Observe after creation so the first layout() is correct
       resizeObserver = new ResizeObserver(() => editor?.layout())
@@ -219,11 +207,10 @@
 
     return () => {
       disposed = true
-      disposeReady?.()
       if (editor) {
         gitConflictReview?.dispose()
         gitConflictReview = null
-        onTextEditorDestroy(editor)
+        onEditorDestroy(editor)
         gitHunkReview?.dispose()
         gitHunkReview = null
         indentRainbow?.dispose()
@@ -253,15 +240,7 @@
   // Skip when the value originated from the editor itself (typing).
   $effect(() => {
     if (!editor) return
-    if (pendingAdoptedValue !== null) {
-      if (value === pendingAdoptedValue) pendingAdoptedValue = null
-      else return
-    }
-    if (value === lastReportedValue) return
-    if (largeFile || value !== editor.getValue()) {
-      lastReportedValue = value
-      editor.setValue(value)
-    }
+    if (sync.takes(value) && (largeFile || value !== editor.getValue())) editor.setValue(value)
   })
 
   $effect(() => {

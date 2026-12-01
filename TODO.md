@@ -3,7 +3,8 @@
 ## Ongoing
 
 - [ ] Keep CommandCenter updated
-  Register new features, views, and actions as commands so they are discoverable in the command palette and keyboard shortcuts.
+
+Register new features, views, and actions as commands so they are discoverable in the command palette and keyboard shortcuts.
 
 ## Backlog
 
@@ -46,8 +47,15 @@
 
 ### Markdown
 
-- [ ] Interactive checklists
-  `remark-gfm` already renders `- [ ]` / `- [x]` as disabled checkboxes; make them clickable and write the toggle back to the source.
+- [ ] Git change gutter in the Writing view (Source has it)
+- [ ] Editable table cells in Writing, with single-cell edits and no automatic re-padding; a **Format Table** command
+- [ ] Mermaid in the shared renderer (chat) and in Writing; footnotes; math
+- [ ] Paste and drop images into a Markdown document
+- [ ] Render raw HTML blocks in Writing
+- [ ] Follow `file.md#heading` links to the heading
+  `openLink` drops non-numeric fragments (`src/lib/features/workbench/links/parseLink.ts`).
+- [ ] A properties form for frontmatter
+- [ ] Move the chat composer to CodeMirror (separate plan)
 
 ### Startup
 

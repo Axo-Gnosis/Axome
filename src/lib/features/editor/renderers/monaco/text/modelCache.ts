@@ -16,17 +16,19 @@ interface TextModelEntry {
   savedValue: string
   refs: number
   discardOnRelease: boolean
-  viewStates: Map<string, MonacoViewState>
-  liveViewStates: Map<string, () => MonacoViewState | null>
+  /** Keyed by tab and editor kind; each editor reads back only what it saved. */
+  viewStates: Map<string, unknown>
+  liveViewStates: Map<string, () => unknown>
   lastAccess: number
 }
 
-export interface TextModelHandle {
+/** A tab's hold on a model; `View` is the view state its editor saves. */
+export interface TextModelHandle<View = MonacoViewState> {
   model: MonacoModel
   readonly refCount: number
-  restoreViewState(): MonacoViewState | null
-  saveViewState(viewState: MonacoViewState | null): void
-  attachEditor(get: () => MonacoViewState | null): void
+  restoreViewState(): View | null
+  saveViewState(viewState: View | null): void
+  attachEditor(get: () => View | null): void
   detachEditor(): void
   release(): number
 }
@@ -37,6 +39,8 @@ interface AcquireTextModelOptions {
   diskPath: string | null
   value: string
   language: string
+  /** Names a non-Monaco editor over the model, keeping its view states apart from the tab's Monaco ones. */
+  viewKind?: string
 }
 
 const entries = new Map<string, TextModelEntry>()
@@ -113,25 +117,26 @@ function trimRetainedModels(): void {
   }
 }
 
-function makeHandle(entry: TextModelEntry, tabId: string): TextModelHandle {
+function makeHandle<View>(entry: TextModelEntry, tabId: string, viewKind?: string): TextModelHandle<View> {
   let released = false
+  const viewKey = viewKind ? `${tabId}:${viewKind}` : tabId
   return {
     model: entry.model,
     get refCount() {
       return entry.refs
     },
     restoreViewState() {
-      return entry.viewStates.get(tabId) ?? null
+      return (entry.viewStates.get(viewKey) as View | undefined) ?? null
     },
     saveViewState(viewState) {
-      if (viewState) entry.viewStates.set(tabId, viewState)
-      else entry.viewStates.delete(tabId)
+      if (viewState) entry.viewStates.set(viewKey, viewState)
+      else entry.viewStates.delete(viewKey)
     },
     attachEditor(get) {
-      entry.liveViewStates.set(tabId, get)
+      entry.liveViewStates.set(viewKey, get)
     },
     detachEditor() {
-      entry.liveViewStates.delete(tabId)
+      entry.liveViewStates.delete(viewKey)
     },
     release() {
       if (released) return entry.refs
@@ -153,8 +158,10 @@ export function retainedTextModelBase(diskPath: string): string | null {
   return entry && isDirty(entry) ? entry.savedValue : null
 }
 
-export function acquireTextModel(options: AcquireTextModelOptions): TextModelHandle | null {
-  const { monaco, tabId, diskPath, value, language } = options
+export function acquireTextModel<View = MonacoViewState>(
+  options: AcquireTextModelOptions
+): TextModelHandle<View> | null {
+  const { monaco, tabId, diskPath, value, language, viewKind } = options
   monacoRef = monaco
   const key = diskPath ?? untitledKey(tabId)
   const existing = entries.get(key)
@@ -162,7 +169,7 @@ export function acquireTextModel(options: AcquireTextModelOptions): TextModelHan
     existing.discardOnRelease = false
     touchEntry(existing)
     existing.refs += 1
-    return makeHandle(existing, tabId)
+    return makeHandle(existing, tabId, viewKind)
   }
   if (existing) entries.delete(key)
 
@@ -187,7 +194,7 @@ export function acquireTextModel(options: AcquireTextModelOptions): TextModelHan
   }
   entries.set(key, entry)
   trimRetainedModels()
-  return makeHandle(entry, tabId)
+  return makeHandle(entry, tabId, viewKind)
 }
 
 export function markTextModelBufferSaved(path: string, value: string, reload = false): boolean {

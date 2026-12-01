@@ -2,7 +2,7 @@ import type { IconData } from '$lib/icons/Icon.svelte'
 import type { ChatContext } from '$lib/features/chat/keymap/commands'
 import type { Command, CommandGroup } from './types'
 import { getGitCommandDefinitions } from './git.svelte'
-import { getTextEditorActions } from '$lib/features/editor/renderers/monaco/text/actions.svelte'
+import { getTextEditorActions } from '$lib/features/editor/actions.svelte'
 import { platform } from '$lib/platform'
 import {
   clearAllNotifications,
@@ -438,7 +438,7 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
       group: 'View',
       icon: PanelLeftIcon,
       keywords: ['sidebar', 'drawer', 'left', 'pin', 'unpin'],
-      defaultKeybindings: ['Ctrl+B'],
+      defaultKeybindings: ['Ctrl+Alt+B'],
       terminalPolicy: 'skip-shell-keeps-modals',
       canRun: () => !isAnyModalOpen(),
       run: toggleLeftSidebarPinned

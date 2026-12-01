@@ -11,6 +11,7 @@
   }: {
     class?: string
     value: string
+    disabled?: boolean
     children?: Snippet
   } = $props()
 </script>
@@ -22,6 +23,7 @@
     'focus-visible:shadow-focus-ring focus-visible:outline-none',
     'data-[state=active]:bg-accent-bg data-[state=active]:text-accent',
     'data-[state=inactive]:text-muted data-[state=inactive]:hover:text-fg',
+    'disabled:pointer-events-none disabled:opacity-50',
     className
   )}
   {...rest}

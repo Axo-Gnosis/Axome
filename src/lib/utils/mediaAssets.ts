@@ -3,6 +3,14 @@ import { dirname, splitRemotePath } from '$lib/utils/paths'
 
 export const URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/
 
+/** Whether Markdown may load an image from `src`: a path, http(s), file, or a data URL that holds an image. */
+export function isLoadableImageSrc(src: string): boolean {
+  const trimmed = src.trim()
+  const compact = trimmed.replace(/[\t\n\r]/g, '')
+  if (/^data:/i.test(compact)) return /^data:image\/[a-z0-9.+-]+(?:;[^,]*)?,/i.test(trimmed)
+  return !URL_SCHEME_RE.test(compact) || /^(?:https?|file):/i.test(compact)
+}
+
 // Browser-relative URLs point at Vite/Tauri chrome; use the project loader
 // except for explicitly absolute paths in local desktop chat.
 interface ResolvedMarkdownImage {

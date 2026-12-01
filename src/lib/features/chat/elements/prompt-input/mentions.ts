@@ -1,7 +1,7 @@
 import type { FolderEntry } from '$lib/types/backend'
 import { backend } from '$lib/api/backend'
 import { ensureProjectFiles, getProjectFilePaths } from '$lib/features/files/projectFiles.svelte'
-import { rankPaths } from '$lib/features/command-palette/commands/files.svelte'
+import { rankPaths } from '$lib/features/files/rankPaths'
 import { basename, dirname, remotePath, serverOf, splitRemotePath } from '$lib/utils/paths'
 import { fileReference } from './attachments'
 
@@ -105,19 +105,17 @@ export function listedMentions(listing: Listing, text: string, folderPath: strin
 }
 
 function projectMentions(paths: string[], text: string): Mention[] {
-  return rankPaths(paths, text)
-    .slice(0, 80)
-    .map(({ path }) => {
-      const bare = path.replace(/\/$/, '')
-      const folder = bare !== path
-      return {
-        path,
-        label: basename(bare) + (folder ? '/' : ''),
-        detail: dirname(bare) || undefined,
-        folder,
-        complete: folder ? path : undefined
-      }
-    })
+  return rankPaths(paths, text, 80).map(({ path }) => {
+    const bare = path.replace(/\/$/, '')
+    const folder = bare !== path
+    return {
+      path,
+      label: basename(bare) + (folder ? '/' : ''),
+      detail: dirname(bare) || undefined,
+      folder,
+      complete: folder ? path : undefined
+    }
+  })
 }
 
 function outsideMentions(entries: FolderEntry[], text: string, folderPath: string): Mention[] {

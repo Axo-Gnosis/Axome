@@ -1,10 +1,7 @@
 import type * as MonacoAPI from 'monaco-editor'
 import { untrack } from 'svelte'
-import {
-  getTextEditorActions,
-  registerTextEditorActions
-} from '$lib/features/editor/renderers/monaco/text/actions.svelte'
-import type { EditorAction } from '$lib/features/editor/renderers/monaco/text/actions.svelte'
+import { getTextEditorActions, publishEditorActions, type EditorAction } from '$lib/features/editor/actions.svelte'
+import { monacoEditorActions } from '$lib/features/editor/renderers/monaco/text/actions'
 import { notify } from '$lib/features/notifications/state.svelte'
 import {
   getConflictEditRange,
@@ -12,7 +9,7 @@ import {
   resolveConflictBlock,
   type ConflictBlock,
   type ConflictResolution
-} from './conflictParser'
+} from '$lib/features/editor/conflicts/conflictParser'
 
 type Monaco = typeof MonacoAPI
 type CodeEditor = MonacoAPI.editor.IStandaloneCodeEditor
@@ -127,7 +124,7 @@ export function attachGitConflictReview({
     // Preserve ownership through palette blur without stealing it from another
     // editor. The registry replaces its array whenever ownership/listing changes.
     if (!editor.hasTextFocus() && untrack(getTextEditorActions) !== registeredActions) return
-    registerTextEditorActions(editor)
+    publishEditorActions(editor, monacoEditorActions(editor))
     registeredActions = untrack(getTextEditorActions)
   }
 
