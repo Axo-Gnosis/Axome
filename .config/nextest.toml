@@ -2,3 +2,9 @@
 slow-timeout = { period = "15s" }
 status-level = "fail"
 final-status-level = "slow"
+
+# The integration suites and the git watcher tests hold every case that takes seconds. Started
+# first, they overlap the many short axome-core tests instead of running on after them.
+[[profile.default.overrides]]
+filter = 'kind(test) | test(/git_watcher::/)'
+priority = 50
