@@ -382,7 +382,7 @@ async fn stream_loop(
             Ok(streams) => streams,
             Err(error) if ready.is_some() => return Err(super::remote_error(server, error)),
             Err(_) => {
-                evict_failed(router, server, &client).await;
+                evict_closed(router, server, &client).await;
                 backoff.wait().await;
                 continue;
             }
@@ -443,7 +443,7 @@ async fn stream_loop(
                 "Daemon disconnected before acknowledging PTY replay".into(),
             ));
         }
-        evict_failed(router, server, &client).await;
+        evict_closed(router, server, &client).await;
         backoff.wait().await;
     }
 }
@@ -502,11 +502,17 @@ fn consume_output(
     Ok(())
 }
 
-async fn evict_failed(
+/// Drops the shared connection only once it has closed. A stream that ends on a live
+/// connection (the daemon closed this run's view) says nothing about the other streams
+/// on it, so the loop reopens just this one.
+async fn evict_closed(
     router: &Weak<RouterInner>,
     server: &str,
     client: &Arc<axome_remote::RemoteClient>,
 ) {
+    if !client.is_closed() {
+        return;
+    }
     if let Some(router) = router.upgrade() {
         router.evict(server, client).await;
     }
