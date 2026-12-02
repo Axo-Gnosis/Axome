@@ -845,20 +845,15 @@ mod tests {
                 .tasks_start(id.into(), folder, "once".into(), None, 80, 24, None)
                 .unwrap();
         }
-        wait_until(|| {
-            unrelated.folder.join("project.pid").is_file()
-                && unrelated.folder.join("unrelated.pid").is_file()
-        });
-        let project_pid: i32 = fs::read_to_string(unrelated.folder.join("project.pid"))
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        let unrelated_pid: i32 = fs::read_to_string(unrelated.folder.join("unrelated.pid"))
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
+        // The shell creates each pid file before it writes the pid, so wait for the content.
+        let pid = |name: &str| {
+            fs::read_to_string(unrelated.folder.join(name))
+                .ok()
+                .and_then(|text| text.trim().parse::<i32>().ok())
+        };
+        wait_until(|| pid("project.pid").is_some() && pid("unrelated.pid").is_some());
+        let project_pid = pid("project.pid").unwrap();
+        let unrelated_pid = pid("unrelated.pid").unwrap();
 
         // Ordinary folder release must not acquire explicit-stop semantics.
         project.host.release_folder(&project.folder);

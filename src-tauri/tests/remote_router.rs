@@ -639,13 +639,22 @@ async fn desktop_remote_router_loopback_inner() -> anyhow::Result<()> {
         &declared_keys,
         format!("{} desktop\n", desktop_identity.fingerprint()),
     )?;
-    assert_eq!(
-        router
-            .file_read(declared_repository, "hello.txt".into())
-            .await?
-            .content,
-        "sentinel\n"
-    );
+    // The router reuses the rejected connection until the daemon's close arrives, and that
+    // connection stays unpaired.
+    let admitted = timeout(Duration::from_secs(10), async {
+        loop {
+            match router
+                .file_read(declared_repository.clone(), "hello.txt".into())
+                .await
+            {
+                Ok(file) => break file,
+                Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        }
+    })
+    .await
+    .context("declared desktop was not admitted")?;
+    assert_eq!(admitted.content, "sentinel\n");
     assert!(!declared_config.join("authorized_keys").exists());
     declared_server.shutdown().await;
     write_remotes(&host, remote_settings.clone()).await?;

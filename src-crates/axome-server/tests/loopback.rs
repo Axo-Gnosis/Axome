@@ -935,7 +935,8 @@ async fn oversized_unauthenticated_open_frame_is_refused_without_dispatch() -> R
     let (mut send, mut recv) = intruder.connection().open_bi().await?;
     send.write_all(&(MAX_REQUEST_FRAME_BYTES as u32 + 1).to_be_bytes())
         .await?;
-    send.write_all(&[0u8]).await?;
+    // The daemon may refuse on the header alone, before this byte is written.
+    let _ = send.write_all(&[0u8]).await;
 
     let refused = timeout(SHORT_TIMEOUT, read_frame::<Response>(&mut recv))
         .await

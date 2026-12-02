@@ -1776,6 +1776,8 @@ async fn active_work_notification_refetches_a_title_only_change() {
         .await
         .unwrap();
 
+    // A late notification from the prompt can arrive after the clear, so wait for the
+    // rename itself to show alongside one.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         let notified = fixture
@@ -1783,7 +1785,12 @@ async fn active_work_notification_refetches_a_title_only_change() {
             .lock()
             .iter()
             .any(|event| matches!(event, HostEvent::ActiveWorkChanged));
-        if notified {
+        let renamed = fixture
+            .service
+            .active_chats()
+            .first()
+            .is_some_and(|chat| chat.title == "Renamed without sending");
+        if notified && renamed {
             break;
         }
         assert!(
