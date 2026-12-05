@@ -315,6 +315,8 @@ Closing a desktop window while another remains open, switching projects, or hidi
 
 The flake exports `packages.<system>.axome-server`, `nixosModules.axome-server`, and `homeManagerModules.axome` for declarative setups, alongside `.deb`, `.rpm`, and tarball server artifacts on GitHub Releases.
 
+The server and the desktop app read the same per-user configuration (`~/.config/axome/settings.jsonc`, `models.jsonc`, `axo/`). On a headless server, manage it with `homeManagerModules.axome` and `programs.axome.package = null`, which writes the settings without installing the desktop app. To give a server its own configuration instead, point `services.axome-server.xdgConfigHome` elsewhere.
+
 Set `"supervision": "processGroup"` (the default) or `"supervision": "cgroup"` in
 `~/.config/axome/server.jsonc` to choose command process supervision. Cgroup mode
 requires delegated cgroup access; without it, command execution fails with

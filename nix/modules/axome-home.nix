@@ -14,14 +14,17 @@ in
     enable = lib.mkOption {
       type = lib.types.bool;
       default = true;
-      description = "Whether to install Axome when this module is imported.";
+      description = "Whether to install Axome and manage its settings when this module is imported.";
     };
 
     package = lib.mkOption {
-      type = lib.types.package;
+      type = lib.types.nullOr lib.types.package;
       default = self.packages.${pkgs.stdenv.hostPlatform.system}.axome;
       defaultText = lib.literalExpression "self.packages.<system>.axome";
-      description = "Axome desktop package to install.";
+      description = ''
+        Axome desktop package to install. `null` manages only the configuration, for a user whose
+        `axome-server` (which reads the same files) runs without the desktop app.
+      '';
     };
 
     settings = lib.mkOption {
@@ -44,7 +47,7 @@ in
   };
 
   config = lib.mkIf cfg.enable {
-    home.packages = [ cfg.package ];
+    home.packages = lib.optional (cfg.package != null) cfg.package;
 
     assertions = [
       {

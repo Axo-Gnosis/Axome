@@ -116,7 +116,11 @@
 
       nixosModules.axome-server = import ./nix/modules/axome-server.nix { inherit self; };
       homeManagerModules = rec {
-        axome = import ./nix/modules/axome-home.nix { inherit self; };
+        # Keyed so a configuration importing it from several places (desktop and server) gets it once.
+        axome = {
+          key = "axome#homeManagerModules.axome";
+          imports = [ (import ./nix/modules/axome-home.nix { inherit self; }) ];
+        };
         default = axome;
       };
 
