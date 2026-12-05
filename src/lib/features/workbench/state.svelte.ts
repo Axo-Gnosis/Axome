@@ -96,7 +96,7 @@ function selectChatItem(item: OpenChatItem, seed?: chats.ChatSeed): ChatItemId {
         const duplicate = bindChatSession(id, sessionId)
         if (duplicate) chats.releaseEntry(duplicate)
       },
-      onTitle: (title) => updateChatItem(id, { title }),
+      onInfo: (title, icon) => updateChatItem(id, { title, icon }),
       onChild: () => updateChatItem(id, { isChild: true })
     },
     seed

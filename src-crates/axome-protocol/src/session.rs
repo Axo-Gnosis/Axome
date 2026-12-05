@@ -18,6 +18,7 @@ pub struct LastMessage {
 pub struct IndexedSession {
     pub session_id: String,
     pub title: Option<String>,
+    pub icon: Option<String>,
     pub last_message: Option<LastMessage>,
     pub message_count: Option<u32>,
     pub updated_at: Option<String>,

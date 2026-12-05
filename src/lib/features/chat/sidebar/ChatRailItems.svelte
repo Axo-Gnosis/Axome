@@ -53,7 +53,7 @@
   })
   const planReview = $derived(chat?.live.reviews.some((review) => review.plan) ?? false)
   const planMode = $derived(
-    !!chat?.live.mode && !!chat.toolbox.modes.find((mode) => mode.name === chat.live.mode)?.plan
+    !!chat?.live.selected.mode && !!chat.toolbox.modes.find((mode) => mode.name === chat.live.selected.mode)?.plan
   )
   const planStatus = $derived<ToneStatus | null>(planReview ? { tone: 'waiting', text: 'Ready for review' } : null)
 

@@ -25,6 +25,8 @@ export interface SessionItem {
   target: SessionTarget
   sourceLabel: string
   title: string
+  /** A chat's icon name candidates; null for terminals and chats without one. */
+  icon: string | null
   activeChat: ActiveChat | null
   indexed: IndexedSession | null
   isActive: boolean
@@ -163,6 +165,7 @@ function sessionRow(
     key,
     target,
     title,
+    icon: null,
     sourceLabel,
     activeStatus,
     activeChat,
@@ -191,7 +194,13 @@ function buildChatItem(
     sessionId === null ? target.title || 'New Chat' : pickTitle(liveTitle, target.title, indexed?.title ?? null)
   const key = target.key === undefined ? chatHostKey(folderPath, target.sessionId) : target.key
   const destination = target.key === undefined ? { ...target, title } : target
-  return sessionRow(destination, key, title, 'axo', describeChatStatus(activeChat), activeChat, indexed)
+  // The most authoritative source present wins outright, so a cleared icon is not revived by a stale copy.
+  const icon = activeChat
+    ? activeChat.icon
+    : indexed
+      ? indexed.icon
+      : ((target.key === undefined ? null : target.icon) ?? null)
+  return { ...sessionRow(destination, key, title, 'axo', describeChatStatus(activeChat), activeChat, indexed), icon }
 }
 
 function buildTerminalItem(terminal: ActiveTerminalItem | CompletedTerminalItem): SessionItem {

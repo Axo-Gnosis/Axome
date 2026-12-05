@@ -316,6 +316,8 @@ pub enum ChatEntryBody {
         error: Option<String>,
         provider_unavailable: bool,
         duration_ms: Option<u64>,
+        /// Absent on replies recorded before axo stamped them.
+        setup: Option<ChatReplySetup>,
     },
     ToolResult {
         call_id: String,
@@ -341,7 +343,6 @@ pub enum ChatEntryBody {
     },
     ThinkingChange {
         thinking: ChatThinking,
-        automatic: bool,
         service_tier: Option<ChatServiceTier>,
     },
     ServiceTierChange {
@@ -683,17 +684,43 @@ pub struct ChatNestedToolCall {
     pub timestamp: String,
 }
 
+/// One request setup: what was picked (`ChatLive::selected`) or what requests run with (`ChatLive::effective`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatSetup {
+    /// The persona; `None` = Default.
+    pub agent: Option<String>,
+    pub mode: Option<String>,
+    /// "provider/model" selector; `None` only for a read-only session with no recorded model.
+    pub model: Option<String>,
+    pub thinking: ChatThinking,
+    /// The chosen tier.
+    pub service_tier: ChatServiceTier,
+    /// The tier `model` applies for that choice: the chosen one if supported, else standard.
+    pub applied_service_tier: ChatServiceTier,
+}
+
+/// The persona and mode an assistant reply ran under.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatReplySetup {
+    pub agent: Option<String>,
+    pub mode: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatLive {
     pub title: Option<String>,
+    /// Comma-separated icon name candidates, most specific first; the frontend resolves the first that exists.
+    pub icon: Option<String>,
     pub running: bool,
     pub auto_paused: bool,
     pub maintenance: Option<ChatMaintenance>,
-    pub model: Option<String>,
-    pub thinking: ChatThinking,
-    pub service_tier: ChatServiceTier,
-    pub effective_service_tier: ChatServiceTier,
+    /// What was last picked.
+    pub selected: ChatSetup,
+    /// What requests run with; differs from `selected` only until a run reaches its next request.
+    pub effective: ChatSetup,
     pub tools: Vec<ChatToolRun>,
     #[serde(default)]
     pub nested_calls: Vec<ChatNestedProgress>,
@@ -702,12 +729,6 @@ pub struct ChatLive {
     pub retry: Option<ChatRetry>,
     pub stats: ChatStats,
     pub jobs: Vec<ChatJob>,
-    /// The selected persona; `None` = Default.
-    pub agent: Option<String>,
-    /// The selected mode.
-    pub mode: Option<String>,
-    /// The mode the current model request runs under; differs from `mode` until the next request.
-    pub effective_mode: Option<String>,
     /// Mode results awaiting review.
     pub reviews: Vec<ChatReview>,
 }

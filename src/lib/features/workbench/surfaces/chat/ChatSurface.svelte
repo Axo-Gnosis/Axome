@@ -89,10 +89,10 @@
   })
   const running = $derived(chat?.live.running ?? false)
   const pending = $derived(chat && !chat.isChild ? pendingSetup(turns, chat.live) : [])
-  const model = $derived(chat?.live.model ?? null)
+  const model = $derived(chat?.live.selected.model ?? null)
   const current = $derived(available.find((item) => item.selector === model))
   const modelUnavailable = $derived(!!model && !!catalog && !current)
-  const thinking = $derived(chat?.live.thinking ?? 'off')
+  const thinking = $derived(chat?.live.selected.thinking ?? 'off')
   const levels = $derived(current?.thinking ?? THINKING_LEVELS)
   const disabled = $derived(controller.connection !== 'live' || !model || !!chat?.live.maintenance)
   const modelDisabled = $derived(disabled || !available.length)
@@ -332,7 +332,7 @@
           <ChatEmptyStage
             {folderPath}
             {personas}
-            selectedAgent={chat?.live.agent ?? null}
+            selectedAgent={chat?.live.selected.agent ?? null}
             personaDisabled={controller.connection !== 'live' || controller.readOnly}
             onSelectPersona={(agent) => report(controller.setAgent(agent))}
             {catalogMessage}
@@ -441,9 +441,8 @@
                   onclick={() => report(controller.revertSetup(pending))}>Cancel</Button
                 >
               {/snippet}
-              <!-- No Cancel mid-turn: the diff may list what the running request already uses. -->
-              <ComposerNote action={running ? undefined : revert}>
-                <span>{running ? 'Next step' : 'Next message'}:</span>
+              <ComposerNote action={revert}>
+                <span>{turns.at(-1)?.running ? 'Next step' : 'Next message'}:</span>
                 <span class="min-w-0 truncate text-fg"
                   >{pending
                     .map(({ key, to }) =>
@@ -453,7 +452,9 @@
                           ? (to ?? 'no mode')
                           : key === 'model'
                             ? modelName(to ?? '')
-                            : `${to} effort`
+                            : key === 'tier'
+                              ? `${to} tier`
+                              : `${to} effort`
                     )
                     .join(' · ')}</span
                 >
@@ -513,8 +514,8 @@
                   variant="ghost"
                   label="Model options"
                   shortcutHint={chatShortcut('cycleThinking')}
-                  tier={chat?.live.serviceTier}
-                  effectiveTier={chat?.live.effectiveServiceTier}
+                  tier={chat?.live.selected.serviceTier}
+                  effectiveTier={chat?.live.selected.appliedServiceTier}
                   serviceTiers={current?.serviceTiers}
                   modelName={current?.name ?? model ?? undefined}
                   tierDisabled={!current}

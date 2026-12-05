@@ -22,5 +22,7 @@ export interface OpenChatItem {
   folderPath: string
   sessionId: string | null
   title: string
+  /** Comma-separated icon name candidates, as the host reports them. */
+  icon?: string
   isChild?: true
 }

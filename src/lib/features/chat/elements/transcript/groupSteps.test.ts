@@ -290,7 +290,8 @@ function turnOf(steps: Step[]): Turn {
     startedAt: null,
     endedAt: null,
     personas: [],
-    modes: []
+    modes: [],
+    tier: 'standard'
   }
 }
 
@@ -501,7 +502,8 @@ test('transcriptJobs corrects kind to script after earlier kill mention and reco
     startedAt: times.timestamp,
     endedAt: null,
     personas: [],
-    modes: []
+    modes: [],
+    tier: 'standard'
   }
   const jobs = transcriptJobs([turn])
   const bg = jobs.get('bg_1')

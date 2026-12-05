@@ -118,13 +118,17 @@ export function retainChat(
   return next
 }
 
-export function updateChatItem(itemId: ChatItemId, patch: { title?: string | null; isChild?: true }): void {
+export function updateChatItem(
+  itemId: ChatItemId,
+  patch: { title?: string | null; icon?: string | null; isChild?: true }
+): void {
   const item = getOpenItem(itemId)
   if (!item) return
   const title = meaningfulChatTitle(patch.title) ?? item.title
+  const icon = patch.icon === undefined ? item.icon : (patch.icon ?? undefined)
   const isChild = patch.isChild ?? item.isChild
-  if (item.title === title && item.isChild === isChild) return
-  replaceItem(item, { ...item, title, isChild })
+  if (item.title === title && item.icon === icon && item.isChild === isChild) return
+  replaceItem(item, { ...item, title, icon, isChild })
   if (item.sessionId !== null) persist()
 }
 
@@ -134,14 +138,20 @@ export function bindChatSession(itemId: ChatItemId, sessionId: string | null): C
   if (!item || item.sessionId === sessionId) return
   const duplicate = sessionId === null ? undefined : getOpenChatForSession(item.folderPath, sessionId)
   const title = meaningfulChatTitle(item.title) ?? meaningfulChatTitle(duplicate?.title) ?? item.title
-  const next = { ...item, sessionId, title, isChild: item.isChild ?? duplicate?.isChild }
+  const next = {
+    ...item,
+    sessionId,
+    title,
+    icon: item.icon ?? duplicate?.icon,
+    isChild: item.isChild ?? duplicate?.isChild
+  }
   items = items.flatMap((entry) => (entry === duplicate ? [] : [entry === item ? next : entry]))
   if (duplicate && selection === duplicate.key) commitSelection(itemId)
   persist()
   return duplicate?.key
 }
 
-/** Host snapshots can rename retained chats, but never add one that another client started. */
+/** Host snapshots can rename and re-icon retained chats, but never add one that another client started. */
 export function reconcile(server: string | null, snapshot: ActiveWorkSnapshot): void {
   hydrateOpenItems()
   const chats = projectActiveChats(snapshot.chats)
@@ -149,8 +159,11 @@ export function reconcile(server: string | null, snapshot: ActiveWorkSnapshot): 
     if (serverOf(item.folderPath) !== server) return item
     const key = hostKey(item)
     if (key === null) return item
-    const title = meaningfulChatTitle(chats.get(key)?.title)
-    return title && title !== item.title ? { ...item, title } : item
+    const chat = chats.get(key)
+    if (!chat) return item
+    const title = meaningfulChatTitle(chat.title) ?? item.title
+    const icon = chat.icon ?? undefined
+    return title !== item.title || icon !== item.icon ? { ...item, title, icon } : item
   })
 
   if (next.some((item, index) => item !== items[index])) {

@@ -44,6 +44,7 @@ function turn(steps: Step[]): Turn {
     assistants: [],
     personas: [],
     modes: [],
+    tier: 'standard',
     end: null,
     running: false,
     startedAt: at,

@@ -21,6 +21,7 @@
     TerminalIcon
   } from '@hugeicons/core-free-icons'
   import Icon from '$lib/icons/Icon.svelte'
+  import NamedIcon from '$lib/icons/NamedIcon.svelte'
   import { modelName } from '$lib/features/chat/format'
   import { notify } from '$lib/features/notifications/state.svelte'
   import { archiveSession, closeChatSession, stopTerminal } from '$lib/features/workbench/actions.svelte'
@@ -134,7 +135,12 @@
 
 {#snippet leadingIcon()}
   {#if item.target.kind === 'chat'}
-    <Icon icon={MessagesSquareIcon} size={13} class={cn('shrink-0 text-accent', variant !== 'compact' && 'mt-0.5')} />
+    <NamedIcon
+      name={item.icon}
+      fallback={MessagesSquareIcon}
+      size={13}
+      class={cn('shrink-0 text-accent', variant !== 'compact' && 'mt-0.5')}
+    />
   {:else}
     <Icon icon={TerminalIcon} size={13} class={cn('shrink-0 text-muted', variant !== 'compact' && 'mt-0.5')} />
   {/if}

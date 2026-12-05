@@ -26,6 +26,8 @@
   import { openOwnedPath } from '$lib/features/workbench/links/openLink'
   import FileIcon from '$lib/icons/FileIcon.svelte'
   import Icon, { type IconData } from '$lib/icons/Icon.svelte'
+  import NamedIcon from '$lib/icons/NamedIcon.svelte'
+  import { Spinner } from '$lib/components/ui/progress'
   import type { ChatContextDetails, ChatContextFile } from '$lib/types/backend'
   import { copyToClipboard } from '$lib/utils/clipboard'
   import type { Snippet } from 'svelte'
@@ -36,7 +38,9 @@
     DatabaseExportIcon,
     DatabaseImportIcon,
     DollarCircleIcon,
+    MessagesSquareIcon,
     SigmaIcon,
+    SparklesIcon,
     SquareArrowOutUpRightIcon
   } from '@hugeicons/core-free-icons'
 
@@ -78,6 +82,16 @@
     const title = editing.trim() || null
     editing = null
     report(controller.setTitle(title))
+  }
+
+  let regenerating = $state(false)
+  function regenerate() {
+    regenerating = true
+    report(
+      controller.regenerateTitle().finally(() => {
+        regenerating = false
+      })
+    )
   }
 
   let expandedFile = $state<string | null>(null)
@@ -196,6 +210,7 @@
       <div data-slot="session-setup">
         <SidebarRow behavior="display" class="first:border-t-0">
           <span class="w-16 shrink-0 text-muted">Title</span>
+          <NamedIcon name={chat.live.icon} fallback={MessagesSquareIcon} size={13} class="shrink-0 text-accent" />
           {#if editing !== null}
             <!-- svelte-ignore a11y_autofocus — the input replaces the title the user just clicked -->
             <Input
@@ -224,6 +239,19 @@
               <span class="truncate">{chat.live.title ?? 'New Chat'}</span>
             </Button>
           {/if}
+          {#if !chat.isChild}
+            <IconButton
+              tooltip="Regenerate title and icon"
+              disabled={locked || regenerating || chat.entries.length === 0}
+              onclick={regenerate}
+            >
+              {#if regenerating}
+                <Spinner size={13} label="Generating a title" />
+              {:else}
+                <Icon icon={SparklesIcon} size={13} />
+              {/if}
+            </IconButton>
+          {/if}
         </SidebarRow>
         {#if status}
           <SidebarRow behavior="display">
@@ -245,7 +273,7 @@
             <Select
               variant="inline"
               aria-label="Persona"
-              value={chat.live.agent ?? ''}
+              value={chat.live.selected.agent ?? ''}
               items={[
                 { value: '', label: 'Default', description: DEFAULT_PERSONA_DESCRIPTION },
                 ...personas.map((persona) => ({
@@ -267,7 +295,7 @@
             <Select
               variant="inline"
               aria-label="Mode"
-              value={chat.live.mode ?? ''}
+              value={chat.live.selected.mode ?? ''}
               items={[
                 { value: '', label: 'none' },
                 ...chat.toolbox.modes.map((mode) => ({
@@ -284,10 +312,11 @@
         {/if}
         <SidebarRow behavior="display">
           <span class="w-16 shrink-0 text-muted">Model</span>
-          <span class="min-w-0 truncate text-fg" title={chat.live.model ?? undefined}
-            >{chat.live.model ? modelName(chat.live.model) : 'none'} · {chat.live.thinking}</span
+          <span class="min-w-0 truncate text-fg" title={chat.live.selected.model ?? undefined}
+            >{chat.live.selected.model ? modelName(chat.live.selected.model) : 'none'} · {chat.live.selected
+              .thinking}</span
           >
-          {#if pending.some((change) => change.key === 'model' || change.key === 'thinking')}
+          {#if pending.some((change) => ['model', 'thinking', 'tier'].includes(change.key))}
             {@render nextLabel()}
           {:else}
             <span class="ms-auto shrink-0 font-mono text-xs text-subtle">set in composer</span>
@@ -470,7 +499,8 @@
 </SidebarPanel>
 
 {#snippet nextLabel()}
-  <span class="ms-auto shrink-0 font-mono text-xs text-subtle">{chat?.live.running ? 'next step' : 'next message'}</span
+  <span class="ms-auto shrink-0 font-mono text-xs text-subtle"
+    >{turns.at(-1)?.running ? 'next step' : 'next message'}</span
   >
 {/snippet}
 

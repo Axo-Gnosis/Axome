@@ -43,6 +43,7 @@ function isoAt(dayOffset: number, hour: number, minute = 0): string {
 function makeIndexed(overrides: Partial<IndexedSession> & Pick<IndexedSession, 'sessionId'>): IndexedSession {
   return {
     title: 'Session',
+    icon: null,
     lastMessage: null,
     messageCount: 10,
     updatedAt: isoAt(0, 14, 0),
@@ -59,6 +60,7 @@ function makeActiveChat(
   return {
     folderPath: FOLDER,
     title: 'New Chat',
+    icon: null,
     updatedAt: NOW,
     summary: {
       running: false,

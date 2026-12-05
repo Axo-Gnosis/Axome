@@ -445,6 +445,7 @@ export function loadOpenItems(): PersistedOpenChatItem[] {
         folderPath,
         sessionId: entry.sessionId,
         title: typeof entry.title === 'string' && entry.title.trim() ? entry.title : 'Untitled Chat',
+        ...(typeof entry.icon === 'string' && entry.icon ? { icon: entry.icon } : {}),
         ...(entry.isChild === true ? { isChild: true } : {})
       })
     }

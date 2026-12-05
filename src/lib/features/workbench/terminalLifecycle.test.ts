@@ -151,13 +151,13 @@ test('host snapshots rename retained chats but never add another client’s chat
   const retained = retainChat(folderPath, 'mine', { title: 'Old', reuseDraft: false })
   reconcile(null, {
     chats: [
-      { sessionId: 'mine', folderPath, title: 'Renamed', updatedAt: 1, summary },
-      { sessionId: 'theirs', folderPath, title: 'Elsewhere', updatedAt: 1, summary }
+      { sessionId: 'mine', folderPath, title: 'Renamed', icon: 'bug', updatedAt: 1, summary },
+      { sessionId: 'theirs', folderPath, title: 'Elsewhere', icon: null, updatedAt: 1, summary }
     ],
     terminals: []
   })
   assert.deepEqual(
-    getOpenItems().map((item) => [item.key, item.title]),
-    [[retained.key, 'Renamed']]
+    getOpenItems().map((item) => [item.key, item.title, item.icon]),
+    [[retained.key, 'Renamed', 'bug']]
   )
 })

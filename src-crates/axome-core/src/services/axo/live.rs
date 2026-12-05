@@ -227,6 +227,11 @@ pub(crate) struct LiveSession {
     /// Set once a user or assistant message lands while this session is open;
     /// closing a chat that was only viewed must not run a memory capture.
     conversed: AtomicBool,
+    /// Set once the automatic title has had its chance: the chat loaded with a reply, or its
+    /// first good reply arrived.
+    titling: AtomicBool,
+    /// A title request is in flight; only one runs at a time.
+    title_running: AtomicBool,
 }
 
 struct RelayState {
@@ -248,6 +253,8 @@ struct RelayState {
     waiters: HashMap<String, oneshot::Sender<()>>,
     submitted: bool,
     context: Option<axo::ContextUsage>,
+    /// A persona change was published; its tools land with the next `Context` event.
+    catalog_stale: bool,
     tree_usage: axo_ai::Usage,
     has_children: bool,
     job_watchers: HashMap<String, tokio::task::AbortHandle>,
@@ -259,6 +266,12 @@ struct RelayState {
 struct LiveProjection {
     summary: ChatLiveSummary,
     title: String,
+    icon: Option<String>,
+}
+
+/// Nobody has named the session: no name, and no record of who set one.
+fn untitled(session: &axo::Session) -> bool {
+    session.name().is_none() && session.name_source().is_none()
 }
 
 fn maintenance(kind: MaintenanceKind) -> ChatMaintenance {
@@ -305,7 +318,7 @@ impl RelayState {
             .map(convert::command)
             .collect();
         let path = convert::branch(&entries);
-        let model = &snapshot.model;
+        let model = &snapshot.setup.effective.model;
         let context = snapshot.context;
         let has_children = entries
             .iter()
@@ -369,12 +382,9 @@ impl RelayState {
             title: convert::title(&entries),
             running: snapshot.running,
             maintenance: snapshot.maintenance.map(maintenance),
-            model: Some(format!("{}/{}", model.provider, model.id)),
-            thinking: convert::thinking_to_wire(snapshot.thinking),
-            service_tier: convert::service_tier_to_wire(snapshot.service_tier),
-            effective_service_tier: convert::service_tier_to_wire(
-                model.effective_tier(snapshot.service_tier),
-            ),
+            icon: session.icon(),
+            selected: convert::setup(&snapshot.setup.selected),
+            effective: convert::setup(&snapshot.setup.effective),
             tools: snapshot
                 .pending_tool_calls
                 .iter()
@@ -401,9 +411,6 @@ impl RelayState {
             stats,
             auto_paused: snapshot.auto_paused,
             jobs,
-            agent: snapshot.agent,
-            mode: snapshot.mode,
-            effective_mode: snapshot.effective_mode,
             reviews: snapshot
                 .pending_results
                 .into_iter()
@@ -454,6 +461,7 @@ impl RelayState {
             subscribers: Vec::new(),
             waiters: HashMap::new(),
             submitted,
+            catalog_stale: false,
             context,
             tree_usage: snapshot.tree_usage,
             has_children,
@@ -480,76 +488,6 @@ impl RelayState {
             .compaction
             .max_context
             .map_or(model.context_window, |cap| cap.min(model.context_window))
-    }
-
-    fn apply_selection(
-        &mut self,
-        thinking: axo_ai::ThinkingLevel,
-        tier: axo_ai::ServiceTier,
-        effective: axo_ai::ServiceTier,
-        window: u64,
-        force_stats: bool,
-    ) -> bool {
-        let thinking = convert::thinking_to_wire(thinking);
-        let effective = convert::service_tier_to_wire(effective);
-        let tier = convert::service_tier_to_wire(tier);
-        let window_changed = self.live.stats.context_window != window;
-        let changed = self.live.thinking != thinking
-            || self.live.service_tier != tier
-            || self.live.effective_service_tier != effective
-            || window_changed;
-        self.live.thinking = thinking;
-        self.live.service_tier = tier;
-        self.live.effective_service_tier = effective;
-        if self.context.is_some_and(|context| context.window != window) || window_changed {
-            self.context = None;
-        }
-        if window_changed || force_stats {
-            self.refresh_stats(window);
-        }
-        changed
-    }
-
-    fn refresh_selection(&mut self, session: &axo::Session) -> bool {
-        let model = session.model();
-        let thinking = session.thinking();
-        let tier = session.service_tier();
-        let model_changed = self.live.model.as_deref().and_then(|s| s.split_once('/'))
-            != Some((model.provider.as_str(), model.id.as_str()));
-        if model_changed {
-            self.live.model = Some(format!("{}/{}", model.provider, model.id));
-        }
-        let window = Self::selection_window(session, &model);
-        let effective = model.effective_tier(tier);
-        model_changed | self.apply_selection(thinking, tier, effective, window, false)
-    }
-
-    fn project_selection(&mut self, session: &axo::Session, models: &axo_ai::Models) {
-        // Selection entries are published before axo updates its live getters.
-        let (model, thinking, tier) = convert::selection(&self.entries, &self.path);
-        let current = session.model();
-        let same_model = model
-            .as_deref()
-            .and_then(|selector| selector.split_once('/'))
-            == Some((current.provider.as_str(), current.id.as_str()));
-        let registered = if same_model {
-            None
-        } else {
-            model
-                .as_deref()
-                .and_then(|selector| super::engine::model(models, selector))
-        };
-        let definition = if same_model {
-            Some(&current)
-        } else {
-            registered.as_deref()
-        };
-        let window = definition.map_or(0, |model| Self::selection_window(session, model));
-        let effective = definition.map_or(axo_ai::ServiceTier::Standard, |model| {
-            model.effective_tier(tier)
-        });
-        self.live.model = model;
-        self.apply_selection(thinking, tier, effective, window, true);
     }
 
     fn refresh_catalog(
@@ -651,6 +589,7 @@ impl RelayState {
         let projection = self.active_title(session).map(|title| LiveProjection {
             summary: self.summary(),
             title: title.to_owned(),
+            icon: self.live.icon.clone(),
         });
         let changed = self.last_projection != projection;
         self.last_projection = projection;
@@ -906,7 +845,6 @@ impl RelayState {
         event: &SessionEvent,
         id: &str,
         session: &axo::Session,
-        models: &axo_ai::Models,
         queue: Option<Vec<ChatQueued>>,
     ) -> (bool, bool, bool) {
         let mut refresh = false;
@@ -965,13 +903,6 @@ impl RelayState {
                         AgentMessage::Llm(Message::User(_) | Message::System(_))
                         | AgentMessage::Custom(_) => {}
                     },
-                    Entry::ModelChange { .. }
-                    | Entry::ThinkingLevelChange { .. }
-                    | Entry::ServiceTierChange { .. }
-                        if linear =>
-                    {
-                        self.project_selection(session, models);
-                    }
                     Entry::RunEnd { .. } => {
                         self.live.tools.clear();
                         self.prune_nested_runs();
@@ -979,18 +910,14 @@ impl RelayState {
                         self.tool_arg_buffers.clear();
                         refresh = true;
                     }
-                    Entry::SessionInfo { .. } => {
+                    Entry::SessionInfo { icon, .. } => {
                         self.live.title = convert::title(&self.entries);
+                        self.live.icon = icon.clone();
                         refresh = true;
                     }
                     Entry::ChildStart { .. } => {
                         self.has_children = true;
                         self.refresh_stats(self.live.stats.context_window);
-                    }
-                    Entry::AgentChange { agent, .. } => {
-                        // The journaled name, not `session.agent()`: axo swaps the spec after appending.
-                        self.live.agent = agent.clone();
-                        self.refresh_catalog(session, None);
                     }
                     Entry::CustomMessage { custom_type, .. } if custom_type == "tool_catalog" => {
                         self.refresh_catalog(session, None);
@@ -998,9 +925,11 @@ impl RelayState {
                     Entry::ModelChange { .. }
                     | Entry::SubmissionWithdrawn { .. }
                     | Entry::ModeChange { .. }
+                    | Entry::AgentChange { .. }
                     | Entry::ThinkingLevelChange { .. }
                     | Entry::ServiceTierChange { .. }
                     | Entry::Usage { .. }
+                    | Entry::Side { .. }
                     | Entry::Compaction { .. }
                     | Entry::BranchSummary { .. }
                     | Entry::Custom { .. }
@@ -1017,8 +946,6 @@ impl RelayState {
                     | Entry::Unknown(_) => {}
                 }
                 if !linear {
-                    self.live.agent = session.agent().map(|agent| agent.name);
-                    self.project_selection(session, models);
                     self.broadcast_snapshot(id);
                 } else if let Some(entry) = convert::entry(&self.entries, at) {
                     self.broadcast(ChatEvent::Entry { entry });
@@ -1226,7 +1153,9 @@ impl RelayState {
                 unload = true;
             }
             SessionEvent::Context(ctx) => {
-                changed |= self.refresh_selection(session);
+                if std::mem::take(&mut self.catalog_stale) {
+                    self.refresh_catalog(session, None);
+                }
                 // A context event may still describe the model a newer selection just replaced.
                 if ctx.window == self.live.stats.context_window && self.context != Some(*ctx) {
                     self.context = Some(*ctx);
@@ -1243,28 +1172,37 @@ impl RelayState {
                 self.live.auto_paused = *paused;
                 changed = true;
             }
-            SessionEvent::Mode { mode } => {
-                changed |= self.live.mode != *mode;
-                self.live.mode = mode.clone();
-                changed |= self.refresh_selection(session);
-            }
-            // Tool allowance follows the effective mode, which changes at a request boundary.
-            SessionEvent::EffectiveMode { mode } => {
-                self.live.effective_mode = mode.clone();
-                self.refresh_catalog(session, None);
-                changed = true;
+            SessionEvent::Setup(setup) => {
+                let selected = convert::setup(&setup.selected);
+                let effective = convert::setup(&setup.effective);
+                let persona_changed = self.live.effective.agent != effective.agent;
+                let scope_changed = persona_changed || self.live.effective.mode != effective.mode;
+                changed |= self.live.selected != selected || self.live.effective != effective;
+                self.live.selected = selected;
+                self.live.effective = effective;
+                let window = Self::selection_window(session, &setup.effective.model);
+                if self.live.stats.context_window != window {
+                    self.context = None;
+                    self.refresh_stats(window);
+                    changed = true;
+                }
+                // Tool allowance follows the effective persona and mode.
+                if scope_changed {
+                    self.refresh_catalog(session, None);
+                }
+                // axo publishes Setup before it installs a new persona's tools; its Context event follows them.
+                self.catalog_stale |= persona_changed;
             }
             SessionEvent::QueueChanged => changed = true,
-            SessionEvent::Agent(AgentEvent::TurnStart) => {
-                changed |= self.refresh_selection(session);
-            }
             SessionEvent::ModeResult {
                 awaiting_review: false,
                 ..
             }
+            | SessionEvent::Side { .. }
             | SessionEvent::MaintenanceStart { .. }
             | SessionEvent::Agent(
-                AgentEvent::AgentStart
+                AgentEvent::TurnStart
+                | AgentEvent::AgentStart
                 | AgentEvent::AgentEnd { .. }
                 | AgentEvent::TurnEnd { .. }
                 | AgentEvent::MessageStart { .. }
@@ -1302,6 +1240,15 @@ impl LiveSession {
         let is_child = root_id.is_some();
         let attach = session.attach(None).await;
         let toolbox = convert::toolbox(&session, &folder);
+        let replied = attach.missed.iter().any(|seq| {
+            matches!(
+                seq.entry,
+                Entry::Message {
+                    message: AgentMessage::Llm(Message::Assistant(_)),
+                    ..
+                }
+            )
+        });
         let mut initial_state = RelayState::new(
             attach.missed,
             attach.live,
@@ -1328,6 +1275,8 @@ impl LiveSession {
             idle: Notify::new(),
             retired: AtomicBool::new(false),
             conversed: AtomicBool::new(false),
+            titling: AtomicBool::new(replied),
+            title_running: AtomicBool::new(false),
         });
         let weak = Arc::downgrade(&live);
         let session = live.session.clone();
@@ -1403,7 +1352,7 @@ impl LiveSession {
                                 )
                             );
                             let (refresh, unload, deferred_nested) =
-                                state.apply(event, &live.id, &live.session, &live.models, queue);
+                                state.apply(event, &live.id, &live.session, queue);
                             // Stream deltas update recency, not title, membership or summary.
                             let projection_change =
                                 !is_stream_delta && state.take_projection_change(&session);
@@ -1425,6 +1374,20 @@ impl LiveSession {
                                     MemoryCaptureTrigger::Compaction,
                                     anchor,
                                 );
+                            }
+                        }
+                        if let SessionEvent::Entry(seq) = event {
+                            if let Entry::Message {
+                                message: AgentMessage::Llm(Message::Assistant(reply)),
+                                ..
+                            } = &seq.entry
+                            {
+                                if !matches!(
+                                    reply.stop_reason,
+                                    axo_ai::StopReason::Error | axo_ai::StopReason::Aborted
+                                ) {
+                                    live.auto_title();
+                                }
                             }
                         }
                         if started {
@@ -1622,6 +1585,7 @@ impl LiveSession {
             session_id: self.id.clone(),
             folder_path: self.folder.to_string_lossy().into_owned(),
             title: state.active_title(&self.session)?.to_owned(),
+            icon: state.live.icon.clone(),
             updated_at: state.updated_at,
             summary: state.summary(),
         })
@@ -1766,6 +1730,86 @@ impl LiveSession {
             done: progress.done,
         }))
     }
+    /// Asks the session's model for a title and icon and saves them as generated.
+    /// `auto` gives way to any name written while the request ran.
+    async fn generate_title(&self, auto: bool) -> Result<(), ApiError> {
+        let answer = self
+            .session
+            .side(super::title::request())
+            .await
+            .map_err(axo_error)?;
+        let (name, icon) = super::title::parse(answer.value)
+            .ok_or_else(|| ApiError::Internal("axo: the model returned no title".into()))?;
+        if auto && !untitled(&self.session) {
+            return Ok(());
+        }
+        self.session
+            .set_info(Some(name), icon, axo::NameSource::Generated)
+            .await
+            .map(|_| ())
+            .map_err(axo_error)
+    }
+
+    /// Titles a root chat on its first reply, when nobody has named it and `generateTitles` is on.
+    fn auto_title(self: &Arc<Self>) {
+        if self.root_id.is_some()
+            || self.titling.swap(true, Ordering::AcqRel)
+            || !untitled(&self.session)
+        {
+            return;
+        }
+        // Nobody awaits an automatic title; `spawn_title` logs its failure.
+        let _ = self.spawn_title(true);
+    }
+
+    /// Runs `generate_title` on the tracker, so a dropped caller does not cancel the request, and
+    /// pinned, so an unattached chat is not unloaded (which cancels it too) before it answers.
+    /// Only one runs at a time.
+    fn spawn_title(
+        self: &Arc<Self>,
+        auto: bool,
+    ) -> Result<tokio::task::JoinHandle<Result<(), ApiError>>, ApiError> {
+        let service = self
+            .service
+            .upgrade()
+            .ok_or_else(|| ApiError::Internal("axo: the service is shutting down".into()))?;
+        if self.title_running.swap(true, Ordering::AcqRel) {
+            return Err(ApiError::InvalidArgument(
+                "A title is already being generated".into(),
+            ));
+        }
+        let live = self.clone();
+        self.pin();
+        Ok(self.tasks.spawn(async move {
+            let held = super::Held {
+                service: &service,
+                live,
+            };
+            let result = if auto && !super::config::generate_titles(&service.dirs, &held.folder) {
+                Ok(())
+            } else {
+                held.generate_title(auto).await
+            };
+            if let (true, Err(error)) = (auto, &result) {
+                tracing::warn!(session = %held.id, %error, "automatic chat title failed");
+            }
+            held.title_running.store(false, Ordering::Release);
+            result
+        }))
+    }
+
+    /// Regenerates the title and icon on request, replacing a user's own.
+    pub(super) async fn regenerate_title(self: &Arc<Self>) -> Result<(), ApiError> {
+        if !self.state.lock().submitted {
+            return Err(ApiError::InvalidArgument(
+                "Send a message before generating a title".into(),
+            ));
+        }
+        self.spawn_title(false)?
+            .await
+            .map_err(|error| ApiError::Internal(format!("axo title task failed: {error}")))?
+    }
+
     pub(super) fn pin(&self) {
         self.pins.fetch_add(1, Ordering::AcqRel);
     }

@@ -146,6 +146,16 @@ impl Host {
             .block_on(self.axo.set_title(&folder, &session_id, title))?
     }
 
+    pub fn chat_regenerate_title(
+        &self,
+        folder_path: String,
+        session_id: String,
+    ) -> Result<(), ApiError> {
+        let folder = resolve_folder(&folder_path)?;
+        self.axo
+            .block_on(self.axo.regenerate_title(&folder, &session_id))?
+    }
+
     pub fn chat_keyword_matches(
         &self,
         folder_path: String,

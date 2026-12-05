@@ -27,7 +27,7 @@ type ChatTarget =
 
 export interface ChatCallbacks {
   onSessionId: (sessionId: string | null) => void
-  onTitle: (title: string | null) => void
+  onInfo: (title: string | null, icon: string | null) => void
   onChild: () => void
 }
 
@@ -241,7 +241,7 @@ export class ChatController {
         this.connection = 'live'
         this.error = null
         if (event.state.isChild) this.observeAsChild()
-        this.#callbacks?.onTitle(event.state.live.title)
+        this.#callbacks?.onInfo(event.state.live.title, event.state.live.icon)
         void this.#sendSeedIfReady()
         break
       case 'entry':
@@ -255,7 +255,7 @@ export class ChatController {
           this.state.live = event.live
           this.#reconcileAsks()
         }
-        this.#callbacks?.onTitle(event.live.title)
+        this.#callbacks?.onInfo(event.live.title, event.live.icon)
         break
       case 'sessionTools':
         if (this.state) this.state.sessionTools = event.tools
@@ -423,7 +423,7 @@ export class ChatController {
     return this.#attempt((folder, id) => backend.chat.setMode(folder, id, mode, parts))
   }
 
-  /** Puts back what the last reply ran with, in `pendingSetup` order. Resolves to the first error message, or null. */
+  /** Puts back what the running request uses, or what the last reply ran with, in `pendingSetup` order. Resolves to the first error message, or null. */
   async revertSetup(changes: SetupChange[]): Promise<string | null> {
     for (const { key, from } of changes) {
       const error = await (key === 'persona'
@@ -432,7 +432,9 @@ export class ChatController {
           ? this.setMode(from)
           : key === 'model'
             ? this.runCommand('model', { model: from })
-            : this.runCommand('thinking', { level: from }))
+            : key === 'thinking'
+              ? this.runCommand('thinking', { level: from })
+              : this.runCommand('tier', { tier: from }))
       if (error) return error
     }
     return null
@@ -441,6 +443,11 @@ export class ChatController {
   /** Names the chat; null clears the name. Resolves to the error message, or null. */
   setTitle(title: string | null): Promise<string | null> {
     return this.#attempt((folder, id) => backend.chat.setTitle(folder, id, title))
+  }
+
+  /** Asks the model for a new title and icon. Resolves to the error message, or null. */
+  regenerateTitle(): Promise<string | null> {
+    return this.#attempt((folder, id) => backend.chat.regenerateTitle(folder, id))
   }
 
   /** Accepts a reviewed mode result. Resolves to the error message, or null. */

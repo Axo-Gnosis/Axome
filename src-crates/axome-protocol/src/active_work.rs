@@ -6,6 +6,7 @@ pub struct ActiveChatItem {
     pub session_id: String,
     pub folder_path: String,
     pub title: String,
+    pub icon: Option<String>,
     pub updated_at: i64,
     pub summary: crate::chat::ChatLiveSummary,
 }

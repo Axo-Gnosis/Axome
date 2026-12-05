@@ -12,6 +12,7 @@ mod plan;
 mod providers;
 #[cfg(test)]
 mod tests;
+mod title;
 mod web;
 
 use std::{
@@ -211,6 +212,8 @@ pub(super) fn axo_error(error: axo::Error) -> ApiError {
         | axo::Error::InvalidSessionHeader { .. }
         | axo::Error::Compaction(_)
         | axo::Error::MaintenanceAborted
+        | axo::Error::Side(_)
+        | axo::Error::SideAborted
         | axo::Error::ContextChanged
         | axo::Error::InvalidHistory(_) => ApiError::Internal(format!("axo: {error}")),
     }
@@ -1446,21 +1449,29 @@ impl AxoService {
             .await
             .map_err(axo_error)
     }
-    /// Names the session; `None` or a blank name clears it, and the first prompt titles the chat again.
+    /// Names the session as the user's choice, keeping its icon. `None` or a blank name clears both:
+    /// the first prompt titles the chat again and automatic generation leaves it alone.
     pub(crate) async fn set_title(
         &self,
         folder: &Path,
         id: &str,
         title: Option<String>,
     ) -> Result<(), ApiError> {
-        self.live(folder, id)
-            .await?
-            .session
-            .set_name(title)
+        let live = self.live(folder, id).await?;
+        let title = title.filter(|title| !title.trim().is_empty());
+        let icon = title.as_ref().and_then(|_| live.session.icon());
+        live.session
+            .set_info(title, icon, axo::NameSource::User)
             .await
             .map(|_| ())
             .map_err(axo_error)
     }
+
+    /// Asks the session's model for a new title and icon, replacing the current ones.
+    pub(crate) async fn regenerate_title(&self, folder: &Path, id: &str) -> Result<(), ApiError> {
+        self.live(folder, id).await?.live.regenerate_title().await
+    }
+
     /// Selects a mode, then steers any remaining parts so attachments and file chips survive.
     pub(crate) async fn set_mode(
         &self,
@@ -2281,6 +2292,14 @@ async fn build_readonly_state(
     let effective = definition
         .as_ref()
         .map_or(ServiceTier::Standard, |model| model.effective_tier(tier));
+    let setup = ChatSetup {
+        agent: None,
+        mode: None,
+        model,
+        thinking: convert::thinking_to_wire(thinking),
+        service_tier: convert::service_tier_to_wire(tier),
+        applied_service_tier: convert::service_tier_to_wire(effective),
+    };
     let mut tree_usage = convert::entries_usage(&entries);
     let permits = tokio::sync::Semaphore::new(8);
     tree_usage +=
@@ -2307,10 +2326,9 @@ async fn build_readonly_state(
             title: convert::title(&entries),
             running: false,
             maintenance: None,
-            model,
-            thinking: convert::thinking_to_wire(thinking),
-            service_tier: convert::service_tier_to_wire(tier),
-            effective_service_tier: convert::service_tier_to_wire(effective),
+            icon: info.icon.clone(),
+            selected: setup.clone(),
+            effective: setup,
             tools: Vec::new(),
             nested_calls: Vec::new(),
             queue: Vec::new(),
@@ -2319,9 +2337,6 @@ async fn build_readonly_state(
             stats,
             auto_paused: false,
             jobs,
-            agent: None,
-            mode: None,
-            effective_mode: None,
             reviews: Vec::new(),
         },
         toolbox: ChatToolbox::default(),

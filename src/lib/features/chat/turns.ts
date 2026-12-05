@@ -1,4 +1,12 @@
-import type { ChatBlock, ChatContent, ChatEntry, ChatEntryBody, ChatLive, ChatNestedToolCall } from '$lib/types/backend'
+import type {
+  ChatBlock,
+  ChatContent,
+  ChatEntry,
+  ChatEntryBody,
+  ChatLive,
+  ChatNestedToolCall,
+  ChatServiceTier
+} from '$lib/types/backend'
 import { record } from '$lib/utils/record'
 
 export type UserEntry = ChatEntry & { body: Extract<ChatEntryBody, { kind: 'user' }> }
@@ -39,6 +47,8 @@ export type Turn = {
   personas: (string | null)[]
   /** The mode in effect at each of the turn's requests, consecutive repeats removed; null is no mode. */
   modes: (string | null)[]
+  /** The tier chosen when the turn's last request ran. */
+  tier: ChatServiceTier
 }
 
 export function transcriptTurns(entries: ChatEntry[], streaming: ChatBlock[] | null, live: ChatLive): Turn[] {
@@ -49,9 +59,11 @@ export function transcriptTurns(entries: ChatEntry[], streaming: ChatBlock[] | n
   }
   const runs = new Map(live.tools.map((run) => [run.callId, run]))
   let current: Turn | undefined
-  // ponytail: a persona change journaled while a request is streaming is attributed to that request; exact once axo exposes an effective agent.
+  // Replies recorded before axo stamped their setup fall back to the changes journaled before them.
   let agent: string | null = null
   let mode: string | null = null
+  // The chosen tier, replayed for every reply: a reply's own tier is what the provider served.
+  let tier: ChatServiceTier = 'standard'
   function start(user: UserEntry | null, timestamp: string | null = user?.timestamp ?? null): Turn {
     const turn: Turn = {
       id: user?.id ?? `turn:${turns.length}`,
@@ -63,7 +75,8 @@ export function transcriptTurns(entries: ChatEntry[], streaming: ChatBlock[] | n
       startedAt: timestamp,
       endedAt: null,
       personas: [],
-      modes: []
+      modes: [],
+      tier
     }
     turns.push(turn)
     return turn
@@ -133,7 +146,15 @@ export function transcriptTurns(entries: ChatEntry[], streaming: ChatBlock[] | n
       mode = body.mode
       continue
     }
-    if (body.kind === 'modelChange' || body.kind === 'thinkingChange' || body.kind === 'serviceTierChange') continue
+    if (body.kind === 'serviceTierChange') {
+      tier = body.serviceTier
+      continue
+    }
+    if (body.kind === 'thinkingChange') {
+      if (body.serviceTier !== null) tier = body.serviceTier
+      continue
+    }
+    if (body.kind === 'modelChange') continue
     if (current && current.end !== null && (body.kind === 'assistant' || body.kind === 'notice')) {
       current = undefined
     }
@@ -154,8 +175,11 @@ export function transcriptTurns(entries: ChatEntry[], streaming: ChatBlock[] | n
     if (body.kind === 'assistant' || body.kind === 'notice' || body.kind === 'runEnd') current.endedAt = entry.timestamp
     if (body.kind === 'assistant') {
       current.assistants.push(entry as AssistantEntry)
-      if (current.personas.at(-1) !== agent || !current.personas.length) current.personas.push(agent)
-      if (current.modes.at(-1) !== mode || !current.modes.length) current.modes.push(mode)
+      const persona = body.setup ? body.setup.agent : agent
+      const ranMode = body.setup ? body.setup.mode : mode
+      if (current.personas.at(-1) !== persona || !current.personas.length) current.personas.push(persona)
+      if (current.modes.at(-1) !== ranMode || !current.modes.length) current.modes.push(ranMode)
+      current.tier = tier
       blocks(current, body.blocks, entry.id, entry.timestamp)
     } else if (body.kind === 'runEnd') current.end = body
     else current.steps.push({ ...body, id: entry.id, entryId: entry.id, timestamp: entry.timestamp })
@@ -208,25 +232,57 @@ export function turnSetup(turns: Turn[], index: number): TurnSetup {
   }
 }
 
-export type SetupChange = { key: 'persona' | 'mode' | 'model' | 'thinking'; from: string | null; to: string | null }
+export type SetupChange = {
+  key: 'persona' | 'mode' | 'model' | 'thinking' | 'tier'
+  from: string | null
+  to: string | null
+}
 
 /**
- * Selections no request has used yet, each with the value it replaces, in the order a revert
- * applies them: a persona can bring its own model, and a model switch can move effort. Empty before the first reply;
- * an unrecorded effort is never reported.
+ * Picks no request has used yet, each with the value it replaces, in the order a revert applies them:
+ * a persona can bring its own model, and a model switch can move effort and tier. While a turn runs,
+ * that is what the running request uses; otherwise it is what the last reply ran with (empty before
+ * the first reply). An unrecorded effort is never reported. A tier is pending only when the choice changed
+ * since that baseline and the model would apply a different tier than the baseline got; a provider serving
+ * a lower tier than requested is not a change.
  */
 export function pendingSetup(turns: Turn[], live: ChatLive): SetupChange[] {
-  const last = turns.findLast((turn) => turn.assistants.length > 0)
-  const reply = last?.assistants.at(-1)?.body
-  if (!last || reply?.kind !== 'assistant') return []
+  const to = live.selected
+  let from: {
+    agent: string | null
+    mode: string | null
+    model: string | null
+    thinking: string | null
+    /** The tier requests got, and the tier that was chosen for them. */
+    tier: ChatServiceTier
+    chosenTier: ChatServiceTier
+  }
+  // Not `live.running`: that also covers standalone maintenance, when no request is in flight.
+  if (turns.at(-1)?.running) {
+    const used = live.effective
+    from = { ...used, tier: used.appliedServiceTier, chosenTier: used.serviceTier }
+  } else {
+    const last = turns.findLast((turn) => turn.assistants.length > 0)
+    const reply = last?.assistants.at(-1)?.body
+    if (!last || reply?.kind !== 'assistant') return []
+    from = {
+      agent: last.personas.at(-1) ?? null,
+      mode: last.modes.at(-1) ?? null,
+      model: reply.model,
+      thinking: reply.thinking,
+      tier: reply.serviceTier,
+      chosenTier: last.tier
+    }
+  }
   const changes: SetupChange[] = []
-  const persona = last.personas.at(-1) ?? null
-  if (live.agent !== persona) changes.push({ key: 'persona', from: persona, to: live.agent })
-  if (live.mode !== live.effectiveMode) changes.push({ key: 'mode', from: live.effectiveMode, to: live.mode })
-  if (live.model !== null && live.model !== reply.model)
-    changes.push({ key: 'model', from: reply.model, to: live.model })
-  if (reply.thinking !== null && live.thinking !== reply.thinking)
-    changes.push({ key: 'thinking', from: reply.thinking, to: live.thinking })
+  if (to.agent !== from.agent) changes.push({ key: 'persona', from: from.agent, to: to.agent })
+  if (to.mode !== from.mode) changes.push({ key: 'mode', from: from.mode, to: to.mode })
+  if (to.model !== null && from.model !== null && to.model !== from.model)
+    changes.push({ key: 'model', from: from.model, to: to.model })
+  if (from.thinking !== null && to.thinking !== from.thinking)
+    changes.push({ key: 'thinking', from: from.thinking, to: to.thinking })
+  if (to.serviceTier !== from.chosenTier && to.appliedServiceTier !== from.tier)
+    changes.push({ key: 'tier', from: from.chosenTier, to: to.appliedServiceTier })
   return changes
 }
 

@@ -74,6 +74,16 @@
   />
 </SettingsSection>
 
+<SettingsSection title="Titles">
+  <AxoToggleRow
+    {fields}
+    path={['generateTitles']}
+    label="Generate Titles"
+    description="Name and pick an icon for a new chat from its first reply, using the chat's model."
+    checked={settings?.generateTitles ?? true}
+  />
+</SettingsSection>
+
 <SettingsSection title="Queue">
   <AxoChoiceRow
     {fields}

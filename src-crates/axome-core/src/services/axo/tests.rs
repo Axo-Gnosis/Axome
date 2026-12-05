@@ -115,8 +115,14 @@ impl Fixture {
             .unwrap(),
         );
         let dirs = crate::HostDirs::under(&dir);
+        // A title request would take a scripted reply; tests of titling turn it back on.
+        std::fs::create_dir_all(&dirs.config).unwrap();
+        std::fs::write(
+            dirs.settings_path(),
+            json!({"axo": {"generateTitles": false}}).to_string(),
+        )
+        .unwrap();
         if let Some(registration) = registration {
-            std::fs::create_dir_all(&dirs.config).unwrap();
             std::fs::write(dirs.antigravity_client_path(), registration.to_string()).unwrap();
         }
         super::engine::register_providers(&models, &dirs).unwrap();
@@ -600,7 +606,7 @@ async fn memory_capture_is_cursor_bound_and_never_recursive() {
     std::fs::create_dir_all(&dirs.config).unwrap();
     std::fs::write(
         dirs.config.join("settings.jsonc"),
-        r#"{"memory":{"enabled":true,"semantic":false}}"#,
+        r#"{"axo":{"generateTitles":false},"memory":{"enabled":true,"semantic":false}}"#,
     )
     .unwrap();
     let id = fixture.create().await;
@@ -1809,6 +1815,51 @@ async fn active_work_notification_refetches_a_title_only_change() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn first_reply_generates_a_title_and_icon_and_a_rename_keeps_the_icon() {
+    let fixture = Fixture::new(vec![
+        ScriptedTurn::Reply(reply_text("hello")),
+        ScriptedTurn::Reply(reply_text(
+            r#"{"title":"Greeting test","icons":["message","bug-01"]}"#,
+        )),
+    ])
+    .await;
+    std::fs::write(fixture.service.dirs.settings_path(), r#"{"axo":{}}"#).unwrap();
+    let id = fixture.create().await;
+    let events = fixture.attach(&id, "view").await;
+    fixture.prompt(&id, "hi", &events, 1).await;
+
+    let chat = |title: &'static str| {
+        let fixture = &fixture;
+        async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(chat) = fixture.service.active_chats().into_iter().next() {
+                    if chat.title == title {
+                        return chat;
+                    }
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for the title {title:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    };
+    assert_eq!(
+        chat("Greeting test").await.icon.as_deref(),
+        Some("message,bug-01")
+    );
+
+    fixture
+        .service
+        .set_title(&fixture.folder, &id, Some("Mine".into()))
+        .await
+        .unwrap();
+    assert_eq!(chat("Mine").await.icon.as_deref(), Some("message,bug-01"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn engine_reloads_in_place() {
     let dir = std::env::temp_dir().join(format!("axome-reload-{}", uuid::Uuid::new_v4()));
     let dirs = crate::HostDirs::under(&dir);
@@ -2817,6 +2868,7 @@ async fn web_search_tool_uses_configured_searxng_backend() {
         fixture.service.dirs.settings_path(),
         json!({
             "axo": {
+                "generateTitles": false,
                 "webSearch": {
                     "enabled": true,
                     "providers": ["searxng"],

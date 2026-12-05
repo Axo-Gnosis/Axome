@@ -17,6 +17,8 @@ pub struct AxoSettings {
     pub default_agent: Option<String>,
     /// Axome-owned: where accepted plans are saved, relative to the folder or absolute; axo ignores the key.
     pub plans_dir: String,
+    /// Axome-owned: title and icon new chats from their first reply; axo ignores the key.
+    pub generate_titles: bool,
     pub model_roles: IndexMap<String, String>,
     pub default_thinking_level: ChatThinking,
     pub service_tier: AxoServiceTierSettings,
@@ -50,6 +52,7 @@ impl Default for AxoSettings {
             default_model: None,
             default_agent: None,
             plans_dir: DEFAULT_PLANS_DIR.to_owned(),
+            generate_titles: true,
             model_roles: IndexMap::new(),
             default_thinking_level: ChatThinking::Medium,
             service_tier: AxoServiceTierSettings::default(),

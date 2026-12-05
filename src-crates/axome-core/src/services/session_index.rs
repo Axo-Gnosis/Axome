@@ -48,8 +48,8 @@ pub(super) fn commit_listing(
     {
         let mut insert = tx.prepare(
             "INSERT INTO indexed_sessions
-               (folder_path, session_id, title, updated_at, model, last_message, last_message_role, message_count)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+               (folder_path, session_id, title, updated_at, model, last_message, last_message_role, message_count, icon)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )?;
         for session in sessions {
             let preview = session.last_message.as_ref();
@@ -65,6 +65,7 @@ pub(super) fn commit_listing(
                     MessageRole::Agent => "agent",
                 }),
                 session.message_count,
+                session.icon,
             ])?;
         }
     }
@@ -101,7 +102,7 @@ pub(super) fn load_snapshot(
         .unwrap_or_default();
     let mut statement = tx.prepare(
         "SELECT i.session_id, i.title, i.updated_at, i.model, i.last_message, i.last_message_role,
-                i.message_count, a.session_id IS NOT NULL
+                i.message_count, a.session_id IS NOT NULL, i.icon
          FROM indexed_sessions i LEFT JOIN archived_sessions a USING (session_id)
          WHERE i.folder_path = ?1 ORDER BY i.updated_at DESC, i.session_id",
     )?;
@@ -120,6 +121,7 @@ pub(super) fn load_snapshot(
         Ok(Some(IndexedSession {
             session_id,
             title: text(row, 1)?,
+            icon: text(row, 8)?,
             updated_at: text(row, 2)?,
             model: text(row, 3)?,
             last_message,

@@ -126,6 +126,17 @@ pub(super) fn plans_dir(dirs: &HostDirs, folder: &Path) -> Result<String, axo::E
         .to_owned())
 }
 
+/// Whether new chats in `folder` get a generated title and icon (`generateTitles`, default on).
+pub(super) fn generate_titles(dirs: &HostDirs, folder: &Path) -> bool {
+    host_setting(dirs, folder, "generateTitles")
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "could not read generateTitles; using the default");
+            None
+        })
+        .and_then(|value| value.as_bool())
+        .unwrap_or(true)
+}
+
 /// Resolves effective `axo.browser` settings (global-only per `GLOBAL_ONLY_POINTERS`)
 /// into `axome_browser::BrowserConfig`.
 pub(super) fn browser_config(dirs: &HostDirs, folder: &Path) -> axome_browser::BrowserConfig {

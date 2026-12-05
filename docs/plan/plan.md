@@ -4,7 +4,7 @@ This is the live planning document for adopting axo in Axome; the pinned revisio
 
 - **Goals & settled decisions:** [`design.md`](design.md)
 - **Evidence:** [`research/`](research/README.md) (axo surveys, file:line cited)
-- **Pinned axo:** `9dd6fa1` (adopted in [T13](#t13-axo-deda8e6-extensions-definitions-service-tiers): typed extension provenance, problems and package inspection on top of `118a716`). Earlier: `5c3f418` ([T11](#t11-axo-614089b-providers-login-and-the-live-catalog), `614089b` plus `SessionOptions::keywords_enabled`), Phase 2 Live Work (`97513d6`), [host capabilities](research/axo-cd12162/host-capability-handoff.md) (`cd12162`), [Phase 3](research/axo-b961066/host-capability-handoff.md) (`b961066`), and [snapshots and steer/queue control](#t10-remaining-axo-gaps) (`4d6bc34`, `a0ec20d`).
+- **Pinned axo:** `35dcb4d` (adopted in [T16](#t16-axo-35dcb4d-request-setup-side-requests-session-info): one request setup, side requests, session name and icon). Earlier: `9dd6fa1` (adopted in [T13](#t13-axo-deda8e6-extensions-definitions-service-tiers): typed extension provenance, problems and package inspection on top of `118a716`), `5c3f418` ([T11](#t11-axo-614089b-providers-login-and-the-live-catalog), `614089b` plus `SessionOptions::keywords_enabled`), Phase 2 Live Work (`97513d6`), [host capabilities](research/axo-cd12162/host-capability-handoff.md) (`cd12162`), [Phase 3](research/axo-b961066/host-capability-handoff.md) (`b961066`), and [snapshots and steer/queue control](#t10-remaining-axo-gaps) (`4d6bc34`, `a0ec20d`).
 
 ## How we work
 
@@ -33,6 +33,7 @@ This is the live planning document for adopting axo in Axome; the pinned revisio
 | [T13](#t13-axo-deda8e6-extensions-definitions-service-tiers) | axo `deda8e6` + ask documents (`9c1b4ad`): Bun extensions, live definitions, service tiers, origin-bound credentials, file records, `ask` | Q63–Q79 | 9 | Implemented at `9dd6fa1` ([P39](design.md#decisions)); Workspace Trust is roadmap Phase 4 |
 | [T14](#t14-chat-ux-pass) | Setup footer, non-stopping dismiss, skill chip, Session panel, tab dot | n/a | 10 | Implemented at axo `c1b060a`; deferred items listed |
 | [T15](#t15-composer-text-view) | Editable chips, file-type icons, Monaco text view for the composer | n/a | 11 | Implemented ([P44](design.md#decisions)); deferred items listed |
+| [T16](#t16-axo-35dcb4d-request-setup-side-requests-session-info) | axo `35dcb4d`: request setup, side requests, session name and icon | n/a | 12 | Implemented ([P52](design.md#decisions)); deferred items listed |
 
 [P49–P51](design.md#decisions) record the chat-first layout, host and client lifetimes, per-client restore, and project split navigation. File placement, terminal tabs, and finished-run listing are implemented without changes to the axo API.
 
@@ -298,6 +299,7 @@ Axome's 35-point request for a typed host surface (made against axo `6cdaeb4`) c
 | Team live state, host mail and notes, dismissing a row | Partly | Team UI is roster plus per-child state |
 | Command output after reopen | Artifact file only | Static view for old jobs (Q12) |
 | Tree usage rollup | Per-run usage only | Axome sums (Q23) |
+| `SessionEvent::Setup` ordering | Published before a new persona's tools are installed (`session/setup.rs`, `latch_locked`) | A host reading `Session::tools()` on that event can see the old list; Axome refreshes its catalog again on the `Context` event that follows (`catalog_stale` in `services/axo/live.rs`) |
 | Prompt and tool introspection with origin, config provenance, file ledger listing | Not shipped or partly | No "what the model sees" panel without more axo work |
 | Host `prepare_request` hook, retry detail | Not shipped | Sections and quiet messages instead (Q38) |
 | Mode: effective-mode signal, accept an edited result, durable review record | Not present | Shapes Q31–Q33 |
@@ -523,9 +525,7 @@ Slices 1–7 run on `614089b`; slice 8 waits for the handoff.
 
 **Deferred or pinned (decide before building):**
 
-- **Agent-generated chat titles.** axo should own generation; the host may supply a guideline prompt; extensions must be able to shape or replace the result. Open: which model writes it and when. Until then a title is the first message or a manual rename. The muted "first words while generating" state from board 8 + 9 depends on this and would now appear on the sidebar row.
-- **A generated icon per chat row.** The icon set is a host concern, so the host has to hand its icon vocabulary to whatever picks one. Mechanism undecided.
-- **Event-based pending bar.** The bar is a diff of the session's current persona, model and effort against the last committed reply, with no notion of who made a change or whether the in-flight request already uses it. While a request is in flight it can therefore name a persona, model or effort that request already uses, including changes the user did not make (a keyword's model switch on send, effort moved automatically by a model switch), and the same misattribution recurs between requests later in a turn until the next reply commits. Cancel is withheld while a turn runs so it cannot revert a running turn's setup; the text can still be wrong in that window. Proper fix: derive the bar from what is actually pending, either because axo exposes effective persona, model and effort as it does `effective_mode`, or by building it from change entries journaled after the latest request began, skipping automatic ones. Known gaps for the journal route: only `thinkingChange` carries `automatic` today (`modelChange` and `agentChange` do not), and axo's journaling order relative to request start is unverified. Needs its own plan.
+- **Agent-generated chat titles, a generated icon per chat row, and the event-based pending bar** shipped in [T16](#t16-axo-35dcb4d-request-setup-side-requests-session-info). The muted "first words while generating" state is still deferred there.
 - **Keyword match offsets from the backend.** Sent-message keyword marks are fetched per message through `keywordMatches` and cached in `UserBlock.svelte` for the app's lifetime. The proper shape is for the user entry to carry its match offsets, removing the cache and the call. Open points: `keyword_matches` currently requires a live session (`services/axo/mod.rs:1499`), and the frontend strips a leading skill name from the first text part, which shifts offsets. Needs its own plan.
 - **Held teammate mail and quiet host messages** are not counted by the paused-wakes banner; axo does not expose them per session.
 - **Other ISSUES workstreams, untouched:** surprise scroll jumps in the transcript; disabling individual models and whole providers; token and context efficiency for small-window models; a local feedback tool for the model to report harness problems; the Tauri `Canceled` unhandled rejection.
@@ -544,3 +544,24 @@ Slices 1–7 run on `614089b`; slice 8 waits for the handoff.
 - **File-type icons inside Monaco's suggest list** (it shows Monaco's file and folder glyphs) and an image thumbnail in the text view.
 - **Remembering that the text view was open** when switching between chats.
 - **Known ceilings:** a paste region whose text is cut and pasted elsewhere, or deleted and restored with Undo, comes back as plain text; a single-line or two-line paste cannot fold; a path with whitespace gets no picker in the chat input; a hand-typed path outside the project (`/…`, `~/…`, `../…`) stays text unless picked from completion; an attachment and a project file with the same name can swap chip kinds across a round trip (the text is unchanged).
+
+## T16. axo `35dcb4d`: request setup, side requests, session info
+
+**Status:** Implemented ([P52](design.md#decisions)) · **Evidence:** [`research/axo-35dcb4d/setup-side-and-session-info.md`](research/axo-35dcb4d/setup-side-and-session-info.md)
+
+**What axo gives:** one request setup (`SetupSnapshot { selected, effective }` over persona, mode, model, effort and tier, published as `SessionEvent::Setup`), the persona and mode stamped on every assistant reply, a cause on every setup-change entry, `Session::side` for one model request kept out of the conversation, and `Session::set_info` with a name, an opaque icon and who set them.
+
+**Shipped:**
+
+- The live view carries `selected` and `effective` setups from axo's event; the getter polling and journal projection in `services/axo/live.rs` are gone.
+- The pending bar and the Session panel's "next" labels compare the picks with the running request during a turn and with the last reply between turns, across all five values; Cancel works in both.
+- A new chat is titled and given an icon after its first assistant reply by one side request on its own model (`record: false`, label `title`); a regenerate button sits in the Session panel; `axo.generateTitles` turns the automatic part off.
+- The icon shows on sidebar chat rows and the Session panel title row, and is kept in the history index and in each client's retained chats.
+
+**Deferred (decide before building):**
+
+- **Why a setup value changed.** axo records a `ChangeCause` on each change (a persona or mode's model selector, a keyword, a model switch moving effort, the registry, navigation, a model tool call). Axome does not put it on the wire. With it, the bar could say who made a change and hide ones the user did not make. Needs its own UI design.
+- **`/btw` and other side conversations.** `SessionEvent::Side`, `Entry::Side` and `LiveSnapshot::sides` are ignored today; only the title request uses `Session::side`.
+- **A muted "generating" title state** on the sidebar row while the title request runs.
+- **Regenerate from the sidebar row menu.** It would have to open, and possibly resume, a closed session.
+- **A manual icon picker.**

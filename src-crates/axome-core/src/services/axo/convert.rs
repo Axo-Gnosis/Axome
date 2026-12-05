@@ -566,6 +566,7 @@ fn anchor<'a>(value: &'a Entry, by_id: &HashMap<&'a str, &'a Entry>) -> Option<&
             | Entry::ServiceTierChange { .. }
             | Entry::ModelChange { .. }
             | Entry::Usage { .. }
+            | Entry::Side { .. }
             | Entry::Compaction { .. }
             | Entry::BranchSummary { .. }
             | Entry::Custom { .. }
@@ -623,6 +624,7 @@ fn moved_blocks(entries: &[SeqEntry], at: usize) -> u32 {
                 | Entry::ServiceTierChange { .. }
                 | Entry::ModelChange { .. }
                 | Entry::Usage { .. }
+                | Entry::Side { .. }
                 | Entry::Compaction { .. }
                 | Entry::BranchSummary { .. }
                 | Entry::Custom { .. }
@@ -782,6 +784,7 @@ fn entry_with(entries: &[SeqEntry], at: usize, index: &TranscriptIndex<'_>) -> O
         }
         Entry::Message {
             message: AgentMessage::Llm(Message::Assistant(assistant)),
+            setup,
             ..
         } => ChatEntryBody::Assistant {
             blocks: assistant.content.iter().map(block).collect(),
@@ -803,6 +806,10 @@ fn entry_with(entries: &[SeqEntry], at: usize, index: &TranscriptIndex<'_>) -> O
                 .and_then(|failure| failure.code.as_deref())
                 == Some("provider_unavailable"),
             duration_ms: assistant.duration_ms,
+            setup: setup.as_ref().map(|ran| ChatReplySetup {
+                agent: ran.agent.clone(),
+                mode: ran.mode.clone(),
+            }),
         },
         Entry::Message {
             message: AgentMessage::Llm(Message::ToolResult(result)),
@@ -871,12 +878,10 @@ fn entry_with(entries: &[SeqEntry], at: usize, index: &TranscriptIndex<'_>) -> O
         },
         Entry::ThinkingLevelChange {
             thinking_level,
-            automatic,
             service_tier,
             ..
         } => ChatEntryBody::ThinkingChange {
             thinking: thinking_to_wire(*thinking_level),
-            automatic: *automatic,
             service_tier: service_tier.map(service_tier_to_wire),
         },
         Entry::ServiceTierChange { service_tier, .. } => ChatEntryBody::ServiceTierChange {
@@ -915,6 +920,7 @@ fn entry_with(entries: &[SeqEntry], at: usize, index: &TranscriptIndex<'_>) -> O
         | Entry::CustomMessage { .. }
         | Entry::RunEnd { .. }
         | Entry::Usage { .. }
+        | Entry::Side { .. }
         | Entry::Custom { .. }
         | Entry::ContextEdit { .. }
         | Entry::Label { .. }
@@ -971,6 +977,17 @@ pub(super) fn title_of<'a>(entries: impl IntoIterator<Item = &'a Entry>) -> Opti
         }
     }
     name.or(prompt.as_deref()).and_then(normalize_title)
+}
+
+pub(super) fn setup(setup: &axo::RequestSetup) -> ChatSetup {
+    ChatSetup {
+        agent: setup.agent.clone(),
+        mode: setup.mode.clone(),
+        model: Some(format!("{}/{}", setup.model.provider, setup.model.id)),
+        thinking: thinking_to_wire(setup.thinking),
+        service_tier: service_tier_to_wire(setup.service_tier),
+        applied_service_tier: service_tier_to_wire(setup.model.effective_tier(setup.service_tier)),
+    }
 }
 
 pub(super) fn selection(
@@ -1535,6 +1552,7 @@ mod tests {
 
     fn user(id: &str, parent: Option<&str>, submission: &str) -> Entry {
         Entry::Message {
+            setup: None,
             base: base(id, parent),
             submission_id: Some(submission.into()),
             admitted_jobs: vec![],
@@ -1548,6 +1566,7 @@ mod tests {
 
     fn system(id: &str, parent: Option<&str>) -> Entry {
         Entry::Message {
+            setup: None,
             base: base(id, parent),
             submission_id: None,
             admitted_jobs: vec![],
@@ -1670,6 +1689,7 @@ mod tests {
             (Some("provider_unavailable"), "Runner interrupted", true),
         ] {
             let entries = log(vec![Entry::Message {
+                setup: None,
                 base: base("failure", None),
                 submission_id: None,
                 admitted_jobs: vec![],
@@ -1707,11 +1727,13 @@ mod tests {
                 display: false,
             },
             Entry::ModelChange {
+                cause: None,
                 base: base("model", Some("hidden")),
                 provider: "test".into(),
                 model_id: "m".into(),
             },
             Entry::Message {
+                setup: None,
                 base: base("reply", Some("model")),
                 message: AgentMessage::Llm(Message::Assistant(assistant())),
                 submission_id: None,
@@ -1755,6 +1777,7 @@ mod tests {
         let entries = log(vec![
             submitted,
             Entry::Message {
+                setup: None,
                 base: base("delivered", Some("submission")),
                 submission_id: Some("submission".into()),
                 admitted_jobs: vec![],
@@ -1878,6 +1901,7 @@ mod tests {
             let entries = log(vec![
                 submitted,
                 Entry::Message {
+                    setup: None,
                     base: base("message", Some("submission")),
                     submission_id: Some("submission".into()),
                     admitted_jobs: vec![],
@@ -2055,6 +2079,7 @@ mod tests {
                 files: Vec::new(),
             },
             Entry::Message {
+                setup: None,
                 base: base("tr_wait", Some("je1")),
                 submission_id: None,
                 admitted_jobs: vec![],
@@ -2072,6 +2097,7 @@ mod tests {
                 })),
             },
             Entry::Message {
+                setup: None,
                 base: base("tr_bash", Some("tr_wait")),
                 submission_id: None,
                 admitted_jobs: vec![],
@@ -2121,10 +2147,12 @@ mod tests {
             submission("s1", Some("a"), SubmissionKind::Prompt),
             user("u1", Some("s1"), "s1"),
             Entry::AgentChange {
+                cause: None,
                 base: base("ac1", Some("a")),
                 agent: Some("planner".into()),
             },
             Entry::ModeChange {
+                cause: None,
                 base: base("mc1", Some("ac1")),
                 mode: Some("plan".into()),
                 restore: None,
@@ -2132,11 +2160,13 @@ mod tests {
             submission("s2", Some("mc1"), SubmissionKind::Prompt),
             user("u2", Some("s2"), "s2"),
             Entry::ModeChange {
+                cause: None,
                 base: base("mc2", Some("u2")),
                 mode: None,
                 restore: None,
             },
             Entry::AgentChange {
+                cause: None,
                 base: base("ac2", Some("mc2")),
                 agent: None,
             },
@@ -2184,6 +2214,7 @@ mod tests {
                 display: true,
             },
             Entry::Message {
+                setup: None,
                 base: base("yn", Some("tb")),
                 submission_id: None,
                 admitted_jobs: vec![],
@@ -2217,6 +2248,7 @@ mod tests {
                 display: false,
             },
             Entry::Message {
+                setup: None,
                 base: base("hidden2", Some("hidden1")),
                 submission_id: None,
                 admitted_jobs: vec![],

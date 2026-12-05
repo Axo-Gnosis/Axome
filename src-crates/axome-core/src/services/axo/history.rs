@@ -20,6 +20,7 @@ use super::convert;
 pub(crate) struct HistoryRow {
     pub id: String,
     pub title: Option<String>,
+    pub icon: Option<String>,
     pub last_message: Option<LastMessage>,
     pub message_count: Option<u32>,
     pub updated_at: Option<String>,
@@ -183,6 +184,7 @@ pub(super) fn summarize(infos: Vec<axo::SessionInfo>, folder: &Path) -> (Vec<His
             continue;
         }
         row.id = id.to_owned();
+        row.icon = info.icon;
         row.updated_at = updated.map(|time| time.to_rfc3339_opts(SecondsFormat::Millis, true));
         seen.insert(row.id.clone(), (updated, row));
     }
@@ -281,6 +283,7 @@ fn parse_row(path: &Path) -> std::io::Result<HistoryRow> {
                 | Entry::NestedToolCall { .. }
                 | Entry::ScriptStore { .. }
                 | Entry::Usage { .. }
+                | Entry::Side { .. }
                 | Entry::Compaction { .. }
                 | Entry::BranchSummary { .. }
                 | Entry::Custom { .. }
@@ -366,6 +369,9 @@ mod tests {
             parent_session: None,
             spawn: None,
             modified_at,
+            name: None,
+            icon: None,
+            source: None,
         };
         let (rows, skipped) = summarize(
             vec![

@@ -75,6 +75,7 @@ export interface ActiveChatItem {
   sessionId: string
   folderPath: string
   title: string
+  icon: string | null
   updatedAt: number
   summary: ChatLiveSummary
 }
@@ -104,6 +105,7 @@ export interface CompletedTerminalItem {
 export interface IndexedSession {
   sessionId: string
   title: string | null
+  icon: string | null
   lastMessage: { role: 'user' | 'agent'; text: string } | null
   messageCount: number | null
   updatedAt: string | null
@@ -360,6 +362,8 @@ export type ChatEntryBody =
       error: string | null
       providerUnavailable: boolean
       durationMs: number | null
+      /** Absent on replies recorded before axo stamped them. */
+      setup: ChatReplySetup | null
     }
   | {
       kind: 'toolResult'
@@ -373,7 +377,7 @@ export type ChatEntryBody =
     }
   | { kind: 'notice'; notice: ChatNotice }
   | { kind: 'modelChange'; model: string }
-  | { kind: 'thinkingChange'; thinking: ChatThinking; automatic: boolean; serviceTier: ChatServiceTier | null }
+  | { kind: 'thinkingChange'; thinking: ChatThinking; serviceTier: ChatServiceTier | null }
   | { kind: 'serviceTierChange'; serviceTier: ChatServiceTier }
   | { kind: 'agentChange'; agent: string | null }
   | { kind: 'modeChange'; mode: string | null }
@@ -572,14 +576,36 @@ export interface ChatNestedToolCall {
   timestamp: string
 }
 
-export interface ChatLive {
-  title: string | null
-  running: boolean
-  maintenance: ChatMaintenance | null
+/** One request setup: what was picked (`ChatLive.selected`) or what requests run with (`ChatLive.effective`). */
+export interface ChatSetup {
+  /** The persona; `null` = Default. */
+  agent: string | null
+  mode: string | null
+  /** "provider/model" selector; `null` only for a read-only session with no recorded model. */
   model: string | null
   thinking: ChatThinking
+  /** The chosen tier. */
   serviceTier: ChatServiceTier
-  effectiveServiceTier: ChatServiceTier
+  /** The tier `model` applies for that choice: the chosen one if supported, else standard. */
+  appliedServiceTier: ChatServiceTier
+}
+
+/** The persona and mode an assistant reply ran under. */
+export interface ChatReplySetup {
+  agent: string | null
+  mode: string | null
+}
+
+export interface ChatLive {
+  title: string | null
+  /** Comma-separated icon name candidates, most specific first; the frontend resolves the first that exists. */
+  icon: string | null
+  running: boolean
+  maintenance: ChatMaintenance | null
+  /** What was last picked. */
+  selected: ChatSetup
+  /** What requests run with; differs from `selected` only until a run reaches its next request. */
+  effective: ChatSetup
   tools: ChatToolRun[]
   nestedCalls: ChatNestedProgress[]
   queue: ChatQueued[]
@@ -588,12 +614,6 @@ export interface ChatLive {
   autoPaused: boolean
   jobs: ChatJob[]
   stats: ChatStats
-  /** The selected persona; `null` = Default. */
-  agent: string | null
-  /** The selected mode. */
-  mode: string | null
-  /** The mode the current model request runs under; differs from `mode` until the next request. */
-  effectiveMode: string | null
   /** Mode results awaiting review. */
   reviews: ChatReview[]
 }
@@ -1048,6 +1068,8 @@ export interface AxoSettings {
   defaultAgent: string | null
   /** Where accepted plans are saved, relative to the folder or absolute. */
   plansDir: string
+  /** Title and icon new chats from their first reply. */
+  generateTitles: boolean
   modelRoles: Record<string, string>
   defaultThinkingLevel: ChatThinking
   serviceTier: AxoServiceTierSettings

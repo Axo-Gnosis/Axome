@@ -164,6 +164,7 @@ macro_rules! invoke_handler {
             chat_set_agent,
             chat_set_mode,
             chat_set_title,
+            chat_regenerate_title,
             chat_keyword_matches,
             chat_accept_result,
             chat_revise_result,

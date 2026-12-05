@@ -1,16 +1,23 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import type { ChatEntry, ChatEntryBody, ChatLive } from '$lib/types/backend'
+import type { ChatEntry, ChatEntryBody, ChatLive, ChatSetup } from '$lib/types/backend'
 import { compactionTokensAfter, pendingSetup, transcriptTurns, turnDurationMs, turnEndNotice, turnSetup } from './turns'
 
-const live: ChatLive = {
-  title: null,
-  running: false,
-  maintenance: null,
+const setup: ChatSetup = {
+  agent: null,
+  mode: null,
   model: null,
   thinking: 'off',
   serviceTier: 'standard',
-  effectiveServiceTier: 'standard',
+  appliedServiceTier: 'standard'
+}
+const live: ChatLive = {
+  title: null,
+  icon: null,
+  running: false,
+  maintenance: null,
+  selected: setup,
+  effective: setup,
   tools: [],
   nestedCalls: [],
   queue: [],
@@ -26,9 +33,6 @@ const live: ChatLive = {
     usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: 0 },
     tree: null
   },
-  agent: null,
-  mode: null,
-  effectiveMode: null,
   reviews: []
 }
 function entry(id: string, body: ChatEntryBody): ChatEntry {
@@ -53,7 +57,8 @@ const message = entry('answer', {
   usage: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0, totalTokens: 3, cost: 0.01 },
   stopReason: 'stop',
   error: null,
-  durationMs: 10
+  durationMs: 10,
+  setup: null
 })
 const work = entry('work', {
   kind: 'assistant',
@@ -69,7 +74,8 @@ const work = entry('work', {
   usage: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0, totalTokens: 3, cost: 0.01 },
   stopReason: 'toolUse',
   error: null,
-  durationMs: 10
+  durationMs: 10,
+  setup: null
 })
 const result = entry('result', {
   kind: 'toolResult',
@@ -150,7 +156,7 @@ test('leading content has no fabricated user and leading selections are dropped'
   const turns = transcriptTurns(
     [
       entry('model', { kind: 'modelChange', model: 'test/model' }),
-      entry('thinking', { kind: 'thinkingChange', thinking: 'high', automatic: false, serviceTier: null }),
+      entry('thinking', { kind: 'thinkingChange', thinking: 'high', serviceTier: null }),
       entry('tier', { kind: 'serviceTierChange', serviceTier: 'fast' }),
       entry('agent', { kind: 'agentChange', agent: 'reviewer' }),
       entry('mode', { kind: 'modeChange', mode: 'plan' }),
@@ -179,7 +185,7 @@ test('leading content has no fabricated user and leading selections are dropped'
 
 test('setup changes are not transcript steps', () => {
   const thinking = (id: string, level: 'low' | 'medium' | 'high') =>
-    entry(id, { kind: 'thinkingChange', thinking: level, automatic: false, serviceTier: null })
+    entry(id, { kind: 'thinkingChange', thinking: level, serviceTier: null })
   const turns = transcriptTurns(
     [
       thinking('t0', 'low'),
@@ -205,14 +211,14 @@ test('assistant effort and tier stay as recorded, independent of mid-turn or liv
   const [turn] = transcriptTurns(
     [
       user,
-      entry('off', { kind: 'thinkingChange', thinking: 'off', automatic: false, serviceTier: null }),
+      entry('off', { kind: 'thinkingChange', thinking: 'off', serviceTier: null }),
       work,
-      entry('high', { kind: 'thinkingChange', thinking: 'high', automatic: true, serviceTier: 'flex' }),
+      entry('high', { kind: 'thinkingChange', thinking: 'high', serviceTier: 'flex' }),
       message,
       entry('next', { kind: 'serviceTierChange', serviceTier: 'ultrafast' })
     ],
     null,
-    { ...live, thinking: 'medium', serviceTier: 'ultrafast' }
+    { ...live, selected: { ...setup, thinking: 'medium', serviceTier: 'ultrafast' } }
   )
   assert.deepEqual(
     turn.assistants.map(({ body }) => [body.thinking, body.serviceTier]),
@@ -262,20 +268,68 @@ test('a persona switch partway through a turn shows both in the footer', () => {
   assert.equal(turnSetup(turns, 0).persona?.text, 'reviewer → Default')
 })
 
-test('pendingSetup lists selections no request has used yet, with what they replace', () => {
+test('assistant replies stamped with their setup override the journaled changes before them', () => {
+  const stamped = entry('answer', { ...message.body, setup: { agent: 'x', mode: 'plan' } } as ChatEntryBody)
+  const [turn] = transcriptTurns([entry('a1', { kind: 'agentChange', agent: 'reviewer' }), user, stamped], null, live)
+  assert.deepEqual(turn.personas, ['x'])
+  assert.deepEqual(turn.modes, ['plan'])
+})
+
+test('pendingSetup compares picks with the last reply when idle and with the running request mid-turn', () => {
   assert.deepEqual(pendingSetup(transcriptTurns([user], null, live), live), [])
-  const recorded = entry('answer', { ...message.body, thinking: 'off' } as ChatEntryBody)
-  const turns = transcriptTurns([entry('a1', { kind: 'agentChange', agent: 'reviewer' }), user, recorded], null, live)
-  const used = { ...live, agent: 'reviewer', model: 'test/model' }
-  assert.deepEqual(pendingSetup(turns, used), [])
-  assert.deepEqual(pendingSetup(turns, { ...used, agent: null }), [{ key: 'persona', from: 'reviewer', to: null }])
-  assert.deepEqual(pendingSetup(turns, { ...used, mode: 'plan', model: 'test/other', thinking: 'high' }), [
+  const recorded = entry('answer', {
+    ...message.body,
+    thinking: 'off',
+    setup: { agent: 'reviewer', mode: null }
+  } as ChatEntryBody)
+  const turns = transcriptTurns([user, recorded], null, live)
+  const used: ChatSetup = { ...setup, agent: 'reviewer', model: 'test/model' }
+  const picked = (selected: Partial<ChatSetup>, effective: Partial<ChatSetup> = {}): ChatLive => ({
+    ...live,
+    selected: { ...used, ...selected },
+    effective: { ...used, ...effective }
+  })
+  assert.deepEqual(pendingSetup(turns, picked({})), [])
+  assert.deepEqual(pendingSetup(turns, picked({ agent: null })), [{ key: 'persona', from: 'reviewer', to: null }])
+  assert.deepEqual(
+    pendingSetup(
+      turns,
+      picked({ mode: 'plan', model: 'test/other', thinking: 'high', serviceTier: 'fast', appliedServiceTier: 'fast' })
+    ),
+    [
+      { key: 'mode', from: null, to: 'plan' },
+      { key: 'model', from: 'test/model', to: 'test/other' },
+      { key: 'thinking', from: 'off', to: 'high' },
+      { key: 'tier', from: 'standard', to: 'fast' }
+    ]
+  )
+  // A tier the model cannot apply changes nothing a request would see.
+  assert.deepEqual(pendingSetup(turns, picked({ serviceTier: 'fast' })), [])
+  // Idle ignores `effective`: only the last reply counts.
+  assert.deepEqual(pendingSetup(turns, picked({}, { mode: 'plan' })), [])
+
+  // Mid-turn, the running request is the baseline and the last reply is ignored.
+  const running = (state: ChatLive) => pendingSetup(transcriptTurns([user, recorded], null, state), state)
+  assert.deepEqual(running({ ...picked({ agent: null }, { agent: null }), running: true }), [])
+  assert.deepEqual(running({ ...picked({ mode: 'plan', thinking: 'high' }), running: true }), [
     { key: 'mode', from: null, to: 'plan' },
-    { key: 'model', from: 'test/model', to: 'test/other' },
     { key: 'thinking', from: 'off', to: 'high' }
   ])
+
   const unrecorded = transcriptTurns([user, message], null, live)
-  assert.deepEqual(pendingSetup(unrecorded, { ...live, model: 'test/model', thinking: 'high' }), [])
+  assert.deepEqual(pendingSetup(unrecorded, picked({ agent: null, thinking: 'high' }, {})), [])
+
+  // Fast was chosen before the reply; the provider serving standard is not a pending change.
+  const fast = entry('fast', { kind: 'serviceTierChange', serviceTier: 'fast' })
+  const served = (serviceTier: 'standard' | 'fast') =>
+    transcriptTurns([fast, user, entry('answer', { ...recorded.body, serviceTier } as ChatEntryBody)], null, live)
+  const fastPick = { serviceTier: 'fast', appliedServiceTier: 'fast' } as const
+  const standardPick = { serviceTier: 'standard', appliedServiceTier: 'standard' } as const
+  assert.deepEqual(pendingSetup(served('standard'), picked(fastPick)), [])
+  // Back to standard after a downgraded reply: the request would get what the reply got.
+  assert.deepEqual(pendingSetup(served('standard'), picked(standardPick)), [])
+  // Back to standard after a reply served fast: pending, and Cancel restores the Fast choice.
+  assert.deepEqual(pendingSetup(served('fast'), picked(standardPick)), [{ key: 'tier', from: 'fast', to: 'standard' }])
 })
 
 test('replayed turns retain text without an invented run end', () => {
@@ -344,7 +398,8 @@ test('compactionTokensAfter reads post-compaction assistant input tokens or fall
     usage: { input: 1200, output: 100, cacheRead: 38_800, cacheWrite: 0, totalTokens: 40_100, cost: 0 },
     stopReason: 'stop',
     error: null,
-    durationMs: 10
+    durationMs: 10,
+    setup: null
   })
   const compact1 = entry('c1', { kind: 'compaction', summary: 'First', tokensBefore: 196_000 })
   const compact2 = entry('c2', { kind: 'compaction', summary: 'Second', tokensBefore: 180_000 })
@@ -374,7 +429,8 @@ test('call tool calls unwrap with explicit, running, then result name and args p
     usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: 0 },
     stopReason: 'toolUse',
     error: null,
-    durationMs: 5
+    durationMs: 5,
+    setup: null
   })
   const c3Result = entry('r3', {
     kind: 'toolResult',

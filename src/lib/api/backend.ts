@@ -326,9 +326,13 @@ export const backend = {
     setMode(folderPath: string, sessionId: string, mode: string | null, parts: ChatPart[]): Promise<void> {
       return invoke<void>('chat_set_mode', { folderPath, sessionId, mode, parts })
     },
-    /** Names the session; null or a blank name clears it, and the first prompt titles the chat again. */
+    /** Names the session as the user's choice, keeping its icon; null or a blank name clears both. */
     setTitle(folderPath: string, sessionId: string, title: string | null): Promise<void> {
       return invoke<void>('chat_set_title', { folderPath, sessionId, title })
+    },
+    /** Asks the session's model for a new title and icon, replacing the current ones. */
+    regenerateTitle(folderPath: string, sessionId: string): Promise<void> {
+      return invoke<void>('chat_regenerate_title', { folderPath, sessionId })
     },
     /** Keyword occurrences per text, in UTF-16 offsets. */
     keywordMatches(folderPath: string, sessionId: string, texts: string[]): Promise<ChatKeywordMatch[][]> {
