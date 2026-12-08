@@ -24,7 +24,7 @@
       case 'env':
         return 'Environment'
       case 'none':
-        return provider.requiresKey ? null : 'No key needed'
+        return provider.requiresKey ? null : 'Key optional'
     }
   }
 
@@ -117,7 +117,8 @@
       }}>Log In</Button
     >
   {/if}
-  {#if provider.requiresKey && !provider.oauthOnly}
+  <!-- Keyless providers (custom models.jsonc ones) still use a stored key when one is set. -->
+  {#if !provider.oauthOnly}
     <Button
       size="xs"
       disabled={active}
