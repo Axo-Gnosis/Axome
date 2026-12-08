@@ -2,7 +2,7 @@
 //
 // Free text matches title, last message, ID, labels (including axo/shell), model, and folder.
 // Operators:
-//   is:active|open|archived
+//   is:active|open|pinned|archived
 //   kind:chat|terminal
 //   project:NAME   substring of project basename or folder path (case-insensitive)
 //   model:NAME     model display name lowercased without spaces
@@ -18,7 +18,7 @@ import { normalizeAbsolutePath } from '$lib/utils/paths'
 import { splitTokens } from '$lib/utils/queryTokens'
 import { calendarBoundaries, isSessionOpen, type SessionItem, type SessionItemKind } from './items'
 
-export type SessionStatusFilter = 'active' | 'open' | 'archived'
+export type SessionStatusFilter = 'active' | 'open' | 'pinned' | 'archived'
 export type SessionWhenFilter = 'today' | 'week' | 'month'
 
 /** A parsed search: same-kind values OR together, kinds AND. */
@@ -80,7 +80,7 @@ export function parseSessionQuery(raw: string): SessionQuery {
   for (const tok of splitTokens(raw.toLowerCase())) {
     if (tok.startsWith('is:')) {
       const value = tok.slice(3)
-      if (value === 'active' || value === 'open' || value === 'archived') {
+      if (value === 'active' || value === 'open' || value === 'pinned' || value === 'archived') {
         query.statuses.push(value)
         continue
       }
@@ -120,6 +120,7 @@ export function modelKey(model: string): string {
 function matchesStatus(item: SessionItem, status: SessionStatusFilter): boolean {
   if (status === 'active') return item.isActive
   if (status === 'open') return isSessionOpen(item)
+  if (status === 'pinned') return item.isPinned
   return item.isArchived
 }
 

@@ -1,25 +1,27 @@
 <!--
   @component
-  A saved project in the navigator. Collapsed it counts live work not open here;
-  expanded it lists live work and finished runs on a darker band, then past chats.
+  A saved project in the navigator. Collapsed it counts open/live chats and running
+  terminals; expanded it lists open/live work and finished runs on a darker band,
+  then past chats.
 -->
 <script lang="ts">
   import { untrack } from 'svelte'
   import { backend } from '$lib/api/backend'
   import * as ContextMenu from '$lib/components/ui/context-menu'
   import { DisclosureChevron } from '$lib/components/ui/disclosure-chevron'
+  import { NetLineChange } from '$lib/components/ui/net-line-change'
   import { SidebarNote, SidebarRow, sidebarSlide } from '$lib/components/ui/sidebar-row'
-  import { describeTerminal } from '$lib/features/active-work/projection'
+  import { StatusDot } from '$lib/components/ui/status-dot'
   import { canObserveActiveWork, getActiveWorkSnapshot } from '$lib/features/active-work/state.svelte'
-  import { getGitSummary, gitChangedCount } from '$lib/features/git/state.svelte'
+  import { getGitSummary, gitChangedCount, gitLineTotals } from '$lib/features/git/state.svelte'
   import { notify } from '$lib/features/notifications/state.svelte'
   import { projectName, removeSavedProject } from '$lib/features/projects/state.svelte'
   import { startDefaultShell, startShell } from '$lib/features/shells/service.svelte'
   import { openTaskRun } from '$lib/features/tasks/service.svelte'
-  import { closeTerminal, newChat } from '$lib/features/workbench/actions.svelte'
+  import { newChat } from '$lib/features/workbench/actions.svelte'
   import Icon from '$lib/icons/Icon.svelte'
   import NamedIcon from '$lib/icons/NamedIcon.svelte'
-  import type { CompletedTerminalItem, ProjectMenuConfig } from '$lib/types/backend'
+  import type { ProjectMenuConfig } from '$lib/types/backend'
   import { getErrorMessage } from '$lib/utils/client-error'
   import { copyToClipboard } from '$lib/utils/clipboard'
   import { cn } from '$lib/utils/cn'
@@ -65,15 +67,22 @@
 
   const remote = $derived(splitRemotePath(folder))
   const connected = $derived(isProjectHostConnected(folder))
-  const counts = $derived(
-    projectLiveCounts(getSessionWorkByFolder().forFolder(folder), connected && canObserveActiveWork(folder))
-  )
+  const folderWork = $derived(getSessionWorkByFolder().forFolder(folder))
+  const items = $derived(getItems(folder))
   const details = $derived(getProjectDetails(folder))
-  // Read only by the expanded region, which stays mounted while it slides shut.
-  const bands = $derived(projectSessionBands(getItems(folder), details.completed))
+  // The collapsed row counts the live band; the expanded region lists all three.
+  const bands = $derived(projectSessionBands(items, details.completed, folderWork.openItems))
+  const counts = $derived(projectLiveCounts(bands.live, connected && canObserveActiveWork(folder)))
   const summary = $derived(getGitSummary(folder))
   const git = $derived(
-    summary ? { is_repo: summary.is_repo, branch: summary.branch, changed: gitChangedCount(summary) } : details.git
+    summary
+      ? {
+          is_repo: summary.is_repo,
+          branch: summary.branch,
+          changed: gitChangedCount(summary),
+          ...gitLineTotals(summary)
+        }
+      : details.git
   )
   const history = $derived(sessionHistoryAvailability(getSessionIndex(folder), connected))
   let config = $state.raw<ProjectMenuConfig | null>(null)
@@ -95,10 +104,6 @@
     if (!connected) return null
     if (item.terminalStartedAt !== null) return formatElapsed(nowMs - item.terminalStartedAt)
     return formatRowTime(item.updatedAt, nowMs)
-  }
-
-  function closeRun(run: CompletedTerminalItem): void {
-    closeTerminal(describeTerminal(run)).catch((error) => notify.error('Close terminal failed', getErrorMessage(error)))
   }
 
   async function reconnect(): Promise<void> {
@@ -125,62 +130,76 @@
 </script>
 
 {#snippet projectChildren()}
-  <div class="flex border-b border-edge/60 px-1 py-0.5">
-    {#if connected}
-      <SidebarRow
-        density="compact"
-        tone="muted"
-        on="surface"
-        divider={false}
-        class="flex-1 justify-center rounded-sm"
-        onclick={() => void newChat(folder)}
-      >
-        <Icon icon={MessagesSquareIcon} size={12} /> New chat
-      </SidebarRow>
-      <span class="my-1 w-px bg-edge/80"></span>
-      <SidebarRow
-        density="compact"
-        tone="muted"
-        on="surface"
-        divider={false}
-        class="flex-1 justify-center rounded-sm"
-        onclick={() => void startDefaultShell(folder)}
-      >
-        <Icon icon={TerminalIcon} size={12} /> New terminal
-      </SidebarRow>
-    {:else}
-      <SidebarRow
-        density="compact"
-        tone="muted"
-        on="surface"
-        divider={false}
-        class="justify-center rounded-sm"
-        disabled={reconnecting}
-        onclick={() => void reconnect()}
-      >
-        <Icon icon={RefreshCwIcon} size={12} />
-        {reconnecting ? 'Reconnecting…' : 'Reconnect'}
-      </SidebarRow>
+  {@const hasActiveRows = bands.live.length > 0 || bands.finished.length > 0}
+  <div class="border-b border-edge/60 bg-ground/55">
+    {#if hasActiveRows}
+      <div class="py-0.5">
+        {#each bands.live as item (item.key)}
+          {@const isChat = item.target.kind === 'chat'}
+          <SessionRow
+            {item}
+            variant={isChat ? 'active' : 'compact'}
+            showIdleStatus={isChat}
+            on="ground"
+            offline={!connected}
+            timeLabel={isChat ? null : rowTime(item)}
+            trailing="close"
+            {onContextMenuOpenChange}
+            {nowMs}
+          />
+        {/each}
+        {#each bands.finished as item (item.key)}
+          <SessionRow
+            {item}
+            on="ground"
+            offline={!connected}
+            timeLabel={rowTime(item)}
+            trailing="close"
+            {onContextMenuOpenChange}
+            {nowMs}
+          />
+        {/each}
+      </div>
     {/if}
-  </div>
-  {#if bands.live.length || bands.finished.length}
-    <div class="border-b border-edge/60 bg-ground/55 py-0.5">
-      {#each bands.live as item (item.key)}
-        <SessionRow {item} offline={!connected} timeLabel={rowTime(item)} {onContextMenuOpenChange} {nowMs} />
-      {/each}
-      {#each bands.finished as item (item.key)}
-        {@const run = item.completed}
-        <SessionRow
-          {item}
-          offline={!connected}
-          timeLabel={rowTime(item)}
-          onClose={connected && run ? () => closeRun(run) : undefined}
-          {onContextMenuOpenChange}
-          {nowMs}
-        />
-      {/each}
+    <div class={cn('flex px-1 py-0.5', hasActiveRows && 'border-t border-edge/40')}>
+      {#if connected}
+        <SidebarRow
+          density="compact"
+          tone="muted"
+          on="ground"
+          divider={false}
+          class="flex-1 justify-center rounded-sm text-xs"
+          onclick={() => void newChat(folder)}
+        >
+          <Icon icon={MessagesSquareIcon} size={12} /> New chat
+        </SidebarRow>
+        <span class="my-1 w-px bg-edge/50"></span>
+        <SidebarRow
+          density="compact"
+          tone="muted"
+          on="ground"
+          divider={false}
+          class="flex-1 justify-center rounded-sm text-xs"
+          onclick={() => void startDefaultShell(folder)}
+        >
+          <Icon icon={TerminalIcon} size={12} /> New terminal
+        </SidebarRow>
+      {:else}
+        <SidebarRow
+          density="compact"
+          tone="muted"
+          on="ground"
+          divider={false}
+          class="justify-center rounded-sm text-xs"
+          disabled={reconnecting}
+          onclick={() => void reconnect()}
+        >
+          <Icon icon={RefreshCwIcon} size={12} />
+          {reconnecting ? 'Reconnecting…' : 'Reconnect'}
+        </SidebarRow>
+      {/if}
     </div>
-  {/if}
+  </div>
   <div class="py-0.5">
     {#each bands.past.slice(0, visibleLimit) as item (item.key)}
       <SessionRow {item} timeLabel={formatRowTime(item.updatedAt, nowMs)} {onContextMenuOpenChange} {nowMs} />
@@ -219,11 +238,19 @@
       content={projectChildren}
       data-session-project={folder}
       onclick={onToggle}
+      onmousedown={(event) => {
+        if (connected && event.button === 1) event.preventDefault()
+      }}
+      onauxclick={(event) => {
+        if (connected && event.button === 1) {
+          event.preventDefault()
+          void newChat(folder)
+        }
+      }}
       title={folder}
     >
       <span class="flex min-w-0 flex-1 flex-col">
         <span class="flex min-w-0 items-center gap-1.5">
-          {#if remote}<Icon icon={ServerIcon} size={12} class="shrink-0 text-muted" />{/if}
           <span class={cn('min-w-0 flex-1 truncate font-medium', focused ? 'text-bright' : 'text-fg')}>
             {projectName(folder)}
           </span>
@@ -242,18 +269,42 @@
             {/if}
             {#if !connected}
               <span>·</span><span class="shrink-0 text-danger">offline</span>
-            {:else if git?.changed}
-              <span>·</span><span class="shrink-0 text-warning">+{git.changed}</span>
+            {:else if git?.additions || git?.deletions || git?.changed}
+              {@const diffTitle =
+                git.additions || git.deletions ? `+${git.additions} −${git.deletions}` : `${git.changed} changed`}
+              <span>·</span>
+              <NetLineChange added={git.additions} removed={git.deletions} title={diffTitle}>
+                {#snippet fallback()}
+                  <span class="shrink-0 text-warning" title={diffTitle}>{git.changed} changed</span>
+                {/snippet}
+              </NetLineChange>
             {/if}
           </span>
         {/if}
       </span>
+      {#if !expanded && counts.tone !== 'idle'}
+        <StatusDot
+          tone={counts.tone}
+          size="sm"
+          pulse={counts.tone === 'working'}
+          label={counts.tone === 'waiting' ? 'Chat needs input' : 'Agent working'}
+        />
+      {/if}
       {#if !expanded && counts.chats}
-        {@render countChip(MessagesSquareIcon, counts.chats, `${counts.chats} live chats not in Open`)}
+        {@render countChip(
+          MessagesSquareIcon,
+          counts.chats,
+          `${counts.chats} open or live ${counts.chats === 1 ? 'chat' : 'chats'}`
+        )}
       {/if}
       {#if !expanded && counts.terminals}
-        {@render countChip(TerminalIcon, counts.terminals, `${counts.terminals} running terminals`)}
+        {@render countChip(
+          TerminalIcon,
+          counts.terminals,
+          `${counts.terminals} running ${counts.terminals === 1 ? 'terminal' : 'terminals'}`
+        )}
       {/if}
+      {#if remote}<Icon icon={ServerIcon} size={12} class="shrink-0 text-muted" />{/if}
       <DisclosureChevron open={expanded} size={12} class="shrink-0 text-muted" />
     </SidebarRow>
   </ContextMenu.Trigger>

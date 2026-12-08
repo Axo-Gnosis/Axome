@@ -1,4 +1,8 @@
-use crate::{errors::ApiError, services::folders::resolve_folder, Host};
+use crate::{
+    errors::ApiError,
+    services::{folders::resolve_folder, session_index::Mark},
+    Host,
+};
 use axome_protocol::session::SessionIndexSnapshot;
 
 impl Host {
@@ -26,6 +30,18 @@ impl Host {
         self.session_index.bind_runtime();
         let folder = resolve_folder(&folder_path)?;
         self.session_index
-            .set_archived(&folder, &session_id, archived)
+            .set_mark(&folder, &session_id, Mark::Archived, archived)
+    }
+
+    pub fn session_index_set_pinned(
+        &self,
+        folder_path: String,
+        session_id: String,
+        pinned: bool,
+    ) -> Result<SessionIndexSnapshot, ApiError> {
+        self.session_index.bind_runtime();
+        let folder = resolve_folder(&folder_path)?;
+        self.session_index
+            .set_mark(&folder, &session_id, Mark::Pinned, pinned)
     }
 }

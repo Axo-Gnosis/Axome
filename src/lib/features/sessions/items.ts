@@ -31,6 +31,7 @@ export interface SessionItem {
   indexed: IndexedSession | null
   isActive: boolean
   isArchived: boolean
+  isPinned: boolean
   tone: StatusTone
   activeStatus: ActiveStatusDisplay | null
   model: string | null
@@ -56,16 +57,6 @@ interface BuildSessionItemsInput extends SessionWork {
 
 export const EMPTY_INDEX: readonly IndexedSession[] = []
 const EMPTY_WORK: SessionWork = { activeChats: [], activeTerminals: [], openItems: [] }
-const indexLookups = new WeakMap<readonly IndexedSession[], Map<string, IndexedSession>>()
-
-export function findIndexedSession(indexed: readonly IndexedSession[], sessionId: string): IndexedSession | null {
-  let lookup = indexLookups.get(indexed)
-  if (!lookup) {
-    lookup = new Map(indexed.map((session) => [session.sessionId, session]))
-    indexLookups.set(indexed, lookup)
-  }
-  return lookup.get(sessionId) ?? null
-}
 
 export function indexSessionWork({ activeChats, activeTerminals, openItems }: SessionWork) {
   const folderOf = ({ folderPath }: { folderPath: string }) => normalizeAbsolutePath(folderPath)
@@ -174,6 +165,7 @@ function sessionRow(
     updatedAt,
     isActive: tone !== 'idle',
     isArchived: Boolean(indexed?.archived),
+    isPinned: Boolean(indexed?.pinned),
     model: indexed?.model ?? null,
     messageCount: indexed?.messageCount ?? null,
     lastMessage: indexed?.lastMessage ?? null,
@@ -228,7 +220,7 @@ function buildLiveChatItem(chat: ActiveChat, retained?: OpenChatItem): SessionIt
   return buildChatItem(target, chat, null)
 }
 
-/** Project inputs already scoped to one routed folder. Retained chats only enrich matching history rows. */
+/** Project inputs already scoped to one routed folder. Retained non-draft chats survive unindexed states. */
 export function buildSessionItems({
   folderPath,
   activeChats,
@@ -243,53 +235,74 @@ export function buildSessionItems({
   const items = indexed.map((session) => {
     const { sessionId } = session
     const target = retainedChats.get(sessionId) ?? { kind: 'chat', folderPath, sessionId }
+    retainedChats.delete(sessionId)
     const activeChat = chatsBySession.get(sessionId) ?? null
     chatsBySession.delete(sessionId)
     return buildChatItem(target, activeChat, session)
   })
   for (const chat of chatsBySession.values()) {
-    items.push(buildLiveChatItem(chat, retainedChats.get(chat.sessionId)))
+    const retained = retainedChats.get(chat.sessionId)
+    retainedChats.delete(chat.sessionId)
+    items.push(buildLiveChatItem(chat, retained))
+  }
+  for (const openItem of retainedChats.values()) {
+    items.push(buildChatItem(openItem, null, null))
   }
   for (const terminal of activeTerminals) items.push(buildTerminalItem(terminal))
   return items
 }
 
-/** Build a row from the client's retained chats, including drafts. */
-export function buildOpenSessionItem(
-  openItem: OpenItem,
-  activeChat: ActiveChat | null = null,
-  indexed: IndexedSession | null = null
-): SessionItem {
-  return buildChatItem(openItem, activeChat, indexed)
+function liveChatRank(item: SessionItem): number {
+  if (item.tone === 'waiting') return 0
+  if (item.tone === 'working') return 1
+  if (item.target.kind === 'chat' && item.target.sessionId === null) return 2
+  return 3
 }
 
-/** An expanded project: live chats not open here and running terminals, then finished runs, then past chats. */
-export function projectSessionBands(items: readonly SessionItem[], completed: readonly CompletedTerminalItem[]) {
-  const live: SessionItem[] = []
+/**
+ * An expanded project: drafts, open chats and running terminals, then finished runs, then past chats.
+ * Pinned chats live only in Pinned; an archived chat is listed only while it is open.
+ */
+export function projectSessionBands(
+  items: readonly SessionItem[],
+  completed: readonly CompletedTerminalItem[],
+  openItems: readonly OpenChatItem[]
+) {
+  const live: SessionItem[] = openItems
+    .filter((item) => item.sessionId === null)
+    .map((draft) => buildChatItem(draft, null, null))
   const past: SessionItem[] = []
   for (const item of items) {
-    if (item.target.kind === 'terminal') live.push(item)
-    else if (item.target.key === undefined && !item.isArchived) (item.activeChat ? live : past).push(item)
+    if (item.isPinned) continue
+    if (isSessionOpen(item)) live.push(item)
+    else if (!item.isArchived) past.push(item)
   }
   const isTerminal = (item: SessionItem) => Number(item.target.kind === 'terminal')
   return {
-    live: live.sort((a, b) => isTerminal(a) - isTerminal(b) || b.updatedMs - a.updatedMs),
+    live: live.sort(
+      (a, b) => isTerminal(a) - isTerminal(b) || liveChatRank(a) - liveChatRank(b) || b.updatedMs - a.updatedMs
+    ),
     finished: completed.map(buildTerminalItem),
     past: past.sort((a, b) => b.updatedMs - a.updatedMs)
   }
 }
 
-/** Collapsed-row counts: live chats not open here, and every running terminal. Stale hosts count nothing. */
-export function projectLiveCounts({ activeChats, activeTerminals, openItems }: SessionWork, fresh: boolean) {
-  if (!fresh) return { chats: 0, terminals: 0 }
-  const retained = new Set(openItems.map(({ sessionId }) => sessionId))
+/** Collapsed-row counts and most urgent chat tone of a project's live band. Stale hosts count nothing. */
+export function projectLiveCounts(
+  live: readonly SessionItem[],
+  fresh: boolean
+): { chats: number; terminals: number; tone: StatusTone } {
+  const chats = fresh ? live.filter((item) => item.target.kind === 'chat') : []
+  const has = (tone: StatusTone) => chats.some((item) => item.tone === tone)
   return {
-    chats: activeChats.filter(({ sessionId }) => !retained.has(sessionId)).length,
-    terminals: activeTerminals.length
+    chats: chats.length,
+    terminals: fresh ? live.length - chats.length : 0,
+    tone: has('waiting') ? 'waiting' : has('working') ? 'working' : 'idle'
   }
 }
 
-export function openListStatus(item: SessionItem, nowMs: number): ActiveStatusDisplay {
+/** A row's live status, or an idle one for lists that always show a status line. */
+export function statusOrIdle(item: SessionItem, nowMs: number): ActiveStatusDisplay {
   const draft = item.target.kind === 'chat' && item.target.sessionId === null
   return (
     item.activeStatus ?? {

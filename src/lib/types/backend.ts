@@ -111,6 +111,7 @@ export interface IndexedSession {
   updatedAt: string | null
   model: string | null
   archived?: boolean
+  pinned?: boolean
 }
 
 export interface SessionIndexSnapshot {
@@ -1595,6 +1596,8 @@ export interface GitBrief {
   is_repo: boolean
   branch: string | null
   changed: number
+  additions: number
+  deletions: number
   ahead: number | null
   behind: number | null
 }

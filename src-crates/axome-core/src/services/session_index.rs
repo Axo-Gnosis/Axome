@@ -102,8 +102,9 @@ pub(super) fn load_snapshot(
         .unwrap_or_default();
     let mut statement = tx.prepare(
         "SELECT i.session_id, i.title, i.updated_at, i.model, i.last_message, i.last_message_role,
-                i.message_count, a.session_id IS NOT NULL, i.icon
-         FROM indexed_sessions i LEFT JOIN archived_sessions a USING (session_id)
+                i.message_count, m.mark IS 'archived', i.icon, m.mark IS 'pinned'
+         FROM indexed_sessions i
+         LEFT JOIN session_marks m USING (session_id)
          WHERE i.folder_path = ?1 ORDER BY i.updated_at DESC, i.session_id",
     )?;
     let rows = statement.query_map([folder], |row| {
@@ -127,6 +128,7 @@ pub(super) fn load_snapshot(
             last_message,
             message_count: row.get(6)?,
             archived: row.get(7)?,
+            pinned: row.get(9)?,
         }))
     })?;
     Ok(SessionIndexSnapshot {
@@ -140,17 +142,33 @@ pub(super) fn load_snapshot(
     })
 }
 
-fn set_archived_row(conn: &Connection, session_id: &str, archived: bool) -> rusqlite::Result<()> {
-    if archived {
+/// A session carries at most one mark; setting one replaces the other.
+#[derive(Clone, Copy)]
+pub(crate) enum Mark {
+    Pinned,
+    Archived,
+}
+
+impl Mark {
+    fn as_str(self) -> &'static str {
+        match self {
+            Mark::Pinned => "pinned",
+            Mark::Archived => "archived",
+        }
+    }
+}
+
+fn set_mark_row(conn: &Connection, session_id: &str, mark: Mark, on: bool) -> rusqlite::Result<()> {
+    if on {
         conn.execute(
-            "INSERT INTO archived_sessions (session_id, archived_at)
-             VALUES (?1, ?2) ON CONFLICT (session_id) DO UPDATE SET archived_at = excluded.archived_at",
-            params![session_id, now()],
+            "INSERT INTO session_marks (session_id, mark, marked_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT (session_id) DO UPDATE SET mark = excluded.mark, marked_at = excluded.marked_at",
+            params![session_id, mark.as_str(), now()],
         )?;
     } else {
         conn.execute(
-            "DELETE FROM archived_sessions WHERE session_id = ?1",
-            [session_id],
+            "DELETE FROM session_marks WHERE session_id = ?1 AND mark = ?2",
+            params![session_id, mark.as_str()],
         )?;
     }
     Ok(())
@@ -345,19 +363,33 @@ impl SessionIndexService {
         )?)
     }
 
-    pub(crate) fn set_archived(
-        &self,
+    /// Set or clear a mark. Marking a session the index has not seen yet schedules a refresh.
+    pub(crate) fn set_mark(
+        self: &Arc<Self>,
         folder: &Path,
         session_id: &str,
-        archived: bool,
+        mark: Mark,
+        on: bool,
     ) -> Result<SessionIndexSnapshot, ApiError> {
-        {
+        let needs_refresh = {
             let db = self.db.write();
             let jobs = self.jobs.lock();
             if jobs.closed {
                 return Err(ApiError::Internal("session index is shut down".into()));
             }
-            set_archived_row(db.conn(), session_id, archived)?;
+            set_mark_row(db.conn(), session_id, mark, on)?;
+            on && db
+                .conn()
+                .query_row(
+                    "SELECT 1 FROM indexed_sessions WHERE folder_path = ?1 AND session_id = ?2",
+                    params![folder.to_string_lossy(), session_id],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_none()
+        };
+        if needs_refresh {
+            self.schedule(folder);
         }
         self.emit(folder);
         self.folder_snapshot(folder)
@@ -398,7 +430,7 @@ mod tests {
         )
         .unwrap();
         commit_listing(conn, "/work/other", "t1", std::slice::from_ref(&row), None).unwrap();
-        set_archived_row(conn, "one", true).unwrap();
+        set_mark_row(conn, "one", Mark::Archived, true).unwrap();
 
         record_failure(conn, folder, "listing failed").unwrap();
         // Even if the replacement fails after DELETE, the previous rows and timestamp survive.
@@ -425,9 +457,21 @@ mod tests {
         );
         commit_listing(conn, folder, "t4", &[row], None).unwrap();
         assert!(load_snapshot(conn, folder, false).unwrap().sessions[0].archived);
-        set_archived_row(conn, "one", false).unwrap();
+        // Pinning clears archive and survives index replacement; archiving clears pin.
+        set_mark_row(conn, "one", Mark::Pinned, true).unwrap();
+        // Clearing the other mark leaves this one alone.
+        set_mark_row(conn, "one", Mark::Archived, false).unwrap();
+        let snapshot = load_snapshot(conn, folder, false).unwrap();
+        assert!(snapshot.sessions[0].pinned);
+        assert!(!snapshot.sessions[0].archived);
+        set_mark_row(conn, "one", Mark::Archived, true).unwrap();
+        let snapshot = load_snapshot(conn, folder, false).unwrap();
+        assert!(snapshot.sessions[0].archived);
+        assert!(!snapshot.sessions[0].pinned);
+        set_mark_row(conn, "one", Mark::Archived, false).unwrap();
         let snapshot = load_snapshot(conn, folder, false).unwrap();
         assert!(!snapshot.sessions[0].archived);
+        assert!(!snapshot.sessions[0].pinned);
         assert_eq!(snapshot.error, None);
         assert_eq!(snapshot.warning, None);
     }

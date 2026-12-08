@@ -18,6 +18,8 @@ type Load = 'cache' | 'refresh' | 'changed'
 
 interface FolderObservation {
   refs: number
+  refreshRefs: number
+  cacheDone: boolean
   revision: number
   pending: Set<Load>
   mutating: number
@@ -71,13 +73,20 @@ async function load(folder: string, observation: FolderObservation, kind: Load):
       entries.set(folder, {
         snapshot,
         error: snapshot.error,
-        loading: kind === 'cache' && snapshot.lastRefreshedAt === null && snapshot.error === null
+        loading:
+          kind === 'cache' &&
+          observation.refreshRefs > 0 &&
+          snapshot.lastRefreshedAt === null &&
+          snapshot.error === null
       })
     }
   } catch (error) {
     if (current()) setError(folder, error)
   } finally {
-    if (kind === 'cache' && observations.get(folder) === observation) refresh(folder, observation)
+    if (kind === 'cache' && observations.get(folder) === observation) {
+      observation.cacheDone = true
+      if (observation.refreshRefs > 0) refresh(folder, observation)
+    }
   }
 }
 
@@ -118,14 +127,25 @@ function refresh(folder: string, observation: FolderObservation): void {
   )
 }
 
-/** Observe history without claiming project focus. The last release drops queued work and fences replies. */
-export function activateSessionsFolder(path: string): () => void {
+function observeFolder(path: string, shouldRefresh: boolean): () => void {
   const folder = normalizeAbsolutePath(path)
   const observation = observations.get(folder)
   if (observation) {
     observation.refs++
+    if (shouldRefresh) {
+      const hadRefresh = observation.refreshRefs++ > 0
+      // Upgrade a cache-only observer once its initial cache read has settled.
+      if (!hadRefresh && observation.cacheDone) refresh(folder, observation)
+    }
   } else {
-    const first: FolderObservation = { refs: 1, revision: 0, pending: new Set(), mutating: 0 }
+    const first: FolderObservation = {
+      refs: 1,
+      refreshRefs: shouldRefresh ? 1 : 0,
+      cacheDone: false,
+      revision: 0,
+      pending: new Set(),
+      mutating: 0
+    }
     observations.set(folder, first)
     void listen()
     enqueue(folder, first, 'cache')
@@ -136,7 +156,11 @@ export function activateSessionsFolder(path: string): () => void {
     if (released) return
     released = true
     const current = observations.get(folder)
-    if (!current || --current.refs > 0) return
+    if (!current) return
+    if (shouldRefresh) {
+      if (--current.refreshRefs === 0) current.pending.delete('refresh')
+    }
+    if (--current.refs > 0) return
     observations.delete(folder)
     queued.delete(folder)
     entries.delete(folder)
@@ -147,29 +171,51 @@ export function activateSessionsFolder(path: string): () => void {
   }
 }
 
+/** Observe history without claiming project focus. The last release drops queued work and fences replies. */
+export function activateSessionsFolder(path: string): () => void {
+  return observeFolder(path, true)
+}
+
+/** Read cached SQLite history and listen to changes without scanning journals on disk. */
+export function observeSessionsCache(path: string): () => void {
+  return observeFolder(path, false)
+}
+
 /** Refresh every observed folder `affects` selects (settings, Nix and environment changes). */
 export function refreshLoadedSessionIndexes(affects: (folderPath: string) => boolean): void {
   for (const [folder, observation] of observations) {
-    if (affects(folder)) refresh(folder, observation)
+    if (observation.refreshRefs > 0 && affects(folder)) refresh(folder, observation)
   }
 }
 
-/** Archive or unarchive an indexed session and apply the updated snapshot immediately. */
-export async function setSessionArchived(path: string, sessionId: string, archived: boolean): Promise<void> {
+async function mutateSessionIndex(
+  path: string,
+  mutate: (folder: string) => Promise<SessionIndexSnapshot>
+): Promise<void> {
   const folder = normalizeAbsolutePath(path)
   const observation = observations.get(folder)
   const current = observation && beginRequest(folder, observation)
   if (observation) observation.mutating++
   try {
-    const snapshot = await backend.sessionIndex.setArchived(folder, sessionId, archived)
+    const snapshot = await mutate(folder)
     if (current?.()) entries.set(folder, { snapshot, loading: false, error: snapshot.error })
   } finally {
     if (observation) {
       observation.mutating--
-      // A cache read fenced by a concurrent mutation must eventually see the committed archive state.
+      // A cache read fenced by a concurrent mutation must eventually see the committed state.
       if (observations.get(folder) === observation) enqueue(folder, observation, 'changed')
     }
   }
+}
+
+/** Archive or unarchive an indexed session and apply the updated snapshot immediately. */
+export function setSessionArchived(path: string, sessionId: string, archived: boolean): Promise<void> {
+  return mutateSessionIndex(path, (folder) => backend.sessionIndex.setArchived(folder, sessionId, archived))
+}
+
+/** Pin or unpin an indexed session and apply the updated snapshot immediately. */
+export function setSessionPinned(path: string, sessionId: string, pinned: boolean): Promise<void> {
+  return mutateSessionIndex(path, (folder) => backend.sessionIndex.setPinned(folder, sessionId, pinned))
 }
 
 /** Drop invalid history and fence pending reads without releasing the local observers. */
@@ -177,7 +223,14 @@ export function invalidateSessionIndexes(affects: (folderPath: string) => boolea
   untrack(() => {
     for (const [folder, observation] of observations) {
       if (!affects(folder)) continue
-      observations.set(folder, { refs: observation.refs, revision: 0, pending: new Set(), mutating: 0 })
+      observations.set(folder, {
+        refs: observation.refs,
+        refreshRefs: observation.refreshRefs,
+        cacheDone: true,
+        revision: 0,
+        pending: new Set(),
+        mutating: 0
+      })
       queued.delete(folder)
       entries.set(folder, { snapshot: null, loading: false, error: null })
     }

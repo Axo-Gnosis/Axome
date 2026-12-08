@@ -10,7 +10,7 @@ import { textModelRevision } from '$lib/features/editor/renderers/monaco/text/mo
 import { releaseFolder } from '$lib/features/folders/lifecycle'
 import { notify } from '$lib/features/notifications/state.svelte'
 import type { ChatSessionTarget } from '$lib/features/sessions/openItem'
-import { invalidateSessionIndexes, setSessionArchived } from '$lib/features/sessions/state.svelte'
+import { invalidateSessionIndexes, setSessionArchived, setSessionPinned } from '$lib/features/sessions/state.svelte'
 import { terminalItemKey, type TerminalDescriptor } from '$lib/features/terminal/identity'
 import { terminalAction } from '$lib/features/terminal/lifecycle'
 import * as terminals from '$lib/features/terminal/registry'
@@ -241,7 +241,16 @@ export async function archiveSession(folderPath: string, sessionId: string, arch
   }
 }
 
-/** Close a chat from the sidebar Open list. */
+/** Pin or unpin an indexed session in host storage. */
+export async function pinSession(folderPath: string, sessionId: string, pinned: boolean): Promise<void> {
+  try {
+    await setSessionPinned(normalizeAbsolutePath(folderPath), sessionId, pinned)
+  } catch (error) {
+    notify.error(pinned ? 'Pin session failed' : 'Unpin session failed', getErrorMessage(error))
+  }
+}
+
+/** Close a retained chat from the sidebar. */
 export async function closeOpenItem(item: OpenItem): Promise<boolean> {
   const current = getOpenItem(item.key)
   if (!current) return false

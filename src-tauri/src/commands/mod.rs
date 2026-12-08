@@ -135,6 +135,7 @@ macro_rules! invoke_handler {
             session_index_get,
             session_index_refresh,
             session_index_set_archived,
+            session_index_set_pinned,
             // Chat commands
             chat::chat_attach,
             chat::chat_detach,

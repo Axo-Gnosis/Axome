@@ -178,6 +178,18 @@ export function gitChangedCount(summary: GitSummary | null): number {
   return summary ? new Set(summary.changes.map(({ path }) => path)).size : 0
 }
 
+/** Total tracked line additions and deletions across staged and unstaged changes. */
+export function gitLineTotals(summary: GitSummary | null): { additions: number; deletions: number } {
+  if (!summary) return { additions: 0, deletions: 0 }
+  let additions = 0
+  let deletions = 0
+  for (const change of summary.changes) {
+    additions += change.additions ?? 0
+    deletions += change.deletions ?? 0
+  }
+  return { additions, deletions }
+}
+
 const healthyFreshness: GitFreshness = { readError: null, watchError: null }
 
 export function getGitFreshness(folderPath: string): GitFreshness {

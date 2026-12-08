@@ -384,17 +384,50 @@ impl GitService {
     pub fn get_brief(&self, path: &Path) -> Result<GitBrief, String> {
         let status = status_records(path, true)?;
         Ok(match status {
-            Some(status) => GitBrief {
-                is_repo: true,
-                branch: status.branch,
-                changed: status.records.len() as u32,
-                ahead: status.ahead,
-                behind: status.behind,
-            },
+            Some(status) => {
+                let mut has_staged = false;
+                let mut has_unstaged = false;
+                for record in &status.records {
+                    let xy = match record {
+                        StatusRecord::Tracked { xy, .. } | StatusRecord::Unmerged { xy, .. } => xy,
+                        StatusRecord::Untracked(_) => continue,
+                    };
+                    let (staged, unstaged) = changed_sides(xy);
+                    has_staged |= staged.is_some();
+                    has_unstaged |= unstaged.is_some();
+                }
+                let mut additions = 0u32;
+                let mut deletions = 0u32;
+                for (enabled, args) in [
+                    (has_unstaged, &NUMSTAT_UNSTAGED[..]),
+                    (has_staged, &NUMSTAT_STAGED[..]),
+                ] {
+                    if !enabled {
+                        continue;
+                    }
+                    for (added, removed) in
+                        parse_numstat(&run_git_capture(path, args)).into_values()
+                    {
+                        additions = additions.saturating_add(u32::try_from(added).unwrap_or(0));
+                        deletions = deletions.saturating_add(u32::try_from(removed).unwrap_or(0));
+                    }
+                }
+                GitBrief {
+                    is_repo: true,
+                    branch: status.branch,
+                    changed: status.records.len() as u32,
+                    additions,
+                    deletions,
+                    ahead: status.ahead,
+                    behind: status.behind,
+                }
+            }
             None => GitBrief {
                 is_repo: false,
                 branch: None,
                 changed: 0,
+                additions: 0,
+                deletions: 0,
                 ahead: None,
                 behind: None,
             },
@@ -447,15 +480,10 @@ impl GitService {
         let has_staged = changes.iter().any(|c| c.staged);
 
         if has_unstaged {
-            merge_numstat(&mut changes, path, &["diff", "--numstat", "-z"], false);
+            merge_numstat(&mut changes, path, &NUMSTAT_UNSTAGED, false);
         }
         if has_staged {
-            merge_numstat(
-                &mut changes,
-                path,
-                &["diff", "--cached", "--numstat", "-z"],
-                true,
-            );
+            merge_numstat(&mut changes, path, &NUMSTAT_STAGED, true);
         }
 
         Ok(WorkingStatus {
@@ -2050,6 +2078,10 @@ fn status_records(path: &Path, ahead_behind: bool) -> Result<Option<StatusV2>, S
 /// Output options of the file-list reads, appended after the comparison args.
 const RAW_NUMSTAT: [&str; 3] = ["--raw", "--numstat", "-z"];
 
+/// Per-file line counts of the worktree and of the index.
+const NUMSTAT_UNSTAGED: [&str; 3] = ["diff", "--numstat", "-z"];
+const NUMSTAT_STAGED: [&str; 4] = ["diff", "--cached", "--numstat", "-z"];
+
 /// The git comparison of `old` with `new`, or of a root `new` with nothing. File lists and
 /// patches both build on it, so they pair renames and name files the same way.
 fn rev_compare_args<'a>(old: Option<&'a str>, new: &'a str) -> Vec<&'a str> {
@@ -2962,17 +2994,22 @@ fn mutation_error(output: &std::process::Output) -> ApiError {
     ApiError::Internal(message)
 }
 
+/// The staged and unstaged status letters of a porcelain `XY` pair; `None` for an unchanged side.
+fn changed_sides(xy: &str) -> (Option<char>, Option<char>) {
+    let mut chars = xy.chars();
+    let mut side = || chars.next().filter(|c| !matches!(c, ' ' | '.' | '?'));
+    (side(), side())
+}
+
 fn push_status_entries(
     changes: &mut Vec<GitChange>,
     file_path: &str,
     xy: &str,
     old_path: Option<&str>,
 ) {
-    let mut statuses = xy.chars();
-    let index = statuses.next().unwrap_or(' ');
-    let worktree = statuses.next().unwrap_or(' ');
+    let (staged, unstaged) = changed_sides(xy);
 
-    if index != ' ' && index != '.' && index != '?' {
+    if let Some(index) = staged {
         changes.push(GitChange {
             path: file_path.to_string(),
             status: index.to_string(),
@@ -2985,7 +3022,7 @@ fn push_status_entries(
         });
     }
 
-    if worktree != ' ' && worktree != '.' && worktree != '?' {
+    if let Some(worktree) = unstaged {
         changes.push(GitChange {
             path: file_path.to_string(),
             status: worktree.to_string(),
@@ -3127,6 +3164,7 @@ mod tests {
         assert!(brief.is_repo);
         assert_eq!(brief.branch.as_deref(), Some("main"));
         assert_eq!(brief.changed, 2);
+        assert_eq!((brief.additions, brief.deletions), (2, 2));
         assert_eq!((brief.ahead, brief.behind), (None, None), "no upstream");
 
         let plain = repo.with_extension("plain");

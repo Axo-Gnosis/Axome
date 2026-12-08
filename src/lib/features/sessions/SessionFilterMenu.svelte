@@ -16,6 +16,7 @@
 
   const STATUS_TOKENS: ReadonlyArray<readonly [string, string]> = [
     ['is:active', 'Active'],
+    ['is:pinned', 'Pinned'],
     ['is:archived', 'Archived']
   ]
   const KIND_TOKENS: ReadonlyArray<readonly [string, string, SessionItemKind]> = [

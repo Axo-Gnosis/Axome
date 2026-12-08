@@ -6,17 +6,15 @@ import { terminalItemKey } from '$lib/features/terminal/identity'
 import type { ActiveChatItem, ActiveTerminalItem, ChatLiveSummary, IndexedSession } from '$lib/types/backend'
 import { toggleToken } from '$lib/utils/queryTokens'
 import {
-  buildOpenSessionItem,
   buildSessionItems,
   createSessionItemProjection,
   EMPTY_INDEX,
-  findIndexedSession,
   formatRowTime,
   indexSessionWork,
   isSessionSelected,
-  openListStatus,
   projectLiveCounts,
   projectSessionBands,
+  statusOrIdle,
   type SessionItem
 } from './items'
 import type { OpenItem } from './openItem'
@@ -165,17 +163,18 @@ describe('buildSessionItems', () => {
 
     const chatsByHostKey = projectActiveChats(activeChats)
     assert.equal(chatsByHostKey.get(chatHostKey(otherRemote, sessionId))?.summary.waitingDetail, 'a review is waiting')
+    const work = indexSessionWork({
+      activeChats: [...chatsByHostKey.values()],
+      activeTerminals: [],
+      openItems: [local, remote]
+    })
     const rows = (
       [
-        [local, localIndex],
-        [remote, remoteIndex]
+        [FOLDER, localIndex],
+        [remoteFolder, remoteIndex]
       ] as const
-    ).map(([item, index]) =>
-      buildOpenSessionItem(
-        item,
-        chatsByHostKey.get(chatHostKey(item.folderPath, sessionId)),
-        findIndexedSession([index], sessionId)
-      )
+    ).flatMap(([folderPath, index]) =>
+      buildSessionItems({ folderPath, ...work.forFolder(folderPath), indexed: [index] })
     )
     assert.deepEqual(
       rows.map((row) => [row.key, row.title, row.tone, isSessionSelected(row, remote)]),
@@ -230,14 +229,21 @@ describe('buildSessionItems', () => {
       sessionId: null,
       title: 'New Chat'
     }
-    const draftRow = buildOpenSessionItem(draft)
+    const [draftRow] = projectSessionBands([], [], [draft]).live
     assert.equal(draftRow.target, draft)
     assert.equal(isSessionSelected(draftRow, draft), true)
-    assert.equal(openListStatus(draftRow, NOW).label, 'New chat')
+    assert.equal(statusOrIdle(draftRow, NOW).label, 'New chat')
     assert.deepEqual(build([], [], [], [draft]), [])
   })
 
-  test('project bands list a retained live chat nowhere and count chats and terminals apart', () => {
+  test('project bands list open chats and drafts as live, leave pinned out, and count what they list', () => {
+    const shelved: OpenChatItem = {
+      kind: 'chat',
+      key: 'chat:shelved',
+      folderPath: FOLDER,
+      sessionId: 'shelved',
+      title: 'Archived but open'
+    }
     const retained: OpenChatItem = {
       kind: 'chat',
       key: 'chat:retained',
@@ -245,10 +251,25 @@ describe('buildSessionItems', () => {
       sessionId: 'retained',
       title: 'Open chat'
     }
+    const pinnedOpen: OpenChatItem = {
+      kind: 'chat',
+      key: 'chat:pinned',
+      folderPath: FOLDER,
+      sessionId: 'pinned',
+      title: 'Pinned chat'
+    }
+    const draft: OpenChatItem = {
+      kind: 'chat',
+      key: 'chat:draft',
+      folderPath: FOLDER,
+      sessionId: null,
+      title: 'New Chat'
+    }
     const work = indexSessionWork({
       activeChats: [
         ...projectActiveChats([
-          makeActiveChat({ sessionId: 'retained' }),
+          makeActiveChat({ sessionId: 'retained' }, { running: true }),
+          makeActiveChat({ sessionId: 'pinned' }, { pendingQuestions: 1 }),
           makeActiveChat({ sessionId: 'other' })
         ]).values()
       ],
@@ -256,30 +277,65 @@ describe('buildSessionItems', () => {
         makeActiveTerminal(),
         makeActiveTerminal({ runId: 'task', kind: { type: 'task', taskId: 'b' } })
       ],
-      openItems: [retained]
+      openItems: [retained, pinnedOpen, draft, shelved]
     }).forFolder(FOLDER)
-    const indexed = ['retained', 'other', 'history'].map((sessionId) => makeIndexed({ sessionId }))
+    const indexed = [
+      makeIndexed({ sessionId: 'retained' }),
+      makeIndexed({ sessionId: 'pinned', pinned: true }),
+      makeIndexed({ sessionId: 'other' }),
+      makeIndexed({ sessionId: 'history' }),
+      makeIndexed({ sessionId: 'shelved', archived: true }),
+      makeIndexed({ sessionId: 'gone', archived: true })
+    ]
     const items = buildSessionItems({ folderPath: FOLDER, ...work, indexed })
-    const { live, past } = projectSessionBands(items, [])
+    const { live, past } = projectSessionBands(items, [], work.openItems)
 
+    // Working chat first, then draft, then idle open chats, then running terminals. Pinned is in neither band;
+    // an archived chat is listed only while open.
     assert.deepEqual(
       live.map(({ key }) => key),
-      [chatHostKey(FOLDER, 'other'), terminalItemKey(FOLDER, 'run-shell'), terminalItemKey(FOLDER, 'task')]
+      [
+        'chat:retained',
+        'chat:draft',
+        chatHostKey(FOLDER, 'other'),
+        'chat:shelved',
+        terminalItemKey(FOLDER, 'run-shell'),
+        terminalItemKey(FOLDER, 'task')
+      ]
     )
     assert.deepEqual(past.map(sessionIdOf), ['history'])
-    assert.deepEqual(projectLiveCounts(work, true), { chats: 1, terminals: 2 })
+    assert.deepEqual(projectLiveCounts(live, true), {
+      chats: 4,
+      terminals: 2,
+      tone: 'working'
+    })
+    assert.equal(
+      matchesSessionItem(
+        items.find((item) => sessionIdOf(item) === 'pinned')!,
+        parseSessionQuery('is:pinned'),
+        NOW
+      ),
+      true
+    )
+    assert.equal(
+      matchesSessionItem(
+        items.find((item) => sessionIdOf(item) === 'history')!,
+        parseSessionQuery('is:pinned'),
+        NOW
+      ),
+      false
+    )
     // An unreachable host's last list is not live.
-    assert.deepEqual(projectLiveCounts(work, false), { chats: 0, terminals: 0 })
+    assert.deepEqual(projectLiveCounts(live, false), { chats: 0, terminals: 0, tone: 'idle' })
   })
 
-  test('idle OPEN labels reflect the presentation clock without rebuilding history', () => {
+  test('idle labels reflect the presentation clock without rebuilding history', () => {
     const sessionId = 'idle'
     const item: OpenChatItem = { kind: 'chat', key: 'chat:idle', folderPath: FOLDER, sessionId, title: 'Idle chat' }
     const indexed = makeIndexed({ sessionId })
-    const row = buildOpenSessionItem(item, null, indexed)
-    assert.equal(openListStatus(row, NOW).label, formatRowTime(indexed.updatedAt, NOW))
-    assert.equal(openListStatus(row, Date.parse(isoAt(1, 9))).label, 'Yesterday')
     const [history] = build([], [], [indexed], [item])
+    assert.equal(statusOrIdle(history, NOW).label, formatRowTime(indexed.updatedAt, NOW))
+    assert.equal(statusOrIdle(history, Date.parse(isoAt(1, 9))).label, 'Yesterday')
     assert.equal(history.activeStatus, null)
     assert.equal(matchesSessionItem(history, parseSessionQuery('is:open'), NOW), true)
   })

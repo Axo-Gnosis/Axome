@@ -26,6 +26,8 @@ pub struct IndexedSession {
     pub model: Option<String>,
     #[serde(default)]
     pub archived: bool,
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

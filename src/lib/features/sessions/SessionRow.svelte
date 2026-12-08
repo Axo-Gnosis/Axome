@@ -2,7 +2,7 @@
   @component
   SessionRow — a session in the navigator or Continue list. Includes right-side
   hover peek and right-click
-  context menu (Close, Stop, Archive/Unarchive, Copy Session ID).
+  context menu (Pin/Unpin, Close, Stop, Archive/Unarchive, Copy Session ID).
 -->
 
 <script lang="ts">
@@ -17,6 +17,8 @@
     Cancel01Icon,
     CopyIcon,
     MessagesSquareIcon,
+    PinIcon,
+    PinOffIcon,
     StopIcon,
     TerminalIcon
   } from '@hugeicons/core-free-icons'
@@ -24,7 +26,14 @@
   import NamedIcon from '$lib/icons/NamedIcon.svelte'
   import { modelName } from '$lib/features/chat/format'
   import { notify } from '$lib/features/notifications/state.svelte'
-  import { archiveSession, closeChatSession, stopTerminal } from '$lib/features/workbench/actions.svelte'
+  import {
+    archiveSession,
+    closeChatSession,
+    closeOpenItem,
+    closeTerminal,
+    pinSession,
+    stopTerminal
+  } from '$lib/features/workbench/actions.svelte'
   import { getSelectedItem } from '$lib/features/workbench/openItems.svelte'
   import { getErrorMessage } from '$lib/utils/client-error'
   import { copyToClipboard } from '$lib/utils/clipboard'
@@ -34,7 +43,7 @@
     formatSessionTimestamp,
     isSessionOpen,
     isSessionSelected,
-    openListStatus,
+    statusOrIdle,
     type ActiveStatusDisplay,
     type SessionItem
   } from './items'
@@ -44,7 +53,7 @@
   let {
     item,
     variant = 'compact',
-    inOpenList = false,
+    showIdleStatus = false,
     on = 'surface',
     timeLabel = null,
     projectLabel = null,
@@ -53,12 +62,12 @@
     rowIndex,
     nowMs = Date.now(),
     offline = false,
-    onClose,
+    trailing,
     onContextMenuOpenChange
   }: {
     item: SessionItem
     variant?: 'active' | 'compact' | 'search' | 'continue'
-    inOpenList?: boolean
+    showIdleStatus?: boolean
     on?: 'ground' | 'surface'
     timeLabel?: string | null
     projectLabel?: string | null
@@ -68,26 +77,52 @@
     nowMs?: number
     /** The host is unreachable: show the last known row, dimmed, without live state or actions. */
     offline?: boolean
-    onClose?: () => void
+    /** The hover button, shown when the row can take that action. */
+    trailing?: 'close' | 'unpin'
     onContextMenuOpenChange?: (open: boolean) => void
   } = $props()
 
   const folderPath = $derived(item.target.folderPath)
   const sessionId = $derived(item.target.kind === 'chat' ? item.target.sessionId : null)
+  const retainedItem = $derived(item.target.kind === 'chat' && item.target.key !== undefined ? item.target : null)
   const isSelected = $derived(isSessionSelected(item, getSelectedItem()))
   const isOpen = $derived(isSessionOpen(item))
-  const activeStatus = $derived(offline ? null : inOpenList ? openListStatus(item, nowMs) : item.activeStatus)
+  const activeStatus = $derived(offline ? null : showIdleStatus ? statusOrIdle(item, nowMs) : item.activeStatus)
   const live = $derived(
     !offline && (item.target.kind === 'terminal' ? item.completed === null : item.activeChat !== null)
   )
   const hasPeek = $derived(item.indexed !== null || activeStatus !== null)
+  const canPin = $derived(
+    !offline && sessionId !== null && !item.isArchived && (item.indexed !== null || item.activeChat !== null)
+  )
+  const finishedRun = $derived(item.target.kind === 'terminal' && item.completed ? item.target : null)
+  const canClose = $derived(retainedItem !== null || (!offline && finishedRun !== null))
   const canStop = $derived(live && (item.target.kind === 'terminal' || sessionId !== null))
   const canArchive = $derived(!offline && item.indexed !== null && sessionId !== null)
-  const hasMenuActionsBeforeCopy = $derived(Boolean(onClose) || canStop || canArchive)
+  const hasMenuActionsBeforeCopy = $derived(canPin || canClose || canStop || canArchive)
 
   function openItem(): void {
     if (!offline) openSessionTarget(item.target)
   }
+
+  function closeRow(): void {
+    if (retainedItem) void closeOpenItem(retainedItem)
+    else if (finishedRun) {
+      closeTerminal(finishedRun).catch((error) => notify.error('Close terminal failed', getErrorMessage(error)))
+    }
+  }
+
+  function togglePin(): void {
+    if (sessionId !== null) void pinSession(folderPath, sessionId, !item.isPinned)
+  }
+
+  const trailingAction = $derived(
+    trailing === 'close' && canClose
+      ? { label: `Close ${item.title}`, icon: Cancel01Icon, run: closeRow }
+      : trailing === 'unpin' && canPin && item.isPinned
+        ? { label: `Unpin ${item.title}`, icon: PinOffIcon, run: togglePin }
+        : null
+  )
 
   function stopItem(): void {
     const target = item.target
@@ -111,14 +146,14 @@
   const rowClass = $derived(
     cn(
       triggerBase,
-      'group/session-row relative w-full text-sm',
+      'group/session-row relative isolate w-full overflow-hidden text-sm',
       rowLayout,
       offline && 'cursor-default opacity-55',
-      isSelected ? 'bg-raised' : offline ? '' : on === 'surface' ? 'hover:bg-raised' : 'hover:bg-surface',
+      isSelected ? !beamColor && 'bg-raised' : !offline && (on === 'surface' ? 'hover:bg-raised' : 'hover:bg-surface'),
       kbdFocused && 'shadow-[inset_0_0_0_1px_var(--color-accent)]'
     )
   )
-  const triggerClass = $derived(onClose ? cn(triggerBase, 'min-w-0 flex-1', rowLayout) : rowClass)
+  const triggerClass = $derived(trailingAction ? cn(triggerBase, 'min-w-0 flex-1', rowLayout) : rowClass)
 </script>
 
 {#snippet highlighted(segments: HighlightSegment[])}
@@ -159,7 +194,7 @@
       <span
         class={cn(
           'flex shrink-0 gap-1.5 font-mono text-xs text-subtle',
-          onClose && 'group-hover/session-row:mr-5 group-has-[:focus-visible]/session-row:mr-5'
+          trailingAction && 'group-hover/session-row:mr-5 group-has-[:focus-visible]/session-row:mr-5'
         )}
       >
         {#if item.completed}
@@ -170,7 +205,12 @@
       </span>
     {/if}
   {:else}
-    <span class="flex min-w-0 flex-1 flex-col gap-0.5">
+    <span
+      class={cn(
+        'flex min-w-0 flex-1 flex-col gap-0.5',
+        trailingAction && !projectLabel && 'group-hover/session-row:pr-5 group-has-[:focus-visible]/session-row:pr-5'
+      )}
+    >
       <span class="inline-flex max-w-full min-w-0 items-center gap-1.5">
         <span class={cn('min-w-0 truncate text-sm font-medium', isSelected ? 'text-bright' : 'text-fg')}>
           {#if titleSegments}
@@ -204,7 +244,7 @@
             <span
               class={cn(
                 'ml-2 shrink-0 font-mono text-2xs text-subtle',
-                onClose && 'group-hover/session-row:opacity-0 group-has-[:focus-visible]/session-row:opacity-0'
+                trailingAction && 'group-hover/session-row:opacity-0 group-has-[:focus-visible]/session-row:opacity-0'
               )}
             >
               {projectLabel}
@@ -221,6 +261,9 @@
           <span class="shrink-0">{item.sourceLabel}</span>
           {#if timeLabel}
             <span class="shrink-0">· <span class="font-mono">{timeLabel}</span></span>
+          {/if}
+          {#if item.isPinned}
+            <span class="shrink-0">· pinned</span>
           {/if}
           {#if isOpen}
             <span class="shrink-0">· open</span>
@@ -260,11 +303,13 @@
         {' '}{item.lastMessage.text}
       </p>
     {/if}
-    {#if peekUpdated || isOpen || item.isArchived}
+    {#if peekUpdated || isOpen || item.isPinned || item.isArchived}
       <div class="flex items-center justify-between gap-2 border-t border-edge pt-1.5 text-2xs text-subtle">
         <span>{peekUpdated ? `Updated ${peekUpdated}` : isOpen ? 'Open' : ''}</span>
         {#if item.isArchived}
           <span>Archived</span>
+        {:else if item.isPinned}
+          <span>Pinned</span>
         {:else if isOpen && peekUpdated}
           <span>Open</span>
         {/if}
@@ -273,8 +318,13 @@
   </div>
 {/snippet}
 
-{#snippet leftBeam()}
+{#snippet selectionChrome()}
   {#if isSelected && beamColor}
+    <span
+      class="session-selected-wash pointer-events-none absolute inset-0 -z-10"
+      style="--row-beam: {beamColor};"
+      aria-hidden="true"
+    ></span>
     <TabBeam position="left" color={beamColor} />
   {:else if isOpen && beamColor}
     <span
@@ -286,8 +336,24 @@
 {/snippet}
 
 {#snippet rowTrigger(props: HTMLButtonAttributes)}
-  <button {...props} type="button" class={triggerClass} data-session-row-idx={rowIndex}>
-    {#if !onClose}{@render leftBeam()}{/if}
+  <button
+    {...props}
+    type="button"
+    class={triggerClass}
+    data-session-row-idx={rowIndex}
+    onmousedown={(event) => {
+      props.onmousedown?.(event)
+      if (retainedItem && event.button === 1) event.preventDefault()
+    }}
+    onauxclick={(event) => {
+      props.onauxclick?.(event)
+      if (retainedItem && event.button === 1) {
+        event.preventDefault()
+        closeRow()
+      }
+    }}
+  >
+    {#if !trailingAction}{@render selectionChrome()}{/if}
     {@render rowContent()}
   </button>
 {/snippet}
@@ -310,19 +376,20 @@
 {/snippet}
 
 {#snippet row()}
-  {#if onClose}
+  {#if trailingAction}
+    {@const action = trailingAction}
     <div class={cn(rowClass, 'p-0')}>
-      {@render leftBeam()}
+      {@render selectionChrome()}
       {@render triggerWithPeek()}
       <IconButton
-        ariaLabel="Close {item.title}"
+        ariaLabel={action.label}
         class="absolute top-1/2 right-1.5 hidden -translate-y-1/2 rounded-sm transition-none group-hover/session-row:flex group-has-[:focus-visible]/session-row:flex hover:bg-overlay focus-visible:flex"
         onclick={(event) => {
           event.stopPropagation()
-          onClose()
+          action.run()
         }}
       >
-        <Icon icon={Cancel01Icon} size={12} />
+        <Icon icon={action.icon} size={12} />
       </IconButton>
     </div>
   {:else}
@@ -337,8 +404,14 @@
     </ContextMenu.Trigger>
 
     <ContextMenu.Content>
-      {#if onClose}
-        <ContextMenu.Item onSelect={onClose}>
+      {#if canPin}
+        <ContextMenu.Item onSelect={togglePin}>
+          <Icon icon={item.isPinned ? PinOffIcon : PinIcon} size={14} />
+          <span>{item.isPinned ? 'Unpin' : 'Pin'}</span>
+        </ContextMenu.Item>
+      {/if}
+      {#if canClose}
+        <ContextMenu.Item onSelect={closeRow}>
           <Icon icon={Cancel01Icon} size={14} />
           <span>Close</span>
         </ContextMenu.Item>
@@ -371,3 +444,34 @@
 {:else}
   {@render row()}
 {/if}
+
+<style>
+  /* Right-to-left light spill from the open chat pane in the project's tab-beam color. */
+  .session-selected-wash {
+    background: linear-gradient(
+      270deg,
+      color-mix(in srgb, var(--row-beam) 18%, transparent) 0%,
+      color-mix(in srgb, var(--row-beam) 8%, transparent) 46%,
+      color-mix(in srgb, var(--row-beam) 1.5%, transparent) 100%
+    );
+    transform-origin: right center;
+    animation: session-selected-sweep 240ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+
+  @keyframes session-selected-sweep {
+    from {
+      opacity: 0;
+      transform: scaleX(0.35);
+    }
+    to {
+      opacity: 1;
+      transform: scaleX(1);
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .session-selected-wash {
+      animation: none;
+    }
+  }
+</style>

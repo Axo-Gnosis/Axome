@@ -2,11 +2,9 @@ import { SvelteMap } from 'svelte/reactivity'
 import { backend } from '$lib/api/backend'
 import type { CompletedTerminalItem, GitBrief } from '$lib/types/backend'
 
-export type ProjectGit = Pick<GitBrief, 'is_repo' | 'branch' | 'changed'>
-
 interface ProjectDetails {
   completed: readonly CompletedTerminalItem[]
-  git: ProjectGit | null
+  git: GitBrief | null
 }
 
 const EMPTY: ProjectDetails = { completed: [], git: null }
@@ -33,8 +31,7 @@ export async function refreshCompletedRuns(folder: string): Promise<void> {
 
 export async function refreshProjectGit(folder: string): Promise<void> {
   try {
-    const { is_repo, branch, changed } = await backend.git.getBrief(folder)
-    remember(folder, { git: { is_repo, branch, changed } })
+    remember(folder, { git: await backend.git.getBrief(folder) })
   } catch {
     // Keep the last brief.
   }

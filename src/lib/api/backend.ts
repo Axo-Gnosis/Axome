@@ -671,6 +671,13 @@ export const backend = {
         archived
       })
     },
+    setPinned(folderPath: string, sessionId: string, pinned: boolean): Promise<SessionIndexSnapshot> {
+      return invoke<SessionIndexSnapshot>('session_index_set_pinned', {
+        folderPath,
+        sessionId,
+        pinned
+      })
+    },
     onChanged(handler: (event: { folderPath: string }) => void): Promise<Unsubscribe> {
       return getHostTransport().subscribe('sessions-changed', handler)
     }

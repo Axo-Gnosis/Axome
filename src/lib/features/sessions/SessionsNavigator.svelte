@@ -6,27 +6,16 @@
   import { SidebarNote, SidebarRow } from '$lib/components/ui/sidebar-row'
   import * as Tooltip from '$lib/components/ui/tooltip'
   import SidebarDivision from '$lib/components/layout/SidebarDivision.svelte'
-  import { getActiveChat } from '$lib/features/active-work/state.svelte'
   import { watchRemoteStatuses } from '$lib/features/remotes/status.svelte'
   import { openBrowser } from '$lib/features/browser/state.svelte'
   import { getSavedProjects, projectName } from '$lib/features/projects/state.svelte'
-  import { closeOpenItem } from '$lib/features/workbench/actions.svelte'
   import { getActiveFolderPath } from '$lib/features/workbench/focus.svelte'
-  import { getOpenItems } from '$lib/features/workbench/openItems.svelte'
   import Icon from '$lib/icons/Icon.svelte'
   import { cn } from '$lib/utils/cn'
   import { logicalKey } from '$lib/utils/keyboardEvent'
   import { normalizeAbsolutePath } from '$lib/utils/paths'
-  import { Add01Icon } from '@hugeicons/core-free-icons'
-  import {
-    buildOpenSessionItem,
-    createSessionItemProjection,
-    EMPTY_INDEX,
-    findIndexedSession,
-    formatSessionTimestamp,
-    type SessionItem
-  } from './items'
-  import type { OpenItem } from './openItem'
+  import { Add01Icon, ChevronsDownUpIcon, UnfoldMoreIcon } from '@hugeicons/core-free-icons'
+  import { createSessionItemProjection, EMPTY_INDEX, formatSessionTimestamp, type SessionItem } from './items'
   import {
     DEFAULT_SESSION_SORT,
     isFlatSessionView,
@@ -40,12 +29,12 @@
   import ProjectNavigatorRow from './ProjectNavigatorRow.svelte'
   import SessionFilterMenu from './SessionFilterMenu.svelte'
   import SessionRow from './SessionRow.svelte'
-  import { activateSessionsFolder, getSessionIndex } from './state.svelte'
+  import { activateSessionsFolder, getSessionIndex, observeSessionsCache } from './state.svelte'
   import { getSessionWorkByFolder, isProjectHostConnected, openSessionTarget } from './work.svelte'
 
   const SEARCH_PAGE = 100
-  const DEFAULT_PROJECT_ROWS = 5
-  const PROJECT_ROWS_STEP = 10
+  const DEFAULT_PROJECT_ROWS = 4
+  const PROJECT_ROWS_STEP = 5
   const KBD_HINT_CLASS = 'h-4 min-w-4 px-1 text-2xs'
 
   let { onContextMenuOpen }: { onContextMenuOpen: () => void } = $props()
@@ -75,53 +64,58 @@
     if (open) onContextMenuOpen()
   }
 
-  // Expanded project keys and paginated visible row counts per project.
-  let expandedProjects = $state<Record<string, boolean>>({})
+  // Collapsed project keys (projects start expanded) and paginated visible row counts per project.
+  let collapsedProjects = $state<Record<string, boolean>>({})
   let projectVisibleLimits = $state<Record<string, number>>({})
 
   const sessionIndexReleases = new Map<string, () => void>()
+  const sessionCacheReleases = new Map<string, () => void>()
   const projection = createSessionItemProjection()
 
   let filtering = $derived(query.trim().length > 0)
   let flatMode = $derived(isFlatSessionView(query, sort))
+  let anyProjectExpanded = $derived(projectPaths.some((path) => !collapsedProjects[normalizeAbsolutePath(path)]))
   let history = $derived(
     sessionHistoryFolders({
       projects: projectPaths,
       liveFolders: workByFolder.liveFolders,
       openFolders: workByFolder.openFolders,
-      expanded: (folder) => expandedProjects[folder] === true,
+      expanded: (folder) => !collapsedProjects[folder],
       flat: flatMode
     })
   )
 
-  $effect(() => {
-    if (!activeFolderPath) return
-    const folder = normalizeAbsolutePath(activeFolderPath)
-    if (projectPaths.some((path) => normalizeAbsolutePath(path) === folder)) {
-      untrack(() => {
-        if (expandedProjects[folder] === undefined) expandedProjects[folder] = true
-      })
+  function syncReleases(
+    releases: Map<string, () => void>,
+    wanted: ReadonlySet<string>,
+    acquire: (folder: string) => () => void
+  ) {
+    for (const folder of wanted) if (!releases.has(folder)) releases.set(folder, acquire(folder))
+    for (const [folder, release] of releases) {
+      if (wanted.has(folder)) continue
+      release()
+      releases.delete(folder)
     }
-  })
+  }
 
   $effect(() => {
     const { observed, searchable } = history
-    const projected = flatMode || filterMenuOpen ? new Set([...observed, ...searchable]) : observed
+    // Read SQLite cache for every connected project so Pinned stays complete even when projects are collapsed.
+    const cached = new Set<string>()
+    for (const folder of searchable) {
+      if (isProjectHostConnected(folder)) cached.add(folder)
+    }
+    const projected = new Set([...observed, ...searchable])
     untrack(() => {
-      for (const folder of observed) {
-        if (!sessionIndexReleases.has(folder)) sessionIndexReleases.set(folder, activateSessionsFolder(folder))
-      }
-      for (const [folder, release] of sessionIndexReleases) {
-        if (observed.has(folder)) continue
-        release()
-        sessionIndexReleases.delete(folder)
-      }
+      syncReleases(sessionCacheReleases, cached, observeSessionsCache)
+      syncReleases(sessionIndexReleases, observed, activateSessionsFolder)
       projection.retain(projected)
     })
   })
 
   onDestroy(() => {
     for (const release of sessionIndexReleases.values()) release()
+    for (const release of sessionCacheReleases.values()) release()
   })
 
   function folderItems(folder: string): SessionItem[] {
@@ -131,21 +125,15 @@
 
   let allItems = $derived(flatMode || filterMenuOpen ? [...history.searchable].flatMap(folderItems) : [])
 
-  let openEntries = $derived.by((): { openItem: OpenItem; item: SessionItem }[] => {
+  let pinnedItems = $derived.by((): SessionItem[] => {
     if (flatMode) return []
-    return getOpenItems().map((openItem) => {
-      const { folderPath } = openItem
-      const id = openItem.kind === 'chat' ? openItem.sessionId : null
-      const item =
-        id === null
-          ? buildOpenSessionItem(openItem)
-          : buildOpenSessionItem(
-              openItem,
-              getActiveChat(folderPath, id),
-              findIndexedSession(getSessionIndex(folderPath).snapshot?.sessions ?? EMPTY_INDEX, id)
-            )
-      return { openItem, item }
-    })
+    const items: SessionItem[] = []
+    for (const folder of history.searchable) {
+      for (const item of folderItems(folder)) {
+        if (item.isPinned) items.push(item)
+      }
+    }
+    return items.sort((a, b) => b.updatedMs - a.updatedMs || a.key.localeCompare(b.key))
   })
 
   onMount(watchRemoteStatuses)
@@ -232,13 +220,24 @@
     }
   }
 
+  function setProjectCollapsed(folder: string, collapsed: boolean) {
+    // Reset pagination on reopen so the collapse slide finishes without snapping mid-animation.
+    if (!collapsed && collapsedProjects[folder]) delete projectVisibleLimits[folder]
+    collapsedProjects[folder] = collapsed
+  }
+
+  function toggleAllProjects() {
+    const collapse = anyProjectExpanded
+    for (const path of projectPaths) setProjectCollapsed(normalizeAbsolutePath(path), collapse)
+  }
+
   export async function revealProject(path: string): Promise<void> {
     const folder = normalizeAbsolutePath(path)
     query = ''
     sort = DEFAULT_SESSION_SORT
     resetSearchPosition()
     filterMenuOpen = false
-    expandedProjects[folder] = true
+    setProjectCollapsed(folder, false)
     await tick()
     const trigger = listEl?.querySelector<HTMLElement>(`[data-session-project="${CSS.escape(folder)}"]`)
     trigger?.focus({ preventScroll: true })
@@ -318,20 +317,22 @@
         </SidebarDivision>
       {/if}
     {:else}
-      <!-- OPEN section -->
-      {#if openEntries.length > 0}
-        <SidebarDivision title="Open" on="surface" border={false}>
+      <!-- PINNED section -->
+      {#if pinnedItems.length > 0}
+        <SidebarDivision title="Pinned" on="surface" border={false}>
           {#snippet titleExtra()}
-            <span class="font-mono text-xs text-subtle tabular-nums">{openEntries.length}</span>
+            <span class="font-mono text-xs text-subtle tabular-nums">{pinnedItems.length}</span>
           {/snippet}
-          {#each openEntries as entry (entry.openItem.key)}
+          {#each pinnedItems as item (item.key)}
+            {@const connected = isProjectHostConnected(item.target.folderPath)}
             <SessionRow
-              item={entry.item}
+              {item}
               variant="active"
-              inOpenList
+              showIdleStatus
+              offline={!connected}
               on="surface"
-              projectLabel={projectName(entry.openItem.folderPath)}
-              onClose={() => void closeOpenItem(entry.openItem)}
+              projectLabel={projectName(item.target.folderPath)}
+              trailing="unpin"
               onContextMenuOpenChange={trackContextMenu}
               {nowMs}
             />
@@ -340,8 +341,16 @@
       {/if}
 
       <!-- PROJECTS section -->
-      <SidebarDivision title="Projects" on="surface" border={openEntries.length > 0}>
+      <SidebarDivision title="Projects" on="surface" border={pinnedItems.length > 0}>
         {#snippet headerActions()}
+          {#if savedProjects.length > 0}
+            <IconButton
+              tooltip={anyProjectExpanded ? 'Collapse all projects' : 'Expand all projects'}
+              onclick={toggleAllProjects}
+            >
+              <Icon icon={anyProjectExpanded ? ChevronsDownUpIcon : UnfoldMoreIcon} size={13} />
+            </IconButton>
+          {/if}
           <IconButton tooltip="Open Folder…" onclick={() => openBrowser()}>
             <Icon icon={Add01Icon} size={13} />
           </IconButton>
@@ -357,18 +366,17 @@
         {:else}
           {#each savedProjects as { path: folderPath }, index (folderPath)}
             {@const folder = normalizeAbsolutePath(folderPath)}
-            {@const limit = projectVisibleLimits[folderPath] ?? DEFAULT_PROJECT_ROWS}
+            {@const limit = projectVisibleLimits[folder] ?? DEFAULT_PROJECT_ROWS}
             <div class={cn(index > 0 && 'border-t border-edge')}>
               <ProjectNavigatorRow
                 {folder}
                 focused={activeFolderPath !== null && normalizeAbsolutePath(activeFolderPath) === folder}
-                expanded={!!expandedProjects[folder]}
+                expanded={!collapsedProjects[folder]}
                 visibleLimit={limit}
                 {nowMs}
                 getItems={folderItems}
-                onToggle={() => (expandedProjects[folder] = !expandedProjects[folder])}
-                onShowOlder={() =>
-                  (projectVisibleLimits = { ...projectVisibleLimits, [folderPath]: limit + PROJECT_ROWS_STEP })}
+                onToggle={() => setProjectCollapsed(folder, !collapsedProjects[folder])}
+                onShowOlder={() => (projectVisibleLimits[folder] = limit + PROJECT_ROWS_STEP)}
                 onContextMenuOpenChange={trackContextMenu}
               />
             </div>

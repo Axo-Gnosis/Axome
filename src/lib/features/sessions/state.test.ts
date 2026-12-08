@@ -16,7 +16,7 @@ const code = compiled.replace(
   /from (['"])([^'"]+)\1/g,
   (_match, _quote, specifier: string) => `from ${JSON.stringify(import.meta.resolve(specifier))}`
 )
-const { activateSessionsFolder, getSessionIndex } = (await import(
+const { activateSessionsFolder, getSessionIndex, observeSessionsCache } = (await import(
   `data:text/javascript;base64,${Buffer.from(code).toString('base64')}`
 )) as typeof SessionState
 
@@ -108,4 +108,30 @@ test('session index loads are bounded, shared and dropped on final release', asy
   assert.equal(requests.length, 8)
   assert.equal(unsubscribes, 1)
   assert.equal(peak, 4)
+
+  // Cache-only observers read SQLite without scanning journals, and upgrade cleanly when expanded.
+  requests.length = 0
+  const releaseCache = observeSessionsCache('/cached')
+  await turn()
+  assert.deepEqual(
+    requests.map(({ folder, method }) => [folder, method]),
+    [['/cached', 'session_index_get']]
+  )
+  requests[0].reply.resolve(snapshot)
+  await turn()
+  assert.equal(requests.length, 1, 'cache-only observer must not schedule session_index_refresh')
+  assert.deepEqual(getSessionIndex('/cached').snapshot, snapshot)
+
+  const releaseRefresh = activateSessionsFolder('/cached')
+  await turn()
+  assert.deepEqual(
+    requests.slice(1).map(({ folder, method }) => [folder, method]),
+    [['/cached', 'session_index_refresh']]
+  )
+  requests[1].reply.resolve(snapshot)
+  await turn()
+  releaseRefresh()
+  assert.deepEqual(getSessionIndex('/cached').snapshot, snapshot, 'cache remains alive until last observer releases')
+  releaseCache()
+  assert.equal(getSessionIndex('/cached').snapshot, null)
 })
