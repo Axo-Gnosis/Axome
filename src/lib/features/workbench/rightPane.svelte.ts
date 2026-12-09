@@ -410,7 +410,7 @@ export function openDiffTab(
 ): TabId {
   const key = folderPath
   const source: DiffSource =
-    input.kind === 'working' || input.kind === 'turn' ? { ...input, revealNonce: ++nextRevealNonce } : input
+    input.kind === 'working' || input.kind === 'chat' ? { ...input, revealNonce: ++nextRevealNonce } : input
   const clipboard = source.kind === 'compare' && source.left.kind === 'clipboard'
   const plan = planTab(key, temporary && source.kind !== 'compare', (tab): tab is DiffTab => {
     if (tab.kind !== 'diff') return false

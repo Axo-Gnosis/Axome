@@ -491,7 +491,7 @@
     </div>
   {/if}
   {#if !turn.running}
-    <TurnChangesCard {turn} {folderPath} {sessionId} />
+    <TurnChangesCard {turn} files={controller.changes?.groups[turn.id] ?? []} {folderPath} {sessionId} />
     <div class="flex min-h-5 max-w-full items-center gap-1 self-start text-subtle">
       {#if lastAssistant}
         <IconButton tooltip="Copy" class="shrink-0 text-subtle" onclick={() => void copyToClipboard(copyText)}

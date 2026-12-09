@@ -5,6 +5,14 @@ Surveys of axo as Axome sees it. Each was made by a read-only subagent against a
 - **Labels:** claims marked [INFERENCE] were not verified directly.
 - **Axome side:** reports cite Axome at its HEAD of the day where they mention it. Axome had not changed between the `6cdaeb4` and `843cd73` surveys; later surveys follow Axome's own adoption work.
 
+## axo `1ff7741` (2026-12-08): pin-bump survey from `35dcb4d`
+
+Written during the adoption, so its break list comes from a real build and some behaviors from Axome's own tests. The topic is [T17](../plan.md#t17-axo-1ff7741-file-changes-across-the-session-tree).
+
+| File | Question |
+|---|---|
+| [`axo-1ff7741/file-changes.md`](axo-1ff7741/file-changes.md) | What the commits past `35dcb4d` change: command-observed file changes, deletions, tree-wide collection with anchors and call outcomes, the re-query event, restore; what broke in Axome; what its tests observed, including where a command's change has no earlier bytes |
+
 ## axo `35dcb4d` (2026-12-04): pin-bump survey from `4e5cbcd`
 
 The topic is [T16](../plan.md#t16-axo-35dcb4d-request-setup-side-requests-session-info).

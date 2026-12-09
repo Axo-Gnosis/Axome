@@ -327,29 +327,26 @@ impl Host {
             .block_on(self.axo.local_files(&folder, &session_id))?
     }
 
-    pub fn chat_squash_changes(
+    pub fn chat_changes(
         &self,
         folder_path: String,
         session_id: String,
-        changes: Vec<serde_json::Value>,
-    ) -> Result<Vec<axome_protocol::chat::ChatSquashedChange>, ApiError> {
+        groups: Vec<axome_protocol::chat::ChatChangeGroup>,
+    ) -> Result<axome_protocol::chat::ChatChanges, ApiError> {
         let folder = resolve_folder(&folder_path)?;
         self.axo
-            .block_on(self.axo.squash_changes(&folder, &session_id, changes))?
+            .block_on(self.axo.changes(&folder, &session_id, groups))?
     }
 
-    pub fn chat_turn_diff_file(
+    pub fn chat_change_diff(
         &self,
         folder_path: String,
-        session_id: String,
-        before_sha: Option<String>,
-        after_sha: String,
+        before: Option<axome_protocol::chat::ChatBlob>,
+        after: Option<axome_protocol::chat::ChatBlob>,
     ) -> Result<axome_protocol::git::DiffFileContent, ApiError> {
         let folder = resolve_folder(&folder_path)?;
-        self.axo.block_on(
-            self.axo
-                .turn_diff_file(&folder, &session_id, before_sha, after_sha),
-        )?
+        self.axo
+            .block_on(self.axo.change_diff(&folder, before, after))?
     }
 
     pub fn chat_nested_calls(

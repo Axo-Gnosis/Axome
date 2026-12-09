@@ -8,10 +8,11 @@ use axo::{Axo, Command, ConfigLayer, ConfigSource, PromptRequest, SessionOptions
 use axo_ai::testing::{reply_text, reply_tool_calls};
 use axo_ai::{FileCredentialStore, Models, ModelsConfig, ModelsOptions, ScriptedApi, ScriptedTurn};
 use axome_protocol::chat::{
-    ChatAnswer, ChatAnswerValue, ChatAskBlock, ChatCommandKind, ChatEntry, ChatEntryBody,
-    ChatEvent, ChatJobKind, ChatJobStatus, ChatLinkTarget, ChatLive, ChatOutputChunk,
-    ChatOutputStream, ChatPart, ChatRunOutcome, ChatServiceTier, ChatThinking,
+    ChatAnswer, ChatAnswerValue, ChatAskBlock, ChatBlock, ChatChangeGroup, ChatCommandKind,
+    ChatEntry, ChatEntryBody, ChatEvent, ChatJobKind, ChatJobStatus, ChatLinkTarget, ChatLive,
+    ChatOutputChunk, ChatOutputStream, ChatPart, ChatRunOutcome, ChatServiceTier, ChatThinking,
 };
+use axome_protocol::file_diff::GitStatus;
 use axome_protocol::memory::{MemoryCaptureQuery, MemoryCaptureTrigger, MemoryFactOutcome};
 use base64::Engine as _;
 use parking_lot::Mutex;
@@ -431,6 +432,28 @@ fn collector() -> (Events, EventSink<ChatEvent>) {
         Ok(())
     });
     (events, sink)
+}
+
+/// The assistant entry that made tool call `call`: what a change of that call is anchored to.
+fn tool_call_entry(events: &Events, call: &str) -> String {
+    events
+        .lock()
+        .iter()
+        .find_map(|event| match event {
+            ChatEvent::Entry {
+                entry:
+                    ChatEntry {
+                        id,
+                        body: ChatEntryBody::Assistant { blocks, .. },
+                        ..
+                    },
+            } => blocks
+                .iter()
+                .any(|block| matches!(block, ChatBlock::ToolCall { id, .. } if id == call))
+                .then(|| id.clone()),
+            _ => None,
+        })
+        .unwrap()
 }
 
 async fn wait_settled(events: &Events, runs: usize) {
@@ -2437,7 +2460,7 @@ async fn child_readonly_resume_pinning_and_close_lifecycle() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn turn_snapshots_and_squash_work_across_live_and_closed_sessions() {
+async fn changes_group_by_anchor_across_live_and_closed_sessions() {
     let fixture = Fixture::new(vec![
         ScriptedTurn::Reply(reply_tool_calls(&[("r1", "read", json!({"path": "notes.txt"}))])),
         ScriptedTurn::Reply(reply_tool_calls(&[(
@@ -2476,59 +2499,64 @@ async fn turn_snapshots_and_squash_work_across_live_and_closed_sessions() {
         .prompt(&session_id, "update files", &events, 1)
         .await;
 
-    let changes: Vec<Value> = {
-        let log = events.lock();
-        log.iter()
-            .filter_map(|event| match event {
-                ChatEvent::Entry {
-                    entry:
-                        ChatEntry {
-                            body:
-                                ChatEntryBody::ToolResult {
-                                    details: Some(details),
-                                    is_error: false,
-                                    ..
-                                },
-                            ..
-                        },
-                } => details.get("files").and_then(Value::as_array),
-                _ => None,
-            })
-            .flatten()
-            .filter_map(|record| {
-                record
-                    .get("change")
-                    .filter(|change| !change.is_null())
-                    .cloned()
-            })
-            .collect()
-    };
-    assert_eq!(changes.len(), 3);
+    let groups = vec![
+        ChatChangeGroup {
+            id: "a".into(),
+            entries: vec![tool_call_entry(&events, "e1")],
+        },
+        ChatChangeGroup {
+            id: "b".into(),
+            entries: vec![tool_call_entry(&events, "e2")],
+        },
+        ChatChangeGroup {
+            id: "none".into(),
+            entries: vec![tool_call_entry(&events, "r1")],
+        },
+    ];
 
-    // Live session squash & snapshot diff read
-    let squashed_live = fixture
+    let live = fixture
         .service
-        .squash_changes(&fixture.folder, &session_id, changes.clone())
+        .changes(&fixture.folder, &session_id, groups.clone())
         .await
         .unwrap();
-    assert_eq!(squashed_live.len(), 2);
-    let notes = &squashed_live[0];
-    assert_eq!(notes.mutations, 2);
-    assert!(!notes.created);
-    assert!(!notes.discontinuous);
+    assert_eq!(live.session.len(), 2);
+    let notes = &live.session[0];
+    assert_eq!(notes.status, GitStatus::Modified);
+    assert!(!notes.discontinuous && !notes.observed && !notes.unfinished);
     assert_eq!(
         (notes.additions, notes.deletions),
         (Some(2), Some(1)),
         "re-diffed multi-mutation diff"
     );
+    let local = &live.session[1];
+    assert_eq!(local.url.as_deref(), Some("local://scratch.md"));
+    assert_eq!(local.status, GitStatus::Added);
+    assert_eq!(local.before, None);
+
+    assert_eq!(
+        live.groups.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["a", "b"],
+        "a group whose entries changed nothing is omitted"
+    );
+    let first = &live.groups["a"];
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].key, notes.key);
+    let second = &live.groups["b"];
+    assert_eq!(
+        second
+            .iter()
+            .map(|file| file.key.as_str())
+            .collect::<Vec<_>>(),
+        [notes.key.as_str(), local.key.as_str()]
+    );
+    assert_eq!(
+        first[0].after, second[0].before,
+        "the turns chain on one blob"
+    );
+
     let notes_content = fixture
         .service
-        .turn_diff_file(
-            &fixture.folder,
-            &session_id,
-            notes.before_sha.clone(),
-            notes.after_sha.clone(),
-        )
+        .change_diff(&fixture.folder, notes.before.clone(), notes.after.clone())
         .await
         .unwrap();
     assert!(!notes_content.binary);
@@ -2540,14 +2568,9 @@ async fn turn_snapshots_and_squash_work_across_live_and_closed_sessions() {
         notes_content.new_content.as_deref(),
         Some("Remember the final greeting.\nextra line\n")
     );
-
-    let local = &squashed_live[1];
-    assert_eq!(local.url.as_deref(), Some("local://scratch.md"));
-    assert!(local.created);
-    assert_eq!(local.before_sha, None);
     let local_content = fixture
         .service
-        .turn_diff_file(&fixture.folder, &session_id, None, local.after_sha.clone())
+        .change_diff(&fixture.folder, None, local.after.clone())
         .await
         .unwrap();
     assert_eq!(local_content.old_content, None);
@@ -2556,26 +2579,173 @@ async fn turn_snapshots_and_squash_work_across_live_and_closed_sessions() {
         Some("# Scratch\nLine 2\n")
     );
 
-    // Closed session squash & snapshot diff read (lock-free Axo path)
-    fixture.service.close(&session_id).await.unwrap();
-    let squashed_closed = fixture
+    // A blob is read only through a session of this folder.
+    let outside = std::env::temp_dir();
+    assert!(fixture
         .service
-        .squash_changes(&fixture.folder, &session_id, changes)
+        .change_diff(&outside, None, local.after.clone())
+        .await
+        .is_err());
+
+    // Closed session: the lock-free Axo path gives the same answer.
+    fixture.service.close(&session_id).await.unwrap();
+    let closed = fixture
+        .service
+        .changes(&fixture.folder, &session_id, groups)
         .await
         .unwrap();
-    assert_eq!(squashed_closed, squashed_live);
+    assert_eq!(closed, live);
     let notes_closed = fixture
         .service
-        .turn_diff_file(
-            &fixture.folder,
-            &session_id,
-            notes.before_sha.clone(),
-            notes.after_sha.clone(),
-        )
+        .change_diff(&fixture.folder, notes.before.clone(), notes.after.clone())
         .await
         .unwrap();
     assert_eq!(notes_closed.old_content, notes_content.old_content);
     assert_eq!(notes_closed.new_content, notes_content.new_content);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn changes_include_a_child_session_and_read_its_blobs() {
+    let fixture = Fixture::new(vec![ScriptedTurn::Reply(reply_text("noted"))]).await;
+    fixture.api.lane(
+        "m2",
+        vec![
+            ScriptedTurn::Reply(reply_tool_calls(&[(
+                "w1",
+                "write",
+                json!({"path": "child.txt", "content": "from the child\n"}),
+            )])),
+            ScriptedTurn::Reply(reply_text("child done")),
+        ],
+    );
+    let id = fixture.create().await;
+    let _events = fixture.attach(&id, "a").await;
+    let session = fixture.service.sessions.lock()[&id].session.clone();
+    let child = session
+        .spawn(axo::SpawnRequest {
+            task: "write it".into(),
+            model: Some("test/m2".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let live = child.session.attach(None).await.live;
+            if !live.running && live.maintenance.is_none() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let changes = fixture
+        .service
+        .changes(&fixture.folder, &id, Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(changes.session.len(), 1);
+    let file = &changes.session[0];
+    assert!(file.path.ends_with("child.txt"));
+    assert_eq!(file.status, GitStatus::Added);
+    let after = file.after.clone().unwrap();
+    assert_eq!(after.session_id, child.session.id());
+    assert!(changes.groups.is_empty());
+
+    let content = fixture
+        .service
+        .change_diff(&fixture.folder, None, Some(after))
+        .await
+        .unwrap();
+    assert_eq!(content.old_content, None);
+    assert_eq!(content.new_content.as_deref(), Some("from the child\n"));
+    session.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn changes_mark_files_a_command_created_modified_and_deleted() {
+    let fixture = Fixture::new(vec![
+        ScriptedTurn::Reply(reply_tool_calls(&[(
+            "b1",
+            "bash",
+            json!({"command": "printf 'made\\n' > made.txt && printf 'more\\n' >> notes.txt && mkdir gone && printf 'x\\n' > gone/old.txt"}),
+        )])),
+        ScriptedTurn::Reply(reply_tool_calls(&[(
+            "b2",
+            "bash",
+            json!({"command": "rm gone/old.txt && rm made.txt && false"}),
+        )])),
+        ScriptedTurn::Reply(reply_text("done")),
+    ])
+    .await;
+    let id = fixture.create().await;
+    let events = fixture.attach(&id, "a").await;
+    fixture.prompt(&id, "run it", &events, 1).await;
+
+    let changes = fixture
+        .service
+        .changes(
+            &fixture.folder,
+            &id,
+            vec![
+                ChatChangeGroup {
+                    id: "first".into(),
+                    entries: vec![tool_call_entry(&events, "b1")],
+                },
+                ChatChangeGroup {
+                    id: "second".into(),
+                    entries: vec![tool_call_entry(&events, "b2")],
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    let rows = |files: &[axome_protocol::chat::ChatFileChange]| {
+        let mut rows: Vec<_> = files
+            .iter()
+            .map(|file| {
+                assert!(file.observed, "{} was changed by a command", file.path);
+                // A command that exits non-zero still finished.
+                assert!(!file.unfinished);
+                let name = file.path.rsplit('/').next().unwrap().to_owned();
+                (name, file.status)
+            })
+            .collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        rows
+    };
+    let named = |name: &str, status| (name.to_owned(), status);
+    assert_eq!(
+        rows(&changes.groups["first"]),
+        [
+            named("made.txt", GitStatus::Added),
+            named("notes.txt", GitStatus::Modified),
+            named("old.txt", GitStatus::Added),
+        ]
+    );
+    assert_eq!(
+        rows(&changes.groups["second"]),
+        [
+            named("made.txt", GitStatus::Deleted),
+            named("old.txt", GitStatus::Deleted),
+        ]
+    );
+    // Created then deleted is nothing on disk over the whole chat, even though axo cannot tie a
+    // command's deletion to the bytes it removed and so keeps the file as discontinuous.
+    assert_eq!(
+        rows(&changes.session),
+        [named("notes.txt", GitStatus::Modified)]
+    );
+    // Outside git, a command changes files whose earlier bytes nobody saved: no diff to show.
+    let modified = &changes.session[0];
+    assert!(modified.before.is_none() && modified.after.is_some());
+    let deleted = changes.groups["second"]
+        .iter()
+        .find(|file| file.path.ends_with("made.txt"))
+        .unwrap();
+    assert!(deleted.before.is_none() && deleted.after.is_none());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2711,19 +2881,26 @@ async fn queue_orders_steers_first_withdraws_and_send_now_releases_held_input() 
 
 #[test]
 fn diff_content_marks_binary_sides() {
-    let text = super::diff_content(Some(b"a".to_vec()), b"b".to_vec());
+    use super::changes::diff_content;
+    let text = diff_content(Some(b"a".to_vec()), Some(b"b".to_vec()));
     assert_eq!(text.old_content.as_deref(), Some("a"));
     assert_eq!(text.new_content.as_deref(), Some("b"));
     assert!(!text.binary);
 
-    let created = super::diff_content(None, b"b".to_vec());
+    let created = diff_content(None, Some(b"b".to_vec()));
     assert_eq!(created.old_content, None);
     assert_eq!(created.new_content.as_deref(), Some("b"));
     assert!(!created.binary);
 
+    let deleted = diff_content(Some(b"a".to_vec()), None);
+    assert_eq!(deleted.old_content.as_deref(), Some("a"));
+    assert_eq!(deleted.new_content, None);
+    assert!(!deleted.binary);
+
     for content in [
-        super::diff_content(Some(vec![0]), b"b".to_vec()),
-        super::diff_content(Some(b"a".to_vec()), vec![0xff]),
+        diff_content(Some(vec![0]), Some(b"b".to_vec())),
+        diff_content(Some(b"a".to_vec()), Some(vec![0xff])),
+        diff_content(Some(vec![0]), None),
     ] {
         assert!(content.binary);
         assert_eq!(content.old_content, None);

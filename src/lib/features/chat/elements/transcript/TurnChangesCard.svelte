@@ -1,86 +1,56 @@
 <script lang="ts">
-  import { backend } from '$lib/api/backend'
   import { Button } from '$lib/components/ui/button'
   import { DisclosureChevron } from '$lib/components/ui/disclosure-chevron'
+  import { NetLineChange } from '$lib/components/ui/net-line-change'
+  import { changeDisplayPath, changeOpens, chatDiffFiles, summarizeChanges } from '$lib/features/chat/changes'
+  import { ChangeNotes } from '$lib/features/chat/elements/change-notes'
   import { formatCount } from '$lib/features/chat/format'
   import { partsText } from '$lib/features/chat/parts/parts'
   import type { Turn } from '$lib/features/chat/turns'
-  import {
-    applySquashedChanges,
-    summarizeTurnChanges,
-    turnFileChanges,
-    type TurnChangedFile
-  } from '$lib/features/chat/turnChanges'
-  import type { TurnDiffFile } from '$lib/features/workbench/model'
-  import { openTurnDiff } from '$lib/features/workbench/surfaces/diff/service.svelte'
+  import GitStatusBadge from '$lib/features/git/GitStatusBadge.svelte'
+  import { openOwnedPath } from '$lib/features/workbench/links/openLink'
+  import { openChatDiff } from '$lib/features/workbench/surfaces/diff/service.svelte'
   import FileIcon from '$lib/icons/FileIcon.svelte'
-  import { cn } from '$lib/utils/cn'
+  import type { ChatFileChange } from '$lib/types/backend'
   import { disclose } from './disclose'
 
   let {
     turn,
+    files,
     folderPath,
     sessionId
   }: {
     turn: Turn
+    /** Net per-file changes the turn caused anywhere in the session tree. */
+    files: ChatFileChange[]
     folderPath: string
     sessionId: string | null
   } = $props()
 
-  const changes = $derived(turnFileChanges(turn.steps, folderPath))
   const label = $derived.by(() => {
     const prompt = turn.user ? partsText(turn.user.body.parts).replace(/\s+/g, ' ').trim() : ''
     if (!prompt) return 'Turn Changes'
     return prompt.length > 28 ? `${prompt.slice(0, 27)}…` : prompt
   })
+  const summary = $derived(summarizeChanges(files))
 
   let open = $state(false)
-  let squashed = $state.raw<{ key: string; files: TurnChangedFile[] } | null>(null)
-
-  const changeKey = $derived(
-    changes.files.map((file) => `${file.key}:${file.afterSha}:${file.mutations}:${file.unfinished}`).join('|')
-  )
-  const files = $derived(squashed?.key === changeKey ? squashed.files : changes.files)
-  const summary = $derived(summarizeTurnChanges(files))
-
-  $effect(() => {
-    const key = changeKey
-    const raw = changes.raw
-    const original = changes.files
-    const folder = folderPath
-    const session = sessionId
-    if (!changes.needsBlobSquash || !folder || !session) return
-    let cancelled = false
-    void backend.chat
-      .squashChanges(folder, session, raw)
-      .then((result) => {
-        if (cancelled) return
-        squashed = { key, files: applySquashedChanges(result, folder, original) }
-      })
-      .catch((cause) => console.warn('Squashing turn changes failed', cause))
-    return () => {
-      cancelled = true
-    }
-  })
 
   function review(initialFile: string | null) {
     if (!sessionId) return
-    const entries: TurnDiffFile[] = files.map((file) => ({
-      path: file.displayPath,
-      created: file.created,
-      beforeSha: file.beforeSha,
-      afterSha: file.afterSha,
-      binary: file.binary,
-      omitted: file.omitted,
-      additions: file.additions,
-      deletions: file.deletions,
-      unfinished: file.unfinished
-    }))
-    openTurnDiff(folderPath, sessionId, turn.id, label, entries, initialFile)
+    openChatDiff(folderPath, sessionId, turn.id, label, chatDiffFiles(files, folderPath, sessionId), initialFile)
+  }
+
+  /** The diff at this file, or the file itself when there is nothing to diff. */
+  function openFile(file: ChatFileChange) {
+    if (!sessionId) return
+    const opens = changeOpens(file)
+    if (opens === 'diff') review(changeDisplayPath(file, folderPath, sessionId))
+    else if (opens === 'file') void openOwnedPath(file.path, undefined, { folderPath, sessionId })
   }
 </script>
 
-{#if changes.files.length > 0}
+{#if files.length > 0}
   <div data-slot="turn-changes-card" class="overflow-hidden rounded-lg border border-edge bg-surface">
     <div class="flex min-w-0 items-center gap-2 px-3 py-1.5">
       <button
@@ -113,33 +83,20 @@
         class="flex flex-col divide-y divide-edge/50 border-t border-edge bg-ground"
       >
         {#each files as file (file.key)}
+          {@const displayPath = changeDisplayPath(file, folderPath, sessionId)}
           <button
             type="button"
-            disabled={!sessionId}
-            onclick={() => review(file.displayPath)}
+            disabled={!sessionId || changeOpens(file) === null}
+            onclick={() => openFile(file)}
             class="flex w-full min-w-0 cursor-pointer items-center gap-2 px-3 py-1.5 text-left hover:bg-surface focus-visible:shadow-focus-ring focus-visible:outline-none disabled:cursor-default"
           >
-            <span
-              class={cn('shrink-0 font-mono text-2xs font-bold', file.created ? 'text-success' : 'text-accent')}
-              title={file.created ? 'Added' : 'Modified'}>{file.created ? 'A' : 'M'}</span
-            >
-            <FileIcon filename={file.displayPath} size={13} />
-            <span class="min-w-0 flex-1 truncate font-mono text-xs text-fg" title={file.displayPath}
-              >{file.displayPath}</span
-            >
-            {#if file.unfinished}<span class="shrink-0 text-2xs text-warning">unfinished call</span>{/if}
-            {#if file.discontinuous}
-              <span class="shrink-0 text-2xs text-warning" title="Modified outside file tools mid-turn">gapped</span>
+            <GitStatusBadge status={file.status} class="pr-0 text-2xs" />
+            <FileIcon filename={displayPath} size={13} />
+            <span class="min-w-0 flex-1 truncate font-mono text-xs text-fg" title={displayPath}>{displayPath}</span>
+            <ChangeNotes {file} />
+            {#if file.additions !== null && file.deletions !== null}
+              <NetLineChange added={file.additions} removed={file.deletions} split class="text-2xs" />
             {/if}
-            {#if file.binary}
-              <span class="shrink-0 text-2xs text-subtle">binary</span>
-            {:else if file.omitted}
-              <span class="shrink-0 text-2xs text-subtle">&gt;4 MiB</span>
-            {/if}
-            <span class="flex shrink-0 items-center gap-1 font-mono text-2xs tabular-nums">
-              {#if (file.additions ?? 0) > 0}<span class="text-success">+{file.additions}</span>{/if}
-              {#if (file.deletions ?? 0) > 0}<span class="text-danger">−{file.deletions}</span>{/if}
-            </span>
           </button>
         {/each}
       </div>

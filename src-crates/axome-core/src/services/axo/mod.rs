@@ -1,4 +1,5 @@
 mod bundled;
+mod changes;
 mod commands;
 mod config;
 mod convert;
@@ -34,7 +35,6 @@ use axo_ai::{FileCredentialStore, ServiceTier, ThinkingLevel};
 use axome_protocol::axo::AxoKeywordInfo;
 use axome_protocol::axo_settings::AxoSettings;
 use axome_protocol::chat::*;
-use axome_protocol::git::DiffFileContent;
 use axome_protocol::memory::MemoryCaptureTrigger;
 use axome_protocol::server_config::Supervision;
 use engine::Engine;
@@ -70,27 +70,6 @@ fn model_choice_key(
         choice.thinking,
         choice.tier,
     )
-}
-
-/// Text contents for a snapshot diff; binary when either side has a NUL byte or is not UTF-8.
-fn diff_content(before: Option<Vec<u8>>, after: Vec<u8>) -> DiffFileContent {
-    let text = |bytes: Vec<u8>| {
-        (!bytes.contains(&0))
-            .then(|| String::from_utf8(bytes).ok())
-            .flatten()
-    };
-    match (before.map(text), text(after)) {
-        (Some(None), _) | (_, None) => DiffFileContent {
-            old_content: None,
-            new_content: None,
-            binary: true,
-        },
-        (old, new) => DiffFileContent {
-            old_content: old.flatten(),
-            new_content: new,
-            binary: false,
-        },
-    }
 }
 
 /// A session's scheme table, borrowed from the live session or built for a closed one.
@@ -1697,78 +1676,6 @@ impl AxoService {
         Ok(SessionTarget::Closed(axo, info.path))
     }
 
-    pub(crate) async fn squash_changes(
-        &self,
-        folder: &Path,
-        id: &str,
-        changes: Vec<serde_json::Value>,
-    ) -> Result<Vec<ChatSquashedChange>, ApiError> {
-        let parsed: Vec<axo::FileChange> = changes
-            .into_iter()
-            .map(|value| {
-                serde_json::from_value(value).map_err(|error| {
-                    ApiError::InvalidArgument(format!("Invalid file change record: {error}"))
-                })
-            })
-            .collect::<Result<_, _>>()?;
-        let squashed = match self.target(folder, id).await? {
-            SessionTarget::Live(live) => live.session.squash_changes(&parsed).await,
-            SessionTarget::Closed(axo, path) => axo.squash_changes(&path, &parsed).await,
-        };
-        Ok(squashed
-            .into_iter()
-            .map(|file| ChatSquashedChange {
-                path: file.path,
-                key: file.key,
-                url: file.url,
-                created: file.created,
-                before_sha: file.before.as_ref().map(|blob| blob.sha256.clone()),
-                after_sha: file.after.sha256.clone(),
-                binary: file.before.as_ref().is_some_and(|blob| blob.binary) || file.after.binary,
-                omitted: file
-                    .before
-                    .as_ref()
-                    .is_some_and(|blob| blob.omitted.is_some())
-                    || file.after.omitted.is_some(),
-                mutations: file.mutations,
-                discontinuous: file.discontinuous,
-                additions: file.diff.as_ref().map(|diff| diff.additions),
-                deletions: file.diff.as_ref().map(|diff| diff.deletions),
-            })
-            .collect())
-    }
-
-    pub(crate) async fn turn_diff_file(
-        &self,
-        folder: &Path,
-        id: &str,
-        before_sha: Option<String>,
-        after_sha: String,
-    ) -> Result<DiffFileContent, ApiError> {
-        let target = self.target(folder, id).await?;
-        let read = |sha: String| {
-            let target = &target;
-            async move {
-                match target {
-                    SessionTarget::Live(live) => {
-                        live.session.read_snapshot(&sha).await.map_err(axo_error)
-                    }
-                    SessionTarget::Closed(axo, path) => {
-                        axo.read_snapshot(path, &sha).await.map_err(axo_error)
-                    }
-                }
-            }
-        };
-        let (before_res, after_res) = match before_sha {
-            Some(before) => {
-                let (b, a) = tokio::join!(read(before), read(after_sha));
-                (Some(b?), a?)
-            }
-            None => (None, read(after_sha).await?),
-        };
-        Ok(diff_content(before_res, after_res))
-    }
-
     pub(crate) async fn nested_calls(
         &self,
         folder: &Path,
@@ -2338,6 +2245,7 @@ async fn build_readonly_state(
             auto_paused: false,
             jobs,
             reviews: Vec::new(),
+            files_revision: 0,
         },
         toolbox: ChatToolbox::default(),
         commands: Vec::new(),

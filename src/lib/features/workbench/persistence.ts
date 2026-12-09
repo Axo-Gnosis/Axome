@@ -9,6 +9,7 @@ import {
   chatHostKey,
   generateTabId,
   newChatItemId,
+  type ChatDiffFile,
   type ChatItemId,
   type CompareFileSide,
   type DiffSource,
@@ -16,8 +17,7 @@ import {
   type PersistedOpenChatItem,
   type PersistedRightTab,
   type ProjectRightPane,
-  type RightTab,
-  type TurnDiffFile
+  type RightTab
 } from '$lib/features/workbench/model'
 import { platform } from '$lib/platform'
 import { getErrorMessage } from '$lib/utils/client-error'
@@ -146,11 +146,11 @@ function rightTabToPersisted(tab: RightTab): PersistedRightTab | null {
         source:
           tab.source.kind === 'working'
             ? { kind: 'working', staged: tab.source.staged, scopePath: tab.source.scopePath }
-            : tab.source.kind === 'turn'
+            : tab.source.kind === 'chat'
               ? {
-                  kind: 'turn',
+                  kind: 'chat',
                   sessionId: tab.source.sessionId,
-                  turnId: tab.source.turnId,
+                  scope: tab.source.scope,
                   label: tab.source.label,
                   files: tab.source.files
                 }
@@ -177,15 +177,18 @@ function isCount(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
 }
 
-function isTurnDiffFile(value: unknown): value is TurnDiffFile {
+function isChatBlob(value: unknown): boolean {
+  return isRecord(value) && typeof value.sessionId === 'string' && typeof value.sha === 'string'
+}
+
+function isChatDiffFile(value: unknown): value is ChatDiffFile {
   return (
     isRecord(value) &&
     typeof value.path === 'string' &&
-    typeof value.created === 'boolean' &&
-    (value.beforeSha === null || typeof value.beforeSha === 'string') &&
-    typeof value.afterSha === 'string' &&
-    typeof value.binary === 'boolean' &&
-    typeof value.omitted === 'boolean' &&
+    (value.status === 'added' || value.status === 'modified' || value.status === 'deleted') &&
+    (value.before === null || isChatBlob(value.before)) &&
+    (value.after === null || isChatBlob(value.after)) &&
+    (value.note === null || value.note === 'binary' || value.note === 'tooLarge' || value.note === 'noDiff') &&
     (value.additions === null || isCount(value.additions)) &&
     (value.deletions === null || isCount(value.deletions)) &&
     typeof value.unfinished === 'boolean'
@@ -225,14 +228,14 @@ function decodeDiffSource(value: unknown): DiffSource | null {
       // Clipboard comparisons are not persisted.
       return isFileSide(left) && isFileSide(right) ? { kind: 'compare', left, right } : null
     }
-    case 'turn': {
-      const { sessionId, turnId, label, files } = value
+    case 'chat': {
+      const { sessionId, scope, label, files } = value
       return typeof sessionId === 'string' &&
-        typeof turnId === 'string' &&
+        typeof scope === 'string' &&
         typeof label === 'string' &&
         Array.isArray(files) &&
-        files.every(isTurnDiffFile)
-        ? { kind: 'turn', sessionId, turnId, label, files, revealNonce: 0 }
+        files.every(isChatDiffFile)
+        ? { kind: 'chat', sessionId, scope, label, files, revealNonce: 0 }
         : null
     }
     default:

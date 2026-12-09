@@ -280,6 +280,7 @@ fn parse_row(path: &Path) -> std::io::Result<HistoryRow> {
                 | Entry::JobStart { .. }
                 | Entry::ChildStart { .. }
                 | Entry::JobEnd { .. }
+                | Entry::FileRestore { .. }
                 | Entry::NestedToolCall { .. }
                 | Entry::ScriptStore { .. }
                 | Entry::Usage { .. }

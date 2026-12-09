@@ -189,18 +189,17 @@ test('restores pane order, selection and disk authority without persisting claim
     { kind: 'range', base: 'base', baseLabel: 'Base', target: null, targetLabel: 'Working Tree' },
     { kind: 'compare', left: { kind: 'file', path: 'left' }, right: { kind: 'file', path: 'right' } },
     {
-      kind: 'turn',
+      kind: 'chat',
       sessionId: 'session',
-      turnId: 'turn',
+      scope: 'turn',
       label: 'Turn',
       files: [
         {
           path: 'file.txt',
-          created: true,
-          beforeSha: null,
-          afterSha: 'new',
-          binary: false,
-          omitted: false,
+          status: 'added',
+          before: null,
+          after: { sessionId: 'child', sha: 'new' },
+          note: null,
           additions: 2,
           deletions: null,
           unfinished: false
@@ -336,7 +335,8 @@ test('migrates relative text and rejects malformed or cross-pane records without
           diff({ kind: 'compare', left: file('left.txt') }),
           diff({ ...compare, left: { kind: 'clipboard', content: 'Never persisted' } }),
           diff(compare),
-          diff({ kind: 'turn', sessionId: 'session', turnId: 'turn', label: 'Turn', files: [{ path: 'file.txt' }] }),
+          diff({ kind: 'turn', sessionId: 'session', turnId: 'turn', label: 'Turn', files: [] }),
+          diff({ kind: 'chat', sessionId: 'session', scope: 'turn', label: 'Turn', files: [{ path: 'file.txt' }] }),
           diff(null)
         ]
       },

@@ -4,11 +4,11 @@
   import GitContextMenu from '$lib/features/git/GitContextMenu.svelte'
   import GitCommitArea from '$lib/features/git/GitCommitArea.svelte'
   import GitOperationStrip from '$lib/features/git/GitOperationStrip.svelte'
+  import GitChangeBadge from '$lib/features/git/GitChangeBadge.svelte'
   import GitStatusBadge from '$lib/features/git/GitStatusBadge.svelte'
   import DropOverlay from '$lib/features/dnd/DropOverlay.svelte'
   import { gitChangeDragSource, gitDropZone, isGitDropZoneActive } from '$lib/features/dnd/adapters/git.svelte'
   import { IconButton } from '$lib/components/ui/button'
-  import { NetLineChange } from '$lib/components/ui/net-line-change'
   import {
     CheckIcon,
     FileDiffIcon,
@@ -237,13 +237,7 @@
 
   {#snippet fileTrailing(node: FileTreeNode<GitChange>)}
     {#if node.change}
-      {#if node.change.status !== 'D' && (node.change.additions != null || node.change.deletions != null)}
-        <NetLineChange added={node.change.additions ?? 0} removed={node.change.deletions ?? 0}>
-          {#snippet fallback()}<GitStatusBadge status={node.change!.status} />{/snippet}
-        </NetLineChange>
-      {:else}
-        <GitStatusBadge status={node.change.status} />
-      {/if}
+      <GitChangeBadge status={node.change.status} additions={node.change.additions} deletions={node.change.deletions} />
     {/if}
   {/snippet}
 

@@ -5,6 +5,7 @@ import { createExtensionsState, type ExtensionsState } from '$lib/features/setti
 import type {
   ChatAnswer,
   ChatBlock,
+  ChatChanges,
   ChatEntry,
   ChatEvent,
   ChatForkInfo,
@@ -16,6 +17,7 @@ import type {
 } from '$lib/types/backend'
 import { getErrorMessage } from '$lib/utils/client-error'
 import { hostRoot } from '$lib/utils/paths'
+import { changeGroups } from './changes'
 import { transcriptTurns, type SetupChange } from './turns'
 import { askKey, createAskDraft, validAskBlocks, type AskDraft } from './elements/ask/askDocument'
 import { getChatModels, loadChatModels, MODELS_HINT } from './models.svelte'
@@ -85,6 +87,10 @@ export class ChatController {
   draft = $state<ChatPart[]>([])
   editing = $state<{ entryId: string; anchor: string | null; parts: ChatPart[] } | null>(null)
   jobOutputs = $state<Record<string, ChatJobOutput>>({})
+  /** What the chat and its descendants changed on disk, overall and per turn id; null until first loaded. */
+  changes = $state.raw<ChatChanges | null>(null)
+  #changesTimer: ReturnType<typeof setTimeout> | null = null
+  #changesSeq = 0
   askDrafts = $state<Record<string, AskDraft>>({})
   #extensions = $state.raw<ExtensionsState | null>(null)
   readonly #extensionsFolder = $derived.by(() => (this.state && !this.readOnly ? this.folderPath : null))
@@ -234,8 +240,13 @@ export class ChatController {
   apply(event: ChatEvent): void {
     switch (event.type) {
       case 'snapshot':
-        if (this.state?.sessionId !== event.state.sessionId) this.#dismissedDiagnostics = []
+        if (this.state?.sessionId !== event.state.sessionId) {
+          this.#dismissedDiagnostics = []
+          this.changes = null
+        }
         this.state = event.state
+        // Also after branch navigation, which changes the answer without a file event.
+        this.#refreshChanges(0)
         this.#reconcileAsks()
         this.#reconcileExtensionDiagnostics()
         this.connection = 'live'
@@ -252,8 +263,10 @@ export class ChatController {
         break
       case 'live':
         if (this.state) {
+          const filesChanged = this.state.live.filesRevision !== event.live.filesRevision
           this.state.live = event.live
           this.#reconcileAsks()
+          if (filesChanged) this.#refreshChanges(250)
         }
         this.#callbacks?.onInfo(event.live.title, event.live.icon)
         break
@@ -367,6 +380,33 @@ export class ChatController {
     }
     for (const key of Object.keys(this.askDrafts)) {
       if (!pending.has(key)) delete this.askDrafts[key]
+    }
+  }
+
+  /** Reloads `changes` now, or once after `delayMs` however many times it is asked meanwhile. */
+  #refreshChanges(delayMs: number): void {
+    if (delayMs > 0 && this.#changesTimer !== null) return
+    if (this.#changesTimer !== null) clearTimeout(this.#changesTimer)
+    this.#changesTimer = null
+    if (delayMs === 0) void this.#loadChanges()
+    else {
+      this.#changesTimer = setTimeout(() => {
+        this.#changesTimer = null
+        void this.#loadChanges()
+      }, delayMs)
+    }
+  }
+
+  async #loadChanges(): Promise<void> {
+    const sessionId = this.state?.sessionId
+    if (!sessionId) return
+    // ponytail: overlapping queries during a burst are discarded by seq, not cancelled
+    const seq = ++this.#changesSeq
+    try {
+      const changes = await backend.chat.changes(this.folderPath, sessionId, changeGroups(this.turns))
+      if (seq === this.#changesSeq && this.state?.sessionId === sessionId) this.changes = changes
+    } catch (cause) {
+      console.warn('Loading file changes failed', cause)
     }
   }
 
@@ -654,6 +694,9 @@ export class ChatController {
     this.jobOutputs = {}
     this.#watch = null
     this.#watchSeq++
+    if (this.#changesTimer !== null) clearTimeout(this.#changesTimer)
+    this.#changesTimer = null
+    this.#changesSeq++
     this.connection = 'detached'
   }
 }

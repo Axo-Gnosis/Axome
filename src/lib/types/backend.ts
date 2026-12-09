@@ -617,6 +617,8 @@ export interface ChatLive {
   stats: ChatStats
   /** Mode results awaiting review. */
   reviews: ChatReview[]
+  /** Bumped when a file change is journaled in this session or a descendant. */
+  filesRevision: number
 }
 
 /** A mode result awaiting review, mirroring `axo::PendingResult`. */
@@ -789,19 +791,45 @@ export interface ChatForkInfo {
 export type ChatLinkTarget =
   { kind: 'file'; path: string; isDir: boolean } | { kind: 'virtual'; text: string } | { kind: 'unhandled' }
 
-export interface ChatSquashedChange {
+/** A snapshot blob and the session whose store holds it. */
+export interface ChatBlob {
+  sessionId: string
+  sha: string
+}
+
+/** One file's net change over a set of recorded mutations in a session tree. */
+export interface ChatFileChange {
+  /** Absolute host path. */
   path: string
   key: string
   url: string | null
-  created: boolean
-  beforeSha: string | null
-  afterSha: string
+  status: 'added' | 'modified' | 'deleted'
+  /** Absent when the file was created, or its earlier bytes were not captured. */
+  before: ChatBlob | null
+  /** Absent when the file was deleted. */
+  after: ChatBlob | null
   binary: boolean
   omitted: boolean
-  mutations: number
   discontinuous: boolean
   additions: number | null
   deletions: number | null
+  /** A command, not a file tool, made at least one of the mutations. */
+  observed: boolean
+  /** At least one mutation came from a call that was cut short. */
+  unfinished: boolean
+}
+
+/** Root-session entry ids whose changes are netted together. */
+export interface ChatChangeGroup {
+  id: string
+  entries: string[]
+}
+
+export interface ChatChanges {
+  /** Net change per file over the whole session tree. */
+  session: ChatFileChange[]
+  /** Net change per file for each requested group that has any, by group id. */
+  groups: Record<string, ChatFileChange[]>
 }
 
 export type ExternalFolderOpenMode = 'newWindow' | 'focusedWindow'

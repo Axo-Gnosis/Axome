@@ -416,6 +416,7 @@ impl RelayState {
                 .into_iter()
                 .map(|result| chat_review(&modes, result.call_id, result.mode, result.result))
                 .collect(),
+            files_revision: 0,
         };
         let submitted = entries
             .iter()
@@ -943,6 +944,7 @@ impl RelayState {
                     | Entry::NestedToolCall { .. }
                     | Entry::ScriptStore { .. }
                     | Entry::JobEnd { .. }
+                    | Entry::FileRestore { .. }
                     | Entry::Unknown(_) => {}
                 }
                 if !linear {
@@ -1192,6 +1194,10 @@ impl RelayState {
                 }
                 // axo publishes Setup before it installs a new persona's tools; its Context event follows them.
                 self.catalog_stale |= persona_changed;
+            }
+            SessionEvent::TreeFilesChanged { .. } => {
+                self.live.files_revision += 1;
+                changed = true;
             }
             SessionEvent::QueueChanged => changed = true,
             SessionEvent::ModeResult {

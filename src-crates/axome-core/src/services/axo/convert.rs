@@ -553,6 +553,7 @@ fn anchor<'a>(value: &'a Entry, by_id: &HashMap<&'a str, &'a Entry>) -> Option<&
             | Entry::JobStart { .. }
             | Entry::ChildStart { .. }
             | Entry::JobEnd { .. }
+            | Entry::FileRestore { .. }
             | Entry::NestedToolCall { .. }
             | Entry::ScriptStore { .. }
             | Entry::Message {
@@ -642,6 +643,7 @@ fn moved_blocks(entries: &[SeqEntry], at: usize) -> u32 {
                 | Entry::JobStart { .. }
                 | Entry::ChildStart { .. }
                 | Entry::JobEnd { .. }
+                | Entry::FileRestore { .. }
                 | Entry::NestedToolCall { .. }
                 | Entry::ScriptStore { .. }
                 | Entry::Unknown(_) => return 0,
@@ -933,6 +935,7 @@ fn entry_with(entries: &[SeqEntry], at: usize, index: &TranscriptIndex<'_>) -> O
         | Entry::JobStart { .. }
         | Entry::ChildStart { .. }
         | Entry::JobEnd { .. }
+        | Entry::FileRestore { .. }
         | Entry::NestedToolCall { .. }
         | Entry::ScriptStore { .. }
         | Entry::Unknown(_) => return None,
@@ -1435,6 +1438,7 @@ mod tests {
     fn sender_provenance_is_tagged() {
         for name in [None, Some("scout")] {
             let provenance = axo::SubmissionProvenance::Agent {
+                call_id: None,
                 session_id: "parent".into(),
                 route: axo::SendKind::Steer,
                 name: name.map(str::to_owned),
@@ -1835,6 +1839,7 @@ mod tests {
             (
                 SubmissionKind::Mail,
                 Some(axo::SubmissionProvenance::Agent {
+                    call_id: None,
                     name: Some("worker".into()),
                     session_id: "worker-session".into(),
                     route: axo::SendKind::Mail,
@@ -1866,6 +1871,7 @@ mod tests {
             (
                 SubmissionKind::Mail,
                 Some(axo::SubmissionProvenance::Agent {
+                    call_id: None,
                     name: Some("worker".into()),
                     session_id: "worker-session".into(),
                     route: axo::SendKind::Mail,
@@ -1879,6 +1885,7 @@ mod tests {
             (
                 SubmissionKind::Mail,
                 Some(axo::SubmissionProvenance::Agent {
+                    call_id: None,
                     name: None,
                     session_id: "worker-session".into(),
                     route: axo::SendKind::Mail,
@@ -2306,6 +2313,7 @@ mod tests {
                 "steer",
                 SubmissionKind::Steer,
                 Some(axo::SubmissionProvenance::Agent {
+                    call_id: None,
                     session_id: "parent".into(),
                     route: axo::SendKind::Steer,
                     name: Some("scout".into()),

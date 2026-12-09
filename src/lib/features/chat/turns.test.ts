@@ -24,6 +24,7 @@ const live: ChatLive = {
   questions: [],
   retry: null,
   autoPaused: false,
+  filesRevision: 0,
   jobs: [],
   stats: {
     contextTokens: 0,

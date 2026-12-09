@@ -38,7 +38,7 @@
   {:else if view === 'session'}
     <SessionPanel {controller} {owner} />
   {:else if view === 'files'}
-    <FilesPanel state={chat} {owner} />
+    <FilesPanel state={chat} changes={controller.changes} {owner} />
   {:else if view === 'plan'}
     <PlanPanel {controller} {owner} />
   {:else if view === 'memory'}

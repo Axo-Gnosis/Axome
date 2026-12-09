@@ -42,10 +42,12 @@ export interface ToolFileChange {
   key: string
   url?: string
   created: boolean
+  deleted: boolean
+  /** Absent when created, or when a command changed the file before its bytes were captured. */
   before?: ToolSnapshotBlob
-  after: ToolSnapshotBlob
+  /** Absent when deleted. */
+  after?: ToolSnapshotBlob
   diff?: ToolLineDiff
-  raw: Record<string, unknown>
 }
 
 export interface ToolFileRecord {
@@ -70,6 +72,17 @@ export function fileRecords(details: unknown): ToolFileRecord[] {
     records.push({ ledger: { path, sha256, access }, change: parsed?.path === path ? parsed : null })
   }
   return records
+}
+
+/** Changes a command made, which carry no ledger record. */
+export function observedChanges(details: unknown): ToolFileChange[] {
+  const files = record(details).files
+  if (!Array.isArray(files)) return []
+  return files.flatMap((file) => {
+    const { ledger, change } = record(file)
+    const parsed = ledger == null ? parseFileChange(change) : null
+    return parsed ? [parsed] : []
+  })
 }
 
 function snapshotBlob(value: unknown): ToolSnapshotBlob | null {
@@ -97,19 +110,18 @@ function parseFileChange(value: unknown): ToolFileChange | null {
   if (!pathText(raw.path) || typeof raw.key !== 'string' || !raw.key || typeof raw.created !== 'boolean') {
     return null
   }
-  const after = snapshotBlob(raw.after)
-  if (!after) return null
-  const before = raw.created ? undefined : (snapshotBlob(raw.before) ?? undefined)
-  if (!raw.created && !before) return null
+  const deleted = raw.deleted === true
+  const after = snapshotBlob(raw.after) ?? undefined
+  if (!deleted && !after) return null
   return {
     path: raw.path,
     key: raw.key,
     url: typeof raw.url === 'string' && raw.url ? raw.url : undefined,
     created: raw.created,
-    before,
+    deleted,
+    before: raw.created ? undefined : (snapshotBlob(raw.before) ?? undefined),
     after,
-    diff: raw.diff != null ? lineDiff(raw.diff) : undefined,
-    raw
+    diff: raw.diff != null ? lineDiff(raw.diff) : undefined
   }
 }
 

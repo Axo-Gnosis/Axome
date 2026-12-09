@@ -35,6 +35,9 @@ import type {
   AppRuntimeInfo,
   BranchSummary,
   ChatAnswer,
+  ChatBlob,
+  ChatChangeGroup,
+  ChatChanges,
   ChatContextDetails,
   ChatForkInfo,
   ChatJobOutput,
@@ -46,7 +49,6 @@ import type {
   ChatPart,
   ChatPlanThen,
   ChatNestedToolCall,
-  ChatSquashedChange,
   ChatServiceTier,
   ChatThinking,
   IntegrationCatalog,
@@ -304,16 +306,12 @@ export const backend = {
     localFiles(folderPath: string, sessionId: string): Promise<ChatLocalFiles> {
       return invoke<ChatLocalFiles>('chat_local_files', { folderPath, sessionId })
     },
-    squashChanges(folderPath: string, sessionId: string, changes: unknown[]): Promise<ChatSquashedChange[]> {
-      return invoke<ChatSquashedChange[]>('chat_squash_changes', { folderPath, sessionId, changes })
+    /** The chat tree's file changes: net per file overall, and per group of root entries. */
+    changes(folderPath: string, sessionId: string, groups: ChatChangeGroup[]): Promise<ChatChanges> {
+      return invoke<ChatChanges>('chat_changes', { folderPath, sessionId, groups })
     },
-    turnDiffFile(
-      folderPath: string,
-      sessionId: string,
-      beforeSha: string | null,
-      afterSha: string
-    ): Promise<DiffFileContent> {
-      return invoke<DiffFileContent>('chat_turn_diff_file', { folderPath, sessionId, beforeSha, afterSha })
+    changeDiff(folderPath: string, before: ChatBlob | null, after: ChatBlob | null): Promise<DiffFileContent> {
+      return invoke<DiffFileContent>('chat_change_diff', { folderPath, before, after })
     },
     nestedCalls(folderPath: string, sessionId: string, rootCallId: string): Promise<ChatNestedToolCall[]> {
       return invoke<ChatNestedToolCall[]>('chat_nested_calls', { folderPath, sessionId, rootCallId })

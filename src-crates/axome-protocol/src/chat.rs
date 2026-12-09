@@ -731,6 +731,9 @@ pub struct ChatLive {
     pub jobs: Vec<ChatJob>,
     /// Mode results awaiting review.
     pub reviews: Vec<ChatReview>,
+    /// Bumped when a file change is journaled in this session or a descendant.
+    #[serde(default)]
+    pub files_revision: u64,
 }
 
 /// A mode result awaiting review, mirroring `axo::PendingResult`.
@@ -1038,19 +1041,53 @@ pub enum ChatLinkTarget {
     Unhandled,
 }
 
+/// A snapshot blob and the session whose store holds it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct ChatSquashedChange {
+pub struct ChatBlob {
+    pub session_id: String,
+    pub sha: String,
+}
+
+/// One file's net change over a set of recorded mutations in a session tree.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatFileChange {
+    /// Absolute host path.
     pub path: String,
     pub key: String,
     pub url: Option<String>,
-    pub created: bool,
-    pub before_sha: Option<String>,
-    pub after_sha: String,
+    /// `Added`, `Modified` or `Deleted`.
+    pub status: crate::file_diff::GitStatus,
+    /// Absent when the file was created, or its earlier bytes were not captured.
+    pub before: Option<ChatBlob>,
+    /// Absent when the file was deleted.
+    pub after: Option<ChatBlob>,
     pub binary: bool,
     pub omitted: bool,
-    pub mutations: usize,
     pub discontinuous: bool,
     pub additions: Option<usize>,
     pub deletions: Option<usize>,
+    /// A command, not a file tool, made at least one of the mutations.
+    pub observed: bool,
+    /// At least one mutation came from a call that was cut short.
+    pub unfinished: bool,
+}
+
+/// Root-session entry ids whose changes are netted together.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatChangeGroup {
+    pub id: String,
+    pub entries: Vec<String>,
+}
+
+/// What a session tree changed on disk.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatChanges {
+    /// Net change per file over the whole session tree.
+    pub session: Vec<ChatFileChange>,
+    /// Net change per file for each requested group that has any, by group id.
+    pub groups: BTreeMap<String, Vec<ChatFileChange>>,
 }

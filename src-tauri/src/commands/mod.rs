@@ -170,8 +170,8 @@ macro_rules! invoke_handler {
             chat_accept_result,
             chat_revise_result,
             chat_accept_plan,
-            chat_squash_changes,
-            chat_turn_diff_file,
+            chat_changes,
+            chat_change_diff,
             chat_nested_calls,
             // App commands
             app::clipboard_copy_files,

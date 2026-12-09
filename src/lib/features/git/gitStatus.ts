@@ -10,7 +10,7 @@ type StatusKind = GitStatusKind | GitConflictKind | 'conflict'
 
 const KIND_STATUS: Record<StatusKind, GitStatusMeta> = {
   added: { color: 'text-success', letter: 'A', label: 'Added' },
-  modified: { color: 'text-accent', letter: 'M', label: 'Modified' },
+  modified: { color: 'text-warning', letter: 'M', label: 'Modified' },
   deleted: { color: 'text-danger', letter: 'D', label: 'Deleted' },
   renamed: { color: 'text-accent', letter: 'R', label: 'Renamed' },
   copied: { color: 'text-accent', letter: 'C', label: 'Copied' },
@@ -27,28 +27,6 @@ const KIND_STATUS: Record<StatusKind, GitStatusMeta> = {
   unknown: { color: 'text-muted', letter: ' ', label: 'Unknown' }
 }
 
-export function gitStatusMeta(status: string): GitStatusMeta {
-  if (status in KIND_STATUS) {
-    return KIND_STATUS[status as StatusKind]
-  }
-  switch (status) {
-    case 'A':
-      return KIND_STATUS.added
-    case 'D':
-      return KIND_STATUS.deleted
-    case 'R':
-      return KIND_STATUS.renamed
-    case 'U':
-      return KIND_STATUS.unmerged
-    case 'M':
-      return { color: 'text-warning', letter: 'M', label: 'Modified' }
-    case '?':
-      return { color: 'text-success', letter: 'U', label: 'Untracked' }
-    default:
-      return { color: 'text-muted', letter: status, label: 'Changed' }
-  }
-}
-
 const CODE_KIND: Record<string, GitStatusKind> = {
   A: 'added',
   M: 'modified',
@@ -57,6 +35,17 @@ const CODE_KIND: Record<string, GitStatusKind> = {
   C: 'copied',
   U: 'unmerged',
   '?': 'untracked'
+}
+
+/** The kind a status names, whether given as a kind (`modified`) or a porcelain code (`M`). */
+export function gitStatusKind(status: string): StatusKind | undefined {
+  return Object.hasOwn(KIND_STATUS, status) ? (status as StatusKind) : CODE_KIND[status]
+}
+
+/** One look per status, whether named by kind (`modified`) or by git's porcelain code (`M`). */
+export function gitStatusMeta(status: string): GitStatusMeta {
+  const kind = gitStatusKind(status)
+  return kind ? KIND_STATUS[kind] : { color: 'text-muted', letter: status, label: 'Changed' }
 }
 
 /**

@@ -61,9 +61,9 @@
             <div class="text-muted">{ledger.access === 'read' ? 'Read' : 'Modified'}</div>
           {:else if diff?.patchTruncated}
             <div class="text-muted">Diff too large to preview inline (+{diff.additions} −{diff.deletions})</div>
-          {:else if change.before?.binary || change.after.binary}
+          {:else if change.before?.binary || change.after?.binary}
             <div class="text-muted">Binary file</div>
-          {:else if change.before?.omitted || change.after.omitted}
+          {:else if change.before?.omitted || change.after?.omitted}
             <div class="text-muted">Snapshot unavailable</div>
           {:else if patch}
             {#if patch.rows.length > 0}

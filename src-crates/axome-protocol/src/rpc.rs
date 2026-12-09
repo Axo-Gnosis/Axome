@@ -663,9 +663,9 @@ macro_rules! axome_rpc_ops {
             #[route(folder_path)]
             ChatAcceptPlan => chat_accept_plan(folder_path: String, session_id: String, call_id: String, save_as: String, then: $crate::chat::ChatPlanThen) -> String;
             #[route(folder_path)]
-            ChatSquashChanges => chat_squash_changes(folder_path: String, session_id: String, changes: Vec<serde_json::Value>) -> Vec<$crate::chat::ChatSquashedChange>;
+            ChatChanges => chat_changes(folder_path: String, session_id: String, groups: Vec<$crate::chat::ChatChangeGroup>) -> $crate::chat::ChatChanges;
             #[route(folder_path)]
-            ChatTurnDiffFile => chat_turn_diff_file(folder_path: String, session_id: String, before_sha: Option<String>, after_sha: String) -> $crate::git::DiffFileContent;
+            ChatChangeDiff => chat_change_diff(folder_path: String, before: Option<$crate::chat::ChatBlob>, after: Option<$crate::chat::ChatBlob>) -> $crate::git::DiffFileContent;
             #[route(folder_path)]
             ChatNestedCalls => chat_nested_calls(
                 folder_path: String,

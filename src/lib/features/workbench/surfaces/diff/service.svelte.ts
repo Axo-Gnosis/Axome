@@ -1,6 +1,6 @@
 import { backend } from '$lib/api/backend'
 import { notify } from '$lib/features/notifications/state.svelte'
-import type { CompareFileSide, CompareSide, DiffTab, TabId, TurnDiffFile } from '$lib/features/workbench/model'
+import type { ChatDiffFile, CompareFileSide, CompareSide, DiffTab, TabId } from '$lib/features/workbench/model'
 import { openDiffTab } from '$lib/features/workbench/rightPane.svelte'
 import { openTextSnapshot } from '$lib/features/workbench/surfaces/text/service.svelte'
 import { getErrorMessage } from '$lib/utils/client-error'
@@ -78,16 +78,17 @@ export function openCompareDiff(folderPath: string, left: CompareSide, right: Co
   return openDiffTab(folderPath, { kind: 'compare', left, right })
 }
 
-export function openTurnDiff(
+/** What a chat changed: one turn's files, or the whole chat's with scope `session`. */
+export function openChatDiff(
   folderPath: string,
   sessionId: string,
-  turnId: string,
+  scope: string,
   label: string,
-  files: TurnDiffFile[],
+  files: ChatDiffFile[],
   initialFile: string | null = null,
   options: OpenDiffOptions = {}
 ): TabId {
-  return openDiffTab(folderPath, { kind: 'turn', sessionId, turnId, label, files }, initialFile, options.temporary)
+  return openDiffTab(folderPath, { kind: 'chat', sessionId, scope, label, files }, initialFile, options.temporary)
 }
 
 export function compareSideLabel(side: CompareSide): string {
@@ -124,8 +125,8 @@ export function getDiffTabTitle(tab: DiffTab): string {
       return `${tab.source.baseLabel} ↔ ${tab.source.targetLabel}`
     case 'compare':
       return `${compareSideLabel(tab.source.left)} ↔ ${compareSideLabel(tab.source.right)}`
-    case 'turn':
-      return tab.source.label || 'Turn Changes'
+    case 'chat':
+      return tab.source.label || 'Changes'
     default: {
       const _exhaustive: never = tab.source
       return _exhaustive

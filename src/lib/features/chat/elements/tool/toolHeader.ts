@@ -27,7 +27,7 @@ import { parseAskBlocks } from '../ask/askDocument'
 import { formatCommandExit, parseBashDetails } from './bashOutput'
 import { codeLineCount, firstNonBlankLine, parseCodemodeData } from './codemodePayload'
 import { readArgPath, readOutput, readPath, readSelector, renderRanges } from './readOutput'
-import { blockedToolResult, displayFilePath, fileRecords, type ToolFileRecord } from './payload'
+import { blockedToolResult, displayFilePath, fileRecords, observedChanges, type ToolFileRecord } from './payload'
 import { record } from '$lib/utils/record'
 import { grepMode, searchOutput } from './searchOutput'
 import { browserHeaderSummary } from './browserOutput'
@@ -141,13 +141,14 @@ export function toolHeader(
   let detail = ''
   let lines: ToolHeader['lines'] = null
   let verbOverride: string | null = null
-  let hasChange = false
+  const hasChange = records.some((file) => file.change !== null)
   let allCounts = true
   let added = 0
   let removed = 0
-  for (const { change } of records) {
+  // Files a command changed carry no ledger record; they count toward the totals only.
+  const observed = observedChanges(call.result?.details)
+  for (const change of [...records.map((file) => file.change), ...observed]) {
     if (!change) continue
-    hasChange = true
     if (!change.diff) {
       allCounts = false
       continue
@@ -155,7 +156,8 @@ export function toolHeader(
     added += change.diff.additions
     removed += change.diff.deletions
   }
-  if (hasChange && allCounts) lines = { added, removed }
+  if ((hasChange || observed.length > 0) && allCounts) lines = { added, removed }
+  let changed = ''
   const failed = call.status === 'error'
   const marker = blockedToolResult(call.result)
   const unfinished = call.result?.isError === true && records.length > 0
@@ -188,6 +190,7 @@ export function toolHeader(
         tone = 'danger'
         status = { label: 'Aborted', tone: 'danger' }
       }
+      if (observed.length > 0) changed = `${formatCount(observed.length, 'file')} changed`
       break
     }
     case 'codemode': {
@@ -351,6 +354,7 @@ export function toolHeader(
     command,
     lines,
     meta: [
+      changed,
       stoppedEdit ? 'saved before it stopped' : failed ? '' : detail,
       durationMs != null ? formatDuration(durationMs) : ''
     ]

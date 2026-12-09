@@ -5,23 +5,39 @@
   import { InfoTooltip } from '$lib/components/ui/tooltip'
   import SidebarDivision from '$lib/components/layout/SidebarDivision.svelte'
   import SidebarPanel from '$lib/components/layout/SidebarPanel.svelte'
+  import { changeDisplayPath, changeOpens, chatDiffFiles } from '$lib/features/chat/changes'
+  import { ChangeNotes } from '$lib/features/chat/elements/change-notes'
+  import GitChangeBadge from '$lib/features/git/GitChangeBadge.svelte'
   import GitStatusBadge from '$lib/features/git/GitStatusBadge.svelte'
   import { getGitSummary } from '$lib/features/git/state.svelte'
   import { openOwnedPath } from '$lib/features/workbench/links/openLink'
-  import type { ChatLocalFiles, ChatState } from '$lib/types/backend'
+  import { openChatDiff } from '$lib/features/workbench/surfaces/diff/service.svelte'
+  import type { ChatChanges, ChatFileChange, ChatLocalFiles, ChatState } from '$lib/types/backend'
   import { getErrorMessage } from '$lib/utils/client-error'
   import { buildFileTree, type FileTreeNode } from '$lib/utils/fileTree'
   import { splitRemotePath } from '$lib/utils/paths'
   import { SvelteSet } from 'svelte/reactivity'
   import { ledgerFiles } from './ledger'
 
-  type SessionFile = { path: string; openPath: string; size?: number; status?: string; unfinished?: boolean }
+  type SessionFile = {
+    path: string
+    openPath: string
+    size?: number
+    /** Git's current status of the file. */
+    status?: string
+    unfinished?: boolean
+    /** What the chat did to the file; set on Edited rows. */
+    edit?: ChatFileChange
+  }
 
   let {
     state: chat,
+    changes,
     owner
   }: {
     state: ChatState | null
+    /** What the chat and its descendants changed on disk; null until loaded. */
+    changes: ChatChanges | null
     owner: { folderPath: string; sessionId: string | null }
   } = $props()
 
@@ -73,26 +89,33 @@
     return result
   })
   const prefix = $derived(`${(splitRemotePath(folderPath)?.path ?? folderPath).replace(/\/+$/, '')}/`)
+  const editedChanges = $derived(changes?.session ?? [])
   const groups = $derived.by(() => {
     // Local files get their own group, but use the same absolute ledger paths.
     const localPrefix = local?.root ? `${local.root.replace(/\/+$/, '')}/` : null
-    const recorded = new Map<string, { edited: boolean; unfinished: boolean }>()
+    const isLocal = (path: string) => localPrefix !== null && path.startsWith(localPrefix)
+    const relativeTo = (path: string) => (path.startsWith(prefix) ? path.slice(prefix.length) : null)
+    // Everything the chat tree net-changed, with the chat's own A/M/D.
+    const edited: SessionFile[] = editedChanges
+      .filter((file) => !isLocal(file.path))
+      .map((file) => ({ path: relativeTo(file.path) ?? file.path, openPath: file.path, edit: file }))
+    const editedPaths = new Set(edited.map((file) => file.openPath))
+    // This chat's own ledger: what it read, and which calls on a file were cut short.
+    const recorded = new Map<string, { read: boolean; unfinished: boolean }>()
     for (const { path, access, unfinished } of ledgerFiles(chat?.entries ?? [])) {
       const file = recorded.get(path)
       if (file) {
-        file.edited ||= access === 'modify'
+        file.read ||= access === 'read'
         file.unfinished ||= unfinished
       } else {
-        recorded.set(path, { edited: access === 'modify', unfinished })
+        recorded.set(path, { read: access === 'read', unfinished })
       }
     }
-    const edited: SessionFile[] = []
     const read: SessionFile[] = []
     for (const [openPath, file] of recorded) {
-      if (localPrefix && openPath.startsWith(localPrefix)) continue
-      const relative = openPath.startsWith(prefix) ? openPath.slice(prefix.length) : null
-      const group = file.edited ? edited : read
-      group.push({
+      if (!file.read || isLocal(openPath) || editedPaths.has(openPath)) continue
+      const relative = relativeTo(openPath)
+      read.push({
         path: relative ?? openPath,
         openPath,
         status: relative === null ? undefined : statuses.get(relative),
@@ -125,7 +148,8 @@
     })
   })
   const empty = $derived(groups.every((group) => group.count === 0))
-  const collapsedDirs = new SvelteSet<string>()
+  // Folders start collapsed: a long session touches too many files to show them all at once.
+  const expandedDirs = new SvelteSet<string>()
 
   function directoryKey(group: string, path: string): string {
     return JSON.stringify([sessionId, folderPath, group, path])
@@ -133,8 +157,26 @@
 
   function toggleDirectory(group: string, path: string): void {
     const key = directoryKey(group, path)
-    if (collapsedDirs.has(key)) collapsedDirs.delete(key)
-    else collapsedDirs.add(key)
+    if (expandedDirs.has(key)) expandedDirs.delete(key)
+    else expandedDirs.add(key)
+  }
+
+  /** An Edited row opens the diff of what the chat did, or the file when there is nothing to diff. */
+  function openFile(file: SessionFile): void {
+    const edit = file.edit
+    const opens = edit ? changeOpens(edit) : 'file'
+    if (edit && sessionId && opens === 'diff') {
+      openChatDiff(
+        folderPath,
+        sessionId,
+        'session',
+        'Session Changes',
+        chatDiffFiles(editedChanges, folderPath, sessionId),
+        changeDisplayPath(edit, folderPath, sessionId)
+      )
+    } else if (opens !== null) {
+      void openOwnedPath(file.openPath, undefined, owner)
+    }
   }
 
   function sizeLabel(bytes: number): string {
@@ -146,7 +188,9 @@
 
 <SidebarPanel title="Files">
   {#snippet headerActions()}
-    <InfoTooltip ariaLabel="About file status">Git status shows the file's current state.</InfoTooltip>
+    <InfoTooltip ariaLabel="About file status"
+      >Edited shows what this chat changed. Read shows the file's current git status.</InfoTooltip
+    >
   {/snippet}
   <div class="h-full overflow-y-auto">
     {#if empty && !loading && !error}
@@ -165,19 +209,30 @@
           {#if group.count}
             <FileTreeItems
               nodes={group.nodes}
-              isCollapsed={(node) => collapsedDirs.has(directoryKey(group.name, node.path))}
+              isCollapsed={(node) => !expandedDirs.has(directoryKey(group.name, node.path))}
               onToggleDir={(path) => toggleDirectory(group.name, path)}
               onFileClick={(node) => {
-                if (node.change) void openOwnedPath(node.change.openPath, undefined, owner)
+                if (node.change) openFile(node.change)
               }}
             >
               {#snippet fileTrailing(node: FileTreeNode<SessionFile>)}
                 {#if node.change?.size !== undefined}
                   <span class="font-mono text-xs text-muted tabular-nums">{sizeLabel(node.change.size)}</span>
                 {/if}
-                {#if node.change?.status}<GitStatusBadge status={node.change.status} />{/if}
-                {#if node.change?.unfinished}
-                  <span class="shrink-0 text-2xs text-warning">unfinished call</span>
+                {#if node.change?.edit}
+                  <span class="flex items-center gap-1.5">
+                    <ChangeNotes file={node.change.edit} />
+                    <GitChangeBadge
+                      status={node.change.edit.status}
+                      additions={node.change.edit.additions}
+                      deletions={node.change.edit.deletions}
+                    />
+                  </span>
+                {:else}
+                  {#if node.change?.status}<GitStatusBadge status={node.change.status} />{/if}
+                  {#if node.change?.unfinished}
+                    <span class="shrink-0 text-2xs text-warning">unfinished call</span>
+                  {/if}
                 {/if}
               {/snippet}
             </FileTreeItems>

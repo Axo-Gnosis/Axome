@@ -8,6 +8,7 @@ import type { OpenChatItem } from '$lib/features/chat/identity'
 import type { OpenItem } from '$lib/features/sessions/openItem'
 import type { TerminalStatus } from '$lib/features/terminal/behaviors'
 import type { TerminalDescriptor } from '$lib/features/terminal/identity'
+import type { ChatBlob, ChatFileChange } from '$lib/types/backend'
 import type { DiskTarget, SnapshotTarget, TextTarget } from './document'
 
 export { textTargetName } from './document'
@@ -84,24 +85,25 @@ export interface CompareDiffSource {
   right: CompareFileSide
 }
 
-export interface TurnDiffFile {
+/** One file of what a chat changed: both sides as snapshot blobs, or why there is no diff. */
+export interface ChatDiffFile {
   path: string
-  created: boolean
-  beforeSha: string | null
-  afterSha: string
-  binary: boolean
-  omitted: boolean
+  status: ChatFileChange['status']
+  before: ChatBlob | null
+  after: ChatBlob | null
+  note: 'binary' | 'tooLarge' | 'noDiff' | null
   additions: number | null
   deletions: number | null
   unfinished: boolean
 }
 
-export interface TurnDiffSource {
-  kind: 'turn'
+export interface ChatDiffSource {
+  kind: 'chat'
   sessionId: string
-  turnId: string
+  /** A turn id, or `session` for the whole chat. */
+  scope: string
   label: string
-  files: TurnDiffFile[]
+  files: ChatDiffFile[]
   revealNonce: number
 }
 
@@ -110,7 +112,7 @@ function compareSidesEqual(a: CompareSide, b: CompareSide): boolean {
 }
 
 export type DiffSource =
-  WorkingDiffSource | CommitDiffSource | StashDiffSource | RangeDiffSource | CompareDiffSource | TurnDiffSource
+  WorkingDiffSource | CommitDiffSource | StashDiffSource | RangeDiffSource | CompareDiffSource | ChatDiffSource
 
 export type OpenDiffSource =
   | Omit<WorkingDiffSource, 'revealNonce'>
@@ -118,7 +120,7 @@ export type OpenDiffSource =
   | StashDiffSource
   | RangeDiffSource
   | CompareDiffSource
-  | Omit<TurnDiffSource, 'revealNonce'>
+  | Omit<ChatDiffSource, 'revealNonce'>
 
 export type PersistedDiffSource =
   { kind: 'working'; staged: boolean; scopePath?: string | null } | Exclude<OpenDiffSource, { kind: 'working' }>
@@ -140,9 +142,9 @@ export function diffSourcesEqual(a: DiffSource, b: DiffSource): boolean {
       const other = b as CompareDiffSource
       return compareSidesEqual(a.left, other.left) && compareSidesEqual(a.right, other.right)
     }
-    case 'turn': {
-      const other = b as TurnDiffSource
-      return a.sessionId === other.sessionId && a.turnId === other.turnId
+    case 'chat': {
+      const other = b as ChatDiffSource
+      return a.sessionId === other.sessionId && a.scope === other.scope
     }
     default: {
       const _exhaustive: never = a
