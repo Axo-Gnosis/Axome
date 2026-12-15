@@ -1,0 +1,617 @@
+//! Composer submission, slash command dispatch, Command Palette execution,
+//! session/turn actions, and external `$EDITOR` helpers.
+
+use std::borrow::Cow;
+use std::path::Path;
+
+use axome_protocol::chat::{ChatEntryBody, ChatThinking};
+use serde_json::json;
+
+use crate::composer::{LocalCommand, ParsedSubmission};
+use crate::overlays::{next_effort, Overlay, PaletteAction};
+use crate::state::{thinking_label, DrawerKind, DrawerTarget, Focus};
+use crate::theme::{save_theme_pref, ThemeMode};
+
+use super::drawer::edited_file;
+use super::App;
+
+impl App<'_> {
+    pub(super) async fn submit_composer(&mut self, follow_up: bool) {
+        let commands = self
+            .state
+            .chat
+            .as_ref()
+            .map(|c| c.commands.as_slice())
+            .unwrap_or_default();
+        let raw = self.composer.text().to_owned();
+        let Some(parsed) = self
+            .composer
+            .parse_submission(commands, Path::new(&self.state.folder))
+        else {
+            return;
+        };
+
+        self.composer.record_history(&raw);
+
+        match parsed {
+            ParsedSubmission::CliCommand { command, arg } => {
+                self.composer.clear();
+                self.run_cli_command(command, &arg).await;
+            }
+            ParsedSubmission::Mode { mode, parts } => {
+                let Some(sid) = self.state.session_id().map(ToOwned::to_owned) else {
+                    return;
+                };
+                match self
+                    .backend
+                    .chat_set_mode(self.state.folder.clone(), sid, mode, parts)
+                    .await
+                {
+                    Ok(()) => {
+                        self.composer.clear();
+                        self.state.scroll.scroll_to_bottom();
+                    }
+                    Err(err) => self.state.set_toast(format!("Mode failed: {err}"), true),
+                }
+            }
+            ParsedSubmission::SessionCommand { name, args } => {
+                let Some(sid) = self.state.session_id().map(ToOwned::to_owned) else {
+                    return;
+                };
+                match self
+                    .backend
+                    .chat_run_command(self.state.folder.clone(), sid, name, args)
+                    .await
+                {
+                    Ok(()) => self.composer.clear(),
+                    Err(err) => self.state.set_toast(format!("Command failed: {err}"), true),
+                }
+            }
+            ParsedSubmission::Parts(parts) => {
+                let Some(sid) = self.state.session_id().map(ToOwned::to_owned) else {
+                    self.state.set_toast("No active session.", true);
+                    return;
+                };
+                let folder = self.state.folder.clone();
+                let res = if self.state.is_running() {
+                    if follow_up {
+                        self.backend.chat_follow_up(folder, sid, parts).await
+                    } else {
+                        self.backend.chat_steer(folder, sid, parts).await
+                    }
+                } else {
+                    self.backend
+                        .chat_prompt(folder, sid, uuid::Uuid::new_v4().to_string(), parts)
+                        .await
+                };
+                match res {
+                    Ok(()) => {
+                        self.composer.clear();
+                        self.state.scroll.scroll_to_bottom();
+                    }
+                    Err(err) => self.state.set_toast(format!("Send failed: {err}"), true),
+                }
+            }
+        }
+    }
+
+    async fn run_cli_command(&mut self, command: LocalCommand, arg: &str) {
+        match command {
+            LocalCommand::Quit => self.request_quit(),
+            LocalCommand::Help => self.overlay = Some(Overlay::Help),
+            LocalCommand::Resume => {
+                if arg.is_empty() {
+                    self.open_sessions_overlay().await;
+                } else {
+                    let target = self
+                        .state
+                        .sessions
+                        .as_ref()
+                        .and_then(|s| {
+                            s.sessions
+                                .iter()
+                                .find(|x| x.session_id == arg || x.session_id.starts_with(arg))
+                                .map(|x| x.session_id.clone())
+                        })
+                        .unwrap_or_else(|| arg.to_owned());
+                    if let Err(err) = self.attach_session(target).await {
+                        self.state.set_toast(format!("Resume failed: {err}"), true);
+                    }
+                }
+            }
+            LocalCommand::Theme => {
+                let next = if arg.is_empty() {
+                    self.palette.mode.toggle()
+                } else if let Some(parsed) = ThemeMode::parse_name(arg) {
+                    parsed
+                } else {
+                    self.state.set_toast(
+                        format!("Unknown theme '{arg}' — use 'axome' or 'terminal'"),
+                        true,
+                    );
+                    return;
+                };
+                self.set_theme_mode(next);
+            }
+            LocalCommand::Tree => self.open_tree_overlay().await,
+            LocalCommand::Settings => self.open_settings_overlay(0).await,
+            LocalCommand::Sessions => self.open_sessions_overlay().await,
+            LocalCommand::New => self.start_new_session().await,
+            LocalCommand::Roles => self.open_models_overlay(0),
+            LocalCommand::Models => self.open_models_overlay(1),
+            LocalCommand::Tier => {
+                if let Some(sid) = self.state.session_id().map(ToOwned::to_owned) {
+                    let _ = self
+                        .backend
+                        .chat_run_command(
+                            self.state.folder.clone(),
+                            sid,
+                            "tier".into(),
+                            json!({ "tier": if arg.is_empty() { "standard" } else { arg } }),
+                        )
+                        .await;
+                }
+            }
+            LocalCommand::Persona => {
+                if let Some(sid) = self.state.session_id().map(ToOwned::to_owned) {
+                    let target = if arg.is_empty() || arg.eq_ignore_ascii_case("default") {
+                        None
+                    } else {
+                        Some(arg.to_owned())
+                    };
+                    let _ = self
+                        .backend
+                        .chat_set_agent(self.state.folder.clone(), sid, target)
+                        .await;
+                }
+            }
+            LocalCommand::Providers => self.open_providers_overlay().await,
+            LocalCommand::Nix => self.open_nix_overlay().await,
+            LocalCommand::Worktree => self.open_worktrees_overlay().await,
+            LocalCommand::Title => {
+                if arg.eq_ignore_ascii_case("auto") {
+                    if let Some(sid) = self.state.session_id().map(ToOwned::to_owned) {
+                        let _ = self
+                            .backend
+                            .chat_regenerate_title(self.state.folder.clone(), sid)
+                            .await;
+                    }
+                } else if !arg.is_empty() {
+                    if let Some(sid) = self.state.session_id().map(ToOwned::to_owned) {
+                        let _ = self
+                            .backend
+                            .chat_set_title(self.state.folder.clone(), sid, Some(arg.to_owned()))
+                            .await;
+                    }
+                } else {
+                    self.open_title_editor();
+                }
+            }
+            LocalCommand::Fork => self.fork_latest_turn().await,
+        }
+    }
+
+    pub(super) async fn toggle_drawer(&mut self) {
+        if self.state.drawer.open {
+            self.state.drawer.open = false;
+            if self.state.focus == Focus::Drawer {
+                self.state.focus = Focus::Composer;
+            }
+        } else {
+            self.open_drawer(self.state.drawer.active).await;
+        }
+    }
+
+    pub(super) async fn open_nix_overlay(&mut self) {
+        self.state.nix = self
+            .backend
+            .nix_detect(self.state.folder.clone())
+            .await
+            .ok();
+        self.overlay = Some(Overlay::Nix { selected: 0 });
+    }
+
+    pub(super) async fn open_worktrees_overlay(&mut self) {
+        self.state.worktrees = self
+            .backend
+            .git_worktree_list(self.state.folder.clone())
+            .await
+            .ok();
+        self.overlay = Some(Overlay::Worktrees {
+            selected: 0,
+            new_branch: None,
+        });
+    }
+
+    pub(super) fn cycle_fold(&mut self) {
+        self.state.fold_level = self.state.fold_level.cycle();
+        self.state.toggled_turns.clear();
+        self.state.toggled_calls.clear();
+    }
+
+    pub(super) fn open_title_editor(&mut self) {
+        let cur = self
+            .state
+            .chat
+            .as_ref()
+            .and_then(|c| c.live.title.clone())
+            .unwrap_or_default();
+        self.overlay = Some(Overlay::RenameTitle { input: cur });
+    }
+
+    pub(super) async fn run_palette_action(&mut self, action: PaletteAction) {
+        match action {
+            PaletteAction::OpenTree => self.open_tree_overlay().await,
+            PaletteAction::OpenSettings => self.open_settings_overlay(0).await,
+            PaletteAction::NewSession => self.start_new_session().await,
+            PaletteAction::OpenSessions => self.open_sessions_overlay().await,
+            PaletteAction::OpenRoles => self.open_models_overlay(0),
+            PaletteAction::OpenModels => self.open_models_overlay(1),
+            PaletteAction::OpenProviders => self.open_providers_overlay().await,
+            PaletteAction::OpenNix => self.open_nix_overlay().await,
+            PaletteAction::OpenWorktrees => self.open_worktrees_overlay().await,
+            PaletteAction::ToggleDrawer => self.toggle_drawer().await,
+            PaletteAction::OpenDrawerPlan => self.open_drawer(DrawerKind::Plan).await,
+            PaletteAction::OpenDrawerFiles => self.open_drawer(DrawerKind::Changes).await,
+            PaletteAction::OpenDrawerAgents => self.open_drawer(DrawerKind::Subagents).await,
+            PaletteAction::OpenDrawerJobs => self.open_drawer(DrawerKind::Jobs).await,
+            PaletteAction::OpenDrawerSession => self.open_drawer(DrawerKind::Session).await,
+            PaletteAction::OpenDrawerToolbox => self.open_drawer(DrawerKind::Toolbox).await,
+            PaletteAction::OpenDrawerMemory => self.open_drawer(DrawerKind::Memory).await,
+            PaletteAction::OpenDrawerExtensions => self.open_drawer(DrawerKind::Extensions).await,
+            PaletteAction::ToggleTheme => {
+                let next = self.palette.mode.toggle();
+                self.set_theme_mode(next);
+            }
+            PaletteAction::CycleFold => self.cycle_fold(),
+            PaletteAction::CycleEffort => self.cycle_effort().await,
+            PaletteAction::Compact => self.run_compact().await,
+            PaletteAction::RegenerateTitle => {
+                if let Some(sid) = self.state.session_id().map(ToOwned::to_owned) {
+                    let _ = self
+                        .backend
+                        .chat_regenerate_title(self.state.folder.clone(), sid)
+                        .await;
+                }
+            }
+            PaletteAction::RenameTitle => self.open_title_editor(),
+            PaletteAction::ForkLatest => self.fork_latest_turn().await,
+            PaletteAction::OpenEditor => self.edit_draft_in_external_editor(),
+            PaletteAction::RefreshUsage => {
+                let _ = self.backend.axo_usage_refresh().await;
+                if let Ok(u) = self.backend.axo_usage().await {
+                    self.state.usage = u;
+                }
+            }
+            PaletteAction::Help => self.overlay = Some(Overlay::Help),
+            PaletteAction::Quit => self.request_quit(),
+        }
+    }
+
+    pub(super) async fn open_drawer(&mut self, kind: DrawerKind) {
+        self.state.drawer.open = true;
+        if self.state.drawer.active != kind {
+            self.state.drawer.active = kind;
+            self.state.drawer.reset_selection();
+        }
+        self.state.focus = Focus::Drawer;
+
+        self.refresh_inspector(kind).await;
+    }
+
+    pub(super) async fn start_new_session(&mut self) {
+        match self.new_chat(None).await {
+            Ok(()) => self.state.set_toast("Started new chat session.", false),
+            Err(err) => self
+                .state
+                .set_toast(format!("New chat failed: {err}"), true),
+        }
+    }
+
+    pub(super) async fn cycle_effort(&mut self) {
+        let Some(chat) = self.state.chat.as_ref() else {
+            return;
+        };
+        let sid = chat.session_id.clone();
+        let cur = chat.live.selected.thinking;
+        let supported = chat
+            .live
+            .selected
+            .model
+            .as_deref()
+            .and_then(|sel| {
+                self.state
+                    .catalog
+                    .as_ref()
+                    .and_then(|c| c.models.iter().find(|m| m.selector == sel))
+            })
+            .map(|m| m.thinking.clone())
+            .unwrap_or_else(|| {
+                vec![
+                    ChatThinking::Off,
+                    ChatThinking::Low,
+                    ChatThinking::Medium,
+                    ChatThinking::High,
+                ]
+            });
+        let next = next_effort(cur, &supported);
+        let _ = self
+            .backend
+            .chat_run_command(
+                self.state.folder.clone(),
+                sid,
+                "thinking".into(),
+                json!({ "level": thinking_label(next) }),
+            )
+            .await;
+        self.state
+            .set_toast(format!("Effort: {}", thinking_label(next)), false);
+    }
+
+    pub(super) async fn run_compact(&mut self) {
+        if let Some(sid) = self.state.session_id().map(ToOwned::to_owned) {
+            if let Err(err) = self
+                .backend
+                .chat_run_command(self.state.folder.clone(), sid, "compact".into(), json!({}))
+                .await
+            {
+                self.state.set_toast(format!("Compact failed: {err}"), true);
+            }
+        }
+    }
+
+    pub(super) async fn fork_latest_turn(&mut self) {
+        let Some(chat) = self.state.chat.as_ref() else {
+            return;
+        };
+        let last_user_id = chat
+            .entries
+            .iter()
+            .rev()
+            .find(|e| matches!(e.body, ChatEntryBody::User { .. }))
+            .map(|e| e.id.clone());
+        let Some(entry_id) = last_user_id else {
+            self.state.set_toast("No user turn to fork from.", false);
+            return;
+        };
+        self.fork_entry(entry_id).await;
+    }
+
+    pub(super) async fn fork_entry(&mut self, entry_id: String) {
+        let Some(sid) = self.state.session_id().map(ToOwned::to_owned) else {
+            return;
+        };
+        match self
+            .backend
+            .chat_fork(self.state.folder.clone(), sid, entry_id)
+            .await
+        {
+            Ok(info) => {
+                if let Err(err) = self.attach_session(info.session_id).await {
+                    self.state
+                        .set_toast(format!("Attach fork failed: {err}"), true);
+                } else {
+                    if let Some(parts) = info.editable {
+                        self.composer.prepend_parts(&parts);
+                    }
+                    self.state.set_toast("Forked session.", false);
+                }
+            }
+            Err(err) => self.state.set_toast(format!("Fork failed: {err}"), true),
+        }
+    }
+
+    pub(super) async fn abort_active_run(&mut self) {
+        if let Some(sid) = self.state.session_id().map(ToOwned::to_owned) {
+            let _ = self
+                .backend
+                .chat_abort(self.state.folder.clone(), sid)
+                .await;
+        }
+    }
+
+    pub(super) async fn withdraw_first_queued(&mut self, into_composer: bool) {
+        let Some(chat) = self.state.chat.as_ref() else {
+            return;
+        };
+        let Some(first) = chat.live.queue.first() else {
+            return;
+        };
+        let sid = chat.session_id.clone();
+        let sub_id = first.submission_id.clone();
+        match self
+            .backend
+            .chat_withdraw(self.state.folder.clone(), sid, sub_id)
+            .await
+        {
+            Ok(parts) => {
+                if into_composer {
+                    self.composer.prepend_parts(&parts);
+                }
+            }
+            Err(err) => self
+                .state
+                .set_toast(format!("Withdraw failed: {err}"), true),
+        }
+    }
+
+    pub(super) fn set_theme_mode(&mut self, mode: ThemeMode) {
+        self.palette.set_mode(mode);
+        self.rich = self.palette.markdown_renderer();
+        save_theme_pref(self.config_dir.as_deref(), mode);
+        self.term.invalidate();
+        self.state
+            .set_toast(format!("Theme: {}", mode.label()), false);
+    }
+
+    pub(super) fn request_quit(&mut self) {
+        if self.state.has_active_background_work() {
+            self.state.confirm_close_active = true;
+            self.state.set_toast(
+                "Active turn or background jobs running. Press Enter/y to stop & quit, any other key to stay.",
+                true,
+            );
+        } else {
+            self.should_quit = true;
+        }
+    }
+
+    pub(super) fn edit_draft_in_external_editor(&mut self) {
+        let tmp = std::env::temp_dir().join(format!("axome-draft-{}.md", uuid::Uuid::new_v4()));
+        if std::fs::write(&tmp, self.composer.text()).is_err() {
+            return;
+        }
+        if let Err(err) = self.term.run_external_editor(&tmp) {
+            self.state.set_toast(format!("Editor error: {err}"), true);
+        } else if let Ok(updated) = std::fs::read_to_string(&tmp) {
+            let trimmed = updated.trim_end_matches('\n').to_owned();
+            self.composer.editor.set_text(trimmed);
+            self.composer.editor.move_to_end();
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    pub(super) fn open_selected_file_in_editor(&mut self) {
+        if self.state.drawer.active != DrawerKind::Changes || self.state.drawer.in_detail() {
+            return;
+        }
+        let target = match (self.state.drawer.files_tab, self.state.drawer.selected()) {
+            (0, Some(DrawerTarget::Edited(key))) => {
+                edited_file(&self.state, key).map(|file| Cow::Borrowed(Path::new(&file.path)))
+            }
+            (1, Some(DrawerTarget::Local(path))) => {
+                self.state.local_files.as_ref().and_then(|local| {
+                    local
+                        .files
+                        .iter()
+                        .find(|file| file.path == *path)
+                        .map(|file| Cow::Owned(Path::new(&local.root).join(&file.path)))
+                })
+            }
+            _ => None,
+        };
+        if let Some(path) = target {
+            if let Err(err) = self.term.run_external_editor(&path) {
+                self.state.set_toast(format!("Editor error: {err}"), true);
+            }
+        }
+    }
+
+    pub(super) fn step_selected_turn(&mut self, delta: isize) {
+        let count = self.state.turn_anchors.len();
+        if count == 0 {
+            return;
+        }
+        let current = self.state.selected_turn.as_deref().and_then(|sel_id| {
+            self.state
+                .turn_anchors
+                .iter()
+                .position(|a| a.user_entry_id == sel_id)
+        });
+        let next = match current {
+            None => {
+                if delta < 0 {
+                    count - 1
+                } else {
+                    0
+                }
+            }
+            Some(i) => (i as isize + delta).clamp(0, count as isize - 1) as usize,
+        };
+        let anchor = &self.state.turn_anchors[next];
+        self.state.selected_turn = Some(anchor.user_entry_id.clone());
+        let line = anchor.line;
+        self.state.scroll.ensure_line_visible(line);
+    }
+
+    pub(super) async fn edit_and_branch_selected_turn(&mut self) {
+        let (Some(entry_id), Some(chat)) = (
+            self.state.selected_turn.as_deref(),
+            self.state.chat.as_ref(),
+        ) else {
+            return;
+        };
+        let Some(entry) = chat.entries.iter().find(|e| e.id == entry_id) else {
+            return;
+        };
+        let ChatEntryBody::User { parts, anchor, .. } = &entry.body else {
+            return;
+        };
+        let parts = parts.clone();
+        let anchor = anchor.clone();
+        let sid = chat.session_id.clone();
+
+        if self.state.is_running() {
+            self.state
+                .set_toast("Stop the active turn before branching.", true);
+            return;
+        }
+
+        match self
+            .backend
+            .chat_navigate(self.state.folder.clone(), sid, anchor)
+            .await
+        {
+            Ok(()) => {
+                self.composer.clear();
+                self.composer.prepend_parts(&parts);
+                self.composer.dismiss_popup();
+                self.state.selected_turn = None;
+                self.state.focus = Focus::Composer;
+                self.state.scroll.scroll_to_bottom();
+                self.state.set_toast(
+                    "Branched at turn - edit your message and press Enter to resend",
+                    false,
+                );
+            }
+            Err(err) => self.state.set_toast(format!("Branch failed: {err}"), true),
+        }
+    }
+
+    pub(super) async fn cycle_selected_turn_branch(&mut self, delta: isize) {
+        let (Some(entry_id), Some(chat)) = (
+            self.state.selected_turn.as_deref(),
+            self.state.chat.as_ref(),
+        ) else {
+            return;
+        };
+        let Some(entry) = chat.entries.iter().find(|e| e.id == entry_id) else {
+            return;
+        };
+        let ChatEntryBody::User { siblings, .. } = &entry.body else {
+            return;
+        };
+        if siblings.len() < 2 {
+            return;
+        }
+        let cur = siblings.iter().position(|id| id == &entry.id).unwrap_or(0);
+        let next = ((cur as isize + delta).rem_euclid(siblings.len() as isize)) as usize;
+        let target_id = siblings[next].clone();
+        let sid = chat.session_id.clone();
+        if self
+            .backend
+            .chat_select_branch(self.state.folder.clone(), sid, target_id.clone())
+            .await
+            .is_ok()
+        {
+            self.state.selected_turn = Some(target_id);
+        }
+    }
+
+    pub(super) async fn revert_latest_memory_fact(&mut self) {
+        let fact_id = self.state.undo_target();
+        let Some(fid) = fact_id else {
+            self.state
+                .set_toast("No un-reverted memory fact to revert.", false);
+            return;
+        };
+        match self.backend.memory_capture_revert(fid).await {
+            Ok(updated) => {
+                self.state.update_capture(updated);
+                self.state
+                    .set_toast("Reverted captured memory fact.", false);
+            }
+            Err(err) => self.state.set_toast(format!("Revert failed: {err}"), true),
+        }
+    }
+}

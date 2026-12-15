@@ -7,6 +7,7 @@ members = [
   "src-crates/axome-browser",
   "src-crates/axome-remote",
   "src-crates/axome-server",
+  "src-crates/axome-cli",
 ]
 default-members = ["src-tauri"]
 

@@ -1,0 +1,397 @@
+//! Non-interactive one-shot print mode (`-p` / piped stdin) with optional
+//! structured JSONL streaming (`--json`).
+
+use std::io::{self, IsTerminal, Read, Write};
+
+use anyhow::{anyhow, Context, Result};
+use axome_protocol::chat::{
+    ChatBlock, ChatDelta, ChatEntryBody, ChatEvent, ChatRunOutcome, ChatState,
+};
+use tokio::sync::mpsc::UnboundedReceiver;
+
+use crate::backend::Backend;
+use crate::launch::LaunchOptions;
+
+pub struct PrintOptions {
+    pub folder: String,
+    pub prompt: String,
+    pub launch: LaunchOptions,
+    pub json: bool,
+}
+
+/// Reads prompt text from explicit CLI argument and/or piped stdin.
+pub fn resolve_print_prompt(arg_prompt: Option<String>) -> Result<String> {
+    let mut stdin_text = String::new();
+    if !io::stdin().is_terminal() {
+        io::stdin()
+            .read_to_string(&mut stdin_text)
+            .context("read prompt from stdin")?;
+    }
+    compose_prompt(arg_prompt, stdin_text)
+}
+
+fn compose_prompt(arg_prompt: Option<String>, stdin_text: String) -> Result<String> {
+    match (arg_prompt, stdin_text.trim().is_empty()) {
+        (Some(p), true) => Ok(p),
+        (Some(mut prompt), false) => {
+            prompt.push_str("\n\n");
+            prompt.push_str(&stdin_text);
+            Ok(prompt)
+        }
+        (None, false) => Ok(stdin_text),
+        (None, true) => Err(anyhow!(
+            "no prompt provided (pass -p <prompt> or pipe stdin)"
+        )),
+    }
+}
+
+pub async fn run_print(backend: &Backend, opts: PrintOptions) -> Result<()> {
+    let index = if opts.launch.continue_latest && opts.launch.resume.is_none() {
+        Some(backend.session_index_get(opts.folder.clone()).await?)
+    } else {
+        None
+    };
+    let session_id = match opts.launch.target(index.as_ref()) {
+        Some(id) => id,
+        None => {
+            let catalog = backend.chat_models(opts.folder.clone()).await?;
+            opts.launch.create(backend, &opts.folder, &catalog).await?
+        }
+    };
+
+    let (snapshot, mut sub) = backend
+        .chat_attach(opts.folder.clone(), session_id.clone())
+        .await?;
+
+    let output = PrintOutput::start(io::stdout(), io::stderr(), opts.json, snapshot)?;
+
+    opts.launch
+        .setup(backend, &opts.folder, &session_id, Some(opts.prompt), true)
+        .await?;
+
+    output.stream(&mut sub.events).await
+}
+
+struct PrintOutput<W, E> {
+    stdout: W,
+    stderr: E,
+    json: bool,
+}
+
+impl<W: Write, E: Write> PrintOutput<W, E> {
+    fn start(mut stdout: W, stderr: E, json: bool, snapshot: Box<ChatState>) -> Result<Self> {
+        if json {
+            emit_json(&mut stdout, &ChatEvent::Snapshot { state: snapshot })?;
+        }
+        Ok(Self {
+            stdout,
+            stderr,
+            json,
+        })
+    }
+
+    async fn stream(mut self, events: &mut UnboundedReceiver<ChatEvent>) -> Result<()> {
+        let mut streamed_any_text = false;
+        let mut saw_running = false;
+        let mut failed_msg = None;
+
+        let failure = loop {
+            let Some(ev) = events.recv().await else {
+                break Some(failed_msg.unwrap_or_else(|| {
+                    "chat event stream ended before the turn completed".into()
+                }));
+            };
+
+            if self.json {
+                emit_json(&mut self.stdout, &ev)?;
+            }
+            match ev {
+                ChatEvent::Delta {
+                    delta: ChatDelta::Text { text, .. },
+                } => {
+                    if !self.json {
+                        let _ = self.stdout.write_all(text.as_bytes());
+                        let _ = self.stdout.flush();
+                    }
+                    streamed_any_text = true;
+                }
+                ChatEvent::Delta {
+                    delta:
+                        ChatDelta::ToolCall {
+                            name,
+                            partial: false,
+                            ..
+                        },
+                } => {
+                    if !self.json {
+                        let _ = writeln!(self.stderr, "[tool] {name}");
+                    }
+                }
+                ChatEvent::Entry { entry } => match entry.body {
+                    ChatEntryBody::Assistant { blocks, error, .. } => {
+                        if !self.json && !streamed_any_text {
+                            for b in blocks {
+                                if let ChatBlock::Text { text } = b {
+                                    let _ = self.stdout.write_all(text.as_bytes());
+                                }
+                            }
+                            let _ = self.stdout.flush();
+                        }
+                        streamed_any_text = false;
+                        if let Some(err) = error {
+                            failed_msg = Some(err);
+                        }
+                    }
+                    ChatEntryBody::RunEnd { outcome, reason } => {
+                        break if matches!(outcome, ChatRunOutcome::Failed) {
+                            Some(reason.unwrap_or_else(|| "turn failed".into()))
+                        } else {
+                            failed_msg
+                        };
+                    }
+                    _ => {}
+                },
+                ChatEvent::Live { live } => {
+                    if live.running {
+                        saw_running = true;
+                    } else if saw_running && live.questions.is_empty() && live.reviews.is_empty() {
+                        break failed_msg;
+                    }
+                }
+                ChatEvent::Error { message } | ChatEvent::Closed { message, .. } => {
+                    break Some(message);
+                }
+                _ => {}
+            }
+        };
+
+        if !self.json {
+            let _ = writeln!(self.stdout);
+            let _ = self.stdout.flush();
+        }
+
+        if let Some(err) = failure {
+            return Err(anyhow!("{err}"));
+        }
+        Ok(())
+    }
+}
+
+fn emit_json(stdout: &mut impl Write, ev: &ChatEvent) -> Result<()> {
+    serde_json::to_writer(&mut *stdout, ev)?;
+    stdout.write_all(b"\n")?;
+    stdout.flush()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::test_chat;
+    use axome_protocol::chat::{ChatEntry, ChatReview, ChatServiceTier, ChatStopReason, ChatUsage};
+
+    fn queued_events(events: impl IntoIterator<Item = ChatEvent>) -> UnboundedReceiver<ChatEvent> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        for event in events {
+            tx.send(event).unwrap();
+        }
+        rx
+    }
+
+    fn text_delta(text: &str) -> ChatEvent {
+        ChatEvent::Delta {
+            delta: ChatDelta::Text {
+                index: 0,
+                text: text.into(),
+            },
+        }
+    }
+
+    fn tool_delta(partial: bool) -> ChatEvent {
+        ChatEvent::Delta {
+            delta: ChatDelta::ToolCall {
+                index: 1,
+                id: "tool-1".into(),
+                name: "read".into(),
+                arguments: None,
+                partial,
+            },
+        }
+    }
+
+    fn entry(id: &str, body: ChatEntryBody) -> ChatEvent {
+        ChatEvent::Entry {
+            entry: ChatEntry {
+                id: id.into(),
+                timestamp: "2026-01-01T00:00:00Z".into(),
+                body,
+            },
+        }
+    }
+
+    fn assistant(id: &str, text: &str, stop_reason: ChatStopReason) -> ChatEvent {
+        entry(
+            id,
+            ChatEntryBody::Assistant {
+                blocks: vec![ChatBlock::Text { text: text.into() }],
+                model: "provider/model".into(),
+                service_tier: ChatServiceTier::default(),
+                thinking: None,
+                usage: ChatUsage {
+                    input: 3,
+                    output: 1,
+                    cache_read: 0,
+                    cache_write: 0,
+                    total_tokens: 4,
+                    cost: None,
+                },
+                stop_reason,
+                error: None,
+                provider_unavailable: false,
+                duration_ms: None,
+                setup: None,
+            },
+        )
+    }
+
+    #[test]
+    fn combines_prompt_and_nonblank_stdin_without_trimming() {
+        assert_eq!(
+            compose_prompt(Some("prefix".into()), "hello\n".into()).unwrap(),
+            "prefix\n\nhello\n"
+        );
+        assert_eq!(
+            compose_prompt(Some("prefix".into()), " \n\t".into()).unwrap(),
+            "prefix"
+        );
+        assert_eq!(compose_prompt(None, " piped\n".into()).unwrap(), " piped\n");
+        assert!(compose_prompt(None, " \n".into())
+            .unwrap_err()
+            .to_string()
+            .contains("no prompt provided"));
+    }
+
+    #[tokio::test]
+    async fn json_lines_start_with_one_snapshot_and_keep_later_events_structured() {
+        let snapshot = Box::new(test_chat());
+        let later = [
+            tool_delta(false),
+            text_delta("answer\nwith a newline"),
+            entry(
+                "run-end",
+                ChatEntryBody::RunEnd {
+                    outcome: ChatRunOutcome::Done,
+                    reason: None,
+                },
+            ),
+        ];
+        let mut events = queued_events(later.clone());
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        PrintOutput::start(&mut stdout, &mut stderr, true, snapshot.clone())
+            .unwrap()
+            .stream(&mut events)
+            .await
+            .unwrap();
+
+        assert!(stderr.is_empty());
+        assert_eq!(stdout.last(), Some(&b'\n'));
+        let lines: Vec<ChatEvent> = std::str::from_utf8(&stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let expected: Vec<_> = std::iter::once(ChatEvent::Snapshot { state: snapshot })
+            .chain(later)
+            .collect();
+        assert_eq!(lines, expected);
+    }
+
+    #[tokio::test]
+    async fn plain_stream_avoids_duplicate_text_and_keeps_tools_on_stderr() {
+        let snapshot = Box::new(test_chat());
+        let mut running = snapshot.live.clone();
+        running.running = true;
+        let mut idle = running.clone();
+        idle.running = false;
+        let mut events = queued_events([
+            ChatEvent::Live {
+                live: Box::new(running),
+            },
+            text_delta("hello"),
+            tool_delta(true),
+            tool_delta(false),
+            assistant("first", "hello", ChatStopReason::ToolUse),
+            assistant("second", " world", ChatStopReason::Stop),
+            ChatEvent::Live {
+                live: Box::new(idle),
+            },
+        ]);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        PrintOutput::start(&mut stdout, &mut stderr, false, snapshot)
+            .unwrap()
+            .stream(&mut events)
+            .await
+            .unwrap();
+
+        assert_eq!(stdout, b"hello world\n");
+        assert_eq!(stderr, b"[tool] read\n");
+    }
+
+    #[tokio::test]
+    async fn exhaustion_while_awaiting_review_is_not_success() {
+        let snapshot = Box::new(test_chat());
+        let mut running = snapshot.live.clone();
+        running.running = true;
+        let mut reviewing = running.clone();
+        reviewing.running = false;
+        reviewing.reviews.push(ChatReview {
+            call_id: "review-1".into(),
+            mode: "plan".into(),
+            result: serde_json::json!({ "title": "Draft", "file": "local://plan.md" }),
+            plan: true,
+        });
+        let mut events = queued_events([
+            ChatEvent::Live {
+                live: Box::new(running),
+            },
+            text_delta("partial answer"),
+            ChatEvent::Live {
+                live: Box::new(reviewing),
+            },
+        ]);
+        let mut stdout = Vec::new();
+        let error = PrintOutput::start(&mut stdout, io::sink(), false, snapshot)
+            .unwrap()
+            .stream(&mut events)
+            .await
+            .unwrap_err();
+
+        assert_eq!(stdout, b"partial answer\n");
+        assert_eq!(
+            error.to_string(),
+            "chat event stream ended before the turn completed"
+        );
+    }
+
+    #[tokio::test]
+    async fn closed_reports_its_message_without_waiting_for_eof() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(ChatEvent::Closed {
+            message: "session was deleted".into(),
+            missing: true,
+        })
+        .unwrap();
+        // A real subscription retains its sender until detached.
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            PrintOutput::start(io::sink(), io::sink(), true, Box::new(test_chat()))
+                .unwrap()
+                .stream(&mut rx),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap_err().to_string(), "session was deleted");
+    }
+}
