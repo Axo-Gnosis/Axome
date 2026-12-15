@@ -61,31 +61,38 @@ jobs:
             .#packages.${{ matrix.system }}.server-deb \
             .#packages.${{ matrix.system }}.server-rpm \
             .#packages.${{ matrix.system }}.server-tarball \
+            .#packages.${{ matrix.system }}.cli-deb \
+            .#packages.${{ matrix.system }}.cli-rpm \
+            .#packages.${{ matrix.system }}.cli-tarball \
             --impure --out-link result
           cp -L result*/*.deb result*/*.rpm result*/*.tar.gz dist/
       - name: Install and smoke test packages on runner
         run: |
           sudo apt-get update && sudo apt-get install --yes xvfb xdotool dbus-x11 desktop-file-utils
-          sudo apt-get install --yes ./dist/axome_*.deb ./dist/axome-server_*.deb
+          sudo apt-get install --yes ./dist/axome_*.deb ./dist/axome-server_*.deb ./dist/axome-cli_*.deb
           if ldd /usr/bin/axome | grep 'not found'; then exit 1; fi
           desktop-file-validate /usr/share/applications/axome.desktop
           dbus-run-session -- xvfb-run -a sh nix/packaging/smoke.sh
           axome-server --help
           axome-server fingerprint --help
-          # Smoke test standalone tarball
-          mkdir -p test-tarball
-          tar -xzf dist/axome-server-*.tar.gz -C test-tarball
-          test-tarball/*/bin/axome-server --help
-          test-tarball/*/bin/axome-server fingerprint --help
+          axome-cli --help
+          # Smoke test standalone tarballs
+          mkdir -p test-server-tarball test-cli-tarball
+          tar -xzf dist/axome-server-*.tar.gz -C test-server-tarball
+          test-server-tarball/*/bin/axome-server --help
+          test-server-tarball/*/bin/axome-server fingerprint --help
+          tar -xzf dist/axome-cli-*.tar.gz -C test-cli-tarball
+          test-cli-tarball/*/bin/axome-cli --help
       - name: Install and verify RPMs on Fedora
         run: |
           docker run --rm --volume "$PWD:/work:ro" --workdir /work fedora:44 sh -ec '
             dnf install --assumeyes desktop-file-utils /usr/bin/ldd /work/dist/*.rpm
             desktop-file-validate /usr/share/applications/axome.desktop
-            rpm --verify axome axome-server
+            rpm --verify axome axome-server axome-cli
             if ldd /usr/bin/axome | grep "not found"; then exit 1; fi
             axome-server --help
             axome-server fingerprint --help
+            axome-cli --help
           '
       - uses: actions/upload-artifact@v4
         with:

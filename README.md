@@ -68,6 +68,16 @@ Supports `x86_64` and `aarch64`.
 
 </details>
 
+### Terminal client (proof of concept)
+
+Axome also includes `axome-cli`, a proof-of-concept fullscreen terminal client and one-shot CLI for [axo](https://git.ryot.foo/toph/axo) and Axome that shares the same configuration, providers, and sessions:
+
+```sh
+nix run github:tophc7/Axome#axome-cli
+```
+
+Linux `.deb`, `.rpm`, and portable `.tar.gz` builds (`x86_64` and `aarch64`) are published alongside desktop and server releases. See [src-crates/axome-cli/README.md](src-crates/axome-cli/README.md) for flags, shortcuts, and Home Manager setup.
+
 ## Why I built Axome
 
 I've always liked VS Code's straightforward workflow. I was much less happy with it's use of Electron, especially on Wayland, and wanted something that felt familiar without relying on it.
@@ -313,9 +323,9 @@ Closing a desktop window while another remains open, switching projects, or hidi
 
 **Stop** ends execution for every attached client but keeps the finished run in its tab and in **Projects**. **Close Tab** (including × and middle-click) stops a live run and releases it; dismissing a finished row with × does the same for a finished run. If the run's host is unreachable, Stop and Close fail and the tab stays; reconnect and try again. The daemon keeps a rolling output tail for at most 200 finished runs for seven days. Exit records remain discoverable until dismissed even after the tail expires; opening one shows **Terminal output expired**. Local finished runs are kept for the life of the desktop app, and local terminal tabs are not restored after it quits.
 
-The flake exports `packages.<system>.axome-server`, `nixosModules.axome-server`, and `homeManagerModules.axome` for declarative setups, alongside `.deb`, `.rpm`, and tarball server artifacts on GitHub Releases.
+The flake exports `packages.<system>.axome-server`, `packages.<system>.axome-cli`, `nixosModules.axome-server`, and `homeManagerModules.axome` for declarative setups, alongside `.deb`, `.rpm`, and tarball server and CLI artifacts on GitHub Releases.
 
-The server and the desktop app read the same per-user configuration (`~/.config/axome/settings.jsonc`, `models.jsonc`, `axo/`). On a headless server, manage it with `homeManagerModules.axome` and `programs.axome.package = null`, which writes the settings without installing the desktop app. To give a server its own configuration instead, point `services.axome-server.xdgConfigHome` elsewhere.
+The server, the CLI, and the desktop app read the same per-user configuration (`~/.config/axome/settings.jsonc`, `models.jsonc`, `axo/`). On a headless host, manage it with `homeManagerModules.axome` and `programs.axome.package = null`, which skips the desktop app (add `programs.axome.cli.enable = true` if you want `axome-cli` installed). To give a server its own configuration instead, point `services.axome-server.xdgConfigHome` elsewhere.
 
 Set `"supervision": "processGroup"` (the default) or `"supervision": "cgroup"` in
 `~/.config/axome/server.jsonc` to choose command process supervision. Cgroup mode

@@ -25,7 +25,7 @@
     || (lib.hasSuffix "tauri.conf.json" path)
     || (lib.hasSuffix "axome.desktop" path)
     || (lib.hasInfix "src-crates/axome-core/integrations" path)
-    # bundled.rs embeds these Markdown definitions with include_str! in both binaries.
+    # bundled.rs embeds these Markdown definitions with include_str! in all binaries.
     || (lib.hasInfix "/src-crates/axome-core/src/services/axo/bundled/" path)
     || (lib.hasInfix "src-tauri/capabilities" path)
     || (lib.hasInfix "src-tauri/icons" path)

@@ -22,9 +22,21 @@ in
       default = self.packages.${pkgs.stdenv.hostPlatform.system}.axome;
       defaultText = lib.literalExpression "self.packages.<system>.axome";
       description = ''
-        Axome desktop package to install. `null` manages only the configuration, for a user whose
-        `axome-server` (which reads the same files) runs without the desktop app.
+        Axome desktop package to install. Set to `null` on headless hosts or CLI-only setups
+        (e.g. with `programs.axome.cli.enable = true` or `axome-server`, both of which read the
+        same configuration files) to skip installing the desktop app.
       '';
+    };
+
+    cli = {
+      enable = lib.mkEnableOption "the Axome terminal client (`axome-cli`)";
+
+      package = lib.mkOption {
+        type = lib.types.package;
+        default = self.packages.${pkgs.stdenv.hostPlatform.system}.axome-cli;
+        defaultText = lib.literalExpression "self.packages.<system>.axome-cli";
+        description = "Axome CLI package to install when `programs.axome.cli.enable` is true.";
+      };
     };
 
     settings = lib.mkOption {
@@ -47,7 +59,8 @@ in
   };
 
   config = lib.mkIf cfg.enable {
-    home.packages = lib.optional (cfg.package != null) cfg.package;
+    home.packages =
+      lib.optional (cfg.package != null) cfg.package ++ lib.optional cfg.cli.enable cfg.cli.package;
 
     assertions = [
       {

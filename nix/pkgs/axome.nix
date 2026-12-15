@@ -45,7 +45,7 @@ let
     # The tauri CLI injects this feature automatically; raw cargo does not.
     # Without it, cfg(dev) stays active and assets are not embedded.
     cargoExtraArgs = "--locked -p axome --features tauri/custom-protocol";
-    cargoTestExtraArgs = "-p axome-browser -p axome-core -p axome-protocol -p axome-remote -p axome-server -p axome --features tauri/custom-protocol";
+    cargoTestExtraArgs = "-p axome-browser -p axome-cli -p axome-core -p axome-protocol -p axome-remote -p axome-server -p axome --features tauri/custom-protocol";
 
     PLAYWRIGHT_SKIP_DRIVER_DOWNLOAD = "1";
     LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";

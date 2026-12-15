@@ -80,6 +80,12 @@
             src = ./.;
           };
 
+          axome-cli = pkgs.callPackage ./nix/pkgs/axome-cli.nix {
+            inherit craneLib version;
+            workspaceSourceFilter = common.workspaceSourceFilter;
+            src = ./.;
+          };
+
           desktopPackaging = pkgs.callPackage ./nix/packaging/desktop.nix {
             inherit axome version;
             src = ./.;
@@ -89,12 +95,18 @@
             inherit axome-server version webFrontend;
             src = ./.;
           };
+
+          cliPackaging = pkgs.callPackage ./nix/packaging/cli.nix {
+            inherit axome-cli version;
+            src = ./.;
+          };
         in
         {
           inherit
             frontend
             axome
             axome-server
+            axome-cli
             ;
           frontend-web = webFrontend;
           deb = desktopPackaging.deb;
@@ -103,6 +115,9 @@
           server-deb = serverPackaging.deb;
           server-rpm = serverPackaging.rpm;
           server-tarball = serverPackaging.tarball;
+          cli-deb = cliPackaging.deb;
+          cli-rpm = cliPackaging.rpm;
+          cli-tarball = cliPackaging.tarball;
           default = axome;
         }
       );

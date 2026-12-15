@@ -1,0 +1,138 @@
+# axome-cli
+
+Proof-of-concept fullscreen terminal client and one-shot CLI for [axo](https://git.ryot.foo/toph/axo) and [Axome](../../README.md).
+
+`axome-cli` runs directly on `axome-core` in-process and renders an alternate-screen TUI built with `ratatui` and `crossterm`. It shares desktop Axome's configuration, credentials, sessions, model roles, extensions, memory, and Nix environment detection.
+
+## Install
+
+### Nix
+
+Try it directly with flakes enabled:
+
+```sh
+nix run github:tophc7/Axome#axome-cli
+```
+
+Or add `packages.<system>.axome-cli` to `home.packages` / `environment.systemPackages`.
+
+### Home Manager
+
+`homeManagerModules.axome` manages shared `~/.config/axome` settings and can install `axome-cli` alongside or instead of desktop Axome:
+
+```nix
+# Desktop + CLI
+programs.axome = {
+  cli.enable = true;
+};
+
+# CLI-only (headless / SSH host, no desktop app)
+programs.axome = {
+  package = null;
+  cli.enable = true;
+};
+```
+
+### Linux packages (GitHub Releases)
+
+Prebuilt `x86_64` (`amd64`) and `aarch64` (`arm64`) packages are attached to each [GitHub Release](https://github.com/TophC7/Axome/releases/latest):
+
+- **Debian / Ubuntu:** `sudo apt install ./axome-cli_*_$(dpkg --print-architecture).deb`
+- **Fedora:** `sudo dnf install ./axome-cli-*-1.$(uname -m).rpm`
+- **Portable tarball (any Linux distro, including Arch):**
+
+```sh
+tar -xf axome-cli-*-linux-$(uname -m).tar.gz
+cd axome-cli-*-linux-$(uname -m)
+./install.sh # installs to /usr/local by default; override with PREFIX=~/.local
+```
+
+### From source
+
+Inside the repo's `nix develop` shell:
+
+```sh
+cargo run -p axome-cli
+```
+
+## Usage
+
+```sh
+axome-cli [OPTIONS] [PROMPT]
+```
+
+Running `axome-cli` in a terminal opens the fullscreen TUI in the current directory. Passing `-p` / `--print`, `--json`, or piping stdin/stdout runs in one-shot print mode instead.
+
+### Options
+
+| Flag | Description |
+| --- | --- |
+| `-p, --print <PROMPT>` | Run a single prompt in non-interactive print mode |
+| `-C, --dir <DIR>` | Working directory for the session (defaults to current directory) |
+| `-r, --resume <SESSION_ID>` | Resume a specific session by ID |
+| `-c, --continue` | Continue the most recent unarchived session in the folder |
+| `--new` | Start a fresh session in interactive mode |
+| `-m, --model <SELECTOR>` | Model selector (`provider/id` or role such as `@work`) |
+| `--effort <LEVEL>` | Reasoning effort: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |
+| `--tier <TIER>` | Service tier: `standard`, `flex`, `fast`, `ultrafast` |
+| `--mode <MODE>` | Initial mode (for example `plan`, `research`) |
+| `--persona <NAME>` | Root persona name (or `default`) |
+| `--json` | Emit structured JSONL events in print mode |
+| `--config-dir <DIR>` | Override config directory (`~/.config/axome`) |
+| `--data-dir <DIR>` | Override data directory (`~/.local/share/axome`) |
+| `--cache-dir <DIR>` | Override cache directory (`~/.cache/axome`) |
+| `--bun <PATH>` | Path to the Bun executable for Axo extensions |
+
+### Examples
+
+```sh
+# Start an interactive chat in the current repo
+axome-cli
+
+# Continue the most recent chat in another repo
+axome-cli -C /path/to/repo -c
+
+# One-shot print mode with piped input
+git diff | axome-cli -p "Summarize these changes"
+
+# Machine-readable JSONL event stream
+axome-cli -p "List the workspace crates" --json
+```
+
+## Features
+
+- **Fullscreen scrollable transcript:** Alternate-screen layout with internal scrolling, Markdown rendering (`pulldown-cmark` + `syntect`), ASCII/Unicode Mermaid diagrams (`mmdflux`), collapsible steps/tools/thoughts, inline `ask` prompts, plan and result reviews, and turn file-change diffs.
+- **Session tree and branching:** Bottom-anchored session tree (`Esc Esc` or `Ctrl+T`) with search, filters, branch switching, and forking. Navigating up into the transcript lets you pick an earlier user message to edit and branch from that point.
+- **Multi-line composer:** Slash-command and argument autocomplete (`/resume`, `/theme`, `/mode`, plus session commands, modes, and skills), `@` fuzzy file mentions, paste folding, `axo-predict` ghost text, external `$VISUAL`/`$EDITOR` editing (`Alt+G`), mid-turn steering (`Enter`), and follow-up queuing (`Alt+Enter`).
+- **Resizable inspector drawer (`Ctrl+D`):** Session/Context/Usage, Subagents & Teams, Background Jobs, Session Files and diffs, Toolbox, Plan, Memory, and project Nix environment selection.
+- **Dual themes:** Switch live between `Axome` (desktop Axome warm tokens over a transparent terminal canvas) and `Terminal` (strict 16-color ANSI following your terminal palette) via `/theme`. Preference is saved to `~/.config/axome/cli.json`.
+
+## Keyboard and mouse shortcuts
+
+Press `F1` inside `axome-cli` for the built-in reference, or `Ctrl+P` for the Command Palette.
+
+| Shortcut | Action |
+| --- | --- |
+| `Esc Esc` / `Ctrl+T` | Open Session Tree |
+| `Ctrl+P` / `Ctrl+,` | Command Palette / Settings & Model Roles |
+| `/resume` / `Ctrl+S` | Resume or switch sessions |
+| `Ctrl+M` / `Ctrl+L` | Models & Roles / Providers & OAuth login |
+| `Ctrl+D` / `Left` `Right` / `Tab` | Toggle inspector panel / switch top tabs / sub-tabs |
+| Drag seam / `<` `>` / `m` | Resize or expand inspector panel |
+| `Enter` / `Shift+Enter` | Send or steer / insert newline |
+| `Alt+Enter` / `Alt+G` | Queue follow-up / edit draft in `$EDITOR` |
+| `Ctrl+Backspace` / `Ctrl+Delete` | Delete word backward / forward |
+| `Ctrl+Left` `Right` / `Ctrl+A` `E` | Word jump / line start and end |
+| `Ctrl+U` / `K` / `Z` / `Y` | Kill to line start / end / undo / redo |
+| Mouse wheel / `PgUp` / `PgDn` | Scroll transcript |
+| `Alt+Up` / `[` `]` / `Alt+O` | Navigate turns / switch branches / cycle folds |
+| `Alt+T` / `Alt+A` / `Alt+R` | Cycle effort / focus `ask` / focus review |
+| `Esc` / `Ctrl+Q` | Back out or abort running turn / quit |
+
+## Storage and configuration
+
+`axome-cli` uses the same XDG paths as desktop Axome unless overridden with `--config-dir`, `--data-dir`, or `--cache-dir`:
+
+- **Config:** `~/.config/axome/` (`settings.jsonc`, `models.jsonc`, `axo/`, plus `cli.json` for CLI theme preference)
+- **Data:** `~/.local/share/axome/` (`axome.db`, `axo/auth.json`, `axo/sessions/`, `memory/`, `predict/`)
+- **Cache:** `~/.cache/axome/`
