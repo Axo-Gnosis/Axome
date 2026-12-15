@@ -293,7 +293,7 @@ impl App<'_> {
                 self.open_tree_overlay().await;
                 return;
             }
-            (true, false, KeyCode::Char(',')) => {
+            (false, true, KeyCode::Char(',')) => {
                 self.open_settings_overlay(0).await;
                 return;
             }
@@ -551,9 +551,6 @@ impl App<'_> {
                 self.refresh_composer_popup();
             }
             (false, true, false, KeyCode::Enter) => {
-                self.submit_composer(true).await;
-            }
-            (true, false, false, KeyCode::Enter) => {
                 if self.composer.is_empty()
                     && self
                         .state
@@ -568,7 +565,7 @@ impl App<'_> {
                             .await;
                     }
                 } else {
-                    self.submit_composer(false).await;
+                    self.submit_composer(true).await;
                 }
             }
             (false, false, false, KeyCode::Enter) => {
@@ -739,8 +736,8 @@ impl App<'_> {
         let q_blocks = AskDraft::question_blocks(&questions);
         let q_count = q_blocks.len();
 
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        if ctrl && key.code == KeyCode::Enter {
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if alt && key.code == KeyCode::Enter {
             self.submit_ask_answers(&questions).await;
             return;
         }

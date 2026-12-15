@@ -1,6 +1,6 @@
 //! Modal overlays rendered on sleek elevated surfaces:
 //! - Pi / OMP-style Session Tree (`Ctrl+T`)
-//! - Tabbed Settings & Model Roles (`Ctrl+,`)
+//! - Tabbed Settings & Model Roles (`Alt+,`)
 //! - Models, Roles, Personas, Effort & Tier picker (`Ctrl+M`)
 //! - Sessions switcher (`Ctrl+S`)
 //! - Providers, OAuth Login & Subscription Usage (`Ctrl+L`)
@@ -170,7 +170,7 @@ pub const PALETTE_ENTRIES: &[(&str, &str, &str, PaletteAction)] = &[
     (
         "Config",
         "Settings (Models, Roles, Tools, Memory)",
-        "Ctrl+,",
+        "Alt+,",
         PaletteAction::OpenSettings,
     ),
     (
@@ -856,7 +856,7 @@ fn render_overlay_content(
             }
             if *tab == 0 && out.len() < body_height {
                 out.push(Line::from(palette.muted(
-                    "Enter switch chat to role · e configure roles in Settings (Ctrl+,)",
+                    "Enter switch chat to role · e configure roles in Settings (Alt+,)",
                 )));
             }
             (
@@ -1148,10 +1148,7 @@ fn render_overlay_content(
         Overlay::Help => {
             let rows = [
                 ("Esc Esc / Ctrl+T", "Session Tree (expands from bottom)"),
-                (
-                    "Ctrl+P / Ctrl+,",
-                    "Command Palette / Settings & Model Roles",
-                ),
+                ("Ctrl+P / Alt+,", "Command Palette / Settings & Model Roles"),
                 ("/resume / Ctrl+S", "Resume or switch sessions"),
                 ("Ctrl+M / Ctrl+L", "Models & Roles / Providers & OAuth"),
                 (

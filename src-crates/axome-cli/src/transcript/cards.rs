@@ -97,7 +97,7 @@ pub(super) fn render_ask_card(
         Span::raw("  "),
         border,
         palette.muted(
-            "(Alt+A focus · Enter pick/next · Space toggle · Ctrl+Enter send · Alt+D dismiss)",
+            "(Alt+A focus · Enter pick/next · Space toggle · Alt+Enter send · Alt+D dismiss)",
         ),
     ]));
 
@@ -245,7 +245,7 @@ pub(super) fn render_ask_card(
                 .spans,
         );
     } else {
-        send_spans.push(palette.ok("  [ Send answers ] (Ctrl+Enter)"));
+        send_spans.push(palette.ok("  [ Send answers ] (Alt+Enter)"));
     }
     out.push(Line::from(send_spans));
     out.push(Line::from(vec![

@@ -74,7 +74,7 @@ impl App<'_> {
             }
             if !chat.live.queue.is_empty() {
                 bottom_banners.push(Line::from(self.palette.warn(format!(
-                    "  Queued ({}) · Ctrl+Enter send now · Alt+E edit · Alt+X cancel",
+                    "  Queued ({}) · Alt+Enter send now · Alt+E edit · Alt+X cancel",
                     chat.live.queue.len()
                 ))));
             }

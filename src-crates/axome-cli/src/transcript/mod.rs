@@ -555,7 +555,7 @@ fn render_welcome(
     }
 
     let hints = [
-        "Ctrl+T session tree · Ctrl+, settings & roles · Ctrl+M roles/models · Ctrl+P palette",
+        "Ctrl+T session tree · Alt+, settings & roles · Ctrl+M roles/models · Ctrl+P palette",
         "Ctrl+S sessions · Ctrl+D side panel (drag seam or </> to resize) · F6 cycle focus",
         "Type / for modes, skills & harness commands · @ for project files · F1 help",
     ];

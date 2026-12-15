@@ -114,7 +114,7 @@ Press `F1` inside `axome-cli` for the built-in reference, or `Ctrl+P` for the Co
 | Shortcut | Action |
 | --- | --- |
 | `Esc Esc` / `Ctrl+T` | Open Session Tree |
-| `Ctrl+P` / `Ctrl+,` | Command Palette / Settings & Model Roles |
+| `Ctrl+P` / `Alt+,` | Command Palette / Settings & Model Roles |
 | `/resume` / `Ctrl+S` | Resume or switch sessions |
 | `Ctrl+M` / `Ctrl+L` | Models & Roles / Providers & OAuth login |
 | `Ctrl+D` / `Left` `Right` / `Tab` | Toggle inspector panel / switch top tabs / sub-tabs |

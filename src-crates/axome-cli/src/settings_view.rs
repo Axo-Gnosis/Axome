@@ -1,4 +1,4 @@
-//! Interactive tabbed Settings view (`Ctrl+,` or Command Palette -> Settings).
+//! Interactive tabbed Settings view (`Alt+,` or Command Palette -> Settings).
 //!
 //! Edits Axome's global `~/.config/axome/settings.jsonc` live through
 //! `axome-core`'s typed settings endpoints (`settings_set_axo`,
