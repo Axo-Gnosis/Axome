@@ -227,6 +227,7 @@ impl App<'_> {
         self.state.fold_level = self.state.fold_level.cycle();
         self.state.toggled_turns.clear();
         self.state.toggled_calls.clear();
+        self.state.toggled_changes.clear();
     }
 
     pub(super) fn open_title_editor(&mut self) {

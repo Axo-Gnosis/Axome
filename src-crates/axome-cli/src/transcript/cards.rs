@@ -10,37 +10,122 @@ use axome_protocol::{
 use ratatui::text::{Line, Span};
 
 use crate::markdown::MarkdownRenderer;
-use crate::state::{tier_label, AskDraft, ReviewDraft, ReviewField};
+use crate::state::{
+    change_display_path, tier_label, AskDraft, ClickTarget, ReviewDraft, ReviewField,
+    TranscriptAction,
+};
 use crate::theme::{join_spans, wrap_line, wrap_text, Palette};
 
+const MAX_INLINE_CHANGED_FILES: usize = 20;
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_changes_card(
+    group_id: &str,
     files: &[axome_protocol::chat::ChatFileChange],
+    folder: &str,
+    session_id: Option<&str>,
+    expanded: bool,
     palette: &Palette,
     w: usize,
     out: &mut Vec<Line<'static>>,
+    click_targets: &mut Vec<ClickTarget>,
 ) {
-    let adds: usize = files.iter().filter_map(|f| f.additions).sum();
-    let dels: usize = files.iter().filter_map(|f| f.deletions).sum();
-    out.push(Line::from(vec![
+    let mut adds = 0usize;
+    let mut dels = 0usize;
+    let mut has_unknown = false;
+    let mut unfinished = 0usize;
+    for f in files {
+        if f.unfinished {
+            unfinished += 1;
+        }
+        match (f.additions, f.deletions) {
+            (Some(a), Some(d)) => {
+                adds += a;
+                dels += d;
+            }
+            _ => has_unknown = true,
+        }
+    }
+
+    let header_line = out.len();
+    let caret = if expanded {
+        palette.accent_soft("▾")
+    } else {
+        palette.dim("▸")
+    };
+    let mut header = vec![
         Span::raw("  "),
-        palette.accent("▤"),
-        Span::raw(format!(
-            " {} file{} changed (",
+        caret,
+        palette.dim(format!(
+            " {} file{} changed",
             files.len(),
             if files.len() == 1 { "" } else { "s" }
         )),
-        palette.ok(format!("+{adds}")),
-        Span::raw(" "),
-        palette.err(format!("-{dels}")),
-        Span::raw(")  "),
-        palette.muted("[Ctrl+D -> Files to diff]"),
-    ]));
-    for f in files.iter().take(6) {
+    ];
+    if adds > 0 || dels > 0 || has_unknown {
+        header.push(palette.muted(" · "));
+        let mut need_space = false;
+        if adds > 0 {
+            header.push(palette.ok(format!("+{adds}")));
+            need_space = true;
+        }
+        if dels > 0 {
+            if need_space {
+                header.push(Span::raw(" "));
+            }
+            header.push(palette.err(format!("-{dels}")));
+            need_space = true;
+        }
+        if has_unknown {
+            if need_space {
+                header.push(Span::raw(" "));
+            }
+            header.push(palette.muted("…"));
+        }
+    }
+    if unfinished > 0 {
+        header.push(palette.muted(" · "));
+        header.push(palette.warn(format!("{unfinished} unfinished")));
+    }
+    if expanded {
+        header.push(palette.muted(" · click file to diff"));
+    }
+    out.push(Line::from(header));
+    click_targets.push(ClickTarget {
+        line_start: header_line,
+        line_end: out.len(),
+        action: TranscriptAction::ToggleChanges(group_id.to_owned()),
+    });
+
+    if !expanded {
+        return;
+    }
+
+    for f in files.iter().take(MAX_INLINE_CHANGED_FILES) {
+        let row_start = out.len();
         let code = match f.status {
             GitStatus::Added => palette.ok("A"),
             GitStatus::Deleted => palette.err("D"),
             _ => palette.warn("M"),
         };
+        let display = change_display_path(f, folder, session_id);
+        let mut spans = vec![Span::raw("    "), code, Span::raw(format!("  {display}"))];
+
+        if let (Some(a), Some(d)) = (f.additions, f.deletions) {
+            if a > 0 || d > 0 {
+                spans.push(Span::raw("  "));
+                if a > 0 {
+                    spans.push(palette.ok(format!("+{a}")));
+                    if d > 0 {
+                        spans.push(Span::raw(" "));
+                    }
+                }
+                if d > 0 {
+                    spans.push(palette.err(format!("-{d}")));
+                }
+            }
+        }
+
         let mut flags = Vec::new();
         if f.observed {
             flags.push("cmd");
@@ -52,30 +137,40 @@ pub(super) fn render_changes_card(
             flags.push("binary");
         } else if f.omitted {
             flags.push(">4 MiB");
-        } else if f.before.is_none() && f.status == GitStatus::Modified {
+        } else if (f.status != GitStatus::Added && f.before.is_none())
+            || (f.status != GitStatus::Deleted && f.after.is_none())
+        {
             flags.push("no diff");
         }
-        let flag_str = if flags.is_empty() {
-            String::new()
-        } else {
-            format!(" [{}]", flags.join(", "))
-        };
-        let counts = match (f.additions, f.deletions) {
-            (Some(a), Some(d)) => format!(" +{a} -{d}"),
-            _ => String::new(),
-        };
-        let row = Line::from(vec![
-            Span::raw("    "),
-            code,
-            palette.dim(format!(" {}{counts}{flag_str}", f.key)),
-        ]);
-        out.extend(wrap_line(row, w.saturating_sub(2)));
+        if !flags.is_empty() {
+            spans.push(palette.muted(format!("  {}", flags.join(" · "))));
+        }
+
+        out.extend(wrap_line(Line::from(spans), w.saturating_sub(2)));
+        click_targets.push(ClickTarget {
+            line_start: row_start,
+            line_end: out.len(),
+            action: TranscriptAction::OpenChangeDiff {
+                group_id: group_id.to_owned(),
+                key: f.key.clone(),
+            },
+        });
     }
-    if files.len() > 6 {
+
+    if files.len() > MAX_INLINE_CHANGED_FILES {
+        let more_start = out.len();
         out.push(Line::from(vec![
             Span::raw("    "),
-            palette.muted(format!("… +{} more file(s)", files.len() - 6)),
+            palette.muted(format!(
+                "… +{} more in Files (Ctrl+D)",
+                files.len() - MAX_INLINE_CHANGED_FILES
+            )),
         ]));
+        click_targets.push(ClickTarget {
+            line_start: more_start,
+            line_end: out.len(),
+            action: TranscriptAction::OpenChangesDrawer,
+        });
     }
 }
 
@@ -346,14 +441,21 @@ pub fn render_markdown_indented(
 ) {
     let inner_w = usize::from(width).saturating_sub(indent).max(16);
     let rendered = rich.render(markdown, inner_w);
+    let first = rendered.iter().position(|l| !l.spans.is_empty());
+    let last = rendered.iter().rposition(|l| !l.spans.is_empty());
+    let (Some(start), Some(end)) = (first, last) else {
+        return;
+    };
     let pad = " ".repeat(indent);
-    for line in rendered {
+    for line in &rendered[start..=end] {
         if line.spans.is_empty() {
-            out.push(Line::default());
+            if out.last().is_some_and(|l| !l.spans.is_empty()) {
+                out.push(Line::default());
+            }
         } else {
             let mut spans = Vec::with_capacity(line.spans.len() + 1);
             spans.push(Span::raw(pad.clone()));
-            spans.extend(line.spans);
+            spans.extend(line.spans.iter().cloned());
             out.push(Line::from(spans));
         }
     }

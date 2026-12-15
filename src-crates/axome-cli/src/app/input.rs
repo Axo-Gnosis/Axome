@@ -239,6 +239,26 @@ impl App<'_> {
                     }
                 }
             }
+            TranscriptAction::ToggleChanges(group_id) => {
+                if !self.state.toggled_changes.remove(&group_id) {
+                    self.state.toggled_changes.insert(group_id);
+                }
+            }
+            TranscriptAction::OpenChangeDiff { group_id, key } => {
+                let file = self.state.changes.as_ref().and_then(|changes| {
+                    changes
+                        .groups
+                        .get(&group_id)
+                        .and_then(|files| files.iter().find(|f| f.key == key))
+                        .or_else(|| changes.session.iter().find(|f| f.key == key))
+                        .cloned()
+                });
+                if let Some(file) = file {
+                    self.open_change_diff(&file).await;
+                } else {
+                    self.open_drawer(DrawerKind::Changes).await;
+                }
+            }
             TranscriptAction::OpenChangesDrawer => self.open_drawer(DrawerKind::Changes).await,
             TranscriptAction::OpenPlanDrawer => self.open_drawer(DrawerKind::Plan).await,
             TranscriptAction::FocusAsk => {
@@ -713,6 +733,24 @@ impl App<'_> {
             }
             KeyCode::Enter | KeyCode::Char('e') | KeyCode::Char('b') => {
                 self.edit_and_branch_selected_turn().await;
+            }
+            KeyCode::Char('f') => {
+                if let Some(sel_id) = self.state.selected_turn.as_deref() {
+                    if let Some(anchor) = self
+                        .state
+                        .turn_anchors
+                        .iter()
+                        .find(|a| a.user_entry_id == sel_id)
+                    {
+                        let group_id = format!("turn-{}", anchor.turn_idx);
+                        let has_group = self.state.changes.as_ref().is_some_and(|c| {
+                            c.groups.get(&group_id).is_some_and(|f| !f.is_empty())
+                        });
+                        if has_group && !self.state.toggled_changes.remove(&group_id) {
+                            self.state.toggled_changes.insert(group_id);
+                        }
+                    }
+                }
             }
             KeyCode::Char('d') => self.open_drawer(DrawerKind::Changes).await,
             KeyCode::Char('t') => self.open_tree_overlay().await,

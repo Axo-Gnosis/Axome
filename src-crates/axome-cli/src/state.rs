@@ -10,8 +10,9 @@ use axome_protocol::{
     axo::{AxoAccountUsage, AxoExtensions, AxoProvidersPayload},
     chat::{
         ChatAnswer, ChatAnswerValue, ChatAskBlock, ChatBlock, ChatChanges, ChatContextDetails,
-        ChatDelta, ChatEntryBody, ChatEvent, ChatJobOutput, ChatLocalFiles, ChatModelCatalog,
-        ChatNestedToolCall, ChatQuestions, ChatReview, ChatServiceTier, ChatState, ChatThinking,
+        ChatDelta, ChatEntryBody, ChatEvent, ChatFileChange, ChatJobOutput, ChatLocalFiles,
+        ChatModelCatalog, ChatNestedToolCall, ChatQuestions, ChatReview, ChatServiceTier,
+        ChatState, ChatThinking,
     },
     folder::SavedProject,
     git::GitWorktreeList,
@@ -189,10 +190,42 @@ pub struct ClickTarget {
 pub enum TranscriptAction {
     ToggleTurn(usize),
     ToggleCall(String),
+    ToggleChanges(String),
+    OpenChangeDiff { group_id: String, key: String },
     OpenChangesDrawer,
     OpenPlanDrawer,
     FocusAsk,
     FocusReview,
+}
+
+/// Human-readable display path for a [`ChatFileChange`], matching desktop Axome:
+/// prefers `file.url` (e.g. `local://...`) when `session_id` itself wrote the latest
+/// state, otherwise strips `folder` to a project-relative path.
+pub fn change_display_path<'a>(
+    file: &'a ChatFileChange,
+    folder: &str,
+    session_id: Option<&str>,
+) -> &'a str {
+    let own = file
+        .after
+        .as_ref()
+        .or(file.before.as_ref())
+        .zip(session_id)
+        .is_some_and(|(blob, sid)| blob.session_id == sid);
+    if own {
+        if let Some(url) = file.url.as_deref() {
+            return url;
+        }
+    }
+    let root = folder.trim_end_matches('/');
+    if !root.is_empty() {
+        if let Some(rel) = file.path.strip_prefix(root) {
+            if let Some(rel) = rel.strip_prefix('/') {
+                return if rel.is_empty() { "." } else { rel };
+            }
+        }
+    }
+    &file.path
 }
 
 /// Draft state for answering a pending `ask` tool call.
@@ -620,6 +653,7 @@ pub struct AppState {
     pub fold_level: FoldLevel,
     pub toggled_turns: HashSet<usize>,
     pub toggled_calls: HashSet<String>,
+    pub toggled_changes: HashSet<String>,
     pub selected_turn: Option<String>,
     pub turn_anchors: Vec<TurnAnchor>,
     pub click_targets: Vec<ClickTarget>,
@@ -664,6 +698,7 @@ impl AppState {
             fold_level: FoldLevel::Folded,
             toggled_turns: HashSet::new(),
             toggled_calls: HashSet::new(),
+            toggled_changes: HashSet::new(),
             selected_turn: None,
             turn_anchors: Vec::new(),
             click_targets: Vec::new(),
@@ -767,6 +802,7 @@ impl AppState {
         self.click_targets.clear();
         self.toggled_turns.clear();
         self.toggled_calls.clear();
+        self.toggled_changes.clear();
         self.nested_calls.clear();
         self.context_details = None;
         self.changes = None;
@@ -1442,6 +1478,56 @@ mod tests {
             ChatBlock::Text {
                 text: "Hello world".into()
             }
+        );
+    }
+
+    #[test]
+    fn change_display_path_strips_project_root_and_scopes_urls() {
+        use axome_protocol::{chat::ChatBlob, file_diff::GitStatus};
+
+        let make = |path: &str, url: Option<&str>, blob_sid: Option<&str>| ChatFileChange {
+            path: path.into(),
+            key: "L29wYXF1ZS9rZXk".into(),
+            url: url.map(Into::into),
+            status: GitStatus::Modified,
+            before: None,
+            after: blob_sid.map(|sid| ChatBlob {
+                session_id: sid.into(),
+                sha: "abc".into(),
+            }),
+            binary: false,
+            omitted: false,
+            discontinuous: false,
+            additions: Some(1),
+            deletions: Some(0),
+            observed: false,
+            unfinished: false,
+        };
+
+        let repo_file = make("/repo/Nix/dot.nix/modules/settings.nix", None, Some("s1"));
+        assert_eq!(
+            change_display_path(&repo_file, "/repo/Nix/dot.nix", Some("s1")),
+            "modules/settings.nix"
+        );
+        // Sibling directory with shared prefix must not be stripped.
+        let sibling = make("/repo/Nix/dot.nix-bak/flake.lock", None, Some("s1"));
+        assert_eq!(
+            change_display_path(&sibling, "/repo/Nix/dot.nix", Some("s1")),
+            "/repo/Nix/dot.nix-bak/flake.lock"
+        );
+        // Own-session URL wins; child-session URL falls back to path.
+        let local_own = make(
+            "/home/toph/.local/share/axome/local/plan.md",
+            Some("local://plan.md"),
+            Some("s1"),
+        );
+        assert_eq!(
+            change_display_path(&local_own, "/repo/Nix/dot.nix", Some("s1")),
+            "local://plan.md"
+        );
+        assert_eq!(
+            change_display_path(&local_own, "/repo/Nix/dot.nix", Some("other")),
+            "/home/toph/.local/share/axome/local/plan.md"
         );
     }
 }

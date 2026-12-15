@@ -1,11 +1,14 @@
 //! Right inspector drawer input handling and panel-specific actions
 //! (files/diffs, subagents, background jobs, memory, extensions).
 
-use axome_protocol::chat::{ChatFileChange, ChatJobKind};
+use axome_protocol::{
+    chat::{ChatFileChange, ChatJobKind},
+    file_diff::GitStatus,
+};
 use crossterm::event::{KeyCode, KeyEvent};
 
 use crate::panels::snapshot_diff;
-use crate::state::{AppState, DrawerKind, DrawerTarget, Focus};
+use crate::state::{change_display_path, AppState, DrawerKind, DrawerTarget, Focus};
 
 use super::App;
 
@@ -132,25 +135,10 @@ impl App<'_> {
                 let Some(DrawerTarget::Edited(key)) = self.state.drawer.selected() else {
                     return;
                 };
-                let Some(file) = edited_file(&self.state, key) else {
+                let Some(file) = edited_file(&self.state, key).cloned() else {
                     return;
                 };
-                match self
-                    .backend
-                    .chat_change_diff(
-                        self.state.folder.clone(),
-                        file.before.clone(),
-                        file.after.clone(),
-                    )
-                    .await
-                {
-                    Ok(diff) => {
-                        self.state.drawer.active_diff =
-                            Some(snapshot_diff(file.key.clone(), &diff));
-                        self.state.drawer.diff_scroll = 0;
-                    }
-                    Err(err) => self.state.set_toast(format!("Diff failed: {err}"), true),
-                }
+                self.open_change_diff(&file).await;
             }
             DrawerKind::Changes => self.open_selected_file_in_editor(),
             DrawerKind::Subagents => {
@@ -201,6 +189,45 @@ impl App<'_> {
                 }
             }
             _ => {}
+        }
+    }
+
+    pub(super) async fn open_change_diff(&mut self, file: &ChatFileChange) {
+        let display =
+            change_display_path(file, &self.state.folder, self.state.session_id()).to_owned();
+        if !self.state.drawer.open || self.state.drawer.active != DrawerKind::Changes {
+            self.open_drawer(DrawerKind::Changes).await;
+        }
+        self.state.drawer.files_tab = 0;
+        let uncaptured = (file.status != GitStatus::Added && file.before.is_none())
+            || (file.status != GitStatus::Deleted && file.after.is_none());
+        if file.omitted || uncaptured {
+            self.state.drawer.active_diff = None;
+            self.state.drawer.diff_scroll = 0;
+            let reason = if file.omitted {
+                ">4 MiB"
+            } else {
+                "no saved diff"
+            };
+            self.state
+                .set_toast(format!("{display}: {reason} (press e to open)"), false);
+            return;
+        }
+        match self
+            .backend
+            .chat_change_diff(
+                self.state.folder.clone(),
+                file.before.clone(),
+                file.after.clone(),
+            )
+            .await
+        {
+            Ok(diff) => {
+                self.state.drawer.active_diff = Some(snapshot_diff(display, &diff));
+                self.state.drawer.diff_scroll = 0;
+                self.state.focus = Focus::Drawer;
+            }
+            Err(err) => self.state.set_toast(format!("Diff failed: {err}"), true),
         }
     }
 

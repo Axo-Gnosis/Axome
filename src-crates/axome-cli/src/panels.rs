@@ -18,7 +18,9 @@ use ratatui::text::{Line, Span};
 use similar::{ChangeTag, TextDiff};
 
 use crate::markdown::MarkdownRenderer;
-use crate::state::{thinking_label, tier_label, AppState, DrawerKind, DrawerTarget, Focus};
+use crate::state::{
+    change_display_path, thinking_label, tier_label, AppState, DrawerKind, DrawerTarget, Focus,
+};
 use crate::theme::{
     join_spans, pad_line, scrollbar_thumb, truncate_line, truncate_str, wrap_line, wrap_text,
     Palette, Surface,
@@ -395,8 +397,9 @@ fn render_changes_tab(state: &AppState, palette: &Palette, w: usize, body: &mut 
                 } else {
                     format!(" [{}]", tags.join(","))
                 };
+                let display = change_display_path(f, &state.folder, state.session_id());
                 body.selectable(
-                    format!("{code} {}{counts}{tag_s}", f.key),
+                    format!("{code} {display}{counts}{tag_s}"),
                     DrawerTarget::Edited(f.key.clone()),
                 );
             }
