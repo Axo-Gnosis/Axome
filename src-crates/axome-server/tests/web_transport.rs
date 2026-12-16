@@ -37,7 +37,7 @@ use tokio_tungstenite::{
 
 #[path = "support/chat_worktree.rs"]
 mod chat_worktree;
-use chat_worktree::{add_linked_worktree, seed_chat, SESSION_ID};
+use chat_worktree::{add_linked_worktree, seed_chat, write_test_models, SESSION_ID, TEST_MODEL};
 
 const WAIT: Duration = Duration::from_secs(8);
 const STATE_KEY: &str = "test:opaque";
@@ -78,6 +78,7 @@ impl Fixture {
             } })
             .to_string(),
         )?;
+        write_test_models(&config)?;
         init_repo(&repo)?;
         let mut options = serve_dirs(&config, &data);
         options.web_heartbeat = heartbeat;
@@ -1229,27 +1230,12 @@ async fn multi_client_pty_and_chat_fanout(f: &Fixture) -> Result<()> {
     .checked()?;
 
     // Both clients can also attach to one chat session without eviction.
-    let catalog = success(
-        &mut client_a,
-        2,
-        Request::ChatModels {
-            folder_path: f.folder(),
-        },
-    )
-    .await?
-    .chat_models()
-    .checked()?;
-    let model = catalog
-        .models
-        .first()
-        .map(|m| m.selector.clone())
-        .unwrap_or_default();
     let session_id = success(
         &mut client_a,
-        3,
+        2,
         Request::ChatCreate {
             folder_path: f.folder(),
-            model,
+            model: TEST_MODEL.into(),
             thinking: axome_protocol::chat::ChatThinking::Off,
             service_tier: axome_protocol::chat::ChatServiceTier::default(),
         },

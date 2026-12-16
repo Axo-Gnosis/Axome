@@ -35,10 +35,16 @@ pub fn add_linked_worktree(repo: &Path, linked: &Path) -> Result<()> {
     ])
 }
 
-/// Start each host with its own copy of the saved ID. The tests open real live
-/// sessions from these records; ChatCreate would generate different IDs.
-pub fn seed_chat(config: &Path, data: &Path, folder: &Path) -> Result<()> {
-    fs::create_dir_all(config)?;
+/// Selector of the offline model `write_test_models` declares.
+#[allow(
+    dead_code,
+    reason = "src-tauri's suite includes this module but never selects it"
+)]
+pub const TEST_MODEL: &str = "test/m";
+
+/// Declare one unreachable model so chat tests never depend on ambient
+/// provider credentials; nothing here ever prompts it.
+pub fn write_test_models(config: &Path) -> Result<()> {
     fs::write(
         config.join("models.jsonc"),
         json!({"providers": {"test": {
@@ -48,6 +54,14 @@ pub fn seed_chat(config: &Path, data: &Path, folder: &Path) -> Result<()> {
         }}})
         .to_string(),
     )?;
+    Ok(())
+}
+
+/// Start each host with its own copy of the saved ID. The tests open real live
+/// sessions from these records; ChatCreate would generate different IDs.
+pub fn seed_chat(config: &Path, data: &Path, folder: &Path) -> Result<()> {
+    fs::create_dir_all(config)?;
+    write_test_models(config)?;
     let folder = fs::canonicalize(folder)?;
     let encoded = folder
         .to_str()

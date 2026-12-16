@@ -8,7 +8,15 @@ pub fn isolated(test_path: &str) -> bool {
     let home = tempfile::tempdir().expect("scratch home");
     let git_config = home.path().join("gitconfig");
     fs::write(&git_config, "").expect("scratch git config");
-    let status = Command::new(std::env::current_exe().expect("test executable"))
+    let mut command = Command::new(std::env::current_exe().expect("test executable"));
+    // Ambient provider keys make model catalogs differ from CI's empty one.
+    // ponytail: `*_API_KEY` covers env-keyed providers; clear the env wholesale if other credentials leak in.
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().ends_with("_API_KEY") {
+            command.env_remove(key);
+        }
+    }
+    let status = command
         .args(["--exact", test_path, "--nocapture"])
         .env(MARKER, test_path)
         .env("HOME", home.path())
