@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axo::{Axo, JsonlStore};
@@ -36,6 +36,11 @@ pub(super) fn register_providers(models: &Models) -> Result<(), ApiError> {
 pub(super) fn model(models: &Models, selector: &str) -> Option<Arc<axo_ai::Model>> {
     let (provider, id) = selector.split_once('/')?;
     models.lookup(provider, id)
+}
+
+/// Root of the axo session store.
+pub(super) fn sessions_root(dirs: &HostDirs) -> PathBuf {
+    dirs.data.join("axo").join("sessions")
 }
 
 impl Engine {
@@ -97,7 +102,7 @@ impl Engine {
         let axo = Arc::new(
             Axo::builder(
                 models.clone(),
-                Arc::new(JsonlStore::new(data.join("sessions"))),
+                Arc::new(JsonlStore::new(sessions_root(dirs))),
             )
             .config(Arc::new(config))
             .cache_dir(cache)

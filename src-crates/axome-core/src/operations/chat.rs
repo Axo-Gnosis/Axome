@@ -1,4 +1,6 @@
-use crate::{errors::ApiError, events::EventSink, services::folders::resolve_folder, Host};
+use crate::{
+    errors::ApiError, events::EventSink, services::folders::resolve_folder, Host, TreeJournal,
+};
 use axome_protocol::chat::{
     ChatAnswer, ChatEvent, ChatForkInfo, ChatJobOutput, ChatLinkTarget, ChatModelCatalog, ChatPart,
     ChatServiceTier, ChatThinking,
@@ -239,6 +241,17 @@ impl Host {
         let folder = resolve_folder(&folder_path)?;
         self.axo
             .block_on(self.axo.navigate(&folder, &session_id, entry_id))?
+    }
+
+    /// The persisted tree of a session in `folder_path`; `None` when no journal for the
+    /// session in that folder passes validation. Reads files on the calling thread.
+    pub fn chat_tree(
+        &self,
+        folder_path: String,
+        session_id: String,
+    ) -> Result<Option<TreeJournal>, ApiError> {
+        let folder = resolve_folder(&folder_path)?;
+        self.axo.tree(&folder, &session_id)
     }
 
     pub fn chat_select_branch(

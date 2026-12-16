@@ -15,6 +15,7 @@ mod providers;
 #[cfg(test)]
 mod tests;
 mod title;
+pub(crate) mod tree;
 mod web;
 
 use std::{
@@ -1920,6 +1921,25 @@ impl AxoService {
             }
         }
     }
+    /// The persisted tree of session `id`, verified to belong to `folder`. Synchronous file
+    /// I/O: call it from a blocking thread.
+    pub(crate) fn tree(
+        &self,
+        folder: &Path,
+        id: &str,
+    ) -> Result<Option<tree::TreeJournal>, ApiError> {
+        self.ensure_open()?;
+        let held = self
+            .held(folder, id)?
+            .map(|held| held.session.path().to_owned());
+        Ok(tree::read(
+            held.as_deref(),
+            &engine::sessions_root(&self.dirs),
+            folder,
+            id,
+        ))
+    }
+
     pub(crate) async fn navigate(
         &self,
         folder: &Path,

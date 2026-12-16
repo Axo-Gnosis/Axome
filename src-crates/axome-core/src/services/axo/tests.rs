@@ -395,6 +395,32 @@ fn last_user(entries: &[ChatEntry]) -> &ChatEntry {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn tree_reads_the_held_journal_only_for_its_folder() {
+    use super::tree::{TreeAssistantBlock, TreeRecordKind};
+
+    let fixture = Fixture::new(vec![ScriptedTurn::Reply(reply_text("hello"))]).await;
+    let id = fixture.create().await;
+    let events = fixture.attach(&id, "a").await;
+    fixture.prompt(&id, "hi", &events, 1).await;
+    let journal = fixture
+        .service
+        .tree(&fixture.folder, &id)
+        .unwrap()
+        .expect("held journal");
+    let user = journal
+        .records
+        .iter()
+        .position(|r| matches!(&r.kind, TreeRecordKind::User { text } if text == "hi"))
+        .expect("user record");
+    assert!(journal.records[user + 1..].iter().any(|r| matches!(
+        &r.kind,
+        TreeRecordKind::Assistant { blocks }
+            if blocks == &[TreeAssistantBlock::Text("hello".into())]
+    )));
+    assert!(fixture.service.tree(&fixture.dir, &id).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn two_subscribers_see_same_stream() {
     let fixture = Fixture::new(vec![ScriptedTurn::Reply(reply_text("hello"))]).await;
     let id = fixture.create().await;
