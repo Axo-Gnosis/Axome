@@ -113,7 +113,7 @@ impl Fixture {
         std::fs::create_dir_all(&dirs.config).unwrap();
         std::fs::write(
             dirs.settings_path(),
-            json!({"axo": {"generateTitles": false}}).to_string(),
+            json!({"axo": {"generateTitles": false, "pi": {"enabled": false}}}).to_string(),
         )
         .unwrap();
         super::engine::register_providers(&models).unwrap();
@@ -137,6 +137,10 @@ impl Fixture {
                 axo,
                 models,
                 extensions,
+                pi: super::pi::PiBridge::new(axome_protocol::axo_settings::AxoPiSettings {
+                    enabled: false,
+                    ..Default::default()
+                }),
             },
             events,
         )
@@ -183,6 +187,23 @@ impl Fixture {
             .unwrap();
         wait_settled(events, runs).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pi_off_reports_off_and_attributes_nothing() {
+    use axome_protocol::axo::AxoPiState;
+
+    let fixture = Fixture::new(vec![]).await;
+    let payload = fixture.service.providers(None).await.unwrap();
+    assert_eq!(payload.pi.state, AxoPiState::Off);
+    assert!(!payload.pi.enabled);
+    assert!(payload
+        .providers
+        .iter()
+        .all(|provider| provider.via.is_none()));
+    let models = fixture.service.models().await.unwrap();
+    assert!(!models.is_empty());
+    assert!(models.iter().all(|model| model.via.is_none()));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1724,7 +1745,7 @@ async fn engine_reloads_in_place() {
     .unwrap();
     std::fs::write(
         dirs.settings_path(),
-        json!({"axo": {"extendedContext": true}}).to_string(),
+        json!({"axo": {"extendedContext": true, "pi": {"enabled": false}}}).to_string(),
     )
     .unwrap();
     let db = Arc::new(DatabaseService::new(dirs.data.join("test.db")).unwrap());
@@ -1751,7 +1772,7 @@ async fn engine_reloads_in_place() {
 
     std::fs::write(
         dirs.settings_path(),
-        json!({"axo": {"extendedContext": false}}).to_string(),
+        json!({"axo": {"extendedContext": false, "pi": {"enabled": false}}}).to_string(),
     )
     .unwrap();
     let second = service.engine().await.unwrap();

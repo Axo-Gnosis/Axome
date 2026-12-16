@@ -238,6 +238,19 @@ impl Host {
             .block_on(self.axo.login_start(provider, folder.as_deref()))?
     }
 
+    pub fn axo_pi_sign_in_options(&self) -> Result<Vec<AxoPiSignInOption>, ApiError> {
+        self.axo.block_on(self.axo.pi_sign_in_options())?
+    }
+
+    pub fn axo_pi_sign_in_start(
+        &self,
+        provider: String,
+        method: AxoPiMethod,
+    ) -> Result<AxoLoginStarted, ApiError> {
+        self.axo
+            .block_on(self.axo.pi_sign_in_start(provider, method))?
+    }
+
     pub fn axo_login_submit(
         &self,
         login_id: String,

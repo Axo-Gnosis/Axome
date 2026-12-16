@@ -42,6 +42,8 @@ pub struct AxoSettings {
     pub web_search: AxoWebSearchSettings,
     pub docs: AxoDocsSettings,
     pub browser: AxoBrowserSettings,
+    /// Axome-owned: the pi bridge; axo ignores the key.
+    pub pi: AxoPiSettings,
 }
 
 impl Default for AxoSettings {
@@ -85,6 +87,7 @@ impl Default for AxoSettings {
             web_search: AxoWebSearchSettings::default(),
             docs: AxoDocsSettings::default(),
             browser: AxoBrowserSettings::default(),
+            pi: AxoPiSettings::default(),
         }
     }
 }
@@ -409,6 +412,32 @@ impl Default for AxoDocsSettings {
             sources: Vec::new(),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub struct AxoPiSettings {
+    /// Publish pi's signed-in accounts as providers. Default true.
+    pub enabled: bool,
+    /// Where pi keeps logins: shared with an installed pi, or separate files Axome owns.
+    pub credentials: AxoPiCredentials,
+}
+
+impl Default for AxoPiSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            credentials: AxoPiCredentials::Shared,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum AxoPiCredentials {
+    #[default]
+    Shared,
+    Separate,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

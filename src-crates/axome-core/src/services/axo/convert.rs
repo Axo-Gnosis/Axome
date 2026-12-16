@@ -173,6 +173,7 @@ pub(super) fn usage(value: &Usage) -> ChatUsage {
         cache_write: value.cache_write,
         total_tokens: value.total_tokens,
         cost: value.cost.map(|cost| cost.total),
+        cost_billed: value.cost.is_some_and(|cost| cost.total_from_provider),
     }
 }
 
@@ -1538,7 +1539,28 @@ mod tests {
         for (mut first, second) in [(known.clone(), &unknown), (unknown.clone(), &known)] {
             first += second;
             assert_eq!(wire_cost(&first), serde_json::Value::Null);
+            assert!(!usage(&first).cost_billed);
         }
+
+        // Billed stays billed only while every part is billed.
+        let billed = |from_provider| Usage {
+            total_tokens: 10,
+            cost: Some(axo_ai::UsageCost {
+                total: 0.5,
+                total_from_provider: from_provider,
+                ..Default::default()
+            }),
+            ..Usage::default()
+        };
+        assert!(usage(&billed(true)).cost_billed);
+        assert!(!usage(&billed(false)).cost_billed);
+        let mut all = Usage::default();
+        all += &billed(true);
+        all += &billed(true);
+        assert!(usage(&all).cost_billed);
+        all += &billed(false);
+        assert!(!usage(&all).cost_billed);
+        assert_eq!(wire_cost(&all), serde_json::json!(1.5));
     }
 
     fn submission(id: &str, parent: Option<&str>, kind: SubmissionKind) -> Entry {

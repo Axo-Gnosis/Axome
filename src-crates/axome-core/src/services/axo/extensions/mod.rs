@@ -2,7 +2,6 @@ pub(super) mod install;
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    ffi::OsStr,
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
     sync::{Arc, Weak},
@@ -30,7 +29,6 @@ use crate::{
     errors::ApiError,
     events::{deliver, HostEvent},
     services::{
-        env::{resolve_bun, EnvironmentService},
         folders::{normalize_absolute_path, resolve_folder},
         settings_resolution::{load_settings_layer, SettingsLayerLoad},
     },
@@ -255,14 +253,6 @@ fn project_root(folder: &Path) -> PathBuf {
         .join("extensions")
 }
 
-fn bun_path(explicit: Option<&Path>) -> (Option<PathBuf>, Vec<PathBuf>) {
-    resolve_bun(
-        explicit,
-        std::env::current_exe().ok().as_deref(),
-        &EnvironmentService::current().base,
-    )
-}
-
 impl ExtensionService {
     pub(super) async fn new(
         axo: Arc<axo::Axo>,
@@ -287,30 +277,8 @@ impl ExtensionService {
         }
         let staging = install::prepare(&dirs.cache).await?;
         let (runtime, runtime_dir) = resolve_runtime()?;
-        let (bun, searched) = bun_path(explicit_bun);
-        let base_env = &EnvironmentService::current().base;
-        let mut env: axo::EnvMap = base_env
-            .iter()
-            .filter(|(key, _)| !key.starts_with("AXOME_"))
-            .map(|(key, value)| (key.into(), value.into()))
-            .collect();
-        if let Some(parent) = bun.as_deref().and_then(Path::parent) {
-            match std::env::join_paths(
-                std::iter::once(parent.to_owned()).chain(
-                    base_env
-                        .get("PATH")
-                        .into_iter()
-                        .flat_map(|value| std::env::split_paths(OsStr::new(value))),
-                ),
-            ) {
-                Ok(path) => {
-                    env.insert("PATH".into(), path);
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "Bun directory cannot be put on the extension runner PATH")
-                }
-            }
-        }
+        let (bun, searched) = super::env::bun_path(explicit_bun);
+        let env = super::env::helper_env(bun.as_deref());
         let options = ExtensionOptions {
             bun: bun.clone(),
             roots: vec![root],
@@ -991,12 +959,33 @@ impl AxoService {
             let Some(engine) = service.engine.lock().await.engine.clone() else {
                 return;
             };
-            let ext = &engine.extensions;
-            let mut state = ext.mutation.lock().await;
-            if service.ensure_open().is_ok() {
-                if let Err(error) = ext.apply_settings(&mut state, &service.dirs).await {
-                    tracing::warn!(%error, "extension configuration failed");
+            {
+                let ext = &engine.extensions;
+                let mut state = ext.mutation.lock().await;
+                if service.ensure_open().is_ok() {
+                    if let Err(error) = ext.apply_settings(&mut state, &service.dirs).await {
+                        tracing::warn!(%error, "extension configuration failed");
+                    }
                 }
+            }
+            // Outside the extension gate: stopping pi's helper must never hold up extensions.
+            if service.ensure_open().is_err() {
+                return;
+            }
+            let applied = engine
+                .pi
+                .apply(
+                    &engine.models,
+                    engine.axo.supervisor(),
+                    &service.dirs,
+                    service.bun.as_deref(),
+                )
+                .await;
+            match applied {
+                // Even between two empty provider sets: the pi status changed.
+                Ok(true) => service.emit_models_changed(),
+                Ok(false) => {}
+                Err(error) => tracing::warn!(%error, "pi configuration failed"),
             }
         });
     }
@@ -1086,7 +1075,14 @@ impl AxoService {
     pub(super) async fn provider_origins_for_folder(
         &self,
         folder: Option<&Path>,
-    ) -> Result<(Arc<Models>, HashMap<String, ProviderExtensionOrigin>), ApiError> {
+    ) -> Result<
+        (
+            Arc<Models>,
+            HashMap<String, ProviderExtensionOrigin>,
+            super::pi::PiSnapshot,
+        ),
+        ApiError,
+    > {
         let engine = self.engine().await?;
         let ext = &engine.extensions;
         let mut state = ext.mutation.lock().await;
@@ -1142,7 +1138,7 @@ impl AxoService {
                 .iter()
                 .any(|p| p.id == *id && p.origin == ProviderOrigin::Layer)
         });
-        Ok((models, origins))
+        Ok((models, origins, engine.pi.snapshot()))
     }
 
     pub(crate) async fn extensions_get(
@@ -1511,7 +1507,7 @@ impl AxoService {
         let ext = &engine.extensions;
         let mut state = ext.mutation.lock().await;
         self.ensure_open()?;
-        let (bun, searched) = bun_path(self.bun.as_deref());
+        let (bun, searched) = super::env::bun_path(self.bun.as_deref());
         state.bun = bun.clone();
         state.searched = searched;
         let result = ext.manager.set_bun(bun).await;

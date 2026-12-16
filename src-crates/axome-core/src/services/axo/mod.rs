@@ -9,6 +9,7 @@ pub(crate) mod extensions;
 pub(crate) mod history;
 mod live;
 mod login;
+mod pi;
 mod plan;
 mod providers;
 #[cfg(test)]
@@ -17,7 +18,7 @@ mod title;
 mod web;
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     future::Future,
     ops::Deref,
     path::{Path, PathBuf},
@@ -412,11 +413,21 @@ impl AxoService {
     pub(crate) async fn refresh_models(&self) -> Result<(), ApiError> {
         let engine = self.engine().await?;
         self.reload_models().await?;
-        engine
-            .models
-            .refresh()
-            .await
-            .map_err(|error| ApiError::Internal(format!("Model catalog refresh failed: {error}")))
+        let (catalog, pi) = tokio::join!(engine.models.refresh(), engine.pi.refresh());
+        let failures: Vec<_> = [
+            catalog
+                .err()
+                .map(|error| format!("Model catalog refresh failed: {error}")),
+            pi.err().map(|error| format!("pi refresh failed: {error}")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(ApiError::Internal(failures.join("; ")))
+        }
     }
 
     /// The `models.jsonc` error from the last build or reload, if any.
@@ -881,8 +892,8 @@ impl AxoService {
     }
 
     pub(crate) async fn models(&self) -> Result<Vec<ChatModel>, ApiError> {
-        let (registry, origins) = self.provider_origins_for_folder(None).await?;
-        Ok(Self::available_models(&registry, &origins).await)
+        let (registry, origins, pi) = self.provider_origins_for_folder(None).await?;
+        Ok(Self::available_models(&registry, &origins, &pi.accounts).await)
     }
 
     /// Whether each provider in `all` can authenticate now, checked with its first model.
@@ -903,6 +914,7 @@ impl AxoService {
     async fn available_models(
         registry: &axo_ai::Models,
         origins: &HashMap<String, ProviderExtensionOrigin>,
+        pi_accounts: &HashSet<String>,
     ) -> Vec<ChatModel> {
         let all = registry.all();
         let auth = Self::provider_auth(registry, &all).await;
@@ -922,8 +934,7 @@ impl AxoService {
                     .copied()
                     .unwrap_or(&m.provider)
                     .to_owned(),
-                // ponytail: no attribution source yet; a running pi bridge's accounts fill it later.
-                via: None,
+                via: pi::via(&m.provider, pi_accounts, origins),
                 origin: origins.get(&m.provider).map(|origin| origin.id.clone()),
                 name: m.name.clone(),
                 thinking: axo_ai::thinking::supported_levels(m)
@@ -1039,8 +1050,8 @@ impl AxoService {
 
     pub(crate) async fn catalog(&self, folder: &Path) -> Result<ChatModelCatalog, ApiError> {
         let engine = self.engine().await?;
-        let (registry, origins) = self.provider_origins_for_folder(Some(folder)).await?;
-        let models = Self::available_models(&registry, &origins).await;
+        let (registry, origins, pi) = self.provider_origins_for_folder(Some(folder)).await?;
+        let models = Self::available_models(&registry, &origins, &pi.accounts).await;
         let catalog =
             bundled::catalog(&engine.axo, folder, project_access(folder)).map_err(axo_error)?;
         let settings = &catalog.config.settings;
@@ -2061,6 +2072,9 @@ impl AxoService {
                         let _ = task.await;
                     }
                     service.login_stop().await;
+                    if let Some(engine) = &extensions_engine {
+                        engine.pi.shutdown().await;
+                    }
                 }
                 let mut tasks = tokio::task::JoinSet::new();
                 for live in sessions {

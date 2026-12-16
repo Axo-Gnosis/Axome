@@ -19,7 +19,7 @@
     limitTone,
     summarizeAccounts
   } from '$lib/features/accounts/format'
-  import { providerLabel } from '$lib/features/accounts/providers'
+  import { providerLabel, providerLoginRequest, type LoginRequest } from '$lib/features/accounts/providers'
   import {
     getHostAccountsState,
     refreshHostUsage,
@@ -46,7 +46,7 @@
     open?: boolean
   } = $props()
 
-  let loginProvider = $state<AxoProvider | null>(null)
+  let loginRequest = $state<LoginRequest | null>(null)
   let nowMs = $state(Date.now())
 
   const host = $derived(hostRoot(folderPath))
@@ -78,7 +78,7 @@
   function startLogin(provider: AxoProvider) {
     if (!provider.actions.login) return
     open = false
-    loginProvider = provider
+    loginRequest = providerLoginRequest(provider, null)
   }
 
   function openAccounts() {
@@ -208,9 +208,4 @@
   </RailApplet>
 {/if}
 
-<ProviderLoginDialog
-  bind:provider={loginProvider}
-  {host}
-  scopeFolder={null}
-  onDone={() => void reloadHostAccounts(host)}
-/>
+<ProviderLoginDialog bind:request={loginRequest} {host} onDone={() => void reloadHostAccounts(host)} />

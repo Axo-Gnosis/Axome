@@ -39,6 +39,7 @@ axo-anthropic-auth = { git = "https://git.ryot.foo/toph/axo.git", rev = "22fad44
 axo-predict = { git = "https://git.ryot.foo/toph/axo.git", rev = "22fad4417931d74e12da7ae572ad57abc25159cf" }
 axo-models = { git = "https://git.ryot.foo/toph/axo.git", rev = "22fad4417931d74e12da7ae572ad57abc25159cf" }
 axo-memory = { git = "https://git.ryot.foo/toph/axo.git", rev = "22fad4417931d74e12da7ae572ad57abc25159cf" }
+axo-pi = { git = "https://git.ryot.foo/toph/axo.git", rev = "22fad4417931d74e12da7ae572ad57abc25159cf" }
 async-trait = "0.1"
 tokio-util = { version = "0.7", features = ["rt"] }
 futures-util = "0.3"

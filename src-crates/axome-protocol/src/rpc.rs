@@ -463,6 +463,10 @@ macro_rules! axome_rpc_ops {
             #[route(server)]
             AxoLoginStart => axo_login_start(provider: String, scope_folder: Option<String>) -> $crate::axo::AxoLoginStarted;
             #[route(server)]
+            AxoPiSignInOptions => axo_pi_sign_in_options() -> Vec<$crate::axo::AxoPiSignInOption>;
+            #[route(server)]
+            AxoPiSignInStart => axo_pi_sign_in_start(provider: String, method: $crate::axo::AxoPiMethod) -> $crate::axo::AxoLoginStarted;
+            #[route(server)]
             AxoLoginSubmit => axo_login_submit(login_id: String, question_id: u32, answer: String) -> ();
             #[route(server)]
             AxoLoginStatus => axo_login_status(login_id: String) -> $crate::axo::AxoLoginStatus;
@@ -1213,6 +1217,11 @@ mod tests {
             ),
             ("axo_extensions_memory", json!({"scope_folder": null})),
             ("axo_extensions_check_bun", json!({})),
+            ("axo_pi_sign_in_options", json!({})),
+            (
+                "axo_pi_sign_in_start",
+                json!({"provider": "openai-codex", "method": "apiKey"}),
+            ),
         ];
         for (method, params) in cases {
             let request = json!({"method": method, "params": params});

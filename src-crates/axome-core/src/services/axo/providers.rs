@@ -90,7 +90,7 @@ impl AxoService {
         &self,
         folder: Option<&Path>,
     ) -> Result<AxoProvidersPayload, ApiError> {
-        let (models, mut origins) = self.provider_origins_for_folder(folder).await?;
+        let (models, mut origins, pi) = self.provider_origins_for_folder(folder).await?;
         let all = models.all();
         let mut counts = HashMap::<&str, u32>::new();
         for model in all.iter() {
@@ -118,6 +118,8 @@ impl AxoService {
                     )) if state == AxoAuthState::SignedOut => None,
                     Some(Err(error)) => Some(error.to_string()),
                 };
+            // Before `origins.remove`: an extension claiming the id suppresses the attribution.
+            let via = super::pi::via(&provider.id, &pi.accounts, &origins);
             let (origin, origin_project, hides) = origins
                 .remove(&provider.id)
                 .map_or((None, false, None), |origin| {
@@ -126,7 +128,7 @@ impl AxoService {
             providers.push(AxoProvider {
                 models: counts.get(provider.id.as_str()).copied().unwrap_or(0),
                 name: provider_name(&provider).to_owned(),
-                via: None,
+                via,
                 origin_project,
                 hides,
                 origin,
@@ -149,6 +151,7 @@ impl AxoService {
                 path: self.dirs.models_path().to_string_lossy().into_owned(),
                 error: self.models_error().await,
             },
+            pi: pi.status,
         })
     }
 

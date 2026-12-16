@@ -177,7 +177,15 @@
   const copyText = $derived(turn.steps.flatMap((step) => (step.kind === 'text' ? [step.text] : [])).join('\n\n'))
   const usage = $derived.by(() => {
     if (!turn.assistants.length) return null
-    const sum: ChatUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: 0 }
+    const sum: ChatUsage = {
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 0,
+      cost: 0,
+      costBilled: true
+    }
     let assistantMs = 0
     let hasAssistantMs = false
     for (const entry of turn.assistants) {
@@ -187,6 +195,8 @@
       sum.cacheWrite += entry.body.usage.cacheWrite
       sum.totalTokens += entry.body.usage.totalTokens
       sum.cost = sum.cost === null || entry.body.usage.cost === null ? null : sum.cost + entry.body.usage.cost
+      // Billed only when every request has a billed cost.
+      sum.costBilled &&= entry.body.usage.cost !== null && entry.body.usage.costBilled
       if (entry.body.durationMs !== null) {
         assistantMs += entry.body.durationMs
         hasAssistantMs = true
@@ -542,7 +552,7 @@
                 {#if usage.tokensPerSec !== null}
                   {@render stat(ArrowDown02Icon, 'Rate', `${usage.tokensPerSec} tok/s avg`)}
                 {/if}
-                {@render stat(DollarCircleIcon, 'Estimated total', formatCost(usage.cost))}
+                {@render stat(DollarCircleIcon, usage.costBilled ? 'Total' : 'Estimated total', formatCost(usage.cost))}
               {/if}
             </dl>
             {#if usage}
@@ -561,7 +571,9 @@
                   </li>
                 {/each}
               </ol>
-              <p class="mt-2 text-xs text-muted">Estimates use the tier recorded on each response.</p>
+              {#if !usage.costBilled}
+                <p class="mt-2 text-xs text-muted">Estimates use the tier recorded on each response.</p>
+              {/if}
             {/if}
           </Tooltip.Content>
         </Tooltip.Root>

@@ -1,4 +1,4 @@
-use crate::axo_settings::AxoProjectAccess;
+use crate::axo_settings::{AxoPiCredentials, AxoProjectAccess};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -6,6 +6,53 @@ use serde::{Deserialize, Serialize};
 pub struct AxoProvidersPayload {
     pub providers: Vec<AxoProvider>,
     pub models_file: AxoModelsFile,
+    /// The host's pi bridge; project views share it.
+    pub pi: AxoPiStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AxoPiStatus {
+    pub enabled: bool,
+    pub credentials: AxoPiCredentials,
+    pub state: AxoPiState,
+    /// pi's credential directory exists (not proof of a login).
+    pub set_up: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AxoPiState {
+    Off,
+    Starting,
+    Running,
+    Failed,
+}
+
+/// How pi signs in to a provider from Axome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AxoPiMethod {
+    Oauth,
+    ApiKey,
+}
+
+/// A provider pi can sign in to.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AxoPiSignInOption {
+    /// pi's id, without the `pi-` prefix.
+    pub provider: String,
+    pub name: String,
+    pub methods: Vec<AxoPiSignInMethod>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AxoPiSignInMethod {
+    pub method: AxoPiMethod,
+    pub label: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

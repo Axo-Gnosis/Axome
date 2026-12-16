@@ -8,7 +8,13 @@
   import type { Snippet } from 'svelte'
   import { backend } from '$lib/api/backend'
   import { Button } from '$lib/components/ui/button'
-  import { isReady, providerLabel, removeLabel } from '$lib/features/accounts/providers'
+  import {
+    isReady,
+    providerLabel,
+    providerLoginRequest,
+    removeLabel,
+    type LoginRequest
+  } from '$lib/features/accounts/providers'
   import { notify } from '$lib/features/notifications/state.svelte'
   import type { AxoProvider } from '$lib/types/backend'
   import { getErrorMessage } from '$lib/utils/client-error'
@@ -30,11 +36,11 @@
   } = $props()
 
   let keyProvider = $state<AxoProvider | null>(null)
-  let loginProvider = $state<AxoProvider | null>(null)
+  let loginRequest = $state<LoginRequest | null>(null)
   let key = $state('')
   let busy = $state(false)
   let error = $state<string | null>(null)
-  const active = $derived(disabled || busy || keyProvider !== null || loginProvider !== null)
+  const active = $derived(disabled || busy || keyProvider !== null || loginRequest !== null)
 
   function closeKey() {
     if (busy) return
@@ -82,7 +88,7 @@
       disabled={active}
       onclick={() => {
         error = null
-        loginProvider = provider
+        loginRequest = providerLoginRequest(provider, scopeFolder)
       }}>Log In</Button
     >
   {/if}
@@ -115,4 +121,4 @@
   onSave={saveKey}
   onClose={closeKey}
 />
-<ProviderLoginDialog bind:provider={loginProvider} {host} {scopeFolder} {disabled} onDone={onChanged} />
+<ProviderLoginDialog bind:request={loginRequest} {host} {disabled} onDone={onChanged} />

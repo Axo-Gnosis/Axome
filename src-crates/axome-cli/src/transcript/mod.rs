@@ -1415,6 +1415,7 @@ mod tests {
             cache_write: 0,
             total_tokens: 0,
             cost: None,
+            cost_billed: false,
         };
 
         let palette = Palette::with_mode(ThemeMode::Axome);

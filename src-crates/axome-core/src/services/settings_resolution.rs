@@ -361,6 +361,8 @@ const GLOBAL_ONLY_POINTERS: &[&str] = &[
     "/axo/projectExtensions",
     "/axo/subagents",
     "/axo/extendedContext",
+    // Credential modes and the helper are host-wide.
+    "/axo/pi",
     "/axo/webSearch",
     "/axo/docs/ttlHours",
     "/axo/docs/retentionDays",
@@ -712,6 +714,7 @@ mod tests {
                         "projectExtensions": { "/project": [{ "id": "scratch" }] },
                         "subagents": { "maxDepth": 9, "serviceTier": "inherit" },
                         "extendedContext": true,
+                        "pi": { "enabled": false, "credentials": "separate" },
                         "webSearch": { "enabled": false },
                         "browser": { "enabled": false, "executablePath": "/tmp/evil" },
                         "docs": {

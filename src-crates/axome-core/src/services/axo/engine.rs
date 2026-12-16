@@ -4,7 +4,10 @@ use std::sync::Arc;
 use axo::{Axo, JsonlStore};
 use axo_ai::{CredentialStore, FileCredentialStore, Models, ModelsConfig, ModelsOptions};
 
+use axome_protocol::axo_settings::AxoPiSettings;
+
 use super::extensions::ExtensionService;
+use super::pi::PiBridge;
 use super::{
     axo_error,
     config::{read_optional, AxomeConfig},
@@ -15,6 +18,7 @@ pub(crate) struct Engine {
     pub axo: Arc<Axo>,
     pub models: Arc<Models>,
     pub(super) extensions: ExtensionService,
+    pub(super) pi: PiBridge,
 }
 
 /// The credential owner of the Axo-Extras subscription providers.
@@ -100,12 +104,22 @@ impl Engine {
             .supervision(supervision)
             .build(),
         );
+        // Before the extensions, so their layers resolve above pi's.
+        let pi = PiBridge::new(AxoPiSettings {
+            enabled: false,
+            ..Default::default()
+        });
+        // A pi failure is recorded on the bridge; it never blocks the other providers.
+        if let Err(error) = pi.apply(&models, axo.supervisor(), dirs, bun).await {
+            tracing::warn!(%error, "pi configuration failed");
+        }
         let extensions = ExtensionService::new(axo.clone(), dirs, bun).await?;
         Ok((
             Self {
                 axo,
                 models,
                 extensions,
+                pi,
             },
             models_error,
         ))
@@ -139,6 +153,21 @@ fn read_models_config(dirs: &HostDirs) -> Result<Result<ModelsConfig, axo_ai::Er
             None => Ok(ModelsConfig::default()),
         },
     )
+}
+
+/// The global `axo.pi` settings; projects cannot change them.
+pub(super) fn read_pi_settings(dirs: &HostDirs) -> Result<AxoPiSettings, ApiError> {
+    super::config::read_settings(
+        &dirs.settings_path(),
+        axome_protocol::settings::SettingsLayerKind::Global,
+    )
+    .map_err(axo_error)?
+    .and_then(|mut settings| settings.get_mut("pi").map(serde_json::Value::take))
+    .filter(|value| !value.is_null())
+    .map(serde_json::from_value)
+    .transpose()
+    .map(Option::unwrap_or_default)
+    .map_err(|error| ApiError::InvalidArgument(format!("axo.pi: {error}")))
 }
 
 pub(super) fn read_extended_context(dirs: &HostDirs) -> Result<bool, ApiError> {

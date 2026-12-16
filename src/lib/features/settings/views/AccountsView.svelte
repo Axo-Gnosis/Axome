@@ -29,7 +29,8 @@
     isSignedInAccount,
     providerLabel,
     sourceDetail,
-    sourceLabel
+    sourceLabel,
+    type LoginRequest
   } from '$lib/features/accounts/providers'
   import {
     getHostAccountsState,
@@ -39,17 +40,22 @@
   } from '$lib/features/accounts/state.svelte'
   import { notify } from '$lib/features/notifications/state.svelte'
   import Icon from '$lib/icons/Icon.svelte'
-  import type { AxoProvider, WindowSettings } from '$lib/types/backend'
+  import type { AxoPiCredentials, AxoPiStatus, AxoProvider, WindowSettings } from '$lib/types/backend'
   import { getErrorMessage } from '$lib/utils/client-error'
   import { RefreshIcon } from '@hugeicons/core-free-icons'
   import SettingRow from '../dialog/SettingRow.svelte'
   import SettingsSection from '../dialog/SettingsSection.svelte'
   import { setSettingsPage } from '../dialog/state.svelte'
   import { getDesktopSettings, getSettingsHost, patchWindowSettings } from '../state/settings.svelte'
+  import AxoToggleRow from './AxoToggleRow.svelte'
+  import { createAxoFields } from './axoFields.svelte'
+  import PiSignInDialog from './PiSignInDialog.svelte'
   import ProviderCredentials from './ProviderCredentials.svelte'
   import ProviderIdentity from './ProviderIdentity.svelte'
+  import ProviderLoginDialog from './ProviderLoginDialog.svelte'
 
   const host = getSettingsHost()
+  const fields = createAxoFields()
   const accountsState = $derived(getHostAccountsState(host))
   const desktop = $derived(getDesktopSettings())
   const showApplet = $derived(desktop?.window.showSubscriptionsApplet ?? true)
@@ -61,6 +67,53 @@
   const signedIn = $derived(accounts.filter(isSignedInAccount))
   const available = $derived(accounts.filter((provider) => !isSignedInAccount(provider)))
   const removable = $derived(accounts.some((provider) => provider.actions.logout))
+
+  const piSettings = $derived(fields.settings?.pi)
+  const pi = $derived(accountsState.pi)
+  const piEnabled = $derived(piSettings?.enabled ?? pi?.enabled ?? true)
+  const piRunning = $derived(pi?.state === 'running')
+  const piAccounts = $derived(accountsState.providers.filter((provider) => provider.via === 'pi').length)
+  // pi account ids carry a `pi-` prefix; the sign-in options use pi's bare ids.
+  const piSignedIn = $derived(
+    new Set(
+      accountsState.providers
+        .filter((provider) => provider.via === 'pi' && isSignedInAccount(provider))
+        .map((provider) => provider.id.replace(/^pi-/, ''))
+    )
+  )
+  let piPicking = $state(false)
+  let piLogin = $state<LoginRequest | null>(null)
+
+  const PI_CREDENTIALS: { value: AxoPiCredentials; label: string }[] = [
+    { value: 'shared', label: 'Shared with pi' },
+    { value: 'separate', label: 'Separate' }
+  ]
+
+  function piStatus(status: AxoPiStatus | null): { tone: StatusTone; label: string } {
+    switch (status?.state) {
+      case 'running':
+        return { tone: 'success', label: `Running · ${piAccounts} ${piAccounts === 1 ? 'account' : 'accounts'}` }
+      case 'starting':
+        return { tone: 'working', label: 'Starting' }
+      case 'failed':
+        return { tone: 'danger', label: status.error ?? 'pi could not start' }
+      default:
+        return { tone: 'idle', label: 'Off' }
+    }
+  }
+
+  // While pi starts, read again after each completed read; a start with no accounts
+  // changes no registry, so no event would report it.
+  $effect(() => {
+    if (pi?.state !== 'starting') return
+    const timer = setTimeout(() => void reloadHostAccounts(host), 1000)
+    return () => clearTimeout(timer)
+  })
+
+  function saveCredentials(next: AxoPiCredentials) {
+    piPicking = false
+    fields.save(['pi', 'credentials'], next)
+  }
 
   const WARN_OPTIONS = [
     { value: '70', label: '70% of a window' },
@@ -330,6 +383,56 @@
     {/if}
   {/snippet}
 </ProviderCredentials>
+
+<SettingsSection title="pi" description="Use the accounts pi signs in to, through pi's own library.">
+  <AxoToggleRow
+    {fields}
+    path={['pi', 'enabled']}
+    label="Use pi Accounts"
+    description="Publish the accounts pi is signed in to. Needs Bun."
+    checked={piEnabled}
+  />
+  <SettingRow
+    label="Logins"
+    description={piSettings?.credentials === 'separate'
+      ? 'Separate: Axome keeps its own pi login files on the selected host. Switching restarts pi and copies no tokens.'
+      : 'Shared: sign-in and sign-out also affect the pi installed on the selected host (PI_CODING_AGENT_DIR or ~/.pi/agent). Switching restarts pi and copies no tokens.'}
+  >
+    <Select
+      class="w-44 shrink-0"
+      aria-label="Logins"
+      value={piSettings?.credentials ?? 'shared'}
+      disabled={!fields.settings || !piEnabled}
+      items={PI_CREDENTIALS}
+      onValueChange={saveCredentials}
+    />
+  </SettingRow>
+  <SettingRow label="Status" as="div">
+    {#snippet description()}
+      {@const status = piStatus(pi)}
+      <span class="flex flex-col gap-1">
+        <span class="flex items-center gap-2">
+          <StatusDot tone={status.tone} label={status.label} />
+          <span class={status.tone === 'danger' ? 'text-danger' : undefined}>{status.label}</span>
+        </span>
+        {#if piRunning && pi?.credentials === 'shared' && !pi.setUp}
+          <span class="text-subtle">No pi logins on this machine yet.</span>
+        {/if}
+      </span>
+    {/snippet}
+    <Button size="xs" disabled={!piRunning} onclick={() => (piPicking = true)}>Add pi Account</Button>
+  </SettingRow>
+</SettingsSection>
+
+<PiSignInDialog
+  open={piPicking && piRunning}
+  {host}
+  credentials={pi?.credentials ?? 'shared'}
+  signedIn={piSignedIn}
+  onClose={() => (piPicking = false)}
+  onChoose={(request) => (piLogin = request)}
+/>
+<ProviderLoginDialog bind:request={piLogin} {host} onDone={() => void reloadHostAccounts(host)} />
 
 <SettingsSection
   title="Sidebar rail"

@@ -1,10 +1,11 @@
+use std::future::Future;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use axo_ai::auth::provider::{DeviceCode, LoginInteraction, LoginPrompt, LoginSelect};
 use axome_protocol::axo::{
     AxoLoginDeviceCode, AxoLoginOption, AxoLoginQuestion, AxoLoginQuestionKind, AxoLoginStarted,
-    AxoLoginStatus, AxoLoginUrl, AxoLoginView,
+    AxoLoginStatus, AxoLoginUrl, AxoLoginView, AxoPiMethod, AxoPiSignInMethod, AxoPiSignInOption,
 };
 use parking_lot::Mutex;
 use tokio::{sync::oneshot, task::JoinHandle};
@@ -195,6 +196,112 @@ impl AxoService {
                 "{provider} does not support login"
             )));
         }
+        let folder = folder.map(std::path::Path::to_owned);
+        self.start_login(provider.clone(), move |interaction| async move {
+            let mut login = std::pin::pin!(models.login(&provider, &interaction));
+            let result = if let Some(folder) = &folder {
+                let first = {
+                    let current = engine.extensions.mutation.lock().await;
+                    match Self::check_active_project_provider(&current, folder, &provider) {
+                        Err(error) => {
+                            std::task::Poll::Ready(Err(axo_ai::Error::Auth(error.to_string())))
+                        }
+                        // axo captures the provider and credential slot on first poll.
+                        // Do not keep the gate while the user responds to login prompts.
+                        Ok(()) => futures_util::poll!(&mut login),
+                    }
+                };
+                match first {
+                    std::task::Poll::Ready(result) => result,
+                    std::task::Poll::Pending => login.await,
+                }
+            } else {
+                login.await
+            };
+            result.map_err(|error| error.to_string())
+        })
+        .await
+    }
+
+    /// What pi can sign in to, on the host's bridge.
+    pub(crate) async fn pi_sign_in_options(&self) -> Result<Vec<AxoPiSignInOption>, ApiError> {
+        let engine = self.engine().await?;
+        let options = Self::pi_options(&engine.pi.instance()?).await?;
+        Ok(options
+            .into_iter()
+            .filter_map(|option| {
+                let methods: Vec<_> = option
+                    .methods
+                    .into_iter()
+                    .filter_map(|(method, label)| {
+                        let method = match method {
+                            axo_pi::Method::Oauth => AxoPiMethod::Oauth,
+                            axo_pi::Method::ApiKey => AxoPiMethod::ApiKey,
+                            axo_pi::Method::Config | axo_pi::Method::Ambient => return None,
+                        };
+                        Some(AxoPiSignInMethod { method, label })
+                    })
+                    .collect();
+                (!methods.is_empty()).then_some(AxoPiSignInOption {
+                    provider: option.pi_provider,
+                    name: option.name,
+                    methods,
+                })
+            })
+            .collect())
+    }
+
+    /// Signs in to pi's `provider` through the shared login dialog protocol. Host only.
+    pub(crate) async fn pi_sign_in_start(
+        &self,
+        provider: String,
+        method: AxoPiMethod,
+    ) -> Result<AxoLoginStarted, ApiError> {
+        if provider.trim().is_empty() {
+            return Err(ApiError::InvalidArgument(
+                "pi provider must not be empty".into(),
+            ));
+        }
+        let engine = self.engine().await?;
+        self.ensure_open()?;
+        // One instance throughout: a mode change stops it, and the sign-in fails rather than
+        // landing in the other credential store.
+        let pi = engine.pi.instance()?;
+        let method = match method {
+            AxoPiMethod::Oauth => axo_pi::Method::Oauth,
+            AxoPiMethod::ApiKey => axo_pi::Method::ApiKey,
+        };
+        let supported = Self::pi_options(&pi).await?.iter().any(|option| {
+            option.pi_provider == provider
+                && option.methods.iter().any(|(offered, _)| *offered == method)
+        });
+        if !supported {
+            return Err(ApiError::InvalidArgument(format!(
+                "pi cannot sign in to {provider} with {method:?}"
+            )));
+        }
+        let label = format!("{}{provider}", axo_pi::PREFIX);
+        self.start_login(label, move |interaction| async move {
+            pi.sign_in(&provider, method, &interaction)
+                .await
+                .map_err(|error| error.to_string())
+        })
+        .await
+    }
+
+    async fn pi_options(pi: &axo_pi::Pi) -> Result<Vec<axo_pi::SignInOption>, ApiError> {
+        pi.sign_in_options()
+            .await
+            .map_err(|error| ApiError::Internal(format!("pi sign-in options failed: {error}")))
+    }
+
+    /// Replaces any login in the slot with `run`, driven by a fresh `Interaction`; on success
+    /// the models resync.
+    async fn start_login<F, Fut>(&self, label: String, run: F) -> Result<AxoLoginStarted, ApiError>
+    where
+        F: FnOnce(Interaction) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(), String>> + Send + 'static,
+    {
         let mut slot = self.login.lock().await;
         self.ensure_open()?;
         // Wait for cancellation to release the single loopback listener before starting another.
@@ -204,40 +311,21 @@ impl AxoService {
         let login_id = uuid::Uuid::new_v4().to_string();
         let state = Arc::new(Mutex::new(LoginState::default()));
         let service = self.this.clone();
-        let folder = folder.map(std::path::Path::to_owned);
         let task = tokio::spawn({
             let state = state.clone();
             async move {
-                let interaction = Interaction(state.clone());
-                let mut login = std::pin::pin!(models.login(&provider, &interaction));
-                let result = if let Some(folder) = &folder {
-                    let first = {
-                        let current = engine.extensions.mutation.lock().await;
-                        match Self::check_active_project_provider(&current, folder, &provider) {
-                            Err(error) => {
-                                std::task::Poll::Ready(Err(axo_ai::Error::Auth(error.to_string())))
-                            }
-                            // axo captures the provider and credential slot on first poll.
-                            // Do not keep the gate while the user responds to login prompts.
-                            Ok(()) => futures_util::poll!(&mut login),
-                        }
-                    };
-                    match first {
-                        std::task::Poll::Ready(result) => result,
-                        std::task::Poll::Pending => login.await,
-                    }
-                } else {
-                    login.await
-                };
+                let result = run(Interaction(state.clone())).await;
                 match &result {
                     Ok(()) => {
                         if let Some(service) = service.upgrade() {
                             service.sync_models_after_credential_change().await;
                         }
                     }
-                    Err(error) => tracing::warn!(%error, %provider, "Provider login failed"),
+                    Err(error) => {
+                        tracing::warn!(%error, provider = %label, "Provider login failed")
+                    }
                 }
-                state.lock().outcome = Some(result.map_err(|error| error.to_string()));
+                state.lock().outcome = Some(result);
             }
         });
         *slot = Some(Login {

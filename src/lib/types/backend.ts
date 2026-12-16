@@ -224,6 +224,34 @@ export interface AxoModelsFile {
 export interface AxoProvidersPayload {
   providers: AxoProvider[]
   modelsFile: AxoModelsFile
+  /** The host's pi bridge; project views share it. */
+  pi: AxoPiStatus
+}
+
+export type AxoPiCredentials = 'shared' | 'separate'
+export type AxoPiState = 'off' | 'starting' | 'running' | 'failed'
+
+export interface AxoPiStatus {
+  enabled: boolean
+  credentials: AxoPiCredentials
+  state: AxoPiState
+  /** pi's credential directory exists (not proof of a login). */
+  setUp: boolean
+  error: string | null
+}
+
+export type AxoPiMethod = 'oauth' | 'apiKey'
+
+export interface AxoPiSignInMethod {
+  method: AxoPiMethod
+  label: string
+}
+
+/** A provider pi can sign in to; `provider` is pi's id, without the `pi-` prefix. */
+export interface AxoPiSignInOption {
+  provider: string
+  name: string
+  methods: AxoPiSignInMethod[]
 }
 
 export interface AxoLoginStarted {
@@ -300,6 +328,8 @@ export interface ChatUsage {
   cacheWrite: number
   totalTokens: number
   cost: number | null
+  /** The cost is what the provider billed, not a catalog estimate. */
+  costBilled: boolean
 }
 
 export type ChatStopReason = 'stop' | 'length' | 'toolUse' | 'error' | 'aborted'
@@ -1134,6 +1164,8 @@ export interface AxoSettings {
   plansDir: string
   /** Title and icon new chats from their first reply. */
   generateTitles: boolean
+  /** The pi bridge; global settings only. */
+  pi: { enabled: boolean; credentials: AxoPiCredentials }
   modelRoles: Record<string, string>
   defaultThinkingLevel: ChatThinking
   serviceTier: AxoServiceTierSettings

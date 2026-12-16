@@ -9,6 +9,7 @@ Register new features, views, and actions as commands so they are discoverable i
 ## Backlog
 
 - Memory: gate folder-level `memory.bank`/`memory.banks` on Workspace Trust (D4) once it exists; today any opened repo may point memory at any bank or path.
+- pi service tiers (design in `extras/axo-pi/README.md` § Open work).
 
 ### UI
 

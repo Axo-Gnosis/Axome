@@ -30,6 +30,8 @@ import type {
   AxoProvidersPayload,
   AxoWebToolsStatusPayload,
   AxoLoginStarted,
+  AxoPiMethod,
+  AxoPiSignInOption,
   AxoLoginStatus,
   AxoKeywordInfo,
   AppRuntimeInfo,
@@ -798,6 +800,12 @@ export const backend = {
       folderPath?: string | null
     ): Promise<AxoLoginStarted> {
       return invokeOnHost('axo_login_start', folderPath, { provider, scopeFolder })
+    },
+    piSignInOptions(folderPath?: string | null): Promise<AxoPiSignInOption[]> {
+      return invokeOnHost('axo_pi_sign_in_options', folderPath)
+    },
+    piSignInStart(provider: string, method: AxoPiMethod, folderPath?: string | null): Promise<AxoLoginStarted> {
+      return invokeOnHost('axo_pi_sign_in_start', folderPath, { provider, method })
     },
     loginSubmit(loginId: string, questionId: number, answer: string, folderPath?: string | null): Promise<void> {
       return invokeOnHost('axo_login_submit', folderPath, { loginId, questionId, answer })

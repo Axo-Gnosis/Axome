@@ -220,6 +220,8 @@ macro_rules! invoke_handler {
             axo_usage,
             axo_usage_refresh,
             axo_login_start,
+            axo_pi_sign_in_options,
+            axo_pi_sign_in_start,
             axo_extensions_get,
             axo_extensions_set_enabled,
             axo_project_extensions_set_enabled,

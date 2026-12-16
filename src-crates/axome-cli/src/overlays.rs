@@ -1706,6 +1706,13 @@ mod model_picker_tests {
                 path: "models.jsonc".into(),
                 error: Some("bad json".into()),
             },
+            pi: axome_protocol::axo::AxoPiStatus {
+                enabled: false,
+                credentials: Default::default(),
+                state: axome_protocol::axo::AxoPiState::Off,
+                set_up: false,
+                error: None,
+            },
         });
         state.usage.insert(
             "prov-03".into(),
@@ -1813,6 +1820,13 @@ mod model_picker_tests {
             providers,
             models_file: AxoModelsFile {
                 path: "models.jsonc".into(),
+                error: None,
+            },
+            pi: axome_protocol::axo::AxoPiStatus {
+                enabled: false,
+                credentials: Default::default(),
+                state: axome_protocol::axo::AxoPiState::Off,
+                set_up: false,
                 error: None,
             },
         });

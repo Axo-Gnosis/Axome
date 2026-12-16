@@ -1,5 +1,5 @@
 import { backend } from '$lib/api/backend'
-import type { AxoAccountUsage, AxoProvider } from '$lib/types/backend'
+import type { AxoAccountUsage, AxoPiStatus, AxoProvider } from '$lib/types/backend'
 import { getErrorMessage } from '$lib/utils/client-error'
 import { splitRemotePath } from '$lib/utils/paths'
 import { isSignedInAccount } from './providers'
@@ -11,6 +11,8 @@ import { isSignedInAccount } from './providers'
  */
 export interface HostAccountsState {
   providers: AxoProvider[]
+  /** The host's pi bridge, from the same read as `providers`; null before the first. */
+  pi: AxoPiStatus | null
   usage: Record<string, AxoAccountUsage>
   loaded: boolean
   /** The latest provider read failed. */
@@ -52,6 +54,7 @@ function entryFor(host: string | null): Entry {
   if (!entry) {
     const state = $state<HostAccountsState>({
       providers: [],
+      pi: null,
       usage: {},
       loaded: false,
       error: null,
@@ -107,7 +110,7 @@ async function runReload(entry: Entry, ticket: number): Promise<void> {
   if (ticket !== entry.providersRead) return
   const [read] = await Promise.all([
     backend.axo.providers(null, entry.host).then(
-      ({ providers }) => ({ providers }),
+      ({ providers, pi }) => ({ providers, pi }),
       (cause: unknown) => ({ cause })
     ),
     loadUsage(entry)
@@ -119,6 +122,7 @@ async function runReload(entry: Entry, ticket: number): Promise<void> {
   }
   const { state } = entry
   state.providers = read.providers
+  state.pi = read.pi
   state.loaded = true
   state.error = null
   entry.eligible = new Set(read.providers.filter(refreshable).map((provider) => provider.id))

@@ -168,6 +168,9 @@ pub struct ChatUsage {
     pub total_tokens: u64,
     /// USD; null when any part of the usage has unknown pricing.
     pub cost: Option<f64>,
+    /// The cost is what the provider billed, not a catalog estimate.
+    #[serde(default)]
+    pub cost_billed: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

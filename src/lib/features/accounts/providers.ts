@@ -1,5 +1,13 @@
+import { backend } from '$lib/api/backend'
 import type { StatusTone } from '$lib/components/ui/status-dot'
-import type { AxoCredentialSource, AxoProvider } from '$lib/types/backend'
+import type { AxoCredentialSource, AxoLoginStarted, AxoProvider } from '$lib/types/backend'
+
+/** What `ProviderLoginDialog` runs: its title and the call that starts the login on a host. */
+export interface LoginRequest {
+  title: string
+  detail: string | null
+  start: (host: string | null) => Promise<AxoLoginStarted>
+}
 
 const SUBTITLES: Record<string, string> = {
   'anthropic-auth': 'Claude models with your subscription',
@@ -16,6 +24,16 @@ export function accountSubtitle(id: string): string | null {
 /** The display name with its attribution, for text that cannot render `via` separately. */
 export function providerLabel(provider: Pick<AxoProvider, 'name' | 'via'>): string {
   return provider.via === null ? provider.name : `${provider.name} via ${provider.via}`
+}
+
+/** Logs in to `provider` as its actions offer; only its id reaches the host. */
+export function providerLoginRequest(provider: AxoProvider, scopeFolder: string | null): LoginRequest {
+  const id = provider.id
+  return {
+    title: `Log In to ${providerLabel(provider)}`,
+    detail: null,
+    start: (host) => backend.axo.loginStart(id, scopeFolder, host)
+  }
 }
 
 /** Signs in through an account (a login or an external credential), whatever else it accepts. */

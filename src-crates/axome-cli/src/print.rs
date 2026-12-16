@@ -244,6 +244,7 @@ mod tests {
                     cache_write: 0,
                     total_tokens: 4,
                     cost: None,
+                    cost_billed: false,
                 },
                 stop_reason,
                 error: None,

@@ -6,21 +6,20 @@
   import { Spinner } from '$lib/components/ui/progress'
   import { notify } from '$lib/features/notifications/state.svelte'
   import { platform } from '$lib/platform'
-  import type { AxoLoginView, AxoProvider } from '$lib/types/backend'
+  import type { LoginRequest } from '$lib/features/accounts/providers'
+  import type { AxoLoginView } from '$lib/types/backend'
   import { getErrorMessage } from '$lib/utils/client-error'
   import { copyToClipboard } from '$lib/utils/clipboard'
 
   let {
-    provider = $bindable(null),
+    request = $bindable(null),
     host,
-    scopeFolder,
     disabled = false,
     onDone
   }: {
-    /** The provider snapshot to log in to; only its id reaches the host. */
-    provider?: AxoProvider | null
+    /** The login to run; the dialog is open while it is set. */
+    request?: LoginRequest | null
     host: string | null
-    scopeFolder: string | null
     disabled?: boolean
     onDone: () => void
   } = $props()
@@ -48,10 +47,9 @@
   }
 
   $effect(() => {
-    const target = provider?.id
-    if (target === undefined) return
+    const target = request
+    if (target === null) return
     const owner = host
-    const scope = scopeFolder
     const current = ++generation
     let timer: ReturnType<typeof setTimeout>
     let lastUrl: string | undefined
@@ -68,7 +66,7 @@
         view = null
         if (status.state === 'failed') error = status.message
         else {
-          provider = null
+          request = null
           onDone()
         }
         return
@@ -93,8 +91,8 @@
       error = getErrorMessage(cause)
     }
 
-    void backend.axo
-      .loginStart(target, scope, owner)
+    void target
+      .start(owner)
       .then(({ loginId: id }) => {
         if (current !== generation) return cancel(id, owner)
         loginId = id
@@ -128,18 +126,15 @@
 </script>
 
 <Dialog.Root
-  open={provider !== null}
+  open={request !== null}
   onOpenChange={(open) => {
-    if (!open) provider = null
+    if (!open) request = null
   }}
 >
-  <Dialog.Content onModalClose={() => (provider = null)}>
+  <Dialog.Content onModalClose={() => (request = null)}>
     <Dialog.Header>
-      <Dialog.Title>
-        Log In to {provider?.name}{#if provider?.via}<span class="font-normal text-muted">
-            via {provider.via}</span
-          >{/if}
-      </Dialog.Title>
+      <Dialog.Title>{request?.title}</Dialog.Title>
+      {#if request?.detail}<Dialog.Description>{request.detail}</Dialog.Description>{/if}
     </Dialog.Header>
     <div class="flex flex-col gap-3">
       {#if view}
@@ -211,6 +206,6 @@
       {/if}
       {#if error !== null}<p role="alert" class="text-sm text-danger">{error}</p>{/if}
     </div>
-    <Dialog.Footer><Button onclick={() => (provider = null)}>Cancel</Button></Dialog.Footer>
+    <Dialog.Footer><Button onclick={() => (request = null)}>Cancel</Button></Dialog.Footer>
   </Dialog.Content>
 </Dialog.Root>
