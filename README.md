@@ -68,9 +68,9 @@ Supports `x86_64` and `aarch64`.
 
 </details>
 
-### Terminal client (proof of concept)
+### Terminal client
 
-Axome also includes `axome-cli`, a proof-of-concept fullscreen terminal client and one-shot CLI for [axo](https://git.ryot.foo/toph/axo) and Axome that shares the same configuration, providers, and sessions:
+Axome also includes `axome-cli`, a fullscreen terminal client and one-shot CLI for [axo](https://git.ryot.foo/toph/axo) and Axome that shares the same configuration, providers, and sessions:
 
 ```sh
 nix run github:tophc7/Axome#axome-cli

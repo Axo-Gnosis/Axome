@@ -62,7 +62,7 @@ pkgs.runCommand "axome-cli-${version}"
   {
     passthru = { inherit unwrapped; };
     meta = {
-      description = "Proof-of-concept fullscreen terminal client and CLI for Axome";
+      description = "Fullscreen terminal client and one-shot CLI for Axome";
       license = lib.licenses.agpl3Plus;
       platforms = lib.platforms.linux;
       mainProgram = "axome-cli";

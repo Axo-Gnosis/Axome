@@ -1,6 +1,6 @@
 # axome-cli
 
-Proof-of-concept fullscreen terminal client and one-shot CLI for [axo](https://git.ryot.foo/toph/axo) and [Axome](../../README.md).
+Fullscreen terminal client and one-shot CLI for [axo](https://git.ryot.foo/toph/axo) and [Axome](../../README.md).
 
 `axome-cli` runs directly on `axome-core` in-process and renders an alternate-screen TUI built with `ratatui` and `crossterm`. It shares desktop Axome's configuration, credentials, sessions, model roles, extensions, memory, and Nix environment detection.
 

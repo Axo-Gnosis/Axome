@@ -122,7 +122,7 @@ let
       Maintainer: ${maintainer}
       Homepage: ${homepage}
       Depends: git
-      Description: Proof-of-concept fullscreen terminal client and CLI for Axome
+      Description: ${axome-cli.meta.description}
        Axome CLI is a terminal client and one-shot CLI for Axo and Axome.
       EOF
 
@@ -184,7 +184,7 @@ let
       Name: axome-cli
       Version: ${cleanVersion}
       Release: 1
-      Summary: Proof-of-concept fullscreen terminal client and CLI for Axome
+      Summary: ${axome-cli.meta.description}
       License: AGPL-3.0-or-later
       URL: ${homepage}
       Packager: ${maintainer}
