@@ -87,6 +87,8 @@ pub enum SettingAction {
     AddCustomRole,
     EditDefaultPersona,
     ToggleTheme,
+    ToggleProjectColors,
+    ToggleShowImages,
     ToggleGenerateTitles,
     EditPlansDir,
     CycleCacheTtlRoot,
@@ -198,6 +200,28 @@ pub fn rows_for_tab(state: &AppState, tab: usize, theme: ThemeMode) -> Vec<Setti
                 value: theme.label().into(),
                 description: "Axome warm tokens vs Terminal ANSI colors (transparent bg)".into(),
                 action: SettingAction::ToggleTheme,
+            },
+            SettingRow {
+                label: "Project colors".into(),
+                value: yes_no(state.project_colors).into(),
+                description: "Tint Axome theme accents, logo, stipple & header to active project"
+                    .into(),
+                action: SettingAction::ToggleProjectColors,
+            },
+            SettingRow {
+                label: "Inline images".into(),
+                value: if !state.images_supported {
+                    if state.show_images {
+                        "on (unsupported terminal)".into()
+                    } else {
+                        "off (unsupported terminal)".into()
+                    }
+                } else {
+                    yes_no(state.show_images).into()
+                },
+                description: "Render composer thumbnails and transcript images via Kitty graphics"
+                    .into(),
+                action: SettingAction::ToggleShowImages,
             },
             SettingRow {
                 label: "Default persona".into(),

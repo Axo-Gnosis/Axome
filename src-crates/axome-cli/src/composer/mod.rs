@@ -17,13 +17,14 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::text::{Line, Span};
 
 use crate::editor::{TextEditAction, TextEditor};
+use crate::images::{hash_key, is_image_path, ImageRender, ImageSource, ImageStore};
 use crate::theme::{
     join_left_right, join_spans, pad_line, truncate_str, visible_width, Palette, Surface,
 };
 
 use self::completion::{
-    active_mention_token, build_arg_completions, build_slash_items, fuzzy_match_files,
-    split_cmd_and_arg,
+    active_mention_token, active_note_token, build_arg_completions, build_slash_items,
+    fuzzy_match_files, fuzzy_match_notes, parse_builtin_args, split_cmd_and_arg,
 };
 pub use self::completion::{
     fuzzy_score, scan_project_files, CompletionContext, ComposerPopup, PopupEnter, SlashKind,
@@ -141,6 +142,8 @@ pub enum ParsedSubmission {
         name: String,
         args: serde_json::Value,
     },
+    /// Inline shell escape (`!cmd` runs locally; `!!cmd` also attaches output to the draft).
+    Shell { command: String, attach: bool },
     /// Regular prompt, steer, or follow-up (including skills, which are sent as text).
     Parts(Vec<ChatPart>),
 }
@@ -149,6 +152,7 @@ pub enum ParsedSubmission {
 pub struct Composer {
     pub editor: TextEditor,
     pub pastes: Vec<String>,
+    pub attachments: Vec<(String, String)>,
     pub history: Vec<String>,
     pub history_cursor: Option<usize>,
     pub saved_draft: Option<String>,
@@ -172,6 +176,7 @@ impl Composer {
         Self {
             editor: TextEditor::new(),
             pastes: Vec::new(),
+            attachments: Vec::new(),
             history: Vec::new(),
             history_cursor: None,
             saved_draft: None,
@@ -194,6 +199,7 @@ impl Composer {
     pub fn clear(&mut self) {
         self.editor.clear();
         self.pastes.clear();
+        self.attachments.clear();
         self.popup = None;
         self.dismissed_at_rev = None;
         self.ghost = None;
@@ -252,6 +258,26 @@ impl Composer {
         let idx = self.pastes.len();
         let lines = self.pastes[idx - 1].lines().count().max(1);
         format!("[paste #{idx}: {lines} lines]")
+    }
+
+    /// Attaches raw image bytes (base64-encoded) as an inline `[img #N: name]` chip
+    /// that expands to `ChatPart::Content` on send.
+    pub fn insert_image_attachment(&mut self, name: String, bytes_b64: String, wrap_width: usize) {
+        self.attachments.push((name.clone(), bytes_b64));
+        let idx = self.attachments.len();
+        let marker = format!("[img #{idx}: {name}] ");
+        self.editor
+            .apply(TextEditAction::Paste(marker), wrap_width.max(10));
+        self.ghost = None;
+    }
+
+    /// Inserts a `note://<id>` reference chip into the composer.
+    pub fn insert_note_ref(&mut self, note_id: &str, wrap_width: usize) {
+        self.editor.apply(
+            TextEditAction::Paste(format!("note://{note_id} ")),
+            wrap_width.max(10),
+        );
+        self.ghost = None;
     }
 
     pub fn accept_ghost(&mut self, wrap_width: usize) -> bool {
@@ -337,6 +363,12 @@ impl Composer {
         let cursor = self.editor.cursor().min(text.len());
         let before = &text[..cursor];
 
+        // Suppress completion popups inside inline `!cmd` / `!!cmd` shell commands.
+        if text.trim_start().starts_with('!') {
+            self.popup = None;
+            return;
+        }
+
         // 1. Slash command name completion: `/partial`
         if let Some(rest) = before.strip_prefix('/') {
             if !rest.contains(char::is_whitespace) {
@@ -361,7 +393,7 @@ impl Composer {
             if active_mention_token(before).is_none() {
                 if let Some((cmd_name, after_cmd)) = split_cmd_and_arg(rest) {
                     let arg_start = cursor.saturating_sub(after_cmd.len());
-                    if let Some((header, usage, items)) =
+                    if let Some((header, usage, items, slot_offset)) =
                         build_arg_completions(cmd_name, after_cmd, ctx)
                     {
                         let prev_sel = match &self.popup {
@@ -371,7 +403,7 @@ impl Composer {
                         self.popup = Some(ComposerPopup::CommandArg {
                             header,
                             usage,
-                            arg_range: arg_start..cursor,
+                            arg_range: (arg_start + slot_offset)..cursor,
                             selected: prev_sel.min(items.len().saturating_sub(1)),
                             items,
                         });
@@ -400,6 +432,25 @@ impl Composer {
             return;
         }
 
+        // 4. `#note` project note mention popup.
+        if let Some((start, query)) = active_note_token(before) {
+            let items = fuzzy_match_notes(ctx.notes, query, 8);
+            if items.is_empty() {
+                self.popup = None;
+            } else {
+                let prev_sel = match &self.popup {
+                    Some(ComposerPopup::NoteMention { selected, .. }) => *selected,
+                    _ => 0,
+                };
+                self.popup = Some(ComposerPopup::NoteMention {
+                    token_range: start..cursor,
+                    selected: prev_sel.min(items.len().saturating_sub(1)),
+                    items,
+                });
+            }
+            return;
+        }
+
         self.popup = None;
     }
 
@@ -408,6 +459,7 @@ impl Composer {
             Some(ComposerPopup::Slash { items, .. }) => !items.is_empty(),
             Some(ComposerPopup::CommandArg { items, .. }) => !items.is_empty(),
             Some(ComposerPopup::Mention { items, .. }) => !items.is_empty(),
+            Some(ComposerPopup::NoteMention { items, .. }) => !items.is_empty(),
             None => false,
         }
     }
@@ -425,6 +477,12 @@ impl Composer {
                 *selected = ((*selected as isize + delta).rem_euclid(len)) as usize;
             }
             Some(ComposerPopup::Mention {
+                items, selected, ..
+            }) if !items.is_empty() => {
+                let len = items.len() as isize;
+                *selected = ((*selected as isize + delta).rem_euclid(len)) as usize;
+            }
+            Some(ComposerPopup::NoteMention {
                 items, selected, ..
             }) if !items.is_empty() => {
                 let len = items.len() as isize;
@@ -490,6 +548,13 @@ impl Composer {
                     PopupEnter::Accept
                 }
             }
+            ComposerPopup::NoteMention { items, .. } => {
+                if items.is_empty() {
+                    PopupEnter::Submit
+                } else {
+                    PopupEnter::Accept
+                }
+            }
         }
     }
 
@@ -541,6 +606,20 @@ impl Composer {
                 self.dismissed_at_rev = Some(self.editor.text_revision());
                 true
             }
+            ComposerPopup::NoteMention {
+                token_range,
+                items,
+                selected,
+            } => {
+                let Some(note) = items.get(selected) else {
+                    return false;
+                };
+                self.editor
+                    .replace_range(token_range, &format!("note://{} ", note.id));
+                self.ghost = None;
+                self.dismissed_at_rev = Some(self.editor.text_revision());
+                true
+            }
         }
     }
 
@@ -553,6 +632,19 @@ impl Composer {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return None;
+        }
+
+        if let Some(after_bang) = trimmed.strip_prefix('!') {
+            let (attach, cmd) = match after_bang.strip_prefix('!') {
+                Some(rest) => (true, rest.trim()),
+                None => (false, after_bang.trim()),
+            };
+            if !cmd.is_empty() {
+                return Some(ParsedSubmission::Shell {
+                    command: cmd.to_owned(),
+                    attach,
+                });
+            }
         }
 
         if let Some(after_slash) = trimmed.strip_prefix('/') {
@@ -571,8 +663,8 @@ impl Composer {
                             parts,
                         });
                     }
-                    ChatCommandKind::Builtin { .. } => {
-                        let args = build_builtin_args(&cmd.name, rest.trim());
+                    ChatCommandKind::Builtin { parameters } => {
+                        let args = parse_builtin_args(parameters, rest);
                         return Some(ParsedSubmission::SessionCommand {
                             name: cmd.name.clone(),
                             args,
@@ -645,11 +737,52 @@ impl Composer {
                 }
             }
 
+            if raw[i..].starts_with("[img #") {
+                if let Some(end_rel) = raw[i..].find(']') {
+                    let marker = &raw[i..=i + end_rel];
+                    if let Some(idx) = parse_img_index(marker) {
+                        if let Some((name, bytes_b64)) = self.attachments.get(idx.saturating_sub(1))
+                        {
+                            if !buf.is_empty() {
+                                parts.push(ChatPart::Text {
+                                    text: std::mem::take(&mut buf),
+                                });
+                            }
+                            parts.push(ChatPart::Content {
+                                name: name.clone(),
+                                bytes: bytes_b64.clone(),
+                            });
+                            i += end_rel + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+
             let prev_is_ws = i == 0
                 || raw[..i]
                     .chars()
                     .next_back()
                     .is_some_and(char::is_whitespace);
+            if prev_is_ws && raw[i..].starts_with("note://") {
+                let token_end = raw[i..]
+                    .find(char::is_whitespace)
+                    .map(|rel| i + rel)
+                    .unwrap_or(raw.len());
+                let candidate = &raw[i..token_end];
+                if candidate.len() > "note://".len() {
+                    if !buf.is_empty() {
+                        parts.push(ChatPart::Text {
+                            text: std::mem::take(&mut buf),
+                        });
+                    }
+                    parts.push(ChatPart::File {
+                        path: candidate.to_owned(),
+                    });
+                    i = token_end;
+                    continue;
+                }
+            }
             if prev_is_ws && bytes[i] == b'@' {
                 let token_end = raw[i + 1..]
                     .find(char::is_whitespace)
@@ -682,7 +815,10 @@ impl Composer {
     }
 
     /// Renders a clean, decluttered borderless composer surface (no static
-    /// shortcut spam, no ASCII box borders).
+    /// shortcut spam, no ASCII box borders), plus a horizontal thumbnail strip
+    /// above the input bar when image attachments are present and inline images
+    /// are active.
+    #[allow(clippy::too_many_arguments)]
     pub fn render(
         &self,
         width: u16,
@@ -690,7 +826,9 @@ impl Composer {
         running: bool,
         active_mode: Option<&str>,
         placeholder: &str,
+        folder: &Path,
         palette: &Palette,
+        images: &mut ImageStore,
     ) -> (
         Vec<Line<'static>>,
         Vec<Line<'static>>,
@@ -700,6 +838,12 @@ impl Composer {
         let inner_w = w.saturating_sub(4).max(10);
 
         let popup_lines = self.render_popup(w, palette);
+        let surface = if focused {
+            Surface::Composer
+        } else {
+            Surface::ComposerIdle
+        };
+        let thumb_lines = self.render_image_thumbnails(w, folder, surface, palette, images);
 
         let proj = self.editor.projection(inner_w);
         let text = self.editor.text();
@@ -713,11 +857,6 @@ impl Composer {
         };
         let visible_rows = total_rows.min(max_visible_rows);
 
-        let surface = if focused {
-            Surface::Composer
-        } else {
-            Surface::ComposerIdle
-        };
         let prompt_ch = if palette.caps.unicode { "›" } else { ">" };
         let prompt_glyph = if !focused {
             palette.muted(prompt_ch)
@@ -737,6 +876,14 @@ impl Composer {
         for kw in &self.keywords {
             context_tags.push(palette.keyword_chip(format!(" {} ", kw.name)));
         }
+        if let Some(after_bang) = text.trim_start().strip_prefix('!') {
+            let label = if after_bang.starts_with('!') {
+                "!! shell -> attach output to draft"
+            } else {
+                "! local shell (not sent to model)"
+            };
+            context_tags.push(palette.accent_soft(label));
+        }
         if running {
             context_tags.push(palette.warn("Enter steer · Alt+Enter follow-up"));
         }
@@ -744,8 +891,12 @@ impl Composer {
         let has_context_row = !context_tags.is_empty();
         // Default single-line state: thin half-block top cap (`▄`), solid middle
         // input row (` › <input>`), and thin half-block bottom cap (`▀`).
-        let mut lines = Vec::with_capacity(visible_rows + usize::from(has_context_row) + 2);
+        // Image thumbnails sit natively inside the solid composer surface above
+        // the input row (no wireframe box borders).
+        let mut lines =
+            Vec::with_capacity(thumb_lines.len() + visible_rows + usize::from(has_context_row) + 2);
         lines.push(palette.composer_cap_top(focused, w));
+        lines.extend(thumb_lines);
         if has_context_row {
             let mut spans = vec![Span::raw("   ")];
             spans.extend(join_spans(context_tags, Span::raw(" ")).spans);
@@ -799,6 +950,151 @@ impl Composer {
         lines.push(palette.composer_cap_bottom(focused, w));
 
         (popup_lines, lines, rel_cursor)
+    }
+
+    fn active_image_chips(&self, folder: &Path) -> Vec<(String, ImageSource)> {
+        let raw = self.editor.text();
+        let bytes = raw.as_bytes();
+        let mut seen = std::collections::HashSet::new();
+        let mut chips = Vec::new();
+        let mut i = 0usize;
+
+        while i < bytes.len() {
+            if raw[i..].starts_with("[img #") {
+                if let Some(end_rel) = raw[i..].find(']') {
+                    let marker = &raw[i..=i + end_rel];
+                    if let Some(idx) = parse_img_index(marker) {
+                        if let Some((_name, bytes_b64)) =
+                            self.attachments.get(idx.saturating_sub(1))
+                        {
+                            let key = hash_key("composer", bytes_b64);
+                            if seen.insert(key.clone()) {
+                                chips.push((
+                                    format!("#{idx}"),
+                                    ImageSource::Base64 {
+                                        key,
+                                        data: bytes_b64.clone(),
+                                    },
+                                ));
+                            }
+                            i += end_rel + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            let prev_is_ws = i == 0
+                || raw[..i]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_whitespace);
+            if prev_is_ws && bytes[i] == b'@' {
+                let token_end = raw[i + 1..]
+                    .find(char::is_whitespace)
+                    .map(|rel| i + 1 + rel)
+                    .unwrap_or(raw.len());
+                let candidate = &raw[i + 1..token_end];
+                if !candidate.is_empty() && is_image_path(Path::new(candidate)) {
+                    let full = {
+                        let p = Path::new(candidate);
+                        if p.is_absolute() {
+                            p.to_path_buf()
+                        } else {
+                            folder.join(p)
+                        }
+                    };
+                    if full.is_file() {
+                        let key = format!("file:{}", full.display());
+                        if seen.insert(key.clone()) {
+                            let label = full
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or(candidate)
+                                .to_owned();
+                            chips.push((label, ImageSource::LocalPath { key, path: full }));
+                        }
+                    }
+                }
+                i = token_end;
+                continue;
+            }
+
+            let ch = raw[i..].chars().next().unwrap();
+            i += ch.len_utf8();
+        }
+
+        chips
+    }
+
+    fn render_image_thumbnails(
+        &self,
+        w: usize,
+        folder: &Path,
+        surface: Surface,
+        palette: &Palette,
+        images: &mut ImageStore,
+    ) -> Vec<Line<'static>> {
+        if !images.active() {
+            return Vec::new();
+        }
+        let chips = self.active_image_chips(folder);
+        if chips.is_empty() {
+            return Vec::new();
+        }
+
+        const TILE_COLS: usize = 14;
+        const THUMB_ROWS: usize = 3;
+        const TILE_GAP: usize = 3;
+        const TOTAL_ROWS: usize = THUMB_ROWS + 1;
+
+        let mut rows: Vec<Vec<Span<'static>>> = vec![vec![Span::raw("   ")]; TOTAL_ROWS];
+        let mut x = 3usize;
+        let mut drawn = 0usize;
+
+        for (label, source) in &chips {
+            let need = if drawn > 0 {
+                TILE_GAP + TILE_COLS
+            } else {
+                TILE_COLS
+            };
+            if x + need > w.saturating_sub(1) {
+                break;
+            }
+            if drawn > 0 {
+                for row in &mut rows {
+                    row.push(Span::raw(" ".repeat(TILE_GAP)));
+                }
+                x += TILE_GAP;
+            }
+
+            let tile_rows =
+                render_thumb_tile(label, source, TILE_COLS, THUMB_ROWS, palette, images);
+            for (r, tile_line) in tile_rows.into_iter().enumerate() {
+                rows[r].extend(tile_line.spans);
+            }
+            x += TILE_COLS;
+            drawn += 1;
+        }
+
+        if drawn == 0 {
+            return Vec::new();
+        }
+
+        let remaining = chips.len().saturating_sub(drawn);
+        if remaining > 0 {
+            let more = format!("  +{remaining}");
+            if x + visible_width(&more) <= w.saturating_sub(1) {
+                rows[THUMB_ROWS / 2].push(palette.dim(more));
+            }
+        }
+
+        let mut out: Vec<Line<'static>> = rows
+            .into_iter()
+            .map(|spans| palette.surface_line(Line::from(spans), surface, w))
+            .collect();
+        out.push(palette.surface_line(Line::default(), surface, w));
+        out
     }
 
     fn render_popup(&self, w: usize, palette: &Palette) -> Vec<Line<'static>> {
@@ -942,6 +1238,38 @@ impl Composer {
                     }
                 }
             }
+            ComposerPopup::NoteMention {
+                items, selected, ..
+            } => {
+                let hdr = Line::from(vec![
+                    Span::raw("  "),
+                    palette.accent_soft(format!("# Mention note ({})", items.len())),
+                ]);
+                out.push(palette.surface_line(hdr, Surface::Popup, w));
+                let start = selected.saturating_sub(7);
+                for (i, note) in items.iter().enumerate().skip(start).take(8) {
+                    let pin = if note.pinned { "★ " } else { "" };
+                    let mut spans = vec![
+                        Span::raw("  "),
+                        palette.muted("#"),
+                        Span::raw(" "),
+                        Span::raw(format!(
+                            "{pin}{}",
+                            truncate_str(&note.title, inner.saturating_sub(18), Some("…"))
+                        )),
+                    ];
+                    if !note.tags.is_empty() {
+                        spans.push(Span::raw("  "));
+                        spans.push(palette.dim(truncate_str(&note.tags, 16, Some("…"))));
+                    }
+                    let row = Line::from(spans);
+                    if i == *selected {
+                        out.push(palette.selected_line(row, w));
+                    } else {
+                        out.push(palette.surface_line(row, Surface::Popup, w));
+                    }
+                }
+            }
         }
         out
     }
@@ -1005,13 +1333,26 @@ fn style_composer_spans(line: &str, palette: &Palette) -> Vec<Span<'static>> {
     let mut plain = String::new();
     let mut i = 0;
     while i < line.len() {
-        if line[i..].starts_with("[paste #") {
+        if line[i..].starts_with("[paste #") || line[i..].starts_with("[img #") {
             if let Some(end) = line[i..].find(']') {
                 if !plain.is_empty() {
                     out.push(Span::raw(std::mem::take(&mut plain)));
                 }
                 out.push(palette.chip(&line[i..=i + end]));
                 i += end + 1;
+                continue;
+            }
+        }
+        if line[i..].starts_with("note://") {
+            let end = line[i..]
+                .find(char::is_whitespace)
+                .unwrap_or(line.len() - i);
+            if end > "note://".len() {
+                if !plain.is_empty() {
+                    out.push(Span::raw(std::mem::take(&mut plain)));
+                }
+                out.push(palette.chip(&line[i..i + end]));
+                i += end;
                 continue;
             }
         }
@@ -1023,6 +1364,100 @@ fn style_composer_spans(line: &str, palette: &Palette) -> Vec<Span<'static>> {
         out.push(Span::raw(plain));
     }
     out
+}
+
+fn render_thumb_tile(
+    label: &str,
+    source: &ImageSource,
+    tile_cols: usize,
+    thumb_rows: usize,
+    palette: &Palette,
+    images: &mut ImageStore,
+) -> Vec<Line<'static>> {
+    let rendered = images.render(source, tile_cols as u16, thumb_rows as u16);
+    let dims = match &rendered {
+        ImageRender::Ready(img) => Some((img.width_px, img.height_px)),
+        _ => images.dimensions(source.key()),
+    };
+
+    let mut out: Vec<Line<'static>> = match rendered {
+        ImageRender::Ready(img) => {
+            let img_rows = img.lines.len().min(thumb_rows);
+            let img_cols = usize::from(img.cols).min(tile_cols);
+            let top_pad = thumb_rows - img_rows;
+            let right_pad = tile_cols - img_cols;
+            (0..thumb_rows)
+                .map(|r| {
+                    if r >= top_pad {
+                        let mut spans = img.lines[r - top_pad].spans.clone();
+                        if right_pad > 0 {
+                            spans.push(Span::raw(" ".repeat(right_pad)));
+                        }
+                        Line::from(spans)
+                    } else {
+                        Line::from(Span::raw(" ".repeat(tile_cols)))
+                    }
+                })
+                .collect()
+        }
+        ImageRender::Pending => tile_placeholder_rows("loading…", tile_cols, thumb_rows, palette),
+        ImageRender::Unavailable => {
+            tile_placeholder_rows("▣ image", tile_cols, thumb_rows, palette)
+        }
+    };
+
+    let caption_spans = if let Some((w_px, h_px)) = dims {
+        let dim_str = format!(" · {w_px}×{h_px}");
+        let dim_w = visible_width(&dim_str);
+        if dim_w + 2 <= tile_cols {
+            let lbl = truncate_str(label, tile_cols - dim_w, Some("…"));
+            let used = visible_width(&lbl) + dim_w;
+            let mut spans = vec![palette.accent_soft(lbl), palette.dim(dim_str)];
+            if used < tile_cols {
+                spans.push(Span::raw(" ".repeat(tile_cols - used)));
+            }
+            spans
+        } else {
+            let cut = truncate_str(label, tile_cols, Some("…"));
+            let used = visible_width(&cut);
+            let mut spans = vec![palette.accent_soft(cut)];
+            if used < tile_cols {
+                spans.push(Span::raw(" ".repeat(tile_cols - used)));
+            }
+            spans
+        }
+    } else {
+        let cut = truncate_str(label, tile_cols, Some("…"));
+        let used = visible_width(&cut);
+        let mut spans = vec![palette.accent_soft(cut)];
+        if used < tile_cols {
+            spans.push(Span::raw(" ".repeat(tile_cols - used)));
+        }
+        spans
+    };
+    out.push(Line::from(caption_spans));
+    out
+}
+
+fn tile_placeholder_rows(
+    text: &str,
+    tile_cols: usize,
+    thumb_rows: usize,
+    palette: &Palette,
+) -> Vec<Line<'static>> {
+    let mid = thumb_rows / 2;
+    let cut = truncate_str(text, tile_cols, Some("…"));
+    let tw = visible_width(&cut);
+    let right = tile_cols.saturating_sub(tw);
+    (0..thumb_rows)
+        .map(|r| {
+            if r == mid {
+                Line::from(vec![palette.dim(cut.clone()), Span::raw(" ".repeat(right))])
+            } else {
+                Line::from(Span::raw(" ".repeat(tile_cols)))
+            }
+        })
+        .collect()
 }
 
 fn split_first_word(s: &str) -> (&str, &str) {
@@ -1038,11 +1473,18 @@ fn parse_paste_index(marker: &str) -> Option<usize> {
     num.trim().parse::<usize>().ok()
 }
 
+fn parse_img_index(marker: &str) -> Option<usize> {
+    let rest = marker.strip_prefix("[img #")?;
+    let num = rest.split(':').next()?;
+    num.trim().parse::<usize>().ok()
+}
+
 fn looks_like_file_mention(candidate: &str, folder: &Path) -> bool {
     if candidate.starts_with("local://")
         || candidate.starts_with("artifact://")
         || candidate.starts_with("skill://")
         || candidate.starts_with("memory://")
+        || candidate.starts_with("note://")
         || candidate.starts_with("~/")
         || candidate.starts_with("../")
         || candidate.starts_with('/')
@@ -1050,20 +1492,6 @@ fn looks_like_file_mention(candidate: &str, folder: &Path) -> bool {
         return true;
     }
     folder.join(candidate).exists()
-}
-
-fn build_builtin_args(name: &str, rest: &str) -> serde_json::Value {
-    if rest.is_empty() {
-        return serde_json::json!({});
-    }
-    match name {
-        "compact" => serde_json::json!({ "instructions": rest }),
-        "model" => serde_json::json!({ "model": rest }),
-        "thinking" => serde_json::json!({ "level": rest }),
-        "tier" => serde_json::json!({ "tier": rest }),
-        "persona" | "agent" => serde_json::json!({ "name": rest }),
-        _ => serde_json::json!({ "args": rest }),
-    }
 }
 
 #[cfg(test)]
@@ -1267,6 +1695,7 @@ mod tests {
             roles: &[],
             toolbox: None,
             sessions: &[],
+            notes: &[],
             current_model: None,
             running: false,
         };
@@ -1292,5 +1721,261 @@ mod tests {
         c.editor.move_to_end();
         c.refresh_popup(&ctx);
         assert_eq!(c.popup_enter_action(), PopupEnter::Submit);
+    }
+
+    #[test]
+    fn parses_shell_escapes_note_mentions_and_image_attachments() {
+        use axome_protocol::notes::Note;
+
+        let mut c = Composer::new();
+        c.editor.set_text("!git status -sb");
+        assert_eq!(
+            c.parse_submission(&[], Path::new("/tmp")),
+            Some(ParsedSubmission::Shell {
+                command: "git status -sb".into(),
+                attach: false,
+            })
+        );
+        c.editor.set_text("!!cargo check");
+        assert_eq!(
+            c.parse_submission(&[], Path::new("/tmp")),
+            Some(ParsedSubmission::Shell {
+                command: "cargo check".into(),
+                attach: true,
+            })
+        );
+
+        // `#` note popup selects note and emits `ChatPart::File { path: "note://<id>" }`.
+        let notes = vec![Note {
+            id: "n42".into(),
+            title: "Release checklist".into(),
+            parts: Vec::new(),
+            tags: vec!["release".into()],
+            color: None,
+            pinned: true,
+            archived: false,
+            closed_by_axo: false,
+            comments: Vec::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        }];
+        let ctx = CompletionContext {
+            commands: &[],
+            catalog: None,
+            roles: &[],
+            toolbox: None,
+            sessions: &[],
+            notes: &notes,
+            current_model: None,
+            running: false,
+        };
+        c.clear();
+        c.editor.set_text("check #rel");
+        c.editor.move_to_end();
+        c.refresh_popup(&ctx);
+        assert!(matches!(c.popup, Some(ComposerPopup::NoteMention { .. })));
+        assert!(c.accept_popup());
+        assert_eq!(c.text(), "check note://n42 ");
+
+        // Inline image attachment expands to `ChatPart::Content`.
+        c.insert_image_attachment("clipboard.png".into(), "iVBORw==".into(), 80);
+        let parts = c.build_parts(c.text(), Path::new("/tmp"));
+        assert!(parts
+            .iter()
+            .any(|p| matches!(p, ChatPart::File { path } if path == "note://n42")));
+        assert!(parts.iter().any(
+            |p| matches!(p, ChatPart::Content { name, bytes } if name == "clipboard.png" && bytes == "iVBORw==")
+        ));
+    }
+
+    #[test]
+    fn composer_renders_thumbnail_strip_and_adjusts_cursor_when_images_active() {
+        use crate::images::{prepare_image_base64, ImageStore};
+        use crate::theme::{Palette, ThemeMode};
+        use base64::Engine as _;
+
+        let img = image::RgbaImage::from_pixel(108, 72, image::Rgba([242, 108, 79, 255]));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+
+        let mut c = Composer::new();
+        c.insert_image_attachment("shot.png".into(), b64.clone(), 80);
+        let key = hash_key("composer", &b64);
+
+        let palette = Palette::with_mode(ThemeMode::Axome);
+        let mut store = ImageStore::for_tests(true, true);
+        store.install_prepared(key, prepare_image_base64(&b64));
+        store.begin_frame();
+
+        let (_popup, lines, cursor) = c.render(
+            80,
+            true,
+            false,
+            None,
+            "placeholder",
+            Path::new("/tmp"),
+            &palette,
+            &mut store,
+        );
+        // Top cap + 3 thumb rows + 1 caption row + 1 spacer row + 1 text row + bottom cap = 8 lines;
+        // cursor lands on row 6, with no omp-style box borders.
+        assert_eq!(lines.len(), 8);
+        assert_eq!(cursor.map(|(r, _)| r), Some(6));
+        let joined: String = lines
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("#1"));
+        assert!(joined.contains("108×72"));
+        assert!(joined.contains('\u{10EEEE}'));
+        assert!(!joined.contains('╭'));
+
+        // Disabling inline images removes the thumbnail strip cleanly.
+        store.set_enabled(false);
+        let (_popup, lines_off, cursor_off) = c.render(
+            80,
+            true,
+            false,
+            None,
+            "placeholder",
+            Path::new("/tmp"),
+            &palette,
+            &mut store,
+        );
+        assert_eq!(lines_off.len(), 3);
+        assert_eq!(cursor_off.map(|(r, _)| r), Some(1));
+    }
+
+    #[test]
+    fn builtin_commands_parse_args_from_json_schema_and_hide_entry_commands() {
+        let commands = vec![
+            ChatCommand {
+                name: "shake".into(),
+                description: "Trim older context".into(),
+                policy: ChatCommandPolicy::WhenIdle,
+                origin: None,
+                kind: ChatCommandKind::Builtin {
+                    parameters: serde_json::json!({
+                        "type": "object",
+                        "properties": {
+                            "mode": { "type": "string", "enum": ["elide", "images"] }
+                        },
+                        "required": ["mode"]
+                    }),
+                },
+            },
+            ChatCommand {
+                name: "compact".into(),
+                description: "Summarize earlier turns".into(),
+                policy: ChatCommandPolicy::WhenIdle,
+                origin: None,
+                kind: ChatCommandKind::Builtin {
+                    parameters: serde_json::json!({
+                        "type": "object",
+                        "properties": {
+                            "instructions": { "type": "string" }
+                        }
+                    }),
+                },
+            },
+            ChatCommand {
+                name: "note".into(),
+                description: "Typed multi-arg builtin".into(),
+                policy: ChatCommandPolicy::Alongside,
+                origin: None,
+                kind: ChatCommandKind::Builtin {
+                    parameters: serde_json::json!({
+                        "type": "object",
+                        "properties": {
+                            "level": { "type": "integer" },
+                            "pinned": { "type": "boolean" },
+                            "text": { "type": "string" }
+                        }
+                    }),
+                },
+            },
+            ChatCommand {
+                name: "navigate".into(),
+                description: "Internal entry jump".into(),
+                policy: ChatCommandPolicy::WhenIdle,
+                origin: None,
+                kind: ChatCommandKind::Builtin {
+                    parameters: serde_json::json!({
+                        "type": "object",
+                        "properties": {
+                            "entry": { "type": "string", "format": "entry" }
+                        }
+                    }),
+                },
+            },
+        ];
+
+        let mut c = Composer::new();
+        let folder = Path::new(".");
+
+        c.editor.set_text("/shake elide");
+        assert_eq!(
+            c.parse_submission(&commands, folder),
+            Some(ParsedSubmission::SessionCommand {
+                name: "shake".into(),
+                args: serde_json::json!({ "mode": "elide" }),
+            })
+        );
+
+        // Trailing free-text string consumes the rest of the line.
+        c.editor.set_text("/compact keep the API notes and diffs");
+        assert_eq!(
+            c.parse_submission(&commands, folder),
+            Some(ParsedSubmission::SessionCommand {
+                name: "compact".into(),
+                args: serde_json::json!({ "instructions": "keep the API notes and diffs" }),
+            })
+        );
+
+        // Multi-argument typed coercion (integer + boolean + trailing free-text).
+        c.editor.set_text("/note 2 true remember to check ghostty");
+        assert_eq!(
+            c.parse_submission(&commands, folder),
+            Some(ParsedSubmission::SessionCommand {
+                name: "note".into(),
+                args: serde_json::json!({
+                    "level": 2,
+                    "pinned": true,
+                    "text": "remember to check ghostty"
+                }),
+            })
+        );
+
+        // Slash popup hides `format: "entry"` commands and completes the active
+        // positional slot on multi-arg built-ins without clobbering earlier args.
+        let ctx = CompletionContext {
+            commands: &commands,
+            catalog: None,
+            roles: &[],
+            toolbox: None,
+            sessions: &[],
+            notes: &[],
+            current_model: None,
+            running: false,
+        };
+        c.editor.set_text("/nav");
+        c.editor.move_to_end();
+        c.refresh_popup(&ctx);
+        assert!(c.popup.is_none());
+
+        c.editor.set_text("/note 2 tr");
+        c.editor.move_to_end();
+        c.refresh_popup(&ctx);
+        assert!(c.accept_popup());
+        assert_eq!(c.text(), "/note 2 true");
     }
 }

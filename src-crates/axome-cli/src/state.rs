@@ -15,9 +15,10 @@ use axome_protocol::{
         ChatState, ChatThinking,
     },
     folder::SavedProject,
-    git::GitWorktreeList,
+    git::{GitBrief, GitWorktreeList},
     memory::{MemoryCaptureRun, MemoryStatus},
     nix_env::NixDetection,
+    notes::Note,
     session::SessionIndexSnapshot,
     settings::{EffectiveSettings, EffectiveSettingsPayload},
 };
@@ -69,18 +70,20 @@ pub enum DrawerKind {
     Jobs,
     Session,
     Toolbox,
+    Notes,
     Memory,
     Extensions,
 }
 
 impl DrawerKind {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Plan,
         Self::Changes,
         Self::Subagents,
         Self::Jobs,
         Self::Session,
         Self::Toolbox,
+        Self::Notes,
         Self::Memory,
         Self::Extensions,
     ];
@@ -93,6 +96,7 @@ impl DrawerKind {
             Self::Jobs => "Jobs",
             Self::Session => "Session",
             Self::Toolbox => "Toolbox",
+            Self::Notes => "Notes",
             Self::Memory => "Memory",
             Self::Extensions => "Exts",
         }
@@ -165,17 +169,36 @@ impl ScrollState {
         self.offset = self.max_offset();
     }
 
-    pub fn ensure_line_visible(&mut self, line: usize) {
+    /// Scrolls the viewport to a turn matching desktop Axome's navigation dots
+    /// (`scrollToTurn`): aligns the turn's bottom to the bottom of the viewport
+    /// so the whole turn (user message + reply) lands cleanly in view whether
+    /// stepping up or down. If the turn is taller than the viewport, clamps so
+    /// the turn's top (`line_start`, with the user message and action bar) stays
+    /// visible at the top of the viewport.
+    pub fn scroll_to_turn(&mut self, line_start: usize, line_end: usize) {
         let max = self.max_offset();
-        if line < self.offset {
-            self.follow_bottom = false;
-            self.offset = line.min(max);
-        } else if self.viewport_height > 0 && line >= self.offset + self.viewport_height {
-            let target = line + 1 - self.viewport_height;
-            self.offset = target.min(max);
-            self.follow_bottom = self.offset >= max;
-        }
+        let target = if self.viewport_height > 0 {
+            line_end
+                .saturating_sub(self.viewport_height)
+                .min(line_start)
+        } else {
+            line_start
+        };
+        self.offset = target.min(max);
+        self.follow_bottom = self.offset >= max;
     }
+}
+
+/// One inline `!cmd` / `!!cmd` local shell run displayed in the transcript.
+#[derive(Debug, Clone)]
+pub struct LocalShellRun {
+    pub command: String,
+    pub attach: bool,
+    pub output: String,
+    pub exit_code: Option<i32>,
+    pub running: bool,
+    pub collapsed: bool,
+    pub duration_ms: u64,
 }
 
 /// Interactive region registered during transcript layout so mouse clicks work.
@@ -189,11 +212,18 @@ pub struct ClickTarget {
 #[derive(Debug, Clone)]
 pub enum TranscriptAction {
     ToggleTurn(usize),
+    ToggleStep(usize, usize),
     ToggleCall(String),
     ToggleChanges(String),
+    ToggleShell(usize),
+    CopyText { label: String, text: String },
     OpenChangeDiff { group_id: String, key: String },
     OpenChangesDrawer,
     OpenPlanDrawer,
+    OpenToolboxDrawer,
+    OpenSessions,
+    OpenModels,
+    ResumeSession(String),
     FocusAsk,
     FocusReview,
 }
@@ -472,6 +502,7 @@ pub enum DrawerTarget {
     Read(String),
     Child(String),
     Job(String),
+    Note(String),
     Extension { folder: Option<String>, id: String },
 }
 
@@ -606,15 +637,25 @@ impl Default for DrawerState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnAnchor {
     pub turn_idx: usize,
-    pub line: usize,
+    pub line_start: usize,
+    pub line_end: usize,
     pub user_entry_id: String,
 }
 
 /// Clickable pill in the top header or bottom status footer.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeaderAction {
     Sessions,
     Models,
+    Personas,
+    Tiers,
+    CycleEffort,
+    ActiveMode,
+    SessionDrawer,
+    Providers,
+    Nix,
+    ScrollBottom,
+    FocusComposer,
     Palette,
     ToggleDrawer,
 }
@@ -641,7 +682,10 @@ pub struct AppState {
     pub memory_status: Option<MemoryStatus>,
     pub memory_bank: Option<String>,
     pub memory_captures: Vec<MemoryCaptureRun>,
+    pub notes: Vec<Note>,
+    pub shell_runs: Vec<LocalShellRun>,
     pub nix: Option<NixDetection>,
+    pub git_brief: Option<GitBrief>,
     pub worktrees: Option<GitWorktreeList>,
     pub context_details: Option<ChatContextDetails>,
     pub local_files: Option<ChatLocalFiles>,
@@ -652,9 +696,11 @@ pub struct AppState {
     pub focus: Focus,
     pub fold_level: FoldLevel,
     pub toggled_turns: HashSet<usize>,
+    pub toggled_steps: HashSet<(usize, usize)>,
     pub toggled_calls: HashSet<String>,
     pub toggled_changes: HashSet<String>,
     pub selected_turn: Option<String>,
+    pub pending_scroll_to_selected: bool,
     pub turn_anchors: Vec<TurnAnchor>,
     pub click_targets: Vec<ClickTarget>,
     pub header_hitboxes: Vec<(usize, usize, HeaderAction)>,
@@ -670,6 +716,9 @@ pub struct AppState {
     pub tick: u64,
     pub toast: Option<Toast>,
     pub confirm_close_active: bool,
+    pub show_images: bool,
+    pub images_supported: bool,
+    pub project_colors: bool,
 }
 
 impl AppState {
@@ -687,7 +736,10 @@ impl AppState {
             memory_status: None,
             memory_bank: None,
             memory_captures: Vec::new(),
+            notes: Vec::new(),
+            shell_runs: Vec::new(),
             nix: None,
+            git_brief: None,
             worktrees: None,
             context_details: None,
             local_files: None,
@@ -697,9 +749,11 @@ impl AppState {
             focus: Focus::Composer,
             fold_level: FoldLevel::Folded,
             toggled_turns: HashSet::new(),
+            toggled_steps: HashSet::new(),
             toggled_calls: HashSet::new(),
             toggled_changes: HashSet::new(),
             selected_turn: None,
+            pending_scroll_to_selected: false,
             turn_anchors: Vec::new(),
             click_targets: Vec::new(),
             header_hitboxes: Vec::new(),
@@ -713,6 +767,9 @@ impl AppState {
             tick: 0,
             toast: None,
             confirm_close_active: false,
+            show_images: true,
+            images_supported: false,
+            project_colors: true,
         }
     }
 
@@ -737,6 +794,24 @@ impl AppState {
 
     pub fn is_running(&self) -> bool {
         self.chat.as_ref().is_some_and(|c| c.live.running)
+    }
+
+    /// True when the active session is empty and showing the new-session welcome screen.
+    pub fn is_new_session(&self) -> bool {
+        self.chat.as_ref().is_some_and(|chat| {
+            chat.streaming.is_none()
+                && chat.live.tools.is_empty()
+                && !chat.entries.iter().any(|e| {
+                    matches!(
+                        e.body,
+                        axome_protocol::chat::ChatEntryBody::User { .. }
+                            | axome_protocol::chat::ChatEntryBody::Assistant { .. }
+                            | axome_protocol::chat::ChatEntryBody::Notice { .. }
+                            | axome_protocol::chat::ChatEntryBody::Compaction { .. }
+                            | axome_protocol::chat::ChatEntryBody::BranchSummary { .. }
+                    )
+                })
+        })
     }
 
     pub fn has_active_background_work(&self) -> bool {
@@ -801,11 +876,13 @@ impl AppState {
         self.turn_anchors.clear();
         self.click_targets.clear();
         self.toggled_turns.clear();
+        self.toggled_steps.clear();
         self.toggled_calls.clear();
         self.toggled_changes.clear();
         self.nested_calls.clear();
         self.context_details = None;
         self.changes = None;
+        self.shell_runs.clear();
         self.drawer.active_diff = None;
         self.drawer.diff_scroll = 0;
     }
@@ -1530,5 +1607,37 @@ mod tests {
             change_display_path(&local_own, "/repo/Nix/dot.nix", Some("other")),
             "/home/toph/.local/share/axome/local/plan.md"
         );
+    }
+
+    #[test]
+    fn scroll_to_turn_aligns_turn_bottom_like_desktop_nav_dots_and_clamps_tall_turns() {
+        let mut s = ScrollState::new_sticky();
+        s.sync_bounds(120, 30);
+
+        // Normal turn (lines 40..54, 14 lines tall) aligns its bottom (54) to viewport bottom (24..54),
+        // keeping the entire user message + reply in view whether stepping up or down.
+        s.scroll_to_turn(40, 54);
+        assert_eq!(s.offset, 24);
+        assert!(!s.follow_bottom);
+
+        // Stepping down to a later turn (lines 60..78) aligns its bottom (78) to viewport bottom (48..78),
+        // rather than stopping at line 60 and hiding the message below the viewport.
+        s.scroll_to_turn(60, 78);
+        assert_eq!(s.offset, 48);
+        assert!(!s.follow_bottom);
+
+        // A turn taller than the viewport (lines 70..115, 45 lines > 30) clamps to its top (70)
+        // so the selected user message and action bar stay visible.
+        s.scroll_to_turn(70, 115);
+        assert_eq!(s.offset, 70);
+
+        // First turn near top (lines 0..10) clamps cleanly to 0.
+        s.scroll_to_turn(0, 10);
+        assert_eq!(s.offset, 0);
+
+        // Last turn at the end (lines 105..120) reaches max_offset and re-engages follow_bottom.
+        s.scroll_to_turn(105, 120);
+        assert_eq!(s.offset, 90);
+        assert!(s.follow_bottom);
     }
 }

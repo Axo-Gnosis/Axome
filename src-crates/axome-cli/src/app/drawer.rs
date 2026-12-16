@@ -122,6 +122,66 @@ impl App<'_> {
             KeyCode::Char('u') if self.state.drawer.active == DrawerKind::Memory => {
                 self.revert_latest_memory_fact().await;
             }
+            KeyCode::Char('n') if self.state.drawer.active == DrawerKind::Notes => {
+                self.overlay = Some(crate::overlays::Overlay::JotNote {
+                    input: String::new(),
+                });
+            }
+            KeyCode::Char('a') if self.state.drawer.active == DrawerKind::Notes => {
+                if let Some(DrawerTarget::Note(id)) = self.state.drawer.selected().cloned() {
+                    let archived = self
+                        .state
+                        .notes
+                        .iter()
+                        .find(|n| n.id == id)
+                        .map(|n| !n.archived)
+                        .unwrap_or(true);
+                    match self
+                        .backend
+                        .notes_archive(self.state.folder.clone(), id, archived)
+                        .await
+                    {
+                        Ok(_) => {
+                            if let Ok(notes) =
+                                self.backend.notes_list(self.state.folder.clone()).await
+                            {
+                                self.state.notes = notes;
+                            }
+                            self.state.set_toast(
+                                if archived {
+                                    "Archived note."
+                                } else {
+                                    "Restored note."
+                                },
+                                false,
+                            );
+                        }
+                        Err(err) => {
+                            self.state
+                                .set_toast(format!("Note update failed: {err}"), true);
+                        }
+                    }
+                }
+            }
+            KeyCode::Char('d') if self.state.drawer.active == DrawerKind::Notes => {
+                if let Some(DrawerTarget::Note(id)) = self.state.drawer.selected().cloned() {
+                    match self
+                        .backend
+                        .notes_delete(self.state.folder.clone(), id)
+                        .await
+                    {
+                        Ok(_) => {
+                            if let Ok(notes) =
+                                self.backend.notes_list(self.state.folder.clone()).await
+                            {
+                                self.state.notes = notes;
+                            }
+                            self.state.set_toast("Deleted note.", false);
+                        }
+                        Err(err) => self.state.set_toast(format!("Delete failed: {err}"), true),
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -186,6 +246,15 @@ impl App<'_> {
                     Err(err) => self
                         .state
                         .set_toast(format!("Watch job failed: {err}"), true),
+                }
+            }
+            DrawerKind::Notes => {
+                if let Some(DrawerTarget::Note(id)) = self.state.drawer.selected().cloned() {
+                    let wrap = self.composer_wrap_width();
+                    self.composer.insert_note_ref(&id, wrap);
+                    self.state.focus = Focus::Composer;
+                    self.state
+                        .set_toast(format!("Added note://{id} to prompt."), false);
                 }
             }
             _ => {}

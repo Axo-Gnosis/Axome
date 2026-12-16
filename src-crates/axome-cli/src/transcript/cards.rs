@@ -439,24 +439,68 @@ pub fn render_markdown_indented(
     indent: usize,
     out: &mut Vec<Line<'static>>,
 ) {
+    render_markdown_indented_inner(markdown, rich, width, indent, out, None);
+}
+
+pub(super) fn render_markdown_clickable(
+    markdown: &str,
+    rich: &MarkdownRenderer,
+    width: u16,
+    indent: usize,
+    out: &mut Vec<Line<'static>>,
+    click_targets: &mut Vec<ClickTarget>,
+) {
+    render_markdown_indented_inner(markdown, rich, width, indent, out, Some(click_targets));
+}
+
+fn render_markdown_indented_inner(
+    markdown: &str,
+    rich: &MarkdownRenderer,
+    width: u16,
+    indent: usize,
+    out: &mut Vec<Line<'static>>,
+    click_targets: Option<&mut Vec<ClickTarget>>,
+) {
     let inner_w = usize::from(width).saturating_sub(indent).max(16);
-    let rendered = rich.render(markdown, inner_w);
-    let first = rendered.iter().position(|l| !l.spans.is_empty());
-    let last = rendered.iter().rposition(|l| !l.spans.is_empty());
+    let rendered = rich.render_with_blocks(markdown, inner_w);
+    let first = rendered.lines.iter().position(|l| !l.spans.is_empty());
+    let last = rendered.lines.iter().rposition(|l| !l.spans.is_empty());
     let (Some(start), Some(end)) = (first, last) else {
         return;
     };
     let pad = " ".repeat(indent);
-    for line in &rendered[start..=end] {
+    let mut line_map: Vec<Option<usize>> = vec![None; rendered.lines.len()];
+    for (rel_idx, line) in rendered.lines[start..=end].iter().enumerate() {
+        let orig_idx = start + rel_idx;
         if line.spans.is_empty() {
             if out.last().is_some_and(|l| !l.spans.is_empty()) {
                 out.push(Line::default());
             }
         } else {
+            line_map[orig_idx] = Some(out.len());
             let mut spans = Vec::with_capacity(line.spans.len() + 1);
             spans.push(Span::raw(pad.clone()));
             spans.extend(line.spans.iter().cloned());
             out.push(Line::from(spans));
+        }
+    }
+    if let Some(targets) = click_targets {
+        for block in rendered.code_blocks {
+            if let Some(&Some(abs_line)) = line_map.get(block.header_line) {
+                let label = if block.lang.is_empty() {
+                    "code block".to_owned()
+                } else {
+                    format!("{} code", block.lang)
+                };
+                targets.push(ClickTarget {
+                    line_start: abs_line,
+                    line_end: abs_line + 1,
+                    action: TranscriptAction::CopyText {
+                        label,
+                        text: block.code,
+                    },
+                });
+            }
         }
     }
 }

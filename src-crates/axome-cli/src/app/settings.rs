@@ -245,6 +245,12 @@ impl App<'_> {
                 let next = self.palette.mode.toggle();
                 self.set_theme_mode(next);
             }
+            SettingAction::ToggleProjectColors => {
+                self.set_project_colors(!self.state.project_colors);
+            }
+            SettingAction::ToggleShowImages => {
+                self.set_show_images(!self.state.show_images);
+            }
             SettingAction::ToggleGenerateTitles => {
                 self.patch_axo_setting(
                     json!({ "generateTitles": !eff.axo.generate_titles }),
@@ -400,7 +406,7 @@ impl App<'_> {
             }
             SettingAction::OpenGlobalSettingsFile => {
                 if let Ok(res) = self.backend.settings_create_global_file().await {
-                    let _ = self.term.run_external_editor(Path::new(&res.path));
+                    let _ = self.open_in_external_editor(Path::new(&res.path));
                     self.reload_settings().await;
                 }
             }
@@ -410,13 +416,13 @@ impl App<'_> {
                     .settings_open_folder_file(self.state.folder.clone())
                     .await
                 {
-                    let _ = self.term.run_external_editor(Path::new(&res.path));
+                    let _ = self.open_in_external_editor(Path::new(&res.path));
                     self.reload_settings().await;
                 }
             }
             SettingAction::OpenModelsFile => {
                 if let Ok(res) = self.backend.axo_create_models_file().await {
-                    let _ = self.term.run_external_editor(Path::new(&res.path));
+                    let _ = self.open_in_external_editor(Path::new(&res.path));
                     self.reload_settings().await;
                 }
             }

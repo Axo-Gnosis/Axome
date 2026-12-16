@@ -11,6 +11,7 @@ use ratatui::Frame;
 use crate::overlays::render_overlay;
 use crate::panels::render_drawer;
 use crate::state::{thinking_label, tier_label, Focus, HeaderAction};
+use crate::stipple::render_stipple;
 use crate::theme::{join_spans, pad_line, scrollbar_thumb};
 use crate::transcript::{format_tokens, render_transcript};
 
@@ -24,11 +25,19 @@ fn draw_lines(frame: &mut Frame<'_>, area: Rect, lines: &[Line<'static>]) {
 }
 
 impl App<'_> {
+    pub(super) fn stipple_animating(&self) -> bool {
+        self.stipple_rows > 0
+            && self.overlay.is_none()
+            && !self.palette.plain()
+            && self.state.is_new_session()
+    }
+
     /// Composes the full fixed-size viewport and differential-paints via Ratatui.
     pub(super) fn paint(&mut self) {
         let (width, height) = self.term.size();
         let w = usize::from(width.max(30));
         let h = usize::from(height.max(10));
+        self.images.begin_frame();
 
         // 1. Sleek top status bar with clickable pill hitboxes.
         let header = self.render_header(w);
@@ -106,7 +115,9 @@ impl App<'_> {
             self.state.is_running(),
             active_mode,
             "Message Axo…  (/ commands, @ files, Esc Esc tree)",
+            Path::new(&self.state.folder),
             &self.palette,
+            &mut self.images,
         );
 
         let status = self.render_status(w);
@@ -160,14 +171,27 @@ impl App<'_> {
         let mut tx_visible_lines: Vec<Line<'static>> = Vec::with_capacity(middle_height);
         let mut tx_scrollbar: Option<(usize, usize)> = None;
         let mut tx_content_w = tx_w;
+        self.stipple_rows = 0;
         if tx_w > 0 {
             let mut content_w = tx_w.max(16);
-            let mut rendered =
-                render_transcript(&self.state, &self.palette, &self.rich, content_w as u16);
+            let mut rendered = render_transcript(
+                &self.state,
+                &self.palette,
+                &self.rich,
+                content_w as u16,
+                middle_height,
+                &mut self.images,
+            );
             if rendered.lines.len() > middle_height && tx_w > 16 {
                 content_w = tx_w.saturating_sub(1);
-                rendered =
-                    render_transcript(&self.state, &self.palette, &self.rich, content_w as u16);
+                rendered = render_transcript(
+                    &self.state,
+                    &self.palette,
+                    &self.rich,
+                    content_w as u16,
+                    middle_height,
+                    &mut self.images,
+                );
             }
             tx_content_w = content_w;
             self.state.turn_anchors = rendered.turn_anchors;
@@ -175,19 +199,53 @@ impl App<'_> {
             self.state
                 .scroll
                 .sync_bounds(rendered.lines.len(), middle_height);
+            if self.state.pending_scroll_to_selected {
+                self.state.pending_scroll_to_selected = false;
+                if let Some(sel_id) = self.state.selected_turn.as_deref() {
+                    if let Some(anchor) = self
+                        .state
+                        .turn_anchors
+                        .iter()
+                        .find(|a| a.user_entry_id == sel_id)
+                    {
+                        self.state
+                            .scroll
+                            .scroll_to_turn(anchor.line_start, anchor.line_end);
+                    }
+                }
+            }
 
             tx_scrollbar = scrollbar_thumb(
                 self.state.scroll.offset,
                 rendered.lines.len(),
                 middle_height,
             );
-            for row_i in 0..middle_height {
+            let show_stipple = self.state.is_new_session()
+                && self.state.scroll.offset == 0
+                && rendered.lines.len() < middle_height;
+            let content_rows = if show_stipple {
+                rendered.lines.len()
+            } else {
+                middle_height
+            };
+            for row_i in 0..content_rows {
                 let line = rendered
                     .lines
                     .get(self.state.scroll.offset + row_i)
                     .cloned()
                     .unwrap_or_default();
                 tx_visible_lines.push(pad_line(line, content_w));
+            }
+            if show_stipple {
+                let stipple_h = middle_height - content_rows;
+                self.stipple_rows = stipple_h;
+                let elapsed = self.stipple_epoch.elapsed().as_secs_f32();
+                tx_visible_lines.extend(render_stipple(
+                    content_w,
+                    stipple_h,
+                    elapsed,
+                    &self.palette,
+                ));
             }
         }
 
@@ -200,11 +258,15 @@ impl App<'_> {
             None
         };
 
+        self.images.finish_frame();
+        self.spawn_pending_image_loads();
+        let pre_draw = self.images.take_sequences();
+
         let overlay_ref = self.overlay.as_ref();
         let state_ref = &self.state;
         let palette = self.palette;
 
-        self.term.draw(|frame| {
+        self.term.draw(&pre_draw, |frame| {
             let area = frame.area();
             let [header_area, middle_area, banners_area, popup_area, composer_area, status_area] =
                 Layout::vertical([
@@ -265,176 +327,242 @@ impl App<'_> {
     }
 
     fn render_header(&mut self, width: usize) -> Line<'static> {
-        self.state.header_hitboxes.clear();
-
-        let folder_name = Path::new(&self.state.folder)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(&self.state.folder);
-        let title = self
-            .state
-            .chat
-            .as_ref()
-            .and_then(|c| c.live.title.as_deref())
-            .unwrap_or("New Chat");
-
-        let left = Line::from(vec![
-            Span::raw(" "),
-            self.palette.accent("◆"),
-            Span::raw(" "),
-            self.palette.bright(folder_name),
-            Span::raw(" "),
-            self.palette.muted("·"),
-            Span::raw(" "),
-            self.palette.dim(title),
-        ]);
-        let left_w = left.width();
-        self.state
-            .header_hitboxes
-            .push((0, left_w.min(width), HeaderAction::Sessions));
-
-        // Top bar stays clean: only active non-default mode/persona + panel toggle.
-        let mut right_pills: Vec<(Span<'static>, HeaderAction)> = Vec::new();
-        if let Some(chat) = self.state.chat.as_ref() {
-            let sel = &chat.live.selected;
-            if let Some(mode) = sel.mode.as_deref() {
-                right_pills.push((
-                    self.palette.mode_badge(format!(" ◆ /{mode} ")),
-                    HeaderAction::Models,
-                ));
-            }
-            if let Some(agent) = sel.agent.as_deref() {
-                right_pills.push((
-                    self.palette.persona_badge(format!(" {agent} ")),
-                    HeaderAction::Models,
-                ));
-            }
-        }
-        let panel_pill = if self.state.drawer.open {
-            self.palette.user_badge(" ◧ ")
-        } else {
-            self.palette.muted(" ◧ ")
-        };
-        right_pills.push((panel_pill, HeaderAction::ToggleDrawer));
-
-        let mut right_spans = join_spans(
-            right_pills.iter().map(|(s, _)| s.clone()).collect(),
-            Span::raw(" "),
-        )
-        .spans;
-        right_spans.push(Span::raw(" "));
-        let right = Line::from(right_spans);
-        let right_w = right.width();
-        let mut cursor_col = width.saturating_sub(right_w);
-        for (pill, action) in &right_pills {
-            let pw = pill.width();
-            self.state
-                .header_hitboxes
-                .push((cursor_col, cursor_col + pw, *action));
-            cursor_col += pw + 1;
-        }
-
-        self.palette.header_bar(left, right, width)
+        build_header_bar(&mut self.state, &self.palette, width)
     }
 
     fn render_status(&mut self, width: usize) -> Line<'static> {
-        self.state.footer_hitboxes.clear();
-
-        if let Some(toast) = self.state.active_toast() {
-            let msg = if toast.is_error {
-                Line::from(self.palette.err(format!(" ! {}", toast.message)))
-            } else {
-                Line::from(self.palette.ok(format!(" • {}", toast.message)))
-            };
-            return self.palette.status_bar(msg, Line::from(" "), width);
-        }
-
-        // Quiet Pi-style footer: telemetry on left, active model/effort on right.
-        let mut left_parts: Vec<Span<'static>> = Vec::new();
-        if self.state.focus != Focus::Composer {
-            let focus_name = match self.state.focus {
-                Focus::Composer => "Composer",
-                Focus::Transcript => "Transcript",
-                Focus::Drawer => "Panel",
-                Focus::AskCard => "Question",
-                Focus::ReviewCard => "Review",
-            };
-            left_parts.push(self.palette.focus_pill(format!(" {focus_name} ")));
-        }
-        if let Some(chat) = self.state.chat.as_ref() {
-            let stats = &chat.live.stats;
-            if stats.context_window > 0 {
-                let pct = (stats.context_tokens as f64 / stats.context_window as f64) * 100.0;
-                left_parts.push(
-                    self.palette
-                        .dim(format!("{pct:.0}%/{}", format_tokens(stats.context_window))),
-                );
-            }
-            if let Some(cost) = stats
-                .tree
-                .as_ref()
-                .and_then(|t| t.cost)
-                .or(stats.usage.cost)
-            {
-                if cost > 0.0 {
-                    left_parts.push(self.palette.muted(format!("${cost:.3}")));
-                }
-            }
-        }
-        if let Some((label, pct)) = self.state.tightest_subscription_usage() {
-            let s = format!("sub {label} {pct}%");
-            left_parts.push(if pct >= 85 {
-                self.palette.err(s)
-            } else {
-                self.palette.muted(s)
-            });
-        }
-        if let Some(nix) = self.state.nix.as_ref().and_then(|n| n.selected.as_ref()) {
-            left_parts.push(self.palette.muted(format!("nix:{}", nix.status.as_str())));
-        }
-        if !self.state.scroll.follow_bottom && self.state.scroll.max_offset() > 0 {
-            let pct = (self.state.scroll.offset * 100) / self.state.scroll.max_offset();
-            left_parts.push(self.palette.accent_soft(format!("↑{pct}%")));
-        }
-
-        let mut left_spans = vec![Span::raw(" ")];
-        left_spans.extend(join_spans(left_parts, self.palette.muted(" · ")).spans);
-        let left = Line::from(left_spans);
-
-        let mut right_pills: Vec<(Span<'static>, HeaderAction)> = Vec::new();
-        if let Some(chat) = self.state.chat.as_ref() {
-            let sel = &chat.live.selected;
-            let model_str = sel.model.as_deref().unwrap_or("select model");
-            let mut label = model_str.to_owned();
-            if sel.thinking != ChatThinking::Off {
-                label.push_str(&format!(" · {}", thinking_label(sel.thinking)));
-            }
-            if sel.applied_service_tier != ChatServiceTier::Standard {
-                label.push_str(&format!(" · {}", tier_label(sel.applied_service_tier)));
-            }
-            right_pills.push((self.palette.dim(label), HeaderAction::Models));
-        }
-        right_pills.push((self.palette.muted("Ctrl+P"), HeaderAction::Palette));
-
-        let mut right_spans = join_spans(
-            right_pills.iter().map(|(s, _)| s.clone()).collect(),
-            self.palette.muted("  "),
-        )
-        .spans;
-        right_spans.push(Span::raw(" "));
-        let right = Line::from(right_spans);
-        let right_w = right.width();
-        let mut cursor_col = width.saturating_sub(right_w);
-        for (pill, action) in &right_pills {
-            let pw = pill.width();
-            self.state
-                .footer_hitboxes
-                .push((cursor_col, cursor_col + pw, *action));
-            cursor_col += pw + 2;
-        }
-
-        self.palette.status_bar(left, right, width)
+        build_status_bar(&mut self.state, &self.palette, width)
     }
+}
+
+fn build_header_bar(
+    state: &mut crate::state::AppState,
+    palette: &crate::theme::Palette,
+    width: usize,
+) -> Line<'static> {
+    state.header_hitboxes.clear();
+
+    let folder_name = Path::new(&state.folder)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(&state.folder);
+    let title = state
+        .chat
+        .as_ref()
+        .and_then(|c| c.live.title.as_deref())
+        .unwrap_or("New Chat");
+
+    let left = Line::from(vec![
+        Span::raw(" "),
+        palette.accent("◆"),
+        Span::raw(" "),
+        palette.bright(folder_name),
+        Span::raw(" "),
+        palette.muted("·"),
+        Span::raw(" "),
+        palette.dim(title),
+    ]);
+    let left_w = left.width();
+    state
+        .header_hitboxes
+        .push((0, left_w.min(width), HeaderAction::Sessions));
+
+    // Top bar stays clean: only active non-default mode/persona + panel toggle.
+    let mut right_pills: Vec<(Span<'static>, HeaderAction)> = Vec::new();
+    if let Some(chat) = state.chat.as_ref() {
+        let sel = &chat.live.selected;
+        if let Some(mode) = sel.mode.as_deref() {
+            right_pills.push((
+                palette.mode_badge(format!(" ◆ /{mode} ")),
+                HeaderAction::ActiveMode,
+            ));
+        }
+        if let Some(agent) = sel.agent.as_deref() {
+            right_pills.push((
+                palette.persona_badge(format!(" {agent} ")),
+                HeaderAction::Personas,
+            ));
+        }
+    }
+    let panel_pill = if state.drawer.open {
+        palette.user_badge(" ◧ ")
+    } else {
+        palette.muted(" ◧ ")
+    };
+    right_pills.push((panel_pill, HeaderAction::ToggleDrawer));
+
+    let mut right_spans = join_spans(
+        right_pills.iter().map(|(s, _)| s.clone()).collect(),
+        Span::raw(" "),
+    )
+    .spans;
+    right_spans.push(Span::raw(" "));
+    let right = Line::from(right_spans);
+    let right_w = right.width();
+    let mut cursor_col = width.saturating_sub(right_w);
+    for (pill, action) in &right_pills {
+        let pw = pill.width();
+        state
+            .header_hitboxes
+            .push((cursor_col, cursor_col + pw, *action));
+        cursor_col += pw + 1;
+    }
+
+    palette.header_bar(left, right, width)
+}
+
+fn build_status_bar(
+    state: &mut crate::state::AppState,
+    palette: &crate::theme::Palette,
+    width: usize,
+) -> Line<'static> {
+    state.footer_hitboxes.clear();
+
+    if let Some(toast) = state.active_toast() {
+        let msg = if toast.is_error {
+            Line::from(palette.err(format!(" ! {}", toast.message)))
+        } else {
+            Line::from(palette.ok(format!(" • {}", toast.message)))
+        };
+        return palette.status_bar(msg, Line::from(" "), width);
+    }
+
+    // Quiet Pi-style footer: telemetry on left, active model/effort/tier on right.
+    let mut left_items: Vec<(Span<'static>, HeaderAction)> = Vec::new();
+    if state.focus != Focus::Composer {
+        let focus_name = match state.focus {
+            Focus::Composer => "Composer",
+            Focus::Transcript => "Transcript",
+            Focus::Drawer => "Panel",
+            Focus::AskCard => "Question",
+            Focus::ReviewCard => "Review",
+        };
+        left_items.push((
+            palette.focus_pill(format!(" {focus_name} ")),
+            HeaderAction::FocusComposer,
+        ));
+    }
+    if let Some(chat) = state.chat.as_ref() {
+        let stats = &chat.live.stats;
+        if stats.context_window > 0 {
+            let pct = (stats.context_tokens as f64 / stats.context_window as f64) * 100.0;
+            left_items.push((
+                palette.dim(format!("{pct:.0}%/{}", format_tokens(stats.context_window))),
+                HeaderAction::SessionDrawer,
+            ));
+        }
+        if let Some(cost) = stats
+            .tree
+            .as_ref()
+            .and_then(|t| t.cost)
+            .or(stats.usage.cost)
+        {
+            if cost > 0.0 {
+                left_items.push((
+                    palette.muted(format!("${cost:.3}")),
+                    HeaderAction::SessionDrawer,
+                ));
+            }
+        }
+    }
+    if let Some((label, pct)) = state.tightest_subscription_usage() {
+        let s = format!("sub {label} {pct}%");
+        let span = if pct >= 85 {
+            palette.err(s)
+        } else {
+            palette.muted(s)
+        };
+        left_items.push((span, HeaderAction::Providers));
+    }
+    if let Some(nix) = state.nix.as_ref().and_then(|n| n.selected.as_ref()) {
+        left_items.push((
+            palette.muted(format!("nix:{}", nix.status.as_str())),
+            HeaderAction::Nix,
+        ));
+    }
+    if !state.scroll.follow_bottom && state.scroll.max_offset() > 0 {
+        let pct = (state.scroll.offset * 100) / state.scroll.max_offset();
+        left_items.push((
+            palette.accent_soft(format!("↑{pct}%")),
+            HeaderAction::ScrollBottom,
+        ));
+    }
+
+    let mut left_spans = vec![Span::raw(" ")];
+    let mut left_col = 1usize;
+    let sep = palette.muted(" · ");
+    let sep_w = sep.width();
+    for (i, (span, action)) in left_items.into_iter().enumerate() {
+        if i > 0 {
+            left_spans.push(sep.clone());
+            left_col += sep_w;
+        }
+        let sw = span.width();
+        state
+            .footer_hitboxes
+            .push((left_col, left_col + sw, action));
+        left_spans.push(span);
+        left_col += sw;
+    }
+    let left = Line::from(left_spans);
+
+    // Build right side with independent hitboxes for model, thinking, tier, and Ctrl+P.
+    let mut right_spans: Vec<Span<'static>> = Vec::new();
+    let mut right_rel_hits: Vec<(usize, usize, HeaderAction)> = Vec::new();
+    let mut rel_col = 0usize;
+    if let Some(chat) = state.chat.as_ref() {
+        let sel = &chat.live.selected;
+        let model_span = palette.dim(sel.model.as_deref().unwrap_or("select model").to_owned());
+        let mw = model_span.width();
+        right_rel_hits.push((rel_col, rel_col + mw, HeaderAction::Models));
+        right_spans.push(model_span);
+        rel_col += mw;
+
+        if sel.thinking != ChatThinking::Off {
+            right_spans.push(sep.clone());
+            rel_col += sep_w;
+            let eff_span = palette.dim(thinking_label(sel.thinking));
+            let ew = eff_span.width();
+            right_rel_hits.push((rel_col, rel_col + ew, HeaderAction::CycleEffort));
+            right_spans.push(eff_span);
+            rel_col += ew;
+        }
+
+        if sel.applied_service_tier != ChatServiceTier::Standard {
+            right_spans.push(sep.clone());
+            rel_col += sep_w;
+            let tier_span = palette.dim(tier_label(sel.applied_service_tier));
+            let tw = tier_span.width();
+            right_rel_hits.push((rel_col, rel_col + tw, HeaderAction::Tiers));
+            right_spans.push(tier_span);
+            rel_col += tw;
+        }
+
+        let gap = palette.muted("  ");
+        rel_col += gap.width();
+        right_spans.push(gap);
+    }
+
+    let pal_span = palette.muted("Ctrl+P");
+    let pw = pal_span.width();
+    right_rel_hits.push((rel_col, rel_col + pw, HeaderAction::Palette));
+    right_spans.push(pal_span);
+    right_spans.push(Span::raw(" "));
+
+    let right = Line::from(right_spans);
+    let right_origin = width.saturating_sub(right.width());
+    // Clip any left hitboxes that would overlap the right section on narrow viewports.
+    state.footer_hitboxes.retain(|(s, _, _)| *s < right_origin);
+    for (_, e, _) in &mut state.footer_hitboxes {
+        *e = (*e).min(right_origin);
+    }
+    for (s, e, action) in right_rel_hits {
+        state
+            .footer_hitboxes
+            .push((right_origin + s, right_origin + e, action));
+    }
+
+    palette.status_bar(left, right, width)
 }
 
 fn paint_transcript_pane(
@@ -624,6 +752,101 @@ mod tests {
                 folder: None,
                 id: "second".into()
             })
+        );
+    }
+
+    #[test]
+    fn header_and_footer_hitboxes_route_each_pill_to_its_own_action() {
+        use super::{build_header_bar, build_status_bar};
+        use crate::state::{Focus, HeaderAction};
+        use crate::theme::ThemeMode;
+        use axome_protocol::chat::{ChatServiceTier, ChatThinking};
+        use axome_protocol::nix_env::{NixDetection, NixEnvRecord, NixEnvStatus};
+        let palette = Palette::with_mode(ThemeMode::Axome);
+        let mut state = AppState::new("/repo/rust/Axome".into());
+        let mut chat = crate::state::test_chat();
+        chat.live.selected.mode = Some("research".into());
+        chat.live.selected.agent = Some("axophyte".into());
+        chat.live.selected.model = Some("zebes/qwen4-35b".into());
+        chat.live.selected.thinking = ChatThinking::Xhigh;
+        chat.live.selected.applied_service_tier = ChatServiceTier::Fast;
+        chat.live.stats.context_window = 200_000;
+        chat.live.stats.context_tokens = 24_000;
+        state.chat = Some(chat);
+        state.focus = Focus::Transcript;
+        state.scroll.sync_bounds(100, 20);
+        state.scroll.scroll_by(-40);
+        state.nix = Some(NixDetection {
+            folder_path: "/repo/rust/Axome".into(),
+            detected_files: vec!["flake.nix".into()],
+            selected: Some(NixEnvRecord {
+                folder_path: "/repo/rust/Axome".into(),
+                nix_file: "flake.nix".into(),
+                status: NixEnvStatus::Ready,
+                env_json: None,
+                error_message: None,
+                evaluated_at: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            }),
+        });
+
+        let header = build_header_bar(&mut state, &palette, 120);
+        let header_text = line_plain_text(&header);
+        let hit = |boxes: &[(usize, usize, HeaderAction)], needle: &str, text: &str| {
+            let byte_idx = text.find(needle).expect(needle);
+            let col = unicode_width::UnicodeWidthStr::width(&text[..byte_idx]);
+            boxes
+                .iter()
+                .find(|(s, e, _)| col >= *s && col < *e)
+                .map(|(_, _, a)| *a)
+        };
+        assert_eq!(
+            hit(&state.header_hitboxes, "◆ /research", &header_text),
+            Some(HeaderAction::ActiveMode)
+        );
+        assert_eq!(
+            hit(&state.header_hitboxes, "axophyte", &header_text),
+            Some(HeaderAction::Personas)
+        );
+        assert_eq!(
+            hit(&state.header_hitboxes, "◧", &header_text),
+            Some(HeaderAction::ToggleDrawer)
+        );
+
+        let footer = build_status_bar(&mut state, &palette, 120);
+        let footer_text = line_plain_text(&footer);
+        assert_eq!(
+            hit(&state.footer_hitboxes, "Transcript", &footer_text),
+            Some(HeaderAction::FocusComposer)
+        );
+        assert_eq!(
+            hit(&state.footer_hitboxes, "12%/200.0k", &footer_text),
+            Some(HeaderAction::SessionDrawer)
+        );
+        assert_eq!(
+            hit(&state.footer_hitboxes, "nix:ready", &footer_text),
+            Some(HeaderAction::Nix)
+        );
+        assert_eq!(
+            hit(&state.footer_hitboxes, "↑50%", &footer_text),
+            Some(HeaderAction::ScrollBottom)
+        );
+        assert_eq!(
+            hit(&state.footer_hitboxes, "zebes/qwen4-35b", &footer_text),
+            Some(HeaderAction::Models)
+        );
+        assert_eq!(
+            hit(&state.footer_hitboxes, "xhigh", &footer_text),
+            Some(HeaderAction::CycleEffort)
+        );
+        assert_eq!(
+            hit(&state.footer_hitboxes, "fast", &footer_text),
+            Some(HeaderAction::Tiers)
+        );
+        assert_eq!(
+            hit(&state.footer_hitboxes, "Ctrl+P", &footer_text),
+            Some(HeaderAction::Palette)
         );
     }
 }

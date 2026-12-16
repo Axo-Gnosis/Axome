@@ -8,6 +8,7 @@ use axome_protocol::{
         ChatAgentRunAs, ChatCommand, ChatCommandKind, ChatCommandPolicy, ChatModelCatalog,
         ChatThinking, ChatToolbox,
     },
+    notes::Note,
     session::IndexedSession,
 };
 
@@ -32,8 +33,17 @@ pub struct CompletionContext<'a> {
     pub roles: &'a [(String, Option<String>, String)],
     pub toolbox: Option<&'a ChatToolbox>,
     pub sessions: &'a [IndexedSession],
+    pub notes: &'a [Note],
     pub current_model: Option<&'a str>,
     pub running: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct NoteMentionItem {
+    pub id: String,
+    pub title: String,
+    pub tags: String,
+    pub pinned: bool,
 }
 
 /// Active completion popup state.
@@ -53,6 +63,11 @@ pub enum ComposerPopup {
     Mention {
         token_range: Range<usize>,
         items: Vec<String>,
+        selected: usize,
+    },
+    NoteMention {
+        token_range: Range<usize>,
+        items: Vec<NoteMentionItem>,
         selected: usize,
     },
 }
@@ -123,6 +138,9 @@ pub(super) fn build_slash_items(
             ChatCommandKind::Mode { argument_hint } => (SlashKind::Mode, argument_hint.clone()),
             ChatCommandKind::Skill { argument_hint } => (SlashKind::Skill, argument_hint.clone()),
             ChatCommandKind::Builtin { parameters } => {
+                if !is_offered_builtin(parameters) {
+                    continue;
+                }
                 (SlashKind::Harness, schema_usage_hint(&cmd.name, parameters))
             }
             ChatCommandKind::Registered { argument_hint } => {
@@ -177,12 +195,14 @@ pub(super) fn build_slash_items(
 }
 
 /// Builds live argument completions or a usage hint for `/<cmd> <arg>`.
+/// Returns `(header, usage, items, slot_offset)` where `slot_offset` is the
+/// byte offset inside `arg_raw` where the active positional argument begins.
 pub(super) fn build_arg_completions(
     cmd_name: &str,
-    arg_query: &str,
+    arg_raw: &str,
     ctx: &CompletionContext<'_>,
-) -> Option<(String, String, Vec<ArgItem>)> {
-    let q = arg_query.trim().to_lowercase();
+) -> Option<(String, String, Vec<ArgItem>, usize)> {
+    let q = arg_raw.trim().to_lowercase();
     let lower = cmd_name.to_lowercase();
 
     match lower.as_str() {
@@ -227,6 +247,7 @@ pub(super) fn build_arg_completions(
                 "/model".into(),
                 "Pick @role or provider/id · Tab/Enter complete".into(),
                 items,
+                0,
             ));
         }
         "thinking" | "effort" => {
@@ -261,7 +282,7 @@ pub(super) fn build_arg_completions(
                 })
                 .filter(|it| q.is_empty() || it.label.contains(&q))
                 .collect();
-            return Some(("/thinking".into(), "Select effort level".into(), items));
+            return Some(("/thinking".into(), "Select effort level".into(), items, 0));
         }
         "tier" => {
             let tiers = [
@@ -280,7 +301,7 @@ pub(super) fn build_arg_completions(
                     is_role: false,
                 })
                 .collect();
-            return Some(("/tier".into(), "Select service tier".into(), items));
+            return Some(("/tier".into(), "Select service tier".into(), items, 0));
         }
         "persona" | "agent" => {
             let mut items = vec![ArgItem {
@@ -308,7 +329,7 @@ pub(super) fn build_arg_completions(
                 q.is_empty()
                     || fuzzy_score(&format!("{} {}", it.label, it.description), &q).is_some()
             });
-            return Some(("/persona".into(), "Pick root persona".into(), items));
+            return Some(("/persona".into(), "Pick root persona".into(), items, 0));
         }
         "mode" => {
             let mut items = vec![ArgItem {
@@ -331,7 +352,7 @@ pub(super) fn build_arg_completions(
                 q.is_empty()
                     || fuzzy_score(&format!("{} {}", it.label, it.description), &q).is_some()
             });
-            return Some(("/mode".into(), "Enter or leave mode".into(), items));
+            return Some(("/mode".into(), "Enter or leave mode".into(), items, 0));
         }
         "theme" => {
             let themes = [
@@ -348,29 +369,14 @@ pub(super) fn build_arg_completions(
                     is_role: false,
                 })
                 .collect();
-            return Some(("/theme".into(), "Switch CLI theme".into(), items));
+            return Some(("/theme".into(), "Switch CLI theme".into(), items, 0));
         }
         "resume" => {
+            let parsed = crate::overlays::SessionQuery::parse(arg_raw);
             let items: Vec<ArgItem> = ctx
                 .sessions
                 .iter()
-                .filter(|s| !s.archived)
-                .filter(|s| {
-                    q.is_empty()
-                        || fuzzy_score(
-                            &format!(
-                                "{} {} {}",
-                                s.session_id,
-                                s.title.as_deref().unwrap_or(""),
-                                s.last_message
-                                    .as_ref()
-                                    .map(|m| m.text.as_str())
-                                    .unwrap_or("")
-                            ),
-                            &q,
-                        )
-                        .is_some()
-                })
+                .filter(|s| parsed.matches("", s))
                 .take(10)
                 .map(|s| {
                     let title = s
@@ -391,21 +397,26 @@ pub(super) fn build_arg_completions(
                 "/resume".into(),
                 "Pick a session or press Enter for full switcher".into(),
                 items,
+                0,
             ));
         }
         _ => {}
     }
 
-    // Generic JSON Schema argument completion & usage hint from the session catalog!
+    // Generic JSON Schema argument completion & usage hint from the session catalog.
     let cmd = ctx.commands.iter().find(|c| c.name == cmd_name)?;
     match &cmd.kind {
         ChatCommandKind::Builtin { parameters } => {
-            let mut items = extract_schema_completions(parameters, &q, ctx);
+            if !is_offered_builtin(parameters) {
+                return None;
+            }
+            let (slot_offset, items) = extract_schema_completions(parameters, arg_raw, ctx);
+            let mut items = items;
             items.truncate(10);
             let usage = schema_usage_hint(&cmd.name, parameters)
                 .map(|h| format!("/{} {h} · {}", cmd.name, cmd.description))
                 .unwrap_or_else(|| cmd.description.clone());
-            Some((format!("/{}", cmd.name), usage, items))
+            Some((format!("/{}", cmd.name), usage, items, slot_offset))
         }
         ChatCommandKind::Mode { argument_hint }
         | ChatCommandKind::Skill { argument_hint }
@@ -414,26 +425,139 @@ pub(super) fn build_arg_completions(
                 .as_deref()
                 .map(|h| format!("/{} {h} · {}", cmd.name, cmd.description))
                 .unwrap_or_else(|| cmd.description.clone());
-            Some((format!("/{}", cmd.name), usage, Vec::new()))
+            Some((format!("/{}", cmd.name), usage, Vec::new(), 0))
         }
     }
 }
 
-fn schema_usage_hint(name: &str, schema: &serde_json::Value) -> Option<String> {
-    if let Some(props) = schema.get("properties").and_then(|v| v.as_object()) {
-        if props.is_empty() {
-            return None;
+/// Lists declared JSON Schema properties in order (preserving `axo`'s schema
+/// declaration order via `serde_json/preserve_order`).
+pub(super) fn builtin_fields(schema: &serde_json::Value) -> Vec<(&str, &serde_json::Value)> {
+    schema
+        .get("properties")
+        .and_then(|v| v.as_object())
+        .map(|props| props.iter().map(|(k, v)| (k.as_str(), v)).collect())
+        .unwrap_or_default()
+}
+
+/// Mirrors desktop Axome's `offeredCommand`: hides internal built-ins whose
+/// schema expects a raw transcript entry ID (`format: "entry"`).
+pub(super) fn is_offered_builtin(schema: &serde_json::Value) -> bool {
+    !builtin_fields(schema)
+        .iter()
+        .any(|(_, field)| field.get("format").and_then(|v| v.as_str()) == Some("entry"))
+}
+
+fn is_free_text_field(field: &serde_json::Value) -> bool {
+    field.get("type").and_then(|v| v.as_str()) == Some("string")
+        && field.get("enum").is_none()
+        && field.get("format").and_then(|v| v.as_str()) != Some("model")
+}
+
+/// Parses whitespace-separated positional arguments for a `ChatCommandKind::Builtin`
+/// into a JSON object matching `parameters["properties"]`, mirroring desktop
+/// Axome's `parseCommandLine` + `commandArguments`.
+pub(super) fn parse_builtin_args(parameters: &serde_json::Value, rest: &str) -> serde_json::Value {
+    let trimmed = rest.trim();
+    if trimmed.is_empty() {
+        return serde_json::json!({});
+    }
+    if trimmed.starts_with('{') {
+        if let Ok(val @ serde_json::Value::Object(_)) = serde_json::from_str(trimmed) {
+            return val;
         }
+    }
+    let fields = builtin_fields(parameters);
+    if fields.is_empty() {
+        return serde_json::json!({});
+    }
+
+    let tokens = whitespace_token_spans(trimmed);
+    let mut map = serde_json::Map::new();
+    for (idx, (name, field)) in fields.iter().enumerate() {
+        let Some(&(start, end)) = tokens.get(idx) else {
+            break;
+        };
+        let is_last = idx + 1 == fields.len();
+        let raw_val = if is_last && is_free_text_field(field) {
+            &trimmed[start..]
+        } else {
+            &trimmed[start..end]
+        };
+        map.insert((*name).to_owned(), coerce_schema_value(field, raw_val));
+        if is_last && is_free_text_field(field) {
+            break;
+        }
+    }
+    serde_json::Value::Object(map)
+}
+
+fn whitespace_token_spans(s: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut start: Option<usize> = None;
+    for (idx, ch) in s.char_indices() {
+        if ch.is_whitespace() {
+            if let Some(st) = start.take() {
+                spans.push((st, idx));
+            }
+        } else if start.is_none() {
+            start = Some(idx);
+        }
+    }
+    if let Some(st) = start {
+        spans.push((st, s.len()));
+    }
+    spans
+}
+
+fn coerce_schema_value(field: &serde_json::Value, raw: &str) -> serde_json::Value {
+    if let Some(enums) = field.get("enum").and_then(|v| v.as_array()) {
+        for option in enums {
+            let matches = match option {
+                serde_json::Value::String(s) => s == raw,
+                serde_json::Value::Bool(b) => raw == if *b { "true" } else { "false" },
+                serde_json::Value::Number(n) => n.to_string() == raw,
+                _ => false,
+            };
+            if matches {
+                return option.clone();
+            }
+        }
+        return serde_json::Value::String(raw.to_owned());
+    }
+    match field.get("type").and_then(|v| v.as_str()) {
+        Some("integer") => raw
+            .parse::<i64>()
+            .map(serde_json::Value::from)
+            .unwrap_or_else(|_| serde_json::Value::String(raw.to_owned())),
+        Some("number") => raw
+            .parse::<f64>()
+            .ok()
+            .and_then(serde_json::Number::from_f64)
+            .map(serde_json::Value::Number)
+            .unwrap_or_else(|| serde_json::Value::String(raw.to_owned())),
+        Some("boolean") => match raw {
+            "true" => serde_json::Value::Bool(true),
+            "false" => serde_json::Value::Bool(false),
+            _ => serde_json::Value::String(raw.to_owned()),
+        },
+        _ => serde_json::Value::String(raw.to_owned()),
+    }
+}
+
+fn schema_usage_hint(name: &str, schema: &serde_json::Value) -> Option<String> {
+    let fields = builtin_fields(schema);
+    if !fields.is_empty() {
         let req: Vec<&str> = schema
             .get("required")
             .and_then(|v| v.as_array())
             .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
             .unwrap_or_default();
-        let parts: Vec<String> = props
-            .keys()
+        let parts: Vec<String> = fields
+            .iter()
             .take(3)
-            .map(|k| {
-                if req.contains(&k.as_str()) {
+            .map(|(k, _)| {
+                if req.contains(k) {
                     format!("<{k}>")
                 } else {
                     format!("[{k}]")
@@ -453,36 +577,55 @@ fn schema_usage_hint(name: &str, schema: &serde_json::Value) -> Option<String> {
 
 fn extract_schema_completions(
     schema: &serde_json::Value,
-    q: &str,
+    arg_raw: &str,
     ctx: &CompletionContext<'_>,
-) -> Vec<ArgItem> {
+) -> (usize, Vec<ArgItem>) {
     let mut items = Vec::new();
-    let Some(props) = schema.get("properties").and_then(|v| v.as_object()) else {
-        return items;
+    let fields = builtin_fields(schema);
+    if fields.is_empty() {
+        return (0, items);
+    }
+
+    let tokens = whitespace_token_spans(arg_raw);
+    let trailing_ws = arg_raw.chars().next_back().is_some_and(char::is_whitespace);
+    let (field_idx, slot_offset, query) = if tokens.is_empty() {
+        (0, 0, String::new())
+    } else if trailing_ws {
+        (tokens.len(), arg_raw.len(), String::new())
+    } else {
+        let last = *tokens.last().unwrap();
+        (
+            tokens.len() - 1,
+            last.0,
+            arg_raw[last.0..last.1].to_lowercase(),
+        )
     };
-    let Some((_, first_prop)) = props.iter().next() else {
-        return items;
+    let Some((_, prop)) = fields.get(field_idx) else {
+        return (slot_offset, items);
     };
-    if let Some(enums) = first_prop.get("enum").and_then(|v| v.as_array()) {
-        let desc = first_prop
+
+    if let Some(enums) = prop.get("enum").and_then(|v| v.as_array()) {
+        let desc = prop
             .get("description")
             .and_then(|v| v.as_str())
             .unwrap_or("Option");
         for val in enums {
-            if let Some(s) = val.as_str() {
-                if q.is_empty() || s.to_lowercase().contains(q) {
-                    items.push(ArgItem {
-                        label: s.to_owned(),
-                        insert: s.to_owned(),
-                        description: desc.to_owned(),
-                        is_role: false,
-                    });
-                }
+            let label = val
+                .as_str()
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| val.to_string());
+            if query.is_empty() || label.to_lowercase().contains(&query) {
+                items.push(ArgItem {
+                    label: label.clone(),
+                    insert: label,
+                    description: desc.to_owned(),
+                    is_role: false,
+                });
             }
         }
-    } else if first_prop.get("type").and_then(|v| v.as_str()) == Some("boolean") {
+    } else if prop.get("type").and_then(|v| v.as_str()) == Some("boolean") {
         for b in ["true", "false"] {
-            if q.is_empty() || b.starts_with(q) {
+            if query.is_empty() || b.starts_with(&query) {
                 items.push(ArgItem {
                     label: b.to_owned(),
                     insert: b.to_owned(),
@@ -491,10 +634,10 @@ fn extract_schema_completions(
                 });
             }
         }
-    } else if first_prop.get("format").and_then(|v| v.as_str()) == Some("model") {
+    } else if prop.get("format").and_then(|v| v.as_str()) == Some("model") {
         if let Some(cat) = ctx.catalog {
             for m in &cat.models {
-                if q.is_empty() || m.selector.to_lowercase().contains(q) {
+                if query.is_empty() || m.selector.to_lowercase().contains(&query) {
                     items.push(ArgItem {
                         label: m.selector.clone(),
                         insert: m.selector.clone(),
@@ -505,7 +648,7 @@ fn extract_schema_completions(
             }
         }
     }
-    items
+    (slot_offset, items)
 }
 
 pub(super) fn split_cmd_and_arg(rest: &str) -> Option<(&str, &str)> {
@@ -527,6 +670,53 @@ pub(super) fn active_mention_token(before: &str) -> Option<(usize, &str)> {
     let token = &before[token_start..];
     let query = token.strip_prefix('@')?;
     Some((token_start, query))
+}
+
+pub(super) fn active_note_token(before: &str) -> Option<(usize, &str)> {
+    let token_start = before
+        .rfind(char::is_whitespace)
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let token = &before[token_start..];
+    let query = token.strip_prefix('#')?;
+    Some((token_start, query))
+}
+
+pub(super) fn fuzzy_match_notes(notes: &[Note], query: &str, limit: usize) -> Vec<NoteMentionItem> {
+    let q = query.to_lowercase();
+    let mut scored: Vec<(i32, bool, &Note)> = notes
+        .iter()
+        .filter(|n| !n.archived)
+        .filter_map(|n| {
+            let haystack = if n.tags.is_empty() {
+                format!("{} {}", n.title, n.id)
+            } else {
+                format!("{} {} {}", n.title, n.tags.join(" "), n.id)
+            };
+            let score = if q.is_empty() {
+                0
+            } else {
+                fuzzy_score(&haystack, &q)?
+            };
+            Some((score, n.pinned, n))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+    scored
+        .into_iter()
+        .take(limit)
+        .map(|(_, _, n)| NoteMentionItem {
+            id: n.id.clone(),
+            title: n.title.clone(),
+            tags: n
+                .tags
+                .iter()
+                .map(|t| format!("#{t}"))
+                .collect::<Vec<_>>()
+                .join(" "),
+            pinned: n.pinned,
+        })
+        .collect()
 }
 
 pub(super) fn fuzzy_match_files(files: &[String], query: &str, limit: usize) -> Vec<String> {

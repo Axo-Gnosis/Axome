@@ -24,7 +24,7 @@ impl Drop for NixEvalGuard<'_> {
 
 impl Host {
     /// Resolve one child environment; unavailable Nix state falls back to the host.
-    pub(crate) fn folder_env(&self, folder: &Path) -> HashMap<String, String> {
+    pub fn folder_env(&self, folder: &Path) -> HashMap<String, String> {
         env::folder_env(&self.db, folder)
     }
 

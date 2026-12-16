@@ -1,7 +1,7 @@
 //! In-process host operations for fullscreen and print clients.
 
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
@@ -20,10 +20,12 @@ use axome_protocol::{
     },
     folder::SavedProject,
     git::{
-        DiffFileContent, GitWorktreeCheckout, GitWorktreeList, GitWorktreeOp, GitWorktreeResult,
+        DiffFileContent, GitBrief, GitWorktreeCheckout, GitWorktreeList, GitWorktreeOp,
+        GitWorktreeResult,
     },
     memory::{MemoryCaptureQuery, MemoryCaptureRun, MemoryStatus},
     nix_env::{NixDetection, NixEnvRecord},
+    notes::{Note, NoteDeleted, NoteInput, NoteSaved},
     predict::PredictSuggestion,
     session::SessionIndexSnapshot,
     settings::{EffectiveSettingsPayload, MemorySettings, PredictSettings, SettingsFileResult},
@@ -39,6 +41,7 @@ pub enum HostNotice {
     UsageChanged,
     ExtensionsChanged,
     SessionsChanged,
+    NotesChanged,
     NixChanged,
     SettingsChanged,
     MemoryCaptureChanged(MemoryCaptureRun),
@@ -161,6 +164,7 @@ pub struct LocalBackendConfig {
 }
 
 /// In-process [`Backend`] backed directly by [`axome_core::Host`].
+#[derive(Clone)]
 pub struct Backend {
     host: Arc<Host>,
     events_tx: broadcast::Sender<HostNotice>,
@@ -216,6 +220,7 @@ fn map_host_event(event: HostEvent) -> Option<HostNotice> {
         HostEvent::UsageChanged => Some(HostNotice::UsageChanged),
         HostEvent::ExtensionsChanged => Some(HostNotice::ExtensionsChanged),
         HostEvent::SessionsChanged(_) => Some(HostNotice::SessionsChanged),
+        HostEvent::NotesChanged(_) => Some(HostNotice::NotesChanged),
         HostEvent::NixChanged(_) => Some(HostNotice::NixChanged),
         HostEvent::SettingsChanged(_) => Some(HostNotice::SettingsChanged),
         HostEvent::MemoryCaptureChanged(ev) => Some(HostNotice::MemoryCaptureChanged(ev.capture)),
@@ -806,6 +811,39 @@ impl Backend {
 
     pub(crate) async fn nix_clear(&self, folder: String) -> Result<()> {
         self.blocking(move |h| h.nix_clear(folder)).await
+    }
+
+    pub(crate) async fn folder_env(&self, folder: String) -> Result<HashMap<String, String>> {
+        let host = Arc::clone(&self.host);
+        tokio::task::spawn_blocking(move || host.folder_env(Path::new(&folder)))
+            .await
+            .map_err(|err| anyhow!("env task failed: {err}"))
+    }
+
+    pub(crate) async fn notes_list(&self, folder: String) -> Result<Vec<Note>> {
+        self.blocking(move |h| h.notes_list(folder)).await
+    }
+
+    pub(crate) async fn notes_save(&self, folder: String, input: NoteInput) -> Result<NoteSaved> {
+        self.blocking(move |h| h.notes_save(folder, input)).await
+    }
+
+    pub(crate) async fn notes_archive(
+        &self,
+        folder: String,
+        id: String,
+        archived: bool,
+    ) -> Result<()> {
+        self.blocking(move |h| h.notes_archive(folder, id, archived))
+            .await
+    }
+
+    pub(crate) async fn notes_delete(&self, folder: String, id: String) -> Result<NoteDeleted> {
+        self.blocking(move |h| h.notes_delete(folder, id)).await
+    }
+
+    pub(crate) async fn git_get_brief(&self, folder: String) -> Result<GitBrief> {
+        self.blocking(move |h| h.git_get_brief(folder)).await
     }
 
     pub(crate) async fn git_worktree_list(&self, folder: String) -> Result<GitWorktreeList> {

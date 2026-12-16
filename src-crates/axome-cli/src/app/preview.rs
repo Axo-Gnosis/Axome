@@ -31,7 +31,8 @@ impl App<'_> {
         let Some(file) = preview.file.as_ref() else {
             return;
         };
-        let result = self.term.run_external_editor(&file.path);
+        let path = file.path.clone();
+        let result = self.open_in_external_editor(&path);
         self.refresh_preview().await;
         if let Err(err) = result {
             self.state.set_toast(format!("Editor error: {err}"), true);

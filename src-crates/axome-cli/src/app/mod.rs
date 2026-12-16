@@ -1,5 +1,6 @@
 //! Interactive fullscreen TUI event loop and session lifecycle.
 
+mod clipboard;
 mod commands;
 mod drawer;
 mod input;
@@ -8,9 +9,10 @@ mod overlays;
 mod preview;
 mod render;
 mod settings;
+mod shell;
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::launch::LaunchOptions;
 use crate::markdown::MarkdownRenderer;
@@ -24,10 +26,14 @@ use futures_util::StreamExt;
 
 use crate::backend::{Backend, ChatSubscription, HostNotice};
 use crate::composer::{scan_project_files, CompletionContext, Composer};
+use crate::images::{
+    prepare_image_base64, prepare_image_file, ImageSource, ImageStore, PreparedImage,
+};
 use crate::overlays::{resolve_model_roles, Overlay};
 use crate::state::{AppState, DrawerKind};
+use crate::stipple::STIPPLE_FRAME_MS;
 use crate::terminal::FullscreenTerminal;
-use crate::theme::{load_theme_pref, Palette};
+use crate::theme::{load_cli_prefs, Palette};
 
 pub struct InteractiveOptions {
     pub folder: String,
@@ -42,19 +48,23 @@ struct FolderData {
     settings: Option<axome_protocol::settings::EffectiveSettingsPayload>,
     sessions: Option<axome_protocol::session::SessionIndexSnapshot>,
     nix: Option<axome_protocol::nix_env::NixDetection>,
+    git_brief: Option<axome_protocol::git::GitBrief>,
     bank: Option<String>,
+    notes: Vec<axome_protocol::notes::Note>,
     files: Vec<String>,
 }
 
 impl FolderData {
     async fn load(backend: &Backend, folder: String) -> Self {
         let scan = folder.clone();
-        let (catalog, settings, sessions, nix, bank, files) = tokio::join!(
+        let (catalog, settings, sessions, nix, git_brief, bank, notes, files) = tokio::join!(
             backend.chat_models(folder.clone()),
             backend.settings_get_effective(Some(folder.clone())),
             backend.session_index_get(folder.clone()),
             backend.nix_detect(folder.clone()),
+            backend.git_get_brief(folder.clone()),
             backend.memory_folder(folder.clone()),
+            backend.notes_list(folder.clone()),
             tokio::task::spawn_blocking(move || scan_project_files(Path::new(&scan), 4000)),
         );
         Self {
@@ -63,7 +73,9 @@ impl FolderData {
             settings: settings.ok(),
             sessions: sessions.ok(),
             nix: nix.ok(),
+            git_brief: git_brief.ok(),
             bank: bank.ok().flatten(),
+            notes: notes.unwrap_or_default(),
             files: files.unwrap_or_default(),
         }
     }
@@ -85,11 +97,15 @@ struct App<'a> {
     term: FullscreenTerminal,
     palette: Palette,
     rich: MarkdownRenderer,
+    images: ImageStore,
+    image_tx: tokio::sync::mpsc::UnboundedSender<(String, Option<PreparedImage>)>,
+    image_rx: tokio::sync::mpsc::UnboundedReceiver<(String, Option<PreparedImage>)>,
     state: AppState,
     composer: Composer,
     overlay: Option<Overlay>,
     chat_sub: Option<ChatSubscription>,
     child_sub: Option<ChatSubscription>,
+    active_shell: Option<shell::ActiveShell>,
     should_quit: bool,
     last_predict_rev: u64,
     transcript_top_row: usize,
@@ -97,25 +113,39 @@ struct App<'a> {
     transcript_width: usize,
     composer_start_row: usize,
     composer_height: usize,
+    stipple_epoch: Instant,
+    stipple_rows: usize,
 }
 
 pub async fn run_interactive(backend: &Backend, opts: InteractiveOptions) -> Result<()> {
     let term = FullscreenTerminal::enter()?;
-    let saved_theme = load_theme_pref(opts.config_dir.as_deref());
-    let palette = Palette::with_mode(saved_theme);
+    let prefs = load_cli_prefs(opts.config_dir.as_deref());
+    let mut palette = Palette::with_mode(prefs.theme);
+    if prefs.project_colors {
+        palette.set_project(Some(&opts.folder));
+    }
     let rich = palette.markdown_renderer();
-    let state = AppState::new(opts.folder);
+    let images = ImageStore::new(palette.caps.color_depth, prefs.show_images);
+    let (image_tx, image_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut state = AppState::new(opts.folder);
+    state.show_images = prefs.show_images;
+    state.images_supported = images.supported();
+    state.project_colors = prefs.project_colors;
     let mut app = App {
         backend,
         config_dir: opts.config_dir,
         term,
         palette,
         rich,
+        images,
+        image_tx,
+        image_rx,
         state,
         composer: Composer::new(),
         overlay: None,
         chat_sub: None,
         child_sub: None,
+        active_shell: None,
         should_quit: false,
         last_predict_rev: u64::MAX,
         transcript_top_row: 1,
@@ -123,6 +153,8 @@ pub async fn run_interactive(backend: &Backend, opts: InteractiveOptions) -> Res
         transcript_width: 80,
         composer_start_row: 20,
         composer_height: 3,
+        stipple_epoch: Instant::now(),
+        stipple_rows: 0,
     };
 
     app.bootstrap(opts.launch, opts.initial_prompt).await;
@@ -132,6 +164,8 @@ pub async fn run_interactive(backend: &Backend, opts: InteractiveOptions) -> Res
     let mut term_events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(180));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut stipple_tick = tokio::time::interval(Duration::from_millis(STIPPLE_FRAME_MS));
+    stipple_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     while !app.should_quit {
         let dirty = tokio::select! {
@@ -175,8 +209,22 @@ pub async fn run_interactive(backend: &Backend, opts: InteractiveOptions) -> Res
                 app.handle_host_notice(notice).await;
                 true
             }
+            maybe_shell = shell::recv_shell(&mut app.active_shell) => {
+                match maybe_shell {
+                    Some(ev) => app.handle_shell_event(ev),
+                    None => app.active_shell = None,
+                }
+                true
+            }
+            Some((key, prepared)) = app.image_rx.recv() => {
+                app.images.install_prepared(key, prepared);
+                true
+            }
             _ = tick.tick() => {
                 app.handle_tick().await
+            }
+            _ = stipple_tick.tick(), if app.stipple_animating() => {
+                true
             }
         };
 
@@ -252,11 +300,19 @@ impl App<'_> {
 
     fn install_folder(&mut self, data: FolderData) {
         self.state.folder = data.folder;
+        self.palette.set_project(
+            self.state
+                .project_colors
+                .then_some(self.state.folder.as_str()),
+        );
+        self.rich = self.palette.markdown_renderer();
         self.state.catalog = data.catalog;
         self.state.settings = data.settings;
         self.state.sessions = data.sessions;
         self.state.nix = data.nix;
+        self.state.git_brief = data.git_brief;
         self.state.memory_bank = data.bank;
+        self.state.notes = data.notes;
         self.composer.project_files = data.files;
         self.state.providers = None;
         self.state.extensions = None;
@@ -313,6 +369,11 @@ impl App<'_> {
             )
             .await?;
         self.attach_session(id.clone()).await?;
+        self.state.git_brief = self
+            .backend
+            .git_get_brief(self.state.folder.clone())
+            .await
+            .ok();
         launch
             .setup(self.backend, &self.state.folder, &id, prompt, false)
             .await
@@ -341,6 +402,7 @@ impl App<'_> {
     ) {
         if self.state.session_id() != Some(&snapshot.session_id) {
             self.child_sub = None;
+            self.images.clear_resident();
             self.invalidate_completions();
         }
         self.state.install_chat(snapshot);
@@ -427,6 +489,11 @@ impl App<'_> {
             HostNotice::SessionsChanged => {
                 self.state.sessions = self.backend.session_index_get(folder).await.ok();
             }
+            HostNotice::NotesChanged => {
+                if let Ok(notes) = self.backend.notes_list(folder).await {
+                    self.state.notes = notes;
+                }
+            }
             HostNotice::NixChanged => {
                 self.state.nix = self.backend.nix_detect(folder).await.ok();
             }
@@ -496,7 +563,7 @@ impl App<'_> {
 
         let text = self.composer.text().to_owned();
         let cursor = self.composer.editor.cursor().min(text.len());
-        if text.is_empty() || text.starts_with('/') {
+        if text.is_empty() || text.starts_with('/') || text.trim_start().starts_with('!') {
             self.composer.ghost = None;
             self.composer.keywords.clear();
             return;
@@ -518,6 +585,62 @@ impl App<'_> {
             self.composer.ghost = Some(sug.text);
         } else {
             self.composer.ghost = None;
+        }
+    }
+
+    pub(super) fn spawn_pending_image_loads(&mut self) {
+        let pending = self.images.take_pending_loads();
+        if pending.is_empty() {
+            return;
+        }
+        for source in pending {
+            let tx = self.image_tx.clone();
+            match source {
+                ImageSource::Base64 { key, data } => {
+                    tokio::spawn(async move {
+                        let prepared =
+                            tokio::task::spawn_blocking(move || prepare_image_base64(&data))
+                                .await
+                                .ok()
+                                .flatten();
+                        let _ = tx.send((key, prepared));
+                    });
+                }
+                ImageSource::LocalPath { key, path } => {
+                    tokio::spawn(async move {
+                        let prepared =
+                            tokio::task::spawn_blocking(move || prepare_image_file(&path))
+                                .await
+                                .ok()
+                                .flatten();
+                        let _ = tx.send((key, prepared));
+                    });
+                }
+                ImageSource::SavedUrl {
+                    key,
+                    session_id,
+                    url,
+                } => {
+                    let backend = self.backend.clone();
+                    let folder = self.state.folder.clone();
+                    tokio::spawn(async move {
+                        let prepared =
+                            match backend.chat_resolve_link(folder, session_id, url).await {
+                                Ok(axome_protocol::chat::ChatLinkTarget::File {
+                                    path,
+                                    is_dir: false,
+                                }) => tokio::task::spawn_blocking(move || {
+                                    prepare_image_file(Path::new(&path))
+                                })
+                                .await
+                                .ok()
+                                .flatten(),
+                                _ => None,
+                            };
+                        let _ = tx.send((key, prepared));
+                    });
+                }
+            }
         }
     }
 
@@ -547,6 +670,7 @@ impl App<'_> {
             roles: &roles,
             toolbox,
             sessions,
+            notes: &self.state.notes,
             current_model,
             running: self.state.is_running(),
         };

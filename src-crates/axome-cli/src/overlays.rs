@@ -72,6 +72,9 @@ pub enum Overlay {
     RenameTitle {
         input: String,
     },
+    JotNote {
+        input: String,
+    },
     Help,
 }
 
@@ -185,16 +188,22 @@ pub enum PaletteAction {
     OpenDrawerJobs,
     OpenDrawerSession,
     OpenDrawerToolbox,
+    OpenDrawerNotes,
     OpenDrawerMemory,
     OpenDrawerExtensions,
+    JotNote,
+    PasteImage,
     CycleFold,
     ToggleTheme,
+    ToggleProjectColors,
+    ToggleShowImages,
     CycleEffort,
     Compact,
     RegenerateTitle,
     RenameTitle,
     ForkLatest,
     OpenEditor,
+    CopyLastReply,
     RefreshUsage,
     Help,
     Quit,
@@ -326,6 +335,12 @@ pub const PALETTE_ENTRIES: &[(&str, &str, &str, PaletteAction)] = &[
     ),
     (
         "Panel",
+        "Inspector: Notes (project notes & note://)",
+        "",
+        PaletteAction::OpenDrawerNotes,
+    ),
+    (
+        "Panel",
         "Inspector: Long-Term Memory",
         "",
         PaletteAction::OpenDrawerMemory,
@@ -337,6 +352,7 @@ pub const PALETTE_ENTRIES: &[(&str, &str, &str, PaletteAction)] = &[
         PaletteAction::OpenDrawerExtensions,
     ),
     // Project & Workspace
+    ("Project", "Jot a Project Note", "", PaletteAction::JotNote),
     (
         "Project",
         "Nix Environment (detect / evaluate)",
@@ -357,9 +373,33 @@ pub const PALETTE_ENTRIES: &[(&str, &str, &str, PaletteAction)] = &[
     ),
     (
         "View",
+        "Toggle Project Colors (Per-Folder Tint)",
+        "",
+        PaletteAction::ToggleProjectColors,
+    ),
+    (
+        "View",
+        "Toggle Inline Images (Kitty Graphics)",
+        "",
+        PaletteAction::ToggleShowImages,
+    ),
+    (
+        "View",
         "Cycle Transcript Fold Level",
         "Alt+O",
         PaletteAction::CycleFold,
+    ),
+    (
+        "View",
+        "Paste Image from Clipboard",
+        "Alt+V",
+        PaletteAction::PasteImage,
+    ),
+    (
+        "View",
+        "Copy Last Assistant Reply (OSC 52)",
+        "Alt+C",
+        PaletteAction::CopyLastReply,
     ),
     (
         "View",
@@ -525,22 +565,236 @@ pub fn visible_tree_rows(
     tree.flatten(&active_ids, active_leaf, filter, query)
 }
 
-/// Filters sessions using desktop Axome's search operators (`is:pinned`, `is:archived`).
+/// Parsed session filter mirroring desktop Axome's `query.ts`.
+///
+/// Operators:
+/// - `is:pinned`, `is:archived`
+/// - `project:NAME` (substring of project basename or folder path)
+/// - `model:NAME` (substring/exact match against normalized model name)
+/// - `when:today|week|month` (local calendar boundaries: today, -6d, -29d)
+///
+/// Same-kind operators OR together; cross-kind filters AND together.
+/// Archived sessions stay hidden unless `is:archived` is explicitly present.
+/// Free text uses case-insensitive substring matching across title, last
+/// message, session ID, model, and folder.
+#[derive(Debug, Default)]
+pub struct SessionQuery {
+    statuses: Vec<SessionStatusFilter>,
+    projects: Vec<String>,
+    models: Vec<String>,
+    whens: Vec<SessionWhenFilter>,
+    texts: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionStatusFilter {
+    Pinned,
+    Archived,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionWhenFilter {
+    Today,
+    Week,
+    Month,
+}
+
+impl SessionQuery {
+    pub fn parse(raw: &str) -> Self {
+        let mut q = Self::default();
+        for tok in split_query_tokens(&raw.to_lowercase()) {
+            if let Some(v) = tok.strip_prefix("is:") {
+                match v {
+                    "pinned" => {
+                        q.statuses.push(SessionStatusFilter::Pinned);
+                        continue;
+                    }
+                    "archived" => {
+                        q.statuses.push(SessionStatusFilter::Archived);
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(v) = tok.strip_prefix("project:") {
+                if !v.is_empty() {
+                    q.projects.push(v.to_owned());
+                    continue;
+                }
+            }
+            if let Some(v) = tok.strip_prefix("model:") {
+                if !v.is_empty() {
+                    q.models.push(v.to_owned());
+                    continue;
+                }
+            }
+            if let Some(v) = tok.strip_prefix("when:") {
+                match v {
+                    "today" => {
+                        q.whens.push(SessionWhenFilter::Today);
+                        continue;
+                    }
+                    "week" => {
+                        q.whens.push(SessionWhenFilter::Week);
+                        continue;
+                    }
+                    "month" => {
+                        q.whens.push(SessionWhenFilter::Month);
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            q.texts.push(tok);
+        }
+        q
+    }
+
+    pub fn matches(&self, folder: &str, session: &IndexedSession) -> bool {
+        self.matches_at(folder, session, chrono::Local::now())
+    }
+
+    fn matches_at(
+        &self,
+        folder: &str,
+        session: &IndexedSession,
+        now: chrono::DateTime<chrono::Local>,
+    ) -> bool {
+        let include_archived = self.statuses.contains(&SessionStatusFilter::Archived);
+        if session.archived && !include_archived {
+            return false;
+        }
+        if !self.statuses.is_empty()
+            && !self.statuses.iter().any(|st| match st {
+                SessionStatusFilter::Pinned => session.pinned,
+                SessionStatusFilter::Archived => session.archived,
+            })
+        {
+            return false;
+        }
+        if !self.projects.is_empty()
+            && !self
+                .projects
+                .iter()
+                .any(|needle| matches_project(folder, needle))
+        {
+            return false;
+        }
+        if !self.models.is_empty() {
+            let Some(model) = session.model.as_deref() else {
+                return false;
+            };
+            let key = normalize_model_key(model);
+            if !self.models.iter().any(|needle| key.contains(needle)) {
+                return false;
+            }
+        }
+        if !self.whens.is_empty() {
+            let Some(updated_ms) = session
+                .updated_at
+                .as_deref()
+                .and_then(|iso| chrono::DateTime::parse_from_rfc3339(iso).ok())
+                .map(|dt| dt.timestamp_millis())
+            else {
+                return false;
+            };
+            let (start_today, start_week, start_month) = local_calendar_boundaries(now);
+            if !self.whens.iter().any(|when| match when {
+                SessionWhenFilter::Today => updated_ms >= start_today,
+                SessionWhenFilter::Week => updated_ms >= start_week,
+                SessionWhenFilter::Month => updated_ms >= start_month,
+            }) {
+                return false;
+            }
+        }
+        if self.texts.is_empty() {
+            return true;
+        }
+        let hay = format!(
+            "{}\n{}\n{}\n{}\n{}",
+            session.title.as_deref().unwrap_or(""),
+            session
+                .last_message
+                .as_ref()
+                .map(|m| m.text.as_str())
+                .unwrap_or(""),
+            session.session_id,
+            session.model.as_deref().unwrap_or(""),
+            folder
+        )
+        .to_lowercase();
+        self.texts.iter().all(|needle| hay.contains(needle))
+    }
+}
+
+fn split_query_tokens(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    for ch in raw.chars() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            c if c.is_whitespace() && !in_quotes => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn matches_project(folder: &str, needle: &str) -> bool {
+    let lower = folder.to_lowercase();
+    let trimmed = lower.trim_end_matches(['/', '\\']);
+    let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    base.contains(needle) || lower.contains(needle)
+}
+
+fn normalize_model_key(model: &str) -> String {
+    let short = model.rsplit('/').next().unwrap_or(model);
+    // Strip trailing `-YYYYMMDD` date suffix (mirrors desktop `modelName`).
+    let stripped = match short.rsplit_once('-') {
+        Some((head, tail)) if tail.len() == 8 && tail.bytes().all(|b| b.is_ascii_digit()) => head,
+        _ => short,
+    };
+    stripped
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_lowercase()
+}
+
+fn local_calendar_boundaries(now: chrono::DateTime<chrono::Local>) -> (i64, i64, i64) {
+    use chrono::{Duration, TimeZone};
+    let today = now.date_naive();
+    let start_ms = |date: chrono::NaiveDate| {
+        let naive = date.and_hms_opt(0, 0, 0).expect("midnight");
+        now.timezone()
+            .from_local_datetime(&naive)
+            .earliest()
+            .map(|dt| dt.timestamp_millis())
+            .unwrap_or(0)
+    };
+    (
+        start_ms(today),
+        start_ms(today - Duration::days(6)),
+        start_ms(today - Duration::days(29)),
+    )
+}
+
+/// Filters sessions using desktop Axome's search DSL and substring matching.
 pub fn filter_sessions<'a>(
     state: &'a AppState,
     cross: Option<&'a [(String, IndexedSession)]>,
     query: &str,
 ) -> Vec<(&'a str, &'a IndexedSession)> {
-    let mut only_pinned = false;
-    let mut only_archived = false;
-    let mut terms = Vec::new();
-    for tok in query.split_whitespace() {
-        match tok.to_lowercase().as_str() {
-            "is:pinned" => only_pinned = true,
-            "is:archived" => only_archived = true,
-            _ => terms.push(tok.to_lowercase()),
-        }
-    }
+    let parsed = SessionQuery::parse(query);
+    let now = chrono::Local::now();
     let mut out: Vec<_> = match cross {
         Some(rows) => rows
             .iter()
@@ -553,32 +807,7 @@ pub fn filter_sessions<'a>(
             .map(|s| (state.folder.as_str(), s))
             .collect(),
     };
-    out.retain(|(folder, s)| {
-        if only_pinned && !s.pinned {
-            return false;
-        }
-        if only_archived {
-            if !s.archived {
-                return false;
-            }
-        } else if s.archived && terms.is_empty() {
-            return false;
-        }
-        if terms.is_empty() {
-            return true;
-        }
-        let hay = format!(
-            "{} {} {} {}",
-            s.title.as_deref().unwrap_or(""),
-            s.last_message
-                .as_ref()
-                .map(|m| m.text.as_str())
-                .unwrap_or(""),
-            s.session_id,
-            folder
-        );
-        terms.iter().all(|t| fuzzy_score(&hay, t).is_some())
-    });
+    out.retain(|(folder, s)| parsed.matches_at(folder, s, now));
     out.sort_by(|a, b| {
         b.1.pinned
             .cmp(&a.1.pinned)
@@ -883,6 +1112,8 @@ fn render_overlay_content(
             out.push(Line::from(vec![
                 Span::raw(format!("Search: {query}█   ")),
                 palette.chip(format!(" {scope} ")),
+                Span::raw("  "),
+                palette.dim("is:pinned|archived · project: · model: · when:today|week|month"),
             ]));
             out.push(palette.divider(w));
 
@@ -1359,6 +1590,18 @@ fn render_overlay_content(
             )
         }
 
+        Overlay::JotNote { input } => {
+            out.push(Line::from(palette.dim(
+                "Saved to .axome/notes.db; reference in chat with # or note://<id>.",
+            )));
+            out.push(Line::from(format!("Note: {input}█")));
+            (
+                "Jot Project Note".into(),
+                "Enter save · Ctrl+Bksp word · Esc cancel".into(),
+                out,
+            )
+        }
+
         Overlay::Help => {
             let rows = [
                 ("Esc Esc / Ctrl+T", "Session Tree (expands from bottom)"),
@@ -1375,6 +1618,9 @@ fn render_overlay_content(
                     "Alt+Enter / Alt+G",
                     "Queue Follow-up / Edit draft in $EDITOR",
                 ),
+                ("Alt+C / Alt+V", "Copy last reply (OSC 52) / Paste image"),
+                ("!cmd / !!cmd", "Local Nix shell / Run & attach output"),
+                ("@ / #", "Mention files / Mention project notes"),
                 (
                     "Ctrl+Bksp / Ctrl+Del",
                     "Delete word backward / forward (everywhere)",
@@ -1537,6 +1783,7 @@ mod model_picker_tests {
         let palette = Palette {
             mode: ThemeMode::Terminal,
             caps,
+            project: None,
         };
         if let Some((top, sheet)) = render_overlay_sheet(overlay, state, &palette, 80, height) {
             let bottom = usize::from(height).saturating_sub(1);
@@ -1792,6 +2039,7 @@ mod model_picker_tests {
             &Palette {
                 mode: ThemeMode::Terminal,
                 caps: plain_caps(),
+                project: None,
             },
             80,
             6
@@ -1839,6 +2087,7 @@ mod model_picker_tests {
         let palette = Palette {
             mode: ThemeMode::Terminal,
             caps: plain_caps(),
+            project: None,
         };
         let (_, sheet) = render_overlay_sheet(&overlay, &state, &palette, 200, 20).unwrap();
         let plain: Vec<String> = sheet.iter().map(line_plain_text).collect();
@@ -1919,5 +2168,82 @@ mod model_picker_tests {
             p.source = source;
             assert_eq!(provider_hints(&p), [hint]);
         }
+    }
+
+    #[test]
+    fn session_search_uses_substring_matching_hides_archived_and_supports_desktop_operators() {
+        use axome_protocol::session::{LastMessage, MessageRole};
+        use chrono::{Duration, Local};
+
+        let now = Local::now();
+        let make = |id: &str,
+                    title: &str,
+                    last: &str,
+                    model: Option<&str>,
+                    archived: bool,
+                    pinned: bool,
+                    days_ago: i64| IndexedSession {
+            session_id: id.into(),
+            title: Some(title.into()),
+            icon: None,
+            last_message: Some(LastMessage {
+                role: MessageRole::User,
+                text: last.into(),
+            }),
+            message_count: Some(4),
+            updated_at: Some((now - Duration::days(days_ago)).to_rfc3339()),
+            model: model.map(Into::into),
+            archived,
+            pinned,
+        };
+
+        let s_exact = make(
+            "s-shake",
+            "Fix /shake command",
+            "tested elide mode",
+            Some("anthropic/claude-opus-4-20250514"),
+            false,
+            true,
+            0,
+        );
+        // Scattered letters s-h-a-k-e appear across text, but "shake" is NOT a substring.
+        let s_scattered = make(
+            "s-noise",
+            "Setup home audio",
+            "check keys everywhere",
+            Some("zebes/qwen4-35b"),
+            false,
+            false,
+            10,
+        );
+        let s_archived = make(
+            "s-arch",
+            "Old shake attempt",
+            "archived experiment",
+            Some("anthropic/claude-opus-4-20250514"),
+            true,
+            false,
+            2,
+        );
+
+        let q = SessionQuery::parse("shake");
+        assert!(q.matches_at("/repo/rust/Axome", &s_exact, now));
+        assert!(!q.matches_at("/repo/rust/Axome", &s_scattered, now));
+        // Archived stays hidden unless `is:archived` is explicit.
+        assert!(!q.matches_at("/repo/rust/Axome", &s_archived, now));
+
+        let q_arch = SessionQuery::parse("is:archived shake");
+        assert!(q_arch.matches_at("/repo/rust/Axome", &s_archived, now));
+        assert!(!q_arch.matches_at("/repo/rust/Axome", &s_exact, now));
+
+        let q_ops = SessionQuery::parse("model:claude-opus-4 project:axome when:today");
+        assert!(q_ops.matches_at("/repo/rust/Axome", &s_exact, now));
+        assert!(!q_ops.matches_at("/repo/rust/Axome", &s_scattered, now));
+        assert!(!q_ops.matches_at("/repo/other", &s_exact, now));
+
+        let q_month = SessionQuery::parse("when:month");
+        assert!(q_month.matches_at("/repo/rust/Axome", &s_scattered, now));
+        let q_week = SessionQuery::parse("when:week");
+        assert!(!q_week.matches_at("/repo/rust/Axome", &s_scattered, now));
     }
 }

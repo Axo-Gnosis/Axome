@@ -107,10 +107,28 @@ impl TerminalCaps {
     }
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct CliPrefs {
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct CliPrefs {
     #[serde(default)]
-    theme: ThemeMode,
+    pub theme: ThemeMode,
+    #[serde(default = "default_true")]
+    pub show_images: bool,
+    #[serde(default = "default_true")]
+    pub project_colors: bool,
+}
+
+impl Default for CliPrefs {
+    fn default() -> Self {
+        Self {
+            theme: ThemeMode::default(),
+            show_images: true,
+            project_colors: true,
+        }
+    }
 }
 
 fn cli_prefs_path(config_dir: Option<&Path>) -> Option<PathBuf> {
@@ -123,25 +141,24 @@ fn cli_prefs_path(config_dir: Option<&Path>) -> Option<PathBuf> {
     Some(home.join("axome").join("cli.json"))
 }
 
-pub fn load_theme_pref(config_dir: Option<&Path>) -> ThemeMode {
+pub fn load_cli_prefs(config_dir: Option<&Path>) -> CliPrefs {
     let Some(path) = cli_prefs_path(config_dir) else {
-        return ThemeMode::default();
+        return CliPrefs::default();
     };
     std::fs::read_to_string(path)
         .ok()
         .and_then(|raw| serde_json::from_str::<CliPrefs>(&raw).ok())
-        .map(|p| p.theme)
         .unwrap_or_default()
 }
 
-pub fn save_theme_pref(config_dir: Option<&Path>, mode: ThemeMode) {
+pub fn save_cli_prefs(config_dir: Option<&Path>, prefs: CliPrefs) {
     let Some(path) = cli_prefs_path(config_dir) else {
         return;
     };
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    if let Ok(json) = serde_json::to_string_pretty(&CliPrefs { theme: mode }) {
+    if let Ok(json) = serde_json::to_string_pretty(&prefs) {
         let _ = std::fs::write(path, json);
     }
 }
@@ -177,13 +194,177 @@ pub(crate) const AX_SUCCESS: Color = Color::Rgb(152, 255, 127); // --color-succe
 pub(crate) const AX_WARNING: Color = Color::Rgb(255, 229, 114); // --color-warning #ffe572
 pub(crate) const AX_DANGER: Color = Color::Rgb(255, 118, 114); // --color-danger #ff7672
 pub(crate) const AX_SELECTION: Color = Color::Rgb(124, 45, 21); // --color-selection #7c2d15
+pub(crate) const AX_WARM: Color = Color::Rgb(118, 55, 36); // --color-warm #763724
+pub(crate) const AX_STRIPE: Color = Color::Rgb(255, 150, 117); // beetle center stripe #ff9675
+
+/// Balanced per-project color ramp derived from desktop Axome's deterministic
+/// OKLCH `getPathColor(folder)` (`src/lib/utils/pathColor.ts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProjectTone {
+    /// Exact desktop `getPathColor(folder)` sRGB color.
+    pub accent: Color,
+    /// Secondary accent & shaded shell tone along the same OKLCH hue.
+    pub accent_dim: Color,
+    /// Slightly richer stripe tone for the new-session beetle emblem.
+    pub stripe: Color,
+    /// Deep moody base for the tidal stipple (same luminance role as `--color-warm`).
+    pub warm: Color,
+    /// Whisper-tinted dark header/idle-composer fill (~6% project hue over charcoal).
+    pub surface: Color,
+    /// Whisper-tinted focused composer fill (~6% project hue over raised charcoal).
+    pub raised: Color,
+}
+
+fn fmix32(mut h: u32) -> u32 {
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x85eb_ca6b);
+    h ^= h >> 13;
+    h = h.wrapping_mul(0xc2b2_ae35);
+    h ^= h >> 16;
+    h
+}
+
+fn hash_path(s: &str) -> u32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for unit in s.encode_utf16() {
+        hash ^= u32::from(unit);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    fmix32(hash)
+}
+
+fn normalize_path_for_color(path: &str) -> String {
+    let raw = if path.is_empty() { "/" } else { path };
+    let slashed = raw.replace('\\', "/");
+    let local = if let Some(rest) = slashed.strip_prefix("axome://") {
+        rest.find('/').map(|idx| &rest[idx..]).unwrap_or(&slashed)
+    } else {
+        &slashed
+    };
+    let mut collapsed = String::with_capacity(local.len());
+    let mut prev_slash = false;
+    for ch in local.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                collapsed.push('/');
+            }
+            prev_slash = true;
+        } else {
+            collapsed.push(ch);
+            prev_slash = false;
+        }
+    }
+    if collapsed.len() > 1 && collapsed.ends_with('/') {
+        collapsed.pop();
+    }
+    collapsed
+}
+
+/// Computes desktop Axome's exact `oklch(L C H)` tuple for `path`.
+pub(crate) fn path_oklch(path: &str) -> (f64, f64, f64) {
+    let normalized = normalize_path_for_color(path);
+    let hash = hash_path(&normalized);
+    let max_u32 = f64::from(u32::MAX);
+    let hue = (f64::from(hash) / max_u32) * 360.0;
+    let lightness = 0.65 + (f64::from(fmix32(hash ^ 0x9e37_79b9)) / max_u32) * 0.15;
+    let chroma = 0.10 + (f64::from(fmix32(hash ^ 0x243f_6a88)) / max_u32) * 0.08;
+    (lightness, chroma, hue)
+}
+
+fn oklch_to_linear_srgb(l: f64, c: f64, h_rad: f64) -> (f64, f64, f64) {
+    let a = c * h_rad.cos();
+    let b = c * h_rad.sin();
+    let l_ = l + 0.396_337_777_4 * a + 0.215_803_757_3 * b;
+    let m_ = l - 0.105_561_345_8 * a - 0.063_854_172_8 * b;
+    let s_ = l - 0.089_484_177_5 * a - 1.291_485_548_0 * b;
+    let l3 = l_ * l_ * l_;
+    let m3 = m_ * m_ * m_;
+    let s3 = s_ * s_ * s_;
+    (
+        4.076_741_662_1 * l3 - 3.307_711_591_3 * m3 + 0.230_969_929_2 * s3,
+        -1.268_438_004_6 * l3 + 2.609_757_401_1 * m3 - 0.341_319_396_5 * s3,
+        -0.004_196_086_3 * l3 - 0.703_418_614_7 * m3 + 1.707_614_701_0 * s3,
+    )
+}
+
+fn linear_to_srgb_u8(x: f64) -> u8 {
+    let c = x.clamp(0.0, 1.0);
+    let s = if c <= 0.003_130_8 {
+        12.92 * c
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    };
+    (s.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+fn oklch_to_rgb(l: f64, c: f64, h_deg: f64) -> Color {
+    let h_rad = h_deg.to_radians();
+    let in_gamut = |(r, g, b): (f64, f64, f64)| {
+        (0.0..=1.0).contains(&r) && (0.0..=1.0).contains(&g) && (0.0..=1.0).contains(&b)
+    };
+    let mut rgb = oklch_to_linear_srgb(l, c, h_rad);
+    if !in_gamut(rgb) {
+        let mut lo = 0.0;
+        let mut hi = c;
+        for _ in 0..10 {
+            let mid = (lo + hi) * 0.5;
+            if in_gamut(oklch_to_linear_srgb(l, mid, h_rad)) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        rgb = oklch_to_linear_srgb(l, lo, h_rad);
+    }
+    Color::Rgb(
+        linear_to_srgb_u8(rgb.0),
+        linear_to_srgb_u8(rgb.1),
+        linear_to_srgb_u8(rgb.2),
+    )
+}
+
+fn tint_dark_surface(base: (u8, u8, u8), accent: Color, weight: f32) -> Color {
+    let Color::Rgb(ar, ag, ab) = accent else {
+        return Color::Rgb(base.0, base.1, base.2);
+    };
+    let mix = |b: u8, a: u8| -> u8 {
+        (f32::from(b) * (1.0 - weight) + f32::from(a) * weight)
+            .clamp(0.0, 255.0)
+            .round() as u8
+    };
+    Color::Rgb(mix(base.0, ar), mix(base.1, ag), mix(base.2, ab))
+}
+
+impl ProjectTone {
+    pub fn for_path(path: &str) -> Self {
+        let (l, c, h) = path_oklch(path);
+        let accent = oklch_to_rgb(l, c, h);
+        let accent_dim = oklch_to_rgb((l - 0.10).clamp(0.50, 0.72), (c * 0.90).max(0.08), h);
+        let stripe = oklch_to_rgb((l - 0.06).clamp(0.54, 0.75), (c * 1.15).min(0.22), h);
+        let warm = oklch_to_rgb(0.41, (c * 0.70).clamp(0.06, 0.11), h);
+        // Mix into neutral dark charcoal so cool project hues get clean slate-tinted
+        // surfaces rather than muddying against warm brown.
+        let surface = tint_dark_surface((26, 25, 25), accent, 0.06);
+        let raised = tint_dark_surface((40, 38, 38), accent, 0.07);
+        Self {
+            accent,
+            accent_dim,
+            stripe,
+            warm,
+            surface,
+            raised,
+        }
+    }
+}
 
 /// Styling helper supporting both `ThemeMode::Axome` (warm Axome truecolor
-/// tokens on transparent background) and `ThemeMode::Terminal` (ANSI-16).
+/// tokens on transparent background, optionally tinted to the active project)
+/// and `ThemeMode::Terminal` (ANSI-16).
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
     pub caps: TerminalCaps,
     pub mode: ThemeMode,
+    pub project: Option<ProjectTone>,
 }
 
 impl Palette {
@@ -191,11 +372,40 @@ impl Palette {
         Self {
             caps: TerminalCaps::detect(),
             mode,
+            project: None,
         }
     }
 
     pub fn set_mode(&mut self, mode: ThemeMode) {
         self.mode = mode;
+    }
+
+    pub fn set_project(&mut self, folder: Option<&str>) {
+        self.project = folder.map(ProjectTone::for_path);
+    }
+
+    pub(crate) fn accent_rgb(&self) -> Color {
+        self.project.map_or(AX_ACCENT, |p| p.accent)
+    }
+
+    pub(crate) fn accent_dim_rgb(&self) -> Color {
+        self.project.map_or(AX_ACCENT_DIM, |p| p.accent_dim)
+    }
+
+    pub(crate) fn accent_stripe_rgb(&self) -> Color {
+        self.project.map_or(AX_STRIPE, |p| p.stripe)
+    }
+
+    pub(crate) fn warm_rgb(&self) -> Color {
+        self.project.map_or(AX_WARM, |p| p.warm)
+    }
+
+    pub(crate) fn surface_rgb(&self) -> Color {
+        self.project.map_or(AX_SURFACE, |p| p.surface)
+    }
+
+    pub(crate) fn raised_rgb(&self) -> Color {
+        self.project.map_or(AX_RAISED, |p| p.raised)
     }
 
     pub fn markdown_renderer(&self) -> MarkdownRenderer {
@@ -252,17 +462,17 @@ impl Palette {
         }
         match surface {
             Surface::Header => Some(Style::default().bg(if self.use_axome_rgb() {
-                AX_SURFACE
+                self.surface_rgb()
             } else {
                 Color::Black
             })),
             Surface::Composer => Some(Style::default().bg(if self.use_axome_rgb() {
-                AX_RAISED
+                self.raised_rgb()
             } else {
                 Color::Black
             })),
             Surface::ComposerIdle => Some(Style::default().bg(if self.use_axome_rgb() {
-                AX_SURFACE
+                self.surface_rgb()
             } else {
                 Color::Black
             })),
@@ -288,14 +498,22 @@ impl Palette {
     /// Thin solid top edge for the composer (`▄` lower half-block in the
     /// composer surface color over transparent default background).
     pub fn composer_cap_top(&self, focused: bool, width: usize) -> Line<'static> {
-        let c = if focused { AX_RAISED } else { AX_SURFACE };
+        let c = if focused {
+            self.raised_rgb()
+        } else {
+            self.surface_rgb()
+        };
         self.half_block_cap(c, Color::Black, width, "▄")
     }
 
     /// Thin solid bottom edge for the composer (`▀` upper half-block in the
     /// composer surface color over transparent default background).
     pub fn composer_cap_bottom(&self, focused: bool, width: usize) -> Line<'static> {
-        let c = if focused { AX_RAISED } else { AX_SURFACE };
+        let c = if focused {
+            self.raised_rgb()
+        } else {
+            self.surface_rgb()
+        };
         self.half_block_cap(c, Color::Black, width, "▀")
     }
 
@@ -337,7 +555,7 @@ impl Palette {
 
     pub fn style_accent(&self) -> Style {
         self.bold_fg_style(
-            AX_ACCENT,
+            self.accent_rgb(),
             Style::default()
                 .fg(Color::Blue)
                 .add_modifier(Modifier::BOLD),
@@ -345,7 +563,7 @@ impl Palette {
     }
 
     pub fn style_accent_soft(&self) -> Style {
-        self.fg_style(AX_ACCENT_DIM, Style::default().fg(Color::Cyan))
+        self.fg_style(self.accent_dim_rgb(), Style::default().fg(Color::Cyan))
     }
 
     pub fn style_violet(&self) -> Style {
@@ -396,7 +614,7 @@ impl Palette {
     }
 
     pub fn style_border_focus(&self) -> Style {
-        self.fg_style(AX_ACCENT, Style::default().fg(Color::Blue))
+        self.fg_style(self.accent_rgb(), Style::default().fg(Color::Blue))
     }
 
     pub fn bright(&self, text: impl Into<String>) -> Span<'static> {
@@ -484,7 +702,7 @@ impl Palette {
     }
 
     pub fn focus_pill(&self, text: impl Into<String>) -> Span<'static> {
-        Span::styled(text.into(), self.pill_style(AX_ACCENT, Color::Blue))
+        Span::styled(text.into(), self.pill_style(self.accent_rgb(), Color::Blue))
     }
 
     /// Full-width solid user message row using the user tag's teal/cyan fill
@@ -895,6 +1113,7 @@ mod tests {
                 color_depth: ColorDepth::TrueColor,
             },
             mode: ThemeMode::Axome,
+            project: None,
         };
 
         let hdr = p.header_bar(Line::from(" left "), Line::from(" right "), 40);
@@ -942,6 +1161,7 @@ mod tests {
                 color_depth: ColorDepth::TrueColor,
             },
             mode: ThemeMode::Terminal,
+            project: Some(ProjectTone::for_path("/repo/rust/Axome")),
         };
 
         let samples = [
@@ -976,5 +1196,52 @@ mod tests {
                 "unexpected RGB in Terminal markdown: {line:?}"
             );
         }
+    }
+
+    #[test]
+    fn project_color_matches_desktop_path_color_oklch_and_tints_balanced_axome_theme() {
+        let (l, c, h) = path_oklch("/repo/rust/Axome");
+        assert!((l - 0.6569).abs() < 0.0005, "l={l}");
+        assert!((c - 0.1468).abs() < 0.0005, "c={c}");
+        assert!((h - 240.89).abs() < 0.02, "h={h}");
+
+        // Remote URI and trailing slashes normalize to the exact same color as desktop.
+        assert_eq!(
+            path_oklch("axome://nimbus/repo/rust/Axome"),
+            path_oklch("/repo/rust/Axome")
+        );
+        assert_eq!(
+            path_oklch("/repo/worktrees/cli-ergonomics/axome/"),
+            path_oklch("/repo/worktrees/cli-ergonomics/axome")
+        );
+        assert_ne!(
+            ProjectTone::for_path("/repo/rust/Axome").accent,
+            ProjectTone::for_path("/repo/rust/axo").accent
+        );
+
+        let mut p = Palette {
+            caps: TerminalCaps {
+                plain: false,
+                unicode: true,
+                color_depth: ColorDepth::TrueColor,
+            },
+            mode: ThemeMode::Axome,
+            project: None,
+        };
+        assert_eq!(p.accent_rgb(), AX_ACCENT);
+        assert_eq!(p.surface_rgb(), AX_SURFACE);
+
+        p.set_project(Some("/repo/rust/Axome"));
+        let tone = p.project.unwrap();
+        assert_eq!(p.accent("◆").style.fg, Some(tone.accent));
+        assert_ne!(tone.accent, AX_ACCENT);
+        assert_ne!(tone.surface, AX_SURFACE);
+        assert_ne!(tone.warm, AX_WARM);
+        // Semantic colors stay untouched.
+        assert_eq!(
+            p.user_message_line(Line::from("hi"), 10).spans[0].style.bg,
+            Some(AX_TEAL)
+        );
+        assert_eq!(p.ok("ok").style.fg, Some(AX_SUCCESS));
     }
 }

@@ -19,13 +19,31 @@ impl App<'_> {
     pub(super) async fn handle_terminal_event(&mut self, ev: Event) {
         match ev {
             Event::Resize(_, _) => {
+                self.images.refresh_cell_size();
                 self.term.invalidate();
             }
             Event::Paste(data) => {
                 if self.overlay.is_none() && self.state.focus == Focus::Composer {
                     let wrap = self.composer_wrap_width();
-                    self.composer.insert_paste(&data, wrap);
+                    if let Some(img_path) = super::clipboard::extract_dropped_image_path(&data) {
+                        let shown = img_path
+                            .strip_prefix(&self.state.folder)
+                            .unwrap_or(&img_path)
+                            .to_string_lossy()
+                            .into_owned();
+                        self.composer.insert_paste(&format!("@{shown} "), wrap);
+                        let name = img_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(&shown);
+                        self.state
+                            .set_toast(format!("Attached image: {name}"), false);
+                    } else {
+                        self.composer.insert_paste(&data, wrap);
+                    }
                     self.refresh_composer_popup();
+                } else if let Some(Overlay::JotNote { input }) = self.overlay.as_mut() {
+                    input.push_str(data.trim());
                 } else if let Some(Overlay::Providers {
                     login: Some(active),
                     ..
@@ -202,6 +220,31 @@ impl App<'_> {
         match action {
             HeaderAction::Sessions => self.open_sessions_overlay().await,
             HeaderAction::Models => self.open_models_overlay(1),
+            HeaderAction::Personas => self.open_models_overlay(2),
+            HeaderAction::Tiers => self.open_models_overlay(3),
+            HeaderAction::CycleEffort => self.cycle_effort().await,
+            HeaderAction::ActiveMode => {
+                let is_plan = self
+                    .state
+                    .chat
+                    .as_ref()
+                    .and_then(|c| c.live.selected.mode.as_deref())
+                    == Some("plan");
+                if is_plan {
+                    self.open_drawer(DrawerKind::Plan).await;
+                } else {
+                    self.state.drawer.toolbox_tab = 3; // Modes
+                    self.open_drawer(DrawerKind::Toolbox).await;
+                }
+            }
+            HeaderAction::SessionDrawer => self.open_drawer(DrawerKind::Session).await,
+            HeaderAction::Providers => self.open_providers_overlay().await,
+            HeaderAction::Nix => self.open_nix_overlay().await,
+            HeaderAction::ScrollBottom => self.state.scroll.scroll_to_bottom(),
+            HeaderAction::FocusComposer => {
+                self.state.selected_turn = None;
+                self.state.focus = Focus::Composer;
+            }
             HeaderAction::Palette => {
                 self.overlay = Some(Overlay::Palette {
                     query: String::new(),
@@ -220,6 +263,20 @@ impl App<'_> {
                 if !self.state.toggled_turns.remove(&idx) {
                     self.state.toggled_turns.insert(idx);
                 }
+            }
+            TranscriptAction::ToggleStep(turn_idx, step_idx) => {
+                let key = (turn_idx, step_idx);
+                if !self.state.toggled_steps.remove(&key) {
+                    self.state.toggled_steps.insert(key);
+                }
+            }
+            TranscriptAction::ToggleShell(idx) => {
+                if let Some(run) = self.state.shell_runs.get_mut(idx) {
+                    run.collapsed = !run.collapsed;
+                }
+            }
+            TranscriptAction::CopyText { label, text } => {
+                self.copy_text(&label, &text);
             }
             TranscriptAction::ToggleCall(call_id) => {
                 if !self.state.toggled_calls.remove(&call_id) {
@@ -261,6 +318,14 @@ impl App<'_> {
             }
             TranscriptAction::OpenChangesDrawer => self.open_drawer(DrawerKind::Changes).await,
             TranscriptAction::OpenPlanDrawer => self.open_drawer(DrawerKind::Plan).await,
+            TranscriptAction::OpenToolboxDrawer => self.open_drawer(DrawerKind::Toolbox).await,
+            TranscriptAction::OpenSessions => self.open_sessions_overlay().await,
+            TranscriptAction::OpenModels => self.open_models_overlay(1),
+            TranscriptAction::ResumeSession(id) => {
+                if let Err(err) = self.attach_session(id).await {
+                    self.state.set_toast(format!("Resume failed: {err}"), true);
+                }
+            }
             TranscriptAction::FocusAsk => {
                 if self.state.ask_draft.is_some() {
                     self.state.focus = Focus::AskCard;
@@ -412,6 +477,14 @@ impl App<'_> {
                 }
                 return;
             }
+            (false, true, KeyCode::Char('c')) => {
+                self.copy_last_reply();
+                return;
+            }
+            (false, true, KeyCode::Char('v')) => {
+                self.paste_clipboard_image().await;
+                return;
+            }
             (false, true, KeyCode::Char('g')) => {
                 self.edit_draft_in_external_editor();
                 return;
@@ -484,7 +557,7 @@ impl App<'_> {
         self.state.drawer.width_pct = next;
     }
 
-    fn composer_wrap_width(&self) -> usize {
+    pub(super) fn composer_wrap_width(&self) -> usize {
         let (w, _) = self.term.size();
         usize::from(w.max(24)).saturating_sub(4).max(16)
     }
@@ -546,7 +619,9 @@ impl App<'_> {
 
         match (ctrl, alt, shift, key.code) {
             (false, false, false, KeyCode::Esc) => {
-                if self.state.is_running() {
+                if self.abort_local_shell() {
+                    self.state.last_esc_at = None;
+                } else if self.state.is_running() {
                     self.state.last_esc_at = None;
                     self.abort_active_run().await;
                 } else if !self.composer.is_empty() {
@@ -734,6 +809,7 @@ impl App<'_> {
             KeyCode::Enter | KeyCode::Char('e') | KeyCode::Char('b') => {
                 self.edit_and_branch_selected_turn().await;
             }
+            KeyCode::Char('y') => self.copy_selected_turn(),
             KeyCode::Char('f') => {
                 if let Some(sel_id) = self.state.selected_turn.as_deref() {
                     if let Some(anchor) = self
@@ -929,6 +1005,7 @@ impl App<'_> {
             KeyCode::Char('s') if draft.is_plan => {
                 draft.editing_field = Some(ReviewField::SaveAs);
             }
+            KeyCode::Char('y') => self.copy_selected_turn(),
             KeyCode::Char('f') => {
                 draft.editing_field = Some(ReviewField::Feedback);
             }

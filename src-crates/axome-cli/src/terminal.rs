@@ -9,6 +9,7 @@ use std::path::Path;
 use std::process::Command;
 
 use anyhow::{Context, Result};
+use base64::Engine as _;
 use crossterm::cursor::{Hide, Show};
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
@@ -64,9 +65,20 @@ impl FullscreenTerminal {
         let _ = self.terminal.clear();
     }
 
+    /// Writes `text` to the host clipboard via OSC 52 (with tmux DCS passthrough
+    /// when `$TMUX` is set), so copying works both locally and over SSH.
+    pub fn copy_to_clipboard(&self, text: &str) -> Result<()> {
+        let seq = osc52_sequence(text, std::env::var_os("TMUX").is_some());
+        let mut out = io::stdout().lock();
+        out.write_all(seq.as_bytes()).context("write OSC 52")?;
+        out.flush().context("flush OSC 52")
+    }
+
     /// Renders one frame inside terminal synchronized-output brackets so
-    /// repaints never tear during streaming or scrolling.
-    pub fn draw<F>(&mut self, render: F)
+    /// repaints never tear during streaming or scrolling. `pre_draw` emits
+    /// raw escape sequences (e.g. Kitty graphics transmit/virtual-place)
+    /// inside the same synchronized bracket before Ratatui writes cells.
+    pub fn draw<F>(&mut self, pre_draw: &str, render: F)
     where
         F: FnOnce(&mut Frame<'_>),
     {
@@ -74,6 +86,9 @@ impl FullscreenTerminal {
             return;
         }
         let _ = execute!(self.terminal.backend_mut(), BeginSynchronizedUpdate);
+        if !pre_draw.is_empty() {
+            let _ = self.terminal.backend_mut().write_all(pre_draw.as_bytes());
+        }
         let _ = self.terminal.draw(render);
         let _ = execute!(self.terminal.backend_mut(), EndSynchronizedUpdate);
     }
@@ -108,6 +123,8 @@ impl FullscreenTerminal {
             return;
         }
         let mut out = io::stdout();
+        let clear_kitty = crate::images::kitty_delete_all(std::env::var_os("TMUX").is_some());
+        let _ = out.write_all(clear_kitty.as_bytes());
         if self.kitty_pushed {
             let _ = execute!(out, PopKeyboardEnhancementFlags);
             self.kitty_pushed = false;
@@ -163,6 +180,17 @@ impl Drop for FullscreenTerminal {
     }
 }
 
+/// Builds an OSC 52 escape sequence for copying `text` to the host clipboard.
+/// Wraps in tmux DCS passthrough when `in_tmux` is true.
+pub fn osc52_sequence(text: &str, in_tmux: bool) -> String {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(text);
+    if in_tmux {
+        format!("\x1bPtmux;\x1b\x1b]52;c;{encoded}\x07\x1b\\")
+    } else {
+        format!("\x1b]52;c;{encoded}\x07")
+    }
+}
+
 fn supports_fullscreen() -> bool {
     !matches!(std::env::var("TERM").as_deref(), Ok("dumb") | Ok(""))
 }
@@ -199,4 +227,18 @@ fn install_panic_restore() {
             prev(info);
         }));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::osc52_sequence;
+
+    #[test]
+    fn osc52_sequence_encodes_plain_and_tmux_passthrough() {
+        assert_eq!(osc52_sequence("hello", false), "\x1b]52;c;aGVsbG8=\x07");
+        assert_eq!(
+            osc52_sequence("hello", true),
+            "\x1bPtmux;\x1b\x1b]52;c;aGVsbG8=\x07\x1b\\"
+        );
+    }
 }

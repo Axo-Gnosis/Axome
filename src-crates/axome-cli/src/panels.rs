@@ -75,13 +75,52 @@ pub fn render_drawer(
         palette.border("│")
     };
 
-    // Row 0: sleek clickable tab strip with exact column hitboxes.
+    // Row 0: scrollable clickable tab strip keeping the active tab in view.
+    let all_tabs = DrawerKind::ALL;
+    let active_idx = all_tabs
+        .iter()
+        .position(|k| *k == state.drawer.active)
+        .unwrap_or(0);
+    let tab_widths: Vec<usize> = all_tabs.iter().map(|k| k.title().len() + 2).collect();
+    let total_tabs_w: usize = tab_widths.iter().sum();
+
+    let (start_idx, end_idx) = if total_tabs_w <= inner_w {
+        (0, all_tabs.len())
+    } else {
+        // Reserve up to 2 columns for `‹` / `›` overflow indicators.
+        let budget = inner_w.saturating_sub(2).max(1);
+        let mut s = active_idx;
+        let mut e = active_idx + 1;
+        let mut used = tab_widths[active_idx];
+        loop {
+            let mut grew = false;
+            if e < all_tabs.len() && used + tab_widths[e] <= budget {
+                used += tab_widths[e];
+                e += 1;
+                grew = true;
+            }
+            if s > 0 && used + tab_widths[s - 1] <= budget {
+                s -= 1;
+                used += tab_widths[s];
+                grew = true;
+            }
+            if !grew {
+                break;
+            }
+        }
+        (s, e)
+    };
+
     let mut tab_spans: Vec<Span<'static>> = Vec::new();
     let mut tab_hitboxes = Vec::new();
     let mut col = 2usize; // seam (1) + space (1)
-    for kind in DrawerKind::ALL {
+    if start_idx > 0 {
+        tab_spans.push(palette.muted("‹"));
+        col += 1;
+    }
+    for (idx, &kind) in all_tabs[start_idx..end_idx].iter().enumerate() {
         let raw_label = format!(" {} ", kind.title());
-        let lw = raw_label.chars().count();
+        let lw = tab_widths[start_idx + idx];
         if height != 0 && col < w {
             tab_hitboxes.push((col, (col + lw).min(w), kind));
         }
@@ -91,6 +130,9 @@ pub fn render_drawer(
         } else {
             tab_spans.push(palette.muted(raw_label));
         }
+    }
+    if end_idx < all_tabs.len() {
+        tab_spans.push(palette.muted("›"));
     }
     let mut hdr_spans = vec![seam.clone(), Span::raw(" ")];
     hdr_spans.extend(pad_line(Line::from(tab_spans), inner_w).spans);
@@ -112,6 +154,7 @@ pub fn render_drawer(
             DrawerKind::Jobs => render_jobs_tab(state, palette, content_w, &mut body),
             DrawerKind::Session => render_session_tab(state, palette, content_w, &mut body.lines),
             DrawerKind::Toolbox => render_toolbox_tab(state, palette, content_w, &mut body.lines),
+            DrawerKind::Notes => render_notes_tab(state, palette, content_w, &mut body),
             DrawerKind::Memory => render_memory_tab(state, palette, content_w, &mut body.lines),
             DrawerKind::Extensions => render_extensions_tab(state, palette, content_w, &mut body),
         }
@@ -862,6 +905,67 @@ fn render_toolbox_tab(state: &AppState, palette: &Palette, w: usize, out: &mut V
     }
 }
 
+fn render_notes_tab(state: &AppState, palette: &Palette, w: usize, body: &mut DrawerBody) {
+    let open: Vec<_> = state.notes.iter().filter(|n| !n.archived).collect();
+    let archived_count = state.notes.len().saturating_sub(open.len());
+
+    body.push(Line::from(vec![
+        palette.accent_soft(format!("Project Notes ({})", open.len())),
+        Span::raw("  "),
+        palette.muted(if archived_count > 0 {
+            format!("{archived_count} archived")
+        } else {
+            String::new()
+        }),
+    ]));
+    body.push(palette.muted("Enter add note:// to prompt · n jot note · a archive · d delete"));
+    body.push(palette.divider(w));
+
+    if open.is_empty() {
+        body.push(palette.dim("No open notes for this folder. Press n to jot one."));
+        return;
+    }
+
+    let mut ordered = open;
+    ordered.sort_by(|a, b| {
+        b.pinned
+            .cmp(&a.pinned)
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+    });
+    for note in ordered {
+        let pin = if note.pinned { "★ " } else { "" };
+        let tags = if note.tags.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "  {}",
+                note.tags
+                    .iter()
+                    .map(|t| format!("#{t}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )
+        };
+        let comments = if note.comments.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "  ({} comment{})",
+                note.comments.len(),
+                if note.comments.len() == 1 { "" } else { "s" }
+            )
+        };
+        body.selectable(
+            truncate_str(
+                &format!("{pin}{}{tags}{comments}", note.title),
+                w,
+                Some("…"),
+            ),
+            DrawerTarget::Note(note.id.clone()),
+        );
+    }
+}
+
 fn render_memory_tab(state: &AppState, palette: &Palette, w: usize, out: &mut Vec<Line<'static>>) {
     out.push(Line::from(palette.accent("Long-Term Memory")));
     let Some(status) = state.memory_status.as_ref() else {
@@ -1050,6 +1154,7 @@ mod tests {
                 color_depth: ColorDepth::None,
             },
             mode: ThemeMode::Axome,
+            project: None,
         };
         let rich = MarkdownRenderer::plain();
         let wide = render_drawer(&state, &palette, &rich, 60, 20);
@@ -1087,6 +1192,7 @@ mod tests {
                 color_depth: ColorDepth::TrueColor,
             },
             mode: ThemeMode::Axome,
+            project: None,
         };
         let rich = MarkdownRenderer::plain();
         let axome = render_drawer(&state, &palette, &rich, 60, 16);

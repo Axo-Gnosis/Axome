@@ -1,8 +1,7 @@
 //! Composer submission, slash command dispatch, Command Palette execution,
 //! session/turn actions, and external `$EDITOR` helpers.
 
-use std::borrow::Cow;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use axome_protocol::chat::{ChatEntryBody, ChatThinking};
 use serde_json::json;
@@ -10,7 +9,7 @@ use serde_json::json;
 use crate::composer::{LocalCommand, ParsedSubmission};
 use crate::overlays::{next_effort, Overlay, PaletteAction};
 use crate::state::{thinking_label, DrawerKind, DrawerTarget, Focus};
-use crate::theme::{save_theme_pref, ThemeMode};
+use crate::theme::{save_cli_prefs, CliPrefs, ThemeMode};
 
 use super::drawer::edited_file;
 use super::App;
@@ -66,6 +65,10 @@ impl App<'_> {
                     Ok(()) => self.composer.clear(),
                     Err(err) => self.state.set_toast(format!("Command failed: {err}"), true),
                 }
+            }
+            ParsedSubmission::Shell { command, attach } => {
+                self.composer.clear();
+                self.start_local_shell(command, attach).await;
             }
             ParsedSubmission::Parts(parts) => {
                 let Some(sid) = self.state.session_id().map(ToOwned::to_owned) else {
@@ -226,6 +229,7 @@ impl App<'_> {
     pub(super) fn cycle_fold(&mut self) {
         self.state.fold_level = self.state.fold_level.cycle();
         self.state.toggled_turns.clear();
+        self.state.toggled_steps.clear();
         self.state.toggled_calls.clear();
         self.state.toggled_changes.clear();
     }
@@ -258,11 +262,24 @@ impl App<'_> {
             PaletteAction::OpenDrawerJobs => self.open_drawer(DrawerKind::Jobs).await,
             PaletteAction::OpenDrawerSession => self.open_drawer(DrawerKind::Session).await,
             PaletteAction::OpenDrawerToolbox => self.open_drawer(DrawerKind::Toolbox).await,
+            PaletteAction::OpenDrawerNotes => self.open_drawer(DrawerKind::Notes).await,
             PaletteAction::OpenDrawerMemory => self.open_drawer(DrawerKind::Memory).await,
             PaletteAction::OpenDrawerExtensions => self.open_drawer(DrawerKind::Extensions).await,
+            PaletteAction::JotNote => {
+                self.overlay = Some(Overlay::JotNote {
+                    input: String::new(),
+                });
+            }
+            PaletteAction::PasteImage => self.paste_clipboard_image().await,
             PaletteAction::ToggleTheme => {
                 let next = self.palette.mode.toggle();
                 self.set_theme_mode(next);
+            }
+            PaletteAction::ToggleProjectColors => {
+                self.set_project_colors(!self.state.project_colors);
+            }
+            PaletteAction::ToggleShowImages => {
+                self.set_show_images(!self.state.show_images);
             }
             PaletteAction::CycleFold => self.cycle_fold(),
             PaletteAction::CycleEffort => self.cycle_effort().await,
@@ -278,12 +295,90 @@ impl App<'_> {
             PaletteAction::RenameTitle => self.open_title_editor(),
             PaletteAction::ForkLatest => self.fork_latest_turn().await,
             PaletteAction::OpenEditor => self.edit_draft_in_external_editor(),
+            PaletteAction::CopyLastReply => self.copy_last_reply(),
             // Quiet on success; failures still toast.
             PaletteAction::RefreshUsage => {
                 self.refresh_usage().await;
             }
             PaletteAction::Help => self.overlay = Some(Overlay::Help),
             PaletteAction::Quit => self.request_quit(),
+        }
+    }
+
+    pub(super) async fn paste_clipboard_image(&mut self) {
+        let result = tokio::task::spawn_blocking(super::clipboard::read_clipboard_image).await;
+        match result {
+            Ok(Ok(img)) => {
+                let wrap = self.composer_wrap_width();
+                let kb = (img.byte_len as f64 / 1024.0).max(0.1);
+                let name = img.name.clone();
+                self.composer
+                    .insert_image_attachment(img.name, img.bytes_b64, wrap);
+                self.state.focus = Focus::Composer;
+                self.state
+                    .set_toast(format!("Attached {name} ({kb:.1} KiB)."), false);
+            }
+            Ok(Err(err)) => self.state.set_toast(format!("{err}"), true),
+            Err(err) => self
+                .state
+                .set_toast(format!("Clipboard read failed: {err}"), true),
+        }
+    }
+
+    pub(super) fn copy_text(&mut self, label: &str, text: &str) {
+        if text.is_empty() {
+            self.state
+                .set_toast(format!("Nothing to copy ({label})."), false);
+            return;
+        }
+        match self.term.copy_to_clipboard(text) {
+            Ok(()) => {
+                let lines = text.lines().count().max(1);
+                let detail = if lines > 1 {
+                    format!("{lines} lines")
+                } else {
+                    format!("{} chars", text.chars().count())
+                };
+                self.state
+                    .set_toast(format!("Copied {label} ({detail})."), false);
+            }
+            Err(err) => self
+                .state
+                .set_toast(format!("Clipboard copy failed: {err}"), true),
+        }
+    }
+
+    pub(super) fn copy_last_reply(&mut self) {
+        let text = self.state.chat.as_ref().and_then(|chat| {
+            chat.entries.iter().rev().find_map(|entry| {
+                let ChatEntryBody::Assistant { blocks, .. } = &entry.body else {
+                    return None;
+                };
+                let joined = crate::transcript::assistant_final_text(blocks);
+                (!joined.is_empty()).then_some(joined)
+            })
+        });
+        match text {
+            Some(reply) => self.copy_text("last reply", &reply),
+            None => self
+                .state
+                .set_toast("No assistant reply to copy yet.", false),
+        }
+    }
+
+    pub(super) fn copy_selected_turn(&mut self) {
+        let Some(sel_id) = self.state.selected_turn.clone() else {
+            self.copy_last_reply();
+            return;
+        };
+        let Some(chat) = self.state.chat.as_ref() else {
+            return;
+        };
+        if let Some((label, text)) = crate::transcript::turn_copy_text(&chat.entries, &sel_id) {
+            self.copy_text(label, &text);
+        } else {
+            self.state
+                .set_toast("Nothing to copy in selected turn.", false);
         }
     }
 
@@ -434,13 +529,56 @@ impl App<'_> {
         }
     }
 
+    fn persist_cli_prefs(&self) {
+        save_cli_prefs(
+            self.config_dir.as_deref(),
+            CliPrefs {
+                theme: self.palette.mode,
+                show_images: self.state.show_images,
+                project_colors: self.state.project_colors,
+            },
+        );
+    }
+
     pub(super) fn set_theme_mode(&mut self, mode: ThemeMode) {
         self.palette.set_mode(mode);
         self.rich = self.palette.markdown_renderer();
-        save_theme_pref(self.config_dir.as_deref(), mode);
+        self.persist_cli_prefs();
         self.term.invalidate();
         self.state
             .set_toast(format!("Theme: {}", mode.label()), false);
+    }
+
+    pub(super) fn set_project_colors(&mut self, enabled: bool) {
+        self.state.project_colors = enabled;
+        self.palette
+            .set_project(enabled.then_some(self.state.folder.as_str()));
+        self.rich = self.palette.markdown_renderer();
+        self.persist_cli_prefs();
+        self.term.invalidate();
+        self.state.set_toast(
+            if enabled {
+                "Project colors: on"
+            } else {
+                "Project colors: off"
+            },
+            false,
+        );
+    }
+
+    pub(super) fn set_show_images(&mut self, enabled: bool) {
+        self.state.show_images = enabled;
+        self.images.set_enabled(enabled);
+        self.persist_cli_prefs();
+        self.term.invalidate();
+        let label = if !enabled {
+            "Inline images: off"
+        } else if self.images.supported() {
+            "Inline images: on"
+        } else {
+            "Inline images: on (terminal does not advertise Kitty graphics)"
+        };
+        self.state.set_toast(label, false);
     }
 
     pub(super) fn request_quit(&mut self) {
@@ -455,12 +593,18 @@ impl App<'_> {
         }
     }
 
+    pub(super) fn open_in_external_editor(&mut self, path: &Path) -> anyhow::Result<()> {
+        let res = self.term.run_external_editor(path);
+        self.images.forget_resident();
+        res
+    }
+
     pub(super) fn edit_draft_in_external_editor(&mut self) {
         let tmp = std::env::temp_dir().join(format!("axome-draft-{}.md", uuid::Uuid::new_v4()));
         if std::fs::write(&tmp, self.composer.text()).is_err() {
             return;
         }
-        if let Err(err) = self.term.run_external_editor(&tmp) {
+        if let Err(err) = self.open_in_external_editor(&tmp) {
             self.state.set_toast(format!("Editor error: {err}"), true);
         } else if let Ok(updated) = std::fs::read_to_string(&tmp) {
             let trimmed = updated.trim_end_matches('\n').to_owned();
@@ -476,7 +620,7 @@ impl App<'_> {
         }
         let target = match (self.state.drawer.files_tab, self.state.drawer.selected()) {
             (0, Some(DrawerTarget::Edited(key))) => {
-                edited_file(&self.state, key).map(|file| Cow::Borrowed(Path::new(&file.path)))
+                edited_file(&self.state, key).map(|file| PathBuf::from(&file.path))
             }
             (1, Some(DrawerTarget::Local(path))) => {
                 self.state.local_files.as_ref().and_then(|local| {
@@ -484,13 +628,13 @@ impl App<'_> {
                         .files
                         .iter()
                         .find(|file| file.path == *path)
-                        .map(|file| Cow::Owned(Path::new(&local.root).join(&file.path)))
+                        .map(|file| Path::new(&local.root).join(&file.path))
                 })
             }
             _ => None,
         };
         if let Some(path) = target {
-            if let Err(err) = self.term.run_external_editor(&path) {
+            if let Err(err) = self.open_in_external_editor(&path) {
                 self.state.set_toast(format!("Editor error: {err}"), true);
             }
         }
@@ -519,8 +663,7 @@ impl App<'_> {
         };
         let anchor = &self.state.turn_anchors[next];
         self.state.selected_turn = Some(anchor.user_entry_id.clone());
-        let line = anchor.line;
-        self.state.scroll.ensure_line_visible(line);
+        self.state.pending_scroll_to_selected = true;
     }
 
     pub(super) async fn edit_and_branch_selected_turn(&mut self) {

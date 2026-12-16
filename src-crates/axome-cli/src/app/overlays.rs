@@ -144,6 +144,47 @@ impl App<'_> {
                 }
             },
 
+            Overlay::JotNote { input } => match key.code {
+                KeyCode::Esc => keep = false,
+                KeyCode::Enter => {
+                    let text = input.trim().to_owned();
+                    keep = false;
+                    if !text.is_empty() {
+                        let note_input = axome_protocol::notes::NoteInput {
+                            id: None,
+                            parts: vec![axome_protocol::chat::ChatPart::Text { text }],
+                            tags: Vec::new(),
+                            color: None,
+                            pinned: false,
+                        };
+                        match self
+                            .backend
+                            .notes_save(self.state.folder.clone(), note_input)
+                            .await
+                        {
+                            Ok(saved) => {
+                                if let Ok(notes) =
+                                    self.backend.notes_list(self.state.folder.clone()).await
+                                {
+                                    self.state.notes = notes;
+                                }
+                                self.state.set_toast(
+                                    format!("Saved note (note://{}).", saved.note.id),
+                                    false,
+                                );
+                            }
+                            Err(err) => {
+                                self.state
+                                    .set_toast(format!("Save note failed: {err}"), true);
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    edit_line_input(input, key);
+                }
+            },
+
             Overlay::Palette { query, selected } => match key.code {
                 KeyCode::Esc => keep = false,
                 KeyCode::Up => *selected = selected.saturating_sub(1),

@@ -196,6 +196,21 @@ impl MdStyles {
 }
 
 /// Markdown + syntax-highlighting renderer backed by `pulldown-cmark` and `syntect`.
+/// One rendered fenced code block (or Mermaid diagram) inside a Markdown document,
+/// with its header line index in `RenderedMarkdown::lines` and raw source text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodeBlockSpan {
+    pub header_line: usize,
+    pub lang: String,
+    pub code: String,
+}
+
+/// Rendered Markdown lines plus copyable fenced code-block metadata.
+pub struct RenderedMarkdown {
+    pub lines: Vec<Line<'static>>,
+    pub code_blocks: Vec<CodeBlockSpan>,
+}
+
 #[derive(Clone, Copy)]
 pub struct MarkdownRenderer {
     styles: MdStyles,
@@ -217,10 +232,16 @@ impl MarkdownRenderer {
                 color_depth: crate::theme::ColorDepth::None,
             },
             mode: crate::theme::ThemeMode::Terminal,
+            project: None,
         })
     }
 
+    #[cfg(test)]
     pub fn render(&self, markdown: &str, width: usize) -> Vec<Line<'static>> {
+        self.render_with_blocks(markdown, width).lines
+    }
+
+    pub fn render_with_blocks(&self, markdown: &str, width: usize) -> RenderedMarkdown {
         let w = width.max(12);
         let mut opts = Options::empty();
         opts.insert(Options::ENABLE_TABLES);
@@ -253,6 +274,7 @@ struct RenderCtx {
     styles: MdStyles,
     width: usize,
     out: Vec<Line<'static>>,
+    code_blocks: Vec<CodeBlockSpan>,
     cur_spans: Vec<Span<'static>>,
     style_stack: Vec<Style>,
     quote_depth: usize,
@@ -272,6 +294,7 @@ impl RenderCtx {
             styles,
             width,
             out: Vec::new(),
+            code_blocks: Vec::new(),
             cur_spans: Vec::new(),
             style_stack: Vec::new(),
             quote_depth: 0,
@@ -603,23 +626,41 @@ impl RenderCtx {
         };
         let inner_w = self.width.saturating_sub(4).max(8);
 
-        // Top border with optional language label.
+        // Top border with optional language label and subtle right-aligned copy cue.
         let top_label = if lang.is_empty() {
             String::new()
         } else {
             format!(" {lang} ")
         };
+        let copy_cue = " copy ";
         let label_w = visible_width(&top_label);
-        let top_fill = self.width.saturating_sub(3 + label_w);
+        let copy_w = visible_width(copy_cue);
+        let show_copy = self.width >= 3 + label_w + copy_w + 3;
+        let top_fill = if show_copy {
+            self.width.saturating_sub(3 + label_w + copy_w + 1)
+        } else {
+            self.width.saturating_sub(3 + label_w)
+        };
+        let header_line = self.out.len();
         let mut top_spans = vec![Span::styled(format!("{tl}{hz}"), self.styles.border)];
         if !top_label.is_empty() {
             top_spans.push(Span::styled(top_label, self.styles.muted));
         }
-        top_spans.push(Span::styled(
-            format!("{}{tr}", hz.repeat(top_fill)),
-            self.styles.border,
-        ));
+        top_spans.push(Span::styled(hz.repeat(top_fill), self.styles.border));
+        if show_copy {
+            top_spans.push(Span::styled(copy_cue, self.styles.muted));
+            top_spans.push(Span::styled(format!("{hz}{tr}"), self.styles.border));
+        } else {
+            top_spans.push(Span::styled(tr.to_owned(), self.styles.border));
+        }
         self.out.push(Line::from(top_spans));
+
+        let trimmed = code.strip_suffix('\n').unwrap_or(code);
+        self.code_blocks.push(CodeBlockSpan {
+            header_line,
+            lang: lang.to_owned(),
+            code: trimmed.to_owned(),
+        });
 
         // Highlight each line with syntect (falling back to plain text).
         let ss = syntax_set();
@@ -632,7 +673,6 @@ impl RenderCtx {
         let mut parse_state = syntax.map(ParseState::new);
         let mut scopes = ScopeStack::new();
 
-        let trimmed = code.strip_suffix('\n').unwrap_or(code);
         for raw_line in trimmed.split('\n') {
             let line_with_nl = format!("{raw_line}\n");
             let styled_line = if let Some(state) = parse_state.as_mut() {
@@ -677,12 +717,33 @@ impl RenderCtx {
         };
 
         let top_label = " mermaid ";
-        let top_fill = self.width.saturating_sub(3 + visible_width(top_label));
-        self.out.push(Line::from(vec![
+        let copy_cue = " copy ";
+        let label_w = visible_width(top_label);
+        let copy_w = visible_width(copy_cue);
+        let show_copy = self.width >= 3 + label_w + copy_w + 3;
+        let top_fill = if show_copy {
+            self.width.saturating_sub(3 + label_w + copy_w + 1)
+        } else {
+            self.width.saturating_sub(3 + label_w)
+        };
+        let header_line = self.out.len();
+        let mut top_spans = vec![
             Span::styled(format!("{tl}{hz}"), self.styles.border),
             Span::styled(top_label, self.styles.accent),
-            Span::styled(format!("{}{tr}", hz.repeat(top_fill)), self.styles.border),
-        ]));
+            Span::styled(hz.repeat(top_fill), self.styles.border),
+        ];
+        if show_copy {
+            top_spans.push(Span::styled(copy_cue, self.styles.muted));
+            top_spans.push(Span::styled(format!("{hz}{tr}"), self.styles.border));
+        } else {
+            top_spans.push(Span::styled(tr.to_owned(), self.styles.border));
+        }
+        self.out.push(Line::from(top_spans));
+        self.code_blocks.push(CodeBlockSpan {
+            header_line,
+            lang: "mermaid".to_owned(),
+            code: code.strip_suffix('\n').unwrap_or(code).to_owned(),
+        });
 
         for art_line in art_lines {
             let mut row = vec![Span::styled(format!("{vt} "), self.styles.border)];
@@ -768,12 +829,15 @@ impl RenderCtx {
         self.push_blank();
     }
 
-    fn finish(mut self) -> Vec<Line<'static>> {
+    fn finish(mut self) -> RenderedMarkdown {
         self.flush_paragraph();
         while self.out.last().is_some_and(|l| l.spans.is_empty()) {
             self.out.pop();
         }
-        self.out
+        RenderedMarkdown {
+            lines: self.out,
+            code_blocks: self.code_blocks,
+        }
     }
 }
 
@@ -901,6 +965,7 @@ mod tests {
                 color_depth: ColorDepth::TrueColor,
             },
             mode: ThemeMode::Axome,
+            project: None,
         };
         let md = MarkdownRenderer::new(p);
         let src = "# Title\n\n- one\n- two\n\n```rust\nfn main() { let x = 42; }\n```\n\n| A | B |\n|---|---|\n| 1 | 2 |\n";
@@ -926,6 +991,7 @@ mod tests {
                 color_depth: ColorDepth::TrueColor,
             },
             mode: ThemeMode::Axome,
+            project: None,
         };
         let md = MarkdownRenderer::new(p);
 
@@ -987,6 +1053,7 @@ mod tests {
                 color_depth: ColorDepth::TrueColor,
             },
             mode: ThemeMode::Terminal,
+            project: None,
         };
         let term_lines = MarkdownRenderer::new(term_p).render(flow, 80);
         for line in term_lines {

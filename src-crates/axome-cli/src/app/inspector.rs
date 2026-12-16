@@ -92,7 +92,8 @@ impl App<'_> {
     ) {
         let id = self.state.session_id();
         let memory = visible == Some(DrawerKind::Memory);
-        let (changes, files, context, captures, status, extensions) = tokio::join!(
+        let notes_needed = visible == Some(DrawerKind::Notes);
+        let (changes, files, context, captures, status, extensions, notes) = tokio::join!(
             for_session(changes, self.state.chat.as_ref(), |chat| self
                 .read_changes(chat)),
             for_session(local, id, |id| self.read_local_files(id)),
@@ -105,6 +106,10 @@ impl App<'_> {
                     .axo_extensions_get(Some(self.state.folder.clone()))
                     .await
             }),
+            when(
+                notes_needed,
+                self.backend.notes_list(self.state.folder.clone())
+            ),
         );
         if let Some(result) = changes {
             self.state.changes = self.state.read_result("changes", result);
@@ -123,6 +128,11 @@ impl App<'_> {
         }
         if let Some(result) = extensions {
             self.state.extensions = self.state.read_result("extensions", result);
+        }
+        if let Some(result) = notes {
+            if let Some(list) = self.state.read_result("notes", result) {
+                self.state.notes = list;
+            }
         }
         if let Some(result) = files {
             self.state.local_files = self.state.read_result("local files", result);

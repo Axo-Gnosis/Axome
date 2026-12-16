@@ -101,10 +101,11 @@ axome-cli -p "List the workspace crates" --json
 
 ## Features
 
-- **Fullscreen scrollable transcript:** Alternate-screen layout with internal scrolling, Markdown rendering (`pulldown-cmark` + `syntect`), ASCII/Unicode Mermaid diagrams (`mmdflux`), collapsible steps/tools/thoughts, inline `ask` prompts, plan and result reviews, and turn file-change diffs.
-- **Session tree and branching:** Bottom-anchored session tree (`Esc Esc` or `Ctrl+T`) with search, filters, branch switching, and forking. Navigating up into the transcript lets you pick an earlier user message to edit and branch from that point.
-- **Multi-line composer:** Slash-command and argument autocomplete (`/resume`, `/theme`, `/mode`, plus session commands, modes, and skills), `@` fuzzy file mentions, paste folding, `axo-predict` ghost text, external `$VISUAL`/`$EDITOR` editing (`Alt+G`), mid-turn steering (`Enter`), and follow-up queuing (`Alt+Enter`).
-- **Resizable inspector drawer (`Ctrl+D`):** Session/Context/Usage, Subagents & Teams, Background Jobs, Session Files and diffs, Toolbox, Plan, Memory, and project Nix environment selection.
+- **Fullscreen scrollable transcript:** Alternate-screen layout with internal scrolling, Markdown rendering (`pulldown-cmark` + `syntect`), ASCII/Unicode Mermaid diagrams (`mmdflux`), live step folding with a rolling 5-line output tail on active tools, clickable code-block copy (OSC 52), inline `ask` prompts, plan and result reviews, and collapsible changed-file summaries directly under `Worked for`.
+- **Session tree and branching:** Bottom-anchored session tree (`Esc Esc` or `Ctrl+T`) with search, filters, branch switching, and forking. Navigating up into the transcript lets you copy (`y`), toggle files (`f`), or edit and branch from an earlier user message.
+- **Multi-line composer:** Slash-command and argument autocomplete (`/resume`, `/theme`, `/mode`, plus session commands, modes, and skills), `@` fuzzy file mentions, `#` project note mentions (`note://`), clipboard image paste (`Alt+V`) and image drop with inline thumbnail cards, inline `!cmd` / `!!cmd` Nix shell escape, paste folding, `axo-predict` ghost text, external `$VISUAL`/`$EDITOR` editing (`Alt+G`), mid-turn steering (`Enter`), and follow-up queuing (`Alt+Enter`).
+- **Inline terminal images:** Renders composer thumbnails, sent user image attachments, and tool-result images (`read`, screenshots) inline via Kitty Graphics Protocol Unicode placeholders (`U=1`, supported by Ghostty, Kitty, Rio, and tmux passthrough), with an `Inline images` toggle in Settings (`Alt+,`) and Command Palette (`Ctrl+P`).
+- **Resizable inspector drawer (`Ctrl+D`):** Session/Context/Usage, Subagents & Teams, Background Jobs, Session Files and diffs, Toolbox, Notes (jot, archive, insert `note://`), Plan, Memory, and project Nix environment selection.
 - **Dual themes:** Switch live between `Axome` (desktop Axome warm tokens over a transparent terminal canvas) and `Terminal` (strict 16-color ANSI following your terminal palette) via `/theme`. Preference is saved to `~/.config/axome/cli.json`.
 
 ## Keyboard and mouse shortcuts
@@ -120,7 +121,10 @@ Press `F1` inside `axome-cli` for the built-in reference, or `Ctrl+P` for the Co
 | `Ctrl+D` / `Left` `Right` / `Tab` | Toggle inspector panel / switch top tabs / sub-tabs |
 | Drag seam / `<` `>` / `m` | Resize or expand inspector panel |
 | `Enter` / `Shift+Enter` | Send or steer / insert newline |
-| `Alt+Enter` / `Alt+G` | Queue follow-up / edit draft in `$EDITOR` |
+| `Alt+Enter` / `Alt+G` | Queue follow-up (or send queued) / edit draft in `$EDITOR` |
+| `Alt+C` / `Alt+V` | Copy last reply via OSC 52 / paste clipboard image |
+| `!cmd` / `!!cmd` | Run local shell command in Nix env / run and attach output |
+| `@` / `#` | Fuzzy file mentions / project note mentions (`note://`) |
 | `Ctrl+Backspace` / `Ctrl+Delete` | Delete word backward / forward |
 | `Ctrl+Left` `Right` / `Ctrl+A` `E` | Word jump / line start and end |
 | `Ctrl+U` / `K` / `Z` / `Y` | Kill to line start / end / undo / redo |
