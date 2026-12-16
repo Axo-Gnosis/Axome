@@ -10,9 +10,9 @@ use axome_protocol::{
     axo::{AxoAccountUsage, AxoExtensions, AxoProvidersPayload},
     chat::{
         ChatAnswer, ChatAnswerValue, ChatAskBlock, ChatBlock, ChatChanges, ChatContextDetails,
-        ChatDelta, ChatEntryBody, ChatEvent, ChatFileChange, ChatJobOutput, ChatLocalFiles,
-        ChatModelCatalog, ChatNestedToolCall, ChatQuestions, ChatReview, ChatServiceTier,
-        ChatState, ChatThinking,
+        ChatDelta, ChatEntryBody, ChatEvent, ChatFileChange, ChatJobOutput, ChatLive,
+        ChatLocalFiles, ChatModelCatalog, ChatNestedToolCall, ChatPlanThen, ChatQuestions,
+        ChatReview, ChatServiceTier, ChatState, ChatThinking,
     },
     folder::SavedProject,
     git::{GitBrief, GitWorktreeList},
@@ -393,6 +393,7 @@ pub struct ReviewDraft {
     pub save_as: String,
     pub feedback: String,
     pub editing_field: Option<ReviewField>,
+    /// Index into [`ReviewDraft::actions`].
     pub selected_action: usize,
 }
 
@@ -402,7 +403,86 @@ pub enum ReviewField {
     Feedback,
 }
 
+/// One choice on a review card. The card renders, cycles and dispatches
+/// from the same ordered slice, so labels and behavior cannot drift apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewAction {
+    /// Accept the plan through one `chat_accept_plan` request.
+    AcceptPlan(PlanAccept),
+    /// Send feedback asking for a revised plan or result.
+    Revise,
+    /// Accept a reviewed mode result.
+    AcceptResult,
+    /// Dismiss a reviewed mode result.
+    Dismiss,
+}
+
+/// What follows a plan acceptance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanAccept {
+    /// Keep working in this run.
+    Work,
+    /// Compact the session, then implement.
+    CompactWork,
+    /// Save, then implement from a new session (only after a successful save).
+    WorkInNewSession,
+    /// Save without implementing.
+    SaveOnly,
+}
+
+impl PlanAccept {
+    pub fn then(self) -> ChatPlanThen {
+        match self {
+            Self::Work => ChatPlanThen::Work,
+            Self::CompactWork => ChatPlanThen::CompactWork,
+            Self::WorkInNewSession | Self::SaveOnly => ChatPlanThen::Save,
+        }
+    }
+}
+
+impl ReviewAction {
+    pub const PLAN: &[Self] = &[
+        Self::AcceptPlan(PlanAccept::Work),
+        Self::AcceptPlan(PlanAccept::CompactWork),
+        Self::AcceptPlan(PlanAccept::WorkInNewSession),
+        Self::AcceptPlan(PlanAccept::SaveOnly),
+        Self::Revise,
+    ];
+    pub const RESULT: &[Self] = &[Self::AcceptResult, Self::Revise, Self::Dismiss];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AcceptPlan(PlanAccept::Work) => "Work",
+            Self::AcceptPlan(PlanAccept::CompactWork) => "Compact & Work",
+            Self::AcceptPlan(PlanAccept::WorkInNewSession) => "Work in New Session",
+            Self::AcceptPlan(PlanAccept::SaveOnly) => "Save Only",
+            Self::Revise => "Request Changes",
+            Self::AcceptResult => "Accept",
+            Self::Dismiss => "Dismiss",
+        }
+    }
+}
+
 impl ReviewDraft {
+    /// Ordered choices for this review: five for plans, three for results.
+    pub fn actions(&self) -> &'static [ReviewAction] {
+        if self.is_plan {
+            ReviewAction::PLAN
+        } else {
+            ReviewAction::RESULT
+        }
+    }
+
+    pub fn selected(&self) -> Option<ReviewAction> {
+        self.actions().get(self.selected_action).copied()
+    }
+
+    /// Moves the selection by `delta`, wrapping at either end.
+    pub fn cycle(&mut self, delta: isize) {
+        let len = self.actions().len() as isize;
+        self.selected_action = (self.selected_action as isize + delta).rem_euclid(len) as usize;
+    }
+
     pub fn from_review(review: &ChatReview) -> Self {
         let save_as = review
             .result
@@ -487,12 +567,87 @@ pub struct DrawerState {
     pub toolbox_tab: usize,
     pub files_tab: usize,
     pub active_diff: Option<crate::panels::SnapshotDiff>,
-    pub active_job_id: Option<String>,
-    pub active_job_output: Option<ChatJobOutput>,
-    pub inspected_child_id: Option<String>,
+    pub job_watch: Option<JobWatch>,
     pub inspected_child_state: Option<ChatState>,
     /// Column spans of drawer tab buttons in screen coordinates for mouse clicking.
     pub tab_hitboxes: Vec<(usize, usize, DrawerKind)>,
+}
+
+/// Advertised Jobs drawer tail: decoded UTF-8 bytes retained per watched job.
+pub const JOB_OUTPUT_TAIL: usize = 128 * 1024;
+
+/// The background job the Jobs drawer streams; a successful watch may have no output yet.
+#[derive(Debug, Clone)]
+pub struct JobWatch {
+    pub id: String,
+    pub output: Option<ChatJobOutput>,
+    retained: usize,
+}
+
+impl JobWatch {
+    pub fn new(id: String) -> Self {
+        Self {
+            id,
+            output: None,
+            retained: 0,
+        }
+    }
+
+    /// Replaces the output on `reset` (or first output), otherwise appends the delta
+    /// keeping capture/truncation flags sticky and the latest `done`; then keeps the tail.
+    pub fn merge(&mut self, reset: bool, output: ChatJobOutput) {
+        let added: usize = output.chunks.iter().map(|chunk| chunk.text.len()).sum();
+        match self.output.as_mut() {
+            Some(existing) if !reset => {
+                existing.chunks.extend(output.chunks);
+                existing.capture_failed |= output.capture_failed;
+                existing.truncated |= output.truncated;
+                existing.done = output.done;
+                self.retained += added;
+            }
+            _ => {
+                self.output = Some(output);
+                self.retained = added;
+            }
+        }
+        if self.retained > JOB_OUTPUT_TAIL {
+            if let Some(output) = self.output.as_mut() {
+                self.retained -= keep_tail(output, self.retained - JOB_OUTPUT_TAIL);
+            }
+        }
+    }
+}
+
+/// Drops `excess` bytes from the head: oldest whole chunks first, then the next
+/// chunk's head up to the following scalar boundary. Returns the bytes removed.
+// ponytail: a partial head cut moves the rest of that chunk; fine for host-sized chunks.
+fn keep_tail(output: &mut ChatJobOutput, mut excess: usize) -> usize {
+    let mut removed = 0;
+    let whole = output
+        .chunks
+        .iter()
+        .take_while(|chunk| {
+            let fits = chunk.text.len() <= excess;
+            if fits {
+                excess -= chunk.text.len();
+                removed += chunk.text.len();
+            }
+            fits
+        })
+        .count();
+    output.chunks.drain(..whole);
+    if excess > 0 {
+        if let Some(head) = output.chunks.first_mut() {
+            let cut = head.text.ceil_char_boundary(excess);
+            head.text.drain(..cut);
+            removed += cut;
+            if head.text.is_empty() {
+                output.chunks.remove(0);
+            }
+        }
+    }
+    output.truncated = true;
+    removed
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -507,6 +662,10 @@ pub enum DrawerTarget {
 }
 
 impl DrawerState {
+    pub(crate) fn visible(&self) -> Option<DrawerKind> {
+        self.open.then_some(self.active)
+    }
+
     pub fn selected(&self) -> Option<&DrawerTarget> {
         self.targets.get(self.selected?).map(|(_, target)| target)
     }
@@ -624,9 +783,7 @@ impl Default for DrawerState {
             toolbox_tab: 0,
             files_tab: 0,
             active_diff: None,
-            active_job_id: None,
-            active_job_output: None,
-            inspected_child_id: None,
+            job_watch: None,
             inspected_child_state: None,
             tab_hitboxes: Vec::new(),
         }
@@ -862,14 +1019,12 @@ impl AppState {
     }
 
     pub(crate) fn close_child(&mut self) {
-        self.drawer.inspected_child_id = None;
         self.drawer.inspected_child_state = None;
         self.drawer.child_scroll = 0;
     }
 
     fn reset_job_watch(&mut self) {
-        self.drawer.active_job_id = None;
-        self.drawer.active_job_output = None;
+        self.drawer.job_watch = None;
     }
 
     fn reset_branch_state(&mut self) {
@@ -911,9 +1066,9 @@ impl AppState {
         }
     }
 
-    /// Applies one incoming [`ChatEvent`] to `self.chat` and synchronizes
-    /// derived drafts (`ask_draft`, `review_draft`, run timer).
-    pub fn apply_chat_event(&mut self, event: ChatEvent) {
+    /// Applies one incoming [`ChatEvent`] to `self.chat`, synchronizes derived
+    /// drafts (`ask_draft`, `review_draft`, run timer) and reports what it replaced.
+    pub(crate) fn apply_chat_event(&mut self, event: ChatEvent) -> ChatInvalidation {
         let sync_live = matches!(event, ChatEvent::Snapshot { .. } | ChatEvent::Live { .. });
         match event {
             ChatEvent::Snapshot { ref state } => {
@@ -930,34 +1085,10 @@ impl AppState {
                 } else {
                     self.reset_session_state();
                 }
-                reduce_chat(&mut self.chat, event);
             }
-            ChatEvent::Entry { .. } | ChatEvent::Live { .. } | ChatEvent::Delta { .. } => {
-                reduce_chat(&mut self.chat, event);
-            }
-            ChatEvent::SessionTools { tools } => {
-                if let Some(chat) = self.chat.as_mut() {
-                    chat.session_tools = tools;
-                }
-            }
-            ChatEvent::ExtensionCatalog {
-                commands,
-                tool_origins,
-                diagnostics,
-                toolbox,
-            } => {
-                if let Some(chat) = self.chat.as_mut() {
-                    chat.commands = commands;
-                    chat.tool_origins = tool_origins;
-                    chat.extension_diagnostics = diagnostics;
-                    chat.toolbox = toolbox;
-                }
-            }
-            ChatEvent::Error { message } => {
+            ChatEvent::Error { ref message } => {
                 self.set_toast(format!("Chat error: {message}"), true);
             }
-            // App handles terminal events together with dropping the subscription.
-            ChatEvent::Closed { .. } => {}
             ChatEvent::Reconnecting => {
                 self.set_toast("Reconnecting to session…", false);
             }
@@ -966,22 +1097,20 @@ impl AppState {
                 reset,
                 output,
             } => {
-                if self.drawer.active_job_id.as_deref() == Some(job_id.as_str()) {
-                    if reset || self.drawer.active_job_output.is_none() {
-                        self.drawer.active_job_output = Some(output);
-                    } else if let Some(existing) = self.drawer.active_job_output.as_mut() {
-                        existing.chunks.extend(output.chunks);
-                        existing.capture_failed |= output.capture_failed;
-                        existing.truncated |= output.truncated;
-                        existing.done = output.done;
-                    }
+                if let Some(watch) = self.drawer.job_watch.as_mut().filter(|w| w.id == job_id) {
+                    watch.merge(reset, output);
                 }
+                return ChatInvalidation::default();
             }
+            // App handles terminal events together with dropping the subscription.
+            _ => {}
         }
+        let changed = reduce_chat(&mut self.chat, event);
         if sync_live {
             self.sync_run_timer(self.is_running());
             self.sync_pending_drafts();
         }
+        changed
     }
 
     /// Applies an event to an inspected child subagent transcript in the drawer.
@@ -993,7 +1122,9 @@ impl AppState {
             ChatEvent::Reconnecting => {
                 self.set_toast("Reconnecting to child session…", false);
             }
-            _ => reduce_chat(&mut self.drawer.inspected_child_state, event),
+            _ => {
+                reduce_chat(&mut self.drawer.inspected_child_state, event);
+            }
         }
     }
 
@@ -1146,10 +1277,45 @@ impl AppState {
     }
 }
 
-fn reduce_chat(chat: &mut Option<ChatState>, event: ChatEvent) {
+/// What replacing one session's live state invalidated, for App-owned reads and effects.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ChatInvalidation {
+    /// A snapshot replaced the transcript (branch navigation or reattachment).
+    pub(crate) branch: bool,
+    pub(crate) files: bool,
+    /// The first review's plan target changed.
+    pub(crate) review: bool,
+    /// The first review went from present to absent, plan or not.
+    pub(crate) review_dismissed: bool,
+    pub(crate) title: bool,
+}
+
+impl ChatInvalidation {
+    fn between(old: &ChatLive, new: &ChatLive) -> Self {
+        let (old_review, new_review) = (old.reviews.first(), new.reviews.first());
+        Self {
+            branch: false,
+            files: old.files_revision != new.files_revision,
+            review: old_review.and_then(review_target) != new_review.and_then(review_target),
+            review_dismissed: old_review.is_some() && new_review.is_none(),
+            title: old.title != new.title,
+        }
+    }
+}
+
+/// Mirrors one event into a root or child chat; drafts, toasts and jobs stay with the caller.
+fn reduce_chat(chat: &mut Option<ChatState>, event: ChatEvent) -> ChatInvalidation {
     match event {
         ChatEvent::Snapshot { state } => {
+            let changed = chat
+                .as_ref()
+                .map(|old| ChatInvalidation::between(&old.live, &state.live))
+                .unwrap_or_default();
             *chat = Some(*state);
+            return ChatInvalidation {
+                branch: true,
+                ..changed
+            };
         }
         ChatEvent::Entry { entry } => {
             if let Some(chat) = chat {
@@ -1161,7 +1327,9 @@ fn reduce_chat(chat: &mut Option<ChatState>, event: ChatEvent) {
         }
         ChatEvent::Live { live } => {
             if let Some(chat) = chat {
+                let changed = ChatInvalidation::between(&chat.live, &live);
                 chat.live = *live;
+                return changed;
             }
         }
         ChatEvent::Delta { delta } => {
@@ -1169,8 +1337,30 @@ fn reduce_chat(chat: &mut Option<ChatState>, event: ChatEvent) {
                 apply_delta(chat, delta);
             }
         }
-        _ => {}
+        ChatEvent::SessionTools { tools } => {
+            if let Some(chat) = chat {
+                chat.session_tools = tools;
+            }
+        }
+        ChatEvent::ExtensionCatalog {
+            commands,
+            tool_origins,
+            diagnostics,
+            toolbox,
+        } => {
+            if let Some(chat) = chat {
+                chat.commands = commands;
+                chat.tool_origins = tool_origins;
+                chat.extension_diagnostics = diagnostics;
+                chat.toolbox = toolbox;
+            }
+        }
+        ChatEvent::Error { .. }
+        | ChatEvent::Closed { .. }
+        | ChatEvent::Reconnecting
+        | ChatEvent::JobOutput { .. } => {}
     }
+    ChatInvalidation::default()
 }
 
 pub fn apply_delta(chat: &mut ChatState, delta: ChatDelta) {
@@ -1221,14 +1411,15 @@ pub fn apply_delta(chat: &mut ChatState, delta: ChatDelta) {
                     text: String::new(),
                 });
             }
-            let prev_args = match blocks.get(index) {
-                Some(ChatBlock::ToolCall { arguments, .. }) => arguments.clone(),
-                _ => serde_json::Value::Null,
+            let arguments = match (arguments, &mut blocks[index]) {
+                (Some(arguments), _) => arguments,
+                (None, ChatBlock::ToolCall { arguments, .. }) => std::mem::take(arguments),
+                (None, _) => serde_json::Value::Null,
             };
             blocks[index] = ChatBlock::ToolCall {
                 id,
                 name,
-                arguments: arguments.unwrap_or(prev_args),
+                arguments,
                 partial,
             };
         }
@@ -1340,6 +1531,59 @@ pub(crate) fn test_chat() -> ChatState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axome_protocol::chat::{ChatOutputChunk, ChatOutputStream};
+
+    #[test]
+    fn review_cards_render_cycle_and_dispatch_from_one_ordered_list() {
+        let rows = |actions: &[ReviewAction]| -> Vec<(&str, Option<ChatPlanThen>)> {
+            actions
+                .iter()
+                .map(|a| match a {
+                    ReviewAction::AcceptPlan(accept) => (a.label(), Some(accept.then())),
+                    _ => (a.label(), None),
+                })
+                .collect()
+        };
+        assert_eq!(
+            rows(ReviewAction::PLAN),
+            [
+                ("Work", Some(ChatPlanThen::Work)),
+                ("Compact & Work", Some(ChatPlanThen::CompactWork)),
+                ("Work in New Session", Some(ChatPlanThen::Save)),
+                ("Save Only", Some(ChatPlanThen::Save)),
+                ("Request Changes", None),
+            ]
+        );
+        assert_eq!(
+            ReviewAction::RESULT,
+            [
+                ReviewAction::AcceptResult,
+                ReviewAction::Revise,
+                ReviewAction::Dismiss
+            ]
+        );
+
+        let mut draft = ReviewDraft {
+            call_id: "c".into(),
+            is_plan: false,
+            save_as: String::new(),
+            feedback: String::new(),
+            editing_field: None,
+            selected_action: 0,
+        };
+        draft.cycle(-1);
+        assert_eq!(draft.selected(), Some(ReviewAction::Dismiss));
+        draft.cycle(1);
+        assert_eq!(draft.selected(), Some(ReviewAction::AcceptResult));
+        draft.is_plan = true;
+        draft.cycle(-1);
+        assert_eq!(draft.selected(), Some(ReviewAction::Revise));
+        draft.cycle(-1);
+        assert_eq!(
+            draft.selected(),
+            Some(ReviewAction::AcceptPlan(PlanAccept::SaveOnly))
+        );
+    }
 
     #[test]
     fn sticky_scroll_pauses_on_scroll_up_and_resumes_at_bottom() {
@@ -1389,12 +1633,11 @@ mod tests {
         let mut child = test_chat();
         child.session_id = "child".into();
         child.is_child = true;
-        state.drawer.inspected_child_id = Some(child.session_id.clone());
         state.apply_child_event(ChatEvent::Snapshot {
             state: Box::new(child),
         });
         state.drawer.child_scroll = 4;
-        state.drawer.active_job_id = Some("job".into());
+        state.drawer.job_watch = Some(JobWatch::new("job".into()));
         state.apply_chat_event(ChatEvent::JobOutput {
             job_id: "job".into(),
             reset: true,
@@ -1405,6 +1648,20 @@ mod tests {
                 done: false,
             },
         });
+    }
+
+    fn inspected_child(state: &AppState) -> Option<(&str, usize)> {
+        let child = state.drawer.inspected_child_state.as_ref()?;
+        Some((child.session_id.as_str(), state.drawer.child_scroll))
+    }
+
+    /// Watched job id and whether its output (if any) recorded a capture failure.
+    fn watched_job(state: &AppState) -> Option<(&str, Option<bool>)> {
+        let watch = state.drawer.job_watch.as_ref()?;
+        Some((
+            watch.id.as_str(),
+            watch.output.as_ref().map(|out| out.capture_failed),
+        ))
     }
 
     #[test]
@@ -1422,7 +1679,8 @@ mod tests {
         });
         assert_eq!(state.selected_turn.as_deref(), Some("turn"));
         assert!(state.toggled_turns.is_empty());
-        assert_eq!(state.drawer.active_job_id.as_deref(), Some("job"));
+        assert_eq!(watched_job(&state), Some(("job", Some(true))));
+        assert_eq!(inspected_child(&state), Some(("child", 4)));
 
         branch.entries.clear();
         state.apply_chat_event(ChatEvent::Snapshot {
@@ -1444,9 +1702,8 @@ mod tests {
         inspect_child_and_watch_job(&mut state);
 
         state.install_chat(Box::new(chat.clone()));
-        assert!(state.drawer.active_job_id.is_none());
-        assert!(state.drawer.active_job_output.is_none());
-        assert_eq!(state.drawer.inspected_child_id.as_deref(), Some("child"));
+        assert_eq!(watched_job(&state), None);
+        assert_eq!(inspected_child(&state), Some(("child", 4)));
         assert_eq!(
             state.review_draft.as_ref().unwrap().feedback,
             "unsaved review"
@@ -1475,12 +1732,10 @@ mod tests {
         assert!(state.run_started_at.is_none());
         assert!(state.review_draft.as_ref().unwrap().feedback.is_empty());
         assert_eq!(state.focus, Focus::Composer);
-        assert!(state.drawer.active_job_id.is_none());
-        assert!(state.drawer.active_job_output.is_none());
-        assert!(state.drawer.inspected_child_id.is_none());
-        assert!(state.drawer.inspected_child_state.is_none());
-        assert!(state.drawer.active_diff.is_none());
+        assert_eq!(watched_job(&state), None);
+        assert_eq!(inspected_child(&state), None);
         assert_eq!(state.drawer.child_scroll, 0);
+        assert!(state.drawer.active_diff.is_none());
         assert_eq!(state.drawer.selected, None);
         assert!(state.drawer.open);
         assert_eq!(state.drawer.width_pct, 50);
@@ -1492,21 +1747,154 @@ mod tests {
         state.install_chat(Box::new(review_branch()));
         inspect_child_and_watch_job(&mut state);
 
+        // Hiding the drawer keeps mirroring the inspected child.
+        state.drawer.open = false;
         state.apply_child_event(ChatEvent::Error {
             message: "temporary failure".into(),
         });
-        assert!(state.drawer.inspected_child_state.is_some());
+        let mut live = state
+            .drawer
+            .inspected_child_state
+            .as_ref()
+            .unwrap()
+            .live
+            .clone();
+        live.running = true;
+        state.apply_child_event(ChatEvent::Live {
+            live: Box::new(live),
+        });
+        assert_eq!(inspected_child(&state), Some(("child", 4)));
+        assert!(
+            state
+                .drawer
+                .inspected_child_state
+                .as_ref()
+                .unwrap()
+                .live
+                .running
+        );
         state.close_child();
-        assert!(state.drawer.inspected_child_state.is_none());
+        assert_eq!(inspected_child(&state), None);
         assert_eq!(state.drawer.child_scroll, 0);
         assert_eq!(state.session_id(), Some("s1"));
         assert!(state.review_draft.is_some());
-        assert_eq!(state.drawer.active_job_id.as_deref(), Some("job"));
+        assert_eq!(watched_job(&state), Some(("job", Some(true))));
 
+        inspect_child_and_watch_job(&mut state);
         state.close_chat();
         assert!(state.session_id().is_none());
         assert!(state.review_draft.is_none());
-        assert!(state.drawer.active_job_id.is_none());
+        assert_eq!(watched_job(&state), None);
+        assert_eq!(inspected_child(&state), None);
+    }
+
+    fn job_output(chunks: &[(ChatOutputStream, &str)], done: bool) -> ChatJobOutput {
+        ChatJobOutput {
+            chunks: chunks
+                .iter()
+                .map(|(stream, text)| ChatOutputChunk {
+                    stream: *stream,
+                    text: (*text).into(),
+                })
+                .collect(),
+            capture_failed: false,
+            truncated: false,
+            done,
+        }
+    }
+
+    fn retained(watch: &JobWatch) -> usize {
+        let output = watch.output.as_ref().unwrap();
+        let bytes = output.chunks.iter().map(|c| c.text.len()).sum();
+        assert_eq!(bytes, watch.retained);
+        bytes
+    }
+
+    /// The Jobs drawer advertises a 128 KiB tail of decoded UTF-8; it must hold
+    /// for appended deltas and replacements alike, at scalar boundaries.
+    #[test]
+    fn job_watch_merge_keeps_advertised_utf8_tail() {
+        use ChatOutputStream::{Stderr, Stdout};
+        let mut state = AppState::new("project".into());
+        state.install_chat(Box::new(test_chat()));
+        state.drawer.job_watch = Some(JobWatch::new("job".into()));
+        let send = |state: &mut AppState, id: &str, reset: bool, output: ChatJobOutput| {
+            state.apply_chat_event(ChatEvent::JobOutput {
+                job_id: id.into(),
+                reset,
+                output,
+            });
+        };
+
+        // Many small mixed-stream deltas: sticky flags, latest done, unrelated ids ignored.
+        let mut first = job_output(&[(Stdout, "a")], false);
+        first.capture_failed = true;
+        send(&mut state, "job", false, first);
+        let line = "b".repeat(64);
+        for i in 0..JOB_OUTPUT_TAIL / 64 + 4 {
+            let stream = if i % 2 == 0 { Stdout } else { Stderr };
+            send(
+                &mut state,
+                "job",
+                false,
+                job_output(&[(stream, &line)], false),
+            );
+        }
+        send(
+            &mut state,
+            "other",
+            true,
+            job_output(&[(Stdout, "zz")], true),
+        );
+        let watch = state.drawer.job_watch.as_ref().unwrap();
+        let output = watch.output.as_ref().unwrap();
+        assert_eq!(retained(watch), JOB_OUTPUT_TAIL);
+        assert_eq!(output.chunks.len(), JOB_OUTPUT_TAIL / 64);
+        assert_eq!(
+            (output.chunks[0].stream, output.chunks[1].stream),
+            (Stdout, Stderr)
+        );
+        assert!(output.capture_failed && output.truncated && !output.done);
+
+        // Large reset replaces everything and trims the multibyte head at the next scalar.
+        let head = "é".repeat(JOB_OUTPUT_TAIL / 2 + 1);
+        send(
+            &mut state,
+            "job",
+            true,
+            job_output(&[(Stderr, &head), (Stdout, "tail\n")], false),
+        );
+        let watch = state.drawer.job_watch.as_ref().unwrap();
+        let output = watch.output.as_ref().unwrap();
+        assert!(retained(watch) <= JOB_OUTPUT_TAIL);
+        assert_eq!(retained(watch), JOB_OUTPUT_TAIL - 1);
+        assert!(output.chunks[0].text.starts_with('é'));
+        assert_eq!(output.chunks[1].text, "tail\n");
+        assert!(output.truncated && !output.capture_failed);
+
+        // Final completion within budget keeps local truncation sticky.
+        send(&mut state, "job", false, job_output(&[], true));
+        let output = state
+            .drawer
+            .job_watch
+            .as_ref()
+            .unwrap()
+            .output
+            .as_ref()
+            .unwrap();
+        assert!(output.done && output.truncated);
+
+        // An untrimmed reset reports exactly what the host sent.
+        send(&mut state, "job", true, job_output(&[(Stdout, "ok")], true));
+        let output = state
+            .drawer
+            .job_watch
+            .as_ref()
+            .unwrap()
+            .output
+            .as_ref()
+            .unwrap();
+        assert!(!output.truncated && output.done);
     }
 
     #[test]
@@ -1557,6 +1945,96 @@ mod tests {
                 text: "Hello world".into()
             }
         );
+    }
+
+    #[test]
+    fn tool_call_delta_keeps_omitted_arguments_and_replaces_sent_ones() {
+        let mut chat = test_chat();
+        let call = |arguments: Option<serde_json::Value>| ChatDelta::ToolCall {
+            index: 0,
+            id: "call".into(),
+            name: "bash".into(),
+            arguments,
+            partial: true,
+        };
+        let args = |chat: &ChatState| match &chat.streaming.as_ref().unwrap()[0] {
+            ChatBlock::ToolCall { arguments, .. } => arguments.clone(),
+            block => panic!("not a tool call: {block:?}"),
+        };
+        apply_delta(&mut chat, call(None));
+        assert_eq!(args(&chat), serde_json::Value::Null);
+        apply_delta(&mut chat, call(Some(serde_json::json!({ "cmd": "ls" }))));
+        apply_delta(&mut chat, call(None));
+        assert_eq!(args(&chat), serde_json::json!({ "cmd": "ls" }));
+        apply_delta(&mut chat, call(Some(serde_json::json!({ "cmd": "pwd" }))));
+        assert_eq!(args(&chat), serde_json::json!({ "cmd": "pwd" }));
+    }
+
+    #[test]
+    fn child_mirror_receives_its_own_tools_and_catalog() {
+        let mut state = AppState::new("project".into());
+        state.install_chat(Box::new(test_chat()));
+        inspect_child_and_watch_job(&mut state);
+        let tool: axome_protocol::chat::ChatSessionTool =
+            serde_json::from_value(serde_json::json!({
+                "name": "child_tool", "summary": "", "description": "", "parameters": null,
+                "exposure": "direct", "promoted": false, "allowedInMode": true,
+            }))
+            .unwrap();
+        state.apply_child_event(ChatEvent::SessionTools { tools: vec![tool] });
+        state.apply_child_event(ChatEvent::ExtensionCatalog {
+            commands: vec![],
+            tool_origins: BTreeMap::from([("child_tool".into(), "ext".into())]),
+            diagnostics: vec!["child diagnostic".into()],
+            toolbox: Default::default(),
+        });
+        let child = state.drawer.inspected_child_state.as_ref().unwrap();
+        assert_eq!(child.session_tools[0].name, "child_tool");
+        assert_eq!(child.extension_diagnostics, ["child diagnostic"]);
+        assert_eq!(child.tool_origins["child_tool"], "ext");
+        let root = state.chat.as_ref().unwrap();
+        assert!(root.session_tools.is_empty() && root.extension_diagnostics.is_empty());
+    }
+
+    #[test]
+    fn live_replacement_reports_review_files_and_title_invalidations() {
+        let mut state = AppState::new("project".into());
+        let chat = review_branch();
+        state.install_chat(Box::new(chat.clone()));
+        let mut live = chat.live.clone();
+        let apply = |state: &mut AppState, live: &ChatLive| {
+            state.apply_chat_event(ChatEvent::Live {
+                live: Box::new(live.clone()),
+            })
+        };
+
+        // Identical live state invalidates nothing.
+        assert_eq!(apply(&mut state, &live), ChatInvalidation::default());
+
+        // Same plan target under a new revision and title: files + title only.
+        live.files_revision = 1;
+        live.title = Some("Titled".into());
+        let changed = apply(&mut state, &live);
+        assert!(changed.files && changed.title && !changed.review && !changed.branch);
+
+        // Different plan file is a different target.
+        live.reviews[0].result = serde_json::json!({ "file": "local://other.md" });
+        let changed = apply(&mut state, &live);
+        assert!(changed.review && !changed.files && !changed.title);
+
+        // A non-plan review has no target either, so only presence tracks dismissal.
+        live.reviews[0].plan = false;
+        assert!(apply(&mut state, &live).review);
+        live.reviews.clear();
+        let changed = apply(&mut state, &live);
+        assert!(changed.review_dismissed && !changed.review);
+
+        // A branch snapshot is distinct and still compares against the prior live state.
+        let changed = state.apply_chat_event(ChatEvent::Snapshot {
+            state: Box::new(chat),
+        });
+        assert!(changed.branch && changed.files && changed.title && changed.review);
+        assert!(!changed.review_dismissed);
     }
 
     #[test]

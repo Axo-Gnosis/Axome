@@ -8,11 +8,12 @@ use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::Frame;
 
+use crate::markdown::MarkdownRenderer;
 use crate::overlays::render_overlay;
 use crate::panels::render_drawer;
 use crate::state::{thinking_label, tier_label, Focus, HeaderAction};
 use crate::stipple::render_stipple;
-use crate::theme::{join_spans, pad_line, scrollbar_thumb};
+use crate::theme::{pad_line, scrollbar_thumb, BarFit};
 use crate::transcript::{format_tokens, render_transcript};
 
 use super::App;
@@ -38,9 +39,12 @@ impl App<'_> {
         let w = usize::from(width.max(30));
         let h = usize::from(height.max(10));
         self.images.begin_frame();
+        // Derived from the current palette for the drawer and both transcript passes.
+        let rich = MarkdownRenderer::new(self.palette);
 
         // 1. Sleek top status bar with clickable pill hitboxes.
-        let header = self.render_header(w);
+        let (header, header_hits) = build_header_bar(&self.state, &self.palette, w);
+        self.state.header_hitboxes = header_hits;
 
         // 2. Bottom pinned banners + borderless composer + status bar.
         let mut bottom_banners: Vec<Line<'static>> = Vec::new();
@@ -120,7 +124,8 @@ impl App<'_> {
             &mut self.images,
         );
 
-        let status = self.render_status(w);
+        let (status, status_hits) = build_status_bar(&self.state, &self.palette, w);
+        self.state.footer_hitboxes = status_hits;
 
         // Keep header on row 0 and status pinned on the very last row (`h - 1`),
         // trimming popup height first on very small viewports so nothing ever
@@ -159,7 +164,7 @@ impl App<'_> {
             let layout = render_drawer(
                 &self.state,
                 &self.palette,
-                &self.rich,
+                &rich,
                 drawer_w as u16,
                 middle_height,
             );
@@ -177,7 +182,7 @@ impl App<'_> {
             let mut rendered = render_transcript(
                 &self.state,
                 &self.palette,
-                &self.rich,
+                &rich,
                 content_w as u16,
                 middle_height,
                 &mut self.images,
@@ -187,7 +192,7 @@ impl App<'_> {
                 rendered = render_transcript(
                     &self.state,
                     &self.palette,
-                    &self.rich,
+                    &rich,
                     content_w as u16,
                     middle_height,
                     &mut self.images,
@@ -325,23 +330,56 @@ impl App<'_> {
             }
         });
     }
+}
 
-    fn render_header(&mut self, width: usize) -> Line<'static> {
-        build_header_bar(&mut self.state, &self.palette, width)
-    }
+/// Header or status bar click ranges, in terminal columns.
+type BarHits = Vec<(usize, usize, HeaderAction)>;
 
-    fn render_status(&mut self, width: usize) -> Line<'static> {
-        build_status_bar(&mut self.state, &self.palette, width)
+/// One side of a bar: its spans and each clickable item's cell range, built
+/// together so ranges always match the cells they label.
+#[derive(Default)]
+struct BarSide {
+    spans: Vec<Span<'static>>,
+    hits: BarHits,
+    width: usize,
+}
+
+impl BarSide {
+    /// Appends one item (one or more spans), clickable when `action` is set.
+    fn push(
+        &mut self,
+        spans: impl IntoIterator<Item = Span<'static>>,
+        action: Option<HeaderAction>,
+    ) {
+        let start = self.width;
+        for span in spans {
+            self.width += span.width();
+            self.spans.push(span);
+        }
+        if let Some(action) = action {
+            self.hits.push((start, self.width, action));
+        }
     }
 }
 
+/// Places both sides' hit ranges onto the fitted bar, keeping only cells that
+/// were actually retained (never under an ellipsis, gap or the other side).
+fn place_hits(left: BarHits, right: BarHits, fit: BarFit) -> BarHits {
+    let clip = |hits: BarHits, kept: usize, origin: usize| {
+        hits.into_iter()
+            .filter(move |(s, _, _)| *s < kept)
+            .map(move |(s, e, action)| (origin + s, origin + e.min(kept), action))
+    };
+    clip(left, fit.left_cells, 0)
+        .chain(clip(right, fit.right_cells, fit.right_start))
+        .collect()
+}
+
 fn build_header_bar(
-    state: &mut crate::state::AppState,
+    state: &crate::state::AppState,
     palette: &crate::theme::Palette,
     width: usize,
-) -> Line<'static> {
-    state.header_hitboxes.clear();
-
+) -> (Line<'static>, BarHits) {
     let folder_name = Path::new(&state.folder)
         .file_name()
         .and_then(|n| n.to_str())
@@ -352,20 +390,20 @@ fn build_header_bar(
         .and_then(|c| c.live.title.as_deref())
         .unwrap_or("New Chat");
 
-    let left = Line::from(vec![
-        Span::raw(" "),
-        palette.accent("◆"),
-        Span::raw(" "),
-        palette.bright(folder_name),
-        Span::raw(" "),
-        palette.muted("·"),
-        Span::raw(" "),
-        palette.dim(title),
-    ]);
-    let left_w = left.width();
-    state
-        .header_hitboxes
-        .push((0, left_w.min(width), HeaderAction::Sessions));
+    let mut left = BarSide::default();
+    left.push(
+        [
+            Span::raw(" "),
+            palette.accent("◆"),
+            Span::raw(" "),
+            palette.bright(folder_name),
+            Span::raw(" "),
+            palette.muted("·"),
+            Span::raw(" "),
+            palette.dim(title),
+        ],
+        Some(HeaderAction::Sessions),
+    );
 
     // Top bar stays clean: only active non-default mode/persona + panel toggle.
     let mut right_pills: Vec<(Span<'static>, HeaderAction)> = Vec::new();
@@ -391,40 +429,34 @@ fn build_header_bar(
     };
     right_pills.push((panel_pill, HeaderAction::ToggleDrawer));
 
-    let mut right_spans = join_spans(
-        right_pills.iter().map(|(s, _)| s.clone()).collect(),
-        Span::raw(" "),
-    )
-    .spans;
-    right_spans.push(Span::raw(" "));
-    let right = Line::from(right_spans);
-    let right_w = right.width();
-    let mut cursor_col = width.saturating_sub(right_w);
-    for (pill, action) in &right_pills {
-        let pw = pill.width();
-        state
-            .header_hitboxes
-            .push((cursor_col, cursor_col + pw, *action));
-        cursor_col += pw + 1;
+    let mut right = BarSide::default();
+    for (i, (pill, action)) in right_pills.into_iter().enumerate() {
+        if i > 0 {
+            right.push([Span::raw(" ")], None);
+        }
+        right.push([pill], Some(action));
     }
+    right.push([Span::raw(" ")], None);
 
-    palette.header_bar(left, right, width)
+    let (line, fit) = palette.header_bar(Line::from(left.spans), Line::from(right.spans), width);
+    (line, place_hits(left.hits, right.hits, fit))
 }
 
 fn build_status_bar(
-    state: &mut crate::state::AppState,
+    state: &crate::state::AppState,
     palette: &crate::theme::Palette,
     width: usize,
-) -> Line<'static> {
-    state.footer_hitboxes.clear();
-
+) -> (Line<'static>, BarHits) {
     if let Some(toast) = state.active_toast() {
         let msg = if toast.is_error {
             Line::from(palette.err(format!(" ! {}", toast.message)))
         } else {
             Line::from(palette.ok(format!(" • {}", toast.message)))
         };
-        return palette.status_bar(msg, Line::from(" "), width);
+        return (
+            palette.status_bar(msg, Line::from(" "), width).0,
+            Vec::new(),
+        );
     }
 
     // Quiet Pi-style footer: telemetry on left, active model/effort/tier on right.
@@ -488,81 +520,45 @@ fn build_status_bar(
         ));
     }
 
-    let mut left_spans = vec![Span::raw(" ")];
-    let mut left_col = 1usize;
     let sep = palette.muted(" · ");
-    let sep_w = sep.width();
+    let mut left = BarSide::default();
+    left.push([Span::raw(" ")], None);
     for (i, (span, action)) in left_items.into_iter().enumerate() {
         if i > 0 {
-            left_spans.push(sep.clone());
-            left_col += sep_w;
+            left.push([sep.clone()], None);
         }
-        let sw = span.width();
-        state
-            .footer_hitboxes
-            .push((left_col, left_col + sw, action));
-        left_spans.push(span);
-        left_col += sw;
+        left.push([span], Some(action));
     }
-    let left = Line::from(left_spans);
 
-    // Build right side with independent hitboxes for model, thinking, tier, and Ctrl+P.
-    let mut right_spans: Vec<Span<'static>> = Vec::new();
-    let mut right_rel_hits: Vec<(usize, usize, HeaderAction)> = Vec::new();
-    let mut rel_col = 0usize;
+    // Right side: model, thinking, tier and Ctrl+P, each with its own hit range.
+    let mut right = BarSide::default();
     if let Some(chat) = state.chat.as_ref() {
         let sel = &chat.live.selected;
-        let model_span = palette.dim(sel.model.as_deref().unwrap_or("select model").to_owned());
-        let mw = model_span.width();
-        right_rel_hits.push((rel_col, rel_col + mw, HeaderAction::Models));
-        right_spans.push(model_span);
-        rel_col += mw;
-
+        right.push(
+            [palette.dim(sel.model.as_deref().unwrap_or("select model").to_owned())],
+            Some(HeaderAction::Models),
+        );
         if sel.thinking != ChatThinking::Off {
-            right_spans.push(sep.clone());
-            rel_col += sep_w;
-            let eff_span = palette.dim(thinking_label(sel.thinking));
-            let ew = eff_span.width();
-            right_rel_hits.push((rel_col, rel_col + ew, HeaderAction::CycleEffort));
-            right_spans.push(eff_span);
-            rel_col += ew;
+            right.push([sep.clone()], None);
+            right.push(
+                [palette.dim(thinking_label(sel.thinking))],
+                Some(HeaderAction::CycleEffort),
+            );
         }
-
         if sel.applied_service_tier != ChatServiceTier::Standard {
-            right_spans.push(sep.clone());
-            rel_col += sep_w;
-            let tier_span = palette.dim(tier_label(sel.applied_service_tier));
-            let tw = tier_span.width();
-            right_rel_hits.push((rel_col, rel_col + tw, HeaderAction::Tiers));
-            right_spans.push(tier_span);
-            rel_col += tw;
+            right.push([sep.clone()], None);
+            right.push(
+                [palette.dim(tier_label(sel.applied_service_tier))],
+                Some(HeaderAction::Tiers),
+            );
         }
-
-        let gap = palette.muted("  ");
-        rel_col += gap.width();
-        right_spans.push(gap);
+        right.push([palette.muted("  ")], None);
     }
+    right.push([palette.muted("Ctrl+P")], Some(HeaderAction::Palette));
+    right.push([Span::raw(" ")], None);
 
-    let pal_span = palette.muted("Ctrl+P");
-    let pw = pal_span.width();
-    right_rel_hits.push((rel_col, rel_col + pw, HeaderAction::Palette));
-    right_spans.push(pal_span);
-    right_spans.push(Span::raw(" "));
-
-    let right = Line::from(right_spans);
-    let right_origin = width.saturating_sub(right.width());
-    // Clip any left hitboxes that would overlap the right section on narrow viewports.
-    state.footer_hitboxes.retain(|(s, _, _)| *s < right_origin);
-    for (_, e, _) in &mut state.footer_hitboxes {
-        *e = (*e).min(right_origin);
-    }
-    for (s, e, action) in right_rel_hits {
-        state
-            .footer_hitboxes
-            .push((right_origin + s, right_origin + e, action));
-    }
-
-    palette.status_bar(left, right, width)
+    let (line, fit) = palette.status_bar(Line::from(left.spans), Line::from(right.spans), width);
+    (line, place_hits(left.hits, right.hits, fit))
 }
 
 fn paint_transcript_pane(
@@ -601,7 +597,13 @@ mod tests {
 
     fn frame(state: &mut AppState, left: usize, height: usize) -> Vec<Line<'static>> {
         let palette = Palette::with_mode(Default::default());
-        let layout = render_drawer(state, &palette, &palette.markdown_renderer(), 34, height);
+        let layout = render_drawer(
+            state,
+            &palette,
+            &crate::markdown::MarkdownRenderer::new(palette),
+            34,
+            height,
+        );
         state.drawer.install_layout(layout, left)
     }
 
@@ -791,7 +793,8 @@ mod tests {
             }),
         });
 
-        let header = build_header_bar(&mut state, &palette, 120);
+        let (header, header_hits) = build_header_bar(&state, &palette, 120);
+        state.header_hitboxes = header_hits;
         let header_text = line_plain_text(&header);
         let hit = |boxes: &[(usize, usize, HeaderAction)], needle: &str, text: &str| {
             let byte_idx = text.find(needle).expect(needle);
@@ -814,7 +817,8 @@ mod tests {
             Some(HeaderAction::ToggleDrawer)
         );
 
-        let footer = build_status_bar(&mut state, &palette, 120);
+        let (footer, footer_hits) = build_status_bar(&state, &palette, 120);
+        state.footer_hitboxes = footer_hits;
         let footer_text = line_plain_text(&footer);
         assert_eq!(
             hit(&state.footer_hitboxes, "Transcript", &footer_text),
@@ -848,5 +852,19 @@ mod tests {
             hit(&state.footer_hitboxes, "Ctrl+P", &footer_text),
             Some(HeaderAction::Palette)
         );
+
+        // Narrow bar + wide-glyph folder/title truncates the left side; the
+        // Sessions hitbox must shrink with it, never swallowing right pills.
+        state.folder = "/repo/世界世界世界世界-project".into();
+        state.chat.as_mut().unwrap().live.title = Some("界界界界 wide title".into());
+        let (header, header_hits) = build_header_bar(&state, &palette, 48);
+        let header_text = line_plain_text(&header);
+        for (pill, action) in [
+            ("◆ /research", HeaderAction::ActiveMode),
+            ("axophyte", HeaderAction::Personas),
+            ("◧", HeaderAction::ToggleDrawer),
+        ] {
+            assert_eq!(hit(&header_hits, pill, &header_text), Some(action));
+        }
     }
 }

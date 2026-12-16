@@ -1,37 +1,18 @@
 //! In-process host operations for fullscreen and print clients.
 
-use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+use std::collections::HashMap;
+use std::future::Future;
+use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
-use axome_core::{events::HostEvent, Host, HostDirs, HostOptions};
+use axome_core::{errors::ApiError, events::HostEvent, Host, HostOptions};
 use axome_protocol::{
-    axo::{
-        AxoAccountUsage, AxoExtensionProblem, AxoExtensions, AxoLoginStarted, AxoLoginStatus,
-        AxoProvidersPayload,
-    },
-    axo_settings::AxoSettings,
-    chat::{
-        ChatAnswer, ChatBlob, ChatChangeGroup, ChatChanges, ChatContextDetails, ChatEvent,
-        ChatForkInfo, ChatJobOutput, ChatKeywordMatch, ChatLinkTarget, ChatLocalFiles,
-        ChatModelCatalog, ChatNestedToolCall, ChatPart, ChatPlanThen, ChatServiceTier, ChatState,
-        ChatThinking,
-    },
-    folder::SavedProject,
-    git::{
-        DiffFileContent, GitBrief, GitWorktreeCheckout, GitWorktreeList, GitWorktreeOp,
-        GitWorktreeResult,
-    },
-    memory::{MemoryCaptureQuery, MemoryCaptureRun, MemoryStatus},
-    nix_env::{NixDetection, NixEnvRecord},
-    notes::{Note, NoteDeleted, NoteInput, NoteSaved},
-    predict::PredictSuggestion,
-    session::SessionIndexSnapshot,
-    settings::{EffectiveSettingsPayload, MemorySettings, PredictSettings, SettingsFileResult},
+    axo::AxoExtensionProblem,
+    chat::{ChatEvent, ChatState},
+    memory::MemoryCaptureRun,
 };
 
-use crate::tree::SessionTree;
 use tokio::sync::{broadcast, mpsc};
 
 /// Lightweight, cloneable host notifications broadcast to the CLI event loop.
@@ -154,15 +135,6 @@ impl Drop for ChatSubscription {
     }
 }
 
-/// Configuration for spinning up an in-process [`Backend`].
-#[derive(Debug, Clone, Default)]
-pub struct LocalBackendConfig {
-    pub config_dir: Option<PathBuf>,
-    pub data_dir: Option<PathBuf>,
-    pub cache_dir: Option<PathBuf>,
-    pub bun: Option<PathBuf>,
-}
-
 /// In-process [`Backend`] backed directly by [`axome_core::Host`].
 #[derive(Clone)]
 pub struct Backend {
@@ -171,22 +143,9 @@ pub struct Backend {
 }
 
 impl Backend {
-    /// Creates an in-process Axome host sharing desktop Axome's directories and
-    /// `axome.db` unless overridden. Must be called inside a Tokio runtime.
-    pub fn new(config: LocalBackendConfig) -> Result<Self> {
-        let mut dirs = HostDirs::from_env().map_err(|e| anyhow!(e))?;
-        if let Some(config_dir) = config.config_dir {
-            dirs.config = config_dir;
-        }
-        if let Some(data_dir) = config.data_dir {
-            dirs.data = data_dir;
-        }
-        if let Some(cache_dir) = config.cache_dir {
-            dirs.cache = cache_dir;
-        }
-        let mut options = HostOptions::new(dirs, "axome.db");
-        options.bun = config.bun;
-
+    /// Creates an in-process Axome host from resolved options. Must be called
+    /// inside a Tokio runtime.
+    pub fn new(options: HostOptions) -> Result<Self> {
         let (events_tx, _) = broadcast::channel(128);
         let tx = events_tx.clone();
         let host = Arc::new(Host::new(
@@ -201,16 +160,36 @@ impl Backend {
         Ok(Self { host, events_tx })
     }
 
-    async fn blocking<T, F>(&self, f: F) -> Result<T>
+    /// Axome config directory the host resolved (overrides already applied).
+    pub(crate) fn config_dir(&self) -> &Path {
+        &self.host.dirs.config
+    }
+
+    /// Runs a synchronous host operation on the blocking pool. The returned
+    /// future owns everything it needs, so callers may keep mutating state.
+    pub(crate) fn call<T, F>(&self, f: F) -> impl Future<Output = Result<T>>
     where
         T: Send + 'static,
-        F: FnOnce(Arc<Host>) -> Result<T, axome_core::errors::ApiError> + Send + 'static,
+        F: FnOnce(&Host) -> Result<T, ApiError> + Send + 'static,
     {
         let host = Arc::clone(&self.host);
-        let result = tokio::task::spawn_blocking(move || f(host))
-            .await
-            .map_err(|err| anyhow!("backend task failed: {err}"))?;
-        result.map_err(|err| anyhow!("{err}"))
+        async move {
+            tokio::task::spawn_blocking(move || f(&host))
+                .await
+                .map_err(|err| anyhow!("backend task failed: {err}"))?
+                .map_err(anyhow::Error::from)
+        }
+    }
+
+    /// [`Self::call`] for folder-scoped operations: owns `folder` before
+    /// spawning and hands it to `f`.
+    pub(crate) fn in_folder<T, F>(&self, folder: &str, f: F) -> impl Future<Output = Result<T>>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Host, String) -> Result<T, ApiError> + Send + 'static,
+    {
+        let folder = folder.to_owned();
+        self.call(move |host| f(host, folder))
     }
 }
 
@@ -236,21 +215,6 @@ impl Backend {
         self.events_tx.subscribe()
     }
 
-    pub(crate) async fn chat_models(&self, folder: String) -> Result<ChatModelCatalog> {
-        self.blocking(move |h| h.chat_models(folder)).await
-    }
-
-    pub(crate) async fn chat_create(
-        &self,
-        folder: String,
-        model: String,
-        thinking: ChatThinking,
-        service_tier: ChatServiceTier,
-    ) -> Result<String> {
-        self.blocking(move |h| h.chat_create(folder, model, thinking, service_tier))
-            .await
-    }
-
     pub(crate) async fn chat_attach(
         &self,
         folder: String,
@@ -265,7 +229,7 @@ impl Backend {
         let sid_attach = session_id.clone();
         let aid_attach = attach_id.clone();
         let sink_attach = Arc::clone(&sink);
-        self.blocking(move |h| h.chat_attach(folder, sid_attach, aid_attach, sink_attach))
+        self.call(move |h| h.chat_attach(folder, sid_attach, aid_attach, sink_attach))
             .await?;
 
         let host_drop = Arc::clone(&self.host);
@@ -282,590 +246,11 @@ impl Backend {
         .await
     }
 
-    pub(crate) async fn chat_prompt(
-        &self,
-        folder: String,
-        session_id: String,
-        request_id: String,
-        parts: Vec<ChatPart>,
-    ) -> Result<()> {
-        self.blocking(move |h| h.chat_prompt(folder, session_id, request_id, parts))
-            .await
-    }
-
-    pub(crate) async fn chat_steer(
-        &self,
-        folder: String,
-        session_id: String,
-        parts: Vec<ChatPart>,
-    ) -> Result<()> {
-        self.blocking(move |h| h.chat_steer(folder, session_id, parts))
-            .await
-    }
-
-    pub(crate) async fn chat_follow_up(
-        &self,
-        folder: String,
-        session_id: String,
-        parts: Vec<ChatPart>,
-    ) -> Result<()> {
-        self.blocking(move |h| h.chat_follow_up(folder, session_id, parts))
-            .await
-    }
-
-    pub(crate) async fn chat_withdraw(
-        &self,
-        folder: String,
-        session_id: String,
-        submission_id: String,
-    ) -> Result<Vec<ChatPart>> {
-        self.blocking(move |h| h.chat_withdraw(folder, session_id, submission_id))
-            .await
-    }
-
-    pub(crate) async fn chat_send_now(&self, folder: String, session_id: String) -> Result<()> {
-        self.blocking(move |h| h.chat_send_now(folder, session_id))
-            .await
-    }
-
-    pub(crate) async fn chat_abort(&self, folder: String, session_id: String) -> Result<()> {
-        self.blocking(move |h| h.chat_abort(folder, session_id))
-            .await
-    }
-
-    pub(crate) async fn chat_close(&self, session_id: String) -> Result<()> {
-        self.blocking(move |h| h.chat_close(session_id)).await
-    }
-
-    pub(crate) async fn chat_resume(&self, folder: String, session_id: String) -> Result<()> {
-        self.blocking(move |h| h.chat_resume(folder, session_id))
-            .await
-    }
-
-    pub(crate) async fn chat_answer(
-        &self,
-        folder: String,
-        session_id: String,
-        call_id: String,
-        answers: Vec<ChatAnswer>,
-    ) -> Result<()> {
-        self.blocking(move |h| h.chat_answer(folder, session_id, call_id, answers))
-            .await
-    }
-
-    pub(crate) async fn chat_dismiss(
-        &self,
-        folder: String,
-        session_id: String,
-        call_id: String,
-    ) -> Result<()> {
-        self.blocking(move |h| h.chat_dismiss(folder, session_id, call_id))
-            .await
-    }
-
-    pub(crate) async fn chat_accept_result(
-        &self,
-        folder: String,
-        session_id: String,
-        call_id: String,
-    ) -> Result<()> {
-        self.blocking(move |h| h.chat_accept_result(folder, session_id, call_id))
-            .await
-    }
-
-    pub(crate) async fn chat_revise_result(
-        &self,
-        folder: String,
-        session_id: String,
-        call_id: String,
-        feedback: String,
-    ) -> Result<()> {
-        self.blocking(move |h| h.chat_revise_result(folder, session_id, call_id, feedback))
-            .await
-    }
-
-    pub(crate) async fn chat_accept_plan(
-        &self,
-        folder: String,
-        session_id: String,
-        call_id: String,
-        save_as: String,
-        then: ChatPlanThen,
-    ) -> Result<String> {
-        self.blocking(move |h| h.chat_accept_plan(folder, session_id, call_id, save_as, then))
-            .await
-    }
-
-    pub(crate) async fn chat_run_command(
-        &self,
-        folder: String,
-        session_id: String,
-        name: String,
-        args: serde_json::Value,
-    ) -> Result<()> {
-        self.blocking(move |h| h.chat_run_command(folder, session_id, name, args))
-            .await
-    }
-
-    pub(crate) async fn chat_set_agent(
-        &self,
-        folder: String,
-        session_id: String,
-        agent: Option<String>,
-    ) -> Result<()> {
-        self.blocking(move |h| h.chat_set_agent(folder, session_id, agent))
-            .await
-    }
-
-    pub(crate) async fn chat_set_mode(
-        &self,
-        folder: String,
-        session_id: String,
-        mode: Option<String>,
-        parts: Vec<ChatPart>,
-    ) -> Result<()> {
-        self.blocking(move |h| h.chat_set_mode(folder, session_id, mode, parts))
-            .await
-    }
-
-    pub(crate) async fn chat_set_title(
-        &self,
-        folder: String,
-        session_id: String,
-        title: Option<String>,
-    ) -> Result<()> {
-        self.blocking(move |h| h.chat_set_title(folder, session_id, title))
-            .await
-    }
-
-    pub(crate) async fn chat_regenerate_title(
-        &self,
-        folder: String,
-        session_id: String,
-    ) -> Result<()> {
-        self.blocking(move |h| h.chat_regenerate_title(folder, session_id))
-            .await
-    }
-
-    pub(crate) async fn chat_keyword_matches(
-        &self,
-        folder: String,
-        session_id: String,
-        texts: Vec<String>,
-    ) -> Result<Vec<Vec<ChatKeywordMatch>>> {
-        self.blocking(move |h| h.chat_keyword_matches(folder, session_id, texts))
-            .await
-    }
-
-    pub(crate) async fn chat_navigate(
-        &self,
-        folder: String,
-        session_id: String,
-        entry_id: Option<String>,
-    ) -> Result<()> {
-        self.blocking(move |h| h.chat_navigate(folder, session_id, entry_id))
-            .await
-    }
-
-    pub(crate) async fn chat_select_branch(
-        &self,
-        folder: String,
-        session_id: String,
-        entry_id: String,
-    ) -> Result<()> {
-        self.blocking(move |h| h.chat_select_branch(folder, session_id, entry_id))
-            .await
-    }
-
-    pub(crate) async fn chat_fork(
-        &self,
-        folder: String,
-        session_id: String,
-        entry_id: String,
-    ) -> Result<ChatForkInfo> {
-        self.blocking(move |h| h.chat_fork(folder, session_id, entry_id))
-            .await
-    }
-
-    pub(crate) async fn chat_tree(&self, session_id: String) -> Result<Option<SessionTree>> {
-        let data_dir = self.host.dirs.data.clone();
-        tokio::task::spawn_blocking(move || crate::tree::load_local_tree(&data_dir, &session_id))
-            .await
-            .map_err(|err| anyhow!("tree task failed: {err}"))
-    }
-
-    pub(crate) async fn settings_get_effective(
-        &self,
-        folder: Option<String>,
-    ) -> Result<EffectiveSettingsPayload> {
-        self.blocking(move |h| h.settings_get_effective(folder))
-            .await
-    }
-
-    pub(crate) async fn settings_set_axo(&self, patch: serde_json::Value) -> Result<AxoSettings> {
-        self.blocking(move |h| h.settings_set_axo(patch)).await
-    }
-
-    pub(crate) async fn settings_set_memory(
-        &self,
-        settings: MemorySettings,
-    ) -> Result<MemorySettings> {
-        self.blocking(move |h| h.settings_set_memory(settings))
-            .await
-    }
-
-    pub(crate) async fn settings_set_predict(
-        &self,
-        settings: PredictSettings,
-    ) -> Result<PredictSettings> {
-        self.blocking(move |h| h.settings_set_predict(settings))
-            .await
-    }
-
-    pub(crate) async fn settings_create_global_file(&self) -> Result<SettingsFileResult> {
-        self.blocking(move |h| h.settings_create_global_file())
-            .await
-    }
-
-    pub(crate) async fn settings_open_folder_file(
-        &self,
-        folder: String,
-    ) -> Result<SettingsFileResult> {
-        self.blocking(move |h| h.settings_open_folder_file(folder))
-            .await
-    }
-
-    pub(crate) async fn axo_create_models_file(&self) -> Result<SettingsFileResult> {
-        self.blocking(move |h| h.axo_create_models_file()).await
-    }
-
-    pub(crate) async fn chat_background(
-        &self,
-        folder: String,
-        session_id: String,
-        call_id: String,
-    ) -> Result<bool> {
-        self.blocking(move |h| h.chat_background(folder, session_id, call_id))
-            .await
-    }
-
-    pub(crate) async fn chat_kill_job(
-        &self,
-        folder: String,
-        session_id: String,
-        job_id: String,
-    ) -> Result<bool> {
-        self.blocking(move |h| h.chat_kill_job(folder, session_id, job_id))
-            .await
-    }
-
-    pub(crate) async fn chat_resume_wakes(&self, folder: String, session_id: String) -> Result<()> {
-        self.blocking(move |h| h.chat_resume_wakes(folder, session_id))
-            .await
-    }
-
-    pub(crate) async fn chat_watch_job(
-        &self,
-        folder: String,
-        session_id: String,
-        attach_id: String,
-        job_id: Option<String>,
-    ) -> Result<Option<ChatJobOutput>> {
-        self.blocking(move |h| h.chat_watch_job(folder, session_id, attach_id, job_id))
-            .await
-    }
-
-    pub(crate) async fn chat_context_details(
-        &self,
-        folder: String,
-        session_id: String,
-    ) -> Result<ChatContextDetails> {
-        self.blocking(move |h| h.chat_context_details(folder, session_id))
-            .await
-    }
-
-    pub(crate) async fn chat_local_files(
-        &self,
-        folder: String,
-        session_id: String,
-    ) -> Result<ChatLocalFiles> {
-        self.blocking(move |h| h.chat_local_files(folder, session_id))
-            .await
-    }
-
-    pub(crate) async fn chat_resolve_link(
-        &self,
-        folder: String,
-        session_id: String,
-        url: String,
-    ) -> Result<ChatLinkTarget> {
-        self.blocking(move |h| h.chat_resolve_link(folder, session_id, url))
-            .await
-    }
-
-    pub(crate) async fn chat_changes(
-        &self,
-        folder: String,
-        session_id: String,
-        groups: Vec<ChatChangeGroup>,
-    ) -> Result<ChatChanges> {
-        self.blocking(move |h| h.chat_changes(folder, session_id, groups))
-            .await
-    }
-
-    pub(crate) async fn chat_change_diff(
-        &self,
-        folder: String,
-        before: Option<ChatBlob>,
-        after: Option<ChatBlob>,
-    ) -> Result<DiffFileContent> {
-        self.blocking(move |h| h.chat_change_diff(folder, before, after))
-            .await
-    }
-
-    pub(crate) async fn chat_nested_calls(
-        &self,
-        folder: String,
-        session_id: String,
-        root_call_id: String,
-    ) -> Result<Vec<ChatNestedToolCall>> {
-        self.blocking(move |h| h.chat_nested_calls(folder, session_id, root_call_id))
-            .await
-    }
-
-    pub(crate) async fn axo_providers(
-        &self,
-        scope_folder: Option<String>,
-    ) -> Result<AxoProvidersPayload> {
-        self.blocking(move |h| h.axo_providers(scope_folder)).await
-    }
-
-    pub(crate) async fn axo_provider_set_key(
-        &self,
-        provider: String,
-        key: String,
-        scope_folder: Option<String>,
-    ) -> Result<()> {
-        self.blocking(move |h| h.axo_provider_set_key(provider, key, scope_folder))
-            .await
-    }
-
-    pub(crate) async fn axo_provider_remove(
-        &self,
-        provider: String,
-        scope_folder: Option<String>,
-    ) -> Result<()> {
-        self.blocking(move |h| h.axo_provider_remove(provider, scope_folder))
-            .await
-    }
-
-    pub(crate) async fn axo_models_refresh(&self) -> Result<()> {
-        self.blocking(move |h| h.axo_models_refresh()).await
-    }
-
-    pub(crate) async fn axo_usage(&self) -> Result<BTreeMap<String, AxoAccountUsage>> {
-        self.blocking(move |h| h.axo_usage()).await
-    }
-
-    pub(crate) async fn axo_usage_refresh(&self) -> Result<BTreeMap<String, String>> {
-        self.blocking(move |h| h.axo_usage_refresh(None)).await
-    }
-
-    pub(crate) async fn axo_login_start(
-        &self,
-        provider: String,
-        scope_folder: Option<String>,
-    ) -> Result<AxoLoginStarted> {
-        self.blocking(move |h| h.axo_login_start(provider, scope_folder))
-            .await
-    }
-
-    pub(crate) async fn axo_login_submit(
-        &self,
-        login_id: String,
-        question_id: u32,
-        answer: String,
-    ) -> Result<()> {
-        self.blocking(move |h| h.axo_login_submit(login_id, question_id, answer))
-            .await
-    }
-
-    pub(crate) async fn axo_login_status(&self, login_id: String) -> Result<AxoLoginStatus> {
-        self.blocking(move |h| h.axo_login_status(login_id)).await
-    }
-
-    pub(crate) async fn axo_login_cancel(&self, login_id: String) -> Result<()> {
-        self.blocking(move |h| h.axo_login_cancel(login_id)).await
-    }
-
-    pub(crate) async fn axo_extensions_get(
-        &self,
-        scope_folder: Option<String>,
-    ) -> Result<AxoExtensions> {
-        self.blocking(move |h| h.axo_extensions_get(scope_folder))
-            .await
-    }
-
-    pub(crate) async fn axo_extension_retry(
-        &self,
-        id: String,
-        scope_folder: Option<String>,
-    ) -> Result<()> {
-        self.blocking(move |h| h.axo_extension_retry(id, scope_folder))
-            .await
-    }
-
-    pub(crate) async fn axo_extension_reload(
-        &self,
-        id: String,
-        scope_folder: Option<String>,
-    ) -> Result<()> {
-        self.blocking(move |h| h.axo_extension_reload(id, scope_folder))
-            .await
-    }
-
-    pub(crate) async fn session_index_get(&self, folder: String) -> Result<SessionIndexSnapshot> {
-        self.blocking(move |h| h.session_index_get(folder)).await
-    }
-
-    pub(crate) async fn session_index_refresh(
-        &self,
-        folder: String,
-    ) -> Result<SessionIndexSnapshot> {
-        self.blocking(move |h| h.session_index_refresh(folder))
-            .await
-    }
-
-    pub(crate) async fn session_index_set_archived(
-        &self,
-        folder: String,
-        session_id: String,
-        archived: bool,
-    ) -> Result<SessionIndexSnapshot> {
-        self.blocking(move |h| h.session_index_set_archived(folder, session_id, archived))
-            .await
-    }
-
-    pub(crate) async fn session_index_set_pinned(
-        &self,
-        folder: String,
-        session_id: String,
-        pinned: bool,
-    ) -> Result<SessionIndexSnapshot> {
-        self.blocking(move |h| h.session_index_set_pinned(folder, session_id, pinned))
-            .await
-    }
-
-    pub(crate) async fn projects_list(&self) -> Result<Vec<SavedProject>> {
-        self.blocking(move |h| h.projects_list()).await
-    }
-
-    pub(crate) async fn project_touch(&self, folder: String) -> Result<Vec<SavedProject>> {
-        self.blocking(move |h| h.project_touch(folder)).await
-    }
-
-    pub(crate) async fn memory_status(&self) -> Result<MemoryStatus> {
-        self.blocking(move |h| h.memory_status()).await
-    }
-
-    pub(crate) async fn memory_captures(
-        &self,
-        query: MemoryCaptureQuery,
-    ) -> Result<Vec<MemoryCaptureRun>> {
-        self.blocking(move |h| h.memory_captures(query)).await
-    }
-
-    pub(crate) async fn memory_capture_revert(&self, fact_id: i64) -> Result<MemoryCaptureRun> {
-        self.blocking(move |h| h.memory_capture_revert(fact_id))
-            .await
-    }
-
-    pub(crate) async fn memory_folder(&self, folder: String) -> Result<Option<String>> {
-        self.blocking(move |h| h.memory_folder(folder)).await
-    }
-
-    pub(crate) async fn predict_complete(
-        &self,
-        before: String,
-        after: String,
-    ) -> Result<Option<PredictSuggestion>> {
-        self.blocking(move |h| h.predict_complete(before, after))
-            .await
-    }
-
-    pub(crate) async fn nix_detect(&self, folder: String) -> Result<NixDetection> {
-        self.blocking(move |h| h.nix_detect(folder)).await
-    }
-
-    pub(crate) async fn nix_select(
-        &self,
-        folder: String,
-        nix_file: String,
-    ) -> Result<NixEnvRecord> {
-        self.blocking(move |h| h.nix_select(folder, nix_file)).await
-    }
-
-    pub(crate) async fn nix_evaluate(&self, folder: String) -> Result<NixEnvRecord> {
-        self.blocking(move |h| h.nix_evaluate(folder)).await
-    }
-
-    pub(crate) async fn nix_clear(&self, folder: String) -> Result<()> {
-        self.blocking(move |h| h.nix_clear(folder)).await
-    }
-
     pub(crate) async fn folder_env(&self, folder: String) -> Result<HashMap<String, String>> {
         let host = Arc::clone(&self.host);
         tokio::task::spawn_blocking(move || host.folder_env(Path::new(&folder)))
             .await
             .map_err(|err| anyhow!("env task failed: {err}"))
-    }
-
-    pub(crate) async fn notes_list(&self, folder: String) -> Result<Vec<Note>> {
-        self.blocking(move |h| h.notes_list(folder)).await
-    }
-
-    pub(crate) async fn notes_save(&self, folder: String, input: NoteInput) -> Result<NoteSaved> {
-        self.blocking(move |h| h.notes_save(folder, input)).await
-    }
-
-    pub(crate) async fn notes_archive(
-        &self,
-        folder: String,
-        id: String,
-        archived: bool,
-    ) -> Result<()> {
-        self.blocking(move |h| h.notes_archive(folder, id, archived))
-            .await
-    }
-
-    pub(crate) async fn notes_delete(&self, folder: String, id: String) -> Result<NoteDeleted> {
-        self.blocking(move |h| h.notes_delete(folder, id)).await
-    }
-
-    pub(crate) async fn git_get_brief(&self, folder: String) -> Result<GitBrief> {
-        self.blocking(move |h| h.git_get_brief(folder)).await
-    }
-
-    pub(crate) async fn git_worktree_list(&self, folder: String) -> Result<GitWorktreeList> {
-        self.blocking(move |h| h.git_worktree_list(&folder)).await
-    }
-
-    pub(crate) async fn git_worktree_default_path(
-        &self,
-        folder: String,
-        checkout: GitWorktreeCheckout,
-        root: Option<String>,
-    ) -> Result<String> {
-        self.blocking(move |h| h.git_worktree_default_path(&folder, checkout, root))
-            .await
-    }
-
-    pub(crate) async fn git_worktree(
-        &self,
-        folder: String,
-        op: GitWorktreeOp,
-    ) -> Result<GitWorktreeResult> {
-        self.blocking(move |h| h.git_worktree(&folder, op)).await
     }
 
     pub(crate) async fn shutdown(&self) {

@@ -3,13 +3,14 @@
 
 mod cards;
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use axome_protocol::chat::{
-    ChatBlock, ChatContent, ChatDeliverable, ChatEntry, ChatEntryBody, ChatMaintenance,
-    ChatNestedCellState, ChatNotice, ChatPart, ChatRunOutcome, ChatSender, ChatState,
-    ChatStopReason, ChatToolRun,
+    ChatBlock, ChatContent, ChatDeliverable, ChatEntry, ChatEntryBody, ChatFileChange,
+    ChatMaintenance, ChatNestedCellState, ChatNotice, ChatPart, ChatRunOutcome, ChatSender,
+    ChatState, ChatStopReason, ChatToolRun,
 };
 use ratatui::text::{Line, Span};
 
@@ -22,13 +23,10 @@ use crate::state::{
 };
 use crate::theme::{join_spans, truncate_str, wrap_line, wrap_text, Palette};
 
-pub use self::cards::{
-    first_line_preview, format_duration_ms, format_tokens, render_markdown_indented,
-    summarize_tool_call,
-};
+pub use self::cards::{first_line_preview, format_duration_ms, format_tokens, summarize_tool_call};
 use self::cards::{
-    format_answer_footer, format_exit, render_ask_card, render_changes_card,
-    render_markdown_clickable, render_review_card, tool_result_extra,
+    format_answer_footer, format_exit, render_ask_card, render_changes_card, render_review_card,
+    tool_result_extra,
 };
 
 /// Rendered transcript output plus layout anchors for navigation & mouse clicks.
@@ -56,114 +54,263 @@ pub fn render_transcript(
     viewport_height: usize,
     images: &mut ImageStore,
 ) -> RenderedTranscript {
-    let w = usize::from(width.max(20));
-    let max_img_rows = inline_max_rows(viewport_height);
-    let mut out: Vec<Line<'static>> = Vec::new();
-    let mut turn_anchors = Vec::new();
-    let mut click_targets = Vec::new();
-
     let Some(chat) = state.chat.as_ref() else {
-        out.push(Line::default());
-        out.push(Line::from(vec![
-            Span::raw("  "),
-            palette.accent("Loading Axome session…"),
-        ]));
         return RenderedTranscript {
-            lines: out,
-            turn_anchors,
-            click_targets,
+            lines: vec![
+                Line::default(),
+                Line::from(vec![
+                    Span::raw("  "),
+                    palette.accent("Loading Axome session…"),
+                ]),
+            ],
+            turn_anchors: Vec::new(),
+            click_targets: Vec::new(),
         };
     };
 
-    // Extension diagnostics banner above transcript (matches desktop Axome).
-    if !chat.extension_diagnostics.is_empty() {
-        out.push(Line::from(palette.warn(format!(
-            "  ! {} extension diagnostic(s) - press Ctrl+E or open Exts drawer",
-            chat.extension_diagnostics.len()
-        ))));
-        for diag in chat.extension_diagnostics.iter().take(3) {
-            for line in wrap_text(&format!("    {diag}"), w.saturating_sub(2)) {
-                out.push(Line::from(palette.dim(line)));
-            }
-        }
-    }
-
-    if state.is_new_session() {
-        render_welcome(state, chat, palette, w, &mut out, &mut click_targets);
-    }
-
     // Index tool results by call_id so each tool call row pairs cleanly with its output.
-    let mut results_by_call: HashMap<&str, &ChatEntry> = HashMap::new();
+    let mut results = HashMap::new();
     for entry in &chat.entries {
         if let ChatEntryBody::ToolResult { call_id, .. } = &entry.body {
-            results_by_call.insert(call_id.as_str(), entry);
+            results.insert(call_id.as_str(), entry);
         }
     }
 
-    // Group entries into logical turns (each User entry starts a new turn).
-    let turns = group_turns(&chat.entries);
-    let total_turns = turns.len();
-    let mut prev_footer_key: Option<(Option<String>, Option<String>, String, String)> = None;
+    let mut writer = Writer {
+        state,
+        chat,
+        palette,
+        rich,
+        results,
+        w: usize::from(width.max(20)),
+        max_img_rows: inline_max_rows(viewport_height),
+        images,
+        out: Vec::new(),
+        turn_anchors: Vec::new(),
+        click_targets: Vec::new(),
+    };
+    writer.render();
+    RenderedTranscript {
+        lines: writer.out,
+        turn_anchors: writer.turn_anchors,
+        click_targets: writer.click_targets,
+    }
+}
 
-    let mut rendered_streaming_in_turn = false;
-    for (turn_idx, turn) in turns.iter().enumerate() {
-        let is_latest = turn_idx + 1 == total_turns;
-        let is_live_turn = is_latest && (chat.live.running || chat.streaming.is_some());
+/// Frame-local transcript writer: the rows, turn anchors and click targets
+/// being built, plus the borrowed inputs every section renders from.
+struct Writer<'a> {
+    state: &'a AppState,
+    chat: &'a ChatState,
+    palette: &'a Palette,
+    rich: &'a MarkdownRenderer,
+    results: HashMap<&'a str, &'a ChatEntry>,
+    w: usize,
+    max_img_rows: u16,
+    images: &'a mut ImageStore,
+    out: Vec<Line<'static>>,
+    turn_anchors: Vec<TurnAnchor>,
+    click_targets: Vec<ClickTarget>,
+}
 
-        // User message (if this turn started with one).
-        let mut anchor_idx = None;
-        if let Some(user_entry) = turn.user {
-            ensure_gap(&mut out);
-            let anchor = out.len();
-            let is_selected = state.selected_turn.as_deref() == Some(user_entry.id.as_str());
-            anchor_idx = Some(turn_anchors.len());
-            turn_anchors.push(TurnAnchor {
-                turn_idx,
-                line_start: anchor,
-                line_end: anchor,
-                user_entry_id: user_entry.id.clone(),
-            });
-            let has_changes = state.changes.as_ref().is_some_and(|c| {
-                c.groups
-                    .get(&format!("turn-{turn_idx}"))
-                    .is_some_and(|f| !f.is_empty())
-            });
-            render_user_entry(
-                user_entry,
-                is_selected,
-                has_changes,
-                state.session_id(),
-                Path::new(&state.folder),
-                palette,
-                w,
-                max_img_rows,
-                images,
-                &mut out,
-            );
-        }
+/// A finished turn's changes card, taken once by the first boundary reached.
+struct PendingCard<'a> {
+    group_id: String,
+    files: &'a [ChatFileChange],
+    /// Opens its own section when no work header sits above it.
+    gap: bool,
+}
 
-        if is_live_turn {
-            rendered_streaming_in_turn = true;
-            render_live_turn(
-                turn_idx,
-                turn,
-                chat,
-                state,
-                &results_by_call,
-                palette,
-                rich,
-                w,
-                max_img_rows,
-                images,
-                &mut out,
-                &mut click_targets,
-            );
-            if let Some(idx) = anchor_idx {
-                turn_anchors[idx].line_end = out.len();
+/// Persona, mode, model and effort of the previous answer footer.
+type FooterKey = (Option<String>, Option<String>, String, String);
+
+impl Writer<'_> {
+    fn render(&mut self) {
+        let (state, chat, palette, w) = (self.state, self.chat, self.palette, self.w);
+
+        // Extension diagnostics banner above transcript (matches desktop Axome).
+        if !chat.extension_diagnostics.is_empty() {
+            self.out.push(Line::from(palette.warn(format!(
+                "  ! {} extension diagnostic(s) - press Ctrl+E or open Exts drawer",
+                chat.extension_diagnostics.len()
+            ))));
+            for diag in chat.extension_diagnostics.iter().take(3) {
+                for line in wrap_text(&format!("    {diag}"), w.saturating_sub(2)) {
+                    self.out.push(Line::from(palette.dim(line)));
+                }
             }
-            continue;
         }
 
+        if state.is_new_session() {
+            render_welcome(
+                state,
+                chat,
+                palette,
+                w,
+                &mut self.out,
+                &mut self.click_targets,
+            );
+        }
+
+        // Group entries into logical turns (each User entry starts a new turn).
+        let turns = group_turns(&chat.entries);
+        let mut prev_footer_key = None;
+        let mut rendered_streaming_in_turn = false;
+        for (turn_idx, turn) in turns.iter().enumerate() {
+            let is_latest = turn_idx + 1 == turns.len();
+            let anchor_idx = turn.user.map(|user| self.user_entry(turn_idx, user));
+            if is_latest && (chat.live.running || chat.streaming.is_some()) {
+                rendered_streaming_in_turn = true;
+                self.live_turn(turn_idx, turn);
+            } else {
+                self.finished_turn(turn_idx, turn, is_latest, &mut prev_footer_key);
+            }
+            if let Some(idx) = anchor_idx {
+                self.turn_anchors[idx].line_end = self.out.len();
+            }
+        }
+
+        // Live streaming assistant blocks when there were no user turns yet.
+        if !rendered_streaming_in_turn {
+            if let Some(streaming) = chat.streaming.as_ref() {
+                ensure_gap(&mut self.out);
+                self.assistant_blocks(streaming, false, 2, true, &mut None);
+            } else if !chat.live.tools.is_empty() {
+                ensure_gap(&mut self.out);
+                for tool in &chat.live.tools {
+                    render_running_tool_row(
+                        tool,
+                        &chat.live.nested_calls,
+                        &chat.tool_origins,
+                        2,
+                        palette,
+                        w,
+                        &mut self.out,
+                    );
+                }
+            }
+        }
+
+        // Maintenance rule outside a turn (Compacting / Shaking / Summarizing branch).
+        if let Some(maint) = chat.live.maintenance {
+            ensure_gap(&mut self.out);
+            let label = match maint {
+                ChatMaintenance::Compact => "Compacting…",
+                ChatMaintenance::Shake => "Shaking context…",
+                ChatMaintenance::BranchSummary => "Summarizing branch…",
+            };
+            self.out.push(palette.labeled_rule(label, w));
+        }
+
+        // Pending `ask` card directly in transcript.
+        if let (Some(questions), Some(draft)) =
+            (chat.live.questions.first(), state.ask_draft.as_ref())
+        {
+            ensure_gap(&mut self.out);
+            let start = self.out.len();
+            render_ask_card(
+                questions,
+                draft,
+                state.focus == crate::state::Focus::AskCard,
+                palette,
+                self.rich,
+                w,
+                &mut self.out,
+            );
+            self.click_targets.push(ClickTarget {
+                line_start: start,
+                line_end: self.out.len(),
+                action: TranscriptAction::FocusAsk,
+            });
+        }
+
+        // Pending reviewed result / plan review card directly in transcript.
+        if let (Some(review), Some(draft)) =
+            (chat.live.reviews.first(), state.review_draft.as_ref())
+        {
+            ensure_gap(&mut self.out);
+            let start = self.out.len();
+            render_review_card(
+                review,
+                draft,
+                state.focus == crate::state::Focus::ReviewCard,
+                palette,
+                w,
+                &mut self.out,
+            );
+            self.click_targets.push(ClickTarget {
+                line_start: start,
+                line_end: self.out.len(),
+                action: if review.plan {
+                    TranscriptAction::OpenPlanDrawer
+                } else {
+                    TranscriptAction::FocusReview
+                },
+            });
+        }
+
+        // Session-level files changed summary if per-turn groups didn't match.
+        if let Some(changes) = state.changes.as_ref() {
+            if !changes.session.is_empty() && changes.groups.is_empty() {
+                ensure_gap(&mut self.out);
+                self.changes_card("session", &changes.session);
+            }
+        }
+
+        // Inline `!cmd` / `!!cmd` local shell runs (never sent to the model unless attached).
+        for (idx, run) in state.shell_runs.iter().enumerate() {
+            ensure_gap(&mut self.out);
+            render_local_shell_run(idx, run, palette, w, &mut self.out, &mut self.click_targets);
+        }
+
+        while self.out.last().is_some_and(|l| l.spans.is_empty()) {
+            self.out.pop();
+        }
+    }
+
+    /// Renders a turn's user message and returns its anchor index.
+    fn user_entry(&mut self, turn_idx: usize, user_entry: &ChatEntry) -> usize {
+        let state = self.state;
+        ensure_gap(&mut self.out);
+        let anchor = self.out.len();
+        let anchor_idx = self.turn_anchors.len();
+        self.turn_anchors.push(TurnAnchor {
+            turn_idx,
+            line_start: anchor,
+            line_end: anchor,
+            user_entry_id: user_entry.id.clone(),
+        });
+        let has_changes = state.changes.as_ref().is_some_and(|c| {
+            c.groups
+                .get(&turn_group_id(turn_idx))
+                .is_some_and(|f| !f.is_empty())
+        });
+        render_user_entry(
+            user_entry,
+            state.selected_turn.as_deref() == Some(user_entry.id.as_str()),
+            has_changes,
+            state.session_id(),
+            Path::new(&state.folder),
+            self.palette,
+            self.w,
+            self.max_img_rows,
+            self.images,
+            &mut self.out,
+        );
+        anchor_idx
+    }
+
+    /// Renders a finished turn: the work summary header, assistant entries,
+    /// notices and maintenance rules, with its changes card at the first of
+    /// the answer, final, error/length, maintenance or turn-end boundaries.
+    fn finished_turn(
+        &mut self,
+        turn_idx: usize,
+        turn: &Turn<'_>,
+        is_latest: bool,
+        prev_footer_key: &mut Option<FooterKey>,
+    ) {
+        let (state, chat, palette, w) = (self.state, self.chat, self.palette, self.w);
         // Collect work steps & final assistant text across all assistant entries in this turn.
         let summary = summarize_turn(turn);
         let default_folded = match state.fold_level {
@@ -180,8 +327,8 @@ pub fn render_transcript(
 
         // Summary header for finished work when there were tool calls or thoughts.
         if has_work_header {
-            ensure_gap(&mut out);
-            let line_idx = out.len();
+            ensure_gap(&mut self.out);
+            let line_idx = self.out.len();
             let caret = if work_folded { "▸" } else { "▾" };
             let dur = format_duration_ms(summary.duration_ms);
             let label = format!(
@@ -191,14 +338,22 @@ pub fn render_transcript(
                 summary.tool_calls,
                 if summary.tool_calls == 1 { "" } else { "s" },
             );
-            out.push(Line::from(vec![Span::raw("  "), palette.dim(label)]));
-            click_targets.push(ClickTarget {
+            self.out
+                .push(Line::from(vec![Span::raw("  "), palette.dim(label)]));
+            self.click_targets.push(ClickTarget {
                 line_start: line_idx,
                 line_end: line_idx + 1,
                 action: TranscriptAction::ToggleTurn(turn_idx),
             });
-            if work_folded && images.active() {
-                render_folded_turn_tool_images(turn, palette, w, max_img_rows, images, &mut out);
+            if work_folded && self.images.active() {
+                render_folded_turn_tool_images(
+                    turn,
+                    palette,
+                    w,
+                    self.max_img_rows,
+                    self.images,
+                    &mut self.out,
+                );
             }
         }
 
@@ -207,44 +362,17 @@ pub fn render_transcript(
             .items
             .iter()
             .rposition(|e| matches!(e.body, ChatEntryBody::Assistant { .. }));
-        let turn_group_id = format!("turn-{turn_idx}");
-        let turn_changes = state
+        let group_id = turn_group_id(turn_idx);
+        let mut card = state
             .changes
             .as_ref()
-            .and_then(|c| c.groups.get(&turn_group_id))
+            .and_then(|c| c.groups.get(&group_id))
             .filter(|f| !f.is_empty())
-            .map(Vec::as_slice);
-        let mut rendered_changes = false;
-        let mut flush_turn_changes =
-            |out: &mut Vec<Line<'static>>, click_targets: &mut Vec<ClickTarget>| {
-                if rendered_changes {
-                    return;
-                }
-                rendered_changes = true;
-                let Some(files) = turn_changes else {
-                    return;
-                };
-                if !has_work_header {
-                    ensure_gap(out);
-                }
-                let default_open = state.fold_level == FoldLevel::OpenAll;
-                let expanded = if state.toggled_changes.contains(&turn_group_id) {
-                    !default_open
-                } else {
-                    default_open
-                };
-                render_changes_card(
-                    &turn_group_id,
-                    files,
-                    &state.folder,
-                    state.session_id(),
-                    expanded,
-                    palette,
-                    w,
-                    out,
-                    click_targets,
-                );
-            };
+            .map(|files| PendingCard {
+                group_id,
+                files,
+                gap: !has_work_header,
+            });
 
         for (item_idx, entry) in turn.items.iter().enumerate() {
             match &entry.body {
@@ -260,50 +388,36 @@ pub fn render_transcript(
                 } => {
                     let is_final_assistant = Some(item_idx) == last_assistant_idx
                         && (!is_latest || chat.streaming.is_none());
-                    render_assistant_blocks(
+                    self.assistant_blocks(
                         blocks,
-                        &results_by_call,
-                        &chat.live.tools,
-                        &chat.live.nested_calls,
-                        &chat.tool_origins,
-                        &state.nested_calls,
-                        &state.toggled_calls,
-                        state.fold_level,
                         work_folded,
                         work_indent,
                         is_final_assistant,
-                        palette,
-                        rich,
-                        w,
-                        max_img_rows,
-                        images,
-                        &mut out,
-                        &mut click_targets,
-                        &mut flush_turn_changes,
+                        &mut card,
                     );
 
                     if is_final_assistant {
-                        flush_turn_changes(&mut out, &mut click_targets);
+                        self.flush_card(&mut card);
                     }
 
                     if let Some(err) = error {
-                        flush_turn_changes(&mut out, &mut click_targets);
-                        ensure_gap(&mut out);
-                        out.push(Line::from(vec![
+                        self.flush_card(&mut card);
+                        ensure_gap(&mut self.out);
+                        self.out.push(Line::from(vec![
                             Span::raw("  "),
                             palette.err(format!("Turn failed: {err}")),
                         ]));
                     } else if matches!(stop_reason, ChatStopReason::Length) {
-                        flush_turn_changes(&mut out, &mut click_targets);
-                        ensure_gap(&mut out);
-                        out.push(Line::from(vec![
+                        self.flush_card(&mut card);
+                        ensure_gap(&mut self.out);
+                        self.out.push(Line::from(vec![
                             Span::raw("  "),
                             palette.warn("Reached output token limit."),
                         ]));
                     }
 
                     if is_final_assistant {
-                        ensure_gap(&mut out);
+                        ensure_gap(&mut self.out);
                         let persona = setup.as_ref().and_then(|s| s.agent.clone());
                         let mode = setup.as_ref().and_then(|s| s.mode.clone());
                         let effort = thinking.map(thinking_label).unwrap_or("off").to_owned();
@@ -316,10 +430,10 @@ pub fn render_transcript(
                             prev_footer_key.as_ref(),
                             palette,
                         );
-                        prev_footer_key = Some((persona, mode, model.clone(), effort));
+                        *prev_footer_key = Some((persona, mode, model.clone(), effort));
                         let mut spans = vec![Span::raw("  ")];
                         spans.extend(footer.spans);
-                        out.push(Line::from(spans));
+                        self.out.push(Line::from(spans));
                     }
                 }
                 ChatEntryBody::Notice { notice } => {
@@ -328,44 +442,44 @@ pub fn render_transcript(
                         continue;
                     }
                     if !is_job_wake {
-                        ensure_gap(&mut out);
+                        ensure_gap(&mut self.out);
                     }
                     let indent = if is_job_wake { work_indent } else { 2 };
-                    render_notice(notice, palette, w, indent, &mut out);
+                    render_notice(notice, palette, w, indent, &mut self.out);
                 }
                 ChatEntryBody::Compaction {
                     tokens_before,
                     summary,
                 } => {
-                    flush_turn_changes(&mut out, &mut click_targets);
-                    ensure_gap(&mut out);
+                    self.flush_card(&mut card);
+                    ensure_gap(&mut self.out);
                     let label = format!(
                         "Compacted · {} tokens before",
                         format_tokens(*tokens_before)
                     );
-                    out.push(palette.labeled_rule(&label, w));
+                    self.out.push(palette.labeled_rule(&label, w));
                     if state.fold_level == FoldLevel::OpenAll && !summary.is_empty() {
-                        render_markdown_indented(summary, rich, width, 4, &mut out);
+                        self.rich.append(summary, w, 4, &mut self.out);
                     }
                 }
                 ChatEntryBody::BranchSummary { summary } => {
-                    flush_turn_changes(&mut out, &mut click_targets);
-                    ensure_gap(&mut out);
-                    out.push(palette.labeled_rule("Branch summary", w));
+                    self.flush_card(&mut card);
+                    ensure_gap(&mut self.out);
+                    self.out.push(palette.labeled_rule("Branch summary", w));
                     if state.fold_level == FoldLevel::OpenAll && !summary.is_empty() {
-                        render_markdown_indented(summary, rich, width, 4, &mut out);
+                        self.rich.append(summary, w, 4, &mut self.out);
                     }
                 }
                 ChatEntryBody::ContextMoved { blocks } => {
-                    flush_turn_changes(&mut out, &mut click_targets);
-                    ensure_gap(&mut out);
-                    out.push(
+                    self.flush_card(&mut card);
+                    ensure_gap(&mut self.out);
+                    self.out.push(
                         palette.labeled_rule(&format!("Moved {blocks} block(s) to artifact://"), w),
                     );
                 }
                 ChatEntryBody::RunEnd { outcome, reason } => {
-                    flush_turn_changes(&mut out, &mut click_targets);
-                    render_run_end(*outcome, reason.as_deref(), chat, palette, &mut out);
+                    self.flush_card(&mut card);
+                    render_run_end(*outcome, reason.as_deref(), chat, palette, &mut self.out);
                 }
                 ChatEntryBody::ToolResult { .. }
                 | ChatEntryBody::User { .. }
@@ -377,148 +491,39 @@ pub fn render_transcript(
             }
         }
 
-        flush_turn_changes(&mut out, &mut click_targets);
-        if let Some(idx) = anchor_idx {
-            turn_anchors[idx].line_end = out.len();
-        }
+        self.flush_card(&mut card);
     }
 
-    // Live streaming assistant blocks when there were no user turns yet.
-    if !rendered_streaming_in_turn {
-        if let Some(streaming) = chat.streaming.as_ref() {
-            ensure_gap(&mut out);
-            let mut noop = |_: &mut Vec<Line<'static>>, _: &mut Vec<ClickTarget>| {};
-            render_assistant_blocks(
-                streaming,
-                &results_by_call,
-                &chat.live.tools,
-                &chat.live.nested_calls,
-                &chat.tool_origins,
-                &state.nested_calls,
-                &state.toggled_calls,
-                state.fold_level,
-                false,
-                2,
-                true,
-                palette,
-                rich,
-                w,
-                max_img_rows,
-                images,
-                &mut out,
-                &mut click_targets,
-                &mut noop,
-            );
-        } else if !chat.live.tools.is_empty() {
-            ensure_gap(&mut out);
-            for tool in &chat.live.tools {
-                render_running_tool_row(
-                    tool,
-                    &chat.live.nested_calls,
-                    &chat.tool_origins,
-                    2,
-                    palette,
-                    w,
-                    &mut out,
-                );
-            }
-        }
-    }
-
-    // Maintenance rule outside a turn (Compacting / Shaking / Summarizing branch).
-    if let Some(maint) = chat.live.maintenance {
-        ensure_gap(&mut out);
-        let label = match maint {
-            ChatMaintenance::Compact => "Compacting…",
-            ChatMaintenance::Shake => "Shaking context…",
-            ChatMaintenance::BranchSummary => "Summarizing branch…",
+    /// Renders the pending changes card, if any, the first time a boundary asks.
+    fn flush_card(&mut self, card: &mut Option<PendingCard<'_>>) {
+        let Some(card) = card.take() else {
+            return;
         };
-        out.push(palette.labeled_rule(label, w));
-    }
-
-    // Pending `ask` card directly in transcript.
-    if let (Some(questions), Some(draft)) = (chat.live.questions.first(), state.ask_draft.as_ref())
-    {
-        ensure_gap(&mut out);
-        let start = out.len();
-        render_ask_card(
-            questions,
-            draft,
-            state.focus == crate::state::Focus::AskCard,
-            palette,
-            rich,
-            w,
-            &mut out,
-        );
-        click_targets.push(ClickTarget {
-            line_start: start,
-            line_end: out.len(),
-            action: TranscriptAction::FocusAsk,
-        });
-    }
-
-    // Pending reviewed result / plan review card directly in transcript.
-    if let (Some(review), Some(draft)) = (chat.live.reviews.first(), state.review_draft.as_ref()) {
-        ensure_gap(&mut out);
-        let start = out.len();
-        render_review_card(
-            review,
-            draft,
-            state.focus == crate::state::Focus::ReviewCard,
-            palette,
-            w,
-            &mut out,
-        );
-        click_targets.push(ClickTarget {
-            line_start: start,
-            line_end: out.len(),
-            action: if review.plan {
-                TranscriptAction::OpenPlanDrawer
-            } else {
-                TranscriptAction::FocusReview
-            },
-        });
-    }
-
-    // Session-level files changed summary if per-turn groups didn't match.
-    if let Some(changes) = state.changes.as_ref() {
-        if !changes.session.is_empty() && changes.groups.is_empty() {
-            ensure_gap(&mut out);
-            let group_id = "session";
-            let default_open = state.fold_level == FoldLevel::OpenAll;
-            let expanded = if state.toggled_changes.contains(group_id) {
-                !default_open
-            } else {
-                default_open
-            };
-            render_changes_card(
-                group_id,
-                &changes.session,
-                &state.folder,
-                state.session_id(),
-                expanded,
-                palette,
-                w,
-                &mut out,
-                &mut click_targets,
-            );
+        if card.gap {
+            ensure_gap(&mut self.out);
         }
+        self.changes_card(&card.group_id, card.files);
     }
 
-    // Inline `!cmd` / `!!cmd` local shell runs (never sent to the model unless attached).
-    for (idx, run) in state.shell_runs.iter().enumerate() {
-        ensure_gap(&mut out);
-        render_local_shell_run(idx, run, palette, w, &mut out, &mut click_targets);
-    }
-
-    while out.last().is_some_and(|l| l.spans.is_empty()) {
-        out.pop();
-    }
-
-    RenderedTranscript {
-        lines: out,
-        turn_anchors,
-        click_targets,
+    fn changes_card(&mut self, group_id: &str, files: &[ChatFileChange]) {
+        let state = self.state;
+        let default_open = state.fold_level == FoldLevel::OpenAll;
+        let expanded = if state.toggled_changes.contains(group_id) {
+            !default_open
+        } else {
+            default_open
+        };
+        render_changes_card(
+            group_id,
+            files,
+            &state.folder,
+            state.session_id(),
+            expanded,
+            self.palette,
+            self.w,
+            &mut self.out,
+            &mut self.click_targets,
+        );
     }
 }
 
@@ -535,7 +540,7 @@ pub fn build_turn_change_groups(
         .filter_map(|(idx, turn)| {
             let ids: Vec<String> = turn
                 .items
-                .into_iter()
+                .iter()
                 .filter(|item| match &item.body {
                     ChatEntryBody::Assistant { blocks, .. } => blocks
                         .iter()
@@ -549,51 +554,56 @@ pub fn build_turn_change_groups(
                 .map(|item| item.id.clone())
                 .collect();
             (!ids.is_empty()).then(|| axome_protocol::chat::ChatChangeGroup {
-                id: format!("turn-{idx}"),
+                id: turn_group_id(idx),
                 entries: ids,
             })
         })
         .collect()
 }
 
+/// Change-group ID of the turn at `turn_idx` (numbered over all turns, including
+/// turns whose group is empty and therefore never requested).
+pub fn turn_group_id(turn_idx: usize) -> String {
+    format!("turn-{turn_idx}")
+}
+
 struct Turn<'a> {
     user: Option<&'a ChatEntry>,
-    items: Vec<&'a ChatEntry>,
+    items: &'a [ChatEntry],
 }
 
 fn group_turns(entries: &[ChatEntry]) -> Vec<Turn<'_>> {
-    let mut turns: Vec<Turn<'_>> = Vec::new();
-    for entry in entries {
-        if matches!(entry.body, ChatEntryBody::User { .. }) {
-            turns.push(Turn {
-                user: Some(entry),
-                items: Vec::new(),
-            });
-        } else {
-            if turns.is_empty() {
-                // Skip leading non-visual setup entries so they don't create a
-                // phantom empty turn ahead of the first user message.
-                let visible = matches!(
-                    entry.body,
+    let is_user = |e: &ChatEntry| matches!(e.body, ChatEntryBody::User { .. });
+    // Skip leading non-visual setup entries so they don't create a phantom
+    // empty turn ahead of the first user message.
+    let start = entries
+        .iter()
+        .position(|e| {
+            is_user(e)
+                || matches!(
+                    e.body,
                     ChatEntryBody::Assistant { .. }
                         | ChatEntryBody::Notice { .. }
                         | ChatEntryBody::Compaction { .. }
                         | ChatEntryBody::BranchSummary { .. }
                         | ChatEntryBody::ContextMoved { .. }
                         | ChatEntryBody::RunEnd { .. }
-                );
-                if !visible {
-                    continue;
-                }
-                turns.push(Turn {
-                    user: None,
-                    items: Vec::new(),
-                });
-            }
-            turns.last_mut().unwrap().items.push(entry);
-        }
-    }
-    turns
+                )
+        })
+        .unwrap_or(entries.len());
+    entries[start..]
+        .chunk_by(|_, next| !is_user(next))
+        .map(|chunk| match chunk.split_first() {
+            Some((user, items)) if is_user(user) => Turn {
+                user: Some(user),
+                items,
+            },
+            _ => Turn {
+                user: None,
+                items: chunk,
+            },
+        })
+        .collect()
 }
 
 struct TurnSummary {
@@ -608,7 +618,7 @@ fn summarize_turn(turn: &Turn<'_>) -> TurnSummary {
     let mut steps = 0usize;
     let mut tool_calls = 0usize;
     let mut thought_blocks = 0usize;
-    for entry in &turn.items {
+    for entry in turn.items {
         if let ChatEntryBody::Assistant {
             blocks,
             duration_ms: dur,
@@ -1076,7 +1086,7 @@ fn render_user_entry(
     }
 
     let draw_inline_images = images.active();
-    let mut user_images: Vec<(String, ImageSource)> = Vec::new();
+    let mut user_images: Vec<(String, ImageSource<'_>)> = Vec::new();
     let mut body = String::new();
     for part in parts {
         match part {
@@ -1103,12 +1113,11 @@ fn render_user_entry(
             }
             ChatPart::Content { name, bytes } => {
                 if draw_inline_images && is_image_path(Path::new(name)) {
-                    let key = hash_key("inline", bytes);
                     user_images.push((
                         name.clone(),
                         ImageSource::Base64 {
-                            key,
-                            data: bytes.clone(),
+                            key: Cow::Owned(hash_key("inline", bytes)),
+                            data: Cow::Borrowed(bytes),
                         },
                     ));
                 } else {
@@ -1196,7 +1205,7 @@ fn render_user_entry(
 
 #[allow(clippy::too_many_arguments)]
 fn render_inline_image(
-    source: &ImageSource,
+    source: &ImageSource<'_>,
     label: &str,
     indent: usize,
     max_cols: u16,
@@ -1257,8 +1266,8 @@ fn render_tool_images(
     for item in content {
         if let ChatContent::Image { mime_type, data } = item {
             let source = ImageSource::Base64 {
-                key: hash_key("tool", data),
-                data: data.clone(),
+                key: Cow::Owned(hash_key("tool", data)),
+                data: Cow::Borrowed(data),
             };
             let label = if call_label.is_empty() {
                 mime_type.clone()
@@ -1294,7 +1303,7 @@ fn render_folded_turn_tool_images(
     out: &mut Vec<Line<'static>>,
 ) {
     let mut call_labels: HashMap<&str, String> = HashMap::new();
-    for entry in &turn.items {
+    for entry in turn.items {
         if let ChatEntryBody::Assistant { blocks, .. } = &entry.body {
             for block in blocks {
                 if let ChatBlock::ToolCall {
@@ -1309,7 +1318,7 @@ fn render_folded_turn_tool_images(
             }
         }
     }
-    for entry in &turn.items {
+    for entry in turn.items {
         if let ChatEntryBody::ToolResult {
             call_id, content, ..
         } = &entry.body
@@ -1328,281 +1337,293 @@ fn render_folded_turn_tool_images(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_assistant_blocks(
-    blocks: &[ChatBlock],
-    results: &HashMap<&str, &ChatEntry>,
-    running_tools: &[ChatToolRun],
-    nested_live: &[axome_protocol::chat::ChatNestedProgress],
-    tool_origins: &std::collections::BTreeMap<String, String>,
-    loaded_nested: &HashMap<String, Vec<axome_protocol::chat::ChatNestedToolCall>>,
-    toggled_calls: &HashSet<String>,
-    fold_level: FoldLevel,
-    work_folded: bool,
-    work_indent: usize,
-    is_final_assistant: bool,
-    palette: &Palette,
-    rich: &MarkdownRenderer,
-    w: usize,
-    max_img_rows: u16,
-    images: &mut ImageStore,
-    out: &mut Vec<Line<'static>>,
-    click_targets: &mut Vec<ClickTarget>,
-    on_before_final_answer: &mut dyn FnMut(&mut Vec<Line<'static>>, &mut Vec<ClickTarget>),
-) {
-    let last_call_idx = blocks
-        .iter()
-        .rposition(|b| matches!(b, ChatBlock::ToolCall { .. }));
-    let work_pad = " ".repeat(work_indent);
-    let child_pad = " ".repeat(work_indent + 2);
+impl Writer<'_> {
+    /// Renders one assistant message's blocks. Text after the last tool call of
+    /// the final message is the answer, preceded by the turn's pending card.
+    fn assistant_blocks(
+        &mut self,
+        blocks: &[ChatBlock],
+        work_folded: bool,
+        work_indent: usize,
+        is_final_assistant: bool,
+        card: &mut Option<PendingCard<'_>>,
+    ) {
+        let (palette, w) = (self.palette, self.w);
+        let fold_level = self.state.fold_level;
+        let answer_start = answer_start(blocks);
+        let work_pad = " ".repeat(work_indent);
+        let child_pad = " ".repeat(work_indent + 2);
 
-    for (idx, block) in blocks.iter().enumerate() {
-        let is_after_last_call = last_call_idx.is_none_or(|c| idx > c);
-        match block {
-            ChatBlock::Thinking { text, redacted } => {
-                if work_folded {
-                    continue;
-                }
-                let show_body = fold_level == FoldLevel::OpenAll;
-                let preview = if *redacted {
-                    "(redacted thinking)".to_owned()
-                } else {
-                    first_line_preview(text, w.saturating_sub(work_indent + 14))
-                };
-                out.push(Line::from(vec![
-                    Span::raw(work_pad.clone()),
-                    palette.muted("💭"),
-                    Span::raw(" "),
-                    palette.dim(format!("Thought: {preview}")),
-                ]));
-                if show_body && !*redacted && !text.trim().is_empty() {
-                    for line in text.lines().take(24) {
-                        for wrapped in wrap_text(line, w.saturating_sub(work_indent + 4)) {
-                            out.push(Line::from(vec![
-                                Span::raw(child_pad.clone()),
-                                palette.muted(wrapped),
-                            ]));
-                        }
+        for (idx, block) in blocks.iter().enumerate() {
+            let is_after_last_call = idx >= answer_start;
+            match block {
+                ChatBlock::Thinking { text, redacted } => {
+                    if work_folded {
+                        continue;
                     }
-                }
-            }
-            ChatBlock::Text { text } => {
-                let trimmed = text.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if is_after_last_call && is_final_assistant {
-                    on_before_final_answer(out, click_targets);
-                    ensure_gap(out);
-                    render_markdown_clickable(trimmed, rich, w as u16, 2, out, click_targets);
-                } else if !work_folded {
-                    // Step narration line before tool calls.
-                    let first = first_line_preview(trimmed, w.saturating_sub(work_indent + 4));
-                    out.push(Line::from(vec![
+                    let show_body = fold_level == FoldLevel::OpenAll;
+                    let preview = if *redacted {
+                        "(redacted thinking)".to_owned()
+                    } else {
+                        first_line_preview(text, w.saturating_sub(work_indent + 14))
+                    };
+                    self.out.push(Line::from(vec![
                         Span::raw(work_pad.clone()),
-                        palette.accent_soft("│"),
+                        palette.muted("💭"),
                         Span::raw(" "),
-                        Span::raw(first),
+                        palette.dim(format!("Thought: {preview}")),
                     ]));
-                    if fold_level != FoldLevel::Folded && trimmed.contains('\n') {
-                        render_markdown_indented(trimmed, rich, w as u16, work_indent + 2, out);
+                    if show_body && !*redacted && !text.trim().is_empty() {
+                        for line in text.lines().take(24) {
+                            for wrapped in wrap_text(line, w.saturating_sub(work_indent + 4)) {
+                                self.out.push(Line::from(vec![
+                                    Span::raw(child_pad.clone()),
+                                    palette.muted(wrapped),
+                                ]));
+                            }
+                        }
                     }
                 }
+                ChatBlock::Text { text } => {
+                    let trimmed = text.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if is_after_last_call && is_final_assistant {
+                        self.flush_card(card);
+                        ensure_gap(&mut self.out);
+                        self.answer(trimmed);
+                    } else if !work_folded {
+                        // Step narration line before tool calls.
+                        let first = first_line_preview(trimmed, w.saturating_sub(work_indent + 4));
+                        self.out.push(Line::from(vec![
+                            Span::raw(work_pad.clone()),
+                            palette.accent_soft("│"),
+                            Span::raw(" "),
+                            Span::raw(first),
+                        ]));
+                        if fold_level != FoldLevel::Folded && trimmed.contains('\n') {
+                            self.rich.append(trimmed, w, work_indent + 2, &mut self.out);
+                        }
+                    }
+                }
+                ChatBlock::ToolCall {
+                    id,
+                    name,
+                    arguments,
+                    partial,
+                } => self.tool_call(id, name, arguments, *partial, work_indent, work_folded),
             }
-            ChatBlock::ToolCall {
-                id,
-                name,
-                arguments,
-                partial,
-            } => {
-                let result_entry = results.get(id.as_str()).copied();
-                let is_blocked = result_entry.is_some_and(|e| {
-                    matches!(
-                        &e.body,
-                        ChatEntryBody::ToolResult {
-                            is_error: true,
-                            details: Some(d),
-                            ..
-                        } if d.get("blocked").and_then(|v| v.as_bool()).unwrap_or(false)
-                            || d.get("policy").is_some()
-                    )
-                });
-                if work_folded && !is_blocked {
-                    continue;
-                }
-                let start_line = out.len();
-                let running = running_tools.iter().find(|t| t.call_id == *id);
-                let nested_p = nested_live.iter().find(|n| n.root_call_id == *id);
-                let origin = tool_origins.get(name);
-                let summary = summarize_tool_call(name, arguments);
+        }
+    }
 
-                let (glyph, meta, is_err) = if let Some(entry) = result_entry {
-                    if let ChatEntryBody::ToolResult {
-                        is_error,
-                        duration_ms,
-                        deliverables,
-                        details,
-                        ..
-                    } = &entry.body
-                    {
-                        let dur = duration_ms.map(format_duration_ms).unwrap_or_default();
-                        let extra = tool_result_extra(name, details.as_ref(), deliverables);
-                        let glyph = if is_blocked {
-                            palette.warn("⊘")
-                        } else if *is_error {
-                            palette.err("✗")
-                        } else {
-                            palette.ok("✓")
-                        };
-                        let mut parts = Vec::new();
-                        if !dur.is_empty() {
-                            parts.push(dur);
-                        }
-                        if !extra.is_empty() {
-                            parts.push(extra);
-                        }
-                        (glyph, parts.join(" · "), *is_error)
-                    } else {
-                        (palette.ok("✓"), String::new(), false)
-                    }
-                } else if *partial {
-                    (palette.accent("◌"), "streaming args…".to_owned(), false)
+    /// One clickable tool call row with nested progress, then its output (a box
+    /// when expanded, a live tail while running) and images. Inside folded
+    /// finished work (`work_folded`) only blocked calls still render.
+    fn tool_call(
+        &mut self,
+        id: &str,
+        name: &str,
+        arguments: &serde_json::Value,
+        partial: bool,
+        indent: usize,
+        work_folded: bool,
+    ) {
+        let (state, chat, palette, w) = (self.state, self.chat, self.palette, self.w);
+        let result = self.results.get(id).and_then(|entry| match &entry.body {
+            ChatEntryBody::ToolResult {
+                content,
+                details,
+                is_error,
+                duration_ms,
+                deliverables,
+                ..
+            } => Some((
+                content.as_slice(),
+                details.as_ref(),
+                *is_error,
+                *duration_ms,
+                deliverables,
+            )),
+            _ => None,
+        });
+        let is_blocked = result.is_some_and(|(_, details, is_error, ..)| {
+            is_error
+                && details.is_some_and(|d| {
+                    d.get("blocked").and_then(|v| v.as_bool()).unwrap_or(false)
+                        || d.get("policy").is_some()
+                })
+        });
+        if work_folded && !is_blocked {
+            return;
+        }
+        let start_line = self.out.len();
+        let running = chat.live.tools.iter().find(|t| t.call_id == id);
+        let summary = summarize_tool_call(name, arguments);
+
+        let (glyph, meta, is_err) = match result {
+            Some((_, details, is_error, duration_ms, deliverables)) => {
+                let dur = duration_ms.map(format_duration_ms).unwrap_or_default();
+                let extra = tool_result_extra(name, details, deliverables);
+                let glyph = if is_blocked {
+                    palette.warn("⊘")
+                } else if is_error {
+                    palette.err("✗")
                 } else {
-                    (palette.accent("●"), "running…".to_owned(), false)
+                    palette.ok("✓")
                 };
+                let mut parts = Vec::new();
+                if !dur.is_empty() {
+                    parts.push(dur);
+                }
+                if !extra.is_empty() {
+                    parts.push(extra);
+                }
+                (glyph, parts.join(" · "), is_error)
+            }
+            None if partial => (palette.accent("◌"), "streaming args…".to_owned(), false),
+            None => (palette.accent("●"), "running…".to_owned(), false),
+        };
 
-                let mut row_spans = vec![
-                    Span::raw(work_pad.clone()),
-                    glyph,
-                    Span::raw(" "),
-                    if is_err {
-                        palette.err(summary)
-                    } else {
-                        palette.dim(summary)
-                    },
-                ];
-                if let Some(o) = origin {
-                    row_spans.push(Span::raw(" "));
-                    row_spans.push(palette.muted(format!("[{o}]")));
-                }
-                if !meta.is_empty() {
-                    row_spans.push(Span::raw("  "));
-                    row_spans.push(palette.muted(meta));
-                }
-                out.push(Line::from(row_spans));
+        let mut row_spans = vec![
+            Span::raw(" ".repeat(indent)),
+            glyph,
+            Span::raw(" "),
+            if is_err {
+                palette.err(summary)
+            } else {
+                palette.dim(summary)
+            },
+        ];
+        if let Some(o) = chat.tool_origins.get(name) {
+            row_spans.push(Span::raw(" "));
+            row_spans.push(palette.muted(format!("[{o}]")));
+        }
+        if !meta.is_empty() {
+            row_spans.push(Span::raw("  "));
+            row_spans.push(palette.muted(meta));
+        }
+        self.out.push(Line::from(row_spans));
 
-                // Codemode live nested-call strip.
-                if let Some(np) = nested_p {
-                    let mut spans = vec![
-                        Span::raw(child_pad.clone()),
-                        palette.muted("codemode:"),
-                        Span::raw(" "),
-                    ];
-                    for c in &np.cells {
-                        spans.push(match c {
-                            ChatNestedCellState::Running => palette.accent("▪"),
-                            ChatNestedCellState::Done => palette.ok("▪"),
-                            ChatNestedCellState::Error => palette.err("▪"),
-                        });
-                    }
-                    spans.push(Span::raw("  "));
-                    spans.push(palette.dim(format!(
-                        "{} calls ({} running, {} failed)",
-                        np.total, np.running, np.failed
-                    )));
-                    out.push(Line::from(spans));
-                }
-
-                let expanded =
-                    fold_level == FoldLevel::OpenAll || toggled_calls.contains(id) || is_blocked;
-                let hide_image_tags = images.active();
-                let mut tool_image_content: Option<&[ChatContent]> = None;
-                if expanded {
-                    if let Some(entry) = result_entry {
-                        if let ChatEntryBody::ToolResult {
-                            content,
-                            details,
-                            is_error,
-                            ..
-                        } = &entry.body
-                        {
-                            tool_image_content = Some(content.as_slice());
-                            render_tool_output_box(
-                                content,
-                                details.as_ref(),
-                                *is_error,
-                                loaded_nested.get(id),
-                                hide_image_tags,
-                                work_indent + 2,
-                                palette,
-                                w,
-                                out,
-                            );
-                        }
-                    } else if let Some(run) = running {
-                        tool_image_content = Some(run.output.as_slice());
-                        render_tool_output_box(
-                            &run.output,
-                            run.details.as_ref(),
-                            false,
-                            loaded_nested.get(id),
-                            hide_image_tags,
-                            work_indent + 2,
-                            palette,
-                            w,
-                            out,
-                        );
-                    }
-                } else {
-                    if let Some(entry) = result_entry {
-                        if let ChatEntryBody::ToolResult { content, .. } = &entry.body {
-                            tool_image_content = Some(content.as_slice());
-                        }
-                    } else if let Some(run) = running {
-                        tool_image_content = Some(run.output.as_slice());
-                        render_live_tool_tail(&run.output, work_indent + 2, palette, w, out);
-                    }
-                }
-                if let Some(content) = tool_image_content {
-                    render_tool_images(
-                        content,
-                        "",
-                        work_indent + 2,
-                        palette,
-                        w,
-                        max_img_rows,
-                        images,
-                        out,
-                    );
-                }
-
-                click_targets.push(ClickTarget {
-                    line_start: start_line,
-                    line_end: out.len(),
-                    action: TranscriptAction::ToggleCall(id.clone()),
+        // Codemode live nested-call strip.
+        if let Some(np) = chat.live.nested_calls.iter().find(|n| n.root_call_id == id) {
+            let mut spans = vec![
+                Span::raw(" ".repeat(indent + 2)),
+                palette.muted("codemode:"),
+                Span::raw(" "),
+            ];
+            for c in &np.cells {
+                spans.push(match c {
+                    ChatNestedCellState::Running => palette.accent("▪"),
+                    ChatNestedCellState::Done => palette.ok("▪"),
+                    ChatNestedCellState::Error => palette.err("▪"),
                 });
             }
+            spans.push(Span::raw("  "));
+            spans.push(palette.dim(format!(
+                "{} calls ({} running, {} failed)",
+                np.total, np.running, np.failed
+            )));
+            self.out.push(Line::from(spans));
+        }
+
+        // Finished output when the result arrived, otherwise the running output.
+        let output = match result {
+            Some((content, details, is_error, ..)) => Some((content, details, is_error, true)),
+            None => running.map(|run| (run.output.as_slice(), run.details.as_ref(), false, false)),
+        };
+        if let Some((content, details, is_error, finished)) = output {
+            let expanded = state.fold_level == FoldLevel::OpenAll
+                || state.toggled_calls.contains(id)
+                || is_blocked;
+            if expanded {
+                render_tool_output_box(
+                    content,
+                    details,
+                    is_error,
+                    state.nested_calls.get(id),
+                    self.images.active(),
+                    indent + 2,
+                    palette,
+                    w,
+                    &mut self.out,
+                );
+            } else if !finished {
+                render_output_tail(text_chunks(content), indent + 2, palette, w, &mut self.out);
+            }
+            render_tool_images(
+                content,
+                "",
+                indent + 2,
+                palette,
+                w,
+                self.max_img_rows,
+                self.images,
+                &mut self.out,
+            );
+        }
+
+        self.click_targets.push(ClickTarget {
+            line_start: start_line,
+            line_end: self.out.len(),
+            action: TranscriptAction::ToggleCall(id.to_owned()),
+        });
+    }
+
+    /// Appends an answer body indented by two cells and registers each fenced
+    /// code block header row as a copy target for the block's original source.
+    fn answer(&mut self, markdown: &str) {
+        let base = self.out.len();
+        for block in self.rich.append(markdown, self.w, 2, &mut self.out) {
+            let label = if block.lang.is_empty() {
+                "code block".to_owned()
+            } else {
+                format!("{} code", block.lang)
+            };
+            let line = base + block.header_line;
+            self.click_targets.push(ClickTarget {
+                line_start: line,
+                line_end: line + 1,
+                action: TranscriptAction::CopyText {
+                    label,
+                    text: block.code,
+                },
+            });
         }
     }
 }
 
-/// Extracts the final assistant answer text (text blocks after the last tool call).
-pub fn assistant_final_text(blocks: &[ChatBlock]) -> String {
-    let last_call = blocks
+/// Index of the first block of an assistant answer: everything after the last
+/// tool call (all blocks when there is none).
+fn answer_start(blocks: &[ChatBlock]) -> usize {
+    blocks
         .iter()
-        .rposition(|b| matches!(b, ChatBlock::ToolCall { .. }));
-    let mut parts = Vec::new();
-    for (idx, block) in blocks.iter().enumerate() {
-        if last_call.is_none_or(|c| idx > c) {
-            if let ChatBlock::Text { text } = block {
-                let t = text.trim();
-                if !t.is_empty() {
-                    parts.push(t);
-                }
-            }
-        }
-    }
+        .rposition(|b| matches!(b, ChatBlock::ToolCall { .. }))
+        .map_or(0, |idx| idx + 1)
+}
+
+/// Extracts the final assistant answer text (text blocks after the last tool call).
+fn assistant_final_text(blocks: &[ChatBlock]) -> String {
+    let parts: Vec<&str> = blocks[answer_start(blocks)..]
+        .iter()
+        .filter_map(|block| match block {
+            ChatBlock::Text { text } => Some(text.trim()).filter(|t| !t.is_empty()),
+            _ => None,
+        })
+        .collect();
     parts.join("\n\n")
+}
+
+/// The latest nonempty assistant answer among `entries`, scanning backwards so
+/// a newest reply without answer text falls back to older ones.
+pub fn last_reply(entries: &[ChatEntry]) -> Option<String> {
+    entries.iter().rev().find_map(|entry| {
+        let ChatEntryBody::Assistant { blocks, .. } = &entry.body else {
+            return None;
+        };
+        let reply = assistant_final_text(blocks);
+        (!reply.is_empty()).then_some(reply)
+    })
 }
 
 /// Returns copyable text for the turn anchored at `user_entry_id`: prefers the
@@ -1615,13 +1636,8 @@ pub fn turn_copy_text(
     let turn = turns
         .into_iter()
         .find(|t| t.user.is_some_and(|u| u.id == user_entry_id))?;
-    for item in turn.items.iter().rev() {
-        if let ChatEntryBody::Assistant { blocks, .. } = &item.body {
-            let reply = assistant_final_text(blocks);
-            if !reply.is_empty() {
-                return Some(("turn reply", reply));
-            }
-        }
+    if let Some(reply) = last_reply(turn.items) {
+        return Some(("turn reply", reply));
     }
     if let Some(user) = turn.user {
         if let ChatEntryBody::User { parts, .. } = &user.body {
@@ -1681,11 +1697,9 @@ fn push_live_blocks<'a>(
     seen_tool_ids: &mut HashSet<&'a str>,
     trailing_answer: &mut Vec<&'a str>,
 ) {
-    let last_call = blocks
-        .iter()
-        .rposition(|b| matches!(b, ChatBlock::ToolCall { .. }));
+    let answer_start = answer_start(blocks);
     for (idx, block) in blocks.iter().enumerate() {
-        let after_last_call = last_call.is_none_or(|c| idx > c);
+        let after_last_call = idx >= answer_start;
         match block {
             ChatBlock::Text { text } => {
                 let trimmed = text.trim();
@@ -1756,262 +1770,229 @@ fn push_live_blocks<'a>(
     }
 }
 
-/// Renders an in-progress turn with live step folding (earlier steps collapse
-/// to `▸ title · N calls`, active step stays open) and a rolling output tail on
-/// actively running tools.
-#[allow(clippy::too_many_arguments)]
-fn render_live_turn(
-    turn_idx: usize,
-    turn: &Turn<'_>,
-    chat: &ChatState,
-    state: &AppState,
-    results: &HashMap<&str, &ChatEntry>,
-    palette: &Palette,
-    rich: &MarkdownRenderer,
-    w: usize,
-    max_img_rows: u16,
-    images: &mut ImageStore,
-    out: &mut Vec<Line<'static>>,
-    click_targets: &mut Vec<ClickTarget>,
-) {
-    let mut steps: Vec<LiveStep<'_>> = Vec::new();
-    let mut standalone_notices: Vec<&ChatNotice> = Vec::new();
-    let mut seen_tool_ids: HashSet<&str> = HashSet::new();
-    let mut trailing_answer: Vec<&str> = Vec::new();
-    let title_max = w.saturating_sub(24).max(20);
+impl Writer<'_> {
+    /// Renders an in-progress turn with live step folding (earlier steps
+    /// collapse to `▸ title · N calls`, active step stays open) and a rolling
+    /// output tail on actively running tools.
+    fn live_turn(&mut self, turn_idx: usize, turn: &Turn<'_>) {
+        let (state, chat, palette, w) = (self.state, self.chat, self.palette, self.w);
+        let mut steps: Vec<LiveStep<'_>> = Vec::new();
+        let mut standalone_notices: Vec<&ChatNotice> = Vec::new();
+        let mut seen_tool_ids: HashSet<&str> = HashSet::new();
+        let mut trailing_answer: Vec<&str> = Vec::new();
+        let title_max = w.saturating_sub(24).max(20);
 
-    let last_assistant_idx = turn
-        .items
-        .iter()
-        .rposition(|e| matches!(e.body, ChatEntryBody::Assistant { .. }));
-    for (item_idx, entry) in turn.items.iter().enumerate() {
-        match &entry.body {
-            ChatEntryBody::Assistant { blocks, .. } => {
-                let is_trailing = Some(item_idx) == last_assistant_idx
-                    && chat.streaming.is_none()
-                    && chat.live.tools.is_empty();
-                push_live_blocks(
-                    blocks,
-                    is_trailing,
-                    title_max,
-                    &mut steps,
-                    &mut seen_tool_ids,
-                    &mut trailing_answer,
-                );
-            }
-            ChatEntryBody::Notice { notice } => {
-                if matches!(notice, ChatNotice::JobWake { .. }) {
-                    if steps.is_empty() {
-                        steps.push(LiveStep {
-                            title: "Background update".to_owned(),
-                            call_count: 0,
-                            items: Vec::new(),
-                        });
-                    }
-                    steps
-                        .last_mut()
-                        .unwrap()
-                        .items
-                        .push(LiveStepItem::JobWake(notice));
-                } else {
-                    standalone_notices.push(notice);
+        let last_assistant_idx = turn
+            .items
+            .iter()
+            .rposition(|e| matches!(e.body, ChatEntryBody::Assistant { .. }));
+        for (item_idx, entry) in turn.items.iter().enumerate() {
+            match &entry.body {
+                ChatEntryBody::Assistant { blocks, .. } => {
+                    let is_trailing = Some(item_idx) == last_assistant_idx
+                        && chat.streaming.is_none()
+                        && chat.live.tools.is_empty();
+                    push_live_blocks(
+                        blocks,
+                        is_trailing,
+                        title_max,
+                        &mut steps,
+                        &mut seen_tool_ids,
+                        &mut trailing_answer,
+                    );
                 }
-            }
-            _ => {}
-        }
-    }
-
-    if let Some(streaming) = chat.streaming.as_ref() {
-        push_live_blocks(
-            streaming,
-            true,
-            title_max,
-            &mut steps,
-            &mut seen_tool_ids,
-            &mut trailing_answer,
-        );
-    }
-
-    // Include any live tools whose call_id hasn't appeared in blocks yet.
-    for tool in &chat.live.tools {
-        if !seen_tool_ids.contains(tool.call_id.as_str()) {
-            if steps.is_empty() {
-                steps.push(LiveStep {
-                    title: summarize_tool_call(&tool.name, &tool.arguments),
-                    call_count: 0,
-                    items: Vec::new(),
-                });
-            }
-            let step = steps.last_mut().unwrap();
-            step.call_count += 1;
-            step.items.push(LiveStepItem::RunningTool(tool));
-        }
-    }
-
-    if !steps.is_empty() {
-        ensure_gap(out);
-        let total = steps.len();
-        for (step_idx, step) in steps.iter().enumerate() {
-            let is_active = step_idx + 1 == total;
-            let default_folded = !is_active && state.fold_level == FoldLevel::Folded;
-            let folded = if state.toggled_steps.contains(&(turn_idx, step_idx)) {
-                !default_folded
-            } else {
-                default_folded
-            };
-            let hdr_line = out.len();
-            if folded {
-                let calls = if step.call_count > 0 {
-                    format!(
-                        " · {} call{}",
-                        step.call_count,
-                        if step.call_count == 1 { "" } else { "s" }
-                    )
-                } else {
-                    String::new()
-                };
-                out.push(Line::from(vec![
-                    Span::raw("  "),
-                    palette.dim(format!("▸ {}{calls}", step.title)),
-                ]));
-            } else {
-                out.push(Line::from(vec![
-                    Span::raw("  "),
-                    palette.accent_soft("▾"),
-                    Span::raw(" "),
-                    if is_active {
-                        Span::raw(step.title.clone())
+                ChatEntryBody::Notice { notice } => {
+                    if matches!(notice, ChatNotice::JobWake { .. }) {
+                        if steps.is_empty() {
+                            steps.push(LiveStep {
+                                title: "Background update".to_owned(),
+                                call_count: 0,
+                                items: Vec::new(),
+                            });
+                        }
+                        steps
+                            .last_mut()
+                            .unwrap()
+                            .items
+                            .push(LiveStepItem::JobWake(notice));
                     } else {
-                        palette.dim(step.title.clone())
-                    },
-                ]));
+                        standalone_notices.push(notice);
+                    }
+                }
+                _ => {}
             }
-            click_targets.push(ClickTarget {
-                line_start: hdr_line,
-                line_end: out.len(),
-                action: TranscriptAction::ToggleStep(turn_idx, step_idx),
-            });
+        }
 
-            if folded {
-                continue;
+        if let Some(streaming) = chat.streaming.as_ref() {
+            push_live_blocks(
+                streaming,
+                true,
+                title_max,
+                &mut steps,
+                &mut seen_tool_ids,
+                &mut trailing_answer,
+            );
+        }
+
+        // Include any live tools whose call_id hasn't appeared in blocks yet.
+        for tool in &chat.live.tools {
+            if !seen_tool_ids.contains(tool.call_id.as_str()) {
+                if steps.is_empty() {
+                    steps.push(LiveStep {
+                        title: summarize_tool_call(&tool.name, &tool.arguments),
+                        call_count: 0,
+                        items: Vec::new(),
+                    });
+                }
+                let step = steps.last_mut().unwrap();
+                step.call_count += 1;
+                step.items.push(LiveStepItem::RunningTool(tool));
             }
+        }
 
-            for item in &step.items {
-                match item {
-                    LiveStepItem::Thinking { text, redacted } => {
-                        let preview = if *redacted {
-                            "(redacted thinking)".to_owned()
+        if !steps.is_empty() {
+            ensure_gap(&mut self.out);
+            let total = steps.len();
+            for (step_idx, step) in steps.iter().enumerate() {
+                let is_active = step_idx + 1 == total;
+                let default_folded = !is_active && state.fold_level == FoldLevel::Folded;
+                let folded = if state.toggled_steps.contains(&(turn_idx, step_idx)) {
+                    !default_folded
+                } else {
+                    default_folded
+                };
+                let hdr_line = self.out.len();
+                if folded {
+                    let calls = if step.call_count > 0 {
+                        format!(
+                            " · {} call{}",
+                            step.call_count,
+                            if step.call_count == 1 { "" } else { "s" }
+                        )
+                    } else {
+                        String::new()
+                    };
+                    self.out.push(Line::from(vec![
+                        Span::raw("  "),
+                        palette.dim(format!("▸ {}{calls}", step.title)),
+                    ]));
+                } else {
+                    self.out.push(Line::from(vec![
+                        Span::raw("  "),
+                        palette.accent_soft("▾"),
+                        Span::raw(" "),
+                        if is_active {
+                            Span::raw(step.title.clone())
                         } else {
-                            first_line_preview(text, w.saturating_sub(18))
-                        };
-                        out.push(Line::from(vec![
-                            Span::raw("    "),
-                            palette.muted("💭"),
-                            Span::raw(" "),
-                            palette.dim(format!("Thought: {preview}")),
-                        ]));
-                    }
-                    LiveStepItem::JobWake(notice) => {
-                        render_notice(notice, palette, w, 4, out);
-                    }
-                    LiveStepItem::RunningTool(tool) => {
-                        render_running_tool_row(
-                            tool,
-                            &chat.live.nested_calls,
-                            &chat.tool_origins,
-                            4,
-                            palette,
-                            w,
-                            out,
-                        );
-                    }
-                    LiveStepItem::ToolCall {
-                        id,
-                        name,
-                        arguments,
-                        partial,
-                    } => {
-                        let single = [ChatBlock::ToolCall {
-                            id: (*id).to_owned(),
-                            name: (*name).to_owned(),
-                            arguments: (*arguments).clone(),
-                            partial: *partial,
-                        }];
-                        let mut noop = |_: &mut Vec<Line<'static>>, _: &mut Vec<ClickTarget>| {};
-                        render_assistant_blocks(
-                            &single,
-                            results,
-                            &chat.live.tools,
-                            &chat.live.nested_calls,
-                            &chat.tool_origins,
-                            &state.nested_calls,
-                            &state.toggled_calls,
-                            state.fold_level,
-                            false,
-                            4,
-                            false,
-                            palette,
-                            rich,
-                            w,
-                            max_img_rows,
-                            images,
-                            out,
-                            click_targets,
-                            &mut noop,
-                        );
+                            palette.dim(step.title.clone())
+                        },
+                    ]));
+                }
+                self.click_targets.push(ClickTarget {
+                    line_start: hdr_line,
+                    line_end: self.out.len(),
+                    action: TranscriptAction::ToggleStep(turn_idx, step_idx),
+                });
+
+                if folded {
+                    continue;
+                }
+
+                for item in &step.items {
+                    match item {
+                        LiveStepItem::Thinking { text, redacted } => {
+                            let preview = if *redacted {
+                                "(redacted thinking)".to_owned()
+                            } else {
+                                first_line_preview(text, w.saturating_sub(18))
+                            };
+                            self.out.push(Line::from(vec![
+                                Span::raw("    "),
+                                palette.muted("💭"),
+                                Span::raw(" "),
+                                palette.dim(format!("Thought: {preview}")),
+                            ]));
+                        }
+                        LiveStepItem::JobWake(notice) => {
+                            render_notice(notice, palette, w, 4, &mut self.out);
+                        }
+                        LiveStepItem::RunningTool(tool) => {
+                            render_running_tool_row(
+                                tool,
+                                &chat.live.nested_calls,
+                                &chat.tool_origins,
+                                4,
+                                palette,
+                                w,
+                                &mut self.out,
+                            );
+                        }
+                        LiveStepItem::ToolCall {
+                            id,
+                            name,
+                            arguments,
+                            partial,
+                        } => self.tool_call(id, name, arguments, *partial, 4, false),
                     }
                 }
             }
         }
-    }
 
-    for notice in standalone_notices {
-        ensure_gap(out);
-        render_notice(notice, palette, w, 2, out);
-    }
+        for notice in standalone_notices {
+            ensure_gap(&mut self.out);
+            render_notice(notice, palette, w, 2, &mut self.out);
+        }
 
-    if !trailing_answer.is_empty() {
-        ensure_gap(out);
-        let joined = trailing_answer.join("\n\n");
-        render_markdown_clickable(&joined, rich, w as u16, 2, out, click_targets);
+        if !trailing_answer.is_empty() {
+            ensure_gap(&mut self.out);
+            self.answer(&trailing_answer.join("\n\n"));
+        }
     }
 }
 
-/// Renders the last 5 non-empty lines of a currently running tool's output as
-/// a compact live tail underneath its row.
+/// Live output tails show this many trailing nonblank lines.
 const LIVE_TOOL_TAIL_LINES: usize = 5;
 
-fn render_live_tool_tail(
-    content: &[ChatContent],
+/// The text chunks of tool output, skipping images.
+fn text_chunks(content: &[ChatContent]) -> impl DoubleEndedIterator<Item = &str> {
+    content.iter().filter_map(|item| match item {
+        ChatContent::Text { text } => Some(text.as_str()),
+        ChatContent::Image { .. } => None,
+    })
+}
+
+/// The last [`LIVE_TOOL_TAIL_LINES`] nonblank lines (ends trimmed) across
+/// `chunks`, in display order. Scans backwards from the end, so long output is
+/// never collected whole; it is still linear when fewer lines qualify.
+fn output_tail<'a>(chunks: impl DoubleEndedIterator<Item = &'a str>) -> Vec<&'a str> {
+    let mut tail: Vec<&str> = chunks
+        .rev()
+        .flat_map(|chunk| chunk.lines().rev())
+        .map(str::trim_end)
+        .filter(|line| !line.is_empty())
+        .take(LIVE_TOOL_TAIL_LINES)
+        .collect();
+    tail.reverse();
+    tail
+}
+
+/// Renders the live output tail of a running tool or shell run as compact
+/// `│ line` rows at `indent`.
+fn render_output_tail<'a>(
+    chunks: impl DoubleEndedIterator<Item = &'a str>,
     indent: usize,
     palette: &Palette,
     w: usize,
     out: &mut Vec<Line<'static>>,
 ) {
-    let mut lines: Vec<&str> = Vec::new();
-    for item in content {
-        if let ChatContent::Text { text } = item {
-            for line in text.lines() {
-                let trimmed = line.trim_end();
-                if !trimmed.is_empty() {
-                    lines.push(trimmed);
-                }
-            }
-        }
-    }
-    if lines.is_empty() {
-        return;
-    }
-    let start = lines.len().saturating_sub(LIVE_TOOL_TAIL_LINES);
     let pad = " ".repeat(indent);
     let avail = w.saturating_sub(indent + 3).max(12);
-    for line in &lines[start..] {
-        let clipped = first_line_preview(line, avail);
+    for line in output_tail(chunks) {
         out.push(Line::from(vec![
             Span::raw(pad.clone()),
             palette.border("│"),
             Span::raw(" "),
-            palette.muted(clipped),
+            palette.muted(first_line_preview(line, avail)),
         ]));
     }
 }
@@ -2058,22 +2039,7 @@ fn render_local_shell_run(
     });
 
     if run.running {
-        let lines: Vec<&str> = run
-            .output
-            .lines()
-            .map(str::trim_end)
-            .filter(|l| !l.is_empty())
-            .collect();
-        let start = lines.len().saturating_sub(LIVE_TOOL_TAIL_LINES);
-        let avail = w.saturating_sub(7).max(12);
-        for line in &lines[start..] {
-            out.push(Line::from(vec![
-                Span::raw("    "),
-                palette.border("│"),
-                Span::raw(" "),
-                palette.muted(first_line_preview(line, avail)),
-            ]));
-        }
+        render_output_tail(std::iter::once(run.output.as_str()), 4, palette, w, out);
     } else if !run.collapsed {
         let lines: Vec<&str> = run.output.lines().collect();
         let max_lines = 24;
@@ -2136,7 +2102,7 @@ fn render_running_tool_row(
         out.extend(wrap_line(Line::from(spans), w));
     }
 
-    render_live_tool_tail(&tool.output, indent + 2, palette, w, out);
+    render_output_tail(text_chunks(&tool.output), indent + 2, palette, w, out);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2380,13 +2346,54 @@ mod tests {
                     model: "anthropic/claude".into(),
                 },
             },
+            ChatEntry {
+                id: "r0".into(),
+                timestamp: String::new(),
+                body: ChatEntryBody::ToolResult {
+                    call_id: "c0".into(),
+                    tool_name: "read".into(),
+                    content: Vec::new(),
+                    details: None,
+                    is_error: false,
+                    duration_ms: None,
+                    deliverables: Vec::new(),
+                },
+            },
+            ChatEntry {
+                id: "n0".into(),
+                timestamp: String::new(),
+                body: ChatEntryBody::Notice {
+                    notice: ChatNotice::Host { text: "hi".into() },
+                },
+            },
+            ChatEntry {
+                id: "m0".into(),
+                timestamp: String::new(),
+                body: ChatEntryBody::ModeChange { mode: None },
+            },
             user_entry("u1", "first", None),
             user_entry("u2", "second", Some("u1")),
         ];
         let turns = group_turns(&entries);
-        assert_eq!(turns.len(), 2);
-        assert_eq!(turns[0].user.map(|e| e.id.as_str()), Some("u1"));
-        assert_eq!(turns[1].user.map(|e| e.id.as_str()), Some("u2"));
+        let shape: Vec<(Option<&str>, Vec<&str>)> = turns
+            .iter()
+            .map(|t| {
+                (
+                    t.user.map(|e| e.id.as_str()),
+                    t.items.iter().map(|e| e.id.as_str()).collect(),
+                )
+            })
+            .collect();
+        // Leading setup and the orphan result are skipped; the first visible
+        // entry opens a userless turn that keeps later setup.
+        assert_eq!(
+            shape,
+            vec![
+                (None, vec!["n0", "m0"]),
+                (Some("u1"), vec![]),
+                (Some("u2"), vec![]),
+            ]
+        );
     }
 
     #[test]
@@ -2531,7 +2538,7 @@ mod tests {
         };
 
         let palette = Palette::with_mode(ThemeMode::Axome);
-        let rich = palette.markdown_renderer();
+        let rich = MarkdownRenderer::new(palette);
         let mut state = AppState::new("/repo/Nix/dot.nix".into());
         let mut chat = crate::state::test_chat();
         chat.entries = vec![
@@ -2687,7 +2694,7 @@ mod tests {
         use axome_protocol::chat::{ChatServiceTier, ChatThinking, ChatUsage};
 
         let palette = Palette::with_mode(ThemeMode::Axome);
-        let rich = palette.markdown_renderer();
+        let rich = MarkdownRenderer::new(palette);
         let mut state = AppState::new("/repo/test".into());
         let mut chat = crate::state::test_chat();
         chat.live.running = true;
@@ -2774,7 +2781,7 @@ mod tests {
         use axome_protocol::chat::{ChatServiceTier, ChatThinking, ChatUsage};
 
         let palette = Palette::with_mode(ThemeMode::Axome);
-        let rich = palette.markdown_renderer();
+        let rich = MarkdownRenderer::new(palette);
         let mut state = AppState::new("/repo/test".into());
         let mut chat = crate::state::test_chat();
         chat.live.running = false;
@@ -2832,7 +2839,7 @@ mod tests {
         let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
 
         let palette = Palette::with_mode(ThemeMode::Axome);
-        let rich = palette.markdown_renderer();
+        let rich = MarkdownRenderer::new(palette);
         let mut state = AppState::new("/repo/test".into());
         let mut chat = crate::state::test_chat();
         chat.live.running = false;
@@ -2984,7 +2991,7 @@ mod tests {
             mode: crate::theme::ThemeMode::Axome,
             project: None,
         };
-        let rich = palette.markdown_renderer();
+        let rich = MarkdownRenderer::new(palette);
         let mut state = AppState::new("/repo/worktrees/cli-ergonomics/axome".into());
         let mut chat = crate::state::test_chat();
         chat.live.selected.model = Some("zebes/qwen4-35b".into());

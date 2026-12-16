@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::process::Stdio;
 use std::time::Instant;
 
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
@@ -14,14 +14,14 @@ use crate::state::LocalShellRun;
 use super::App;
 
 const MAX_CAPTURED_BYTES: usize = 128 * 1024;
+const READ_BYTES: usize = 4096;
+/// Chunks in flight to the UI; the capture budget already caps total bytes.
+const QUEUED_CHUNKS: usize = 16;
 
+/// Output and status of the one active run; `ActiveShell` knows which row.
 pub(super) enum ShellEvent {
-    Output {
-        run_idx: usize,
-        chunk: String,
-    },
+    Output(String),
     Done {
-        run_idx: usize,
         exit_code: Option<i32>,
         duration_ms: u64,
         aborted: bool,
@@ -29,9 +29,31 @@ pub(super) enum ShellEvent {
 }
 
 pub(super) struct ActiveShell {
-    pub(super) run_idx: usize,
-    pub(super) rx: mpsc::UnboundedReceiver<ShellEvent>,
-    pub(super) abort_tx: Option<oneshot::Sender<()>>,
+    run_idx: usize,
+    rx: mpsc::Receiver<ShellEvent>,
+    abort_tx: Option<oneshot::Sender<()>>,
+}
+
+/// Shared stdout+stderr capture limit, applied before queueing. Each read is
+/// decoded lossily on its own and cut at a char boundary, so a multibyte char
+/// that does not fit leaves room a later ASCII read can still use.
+struct CaptureBudget {
+    remaining: usize,
+}
+
+impl CaptureBudget {
+    fn take(&mut self, bytes: &[u8]) -> Option<String> {
+        if self.remaining == 0 {
+            return None;
+        }
+        let chunk = String::from_utf8_lossy(bytes);
+        let take = chunk.floor_char_boundary(self.remaining.min(chunk.len()));
+        if take == 0 {
+            return None;
+        }
+        self.remaining -= take;
+        Some(chunk[..take].to_owned())
+    }
 }
 
 pub(super) async fn recv_shell(active: &mut Option<ActiveShell>) -> Option<ShellEvent> {
@@ -68,7 +90,7 @@ impl App<'_> {
         });
         self.state.scroll.scroll_to_bottom();
 
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(QUEUED_CHUNKS);
         let (abort_tx, abort_rx) = oneshot::channel();
         self.active_shell = Some(ActiveShell {
             run_idx,
@@ -76,7 +98,7 @@ impl App<'_> {
             abort_tx: Some(abort_tx),
         });
 
-        tokio::spawn(run_shell_task(run_idx, folder, command, env, tx, abort_rx));
+        tokio::spawn(run_shell_task(folder, command, env, tx, abort_rx));
     }
 
     pub(super) fn abort_local_shell(&mut self) -> bool {
@@ -92,29 +114,22 @@ impl App<'_> {
     }
 
     pub(super) fn handle_shell_event(&mut self, ev: ShellEvent) {
+        let Some(run_idx) = self.active_shell.as_ref().map(|s| s.run_idx) else {
+            return;
+        };
         match ev {
-            ShellEvent::Output { run_idx, chunk } => {
+            ShellEvent::Output(chunk) => {
+                // Branch resets clear rows while the process keeps running.
                 if let Some(run) = self.state.shell_runs.get_mut(run_idx) {
-                    if run.output.len() < MAX_CAPTURED_BYTES {
-                        let remain = MAX_CAPTURED_BYTES - run.output.len();
-                        let take = chunk.floor_char_boundary(remain.min(chunk.len()));
-                        run.output.push_str(&chunk[..take]);
-                    }
+                    run.output.push_str(&chunk);
                 }
             }
             ShellEvent::Done {
-                run_idx,
                 exit_code,
                 duration_ms,
                 aborted,
             } => {
-                if self
-                    .active_shell
-                    .as_ref()
-                    .is_some_and(|s| s.run_idx == run_idx)
-                {
-                    self.active_shell = None;
-                }
+                self.active_shell = None;
                 let attach_payload = self.state.shell_runs.get_mut(run_idx).and_then(|run| {
                     run.running = false;
                     run.exit_code = exit_code;
@@ -135,8 +150,7 @@ impl App<'_> {
                     }
                 });
                 if let Some(payload) = attach_payload {
-                    let wrap = self.composer_wrap_width();
-                    self.composer.insert_paste(&payload, wrap);
+                    self.composer.insert_paste(&payload);
                     self.state
                         .set_toast("Attached shell output to draft.", false);
                 } else if aborted {
@@ -148,11 +162,10 @@ impl App<'_> {
 }
 
 async fn run_shell_task(
-    run_idx: usize,
     folder: String,
     command: String,
     env: HashMap<String, String>,
-    tx: mpsc::UnboundedSender<ShellEvent>,
+    tx: mpsc::Sender<ShellEvent>,
     mut abort_rx: oneshot::Receiver<()>,
 ) {
     let started = Instant::now();
@@ -178,71 +191,103 @@ async fn run_shell_task(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(err) => {
-            let _ = tx.send(ShellEvent::Output {
-                run_idx,
-                chunk: format!("Failed to spawn {shell}: {err}\n"),
-            });
-            let _ = tx.send(ShellEvent::Done {
-                run_idx,
-                exit_code: Some(127),
-                duration_ms: started.elapsed().as_millis() as u64,
-                aborted: false,
-            });
+            let _ = tx
+                .send(ShellEvent::Output(format!(
+                    "Failed to spawn {shell}: {err}\n"
+                )))
+                .await;
+            let _ = tx
+                .send(ShellEvent::Done {
+                    exit_code: Some(127),
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    aborted: false,
+                })
+                .await;
             return;
         }
     };
 
-    let mut readers = Vec::new();
-    if let Some(mut stdout) = child.stdout.take() {
-        let tx_out = tx.clone();
-        readers.push(tokio::spawn(async move {
-            let mut buf = [0u8; 4096];
-            while let Ok(n) = stdout.read(&mut buf).await {
-                if n == 0 {
-                    break;
-                }
-                let chunk = String::from_utf8_lossy(&buf[..n]).into_owned();
-                if tx_out.send(ShellEvent::Output { run_idx, chunk }).is_err() {
-                    break;
-                }
+    let drain = drain_output(child.stdout.take(), child.stderr.take(), &tx);
+    // Runs beside the drain so a full queue cannot delay noticing Esc.
+    let status = async {
+        tokio::select! {
+            status = child.wait() => (status.ok().and_then(|s| s.code()), false),
+            _ = &mut abort_rx => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                (None, true)
             }
-        }));
-    }
-    if let Some(mut stderr) = child.stderr.take() {
-        let tx_err = tx.clone();
-        readers.push(tokio::spawn(async move {
-            let mut buf = [0u8; 4096];
-            while let Ok(n) = stderr.read(&mut buf).await {
-                if n == 0 {
-                    break;
-                }
-                let chunk = String::from_utf8_lossy(&buf[..n]).into_owned();
-                if tx_err.send(ShellEvent::Output { run_idx, chunk }).is_err() {
-                    break;
-                }
-            }
-        }));
-    }
-
-    let (exit_code, aborted) = tokio::select! {
-        status = child.wait() => {
-            (status.ok().and_then(|s| s.code()), false)
-        }
-        _ = &mut abort_rx => {
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-            (None, true)
         }
     };
+    let ((), (exit_code, aborted)) = tokio::join!(drain, status);
 
-    for reader in readers {
-        let _ = reader.await;
+    let _ = tx
+        .send(ShellEvent::Done {
+            exit_code,
+            duration_ms: started.elapsed().as_millis() as u64,
+            aborted,
+        })
+        .await;
+}
+
+/// Reads both pipes until EOF, queueing output within the capture budget and
+/// discarding the rest. Stops early, closing the pipes, if the UI went away.
+async fn drain_output(
+    mut stdout: Option<impl AsyncRead + Unpin>,
+    mut stderr: Option<impl AsyncRead + Unpin>,
+    tx: &mpsc::Sender<ShellEvent>,
+) {
+    let mut budget = CaptureBudget {
+        remaining: MAX_CAPTURED_BYTES,
+    };
+    let (mut out_buf, mut err_buf) = ([0u8; READ_BYTES], [0u8; READ_BYTES]);
+    while stdout.is_some() || stderr.is_some() {
+        let (from_stdout, n) = tokio::select! {
+            n = read_pipe(stdout.as_mut(), &mut out_buf) => (true, n),
+            n = read_pipe(stderr.as_mut(), &mut err_buf) => (false, n),
+        };
+        let bytes = if from_stdout {
+            &out_buf[..n]
+        } else {
+            &err_buf[..n]
+        };
+        if n == 0 {
+            if from_stdout {
+                stdout = None;
+            } else {
+                stderr = None;
+            }
+        } else if let Some(chunk) = budget.take(bytes) {
+            if tx.send(ShellEvent::Output(chunk)).await.is_err() {
+                return;
+            }
+        }
     }
+}
 
-    let _ = tx.send(ShellEvent::Done {
-        run_idx,
-        exit_code,
-        duration_ms: started.elapsed().as_millis() as u64,
-        aborted,
-    });
+/// One read; 0 on EOF or error, never resolves for a closed pipe.
+async fn read_pipe(pipe: Option<&mut (impl AsyncRead + Unpin)>, buf: &mut [u8]) -> usize {
+    match pipe {
+        Some(pipe) => pipe.read(buf).await.unwrap_or(0),
+        None => std::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_budget_skips_multibyte_that_does_not_fit_but_keeps_later_ascii() {
+        let mut budget = CaptureBudget {
+            remaining: MAX_CAPTURED_BYTES,
+        };
+        let head = "a".repeat(MAX_CAPTURED_BYTES - 2);
+        assert_eq!(budget.take(head.as_bytes()).as_deref(), Some(head.as_str()));
+        // "€" is 3 bytes: nothing of it fits in the last 2.
+        assert_eq!(budget.take("€".as_bytes()), None);
+        // The unused bytes still take a later ASCII read, cut to the cap.
+        assert_eq!(budget.take(b"xyz").as_deref(), Some("xy"));
+        assert_eq!(budget.take(b"w"), None);
+    }
 }

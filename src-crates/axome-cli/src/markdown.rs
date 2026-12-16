@@ -206,7 +206,7 @@ pub struct CodeBlockSpan {
 }
 
 /// Rendered Markdown lines plus copyable fenced code-block metadata.
-pub struct RenderedMarkdown {
+struct RenderedMarkdown {
     pub lines: Vec<Line<'static>>,
     pub code_blocks: Vec<CodeBlockSpan>,
 }
@@ -241,7 +241,28 @@ impl MarkdownRenderer {
         self.render_with_blocks(markdown, width).lines
     }
 
-    pub fn render_with_blocks(&self, markdown: &str, width: usize) -> RenderedMarkdown {
+    /// Renders `markdown` into `width` cells shifted right by `indent` (the body
+    /// never narrower than 16 cells) and appends the rows to `out`. Returns the
+    /// fenced code blocks with `header_line` relative to the first appended row.
+    pub fn append(
+        &self,
+        markdown: &str,
+        width: usize,
+        indent: usize,
+        out: &mut Vec<Line<'static>>,
+    ) -> Vec<CodeBlockSpan> {
+        let rendered = self.render_with_blocks(markdown, width.saturating_sub(indent).max(16));
+        let pad = " ".repeat(indent);
+        out.extend(rendered.lines.into_iter().map(|mut line| {
+            if indent > 0 && !line.spans.is_empty() {
+                line.spans.insert(0, Span::raw(pad.clone()));
+            }
+            line
+        }));
+        rendered.code_blocks
+    }
+
+    fn render_with_blocks(&self, markdown: &str, width: usize) -> RenderedMarkdown {
         let w = width.max(12);
         let mut opts = Options::empty();
         opts.insert(Options::ENABLE_TABLES);
@@ -371,7 +392,7 @@ impl RenderCtx {
             Event::Start(tag) => match tag {
                 Tag::Paragraph => {}
                 Tag::Heading { level, .. } => {
-                    self.ensure_blank_line();
+                    self.push_blank();
                     self.in_heading = Some(level);
                     self.style_stack.push(self.styles.heading);
                 }
@@ -434,7 +455,7 @@ impl RenderCtx {
                 }
                 Tag::Table(alignments) => {
                     self.flush_paragraph();
-                    self.ensure_blank_line();
+                    self.push_blank();
                     self.table = Some(TableState {
                         alignments,
                         rows: Vec::new(),
@@ -511,7 +532,7 @@ impl RenderCtx {
             Event::Rule => {
                 self.flush_paragraph();
                 let ch = if self.styles.unicode { "─" } else { "-" };
-                self.out.push(Line::from(Span::styled(
+                self.push_row(Line::from(Span::styled(
                     ch.repeat(self.width),
                     self.styles.border,
                 )));
@@ -534,16 +555,19 @@ impl RenderCtx {
         }
     }
 
-    fn ensure_blank_line(&mut self) {
-        if self.out.last().is_some_and(|l| !l.spans.is_empty()) {
-            self.out.push(Line::default());
+    /// The single emission point. Structurally empty rows (no spans; styled
+    /// whitespace and framed rows are content) only separate blocks, so leading
+    /// and repeated ones are dropped here and `finish` trims the trailing one:
+    /// recorded header offsets are final.
+    fn push_row(&mut self, line: Line<'static>) {
+        if line.spans.is_empty() && self.out.last().is_none_or(|l| l.spans.is_empty()) {
+            return;
         }
+        self.out.push(line);
     }
 
     fn push_blank(&mut self) {
-        if self.out.last().is_some_and(|l| !l.spans.is_empty()) {
-            self.out.push(Line::default());
-        }
+        self.push_row(Line::default());
     }
 
     fn prefix_spans(&mut self, first_line: bool) -> (Vec<Span<'static>>, usize) {
@@ -590,7 +614,7 @@ impl RenderCtx {
                 cont_prefix.clone()
             };
             row.extend(wrapped.spans);
-            self.out.push(Line::from(row));
+            self.push_row(Line::from(row));
         }
     }
 
@@ -610,30 +634,101 @@ impl RenderCtx {
         }
         spans.extend(std::mem::take(&mut self.cur_spans));
         for wrapped in wrap_line(Line::from(spans), self.width) {
-            self.out.push(wrapped);
+            self.push_row(wrapped);
         }
     }
 
+    /// Emits one framed fenced block: Mermaid art when the diagram renders and
+    /// fits, otherwise syntax-highlighted (or plain) source rows wrapped inside
+    /// the frame. Either way one header with copy cue and one [`CodeBlockSpan`].
     fn render_code_block(&mut self, lang: &str, code: &str) {
-        if lang.eq_ignore_ascii_case("mermaid") && self.try_render_mermaid(code) {
-            return;
-        }
-        self.ensure_blank_line();
-        let (tl, tr, bl, br, hz, vt) = if self.styles.unicode {
-            ("╭", "╮", "╰", "╯", "─", "│")
+        let source = code.strip_suffix('\n').unwrap_or(code);
+        let art = if lang.eq_ignore_ascii_case("mermaid") {
+            self.fit_mermaid(code)
         } else {
-            ("+", "+", "+", "+", "-", "|")
+            None
         };
-        let inner_w = self.width.saturating_sub(4).max(8);
+        let vt = if self.styles.unicode { "│" } else { "|" };
+        let border = self.styles.border;
+        let gutter = move || Span::styled(format!("{vt} "), border);
 
-        // Top border with optional language label and subtle right-aligned copy cue.
-        let top_label = if lang.is_empty() {
-            String::new()
+        if let Some(art) = art {
+            let label = Span::styled(" mermaid ", self.styles.accent);
+            self.open_code_frame(Some(label), "mermaid", source);
+            for art_line in art {
+                let mut row = vec![gutter()];
+                row.extend(style_mermaid_line(&art_line, self.styles));
+                self.push_row(Line::from(row));
+            }
         } else {
-            format!(" {lang} ")
+            let label =
+                (!lang.is_empty()).then(|| Span::styled(format!(" {lang} "), self.styles.muted));
+            self.open_code_frame(label, lang, source);
+            let inner_w = self.width.saturating_sub(4).max(8);
+            // Highlight each line with syntect (falling back to plain text).
+            let ss = syntax_set();
+            let syntax = if lang.is_empty() {
+                None
+            } else {
+                ss.find_syntax_by_token(lang)
+                    .or_else(|| ss.find_syntax_by_extension(lang))
+            };
+            let mut parse_state = syntax.map(ParseState::new);
+            let mut scopes = ScopeStack::new();
+            for raw_line in source.split('\n') {
+                let styled_line = if let Some(state) = parse_state.as_mut() {
+                    highlight_line(
+                        &format!("{raw_line}\n"),
+                        state,
+                        &mut scopes,
+                        ss,
+                        self.styles,
+                    )
+                } else {
+                    Line::from(Span::raw(raw_line.to_owned()))
+                };
+                for wrapped in wrap_line(styled_line, inner_w) {
+                    let mut row = vec![gutter()];
+                    row.extend(wrapped.spans);
+                    self.push_row(Line::from(row));
+                }
+            }
+        }
+
+        let (bl, br, hz) = if self.styles.unicode {
+            ("╰", "╯", "─")
+        } else {
+            ("+", "+", "-")
+        };
+        let bot_fill = self.width.saturating_sub(2);
+        self.push_row(Line::from(Span::styled(
+            format!("{bl}{}{br}", hz.repeat(bot_fill)),
+            self.styles.border,
+        )));
+        self.push_blank();
+    }
+
+    /// Rendered Mermaid art when the diagram parses and fits inside the frame.
+    fn fit_mermaid(&self, code: &str) -> Option<Vec<String>> {
+        let inner_w = self.width.saturating_sub(4);
+        if inner_w < 12 {
+            return None;
+        }
+        let (art_w, art_lines) = render_mermaid_cached(code, self.styles.unicode)?;
+        (art_w <= inner_w).then_some(art_lines)
+    }
+
+    /// Top border with optional language label and subtle right-aligned copy
+    /// cue; records the copyable block at this header row.
+    fn open_code_frame(&mut self, label: Option<Span<'static>>, lang: &str, source: &str) {
+        self.push_blank();
+        let (tl, tr, hz) = if self.styles.unicode {
+            ("╭", "╮", "─")
+        } else {
+            ("+", "+", "-")
         };
         let copy_cue = " copy ";
-        let label_w = visible_width(&top_label);
+        let label_w = label.as_ref().map_or(0, |l| visible_width(&l.content));
         let copy_w = visible_width(copy_cue);
         let show_copy = self.width >= 3 + label_w + copy_w + 3;
         let top_fill = if show_copy {
@@ -641,11 +736,8 @@ impl RenderCtx {
         } else {
             self.width.saturating_sub(3 + label_w)
         };
-        let header_line = self.out.len();
         let mut top_spans = vec![Span::styled(format!("{tl}{hz}"), self.styles.border)];
-        if !top_label.is_empty() {
-            top_spans.push(Span::styled(top_label, self.styles.muted));
-        }
+        top_spans.extend(label);
         top_spans.push(Span::styled(hz.repeat(top_fill), self.styles.border));
         if show_copy {
             top_spans.push(Span::styled(copy_cue, self.styles.muted));
@@ -653,111 +745,12 @@ impl RenderCtx {
         } else {
             top_spans.push(Span::styled(tr.to_owned(), self.styles.border));
         }
-        self.out.push(Line::from(top_spans));
-
-        let trimmed = code.strip_suffix('\n').unwrap_or(code);
         self.code_blocks.push(CodeBlockSpan {
-            header_line,
+            header_line: self.out.len(),
             lang: lang.to_owned(),
-            code: trimmed.to_owned(),
+            code: source.to_owned(),
         });
-
-        // Highlight each line with syntect (falling back to plain text).
-        let ss = syntax_set();
-        let syntax = if lang.is_empty() {
-            None
-        } else {
-            ss.find_syntax_by_token(lang)
-                .or_else(|| ss.find_syntax_by_extension(lang))
-        };
-        let mut parse_state = syntax.map(ParseState::new);
-        let mut scopes = ScopeStack::new();
-
-        for raw_line in trimmed.split('\n') {
-            let line_with_nl = format!("{raw_line}\n");
-            let styled_line = if let Some(state) = parse_state.as_mut() {
-                highlight_line(&line_with_nl, state, &mut scopes, ss, self.styles)
-            } else {
-                Line::from(Span::raw(raw_line.to_owned()))
-            };
-
-            for wrapped in wrap_line(styled_line, inner_w) {
-                let mut row = vec![Span::styled(format!("{vt} "), self.styles.border)];
-                row.extend(wrapped.spans);
-                self.out.push(Line::from(row));
-            }
-        }
-
-        // Bottom border.
-        let bot_fill = self.width.saturating_sub(2);
-        self.out.push(Line::from(Span::styled(
-            format!("{bl}{}{br}", hz.repeat(bot_fill)),
-            self.styles.border,
-        )));
-        self.push_blank();
-    }
-
-    fn try_render_mermaid(&mut self, code: &str) -> bool {
-        let inner_w = self.width.saturating_sub(4);
-        if inner_w < 12 {
-            return false;
-        }
-        let Some((art_w, art_lines)) = render_mermaid_cached(code, self.styles.unicode) else {
-            return false;
-        };
-        if art_w > inner_w {
-            return false;
-        }
-
-        self.ensure_blank_line();
-        let (tl, tr, bl, br, hz, vt) = if self.styles.unicode {
-            ("╭", "╮", "╰", "╯", "─", "│")
-        } else {
-            ("+", "+", "+", "+", "-", "|")
-        };
-
-        let top_label = " mermaid ";
-        let copy_cue = " copy ";
-        let label_w = visible_width(top_label);
-        let copy_w = visible_width(copy_cue);
-        let show_copy = self.width >= 3 + label_w + copy_w + 3;
-        let top_fill = if show_copy {
-            self.width.saturating_sub(3 + label_w + copy_w + 1)
-        } else {
-            self.width.saturating_sub(3 + label_w)
-        };
-        let header_line = self.out.len();
-        let mut top_spans = vec![
-            Span::styled(format!("{tl}{hz}"), self.styles.border),
-            Span::styled(top_label, self.styles.accent),
-            Span::styled(hz.repeat(top_fill), self.styles.border),
-        ];
-        if show_copy {
-            top_spans.push(Span::styled(copy_cue, self.styles.muted));
-            top_spans.push(Span::styled(format!("{hz}{tr}"), self.styles.border));
-        } else {
-            top_spans.push(Span::styled(tr.to_owned(), self.styles.border));
-        }
-        self.out.push(Line::from(top_spans));
-        self.code_blocks.push(CodeBlockSpan {
-            header_line,
-            lang: "mermaid".to_owned(),
-            code: code.strip_suffix('\n').unwrap_or(code).to_owned(),
-        });
-
-        for art_line in art_lines {
-            let mut row = vec![Span::styled(format!("{vt} "), self.styles.border)];
-            row.extend(style_mermaid_line(&art_line, self.styles));
-            self.out.push(Line::from(row));
-        }
-
-        let bot_fill = self.width.saturating_sub(2);
-        self.out.push(Line::from(Span::styled(
-            format!("{bl}{}{br}", hz.repeat(bot_fill)),
-            self.styles.border,
-        )));
-        self.push_blank();
-        true
+        self.push_row(Line::from(top_spans));
     }
 
     fn render_table(&mut self, table: TableState) {
@@ -814,7 +807,7 @@ impl RenderCtx {
                 spans.push(Span::styled(format!(" {padded} "), style));
                 spans.push(Span::styled(vt, self.styles.border));
             }
-            self.out.push(Line::from(spans));
+            self.push_row(Line::from(spans));
 
             if r_idx == 0 {
                 let mut sep = String::from(vt);
@@ -822,8 +815,7 @@ impl RenderCtx {
                     sep.push_str(&hz.repeat(cw + 2));
                     sep.push_str(if c + 1 < cols { cross } else { vt });
                 }
-                self.out
-                    .push(Line::from(Span::styled(sep, self.styles.border)));
+                self.push_row(Line::from(Span::styled(sep, self.styles.border)));
             }
         }
         self.push_blank();

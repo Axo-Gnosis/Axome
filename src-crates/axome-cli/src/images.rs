@@ -7,6 +7,7 @@
 //! popups/drawers without bleed-through, and compose side-by-side inside
 //! composer thumbnail cards.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -65,10 +66,14 @@ const PLACEHOLDER_DIACRITICS: &[u32] = &[
 ];
 
 /// An image source requested by either the composer or the transcript.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ImageSource {
-    /// Base64-encoded image bytes already available in memory.
-    Base64 { key: String, data: String },
+#[derive(Debug, PartialEq, Eq)]
+pub enum ImageSource<'a> {
+    /// Base64-encoded image bytes already in memory, borrowed while painting
+    /// and owned only once queued for a background load.
+    Base64 {
+        key: Cow<'a, str>,
+        data: Cow<'a, str>,
+    },
     /// Local image file on disk (`@path` mentions or dropped files).
     LocalPath { key: String, path: PathBuf },
     /// Session-scoped `local://...` attachment resolved via `Host::chat_resolve_link`.
@@ -79,12 +84,34 @@ pub enum ImageSource {
     },
 }
 
-impl ImageSource {
+impl ImageSource<'_> {
     pub fn key(&self) -> &str {
         match self {
-            Self::Base64 { key, .. } | Self::LocalPath { key, .. } | Self::SavedUrl { key, .. } => {
-                key
-            }
+            Self::Base64 { key, .. } => key,
+            Self::LocalPath { key, .. } | Self::SavedUrl { key, .. } => key,
+        }
+    }
+
+    /// Owned copy handed to a background load; the only payload copy.
+    fn to_load(&self) -> ImageSource<'static> {
+        match self {
+            Self::Base64 { key, data } => ImageSource::Base64 {
+                key: Cow::Owned(key.as_ref().to_owned()),
+                data: Cow::Owned(data.as_ref().to_owned()),
+            },
+            Self::LocalPath { key, path } => ImageSource::LocalPath {
+                key: key.clone(),
+                path: path.clone(),
+            },
+            Self::SavedUrl {
+                key,
+                session_id,
+                url,
+            } => ImageSource::SavedUrl {
+                key: key.clone(),
+                session_id: session_id.clone(),
+                url: url.clone(),
+            },
         }
     }
 }
@@ -140,7 +167,7 @@ pub struct ImageStore {
     prepared: HashMap<String, CachedImage>,
     placements: HashMap<(String, u16, u16), ResidentPlacement>,
     in_flight: HashSet<String>,
-    pending_loads: Vec<ImageSource>,
+    pending_loads: Vec<ImageSource<'static>>,
     pending_escape: String,
 }
 
@@ -291,7 +318,7 @@ impl ImageStore {
 
     /// Returns and clears newly discovered images that need background decode /
     /// file resolution.
-    pub fn take_pending_loads(&mut self) -> Vec<ImageSource> {
+    pub fn take_pending_loads(&mut self) -> Vec<ImageSource<'static>> {
         std::mem::take(&mut self.pending_loads)
     }
 
@@ -315,23 +342,28 @@ impl ImageStore {
 
     /// Requests Kitty placeholder lines for `source` fitted inside
     /// `max_cols x max_rows`. Queues async loading if not yet prepared.
-    pub fn render(&mut self, source: &ImageSource, max_cols: u16, max_rows: u16) -> ImageRender {
+    pub fn render(
+        &mut self,
+        source: &ImageSource<'_>,
+        max_cols: u16,
+        max_rows: u16,
+    ) -> ImageRender {
         if !self.active() || max_cols == 0 || max_rows == 0 {
             return ImageRender::Unavailable;
         }
         let key = source.key();
-        let img = match self.prepared.get(key) {
-            Some(CachedImage::Ready(img)) => img.clone(),
+        let (width_px, height_px) = match self.prepared.get(key) {
+            Some(CachedImage::Ready(img)) => (img.width_px, img.height_px),
             Some(CachedImage::Failed) => return ImageRender::Unavailable,
             None => {
                 if self.in_flight.insert(key.to_owned()) {
-                    self.pending_loads.push(source.clone());
+                    self.pending_loads.push(source.to_load());
                 }
                 return ImageRender::Pending;
             }
         };
 
-        let (cols, rows) = fit_image(img.width_px, img.height_px, max_cols, max_rows, self.cell);
+        let (cols, rows) = fit_image(width_px, height_px, max_cols, max_rows, self.cell);
         let placement_key = (key.to_owned(), cols, rows);
         let kitty_id = if let Some(existing) = self.placements.get_mut(&placement_key) {
             existing.last_frame = self.frame_seq;
@@ -353,8 +385,8 @@ impl ImageStore {
         ImageRender::Ready(RenderedImage {
             lines,
             cols,
-            width_px: img.width_px,
-            height_px: img.height_px,
+            width_px,
+            height_px,
         })
     }
 
@@ -681,7 +713,7 @@ mod tests {
         let mut store = ImageStore::for_tests(true, true);
         let source = ImageSource::Base64 {
             key: "k1".into(),
-            data: prepared.png_b64.clone(),
+            data: prepared.png_b64.clone().into(),
         };
 
         store.begin_frame();
@@ -724,8 +756,8 @@ mod tests {
             let key = format!("img-{i}");
             store.install_prepared(key.clone(), Some(png.clone()));
             let src = ImageSource::Base64 {
-                key,
-                data: String::new(),
+                key: key.into(),
+                data: "".into(),
             };
             store.begin_frame();
             assert!(matches!(store.render(&src, 10, 10), ImageRender::Ready(_)));

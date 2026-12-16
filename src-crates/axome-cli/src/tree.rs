@@ -9,7 +9,6 @@
 
 use std::collections::{HashMap, HashSet};
 mod journal;
-pub(crate) use journal::load_local_tree;
 
 use axome_protocol::chat::{ChatBlock, ChatEntry, ChatEntryBody, ChatPart};
 use ratatui::text::{Line, Span};

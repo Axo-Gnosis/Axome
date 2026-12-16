@@ -5,15 +5,11 @@
 //! status bar, drawer, overlays, and code blocks stay transparent so the
 //! terminal controls the canvas background.
 
-use std::path::{Path, PathBuf};
-
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use serde::{Deserialize, Serialize};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
-
-use crate::markdown::MarkdownRenderer;
 
 /// Active CLI color theme.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,62 +100,6 @@ impl TerminalCaps {
             unicode,
             color_depth,
         }
-    }
-}
-
-fn default_true() -> bool {
-    true
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-pub struct CliPrefs {
-    #[serde(default)]
-    pub theme: ThemeMode,
-    #[serde(default = "default_true")]
-    pub show_images: bool,
-    #[serde(default = "default_true")]
-    pub project_colors: bool,
-}
-
-impl Default for CliPrefs {
-    fn default() -> Self {
-        Self {
-            theme: ThemeMode::default(),
-            show_images: true,
-            project_colors: true,
-        }
-    }
-}
-
-fn cli_prefs_path(config_dir: Option<&Path>) -> Option<PathBuf> {
-    if let Some(dir) = config_dir {
-        return Some(dir.join("cli.json"));
-    }
-    let home = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-    Some(home.join("axome").join("cli.json"))
-}
-
-pub fn load_cli_prefs(config_dir: Option<&Path>) -> CliPrefs {
-    let Some(path) = cli_prefs_path(config_dir) else {
-        return CliPrefs::default();
-    };
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<CliPrefs>(&raw).ok())
-        .unwrap_or_default()
-}
-
-pub fn save_cli_prefs(config_dir: Option<&Path>, prefs: CliPrefs) {
-    let Some(path) = cli_prefs_path(config_dir) else {
-        return;
-    };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(json) = serde_json::to_string_pretty(&prefs) {
-        let _ = std::fs::write(path, json);
     }
 }
 
@@ -406,10 +346,6 @@ impl Palette {
 
     pub(crate) fn raised_rgb(&self) -> Color {
         self.project.map_or(AX_RAISED, |p| p.raised)
-    }
-
-    pub fn markdown_renderer(&self) -> MarkdownRenderer {
-        MarkdownRenderer::new(*self)
     }
 
     pub fn plain(&self) -> bool {
@@ -742,9 +678,9 @@ impl Palette {
         left: Line<'static>,
         right: Line<'static>,
         width: usize,
-    ) -> Line<'static> {
-        let joined = join_left_right(left, right, width);
-        self.surface_line(joined, Surface::Header, width)
+    ) -> (Line<'static>, BarFit) {
+        let (joined, fit) = fit_left_right(left, right, width);
+        (self.surface_line(joined, Surface::Header, width), fit)
     }
 
     pub fn status_bar(
@@ -752,9 +688,9 @@ impl Palette {
         left: Line<'static>,
         right: Line<'static>,
         width: usize,
-    ) -> Line<'static> {
-        let joined = join_left_right(left, right, width);
-        self.surface_line(joined, Surface::Status, width)
+    ) -> (Line<'static>, BarFit) {
+        let (joined, fit) = fit_left_right(left, right, width);
+        (self.surface_line(joined, Surface::Status, width), fit)
     }
 
     pub fn divider(&self, width: usize) -> Line<'static> {
@@ -907,19 +843,39 @@ pub fn pad_line(line: Line<'static>, width: usize) -> Line<'static> {
 
 /// Joins left and right [`Line`] segments onto a single line of exact `width`.
 pub fn join_left_right(left: Line<'static>, right: Line<'static>, width: usize) -> Line<'static> {
+    fit_left_right(left, right, width).0
+}
+
+/// Where each side's own content landed in a [`fit_left_right`] line: the
+/// left side keeps cells `0..left_cells`, the right side keeps its first
+/// `right_cells` cells starting at column `right_start`. Ellipses and padding
+/// are excluded, so hit ranges clipped to these never cover cut content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BarFit {
+    pub left_cells: usize,
+    pub right_start: usize,
+    pub right_cells: usize,
+}
+
+/// [`join_left_right`] plus the cells each side actually retained.
+pub fn fit_left_right(
+    left: Line<'static>,
+    right: Line<'static>,
+    width: usize,
+) -> (Line<'static>, BarFit) {
     if width == 0 {
-        return Line::default();
+        return (Line::default(), BarFit::default());
     }
     let rw = right.width();
     if rw >= width {
-        return pad_line(right, width);
+        let (right_fit, right_cells) = fit_cells(right, width);
+        let fit = BarFit {
+            right_cells,
+            ..BarFit::default()
+        };
+        return (pad_line(right_fit, width), fit);
     }
-    let max_left = width.saturating_sub(rw + 1);
-    let left_fit = if left.width() > max_left {
-        truncate_line(left, max_left, Some("…"))
-    } else {
-        left
-    };
+    let (left_fit, left_cells) = fit_cells(left, width.saturating_sub(rw + 1));
     let lw = left_fit.width();
     let gap = width.saturating_sub(lw + rw);
     let mut spans = left_fit.spans;
@@ -927,7 +883,31 @@ pub fn join_left_right(left: Line<'static>, right: Line<'static>, width: usize) 
         spans.push(Span::raw(" ".repeat(gap)));
     }
     spans.extend(right.spans);
-    Line::from(spans)
+    let fit = BarFit {
+        left_cells,
+        right_start: width - rw,
+        right_cells: rw,
+    };
+    (Line::from(spans), fit)
+}
+
+/// Truncates `line` to `width` cells with an ellipsis like [`pad_line`] and
+/// returns how many leading content cells survived (a wide grapheme that no
+/// longer fits leaves a gap, so this can be less than the budget).
+fn fit_cells(line: Line<'static>, width: usize) -> (Line<'static>, usize) {
+    let full = line.width();
+    if full <= width {
+        return (line, full);
+    }
+    let ell = "…";
+    let ell_w = visible_width(ell);
+    let fitted = truncate_line(line, width, Some(ell));
+    let kept = if ell_w >= width {
+        0
+    } else {
+        fitted.width() - ell_w
+    };
+    (fitted, kept)
 }
 
 /// Word-wraps a plain string into lines of at most `width` terminal cells.
@@ -1096,6 +1076,7 @@ pub fn scrollbar_thumb(offset: usize, total: usize, viewport: usize) -> Option<(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::markdown::MarkdownRenderer;
 
     fn has_rgb(line: &Line<'_>) -> bool {
         line.spans.iter().any(|s| {
@@ -1116,14 +1097,14 @@ mod tests {
             project: None,
         };
 
-        let hdr = p.header_bar(Line::from(" left "), Line::from(" right "), 40);
+        let (hdr, _) = p.header_bar(Line::from(" left "), Line::from(" right "), 40);
         let comp = p.surface_line(Line::from(" › hi"), Surface::Composer, 40);
         let user_row = p.user_message_line(Line::from("  hello"), 40);
         let user_top = p.user_cap_top(10);
         let user_bot = p.user_cap_bottom(10);
         let top = p.composer_cap_top(true, 10);
         let bot = p.composer_cap_bottom(true, 10);
-        let st = p.status_bar(Line::from(" 3% "), Line::from(" Ctrl+P "), 40);
+        let (st, _) = p.status_bar(Line::from(" 3% "), Line::from(" Ctrl+P "), 40);
 
         assert!(hdr.spans.iter().all(|s| s.style.bg == Some(AX_SURFACE)));
         assert!(comp.spans.iter().all(|s| s.style.bg == Some(AX_RAISED)));
@@ -1142,7 +1123,7 @@ mod tests {
         assert!(st.spans.iter().all(|s| s.style.bg.is_none()));
         assert_eq!(p.accent("◆").style.fg, Some(AX_ACCENT));
 
-        let md = p.markdown_renderer();
+        let md = MarkdownRenderer::new(p);
         let rendered = md.render("# Hi\n\n```rust\nlet x = 1;\n```", 40);
         assert!(
             rendered
@@ -1165,7 +1146,8 @@ mod tests {
         };
 
         let samples = [
-            p.header_bar(Line::from(" left "), Line::from(" right "), 20),
+            p.header_bar(Line::from(" left "), Line::from(" right "), 20)
+                .0,
             p.surface_line(Line::from(" › hi"), Surface::Composer, 20),
             p.composer_cap_top(true, 10),
             p.composer_cap_bottom(true, 10),
@@ -1188,7 +1170,7 @@ mod tests {
             );
         }
 
-        let md = p.markdown_renderer();
+        let md = MarkdownRenderer::new(p);
         let rendered = md.render("# Hi\n\n```rust\nlet x = 1;\n```", 40);
         for line in rendered {
             assert!(

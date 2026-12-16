@@ -1,13 +1,14 @@
 //! Linux clipboard image paste (`Alt+V`, Wayland `wl-paste` / X11 `xclip`)
 //! and dropped image path detection from Ghostty/terminal bracketed paste.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
 use anyhow::{anyhow, bail, Result};
+use axome_protocol::chat::MAX_CONTENT_BYTES;
 use base64::Engine as _;
 
-const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+use crate::images::is_image_path;
 
 pub(super) struct ClipboardImage {
     pub name: String,
@@ -32,7 +33,7 @@ pub(super) fn extract_dropped_image_path(paste: &str) -> Option<PathBuf> {
         .map(percent_decode_simple)
         .unwrap_or_else(|| unquoted.to_owned());
     let path = PathBuf::from(&raw_path);
-    if !is_image_extension(&path) || !path.is_file() {
+    if !is_image_path(&path) || !path.is_file() {
         return None;
     }
     Some(path)
@@ -84,10 +85,13 @@ pub(super) fn read_clipboard_image() -> Result<ClipboardImage> {
 }
 
 fn encode_image(ext: &str, bytes: Vec<u8>) -> Result<ClipboardImage> {
-    if bytes.len() > MAX_IMAGE_BYTES {
+    // Preflight only; core validates the aggregate size of all parts on send.
+    if bytes.len() > MAX_CONTENT_BYTES {
+        const MIB: f64 = 1024.0 * 1024.0;
         bail!(
-            "Clipboard image is too large ({:.1} MiB; max 20 MiB).",
-            bytes.len() as f64 / (1024.0 * 1024.0)
+            "Clipboard image is too large ({:.1} MiB; max {:.0} MiB).",
+            bytes.len() as f64 / MIB,
+            MAX_CONTENT_BYTES as f64 / MIB
         );
     }
     let byte_len = bytes.len();
@@ -97,17 +101,6 @@ fn encode_image(ext: &str, bytes: Vec<u8>) -> Result<ClipboardImage> {
         bytes_b64,
         byte_len,
     })
-}
-
-fn is_image_extension(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| {
-            matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "png" | "jpg" | "jpeg" | "webp" | "gif"
-            )
-        })
 }
 
 fn percent_decode_simple(s: &str) -> String {

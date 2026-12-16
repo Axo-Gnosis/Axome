@@ -4,14 +4,17 @@
 use std::time::Duration;
 
 use crate::editor::TextEditAction;
-use axome_protocol::chat::{ChatAskBlock, ChatPlanThen};
+use axome_protocol::chat::ChatAskBlock;
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 
 use crate::composer::{edit_line_input, PopupEnter};
 use crate::overlays::Overlay;
-use crate::state::{AskDraft, DrawerKind, Focus, HeaderAction, ReviewField, TranscriptAction};
+use crate::state::{
+    AskDraft, DrawerKind, Focus, HeaderAction, PlanAccept, ReviewAction, ReviewField,
+    TranscriptAction,
+};
 
 use super::App;
 
@@ -24,14 +27,13 @@ impl App<'_> {
             }
             Event::Paste(data) => {
                 if self.overlay.is_none() && self.state.focus == Focus::Composer {
-                    let wrap = self.composer_wrap_width();
                     if let Some(img_path) = super::clipboard::extract_dropped_image_path(&data) {
                         let shown = img_path
                             .strip_prefix(&self.state.folder)
                             .unwrap_or(&img_path)
                             .to_string_lossy()
                             .into_owned();
-                        self.composer.insert_paste(&format!("@{shown} "), wrap);
+                        self.composer.insert_paste(&format!("@{shown} "));
                         let name = img_path
                             .file_name()
                             .and_then(|n| n.to_str())
@@ -39,23 +41,13 @@ impl App<'_> {
                         self.state
                             .set_toast(format!("Attached image: {name}"), false);
                     } else {
-                        self.composer.insert_paste(&data, wrap);
+                        self.composer.insert_paste(&data);
                     }
                     self.refresh_composer_popup();
                 } else if let Some(Overlay::JotNote { input }) = self.overlay.as_mut() {
                     input.push_str(data.trim());
-                } else if let Some(Overlay::Providers {
-                    login: Some(active),
-                    ..
-                }) = self.overlay.as_mut()
-                {
-                    active.answer_input.push_str(data.trim());
-                } else if let Some(Overlay::Providers {
-                    key_prompt: Some(kp),
-                    ..
-                }) = self.overlay.as_mut()
-                {
-                    kp.input.push_str(data.trim());
+                } else if let Some(Overlay::Providers(sheet)) = self.overlay.as_mut() {
+                    sheet.paste(&data);
                 } else if let Some(Overlay::Settings(modal)) = self.overlay.as_mut() {
                     if let Some(edit) = modal.edit_prompt.as_mut() {
                         edit.value.push_str(data.trim());
@@ -285,7 +277,10 @@ impl App<'_> {
                         if let Some(sid) = self.state.session_id().map(ToOwned::to_owned) {
                             if let Ok(nested) = self
                                 .backend
-                                .chat_nested_calls(self.state.folder.clone(), sid, call_id.clone())
+                                .in_folder(&self.state.folder, {
+                                    let call_id = call_id.clone();
+                                    move |h, folder| h.chat_nested_calls(folder, sid, call_id)
+                                })
                                 .await
                             {
                                 if !nested.is_empty() {
@@ -379,7 +374,7 @@ impl App<'_> {
                 return;
             }
             (false, true, KeyCode::Char(',')) => {
-                self.open_settings_overlay(0).await;
+                self.open_settings_overlay().await;
                 return;
             }
             (true, false, KeyCode::Char('s')) => {
@@ -458,7 +453,9 @@ impl App<'_> {
                     if let Some(sid) = self.state.session_id().map(ToOwned::to_owned) {
                         let _ = self
                             .backend
-                            .chat_dismiss(self.state.folder.clone(), sid, call_id)
+                            .in_folder(&self.state.folder, move |h, folder| {
+                                h.chat_dismiss(folder, sid, call_id)
+                            })
                             .await;
                         self.state.focus = Focus::Composer;
                     }
@@ -493,7 +490,9 @@ impl App<'_> {
                 if let Some(sid) = self.state.session_id().map(ToOwned::to_owned) {
                     if let Err(err) = self
                         .backend
-                        .chat_resume_wakes(self.state.folder.clone(), sid)
+                        .in_folder(&self.state.folder, move |h, folder| {
+                            h.chat_resume_wakes(folder, sid)
+                        })
                         .await
                     {
                         self.state
@@ -617,7 +616,7 @@ impl App<'_> {
             self.state.last_esc_at = None;
         }
 
-        match (ctrl, alt, shift, key.code) {
+        let action = match (ctrl, alt, shift, key.code) {
             (false, false, false, KeyCode::Esc) => {
                 if self.abort_local_shell() {
                     self.state.last_esc_at = None;
@@ -640,10 +639,10 @@ impl App<'_> {
                         self.state.last_esc_at = Some(now);
                     }
                 }
+                return;
             }
             (false, false, true, KeyCode::Enter) | (true, false, false, KeyCode::Char('j')) => {
-                self.composer.editor.apply(TextEditAction::Newline, wrap);
-                self.refresh_composer_popup();
+                TextEditAction::Newline
             }
             (false, true, false, KeyCode::Enter) => {
                 if self.composer.is_empty()
@@ -656,50 +655,51 @@ impl App<'_> {
                     if let Some(sid) = self.state.session_id().map(ToOwned::to_owned) {
                         let _ = self
                             .backend
-                            .chat_send_now(self.state.folder.clone(), sid)
+                            .in_folder(&self.state.folder, move |h, folder| {
+                                h.chat_send_now(folder, sid)
+                            })
                             .await;
                     }
                 } else {
                     self.submit_composer(true).await;
                 }
+                return;
             }
             (false, false, false, KeyCode::Enter) => {
                 self.submit_composer(false).await;
+                return;
             }
             (false, false, false, KeyCode::Tab) => {
-                if !self.composer.accept_ghost(wrap) {
+                if !self.composer.accept_ghost() {
                     self.refresh_composer_popup();
                 }
+                return;
             }
             // Full word & line navigation
             (true, false, _, KeyCode::Left)
             | (false, true, _, KeyCode::Left)
-            | (false, true, false, KeyCode::Char('b')) => {
-                self.composer.editor.apply(TextEditAction::WordLeft, wrap);
-            }
+            | (false, true, false, KeyCode::Char('b')) => TextEditAction::WordLeft,
             (true, false, _, KeyCode::Right)
             | (false, true, _, KeyCode::Right)
-            | (false, true, false, KeyCode::Char('f')) => {
-                self.composer.editor.apply(TextEditAction::WordRight, wrap);
-            }
+            | (false, true, false, KeyCode::Char('f')) => TextEditAction::WordRight,
             (true, false, false, KeyCode::Home) => {
                 self.composer.editor.set_cursor(0);
+                return;
             }
             (true, false, false, KeyCode::End) => {
                 self.composer.editor.move_to_end();
+                return;
             }
             (false, false, false, KeyCode::Right) => {
                 if self.composer.editor.cursor() == self.composer.text().len()
                     && self.composer.ghost.is_some()
                 {
-                    self.composer.accept_ghost(wrap);
-                } else {
-                    self.composer.editor.apply(TextEditAction::Right, wrap);
+                    self.composer.accept_ghost();
+                    return;
                 }
+                TextEditAction::Right
             }
-            (false, false, false, KeyCode::Left) => {
-                self.composer.editor.apply(TextEditAction::Left, wrap);
-            }
+            (false, false, false, KeyCode::Left) => TextEditAction::Left,
             (false, false, false, KeyCode::Up) => {
                 if self.composer.editor.cursor() == 0 {
                     if self.composer.is_empty() && !self.state.turn_anchors.is_empty() {
@@ -708,76 +708,48 @@ impl App<'_> {
                     } else {
                         self.composer.history_prev();
                     }
-                } else {
-                    self.composer.editor.apply(TextEditAction::Up, wrap);
+                    return;
                 }
+                TextEditAction::Up
             }
             (false, false, false, KeyCode::Down) => {
                 if self.composer.history_cursor.is_some() {
                     self.composer.history_next();
-                } else {
-                    self.composer.editor.apply(TextEditAction::Down, wrap);
+                    return;
                 }
+                TextEditAction::Down
             }
             (false, false, false, KeyCode::Home) | (true, false, false, KeyCode::Char('a')) => {
-                self.composer.editor.apply(TextEditAction::Home, wrap);
+                TextEditAction::Home
             }
             (false, false, false, KeyCode::End) | (true, false, false, KeyCode::Char('e')) => {
-                self.composer.editor.apply(TextEditAction::End, wrap);
+                TextEditAction::End
             }
             // Word & line deletion (Ctrl+Backspace, Ctrl+H, Alt+Backspace, Ctrl+W, Ctrl+Delete, Alt+Delete, Alt+D)
             (true, false, _, KeyCode::Backspace)
             | (false, true, _, KeyCode::Backspace)
             | (true, false, false, KeyCode::Char('w'))
-            | (true, false, false, KeyCode::Char('h')) => {
-                self.composer
-                    .editor
-                    .apply(TextEditAction::DeleteWordBackward, wrap);
-                self.refresh_composer_popup();
-            }
+            | (true, false, false, KeyCode::Char('h')) => TextEditAction::DeleteWordBackward,
             (true, false, _, KeyCode::Delete)
             | (false, true, _, KeyCode::Delete)
-            | (false, true, false, KeyCode::Char('d')) => {
-                self.composer
-                    .editor
-                    .apply(TextEditAction::DeleteWordForward, wrap);
-                self.refresh_composer_popup();
-            }
-            (false, false, false, KeyCode::Backspace) => {
-                self.composer.editor.apply(TextEditAction::Backspace, wrap);
-                self.refresh_composer_popup();
-            }
-            (false, false, false, KeyCode::Delete) => {
-                self.composer.editor.apply(TextEditAction::Delete, wrap);
-                self.refresh_composer_popup();
-            }
-            (true, false, false, KeyCode::Char('u')) => {
-                self.composer
-                    .editor
-                    .apply(TextEditAction::DeleteToLineStart, wrap);
-                self.refresh_composer_popup();
-            }
-            (true, false, false, KeyCode::Char('k')) => {
-                self.composer
-                    .editor
-                    .apply(TextEditAction::DeleteToLineEnd, wrap);
-                self.refresh_composer_popup();
-            }
-            (true, false, false, KeyCode::Char('z')) => {
-                self.composer.editor.apply(TextEditAction::Undo, wrap);
-                self.refresh_composer_popup();
-            }
+            | (false, true, false, KeyCode::Char('d')) => TextEditAction::DeleteWordForward,
+            (false, false, false, KeyCode::Backspace) => TextEditAction::Backspace,
+            (false, false, false, KeyCode::Delete) => TextEditAction::Delete,
+            (true, false, false, KeyCode::Char('u')) => TextEditAction::DeleteToLineStart,
+            (true, false, false, KeyCode::Char('k')) => TextEditAction::DeleteToLineEnd,
+            (true, false, false, KeyCode::Char('z')) => TextEditAction::Undo,
             (true, false, true, KeyCode::Char('Z'))
             | (true, false, true, KeyCode::Char('z'))
-            | (true, false, false, KeyCode::Char('y')) => {
-                self.composer.editor.apply(TextEditAction::Redo, wrap);
-                self.refresh_composer_popup();
-            }
-            (false, false, _, KeyCode::Char(c)) => {
-                self.composer.editor.apply(TextEditAction::Char(c), wrap);
-                self.refresh_composer_popup();
-            }
-            _ => {}
+            | (true, false, false, KeyCode::Char('y')) => TextEditAction::Redo,
+            (false, false, _, KeyCode::Char(c)) => TextEditAction::Char(c),
+            _ => return,
+        };
+        // Refresh after every editing chord, even no-op deletes, so popups
+        // track the cursor token; pure motion leaves them as they are.
+        let edits = action.edits_text();
+        self.composer.editor.apply(action, wrap);
+        if edits {
+            self.refresh_composer_popup();
         }
     }
 
@@ -818,7 +790,7 @@ impl App<'_> {
                         .iter()
                         .find(|a| a.user_entry_id == sel_id)
                     {
-                        let group_id = format!("turn-{}", anchor.turn_idx);
+                        let group_id = crate::transcript::turn_group_id(anchor.turn_idx);
                         let has_group = self.state.changes.as_ref().is_some_and(|c| {
                             c.groups.get(&group_id).is_some_and(|f| !f.is_empty())
                         });
@@ -955,14 +927,12 @@ impl App<'_> {
             return;
         };
         let answers = draft.build_answers(questions);
+        let call_id = questions.call_id.clone();
         if let Err(err) = self
             .backend
-            .chat_answer(
-                self.state.folder.clone(),
-                sid,
-                questions.call_id.clone(),
-                answers,
-            )
+            .in_folder(&self.state.folder, move |h, folder| {
+                h.chat_answer(folder, sid, call_id, answers)
+            })
             .await
         {
             self.state.set_toast(format!("Answer failed: {err}"), true);
@@ -993,15 +963,10 @@ impl App<'_> {
             return;
         }
 
-        let max_actions = if draft.is_plan { 5 } else { 3 };
         match key.code {
             KeyCode::Esc => self.state.focus = Focus::Composer,
-            KeyCode::Left => {
-                draft.selected_action = (draft.selected_action + max_actions - 1) % max_actions;
-            }
-            KeyCode::Right => {
-                draft.selected_action = (draft.selected_action + 1) % max_actions;
-            }
+            KeyCode::Left => draft.cycle(-1),
+            KeyCode::Right => draft.cycle(1),
             KeyCode::Char('s') if draft.is_plan => {
                 draft.editing_field = Some(ReviewField::SaveAs);
             }
@@ -1019,149 +984,108 @@ impl App<'_> {
         }
     }
 
+    /// Runs the selected review action. Failures keep the draft (it lives
+    /// until the host retires the call) and leave focus on the card.
     async fn execute_review_action(&mut self) {
-        let Some(draft) = self.state.review_draft.clone() else {
+        let Some(draft) = self.state.review_draft.as_ref() else {
+            return;
+        };
+        let Some(action) = draft.selected() else {
             return;
         };
         let Some(sid) = self.state.session_id().map(ToOwned::to_owned) else {
             return;
         };
+        let call_id = draft.call_id.clone();
         let folder = self.state.folder.clone();
-        if draft.is_plan {
-            match draft.selected_action {
-                0 => {
-                    if let Err(err) = self
-                        .backend
-                        .chat_accept_plan(
-                            folder,
-                            sid,
-                            draft.call_id,
-                            draft.save_as,
-                            ChatPlanThen::Work,
-                        )
-                        .await
-                    {
-                        self.state
-                            .set_toast(format!("Accept plan failed: {err}"), true);
-                    } else {
-                        self.state.focus = Focus::Composer;
-                    }
-                }
-                1 => {
-                    if let Err(err) = self
-                        .backend
-                        .chat_accept_plan(
-                            folder,
-                            sid,
-                            draft.call_id,
-                            draft.save_as,
-                            ChatPlanThen::CompactWork,
-                        )
-                        .await
-                    {
-                        self.state
-                            .set_toast(format!("Compact & Work failed: {err}"), true);
-                    } else {
-                        self.state.focus = Focus::Composer;
-                    }
-                }
-                2 => match self
-                    .backend
-                    .chat_accept_plan(
-                        folder,
-                        sid,
-                        draft.call_id,
-                        draft.save_as,
-                        ChatPlanThen::Save,
-                    )
+        let result = match action {
+            ReviewAction::AcceptPlan(accept) => {
+                let save_as = draft.save_as.clone();
+                self.accept_reviewed_plan(accept, sid, call_id, save_as)
                     .await
-                {
-                    Ok(saved_path) => {
-                        let prompt = format!("Implement the saved plan at `{saved_path}`.");
-                        if let Err(err) = self.new_chat(Some(prompt)).await {
-                            self.state.set_toast(
-                                format!("Saved plan to {saved_path}, but handoff failed: {err}"),
-                                true,
-                            );
-                        }
-                        self.state.focus = Focus::Composer;
-                    }
-                    Err(err) => self
-                        .state
-                        .set_toast(format!("Save plan failed: {err}"), true),
-                },
-                3 => match self
-                    .backend
-                    .chat_accept_plan(
-                        folder,
-                        sid,
-                        draft.call_id,
-                        draft.save_as,
-                        ChatPlanThen::Save,
-                    )
+            }
+            ReviewAction::Revise => {
+                let (default, failed) = if draft.is_plan {
+                    ("Please revise the plan.", "Revision failed")
+                } else {
+                    ("Please revise.", "Revise failed")
+                };
+                let feedback = if draft.feedback.trim().is_empty() {
+                    default.to_owned()
+                } else {
+                    draft.feedback.clone()
+                };
+                self.backend
+                    .in_folder(&folder, move |h, folder| {
+                        h.chat_revise_result(folder, sid, call_id, feedback)
+                    })
                     .await
-                {
-                    Ok(saved) => {
-                        self.state
-                            .set_toast(format!("Saved plan to {saved}"), false);
-                        self.state.focus = Focus::Composer;
-                    }
-                    Err(err) => self
-                        .state
-                        .set_toast(format!("Save plan failed: {err}"), true),
-                },
-                _ => {
-                    let fb = if draft.feedback.trim().is_empty() {
-                        "Please revise the plan.".to_owned()
-                    } else {
-                        draft.feedback
-                    };
-                    if let Err(err) = self
-                        .backend
-                        .chat_revise_result(folder, sid, draft.call_id, fb)
-                        .await
-                    {
-                        self.state
-                            .set_toast(format!("Revision failed: {err}"), true);
-                    } else {
-                        self.state.focus = Focus::Composer;
-                    }
-                }
+                    .map_err(|err| format!("{failed}: {err}"))
             }
-        } else {
-            match draft.selected_action {
-                0 => {
-                    if let Err(err) = self
-                        .backend
-                        .chat_accept_result(folder, sid, draft.call_id)
-                        .await
-                    {
-                        self.state.set_toast(format!("Accept failed: {err}"), true);
-                    } else {
-                        self.state.focus = Focus::Composer;
-                    }
-                }
-                1 => {
-                    let fb = if draft.feedback.trim().is_empty() {
-                        "Please revise.".to_owned()
-                    } else {
-                        draft.feedback
-                    };
-                    if let Err(err) = self
-                        .backend
-                        .chat_revise_result(folder, sid, draft.call_id, fb)
-                        .await
-                    {
-                        self.state.set_toast(format!("Revise failed: {err}"), true);
-                    } else {
-                        self.state.focus = Focus::Composer;
-                    }
-                }
-                _ => {
-                    let _ = self.backend.chat_dismiss(folder, sid, draft.call_id).await;
-                    self.state.focus = Focus::Composer;
-                }
+            ReviewAction::AcceptResult => self
+                .backend
+                .in_folder(&folder, move |h, folder| {
+                    h.chat_accept_result(folder, sid, call_id)
+                })
+                .await
+                .map_err(|err| format!("Accept failed: {err}")),
+            ReviewAction::Dismiss => {
+                // Dismiss always returns focus; a failure leaves nothing to retry here.
+                let _ = self
+                    .backend
+                    .in_folder(&folder, move |h, folder| {
+                        h.chat_dismiss(folder, sid, call_id)
+                    })
+                    .await;
+                Ok(())
             }
+        };
+        match result {
+            Ok(()) => self.state.focus = Focus::Composer,
+            Err(message) => self.state.set_toast(message, true),
         }
+    }
+
+    /// Accepts the plan once; only a successful save hands off to a new
+    /// session, and a failed handoff still reports where the plan was saved.
+    async fn accept_reviewed_plan(
+        &mut self,
+        accept: PlanAccept,
+        sid: String,
+        call_id: String,
+        save_as: String,
+    ) -> Result<(), String> {
+        let then = accept.then();
+        let saved = self
+            .backend
+            .in_folder(&self.state.folder, move |h, folder| {
+                h.chat_accept_plan(folder, sid, call_id, save_as, then)
+            })
+            .await
+            .map_err(|err| {
+                let failed = match accept {
+                    PlanAccept::Work => "Accept plan failed",
+                    PlanAccept::CompactWork => "Compact & Work failed",
+                    PlanAccept::WorkInNewSession | PlanAccept::SaveOnly => "Save plan failed",
+                };
+                format!("{failed}: {err}")
+            })?;
+        match accept {
+            PlanAccept::WorkInNewSession => {
+                let prompt = format!("Implement the saved plan at `{saved}`.");
+                if let Err(err) = self.new_chat(Some(prompt)).await {
+                    self.state.set_toast(
+                        format!("Saved plan to {saved}, but handoff failed: {err}"),
+                        true,
+                    );
+                }
+            }
+            PlanAccept::SaveOnly => {
+                self.state
+                    .set_toast(format!("Saved plan to {saved}"), false);
+            }
+            PlanAccept::Work | PlanAccept::CompactWork => {}
+        }
+        Ok(())
     }
 }

@@ -6,12 +6,14 @@ use std::path::{Path, PathBuf};
 use axome_protocol::chat::{ChatEntryBody, ChatThinking};
 use serde_json::json;
 
+use super::prefs::CliPrefs;
 use crate::composer::{LocalCommand, ParsedSubmission};
 use crate::overlays::{next_effort, Overlay, PaletteAction};
 use crate::state::{thinking_label, DrawerKind, DrawerTarget, Focus};
-use crate::theme::{save_cli_prefs, CliPrefs, ThemeMode};
+use crate::theme::ThemeMode;
 
 use super::drawer::edited_file;
+use super::inspector::InspectorReads;
 use super::App;
 
 impl App<'_> {
@@ -43,7 +45,9 @@ impl App<'_> {
                 };
                 match self
                     .backend
-                    .chat_set_mode(self.state.folder.clone(), sid, mode, parts)
+                    .in_folder(&self.state.folder, move |h, folder| {
+                        h.chat_set_mode(folder, sid, mode, parts)
+                    })
                     .await
                 {
                     Ok(()) => {
@@ -59,7 +63,9 @@ impl App<'_> {
                 };
                 match self
                     .backend
-                    .chat_run_command(self.state.folder.clone(), sid, name, args)
+                    .in_folder(&self.state.folder, move |h, folder| {
+                        h.chat_run_command(folder, sid, name, args)
+                    })
                     .await
                 {
                     Ok(()) => self.composer.clear(),
@@ -78,13 +84,21 @@ impl App<'_> {
                 let folder = self.state.folder.clone();
                 let res = if self.state.is_running() {
                     if follow_up {
-                        self.backend.chat_follow_up(folder, sid, parts).await
+                        self.backend
+                            .in_folder(&folder, move |h, folder| {
+                                h.chat_follow_up(folder, sid, parts)
+                            })
+                            .await
                     } else {
-                        self.backend.chat_steer(folder, sid, parts).await
+                        self.backend
+                            .in_folder(&folder, move |h, folder| h.chat_steer(folder, sid, parts))
+                            .await
                     }
                 } else {
                     self.backend
-                        .chat_prompt(folder, sid, uuid::Uuid::new_v4().to_string(), parts)
+                        .in_folder(&folder, move |h, folder| {
+                            h.chat_prompt(folder, sid, uuid::Uuid::new_v4().to_string(), parts)
+                        })
                         .await
                 };
                 match res {
@@ -137,21 +151,19 @@ impl App<'_> {
                 self.set_theme_mode(next);
             }
             LocalCommand::Tree => self.open_tree_overlay().await,
-            LocalCommand::Settings => self.open_settings_overlay(0).await,
+            LocalCommand::Settings => self.open_settings_overlay().await,
             LocalCommand::Sessions => self.open_sessions_overlay().await,
             LocalCommand::New => self.start_new_session().await,
             LocalCommand::Roles => self.open_models_overlay(0),
             LocalCommand::Models => self.open_models_overlay(1),
             LocalCommand::Tier => {
                 if let Some(sid) = self.state.session_id().map(ToOwned::to_owned) {
+                    let args = json!({ "tier": if arg.is_empty() { "standard" } else { arg } });
                     let _ = self
                         .backend
-                        .chat_run_command(
-                            self.state.folder.clone(),
-                            sid,
-                            "tier".into(),
-                            json!({ "tier": if arg.is_empty() { "standard" } else { arg } }),
-                        )
+                        .in_folder(&self.state.folder, move |h, folder| {
+                            h.chat_run_command(folder, sid, "tier".into(), args)
+                        })
                         .await;
                 }
             }
@@ -164,7 +176,9 @@ impl App<'_> {
                     };
                     let _ = self
                         .backend
-                        .chat_set_agent(self.state.folder.clone(), sid, target)
+                        .in_folder(&self.state.folder, move |h, folder| {
+                            h.chat_set_agent(folder, sid, target)
+                        })
                         .await;
                 }
             }
@@ -176,14 +190,19 @@ impl App<'_> {
                     if let Some(sid) = self.state.session_id().map(ToOwned::to_owned) {
                         let _ = self
                             .backend
-                            .chat_regenerate_title(self.state.folder.clone(), sid)
+                            .in_folder(&self.state.folder, move |h, folder| {
+                                h.chat_regenerate_title(folder, sid)
+                            })
                             .await;
                     }
                 } else if !arg.is_empty() {
                     if let Some(sid) = self.state.session_id().map(ToOwned::to_owned) {
+                        let title = Some(arg.to_owned());
                         let _ = self
                             .backend
-                            .chat_set_title(self.state.folder.clone(), sid, Some(arg.to_owned()))
+                            .in_folder(&self.state.folder, move |h, folder| {
+                                h.chat_set_title(folder, sid, title)
+                            })
                             .await;
                     }
                 } else {
@@ -208,7 +227,7 @@ impl App<'_> {
     pub(super) async fn open_nix_overlay(&mut self) {
         self.state.nix = self
             .backend
-            .nix_detect(self.state.folder.clone())
+            .in_folder(&self.state.folder, |h, folder| h.nix_detect(folder))
             .await
             .ok();
         self.overlay = Some(Overlay::Nix { selected: 0 });
@@ -217,7 +236,7 @@ impl App<'_> {
     pub(super) async fn open_worktrees_overlay(&mut self) {
         self.state.worktrees = self
             .backend
-            .git_worktree_list(self.state.folder.clone())
+            .in_folder(&self.state.folder, |h, folder| h.git_worktree_list(&folder))
             .await
             .ok();
         self.overlay = Some(Overlay::Worktrees {
@@ -247,7 +266,7 @@ impl App<'_> {
     pub(super) async fn run_palette_action(&mut self, action: PaletteAction) {
         match action {
             PaletteAction::OpenTree => self.open_tree_overlay().await,
-            PaletteAction::OpenSettings => self.open_settings_overlay(0).await,
+            PaletteAction::OpenSettings => self.open_settings_overlay().await,
             PaletteAction::NewSession => self.start_new_session().await,
             PaletteAction::OpenSessions => self.open_sessions_overlay().await,
             PaletteAction::OpenRoles => self.open_models_overlay(0),
@@ -256,15 +275,7 @@ impl App<'_> {
             PaletteAction::OpenNix => self.open_nix_overlay().await,
             PaletteAction::OpenWorktrees => self.open_worktrees_overlay().await,
             PaletteAction::ToggleDrawer => self.toggle_drawer().await,
-            PaletteAction::OpenDrawerPlan => self.open_drawer(DrawerKind::Plan).await,
-            PaletteAction::OpenDrawerFiles => self.open_drawer(DrawerKind::Changes).await,
-            PaletteAction::OpenDrawerAgents => self.open_drawer(DrawerKind::Subagents).await,
-            PaletteAction::OpenDrawerJobs => self.open_drawer(DrawerKind::Jobs).await,
-            PaletteAction::OpenDrawerSession => self.open_drawer(DrawerKind::Session).await,
-            PaletteAction::OpenDrawerToolbox => self.open_drawer(DrawerKind::Toolbox).await,
-            PaletteAction::OpenDrawerNotes => self.open_drawer(DrawerKind::Notes).await,
-            PaletteAction::OpenDrawerMemory => self.open_drawer(DrawerKind::Memory).await,
-            PaletteAction::OpenDrawerExtensions => self.open_drawer(DrawerKind::Extensions).await,
+            PaletteAction::OpenDrawer(kind) => self.open_drawer(kind).await,
             PaletteAction::JotNote => {
                 self.overlay = Some(Overlay::JotNote {
                     input: String::new(),
@@ -288,7 +299,9 @@ impl App<'_> {
                 if let Some(sid) = self.state.session_id().map(ToOwned::to_owned) {
                     let _ = self
                         .backend
-                        .chat_regenerate_title(self.state.folder.clone(), sid)
+                        .in_folder(&self.state.folder, move |h, folder| {
+                            h.chat_regenerate_title(folder, sid)
+                        })
                         .await;
                 }
             }
@@ -309,11 +322,10 @@ impl App<'_> {
         let result = tokio::task::spawn_blocking(super::clipboard::read_clipboard_image).await;
         match result {
             Ok(Ok(img)) => {
-                let wrap = self.composer_wrap_width();
                 let kb = (img.byte_len as f64 / 1024.0).max(0.1);
                 let name = img.name.clone();
                 self.composer
-                    .insert_image_attachment(img.name, img.bytes_b64, wrap);
+                    .insert_image_attachment(img.name, img.bytes_b64);
                 self.state.focus = Focus::Composer;
                 self.state
                     .set_toast(format!("Attached {name} ({kb:.1} KiB)."), false);
@@ -349,15 +361,11 @@ impl App<'_> {
     }
 
     pub(super) fn copy_last_reply(&mut self) {
-        let text = self.state.chat.as_ref().and_then(|chat| {
-            chat.entries.iter().rev().find_map(|entry| {
-                let ChatEntryBody::Assistant { blocks, .. } = &entry.body else {
-                    return None;
-                };
-                let joined = crate::transcript::assistant_final_text(blocks);
-                (!joined.is_empty()).then_some(joined)
-            })
-        });
+        let text = self
+            .state
+            .chat
+            .as_ref()
+            .and_then(|chat| crate::transcript::last_reply(&chat.entries));
         match text {
             Some(reply) => self.copy_text("last reply", &reply),
             None => self
@@ -390,7 +398,7 @@ impl App<'_> {
         }
         self.state.focus = Focus::Drawer;
 
-        self.refresh_inspector(kind).await;
+        self.read_inspector(InspectorReads::entry(kind)).await;
     }
 
     pub(super) async fn start_new_session(&mut self) {
@@ -431,12 +439,14 @@ impl App<'_> {
         let next = next_effort(cur, &supported);
         let _ = self
             .backend
-            .chat_run_command(
-                self.state.folder.clone(),
-                sid,
-                "thinking".into(),
-                json!({ "level": thinking_label(next) }),
-            )
+            .in_folder(&self.state.folder, move |h, folder| {
+                h.chat_run_command(
+                    folder,
+                    sid,
+                    "thinking".into(),
+                    json!({ "level": thinking_label(next) }),
+                )
+            })
             .await;
         self.state
             .set_toast(format!("Effort: {}", thinking_label(next)), false);
@@ -446,7 +456,9 @@ impl App<'_> {
         if let Some(sid) = self.state.session_id().map(ToOwned::to_owned) {
             if let Err(err) = self
                 .backend
-                .chat_run_command(self.state.folder.clone(), sid, "compact".into(), json!({}))
+                .in_folder(&self.state.folder, move |h, folder| {
+                    h.chat_run_command(folder, sid, "compact".into(), json!({}))
+                })
                 .await
             {
                 self.state.set_toast(format!("Compact failed: {err}"), true);
@@ -477,7 +489,9 @@ impl App<'_> {
         };
         match self
             .backend
-            .chat_fork(self.state.folder.clone(), sid, entry_id)
+            .in_folder(&self.state.folder, move |h, folder| {
+                h.chat_fork(folder, sid, entry_id)
+            })
             .await
         {
             Ok(info) => {
@@ -499,7 +513,9 @@ impl App<'_> {
         if let Some(sid) = self.state.session_id().map(ToOwned::to_owned) {
             let _ = self
                 .backend
-                .chat_abort(self.state.folder.clone(), sid)
+                .in_folder(&self.state.folder, move |h, folder| {
+                    h.chat_abort(folder, sid)
+                })
                 .await;
         }
     }
@@ -515,7 +531,9 @@ impl App<'_> {
         let sub_id = first.submission_id.clone();
         match self
             .backend
-            .chat_withdraw(self.state.folder.clone(), sid, sub_id)
+            .in_folder(&self.state.folder, move |h, folder| {
+                h.chat_withdraw(folder, sid, sub_id)
+            })
             .await
         {
             Ok(parts) => {
@@ -530,19 +548,16 @@ impl App<'_> {
     }
 
     fn persist_cli_prefs(&self) {
-        save_cli_prefs(
-            self.config_dir.as_deref(),
-            CliPrefs {
-                theme: self.palette.mode,
-                show_images: self.state.show_images,
-                project_colors: self.state.project_colors,
-            },
-        );
+        CliPrefs {
+            theme: self.palette.mode,
+            show_images: self.state.show_images,
+            project_colors: self.state.project_colors,
+        }
+        .save(self.backend.config_dir());
     }
 
     pub(super) fn set_theme_mode(&mut self, mode: ThemeMode) {
         self.palette.set_mode(mode);
-        self.rich = self.palette.markdown_renderer();
         self.persist_cli_prefs();
         self.term.invalidate();
         self.state
@@ -553,7 +568,6 @@ impl App<'_> {
         self.state.project_colors = enabled;
         self.palette
             .set_project(enabled.then_some(self.state.folder.as_str()));
-        self.rich = self.palette.markdown_renderer();
         self.persist_cli_prefs();
         self.term.invalidate();
         self.state.set_toast(
@@ -596,6 +610,7 @@ impl App<'_> {
     pub(super) fn open_in_external_editor(&mut self, path: &Path) -> anyhow::Result<()> {
         let res = self.term.run_external_editor(path);
         self.images.forget_resident();
+        self.sync_title();
         res
     }
 
@@ -691,7 +706,9 @@ impl App<'_> {
 
         match self
             .backend
-            .chat_navigate(self.state.folder.clone(), sid, anchor)
+            .in_folder(&self.state.folder, move |h, folder| {
+                h.chat_navigate(folder, sid, anchor)
+            })
             .await
         {
             Ok(()) => {
@@ -729,10 +746,12 @@ impl App<'_> {
         let cur = siblings.iter().position(|id| id == &entry.id).unwrap_or(0);
         let next = ((cur as isize + delta).rem_euclid(siblings.len() as isize)) as usize;
         let target_id = siblings[next].clone();
-        let sid = chat.session_id.clone();
+        let (sid, target) = (chat.session_id.clone(), target_id.clone());
         if self
             .backend
-            .chat_select_branch(self.state.folder.clone(), sid, target_id.clone())
+            .in_folder(&self.state.folder, move |h, folder| {
+                h.chat_select_branch(folder, sid, target)
+            })
             .await
             .is_ok()
         {
@@ -747,7 +766,11 @@ impl App<'_> {
                 .set_toast("No un-reverted memory fact to revert.", false);
             return;
         };
-        match self.backend.memory_capture_revert(fid).await {
+        match self
+            .backend
+            .call(move |h| h.memory_capture_revert(fid))
+            .await
+        {
             Ok(updated) => {
                 self.state.update_capture(updated);
                 self.state

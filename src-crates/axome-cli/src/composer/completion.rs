@@ -4,6 +4,7 @@ use std::ops::Range;
 use std::path::Path;
 
 use axome_protocol::{
+    axo_settings::AxoSettings,
     chat::{
         ChatAgentRunAs, ChatCommand, ChatCommandKind, ChatCommandPolicy, ChatModelCatalog,
         ChatThinking, ChatToolbox,
@@ -12,6 +13,7 @@ use axome_protocol::{
     session::IndexedSession,
 };
 
+use crate::model_choices;
 use crate::state::thinking_label;
 
 use super::LOCAL_COMMANDS;
@@ -30,7 +32,7 @@ pub enum SlashKind {
 pub struct CompletionContext<'a> {
     pub commands: &'a [ChatCommand],
     pub catalog: Option<&'a ChatModelCatalog>,
-    pub roles: &'a [(String, Option<String>, String)],
+    pub settings: &'a AxoSettings,
     pub toolbox: Option<&'a ChatToolbox>,
     pub sessions: &'a [IndexedSession],
     pub notes: &'a [Note],
@@ -46,30 +48,71 @@ pub struct NoteMentionItem {
     pub pinned: bool,
 }
 
-/// Active completion popup state.
+/// Active completion popup: one selection over typed contents.
 #[derive(Debug, Clone)]
-pub enum ComposerPopup {
-    Slash {
-        items: Vec<SlashItem>,
-        selected: usize,
-    },
+pub struct ComposerPopup {
+    pub selected: usize,
+    pub contents: PopupContents,
+}
+
+/// What a completion popup lists, and the editor range it replaces.
+#[derive(Debug, Clone)]
+pub enum PopupContents {
+    /// `/partial`; acceptance replaces `0..cursor` at accept time.
+    Slash { items: Vec<SlashItem> },
+    /// `/cmd <arg>`; may hold zero items to show only the usage hint.
     CommandArg {
         header: String,
         usage: String,
         arg_range: Range<usize>,
         items: Vec<ArgItem>,
-        selected: usize,
     },
     Mention {
         token_range: Range<usize>,
         items: Vec<String>,
-        selected: usize,
     },
     NoteMention {
         token_range: Range<usize>,
         items: Vec<NoteMentionItem>,
-        selected: usize,
     },
+}
+
+impl PopupContents {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Slash { items } => items.len(),
+            Self::CommandArg { items, .. } => items.len(),
+            Self::Mention { items, .. } => items.len(),
+            Self::NoteMention { items, .. } => items.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl ComposerPopup {
+    /// Wraps fresh contents, keeping the previous selection (clamped) only
+    /// when the previous popup listed the same kind of items.
+    pub(super) fn refreshed(previous: Option<&Self>, contents: PopupContents) -> Self {
+        let selected = previous
+            .filter(|prev| {
+                std::mem::discriminant(&prev.contents) == std::mem::discriminant(&contents)
+            })
+            .map_or(0, |prev| {
+                prev.selected.min(contents.len().saturating_sub(1))
+            });
+        Self { selected, contents }
+    }
+
+    /// Moves the selection by `delta`, wrapping; no-op without items.
+    pub fn move_selection(&mut self, delta: isize) {
+        let len = self.contents.len() as isize;
+        if len > 0 {
+            self.selected = (self.selected as isize + delta).rem_euclid(len) as usize;
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -208,17 +251,14 @@ pub(super) fn build_arg_completions(
     match lower.as_str() {
         "model" => {
             let mut items = Vec::new();
-            for (role, model, desc) in ctx.roles {
-                let tag = format!("@{role}");
+            for role in model_choices::selectable_roles(ctx.settings, ctx.catalog) {
+                let (tag, desc) = (format!("@{}", role.name), role.description());
                 if q.is_empty()
-                    || fuzzy_score(
-                        &format!("{tag} {} {desc}", model.as_deref().unwrap_or("")),
-                        &q,
-                    )
-                    .is_some()
+                    || fuzzy_score(&format!("{tag} {} {desc}", role.model.unwrap_or("")), &q)
+                        .is_some()
                 {
-                    let info = model
-                        .as_deref()
+                    let info = role
+                        .model
                         .map(|m| format!("{m} · {desc}"))
                         .unwrap_or_else(|| format!("inherits @default · {desc}"));
                     items.push(ArgItem {
@@ -372,7 +412,7 @@ pub(super) fn build_arg_completions(
             return Some(("/theme".into(), "Switch CLI theme".into(), items, 0));
         }
         "resume" => {
-            let parsed = crate::overlays::SessionQuery::parse(arg_raw);
+            let parsed = crate::session_query::SessionQuery::parse(arg_raw);
             let items: Vec<ArgItem> = ctx
                 .sessions
                 .iter()
@@ -662,24 +702,13 @@ pub(super) fn split_cmd_and_arg(rest: &str) -> Option<(&str, &str)> {
     }
 }
 
-pub(super) fn active_mention_token(before: &str) -> Option<(usize, &str)> {
-    let token_start = before
-        .rfind(char::is_whitespace)
-        .map(|i| i + 1)
-        .unwrap_or(0);
-    let token = &before[token_start..];
-    let query = token.strip_prefix('@')?;
-    Some((token_start, query))
-}
-
-pub(super) fn active_note_token(before: &str) -> Option<(usize, &str)> {
-    let token_start = before
-        .rfind(char::is_whitespace)
-        .map(|i| i + 1)
-        .unwrap_or(0);
-    let token = &before[token_start..];
-    let query = token.strip_prefix('#')?;
-    Some((token_start, query))
+/// The `prefix`-led token ending at the cursor, as `(start byte, query)`.
+/// The start is derived from the token's byte length, so multibyte
+/// whitespace (e.g. U+3000) never yields a mid-character offset.
+pub(super) fn active_token(before: &str, prefix: char) -> Option<(usize, &str)> {
+    let token = before.rsplit(char::is_whitespace).next().unwrap_or(before);
+    let query = token.strip_prefix(prefix)?;
+    Some((before.len() - token.len(), query))
 }
 
 pub(super) fn fuzzy_match_notes(notes: &[Note], query: &str, limit: usize) -> Vec<NoteMentionItem> {

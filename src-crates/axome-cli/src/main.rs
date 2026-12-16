@@ -7,9 +7,11 @@ mod editor;
 mod images;
 mod launch;
 mod markdown;
+mod model_choices;
 mod overlays;
 mod panels;
 mod print;
+mod session_query;
 mod settings_view;
 mod state;
 mod stipple;
@@ -23,12 +25,12 @@ use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use anyhow::{Context, Result};
-use axome_core::{run_supervisor, SUPERVISOR_ROUTE};
+use anyhow::{anyhow, Context, Result};
+use axome_core::{run_supervisor, HostDirs, HostOptions, SUPERVISOR_ROUTE};
 use axome_protocol::chat::{ChatServiceTier, ChatThinking};
 use clap::{Parser, ValueEnum};
 
-use crate::backend::{Backend, LocalBackendConfig};
+use crate::backend::Backend;
 use crate::launch::LaunchOptions;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -207,13 +209,19 @@ async fn async_main() -> Result<()> {
     } else {
         cli.prompt
     };
-    let config_dir = cli.config_dir.clone();
-    let backend = Backend::new(LocalBackendConfig {
-        config_dir: cli.config_dir,
-        data_dir: cli.data_dir,
-        cache_dir: cli.cache_dir,
-        bun: cli.bun,
-    })?;
+    let mut dirs = HostDirs::from_env().map_err(|e| anyhow!(e))?;
+    if let Some(config_dir) = cli.config_dir {
+        dirs.config = config_dir;
+    }
+    if let Some(data_dir) = cli.data_dir {
+        dirs.data = data_dir;
+    }
+    if let Some(cache_dir) = cli.cache_dir {
+        dirs.cache = cache_dir;
+    }
+    let mut options = HostOptions::new(dirs, "axome.db");
+    options.bun = cli.bun;
+    let backend = Backend::new(options)?;
 
     let outcome = if is_print {
         print::run_print(
@@ -231,7 +239,6 @@ async fn async_main() -> Result<()> {
             &backend,
             app::InteractiveOptions {
                 folder: folder_str,
-                config_dir,
                 initial_prompt: prompt,
                 launch,
             },

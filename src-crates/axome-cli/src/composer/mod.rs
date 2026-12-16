@@ -10,24 +10,26 @@
 
 mod completion;
 
+use std::borrow::Cow;
 use std::path::Path;
 
 use axome_protocol::chat::{ChatCommand, ChatCommandKind, ChatKeywordMatch, ChatPart};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::text::{Line, Span};
 
-use crate::editor::{TextEditAction, TextEditor};
+use crate::editor::TextEditor;
 use crate::images::{hash_key, is_image_path, ImageRender, ImageSource, ImageStore};
 use crate::theme::{
     join_left_right, join_spans, pad_line, truncate_str, visible_width, Palette, Surface,
 };
 
 use self::completion::{
-    active_mention_token, active_note_token, build_arg_completions, build_slash_items,
-    fuzzy_match_files, fuzzy_match_notes, parse_builtin_args, split_cmd_and_arg,
+    active_token, build_arg_completions, build_slash_items, fuzzy_match_files, fuzzy_match_notes,
+    parse_builtin_args, split_cmd_and_arg,
 };
 pub use self::completion::{
-    fuzzy_score, scan_project_files, CompletionContext, ComposerPopup, PopupEnter, SlashKind,
+    fuzzy_score, scan_project_files, CompletionContext, ComposerPopup, PopupContents, PopupEnter,
+    SlashKind,
 };
 
 /// Thresholds matching desktop Axome's paste folding.
@@ -148,11 +150,19 @@ pub enum ParsedSubmission {
     Parts(Vec<ChatPart>),
 }
 
+/// Pasted image sent as `ChatPart::Content`; its preview cache key is hashed
+/// once here so paints only borrow.
+pub struct ImageAttachment {
+    name: String,
+    bytes_b64: String,
+    key: String,
+}
+
 /// Interactive composer widget state.
 pub struct Composer {
     pub editor: TextEditor,
     pub pastes: Vec<String>,
-    pub attachments: Vec<(String, String)>,
+    pub attachments: Vec<ImageAttachment>,
     pub history: Vec<String>,
     pub history_cursor: Option<usize>,
     pub saved_draft: Option<String>,
@@ -239,17 +249,22 @@ impl Composer {
         self.editor.move_to_end();
     }
 
-    pub fn insert_paste(&mut self, raw: &str, wrap_width: usize) {
-        let normalized = TextEditor::normalize_paste(raw);
+    /// Inserts external text (terminal paste, shell output), normalizing line
+    /// endings once before deciding whether to fold it into a paste marker.
+    pub fn insert_paste(&mut self, raw: &str) {
+        let normalized = TextEditor::normalize_line_endings(raw);
         let line_count = normalized.lines().count();
         if line_count > PASTE_COLLAPSE_LINES || normalized.chars().count() > PASTE_COLLAPSE_CHARS {
-            let marker = self.store_paste(normalized);
-            self.editor
-                .apply(TextEditAction::Paste(marker), wrap_width.max(10));
+            let marker = self.store_paste(normalized.into_owned());
+            self.insert(&marker);
         } else {
-            self.editor
-                .apply(TextEditAction::Paste(normalized), wrap_width.max(10));
+            self.insert(&normalized);
         }
+    }
+
+    /// Inserts already-normalized text at the cursor and drops the prediction.
+    fn insert(&mut self, text: &str) {
+        self.editor.insert(text);
         self.ghost = None;
     }
 
@@ -262,25 +277,24 @@ impl Composer {
 
     /// Attaches raw image bytes (base64-encoded) as an inline `[img #N: name]` chip
     /// that expands to `ChatPart::Content` on send.
-    pub fn insert_image_attachment(&mut self, name: String, bytes_b64: String, wrap_width: usize) {
-        self.attachments.push((name.clone(), bytes_b64));
-        let idx = self.attachments.len();
-        let marker = format!("[img #{idx}: {name}] ");
-        self.editor
-            .apply(TextEditAction::Paste(marker), wrap_width.max(10));
-        self.ghost = None;
+    pub fn insert_image_attachment(&mut self, name: String, bytes_b64: String) {
+        let marker = format!("[img #{}: {name}] ", self.attachments.len() + 1);
+        let key = hash_key("composer", &bytes_b64);
+        self.attachments.push(ImageAttachment {
+            name,
+            bytes_b64,
+            key,
+        });
+        self.insert(&marker);
     }
 
     /// Inserts a `note://<id>` reference chip into the composer.
-    pub fn insert_note_ref(&mut self, note_id: &str, wrap_width: usize) {
-        self.editor.apply(
-            TextEditAction::Paste(format!("note://{note_id} ")),
-            wrap_width.max(10),
-        );
-        self.ghost = None;
+    pub fn insert_note_ref(&mut self, note_id: &str) {
+        self.insert(&format!("note://{note_id} "));
     }
 
-    pub fn accept_ghost(&mut self, wrap_width: usize) -> bool {
+    /// Accepts the prediction, normalizing its line endings as it enters the draft.
+    pub fn accept_ghost(&mut self) -> bool {
         let Some(ghost) = self.ghost.take() else {
             return false;
         };
@@ -288,7 +302,7 @@ impl Composer {
             return false;
         }
         self.editor
-            .apply(TextEditAction::Paste(ghost), wrap_width.max(10));
+            .insert(&TextEditor::normalize_line_endings(&ghost));
         true
     }
 
@@ -358,149 +372,82 @@ impl Composer {
             return;
         }
         self.dismissed_at_rev = None;
+        let contents = self.popup_contents(ctx);
+        self.popup = contents.map(|c| ComposerPopup::refreshed(self.popup.as_ref(), c));
+    }
 
+    fn popup_contents(&self, ctx: &CompletionContext<'_>) -> Option<PopupContents> {
         let text = self.editor.text();
         let cursor = self.editor.cursor().min(text.len());
         let before = &text[..cursor];
 
         // Suppress completion popups inside inline `!cmd` / `!!cmd` shell commands.
         if text.trim_start().starts_with('!') {
-            self.popup = None;
-            return;
+            return None;
         }
 
-        // 1. Slash command name completion: `/partial`
         if let Some(rest) = before.strip_prefix('/') {
+            // 1. Slash command name completion: `/partial`
             if !rest.contains(char::is_whitespace) {
-                let query = rest.to_lowercase();
-                let items = build_slash_items(&query, ctx.commands, ctx.running);
-                if items.is_empty() {
-                    self.popup = None;
-                } else {
-                    let prev_sel = match &self.popup {
-                        Some(ComposerPopup::Slash { selected, .. }) => *selected,
-                        _ => 0,
-                    };
-                    self.popup = Some(ComposerPopup::Slash {
-                        selected: prev_sel.min(items.len().saturating_sub(1)),
-                        items,
-                    });
-                }
-                return;
+                let items = build_slash_items(&rest.to_lowercase(), ctx.commands, ctx.running);
+                return (!items.is_empty()).then_some(PopupContents::Slash { items });
             }
 
             // 2. Slash command ARGUMENT completion: `/cmd <arg>` (when no `@` mention is active)
-            if active_mention_token(before).is_none() {
+            if active_token(before, '@').is_none() {
                 if let Some((cmd_name, after_cmd)) = split_cmd_and_arg(rest) {
                     let arg_start = cursor.saturating_sub(after_cmd.len());
                     if let Some((header, usage, items, slot_offset)) =
                         build_arg_completions(cmd_name, after_cmd, ctx)
                     {
-                        let prev_sel = match &self.popup {
-                            Some(ComposerPopup::CommandArg { selected, .. }) => *selected,
-                            _ => 0,
-                        };
-                        self.popup = Some(ComposerPopup::CommandArg {
+                        return Some(PopupContents::CommandArg {
                             header,
                             usage,
                             arg_range: (arg_start + slot_offset)..cursor,
-                            selected: prev_sel.min(items.len().saturating_sub(1)),
                             items,
                         });
-                        return;
                     }
                 }
             }
         }
 
         // 3. `@path` file mention popup.
-        if let Some((start, query)) = active_mention_token(before) {
+        if let Some((start, query)) = active_token(before, '@') {
             let items = fuzzy_match_files(&self.project_files, query, 10);
-            if items.is_empty() {
-                self.popup = None;
-            } else {
-                let prev_sel = match &self.popup {
-                    Some(ComposerPopup::Mention { selected, .. }) => *selected,
-                    _ => 0,
-                };
-                self.popup = Some(ComposerPopup::Mention {
-                    token_range: start..cursor,
-                    selected: prev_sel.min(items.len().saturating_sub(1)),
-                    items,
-                });
-            }
-            return;
+            return (!items.is_empty()).then_some(PopupContents::Mention {
+                token_range: start..cursor,
+                items,
+            });
         }
 
         // 4. `#note` project note mention popup.
-        if let Some((start, query)) = active_note_token(before) {
-            let items = fuzzy_match_notes(ctx.notes, query, 8);
-            if items.is_empty() {
-                self.popup = None;
-            } else {
-                let prev_sel = match &self.popup {
-                    Some(ComposerPopup::NoteMention { selected, .. }) => *selected,
-                    _ => 0,
-                };
-                self.popup = Some(ComposerPopup::NoteMention {
-                    token_range: start..cursor,
-                    selected: prev_sel.min(items.len().saturating_sub(1)),
-                    items,
-                });
-            }
-            return;
-        }
-
-        self.popup = None;
+        let (start, query) = active_token(before, '#')?;
+        let items = fuzzy_match_notes(ctx.notes, query, 8);
+        (!items.is_empty()).then_some(PopupContents::NoteMention {
+            token_range: start..cursor,
+            items,
+        })
     }
 
     pub fn popup_has_selectable_items(&self) -> bool {
-        match &self.popup {
-            Some(ComposerPopup::Slash { items, .. }) => !items.is_empty(),
-            Some(ComposerPopup::CommandArg { items, .. }) => !items.is_empty(),
-            Some(ComposerPopup::Mention { items, .. }) => !items.is_empty(),
-            Some(ComposerPopup::NoteMention { items, .. }) => !items.is_empty(),
-            None => false,
-        }
+        self.popup.as_ref().is_some_and(|p| !p.contents.is_empty())
     }
 
     pub fn popup_move(&mut self, delta: isize) {
-        match &mut self.popup {
-            Some(ComposerPopup::Slash { items, selected }) if !items.is_empty() => {
-                let len = items.len() as isize;
-                *selected = ((*selected as isize + delta).rem_euclid(len)) as usize;
-            }
-            Some(ComposerPopup::CommandArg {
-                items, selected, ..
-            }) if !items.is_empty() => {
-                let len = items.len() as isize;
-                *selected = ((*selected as isize + delta).rem_euclid(len)) as usize;
-            }
-            Some(ComposerPopup::Mention {
-                items, selected, ..
-            }) if !items.is_empty() => {
-                let len = items.len() as isize;
-                *selected = ((*selected as isize + delta).rem_euclid(len)) as usize;
-            }
-            Some(ComposerPopup::NoteMention {
-                items, selected, ..
-            }) if !items.is_empty() => {
-                let len = items.len() as isize;
-                *selected = ((*selected as isize + delta).rem_euclid(len)) as usize;
-            }
-            _ => {}
+        if let Some(popup) = &mut self.popup {
+            popup.move_selection(delta);
         }
     }
 
     /// Decides what pressing `Enter` should do while `self.popup` is open,
     /// preventing the popup from trapping the user when they want to fire a command.
     pub fn popup_enter_action(&self) -> PopupEnter {
-        let Some(popup) = self.popup.as_ref() else {
+        let Some(ComposerPopup { selected, contents }) = self.popup.as_ref() else {
             return PopupEnter::Submit;
         };
         let trimmed = self.editor.text().trim();
-        match popup {
-            ComposerPopup::Slash { items, selected } => {
+        match contents {
+            PopupContents::Slash { items } => {
                 let Some(item) = items.get(*selected) else {
                     return PopupEnter::Submit;
                 };
@@ -518,11 +465,8 @@ impl Composer {
                     PopupEnter::Accept
                 }
             }
-            ComposerPopup::CommandArg {
-                arg_range,
-                items,
-                selected,
-                ..
+            PopupContents::CommandArg {
+                arg_range, items, ..
             } => {
                 let Some(item) = items.get(*selected) else {
                     return PopupEnter::Submit;
@@ -541,15 +485,8 @@ impl Composer {
                     PopupEnter::AcceptAndSubmit
                 }
             }
-            ComposerPopup::Mention { items, .. } => {
-                if items.is_empty() {
-                    PopupEnter::Submit
-                } else {
-                    PopupEnter::Accept
-                }
-            }
-            ComposerPopup::NoteMention { items, .. } => {
-                if items.is_empty() {
+            PopupContents::Mention { .. } | PopupContents::NoteMention { .. } => {
+                if contents.is_empty() {
                     PopupEnter::Submit
                 } else {
                     PopupEnter::Accept
@@ -561,66 +498,38 @@ impl Composer {
     /// Applies the highlighted popup item into the editor. Returns `true` if
     /// something was inserted.
     pub fn accept_popup(&mut self) -> bool {
-        let Some(popup) = self.popup.take() else {
+        let Some(ComposerPopup { selected, contents }) = self.popup.take() else {
             return false;
         };
-        match popup {
-            ComposerPopup::Slash { items, selected } => {
-                let Some(item) = items.get(selected) else {
-                    return false;
-                };
-                if item.disabled {
-                    return false;
+        // Slash names replace everything before the cursor *now* and let the
+        // argument popup open next; other kinds replace their stored range and
+        // stay closed so the next Enter submits.
+        let (range, insert, dismiss) = match contents {
+            PopupContents::Slash { items } => match items.get(selected) {
+                Some(item) if !item.disabled => {
+                    (0..self.editor.cursor(), item.insert.clone(), false)
                 }
-                let cursor = self.editor.cursor();
-                self.editor.replace_range(0..cursor, &item.insert);
-                self.ghost = None;
-                self.dismissed_at_rev = None;
-                true
-            }
-            ComposerPopup::CommandArg {
-                arg_range,
-                items,
-                selected,
-                ..
-            } => {
-                let Some(item) = items.get(selected) else {
-                    return false;
-                };
-                self.editor.replace_range(arg_range, &item.insert);
-                self.ghost = None;
-                // Keep popup closed after accepting an argument so the next Enter fires!
-                self.dismissed_at_rev = Some(self.editor.text_revision());
-                true
-            }
-            ComposerPopup::Mention {
-                token_range,
-                items,
-                selected,
-            } => {
-                let Some(path) = items.get(selected) else {
-                    return false;
-                };
-                self.editor.replace_range(token_range, &format!("@{path} "));
-                self.ghost = None;
-                self.dismissed_at_rev = Some(self.editor.text_revision());
-                true
-            }
-            ComposerPopup::NoteMention {
-                token_range,
-                items,
-                selected,
-            } => {
-                let Some(note) = items.get(selected) else {
-                    return false;
-                };
-                self.editor
-                    .replace_range(token_range, &format!("note://{} ", note.id));
-                self.ghost = None;
-                self.dismissed_at_rev = Some(self.editor.text_revision());
-                true
-            }
-        }
+                _ => return false,
+            },
+            PopupContents::CommandArg {
+                arg_range, items, ..
+            } => match items.get(selected) {
+                Some(item) => (arg_range, item.insert.clone(), true),
+                None => return false,
+            },
+            PopupContents::Mention { token_range, items } => match items.get(selected) {
+                Some(path) => (token_range, format!("@{path} "), true),
+                None => return false,
+            },
+            PopupContents::NoteMention { token_range, items } => match items.get(selected) {
+                Some(note) => (token_range, format!("note://{} ", note.id), true),
+                None => return false,
+            },
+        };
+        self.editor.replace_range(range, &insert);
+        self.ghost = None;
+        self.dismissed_at_rev = dismiss.then(|| self.editor.text_revision());
+        true
     }
 
     pub fn parse_submission(
@@ -710,95 +619,52 @@ impl Composer {
         Some(ParsedSubmission::Parts(self.build_parts(raw, folder)))
     }
 
+    /// Paste text behind a 1-based `[paste #N]` marker.
+    fn paste_at(&self, idx: usize) -> Option<&String> {
+        self.pastes.get(idx.checked_sub(1)?)
+    }
+
+    /// Attachment behind a 1-based `[img #N]` marker.
+    fn attachment_at(&self, idx: usize) -> Option<&ImageAttachment> {
+        self.attachments.get(idx.checked_sub(1)?)
+    }
+
+    /// Expands markers and mentions into parts. Every valid occurrence is
+    /// sent (duplicates included); unknown markers stay literal text.
     pub fn build_parts(&self, raw: &str, folder: &Path) -> Vec<ChatPart> {
         let mut parts = Vec::new();
         let mut buf = String::new();
-        let bytes = raw.as_bytes();
         let mut i = 0;
 
-        while i < bytes.len() {
-            if raw[i..].starts_with("[paste #") {
-                if let Some(end_rel) = raw[i..].find(']') {
-                    let marker = &raw[i..=i + end_rel];
-                    if let Some(idx) = parse_paste_index(marker) {
-                        if let Some(paste_text) = self.pastes.get(idx.saturating_sub(1)) {
-                            if !buf.is_empty() {
-                                parts.push(ChatPart::Text {
-                                    text: std::mem::take(&mut buf),
-                                });
-                            }
-                            parts.push(ChatPart::Paste {
-                                text: paste_text.clone(),
-                            });
-                            i += end_rel + 1;
-                            continue;
-                        }
+        while i < raw.len() {
+            if let Some((token, end)) = draft_token_at(raw, i) {
+                let part = match token {
+                    DraftToken::Paste(idx) => self
+                        .paste_at(idx)
+                        .map(|text| ChatPart::Paste { text: text.clone() }),
+                    DraftToken::Image(idx) => {
+                        self.attachment_at(idx).map(|image| ChatPart::Content {
+                            name: image.name.clone(),
+                            bytes: image.bytes_b64.clone(),
+                        })
                     }
-                }
-            }
-
-            if raw[i..].starts_with("[img #") {
-                if let Some(end_rel) = raw[i..].find(']') {
-                    let marker = &raw[i..=i + end_rel];
-                    if let Some(idx) = parse_img_index(marker) {
-                        if let Some((name, bytes_b64)) = self.attachments.get(idx.saturating_sub(1))
-                        {
-                            if !buf.is_empty() {
-                                parts.push(ChatPart::Text {
-                                    text: std::mem::take(&mut buf),
-                                });
-                            }
-                            parts.push(ChatPart::Content {
-                                name: name.clone(),
-                                bytes: bytes_b64.clone(),
-                            });
-                            i += end_rel + 1;
-                            continue;
-                        }
+                    DraftToken::Note(path) => Some(ChatPart::File {
+                        path: path.to_owned(),
+                    }),
+                    DraftToken::Mention(path) => {
+                        looks_like_file_mention(path, folder).then(|| ChatPart::File {
+                            path: path.to_owned(),
+                        })
                     }
-                }
-            }
-
-            let prev_is_ws = i == 0
-                || raw[..i]
-                    .chars()
-                    .next_back()
-                    .is_some_and(char::is_whitespace);
-            if prev_is_ws && raw[i..].starts_with("note://") {
-                let token_end = raw[i..]
-                    .find(char::is_whitespace)
-                    .map(|rel| i + rel)
-                    .unwrap_or(raw.len());
-                let candidate = &raw[i..token_end];
-                if candidate.len() > "note://".len() {
+                };
+                if let Some(part) = part {
                     if !buf.is_empty() {
                         parts.push(ChatPart::Text {
                             text: std::mem::take(&mut buf),
                         });
                     }
-                    parts.push(ChatPart::File {
-                        path: candidate.to_owned(),
-                    });
-                    i = token_end;
-                    continue;
-                }
-            }
-            if prev_is_ws && bytes[i] == b'@' {
-                let token_end = raw[i + 1..]
-                    .find(char::is_whitespace)
-                    .map(|rel| i + 1 + rel)
-                    .unwrap_or(raw.len());
-                let candidate = &raw[i + 1..token_end];
-                if !candidate.is_empty() && looks_like_file_mention(candidate, folder) {
-                    if !buf.is_empty() {
-                        parts.push(ChatPart::Text {
-                            text: std::mem::take(&mut buf),
-                        });
-                    }
-                    parts.push(ChatPart::File {
-                        path: candidate.to_owned(),
-                    });
-                    i = token_end;
+                    parts.push(part);
+                    i = end;
                     continue;
                 }
             }
@@ -952,76 +818,49 @@ impl Composer {
         (popup_lines, lines, rel_cursor)
     }
 
-    fn active_image_chips(&self, folder: &Path) -> Vec<(String, ImageSource)> {
+    /// Image previews for the draft, deduplicated by source. Consumes only
+    /// markers and mentions that resolve, so its scan agrees with what
+    /// [`Self::build_parts`] would send.
+    fn active_image_chips(&self, folder: &Path) -> Vec<(String, ImageSource<'_>)> {
         let raw = self.editor.text();
-        let bytes = raw.as_bytes();
         let mut seen = std::collections::HashSet::new();
         let mut chips = Vec::new();
         let mut i = 0usize;
 
-        while i < bytes.len() {
-            if raw[i..].starts_with("[img #") {
-                if let Some(end_rel) = raw[i..].find(']') {
-                    let marker = &raw[i..=i + end_rel];
-                    if let Some(idx) = parse_img_index(marker) {
-                        if let Some((_name, bytes_b64)) =
-                            self.attachments.get(idx.saturating_sub(1))
-                        {
-                            let key = hash_key("composer", bytes_b64);
-                            if seen.insert(key.clone()) {
-                                chips.push((
-                                    format!("#{idx}"),
-                                    ImageSource::Base64 {
-                                        key,
-                                        data: bytes_b64.clone(),
-                                    },
-                                ));
-                            }
-                            i += end_rel + 1;
-                            continue;
-                        }
-                    }
-                }
-            }
-
-            let prev_is_ws = i == 0
-                || raw[..i]
-                    .chars()
-                    .next_back()
-                    .is_some_and(char::is_whitespace);
-            if prev_is_ws && bytes[i] == b'@' {
-                let token_end = raw[i + 1..]
-                    .find(char::is_whitespace)
-                    .map(|rel| i + 1 + rel)
-                    .unwrap_or(raw.len());
-                let candidate = &raw[i + 1..token_end];
-                if !candidate.is_empty() && is_image_path(Path::new(candidate)) {
-                    let full = {
-                        let p = Path::new(candidate);
-                        if p.is_absolute() {
-                            p.to_path_buf()
-                        } else {
-                            folder.join(p)
-                        }
-                    };
-                    if full.is_file() {
+        while i < raw.len() {
+            if let Some((token, end)) = draft_token_at(raw, i) {
+                let chip = match token {
+                    DraftToken::Paste(idx) => self.paste_at(idx).map(|_| None),
+                    DraftToken::Note(_) => Some(None),
+                    DraftToken::Image(idx) => self.attachment_at(idx).map(|image| {
+                        Some((
+                            format!("#{idx}"),
+                            ImageSource::Base64 {
+                                key: Cow::Borrowed(&image.key),
+                                data: Cow::Borrowed(&image.bytes_b64),
+                            },
+                        ))
+                    }),
+                    DraftToken::Mention(path) => image_mention(path, folder).map(|full| {
                         let key = format!("file:{}", full.display());
-                        if seen.insert(key.clone()) {
-                            let label = full
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or(candidate)
-                                .to_owned();
-                            chips.push((label, ImageSource::LocalPath { key, path: full }));
-                        }
+                        let label = full
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(path)
+                            .to_owned();
+                        Some((label, ImageSource::LocalPath { key, path: full }))
+                    }),
+                };
+                if let Some(chip) = chip {
+                    if let Some(chip) = chip.filter(|(_, src)| seen.insert(src.key().to_owned())) {
+                        chips.push(chip);
                     }
+                    i = end;
+                    continue;
                 }
-                i = token_end;
-                continue;
             }
 
-            let ch = raw[i..].chars().next().unwrap();
-            i += ch.len_utf8();
+            i += raw[i..].chars().next().map_or(1, char::len_utf8);
         }
 
         chips
@@ -1098,14 +937,14 @@ impl Composer {
     }
 
     fn render_popup(&self, w: usize, palette: &Palette) -> Vec<Line<'static>> {
-        let Some(popup) = self.popup.as_ref() else {
+        let Some(ComposerPopup { selected, contents }) = self.popup.as_ref() else {
             return Vec::new();
         };
         let mut out = Vec::new();
         out.push(palette.divider(w));
         let inner = w.saturating_sub(4).max(20);
-        match popup {
-            ComposerPopup::Slash { items, selected } => {
+        match contents {
+            PopupContents::Slash { items } => {
                 // Single compact header row with right-aligned icon/color legend.
                 let legend = Line::from(vec![
                     palette.warn("◆"),
@@ -1179,11 +1018,10 @@ impl Composer {
                     }
                 }
             }
-            ComposerPopup::CommandArg {
+            PopupContents::CommandArg {
                 header,
                 usage,
                 items,
-                selected,
                 ..
             } => {
                 let hdr = join_left_right(
@@ -1215,9 +1053,7 @@ impl Composer {
                     }
                 }
             }
-            ComposerPopup::Mention {
-                items, selected, ..
-            } => {
+            PopupContents::Mention { items, .. } => {
                 let hdr = Line::from(vec![
                     Span::raw("  "),
                     palette.accent_soft(format!("@ Mention file ({})", items.len())),
@@ -1238,9 +1074,7 @@ impl Composer {
                     }
                 }
             }
-            ComposerPopup::NoteMention {
-                items, selected, ..
-            } => {
+            PopupContents::NoteMention { items, .. } => {
                 let hdr = Line::from(vec![
                     Span::raw("  "),
                     palette.accent_soft(format!("# Mention note ({})", items.len())),
@@ -1368,7 +1202,7 @@ fn style_composer_spans(line: &str, palette: &Palette) -> Vec<Span<'static>> {
 
 fn render_thumb_tile(
     label: &str,
-    source: &ImageSource,
+    source: &ImageSource<'_>,
     tile_cols: usize,
     thumb_rows: usize,
     palette: &Palette,
@@ -1467,16 +1301,60 @@ fn split_first_word(s: &str) -> (&str, &str) {
     }
 }
 
-fn parse_paste_index(marker: &str) -> Option<usize> {
-    let rest = marker.strip_prefix("[paste #")?;
-    let num = rest.split(':').next()?;
-    num.trim().parse::<usize>().ok()
+/// A draft marker or mention as recognized, before a consumer validates it.
+enum DraftToken<'a> {
+    /// 1-based `[paste #N…]` index.
+    Paste(usize),
+    /// 1-based `[img #N…]` index.
+    Image(usize),
+    /// Whole `note://<id>` token.
+    Note(&'a str),
+    /// Path after a word-initial `@`.
+    Mention(&'a str),
 }
 
-fn parse_img_index(marker: &str) -> Option<usize> {
-    let rest = marker.strip_prefix("[img #")?;
-    let num = rest.split(':').next()?;
-    num.trim().parse::<usize>().ok()
+/// Recognizes the marker or mention starting at byte `i`, returning it with
+/// its end offset. Consumers decide whether it resolves and only then skip it.
+fn draft_token_at(raw: &str, i: usize) -> Option<(DraftToken<'_>, usize)> {
+    let rest = &raw[i..];
+    if rest.starts_with("[paste #") || rest.starts_with("[img #") {
+        let end = i + rest.find(']')? + 1;
+        let marker = &raw[i..end];
+        let index = |prefix: &str| {
+            let num = marker.strip_prefix(prefix)?.split(':').next()?;
+            num.trim().parse::<usize>().ok()
+        };
+        return match index("[paste #") {
+            Some(idx) => Some((DraftToken::Paste(idx), end)),
+            None => index("[img #").map(|idx| (DraftToken::Image(idx), end)),
+        };
+    }
+    if !raw[..i].chars().next_back().is_none_or(char::is_whitespace) {
+        return None;
+    }
+    let end = rest
+        .find(char::is_whitespace)
+        .map_or(raw.len(), |rel| i + rel);
+    let token = &raw[i..end];
+    if token.len() > "note://".len() && token.starts_with("note://") {
+        return Some((DraftToken::Note(token), end));
+    }
+    let path = token.strip_prefix('@').filter(|path| !path.is_empty())?;
+    Some((DraftToken::Mention(path), end))
+}
+
+/// Resolves an `@path` mention to an existing local image file.
+fn image_mention(path: &str, folder: &Path) -> Option<std::path::PathBuf> {
+    let p = Path::new(path);
+    if !is_image_path(p) {
+        return None;
+    }
+    let full = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        folder.join(p)
+    };
+    full.is_file().then_some(full)
 }
 
 fn looks_like_file_mention(candidate: &str, folder: &Path) -> bool {
@@ -1497,7 +1375,60 @@ fn looks_like_file_mention(candidate: &str, folder: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axome_protocol::axo_settings::AxoSettings;
     use axome_protocol::chat::ChatCommandPolicy;
+
+    use crate::editor::TextEditAction;
+
+    #[test]
+    fn external_text_normalizes_line_endings_once_and_empty_insert_is_inert() {
+        let mut c = Composer::new();
+        c.insert_paste("a\r\nb\rc");
+        assert_eq!(c.text(), "a\nb\nc");
+        c.editor.apply(TextEditAction::Undo, 80);
+        assert_eq!(c.text(), "", "one paste is one undo step");
+
+        c.ghost = Some(" x\r\ny".into());
+        assert!(c.accept_ghost());
+        assert_eq!(c.text(), " x\ny");
+
+        let rev = c.editor.text_revision();
+        c.ghost = Some("stale".into());
+        c.insert_paste("");
+        assert_eq!(c.editor.text_revision(), rev);
+        assert!(c.ghost.is_none());
+        c.editor.apply(TextEditAction::Undo, 80);
+        assert_eq!(c.text(), "", "empty paste pushed no undo entry");
+    }
+
+    #[test]
+    fn mention_after_multibyte_whitespace_uses_char_boundary() {
+        let mut c = Composer::new();
+        c.project_files = vec!["src/main.rs".into()];
+        c.editor.set_text("see\u{3000}@mai");
+        c.editor.move_to_end();
+        c.refresh_popup(&empty_ctx());
+        assert!(c.accept_popup());
+        assert_eq!(c.text(), "see\u{3000}@src/main.rs ");
+
+        assert_eq!(active_token("a\u{3000}#rel", '#'), Some((4, "rel")));
+    }
+
+    #[test]
+    fn unresolved_markers_and_mentions_stay_literal_text() {
+        let mut c = Composer::new();
+        c.pastes.push("P".into());
+        let raw = "[paste #0: x] [paste #2: @a.png] [img #1: y] [paste #1: z]";
+        assert_eq!(
+            c.build_parts(raw, Path::new("/nonexistent")),
+            vec![
+                ChatPart::Text {
+                    text: "[paste #0: x] [paste #2: @a.png] [img #1: y] ".into()
+                },
+                ChatPart::Paste { text: "P".into() },
+            ]
+        );
+    }
 
     #[test]
     fn large_paste_folds_into_marker_and_expands_to_paste_part() {
@@ -1506,7 +1437,7 @@ mod tests {
             .map(|i| format!("line {i}"))
             .collect::<Vec<_>>()
             .join("\n");
-        c.insert_paste(&big, 80);
+        c.insert_paste(&big);
         assert!(c.text().contains("[paste #1: 25 lines]"));
 
         let parts = c.build_parts(c.text(), Path::new("."));
@@ -1692,7 +1623,7 @@ mod tests {
         let ctx = CompletionContext {
             commands: &[],
             catalog: None,
-            roles: &[],
+            settings: &AxoSettings::default(),
             toolbox: None,
             sessions: &[],
             notes: &[],
@@ -1700,8 +1631,8 @@ mod tests {
             running: false,
         };
         c.refresh_popup(&ctx);
-        match &c.popup {
-            Some(ComposerPopup::CommandArg { items, .. }) => {
+        match c.popup.as_ref().map(|p| &p.contents) {
+            Some(PopupContents::CommandArg { items, .. }) => {
                 assert!(items.iter().any(|i| i.label == "fast"));
                 assert!(items.iter().any(|i| i.label == "flex"));
             }
@@ -1721,6 +1652,74 @@ mod tests {
         c.editor.move_to_end();
         c.refresh_popup(&ctx);
         assert_eq!(c.popup_enter_action(), PopupEnter::Submit);
+    }
+
+    fn empty_ctx() -> CompletionContext<'static> {
+        static SETTINGS: std::sync::LazyLock<AxoSettings> =
+            std::sync::LazyLock::new(AxoSettings::default);
+        CompletionContext {
+            commands: &[],
+            catalog: None,
+            settings: &SETTINGS,
+            toolbox: None,
+            sessions: &[],
+            notes: &[],
+            current_model: None,
+            running: false,
+        }
+    }
+
+    #[test]
+    fn slash_accept_uses_cursor_and_opens_argument_hint() {
+        let ctx = empty_ctx();
+        let mut c = Composer::new();
+        c.editor.set_text("/resu");
+        c.editor.move_to_end();
+        c.refresh_popup(&ctx);
+        c.popup_move(1);
+        c.refresh_popup(&ctx);
+        let popup = c.popup.as_ref().expect("slash popup");
+        assert!(matches!(popup.contents, PopupContents::Slash { .. }));
+        // Same-kind refresh keeps (clamped) selection; `/resu` lists one item.
+        assert_eq!(popup.selected, 0);
+
+        // Slash replaces `0..cursor` as of acceptance, not the refresh-time range,
+        // and leaves dismissal clear so the argument hint opens next.
+        c.editor.apply(TextEditAction::Left, 80);
+        assert!(c.accept_popup());
+        assert_eq!(c.text(), "/resume u");
+        assert_eq!(c.dismissed_at_rev, None);
+
+        c.editor.set_text("/resume ");
+        c.editor.move_to_end();
+        c.refresh_popup(&ctx);
+        let popup = c.popup.as_ref().expect("argument hint popup");
+        assert!(
+            matches!(&popup.contents, PopupContents::CommandArg { header, items, .. }
+                if header == "/resume" && items.is_empty())
+        );
+        assert!(!c.popup_has_selectable_items());
+        assert_eq!(c.popup_enter_action(), PopupEnter::Submit);
+    }
+
+    #[test]
+    fn mention_accept_after_home_uses_stored_range_and_dismisses() {
+        let mut c = Composer::new();
+        c.project_files = vec!["src/main.rs".into()];
+        c.editor.set_text("see @mai");
+        c.editor.move_to_end();
+        c.refresh_popup(&empty_ctx());
+        assert!(matches!(
+            c.popup.as_ref().map(|p| &p.contents),
+            Some(PopupContents::Mention { .. })
+        ));
+
+        c.editor.apply(TextEditAction::Home, 80);
+        assert!(c.accept_popup());
+        assert_eq!(c.text(), "see @src/main.rs ");
+        assert_eq!(c.dismissed_at_rev, Some(c.editor.text_revision()));
+        c.refresh_popup(&empty_ctx());
+        assert!(c.popup.is_none());
     }
 
     #[test]
@@ -1762,7 +1761,7 @@ mod tests {
         let ctx = CompletionContext {
             commands: &[],
             catalog: None,
-            roles: &[],
+            settings: &AxoSettings::default(),
             toolbox: None,
             sessions: &[],
             notes: &notes,
@@ -1773,12 +1772,15 @@ mod tests {
         c.editor.set_text("check #rel");
         c.editor.move_to_end();
         c.refresh_popup(&ctx);
-        assert!(matches!(c.popup, Some(ComposerPopup::NoteMention { .. })));
+        assert!(matches!(
+            c.popup.as_ref().map(|p| &p.contents),
+            Some(PopupContents::NoteMention { .. })
+        ));
         assert!(c.accept_popup());
         assert_eq!(c.text(), "check note://n42 ");
 
         // Inline image attachment expands to `ChatPart::Content`.
-        c.insert_image_attachment("clipboard.png".into(), "iVBORw==".into(), 80);
+        c.insert_image_attachment("clipboard.png".into(), "iVBORw==".into());
         let parts = c.build_parts(c.text(), Path::new("/tmp"));
         assert!(parts
             .iter()
@@ -1802,7 +1804,7 @@ mod tests {
         let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
 
         let mut c = Composer::new();
-        c.insert_image_attachment("shot.png".into(), b64.clone(), 80);
+        c.insert_image_attachment("shot.png".into(), b64.clone());
         let key = hash_key("composer", &b64);
 
         let palette = Palette::with_mode(ThemeMode::Axome);
@@ -1960,7 +1962,7 @@ mod tests {
         let ctx = CompletionContext {
             commands: &commands,
             catalog: None,
-            roles: &[],
+            settings: &AxoSettings::default(),
             toolbox: None,
             sessions: &[],
             notes: &[],

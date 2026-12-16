@@ -107,11 +107,10 @@ impl App<'_> {
                 .context("review does not name a local:// file")?;
             let link = self
                 .backend
-                .chat_resolve_link(
-                    self.state.folder.clone(),
-                    session_id.to_owned(),
-                    format!("local://{relative}"),
-                )
+                .in_folder(&self.state.folder, {
+                    let (session_id, url) = (session_id.to_owned(), format!("local://{relative}"));
+                    move |h, folder| h.chat_resolve_link(folder, session_id, url)
+                })
                 .await?;
             (preview_file_path(link)?, None)
         };

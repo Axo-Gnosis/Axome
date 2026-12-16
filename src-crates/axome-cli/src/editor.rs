@@ -1,6 +1,7 @@
 //! Grapheme-safe multi-line text editor with visual-line wrapping projection,
 //! word navigation, kill/delete operations, and undo/redo history.
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 use unicode_segmentation::UnicodeSegmentation;
@@ -13,7 +14,6 @@ const MAX_UNDO: usize = 200;
 pub enum TextEditAction {
     Char(char),
     Newline,
-    Paste(String),
     Left,
     Right,
     Up,
@@ -30,6 +30,24 @@ pub enum TextEditAction {
     DeleteToLineEnd,
     Undo,
     Redo,
+}
+
+impl TextEditAction {
+    /// Whether the action may change text (even when it turns out a no-op),
+    /// so dependent completion state must be refreshed.
+    pub fn edits_text(&self) -> bool {
+        !matches!(
+            self,
+            Self::Left
+                | Self::Right
+                | Self::Up
+                | Self::Down
+                | Self::Home
+                | Self::End
+                | Self::WordLeft
+                | Self::WordRight
+        )
+    }
 }
 
 /// Cursor coordinates within a wrapped [`TextProjection`].
@@ -140,9 +158,14 @@ impl TextEditor {
         self.preferred_col = None;
     }
 
+    /// The single text mutation path: records undo, moves the cursor past the
+    /// replacement and bumps the revision. Empty edits change nothing.
     pub fn replace_range(&mut self, range: Range<usize>, replacement: &str) {
         let start = snap_to_char_boundary(&self.text, range.start.min(self.text.len()));
         let end = snap_to_char_boundary(&self.text, range.end.min(self.text.len())).max(start);
+        if start == end && replacement.is_empty() {
+            return;
+        }
         self.push_undo();
         self.text.replace_range(start..end, replacement);
         self.cursor = start + replacement.len();
@@ -150,38 +173,25 @@ impl TextEditor {
         self.preferred_col = None;
     }
 
-    pub fn normalize_paste(raw: &str) -> String {
-        raw.replace("\r\n", "\n").replace('\r', "\n")
+    /// Inserts text at the cursor; callers normalize external text first.
+    pub fn insert(&mut self, text: &str) {
+        self.replace_range(self.cursor..self.cursor, text);
+    }
+
+    /// Converts CRLF and lone CR to LF; applied once where external text enters.
+    pub fn normalize_line_endings(raw: &str) -> Cow<'_, str> {
+        if raw.contains('\r') {
+            Cow::Owned(raw.replace("\r\n", "\n").replace('\r', "\n"))
+        } else {
+            Cow::Borrowed(raw)
+        }
     }
 
     pub fn apply(&mut self, action: TextEditAction, wrap_width: usize) {
         let wrap = wrap_width.max(1);
         match action {
-            TextEditAction::Char(ch) => {
-                self.push_undo();
-                self.text.insert(self.cursor, ch);
-                self.cursor += ch.len_utf8();
-                self.revision = self.revision.wrapping_add(1);
-                self.preferred_col = None;
-            }
-            TextEditAction::Newline => {
-                self.push_undo();
-                self.text.insert(self.cursor, '\n');
-                self.cursor += 1;
-                self.revision = self.revision.wrapping_add(1);
-                self.preferred_col = None;
-            }
-            TextEditAction::Paste(raw) => {
-                let normalized = Self::normalize_paste(&raw);
-                if normalized.is_empty() {
-                    return;
-                }
-                self.push_undo();
-                self.text.insert_str(self.cursor, &normalized);
-                self.cursor += normalized.len();
-                self.revision = self.revision.wrapping_add(1);
-                self.preferred_col = None;
-            }
+            TextEditAction::Char(ch) => self.insert(ch.encode_utf8(&mut [0; 4])),
+            TextEditAction::Newline => self.insert("\n"),
             TextEditAction::Left => {
                 self.cursor = prev_grapheme(&self.text, self.cursor);
                 self.preferred_col = None;
@@ -221,46 +231,34 @@ impl TextEditor {
                 self.preferred_col = None;
             }
             TextEditAction::Backspace => {
-                if self.cursor > 0 {
-                    let prev = prev_grapheme(&self.text, self.cursor);
-                    self.delete_range(prev..self.cursor);
-                }
+                let prev = prev_grapheme(&self.text, self.cursor);
+                self.replace_range(prev..self.cursor, "");
             }
             TextEditAction::Delete => {
-                if self.cursor < self.text.len() {
-                    let next = next_grapheme(&self.text, self.cursor);
-                    self.delete_range(self.cursor..next);
-                }
+                let next = next_grapheme(&self.text, self.cursor);
+                self.replace_range(self.cursor..next, "");
             }
             TextEditAction::DeleteWordBackward => {
-                if self.cursor > 0 {
-                    let prev = prev_word_boundary(&self.text, self.cursor);
-                    self.delete_range(prev..self.cursor);
-                }
+                let prev = prev_word_boundary(&self.text, self.cursor);
+                self.replace_range(prev..self.cursor, "");
             }
             TextEditAction::DeleteWordForward => {
-                if self.cursor < self.text.len() {
-                    let next = next_word_boundary(&self.text, self.cursor);
-                    self.delete_range(self.cursor..next);
-                }
+                let next = next_word_boundary(&self.text, self.cursor);
+                self.replace_range(self.cursor..next, "");
             }
             TextEditAction::DeleteToLineStart => {
                 let start = self.text[..self.cursor]
                     .rfind('\n')
                     .map(|i| i + 1)
                     .unwrap_or(0);
-                if start < self.cursor {
-                    self.delete_range(start..self.cursor);
-                }
+                self.replace_range(start..self.cursor, "");
             }
             TextEditAction::DeleteToLineEnd => {
                 let end = self.text[self.cursor..]
                     .find('\n')
                     .map(|rel| self.cursor + rel)
                     .unwrap_or(self.text.len());
-                if self.cursor < end {
-                    self.delete_range(self.cursor..end);
-                }
+                self.replace_range(self.cursor..end, "");
             }
             TextEditAction::Undo => {
                 if let Some((prev_text, prev_cursor)) = self.undo_stack.pop() {
@@ -390,17 +388,6 @@ impl TextEditor {
         self.cursor = best_offset;
     }
 
-    fn delete_range(&mut self, range: Range<usize>) {
-        if range.start >= range.end {
-            return;
-        }
-        self.push_undo();
-        self.text.drain(range.clone());
-        self.cursor = range.start;
-        self.revision = self.revision.wrapping_add(1);
-        self.preferred_col = None;
-    }
-
     fn push_undo(&mut self) {
         self.undo_stack.push((self.text.clone(), self.cursor));
         if self.undo_stack.len() > MAX_UNDO {
@@ -474,25 +461,18 @@ fn is_word_char(c: char) -> bool {
 
 fn prev_word_boundary(s: &str, cursor: usize) -> usize {
     let prefix = &s[..cursor.min(s.len())];
-    let mut chars: Vec<(usize, char)> = prefix.char_indices().collect();
-    while let Some(&(_, c)) = chars.last() {
-        if c.is_whitespace() {
-            chars.pop();
-        } else {
-            break;
-        }
-    }
-    let Some(&(_, last_ch)) = chars.last() else {
+    let mut chars = prefix
+        .char_indices()
+        .rev()
+        .skip_while(|(_, c)| c.is_whitespace())
+        .peekable();
+    let Some(&(_, last_ch)) = chars.peek() else {
         return 0;
     };
     let target_word = is_word_char(last_ch);
-    while let Some(&(idx, c)) = chars.last() {
-        if c.is_whitespace() || is_word_char(c) != target_word {
-            return idx + c.len_utf8();
-        }
-        chars.pop();
-    }
-    0
+    chars
+        .find(|&(_, c)| c.is_whitespace() || is_word_char(c) != target_word)
+        .map_or(0, |(idx, c)| idx + c.len_utf8())
 }
 
 fn next_word_boundary(s: &str, cursor: usize) -> usize {

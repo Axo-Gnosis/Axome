@@ -1,7 +1,7 @@
 //! Bottom-sheet overlay openers, key routers, and model/role selection handlers.
 
 use axome_protocol::{
-    axo::AxoLoginStatus,
+    axo::{AxoLoginQuestionKind, AxoLoginStatus},
     git::{GitWorktreeCheckout, GitWorktreeOp, GitWorktreeResult},
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -11,9 +11,9 @@ use crate::composer::edit_line_input;
 use crate::overlays::{
     bounded_model_index, filter_palette, filter_sessions, model_choice_at, model_choices,
     model_effort, provider_action, provider_label, provider_selection, provider_target,
-    visible_tree_rows, ActiveLogin, KeyPrompt, ModelChoice, Overlay, ProviderAction,
+    visible_tree_rows, ActiveLogin, KeyPrompt, ModelChoice, Overlay, ProviderAction, ProvidersMode,
+    ProvidersSheet,
 };
-use crate::settings_view::SettingsModal;
 use crate::state::{thinking_label, tier_label};
 use crate::tree::{jump_branch, SessionTree, TreeFilter};
 
@@ -33,19 +33,18 @@ impl App<'_> {
                 tree,
                 filter,
                 query,
+                rows,
                 selected,
             } => {
-                let rows =
-                    |filter, query: &str| visible_tree_rows(tree, &self.state, filter, query);
                 match (ctrl, alt, key.code) {
                     (false, false, KeyCode::Esc) => keep = false,
                     (false, false, KeyCode::Tab) => {
                         *filter = filter.next();
-                        let updated = rows(*filter, query);
-                        *selected = updated
+                        *rows = visible_tree_rows(tree, &self.state, *filter, query);
+                        *selected = rows
                             .iter()
                             .position(|r| r.is_active_leaf)
-                            .unwrap_or_else(|| updated.len().saturating_sub(1));
+                            .unwrap_or_else(|| rows.len().saturating_sub(1));
                     }
                     (true, false, KeyCode::Char(c @ ('d' | 'u' | 't' | 'a'))) => {
                         *filter = match c {
@@ -54,43 +53,42 @@ impl App<'_> {
                             'a' => TreeFilter::All,
                             _ => TreeFilter::Default,
                         };
-                        *selected = rows(*filter, query).len().saturating_sub(1);
+                        *rows = visible_tree_rows(tree, &self.state, *filter, query);
+                        *selected = rows.len().saturating_sub(1);
                     }
                     // Ctrl+Left / Ctrl+Right jump between branches!
                     (true, false, KeyCode::Left) => {
-                        *selected = jump_branch(&rows(*filter, query), *selected, false);
+                        *selected = jump_branch(rows, *selected, false);
                     }
                     (true, false, KeyCode::Right) => {
-                        *selected = jump_branch(&rows(*filter, query), *selected, true);
+                        *selected = jump_branch(rows, *selected, true);
                     }
                     (false, false, KeyCode::Up) => *selected = selected.saturating_sub(1),
                     (false, false, KeyCode::Down) => {
-                        *selected =
-                            (*selected + 1).min(rows(*filter, query).len().saturating_sub(1));
+                        *selected = (*selected + 1).min(rows.len().saturating_sub(1));
                     }
                     (false, false, KeyCode::Left) | (false, false, KeyCode::PageUp) => {
                         *selected = selected.saturating_sub(10);
                     }
                     (false, false, KeyCode::Right) | (false, false, KeyCode::PageDown) => {
-                        *selected =
-                            (*selected + 10).min(rows(*filter, query).len().saturating_sub(1));
+                        *selected = (*selected + 10).min(rows.len().saturating_sub(1));
                     }
                     (false, false, KeyCode::Char('f')) if query.is_empty() => {
-                        let rows = rows(*filter, query);
                         if let Some(row) = rows.get((*selected).min(rows.len().saturating_sub(1))) {
                             keep = false;
                             self.fork_entry(row.entry_id.clone()).await;
                         }
                     }
                     (false, false, KeyCode::Enter) => {
-                        let rows = rows(*filter, query);
                         if let Some(row) = rows.get((*selected).min(rows.len().saturating_sub(1))) {
                             let entry_id = row.entry_id.clone();
                             if let Some(sid) = self.state.session_id().map(ToOwned::to_owned) {
                                 keep = false;
                                 match self
                                     .backend
-                                    .chat_navigate(self.state.folder.clone(), sid, Some(entry_id))
+                                    .in_folder(&self.state.folder, move |h, folder| {
+                                        h.chat_navigate(folder, sid, Some(entry_id))
+                                    })
                                     .await
                                 {
                                     Ok(()) => {
@@ -107,6 +105,7 @@ impl App<'_> {
                     }
                     _ => {
                         if edit_line_input(query, key) {
+                            *rows = visible_tree_rows(tree, &self.state, *filter, query);
                             *selected = 0;
                         }
                     }
@@ -134,7 +133,9 @@ impl App<'_> {
                     if let Some(sid) = self.state.session_id().map(ToOwned::to_owned) {
                         let _ = self
                             .backend
-                            .chat_set_title(self.state.folder.clone(), sid, title)
+                            .in_folder(&self.state.folder, move |h, folder| {
+                                h.chat_set_title(folder, sid, title)
+                            })
                             .await;
                     }
                     keep = false;
@@ -159,12 +160,16 @@ impl App<'_> {
                         };
                         match self
                             .backend
-                            .notes_save(self.state.folder.clone(), note_input)
+                            .in_folder(&self.state.folder, move |h, folder| {
+                                h.notes_save(folder, note_input)
+                            })
                             .await
                         {
                             Ok(saved) => {
-                                if let Ok(notes) =
-                                    self.backend.notes_list(self.state.folder.clone()).await
+                                if let Ok(notes) = self
+                                    .backend
+                                    .in_folder(&self.state.folder, |h, folder| h.notes_list(folder))
+                                    .await
                                 {
                                     self.state.notes = notes;
                                 }
@@ -212,12 +217,17 @@ impl App<'_> {
                 all_projects,
                 cross_project_sessions,
             } => {
-                let filtered = filter_sessions(
-                    &self.state,
-                    all_projects.then_some(cross_project_sessions.as_slice()),
-                    query,
-                );
-                *selected = (*selected).min(filtered.len().saturating_sub(1));
+                // Rows are filtered and sorted only for keys that use them,
+                // with the selection clamped to the current matches first.
+                let rows = |state, selected: &mut usize| {
+                    let rows = filter_sessions(
+                        state,
+                        all_projects.then_some(cross_project_sessions.as_slice()),
+                        query,
+                    );
+                    *selected = (*selected).min(rows.len().saturating_sub(1));
+                    rows
+                };
                 match (ctrl, alt, key.code) {
                     (false, false, KeyCode::Esc) => keep = false,
                     (true, false, KeyCode::Char('n')) => {
@@ -227,62 +237,66 @@ impl App<'_> {
                     (false, false, KeyCode::Tab) => {
                         *all_projects = !*all_projects;
                         *selected = 0;
+                        // Fetched once per sheet; retried while no project had sessions.
                         if *all_projects && cross_project_sessions.is_empty() {
                             for proj in &self.state.saved_projects {
-                                if let Ok(snap) =
-                                    self.backend.session_index_get(proj.path.clone()).await
+                                if let Ok(snap) = self
+                                    .backend
+                                    .in_folder(&proj.path, |h, folder| h.session_index_get(folder))
+                                    .await
                                 {
-                                    for s in snap.sessions {
-                                        cross_project_sessions.push((proj.path.clone(), s));
+                                    if !snap.sessions.is_empty() {
+                                        cross_project_sessions
+                                            .push((proj.path.clone(), snap.sessions));
                                     }
                                 }
                             }
                         }
                     }
-                    (false, false, KeyCode::Up) => *selected = selected.saturating_sub(1),
+                    (false, false, KeyCode::Up) => {
+                        rows(&self.state, selected);
+                        *selected = selected.saturating_sub(1);
+                    }
                     (false, false, KeyCode::Down) => {
-                        *selected = (*selected + 1).min(filtered.len().saturating_sub(1));
+                        let len = rows(&self.state, selected).len();
+                        *selected = (*selected + 1).min(len.saturating_sub(1));
                     }
                     (false, true, KeyCode::Char(key @ ('a' | 'p'))) => {
-                        if let Some(&(folder, session)) = filtered.get(*selected) {
-                            let folder = folder.to_owned();
-                            let sid = session.session_id.clone();
+                        let target =
+                            rows(&self.state, selected)
+                                .get(*selected)
+                                .map(|&(folder, s)| {
+                                    let sid = s.session_id.clone();
+                                    (folder.to_owned(), sid, !s.pinned, !s.archived)
+                                });
+                        if let Some((folder, sid, pinned, archived)) = target {
                             let result = if key == 'p' {
                                 self.backend
-                                    .session_index_set_pinned(folder.clone(), sid, !session.pinned)
+                                    .in_folder(&folder, move |h, folder| {
+                                        h.session_index_set_pinned(folder, sid, pinned)
+                                    })
                                     .await
                             } else {
                                 self.backend
-                                    .session_index_set_archived(
-                                        folder.clone(),
-                                        sid,
-                                        !session.archived,
-                                    )
+                                    .in_folder(&folder, move |h, folder| {
+                                        h.session_index_set_archived(folder, sid, archived)
+                                    })
                                     .await
                             };
                             match result {
                                 Ok(snapshot) => {
-                                    if !cross_project_sessions.is_empty() {
-                                        cross_project_sessions.retain(|(path, _)| path != &folder);
-                                        if folder == self.state.folder {
-                                            cross_project_sessions.extend(
-                                                snapshot
-                                                    .sessions
-                                                    .iter()
-                                                    .cloned()
-                                                    .map(|s| (folder.clone(), s)),
-                                            );
-                                        }
-                                    }
+                                    // Re-append the mutated project so equal-date ties stay
+                                    // stable; the current folder joins only a fetched cache.
+                                    let cached = !cross_project_sessions.is_empty();
+                                    cross_project_sessions.retain(|(path, _)| path != &folder);
                                     if folder == self.state.folder {
+                                        if cached && !snapshot.sessions.is_empty() {
+                                            cross_project_sessions
+                                                .push((folder, snapshot.sessions.clone()));
+                                        }
                                         self.state.sessions = Some(snapshot);
-                                    } else {
-                                        cross_project_sessions.extend(
-                                            snapshot
-                                                .sessions
-                                                .into_iter()
-                                                .map(|s| (folder.clone(), s)),
-                                        );
+                                    } else if !snapshot.sessions.is_empty() {
+                                        cross_project_sessions.push((folder, snapshot.sessions));
                                     }
                                     let len = filter_sessions(
                                         &self.state,
@@ -299,9 +313,11 @@ impl App<'_> {
                         }
                     }
                     (false, true, KeyCode::Char('x')) => {
-                        if let Some((_, session)) = filtered.get(*selected) {
-                            let sid = session.session_id.clone();
-                            if let Err(err) = self.backend.chat_close(sid).await {
+                        let sid = rows(&self.state, selected)
+                            .get(*selected)
+                            .map(|(_, s)| s.session_id.clone());
+                        if let Some(sid) = sid {
+                            if let Err(err) = self.backend.call(move |h| h.chat_close(sid)).await {
                                 self.state.set_toast(format!("Close failed: {err}"), true);
                             } else {
                                 self.state.set_toast("Closed chat session on host.", false);
@@ -309,8 +325,10 @@ impl App<'_> {
                         }
                     }
                     (false, false, KeyCode::Enter) => {
-                        if let Some(&(folder, session)) = filtered.get(*selected) {
-                            let (folder, sid) = (folder.to_owned(), session.session_id.clone());
+                        let target = rows(&self.state, selected)
+                            .get(*selected)
+                            .map(|&(folder, s)| (folder.to_owned(), s.session_id.clone()));
+                        if let Some((folder, sid)) = target {
                             keep = false;
                             if let Err(err) = self.switch_folder(folder, Some(sid)).await {
                                 self.state.set_toast(format!("Open failed: {err}"), true);
@@ -338,8 +356,10 @@ impl App<'_> {
                 }
                 (true, KeyCode::Char('r')) => {
                     let refreshed = async {
-                        self.backend.axo_models_refresh().await?;
-                        self.backend.chat_models(self.state.folder.clone()).await
+                        self.backend.call(|h| h.axo_models_refresh()).await?;
+                        self.backend
+                            .in_folder(&self.state.folder, |h, folder| h.chat_models(folder))
+                            .await
                     }
                     .await;
                     match refreshed {
@@ -356,7 +376,7 @@ impl App<'_> {
                 }
                 (false, KeyCode::Char('e')) if *tab == 0 && query.is_empty() => {
                     keep = false;
-                    self.open_settings_overlay(0).await;
+                    self.open_settings_overlay().await;
                 }
                 (false, code @ (KeyCode::Up | KeyCode::Down)) => {
                     let len = model_choices(&self.state, *tab, query).len();
@@ -392,165 +412,8 @@ impl App<'_> {
                 }
             },
 
-            Overlay::Providers {
-                selected,
-                login,
-                key_prompt,
-            } => {
-                if let Some(kp) = key_prompt.as_mut() {
-                    match key.code {
-                        KeyCode::Esc => *key_prompt = None,
-                        KeyCode::Enter => {
-                            let KeyPrompt {
-                                provider,
-                                label,
-                                scope,
-                                input,
-                            } = key_prompt.take().expect("key prompt is open");
-                            let val = input.trim().to_owned();
-                            if !val.is_empty() {
-                                match self
-                                    .backend
-                                    .axo_provider_set_key(provider, val, scope)
-                                    .await
-                                {
-                                    Ok(()) => {
-                                        self.state
-                                            .set_toast(format!("Saved key for {label}"), false);
-                                        self.reload_providers().await;
-                                    }
-                                    Err(err) => {
-                                        self.state
-                                            .set_toast(format!("Save key failed: {err}"), true);
-                                    }
-                                }
-                            }
-                        }
-                        _ => {
-                            edit_line_input(&mut kp.input, key);
-                        }
-                    }
-                } else if let Some(active) = login.as_mut() {
-                    match key.code {
-                        KeyCode::Esc => {
-                            let lid = active.login_id.clone();
-                            *login = None;
-                            let _ = self.backend.axo_login_cancel(lid).await;
-                        }
-                        KeyCode::Up => {
-                            active.option_idx = active.option_idx.saturating_sub(1);
-                        }
-                        KeyCode::Down => {
-                            active.option_idx = active.option_idx.saturating_add(1);
-                        }
-                        KeyCode::Enter => {
-                            if let AxoLoginStatus::Pending { view } = &active.status {
-                                if let Some(q) = view.question.as_ref() {
-                                    let answer = match &q.kind {
-                                        axome_protocol::axo::AxoLoginQuestionKind::Prompt {
-                                            ..
-                                        } => std::mem::take(&mut active.answer_input),
-                                        axome_protocol::axo::AxoLoginQuestionKind::Select {
-                                            options,
-                                        } => options
-                                            .get(active.option_idx)
-                                            .map(|o| o.id.clone())
-                                            .unwrap_or_default(),
-                                    };
-                                    let _ = self
-                                        .backend
-                                        .axo_login_submit(active.login_id.clone(), q.id, answer)
-                                        .await;
-                                }
-                            } else {
-                                *login = None;
-                            }
-                        }
-                        _ => {
-                            edit_line_input(&mut active.answer_input, key);
-                        }
-                    }
-                } else {
-                    let providers = self
-                        .state
-                        .providers
-                        .as_ref()
-                        .map_or(&[][..], |p| p.providers.as_slice());
-                    let current = provider_selection(providers, *selected).unwrap_or(0);
-                    let last = providers.len().saturating_sub(1);
-                    match key.code {
-                        KeyCode::Esc => keep = false,
-                        KeyCode::Up => *selected = current.saturating_sub(1),
-                        KeyCode::Down => *selected = (current + 1).min(last),
-                        KeyCode::Char('r') => {
-                            if self.refresh_usage().await {
-                                self.state.set_toast("Refreshed subscription usage.", false);
-                            }
-                        }
-                        code => {
-                            // Credential actions follow the highlighted row; none
-                            // when no row renders. Project calls only reach
-                            // project winners; everything else is the host's.
-                            let (_, height) = self.term.size();
-                            let target =
-                                provider_target(providers, *selected, height).and_then(|p| {
-                                    let scope = p.origin_project.then(|| self.state.folder.clone());
-                                    Some((
-                                        provider_action(p, code)?,
-                                        p.id.clone(),
-                                        provider_label(p),
-                                        scope,
-                                    ))
-                                });
-                            match target {
-                                Some((ProviderAction::Remove, id, label, scope)) => {
-                                    let result = self.backend.axo_provider_remove(id, scope).await;
-                                    self.reload_providers().await;
-                                    match result {
-                                        Ok(()) => self.state.set_toast(
-                                            format!("Removed credentials for {label}"),
-                                            false,
-                                        ),
-                                        Err(err) => self.state.set_toast(
-                                            format!("Remove failed for {label}: {err}"),
-                                            true,
-                                        ),
-                                    }
-                                }
-                                Some((ProviderAction::SetKey, provider, label, scope)) => {
-                                    *key_prompt = Some(KeyPrompt {
-                                        provider,
-                                        label,
-                                        scope,
-                                        input: String::new(),
-                                    });
-                                }
-                                Some((ProviderAction::Login, id, label, scope)) => {
-                                    match self.backend.axo_login_start(id, scope).await {
-                                        // The tick poll is the only status reader, so a
-                                        // terminal status is consumed exactly once.
-                                        Ok(started) => {
-                                            *login = Some(Box::new(ActiveLogin {
-                                                label,
-                                                login_id: started.login_id,
-                                                status: AxoLoginStatus::Pending {
-                                                    view: Default::default(),
-                                                },
-                                                answer_input: String::new(),
-                                                option_idx: 0,
-                                            }));
-                                        }
-                                        Err(err) => {
-                                            self.state
-                                                .set_toast(format!("Login failed: {err}"), true);
-                                        }
-                                    }
-                                }
-                                None => {}
-                            }
-                        }
-                    }
-                }
+            Overlay::Providers(sheet) => {
+                keep = self.handle_providers_key(sheet, key).await;
             }
 
             Overlay::Nix { selected } => {
@@ -565,10 +428,13 @@ impl App<'_> {
                     KeyCode::Up => *selected = selected.saturating_sub(1),
                     KeyCode::Down => *selected = (*selected + 1).min(files.len().saturating_sub(1)),
                     KeyCode::Char('c') => {
-                        let _ = self.backend.nix_clear(self.state.folder.clone()).await;
+                        let _ = self
+                            .backend
+                            .in_folder(&self.state.folder, |h, folder| h.nix_clear(folder))
+                            .await;
                         self.state.nix = self
                             .backend
-                            .nix_detect(self.state.folder.clone())
+                            .in_folder(&self.state.folder, |h, folder| h.nix_detect(folder))
                             .await
                             .ok();
                         self.state.set_toast("Cleared Nix environment.", false);
@@ -578,13 +444,19 @@ impl App<'_> {
                             let folder = self.state.folder.clone();
                             self.state.set_toast(format!("Evaluating {file}…"), false);
                             self.paint();
-                            if let Err(err) =
-                                self.backend.nix_select(folder.clone(), file.clone()).await
+                            if let Err(err) = self
+                                .backend
+                                .in_folder(&folder, move |h, folder| h.nix_select(folder, file))
+                                .await
                             {
                                 self.state
                                     .set_toast(format!("Nix select failed: {err}"), true);
                             } else {
-                                match self.backend.nix_evaluate(folder.clone()).await {
+                                match self
+                                    .backend
+                                    .in_folder(&folder, |h, folder| h.nix_evaluate(folder))
+                                    .await
+                                {
                                     Ok(rec) => self
                                         .state
                                         .set_toast(format!("Nix ready: {}", rec.nix_file), false),
@@ -594,7 +466,11 @@ impl App<'_> {
                                     }
                                 }
                             }
-                            self.state.nix = self.backend.nix_detect(folder).await.ok();
+                            self.state.nix = self
+                                .backend
+                                .in_folder(&folder, |h, folder| h.nix_detect(folder))
+                                .await
+                                .ok();
                             keep = false;
                         }
                     }
@@ -618,25 +494,26 @@ impl App<'_> {
                                     base: "HEAD".into(),
                                 };
                                 let folder = self.state.folder.clone();
+                                let path_checkout = checkout.clone();
                                 match self
                                     .backend
-                                    .git_worktree_default_path(
-                                        folder.clone(),
-                                        checkout.clone(),
-                                        None,
-                                    )
+                                    .in_folder(&folder, move |h, folder| {
+                                        h.git_worktree_default_path(&folder, path_checkout, None)
+                                    })
                                     .await
                                 {
                                     Ok(dest) => {
                                         match self
                                             .backend
-                                            .git_worktree(
-                                                folder,
-                                                GitWorktreeOp::Add {
-                                                    destination: dest,
-                                                    checkout,
-                                                },
-                                            )
+                                            .in_folder(&folder, move |h, folder| {
+                                                h.git_worktree(
+                                                    &folder,
+                                                    GitWorktreeOp::Add {
+                                                        destination: dest,
+                                                        checkout,
+                                                    },
+                                                )
+                                            })
                                             .await
                                         {
                                             Ok(GitWorktreeResult::Added { path, .. }) => {
@@ -686,21 +563,23 @@ impl App<'_> {
                         KeyCode::Char('d') => {
                             if let Some(wt) = items.get(*selected) {
                                 if !wt.is_main {
+                                    let op = GitWorktreeOp::Remove {
+                                        worktree_path: wt.path.clone(),
+                                        force: false,
+                                    };
                                     let res = self
                                         .backend
-                                        .git_worktree(
-                                            self.state.folder.clone(),
-                                            GitWorktreeOp::Remove {
-                                                worktree_path: wt.path.clone(),
-                                                force: false,
-                                            },
-                                        )
+                                        .in_folder(&self.state.folder, move |h, folder| {
+                                            h.git_worktree(&folder, op)
+                                        })
                                         .await;
                                     match res {
                                         Ok(_) => {
                                             self.state.worktrees = self
                                                 .backend
-                                                .git_worktree_list(self.state.folder.clone())
+                                                .in_folder(&self.state.folder, |h, folder| {
+                                                    h.git_worktree_list(&folder)
+                                                })
                                                 .await
                                                 .ok();
                                             self.state.set_toast("Removed worktree.", false);
@@ -737,6 +616,172 @@ impl App<'_> {
         }
     }
 
+    /// Routes a key to the Providers sheet's open flow; `false` closes the sheet.
+    async fn handle_providers_key(&mut self, sheet: &mut ProvidersSheet, key: KeyEvent) -> bool {
+        match &mut sheet.mode {
+            ProvidersMode::Key(prompt) => match key.code {
+                KeyCode::Esc => sheet.mode = ProvidersMode::List,
+                KeyCode::Enter => {
+                    if let ProvidersMode::Key(KeyPrompt {
+                        provider,
+                        label,
+                        scope,
+                        input,
+                    }) = std::mem::take(&mut sheet.mode)
+                    {
+                        let val = input.trim().to_owned();
+                        if !val.is_empty() {
+                            match self
+                                .backend
+                                .call(move |h| h.axo_provider_set_key(provider, val, scope))
+                                .await
+                            {
+                                Ok(()) => {
+                                    self.state
+                                        .set_toast(format!("Saved key for {label}"), false);
+                                    self.reload_providers().await;
+                                }
+                                Err(err) => {
+                                    self.state
+                                        .set_toast(format!("Save key failed: {err}"), true);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    edit_line_input(&mut prompt.input, key);
+                }
+            },
+            ProvidersMode::Login(active) => match key.code {
+                KeyCode::Esc => {
+                    let lid = active.login_id.clone();
+                    sheet.mode = ProvidersMode::List;
+                    let _ = self.backend.call(move |h| h.axo_login_cancel(lid)).await;
+                }
+                KeyCode::Up => {
+                    active.option_idx = active.option_idx.saturating_sub(1);
+                }
+                KeyCode::Down => {
+                    active.option_idx = active.option_idx.saturating_add(1);
+                }
+                KeyCode::Enter => {
+                    if let AxoLoginStatus::Pending { view } = &active.status {
+                        if let Some(q) = view.question.as_ref() {
+                            let answer = match &q.kind {
+                                AxoLoginQuestionKind::Prompt { .. } => {
+                                    std::mem::take(&mut active.answer_input)
+                                }
+                                AxoLoginQuestionKind::Select { options } => options
+                                    .get(active.option_idx)
+                                    .map(|o| o.id.clone())
+                                    .unwrap_or_default(),
+                            };
+                            let (lid, qid) = (active.login_id.clone(), q.id);
+                            let _ = self
+                                .backend
+                                .call(move |h| h.axo_login_submit(lid, qid, answer))
+                                .await;
+                        }
+                    } else {
+                        sheet.mode = ProvidersMode::List;
+                    }
+                }
+                _ => {
+                    edit_line_input(&mut active.answer_input, key);
+                }
+            },
+            ProvidersMode::List => {
+                let providers = self
+                    .state
+                    .providers
+                    .as_ref()
+                    .map_or(&[][..], |p| p.providers.as_slice());
+                let current = provider_selection(providers, sheet.selected).unwrap_or(0);
+                let last = providers.len().saturating_sub(1);
+                match key.code {
+                    KeyCode::Esc => return false,
+                    KeyCode::Up => sheet.selected = current.saturating_sub(1),
+                    KeyCode::Down => sheet.selected = (current + 1).min(last),
+                    KeyCode::Char('r') => {
+                        if self.refresh_usage().await {
+                            self.state.set_toast("Refreshed subscription usage.", false);
+                        }
+                    }
+                    code => {
+                        // Credential actions follow the highlighted row; none
+                        // when no row renders. Project calls only reach
+                        // project winners; everything else is the host's.
+                        let (_, height) = self.term.size();
+                        let target =
+                            provider_target(providers, sheet.selected, height).and_then(|p| {
+                                let scope = p.origin_project.then(|| self.state.folder.clone());
+                                Some((
+                                    provider_action(p, code)?,
+                                    p.id.clone(),
+                                    provider_label(p),
+                                    scope,
+                                ))
+                            });
+                        match target {
+                            Some((ProviderAction::Remove, id, label, scope)) => {
+                                let result = self
+                                    .backend
+                                    .call(move |h| h.axo_provider_remove(id, scope))
+                                    .await;
+                                self.reload_providers().await;
+                                match result {
+                                    Ok(()) => self.state.set_toast(
+                                        format!("Removed credentials for {label}"),
+                                        false,
+                                    ),
+                                    Err(err) => self.state.set_toast(
+                                        format!("Remove failed for {label}: {err}"),
+                                        true,
+                                    ),
+                                }
+                            }
+                            Some((ProviderAction::SetKey, provider, label, scope)) => {
+                                sheet.mode = ProvidersMode::Key(KeyPrompt {
+                                    provider,
+                                    label,
+                                    scope,
+                                    input: String::new(),
+                                });
+                            }
+                            Some((ProviderAction::Login, id, label, scope)) => {
+                                match self
+                                    .backend
+                                    .call(move |h| h.axo_login_start(id, scope))
+                                    .await
+                                {
+                                    // The tick poll is the only status reader, so a
+                                    // terminal status is consumed exactly once.
+                                    Ok(started) => {
+                                        sheet.mode = ProvidersMode::Login(Box::new(ActiveLogin {
+                                            label,
+                                            login_id: started.login_id,
+                                            status: AxoLoginStatus::Pending {
+                                                view: Default::default(),
+                                            },
+                                            answer_input: String::new(),
+                                            option_idx: 0,
+                                        }));
+                                    }
+                                    Err(err) => {
+                                        self.state.set_toast(format!("Login failed: {err}"), true);
+                                    }
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
     async fn apply_model_overlay_selection(
         &mut self,
         tab: usize,
@@ -747,51 +792,43 @@ impl App<'_> {
         let Some(choice) = model_choice_at(model_choices(&self.state, tab, query), selected) else {
             return false;
         };
-        let Some(sid) = self.state.session_id() else {
+        let Some(sid) = self.state.session_id().map(ToOwned::to_owned) else {
             self.state.set_toast("No active session.", true);
             return false;
         };
         let folder = self.state.folder.clone();
         let result = match choice {
-            ModelChoice::Role(name, resolved, _) => {
-                let selector = format!("@{name}");
+            ModelChoice::Role(role) => {
+                let selector = format!("@{}", role.name);
+                let info = role.model.unwrap_or("default").to_owned();
+                let args = json!({ "model": selector });
                 self.backend
-                    .chat_run_command(
-                        folder,
-                        sid.to_owned(),
-                        "model".into(),
-                        json!({ "model": selector }),
-                    )
-                    .await
-                    .map(|()| {
-                        let info = resolved.as_deref().unwrap_or("default");
-                        format!("Role {selector} ({info})")
+                    .in_folder(&folder, move |h, folder| {
+                        h.chat_run_command(folder, sid, "model".into(), args)
                     })
+                    .await
+                    .map(|()| format!("Role {selector} ({info})"))
                     .map_err(|err| format!("Role switch failed: {err}"))
             }
             ModelChoice::Model(model) => {
                 let selector = model.selector.clone();
                 let effort = model_effort(model, effort_idx);
+                let (model_sid, args) = (sid.clone(), json!({ "model": selector }));
                 match self
                     .backend
-                    .chat_run_command(
-                        folder,
-                        sid.to_owned(),
-                        "model".into(),
-                        json!({ "model": selector }),
-                    )
+                    .in_folder(&folder, move |h, folder| {
+                        h.chat_run_command(folder, model_sid, "model".into(), args)
+                    })
                     .await
                 {
                     Err(err) => Err(format!("Model switch failed: {err}")),
                     Ok(()) => {
                         let result = if let Some(effort) = effort {
+                            let args = json!({ "level": thinking_label(effort) });
                             self.backend
-                                .chat_run_command(
-                                    self.state.folder.clone(),
-                                    sid.to_owned(),
-                                    "thinking".into(),
-                                    json!({ "level": thinking_label(effort) }),
-                                )
+                                .in_folder(&folder, move |h, folder| {
+                                    h.chat_run_command(folder, sid, "thinking".into(), args)
+                                })
                                 .await
                         } else {
                             Ok(())
@@ -807,20 +844,20 @@ impl App<'_> {
             ModelChoice::Persona(name, _) => {
                 let agent = name.map(str::to_owned);
                 self.backend
-                    .chat_set_agent(folder, sid.to_owned(), agent)
+                    .in_folder(&folder, move |h, folder| {
+                        h.chat_set_agent(folder, sid, agent)
+                    })
                     .await
                     .map(|()| format!("Persona: {}", name.unwrap_or("Default")))
                     .map_err(|err| format!("Persona switch failed: {err}"))
             }
             ModelChoice::Tier(tier, _) => {
                 let label = tier_label(tier);
+                let args = json!({ "tier": label });
                 self.backend
-                    .chat_run_command(
-                        folder,
-                        sid.to_owned(),
-                        "tier".into(),
-                        json!({ "tier": label }),
-                    )
+                    .in_folder(&folder, move |h, folder| {
+                        h.chat_run_command(folder, sid, "tier".into(), args)
+                    })
                     .await
                     .map(|()| format!("Tier: {label}"))
                     .map_err(|err| format!("Tier switch failed: {err}"))
@@ -838,9 +875,15 @@ impl App<'_> {
             self.state.set_toast("No active session.", false);
             return;
         };
-        let tree = match self.backend.chat_tree(sid).await {
-            Ok(Some(t)) => t,
-            _ => self
+        let journal = self
+            .backend
+            .in_folder(&self.state.folder, move |h, folder| {
+                h.chat_tree(folder, sid)
+            })
+            .await;
+        let tree = match journal.ok().flatten().and_then(SessionTree::from_journal) {
+            Some(tree) => tree,
+            None => self
                 .state
                 .chat
                 .as_ref()
@@ -856,23 +899,22 @@ impl App<'_> {
             tree,
             filter: TreeFilter::Default,
             query: String::new(),
+            rows,
             selected,
         });
     }
 
-    pub(super) async fn open_settings_overlay(&mut self, tab: usize) {
+    pub(super) async fn open_settings_overlay(&mut self) {
         self.reload_settings().await;
-        self.overlay = Some(Overlay::Settings(Box::new(SettingsModal {
-            tab,
-            selected: 0,
-            edit_prompt: None,
-        })));
+        self.overlay = Some(Overlay::Settings(Box::default()));
     }
 
     pub(super) async fn open_sessions_overlay(&mut self) {
         self.state.sessions = self
             .backend
-            .session_index_refresh(self.state.folder.clone())
+            .in_folder(&self.state.folder, |h, folder| {
+                h.session_index_refresh(folder)
+            })
             .await
             .ok();
         self.overlay = Some(Overlay::Sessions {
@@ -894,19 +936,21 @@ impl App<'_> {
 
     pub(super) async fn open_providers_overlay(&mut self) {
         self.reload_providers().await;
-        self.overlay = Some(Overlay::Providers {
-            selected: 0,
-            login: None,
-            key_prompt: None,
-        });
+        self.overlay = Some(Overlay::Providers(ProvidersSheet::default()));
     }
 
     /// Rereads providers, the model catalog and cached usage; never asks a
     /// provider for a fresh usage report.
     pub(super) async fn reload_providers(&mut self) {
-        let folder = self.state.folder.clone();
-        self.state.providers = self.backend.axo_providers(Some(folder.clone())).await.ok();
-        self.state.catalog = self.backend.chat_models(folder).await.ok();
+        let folder = &self.state.folder;
+        let providers = self
+            .backend
+            .in_folder(folder, |h, folder| h.axo_providers(Some(folder)));
+        let catalog = self
+            .backend
+            .in_folder(folder, |h, folder| h.chat_models(folder));
+        self.state.providers = providers.await.ok();
+        self.state.catalog = catalog.await.ok();
         let _ = self.read_cached_usage().await;
     }
 
@@ -915,7 +959,7 @@ impl App<'_> {
     /// toast naming the failed provider IDs; returns whether everything succeeded.
     pub(super) async fn refresh_usage(&mut self) -> bool {
         let mut failures = Vec::new();
-        match self.backend.axo_usage_refresh().await {
+        match self.backend.call(|h| h.axo_usage_refresh(None)).await {
             Ok(failed) if failed.is_empty() => {}
             // Only IDs: a provider's error text is not ours to vouch for.
             Ok(failed) => failures.push(format!(
@@ -936,7 +980,7 @@ impl App<'_> {
 
     /// Replaces the cached usage only on a successful read.
     async fn read_cached_usage(&mut self) -> anyhow::Result<()> {
-        self.state.usage = self.backend.axo_usage().await?;
+        self.state.usage = self.backend.call(|h| h.axo_usage()).await?;
         Ok(())
     }
 }

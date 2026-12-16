@@ -196,12 +196,11 @@ pub(super) fn render_ask_card(
         ),
     ]));
 
-    let q_blocks = AskDraft::question_blocks(questions);
     let mut q_idx = 0usize;
     for block in &questions.blocks {
         match block {
             ChatAskBlock::Markdown { text } => {
-                render_markdown_indented(text, rich, w.saturating_sub(4) as u16, 4, out);
+                rich.append(text, w.saturating_sub(4), 4, out);
             }
             ChatAskBlock::Choice {
                 id,
@@ -278,62 +277,30 @@ pub(super) fn render_ask_card(
                 placeholder,
                 ..
             } => {
+                let placeholder = placeholder.as_deref().unwrap_or("type answer…");
                 let is_active = focused && q_idx == draft.active_question;
-                let text = draft.answers.get(id).map(|a| a.text.as_str()).unwrap_or("");
-                let shown = if text.is_empty() {
-                    palette.muted(placeholder.as_deref().unwrap_or("type answer…"))
-                } else {
-                    Span::raw(text.to_owned())
-                };
-                let prefix = if is_active {
-                    palette.accent("▸")
-                } else {
-                    Span::raw(" ")
-                };
-                out.push(Line::from(vec![
-                    Span::raw("  │ "),
-                    prefix,
-                    Span::raw(" "),
-                    palette.accent_soft(question.as_str()),
-                ]));
-                out.push(Line::from(vec![
-                    Span::raw("  │     > "),
-                    shown,
-                    Span::raw(if is_active { "█" } else { "" }),
-                ]));
+                push_ask_input(draft, id, question, placeholder, is_active, palette, out);
                 q_idx += 1;
             }
             ChatAskBlock::Number { id, question, .. } => {
                 let is_active = focused && q_idx == draft.active_question;
-                let text = draft.answers.get(id).map(|a| a.text.as_str()).unwrap_or("");
-                let shown = if text.is_empty() {
-                    palette.muted("enter number…")
-                } else {
-                    Span::raw(text.to_owned())
-                };
-                let prefix = if is_active {
-                    palette.accent("▸")
-                } else {
-                    Span::raw(" ")
-                };
-                out.push(Line::from(vec![
-                    Span::raw("  │ "),
-                    prefix,
-                    Span::raw(" "),
-                    palette.accent_soft(question.as_str()),
-                ]));
-                out.push(Line::from(vec![
-                    Span::raw("  │     > "),
-                    shown,
-                    Span::raw(if is_active { "█" } else { "" }),
-                ]));
+                push_ask_input(
+                    draft,
+                    id,
+                    question,
+                    "enter number…",
+                    is_active,
+                    palette,
+                    out,
+                );
                 q_idx += 1;
             }
         }
     }
 
+    // `q_idx` now counts the question blocks rendered above.
     let mut send_spans = vec![Span::raw("  │ ")];
-    if focused && draft.active_question >= q_blocks.len() {
+    if focused && draft.active_question >= q_idx {
         send_spans.extend(
             palette
                 .selected_line(Line::from("  [ Send answers ]  (Enter)"), 30)
@@ -346,6 +313,41 @@ pub(super) fn render_ask_card(
     out.push(Line::from(vec![
         Span::raw("  "),
         palette.border("╰────────────────────────────────────"),
+    ]));
+}
+
+/// Question title plus one `> answer` row (placeholder when empty) for a
+/// text or number ask block.
+fn push_ask_input(
+    draft: &AskDraft,
+    id: &str,
+    question: &str,
+    placeholder: &str,
+    is_active: bool,
+    palette: &Palette,
+    out: &mut Vec<Line<'static>>,
+) {
+    let text = draft.answers.get(id).map(|a| a.text.as_str()).unwrap_or("");
+    let shown = if text.is_empty() {
+        palette.muted(placeholder)
+    } else {
+        Span::raw(text.to_owned())
+    };
+    let prefix = if is_active {
+        palette.accent("▸")
+    } else {
+        Span::raw(" ")
+    };
+    out.push(Line::from(vec![
+        Span::raw("  │ "),
+        prefix,
+        Span::raw(" "),
+        palette.accent_soft(question.to_owned()),
+    ]));
+    out.push(Line::from(vec![
+        Span::raw("  │     > "),
+        shown,
+        Span::raw(if is_active { "█" } else { "" }),
     ]));
 }
 
@@ -401,21 +403,12 @@ pub(super) fn render_review_card(
     };
     out.push(Line::from(vec![Span::raw("  │ "), palette.dim(fb_label)]));
 
-    let actions: &[&str] = if review.plan {
-        &[
-            "Work",
-            "Compact & Work",
-            "Work in New Session",
-            "Save Only",
-            "Request Changes",
-        ]
-    } else {
-        &["Accept", "Request Changes", "Dismiss"]
-    };
-    let rendered_actions: Vec<Span<'static>> = actions
+    let rendered_actions: Vec<Span<'static>> = draft
+        .actions()
         .iter()
         .enumerate()
-        .map(|(i, label)| {
+        .map(|(i, action)| {
+            let label = action.label();
             if focused && i == draft.selected_action {
                 palette.user_badge(format!(" {label} "))
             } else {
@@ -430,79 +423,6 @@ pub(super) fn render_review_card(
         Span::raw("  "),
         palette.border("╰────────────────────────────────────"),
     ]));
-}
-
-pub fn render_markdown_indented(
-    markdown: &str,
-    rich: &MarkdownRenderer,
-    width: u16,
-    indent: usize,
-    out: &mut Vec<Line<'static>>,
-) {
-    render_markdown_indented_inner(markdown, rich, width, indent, out, None);
-}
-
-pub(super) fn render_markdown_clickable(
-    markdown: &str,
-    rich: &MarkdownRenderer,
-    width: u16,
-    indent: usize,
-    out: &mut Vec<Line<'static>>,
-    click_targets: &mut Vec<ClickTarget>,
-) {
-    render_markdown_indented_inner(markdown, rich, width, indent, out, Some(click_targets));
-}
-
-fn render_markdown_indented_inner(
-    markdown: &str,
-    rich: &MarkdownRenderer,
-    width: u16,
-    indent: usize,
-    out: &mut Vec<Line<'static>>,
-    click_targets: Option<&mut Vec<ClickTarget>>,
-) {
-    let inner_w = usize::from(width).saturating_sub(indent).max(16);
-    let rendered = rich.render_with_blocks(markdown, inner_w);
-    let first = rendered.lines.iter().position(|l| !l.spans.is_empty());
-    let last = rendered.lines.iter().rposition(|l| !l.spans.is_empty());
-    let (Some(start), Some(end)) = (first, last) else {
-        return;
-    };
-    let pad = " ".repeat(indent);
-    let mut line_map: Vec<Option<usize>> = vec![None; rendered.lines.len()];
-    for (rel_idx, line) in rendered.lines[start..=end].iter().enumerate() {
-        let orig_idx = start + rel_idx;
-        if line.spans.is_empty() {
-            if out.last().is_some_and(|l| !l.spans.is_empty()) {
-                out.push(Line::default());
-            }
-        } else {
-            line_map[orig_idx] = Some(out.len());
-            let mut spans = Vec::with_capacity(line.spans.len() + 1);
-            spans.push(Span::raw(pad.clone()));
-            spans.extend(line.spans.iter().cloned());
-            out.push(Line::from(spans));
-        }
-    }
-    if let Some(targets) = click_targets {
-        for block in rendered.code_blocks {
-            if let Some(&Some(abs_line)) = line_map.get(block.header_line) {
-                let label = if block.lang.is_empty() {
-                    "code block".to_owned()
-                } else {
-                    format!("{} code", block.lang)
-                };
-                targets.push(ClickTarget {
-                    line_start: abs_line,
-                    line_end: abs_line + 1,
-                    action: TranscriptAction::CopyText {
-                        label,
-                        text: block.code,
-                    },
-                });
-            }
-        }
-    }
 }
 
 pub(super) fn format_answer_footer(

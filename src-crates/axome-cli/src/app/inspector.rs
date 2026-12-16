@@ -1,8 +1,13 @@
 use super::App;
-use crate::state::{AppState, DrawerKind};
+use crate::state::{AppState, ChatInvalidation, DrawerKind};
 use crate::transcript::build_turn_change_groups;
 use anyhow::Result;
-use axome_protocol::memory::{MemoryCaptureQuery, MemoryCaptureRun};
+use axome_protocol::{
+    axo::AxoExtensions,
+    chat::{ChatChanges, ChatContextDetails, ChatLocalFiles},
+    memory::{MemoryCaptureQuery, MemoryCaptureRun, MemoryStatus},
+    notes::Note,
+};
 
 const CAPTURE_LIMIT: u32 = 10;
 
@@ -28,6 +33,19 @@ impl AppState {
             .map(|fact| fact.id)
     }
 
+    /// Shows a pending plan review in the drawer without taking focus.
+    pub(super) fn show_pending_plan(&mut self) {
+        if self
+            .review_draft
+            .as_ref()
+            .is_some_and(|draft| draft.is_plan)
+        {
+            self.drawer.open = true;
+            self.drawer.active = DrawerKind::Plan;
+            self.drawer.reset_selection();
+        }
+    }
+
     fn read_result<T>(&mut self, name: &str, result: Result<T>) -> Option<T> {
         match result {
             Ok(value) => Some(value),
@@ -39,132 +57,252 @@ impl AppState {
     }
 }
 
+/// Backend reads one trigger needs; overlapping triggers merge here so each runs once.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct InspectorReads {
+    /// Session file changes, which the transcript uses even with the drawer hidden.
+    pub(super) changes: bool,
+    /// Panel being entered or kept current; hidden panels read on their next entry.
+    pub(super) panel: Option<DrawerKind>,
+}
+
+impl InspectorReads {
+    pub(super) fn entry(kind: DrawerKind) -> Self {
+        Self {
+            changes: false,
+            panel: Some(kind),
+        }
+    }
+
+    pub(super) fn attach(visible: Option<DrawerKind>) -> Self {
+        Self {
+            changes: true,
+            panel: visible,
+        }
+    }
+
+    /// Only Changes and Plan depend on live state; a changed or dismissed
+    /// review re-enters Plan so it returns to the current drafts.
+    pub(super) fn invalidated(changed: ChatInvalidation, visible: Option<DrawerKind>) -> Self {
+        let panel = visible.filter(|kind| match kind {
+            DrawerKind::Changes => changed.files,
+            DrawerKind::Plan => changed.files || changed.review || changed.review_dismissed,
+            _ => false,
+        });
+        Self {
+            changes: changed.branch || changed.files,
+            panel,
+        }
+    }
+}
+
+/// One panel's fetched data, applied after every concurrent read finished.
+enum PanelData {
+    Context(Result<ChatContextDetails>),
+    Memory(Result<MemoryStatus>, Option<Result<Vec<MemoryCaptureRun>>>),
+    Notes(Result<Vec<Note>>),
+    Extensions(Result<AxoExtensions>),
+    Local(Result<ChatLocalFiles>),
+}
+
 impl App<'_> {
-    pub(super) async fn refresh_inspector(&mut self, kind: DrawerKind) {
-        self.refresh_reads(
-            kind == DrawerKind::Changes,
-            matches!(kind, DrawerKind::Changes | DrawerKind::Plan),
-            Some(kind),
-        )
-        .await;
-    }
-
-    async fn read_changes(
-        &self,
-        chat: &axome_protocol::chat::ChatState,
-    ) -> Result<axome_protocol::chat::ChatChanges> {
-        self.backend
-            .chat_changes(
-                self.state.folder.clone(),
-                chat.session_id.clone(),
-                build_turn_change_groups(&chat.entries),
-            )
-            .await
-    }
-
-    async fn read_local_files(&self, id: &str) -> Result<axome_protocol::chat::ChatLocalFiles> {
-        self.backend
-            .chat_local_files(self.state.folder.clone(), id.into())
-            .await
-    }
-
-    async fn read_context(&self, id: &str) -> Result<axome_protocol::chat::ChatContextDetails> {
-        self.backend
-            .chat_context_details(self.state.folder.clone(), id.into())
-            .await
-    }
-
-    async fn read_captures(&self, id: &str) -> Result<Vec<MemoryCaptureRun>> {
-        self.backend
-            .memory_captures(MemoryCaptureQuery {
-                session_id: Some(id.into()),
-                bank: None,
-                limit: CAPTURE_LIMIT,
-            })
-            .await
-    }
-
-    pub(super) async fn refresh_reads(
-        &mut self,
-        changes: bool,
-        local: bool,
-        visible: Option<DrawerKind>,
-    ) {
-        let id = self.state.session_id();
-        let memory = visible == Some(DrawerKind::Memory);
-        let notes_needed = visible == Some(DrawerKind::Notes);
-        let (changes, files, context, captures, status, extensions, notes) = tokio::join!(
-            for_session(changes, self.state.chat.as_ref(), |chat| self
-                .read_changes(chat)),
-            for_session(local, id, |id| self.read_local_files(id)),
-            for_session(visible == Some(DrawerKind::Session), id, |id| self
-                .read_context(id)),
-            for_session(memory, id, |id| self.read_captures(id)),
-            when(memory, self.backend.memory_status()),
-            when(visible == Some(DrawerKind::Extensions), async {
-                self.backend
-                    .axo_extensions_get(Some(self.state.folder.clone()))
-                    .await
-            }),
-            when(
-                notes_needed,
-                self.backend.notes_list(self.state.folder.clone())
-            ),
+    pub(super) async fn read_inspector(&mut self, reads: InspectorReads) {
+        let chat = self.state.chat.as_ref();
+        let changes = reads.changes || reads.panel == Some(DrawerKind::Changes);
+        let (changes, panel) = tokio::join!(
+            async {
+                match chat {
+                    Some(chat) if changes => Some(self.read_changes(chat).await),
+                    _ => None,
+                }
+            },
+            async {
+                match reads.panel {
+                    Some(kind) => self.read_panel(kind).await,
+                    None => None,
+                }
+            },
         );
         if let Some(result) = changes {
             self.state.changes = self.state.read_result("changes", result);
         }
-        if let Some(result) = context {
-            self.state.context_details = self.state.read_result("context", result);
-        }
-        if let Some(result) = captures {
-            self.state.memory_captures = self
-                .state
-                .read_result("captures", result)
-                .unwrap_or_default();
-        }
-        if let Some(result) = status {
-            self.state.memory_status = self.state.read_result("memory status", result);
-        }
-        if let Some(result) = extensions {
-            self.state.extensions = self.state.read_result("extensions", result);
-        }
-        if let Some(result) = notes {
-            if let Some(list) = self.state.read_result("notes", result) {
-                self.state.notes = list;
+        match panel {
+            Some(PanelData::Context(result)) => {
+                self.state.context_details = self.state.read_result("context", result);
             }
+            Some(PanelData::Memory(status, captures)) => {
+                self.state.memory_status = self.state.read_result("memory status", status);
+                if let Some(result) = captures {
+                    self.state.memory_captures = self
+                        .state
+                        .read_result("captures", result)
+                        .unwrap_or_default();
+                }
+            }
+            Some(PanelData::Notes(result)) => {
+                if let Some(list) = self.state.read_result("notes", result) {
+                    self.state.notes = list;
+                }
+            }
+            Some(PanelData::Extensions(result)) => {
+                self.state.extensions = self.state.read_result("extensions", result);
+            }
+            Some(PanelData::Local(result)) => {
+                self.state.local_files = self.state.read_result("local files", result);
+            }
+            None => {}
         }
-        if let Some(result) = files {
-            self.state.local_files = self.state.read_result("local files", result);
+        if reads.panel == Some(DrawerKind::Plan) {
             self.refresh_preview().await;
         }
     }
-}
 
-async fn when<T>(enabled: bool, read: impl std::future::Future<Output = T>) -> Option<T> {
-    if enabled {
-        Some(read.await)
-    } else {
-        None
+    async fn read_panel(&self, kind: DrawerKind) -> Option<PanelData> {
+        let (backend, folder) = (self.backend, self.state.folder.as_str());
+        let id = self.state.session_id().map(ToOwned::to_owned);
+        Some(match kind {
+            DrawerKind::Session => {
+                let id = id?;
+                PanelData::Context(
+                    backend
+                        .in_folder(folder, move |h, folder| h.chat_context_details(folder, id))
+                        .await,
+                )
+            }
+            DrawerKind::Memory => {
+                let captures = async {
+                    let query = MemoryCaptureQuery {
+                        session_id: Some(id?),
+                        bank: None,
+                        limit: CAPTURE_LIMIT,
+                    };
+                    Some(backend.call(move |h| h.memory_captures(query)).await)
+                };
+                let (status, captures) =
+                    tokio::join!(backend.call(|h| h.memory_status()), captures);
+                PanelData::Memory(status, captures)
+            }
+            DrawerKind::Notes => PanelData::Notes(
+                backend
+                    .in_folder(folder, |h, folder| h.notes_list(folder))
+                    .await,
+            ),
+            DrawerKind::Extensions => PanelData::Extensions(
+                backend
+                    .in_folder(folder, |h, folder| h.axo_extensions_get(Some(folder)))
+                    .await,
+            ),
+            DrawerKind::Changes | DrawerKind::Plan => {
+                let id = id?;
+                PanelData::Local(
+                    backend
+                        .in_folder(folder, move |h, folder| h.chat_local_files(folder, id))
+                        .await,
+                )
+            }
+            DrawerKind::Subagents | DrawerKind::Jobs | DrawerKind::Toolbox => return None,
+        })
     }
-}
 
-async fn for_session<'a, T: ?Sized, F: std::future::Future>(
-    enabled: bool,
-    id: Option<&'a T>,
-    read: impl FnOnce(&'a T) -> F,
-) -> Option<F::Output> {
-    if enabled {
-        Some(read(id?).await)
-    } else {
-        None
+    async fn read_changes(&self, chat: &axome_protocol::chat::ChatState) -> Result<ChatChanges> {
+        let (sid, groups) = (
+            chat.session_id.clone(),
+            build_turn_change_groups(&chat.entries),
+        );
+        self.backend
+            .in_folder(&self.state.folder, move |h, folder| {
+                h.chat_changes(folder, sid, groups)
+            })
+            .await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::Focus;
+    use axome_protocol::chat::{ChatEvent, ChatLive, ChatReview};
     use axome_protocol::memory::{MemoryCaptureTrigger, MemoryCapturedFact, MemoryFactOutcome};
+
+    fn live_reads(state: &mut AppState, live: &ChatLive) -> InspectorReads {
+        let changed = state.apply_chat_event(ChatEvent::Live {
+            live: Box::new(live.clone()),
+        });
+        if changed.review {
+            state.show_pending_plan();
+        }
+        InspectorReads::invalidated(changed, state.drawer.visible())
+    }
+
+    fn review(plan: bool) -> ChatReview {
+        ChatReview {
+            call_id: "call".into(),
+            mode: if plan { "plan:roadmap" } else { "review" }.into(),
+            result: serde_json::json!({ "file": "local://plan.md" }),
+            plan,
+        }
+    }
+
+    #[test]
+    fn live_updates_read_only_what_visible_consumers_need() {
+        let mut state = AppState::new(String::new());
+        state.install_chat(Box::new(crate::state::test_chat()));
+        state.drawer.open = false;
+        state.focus = Focus::Composer;
+        let mut live = state.chat.as_ref().unwrap().live.clone();
+
+        // Unrelated live updates read nothing, even with Changes visible.
+        live.running = !live.running;
+        assert_eq!(live_reads(&mut state, &live), InspectorReads::default());
+        state.drawer.open = true;
+        state.drawer.active = DrawerKind::Changes;
+        live.running = !live.running;
+        assert_eq!(live_reads(&mut state, &live), InspectorReads::default());
+        state.drawer.open = false;
+
+        // A plan arriving while typing with a file revision: one Plan entry read
+        // plus transcript changes, drawer shown without taking focus.
+        live.files_revision += 1;
+        live.reviews = vec![review(true)];
+        assert_eq!(
+            live_reads(&mut state, &live),
+            InspectorReads {
+                changes: true,
+                panel: Some(DrawerKind::Plan),
+            }
+        );
+        assert_eq!(state.drawer.visible(), Some(DrawerKind::Plan));
+        assert_eq!(state.focus, Focus::Composer);
+
+        // Plan and non-plan dismissals with an identical revision re-enter visible Plan only.
+        for plan in [true, false] {
+            live.reviews = vec![review(plan)];
+            live_reads(&mut state, &live);
+            live.reviews.clear();
+            assert_eq!(
+                live_reads(&mut state, &live),
+                InspectorReads::entry(DrawerKind::Plan)
+            );
+            live.reviews = vec![review(plan)];
+            live_reads(&mut state, &live);
+            state.drawer.open = false;
+            live.reviews.clear();
+            assert_eq!(live_reads(&mut state, &live), InspectorReads::default());
+            state.drawer.open = true;
+            state.drawer.active = DrawerKind::Plan;
+        }
+
+        // A revision refreshes only Changes/Plan panels, never unrelated ones.
+        state.drawer.active = DrawerKind::Memory;
+        live.files_revision += 1;
+        assert_eq!(
+            live_reads(&mut state, &live),
+            InspectorReads {
+                changes: true,
+                panel: None,
+            }
+        );
+    }
     #[test]
     fn foreign_capture_cannot_become_undo_target() {
         let mut state = AppState::new(String::new());

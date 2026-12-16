@@ -22,8 +22,10 @@ use ratatui::widgets::Clear;
 use ratatui::Frame;
 
 use crate::composer::fuzzy_score;
-use crate::settings_view::{render_settings_content, SettingsModal, STANDARD_ROLES};
-use crate::state::{thinking_label, tier_label, AppState};
+use crate::model_choices::{selectable_roles, RoleChoice};
+use crate::session_query::SessionQuery;
+use crate::settings_view::{render_settings_content, SettingsModal};
+use crate::state::{thinking_label, tier_label, AppState, DrawerKind};
 use crate::theme::{
     join_left_right, join_spans, pad_line, truncate_line, truncate_str, wrap_line, wrap_text,
     Palette, Surface,
@@ -31,12 +33,13 @@ use crate::theme::{
 use crate::tree::{render_bottom_tree_sheet, SessionTree, TreeFilter, TreeRow};
 
 /// Active modal overlay rendered as a full-width bottom-anchored sheet.
-#[derive(Debug, Clone)]
 pub enum Overlay {
     Tree {
         tree: SessionTree,
         filter: TreeFilter,
         query: String,
+        /// `tree` flattened for `filter`, `query` and the active branch; see [`Overlay::refresh_tree`].
+        rows: Vec<TreeRow>,
         selected: usize,
     },
     Settings(Box<SettingsModal>),
@@ -44,7 +47,8 @@ pub enum Overlay {
         query: String,
         selected: usize,
         all_projects: bool,
-        cross_project_sessions: Vec<(String, IndexedSession)>,
+        /// Saved projects with sessions, fetched on the first all-projects scope.
+        cross_project_sessions: Vec<ProjectSessions>,
     },
     Models {
         /// 0 = Roles, 1 = Models, 2 = Personas, 3 = Tiers
@@ -53,11 +57,7 @@ pub enum Overlay {
         selected: usize,
         effort_idx: usize,
     },
-    Providers {
-        selected: usize,
-        login: Option<Box<ActiveLogin>>,
-        key_prompt: Option<KeyPrompt>,
-    },
+    Providers(ProvidersSheet),
     Nix {
         selected: usize,
     },
@@ -78,7 +78,44 @@ pub enum Overlay {
     Help,
 }
 
-#[derive(Debug, Clone)]
+/// The Providers sheet: the highlighted row and the one flow it shows.
+#[derive(Default)]
+pub struct ProvidersSheet {
+    pub selected: usize,
+    pub mode: ProvidersMode,
+}
+
+#[derive(Default)]
+pub enum ProvidersMode {
+    #[default]
+    List,
+    Key(KeyPrompt),
+    Login(Box<ActiveLogin>),
+}
+
+impl ProvidersSheet {
+    /// Appends pasted text to the open key or login answer input.
+    pub fn paste(&mut self, text: &str) {
+        match &mut self.mode {
+            ProvidersMode::List => {}
+            ProvidersMode::Key(prompt) => prompt.input.push_str(text.trim()),
+            ProvidersMode::Login(login) => login.answer_input.push_str(text.trim()),
+        }
+    }
+
+    /// The open login still awaiting a terminal status: the only one polled.
+    pub fn pending_login(&mut self) -> Option<&mut ActiveLogin> {
+        match &mut self.mode {
+            ProvidersMode::Login(login)
+                if matches!(login.status, AxoLoginStatus::Pending { .. }) =>
+            {
+                Some(login)
+            }
+            _ => None,
+        }
+    }
+}
+
 pub struct ActiveLogin {
     /// The provider's display name.
     pub label: String,
@@ -88,7 +125,6 @@ pub struct ActiveLogin {
     pub option_idx: usize,
 }
 
-#[derive(Debug, Clone)]
 pub struct KeyPrompt {
     pub provider: String,
     /// The provider's display name.
@@ -182,15 +218,7 @@ pub enum PaletteAction {
     OpenNix,
     OpenWorktrees,
     ToggleDrawer,
-    OpenDrawerPlan,
-    OpenDrawerFiles,
-    OpenDrawerAgents,
-    OpenDrawerJobs,
-    OpenDrawerSession,
-    OpenDrawerToolbox,
-    OpenDrawerNotes,
-    OpenDrawerMemory,
-    OpenDrawerExtensions,
+    OpenDrawer(DrawerKind),
     JotNote,
     PasteImage,
     CycleFold,
@@ -301,55 +329,55 @@ pub const PALETTE_ENTRIES: &[(&str, &str, &str, PaletteAction)] = &[
         "Panel",
         "Inspector: Plan Review",
         "",
-        PaletteAction::OpenDrawerPlan,
+        PaletteAction::OpenDrawer(DrawerKind::Plan),
     ),
     (
         "Panel",
         "Inspector: Session Changes & Diffs",
         "",
-        PaletteAction::OpenDrawerFiles,
+        PaletteAction::OpenDrawer(DrawerKind::Changes),
     ),
     (
         "Panel",
         "Inspector: Subagents & Teams",
         "",
-        PaletteAction::OpenDrawerAgents,
+        PaletteAction::OpenDrawer(DrawerKind::Subagents),
     ),
     (
         "Panel",
         "Inspector: Background Jobs",
         "",
-        PaletteAction::OpenDrawerJobs,
+        PaletteAction::OpenDrawer(DrawerKind::Jobs),
     ),
     (
         "Panel",
         "Inspector: Session, Context & Usage",
         "",
-        PaletteAction::OpenDrawerSession,
+        PaletteAction::OpenDrawer(DrawerKind::Session),
     ),
     (
         "Panel",
         "Inspector: Toolbox (Tools/Skills/Modes)",
         "",
-        PaletteAction::OpenDrawerToolbox,
+        PaletteAction::OpenDrawer(DrawerKind::Toolbox),
     ),
     (
         "Panel",
         "Inspector: Notes (project notes & note://)",
         "",
-        PaletteAction::OpenDrawerNotes,
+        PaletteAction::OpenDrawer(DrawerKind::Notes),
     ),
     (
         "Panel",
         "Inspector: Long-Term Memory",
         "",
-        PaletteAction::OpenDrawerMemory,
+        PaletteAction::OpenDrawer(DrawerKind::Memory),
     ),
     (
         "Panel",
         "Inspector: Extensions",
         "Ctrl+E",
-        PaletteAction::OpenDrawerExtensions,
+        PaletteAction::OpenDrawer(DrawerKind::Extensions),
     ),
     // Project & Workspace
     ("Project", "Jot a Project Note", "", PaletteAction::JotNote),
@@ -416,48 +444,8 @@ pub const PALETTE_ENTRIES: &[(&str, &str, &str, PaletteAction)] = &[
     ("App", "Quit Axome CLI", "Ctrl+Q", PaletteAction::Quit),
 ];
 
-/// Resolves all configured + standard model roles for the current folder.
-pub fn resolve_model_roles(state: &AppState) -> Vec<(String, Option<String>, String)> {
-    let settings_roles = state.settings.as_ref().map(|s| &s.settings.axo.model_roles);
-    let catalog_roles = state
-        .catalog
-        .as_ref()
-        .map(|c| c.roles.as_slice())
-        .unwrap_or(&[]);
-
-    let mut out = Vec::new();
-    for (name, desc) in STANDARD_ROLES {
-        let model = settings_roles
-            .and_then(|m| m.get(*name).cloned())
-            .or_else(|| {
-                catalog_roles
-                    .iter()
-                    .find(|r| r.name == *name)
-                    .and_then(|r| r.model.clone())
-            });
-        out.push(((*name).to_owned(), model, (*desc).to_owned()));
-    }
-    if let Some(map) = settings_roles {
-        for (name, model) in map {
-            if !out.iter().any(|(n, _, _)| n == name) {
-                out.push((
-                    name.clone(),
-                    Some(model.clone()),
-                    "Custom model role".into(),
-                ));
-            }
-        }
-    }
-    for r in catalog_roles {
-        if !out.iter().any(|(n, _, _)| n == &r.name) {
-            out.push((r.name.clone(), r.model.clone(), "Configured role".into()));
-        }
-    }
-    out
-}
-
 pub(crate) enum ModelChoice<'a> {
-    Role(String, Option<String>, String),
+    Role(RoleChoice<'a>),
     Model(&'a ChatModel),
     Persona(Option<&'a str>, &'a str),
     Tier(ChatServiceTier, &'static str),
@@ -471,17 +459,21 @@ pub(crate) fn model_choices<'a>(
     match tab {
         0 => {
             let q = query.to_lowercase();
-            resolve_model_roles(state)
-                .into_iter()
-                .filter(|(name, model, desc)| {
+            selectable_roles(&state.effective_settings().axo, state.catalog.as_ref())
+                .filter(|role| {
                     q.is_empty()
                         || fuzzy_score(
-                            &format!("{name} {} {desc}", model.as_deref().unwrap_or("")),
+                            &format!(
+                                "{} {} {}",
+                                role.name,
+                                role.model.unwrap_or(""),
+                                role.description()
+                            ),
                             &q,
                         )
                         .is_some()
                 })
-                .map(|(name, model, desc)| ModelChoice::Role(name, model, desc))
+                .map(ModelChoice::Role)
                 .collect()
         }
         1 => {
@@ -565,249 +557,49 @@ pub fn visible_tree_rows(
     tree.flatten(&active_ids, active_leaf, filter, query)
 }
 
-/// Parsed session filter mirroring desktop Axome's `query.ts`.
-///
-/// Operators:
-/// - `is:pinned`, `is:archived`
-/// - `project:NAME` (substring of project basename or folder path)
-/// - `model:NAME` (substring/exact match against normalized model name)
-/// - `when:today|week|month` (local calendar boundaries: today, -6d, -29d)
-///
-/// Same-kind operators OR together; cross-kind filters AND together.
-/// Archived sessions stay hidden unless `is:archived` is explicitly present.
-/// Free text uses case-insensitive substring matching across title, last
-/// message, session ID, model, and folder.
-#[derive(Debug, Default)]
-pub struct SessionQuery {
-    statuses: Vec<SessionStatusFilter>,
-    projects: Vec<String>,
-    models: Vec<String>,
-    whens: Vec<SessionWhenFilter>,
-    texts: Vec<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SessionStatusFilter {
-    Pinned,
-    Archived,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SessionWhenFilter {
-    Today,
-    Week,
-    Month,
-}
-
-impl SessionQuery {
-    pub fn parse(raw: &str) -> Self {
-        let mut q = Self::default();
-        for tok in split_query_tokens(&raw.to_lowercase()) {
-            if let Some(v) = tok.strip_prefix("is:") {
-                match v {
-                    "pinned" => {
-                        q.statuses.push(SessionStatusFilter::Pinned);
-                        continue;
-                    }
-                    "archived" => {
-                        q.statuses.push(SessionStatusFilter::Archived);
-                        continue;
-                    }
-                    _ => {}
-                }
-            }
-            if let Some(v) = tok.strip_prefix("project:") {
-                if !v.is_empty() {
-                    q.projects.push(v.to_owned());
-                    continue;
-                }
-            }
-            if let Some(v) = tok.strip_prefix("model:") {
-                if !v.is_empty() {
-                    q.models.push(v.to_owned());
-                    continue;
-                }
-            }
-            if let Some(v) = tok.strip_prefix("when:") {
-                match v {
-                    "today" => {
-                        q.whens.push(SessionWhenFilter::Today);
-                        continue;
-                    }
-                    "week" => {
-                        q.whens.push(SessionWhenFilter::Week);
-                        continue;
-                    }
-                    "month" => {
-                        q.whens.push(SessionWhenFilter::Month);
-                        continue;
-                    }
-                    _ => {}
-                }
-            }
-            q.texts.push(tok);
-        }
-        q
-    }
-
-    pub fn matches(&self, folder: &str, session: &IndexedSession) -> bool {
-        self.matches_at(folder, session, chrono::Local::now())
-    }
-
-    fn matches_at(
-        &self,
-        folder: &str,
-        session: &IndexedSession,
-        now: chrono::DateTime<chrono::Local>,
-    ) -> bool {
-        let include_archived = self.statuses.contains(&SessionStatusFilter::Archived);
-        if session.archived && !include_archived {
-            return false;
-        }
-        if !self.statuses.is_empty()
-            && !self.statuses.iter().any(|st| match st {
-                SessionStatusFilter::Pinned => session.pinned,
-                SessionStatusFilter::Archived => session.archived,
-            })
+impl Overlay {
+    /// Re-flattens an open tree after the active branch or session changed.
+    /// The captured tree keeps its rows, so the selected index stays put.
+    pub fn refresh_tree(&mut self, state: &AppState) {
+        if let Overlay::Tree {
+            tree,
+            filter,
+            query,
+            rows,
+            selected,
+        } = self
         {
-            return false;
-        }
-        if !self.projects.is_empty()
-            && !self
-                .projects
-                .iter()
-                .any(|needle| matches_project(folder, needle))
-        {
-            return false;
-        }
-        if !self.models.is_empty() {
-            let Some(model) = session.model.as_deref() else {
-                return false;
-            };
-            let key = normalize_model_key(model);
-            if !self.models.iter().any(|needle| key.contains(needle)) {
-                return false;
-            }
-        }
-        if !self.whens.is_empty() {
-            let Some(updated_ms) = session
-                .updated_at
-                .as_deref()
-                .and_then(|iso| chrono::DateTime::parse_from_rfc3339(iso).ok())
-                .map(|dt| dt.timestamp_millis())
-            else {
-                return false;
-            };
-            let (start_today, start_week, start_month) = local_calendar_boundaries(now);
-            if !self.whens.iter().any(|when| match when {
-                SessionWhenFilter::Today => updated_ms >= start_today,
-                SessionWhenFilter::Week => updated_ms >= start_week,
-                SessionWhenFilter::Month => updated_ms >= start_month,
-            }) {
-                return false;
-            }
-        }
-        if self.texts.is_empty() {
-            return true;
-        }
-        let hay = format!(
-            "{}\n{}\n{}\n{}\n{}",
-            session.title.as_deref().unwrap_or(""),
-            session
-                .last_message
-                .as_ref()
-                .map(|m| m.text.as_str())
-                .unwrap_or(""),
-            session.session_id,
-            session.model.as_deref().unwrap_or(""),
-            folder
-        )
-        .to_lowercase();
-        self.texts.iter().all(|needle| hay.contains(needle))
-    }
-}
-
-fn split_query_tokens(raw: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut in_quotes = false;
-    for ch in raw.chars() {
-        match ch {
-            '"' => in_quotes = !in_quotes,
-            c if c.is_whitespace() && !in_quotes => {
-                if !cur.is_empty() {
-                    out.push(std::mem::take(&mut cur));
-                }
-            }
-            c => cur.push(c),
+            *rows = visible_tree_rows(tree, state, *filter, query);
+            *selected = (*selected).min(rows.len().saturating_sub(1));
         }
     }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
-    out
 }
 
-fn matches_project(folder: &str, needle: &str) -> bool {
-    let lower = folder.to_lowercase();
-    let trimmed = lower.trim_end_matches(['/', '\\']);
-    let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
-    base.contains(needle) || lower.contains(needle)
-}
+/// One saved project's indexed sessions in the all-projects scope; never empty.
+pub type ProjectSessions = (String, Vec<IndexedSession>);
 
-fn normalize_model_key(model: &str) -> String {
-    let short = model.rsplit('/').next().unwrap_or(model);
-    // Strip trailing `-YYYYMMDD` date suffix (mirrors desktop `modelName`).
-    let stripped = match short.rsplit_once('-') {
-        Some((head, tail)) if tail.len() == 8 && tail.bytes().all(|b| b.is_ascii_digit()) => head,
-        _ => short,
-    };
-    stripped
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect::<String>()
-        .to_lowercase()
-}
-
-fn local_calendar_boundaries(now: chrono::DateTime<chrono::Local>) -> (i64, i64, i64) {
-    use chrono::{Duration, TimeZone};
-    let today = now.date_naive();
-    let start_ms = |date: chrono::NaiveDate| {
-        let naive = date.and_hms_opt(0, 0, 0).expect("midnight");
-        now.timezone()
-            .from_local_datetime(&naive)
-            .earliest()
-            .map(|dt| dt.timestamp_millis())
-            .unwrap_or(0)
-    };
-    (
-        start_ms(today),
-        start_ms(today - Duration::days(6)),
-        start_ms(today - Duration::days(29)),
-    )
-}
-
-/// Filters sessions using desktop Axome's search DSL and substring matching.
+/// Filters sessions using desktop Axome's search DSL and substring matching,
+/// pinned first then newest (the picker's order, not the index's).
 pub fn filter_sessions<'a>(
     state: &'a AppState,
-    cross: Option<&'a [(String, IndexedSession)]>,
+    cross: Option<&'a [ProjectSessions]>,
     query: &str,
 ) -> Vec<(&'a str, &'a IndexedSession)> {
     let parsed = SessionQuery::parse(query);
-    let now = chrono::Local::now();
     let mut out: Vec<_> = match cross {
-        Some(rows) => rows
+        Some(groups) => groups
             .iter()
-            .map(|(folder, s)| (folder.as_str(), s))
+            .flat_map(|(folder, sessions)| sessions.iter().map(move |s| (folder.as_str(), s)))
+            .filter(|(folder, s)| parsed.matches(folder, s))
             .collect(),
         None => state
             .sessions
             .iter()
             .flat_map(|index| &index.sessions)
+            .filter(|s| parsed.matches(&state.folder, s))
             .map(|s| (state.folder.as_str(), s))
             .collect(),
     };
-    out.retain(|(folder, s)| parsed.matches_at(folder, s, now));
     out.sort_by(|a, b| {
         b.1.pinned
             .cmp(&a.1.pinned)
@@ -860,15 +652,15 @@ pub fn render_overlay_sheet(
     let (fw, bottom_row_exclusive) = sheet_frame(overlay, width, height);
 
     if let Overlay::Tree {
-        tree,
         filter,
         query,
+        rows,
         selected,
+        ..
     } = overlay
     {
-        let rows = visible_tree_rows(tree, state, *filter, query);
         return render_bottom_tree_sheet(
-            &rows,
+            rows,
             *selected,
             *filter,
             query,
@@ -903,7 +695,7 @@ const SHEET_CHROME_ROWS: usize = 4;
 /// The sheet's frame width and the row its bottom edge stops above. Models
 /// and Providers lay out against the real height; other sheets against at least 12 rows.
 fn sheet_frame(overlay: &Overlay, width: u16, height: u16) -> (usize, usize) {
-    let min_height = if matches!(overlay, Overlay::Models { .. } | Overlay::Providers { .. }) {
+    let min_height = if matches!(overlay, Overlay::Models { .. } | Overlay::Providers(_)) {
         0
     } else {
         12
@@ -1226,16 +1018,16 @@ fn render_overlay_content(
             let start = sel.saturating_sub(choice_rows.saturating_sub(1));
             for (i, choice) in choices.iter().enumerate().skip(start).take(choice_rows) {
                 let row: Line<'static> = match choice {
-                    ModelChoice::Role(name, model, desc) => {
-                        let pill = palette.role_badge(format!(" @{name:<8} "));
-                        let target = model
-                            .as_deref()
+                    ModelChoice::Role(role) => {
+                        let pill = palette.role_badge(format!(" @{:<8} ", role.name));
+                        let target = role
+                            .model
                             .map(|m| palette.accent_soft(m))
                             .unwrap_or_else(|| palette.muted("(inherits @default)"));
                         let mut spans = vec![pill, Span::raw("  ")];
                         spans.extend(pad_line(Line::from(target), 28).spans);
                         spans.push(Span::raw("  "));
-                        spans.push(palette.dim(desc.as_str()));
+                        spans.push(palette.dim(role.description()));
                         Line::from(spans)
                     }
                     ModelChoice::Model(model) => {
@@ -1298,167 +1090,8 @@ fn render_overlay_content(
             )
         }
 
-        Overlay::Providers {
-            selected,
-            login,
-            key_prompt,
-        } => {
-            if let Some(kp) = key_prompt {
-                out.push(Line::from(
-                    palette.accent(format!("Set API key for {}", kp.label)),
-                ));
-                let masked = "•".repeat(kp.input.chars().count());
-                out.push(Line::from(format!("Key: {masked}█")));
-                out.push(Line::default());
-                out.push(Line::from(palette.muted("Enter save key · Esc cancel")));
-                return ("Provider Key".into(), "Enter save · Esc cancel".into(), out);
-            }
-
-            if let Some(active) = login {
-                out.push(Line::from(
-                    palette.accent(format!("Logging in to {}", active.label)),
-                ));
-                out.push(Line::default());
-                match &active.status {
-                    AxoLoginStatus::Pending { view } => {
-                        if let Some(u) = view.url.as_ref() {
-                            out.push(Line::from(palette.accent_soft("Open in browser:")));
-                            for wrapped in wrap_text(&u.url, w) {
-                                out.push(Line::from(wrapped));
-                            }
-                            if let Some(inst) = u.instructions.as_deref() {
-                                out.extend(wrap_line(Line::from(palette.dim(inst)), w));
-                            }
-                        }
-                        if let Some(dc) = view.device_code.as_ref() {
-                            out.push(Line::from(vec![
-                                Span::raw("Device code: "),
-                                palette.warn(dc.user_code.as_str()),
-                                Span::raw(format!("  URL: {}", dc.verification_url)),
-                            ]));
-                        }
-                        if let Some(prog) = view.progress.as_deref() {
-                            out.push(Line::from(palette.dim(prog)));
-                        }
-                        if let Some(q) = view.question.as_ref() {
-                            out.push(Line::default());
-                            out.push(Line::from(palette.accent_soft(q.message.as_str())));
-                            match &q.kind {
-                                AxoLoginQuestionKind::Prompt { secret, .. } => {
-                                    let shown = if *secret {
-                                        "•".repeat(active.answer_input.chars().count())
-                                    } else {
-                                        active.answer_input.clone()
-                                    };
-                                    out.push(Line::from(format!("> {shown}█")));
-                                }
-                                AxoLoginQuestionKind::Select { options } => {
-                                    for (i, opt) in options.iter().enumerate() {
-                                        if i == active.option_idx {
-                                            out.push(
-                                                palette.selected_line(
-                                                    Line::from(opt.label.clone()),
-                                                    w,
-                                                ),
-                                            );
-                                        } else {
-                                            out.push(Line::from(format!("  {}", opt.label)));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    AxoLoginStatus::Done => {
-                        out.push(Line::from(
-                            palette.ok("Login succeeded! Press Esc to return."),
-                        ));
-                    }
-                    AxoLoginStatus::Failed { message } => {
-                        out.push(Line::from(palette.err(format!("Login failed: {message}"))));
-                    }
-                }
-                return (
-                    "Account Login".into(),
-                    "Enter submit · Esc cancel login".into(),
-                    out,
-                );
-            }
-
-            if let Some(payload) = state.providers.as_ref() {
-                let models_error = payload.models_file.error.as_deref();
-                let banner = |err: &str| {
-                    truncate_line(
-                        Line::from(palette.err(format!("models.jsonc error: {err}"))),
-                        w,
-                        Some("…"),
-                    )
-                };
-                // The rows never exceed `body_height`, so the selection is never
-                // clipped by the sheet.
-                match provider_window(
-                    &payload.providers,
-                    *selected,
-                    body_height,
-                    models_error.is_some(),
-                ) {
-                    Some(window) => {
-                        if let Some(err) = models_error.filter(|_| window.banner) {
-                            out.push(banner(err));
-                        }
-                        for i in window.rows {
-                            let p = &payload.providers[i];
-                            let row = provider_row(p, palette);
-                            if i == window.selected {
-                                out.push(palette.selected_line(row, w));
-                            } else {
-                                out.push(truncate_line(row, w, Some("…")));
-                            }
-                            let shown = i != window.selected || body_height > 1;
-                            if let Some(problem) = p.problem.as_ref().filter(|_| shown) {
-                                out.push(truncate_line(
-                                    Line::from(palette.err(format!("  {problem}"))),
-                                    w,
-                                    Some("…"),
-                                ));
-                            }
-                        }
-                    }
-                    None => out.extend(models_error.map(banner)),
-                }
-            } else {
-                out.push(Line::from(palette.dim("Loading providers…")));
-            }
-
-            // Usage takes only the lines the providers left: spacing, heading and
-            // at least one limit, or nothing.
-            let usage_lines = state.usage.iter().flat_map(|(prov, acct)| {
-                let plan = acct.plan.as_deref().unwrap_or("");
-                acct.limits.iter().map(move |lim| {
-                    let pct = lim
-                        .used
-                        .map(|u| format!("{:.0}%", (u * 100.0).clamp(0.0, 100.0)))
-                        .unwrap_or_else(|| "?".into());
-                    Line::from(format!("  {prov} {plan} · {}: {pct}", lim.label))
-                })
-            });
-            let remaining = body_height.saturating_sub(out.len());
-            if !state.usage.is_empty() && remaining >= 3 {
-                out.push(Line::default());
-                out.push(Line::from(palette.accent_soft("Subscription Usage")));
-                out.extend(usage_lines.take(remaining - 2));
-            }
-            // The sheet header already offers Esc.
-            let mut legend = state
-                .providers
-                .as_ref()
-                .and_then(|payload| {
-                    let i = provider_selection(&payload.providers, *selected)?;
-                    Some(provider_hints(&payload.providers[i]))
-                })
-                .unwrap_or_default();
-            legend.push("r refresh usage");
-            ("Providers & Accounts".into(), legend.join(" · "), out)
+        Overlay::Providers(sheet) => {
+            render_providers_content(sheet, state, palette, w, body_height)
         }
 
         Overlay::Nix { selected } => {
@@ -1557,7 +1190,7 @@ fn render_overlay_content(
                     _ => palette.chip(" Action  "),
                 };
                 let left = Line::from(vec![cat_pill, Span::raw("  "), palette.bright(*label)]);
-                let keys = if *action == PaletteAction::OpenDrawerExtensions
+                let keys = if *action == PaletteAction::OpenDrawer(DrawerKind::Extensions)
                     && state.focus == crate::state::Focus::Composer
                 {
                     ""
@@ -1650,6 +1283,173 @@ fn render_overlay_content(
             ("Keyboard & Mouse Controls".into(), "Esc close".into(), out)
         }
     }
+}
+
+/// The Providers sheet body: the key prompt, the login flow, or the list.
+fn render_providers_content(
+    sheet: &ProvidersSheet,
+    state: &AppState,
+    palette: &Palette,
+    w: usize,
+    body_height: usize,
+) -> (String, String, Vec<Line<'static>>) {
+    let mut out: Vec<Line<'static>> = Vec::new();
+    let selected = sheet.selected;
+    match &sheet.mode {
+        ProvidersMode::List => {}
+        ProvidersMode::Key(kp) => {
+            out.push(Line::from(
+                palette.accent(format!("Set API key for {}", kp.label)),
+            ));
+            let masked = "•".repeat(kp.input.chars().count());
+            out.push(Line::from(format!("Key: {masked}█")));
+            out.push(Line::default());
+            out.push(Line::from(palette.muted("Enter save key · Esc cancel")));
+            return ("Provider Key".into(), "Enter save · Esc cancel".into(), out);
+        }
+        ProvidersMode::Login(active) => {
+            out.push(Line::from(
+                palette.accent(format!("Logging in to {}", active.label)),
+            ));
+            out.push(Line::default());
+            match &active.status {
+                AxoLoginStatus::Pending { view } => {
+                    if let Some(u) = view.url.as_ref() {
+                        out.push(Line::from(palette.accent_soft("Open in browser:")));
+                        for wrapped in wrap_text(&u.url, w) {
+                            out.push(Line::from(wrapped));
+                        }
+                        if let Some(inst) = u.instructions.as_deref() {
+                            out.extend(wrap_line(Line::from(palette.dim(inst)), w));
+                        }
+                    }
+                    if let Some(dc) = view.device_code.as_ref() {
+                        out.push(Line::from(vec![
+                            Span::raw("Device code: "),
+                            palette.warn(dc.user_code.as_str()),
+                            Span::raw(format!("  URL: {}", dc.verification_url)),
+                        ]));
+                    }
+                    if let Some(prog) = view.progress.as_deref() {
+                        out.push(Line::from(palette.dim(prog)));
+                    }
+                    if let Some(q) = view.question.as_ref() {
+                        out.push(Line::default());
+                        out.push(Line::from(palette.accent_soft(q.message.as_str())));
+                        match &q.kind {
+                            AxoLoginQuestionKind::Prompt { secret, .. } => {
+                                let shown = if *secret {
+                                    "•".repeat(active.answer_input.chars().count())
+                                } else {
+                                    active.answer_input.clone()
+                                };
+                                out.push(Line::from(format!("> {shown}█")));
+                            }
+                            AxoLoginQuestionKind::Select { options } => {
+                                for (i, opt) in options.iter().enumerate() {
+                                    if i == active.option_idx {
+                                        out.push(
+                                            palette.selected_line(Line::from(opt.label.clone()), w),
+                                        );
+                                    } else {
+                                        out.push(Line::from(format!("  {}", opt.label)));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                AxoLoginStatus::Done => {
+                    out.push(Line::from(
+                        palette.ok("Login succeeded! Press Esc to return."),
+                    ));
+                }
+                AxoLoginStatus::Failed { message } => {
+                    out.push(Line::from(palette.err(format!("Login failed: {message}"))));
+                }
+            }
+            return (
+                "Account Login".into(),
+                "Enter submit · Esc cancel login".into(),
+                out,
+            );
+        }
+    }
+
+    if let Some(payload) = state.providers.as_ref() {
+        let models_error = payload.models_file.error.as_deref();
+        let banner = |err: &str| {
+            truncate_line(
+                Line::from(palette.err(format!("models.jsonc error: {err}"))),
+                w,
+                Some("…"),
+            )
+        };
+        // The rows never exceed `body_height`, so the selection is never
+        // clipped by the sheet.
+        match provider_window(
+            &payload.providers,
+            selected,
+            body_height,
+            models_error.is_some(),
+        ) {
+            Some(window) => {
+                if let Some(err) = models_error.filter(|_| window.banner) {
+                    out.push(banner(err));
+                }
+                for i in window.rows {
+                    let p = &payload.providers[i];
+                    let row = provider_row(p, palette);
+                    if i == window.selected {
+                        out.push(palette.selected_line(row, w));
+                    } else {
+                        out.push(truncate_line(row, w, Some("…")));
+                    }
+                    let shown = i != window.selected || body_height > 1;
+                    if let Some(problem) = p.problem.as_ref().filter(|_| shown) {
+                        out.push(truncate_line(
+                            Line::from(palette.err(format!("  {problem}"))),
+                            w,
+                            Some("…"),
+                        ));
+                    }
+                }
+            }
+            None => out.extend(models_error.map(banner)),
+        }
+    } else {
+        out.push(Line::from(palette.dim("Loading providers…")));
+    }
+
+    // Usage takes only the lines the providers left: spacing, heading and
+    // at least one limit, or nothing.
+    let usage_lines = state.usage.iter().flat_map(|(prov, acct)| {
+        let plan = acct.plan.as_deref().unwrap_or("");
+        acct.limits.iter().map(move |lim| {
+            let pct = lim
+                .used
+                .map(|u| format!("{:.0}%", (u * 100.0).clamp(0.0, 100.0)))
+                .unwrap_or_else(|| "?".into());
+            Line::from(format!("  {prov} {plan} · {}: {pct}", lim.label))
+        })
+    });
+    let remaining = body_height.saturating_sub(out.len());
+    if !state.usage.is_empty() && remaining >= 3 {
+        out.push(Line::default());
+        out.push(Line::from(palette.accent_soft("Subscription Usage")));
+        out.extend(usage_lines.take(remaining - 2));
+    }
+    // The sheet header already offers Esc.
+    let mut legend = state
+        .providers
+        .as_ref()
+        .and_then(|payload| {
+            let i = provider_selection(&payload.providers, selected)?;
+            Some(provider_hints(&payload.providers[i]))
+        })
+        .unwrap_or_default();
+    legend.push("r refresh usage");
+    ("Providers & Accounts".into(), legend.join(" · "), out)
 }
 
 pub fn filter_palette(
@@ -1828,11 +1628,19 @@ mod model_picker_tests {
         let far = usize::MAX;
         assert!(matches!(
             assert_highlighted(&state, 0, "", far, "@remote-role-13"),
-            ModelChoice::Role(name, None, _) if name == "remote-role-13"
+            ModelChoice::Role(RoleChoice {
+                name: "remote-role-13",
+                model: None,
+                ..
+            })
         ));
         assert!(matches!(
             assert_highlighted(&state, 0, "ZEPHYR", far, "@handoff"),
-            ModelChoice::Role(name, Some(target), _) if name == "handoff" && target == "test/zephyr"
+            ModelChoice::Role(RoleChoice {
+                name: "handoff",
+                model: Some("test/zephyr"),
+                ..
+            })
         ));
         assert!(matches!(
             assert_highlighted(&state, 1, "CACHE", far, "test/final"),
@@ -1853,11 +1661,19 @@ mod model_picker_tests {
         state.chat.as_mut().unwrap().toolbox.agents.clear();
         assert!(matches!(
             assert_highlighted(&state, 0, "", far, "@handoff"),
-            ModelChoice::Role(name, Some(target), _) if name == "handoff" && target == "test/zephyr"
+            ModelChoice::Role(RoleChoice {
+                name: "handoff",
+                model: Some("test/zephyr"),
+                ..
+            })
         ));
         assert!(matches!(
             assert_highlighted(&state, 0, "reason", 0, "@reason"),
-            ModelChoice::Role(name, None, _) if name == "reason"
+            ModelChoice::Role(RoleChoice {
+                name: "reason",
+                model: None,
+                ..
+            })
         ));
         assert!(matches!(
             assert_highlighted(&state, 1, "", far, "test/model-01"),
@@ -1981,11 +1797,10 @@ mod model_picker_tests {
             },
         );
 
-        let overlay = Overlay::Providers {
+        let overlay = Overlay::Providers(ProvidersSheet {
             selected: 8,
-            login: None,
-            key_prompt: None,
-        };
+            ..Default::default()
+        });
         let body = |height| -> Vec<String> {
             let frame = picker_frame(&state, &overlay, plain_caps(), height);
             frame[..frame.len() - 1]
@@ -2079,11 +1894,10 @@ mod model_picker_tests {
             },
         });
         // The selection predates a reload that shrank the list.
-        let overlay = Overlay::Providers {
+        let overlay = Overlay::Providers(ProvidersSheet {
             selected: 8,
-            login: None,
-            key_prompt: None,
-        };
+            ..Default::default()
+        });
         let palette = Palette {
             mode: ThemeMode::Terminal,
             caps: plain_caps(),
@@ -2169,81 +1983,102 @@ mod model_picker_tests {
             assert_eq!(provider_hints(&p), [hint]);
         }
     }
+}
+
+#[cfg(test)]
+mod tree_tests {
+    use super::*;
+    use crate::state::test_chat;
+    use crate::tree::jump_branch;
+    use axome_core::{TreeAssistantBlock, TreeJournal, TreeRecord, TreeRecordKind};
+    use axome_protocol::chat::{ChatEntry, ChatEntryBody};
+
+    fn record(id: &str, parent: Option<&str>, kind: TreeRecordKind) -> TreeRecord {
+        TreeRecord {
+            id: id.into(),
+            parent_id: parent.map(Into::into),
+            kind,
+        }
+    }
+
+    /// Only entry IDs matter to the flatten; bodies are irrelevant here.
+    fn state_on(ids: &[&str]) -> AppState {
+        let mut chat = test_chat();
+        chat.entries = ids
+            .iter()
+            .map(|id| ChatEntry {
+                id: (*id).into(),
+                timestamp: String::new(),
+                body: ChatEntryBody::User {
+                    parts: vec![],
+                    anchor: None,
+                    siblings: vec![],
+                    from: None,
+                    keywords: vec![],
+                },
+            })
+            .collect();
+        let mut state = AppState::new("/p".into());
+        state.chat = Some(chat);
+        state
+    }
 
     #[test]
-    fn session_search_uses_substring_matching_hides_archived_and_supports_desktop_operators() {
-        use axome_protocol::session::{LastMessage, MessageRole};
-        use chrono::{Duration, Local};
+    fn open_tree_refresh_keeps_selection_and_real_entry_ids() {
+        let user = |text: &str| TreeRecordKind::User { text: text.into() };
+        let tool = || TreeAssistantBlock::Tool {
+            name: "tool".into(),
+            arguments: serde_json::Value::Null,
+        };
+        let tree = SessionTree::from_journal(TreeJournal {
+            records: vec![
+                record("u", None, user("hi")),
+                record(
+                    "a",
+                    Some("u"),
+                    TreeRecordKind::Assistant {
+                        blocks: vec![tool(), tool(), TreeAssistantBlock::Text("ok".into())],
+                    },
+                ),
+                record("b", Some("a"), user("pick B")),
+                record("c", Some("a"), user("pick C")),
+            ],
+            labels: vec![],
+        })
+        .unwrap();
 
-        let now = Local::now();
-        let make = |id: &str,
-                    title: &str,
-                    last: &str,
-                    model: Option<&str>,
-                    archived: bool,
-                    pinned: bool,
-                    days_ago: i64| IndexedSession {
-            session_id: id.into(),
-            title: Some(title.into()),
-            icon: None,
-            last_message: Some(LastMessage {
-                role: MessageRole::User,
-                text: last.into(),
-            }),
-            message_count: Some(4),
-            updated_at: Some((now - Duration::days(days_ago)).to_rfc3339()),
-            model: model.map(Into::into),
-            archived,
-            pinned,
+        // Query hides the assistant's expanded tail; only the two branch tips remain.
+        let mut state = state_on(&["u", "a", "b"]);
+        let query = "pick".to_owned();
+        let rows = visible_tree_rows(&tree, &state, TreeFilter::All, &query);
+        let mut overlay = Overlay::Tree {
+            tree,
+            filter: TreeFilter::All,
+            query,
+            rows,
+            selected: 1,
         };
 
-        let s_exact = make(
-            "s-shake",
-            "Fix /shake command",
-            "tested elide mode",
-            Some("anthropic/claude-opus-4-20250514"),
-            false,
-            true,
-            0,
-        );
-        // Scattered letters s-h-a-k-e appear across text, but "shake" is NOT a substring.
-        let s_scattered = make(
-            "s-noise",
-            "Setup home audio",
-            "check keys everywhere",
-            Some("zebes/qwen4-35b"),
-            false,
-            false,
-            10,
-        );
-        let s_archived = make(
-            "s-arch",
-            "Old shake attempt",
-            "archived experiment",
-            Some("anthropic/claude-opus-4-20250514"),
-            true,
-            false,
-            2,
-        );
+        // Same-length replacement: navigation swapped the active tip b -> c.
+        state = state_on(&["u", "a", "c"]);
+        overlay.refresh_tree(&state);
+        let Overlay::Tree { rows, selected, .. } = &overlay else {
+            unreachable!()
+        };
+        assert_eq!(*selected, 1);
+        let ids: Vec<_> = rows.iter().map(|r| r.entry_id.as_str()).collect();
+        assert_eq!(ids, ["b", "c"]);
+        assert!(!rows[0].on_active_branch);
+        assert!(rows[1].is_active_leaf);
+        // Branch jumps and fork/navigate targets read the stored (painted) rows.
+        assert_eq!(rows[jump_branch(rows, 0, true)].entry_id, "c");
 
-        let q = SessionQuery::parse("shake");
-        assert!(q.matches_at("/repo/rust/Axome", &s_exact, now));
-        assert!(!q.matches_at("/repo/rust/Axome", &s_scattered, now));
-        // Archived stays hidden unless `is:archived` is explicit.
-        assert!(!q.matches_at("/repo/rust/Axome", &s_archived, now));
-
-        let q_arch = SessionQuery::parse("is:archived shake");
-        assert!(q_arch.matches_at("/repo/rust/Axome", &s_archived, now));
-        assert!(!q_arch.matches_at("/repo/rust/Axome", &s_exact, now));
-
-        let q_ops = SessionQuery::parse("model:claude-opus-4 project:axome when:today");
-        assert!(q_ops.matches_at("/repo/rust/Axome", &s_exact, now));
-        assert!(!q_ops.matches_at("/repo/rust/Axome", &s_scattered, now));
-        assert!(!q_ops.matches_at("/repo/other", &s_exact, now));
-
-        let q_month = SessionQuery::parse("when:month");
-        assert!(q_month.matches_at("/repo/rust/Axome", &s_scattered, now));
-        let q_week = SessionQuery::parse("when:week");
-        assert!(!q_week.matches_at("/repo/rust/Axome", &s_scattered, now));
+        // Without the query, expanded tool/text rows act on their real entry.
+        let Overlay::Tree { tree, .. } = &overlay else {
+            unreachable!()
+        };
+        let all = visible_tree_rows(tree, &state, TreeFilter::All, "");
+        assert_eq!(all.len(), 6);
+        assert!(all[1..4].iter().all(|r| r.entry_id == "a"));
     }
 }

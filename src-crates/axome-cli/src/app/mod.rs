@@ -6,16 +6,16 @@ mod drawer;
 mod input;
 mod inspector;
 mod overlays;
+mod prefs;
 mod preview;
 mod render;
 mod settings;
 mod shell;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::launch::LaunchOptions;
-use crate::markdown::MarkdownRenderer;
 use anyhow::{Context, Result};
 use axome_protocol::{
     axo::AxoLoginStatus,
@@ -29,15 +29,16 @@ use crate::composer::{scan_project_files, CompletionContext, Composer};
 use crate::images::{
     prepare_image_base64, prepare_image_file, ImageSource, ImageStore, PreparedImage,
 };
-use crate::overlays::{resolve_model_roles, Overlay};
-use crate::state::{AppState, DrawerKind};
+use crate::overlays::{ActiveLogin, Overlay};
+use crate::state::AppState;
 use crate::stipple::STIPPLE_FRAME_MS;
 use crate::terminal::FullscreenTerminal;
-use crate::theme::{load_cli_prefs, Palette};
+use crate::theme::Palette;
+use inspector::InspectorReads;
+use prefs::CliPrefs;
 
 pub struct InteractiveOptions {
     pub folder: String,
-    pub config_dir: Option<PathBuf>,
     pub initial_prompt: Option<String>,
     pub launch: LaunchOptions,
 }
@@ -58,13 +59,13 @@ impl FolderData {
     async fn load(backend: &Backend, folder: String) -> Self {
         let scan = folder.clone();
         let (catalog, settings, sessions, nix, git_brief, bank, notes, files) = tokio::join!(
-            backend.chat_models(folder.clone()),
-            backend.settings_get_effective(Some(folder.clone())),
-            backend.session_index_get(folder.clone()),
-            backend.nix_detect(folder.clone()),
-            backend.git_get_brief(folder.clone()),
-            backend.memory_folder(folder.clone()),
-            backend.notes_list(folder.clone()),
+            backend.in_folder(&folder, |h, folder| h.chat_models(folder)),
+            backend.in_folder(&folder, |h, folder| h.settings_get_effective(Some(folder))),
+            backend.in_folder(&folder, |h, folder| h.session_index_get(folder)),
+            backend.in_folder(&folder, |h, folder| h.nix_detect(folder)),
+            backend.in_folder(&folder, |h, folder| h.git_get_brief(folder)),
+            backend.in_folder(&folder, |h, folder| h.memory_folder(folder)),
+            backend.in_folder(&folder, |h, folder| h.notes_list(folder)),
             tokio::task::spawn_blocking(move || scan_project_files(Path::new(&scan), 4000)),
         );
         Self {
@@ -93,10 +94,8 @@ async fn open_or_create(
 
 struct App<'a> {
     backend: &'a Backend,
-    config_dir: Option<PathBuf>,
     term: FullscreenTerminal,
     palette: Palette,
-    rich: MarkdownRenderer,
     images: ImageStore,
     image_tx: tokio::sync::mpsc::UnboundedSender<(String, Option<PreparedImage>)>,
     image_rx: tokio::sync::mpsc::UnboundedReceiver<(String, Option<PreparedImage>)>,
@@ -119,12 +118,11 @@ struct App<'a> {
 
 pub async fn run_interactive(backend: &Backend, opts: InteractiveOptions) -> Result<()> {
     let term = FullscreenTerminal::enter()?;
-    let prefs = load_cli_prefs(opts.config_dir.as_deref());
+    let prefs = CliPrefs::load(backend.config_dir());
     let mut palette = Palette::with_mode(prefs.theme);
     if prefs.project_colors {
         palette.set_project(Some(&opts.folder));
     }
-    let rich = palette.markdown_renderer();
     let images = ImageStore::new(palette.caps.color_depth, prefs.show_images);
     let (image_tx, image_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut state = AppState::new(opts.folder);
@@ -133,10 +131,8 @@ pub async fn run_interactive(backend: &Backend, opts: InteractiveOptions) -> Res
     state.project_colors = prefs.project_colors;
     let mut app = App {
         backend,
-        config_dir: opts.config_dir,
         term,
         palette,
-        rich,
         images,
         image_tx,
         image_rx,
@@ -188,6 +184,7 @@ pub async fn run_interactive(backend: &Backend, opts: InteractiveOptions) -> Res
                         app.chat_sub = None;
                         app.child_sub = None;
                         app.state.close_chat();
+                        app.refresh_tree();
                         app.invalidate_completions();
                         app.state.set_toast(format!("Session closed: {message}"), true);
                     }
@@ -254,8 +251,8 @@ impl App<'_> {
         let folder = self.state.folder.clone();
         let (data, usage, status, ()) = tokio::join!(
             FolderData::load(backend, folder),
-            backend.axo_usage(),
-            backend.memory_status(),
+            backend.call(|h| h.axo_usage()),
+            backend.call(|h| h.memory_status()),
             self.touch_project(),
         );
         self.install_folder(data);
@@ -305,7 +302,6 @@ impl App<'_> {
                 .project_colors
                 .then_some(self.state.folder.as_str()),
         );
-        self.rich = self.palette.markdown_renderer();
         self.state.catalog = data.catalog;
         self.state.settings = data.settings;
         self.state.sessions = data.sessions;
@@ -320,9 +316,12 @@ impl App<'_> {
     }
 
     async fn touch_project(&mut self) {
-        let projects = match self.backend.project_touch(self.state.folder.clone()).await {
+        let touched = self
+            .backend
+            .in_folder(&self.state.folder, |h, folder| h.project_touch(folder));
+        let projects = match touched.await {
             Ok(projects) => projects,
-            Err(_) => match self.backend.projects_list().await {
+            Err(_) => match self.backend.call(|h| h.projects_list()).await {
                 Ok(projects) => projects,
                 Err(_) => return,
             },
@@ -371,7 +370,7 @@ impl App<'_> {
         self.attach_session(id.clone()).await?;
         self.state.git_brief = self
             .backend
-            .git_get_brief(self.state.folder.clone())
+            .in_folder(&self.state.folder, |h, folder| h.git_get_brief(folder))
             .await
             .ok();
         launch
@@ -406,62 +405,54 @@ impl App<'_> {
             self.invalidate_completions();
         }
         self.state.install_chat(snapshot);
+        self.refresh_tree();
         self.chat_sub = Some(sub);
-        self.show_pending_plan();
-        let visible = self.state.drawer.open.then_some(self.state.drawer.active);
-        self.refresh_reads(true, true, visible).await;
+        self.sync_title();
+        self.state.show_pending_plan();
+        self.read_inspector(InspectorReads::attach(self.state.drawer.visible()))
+            .await;
     }
 
     async fn reload_settings(&mut self) {
-        let folder = self.state.folder.clone();
-        self.state.settings = self
+        let folder = &self.state.folder;
+        let settings = self
             .backend
-            .settings_get_effective(Some(folder.clone()))
-            .await
-            .ok();
-        self.state.catalog = self.backend.chat_models(folder).await.ok();
-    }
-
-    fn show_pending_plan(&mut self) {
-        if self
-            .state
-            .review_draft
-            .as_ref()
-            .is_some_and(|draft| draft.is_plan)
-        {
-            self.state.drawer.open = true;
-            self.state.drawer.active = DrawerKind::Plan;
-            self.state.drawer.reset_selection();
-        }
+            .in_folder(folder, |h, folder| h.settings_get_effective(Some(folder)));
+        let catalog = self
+            .backend
+            .in_folder(folder, |h, folder| h.chat_models(folder));
+        self.state.settings = settings.await.ok();
+        self.state.catalog = catalog.await.ok();
     }
 
     async fn handle_chat_event(&mut self, ev: ChatEvent) {
-        let branch = matches!(ev, ChatEvent::Snapshot { .. });
-        let incoming = match &ev {
-            ChatEvent::Snapshot { state } => Some(&state.live),
-            ChatEvent::Live { live } => Some(live.as_ref()),
-            _ => None,
-        };
-        let mut files_changed = false;
-        let mut review_changed = false;
-        if let (Some(live), Some(chat)) = (incoming, &self.state.chat) {
-            files_changed = chat.live.files_revision != live.files_revision;
-            let old = chat.live.reviews.first();
-            let new = live.reviews.first();
-            review_changed = old.and_then(crate::state::review_target)
-                != new.and_then(crate::state::review_target);
+        let reshaped = matches!(ev, ChatEvent::Entry { .. } | ChatEvent::Snapshot { .. });
+        let changed = self.state.apply_chat_event(ev);
+        if reshaped {
+            self.refresh_tree();
         }
-        self.state.apply_chat_event(ev);
-        if review_changed {
-            self.show_pending_plan();
+        if changed.review {
+            self.state.show_pending_plan();
         }
-        if branch || files_changed {
-            self.refresh_reads(true, files_changed, None).await;
+        self.read_inspector(InspectorReads::invalidated(
+            changed,
+            self.state.drawer.visible(),
+        ))
+        .await;
+        if changed.title {
+            self.sync_title();
         }
-        if review_changed && !files_changed {
-            self.refresh_preview().await;
-        }
+    }
 
+    /// Re-flattens an open Session Tree against the current active branch.
+    fn refresh_tree(&mut self) {
+        if let Some(overlay) = self.overlay.as_mut() {
+            overlay.refresh_tree(&self.state);
+        }
+    }
+
+    /// Writes the session title to the terminal; untitled or closed sessions keep the last one.
+    pub(super) fn sync_title(&mut self) {
         if let Some(title) = self
             .state
             .chat
@@ -473,29 +464,35 @@ impl App<'_> {
     }
 
     async fn handle_host_notice(&mut self, notice: HostNotice) {
-        let folder = self.state.folder.clone();
+        let (backend, folder) = (self.backend, self.state.folder.as_str());
         match notice {
             HostNotice::ModelsChanged => {
-                self.state.catalog = self.backend.chat_models(folder).await.ok();
+                let catalog = backend.in_folder(folder, |h, folder| h.chat_models(folder));
+                self.state.catalog = catalog.await.ok();
             }
             HostNotice::UsageChanged => {
-                if let Ok(u) = self.backend.axo_usage().await {
+                if let Ok(u) = backend.call(|h| h.axo_usage()).await {
                     self.state.usage = u;
                 }
             }
             HostNotice::ExtensionsChanged => {
-                self.state.extensions = self.backend.axo_extensions_get(Some(folder)).await.ok();
+                let extensions =
+                    backend.in_folder(folder, |h, folder| h.axo_extensions_get(Some(folder)));
+                self.state.extensions = extensions.await.ok();
             }
             HostNotice::SessionsChanged => {
-                self.state.sessions = self.backend.session_index_get(folder).await.ok();
+                let sessions = backend.in_folder(folder, |h, folder| h.session_index_get(folder));
+                self.state.sessions = sessions.await.ok();
             }
             HostNotice::NotesChanged => {
-                if let Ok(notes) = self.backend.notes_list(folder).await {
+                let notes = backend.in_folder(folder, |h, folder| h.notes_list(folder));
+                if let Ok(notes) = notes.await {
                     self.state.notes = notes;
                 }
             }
             HostNotice::NixChanged => {
-                self.state.nix = self.backend.nix_detect(folder).await.ok();
+                let nix = backend.in_folder(folder, |h, folder| h.nix_detect(folder));
+                self.state.nix = nix.await.ok();
             }
             HostNotice::MemoryCaptureChanged(run) => self.state.update_capture(run),
             HostNotice::ExtensionStopped { id, problem } => {
@@ -526,22 +523,10 @@ impl App<'_> {
             dirty = true;
         }
 
-        let poll_id = match &self.overlay {
-            Some(Overlay::Providers {
-                login: Some(active),
-                ..
-            }) if matches!(active.status, AxoLoginStatus::Pending { .. }) => {
-                Some(active.login_id.clone())
-            }
-            _ => None,
-        };
-        if let Some(login_id) = poll_id {
-            if let Ok(status) = self.backend.axo_login_status(login_id).await {
-                if let Some(Overlay::Providers {
-                    login: Some(active),
-                    ..
-                }) = self.overlay.as_mut()
-                {
+        if let Some(login_id) = self.pending_login().map(|login| login.login_id.clone()) {
+            let status = self.backend.call(move |h| h.axo_login_status(login_id));
+            if let Ok(status) = status.await {
+                if let Some(active) = self.pending_login() {
                     let done = matches!(status, AxoLoginStatus::Done);
                     active.status = status;
                     dirty = true;
@@ -552,6 +537,14 @@ impl App<'_> {
             }
         }
         dirty
+    }
+
+    /// The Providers login the tick polls, if one is still pending.
+    fn pending_login(&mut self) -> Option<&mut ActiveLogin> {
+        match self.overlay.as_mut()? {
+            Overlay::Providers(sheet) => sheet.pending_login(),
+            _ => None,
+        }
     }
 
     async fn maybe_refresh_predict(&mut self) {
@@ -569,11 +562,13 @@ impl App<'_> {
             return;
         }
         if let Some(sid) = self.state.session_id().map(ToOwned::to_owned) {
-            if let Ok(mut matches) = self
+            let texts = vec![text.clone()];
+            let matches = self
                 .backend
-                .chat_keyword_matches(self.state.folder.clone(), sid, vec![text.clone()])
-                .await
-            {
+                .in_folder(&self.state.folder, move |h, folder| {
+                    h.chat_keyword_matches(folder, sid, texts)
+                });
+            if let Ok(mut matches) = matches.await {
                 self.composer.keywords = matches.pop().unwrap_or_default();
             }
         }
@@ -581,7 +576,10 @@ impl App<'_> {
             self.composer.ghost = None;
             return;
         }
-        if let Ok(Some(sug)) = self.backend.predict_complete(text, String::new()).await {
+        let suggestion = self
+            .backend
+            .call(move |h| h.predict_complete(text, String::new()));
+        if let Ok(Some(sug)) = suggestion.await {
             self.composer.ghost = Some(sug.text);
         } else {
             self.composer.ghost = None;
@@ -603,7 +601,7 @@ impl App<'_> {
                                 .await
                                 .ok()
                                 .flatten();
-                        let _ = tx.send((key, prepared));
+                        let _ = tx.send((key.into_owned(), prepared));
                     });
                 }
                 ImageSource::LocalPath { key, path } => {
@@ -624,19 +622,21 @@ impl App<'_> {
                     let backend = self.backend.clone();
                     let folder = self.state.folder.clone();
                     tokio::spawn(async move {
-                        let prepared =
-                            match backend.chat_resolve_link(folder, session_id, url).await {
-                                Ok(axome_protocol::chat::ChatLinkTarget::File {
-                                    path,
-                                    is_dir: false,
-                                }) => tokio::task::spawn_blocking(move || {
-                                    prepare_image_file(Path::new(&path))
-                                })
-                                .await
-                                .ok()
-                                .flatten(),
-                                _ => None,
-                            };
+                        let target = backend.in_folder(&folder, move |h, folder| {
+                            h.chat_resolve_link(folder, session_id, url)
+                        });
+                        let prepared = match target.await {
+                            Ok(axome_protocol::chat::ChatLinkTarget::File {
+                                path,
+                                is_dir: false,
+                            }) => tokio::task::spawn_blocking(move || {
+                                prepare_image_file(Path::new(&path))
+                            })
+                            .await
+                            .ok()
+                            .flatten(),
+                            _ => None,
+                        };
                         let _ = tx.send((key, prepared));
                     });
                 }
@@ -651,7 +651,6 @@ impl App<'_> {
             .as_ref()
             .map(|c| c.commands.as_slice())
             .unwrap_or_default();
-        let roles = resolve_model_roles(&self.state);
         let sessions = self
             .state
             .sessions
@@ -667,7 +666,7 @@ impl App<'_> {
         let ctx = CompletionContext {
             commands,
             catalog: self.state.catalog.as_ref(),
-            roles: &roles,
+            settings: &self.state.effective_settings().axo,
             toolbox,
             sessions,
             notes: &self.state.notes,

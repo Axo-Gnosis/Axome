@@ -47,14 +47,20 @@ fn compose_prompt(arg_prompt: Option<String>, stdin_text: String) -> Result<Stri
 
 pub async fn run_print(backend: &Backend, opts: PrintOptions) -> Result<()> {
     let index = if opts.launch.continue_latest && opts.launch.resume.is_none() {
-        Some(backend.session_index_get(opts.folder.clone()).await?)
+        Some(
+            backend
+                .in_folder(&opts.folder, |h, folder| h.session_index_get(folder))
+                .await?,
+        )
     } else {
         None
     };
     let session_id = match opts.launch.target(index.as_ref()) {
         Some(id) => id,
         None => {
-            let catalog = backend.chat_models(opts.folder.clone()).await?;
+            let catalog = backend
+                .in_folder(&opts.folder, |h, folder| h.chat_models(folder))
+                .await?;
             opts.launch.create(backend, &opts.folder, &catalog).await?
         }
     };

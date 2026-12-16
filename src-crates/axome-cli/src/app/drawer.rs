@@ -8,7 +8,7 @@ use axome_protocol::{
 use crossterm::event::{KeyCode, KeyEvent};
 
 use crate::panels::snapshot_diff;
-use crate::state::{change_display_path, AppState, DrawerKind, DrawerTarget, Focus};
+use crate::state::{change_display_path, AppState, DrawerKind, DrawerTarget, Focus, JobWatch};
 
 use super::App;
 
@@ -88,7 +88,9 @@ impl App<'_> {
                 if let Some(sid) = self.state.session_id().map(ToOwned::to_owned) {
                     let _ = self
                         .backend
-                        .chat_regenerate_title(self.state.folder.clone(), sid)
+                        .in_folder(&self.state.folder, move |h, folder| {
+                            h.chat_regenerate_title(folder, sid)
+                        })
                         .await;
                     self.state.set_toast("Regenerating title…", false);
                 }
@@ -107,7 +109,9 @@ impl App<'_> {
                 if let Some(sid) = self.state.session_id().map(ToOwned::to_owned) {
                     let _ = self
                         .backend
-                        .chat_resume_wakes(self.state.folder.clone(), sid)
+                        .in_folder(&self.state.folder, move |h, folder| {
+                            h.chat_resume_wakes(folder, sid)
+                        })
                         .await;
                 }
             }
@@ -138,12 +142,16 @@ impl App<'_> {
                         .unwrap_or(true);
                     match self
                         .backend
-                        .notes_archive(self.state.folder.clone(), id, archived)
+                        .in_folder(&self.state.folder, move |h, folder| {
+                            h.notes_archive(folder, id, archived)
+                        })
                         .await
                     {
                         Ok(_) => {
-                            if let Ok(notes) =
-                                self.backend.notes_list(self.state.folder.clone()).await
+                            if let Ok(notes) = self
+                                .backend
+                                .in_folder(&self.state.folder, |h, folder| h.notes_list(folder))
+                                .await
                             {
                                 self.state.notes = notes;
                             }
@@ -167,12 +175,16 @@ impl App<'_> {
                 if let Some(DrawerTarget::Note(id)) = self.state.drawer.selected().cloned() {
                     match self
                         .backend
-                        .notes_delete(self.state.folder.clone(), id)
+                        .in_folder(&self.state.folder, move |h, folder| {
+                            h.notes_delete(folder, id)
+                        })
                         .await
                     {
                         Ok(_) => {
-                            if let Ok(notes) =
-                                self.backend.notes_list(self.state.folder.clone()).await
+                            if let Ok(notes) = self
+                                .backend
+                                .in_folder(&self.state.folder, |h, folder| h.notes_list(folder))
+                                .await
                             {
                                 self.state.notes = notes;
                             }
@@ -211,7 +223,6 @@ impl App<'_> {
                     .await
                 {
                     Ok((snapshot, sub)) => {
-                        self.state.drawer.inspected_child_id = Some(snapshot.session_id.clone());
                         self.state.drawer.inspected_child_state = Some(*snapshot);
                         self.state.drawer.child_scroll = 0;
                         self.child_sub = Some(sub);
@@ -231,17 +242,19 @@ impl App<'_> {
                 };
                 match self
                     .backend
-                    .chat_watch_job(
-                        self.state.folder.clone(),
-                        sid.to_owned(),
-                        sub.attach_id.clone(),
-                        Some(jid.to_owned()),
-                    )
+                    .in_folder(&self.state.folder, {
+                        let (sid, attach_id, jid) =
+                            (sid.to_owned(), sub.attach_id.clone(), jid.to_owned());
+                        move |h, folder| h.chat_watch_job(folder, sid, attach_id, Some(jid))
+                    })
                     .await
                 {
                     Ok(out) => {
-                        self.state.drawer.active_job_id = Some(jid.to_owned());
-                        self.state.drawer.active_job_output = out;
+                        let mut watch = JobWatch::new(jid.to_owned());
+                        if let Some(out) = out {
+                            watch.merge(true, out);
+                        }
+                        self.state.drawer.job_watch = Some(watch);
                     }
                     Err(err) => self
                         .state
@@ -250,8 +263,7 @@ impl App<'_> {
             }
             DrawerKind::Notes => {
                 if let Some(DrawerTarget::Note(id)) = self.state.drawer.selected().cloned() {
-                    let wrap = self.composer_wrap_width();
-                    self.composer.insert_note_ref(&id, wrap);
+                    self.composer.insert_note_ref(&id);
                     self.state.focus = Focus::Composer;
                     self.state
                         .set_toast(format!("Added note://{id} to prompt."), false);
@@ -284,11 +296,10 @@ impl App<'_> {
         }
         match self
             .backend
-            .chat_change_diff(
-                self.state.folder.clone(),
-                file.before.clone(),
-                file.after.clone(),
-            )
+            .in_folder(&self.state.folder, {
+                let (before, after) = (file.before.clone(), file.after.clone());
+                move |h, folder| h.chat_change_diff(folder, before, after)
+            })
             .await
         {
             Ok(diff) => {
@@ -346,7 +357,10 @@ impl App<'_> {
                 if let (Some(jid), Some(sid)) = (self.selected_job_id(), self.state.session_id()) {
                     let _ = self
                         .backend
-                        .chat_kill_job(self.state.folder.clone(), sid.to_owned(), jid.to_owned())
+                        .in_folder(&self.state.folder, {
+                            let (sid, jid) = (sid.to_owned(), jid.to_owned());
+                            move |h, folder| h.chat_kill_job(folder, sid, jid)
+                        })
                         .await;
                 }
             }
@@ -354,7 +368,10 @@ impl App<'_> {
                 if let Some(cid) = self.selected_child_id() {
                     let _ = self
                         .backend
-                        .chat_abort(self.state.folder.clone(), cid.to_owned())
+                        .in_folder(&self.state.folder, {
+                            let cid = cid.to_owned();
+                            move |h, folder| h.chat_abort(folder, cid)
+                        })
                         .await;
                 }
             }
@@ -368,7 +385,9 @@ impl App<'_> {
         };
         if let Err(err) = self
             .backend
-            .chat_resume(self.state.folder.clone(), cid)
+            .in_folder(&self.state.folder, move |h, folder| {
+                h.chat_resume(folder, cid)
+            })
             .await
         {
             self.state
@@ -390,7 +409,9 @@ impl App<'_> {
         if let Some(cid) = call_id {
             let _ = self
                 .backend
-                .chat_background(self.state.folder.clone(), sid, cid)
+                .in_folder(&self.state.folder, move |h, folder| {
+                    h.chat_background(folder, sid, cid)
+                })
                 .await;
         }
     }
@@ -414,13 +435,14 @@ impl App<'_> {
         if !items.iter().any(|ext| ext.id == *id) {
             return;
         }
+        let (ext_id, scope) = (id.clone(), folder.clone());
         let res = if reload {
             self.backend
-                .axo_extension_reload(id.clone(), folder.clone())
+                .call(move |h| h.axo_extension_reload(ext_id, scope))
                 .await
         } else {
             self.backend
-                .axo_extension_retry(id.clone(), folder.clone())
+                .call(move |h| h.axo_extension_retry(ext_id, scope))
                 .await
         };
         match res {

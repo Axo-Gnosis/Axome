@@ -60,8 +60,11 @@ impl LaunchOptions {
         let (model, thinking, tier) = self.creation_settings(catalog).ok_or_else(|| {
             anyhow!("no configured models available; run `axome-cli` and open Providers (Ctrl+L) to configure credentials")
         })?;
+        let model = model.to_owned();
         backend
-            .chat_create(folder.to_owned(), model.to_owned(), thinking, tier)
+            .in_folder(folder, move |h, folder| {
+                h.chat_create(folder, model, thinking, tier)
+            })
             .await
     }
 
@@ -92,18 +95,17 @@ impl LaunchOptions {
     ) -> Result<()> {
         if let Some(persona) = &self.persona {
             let agent = (!persona.eq_ignore_ascii_case("default")).then(|| persona.clone());
+            let id = id.to_owned();
             backend
-                .chat_set_agent(folder.to_owned(), id.to_owned(), agent)
+                .in_folder(folder, move |h, folder| h.chat_set_agent(folder, id, agent))
                 .await?;
         }
         for (command, key, value) in self.override_commands(apply_overrides) {
+            let (id, args) = (id.to_owned(), serde_json::json!({ (key): value }));
             backend
-                .chat_run_command(
-                    folder.to_owned(),
-                    id.to_owned(),
-                    command.into(),
-                    serde_json::json!({ (key): value }),
-                )
+                .in_folder(folder, move |h, folder| {
+                    h.chat_run_command(folder, id, command.into(), args)
+                })
                 .await?;
         }
         match (&self.mode, prompt) {
@@ -112,18 +114,19 @@ impl LaunchOptions {
                     .map(|text| ChatPart::Text { text })
                     .into_iter()
                     .collect();
+                let (id, mode) = (id.to_owned(), mode.clone());
                 backend
-                    .chat_set_mode(folder.to_owned(), id.to_owned(), Some(mode.clone()), parts)
+                    .in_folder(folder, move |h, folder| {
+                        h.chat_set_mode(folder, id, Some(mode), parts)
+                    })
                     .await
             }
             (None, Some(text)) => {
+                let (id, request_id) = (id.to_owned(), uuid::Uuid::new_v4().to_string());
                 backend
-                    .chat_prompt(
-                        folder.to_owned(),
-                        id.to_owned(),
-                        uuid::Uuid::new_v4().to_string(),
-                        vec![ChatPart::Text { text }],
-                    )
+                    .in_folder(folder, move |h, folder| {
+                        h.chat_prompt(folder, id, request_id, vec![ChatPart::Text { text }])
+                    })
                     .await
             }
             (None, None) => Ok(()),
@@ -177,7 +180,7 @@ mod tests {
         let rows = crate::overlays::filter_sessions(&state, None, "");
         assert_eq!(rows[0].1.session_id, "older-pinned");
         assert_eq!(rows.len(), 2);
-        let cross = [("other".into(), indexed("hidden", true, true))];
+        let cross = [("other".into(), vec![indexed("hidden", true, true)])];
         let rows = crate::overlays::filter_sessions(&state, Some(&cross), "is:archived is:pinned");
         assert_eq!(
             (rows[0].0, rows[0].1.session_id.as_str()),

@@ -25,7 +25,7 @@ use crate::theme::{
     join_spans, pad_line, scrollbar_thumb, truncate_line, truncate_str, wrap_line, wrap_text,
     Palette, Surface,
 };
-use crate::transcript::{first_line_preview, format_tokens, render_markdown_indented};
+use crate::transcript::{first_line_preview, format_tokens};
 
 pub struct DrawerLayout {
     pub rows: Vec<Line<'static>>,
@@ -355,7 +355,7 @@ fn render_plan_preview(
     out: &mut Vec<Line<'static>>,
 ) {
     if let Some(text) = target.and_then(|target| state.plan_preview_text(target)) {
-        render_markdown_indented(text, rich, w as u16, 0, out);
+        rich.append(text, w, 0, out);
     } else {
         out.push(Line::from(palette.dim("Plan draft unavailable.")));
     }
@@ -559,7 +559,7 @@ fn render_subagents_tab(
                     for b in blocks {
                         if let axome_protocol::chat::ChatBlock::Text { text } = b {
                             if !text.trim().is_empty() {
-                                render_markdown_indented(text.trim(), rich, w as u16, 0, out);
+                                rich.append(text.trim(), w, 0, out);
                             }
                         }
                     }
@@ -653,7 +653,12 @@ fn render_jobs_tab(state: &AppState, palette: &Palette, w: usize, body: &mut Dra
     body.push(Line::default());
     body.push(palette.muted("Enter stream output · x kill · b background bash · w resume wakes"));
 
-    if let Some(output) = state.drawer.active_job_output.as_ref() {
+    if let Some(output) = state
+        .drawer
+        .job_watch
+        .as_ref()
+        .and_then(|watch| watch.output.as_ref())
+    {
         let out = &mut body.lines;
         out.push(palette.divider(w));
         if output.truncated {
