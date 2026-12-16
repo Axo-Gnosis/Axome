@@ -127,7 +127,7 @@
     description="Uses the @memory role. Unset, it follows @default and spends that model's tokens."
     as="div"
   >
-    <Button variant="text" size="sm" onclick={() => setSettingsPage('models')}>Models</Button>
+    <Button variant="text" size="sm" onclick={() => setSettingsPage('roles')}>Roles</Button>
   </SettingRow>
 </SettingsSection>
 
@@ -184,7 +184,7 @@
                 <Button variant="ghost" size="sm" onclick={() => reviewCapture(run)}>Review</Button>
               {/if}
               {#if run.error && run.noModel}
-                <Button size="sm" onclick={() => setSettingsPage('models')}>Open Models</Button>
+                <Button size="sm" onclick={() => setSettingsPage('roles')}>Open Roles</Button>
               {/if}
             {/if}
           </div>

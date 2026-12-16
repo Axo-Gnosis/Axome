@@ -11,14 +11,14 @@ use axome_protocol::{
         AxoCacheTtl, AxoCacheWarming, AxoQueueMode, AxoSettings, AxoSubagentTier,
         AxoTierOnModelChange,
     },
-    chat::{ChatModel, ChatThinking},
+    chat::ChatModel,
     settings::{MemorySettings, PredictSettings},
 };
 use ratatui::text::{Line, Span};
 use serde_json::{json, Value};
 
 use crate::model_choices::{editor_roles, RoleKind};
-use crate::state::{thinking_label, AppState};
+use crate::state::AppState;
 use crate::theme::{join_spans, pad_line, truncate_line, Palette, Surface, ThemeMode};
 
 pub const SETTINGS_TABS: &[&str] = &[
@@ -175,21 +175,11 @@ pub fn rows_for_tab(state: &AppState, tab: usize, theme: ThemeMode) -> Vec<Setti
             let mut rows = vec![
                 SettingRow {
                     label: "Default model".into(),
-                    value: axo
-                        .default_model
-                        .clone()
-                        .unwrap_or_else(|| "(follow @default / last picked)".into()),
+                    value: axo.default_model.clone().unwrap_or_else(|| {
+                        "(not set: first model picked becomes the default)".into()
+                    }),
                     description: "provider/id[:effort][:tier]".into(),
                     action: SettingAction::Edit(SettingsEditTarget::DefaultModel),
-                },
-                SettingRow {
-                    label: "Default reasoning effort".into(),
-                    value: thinking_label(axo.default_thinking_level).into(),
-                    description: "Fallback when selector omits :effort".into(),
-                    action: SettingAction::Axo(
-                        |a| json!({ "defaultThinkingLevel": next_thinking(a.default_thinking_level) }),
-                        "Updated default thinking",
-                    ),
                 },
                 SettingRow {
                     label: "Tier after switching model".into(),
@@ -229,13 +219,17 @@ pub fn rows_for_tab(state: &AppState, tab: usize, theme: ThemeMode) -> Vec<Setti
                 },
             ];
 
+            // `@default` is the Default model row above.
             for role in editor_roles(axo) {
                 rows.push(SettingRow {
                     label: format!("@{}", role.name),
-                    value: role.model.unwrap_or("(inherits @default)").to_owned(),
+                    value: role
+                        .model
+                        .unwrap_or_else(|| role.missing_target())
+                        .to_owned(),
                     description: match role.kind {
-                        RoleKind::Standard(desc) => desc,
-                        _ => "Custom role (d to clear)",
+                        RoleKind::Custom => "Custom role (d to clear)",
+                        _ => role.description(),
                     }
                     .into(),
                     action: SettingAction::Edit(SettingsEditTarget::ModelRole(
@@ -639,18 +633,6 @@ pub fn render_settings_content(
         "Enter toggle/edit · Tab/←→ section · Esc close"
     };
     ("Settings".into(), hint.into(), out)
-}
-
-fn next_thinking(cur: ChatThinking) -> ChatThinking {
-    match cur {
-        ChatThinking::Off => ChatThinking::Minimal,
-        ChatThinking::Minimal => ChatThinking::Low,
-        ChatThinking::Low => ChatThinking::Medium,
-        ChatThinking::Medium => ChatThinking::High,
-        ChatThinking::High => ChatThinking::Xhigh,
-        ChatThinking::Xhigh => ChatThinking::Max,
-        ChatThinking::Max => ChatThinking::Off,
-    }
 }
 
 fn yes_no(v: bool) -> &'static str {

@@ -137,7 +137,10 @@ impl LaunchOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axome_protocol::{chat::ChatModel, session::IndexedSession};
+    use axome_protocol::{
+        chat::{ChatModel, ChatModelRole},
+        session::IndexedSession,
+    };
 
     fn indexed(id: &str, archived: bool, pinned: bool) -> IndexedSession {
         IndexedSession {
@@ -206,7 +209,10 @@ mod tests {
                 context_window: 8192,
                 images: false,
             }],
-            roles: vec![],
+            roles: vec![ChatModelRole {
+                name: "default".into(),
+                model: Some("provider/default".into()),
+            }],
             default_model: Some("provider/default".into()),
             default_thinking: ChatThinking::Low,
             default_service_tier: ChatServiceTier::Flex,

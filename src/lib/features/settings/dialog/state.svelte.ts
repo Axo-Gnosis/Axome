@@ -6,6 +6,8 @@ import { hostRoot } from '$lib/utils/paths'
 let settingsOpen = $state(false)
 let settingsPage = $state('appearance')
 let openingFolder = $state<string | null>(null)
+// Bumped by every explicit opening, so the dialog reloads settings even for the same host.
+let openRevision = $state(0)
 
 export type ExtensionSettingsTarget = {
   hostFolder: string | null
@@ -18,9 +20,28 @@ export type ExtensionDetailTarget = {
   project: boolean
 }
 
+export type ProviderDetailTarget = {
+  id: string
+  label: string
+  initialQuery?: string
+}
+
 let extensionContext = $state.raw<{ host: string | null; projectFolder: string | null } | null>(null)
 let extensionDetail = $state.raw<ExtensionDetailTarget | null>(null)
+let providerDetail = $state.raw<ProviderDetailTarget | null>(null)
 let scrollToProject = $state(false)
+
+export function getProviderDetail(): ProviderDetailTarget | null {
+  return providerDetail
+}
+
+export function setProviderDetail(detail: ProviderDetailTarget | null): void {
+  providerDetail = detail
+}
+
+export function closeProviderDetail(): void {
+  providerDetail = null
+}
 
 export function getExtensionDetail(): ExtensionDetailTarget | null {
   return extensionDetail
@@ -59,16 +80,35 @@ export function openExtensionSettings(target: ExtensionSettingsTarget, folderPat
   const currentFolder = getExtensionContextFolder()
   const projectFolder =
     target.projectFolder ?? (currentFolder && hostRoot(currentFolder) === host ? currentFolder : null)
+  setSettingsPage('extensions')
   extensionContext = { host, projectFolder }
   extensionDetail = target.id !== null ? { id: target.id, project: target.projectFolder !== null } : null
   scrollToProject = target.id === null && target.projectFolder !== null
-  settingsPage = 'extensions'
 }
 
-/** Opens the settings dialog on `page`. */
+/** Opens the settings dialog on `page`; an open dialog only switches page and keeps its host. */
 export function openSettingsPage(page: string, folderPath: string | null): void {
   setSettingsPage(page)
   openSettings(folderPath)
+}
+
+/**
+ * Opens `page` for `folderPath`'s host, even over a dialog already open elsewhere: any open
+ * detail, its search and the extension host override go, and settings reload for that host.
+ */
+export function openSettingsPageFor(page: string, folderPath: string | null): void {
+  extensionContext = null
+  extensionDetail = null
+  providerDetail = null
+  scrollToProject = false
+  settingsPage = page
+  openingFolder = folderPath
+  openRevision++
+  settingsOpen = true
+}
+
+export function getSettingsOpenRevision(): number {
+  return openRevision
 }
 
 export function getSettingsPage(): string {
@@ -76,11 +116,13 @@ export function getSettingsPage(): string {
 }
 
 export function setSettingsPage(page: string): void {
-  if (page !== 'extensions' && (extensionContext || extensionDetail)) {
-    extensionContext = null
+  if (page !== 'extensions') {
     extensionDetail = null
     scrollToProject = false
+    // Providers stays on an extension's host: that is where its providers are managed.
+    if (page !== 'providers') extensionContext = null
   }
+  if (page !== 'providers') providerDetail = null
   settingsPage = page
 }
 
@@ -99,6 +141,7 @@ export function closeSettings(): void {
   invalidateSettingsLoad()
   extensionContext = null
   extensionDetail = null
+  providerDetail = null
   scrollToProject = false
   openingFolder = null
   settingsOpen = false

@@ -15,6 +15,8 @@ export interface WindowLabelParts {
 export interface FormattedReset {
   compact: string
   full: string
+  /** "in 4h 21m" or "in 5 days"; null once the reset time has passed. */
+  countdown: string | null
 }
 
 interface FormattedLimit {
@@ -117,6 +119,10 @@ export function formatLimit(limit: AxoUsageLimit): FormattedLimit {
 }
 
 function formatCountdown(ms: number): string {
+  if (ms >= DAY_MS) {
+    const days = Math.round(ms / DAY_MS)
+    return `in ${days} ${days === 1 ? 'day' : 'days'}`
+  }
   const totalMinutes = Math.max(1, Math.round(ms / 60_000))
   const hours = Math.floor(totalMinutes / 60)
   const minutes = totalMinutes % 60
@@ -128,19 +134,20 @@ function formatCountdown(ms: number): string {
 export function formatReset(resetsAt: number | null, nowMs: number): FormattedReset | null {
   if (resetsAt === null) return null
   const delta = resetsAt - nowMs
-  if (delta <= 0) return { compact: 'now', full: 'resets soon' }
+  if (delta <= 0) return { compact: 'now', full: 'resets soon', countdown: null }
+  const countdown = formatCountdown(delta)
 
   const date = new Date(resetsAt)
   const clock = date.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
   if (delta < DAY_MS) {
-    return { compact: clock, full: `resets ${clock} · ${formatCountdown(delta)}` }
+    return { compact: clock, full: `resets ${clock} · ${countdown}`, countdown }
   }
   const day =
     delta < WEEK_MS
       ? date.toLocaleDateString('en-US', { weekday: 'short' })
       : date.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
   const label = `${day} ${clock}`
-  return { compact: label, full: `resets ${label}` }
+  return { compact: label, full: `resets ${label}`, countdown }
 }
 
 /** "Updated 2m ago" from the newer of the fetched and observed times; null before any report. */

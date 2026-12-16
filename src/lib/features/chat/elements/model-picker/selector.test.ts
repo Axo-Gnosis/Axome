@@ -1,15 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import type { ChatModel } from '$lib/types/backend'
-import {
-  canonicalSelector,
-  joinSelector,
-  levelsForSelector,
-  modelForSelector,
-  resolveSelector,
-  splitSelector,
-  THINKING_LEVELS
-} from './selector'
+import { canonicalSelector, joinSelector, resolveSelector, splitSelector } from './selector'
 
 test('effort and tier suffix orders resolve alike and join canonically', () => {
   const parts = { model: 'gpt-x', effort: 'high', tier: 'fast' } as const
@@ -76,18 +68,16 @@ test('catalog model IDs take precedence over suffix parsing, including when foll
   assert.deepEqual(splitSelector('p/custom:ultrafast', models), { model: 'p/custom', effort: null, tier: 'ultrafast' })
 })
 
-test('model lookup follows a single role target and falls back when the model is unknown', () => {
+test('model lookup follows a single role target and finds nothing when the model is unknown', () => {
   const roles = [
     { name: 'review', model: 'p/m:fast:xhigh' },
     { name: 'nested', model: '@review' },
     { name: 'tier-only', model: ':flex' }
   ]
-  assert.equal(modelForSelector('@review:standard', models, roles), colonModel)
-  assert.equal(levelsForSelector('@review', models, roles), colonModel.thinking)
-  assert.equal(modelForSelector('@nested', models, roles), undefined)
-  assert.equal(modelForSelector('@tier-only', models, roles), undefined)
-  assert.equal(modelForSelector('@absent', models, roles), undefined)
-  assert.equal(levelsForSelector('@absent', models, roles), THINKING_LEVELS)
+  assert.equal(resolveSelector('@review', models, roles)?.model, colonModel)
+  assert.equal(resolveSelector('@nested', models, roles)?.model, undefined)
+  assert.equal(resolveSelector('@tier-only', models, roles)?.model, undefined)
+  assert.equal(resolveSelector('@absent', models, roles)?.model, undefined)
   assert.deepEqual(resolveSelector('@review:standard', models, roles), {
     parts: { model: '@review', effort: null, tier: 'standard' },
     model: colonModel,

@@ -27,7 +27,7 @@ export interface SelectorParts {
   tier: ChatServiceTier | null
 }
 
-export function splitSelector(selector: string, models?: readonly ChatModel[]): SelectorParts | null {
+export function splitSelector(selector: string, models?: readonly Pick<ChatModel, 'selector'>[]): SelectorParts | null {
   const parts: SelectorParts = { model: selector, effort: null, tier: null }
   const role = selector.startsWith('@')
   const concrete = !role && !selector.startsWith(':')
@@ -94,23 +94,6 @@ export function canonicalSelector(
     if (matchesSelector(reversed, parts, models)) return reversed
   }
   return null
-}
-
-export function modelForSelector(
-  selector: string,
-  models: readonly ChatModel[],
-  roles: readonly ChatModelRole[] = []
-): ChatModel | undefined {
-  return resolveSelector(selector, models, roles)?.model
-}
-
-/** Falls back to all levels when the model isn't known. */
-export function levelsForSelector(
-  selector: string,
-  models: readonly ChatModel[],
-  roles?: readonly ChatModelRole[]
-): readonly ChatThinking[] {
-  return modelForSelector(selector, models, roles)?.thinking ?? THINKING_LEVELS
 }
 
 export const ROLE_NAME = /^[a-z][a-z0-9-]*$/

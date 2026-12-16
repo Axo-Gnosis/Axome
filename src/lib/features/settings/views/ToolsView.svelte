@@ -25,7 +25,7 @@
   const fields = createAxoFields()
   let settings = $derived(fields.settings)
   const available = axoModels(fields.host)
-  let roles = $derived(settingsRoles(settings?.modelRoles))
+  let roles = $derived(settingsRoles(settings?.modelRoles, settings?.defaultModel))
   let agentName = $state('')
   let agentSelector = $state('')
 

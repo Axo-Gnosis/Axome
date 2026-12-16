@@ -20,6 +20,8 @@ function makeProvider(overrides: Partial<AxoProvider> & { id: string }): AxoProv
     problem: null,
     supportsUsage: true,
     models: 3,
+    shown: 3,
+    blockedBy: [],
     ...overrides
   }
 }
@@ -248,5 +250,8 @@ describe('summarizeAccounts', () => {
     })
     const inTwoHours = formatReset(NOW + 2 * 3_600_000 + 14 * 60_000, NOW)
     assert.match(inTwoHours?.full ?? '', /in 2h 14m/)
+    assert.equal(inTwoHours?.countdown, 'in 2h 14m')
+    assert.equal(formatReset(NOW + 5 * 24 * 3_600_000, NOW)?.countdown, 'in 5 days')
+    assert.equal(formatReset(NOW - 1, NOW)?.countdown, null)
   })
 })

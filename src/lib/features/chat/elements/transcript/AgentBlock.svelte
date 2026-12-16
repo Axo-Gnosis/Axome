@@ -6,7 +6,7 @@
   import { DisclosureChevron } from '$lib/components/ui/disclosure-chevron'
   import type { ChatController } from '$lib/features/chat/controller.svelte'
   import { chatExtensionTarget, findExtension } from '$lib/features/chat/extensions'
-  import { openExtensionSettings } from '$lib/features/settings/dialog/actions'
+  import { openExtensionSettings, openSettingsPageFor } from '$lib/features/settings/dialog/actions'
   import * as Message from '$lib/features/chat/elements/message'
   import { TIER_LABELS } from '$lib/features/chat/elements/model-picker/selector'
   import {
@@ -211,8 +211,9 @@
   const endNotice = $derived(turnEndNotice(turn))
   const failedAssistant = $derived(turn.assistants.findLast(({ body }) => body.stopReason === 'error'))
   const failedProvider = $derived(
-    failedAssistant?.body.providerUnavailable ? failedAssistant.body.model.split('/')[0] : null
+    failedAssistant?.body.failure === 'providerUnavailable' ? failedAssistant.body.model.split('/')[0] : null
   )
+  const blockedModel = $derived(failedAssistant?.body.failure === 'modelBlocked' ? failedAssistant.body.model : null)
   const providerOrigin = $derived.by(() => {
     const state = controller.extensions
     if (!failedProvider || !state || state.stale || state.providerError || controller.readOnly) return null
@@ -267,6 +268,13 @@
       {/if}
     </dd>
   </div>
+{/snippet}
+
+{#snippet errorDetails(text: string)}
+  <details class="mt-1">
+    <summary class="cursor-pointer focus-visible:shadow-focus-ring focus-visible:outline-none">Error details</summary>
+    <p class="mt-1 wrap-anywhere whitespace-pre-wrap">{text}</p>
+  </details>
 {/snippet}
 
 {#snippet stopControl()}
@@ -459,7 +467,20 @@
       <span>Stopped.{stillRunning}</span>
     </div>
   {:else if endNotice?.kind === 'failed'}
-    {#if failedProvider}
+    {#if blockedModel}
+      <Alert.Root variant="danger">
+        <Alert.Title>Request failed: {modelName(blockedModel)} is blocked</Alert.Title>
+        <Alert.Description>
+          Pick another model to continue. Work so far is kept above.
+          {@render errorDetails(failedAssistant?.body.error ?? endNotice.text)}
+        </Alert.Description>
+        <div class="flex flex-wrap gap-1">
+          <Button variant="text" size="xs" onclick={() => openSettingsPageFor('providers', folderPath)}
+            >Open Providers</Button
+          >
+        </div>
+      </Alert.Root>
+    {:else if failedProvider}
       <Alert.Root variant="danger">
         <Alert.Title>Request failed: provider {failedProvider} is unavailable</Alert.Title>
         <Alert.Description>
@@ -469,12 +490,7 @@
               : "isn't running right now."}
           {/if}
           Work so far is kept above.
-          <details class="mt-1">
-            <summary class="cursor-pointer focus-visible:shadow-focus-ring focus-visible:outline-none"
-              >Error details</summary
-            >
-            <p class="mt-1 wrap-anywhere whitespace-pre-wrap">{failedAssistant?.body.error ?? endNotice.text}</p>
-          </details>
+          {@render errorDetails(failedAssistant?.body.error ?? endNotice.text)}
         </Alert.Description>
         {#if providerOrigin}
           {@const target = chatExtensionTarget(folderPath, providerOrigin)}

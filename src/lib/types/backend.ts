@@ -213,7 +213,44 @@ export interface AxoProvider {
   /** A local credential resolution failure; never proof a server refused a token. */
   problem: string | null
   supportsUsage: boolean
+  /** All known models, including those a policy blocks. */
   models: number
+  /** Models the policy admits. */
+  shown: number
+  /** Origins of the policy layers that block the whole provider. */
+  blockedBy: string[]
+}
+
+/** One of a provider's models, blocked or not, for the Providers page. */
+export interface AxoProviderModel {
+  selector: string
+  id: string
+  name: string
+  contextWindow: number
+  /** Origins of the policy layers that block it; empty when admitted. */
+  blockedBy: string[]
+  /** Why a tick cannot show it; null when its tick decides. */
+  lock: AxoModelLock | null
+}
+
+/**
+ * Why a tick cannot show a model: `foreign` another policy layer blocks it (see `blockedBy`),
+ * `blocked` a block regex matches, `excluded` an allow regex list it must pass leaves it out.
+ */
+export type AxoModelLock = 'foreign' | 'blocked' | 'excluded'
+
+export type AxoModelRuleSide = 'allow' | 'block'
+/** `add` appends unless already listed; `remove` drops every copy. */
+export type AxoModelRuleOp = 'add' | 'remove'
+
+/** Validation and match counts for regex rules over one scope's models. */
+export interface AxoModelRulePreview {
+  /** Per requested pattern, in order: why it is invalid, if it is. */
+  errors: (string | null)[]
+  /** Per requested pattern, in order: its matches; null when invalid. */
+  matches: (number | null)[]
+  /** Models any valid pattern matches. */
+  union: number
 }
 
 export interface AxoModelsFile {
@@ -223,6 +260,7 @@ export interface AxoModelsFile {
 
 export interface AxoProvidersPayload {
   providers: AxoProvider[]
+  policyRules: AxoModelPolicyRulesWire
   modelsFile: AxoModelsFile
   /** The host's pi bridge; project views share it. */
   pi: AxoPiStatus
@@ -407,6 +445,9 @@ export type ChatNotice =
 /** Who submitted a user entry when it did not come directly from the user. */
 export type ChatSender = { kind: 'agent'; name: string | null } | { kind: 'extension'; id: string }
 
+/** Why a request failed, when Axome renders it specially. */
+export type ChatFailure = 'providerUnavailable' | 'modelBlocked'
+
 export type ChatEntryBody =
   | {
       kind: 'user'
@@ -426,7 +467,7 @@ export type ChatEntryBody =
       usage: ChatUsage
       stopReason: ChatStopReason
       error: string | null
-      providerUnavailable: boolean
+      failure: ChatFailure | null
       durationMs: number | null
       /** Absent on replies recorded before axo stamped them. */
       setup: ChatReplySetup | null
@@ -1155,6 +1196,38 @@ export interface AxoBrowserSettings {
   idleCloseSecs: number
 }
 
+/** Dense rule lists for editors; reads arrive as `AxoModelRuleListWire`. */
+export interface AxoModelRuleList {
+  allow: string[]
+  block: string[]
+}
+
+/** Dense global and per-provider rules for editors; reads arrive as `AxoModelPolicyRulesWire`. */
+export interface AxoModelPolicyRules {
+  allow: string[]
+  block: string[]
+  providers: Record<string, AxoModelRuleList>
+}
+
+/** Serialized rule lists: the host omits empty lists. */
+export interface AxoModelRuleListWire {
+  allow?: string[]
+  block?: string[]
+}
+
+/** Serialized rules: the host omits empty lists and an empty provider map. */
+export interface AxoModelPolicyRulesWire {
+  allow?: string[]
+  block?: string[]
+  providers?: Record<string, AxoModelRuleListWire>
+}
+
+/** Unticked entries (`block`, exact `provider` or `provider/model`) plus global and per-provider regex `rules`. */
+export interface AxoModelPolicy {
+  block: string[]
+  rules?: AxoModelPolicyRulesWire
+}
+
 export interface AxoSettings {
   extensions: AxoEnabledExtension[]
   projectExtensions: Record<string, AxoEnabledExtension[]>
@@ -1166,8 +1239,9 @@ export interface AxoSettings {
   generateTitles: boolean
   /** The pi bridge; global settings only. */
   pi: { enabled: boolean; credentials: AxoPiCredentials }
+  /** Which models Axome admits; global settings only. */
+  modelPolicy: AxoModelPolicy
   modelRoles: Record<string, string>
-  defaultThinkingLevel: ChatThinking
   serviceTier: AxoServiceTierSettings
   cacheTtl: AxoCacheTtlSettings
   cacheWarming: AxoCacheWarming

@@ -7,7 +7,7 @@
   import { formatClock, formatTokens } from '$lib/features/chat/format'
   import type { BlockView } from '$lib/features/chat/view'
   import CaptureFacts from '$lib/features/memory/CaptureFacts.svelte'
-  import { countsLabel, factCounts, openModels, type CaptureRun } from '$lib/features/memory/captures.svelte'
+  import { countsLabel, factCounts, openRoles, type CaptureRun } from '$lib/features/memory/captures.svelte'
   import Icon, { type IconData } from '$lib/icons/Icon.svelte'
   import type { ChatMaintenance } from '$lib/types/backend'
   import { cn } from '$lib/utils/cn'
@@ -211,7 +211,7 @@
           <div class="flex items-center gap-3 text-xs text-muted">
             <span>Bank {run.bank} · from this chat · {formatClock(run.endedAt ?? run.startedAt)}</span>
             {#if run.noModel}
-              <Button variant="text" size="xs" onclick={openModels}>Open Models</Button>
+              <Button variant="text" size="xs" onclick={() => openRoles(run)}>Open Roles</Button>
             {/if}
             {#if onOpenMemory}
               <Button variant="text" size="xs" class="ms-auto" onclick={onOpenMemory}>Open Memory Panel</Button>

@@ -28,6 +28,10 @@ import type {
   AxoRunnerMemory,
   AxoAccountUsage,
   AxoProvidersPayload,
+  AxoProviderModel,
+  AxoModelRuleOp,
+  AxoModelRulePreview,
+  AxoModelRuleSide,
   AxoWebToolsStatusPayload,
   AxoLoginStarted,
   AxoPiMethod,
@@ -724,6 +728,40 @@ export const backend = {
     },
     refreshModels(folderPath?: string | null): Promise<void> {
       return invokeOnHost('axo_models_refresh', folderPath)
+    },
+    /** Lists `provider`'s models again. */
+    relistProvider(provider: string, folderPath?: string | null): Promise<void> {
+      return invokeOnHost('axo_provider_relist', folderPath, { provider })
+    },
+    /** Every model of each provider, blocked or not, by provider id. */
+    providerModels(providers: string[], folderPath?: string | null): Promise<Record<string, AxoProviderModel[]>> {
+      return invokeOnHost('axo_provider_models', folderPath, { providers })
+    },
+    /** Ticks or unticks `target`, a provider id or a `provider/model` selector, in the global policy. */
+    setModelPolicy(target: string, enabled: boolean, folderPath?: string | null): Promise<void> {
+      return invokeOnHost('axo_model_policy_set', folderPath, { target, enabled })
+    },
+    /**
+     * Adds or removes one regex in the global (`provider` null) or a provider's rules. Resolves
+     * once saved and applied.
+     */
+    editModelPolicy(
+      provider: string | null,
+      side: AxoModelRuleSide,
+      op: AxoModelRuleOp,
+      pattern: string,
+      folderPath?: string | null
+    ): Promise<void> {
+      return invokeOnHost('axo_model_policy_edit', folderPath, { provider, side, op, pattern })
+    },
+    /** Validates and counts `patterns` over `provider`'s model ids, or with `provider` null over the selectors of `providers`. */
+    previewModelPolicy(
+      provider: string | null,
+      providers: string[],
+      patterns: string[],
+      folderPath?: string | null
+    ): Promise<AxoModelRulePreview> {
+      return invokeOnHost('axo_model_policy_preview', folderPath, { provider, providers, patterns })
     },
     usage(folderPath?: string | null): Promise<Record<string, AxoAccountUsage>> {
       return invokeOnHost('axo_usage', folderPath)

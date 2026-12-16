@@ -1,8 +1,8 @@
 use crate::axo::AxoEnabledExtension;
-use crate::chat::ChatThinking;
 use indexmap::IndexMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Where accepted plans are saved when `plansDir` is unset.
 pub const DEFAULT_PLANS_DIR: &str = ".axome/plans";
@@ -20,7 +20,6 @@ pub struct AxoSettings {
     /// Axome-owned: title and icon new chats from their first reply; axo ignores the key.
     pub generate_titles: bool,
     pub model_roles: IndexMap<String, String>,
-    pub default_thinking_level: ChatThinking,
     pub service_tier: AxoServiceTierSettings,
     pub cache_ttl: AxoCacheTtlSettings,
     pub cache_warming: AxoCacheWarming,
@@ -44,6 +43,8 @@ pub struct AxoSettings {
     pub browser: AxoBrowserSettings,
     /// Axome-owned: the pi bridge; axo ignores the key.
     pub pi: AxoPiSettings,
+    /// Axome-owned: the global model policy layer; axo ignores the key.
+    pub model_policy: AxoModelPolicy,
 }
 
 impl Default for AxoSettings {
@@ -56,7 +57,6 @@ impl Default for AxoSettings {
             plans_dir: DEFAULT_PLANS_DIR.to_owned(),
             generate_titles: true,
             model_roles: IndexMap::new(),
-            default_thinking_level: ChatThinking::Medium,
             service_tier: AxoServiceTierSettings::default(),
             cache_ttl: AxoCacheTtlSettings::default(),
             cache_warming: AxoCacheWarming::default(),
@@ -88,8 +88,69 @@ impl Default for AxoSettings {
             docs: AxoDocsSettings::default(),
             browser: AxoBrowserSettings::default(),
             pi: AxoPiSettings::default(),
+            model_policy: AxoModelPolicy::default(),
         }
     }
+}
+
+/// A `block` entry: exact `provider` or `provider/model` (`*` is an ordinary character), as
+/// axo validates it, for the settings schema.
+pub const MODEL_POLICY_BLOCK_PATTERN: &str = "^[^/]+(/.+)?$";
+
+/// Regex allow/block rules for one scope. Non-empty `allow` admits only matches;
+/// `block` always hides matches.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub struct AxoModelRuleList {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub block: Vec<String>,
+}
+
+impl AxoModelRuleList {
+    pub fn is_empty(&self) -> bool {
+        self.allow.is_empty() && self.block.is_empty()
+    }
+}
+
+/// Independent global (`provider/model`) and per-provider (model id) regex rules.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub struct AxoModelPolicyRules {
+    /// Global regexes matched against `provider/model`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow: Vec<String>,
+    /// Global regexes matched against `provider/model`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub block: Vec<String>,
+    /// Per-provider regexes matched against that provider's model ids only.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub providers: BTreeMap<String, AxoModelRuleList>,
+}
+
+impl AxoModelPolicyRules {
+    pub fn is_empty(&self) -> bool {
+        self.allow.is_empty()
+            && self.block.is_empty()
+            && self.providers.values().all(AxoModelRuleList::is_empty)
+    }
+
+    pub fn prune(&mut self) {
+        self.providers.retain(|_, rules| !rules.is_empty());
+    }
+}
+
+/// Which models Axome's global policy layer admits: everything except the unticked `block`
+/// entries, further restricted by the regex `rules`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub struct AxoModelPolicy {
+    /// Exact `provider` or `provider/model` entries hidden from every view.
+    pub block: Vec<String>,
+    /// Independent global and per-provider regex allow/block rules.
+    #[serde(default, skip_serializing_if = "AxoModelPolicyRules::is_empty")]
+    pub rules: AxoModelPolicyRules,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]

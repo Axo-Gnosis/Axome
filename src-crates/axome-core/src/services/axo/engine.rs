@@ -4,21 +4,29 @@ use std::sync::Arc;
 use axo::{Axo, JsonlStore};
 use axo_ai::{CredentialStore, FileCredentialStore, Models, ModelsConfig, ModelsOptions};
 
-use axome_protocol::axo_settings::AxoPiSettings;
+use axome_protocol::{
+    axo::POLICY_ORIGIN,
+    axo_settings::{AxoModelPolicy, AxoPiSettings},
+};
 
 use super::extensions::ExtensionService;
 use super::pi::PiBridge;
 use super::{
     axo_error,
-    config::{read_optional, AxomeConfig},
+    config::{read_optional, AxomeConfig, HostSettings},
 };
-use crate::{errors::ApiError, services::db::DatabaseService, HostDirs};
+use crate::{
+    errors::ApiError,
+    services::{app_state_kv::AppStateKvService, db::DatabaseService},
+    HostDirs,
+};
 
 pub(crate) struct Engine {
     pub axo: Arc<Axo>,
     pub models: Arc<Models>,
     pub(super) extensions: ExtensionService,
     pub(super) pi: PiBridge,
+    pub(super) policy: EnginePolicy,
 }
 
 /// The credential owner of the Axo-Extras subscription providers.
@@ -46,12 +54,12 @@ pub(super) fn sessions_root(dirs: &HostDirs) -> PathBuf {
 impl Engine {
     /// Builds the engine; the `Option<String>` is the `models.jsonc` error when the file was
     /// rejected and built-in models were loaded instead.
-    pub(crate) async fn build(
+    pub(super) async fn build(
         dirs: &HostDirs,
         db: &Arc<DatabaseService>,
         credentials: Arc<FileCredentialStore>,
         supervision: axo::Supervision,
-        extended_context: bool,
+        settings: &HostSettings,
         bun: Option<&Path>,
     ) -> Result<(Self, Option<String>), ApiError> {
         let data = dirs.data.join("axo");
@@ -64,16 +72,15 @@ impl Engine {
                 })
             })?;
         }
-        let config = AxomeConfig {
-            dirs: dirs.clone(),
-            db: db.clone(),
-        };
+        // The last-picked fallback is gone; `defaultModel` replaced it.
+        let _ = AppStateKvService::delete(db.write().conn(), "axo.lastExplicitModel");
+        let config = AxomeConfig { dirs: dirs.clone() };
         let parsed = read_models_config(dirs)?;
         let credentials: Arc<dyn CredentialStore> = credentials;
         let load = |config| {
             Models::load(ModelsOptions {
                 cache_dir: Some(cache.clone()),
-                extended_context,
+                extended_context: settings.extended_context,
                 config,
                 credentials: credentials.clone(),
                 http_client: None,
@@ -97,6 +104,16 @@ impl Engine {
                 )
             }
         };
+        // ponytail: Models::load may discover a blocked config provider once at startup, before
+        // the layer exists. Pass initial rules through ModelsOptions if that matters.
+        let policy = EnginePolicy::new(&models);
+        // A policy that cannot be read or compiled blocks nothing rather than failing the build.
+        if let Err(error) = settings
+            .policy()
+            .and_then(|settings| policy.apply(settings))
+        {
+            tracing::warn!(%error, "model policy not applied");
+        }
         register_providers(&models)?;
         let models = Arc::new(models);
         let axo = Arc::new(
@@ -115,8 +132,12 @@ impl Engine {
             ..Default::default()
         });
         // A pi failure is recorded on the bridge; it never blocks the other providers.
-        if let Err(error) = pi.apply(&models, axo.supervisor(), dirs, bun).await {
-            tracing::warn!(%error, "pi configuration failed");
+        match &settings.pi {
+            Ok(settings) => {
+                pi.apply(&models, axo.supervisor(), dirs, *settings, bun)
+                    .await;
+            }
+            Err(error) => tracing::warn!(%error, "pi configuration failed"),
         }
         let extensions = ExtensionService::new(axo.clone(), dirs, bun).await?;
         Ok((
@@ -125,6 +146,7 @@ impl Engine {
                 models,
                 extensions,
                 pi,
+                policy,
             },
             models_error,
         ))
@@ -160,29 +182,57 @@ fn read_models_config(dirs: &HostDirs) -> Result<Result<ModelsConfig, axo_ai::Er
     )
 }
 
-/// The global `axo.pi` settings; projects cannot change them.
-pub(super) fn read_pi_settings(dirs: &HostDirs) -> Result<AxoPiSettings, ApiError> {
-    super::config::read_settings(
-        &dirs.settings_path(),
-        axome_protocol::settings::SettingsLayerKind::Global,
-    )
-    .map_err(axo_error)?
-    .and_then(|mut settings| settings.get_mut("pi").map(serde_json::Value::take))
-    .filter(|value| !value.is_null())
-    .map(serde_json::from_value)
-    .transpose()
-    .map(Option::unwrap_or_default)
-    .map_err(|error| ApiError::InvalidArgument(format!("axo.pi: {error}")))
+/// The one layer `axo.modelPolicy` drives, applied to the base view, and the settings policy
+/// it holds. Both change together under one lock, so a reader never pairs the layer's state
+/// with a different policy than the one that produced it.
+pub(crate) struct EnginePolicy {
+    layer: axo_ai::ModelPolicyLayer,
+    // Held only for synchronous steps: replacing the layer, or reading against it.
+    state: parking_lot::Mutex<PolicyState>,
 }
 
-pub(super) fn read_extended_context(dirs: &HostDirs) -> Result<bool, ApiError> {
-    Ok(super::config::read_settings(
-        &dirs.settings_path(),
-        axome_protocol::settings::SettingsLayerKind::Global,
-    )
-    .map_err(axo_error)?
-    .as_ref()
-    .and_then(|settings| settings.get("extendedContext"))
-    .and_then(serde_json::Value::as_bool)
-    .unwrap_or(false))
+#[derive(Default)]
+struct PolicyState {
+    applied: AxoModelPolicy,
+    /// The last policy that did not compile (a hand-edited regex), so it is reported once
+    /// instead of on every engine acquisition.
+    refused: Option<AxoModelPolicy>,
+}
+
+impl EnginePolicy {
+    /// Attaches Axome's policy layer to `models`, admitting everything.
+    pub(crate) fn new(models: &Models) -> Self {
+        Self {
+            layer: models.policy_layer(POLICY_ORIGIN),
+            state: Default::default(),
+        }
+    }
+
+    /// Replaces the layer when `policy` is new; `true` when it changed. On a compile failure
+    /// the last applied policy stays in effect.
+    pub(super) fn apply(&self, policy: &AxoModelPolicy) -> Result<bool, ApiError> {
+        let mut state = self.state.lock();
+        if state.applied == *policy {
+            return Ok(false);
+        }
+        if let Err(error) = self.layer.replace(super::policy::rules(policy)) {
+            state.refused = Some(policy.clone());
+            return Err(ApiError::InvalidArgument(format!(
+                "axo.modelPolicy: {error}"
+            )));
+        }
+        state.applied = policy.clone();
+        Ok(true)
+    }
+
+    /// Whether `policy` needs no further `apply`: it is applied, or was already refused.
+    pub(super) fn settled(&self, policy: &AxoModelPolicy) -> bool {
+        let state = self.state.lock();
+        state.applied == *policy || state.refused.as_ref() == Some(policy)
+    }
+
+    /// Runs `read` against the applied policy, which cannot change until it returns.
+    pub(super) fn with_applied<T>(&self, read: impl FnOnce(&AxoModelPolicy) -> T) -> T {
+        read(&self.state.lock().applied)
+    }
 }

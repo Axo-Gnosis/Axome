@@ -11,7 +11,7 @@
     isShown,
     loadCaptures,
     openBank,
-    openModels,
+    openRoles,
     openNote,
     recentCaptures,
     revertFact,
@@ -171,7 +171,7 @@
         <div class="border-t border-edge/30 px-2.5 py-1.5 text-xs text-danger">
           Last save failed: {failed.error}
           {#if failed.noModel}
-            <Button variant="text" size="xs" onclick={openModels}>Open Models</Button>
+            <Button variant="text" size="xs" onclick={() => openRoles(failed)}>Open Roles</Button>
           {/if}
         </div>
       {/if}
@@ -227,7 +227,7 @@
                 <div class="px-2.5 py-1 ps-6 text-xs text-danger">
                   {run.error}
                   {#if run.noModel}
-                    <Button variant="text" size="xs" onclick={openModels}>Open Models</Button>
+                    <Button variant="text" size="xs" onclick={() => openRoles(run)}>Open Roles</Button>
                   {/if}
                 </div>
               {/if}

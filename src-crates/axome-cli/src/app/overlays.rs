@@ -800,7 +800,10 @@ impl App<'_> {
         let result = match choice {
             ModelChoice::Role(role) => {
                 let selector = format!("@{}", role.name);
-                let info = role.model.unwrap_or("default").to_owned();
+                let info = role
+                    .model
+                    .unwrap_or_else(|| role.missing_target())
+                    .to_owned();
                 let args = json!({ "model": selector });
                 self.backend
                     .in_folder(&folder, move |h, folder| {

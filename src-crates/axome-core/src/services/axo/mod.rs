@@ -11,7 +11,8 @@ mod live;
 mod login;
 mod pi;
 mod plan;
-mod providers;
+pub(crate) mod policy;
+pub(crate) mod providers;
 #[cfg(test)]
 mod tests;
 mod title;
@@ -35,10 +36,11 @@ use axo::store::{Entry, EntryId};
 use axo::{Axo, NavigateOptions, ProjectAccess, RecoveryPolicy, SessionOptions};
 use axo_ai::{FileCredentialStore, ServiceTier, ThinkingLevel};
 use axome_protocol::axo::AxoKeywordInfo;
-use axome_protocol::axo_settings::AxoSettings;
+use axome_protocol::axo_settings::{AxoModelPolicy, AxoSettings};
 use axome_protocol::chat::*;
 use axome_protocol::memory::MemoryCaptureTrigger;
 use axome_protocol::server_config::Supervision;
+use config::HostSettings;
 use engine::Engine;
 use extensions::{ExtensionOwner, ExtensionState, ProviderExtensionOrigin, SessionExtensions};
 use parking_lot::Mutex;
@@ -74,6 +76,14 @@ fn model_choice_key(
     )
 }
 
+/// The axo settings `ConfigSource::user` loads from this global `axo` section.
+fn user_settings(settings: &AxoSettings) -> Result<axo::Settings, ApiError> {
+    let mut value =
+        serde_json::to_value(settings).map_err(|error| ApiError::Internal(error.to_string()))?;
+    config::prepare_user_settings(&mut value);
+    serde_json::from_value(value).map_err(|error| ApiError::InvalidArgument(error.to_string()))
+}
+
 /// A session's scheme table, borrowed from the live session or built for a closed one.
 enum SessionSchemes {
     Live(Arc<LiveSession>),
@@ -97,7 +107,15 @@ pub(crate) struct AxoService {
     bun: Option<PathBuf>,
     supervision: Supervision,
     events: EventSink<HostEvent>,
-    engine: tokio::sync::Mutex<EngineSlot>,
+    /// The engine, once built; never replaced.
+    built: OnceLock<Arc<Engine>>,
+    /// Registry bookkeeping, locked only for short synchronous steps.
+    slot: Mutex<EngineSlot>,
+    /// The host reconciliation gate: one pass at a time builds the engine or applies a global
+    /// settings snapshot (policy, extension enablement, pi, registry reload). Acquired before
+    /// reading settings, so queued work applies the latest; never under the settings lock,
+    /// an extension guard or `slot`.
+    gate: tokio::sync::Mutex<()>,
     credentials: Arc<FileCredentialStore>,
     web: Arc<web::WebTools>,
     pub(crate) browser: Arc<axome_browser::BrowserService>,
@@ -139,11 +157,44 @@ fn children_of<'a>(
 
 #[derive(Default)]
 struct EngineSlot {
-    engine: Option<Arc<Engine>>,
     models_watch: Option<tokio::task::JoinHandle<()>>,
     /// The `models.jsonc` error from the last build or reload.
     models_error: Option<String>,
-    stamp: Option<(Option<(SystemTime, u64)>, bool)>,
+    /// The inputs of the last completed registry build or reload.
+    reloaded: Option<ReloadStamp>,
+}
+
+/// The registry inputs a reload applies: `models.jsonc`'s modification time and length
+/// (`None` when it is missing) and `extendedContext`.
+#[derive(Clone, Copy, PartialEq)]
+struct ReloadStamp {
+    models: Option<(SystemTime, u64)>,
+    extended_context: bool,
+}
+
+impl ReloadStamp {
+    fn read(dirs: &HostDirs, extended_context: bool) -> Result<Self, ApiError> {
+        let path = dirs.models_path();
+        let models = match std::fs::metadata(&path) {
+            Ok(meta) => Some((
+                meta.modified().map_err(|e| ApiError::Io(e.to_string()))?,
+                meta.len(),
+            )),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(ApiError::Io(format!("{}: {error}", path.display()))),
+        };
+        Ok(Self {
+            models,
+            extended_context,
+        })
+    }
+}
+
+/// Whether a host pass reloads the registry even when its inputs look unchanged.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Reload {
+    IfChanged,
+    Force,
 }
 
 impl Drop for EngineSlot {
@@ -167,6 +218,7 @@ pub(super) fn axo_error(error: axo::Error) -> ApiError {
         axo::Error::SessionBusy { .. }
         | axo::Error::NoModel
         | axo::Error::ModelNotFound(_)
+        | axo::Error::ModelBlocked { .. }
         | axo::Error::InvalidCommand { .. }
         | axo::Error::AgentNotRoot(_)
         | axo::Error::AgentNotSubagent(_)
@@ -265,7 +317,9 @@ impl AxoService {
                 supervision,
                 bun,
                 events,
-                engine: tokio::sync::Mutex::new(EngineSlot::default()),
+                built: OnceLock::new(),
+                slot: Mutex::new(EngineSlot::default()),
+                gate: tokio::sync::Mutex::new(()),
                 login: tokio::sync::Mutex::new(None),
                 sessions: Mutex::new(HashMap::new()),
                 readonly_subscribers: Mutex::new(HashMap::new()),
@@ -287,14 +341,20 @@ impl AxoService {
         let notes = NotesService::new(Arc::clone(&events));
         let service = Self::new(db, dirs, Supervision::ProcessGroup, None, events, notes);
         service.bind_runtime();
+        let engine = Arc::new(engine);
+        let settings = HostSettings::load(&service.dirs).unwrap();
+        engine
+            .extensions
+            .initialize(&service, Arc::downgrade(&engine), &settings.layer)
+            .await
+            .unwrap();
         {
-            let mut slot = service.engine.lock().await;
-            engine.extensions.initialize(&service).await.unwrap();
+            let mut slot = service.slot.lock();
             slot.models_watch = Some(service.watch_models(&engine.models));
-            slot.engine = Some(Arc::new(engine));
-            slot.models_error = None;
-            slot.stamp = Some((None, false));
+            slot.reloaded =
+                Some(ReloadStamp::read(&service.dirs, settings.extended_context).unwrap());
         }
+        let _ = service.built.set(engine);
         service
     }
 
@@ -320,61 +380,133 @@ impl AxoService {
             .block_on(f))
     }
 
+    /// The engine, built on first use and reconciled with the current settings and
+    /// `models.jsonc`. An unchanged engine is returned without waiting for the gate.
     pub(crate) async fn engine(&self) -> Result<Arc<Engine>, ApiError> {
         let _ = self.runtime();
-        let mut slot = self.engine.lock().await;
-        if self.closed.load(Ordering::Acquire) {
-            return Err(ApiError::Internal("Axome is shutting down".into()));
+        self.ensure_open()?;
+        let Some(engine) = self.built.get().cloned() else {
+            return self.build_engine().await;
+        };
+        if !self.reconciled(&engine)? {
+            self.reconcile(engine.clone(), Reload::IfChanged).await?;
         }
-        let path = self.dirs.models_path();
-        let models_stamp = match tokio::fs::metadata(&path).await {
-            Ok(meta) => Some((
-                meta.modified().map_err(|e| ApiError::Io(e.to_string()))?,
-                meta.len(),
-            )),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(ApiError::Io(format!("{}: {error}", path.display()))),
-        };
-        let extended_context = engine::read_extended_context(&self.dirs)?;
-        let stamp = Some((models_stamp, extended_context));
-        let engine = match slot.engine.clone() {
-            None => {
-                let supervision = match self.supervision {
-                    Supervision::ProcessGroup => axo::Supervision::ProcessGroup,
-                    Supervision::Cgroup => axo::Supervision::Cgroup {
-                        program: std::env::current_exe()
-                            .map_err(|error| ApiError::Internal(error.to_string()))?,
-                        args: vec![SUPERVISOR_ROUTE.into()],
-                        cgroup_root: None,
-                    },
-                };
-                let (engine, models_error) = Engine::build(
-                    &self.dirs,
-                    &self.db,
-                    self.credentials.clone(),
-                    supervision,
-                    extended_context,
-                    self.bun.as_deref(),
-                )
-                .await?;
-                let engine = Arc::new(engine);
-                engine.extensions.initialize(self).await?;
-                slot.models_watch = Some(self.watch_models(&engine.models));
-                slot.engine = Some(engine.clone());
-                slot.models_error = models_error;
-                slot.stamp = stamp;
-                engine
-            }
-            Some(engine) => {
-                if slot.stamp != stamp {
-                    slot.models_error =
-                        engine::reload(&engine.models, &self.dirs, extended_context).await?;
-                    slot.stamp = stamp;
-                }
-                engine
-            }
-        };
         Ok(engine)
+    }
+
+    /// Whether `engine` already reflects the settings and `models.jsonc` on disk. A policy that
+    /// cannot be read or was already refused does not count as a difference.
+    fn reconciled(&self, engine: &Engine) -> Result<bool, ApiError> {
+        let settings = HostSettings::load(&self.dirs)?;
+        if let Ok(policy) = &settings.policy {
+            if !engine.policy.settled(policy) {
+                return Ok(false);
+            }
+        }
+        let stamp = ReloadStamp::read(&self.dirs, settings.extended_context)?;
+        Ok(self.slot.lock().reloaded == Some(stamp))
+    }
+
+    async fn build_engine(&self) -> Result<Arc<Engine>, ApiError> {
+        let _gate = self.gate.lock().await;
+        self.ensure_open()?;
+        // Built by the pass this one queued behind, from settings at least as new as ours.
+        if let Some(engine) = self.built.get() {
+            return Ok(engine.clone());
+        }
+        let settings = HostSettings::load(&self.dirs)?;
+        let stamp = ReloadStamp::read(&self.dirs, settings.extended_context)?;
+        let supervision = match self.supervision {
+            Supervision::ProcessGroup => axo::Supervision::ProcessGroup,
+            Supervision::Cgroup => axo::Supervision::Cgroup {
+                program: std::env::current_exe()
+                    .map_err(|error| ApiError::Internal(error.to_string()))?,
+                args: vec![SUPERVISOR_ROUTE.into()],
+                cgroup_root: None,
+            },
+        };
+        let (engine, models_error) = Engine::build(
+            &self.dirs,
+            &self.db,
+            self.credentials.clone(),
+            supervision,
+            &settings,
+            self.bun.as_deref(),
+        )
+        .await?;
+        let engine = Arc::new(engine);
+        engine
+            .extensions
+            .initialize(self, Arc::downgrade(&engine), &settings.layer)
+            .await?;
+        {
+            let mut slot = self.slot.lock();
+            slot.models_watch = Some(self.watch_models(&engine.models));
+            slot.models_error = models_error;
+            slot.reloaded = Some(stamp);
+        }
+        let _ = self.built.set(engine.clone());
+        Ok(engine)
+    }
+
+    /// Runs one host pass on its own task: a caller that stops waiting never cancels it.
+    pub(super) async fn reconcile(
+        &self,
+        engine: Arc<Engine>,
+        reload: Reload,
+    ) -> Result<(), ApiError> {
+        let service = self
+            .this
+            .upgrade()
+            .ok_or_else(|| ApiError::Internal("Axome is shutting down".into()))?;
+        tokio::spawn(async move { service.pass(&engine, reload).await })
+            .await
+            .map_err(|error| ApiError::Internal(error.to_string()))?
+    }
+
+    /// Applies one global settings snapshot to `engine`: policy and extension enablement under
+    /// the gate and the extension guard, then pi, then the registry reload. A policy or
+    /// extension list that cannot be applied keeps its last working state and is logged; only
+    /// settings I/O and the registry reload fail the pass.
+    async fn pass(&self, engine: &Engine, reload: Reload) -> Result<(), ApiError> {
+        let _gate = self.gate.lock().await;
+        self.ensure_open()?;
+        let settings = HostSettings::load(&self.dirs)?;
+        {
+            let mut state = engine.extensions.mutation.lock().await;
+            if let Err(error) = self
+                .publish_host_settings(engine, &mut state, &settings)
+                .await
+            {
+                tracing::warn!(%error, "applying the global settings failed");
+            }
+        }
+        // Outside the extension guard: stopping pi's helper must never hold up extensions.
+        match settings.pi {
+            Ok(pi) => {
+                let supervisor = engine.axo.supervisor();
+                let bun = self.bun.as_deref();
+                // Even between two empty provider sets: the pi status changed.
+                if engine
+                    .pi
+                    .apply(&engine.models, supervisor, &self.dirs, pi, bun)
+                    .await
+                {
+                    self.emit_models_changed();
+                }
+            }
+            Err(error) => tracing::warn!(%error, "pi configuration failed"),
+        }
+        let stamp = ReloadStamp::read(&self.dirs, settings.extended_context)?;
+        if reload == Reload::IfChanged && self.slot.lock().reloaded == Some(stamp) {
+            return Ok(());
+        }
+        let models_error =
+            engine::reload(&engine.models, &self.dirs, settings.extended_context).await?;
+        let mut slot = self.slot.lock();
+        slot.models_error = models_error;
+        slot.reloaded = Some(stamp);
+        Ok(())
     }
 
     /// Applies a `models.jsonc` edit reported by the settings watcher (called off the runtime).
@@ -384,11 +516,11 @@ impl AxoService {
         };
         runtime.spawn(async move {
             // Nothing to reload yet: the first `engine()` reads the file.
-            if service.engine.lock().await.engine.is_none() {
+            if service.built.get().is_none() {
                 return;
             }
-            // `engine()` compares the stamp under the slot lock, so a burst of watcher events
-            // reloads at most once per file change.
+            // Passes queue on the gate and skip a stamp already reloaded, so a burst of
+            // watcher events reloads at most once per file change.
             if let Err(error) = service.engine().await {
                 tracing::warn!(%error, "models.jsonc reload failed");
             }
@@ -397,14 +529,8 @@ impl AxoService {
 
     /// Re-runs model discovery after a credential or config change.
     pub(crate) async fn reload_models(&self) -> Result<(), ApiError> {
-        let mut slot = self.engine.lock().await;
-        if let Some(engine) = slot.engine.as_ref() {
-            slot.models_error = engine::reload(
-                &engine.models,
-                &self.dirs,
-                engine::read_extended_context(&self.dirs)?,
-            )
-            .await?;
+        if let Some(engine) = self.built.get().cloned() {
+            self.reconcile(engine, Reload::Force).await?;
         }
         Ok(())
     }
@@ -412,8 +538,14 @@ impl AxoService {
     /// Fetches the model catalog and re-runs discovery; the registry keeps its previous catalog
     /// when the fetch fails.
     pub(crate) async fn refresh_models(&self) -> Result<(), ApiError> {
-        let engine = self.engine().await?;
-        self.reload_models().await?;
+        // One host reload: a fresh build already read everything.
+        let engine = match self.built.get().cloned() {
+            Some(engine) => {
+                self.reconcile(engine.clone(), Reload::Force).await?;
+                engine
+            }
+            None => self.engine().await?,
+        };
         let (catalog, pi) = tokio::join!(engine.models.refresh(), engine.pi.refresh());
         let failures: Vec<_> = [
             catalog
@@ -433,7 +565,7 @@ impl AxoService {
 
     /// The `models.jsonc` error from the last build or reload, if any.
     pub(crate) async fn models_error(&self) -> Option<String> {
-        self.engine.lock().await.models_error.clone()
+        self.slot.lock().models_error.clone()
     }
 
     /// Forwards the registry's change channels as host events until the registry is dropped.
@@ -451,6 +583,25 @@ impl AxoService {
                 deliver(&events, event);
             }
         })
+    }
+
+    /// The regex rules of the policy the engine last applied; none before the first engine.
+    pub(crate) async fn policy_rules(&self) -> axome_protocol::axo_settings::AxoModelPolicyRules {
+        self.built
+            .get()
+            .map(|engine| engine.policy.with_applied(|policy| policy.rules.clone()))
+            .unwrap_or_default()
+    }
+
+    /// One registry publication and the policy the engine had applied to it, read together under
+    /// the policy lock so a row's lock reason never comes from a different policy than its state.
+    pub(crate) async fn published_models(
+        &self,
+    ) -> Result<(axo_ai::ModelsSnapshot, AxoModelPolicy), ApiError> {
+        let engine = self.engine().await?;
+        Ok(engine
+            .policy
+            .with_applied(|policy| (engine.models.snapshot(), policy.clone())))
     }
 
     fn emit_models_changed(&self) {
@@ -977,6 +1128,8 @@ impl AxoService {
         )
     }
 
+    /// Validates `settings`' model selectors: each one that is new, or names a role whose
+    /// resolution changed since `previous`, must resolve in `models`.
     pub(crate) fn validate_model_selectors(
         &self,
         previous: &AxoSettings,
@@ -992,23 +1145,24 @@ impl AxoService {
             {
                 return Err(ApiError::InvalidArgument(format!("Invalid model role {name}: use a lowercase role name and a model selector, not another role")));
             }
+            if name == "default" {
+                return Err(ApiError::InvalidArgument(
+                    "modelRoles.default was removed; set defaultModel".into(),
+                ));
+            }
+        }
+        if settings
+            .default_model
+            .as_deref()
+            .is_some_and(|model| model.starts_with(['@', ':']))
+        {
+            return Err(ApiError::InvalidArgument(
+                "defaultModel must be a model, not a role or a bare effort".into(),
+            ));
         }
 
-        let last_model = config::last_explicit_model(&self.db).map_err(axo_error)?;
-        let prepare = |settings: &AxoSettings| -> Result<axo::Settings, ApiError> {
-            let mut value = Some(
-                serde_json::to_value(settings)
-                    .map_err(|error| ApiError::Internal(error.to_string()))?,
-            );
-            if let Some(settings) = value.as_mut().and_then(serde_json::Value::as_object_mut) {
-                settings.remove("extensions");
-            }
-            config::fill_roles(&mut value, last_model.as_deref());
-            serde_json::from_value(value.expect("settings are present"))
-                .map_err(|error| ApiError::InvalidArgument(error.to_string()))
-        };
-        let candidate = prepare(settings)?;
-        let before = prepare(previous)?;
+        let candidate = user_settings(settings)?;
+        let before = user_settings(previous)?;
         let validate = |selector: &str, prior: Option<&str>| -> Result<(), ApiError> {
             let role_changed = || {
                 let Some(role) = selector.strip_prefix('@') else {
@@ -1057,60 +1211,72 @@ impl AxoService {
             bundled::catalog(&engine.axo, folder, project_access(folder)).map_err(axo_error)?;
         let settings = &catalog.config.settings;
         let choice = settings
-            .resolve_model(
-                &registry,
-                settings.default_model.as_deref().unwrap_or("@default"),
-            )
-            .ok();
+            .default_model
+            .as_deref()
+            .and_then(|selector| settings.resolve_model(&registry, selector).ok());
         let user_settings = config::read_settings(
             &self.dirs.settings_path(),
             axome_protocol::settings::SettingsLayerKind::Global,
         )
         .map_err(axo_error)?;
-        let roles = user_settings
+
+        /// The role's resolved selector with suffixes in canonical order; `None` when the role is
+        /// unset or its provider has no usable models.
+        fn role_selector(
+            settings: &axo::Settings,
+            registry: &axo_ai::Models,
+            models: &[ChatModel],
+            name: &str,
+        ) -> Option<String> {
+            let original = settings.model_roles.get(name)?;
+            let choice = settings.resolve_model(registry, &format!("@{name}")).ok()?;
+            let mut selector = if let Some(model) = &choice.model {
+                if !models.iter().any(|entry| entry.provider == model.provider) {
+                    return None;
+                }
+                format!("{}/{}", model.provider, model.id)
+            } else {
+                String::new()
+            };
+            for suffix in [
+                choice.thinking.map(ThinkingLevel::as_str),
+                choice.tier.map(ServiceTier::as_str),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                selector.push(':');
+                selector.push_str(suffix);
+            }
+            // Reordering suffixes can accidentally name an actual model ID with colons.
+            if settings
+                .resolve_model(registry, &selector)
+                .as_ref()
+                .is_ok_and(|canonical| model_choice_key(canonical) == model_choice_key(&choice))
+            {
+                Some(selector)
+            } else {
+                Some(original.clone())
+            }
+        }
+
+        // `modelRoles.default` is stripped on read, so `default` here is always `defaultModel`.
+        let explicit = user_settings
             .as_ref()
             .and_then(|settings| settings.get("modelRoles"))
             .and_then(serde_json::Value::as_object)
             .into_iter()
             .flat_map(|roles| roles.keys())
+            .filter(|name| *name != "default");
+        let roles = settings
+            .default_model
+            .is_some()
+            .then_some("default")
+            .into_iter()
+            .chain(explicit.map(String::as_str))
             .map(|name| ChatModelRole {
-                name: name.clone(),
-                model: (|| {
-                    let original = settings.model_roles.get(name)?;
-                    let choice = settings
-                        .resolve_model(&registry, &format!("@{name}"))
-                        .ok()?;
-                    let mut selector = if let Some(model) = &choice.model {
-                        if !models.iter().any(|entry| entry.provider == model.provider) {
-                            return None;
-                        }
-                        format!("{}/{}", model.provider, model.id)
-                    } else {
-                        String::new()
-                    };
-                    for suffix in [
-                        choice.thinking.map(ThinkingLevel::as_str),
-                        choice.tier.map(ServiceTier::as_str),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    {
-                        selector.push(':');
-                        selector.push_str(suffix);
-                    }
-                    // Reordering suffixes can accidentally name an actual model ID with colons.
-                    if settings
-                        .resolve_model(&registry, &selector)
-                        .as_ref()
-                        .is_ok_and(|canonical| {
-                            model_choice_key(canonical) == model_choice_key(&choice)
-                        })
-                    {
-                        Some(selector)
-                    } else {
-                        Some(original.clone())
-                    }
-                })(),
+                name: name.to_owned(),
+                model: role_selector(settings, &registry, &models, name),
             })
             .collect();
         Ok(ChatModelCatalog {
@@ -1128,7 +1294,7 @@ impl AxoService {
             default_thinking: convert::thinking_to_wire(
                 choice
                     .and_then(|choice| choice.thinking)
-                    .unwrap_or(settings.default_thinking_level),
+                    .unwrap_or(ThinkingLevel::Medium),
             ),
             models,
             roles,
@@ -1151,7 +1317,7 @@ impl AxoService {
                 &engine,
                 &mut state,
                 folder,
-                Some(model),
+                Some(model.clone()),
                 Some(convert::thinking_from_wire(thinking)),
             )
             .await?;
@@ -1182,7 +1348,47 @@ impl AxoService {
             .await?
             .id
             .clone();
+        self.adopt_default_model(&model);
         Ok(id)
+    }
+
+    /// Saves `selector`, a pick a session just accepted, as `axo.defaultModel` when none is set,
+    /// so the first pick becomes the base every unset role resolves to. Never fails the pick.
+    fn adopt_default_model(&self, selector: &str) {
+        // Roles and bare efforts are not models; `defaultModel` refuses them.
+        if selector.starts_with(['@', ':']) {
+            return;
+        }
+        let path = self.dirs.settings_path();
+        let is_set = |axo: &serde_json::Value| {
+            axo.get("defaultModel")
+                .is_some_and(|model| !model.is_null())
+        };
+        // Read first so a pick with a default already set writes nothing and fires no event.
+        let adopted =
+            config::read_settings(&path, axome_protocol::settings::SettingsLayerKind::Global)
+                .map_err(axo_error)
+                .and_then(|current| {
+                    if current.as_ref().is_some_and(is_set) {
+                        return Ok(());
+                    }
+                    crate::services::settings::SettingsService::update_section(
+                        &path,
+                        "axo",
+                        |mut axo| {
+                            if !is_set(&axo) {
+                                if axo.is_null() {
+                                    axo = serde_json::json!({});
+                                }
+                                axo["defaultModel"] = selector.into();
+                            }
+                            Ok(axo)
+                        },
+                    )
+                });
+        if let Err(error) = adopted {
+            tracing::warn!(%error, selector, "could not adopt the pick as defaultModel");
+        }
     }
 
     /// `axo.defaultAgent` when it names a root persona in this folder's catalog.
@@ -1862,8 +2068,9 @@ impl AxoService {
         } else {
             axo::Command::decode(&name, args).map_err(axo_error)?
         };
-        let explicit_model = match &command {
-            axo::Command::Model { model } if !model.starts_with(['@', ':']) => live
+        // An explicit pick of a model this session can use.
+        let picked = match &command {
+            axo::Command::Model { model } => live
                 .session
                 .config()
                 .settings
@@ -1874,15 +2081,8 @@ impl AxoService {
             _ => None,
         };
         live.run_command(command).await?;
-        if let Some(model) = explicit_model {
-            let json = serde_json::to_string(&model)
-                .map_err(|error| ApiError::Internal(error.to_string()))?;
-            crate::services::app_state_kv::AppStateKvService::put(
-                self.db.write().conn(),
-                "axo.lastExplicitModel",
-                &json,
-            )
-            .map_err(ApiError::Database)?;
+        if let Some(model) = picked {
+            self.adopt_default_model(&model);
         }
         Ok(())
     }
@@ -2083,8 +2283,8 @@ impl AxoService {
                 let mut extensions_engine = None;
                 if let Some(service) = service {
                     let (models_watch, engine) = {
-                        let mut slot = service.engine.lock().await;
-                        (slot.models_watch.take(), slot.engine.clone())
+                        let watch = service.slot.lock().models_watch.take();
+                        (watch, service.built.get().cloned())
                     };
                     extensions_engine = engine;
                     if let Some(task) = models_watch {

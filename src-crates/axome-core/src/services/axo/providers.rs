@@ -1,8 +1,11 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
-use axo_ai::{AccountUsage, AuthMethodInfo, AuthState, CredentialSource, Models, ProviderInfo};
+use axo_ai::{
+    AccountUsage, AuthMethodInfo, AuthState, CredentialSource, Models, ModelsSnapshot, ProviderInfo,
+};
 use axome_protocol::axo::*;
+use axome_protocol::axo_settings::AxoModelPolicy;
 
 use super::AxoService;
 use crate::errors::ApiError;
@@ -85,6 +88,47 @@ pub(super) async fn provider_actions(
     }
 }
 
+/// Each provider's models in `snapshot`, locked by `policy`, the policy applied when it was
+/// published. Providers without models get an empty list.
+pub(crate) fn provider_models(
+    snapshot: &ModelsSnapshot,
+    policy: &AxoModelPolicy,
+    providers: Vec<String>,
+) -> Result<BTreeMap<String, Vec<AxoProviderModel>>, ApiError> {
+    let mut rows: BTreeMap<_, Vec<_>> = providers.into_iter().map(|id| (id, Vec::new())).collect();
+    let mut add = |model: &axo_ai::Model, blocked_by: &[String]| {
+        if let Some(group) = rows.get_mut(&model.provider) {
+            group.push(AxoProviderModel {
+                selector: format!("{}/{}", model.provider, model.id),
+                id: model.id.clone(),
+                name: model.name.clone(),
+                context_window: model.context_window,
+                blocked_by: blocked_by.to_vec(),
+                lock: None,
+            });
+        }
+    };
+    for model in snapshot.admitted.iter() {
+        add(model, &[]);
+    }
+    for row in &snapshot.blocked {
+        add(&row.model, &row.by);
+    }
+    let locks = super::policy::Locks::new(policy)?;
+    for (provider, group) in &mut rows {
+        for row in group.iter_mut() {
+            let foreign = row.blocked_by.iter().any(|origin| origin != POLICY_ORIGIN);
+            row.lock = if foreign {
+                Some(AxoModelLock::Foreign)
+            } else {
+                locks.lock(provider, &row.id)
+            };
+        }
+        group.sort_by(|a, b| (&a.name, &a.id).cmp(&(&b.name, &b.id)));
+    }
+    Ok(rows)
+}
+
 impl AxoService {
     pub(crate) async fn providers(
         &self,
@@ -92,9 +136,13 @@ impl AxoService {
     ) -> Result<AxoProvidersPayload, ApiError> {
         let (models, mut origins, pi) = self.provider_origins_for_folder(folder).await?;
         let all = models.all();
-        let mut counts = HashMap::<&str, u32>::new();
+        let blocked = models.blocked();
+        let mut counts = HashMap::<&str, (u32, u32)>::new();
         for model in all.iter() {
-            *counts.entry(&model.provider).or_default() += 1;
+            counts.entry(&model.provider).or_default().0 += 1;
+        }
+        for row in &blocked {
+            counts.entry(&row.model.provider).or_default().1 += 1;
         }
         let mut auth = Self::provider_auth(&models, &all).await;
         // After `provider_auth`, so statuses reflect any credential refresh it caused.
@@ -125,8 +173,14 @@ impl AxoService {
                 .map_or((None, false, None), |origin| {
                     (Some(origin.id), origin.project, origin.hides)
                 });
+            let (shown, hidden) = counts
+                .get(provider.id.as_str())
+                .copied()
+                .unwrap_or_default();
             providers.push(AxoProvider {
-                models: counts.get(provider.id.as_str()).copied().unwrap_or(0),
+                models: shown + hidden,
+                shown,
+                blocked_by: provider.blocked_by.clone(),
                 name: provider_name(&provider).to_owned(),
                 via,
                 origin_project,
@@ -145,14 +199,38 @@ impl AxoService {
                 id: provider.id,
             });
         }
+        let policy_rules = self.policy_rules().await;
         Ok(AxoProvidersPayload {
             providers,
+            policy_rules,
             models_file: AxoModelsFile {
                 path: self.dirs.models_path().to_string_lossy().into_owned(),
                 error: self.models_error().await,
             },
             pi: pi.status,
         })
+    }
+
+    /// Match counts for regex rule `patterns` over one scope's known models: `provider`'s bare
+    /// ids, or with `provider` `None` the selectors of `providers`.
+    pub(crate) async fn model_rule_preview(
+        &self,
+        provider: Option<&str>,
+        providers: &[String],
+        patterns: &[String],
+    ) -> Result<AxoModelRulePreview, ApiError> {
+        let snapshot = self.engine().await?.models.snapshot();
+        let models: Vec<_> = snapshot
+            .admitted
+            .iter()
+            .chain(snapshot.blocked.iter().map(|row| &row.model))
+            .filter(|model| match provider {
+                Some(provider) => model.provider == provider,
+                None => providers.contains(&model.provider),
+            })
+            .map(|model| (model.provider.as_str(), model.id.as_str()))
+            .collect();
+        super::policy::preview(provider, patterns, &models)
     }
 
     /// The latest usage report per provider id. Providers that report none are absent.

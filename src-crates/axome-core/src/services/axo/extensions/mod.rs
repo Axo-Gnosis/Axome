@@ -16,7 +16,7 @@ use axo_extensions::{
     InstallError, InstalledExtension, PolicyHook, ProblemKind, ProviderCollision, RunnerMemory,
     ScopeOptions,
 };
-use axome_protocol::{axo::*, axo_settings::AxoProjectAccess, settings::SettingsLayerKind};
+use axome_protocol::{axo::*, axo_settings::AxoProjectAccess};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::{
@@ -30,12 +30,12 @@ use crate::{
     events::{deliver, HostEvent},
     services::{
         folders::{normalize_absolute_path, resolve_folder},
-        settings_resolution::{load_settings_layer, SettingsLayerLoad},
+        settings_resolution::SettingsLayerLoad,
     },
     HostDirs,
 };
 
-use super::{project_access, AxoService, LiveSession};
+use super::{config::HostSettings, project_access, AxoService, Engine, LiveSession};
 
 #[derive(Clone)]
 pub(super) enum SessionExtensions {
@@ -305,21 +305,30 @@ impl ExtensionService {
         })
     }
 
-    pub(super) async fn initialize(&self, service: &AxoService) -> Result<(), ApiError> {
+    /// Configures the host extensions from `layer`, the startup settings snapshot, and starts
+    /// the tasks that publish their changes. `engine` owns this service.
+    pub(super) async fn initialize(
+        &self,
+        service: &AxoService,
+        engine: Weak<Engine>,
+        layer: &SettingsLayerLoad,
+    ) -> Result<(), ApiError> {
         let mut state = self.mutation.lock().await;
-        state.host_watch = Some(self.watch(service.this.clone(), None, self.manager.subscribe()));
+        state.host_watch = Some(self.watch(
+            service.this.clone(),
+            engine.clone(),
+            None,
+            self.manager.subscribe(),
+        ));
         self.manager.configure(&[]).await.map_err(bridge_error)?;
-        self.apply_settings(&mut state, &service.dirs).await?;
+        self.apply_settings(&mut state, layer).await?;
         let signal = self.dirty.clone();
         let service = service.this.clone();
         let task = tokio::spawn(async move {
             loop {
                 signal.notified().await;
                 tokio::time::sleep(Duration::from_millis(100)).await;
-                let Some(service) = service.upgrade() else {
-                    break;
-                };
-                let Some(engine) = service.engine.lock().await.engine.clone() else {
+                let (Some(service), Some(engine)) = (service.upgrade(), engine.upgrade()) else {
                     break;
                 };
                 let state = engine.extensions.mutation.lock().await;
@@ -358,19 +367,21 @@ impl ExtensionService {
         self.dirty.notify_one();
     }
 
+    /// Brings the host manager and every active scope in line with `layer`, one settings
+    /// snapshot. Malformed lists keep their last-good value with a diagnostic.
     async fn apply_settings(
         &self,
         state: &mut ExtensionState,
-        dirs: &HostDirs,
+        layer: &SettingsLayerLoad,
     ) -> Result<(), ApiError> {
         let mut diagnostics = Vec::new();
         let diagnostic = |id: &str, message| AxoExtensionDiagnostic {
             id: id.into(),
             message,
         };
-        match load_settings_layer(SettingsLayerKind::Global, dirs.settings_path()) {
+        match layer {
             SettingsLayerLoad::Invalid { message, .. } => {
-                diagnostics.push(diagnostic("axo", message))
+                diagnostics.push(diagnostic("axo", message.clone()))
             }
             SettingsLayerLoad::Loaded(layer) => {
                 let axo = layer.value.get("axo");
@@ -433,10 +444,8 @@ impl ExtensionService {
                 slot.phases.clear();
                 self.invalidate();
             } else if slot.enabled != enabled {
-                slot.scope
-                    .configure(&validate_enabled(enabled, true)?)
-                    .await
-                    .map_err(bridge_error)?;
+                let typed = validate_enabled(enabled, true)?;
+                slot.scope.configure(&typed).await.map_err(bridge_error)?;
                 slot.enabled = enabled.to_owned();
                 slot.phases
                     .retain(|id, _| enabled.iter().any(|entry| entry.id == *id));
@@ -487,16 +496,15 @@ impl ExtensionService {
             .unwrap_or_default();
         if let Some(slot) = state.scopes.get_mut(folder) {
             if !slot.active {
-                slot.scope
-                    .configure(&validate_enabled(enabled, true)?)
-                    .await
-                    .map_err(bridge_error)?;
+                let typed = validate_enabled(enabled, true)?;
+                slot.scope.configure(&typed).await.map_err(bridge_error)?;
                 slot.active = true;
                 slot.enabled = enabled.to_owned();
                 self.invalidate();
             }
             return Ok(Some(slot.scope.clone()));
         }
+        let typed = validate_enabled(enabled, true)?;
         let key = scope_key(folder_name);
         if state.scopes.values().any(|slot| slot.scope.key() == key) {
             return Err(ApiError::Internal(format!(
@@ -514,18 +522,17 @@ impl ExtensionService {
                 auto_install: true,
             })
             .map_err(bridge_error)?;
+        let engine = service.built.get().map(Arc::downgrade).unwrap_or_default();
         let watches = [
             self.watch(
                 service.this.clone(),
+                engine,
                 Some(folder.to_owned()),
                 scope.subscribe(),
             ),
             WatchTask(service.watch_models(&scope.models())),
         ];
-        scope
-            .configure(&validate_enabled(enabled, true)?)
-            .await
-            .map_err(bridge_error)?;
+        scope.configure(&typed).await.map_err(bridge_error)?;
         state.scopes.insert(
             folder.to_owned(),
             ScopeState {
@@ -558,6 +565,7 @@ impl ExtensionService {
     fn watch(
         &self,
         service: Weak<AxoService>,
+        engine: Weak<Engine>,
         folder: Option<PathBuf>,
         mut events: broadcast::Receiver<ExtensionEvent>,
     ) -> WatchTask {
@@ -568,10 +576,7 @@ impl ExtensionService {
                     Err(broadcast::error::RecvError::Lagged(_)) => None,
                     Err(broadcast::error::RecvError::Closed) => break,
                 };
-                let Some(service) = service.upgrade() else {
-                    break;
-                };
-                let Some(engine) = service.engine.lock().await.engine.clone() else {
+                let (Some(service), Some(engine)) = (service.upgrade(), engine.upgrade()) else {
                     break;
                 };
                 let ext = &engine.extensions;
@@ -956,38 +961,38 @@ impl AxoService {
             return;
         };
         runtime.spawn(async move {
-            let Some(engine) = service.engine.lock().await.engine.clone() else {
+            // Nothing to apply yet: the first `engine()` reads the settings.
+            let Some(engine) = service.built.get().cloned() else {
                 return;
             };
-            {
-                let ext = &engine.extensions;
-                let mut state = ext.mutation.lock().await;
-                if service.ensure_open().is_ok() {
-                    if let Err(error) = ext.apply_settings(&mut state, &service.dirs).await {
-                        tracing::warn!(%error, "extension configuration failed");
-                    }
-                }
-            }
-            // Outside the extension gate: stopping pi's helper must never hold up extensions.
-            if service.ensure_open().is_err() {
-                return;
-            }
-            let applied = engine
-                .pi
-                .apply(
-                    &engine.models,
-                    engine.axo.supervisor(),
-                    &service.dirs,
-                    service.bun.as_deref(),
-                )
-                .await;
-            match applied {
-                // Even between two empty provider sets: the pi status changed.
-                Ok(true) => service.emit_models_changed(),
-                Ok(false) => {}
-                Err(error) => tracing::warn!(%error, "pi configuration failed"),
+            if let Err(error) = service.reconcile(engine, super::Reload::IfChanged).await {
+                tracing::warn!(%error, "applying the global settings failed");
             }
         });
+    }
+
+    /// The policy-to-activation step of every host pass, under the reconciliation gate and
+    /// `state`'s extension guard: applies `settings`' policy, then configures the extension
+    /// lists of the same snapshot. A policy that cannot be read or compiled is logged and the
+    /// last working one stays in effect.
+    pub(super) async fn publish_host_settings(
+        &self,
+        engine: &Engine,
+        state: &mut ExtensionState,
+        settings: &HostSettings,
+    ) -> Result<(), ApiError> {
+        match settings
+            .policy()
+            .and_then(|policy| engine.policy.apply(policy))
+        {
+            Ok(true) => self.emit_models_changed(),
+            Ok(false) => {}
+            Err(error) => tracing::warn!(%error, "model policy not applied"),
+        }
+        engine
+            .extensions
+            .apply_settings(state, &settings.layer)
+            .await
     }
 
     pub(crate) fn release_extension_scope(&self, folder: &Path) {
@@ -999,7 +1004,9 @@ impl AxoService {
         // The claimed folder path is already canonical and remains its key if
         // the directory has been deleted or replaced since the claim.
         runtime.block_on(async {
-            let Some(engine) = self.engine.lock().await.engine.clone() else { return };
+            let Some(engine) = self.built.get().cloned() else {
+                return;
+            };
             let ext = &engine.extensions;
             let mut state = ext.mutation.lock().await;
             if self.ensure_open().is_ok() {
@@ -1229,10 +1236,15 @@ impl AxoService {
     ) -> Result<(), ApiError> {
         let engine = self.engine().await?;
         let ext = &engine.extensions;
+        let gate = self.gate.lock().await;
         let mut state = ext.mutation.lock().await;
         self.ensure_open()?;
         persist()?;
-        ext.apply_settings(&mut state, &self.dirs).await?;
+        // The same snapshot and policy step as a host pass, so this write never publishes
+        // enablement underneath a pass that has not applied its policy yet.
+        let settings = HostSettings::load(&self.dirs)?;
+        self.publish_host_settings(&engine, &mut state, &settings)
+            .await?;
         if let Some(folder) = folder {
             ext.scope(&mut state, self, folder).await?;
         }
@@ -1241,6 +1253,7 @@ impl AxoService {
         let mut published = ext.published.subscribe();
         ext.invalidate();
         drop(state);
+        drop(gate);
         let _ = published.changed().await;
         self.ensure_open()?;
         Ok(())
@@ -1454,6 +1467,7 @@ impl AxoService {
     ) -> Result<(), ApiError> {
         let engine = self.engine().await?;
         let ext = &engine.extensions;
+        let _gate = self.gate.lock().await;
         let mut state = ext.mutation.lock().await;
         self.ensure_open()?;
         if !id.contains('/') {
@@ -1469,7 +1483,9 @@ impl AxoService {
             false,
         )?;
         disable(&id)?;
-        ext.apply_settings(&mut state, &self.dirs).await?;
+        let settings = HostSettings::load(&self.dirs)?;
+        self.publish_host_settings(&engine, &mut state, &settings)
+            .await?;
         let result = ext.manager.uninstall(&id, delete_data).await;
         finish_installed_change(ext, &mut state, id, result)
     }

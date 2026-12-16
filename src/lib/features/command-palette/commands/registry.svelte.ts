@@ -276,12 +276,25 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
       run: openSettings
     }),
     appCommand({
+      // Keeps its Accounts-era ID: saved keybindings and unbound commands refer to it.
       id: 'accounts-settings',
-      label: 'Accounts Settings',
+      label: 'Providers Settings',
       group: 'General',
       icon: Settings01Icon,
-      keywords: ['accounts', 'subscriptions', 'usage', 'limits', 'claude', 'chatgpt', 'codex', 'login'],
-      run: () => openSettingsPage('accounts')
+      keywords: [
+        'providers',
+        'accounts',
+        'subscriptions',
+        'usage',
+        'limits',
+        'models',
+        'block',
+        'claude',
+        'chatgpt',
+        'codex',
+        'login'
+      ],
+      run: () => openSettingsPage('providers')
     }),
     appCommand({
       id: 'memory-settings',

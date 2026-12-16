@@ -50,7 +50,7 @@ const user = entry('user:1', {
 const thought = { type: 'thinking', text: 'Thinking', redacted: false } as const
 const message = entry('answer', {
   kind: 'assistant',
-  providerUnavailable: false,
+  failure: null,
   blocks: [{ type: 'text', text: 'Done' }],
   model: 'test/model',
   serviceTier: 'standard',
@@ -63,7 +63,7 @@ const message = entry('answer', {
 })
 const work = entry('work', {
   kind: 'assistant',
-  providerUnavailable: false,
+  failure: null,
   blocks: [
     thought,
     { type: 'text', text: 'Working' },
@@ -391,7 +391,7 @@ test('later config entries add no steps and maintenance joins the turn without e
 test('compactionTokensAfter reads post-compaction assistant input tokens or falls back to live context for the latest checkpoint', () => {
   const afterMsg = entry('a-after', {
     kind: 'assistant',
-    providerUnavailable: false,
+    failure: null,
     blocks: [{ type: 'text', text: 'Continued' }],
     model: 'test/m',
     serviceTier: 'standard',
@@ -425,7 +425,7 @@ test('compactionTokensAfter reads post-compaction assistant input tokens or fall
 test('call tool calls unwrap with explicit, running, then result name and args precedence', () => {
   const callEntry = entry('call-msg', {
     kind: 'assistant',
-    providerUnavailable: false,
+    failure: null,
     blocks: [
       { type: 'toolCall', id: 'c1', name: 'call', arguments: { tool: 'read', args: { path: 'a.ts' } }, partial: false },
       { type: 'toolCall', id: 'c2', name: 'call', arguments: {}, partial: false },

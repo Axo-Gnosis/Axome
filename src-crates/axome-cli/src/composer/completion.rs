@@ -257,10 +257,8 @@ pub(super) fn build_arg_completions(
                     || fuzzy_score(&format!("{tag} {} {desc}", role.model.unwrap_or("")), &q)
                         .is_some()
                 {
-                    let info = role
-                        .model
-                        .map(|m| format!("{m} · {desc}"))
-                        .unwrap_or_else(|| format!("inherits @default · {desc}"));
+                    let target = role.model.unwrap_or_else(|| role.missing_target());
+                    let info = format!("{target} · {desc}");
                     items.push(ArgItem {
                         label: tag.clone(),
                         insert: tag,

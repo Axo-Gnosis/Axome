@@ -5,19 +5,19 @@ import { getErrorMessage } from '$lib/utils/client-error'
 import { splitRemotePath } from '$lib/utils/paths'
 import { saveHostSection } from './settings.svelte'
 
-/** Host-scoped axo data, loaded on mount and refreshed when models or extensions change. */
-export function axoHostResource<T>(
-  host: string | null,
-  initial: T,
-  load: (host: string | null) => Promise<T>,
-  options: { loadingOnRefresh?: boolean } = {}
-): { data: T; loading: boolean; error: string | null; refresh: () => Promise<void> } {
-  const state = $state<{ data: T; loading: boolean; error: string | null }>({
-    data: initial,
+/**
+ * Models a host offers, kept current while the calling component is mounted: loaded once the
+ * listeners are registered, reloaded on that host's models or extensions events. Earlier models
+ * stay visible during a reload; the latest request wins.
+ */
+export function axoModels(
+  host: string | null
+): Readonly<{ models: ChatModel[]; loading: boolean; error: string | null }> {
+  const state = $state<{ models: ChatModel[]; loading: boolean; error: string | null }>({
+    models: [],
     loading: true,
     error: null
   })
-  let refreshCurrent: (() => Promise<void>) | null = null
   onMount(() => {
     const server = host === null ? null : (splitRemotePath(host)?.server ?? null)
     let disposed = false
@@ -26,14 +26,10 @@ export function axoHostResource<T>(
     async function refresh() {
       if (disposed) return
       const request = ++generation
-      if (options.loadingOnRefresh) {
-        state.loading = true
-        state.error = null
-      }
       try {
-        const next = await load(host)
+        const next = await backend.axo.models(host)
         if (request !== generation) return
-        state.data = next
+        state.models = next
         state.error = null
       } catch (error) {
         if (request === generation) state.error = getErrorMessage(error)
@@ -42,7 +38,6 @@ export function axoHostResource<T>(
       }
     }
 
-    refreshCurrent = refresh
     const changed = (event: { server: string | null }) => {
       if (event.server === server) void refresh()
     }
@@ -50,7 +45,6 @@ export function axoHostResource<T>(
     void Promise.allSettled(listeners).then(refresh)
     return () => {
       disposed = true
-      refreshCurrent = null
       generation++
       for (const listener of listeners)
         void listener.then(
@@ -59,42 +53,25 @@ export function axoHostResource<T>(
         )
     }
   })
-  return {
-    get data() {
-      return state.data
-    },
-    get loading() {
-      return state.loading
-    },
-    get error() {
-      return state.error
-    },
-    refresh: () => refreshCurrent?.() ?? Promise.resolve()
-  }
-}
-
-/** Models a host offers, kept current while the calling component is mounted. */
-export function axoModels(host: string | null): { models: ChatModel[]; loading: boolean; error: string | null } {
-  const resource = axoHostResource(host, [] as ChatModel[], backend.axo.models)
-  return {
-    get models() {
-      return resource.data
-    },
-    get loading() {
-      return resource.loading
-    },
-    get error() {
-      return resource.error
-    }
-  }
+  return state
 }
 
 export const BUILTIN_ROLES = ['default', 'reason', 'work', 'dash', 'conduct', 'memory'] as const
 
-/** Roles as settings define them, for pickers: built-ins first, then custom names. */
-export function settingsRoles(modelRoles: Record<string, string> | undefined, extra: string[] = []): ChatModelRole[] {
+/**
+ * Roles as settings define them, for pickers: built-ins first, then custom names.
+ * `@default` is `defaultModel`; a leftover `modelRoles.default` is ignored.
+ */
+export function settingsRoles(
+  modelRoles: Record<string, string> | undefined,
+  defaultModel: string | null | undefined,
+  extra: string[] = []
+): ChatModelRole[] {
   const names = new Set([...BUILTIN_ROLES, ...Object.keys(modelRoles ?? {}), ...extra])
-  return [...names].map((name) => ({ name, model: modelRoles?.[name] ?? null }))
+  return [...names].map((name) => ({
+    name,
+    model: (name === 'default' ? defaultModel : modelRoles?.[name]) ?? null
+  }))
 }
 
 export function saveAxo(patch: Record<string, unknown>, host: string | null): Promise<AxoSettings> {

@@ -83,7 +83,7 @@
 
   function openAccounts() {
     open = false
-    openSettingsPage('accounts')
+    openSettingsPage('providers')
   }
 </script>
 

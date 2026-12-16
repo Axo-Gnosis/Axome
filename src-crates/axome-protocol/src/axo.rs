@@ -1,10 +1,12 @@
-use crate::axo_settings::{AxoPiCredentials, AxoProjectAccess};
+use crate::axo_settings::{AxoModelPolicyRules, AxoPiCredentials, AxoProjectAccess};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AxoProvidersPayload {
     pub providers: Vec<AxoProvider>,
+    #[serde(default)]
+    pub policy_rules: AxoModelPolicyRules,
     pub models_file: AxoModelsFile,
     /// The host's pi bridge; project views share it.
     pub pi: AxoPiStatus,
@@ -55,6 +57,10 @@ pub struct AxoPiSignInMethod {
     pub label: String,
 }
 
+/// The `blocked_by` origin of Axome's own policy layer, which Settings edits; any other origin
+/// blocks from outside it.
+pub const POLICY_ORIGIN: &str = "Axome settings";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AxoProvider {
@@ -76,7 +82,63 @@ pub struct AxoProvider {
     /// The local credential resolution failure, if any. Never proof a server refused a token.
     pub problem: Option<String>,
     pub supports_usage: bool,
+    /// All known models, including those blocked by policy.
     pub models: u32,
+    pub shown: u32,
+    pub blocked_by: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AxoProviderModel {
+    pub selector: String,
+    pub id: String,
+    pub name: String,
+    pub context_window: u64,
+    pub blocked_by: Vec<String>,
+    /// Why a tick cannot show this model; `None` when its tick decides.
+    pub lock: Option<AxoModelLock>,
+}
+
+/// Why a tick cannot show a model: it stays hidden whether it is ticked or not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AxoModelLock {
+    /// A policy layer other than Axome's settings blocks it (`blocked_by` names it).
+    Foreign,
+    /// A global or provider block regex matches it.
+    Blocked,
+    /// A global or provider allow list it must pass has no regex matching it.
+    Excluded,
+}
+
+/// Which list of a regex rule scope an edit targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AxoModelRuleSide {
+    Allow,
+    Block,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AxoModelRuleOp {
+    /// Appends the pattern unless that list already holds it.
+    Add,
+    /// Removes every copy of the pattern from that list.
+    Remove,
+}
+
+/// Match counts for draft and saved regex rules over one scope's models.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AxoModelRulePreview {
+    /// Per requested pattern, in order: why it is invalid, if it is.
+    pub errors: Vec<Option<String>>,
+    /// Per requested pattern, in order: its matches; `None` when invalid.
+    pub matches: Vec<Option<u32>>,
+    /// Models any valid pattern matches.
+    pub union: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -803,11 +803,15 @@ fn entry_with(entries: &[SeqEntry], at: usize, index: &TranscriptIndex<'_>) -> O
                 StopReason::Aborted => ChatStopReason::Aborted,
             },
             error: assistant.error_message.clone(),
-            provider_unavailable: assistant
+            failure: match assistant
                 .failure
                 .as_ref()
                 .and_then(|failure| failure.code.as_deref())
-                == Some("provider_unavailable"),
+            {
+                Some("provider_unavailable") => Some(ChatFailure::ProviderUnavailable),
+                Some("model_blocked") => Some(ChatFailure::ModelBlocked),
+                _ => None,
+            },
             duration_ms: assistant.duration_ms,
             setup: setup.as_ref().map(|ran| ChatReplySetup {
                 agent: ran.agent.clone(),
@@ -1708,11 +1712,20 @@ mod tests {
     }
 
     #[test]
-    fn provider_unavailable_comes_only_from_the_failure_code() {
+    fn chat_failure_comes_only_from_the_failure_code() {
         for (code, message, expected) in [
-            (None, "provider test is unavailable", false),
-            (Some("other"), "provider test is unavailable", false),
-            (Some("provider_unavailable"), "Runner interrupted", true),
+            (None, "Model test/m is blocked", None),
+            (Some("other"), "provider test is unavailable", None),
+            (
+                Some("provider_unavailable"),
+                "Runner interrupted",
+                Some("providerUnavailable"),
+            ),
+            (
+                Some("model_blocked"),
+                "Denied by policy",
+                Some("modelBlocked"),
+            ),
         ] {
             let entries = log(vec![Entry::Message {
                 setup: None,
@@ -1731,7 +1744,7 @@ mod tests {
                 })),
             }]);
             let wire = serde_json::to_value(entry(&entries, 0).unwrap()).unwrap();
-            assert_eq!(wire["body"]["providerUnavailable"], expected);
+            assert_eq!(wire["body"]["failure"], serde_json::json!(expected));
             assert_eq!(wire["body"]["error"], message);
         }
     }

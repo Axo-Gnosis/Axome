@@ -254,7 +254,7 @@ mod tests {
                 },
                 stop_reason,
                 error: None,
-                provider_unavailable: false,
+                failure: None,
                 duration_ms: None,
                 setup: None,
             },

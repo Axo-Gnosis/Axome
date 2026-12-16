@@ -14,6 +14,22 @@ const SUBTITLES: Record<string, string> = {
   'openai-codex': 'Codex models with your ChatGPT plan'
 }
 
+/** The origin of the policy layer Settings edits; any other origin's block cannot be lifted here. */
+export const POLICY_ORIGIN = 'Axome settings'
+
+/** Blocking origins other than Settings, which a tick cannot lift. */
+export function foreignBlockers(blockedBy: readonly string[]): string[] {
+  return blockedBy.filter((origin) => origin !== POLICY_ORIGIN)
+}
+
+export type ProviderTick = 'all' | 'some' | 'none'
+
+/** A provider's checkbox: every model shown, some, or none (or the whole provider blocked). */
+export function providerTick(provider: AxoProvider): ProviderTick {
+  if (provider.blockedBy.length > 0 || (provider.shown === 0 && provider.models > 0)) return 'none'
+  return provider.shown === provider.models ? 'all' : 'some'
+}
+
 export const credentialReminder =
   'Remove and Log Out clear stored credentials and can sign out linked accounts. Keys in models.jsonc or the environment remain in effect.'
 
@@ -59,6 +75,10 @@ export function compareProviders(a: AxoProvider, b: AxoProvider): number {
 
 export function providerStatus(provider: AxoProvider): { tone: StatusTone; label: string } {
   if (provider.problem !== null) return { tone: 'danger', label: 'Needs attention' }
+  const foreign = foreignBlockers(provider.blockedBy)
+  if (foreign.length > 0) return { tone: 'waiting', label: `Blocked by ${foreign.join(', ')}` }
+  if (provider.blockedBy.length > 0) return { tone: 'waiting', label: 'Blocked' }
+  if (isSignedInAccount(provider)) return { tone: 'success', label: 'Signed in' }
   if (isConfigured(provider)) return { tone: 'success', label: 'Configured' }
   return { tone: 'idle', label: 'Not configured' }
 }

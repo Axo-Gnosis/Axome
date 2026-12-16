@@ -1,51 +1,39 @@
 <!--
   @component
-  ProviderIdentity — a provider's initial tile, attributed name, and a muted line
-  with its id (when it differs from the name) and a caller-supplied detail. Renders
-  two siblings for the caller's header row, which owns spacing and status.
+  ProviderIdentity — a provider's attributed name (`<name> via <bridge>`) and its plan
+  badge, or else its credential source badge. Renders siblings for the caller's row,
+  which owns layout; `class` sizes the name.
 -->
 
 <script lang="ts">
-  import type { Snippet } from 'svelte'
-  import type { AxoProvider } from '$lib/types/backend'
+  import { Badge } from '$lib/components/ui/badge'
+  import { sourceLabel } from '$lib/features/accounts/providers'
+  import type { AxoAccountUsage, AxoProvider } from '$lib/types/backend'
+  import { cn } from '$lib/utils/cn'
 
   let {
     provider,
-    live,
-    detail = null,
-    badge
+    usage,
+    title,
+    class: className
   }: {
     provider: AxoProvider
-    /** Accent the tile: the provider is usable now. */
-    live: boolean
-    detail?: string | null
-    /** Rendered after the name, on the same line. */
-    badge?: Snippet
+    usage: AxoAccountUsage | undefined
+    /** Tooltip on the name. */
+    title?: string
+    class?: string
   } = $props()
 
-  const showId = $derived(provider.id !== provider.name)
+  const rawSource = $derived(provider.source?.kind === 'oauth' ? null : sourceLabel(provider))
+  // `via pi` already names the source; skip the redundant `External: pi` badge.
+  const source = $derived(provider.via && provider.source?.kind === 'external' ? null : rawSource)
 </script>
 
-<span
-  aria-hidden="true"
-  class="grid size-8 shrink-0 place-items-center rounded-md border border-edge bg-raised font-mono text-md uppercase {live
-    ? 'text-accent'
-    : 'text-subtle'}"
+<span class={cn('font-semibold text-bright', className)} {title}
+  >{provider.name}{#if provider.via}{' '}<span class="font-normal text-muted">via {provider.via}</span>{/if}</span
 >
-  {provider.name[0]}
-</span>
-<div class="flex min-w-0 flex-1 flex-col gap-0.5">
-  <div class="flex items-center gap-2">
-    <span class="truncate text-md font-semibold text-bright" title={provider.id}
-      >{provider.name}{#if provider.via}<span class="font-normal text-muted"> via {provider.via}</span>{/if}</span
-    >
-    {@render badge?.()}
-  </div>
-  {#if showId || detail}
-    <span class="truncate text-xs text-muted"
-      >{#if showId}<span class="font-mono">{provider.id}</span>{/if}{#if showId && detail}
-        ·
-      {/if}{detail ?? ''}</span
-    >
-  {/if}
-</div>
+{#if usage?.plan}
+  <Badge variant="accent">{usage.plan}</Badge>
+{:else if source}
+  <Badge>{source}</Badge>
+{/if}

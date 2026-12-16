@@ -1,21 +1,81 @@
-use std::{path::Path, sync::Arc};
+use std::path::Path;
 
 use axo::{ConfigLayer, ConfigSource, PromptOverride, UserConfig, PROMPT_NAMES};
+use axome_protocol::axo_settings::{AxoModelPolicy, AxoPiSettings};
 use axome_protocol::settings::SettingsLayerKind;
 
 use crate::{
+    errors::ApiError,
     services::{
-        app_state_kv::AppStateKvService,
-        db::DatabaseService,
         integrations::IntegrationService,
-        settings_resolution::{load_settings_layer, validated_layer},
+        settings_resolution::{load_settings_layer, validated_layer, SettingsLayerLoad},
     },
     HostDirs,
 };
 
+/// One read of the global settings file: everything a host reconciliation applies, derived
+/// from the same parsed layer so policy, pi and extensions never come from different edits.
+pub(super) struct HostSettings {
+    pub extended_context: bool,
+    /// `Err` holds an `InvalidArgument` message for a hand edit that no longer parses.
+    pub policy: Result<AxoModelPolicy, String>,
+    pub pi: Result<AxoPiSettings, String>,
+    /// The unvalidated layer; the extension service keeps its own last-good lists and
+    /// diagnostics for malformed entries.
+    pub layer: SettingsLayerLoad,
+}
+
+impl HostSettings {
+    /// Reads the global settings file once; only I/O fails here.
+    pub(super) fn load(dirs: &HostDirs) -> Result<Self, ApiError> {
+        let path = dirs.settings_path();
+        // Preserve IO errors; the settings loader reports malformed JSON through diagnostics.
+        read_optional(&path).map_err(super::axo_error)?;
+        let layer = load_settings_layer(SettingsLayerKind::Global, path);
+        let catalog = IntegrationService::current();
+        let mut axo = validated_layer(
+            SettingsLayerKind::Global,
+            layer.clone(),
+            &catalog.settings_ids,
+        )
+        .and_then(|mut layer| layer.get_mut("axo").map(serde_json::Value::take))
+        .unwrap_or_default();
+        let mut take = |key: &str| {
+            axo.get_mut(key)
+                .map(serde_json::Value::take)
+                .filter(|value| !value.is_null())
+        };
+        // Validation has already stripped malformed policy lists.
+        let policy = take("modelPolicy")
+            .map(serde_json::from_value)
+            .transpose()
+            .map(Option::unwrap_or_default)
+            .map_err(|error| format!("axo.modelPolicy: {error}"));
+        let pi = take("pi")
+            .map(serde_json::from_value)
+            .transpose()
+            .map(Option::unwrap_or_default)
+            .map_err(|error| format!("axo.pi: {error}"));
+        let extended_context = take("extendedContext")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false);
+        Ok(Self {
+            extended_context,
+            policy,
+            pi,
+            layer,
+        })
+    }
+
+    pub(super) fn policy(&self) -> Result<&AxoModelPolicy, ApiError> {
+        self.policy
+            .as_ref()
+            .map_err(|message| ApiError::InvalidArgument(message.clone()))
+    }
+}
+
 pub(crate) struct AxomeConfig {
     pub dirs: HostDirs,
-    pub db: Arc<DatabaseService>,
 }
 
 impl AxomeConfig {
@@ -51,15 +111,9 @@ impl AxomeConfig {
 impl ConfigSource for AxomeConfig {
     fn user(&self) -> Result<UserConfig, axo::Error> {
         let mut layer = self.layer(&self.dirs.config, SettingsLayerKind::Global)?;
-        if let Some(settings) = layer
-            .settings
-            .as_mut()
-            .and_then(serde_json::Value::as_object_mut)
-        {
-            settings.remove("extensions");
+        if let Some(settings) = layer.settings.as_mut() {
+            prepare_user_settings(settings);
         }
-        let last_model = last_explicit_model(&self.db)?;
-        fill_roles(&mut layer.settings, last_model.as_deref());
         Ok(UserConfig {
             layer,
             context_files: vec![self
@@ -158,33 +212,33 @@ pub(super) fn browser_config(dirs: &HostDirs, folder: &Path) -> axome_browser::B
     }
 }
 
-pub(super) fn last_explicit_model(db: &DatabaseService) -> Result<Option<String>, axo::Error> {
-    AppStateKvService::get(db.read().conn(), "axo.lastExplicitModel")
-        .map_err(|error| axo::Error::Host(error.into()))?
-        .map(|json| serde_json::from_str::<String>(&json))
-        .transpose()
-        .map_err(|error| axo::Error::Host(error.into()))
-}
-
-pub(super) fn fill_roles(settings: &mut Option<serde_json::Value>, last_model: Option<&str>) {
-    let fallback = settings
-        .as_ref()
-        .and_then(|settings| settings.get("modelRoles"))
-        .and_then(|roles| roles.get("default"))
+/// Readies the global `axo` layer for axo: drops the host-owned `extensions` list and points
+/// `@default` and every unset built-in role at a nonempty `defaultModel`.
+pub(super) fn prepare_user_settings(settings: &mut serde_json::Value) {
+    let Some(settings) = settings.as_object_mut() else {
+        return;
+    };
+    settings.remove("extensions");
+    let Some(default) = settings
+        .get("defaultModel")
         .and_then(serde_json::Value::as_str)
-        .or(last_model)
-        .map(str::to_owned);
-    let Some(fallback) = fallback else { return };
-    let settings = settings.get_or_insert_with(|| serde_json::json!({}));
+        .filter(|model| !model.is_empty())
+        .map(str::to_owned)
+    else {
+        return;
+    };
     let roles = settings
-        .as_object_mut()
-        .expect("validated axo settings")
         .entry("modelRoles")
-        .or_insert_with(|| serde_json::json!({}))
-        .as_object_mut()
-        .expect("validated model roles");
-    for name in ["default", "reason", "work", "dash", "conduct", "memory"] {
-        roles.entry(name).or_insert_with(|| fallback.clone().into());
+        .or_insert(serde_json::Value::Null);
+    if !roles.is_object() {
+        *roles = serde_json::json!({});
+    }
+    let Some(roles) = roles.as_object_mut() else {
+        return;
+    };
+    roles.insert("default".to_owned(), default.clone().into());
+    for name in ["reason", "work", "dash", "conduct", "memory"] {
+        roles.entry(name).or_insert_with(|| default.clone().into());
     }
 }
 
@@ -200,54 +254,45 @@ pub(super) fn read_optional(path: &Path) -> Result<Option<String>, axo::Error> {
 }
 #[cfg(test)]
 mod tests {
-    use super::fill_roles;
+    use super::prepare_user_settings;
     use serde_json::json;
 
     #[test]
     fn role_fallback_preserves_explicit_roles() {
-        let mut configured = Some(json!({
-            "modelRoles": {"default": "provider/default", "dash": "provider/fast"},
-            "defaultThinkingLevel": "high"
-        }));
-        fill_roles(&mut configured, Some("provider/last"));
+        let mut unset = json!({"defaultModel": "provider/base:high:fast", "extensions": []});
+        prepare_user_settings(&mut unset);
         assert_eq!(
-            configured,
-            Some(json!({
+            unset,
+            json!({
+                "defaultModel": "provider/base:high:fast",
                 "modelRoles": {
-                    "default": "provider/default", "reason": "provider/default",
-                    "work": "provider/default", "dash": "provider/fast", "conduct": "provider/default",
-                    "memory": "provider/default"
-                },
-                "defaultThinkingLevel": "high"
-            }))
+                    "default": "provider/base:high:fast", "reason": "provider/base:high:fast",
+                    "work": "provider/base:high:fast", "dash": "provider/base:high:fast",
+                    "conduct": "provider/base:high:fast", "memory": "provider/base:high:fast"
+                }
+            })
         );
 
-        let original =
-            Some(json!({"modelRoles": {"custom": "provider/custom", "work": "provider/work"}}));
-        let mut unchanged = original.clone();
-        fill_roles(&mut unchanged, None);
-        assert_eq!(unchanged, original);
-        let mut from_last = original;
-        fill_roles(&mut from_last, Some("provider/last"));
+        let mut explicit = json!({
+            "defaultModel": "provider/base",
+            "modelRoles": {"work": "provider/work", "custom": "provider/custom"}
+        });
+        prepare_user_settings(&mut explicit);
         assert_eq!(
-            from_last,
-            Some(json!({"modelRoles": {
-                "custom": "provider/custom", "work": "provider/work",
-                "default": "provider/last", "reason": "provider/last",
-                "dash": "provider/last", "conduct": "provider/last", "memory": "provider/last"
-            }}))
+            explicit,
+            json!({
+                "defaultModel": "provider/base",
+                "modelRoles": {
+                    "work": "provider/work", "custom": "provider/custom",
+                    "default": "provider/base", "reason": "provider/base",
+                    "dash": "provider/base", "conduct": "provider/base", "memory": "provider/base"
+                }
+            })
         );
 
-        let mut absent = None;
-        fill_roles(&mut absent, None);
-        assert_eq!(absent, None);
-        fill_roles(&mut absent, Some("provider/last"));
-        assert_eq!(
-            absent,
-            Some(json!({"modelRoles": {
-                "default": "provider/last", "reason": "provider/last", "work": "provider/last",
-                "dash": "provider/last", "conduct": "provider/last", "memory": "provider/last"
-            }}))
-        );
+        let original = json!({"modelRoles": {"work": "provider/work"}, "defaultModel": ""});
+        let mut no_default = original.clone();
+        prepare_user_settings(&mut no_default);
+        assert_eq!(no_default, original);
     }
 }

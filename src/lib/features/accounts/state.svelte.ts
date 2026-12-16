@@ -1,7 +1,8 @@
 import { backend } from '$lib/api/backend'
-import type { AxoAccountUsage, AxoPiStatus, AxoProvider } from '$lib/types/backend'
+import type { AxoAccountUsage, AxoModelPolicyRules, AxoModelsFile, AxoPiStatus, AxoProvider } from '$lib/types/backend'
 import { getErrorMessage } from '$lib/utils/client-error'
 import { splitRemotePath } from '$lib/utils/paths'
+import { denseModelRules } from './policyRules'
 import { isSignedInAccount } from './providers'
 
 /**
@@ -13,6 +14,10 @@ export interface HostAccountsState {
   providers: AxoProvider[]
   /** The host's pi bridge, from the same read as `providers`; null before the first. */
   pi: AxoPiStatus | null
+  /** The host's models.jsonc, from the same read; null before the first. */
+  modelsFile: AxoModelsFile | null
+  /** The global and per-provider regex allow/block rules, from the same read. */
+  policyRules: AxoModelPolicyRules
   usage: Record<string, AxoAccountUsage>
   loaded: boolean
   /** The latest provider read failed. */
@@ -55,6 +60,8 @@ function entryFor(host: string | null): Entry {
     const state = $state<HostAccountsState>({
       providers: [],
       pi: null,
+      modelsFile: null,
+      policyRules: { allow: [], block: [], providers: {} },
       usage: {},
       loaded: false,
       error: null,
@@ -109,10 +116,7 @@ async function runReload(entry: Entry, ticket: number): Promise<void> {
   await listening?.ready
   if (ticket !== entry.providersRead) return
   const [read] = await Promise.all([
-    backend.axo.providers(null, entry.host).then(
-      ({ providers, pi }) => ({ providers, pi }),
-      (cause: unknown) => ({ cause })
-    ),
+    backend.axo.providers(null, entry.host).catch((cause: unknown) => ({ cause })),
     loadUsage(entry)
   ])
   if (ticket !== entry.providersRead) return
@@ -123,6 +127,8 @@ async function runReload(entry: Entry, ticket: number): Promise<void> {
   const { state } = entry
   state.providers = read.providers
   state.pi = read.pi
+  state.modelsFile = read.modelsFile
+  state.policyRules = denseModelRules(read.policyRules)
   state.loaded = true
   state.error = null
   entry.eligible = new Set(read.providers.filter(refreshable).map((provider) => provider.id))

@@ -9,8 +9,8 @@ use axo_ai::Models;
 use axome_protocol::axo::{AxoPiState, AxoPiStatus};
 use axome_protocol::axo_settings::{AxoPiCredentials, AxoPiSettings};
 
+use super::env;
 use super::extensions::ProviderExtensionOrigin;
-use super::{engine, env};
 use crate::{errors::ApiError, HostDirs};
 
 /// The `via` of every provider the bridge publishes.
@@ -61,15 +61,17 @@ impl PiBridge {
         }
     }
 
-    /// Brings the bridge in line with the global settings; `true` when it restarted or stopped.
+    /// Brings the bridge in line with `settings`, the global `axo.pi` of the caller's settings
+    /// snapshot; `true` when it restarted or stopped.
     pub(super) async fn apply(
         &self,
         models: &Models,
         supervisor: Arc<axo::ProcessSupervisor>,
         dirs: &HostDirs,
+        settings: AxoPiSettings,
         bun: Option<&Path>,
-    ) -> Result<bool, ApiError> {
-        self.apply_with(models, supervisor, dirs, || env::bun_path(bun).0)
+    ) -> bool {
+        self.apply_with(models, supervisor, dirs, settings, || env::bun_path(bun).0)
             .await
     }
 
@@ -78,18 +80,17 @@ impl PiBridge {
         models: &Models,
         supervisor: Arc<axo::ProcessSupervisor>,
         dirs: &HostDirs,
+        settings: AxoPiSettings,
         resolve_bun: impl FnOnce() -> Option<PathBuf>,
-    ) -> Result<bool, ApiError> {
+    ) -> bool {
         let _applying = self.applying.lock().await;
         if self.state.lock().closed {
-            return Ok(false);
+            return false;
         }
-        // Read under the gate, so a queued change applies the latest file, not a stale one.
-        let settings = engine::read_pi_settings(dirs)?;
         let old = {
             let mut state = self.state.lock();
             if state.settings == settings && state.pi.is_some() == settings.enabled {
-                return Ok(false);
+                return false;
             }
             state.pi.take()
         };
@@ -111,7 +112,7 @@ impl PiBridge {
         state.settings = settings;
         state.pi = pi;
         state.error = error;
-        Ok(true)
+        true
     }
 
     /// The published accounts and status, from one read of the bridge.
@@ -296,14 +297,18 @@ mod tests {
         });
 
         // No file: the defaults, on and shared.
-        assert_eq!(
-            engine::read_pi_settings(&dirs).unwrap(),
-            AxoPiSettings::default()
+        let read = |dirs: &HostDirs| {
+            super::super::config::HostSettings::load(dirs)
+                .unwrap()
+                .pi
+                .unwrap()
+        };
+        assert_eq!(read(&dirs), AxoPiSettings::default());
+        assert!(
+            bridge
+                .apply_with(&models, supervisor.clone(), &dirs, read(&dirs), || None)
+                .await
         );
-        assert!(bridge
-            .apply_with(&models, supervisor.clone(), &dirs, || None)
-            .await
-            .unwrap());
         let snapshot = bridge.snapshot();
         assert!(snapshot.accounts.is_empty());
         assert_eq!(
@@ -323,10 +328,11 @@ mod tests {
             &dirs,
             serde_json::json!({ "pi": { "enabled": false, "credentials": "separate" } }),
         );
-        assert!(bridge
-            .apply_with(&models, supervisor.clone(), &dirs, || None)
-            .await
-            .unwrap());
+        assert!(
+            bridge
+                .apply_with(&models, supervisor.clone(), &dirs, read(&dirs), || None)
+                .await
+        );
         let status = bridge.snapshot().status;
         assert_eq!(status.state, AxoPiState::Off);
         assert_eq!(status.credentials, AxoPiCredentials::Separate);
@@ -337,18 +343,20 @@ mod tests {
             Err(ApiError::InvalidArgument(_))
         ));
         // Unchanged settings are a no-op.
-        assert!(!bridge
-            .apply_with(&models, supervisor.clone(), &dirs, || None)
-            .await
-            .unwrap());
+        assert!(
+            !bridge
+                .apply_with(&models, supervisor.clone(), &dirs, read(&dirs), || None)
+                .await
+        );
 
         // Closed for good: nothing restarts it.
         write_settings(&dirs, serde_json::json!({ "pi": { "enabled": true } }));
         bridge.shutdown().await;
-        assert!(!bridge
-            .apply_with(&models, supervisor, &dirs, || None)
-            .await
-            .unwrap());
+        assert!(
+            !bridge
+                .apply_with(&models, supervisor, &dirs, read(&dirs), || None)
+                .await
+        );
         assert_eq!(bridge.snapshot().status.state, AxoPiState::Off);
     }
 }

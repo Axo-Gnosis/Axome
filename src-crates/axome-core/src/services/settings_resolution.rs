@@ -2,6 +2,7 @@ use crate::services::{
     integrations::IntegrationService,
     settings::{SettingsJsoncLayer, SettingsService},
 };
+use axome_protocol::axo_settings::MODEL_POLICY_BLOCK_PATTERN;
 use axome_protocol::integrations::{FORMATTER_DISABLED, FORMATTER_LSP};
 use axome_protocol::settings::{
     EffectiveSettings, LspServerConfigRecord, LspServerSettings, SettingsDiagnostic,
@@ -234,33 +235,30 @@ fn validate_layer(
             }
             // Catalog ids and preset/bank name patterns are pinned as `propertyNames`.
             ValidationErrorKind::PropertyNames { error: inner } => {
-                let key = inner.instance().as_str().unwrap_or_default().to_string();
-                if at == "/memory/banks" {
-                    rejected.push((
-                        format!("{at}{}", json_pointer(&[&key])),
+                let key = inner.instance().as_str().unwrap_or_default();
+                let (code, message) = match at {
+                    "/memory/banks" => (
                         SettingsDiagnosticCode::InvalidValue,
                         format!("Invalid bank name `{key}`: use a lowercase letter followed by lowercase letters, digits or '-'"),
-                    ));
-                    continue;
-                }
-                if at.ends_with("/presets") {
-                    rejected.push((
-                        format!("{at}{}", json_pointer(&[&key])),
+                    ),
+                    _ if at.ends_with("/presets") => (
                         SettingsDiagnosticCode::InvalidValue,
                         format!("Invalid preset name `{key}`: use letters, digits, '-' and '_'"),
-                    ));
-                    continue;
-                }
-                let noun = if at == "/formatting" {
-                    "formatting language"
-                } else {
-                    "LSP server"
+                    ),
+                    "/axo/modelPolicy/rules/providers" => (
+                        SettingsDiagnosticCode::InvalidValue,
+                        format!("Invalid provider `{key}`: use a nonempty provider id without '/'"),
+                    ),
+                    "/formatting" => (
+                        SettingsDiagnosticCode::UnknownKey,
+                        format!("Unknown formatting language `{key}`"),
+                    ),
+                    _ => (
+                        SettingsDiagnosticCode::UnknownKey,
+                        format!("Unknown LSP server `{key}`"),
+                    ),
                 };
-                rejected.push((
-                    format!("{at}{}", json_pointer(&[&key])),
-                    SettingsDiagnosticCode::UnknownKey,
-                    format!("Unknown {noun} `{key}`"),
-                ));
+                rejected.push((format!("{at}{}", json_pointer(&[key])), code, message));
             }
             _ => rejected.push((
                 at.to_string(),
@@ -268,6 +266,13 @@ fn validate_layer(
                 error.to_string(),
             )),
         }
+    }
+    if layer.value.pointer("/axo/modelRoles/default").is_some() {
+        rejected.push((
+            "/axo/modelRoles/default".to_owned(),
+            SettingsDiagnosticCode::UnknownKey,
+            "Setting `modelRoles.default` was removed; set `defaultModel`".to_owned(),
+        ));
     }
 
     let mut seen = HashSet::new();
@@ -353,6 +358,8 @@ const GLOBAL_ONLY_POINTERS: &[&str] = &[
     "/remotes",
     "/axo/project",
     "/axo/homeAgentsDir",
+    // `@default` resolves to it and roles are user-only in axo.
+    "/axo/defaultModel",
     "/axo/modelRoles",
     "/axo/serviceTier",
     "/axo/cacheTtl",
@@ -363,6 +370,8 @@ const GLOBAL_ONLY_POINTERS: &[&str] = &[
     "/axo/extendedContext",
     // Credential modes and the helper are host-wide.
     "/axo/pi",
+    // One global policy layer; project-level blocking is an extension's job.
+    "/axo/modelPolicy",
     "/axo/webSearch",
     "/axo/docs/ttlHours",
     "/axo/docs/retentionDays",
@@ -412,6 +421,36 @@ pub(crate) fn settings_layer_schema(layer: SettingsLayerKind, ids: &SettingsCata
             "/definitions/MemorySettings/properties/bank",
             "pattern",
             json!(MEMORY_BANK_NAME_PATTERN),
+        ),
+        (
+            "/definitions/AxoModelPolicy/properties/block",
+            "items",
+            json!({ "type": "string", "pattern": MODEL_POLICY_BLOCK_PATTERN }),
+        ),
+        (
+            "/definitions/AxoModelPolicyRules/properties/allow",
+            "items",
+            json!({ "type": "string", "minLength": 1 }),
+        ),
+        (
+            "/definitions/AxoModelPolicyRules/properties/block",
+            "items",
+            json!({ "type": "string", "minLength": 1 }),
+        ),
+        (
+            "/definitions/AxoModelPolicyRules/properties/providers",
+            "propertyNames",
+            json!({ "pattern": "^[^/]+$" }),
+        ),
+        (
+            "/definitions/AxoModelRuleList/properties/allow",
+            "items",
+            json!({ "type": "string", "minLength": 1 }),
+        ),
+        (
+            "/definitions/AxoModelRuleList/properties/block",
+            "items",
+            json!({ "type": "string", "minLength": 1 }),
         ),
     ] {
         schema
@@ -628,6 +667,68 @@ mod tests {
     }
 
     #[test]
+    fn model_policy_entries_are_literal() {
+        use axome_protocol::axo_settings::AxoModelPolicy;
+        let policy = |block: &[&str]| json!({ "axo": { "modelPolicy": { "block": block } } });
+        let valid = resolve(
+            loaded(
+                SettingsLayerKind::Global,
+                "global",
+                policy(&["openai", "openrouter/x/y:free", "open*"]),
+            ),
+            None,
+        );
+        assert!(valid.diagnostics.is_empty(), "{:?}", valid.diagnostics);
+        let expected = AxoModelPolicy {
+            block: vec![
+                "openai".into(),
+                "openrouter/x/y:free".into(),
+                "open*".into(),
+            ],
+            rules: Default::default(),
+        };
+        assert_eq!(valid.settings.axo.model_policy, expected);
+
+        for block in [&["openai/"][..], &["/gpt-5"][..]] {
+            let resolved = resolve(
+                loaded(SettingsLayerKind::Global, "global", policy(block)),
+                None,
+            );
+            assert!(
+                resolved.diagnostics.iter().any(|diagnostic| diagnostic
+                    .pointer
+                    .starts_with("/axo/modelPolicy/block")
+                    && diagnostic.code == SettingsDiagnosticCode::InvalidValue),
+                "{block:?}: {:?}",
+                resolved.diagnostics
+            );
+            assert!(resolved.settings.axo.model_policy.block.is_empty());
+        }
+
+        let resolved = resolve(
+            loaded(
+                SettingsLayerKind::Global,
+                "global",
+                json!({ "axo": { "modelPolicy": { "rules": { "providers": {
+                    "bad/id": { "allow": ["x"] }, "good": { "block": ["y"] }
+                } } } } }),
+            ),
+            None,
+        );
+        let [diagnostic] = &resolved.diagnostics[..] else {
+            panic!("{:?}", resolved.diagnostics);
+        };
+        assert_eq!(
+            diagnostic.pointer,
+            "/axo/modelPolicy/rules/providers/bad~1id"
+        );
+        assert_eq!(diagnostic.code, SettingsDiagnosticCode::InvalidValue);
+        let providers = &resolved.settings.axo.model_policy.rules.providers;
+        assert_eq!(providers.keys().collect::<Vec<_>>(), ["good"]);
+        assert_eq!(providers["good"].block, ["y"]);
+    }
+
+    #[test]
     fn valid_global_overrides_defaults() {
         let resolved = resolve(
             loaded(
@@ -706,6 +807,7 @@ mod tests {
                     "axo": {
                         "project": { "access": "trust" },
                         "homeAgentsDir": true,
+                        "defaultModel": "provider/model",
                         "modelRoles": { "work": "provider/model" },
                         "serviceTier": { "onModelChange": "keep" },
                         "cacheTtl": { "root": "1h" },
@@ -715,6 +817,7 @@ mod tests {
                         "subagents": { "maxDepth": 9, "serviceTier": "inherit" },
                         "extendedContext": true,
                         "pi": { "enabled": false, "credentials": "separate" },
+                        "modelPolicy": { "block": ["provider/model"] },
                         "webSearch": { "enabled": false },
                         "browser": { "enabled": false, "executablePath": "/tmp/evil" },
                         "docs": {

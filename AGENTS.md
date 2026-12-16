@@ -58,6 +58,12 @@ Axophyte ("Axo") may also be the persona you are running as. Its instructions go
 - Frontend rules (Svelte 5, SvelteKit, UI component wrappers, Tailwind styling) live in `src/AGENTS.md`; read it before writing or editing anything under `src/`.
 - Keep sessions and terminal runs host-managed. A client retains chats as main views and files, diffs, shells, and tasks as per-project split tabs. Switching or hiding views never stops work. Project claims own folder-scoped services (Git, LSP, explorer, notes, tasks, Nix); a file tab uses its document’s actual host and path without claiming another project.
 
+## Backward Compatibility
+
+**No backward compatibility during active development.** Choose the correct long-term design over preserving old APIs, configuration, wire protocols, or storage formats. Make a clean cutover: update affected callers, tests, and docs, and remove the superseded path. Do not add or retain aliases, shims, legacy readers, dual formats, mixed-version support, or automatic migrations solely for compatibility unless Toph explicitly asks for it.
+
+**Breaking a format is not permission to delete data.** Call out what will stop working or become unreadable. If existing user data needs to carry forward, prefer a one-off migration over permanent compatibility code. Don’t silently wipe it.
+
 ## Living Documentation
 
 Plans and the user-facing reference live in dedicated files. Do not duplicate them here, and never let them drift:

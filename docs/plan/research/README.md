@@ -5,6 +5,22 @@ Surveys of axo as Axome sees it. Each was made by a read-only subagent against a
 - **Labels:** claims marked [INFERENCE] were not verified directly.
 - **Axome side:** reports cite Axome at its HEAD of the day where they mention it. Axome had not changed between the `6cdaeb4` and `843cd73` surveys; later surveys follow Axome's own adoption work.
 
+## axo `5d562c9` (2026-12-16): pin-bump survey from `f3c9bd5`
+
+Written during the adoption from axo's source and a real build against the pinned revision. The topic is the [T20 follow-up](../plan.md#t20-axo-f3c9bd5-model-and-provider-blocking).
+
+| File | Question |
+|---|---|
+| [`axo-5d562c9/model-policy.md`](axo-5d562c9/model-policy.md) | What typed patterns, per-provider rules, `ModelFilter` and `Models::snapshot` change; what Axome adopts |
+
+## axo `f3c9bd5` (2026-12-16): pin-bump survey from `22fad44`
+
+Written during the adoption from axo's source and docs. The topic is [T20](../plan.md#t20-axo-f3c9bd5-model-and-provider-blocking).
+
+| File | Question |
+|---|---|
+| [`axo-f3c9bd5/model-policy.md`](axo-f3c9bd5/model-policy.md) | What model policy layers block, hide and still allow; how errors, open sessions and extension layers behave; what Axome's one global layer adopts and leaves to extensions |
+
 ## axo `22fad44` (2026-12-15): pin-bump survey from `81c906f`
 
 Written during the adoption from axo's public source and a real build. The topic is [T18](../plan.md#t18-axo-81c906f-provider-sign-in-status-and-the-combined-workspace), slice 3.

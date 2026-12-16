@@ -130,6 +130,7 @@ impl Fixture {
         let extensions = super::extensions::ExtensionService::new(axo.clone(), &dirs, None)
             .await
             .unwrap();
+        let policy = super::engine::EnginePolicy::new(&models);
         let service = AxoService::with_engine_and_events(
             db,
             dirs,
@@ -137,6 +138,7 @@ impl Fixture {
                 axo,
                 models,
                 extensions,
+                policy,
                 pi: super::pi::PiBridge::new(axome_protocol::axo_settings::AxoPiSettings {
                     enabled: false,
                     ..Default::default()
@@ -152,6 +154,16 @@ impl Fixture {
             api,
             host_events,
         }
+    }
+
+    /// The global `axo` settings section on disk.
+    fn global(&self) -> Value {
+        super::config::read_settings(
+            &self.service.dirs.settings_path(),
+            axome_protocol::settings::SettingsLayerKind::Global,
+        )
+        .unwrap()
+        .unwrap()
     }
 
     async fn create(&self) -> String {
@@ -187,6 +199,106 @@ impl Fixture {
             .unwrap();
         wait_settled(events, runs).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_first_pick_sets_the_default() {
+    let fixture = Fixture::new(vec![]).await;
+    fixture.create().await;
+    fixture.service.adopt_default_model("test/m2");
+    let settings = super::config::read_settings(
+        &fixture.service.dirs.settings_path(),
+        axome_protocol::settings::SettingsLayerKind::Global,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(settings["defaultModel"], "test/m");
+    assert_eq!(settings["generateTitles"], false);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn settings_model_policy_applies_without_reload_and_refuses_blocked_roles() {
+    use crate::errors::ApiError;
+    use axome_protocol::axo_settings::AxoSettings;
+
+    let fixture = Fixture::new(vec![]).await;
+    let engine = fixture.service.engine().await.unwrap();
+    assert!(engine.models.lookup("test", "m2").is_some());
+    fixture.host_events.lock().clear();
+    std::fs::write(
+        fixture.service.dirs.settings_path(),
+        json!({"axo": {"pi": {"enabled": false}, "modelPolicy": {"block": ["test/m2"]}}})
+            .to_string(),
+    )
+    .unwrap();
+    fixture.service.engine().await.unwrap();
+    assert!(engine.models.lookup("test", "m2").is_none());
+    assert!(engine.models.lookup("test", "m").is_some());
+    assert_eq!(
+        engine.models.blocked_by("test", "m2"),
+        Some(vec![axome_protocol::axo::POLICY_ORIGIN.to_owned()])
+    );
+    assert!(fixture
+        .host_events
+        .lock()
+        .iter()
+        .any(|event| matches!(event, HostEvent::ModelsChanged)));
+
+    let mut previous = AxoSettings::default();
+    previous.model_policy.block = vec!["test/m2".into()];
+    let mut settings = previous.clone();
+    settings.model_roles.insert("work".into(), "test/m2".into());
+    let error = fixture
+        .service
+        .validate_model_selectors(&previous, &settings, &engine.models)
+        .unwrap_err();
+    assert!(
+        matches!(&error, ApiError::InvalidArgument(message) if message.contains("blocked by Axome settings")),
+        "{error:?}"
+    );
+
+    // A hand-edited rule that is not a valid regex keeps the last working policy in effect.
+    std::fs::write(
+        fixture.service.dirs.settings_path(),
+        json!({"axo": {"pi": {"enabled": false}, "modelPolicy": {"rules": {"block": ["["]}}}})
+            .to_string(),
+    )
+    .unwrap();
+    fixture.service.engine().await.unwrap();
+    assert!(engine.models.lookup("test", "m2").is_none());
+    assert!(engine.models.lookup("test", "m").is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn explicit_picks_adopt_the_accepted_selector_not_separate_controls() {
+    let fixture = Fixture::new(vec![]).await;
+    let id = fixture
+        .service
+        .create(
+            &fixture.folder,
+            "test/m".into(),
+            ChatThinking::High,
+            ChatServiceTier::Standard,
+        )
+        .await
+        .unwrap();
+    assert_eq!(fixture.global()["defaultModel"], "test/m");
+    std::fs::write(
+        fixture.service.dirs.settings_path(),
+        json!({"axo": {"generateTitles": false, "pi": {"enabled": false}}}).to_string(),
+    )
+    .unwrap();
+    fixture
+        .service
+        .run_command(
+            &fixture.folder,
+            &id,
+            "model".into(),
+            json!({"model": "test/m2:high"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fixture.global()["defaultModel"], "test/m2:high");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1467,7 +1579,13 @@ fn missing_keys(axo: &Value, mirror: &Value, path: &str, out: &mut Vec<String>) 
 fn settings_mirror_defaults_match_axo() {
     let mirrored = serde_json::to_value(axome_protocol::axo_settings::AxoSettings::default())
         .expect("Axome settings serialize");
-    let axo_value = serde_json::to_value(axo::Settings::default()).expect("axo settings serialize");
+    let mut axo_value =
+        serde_json::to_value(axo::Settings::default()).expect("axo settings serialize");
+    // Effort belongs to the defaultModel selector; without a suffix we use axo's default.
+    axo_value
+        .as_object_mut()
+        .unwrap()
+        .remove("defaultThinkingLevel");
     let mut missing = Vec::new();
     missing_keys(&axo_value, &mirrored, "", &mut missing);
     assert!(

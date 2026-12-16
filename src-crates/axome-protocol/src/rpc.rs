@@ -449,6 +449,25 @@ macro_rules! axome_rpc_ops {
             #[route(server)]
             AxoProviders => axo_providers(scope_folder: Option<String>) -> $crate::axo::AxoProvidersPayload;
             #[route(server)]
+            AxoModelPolicySet => axo_model_policy_set(target: String, enabled: bool) -> ();
+            #[route(server)]
+            AxoModelPolicyEdit => axo_model_policy_edit(
+                provider: Option<String>,
+                side: $crate::axo::AxoModelRuleSide,
+                op: $crate::axo::AxoModelRuleOp,
+                pattern: String,
+            ) -> ();
+            #[route(server)]
+            AxoModelPolicyPreview => axo_model_policy_preview(
+                provider: Option<String>,
+                providers: Vec<String>,
+                patterns: Vec<String>,
+            ) -> $crate::axo::AxoModelRulePreview;
+            #[route(server)]
+            AxoProviderModels => axo_provider_models(providers: Vec<String>) -> std::collections::BTreeMap<String, Vec<$crate::axo::AxoProviderModel>>;
+            #[route(server)]
+            AxoProviderRelist => axo_provider_relist(provider: String) -> ();
+            #[route(server)]
             AxoModels => axo_models() -> Vec<$crate::chat::ChatModel>;
             #[route(server)]
             AxoProviderSetKey => axo_provider_set_key(provider: String, key: String, scope_folder: Option<String>) -> ();

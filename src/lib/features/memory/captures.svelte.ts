@@ -3,7 +3,7 @@ import { backend } from '$lib/api/backend'
 import type { Unsubscribe } from '$lib/api/transport'
 import { chatHostKey } from '$lib/features/chat/identity'
 import { notify } from '$lib/features/notifications/state.svelte'
-import { openSettingsPage } from '$lib/features/settings/dialog/actions'
+import { openSettingsPageFor } from '$lib/features/settings/dialog/actions'
 import { closeSettings } from '$lib/features/settings/dialog/state.svelte'
 import { openSessionItem } from '$lib/features/workbench/actions.svelte'
 import { openFileLocation } from '$lib/features/workbench/links/openLink'
@@ -126,8 +126,9 @@ export async function openBank(hostFolder: string | null, bank: string): Promise
   }
 }
 
-export function openModels(): void {
-  openSettingsPage('models')
+/** Roles on the host the run belongs to, wherever settings are open. */
+export function openRoles(run: CaptureRun): void {
+  openSettingsPageFor('roles', uiFolder(run))
 }
 
 /** Reopen the run's chat, opening its folder if needed; the chat then opens the run's band. */
@@ -157,7 +158,7 @@ function toast(run: CaptureRun): void {
     notify.error(
       `Memory couldn’t save from “${title}”`,
       `${run.error} ${run.facts.length ? 'It' : 'Nothing was saved; it'} will try again next time this chat closes or compacts.`,
-      { actions: run.noModel ? [{ label: 'Open Models', run: openModels }] : [] }
+      { actions: run.noModel ? [{ label: 'Open Roles', run: () => openRoles(run) }] : [] }
     )
     return
   }

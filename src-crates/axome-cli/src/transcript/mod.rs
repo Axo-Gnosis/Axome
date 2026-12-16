@@ -2561,7 +2561,7 @@ mod tests {
                     error: None,
                     setup: None,
                     usage: empty_usage(),
-                    provider_unavailable: false,
+                    failure: None,
                 },
             },
             ChatEntry {
@@ -2594,7 +2594,7 @@ mod tests {
                     error: None,
                     setup: None,
                     usage: empty_usage(),
-                    provider_unavailable: false,
+                    failure: None,
                 },
             },
             user_entry("u2", "follow-up question", None),
@@ -2731,7 +2731,7 @@ mod tests {
                         cost: None,
                         cost_billed: false,
                     },
-                    provider_unavailable: false,
+                    failure: None,
                 },
             },
         ];
@@ -2810,7 +2810,7 @@ mod tests {
                         cost: None,
                         cost_billed: false,
                     },
-                    provider_unavailable: false,
+                    failure: None,
                 },
             },
         ];
@@ -2889,7 +2889,7 @@ mod tests {
                         cost: None,
                         cost_billed: false,
                     },
-                    provider_unavailable: false,
+                    failure: None,
                 },
             },
             ChatEntry {

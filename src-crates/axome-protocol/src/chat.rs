@@ -72,9 +72,9 @@ pub struct ChatModelRole {
 pub struct ChatModelCatalog {
     /// Models of providers whose credentials resolve on the host, sorted by provider then name.
     pub models: Vec<ChatModel>,
-    /// Explicit user roles in configured order; fallback-only slots are omitted.
+    /// `default` first when configured, then explicit user roles in configured order.
     pub roles: Vec<ChatModelRole>,
-    /// Resolved `defaultModel`, or `@default` when unset, when it is in `models`.
+    /// Resolved global `defaultModel` when it is in `models`.
     pub default_model: Option<String>,
     pub default_thinking: ChatThinking,
     pub default_service_tier: ChatServiceTier,
@@ -171,6 +171,13 @@ pub struct ChatUsage {
     /// The cost is what the provider billed, not a catalog estimate.
     #[serde(default)]
     pub cost_billed: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ChatFailure {
+    ProviderUnavailable,
+    ModelBlocked,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -323,7 +330,7 @@ pub enum ChatEntryBody {
         usage: ChatUsage,
         stop_reason: ChatStopReason,
         error: Option<String>,
-        provider_unavailable: bool,
+        failure: Option<ChatFailure>,
         duration_ms: Option<u64>,
         /// Absent on replies recorded before axo stamped them.
         setup: Option<ChatReplySetup>,

@@ -4,6 +4,20 @@
   their dialogs for the provider rows its children render.
 -->
 
+<script lang="ts" module>
+  import type { LoginRequest as Login } from '$lib/features/accounts/providers'
+  import type { AxoProvider as Provider } from '$lib/types/backend'
+
+  export interface CredentialsApi {
+    /** Starts setting up a provider: logs in when it offers that, else asks for a key. */
+    setUp: (provider: Provider) => void
+    /** Runs a login that no provider row offers, such as a pi sign-in. */
+    login: (request: Login) => void
+    /** Disabled, or an action or its dialog is in progress. */
+    readonly active: boolean
+  }
+</script>
+
 <script lang="ts">
   import type { Snippet } from 'svelte'
   import { backend } from '$lib/api/backend'
@@ -32,7 +46,7 @@
     scopeFolder: string | null
     disabled: boolean
     onChanged: () => void
-    children: Snippet<[actions: Snippet<[AxoProvider]>]>
+    children: Snippet<[actions: Snippet<[AxoProvider]>, credentials: CredentialsApi]>
   } = $props()
 
   let keyProvider = $state<AxoProvider | null>(null)
@@ -65,6 +79,30 @@
     closeKey()
   }
 
+  /** The one way a login starts; ignored while another action or dialog is active. */
+  function startLogin(request: LoginRequest) {
+    if (active) return
+    error = null
+    loginRequest = request
+  }
+
+  function startKey(provider: AxoProvider) {
+    if (active) return
+    error = null
+    keyProvider = provider
+  }
+
+  const credentials: CredentialsApi = {
+    setUp: (provider) => {
+      if (provider.actions.login) startLogin(providerLoginRequest(provider, scopeFolder))
+      else if (provider.actions.setKey) startKey(provider)
+    },
+    login: startLogin,
+    get active() {
+      return active
+    }
+  }
+
   async function remove(provider: AxoProvider) {
     if (active) return
     busy = true
@@ -86,21 +124,11 @@
       size="xs"
       variant={isReady(provider) ? 'default' : 'accent'}
       disabled={active}
-      onclick={() => {
-        error = null
-        loginRequest = providerLoginRequest(provider, scopeFolder)
-      }}>Log In</Button
+      onclick={() => startLogin(providerLoginRequest(provider, scopeFolder))}>Log In</Button
     >
   {/if}
   {#if provider.actions.setKey}
-    <Button
-      size="xs"
-      disabled={active}
-      onclick={() => {
-        error = null
-        keyProvider = provider
-      }}
-    >
+    <Button size="xs" disabled={active} onclick={() => startKey(provider)}>
       {provider.source?.kind === 'apiKey' ? 'Update Key' : 'Add Key'}
     </Button>
   {/if}
@@ -109,7 +137,7 @@
   {/if}
 {/snippet}
 
-{@render children(actions)}
+{@render children(actions, credentials)}
 
 <ApiKeyDialog
   open={keyProvider !== null}

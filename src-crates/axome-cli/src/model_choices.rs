@@ -4,12 +4,13 @@
 
 use axome_protocol::{axo_settings::AxoSettings, chat::ChatModelCatalog};
 
-/// Built-in Axome model role slots (always shown in order; custom roles follow).
+/// `@default` is `defaultModel`, the selector every unset standard role inherits.
+const DEFAULT_ROLE: &str = "default";
+const DEFAULT_DESCRIPTION: &str = "Primary fallback model for chats and unset roles";
+
+/// Built-in Axome model role slots that inherit `@default` while unset
+/// (always shown in order; custom roles follow).
 pub const STANDARD_ROLES: &[(&str, &str)] = &[
-    (
-        "default",
-        "Primary fallback model for chats and unset roles",
-    ),
     ("reason", "Reasoning/planning modes (/plan, /research)"),
     ("work", "Bundled `task` subagent for implementation work"),
     (
@@ -23,7 +24,9 @@ pub const STANDARD_ROLES: &[(&str, &str)] = &[
 /// Where a role comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RoleKind {
-    /// A built-in slot with its description.
+    /// `@default`, backed by `defaultModel`.
+    Default,
+    /// An inheritable built-in slot with its description.
     Standard(&'static str),
     /// A custom role assigned in settings.
     Custom,
@@ -43,65 +46,93 @@ impl RoleChoice<'_> {
     /// The picker's description of this role.
     pub fn description(&self) -> &'static str {
         match self.kind {
+            RoleKind::Default => DEFAULT_DESCRIPTION,
             RoleKind::Standard(desc) => desc,
             RoleKind::Custom => "Custom model role",
             RoleKind::Catalog => "Configured role",
         }
     }
+
+    /// What to show in place of the target when `model` is `None`.
+    pub fn missing_target(&self) -> &'static str {
+        match self.kind {
+            RoleKind::Default => "(not set)",
+            RoleKind::Standard(_) => "(inherits @default)",
+            RoleKind::Custom | RoleKind::Catalog => "(unresolved)",
+        }
+    }
 }
 
-fn is_standard(name: &str) -> bool {
-    STANDARD_ROLES.iter().any(|(std_name, _)| *std_name == name)
+fn is_reserved(name: &str) -> bool {
+    name == DEFAULT_ROLE || STANDARD_ROLES.iter().any(|(std_name, _)| *std_name == name)
 }
 
-/// The Settings editor's slots: standard roles then custom settings roles,
-/// each with only its settings assignment.
+/// The Settings editor's slots: the inheritable standard roles then custom
+/// settings roles, each with only its settings assignment. `@default` has its
+/// own Default model row.
 pub fn editor_roles(axo: &AxoSettings) -> impl Iterator<Item = RoleChoice<'_>> {
-    roles(axo, None)
+    standard_roles(axo, |_| None).chain(custom_roles(axo))
 }
 
-/// Roles offered for selection: settings assignments win, unset standard
-/// slots fall back to the catalog, then catalog-only roles follow.
+/// Roles offered for selection: `@default`, the standard slots, custom settings
+/// roles, then catalog-only roles. Settings assignments win; unset `@default`
+/// and standard slots fall back to the catalog's role of the same name.
 pub fn selectable_roles<'a>(
     axo: &'a AxoSettings,
     catalog: Option<&'a ChatModelCatalog>,
 ) -> impl Iterator<Item = RoleChoice<'a>> {
-    let catalog_only = catalog
-        .into_iter()
-        .flat_map(|cat| &cat.roles)
-        .filter(|role| !is_standard(&role.name) && !axo.model_roles.contains_key(&role.name))
+    let catalog_roles = catalog.into_iter().flat_map(|cat| &cat.roles);
+    let known = catalog_roles.clone();
+    let from_catalog = move |name: &str| {
+        known
+            .clone()
+            .find(|role| role.name == name)?
+            .model
+            .as_deref()
+    };
+    let default = RoleChoice {
+        name: DEFAULT_ROLE,
+        model: axo
+            .default_model
+            .as_deref()
+            .or_else(|| from_catalog(DEFAULT_ROLE)),
+        kind: RoleKind::Default,
+    };
+    let extras = catalog_roles
+        .filter(|role| !is_reserved(&role.name) && !axo.model_roles.contains_key(&role.name))
         .map(|role| RoleChoice {
             name: &role.name,
             model: role.model.as_deref(),
             kind: RoleKind::Catalog,
         });
-    roles(axo, catalog).chain(catalog_only)
+    std::iter::once(default)
+        .chain(standard_roles(axo, from_catalog))
+        .chain(custom_roles(axo))
+        .chain(extras)
 }
 
-fn roles<'a>(
+fn standard_roles<'a>(
     axo: &'a AxoSettings,
-    fallback: Option<&'a ChatModelCatalog>,
+    fallback: impl Fn(&str) -> Option<&'a str> + 'a,
 ) -> impl Iterator<Item = RoleChoice<'a>> {
-    let standard = STANDARD_ROLES.iter().map(move |&(name, desc)| RoleChoice {
+    STANDARD_ROLES.iter().map(move |&(name, desc)| RoleChoice {
         name,
-        model: axo.model_roles.get(name).map(String::as_str).or_else(|| {
-            fallback?
-                .roles
-                .iter()
-                .find(|role| role.name == name)?
-                .model
-                .as_deref()
-        }),
+        model: axo
+            .model_roles
+            .get(name)
+            .map(String::as_str)
+            .or_else(|| fallback(name)),
         kind: RoleKind::Standard(desc),
-    });
-    let custom = axo
-        .model_roles
+    })
+}
+
+fn custom_roles(axo: &AxoSettings) -> impl Iterator<Item = RoleChoice<'_>> {
+    axo.model_roles
         .iter()
-        .filter(|(name, _)| !is_standard(name))
+        .filter(|(name, _)| !is_reserved(name))
         .map(|(name, model)| RoleChoice {
             name,
             model: Some(model),
             kind: RoleKind::Custom,
-        });
-    standard.chain(custom)
+        })
 }

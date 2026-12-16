@@ -60,9 +60,9 @@
               <StatusDot tone="success" size="sm" />
               <span>Signed in</span>
             </div>
-            <Button variant="default" size="sm" onclick={() => openSettingsPage('accounts')}>Manage</Button>
+            <Button variant="default" size="sm" onclick={() => openSettingsPage('providers')}>Manage</Button>
           {:else}
-            <Button variant="accent" size="sm" onclick={() => openSettingsPage('accounts')}>Sign In</Button>
+            <Button variant="accent" size="sm" onclick={() => openSettingsPage('providers')}>Sign In</Button>
           {/if}
         </div>
       </li>

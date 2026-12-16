@@ -11,7 +11,10 @@ use std::collections::HashSet;
 use std::ops::RangeInclusive;
 
 use axome_protocol::{
-    axo::{AxoAuthState, AxoCredentialSource, AxoLoginQuestionKind, AxoLoginStatus, AxoProvider},
+    axo::{
+        AxoAuthState, AxoCredentialSource, AxoLoginQuestionKind, AxoLoginStatus, AxoProvider,
+        POLICY_ORIGIN,
+    },
     chat::{ChatAgentRunAs, ChatModel, ChatServiceTier, ChatThinking},
     session::IndexedSession,
 };
@@ -795,6 +798,23 @@ fn provider_window(
     })
 }
 
+/// "blocked", naming the blockers other than Axome's own settings; `None` when unblocked.
+fn blocked_label(blocked_by: &[String]) -> Option<String> {
+    if blocked_by.is_empty() {
+        return None;
+    }
+    let others: Vec<&str> = blocked_by
+        .iter()
+        .map(String::as_str)
+        .filter(|origin| *origin != POLICY_ORIGIN)
+        .collect();
+    Some(if others.is_empty() {
+        "blocked".to_owned()
+    } else {
+        format!("blocked by {}", others.join(", "))
+    })
+}
+
 fn provider_row(p: &AxoProvider, palette: &Palette) -> Line<'static> {
     let st = match (&p.problem, p.state) {
         (Some(_), _) => palette.err("attention"),
@@ -812,7 +832,14 @@ fn provider_row(p: &AxoProvider, palette: &Palette) -> Line<'static> {
     };
     let mut spans = vec![Span::raw(format!("{:<18} ", provider_label(p)))];
     spans.extend(pad_line(Line::from(st), 11).spans);
-    spans.push(Span::raw(format!("  src:{src:<13} ({} models)", p.models)));
+    spans.push(Span::raw(format!(
+        "  src:{src:<13} ({} / {} models)",
+        p.shown, p.models
+    )));
+    if let Some(blocked) = blocked_label(&p.blocked_by) {
+        spans.push(Span::raw(" "));
+        spans.push(palette.warn(blocked));
+    }
     if p.id != p.name {
         spans.push(Span::raw(" "));
         spans.push(palette.dim(p.id.clone()));
@@ -1023,7 +1050,7 @@ fn render_overlay_content(
                         let target = role
                             .model
                             .map(|m| palette.accent_soft(m))
-                            .unwrap_or_else(|| palette.muted("(inherits @default)"));
+                            .unwrap_or_else(|| palette.muted(role.missing_target()));
                         let mut spans = vec![pill, Span::raw("  ")];
                         spans.extend(pad_line(Line::from(target), 28).spans);
                         spans.push(Span::raw("  "));
@@ -1532,13 +1559,16 @@ mod model_picker_tests {
             models: (0..14)
                 .map(|i| model(format!("test/model-{i:02}"), "Base model"))
                 .collect(),
-            roles: (0..14)
-                .map(|i| ChatModelRole {
-                    name: format!("remote-role-{i:02}"),
-                    model: None,
-                })
-                .collect(),
-            default_model: None,
+            roles: std::iter::once(ChatModelRole {
+                name: "default".into(),
+                model: Some("test/model-00".into()),
+            })
+            .chain((0..14).map(|i| ChatModelRole {
+                name: format!("remote-role-{i:02}"),
+                model: None,
+            }))
+            .collect(),
+            default_model: Some("test/model-00".into()),
             default_thinking: ChatThinking::Medium,
             default_service_tier: ChatServiceTier::Standard,
         };
@@ -1625,6 +1655,15 @@ mod model_picker_tests {
     #[test]
     fn short_frames_show_the_choice_enter_will_apply() {
         let mut state = picker_state();
+        let roles: Vec<_> =
+            selectable_roles(&state.effective_settings().axo, state.catalog.as_ref()).collect();
+        let defaults: Vec<_> = roles.iter().filter(|r| r.name == "default").collect();
+        assert_eq!(
+            defaults.len(),
+            1,
+            "catalog @default must not duplicate the built-in"
+        );
+        assert_eq!(defaults[0].model, Some("test/model-00"));
         let far = usize::MAX;
         assert!(matches!(
             assert_highlighted(&state, 0, "", far, "@remote-role-13"),
@@ -1751,6 +1790,8 @@ mod model_picker_tests {
             problem: None,
             supports_usage: false,
             models: 1,
+            shown: 1,
+            blocked_by: Vec::new(),
         }
     }
 
@@ -1769,6 +1810,7 @@ mod model_picker_tests {
                 path: "models.jsonc".into(),
                 error: Some("bad json".into()),
             },
+            policy_rules: Default::default(),
             pi: axome_protocol::axo::AxoPiStatus {
                 enabled: false,
                 credentials: Default::default(),
@@ -1885,6 +1927,7 @@ mod model_picker_tests {
                 path: "models.jsonc".into(),
                 error: None,
             },
+            policy_rules: Default::default(),
             pi: axome_protocol::axo::AxoPiStatus {
                 enabled: false,
                 credentials: Default::default(),

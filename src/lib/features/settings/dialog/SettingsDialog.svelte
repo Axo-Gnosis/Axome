@@ -34,7 +34,6 @@
     SlidersHorizontalIcon,
     SparklesIcon,
     Settings01Icon,
-    UserAccountIcon,
     Wrench01Icon
   } from '@hugeicons/core-free-icons'
   import Icon, { type IconData } from '$lib/icons/Icon.svelte'
@@ -52,9 +51,8 @@
   import ShellView from '$lib/features/settings/views/ShellView.svelte'
   import WindowView from '$lib/features/settings/views/WindowView.svelte'
   import RemoteServersView from '$lib/features/settings/views/RemoteServersView.svelte'
-  import AccountsView from '$lib/features/settings/views/AccountsView.svelte'
   import ProvidersView from '$lib/features/settings/views/ProvidersView.svelte'
-  import ModelsView from '$lib/features/settings/views/ModelsView.svelte'
+  import RolesView from '$lib/features/settings/views/RolesView.svelte'
   import BehaviorView from '$lib/features/settings/views/BehaviorView.svelte'
   import ToolsView from '$lib/features/settings/views/ToolsView.svelte'
   import ExtensionsView from '$lib/features/settings/views/ExtensionsView.svelte'
@@ -65,10 +63,13 @@
   import { getSaveStatus } from '../views/autoSaver.svelte'
   import {
     closeExtensionDetail,
+    closeProviderDetail,
     getExtensionContextFolder,
     getExtensionDetail,
     getPageSections,
+    getProviderDetail,
     getSettingsLoadFolder,
+    getSettingsOpenRevision,
     getSettingsPage,
     isExtensionProjectScroll,
     setSettingsPage
@@ -134,28 +135,20 @@
       title: 'Agent',
       items: [
         {
-          id: 'accounts',
-          view: AccountsView,
-          host: true,
-          label: 'Accounts',
-          description:
-            'Accounts you sign in to, including ones managed by other tools. Limits update from new provider connections and refresh on demand at most every five minutes. Key-only providers stay in Providers.',
-          icon: icon(UserAccountIcon)
-        },
-        {
           id: 'providers',
           view: ProvidersView,
           host: true,
           label: 'Providers',
-          description: 'API keys and custom model providers. Open chats pick up changes right away.',
+          description:
+            'Accounts, API keys and custom model providers, which of their models are shown, and account usage. Open chats pick up changes right away.',
           icon: icon(CloudIcon)
         },
         {
-          id: 'models',
-          view: ModelsView,
+          id: 'roles',
+          view: RolesView,
           host: true,
-          label: 'Models',
-          description: `Default model, thinking level and model roles. ${AXO_NOTE}`,
+          label: 'Roles',
+          description: `The default model and the models behind each role. ${AXO_NOTE}`,
           icon: icon(SparklesIcon)
         },
         {
@@ -252,6 +245,15 @@
 
   const hostSectionServer = $derived(activeItem.host ? server : null)
   const extensionDetail = $derived(activeItem.id === 'extensions' ? getExtensionDetail() : null)
+  const providerDetail = $derived(activeItem.id === 'providers' ? getProviderDetail() : null)
+  // The open page's detail view; the page label leads its breadcrumb and Back returns to the page.
+  const detailBreadcrumb = $derived(
+    extensionDetail
+      ? { title: extensionDetail.id, onBack: closeExtensionDetail }
+      : providerDetail
+        ? { title: providerDetail.label, onBack: closeProviderDetail }
+        : null
+  )
   const extensionFolder = $derived(getExtensionContextFolder())
 
   // SECTIONS //
@@ -304,8 +306,8 @@
   })
 
   function openPage(id: string) {
-    if (id === 'extensions' && extensionDetail) {
-      closeExtensionDetail()
+    if (id === activeItem.id && detailBreadcrumb) {
+      detailBreadcrumb.onBack()
       return
     }
     setSettingsPage(id)
@@ -339,6 +341,7 @@
     if (!open) return
     const folder = host
     void attempt
+    void getSettingsOpenRevision()
     let active = true
     load = null
     void untrack(() => loadSettings(folder)).then(
@@ -356,8 +359,11 @@
     }
   })
 
+  // Opening or leaving a detail starts at the top, except returning from a project extension,
+  // where ExtensionsView scrolls to the project list itself.
   $effect(() => {
     void extensionDetail?.id
+    void providerDetail?.id
     untrack(() => {
       if (extensionDetail || !isExtensionProjectScroll()) viewport?.scrollTo({ top: 0 })
     })
@@ -452,12 +458,17 @@
 
   <main class="flex min-w-0 flex-1 flex-col">
     <header class="flex h-12 shrink-0 items-center justify-between border-b border-edge px-5">
-      {#if extensionDetail}
-        <div class="flex min-w-0 items-center gap-2 text-md">
-          <Button variant="text" size="sm" onclick={closeExtensionDetail}>Extensions</Button>
-          <span aria-hidden="true" class="text-muted">/</span>
-          <h1 class="truncate font-mono text-bright">{extensionDetail.id}</h1>
-        </div>
+      {#if detailBreadcrumb}
+        <nav aria-label="Breadcrumb" class="flex min-w-0 items-center gap-2 text-md font-semibold">
+          <Button
+            type="button"
+            variant="text"
+            class="rounded-sm p-0 text-md font-semibold"
+            onclick={detailBreadcrumb.onBack}>{activeItem.label}</Button
+          >
+          <span aria-hidden="true" class="shrink-0 font-normal text-subtle">/</span>
+          <h1 class="truncate text-bright">{detailBreadcrumb.title}</h1>
+        </nav>
       {:else}
         <h1 class="truncate text-md font-semibold text-bright">{activeItem.label}</h1>
       {/if}
@@ -466,14 +477,18 @@
 
     <ScrollArea class="min-h-0 flex-1" bind:viewportRef={viewport}>
       <div bind:this={content} class="mx-auto flex w-full max-w-4xl flex-col px-10 py-10">
-        <div class="mb-8 flex flex-col gap-1.5 border-b border-edge pb-6">
-          <p class="text-base text-muted">{activeItem.description.replace('{host}', hostLabel)}</p>
-          {#if hostSectionServer}
-            <p class="text-xs text-subtle">
-              These settings live on <span class="font-mono text-fg">{hostSectionServer}</span>
-            </p>
-          {/if}
-        </div>
+        {#if !detailBreadcrumb || hostSectionServer}
+          <div class="mb-8 flex flex-col gap-1.5 border-b border-edge pb-6">
+            {#if !detailBreadcrumb}
+              <p class="text-base text-muted">{activeItem.description.replace('{host}', hostLabel)}</p>
+            {/if}
+            {#if hostSectionServer}
+              <p class="text-xs text-subtle">
+                These settings live on <span class="font-mono text-fg">{hostSectionServer}</span>
+              </p>
+            {/if}
+          </div>
+        {/if}
 
         <!-- Own container so the view's first section is a first child (no top hairline). -->
         <div class="flex flex-col">
