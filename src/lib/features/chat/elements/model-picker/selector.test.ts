@@ -52,6 +52,8 @@ test('duplicate, unknown, empty and case-folded suffixes are invalid', () => {
 const model: ChatModel = {
   selector: 'p/m',
   provider: 'p',
+  providerName: 'P',
+  via: null,
   origin: null,
   name: 'Model',
   thinking: ['high'],

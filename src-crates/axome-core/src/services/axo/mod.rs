@@ -885,12 +885,16 @@ impl AxoService {
         Ok(Self::available_models(&registry, &origins).await)
     }
 
-    /// Whether each provider with models can authenticate now, checked with its first model.
-    async fn provider_auth(models: &axo_ai::Models) -> HashMap<String, Result<(), axo_ai::Error>> {
+    /// Whether each provider in `all` can authenticate now, checked with its first model.
+    /// Takes the caller's model list so the checks describe the rows it projects.
+    async fn provider_auth<'a>(
+        models: &axo_ai::Models,
+        all: &'a [Arc<axo_ai::Model>],
+    ) -> HashMap<&'a str, Result<(), axo_ai::Error>> {
         let mut auth = HashMap::new();
-        for model in models.all().iter() {
-            if !auth.contains_key(&model.provider) {
-                auth.insert(model.provider.clone(), models.auth(model).await.map(drop));
+        for model in all {
+            if !auth.contains_key(model.provider.as_str()) {
+                auth.insert(model.provider.as_str(), models.auth(model).await.map(drop));
             }
         }
         auth
@@ -900,14 +904,26 @@ impl AxoService {
         registry: &axo_ai::Models,
         origins: &HashMap<String, ProviderExtensionOrigin>,
     ) -> Vec<ChatModel> {
-        let auth = Self::provider_auth(registry).await;
         let all = registry.all();
+        let auth = Self::provider_auth(registry, &all).await;
+        let infos = registry.providers();
+        let names: HashMap<&str, &str> = infos
+            .iter()
+            .map(|info| (info.id.as_str(), providers::provider_name(info)))
+            .collect();
         let mut models: Vec<_> = all
             .iter()
-            .filter(|m| auth.get(&m.provider).is_some_and(Result::is_ok))
+            .filter(|m| auth.get(m.provider.as_str()).is_some_and(Result::is_ok))
             .map(|m| ChatModel {
                 selector: format!("{}/{}", m.provider, m.id),
                 provider: m.provider.clone(),
+                provider_name: names
+                    .get(m.provider.as_str())
+                    .copied()
+                    .unwrap_or(&m.provider)
+                    .to_owned(),
+                // ponytail: no attribution source yet; a running pi bridge's accounts fill it later.
+                via: None,
                 origin: origins.get(&m.provider).map(|origin| origin.id.clone()),
                 name: m.name.clone(),
                 thinking: axo_ai::thinking::supported_levels(m)

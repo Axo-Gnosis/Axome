@@ -6,6 +6,7 @@
   import { Button } from '$lib/components/ui/button'
   import { StatusDot } from '$lib/components/ui/status-dot'
   import { getHostAccountsState, watchHostAccounts } from '$lib/features/accounts/state.svelte'
+  import { isReady } from '$lib/features/accounts/providers'
   import { openBrowser } from '$lib/features/browser/state.svelte'
   import { getCommandShortcut } from '$lib/features/command-palette/shortcuts/registry.svelte'
   import ShortcutPreview from '$lib/features/command-palette/shortcuts/ShortcutPreview.svelte'
@@ -18,7 +19,7 @@
   const host = $derived(hostRoot(getActiveFolderPath()))
   // Resolve the lazily created state separately so the readiness check tracks its first provider read.
   const accounts = $derived(getHostAccountsState(host))
-  const hasReadyProvider = $derived(accounts.providers.some((provider) => provider.status.kind === 'ready'))
+  const hasReadyProvider = $derived(accounts.providers.some(isReady))
   const shortcuts = [
     { command: 'toggle-sidebar', label: 'Sidebar' },
     { command: 'toggle-command-palette', label: 'Command Palette' }

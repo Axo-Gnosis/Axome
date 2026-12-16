@@ -453,13 +453,13 @@ macro_rules! axome_rpc_ops {
             #[route(server)]
             AxoProviderSetKey => axo_provider_set_key(provider: String, key: String, scope_folder: Option<String>) -> ();
             #[route(server)]
-            AxoProviderRemove => axo_provider_remove(provider: String, scope_folder: Option<String>) -> Option<String>;
+            AxoProviderRemove => axo_provider_remove(provider: String, scope_folder: Option<String>) -> ();
             #[route(server)]
             AxoModelsRefresh => axo_models_refresh() -> ();
             #[route(server)]
             AxoUsage => axo_usage() -> std::collections::BTreeMap<String, $crate::axo::AxoAccountUsage>;
             #[route(server)]
-            AxoUsageRefresh => axo_usage_refresh() -> std::collections::BTreeMap<String, String>;
+            AxoUsageRefresh => axo_usage_refresh(providers: Option<Vec<String>>) -> std::collections::BTreeMap<String, String>;
             #[route(server)]
             AxoLoginStart => axo_login_start(provider: String, scope_folder: Option<String>) -> $crate::axo::AxoLoginStarted;
             #[route(server)]

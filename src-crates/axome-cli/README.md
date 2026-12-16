@@ -116,7 +116,7 @@ Press `F1` inside `axome-cli` for the built-in reference, or `Ctrl+P` for the Co
 | `Esc Esc` / `Ctrl+T` | Open Session Tree |
 | `Ctrl+P` / `Alt+,` | Command Palette / Settings & Model Roles |
 | `/resume` / `Ctrl+S` | Resume or switch sessions |
-| `Ctrl+M` / `Ctrl+L` | Models & Roles / Providers & OAuth login |
+| `Ctrl+M` / `Ctrl+L` | Models & Roles / Providers & Accounts |
 | `Ctrl+D` / `Left` `Right` / `Tab` | Toggle inspector panel / switch top tabs / sub-tabs |
 | Drag seam / `<` `>` / `m` | Resize or expand inspector panel |
 | `Enter` / `Shift+Enter` | Send or steer / insert newline |
@@ -128,6 +128,8 @@ Press `F1` inside `axome-cli` for the built-in reference, or `Ctrl+P` for the Co
 | `Alt+Up` / `[` `]` / `Alt+O` | Navigate turns / switch branches / cycle folds |
 | `Alt+T` / `Alt+A` / `Alt+R` | Cycle effort / focus `ask` / focus review |
 | `Esc` / `Ctrl+Q` | Back out or abort running turn / quit |
+
+In **Providers & Accounts** (`Ctrl+L`), each row shows the provider's name and id, its status or credential problem, credential source, model count, and only the actions it allows now; the sheet header lists the selected row's keys. The sheet lists at most ten providers around the selection, fewer when the terminal is short, and uses the remaining lines for cached subscription usage. `Enter` logs in when the provider allows it, otherwise opens the API key prompt; `k` sets a key on a provider that offers both; `d` removes a stored key or logs out (which can also sign out a linked account). Credential keys act only on a visible row; `Esc`, the arrow keys and `r` work regardless. Actions on a provider an extension of the current project contributes apply to that project; all others apply to the host. `r` (and **Refresh Subscription Usage** in the command palette) asks every usage-reporting provider on the host for a fresh report, whichever row is selected, then rereads the cached usage; if the refresh request fails, some providers fail (named by id), or the cache cannot be read, an error toast says so. The usage shown changes only when the cache read succeeds. Only `r` confirms success.
 
 ## Storage and configuration
 

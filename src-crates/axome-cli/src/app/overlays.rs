@@ -10,7 +10,8 @@ use serde_json::json;
 use crate::composer::edit_line_input;
 use crate::overlays::{
     bounded_model_index, filter_palette, filter_sessions, model_choice_at, model_choices,
-    model_effort, visible_tree_rows, ActiveLogin, KeyPrompt, ModelChoice, Overlay,
+    model_effort, provider_action, provider_label, provider_selection, provider_target,
+    visible_tree_rows, ActiveLogin, KeyPrompt, ModelChoice, Overlay, ProviderAction,
 };
 use crate::settings_view::SettingsModal;
 use crate::state::{thinking_label, tier_label};
@@ -359,22 +360,22 @@ impl App<'_> {
                     match key.code {
                         KeyCode::Esc => *key_prompt = None,
                         KeyCode::Enter => {
-                            let prov = kp.provider.clone();
-                            let val = kp.input.trim().to_owned();
-                            *key_prompt = None;
+                            let KeyPrompt {
+                                provider,
+                                label,
+                                scope,
+                                input,
+                            } = key_prompt.take().expect("key prompt is open");
+                            let val = input.trim().to_owned();
                             if !val.is_empty() {
                                 match self
                                     .backend
-                                    .axo_provider_set_key(
-                                        prov.clone(),
-                                        val,
-                                        Some(self.state.folder.clone()),
-                                    )
+                                    .axo_provider_set_key(provider, val, scope)
                                     .await
                                 {
                                     Ok(()) => {
                                         self.state
-                                            .set_toast(format!("Saved key for {prov}"), false);
+                                            .set_toast(format!("Saved key for {label}"), false);
                                         self.reload_providers().await;
                                     }
                                     Err(err) => {
@@ -429,72 +430,71 @@ impl App<'_> {
                         }
                     }
                 } else {
-                    let count = self
+                    let providers = self
                         .state
                         .providers
                         .as_ref()
-                        .map(|p| p.providers.len())
-                        .unwrap_or(0);
+                        .map_or(&[][..], |p| p.providers.as_slice());
+                    let current = provider_selection(providers, *selected).unwrap_or(0);
+                    let last = providers.len().saturating_sub(1);
                     match key.code {
                         KeyCode::Esc => keep = false,
-                        KeyCode::Up => *selected = selected.saturating_sub(1),
-                        KeyCode::Down => *selected = (*selected + 1).min(count.saturating_sub(1)),
+                        KeyCode::Up => *selected = current.saturating_sub(1),
+                        KeyCode::Down => *selected = (current + 1).min(last),
                         KeyCode::Char('r') => {
-                            let _ = self.backend.axo_usage_refresh().await;
-                            if let Ok(u) = self.backend.axo_usage().await {
-                                self.state.usage = u;
-                            }
-                            self.state.set_toast("Refreshed subscription usage.", false);
-                        }
-                        KeyCode::Char('d') => {
-                            if let Some(prov) = self
-                                .state
-                                .providers
-                                .as_ref()
-                                .and_then(|p| p.providers.get(*selected))
-                                .map(|p| p.id.clone())
-                            {
-                                let _ = self
-                                    .backend
-                                    .axo_provider_remove(
-                                        prov.clone(),
-                                        Some(self.state.folder.clone()),
-                                    )
-                                    .await;
-                                self.reload_providers().await;
-                                self.state
-                                    .set_toast(format!("Removed credential for {prov}"), false);
+                            if self.refresh_usage().await {
+                                self.state.set_toast("Refreshed subscription usage.", false);
                             }
                         }
-                        KeyCode::Enter => {
-                            if let Some(prov) = self
-                                .state
-                                .providers
-                                .as_ref()
-                                .and_then(|p| p.providers.get(*selected))
-                                .cloned()
-                            {
-                                if prov.login {
-                                    match self
-                                        .backend
-                                        .axo_login_start(
-                                            prov.id.clone(),
-                                            Some(self.state.folder.clone()),
-                                        )
-                                        .await
-                                    {
+                        code => {
+                            // Credential actions follow the highlighted row; none
+                            // when no row renders. Project calls only reach
+                            // project winners; everything else is the host's.
+                            let (_, height) = self.term.size();
+                            let target =
+                                provider_target(providers, *selected, height).and_then(|p| {
+                                    let scope = p.origin_project.then(|| self.state.folder.clone());
+                                    Some((
+                                        provider_action(p, code)?,
+                                        p.id.clone(),
+                                        provider_label(p),
+                                        scope,
+                                    ))
+                                });
+                            match target {
+                                Some((ProviderAction::Remove, id, label, scope)) => {
+                                    let result = self.backend.axo_provider_remove(id, scope).await;
+                                    self.reload_providers().await;
+                                    match result {
+                                        Ok(()) => self.state.set_toast(
+                                            format!("Removed credentials for {label}"),
+                                            false,
+                                        ),
+                                        Err(err) => self.state.set_toast(
+                                            format!("Remove failed for {label}: {err}"),
+                                            true,
+                                        ),
+                                    }
+                                }
+                                Some((ProviderAction::SetKey, provider, label, scope)) => {
+                                    *key_prompt = Some(KeyPrompt {
+                                        provider,
+                                        label,
+                                        scope,
+                                        input: String::new(),
+                                    });
+                                }
+                                Some((ProviderAction::Login, id, label, scope)) => {
+                                    match self.backend.axo_login_start(id, scope).await {
+                                        // The tick poll is the only status reader, so a
+                                        // terminal status is consumed exactly once.
                                         Ok(started) => {
-                                            let status = self
-                                                .backend
-                                                .axo_login_status(started.login_id.clone())
-                                                .await
-                                                .unwrap_or(AxoLoginStatus::Pending {
-                                                    view: Default::default(),
-                                                });
                                             *login = Some(Box::new(ActiveLogin {
-                                                provider: prov.id,
+                                                label,
                                                 login_id: started.login_id,
-                                                status,
+                                                status: AxoLoginStatus::Pending {
+                                                    view: Default::default(),
+                                                },
                                                 answer_input: String::new(),
                                                 option_idx: 0,
                                             }));
@@ -504,15 +504,10 @@ impl App<'_> {
                                                 .set_toast(format!("Login failed: {err}"), true);
                                         }
                                     }
-                                } else {
-                                    *key_prompt = Some(KeyPrompt {
-                                        provider: prov.id,
-                                        input: String::new(),
-                                    });
                                 }
+                                None => {}
                             }
                         }
-                        _ => {}
                     }
                 }
             }
@@ -865,12 +860,42 @@ impl App<'_> {
         });
     }
 
+    /// Rereads providers, the model catalog and cached usage; never asks a
+    /// provider for a fresh usage report.
     pub(super) async fn reload_providers(&mut self) {
         let folder = self.state.folder.clone();
         self.state.providers = self.backend.axo_providers(Some(folder.clone())).await.ok();
         self.state.catalog = self.backend.chat_models(folder).await.ok();
-        if let Ok(u) = self.backend.axo_usage().await {
-            self.state.usage = u;
+        let _ = self.read_cached_usage().await;
+    }
+
+    /// Asks every usage-reporting provider on the host for a fresh report, then
+    /// rereads the cache even after partial failure. Failures go to an error
+    /// toast naming the failed provider IDs; returns whether everything succeeded.
+    pub(super) async fn refresh_usage(&mut self) -> bool {
+        let mut failures = Vec::new();
+        match self.backend.axo_usage_refresh().await {
+            Ok(failed) if failed.is_empty() => {}
+            // Only IDs: a provider's error text is not ours to vouch for.
+            Ok(failed) => failures.push(format!(
+                "Usage refresh failed for {}",
+                failed.into_keys().collect::<Vec<_>>().join(", ")
+            )),
+            Err(err) => failures.push(format!("Usage refresh failed: {err}")),
         }
+        if let Err(err) = self.read_cached_usage().await {
+            failures.push(format!("Usage read failed: {err}"));
+        }
+        if failures.is_empty() {
+            return true;
+        }
+        self.state.set_toast(failures.join("; "), true);
+        false
+    }
+
+    /// Replaces the cached usage only on a successful read.
+    async fn read_cached_usage(&mut self) -> anyhow::Result<()> {
+        self.state.usage = self.backend.axo_usage().await?;
+        Ok(())
     }
 }

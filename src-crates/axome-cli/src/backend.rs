@@ -649,7 +649,7 @@ impl Backend {
         &self,
         provider: String,
         scope_folder: Option<String>,
-    ) -> Result<Option<String>> {
+    ) -> Result<()> {
         self.blocking(move |h| h.axo_provider_remove(provider, scope_folder))
             .await
     }
@@ -663,7 +663,7 @@ impl Backend {
     }
 
     pub(crate) async fn axo_usage_refresh(&self) -> Result<BTreeMap<String, String>> {
-        self.blocking(move |h| h.axo_usage_refresh()).await
+        self.blocking(move |h| h.axo_usage_refresh(None)).await
     }
 
     pub(crate) async fn axo_login_start(

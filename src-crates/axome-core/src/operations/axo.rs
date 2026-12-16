@@ -37,7 +37,7 @@ impl Host {
         &self,
         provider: String,
         scope_folder: Option<String>,
-    ) -> Result<Option<String>, ApiError> {
+    ) -> Result<(), ApiError> {
         let folder = optional_scope(scope_folder.as_deref())?;
         self.axo
             .block_on(self.axo.provider_remove(&provider, folder.as_deref()))?
@@ -222,8 +222,10 @@ impl Host {
 
     pub fn axo_usage_refresh(
         &self,
+        providers: Option<Vec<String>>,
     ) -> Result<std::collections::BTreeMap<String, String>, ApiError> {
-        self.axo.block_on(self.axo.refresh_usage())?
+        self.axo
+            .block_on(self.axo.refresh_usage(providers.as_deref()))?
     }
 
     pub fn axo_login_start(

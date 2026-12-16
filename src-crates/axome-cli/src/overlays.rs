@@ -8,12 +8,14 @@
 //! - Categorized Command Palette (`Ctrl+P`) and Help (`F1`)
 
 use std::collections::HashSet;
+use std::ops::RangeInclusive;
 
 use axome_protocol::{
-    axo::{AxoCredentialSource, AxoLoginQuestionKind, AxoLoginStatus, AxoProviderStatus},
+    axo::{AxoAuthState, AxoCredentialSource, AxoLoginQuestionKind, AxoLoginStatus, AxoProvider},
     chat::{ChatAgentRunAs, ChatModel, ChatServiceTier, ChatThinking},
     session::IndexedSession,
 };
+use crossterm::event::KeyCode;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Clear;
@@ -75,7 +77,8 @@ pub enum Overlay {
 
 #[derive(Debug, Clone)]
 pub struct ActiveLogin {
-    pub provider: String,
+    /// The provider's display name.
+    pub label: String,
     pub login_id: String,
     pub status: AxoLoginStatus,
     pub answer_input: String,
@@ -85,7 +88,82 @@ pub struct ActiveLogin {
 #[derive(Debug, Clone)]
 pub struct KeyPrompt {
     pub provider: String,
+    /// The provider's display name.
+    pub label: String,
+    /// The folder the key is saved for: set only for a project-contributed provider.
+    pub scope: Option<String>,
     pub input: String,
+}
+
+/// The display name of `provider`, with its attribution when it has one.
+pub fn provider_label(provider: &AxoProvider) -> String {
+    match &provider.via {
+        Some(via) => format!("{} via {via}", provider.name),
+        None => provider.name.clone(),
+    }
+}
+
+/// What a provider key binding does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderAction {
+    Login,
+    SetKey,
+    Remove,
+}
+
+/// A key the selected provider row answers to, with its legend hint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProviderCommand {
+    key: KeyCode,
+    action: ProviderAction,
+    hint: &'static str,
+}
+
+/// The key bindings `provider` permits now, in legend order. The single
+/// source for both the hints shown and the keys dispatched.
+fn provider_commands(provider: &AxoProvider) -> impl Iterator<Item = ProviderCommand> {
+    let bind = |key, action, hint| ProviderCommand { key, action, hint };
+    let actions = &provider.actions;
+    let enter = if actions.login {
+        Some(bind(KeyCode::Enter, ProviderAction::Login, "Enter log in"))
+    } else if actions.set_key {
+        Some(bind(KeyCode::Enter, ProviderAction::SetKey, "Enter key"))
+    } else {
+        None
+    };
+    let key = (actions.login && actions.set_key)
+        .then(|| bind(KeyCode::Char('k'), ProviderAction::SetKey, "k key"));
+    let remove = actions.logout.then(|| {
+        let hint = match provider.source {
+            Some(AxoCredentialSource::Oauth | AxoCredentialSource::External { .. }) => "d log out",
+            _ => "d remove",
+        };
+        bind(KeyCode::Char('d'), ProviderAction::Remove, hint)
+    });
+    [enter, key, remove].into_iter().flatten()
+}
+
+/// The action `key` triggers on `provider`, if it permits one.
+pub fn provider_action(provider: &AxoProvider, key: KeyCode) -> Option<ProviderAction> {
+    provider_commands(provider)
+        .find(|command| command.key == key)
+        .map(|command| command.action)
+}
+
+fn provider_hints(provider: &AxoProvider) -> Vec<&'static str> {
+    provider_commands(provider)
+        .map(|command| command.hint)
+        .collect()
+}
+
+/// The Providers row the selection lands on: clamped to the current list, so a
+/// reload that shrinks it never leaves the highlight, legend and keys apart.
+/// `None` when the list is empty.
+pub fn provider_selection(providers: &[AxoProvider], selected: usize) -> Option<usize> {
+    providers
+        .len()
+        .checked_sub(1)
+        .map(|last| selected.min(last))
 }
 
 /// Palette action identifiers dispatched by [`crate::app`].
@@ -550,13 +628,7 @@ pub fn render_overlay_sheet(
     width: u16,
     height: u16,
 ) -> Option<(usize, Vec<Line<'static>>)> {
-    let fw = usize::from(width.max(30));
-    let fh = if matches!(overlay, Overlay::Models { .. }) {
-        usize::from(height)
-    } else {
-        usize::from(height.max(12))
-    };
-    let bottom_row_exclusive = fh.saturating_sub(1);
+    let (fw, bottom_row_exclusive) = sheet_frame(overlay, width, height);
 
     if let Overlay::Tree {
         tree,
@@ -577,12 +649,7 @@ pub fn render_overlay_sheet(
         );
     }
 
-    if bottom_row_exclusive < 6 || fw < 24 {
-        return None;
-    }
-    let max_sheet_h = ((bottom_row_exclusive * 78) / 100)
-        .max(7)
-        .min(bottom_row_exclusive - 1);
+    let max_sheet_h = max_sheet_height(bottom_row_exclusive)?;
     let inner_w = fw.saturating_sub(4);
     let (title, hint, content) = render_overlay_content(
         overlay,
@@ -603,6 +670,139 @@ pub fn render_overlay_sheet(
 }
 
 const SHEET_CHROME_ROWS: usize = 4;
+
+/// The sheet's frame width and the row its bottom edge stops above. Models
+/// and Providers lay out against the real height; other sheets against at least 12 rows.
+fn sheet_frame(overlay: &Overlay, width: u16, height: u16) -> (usize, usize) {
+    let min_height = if matches!(overlay, Overlay::Models { .. } | Overlay::Providers { .. }) {
+        0
+    } else {
+        12
+    };
+    (
+        usize::from(width.max(30)),
+        usize::from(height.max(min_height)).saturating_sub(1),
+    )
+}
+
+/// The tallest a non-tree sheet may grow above `bottom_row_exclusive`, or
+/// `None` when the frame cannot hold one.
+fn max_sheet_height(bottom_row_exclusive: usize) -> Option<usize> {
+    (bottom_row_exclusive >= 6).then(|| {
+        ((bottom_row_exclusive * 78) / 100)
+            .max(7)
+            .min(bottom_row_exclusive - 1)
+    })
+}
+
+/// Whether a terminal `height` rows tall shows at least one Providers row. Uses
+/// the same frame as rendering: Providers has no minimum height.
+fn providers_sheet_shows_rows(height: u16) -> bool {
+    max_sheet_height(usize::from(height).saturating_sub(1)).is_some_and(|h| h > SHEET_CHROME_ROWS)
+}
+
+/// The provider that credential keys act on in a terminal `height` rows tall: the
+/// highlighted row, or `None` when the list is empty or no row is visible.
+pub fn provider_target(
+    providers: &[AxoProvider],
+    selected: usize,
+    height: u16,
+) -> Option<&AxoProvider> {
+    let i =
+        provider_selection(providers, selected).filter(|_| providers_sheet_shows_rows(height))?;
+    Some(&providers[i])
+}
+
+/// The most provider rows the sheet lists at once, leaving the rest of the body for usage.
+const MAX_PROVIDER_ROWS: usize = 10;
+
+/// The Providers rows that fit a body budget, measured in lines.
+#[derive(Debug, PartialEq, Eq)]
+struct ProviderWindow {
+    /// The highlighted row: the selection, clamped to the list.
+    selected: usize,
+    rows: RangeInclusive<usize>,
+    /// Whether the `models.jsonc` error banner fits above the rows.
+    banner: bool,
+}
+
+/// Spends one line on the selected row, then its problem, then the banner, and
+/// fills what remains with whole neighboring rows, alternating above and below,
+/// up to [`MAX_PROVIDER_ROWS`]. The selected row's problem is shown whenever
+/// `budget` exceeds one line. `None` when there is no row or no line to show it on.
+fn provider_window(
+    providers: &[AxoProvider],
+    selected: usize,
+    budget: usize,
+    banner: bool,
+) -> Option<ProviderWindow> {
+    let selected = provider_selection(providers, selected).filter(|_| budget > 0)?;
+    let lines = |i: usize| 1 + usize::from(providers[i].problem.is_some());
+    let mut used = lines(selected).min(budget);
+    let banner = banner && used < budget;
+    used += usize::from(banner);
+
+    let (mut first, mut last) = (selected, selected);
+    loop {
+        let mut grew = false;
+        for below in [false, true] {
+            let next = if below {
+                Some(last + 1).filter(|&i| i < providers.len())
+            } else {
+                first.checked_sub(1)
+            };
+            let fits =
+                |&i: &usize| last - first + 1 < MAX_PROVIDER_ROWS && used + lines(i) <= budget;
+            if let Some(i) = next.filter(fits) {
+                used += lines(i);
+                if below {
+                    last = i;
+                } else {
+                    first = i;
+                }
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    Some(ProviderWindow {
+        selected,
+        rows: first..=last,
+        banner,
+    })
+}
+
+fn provider_row(p: &AxoProvider, palette: &Palette) -> Line<'static> {
+    let st = match (&p.problem, p.state) {
+        (Some(_), _) => palette.err("attention"),
+        (None, AxoAuthState::SignedIn) => palette.ok("signed in"),
+        (None, AxoAuthState::NotNeeded) => palette.ok("no auth"),
+        (None, AxoAuthState::SignedOut) => palette.muted("signed out"),
+    };
+    let src = match &p.source {
+        Some(AxoCredentialSource::Config) => "models.jsonc".to_owned(),
+        Some(AxoCredentialSource::ApiKey) => "stored key".to_owned(),
+        Some(AxoCredentialSource::Oauth) => "oauth".to_owned(),
+        Some(AxoCredentialSource::Env { name }) => name.clone(),
+        Some(AxoCredentialSource::External { label }) => format!("external ({label})"),
+        None => "none".to_owned(),
+    };
+    let mut spans = vec![Span::raw(format!("{:<18} ", provider_label(p)))];
+    spans.extend(pad_line(Line::from(st), 11).spans);
+    spans.push(Span::raw(format!("  src:{src:<13} ({} models)", p.models)));
+    if p.id != p.name {
+        spans.push(Span::raw(" "));
+        spans.push(palette.dim(p.id.clone()));
+    }
+    let hints = provider_hints(p);
+    if !hints.is_empty() {
+        spans.push(Span::raw("  "));
+        spans.push(palette.muted(format!("[{}]", hints.join(" · "))));
+    }
+    Line::from(spans)
+}
 
 fn build_bottom_sheet(
     title: &str,
@@ -874,7 +1074,7 @@ fn render_overlay_content(
         } => {
             if let Some(kp) = key_prompt {
                 out.push(Line::from(
-                    palette.accent(format!("Set API key for {}", kp.provider)),
+                    palette.accent(format!("Set API key for {}", kp.label)),
                 ));
                 let masked = "•".repeat(kp.input.chars().count());
                 out.push(Line::from(format!("Key: {masked}█")));
@@ -885,7 +1085,7 @@ fn render_overlay_content(
 
             if let Some(active) = login {
                 out.push(Line::from(
-                    palette.accent(format!("Logging in to {}", active.provider)),
+                    palette.accent(format!("Logging in to {}", active.label)),
                 ));
                 out.push(Line::default());
                 match &active.status {
@@ -955,65 +1155,79 @@ fn render_overlay_content(
             }
 
             if let Some(payload) = state.providers.as_ref() {
-                if let Some(err) = payload.models_file.error.as_deref() {
-                    out.push(Line::from(
-                        palette.err(format!("models.jsonc error: {err}")),
-                    ));
-                }
-                let start = selected.saturating_sub(8);
-                for (i, p) in payload.providers.iter().enumerate().skip(start).take(10) {
-                    let st = match &p.status {
-                        AxoProviderStatus::Ready => palette.ok("ready"),
-                        AxoProviderStatus::NeedsCredentials => palette.muted("needs auth"),
-                        AxoProviderStatus::Error { .. } => palette.err("error"),
-                    };
-                    let src = match &p.source {
-                        AxoCredentialSource::Config => "models.jsonc",
-                        AxoCredentialSource::ApiKey => "stored key",
-                        AxoCredentialSource::Oauth => "oauth",
-                        AxoCredentialSource::Env { name } => name.as_str(),
-                        AxoCredentialSource::None => "none",
-                    };
-                    let mut spans = vec![Span::raw(format!("{:<18} ", p.id))];
-                    spans.extend(pad_line(Line::from(st), 10).spans);
-                    spans.push(Span::raw(format!("  src:{src:<13} ({} models)", p.models)));
-                    if p.login {
-                        spans.push(Span::raw(" "));
-                        spans.push(palette.role_badge(" OAuth "));
+                let models_error = payload.models_file.error.as_deref();
+                let banner = |err: &str| {
+                    truncate_line(
+                        Line::from(palette.err(format!("models.jsonc error: {err}"))),
+                        w,
+                        Some("…"),
+                    )
+                };
+                // The rows never exceed `body_height`, so the selection is never
+                // clipped by the sheet.
+                match provider_window(
+                    &payload.providers,
+                    *selected,
+                    body_height,
+                    models_error.is_some(),
+                ) {
+                    Some(window) => {
+                        if let Some(err) = models_error.filter(|_| window.banner) {
+                            out.push(banner(err));
+                        }
+                        for i in window.rows {
+                            let p = &payload.providers[i];
+                            let row = provider_row(p, palette);
+                            if i == window.selected {
+                                out.push(palette.selected_line(row, w));
+                            } else {
+                                out.push(truncate_line(row, w, Some("…")));
+                            }
+                            let shown = i != window.selected || body_height > 1;
+                            if let Some(problem) = p.problem.as_ref().filter(|_| shown) {
+                                out.push(truncate_line(
+                                    Line::from(palette.err(format!("  {problem}"))),
+                                    w,
+                                    Some("…"),
+                                ));
+                            }
+                        }
                     }
-                    let row = Line::from(spans);
-                    if i == *selected {
-                        out.push(palette.selected_line(row, w));
-                    } else {
-                        out.push(truncate_line(row, w, Some("…")));
-                    }
+                    None => out.extend(models_error.map(banner)),
                 }
             } else {
                 out.push(Line::from(palette.dim("Loading providers…")));
             }
 
-            if !state.usage.is_empty() {
+            // Usage takes only the lines the providers left: spacing, heading and
+            // at least one limit, or nothing.
+            let usage_lines = state.usage.iter().flat_map(|(prov, acct)| {
+                let plan = acct.plan.as_deref().unwrap_or("");
+                acct.limits.iter().map(move |lim| {
+                    let pct = lim
+                        .used
+                        .map(|u| format!("{:.0}%", (u * 100.0).clamp(0.0, 100.0)))
+                        .unwrap_or_else(|| "?".into());
+                    Line::from(format!("  {prov} {plan} · {}: {pct}", lim.label))
+                })
+            });
+            let remaining = body_height.saturating_sub(out.len());
+            if !state.usage.is_empty() && remaining >= 3 {
                 out.push(Line::default());
                 out.push(Line::from(palette.accent_soft("Subscription Usage")));
-                for (prov, acct) in &state.usage {
-                    let plan = acct.plan.as_deref().unwrap_or("");
-                    for lim in &acct.limits {
-                        let pct = lim
-                            .used
-                            .map(|u| format!("{:.0}%", (u * 100.0).clamp(0.0, 100.0)))
-                            .unwrap_or_else(|| "?".into());
-                        out.push(Line::from(format!(
-                            "  {prov} {plan} · {}: {pct}",
-                            lim.label
-                        )));
-                    }
-                }
+                out.extend(usage_lines.take(remaining - 2));
             }
-            (
-                "Providers & Accounts".into(),
-                "Enter login/key · d remove key · r refresh usage · Esc close".into(),
-                out,
-            )
+            // The sheet header already offers Esc.
+            let mut legend = state
+                .providers
+                .as_ref()
+                .and_then(|payload| {
+                    let i = provider_selection(&payload.providers, *selected)?;
+                    Some(provider_hints(&payload.providers[i]))
+                })
+                .unwrap_or_default();
+            legend.push("r refresh usage");
+            ("Providers & Accounts".into(), legend.join(" · "), out)
         }
 
         Overlay::Nix { selected } => {
@@ -1218,6 +1432,10 @@ mod model_picker_tests {
     use crate::state::test_chat;
     use crate::theme::{line_plain_text, ColorDepth, TerminalCaps, ThemeMode};
     use axome_protocol::{
+        axo::{
+            AxoAccountUsage, AxoAuthActions, AxoAuthMethods, AxoModelsFile, AxoProvidersPayload,
+            AxoUsageLimit,
+        },
         chat::{ChatAgentInfo, ChatModelCatalog, ChatModelRole},
         settings::EffectiveSettingsPayload,
     };
@@ -1235,6 +1453,8 @@ mod model_picker_tests {
         ChatModel {
             selector,
             provider: "test".into(),
+            provider_name: "Test".into(),
+            via: None,
             origin: None,
             name: name.into(),
             thinking: vec![ChatThinking::Off, ChatThinking::High],
@@ -1447,5 +1667,243 @@ mod model_picker_tests {
         assert!(plain.iter().any(|r| r.contains("No matching choices.")));
         assert!(plain.iter().all(|r| !r.trim_start().starts_with("> ")));
         assert!(model_choice_at(model_choices(&state, 1, "Cache"), usize::MAX).is_none());
+    }
+
+    fn provider(i: usize, actions: AxoAuthActions) -> AxoProvider {
+        AxoProvider {
+            id: format!("prov-{i:02}"),
+            name: format!("Provider {i:02}"),
+            via: None,
+            origin: None,
+            origin_project: false,
+            hides: None,
+            methods: AxoAuthMethods {
+                key: None,
+                login: actions.login,
+                external: false,
+            },
+            state: AxoAuthState::SignedOut,
+            source: None,
+            actions,
+            problem: None,
+            supports_usage: false,
+            models: 1,
+        }
+    }
+
+    #[test]
+    fn providers_sheet_keeps_the_selected_row_visible() {
+        let mut providers: Vec<_> = (0..18)
+            .map(|i| provider(i, AxoAuthActions::default()))
+            .collect();
+        for i in [1, 3, 5, 7, 8] {
+            providers[i].problem = Some(format!("credential problem {i}"));
+        }
+        let mut state = AppState::new(String::new());
+        state.providers = Some(AxoProvidersPayload {
+            providers,
+            models_file: AxoModelsFile {
+                path: "models.jsonc".into(),
+                error: Some("bad json".into()),
+            },
+        });
+        state.usage.insert(
+            "prov-03".into(),
+            AxoAccountUsage {
+                plan: Some("pro".into()),
+                account: None,
+                limits: vec![AxoUsageLimit {
+                    id: "weekly".into(),
+                    label: "Weekly".into(),
+                    used: Some(0.25),
+                    remaining: None,
+                    resets_at: None,
+                    window_ms: None,
+                    model: None,
+                    spend: None,
+                }],
+                fetched_at: None,
+                observed_at: None,
+            },
+        );
+
+        let overlay = Overlay::Providers {
+            selected: 8,
+            login: None,
+            key_prompt: None,
+        };
+        let body = |height| -> Vec<String> {
+            let frame = picker_frame(&state, &overlay, plain_caps(), height);
+            frame[..frame.len() - 1]
+                .iter()
+                .map(line_plain_text)
+                .map(|r| r.trim().to_owned())
+                .filter(|r| !r.is_empty() && !r.chars().all(|c| c == '─'))
+                .skip(1) // header
+                .collect()
+        };
+
+        for height in [7, 9, 12, 18, 40] {
+            let rows = body(height);
+            let highlighted: Vec<_> = rows.iter().filter(|r| r.starts_with("> ")).collect();
+            assert_eq!(highlighted.len(), 1, "height {height}: {rows:?}");
+            assert!(
+                highlighted[0].starts_with("> Provider 08"),
+                "{height}: {rows:?}"
+            );
+            if height >= 9 {
+                assert!(rows[0].starts_with("models.jsonc error"), "{rows:?}");
+                assert!(rows.iter().any(|r| r.contains("credential problem 8")));
+            }
+            let provider_rows = rows
+                .iter()
+                .filter(|r| r.trim_start_matches("> ").starts_with("Provider "))
+                .count();
+            assert!(provider_rows <= MAX_PROVIDER_ROWS, "{height}: {rows:?}");
+        }
+        // One body line: only the selected name, no banner or problem.
+        assert_eq!(body(7).len(), 1);
+        assert!(providers_sheet_shows_rows(7));
+
+        // A tall sheet caps the list and leaves room for usage.
+        let rows = body(40);
+        let provider_rows = rows
+            .iter()
+            .filter(|r| r.trim_start_matches("> ").starts_with("Provider "))
+            .count();
+        assert_eq!(provider_rows, MAX_PROVIDER_ROWS, "{rows:?}");
+        assert!(rows.iter().any(|r| r == "Subscription Usage"), "{rows:?}");
+        assert!(
+            rows.iter().any(|r| r == "prov-03 pro · Weekly: 25%"),
+            "{rows:?}"
+        );
+
+        // Too short to render: no sheet and no row for actions to act on.
+        assert!(render_overlay_sheet(
+            &overlay,
+            &state,
+            &Palette {
+                mode: ThemeMode::Terminal,
+                caps: plain_caps(),
+            },
+            80,
+            6
+        )
+        .is_none());
+        assert!(!providers_sheet_shows_rows(6));
+        let providers = &state.providers.as_ref().unwrap().providers;
+        assert!(provider_target(providers, 8, 6).is_none());
+        assert!(provider_target(&[], 0, 40).is_none());
+    }
+
+    #[test]
+    fn providers_sheet_follows_a_shrunk_list() {
+        let login = AxoAuthActions {
+            login: true,
+            ..Default::default()
+        };
+        let mut providers: Vec<_> = (0..3).map(|i| provider(i, login)).collect();
+        providers[2].actions = AxoAuthActions {
+            logout: true,
+            ..Default::default()
+        };
+        providers[2].source = Some(AxoCredentialSource::Oauth);
+        let mut state = AppState::new(String::new());
+        state.providers = Some(AxoProvidersPayload {
+            providers,
+            models_file: AxoModelsFile {
+                path: "models.jsonc".into(),
+                error: None,
+            },
+        });
+        // The selection predates a reload that shrank the list.
+        let overlay = Overlay::Providers {
+            selected: 8,
+            login: None,
+            key_prompt: None,
+        };
+        let palette = Palette {
+            mode: ThemeMode::Terminal,
+            caps: plain_caps(),
+        };
+        let (_, sheet) = render_overlay_sheet(&overlay, &state, &palette, 200, 20).unwrap();
+        let plain: Vec<String> = sheet.iter().map(line_plain_text).collect();
+        let highlighted: Vec<_> = plain
+            .iter()
+            .filter(|r| r.trim_start().starts_with("> "))
+            .collect();
+        assert_eq!(highlighted.len(), 1, "{plain:?}");
+        assert!(highlighted[0].contains("> Provider 02"), "{plain:?}");
+
+        let header = plain
+            .iter()
+            .find(|r| r.contains("Providers & Accounts"))
+            .unwrap();
+        assert!(header.contains("d log out · r refresh usage"), "{header}");
+        assert!(!header.contains("Enter log in"), "{header}");
+        assert_eq!(header.to_lowercase().matches("esc").count(), 1, "{header}");
+
+        let providers = &state.providers.as_ref().unwrap().providers;
+        let target = provider_target(providers, 8, 20).unwrap();
+        assert_eq!(target.id, "prov-02");
+        assert_eq!(
+            provider_action(target, KeyCode::Char('d')),
+            Some(ProviderAction::Remove)
+        );
+        assert_eq!(provider_action(target, KeyCode::Enter), None);
+    }
+
+    #[test]
+    fn provider_bindings_follow_permissions() {
+        use KeyCode::{Char, Enter};
+        use ProviderAction::{Login, Remove, SetKey};
+        let matrix = [
+            // (set_key, login, logout) -> Enter, k, d
+            ((true, true, false), [Some(Login), Some(SetKey), None]),
+            ((false, true, false), [Some(Login), None, None]),
+            ((true, false, false), [Some(SetKey), None, None]),
+            ((false, false, true), [None, None, Some(Remove)]),
+            (
+                (true, true, true),
+                [Some(Login), Some(SetKey), Some(Remove)],
+            ),
+            ((false, false, false), [None, None, None]),
+        ];
+        for ((set_key, login, logout), expected) in matrix {
+            let p = provider(
+                0,
+                AxoAuthActions {
+                    set_key,
+                    login,
+                    logout,
+                },
+            );
+            let got = [Enter, Char('k'), Char('d')].map(|key| provider_action(&p, key));
+            assert_eq!(got, expected, "{:?}", p.actions);
+            assert_eq!(provider_hints(&p).len(), expected.iter().flatten().count());
+            assert_eq!(provider_action(&p, Char('x')), None);
+        }
+
+        let mut p = provider(
+            0,
+            AxoAuthActions {
+                logout: true,
+                ..Default::default()
+            },
+        );
+        for (source, hint) in [
+            (None, "d remove"),
+            (Some(AxoCredentialSource::ApiKey), "d remove"),
+            (Some(AxoCredentialSource::Oauth), "d log out"),
+            (
+                Some(AxoCredentialSource::External {
+                    label: "cli".into(),
+                }),
+                "d log out",
+            ),
+        ] {
+            p.source = source;
+            assert_eq!(provider_hints(&p), [hint]);
+        }
     }
 }

@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
-use axo_ai::{AccountUsage, CredentialSource};
+use axo_ai::{AccountUsage, AuthMethodInfo, AuthState, CredentialSource, Models, ProviderInfo};
 use axome_protocol::axo::*;
 
 use super::AxoService;
@@ -34,6 +34,57 @@ fn convert_usage(usage: AccountUsage) -> AxoAccountUsage {
     }
 }
 
+/// A provider's display name: its nonblank name, else its id.
+pub(super) fn provider_name(info: &ProviderInfo) -> &str {
+    info.name
+        .as_deref()
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or(&info.id)
+}
+
+fn convert_methods(methods: &[AuthMethodInfo]) -> AxoAuthMethods {
+    let mut out = AxoAuthMethods {
+        key: None,
+        login: false,
+        external: false,
+    };
+    for method in methods {
+        match method {
+            AuthMethodInfo::Key(key) => {
+                out.key = Some(AxoKeyAuth {
+                    env: key.env.clone(),
+                    optional: key.optional,
+                })
+            }
+            AuthMethodInfo::Login => out.login = true,
+            AuthMethodInfo::External => out.external = true,
+        }
+    }
+    out
+}
+
+pub(super) fn convert_source(source: CredentialSource) -> AxoCredentialSource {
+    match source {
+        CredentialSource::Config => AxoCredentialSource::Config,
+        CredentialSource::ApiKey => AxoCredentialSource::ApiKey,
+        CredentialSource::Oauth => AxoCredentialSource::Oauth,
+        CredentialSource::Env(name) => AxoCredentialSource::Env { name },
+        CredentialSource::External(label) => AxoCredentialSource::External { label },
+    }
+}
+
+/// The current actions on `models` for `provider`; an unknown provider is an invalid argument.
+pub(super) async fn provider_actions(
+    models: &Models,
+    provider: &str,
+) -> Result<axo_ai::AuthActions, ApiError> {
+    match models.status(provider).await {
+        Ok(status) => Ok(status.actions),
+        Err(axo_ai::Error::Config(message)) => Err(ApiError::InvalidArgument(message)),
+        Err(error) => Err(ApiError::Internal(error.to_string())),
+    }
+}
+
 impl AxoService {
     pub(crate) async fn providers(
         &self,
@@ -45,34 +96,28 @@ impl AxoService {
         for model in all.iter() {
             *counts.entry(&model.provider).or_default() += 1;
         }
-        let mut auth = Self::provider_auth(&models).await;
-        let mut providers = Vec::new();
-        for provider in models.providers() {
-            let source = match models
-                .credential_source(&provider.id)
-                .await
-                .map_err(|error| ApiError::Internal(error.to_string()))?
-            {
-                CredentialSource::Config => AxoCredentialSource::Config,
-                CredentialSource::ApiKey => AxoCredentialSource::ApiKey,
-                CredentialSource::Oauth => AxoCredentialSource::Oauth,
-                CredentialSource::Env(name) => AxoCredentialSource::Env { name },
-                CredentialSource::None => AxoCredentialSource::None,
+        let mut auth = Self::provider_auth(&models, &all).await;
+        // After `provider_auth`, so statuses reflect any credential refresh it caused.
+        let statuses = models
+            .providers_with_status()
+            .await
+            .map_err(|error| ApiError::Internal(error.to_string()))?;
+        let mut providers = Vec::with_capacity(statuses.len());
+        for (provider, status) in statuses {
+            let state = match status.state {
+                AuthState::SignedIn => AxoAuthState::SignedIn,
+                AuthState::SignedOut => AxoAuthState::SignedOut,
+                AuthState::NotNeeded => AxoAuthState::NotNeeded,
             };
-            let status = match auth.remove(&provider.id) {
-                Some(Ok(())) => AxoProviderStatus::Ready,
-                Some(Err(axo_ai::Error::NoApiKey { .. } | axo_ai::Error::LoginRequired { .. })) => {
-                    AxoProviderStatus::NeedsCredentials
-                }
-                Some(Err(error)) => AxoProviderStatus::Error {
-                    message: error.to_string(),
-                },
-                // No models to check with: judge by the credential alone.
-                None if provider.requires_key && matches!(source, AxoCredentialSource::None) => {
-                    AxoProviderStatus::NeedsCredentials
-                }
-                None => AxoProviderStatus::Ready,
-            };
+            let problem =
+                match auth.remove(provider.id.as_str()) {
+                    None | Some(Ok(())) => None,
+                    // Missing credentials are what signed out means, not a fault.
+                    Some(Err(
+                        axo_ai::Error::NoApiKey { .. } | axo_ai::Error::LoginRequired { .. },
+                    )) if state == AxoAuthState::SignedOut => None,
+                    Some(Err(error)) => Some(error.to_string()),
+                };
             let (origin, origin_project, hides) = origins
                 .remove(&provider.id)
                 .map_or((None, false, None), |origin| {
@@ -80,17 +125,22 @@ impl AxoService {
                 });
             providers.push(AxoProvider {
                 models: counts.get(provider.id.as_str()).copied().unwrap_or(0),
+                name: provider_name(&provider).to_owned(),
+                via: None,
                 origin_project,
                 hides,
                 origin,
-                id: provider.id,
-                env: provider.env,
-                requires_key: provider.requires_key,
-                oauth_only: provider.oauth_only,
-                login: provider.login,
+                methods: convert_methods(&provider.auth),
+                state,
+                source: status.source.map(convert_source),
+                actions: AxoAuthActions {
+                    set_key: status.actions.set_key,
+                    login: status.actions.login,
+                    logout: status.actions.logout,
+                },
+                problem,
                 supports_usage: provider.usage,
-                source,
-                status,
+                id: provider.id,
             });
         }
         Ok(AxoProvidersPayload {
@@ -116,18 +166,24 @@ impl AxoService {
             .collect())
     }
 
-    /// Asks every provider for a fresh usage report and returns the failures by provider id.
-    /// axo fetches each credential at most once per five minutes and skips providers that
-    /// report no usage; changed reports reach clients through `HostEvent::UsageChanged`.
-    pub(crate) async fn refresh_usage(&self) -> Result<BTreeMap<String, String>, ApiError> {
+    /// Asks the usage-reporting providers among `only` (every one when `None`) for a fresh
+    /// usage report and returns the failures by provider id. Unknown ids are ignored. axo
+    /// fetches each credential at most once per five minutes; changed reports reach clients
+    /// through `HostEvent::UsageChanged`.
+    pub(crate) async fn refresh_usage(
+        &self,
+        only: Option<&[String]>,
+    ) -> Result<BTreeMap<String, String>, ApiError> {
         let engine = self.engine().await?;
         let models = &engine.models;
-        let results = futures_util::future::join_all(models.providers().into_iter().map(
-            |provider| async move {
-                let outcome = models.refresh_usage(&provider.id).await;
-                (provider.id, outcome)
-            },
-        ))
+        let targets = models
+            .providers()
+            .into_iter()
+            .filter(|provider| provider.usage && only.is_none_or(|ids| ids.contains(&provider.id)));
+        let results = futures_util::future::join_all(targets.map(|provider| async move {
+            let outcome = models.refresh_usage(&provider.id).await;
+            (provider.id, outcome)
+        }))
         .await;
         Ok(results
             .into_iter()
@@ -152,39 +208,45 @@ impl AxoService {
         let models = self
             .provider_models(&engine, &mut state, folder, provider)
             .await?;
+        if !provider_actions(&models, provider).await?.set_key {
+            return Err(ApiError::InvalidArgument(format!(
+                "provider {provider} does not accept an API key"
+            )));
+        }
         models
             .set_api_key(provider, key)
             .await
-            .map_err(|error| ApiError::Internal(error.to_string()))?;
+            .map_err(|error| match error {
+                axo_ai::Error::Auth(message) => ApiError::InvalidArgument(message),
+                error => ApiError::Internal(error.to_string()),
+            })?;
         drop(state);
         self.sync_models_after_credential_change().await;
         Ok(())
     }
 
+    /// Removes the stored credential and signs out a linked external account. The models
+    /// resync even when sign-out fails after the local removal.
     pub(crate) async fn provider_remove(
         &self,
         provider: &str,
         folder: Option<&Path>,
-    ) -> Result<Option<String>, ApiError> {
+    ) -> Result<(), ApiError> {
         let engine = self.engine().await?;
         let mut state = engine.extensions.mutation.lock().await;
         self.ensure_open()?;
         let models = self
             .provider_models(&engine, &mut state, folder, provider)
             .await?;
-        let warning = match models.logout(provider).await {
-            Ok(()) => None,
-            Err(axo_ai::Error::Io(error)) => {
-                tracing::warn!(%provider, %error, "Could not remove cached model list after logout");
-                Some(format!(
-                    "Logged out, but the cached model list could not be removed: {error}"
-                ))
-            }
-            Err(error) => return Err(ApiError::Internal(error.to_string())),
-        };
+        if !provider_actions(&models, provider).await?.logout {
+            return Err(ApiError::InvalidArgument(format!(
+                "provider {provider} has no stored credential or linked account to remove"
+            )));
+        }
+        let result = models.logout(provider).await;
         drop(state);
         self.sync_models_after_credential_change().await;
-        Ok(warning)
+        result.map_err(|error| ApiError::Internal(error.to_string()))
     }
 }
 

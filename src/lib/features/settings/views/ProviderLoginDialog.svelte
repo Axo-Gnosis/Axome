@@ -6,7 +6,7 @@
   import { Spinner } from '$lib/components/ui/progress'
   import { notify } from '$lib/features/notifications/state.svelte'
   import { platform } from '$lib/platform'
-  import type { AxoLoginView } from '$lib/types/backend'
+  import type { AxoLoginView, AxoProvider } from '$lib/types/backend'
   import { getErrorMessage } from '$lib/utils/client-error'
   import { copyToClipboard } from '$lib/utils/clipboard'
 
@@ -17,7 +17,8 @@
     disabled = false,
     onDone
   }: {
-    provider?: string | null
+    /** The provider snapshot to log in to; only its id reaches the host. */
+    provider?: AxoProvider | null
     host: string | null
     scopeFolder: string | null
     disabled?: boolean
@@ -47,8 +48,8 @@
   }
 
   $effect(() => {
-    const name = provider
-    if (name === null) return
+    const target = provider?.id
+    if (target === undefined) return
     const owner = host
     const scope = scopeFolder
     const current = ++generation
@@ -93,7 +94,7 @@
     }
 
     void backend.axo
-      .loginStart(name, scope, owner)
+      .loginStart(target, scope, owner)
       .then(({ loginId: id }) => {
         if (current !== generation) return cancel(id, owner)
         loginId = id
@@ -133,7 +134,13 @@
   }}
 >
   <Dialog.Content onModalClose={() => (provider = null)}>
-    <Dialog.Header><Dialog.Title>Log In to {provider}</Dialog.Title></Dialog.Header>
+    <Dialog.Header>
+      <Dialog.Title>
+        Log In to {provider?.name}{#if provider?.via}<span class="font-normal text-muted">
+            via {provider.via}</span
+          >{/if}
+      </Dialog.Title>
+    </Dialog.Header>
     <div class="flex flex-col gap-3">
       {#if view}
         {#if view.url}

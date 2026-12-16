@@ -139,7 +139,7 @@
           host: true,
           label: 'Accounts',
           description:
-            'Subscriptions you sign in to. Limits update after every reply and refresh at most every five minutes. API keys stay in Providers.',
+            'Accounts you sign in to, including ones managed by other tools. Limits update from new provider connections and refresh on demand at most every five minutes. Key-only providers stay in Providers.',
           icon: icon(UserAccountIcon)
         },
         {

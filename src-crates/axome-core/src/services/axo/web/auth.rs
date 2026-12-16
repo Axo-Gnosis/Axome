@@ -81,15 +81,15 @@ pub(crate) async fn search_provider_statuses(
     let mut out = Vec::with_capacity(SEARCH_PROVIDER_SPECS.len() + 1);
     for spec in SEARCH_PROVIDER_SPECS {
         let source = if read_api_key(credentials, spec.store_key).await.is_some() {
-            AxoCredentialSource::ApiKey
+            Some(AxoCredentialSource::ApiKey)
         } else if let Some((name, _)) = first_env(spec.env) {
-            AxoCredentialSource::Env {
+            Some(AxoCredentialSource::Env {
                 name: name.to_owned(),
-            }
+            })
         } else {
-            AxoCredentialSource::None
+            None
         };
-        let configured = !spec.requires_key || !matches!(source, AxoCredentialSource::None);
+        let configured = !spec.requires_key || source.is_some();
         out.push(AxoSearchProviderStatus {
             id: spec.id.to_owned(),
             label: spec.label.to_owned(),
@@ -104,13 +104,13 @@ pub(crate) async fn search_provider_statuses(
         .as_deref()
         .is_some_and(|s| !s.trim().is_empty())
     {
-        AxoCredentialSource::Config
+        Some(AxoCredentialSource::Config)
     } else if let Some((name, _)) = first_env(&["SEARXNG_URL"]) {
-        AxoCredentialSource::Env {
+        Some(AxoCredentialSource::Env {
             name: name.to_owned(),
-        }
+        })
     } else {
-        AxoCredentialSource::None
+        None
     };
     out.push(AxoSearchProviderStatus {
         id: "searxng".into(),

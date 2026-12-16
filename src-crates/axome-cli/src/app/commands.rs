@@ -278,11 +278,9 @@ impl App<'_> {
             PaletteAction::RenameTitle => self.open_title_editor(),
             PaletteAction::ForkLatest => self.fork_latest_turn().await,
             PaletteAction::OpenEditor => self.edit_draft_in_external_editor(),
+            // Quiet on success; failures still toast.
             PaletteAction::RefreshUsage => {
-                let _ = self.backend.axo_usage_refresh().await;
-                if let Ok(u) = self.backend.axo_usage().await {
-                    self.state.usage = u;
-                }
+                self.refresh_usage().await;
             }
             PaletteAction::Help => self.overlay = Some(Overlay::Help),
             PaletteAction::Quit => self.request_quit(),

@@ -28,12 +28,14 @@
   import ExtensionFindings from './ExtensionFindings.svelte'
   import ExtensionInstallDialog from './ExtensionInstallDialog.svelte'
   import ExtensionRunnerMemory from './ExtensionRunnerMemory.svelte'
-  import ProviderCredentials, {
+  import {
     credentialReminder,
+    providerLabel,
     providerStatus,
     sourceDetail,
     sourceLabel
-  } from './ProviderCredentials.svelte'
+  } from '$lib/features/accounts/providers'
+  import ProviderCredentials from './ProviderCredentials.svelte'
 
   let {
     host,
@@ -302,16 +304,16 @@
                       {@const detail = sourceDetail(provider)}
                       {#snippet providerDescription()}
                         <span
-                          >{provider.models}
+                          >{#if provider.id !== provider.name}<span class="font-mono">{provider.id}</span> ·
+                          {/if}{provider.models}
                           {provider.models === 1 ? 'model' : 'models'}{#if label}
                             · <Badge>{label}</Badge>{/if}</span
                         >
-                        {#if provider.status.kind === 'error'}<span class="block text-danger-bright"
-                            >{provider.status.message}</span
+                        {#if provider.problem !== null}<span class="block text-danger-bright">{provider.problem}</span
                           >{/if}
                         {#if detail}<span class="block font-mono">{detail}</span>{/if}
                       {/snippet}
-                      <SettingRow as="div" label={provider.id} description={providerDescription}>
+                      <SettingRow as="div" label={providerLabel(provider)} description={providerDescription}>
                         <StatusDot tone={status.tone} label={status.label} />
                         {@render actions(provider)}
                       </SettingRow>

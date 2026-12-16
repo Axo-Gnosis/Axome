@@ -779,7 +779,8 @@ fn project_adds(package: &ExtensionPackage) -> Result<AxoExtensionAdds, ApiError
             .map(|provider| {
                 Ok(AxoExtensionProvider {
                     id: provider.id.clone(),
-                    login: provider.login,
+                    login: provider.login().is_some()
+                        || provider.external().is_some_and(|external| external.login),
                     models: u32::try_from(provider.models.len())
                         .map_err(|error| ApiError::Internal(error.to_string()))?,
                 })

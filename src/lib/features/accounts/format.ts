@@ -1,6 +1,7 @@
 import type { ToneStatus } from '$lib/components/ui/status-dot'
 import type { AxoAccountUsage, AxoProvider, AxoUsageLimit } from '$lib/types/backend'
 import { timeAgo } from '$lib/utils/date'
+import { compareProviders, isSignedInAccount, providerLabel } from './providers'
 
 export type UsageTone = 'normal' | 'warning' | 'danger'
 
@@ -25,8 +26,10 @@ interface FormattedLimit {
 export interface AccountSummary {
   provider: AxoProvider
   usage: AxoAccountUsage | null
+  /** Display name with attribution. */
   name: string
-  expired: boolean
+  /** The account has a credential problem; it outranks every usage warning. */
+  needsAttention: boolean
   /** The fullest usage window, or the first reported count if no fraction is known. */
   headline: AxoUsageLimit | null
   tone: UsageTone
@@ -35,37 +38,15 @@ export interface AccountSummary {
 export interface AccountsSummary {
   /** Signed-in usage-capable accounts, sorted worst-first. */
   accounts: AccountSummary[]
-  /** Login-capable accounts that are currently signed out. */
+  /** Signed-out accounts the host can log in now. */
   signedOut: AxoProvider[]
   status: ToneStatus
-}
-
-const KNOWN_ACCOUNTS: Record<string, { name: string; subtitle: string }> = {
-  'anthropic-auth': { name: 'Claude', subtitle: 'Claude models with your subscription' },
-  'openai-codex': { name: 'ChatGPT', subtitle: 'Codex models with your ChatGPT plan' },
-  'google-antigravity': { name: 'Antigravity', subtitle: 'Chat models with your Antigravity subscription' }
 }
 
 const HOUR_MS = 3_600_000
 const DAY_MS = 24 * HOUR_MS
 const WEEK_MS = 7 * DAY_MS
 const ISO_CURRENCY = /^[A-Z]{3}$/
-
-export function accountDisplayName(id: string): string {
-  return KNOWN_ACCOUNTS[id]?.name ?? id
-}
-
-export function accountSubtitle(id: string): string | null {
-  return KNOWN_ACCOUNTS[id]?.subtitle ?? null
-}
-
-export function isSignedInAccount(provider: AxoProvider): boolean {
-  return provider.source.kind === 'oauth'
-}
-
-export function isExpiredAccount(provider: AxoProvider): boolean {
-  return provider.source.kind === 'oauth' && provider.status.kind === 'error'
-}
 
 /** Spend meters never warn; a window is danger once full and warning from `warnAt` percent. */
 export function limitTone(limit: AxoUsageLimit, warnAt: number | null): UsageTone {
@@ -183,14 +164,14 @@ function headlineLimit(usage: AxoAccountUsage | null): AxoUsageLimit | null {
 }
 
 function summarizeOne(provider: AxoProvider, usage: AxoAccountUsage | null, warnAt: number | null): AccountSummary {
-  const expired = isExpiredAccount(provider)
-  const headline = expired ? null : headlineLimit(usage)
-  const tone: UsageTone = expired ? 'danger' : headline ? limitTone(headline, warnAt) : 'normal'
-  return { provider, usage, name: accountDisplayName(provider.id), expired, headline, tone }
+  const needsAttention = provider.problem !== null
+  const headline = needsAttention ? null : headlineLimit(usage)
+  const tone: UsageTone = needsAttention ? 'danger' : headline ? limitTone(headline, warnAt) : 'normal'
+  return { provider, usage, name: providerLabel(provider), needsAttention, headline, tone }
 }
 
 function compareSeverity(a: AccountSummary, b: AccountSummary): number {
-  if (a.expired !== b.expired) return a.expired ? -1 : 1
+  if (a.needsAttention !== b.needsAttention) return a.needsAttention ? -1 : 1
   const aUsed = a.headline?.used ?? -1
   const bUsed = b.headline?.used ?? -1
   if (aUsed !== bUsed) return bUsed - aUsed
@@ -201,7 +182,7 @@ function compareSeverity(a: AccountSummary, b: AccountSummary): number {
 function summaryStatus(accounts: AccountSummary[], nowMs: number): ToneStatus {
   const leading = accounts[0]
   if (!leading) return { tone: 'idle', text: 'No active subscriptions' }
-  if (leading.expired) return { tone: 'danger', text: `${leading.name} sign-in expired` }
+  if (leading.needsAttention) return { tone: 'danger', text: `${leading.name} needs attention` }
   const { name, headline, tone } = leading
   if (!headline) {
     return { tone: 'idle', text: accounts.length === 1 ? `${name} signed in` : `${accounts.length} accounts signed in` }
@@ -230,8 +211,8 @@ export function summarizeAccounts(
     .sort(compareSeverity)
 
   const signedOut = providers
-    .filter((provider) => provider.login && !isSignedInAccount(provider))
-    .sort((a, b) => accountDisplayName(a.id).localeCompare(accountDisplayName(b.id)))
+    .filter((provider) => provider.state === 'signedOut' && provider.actions.login)
+    .sort(compareProviders)
 
   return { accounts, signedOut, status: summaryStatus(accounts, nowMs) }
 }

@@ -1,47 +1,16 @@
-<script lang="ts" module>
-  import type { StatusTone } from '$lib/components/ui/status-dot'
-  import type { AxoProvider } from '$lib/types/backend'
-
-  export const isReady = (provider: AxoProvider) => provider.status.kind === 'ready'
-  export const isConfigured = (provider: AxoProvider) => provider.status.kind !== 'needsCredentials'
-  export const credentialReminder =
-    'Remove and Log Out delete stored credentials only. Keys in models.jsonc or the environment remain in effect.'
-
-  export function providerStatus(provider: AxoProvider): { tone: StatusTone; label: string } {
-    if (isReady(provider)) return { tone: 'success', label: 'Configured' }
-    if (provider.status.kind === 'error') return { tone: 'danger', label: 'Needs attention' }
-    return { tone: 'idle', label: 'Not configured' }
-  }
-
-  export function sourceLabel(provider: AxoProvider): string | null {
-    switch (provider.source.kind) {
-      case 'config':
-        return 'models.jsonc'
-      case 'apiKey':
-        return 'Stored key'
-      case 'oauth':
-        return 'Logged in'
-      case 'env':
-        return 'Environment'
-      case 'none':
-        return provider.requiresKey ? null : 'Key optional'
-    }
-  }
-
-  export function sourceDetail(provider: AxoProvider): string | null {
-    if (provider.source.kind === 'env')
-      return `${provider.source.name} is set in the environment. Unset it to stop using it.`
-    if (provider.source.kind === 'none' && provider.requiresKey && provider.env.length)
-      return `Set ${provider.env.join(' or ')}`
-    return null
-  }
-</script>
+<!--
+  @component
+  ProviderCredentials — the shared credential actions (log in, set key, remove or log out) and
+  their dialogs for the provider rows its children render.
+-->
 
 <script lang="ts">
   import type { Snippet } from 'svelte'
   import { backend } from '$lib/api/backend'
   import { Button } from '$lib/components/ui/button'
+  import { isReady, providerLabel, removeLabel } from '$lib/features/accounts/providers'
   import { notify } from '$lib/features/notifications/state.svelte'
+  import type { AxoProvider } from '$lib/types/backend'
   import { getErrorMessage } from '$lib/utils/client-error'
   import ApiKeyDialog from './ApiKeyDialog.svelte'
   import ProviderLoginDialog from './ProviderLoginDialog.svelte'
@@ -60,8 +29,8 @@
     children: Snippet<[actions: Snippet<[AxoProvider]>]>
   } = $props()
 
-  let keyProvider = $state<string | null>(null)
-  let loginProvider = $state<string | null>(null)
+  let keyProvider = $state<AxoProvider | null>(null)
+  let loginProvider = $state<AxoProvider | null>(null)
   let key = $state('')
   let busy = $state(false)
   let error = $state<string | null>(null)
@@ -79,7 +48,7 @@
     busy = true
     error = null
     try {
-      await backend.axo.setProviderKey(keyProvider, key, scopeFolder, host)
+      await backend.axo.setProviderKey(keyProvider.id, key, scopeFolder, host)
       onChanged()
     } catch (cause) {
       error = getErrorMessage(cause)
@@ -94,46 +63,43 @@
     if (active) return
     busy = true
     try {
-      const warning = await backend.axo.removeProvider(provider.id, scopeFolder, host)
-      if (warning !== null) notify.warning('Provider logout warning', warning)
-      onChanged()
+      await backend.axo.removeProvider(provider.id, scopeFolder, host)
     } catch (cause) {
-      notify.error('Could not remove stored credentials', getErrorMessage(cause))
+      notify.error(`Could not sign out of ${providerLabel(provider)}`, getErrorMessage(cause))
     } finally {
       busy = false
+      // Removal can fail after clearing stored credentials, so the row reloads either way.
+      onChanged()
     }
   }
 </script>
 
 {#snippet actions(provider: AxoProvider)}
-  {#if provider.login}
+  {#if provider.actions.login}
     <Button
       size="xs"
       variant={isReady(provider) ? 'default' : 'accent'}
       disabled={active}
       onclick={() => {
         error = null
-        loginProvider = provider.id
+        loginProvider = provider
       }}>Log In</Button
     >
   {/if}
-  <!-- Keyless providers (custom models.jsonc ones) still use a stored key when one is set. -->
-  {#if !provider.oauthOnly}
+  {#if provider.actions.setKey}
     <Button
       size="xs"
       disabled={active}
       onclick={() => {
         error = null
-        keyProvider = provider.id
+        keyProvider = provider
       }}
     >
-      {provider.source.kind === 'apiKey' ? 'Update Key' : 'Add Key'}
+      {provider.source?.kind === 'apiKey' ? 'Update Key' : 'Add Key'}
     </Button>
   {/if}
-  {#if provider.source.kind === 'apiKey' || provider.source.kind === 'oauth'}
-    <Button size="xs" disabled={active} onclick={() => remove(provider)}
-      >{provider.source.kind === 'oauth' ? 'Log Out' : 'Remove'}</Button
-    >
+  {#if provider.actions.logout}
+    <Button size="xs" disabled={active} onclick={() => remove(provider)}>{removeLabel(provider)}</Button>
   {/if}
 {/snippet}
 
@@ -141,7 +107,7 @@
 
 <ApiKeyDialog
   open={keyProvider !== null}
-  title={keyProvider ? `Set Key · ${keyProvider}` : 'Set Key'}
+  title={keyProvider ? `Set Key · ${providerLabel(keyProvider)}` : 'Set Key'}
   bind:key
   {busy}
   {disabled}

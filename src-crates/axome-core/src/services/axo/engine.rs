@@ -2,11 +2,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use axo::{Axo, JsonlStore};
-use axo_ai::auth::CredentialUpdate;
-use axo_ai::{
-    Credential, CredentialStore, FileCredentialStore, Models, ModelsConfig, ModelsOptions,
-};
-use serde::Deserialize;
+use axo_ai::{CredentialStore, FileCredentialStore, Models, ModelsConfig, ModelsOptions};
 
 use super::extensions::ExtensionService;
 use super::{
@@ -21,89 +17,16 @@ pub(crate) struct Engine {
     pub(super) extensions: ExtensionService,
 }
 
-struct ProviderCredentials(Arc<FileCredentialStore>);
-
-#[async_trait::async_trait]
-impl CredentialStore for ProviderCredentials {
-    async fn get(&self, slot: &str) -> Result<Option<Credential>, axo_ai::Error> {
-        self.0.get(slot).await
-    }
-
-    async fn set(&self, slot: &str, credential: Credential) -> Result<(), axo_ai::Error> {
-        self.0.set(slot, credential).await
-    }
-
-    async fn remove(&self, slot: &str) -> Result<(), axo_ai::Error> {
-        // Distinguish a failed credential removal from axo's later cache-removal I/O.
-        self.0.remove(slot).await.map_err(|error| match error {
-            axo_ai::Error::Io(error) => {
-                axo_ai::Error::Auth(format!("Could not remove stored credential: {error}"))
-            }
-            error => error,
-        })
-    }
-
-    async fn update(
-        &self,
-        slot: &str,
-        update: CredentialUpdate,
-    ) -> Result<Option<Credential>, axo_ai::Error> {
-        self.0.update(slot, update).await
-    }
-}
-
 /// The credential owner of the Axo-Extras subscription providers.
 const EXTRAS_OWNER: &str = "axo-extras";
 
-/// Registers built-in subscription providers and the optional host-supplied Antigravity app.
-pub(super) fn register_providers(models: &Models, dirs: &HostDirs) -> Result<(), ApiError> {
-    let antigravity = antigravity_provider(dirs)?;
+/// Registers the built-in subscription providers.
+pub(super) fn register_providers(models: &Models) -> Result<(), ApiError> {
     let map_error = |error: axo_ai::Error| axo_error(error.into());
     let register = |provider| models.register(EXTRAS_OWNER, provider).map_err(map_error);
     register(axo_codex::provider(reqwest::Client::new()))?;
     register(axo_anthropic_auth::provider().map_err(map_error)?)?;
-    if let Some(provider) = antigravity {
-        register(provider)?;
-    }
     Ok(())
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct AntigravityRegistration {
-    client_id: String,
-    client_secret: Option<String>,
-    scopes: Vec<String>,
-    client_version: String,
-    client_changelist: u64,
-}
-
-fn antigravity_provider(dirs: &HostDirs) -> Result<Option<axo_ai::Provider>, ApiError> {
-    let path = dirs.antigravity_client_path();
-    let Some(text) = read_optional(&path).map_err(axo_error)? else {
-        return Ok(None);
-    };
-    let invalid = |message| ApiError::InvalidArgument(format!("{}: {message}", path.display()));
-    // Parser errors can quote file contents, including the secret. Never surface them.
-    let registration: AntigravityRegistration = serde_json::from_str(&text).map_err(|_| {
-        invalid("expected JSON with a clientId string, optional clientSecret string, scopes array of strings, clientVersion string, and clientChangelist unsigned integer")
-    })?;
-    let client = axo_antigravity::DesktopOAuthClient::new(
-        registration.client_id,
-        registration.client_secret,
-        registration.scopes,
-    )
-    .map_err(|_| invalid("clientId, clientSecret (if supplied), and each scope must be nonempty and contain no whitespace or control characters; supply at least one scope"))?;
-    let identity = axo_antigravity::CliClientIdentity::new(
-        registration.client_version,
-        registration.client_changelist,
-    )
-    .map_err(|_| {
-        invalid("invalid Antigravity CLI identity; check clientVersion and clientChangelist")
-    })?;
-    axo_antigravity::provider(reqwest::Client::builder(), client, identity)
-        .map(Some)
-        .map_err(|_| invalid("could not initialize the Google Antigravity OAuth client"))
 }
 
 pub(super) fn model(models: &Models, selector: &str) -> Option<Arc<axo_ai::Model>> {
@@ -137,7 +60,7 @@ impl Engine {
             db: db.clone(),
         };
         let parsed = read_models_config(dirs)?;
-        let credentials: Arc<dyn CredentialStore> = Arc::new(ProviderCredentials(credentials));
+        let credentials: Arc<dyn CredentialStore> = credentials;
         let load = |config| {
             Models::load(ModelsOptions {
                 cache_dir: Some(cache.clone()),
@@ -145,6 +68,7 @@ impl Engine {
                 config,
                 credentials: credentials.clone(),
                 http_client: None,
+                websocket_client: None,
             })
         };
         let loaded = match parsed {
@@ -164,7 +88,7 @@ impl Engine {
                 )
             }
         };
-        register_providers(&models, dirs)?;
+        register_providers(&models)?;
         let models = Arc::new(models);
         let axo = Arc::new(
             Axo::builder(

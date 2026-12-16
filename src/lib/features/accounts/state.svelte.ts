@@ -2,19 +2,23 @@ import { backend } from '$lib/api/backend'
 import type { AxoAccountUsage, AxoProvider } from '$lib/types/backend'
 import { getErrorMessage } from '$lib/utils/client-error'
 import { splitRemotePath } from '$lib/utils/paths'
-import { isExpiredAccount, isSignedInAccount } from './format'
+import { isSignedInAccount } from './providers'
 
 /**
  * One host's sign-in accounts. `providers` says who is signed in and changes with
  * credentials (`models-changed`); `usage` holds the reports by provider id and changes
- * with every reply (`usage-changed`).
+ * when a report arrives (`usage-changed`).
  */
 export interface HostAccountsState {
   providers: AxoProvider[]
   usage: Record<string, AxoAccountUsage>
   loaded: boolean
+  /** The latest provider read failed. */
   error: string | null
   refreshing: boolean
+  /** The latest usage refresh request failed as a whole. */
+  refreshError: string | null
+  /** Usage refresh failures by provider id. */
   refreshErrors: Record<string, string>
 }
 
@@ -22,10 +26,19 @@ interface Entry {
   host: string | null
   server: string | null
   state: HostAccountsState
-  // Latest-wins tickets, one per read, so a slow reply never replaces a newer one.
+  // Latest-wins tickets, one per read, so a slow reply never replaces a newer one. A
+  // provider ticket is taken when its reload is scheduled, not when it starts reading.
   providersRead: number
   usageRead: number
-  refresh: Promise<void> | null
+  // Ids a usage refresh may ask about, from the latest scheduled provider read once it
+  // succeeds; null while that read is pending or after it failed.
+  eligible: Set<string> | null
+  // Usage refresh queue. `queued` waits for the next batch; `queuedAll` asks for every
+  // eligible id once eligibility is known; `active` is the batch in flight.
+  // `state.refreshing` alone says whether a drain is running.
+  queued: Set<string>
+  queuedAll: boolean
+  active: ReadonlySet<string>
 }
 
 // ponytail: entries for hosts no longer watched still reload on events while any watcher
@@ -43,26 +56,29 @@ function entryFor(host: string | null): Entry {
       loaded: false,
       error: null,
       refreshing: false,
+      refreshError: null,
       refreshErrors: {}
     })
     const server = host === null ? null : (splitRemotePath(host)?.server ?? null)
-    entry = { host, server, state, providersRead: 0, usageRead: 0, refresh: null }
+    entry = {
+      host,
+      server,
+      state,
+      providersRead: 0,
+      usageRead: 0,
+      eligible: null,
+      queued: new Set(),
+      queuedAll: false,
+      active: new Set()
+    }
     entries.set(host, entry)
   }
   return entry
 }
 
-async function loadProviders(entry: Entry): Promise<void> {
-  const read = ++entry.providersRead
-  try {
-    const { providers } = await backend.axo.providers(null, entry.host)
-    if (read !== entry.providersRead) return
-    entry.state.providers = providers
-    entry.state.loaded = true
-    entry.state.error = null
-  } catch (cause) {
-    if (read === entry.providersRead) entry.state.error = getErrorMessage(cause)
-  }
+/** Whether a usage refresh may ask about `provider`: a healthy signed-in account that reports usage. */
+function refreshable(provider: AxoProvider): boolean {
+  return provider.supportsUsage && isSignedInAccount(provider) && provider.problem === null
 }
 
 async function loadUsage(entry: Entry): Promise<void> {
@@ -75,39 +91,117 @@ async function loadUsage(entry: Entry): Promise<void> {
   }
 }
 
-export async function reloadHostAccounts(host: string | null): Promise<void> {
-  const entry = entryFor(host)
-  await Promise.all([loadProviders(entry), loadUsage(entry)])
-  const { providers, usage } = entry.state
-  // A signed-in account nobody has asked about yet. axo throttles repeats per credential.
-  const unasked = providers.some(
-    (provider) =>
-      provider.supportsUsage &&
-      isSignedInAccount(provider) &&
-      !isExpiredAccount(provider) &&
-      usage[provider.id]?.fetchedAt == null
-  )
-  if (unasked) void refreshHostUsage(host)
+/** Takes a provider ticket; until its read succeeds no usage refresh is sent. */
+function scheduleReload(entry: Entry): number {
+  entry.eligible = null
+  return ++entry.providersRead
 }
 
 /**
- * Asks the host for fresh reports; concurrent calls share one request. The reports arrive
- * through `usage-changed`; the reply only names the accounts that failed.
+ * Reads providers and usage for `ticket` once the event listeners are attached, then
+ * asks for usage of the healthy accounts nobody has asked about yet (or of all of them,
+ * when a refresh waited for this read). axo throttles repeats per credential.
  */
-export function refreshHostUsage(host: string | null): Promise<void> {
+async function runReload(entry: Entry, ticket: number): Promise<void> {
+  await listening?.ready
+  if (ticket !== entry.providersRead) return
+  const [read] = await Promise.all([
+    backend.axo.providers(null, entry.host).then(
+      ({ providers }) => ({ providers }),
+      (cause: unknown) => ({ cause })
+    ),
+    loadUsage(entry)
+  ])
+  if (ticket !== entry.providersRead) return
+  if ('cause' in read) {
+    entry.state.error = getErrorMessage(read.cause)
+    return
+  }
+  const { state } = entry
+  state.providers = read.providers
+  state.loaded = true
+  state.error = null
+  entry.eligible = new Set(read.providers.filter(refreshable).map((provider) => provider.id))
+  pruneRefreshErrors(entry)
+  const all = entry.queuedAll
+  entry.queuedAll = false
+  queue(
+    entry,
+    [...entry.eligible].filter((id) => all || state.usage[id]?.fetchedAt == null)
+  )
+  void drain(entry)
+}
+
+/** Reloads `host`'s accounts; see `runReload`. */
+export function reloadHostAccounts(host: string | null): Promise<void> {
   const entry = entryFor(host)
-  entry.refresh ??= (async () => {
-    entry.state.refreshing = true
-    try {
-      entry.state.refreshErrors = await backend.axo.refreshUsage(host)
-    } catch (cause) {
-      entry.state.error = getErrorMessage(cause)
-    } finally {
-      entry.state.refreshing = false
-      entry.refresh = null
+  return runReload(entry, scheduleReload(entry))
+}
+
+/**
+ * Asks the host for fresh reports from every healthy signed-in account that reports usage,
+ * once the providers are known. The reports arrive through `usage-changed`; the reply only
+ * names the accounts that failed.
+ */
+export function refreshHostUsage(host: string | null): void {
+  const entry = entryFor(host)
+  if (entry.eligible === null) {
+    entry.queuedAll = true
+    return
+  }
+  queue(entry, [...entry.eligible])
+  void drain(entry)
+}
+
+/** Queues the ids the batch in flight does not already cover. */
+function queue(entry: Entry, ids: Iterable<string>): void {
+  for (const id of ids) if (!entry.active.has(id)) entry.queued.add(id)
+}
+
+/** Drops refresh errors of accounts a refresh would no longer ask about. */
+function pruneRefreshErrors(entry: Entry): void {
+  const { eligible, state } = entry
+  if (eligible === null) return
+  const errors = Object.entries(state.refreshErrors)
+  if (errors.every(([id]) => eligible.has(id))) return
+  state.refreshErrors = Object.fromEntries(errors.filter(([id]) => eligible.has(id)))
+}
+
+/**
+ * Sends queued ids one batch at a time. Pauses, keeping the queue, while eligibility is
+ * unknown; the next successful provider read resumes it.
+ */
+async function drain(entry: Entry): Promise<void> {
+  const { state } = entry
+  if (state.refreshing) return
+  state.refreshing = true
+  try {
+    while (entry.eligible !== null) {
+      // Recheck: an account may have signed out or broken while it waited.
+      const eligible = entry.eligible
+      const ids = [...entry.queued].filter((id) => eligible.has(id))
+      entry.queued.clear()
+      if (ids.length === 0) break
+      entry.active = new Set(ids)
+      try {
+        const failures = await backend.axo.refreshUsage(ids, entry.host)
+        const errors = { ...state.refreshErrors }
+        for (const id of ids) {
+          if (id in failures) errors[id] = failures[id]
+          else delete errors[id]
+        }
+        state.refreshErrors = errors
+        state.refreshError = null
+        pruneRefreshErrors(entry)
+      } catch (cause) {
+        state.refreshError = getErrorMessage(cause)
+      } finally {
+        entry.active = new Set()
+      }
     }
-  })()
-  return entry.refresh
+  } finally {
+    state.refreshing = false
+  }
 }
 
 function listen(): { ready: Promise<unknown>; stop: () => void } {
@@ -142,8 +236,9 @@ export function getHostAccountsState(host: string | null): HostAccountsState {
 export function watchHostAccounts(host: string | null): () => void {
   watchers++
   listening ??= listen()
-  // Load once the listeners are attached so no change slips between the two.
-  void listening.ready.then(() => reloadHostAccounts(host))
+  // Schedule now so a refresh asked for right after waits for this read; it reads once
+  // the listeners are attached, so no change slips between the two.
+  void reloadHostAccounts(host)
   return () => {
     if (--watchers > 0) return
     listening?.stop()

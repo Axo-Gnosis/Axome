@@ -194,6 +194,8 @@ mod tests {
             models: vec![ChatModel {
                 selector: "provider/first".into(),
                 provider: "provider".into(),
+                provider_name: "Provider".into(),
+                via: None,
                 origin: None,
                 name: "First".into(),
                 thinking: vec![ChatThinking::Low],

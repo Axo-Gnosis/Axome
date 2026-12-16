@@ -3,22 +3,32 @@ import assert from 'node:assert/strict'
 import type { AxoProvider, AxoUsageLimit } from '$lib/types/backend'
 import { formatLimit, formatReset, formatUpdatedAge, summarizeAccounts } from './format'
 
+const NAMES: Record<string, string> = { 'anthropic-auth': 'Claude subscription', 'openai-codex': 'OpenAI Codex' }
+
+/** A signed-in login account unless overridden. */
 function makeProvider(overrides: Partial<AxoProvider> & { id: string }): AxoProvider {
   return {
+    name: NAMES[overrides.id] ?? overrides.id,
+    via: null,
     origin: null,
     originProject: false,
     hides: null,
-    env: [],
-    requiresKey: true,
-    oauthOnly: true,
-    login: true,
-    supportsUsage: true,
-    status: { kind: 'ready' },
+    methods: { key: null, login: true, external: false },
+    state: 'signedIn',
     source: { kind: 'oauth' },
+    actions: { setKey: false, login: true, logout: true },
+    problem: null,
+    supportsUsage: true,
     models: 3,
     ...overrides
   }
 }
+
+const SIGNED_OUT = {
+  state: 'signedOut',
+  source: null,
+  actions: { setKey: false, login: true, logout: false }
+} satisfies Partial<AxoProvider>
 
 function makeLimit(overrides: Partial<AxoUsageLimit> & { id: string; label: string }): AxoUsageLimit {
   return {
@@ -35,12 +45,23 @@ describe('summarizeAccounts', () => {
   const NOW = new Date(2026, 10, 27, 16, 26, 0).getTime()
 
   test('hides applet when no usage-capable account is signed in', () => {
-    const signedOut = makeProvider({
-      id: 'anthropic-auth',
-      source: { kind: 'none' },
-      status: { kind: 'needsCredentials' }
+    const signedOut = makeProvider({ id: 'anthropic-auth', ...SIGNED_OUT })
+    // Signed out but managed elsewhere: no login shortcut to offer.
+    const external = makeProvider({
+      id: 'external-cli',
+      methods: { key: null, login: false, external: true },
+      ...SIGNED_OUT,
+      actions: { setKey: false, login: false, logout: false }
     })
-    const summary = summarizeAccounts([signedOut], {}, 80, NOW)
+    // Key-only providers are never accounts.
+    const keyOnly = makeProvider({
+      id: 'key-only',
+      methods: { key: { env: ['KEY_ONLY_API_KEY'], optional: false }, login: false, external: false },
+      state: 'signedIn',
+      source: { kind: 'apiKey' },
+      actions: { setKey: true, login: false, logout: true }
+    })
+    const summary = summarizeAccounts([signedOut, external, keyOnly], {}, 80, NOW)
     assert.equal(summary.accounts.length, 0)
     assert.deepEqual(
       summary.signedOut.map((p) => p.id),
@@ -86,11 +107,11 @@ describe('summarizeAccounts', () => {
     assert.equal(summary.accounts.length, 2)
     assert.deepEqual(
       summary.accounts.map((a) => a.name),
-      ['ChatGPT', 'Claude']
+      ['OpenAI Codex', 'Claude subscription']
     )
     assert.equal(summary.accounts[0].headline?.used, 0.91)
     assert.equal(summary.accounts[0].tone, 'warning')
-    assert.deepEqual(summary.status, { tone: 'waiting', text: 'ChatGPT weekly at 91%' })
+    assert.deepEqual(summary.status, { tone: 'waiting', text: 'OpenAI Codex weekly at 91%' })
   })
 
   test('shows the tightest model quota only for a signed-in usage-capable account', () => {
@@ -112,10 +133,7 @@ describe('summarizeAccounts', () => {
     const summary = summarizeAccounts([provider], usage, 80, NOW)
     assert.equal(summary.accounts[0].headline?.id, 'pro')
     assert.deepEqual(summary.status, { tone: 'waiting', text: `${id} Quota · Pro at 93%` })
-    for (const unavailable of [
-      makeProvider({ id, source: { kind: 'none' } }),
-      makeProvider({ id, supportsUsage: false })
-    ]) {
+    for (const unavailable of [makeProvider({ id, ...SIGNED_OUT }), makeProvider({ id, supportsUsage: false })]) {
       assert.equal(summarizeAccounts([unavailable], usage, 80, NOW).accounts.length, 0)
     }
   })
@@ -154,20 +172,43 @@ describe('summarizeAccounts', () => {
     })
     assert.deepEqual(summarizeAccounts([account], report(0.92), null, NOW).status, {
       tone: 'idle',
-      text: 'Claude 5-hour at 92%'
+      text: 'Claude subscription 5-hour at 92%'
     })
 
     const hit = summarizeAccounts([account], report(1, resetAt), null, NOW)
     assert.equal(hit.accounts[0].headline?.used, 1)
     assert.equal(hit.accounts[0].tone, 'danger')
     assert.equal(hit.status.tone, 'danger')
-    assert.match(hit.status.text, /^Claude 5-hour limit · back /)
+    assert.match(hit.status.text, /^Claude subscription 5-hour limit · back /)
   })
 
-  test('prioritizes expired sign-in ahead of healthy or warning accounts', () => {
+  test('signed-in external and mixed-method accounts get usage summaries', () => {
+    const external = makeProvider({
+      id: 'external-cli',
+      name: 'External CLI',
+      via: 'pi',
+      methods: { key: null, login: false, external: true },
+      source: { kind: 'external', label: 'external-cli login' },
+      actions: { setKey: false, login: false, logout: false }
+    })
+    const mixed = makeProvider({
+      id: 'mixed',
+      methods: { key: { env: ['MIXED_API_KEY'], optional: false }, login: true, external: false },
+      source: { kind: 'apiKey' },
+      actions: { setKey: true, login: true, logout: true }
+    })
+    const summary = summarizeAccounts([mixed, external], {}, 80, NOW)
+    assert.deepEqual(
+      summary.accounts.map((a) => a.name),
+      ['External CLI via pi', 'mixed']
+    )
+    assert.equal(summary.signedOut.length, 0)
+  })
+
+  test('prioritizes accounts that need attention ahead of healthy or warning accounts', () => {
     const expired = makeProvider({
       id: 'anthropic-auth',
-      status: { kind: 'error', message: 'Claude subscription refresh: failed (HTTP 400)' }
+      problem: 'Claude subscription refresh: failed (HTTP 400)'
     })
     const warning = makeProvider({ id: 'openai-codex' })
     const summary = summarizeAccounts(
@@ -184,9 +225,9 @@ describe('summarizeAccounts', () => {
       80,
       NOW
     )
-    assert.equal(summary.accounts[0].name, 'Claude')
-    assert.equal(summary.accounts[0].expired, true)
-    assert.deepEqual(summary.status, { tone: 'danger', text: 'Claude sign-in expired' })
+    assert.equal(summary.accounts[0].name, 'Claude subscription')
+    assert.equal(summary.accounts[0].needsAttention, true)
+    assert.deepEqual(summary.status, { tone: 'danger', text: 'Claude subscription needs attention' })
   })
 
   test('formats observedAt freshness, resets, and spend meters', () => {

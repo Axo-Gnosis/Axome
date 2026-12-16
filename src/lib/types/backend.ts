@@ -127,7 +127,12 @@ export type ChatServiceTier = 'standard' | 'flex' | 'fast' | 'ultrafast'
 
 export interface ChatModel {
   selector: string
+  /** Stable provider id. */
   provider: string
+  providerName: string
+  /** The service the provider reaches this model through, when it is not the provider itself. */
+  via: string | null
+  /** The extension that contributes the provider. */
   origin: string | null
   name: string
   thinking: ChatThinking[]
@@ -138,7 +143,11 @@ export interface ChatModel {
 }
 
 export type AxoCredentialSource =
-  { kind: 'config' } | { kind: 'apiKey' } | { kind: 'oauth' } | { kind: 'env'; name: string } | { kind: 'none' }
+  | { kind: 'config' }
+  | { kind: 'apiKey' }
+  | { kind: 'oauth' }
+  | { kind: 'env'; name: string }
+  | { kind: 'external'; label: string }
 
 export interface AxoAccountUsage {
   plan: string | null
@@ -166,18 +175,44 @@ export interface AxoUsageSpend {
   currency: string
 }
 
+export interface AxoKeyAuth {
+  /** Environment variables checked in order. */
+  env: string[]
+  /** The provider also runs without a key. */
+  optional: boolean
+}
+
+/** How a provider can sign in; all absent means it needs no credential. */
+export interface AxoAuthMethods {
+  key: AxoKeyAuth | null
+  login: boolean
+  external: boolean
+}
+
+export type AxoAuthState = 'signedIn' | 'signedOut' | 'notNeeded'
+
+/** What the host may offer now. */
+export interface AxoAuthActions {
+  setKey: boolean
+  login: boolean
+  logout: boolean
+}
+
 export interface AxoProvider {
   id: string
+  name: string
+  via: string | null
   origin: string | null
   originProject: boolean
   hides: AxoHiddenProvider | null
-  env: string[]
-  requiresKey: boolean
-  oauthOnly: boolean
-  login: boolean
+  methods: AxoAuthMethods
+  state: AxoAuthState
+  /** Where the credential a request would use comes from; null unless signed in. */
+  source: AxoCredentialSource | null
+  actions: AxoAuthActions
+  /** A local credential resolution failure; never proof a server refused a token. */
+  problem: string | null
   supportsUsage: boolean
-  status: { kind: 'ready' } | { kind: 'needsCredentials' } | { kind: 'error'; message: string }
-  source: AxoCredentialSource
   models: number
 }
 
@@ -221,7 +256,7 @@ export interface AxoSearchProviderStatus {
   requiresKey: boolean
   env: string[]
   configured: boolean
-  source: AxoCredentialSource
+  source: AxoCredentialSource | null
 }
 
 export interface AxoDocsSourceInfo {

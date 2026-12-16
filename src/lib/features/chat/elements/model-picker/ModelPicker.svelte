@@ -66,6 +66,7 @@
 
   let search = $state('')
 
+  // Grouped by stable provider id: two providers may share a display name.
   const providers = $derived([...Map.groupBy(models, (model) => model.provider)])
 
   const resolved = $derived(resolveSelector(value, models, roles))
@@ -90,7 +91,8 @@
     const effort = overrides?.effort ?? target?.parts.effort
     const tier = overrides?.tier ?? target?.parts.tier
     const name = target?.model?.name ?? (target ? target.parts.model || "Chat's model" : (role.model ?? 'Not set'))
-    return `${name}${effort ? ` · ${effort}` : ''}${tier && tier !== 'standard' ? ` · ${TIER_LABELS[tier]}` : ''}`
+    const via = target?.model?.via
+    return `${name}${via ? ` via ${via}` : ''}${effort ? ` · ${effort}` : ''}${tier && tier !== 'standard' ? ` · ${TIER_LABELS[tier]}` : ''}`
   }
 
   function choose(next: string) {
@@ -101,7 +103,7 @@
   $effect(() => {
     if (!open) search = ''
   })
-  // Every typed word must appear in the row's selector, name or provider; rows keep catalog order.
+  // Every typed word must appear in the row's selector, name, provider or origin; rows keep catalog order.
   // (Command's default fuzzy score matches scattered letters, so "sol" hit "SOnnet … (Latest)".)
   function filter(value: string, search: string, keywords: string[] = []): number {
     const haystack = [value, ...keywords].join(' ').toLowerCase()
@@ -116,8 +118,9 @@
       <span class="truncate text-muted">{roleTarget(currentRole, parts ?? undefined)}</span>
     {/if}
   {:else if current}
-    {#if variant === 'field'}<span class="shrink-0 text-muted">{current.provider} /</span>{/if}
+    {#if variant === 'field'}<span class="shrink-0 text-muted">{current.providerName} /</span>{/if}
     <span class="truncate {variant === 'field' ? 'text-bright' : ''}">{current.name}</span>
+    {#if current.via}<span class="shrink-0 text-xs text-subtle">via {current.via}</span>{/if}
     {#if parts?.effort}<span class="shrink-0 text-xs text-muted">· {parts.effort}</span>{/if}
     {#if parts?.tier && parts.tier !== 'standard'}
       <span class="shrink-0 text-xs text-muted">· {TIER_LABELS[parts.tier]}</span>
@@ -226,13 +229,14 @@
         {#each providers as [provider, list] (provider)}
           <Command.Group>
             {#snippet headingContent()}
-              <span class="uppercase">{provider}</span>
+              <span class="uppercase" title={provider}>{list[0].providerName}</span>
+              {#if list[0].via}<span class="ms-1.5 normal-case">via {list[0].via}</span>{/if}
               {#if list[0].origin}<span class="ms-2 font-mono">{list[0].origin}</span>{/if}
             {/snippet}
             {#each list as model (model.selector)}
               <Command.Item
                 value={model.selector}
-                keywords={[model.name, model.provider, model.origin ?? '']}
+                keywords={[model.name, model.provider, model.providerName, model.via ?? '', model.origin ?? '']}
                 onSelect={() => choose(model.selector)}
               >
                 <span class="min-w-0 flex-1 truncate">{model.name}</span>

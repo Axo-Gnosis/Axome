@@ -717,11 +717,7 @@ export const backend = {
     ): Promise<void> {
       return invokeOnHost('axo_provider_set_key', folderPath, { provider, key, scopeFolder })
     },
-    removeProvider(
-      provider: string,
-      scopeFolder: string | null = null,
-      folderPath?: string | null
-    ): Promise<string | null> {
+    removeProvider(provider: string, scopeFolder: string | null = null, folderPath?: string | null): Promise<void> {
       return invokeOnHost('axo_provider_remove', folderPath, { provider, scopeFolder })
     },
     refreshModels(folderPath?: string | null): Promise<void> {
@@ -730,9 +726,9 @@ export const backend = {
     usage(folderPath?: string | null): Promise<Record<string, AxoAccountUsage>> {
       return invokeOnHost('axo_usage', folderPath)
     },
-    /** Asks the host for fresh usage reports; resolves to the failures by provider id. */
-    refreshUsage(folderPath?: string | null): Promise<Record<string, string>> {
-      return invokeOnHost('axo_usage_refresh', folderPath)
+    /** Asks the host for fresh usage reports from `providers`; resolves to the failures by provider id. */
+    refreshUsage(providers: string[], folderPath?: string | null): Promise<Record<string, string>> {
+      return invokeOnHost('axo_usage_refresh', folderPath, { providers })
     },
     onModelsChanged(handler: (event: { server: string | null }) => void): Promise<Unsubscribe> {
       return getHostTransport().subscribe('models-changed', handler)

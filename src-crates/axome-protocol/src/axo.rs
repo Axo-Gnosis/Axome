@@ -12,17 +12,57 @@ pub struct AxoProvidersPayload {
 #[serde(rename_all = "camelCase")]
 pub struct AxoProvider {
     pub id: String,
+    /// Display name; the id when the provider has none.
+    pub name: String,
+    /// The service this provider reaches the models through, when it is not the provider itself.
+    pub via: Option<String>,
     pub origin: Option<String>,
     pub origin_project: bool,
     pub hides: Option<AxoHiddenProvider>,
-    pub env: Vec<String>,
-    pub requires_key: bool,
-    pub oauth_only: bool,
-    pub login: bool,
+    /// How the provider can sign in; all absent means it needs no credential.
+    pub methods: AxoAuthMethods,
+    pub state: AxoAuthState,
+    /// Where the credential a request would use comes from; `None` unless signed in.
+    pub source: Option<AxoCredentialSource>,
+    /// What the host may offer now.
+    pub actions: AxoAuthActions,
+    /// The local credential resolution failure, if any. Never proof a server refused a token.
+    pub problem: Option<String>,
     pub supports_usage: bool,
-    pub source: AxoCredentialSource,
-    pub status: AxoProviderStatus,
     pub models: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AxoAuthMethods {
+    pub key: Option<AxoKeyAuth>,
+    pub login: bool,
+    pub external: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AxoKeyAuth {
+    /// Environment variables checked in order.
+    pub env: Vec<String>,
+    /// The provider also runs without a key.
+    pub optional: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AxoAuthState {
+    SignedIn,
+    SignedOut,
+    NotNeeded,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AxoAuthActions {
+    pub set_key: bool,
+    pub login: bool,
+    pub logout: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -57,15 +97,6 @@ pub struct AxoUsageSpend {
     pub currency: String,
 }
 
-/// Whether the provider can authenticate requests now.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
-pub enum AxoProviderStatus {
-    Ready,
-    NeedsCredentials,
-    Error { message: String },
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AxoModelsFile {
@@ -80,7 +111,7 @@ pub enum AxoCredentialSource {
     ApiKey,
     Oauth,
     Env { name: String },
-    None,
+    External { label: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -170,7 +201,7 @@ pub struct AxoSearchProviderStatus {
     pub requires_key: bool,
     pub env: Vec<String>,
     pub configured: bool,
-    pub source: AxoCredentialSource,
+    pub source: Option<AxoCredentialSource>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

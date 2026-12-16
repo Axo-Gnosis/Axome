@@ -6,12 +6,12 @@
 -->
 
 <script lang="ts">
+  import { untrack } from 'svelte'
   import RailApplet, { appletHeadingClass, type AppletSide } from './RailApplet.svelte'
   import { Button } from '$lib/components/ui/button'
   import { ProgressRing, Spinner } from '$lib/components/ui/progress'
   import UsageBar from '$lib/features/accounts/UsageBar.svelte'
   import {
-    accountDisplayName,
     formatLimit,
     formatReset,
     formatUpdatedAge,
@@ -19,6 +19,7 @@
     limitTone,
     summarizeAccounts
   } from '$lib/features/accounts/format'
+  import { providerLabel } from '$lib/features/accounts/providers'
   import {
     getHostAccountsState,
     refreshHostUsage,
@@ -29,6 +30,7 @@
   import { getDesktopSettings } from '$lib/features/settings/state/settings.svelte'
   import ProviderLoginDialog from '$lib/features/settings/views/ProviderLoginDialog.svelte'
   import Icon from '$lib/icons/Icon.svelte'
+  import type { AxoProvider } from '$lib/types/backend'
   import { hostRoot } from '$lib/utils/paths'
   import { UserAccountIcon } from '@hugeicons/core-free-icons'
 
@@ -44,7 +46,7 @@
     open?: boolean
   } = $props()
 
-  let loginProvider = $state<string | null>(null)
+  let loginProvider = $state<AxoProvider | null>(null)
   let nowMs = $state(Date.now())
 
   const host = $derived(hostRoot(folderPath))
@@ -64,16 +66,19 @@
   $effect(() => {
     if (!open || !enabled) return
     nowMs = Date.now()
-    void refreshHostUsage(host)
+    // Only opening refreshes; the request's own state changes must not rerun this.
+    const target = host
+    untrack(() => refreshHostUsage(target))
     const timer = setInterval(() => {
       nowMs = Date.now()
     }, 60_000)
     return () => clearInterval(timer)
   })
 
-  function startLogin(providerId: string) {
+  function startLogin(provider: AxoProvider) {
+    if (!provider.actions.login) return
     open = false
-    loginProvider = providerId
+    loginProvider = provider
   }
 
   function openAccounts() {
@@ -85,8 +90,8 @@
 {#if enabled && leading}
   <RailApplet bind:open label="Subscriptions" status={summary.status} showStatusDot={false} {side} {anchor}>
     {#snippet icon()}
-      {#if leading.expired || leading.headline?.used === null}
-        <Icon icon={UserAccountIcon} size={16} class={leading.expired ? 'text-danger' : undefined} />
+      {#if leading.needsAttention || leading.headline?.used === null}
+        <Icon icon={UserAccountIcon} size={16} class={leading.needsAttention ? 'text-danger' : undefined} />
       {:else}
         <ProgressRing value={leading.headline?.used ?? 0} tone={ringTone[leading.tone]} size={16} />
       {/if}
@@ -106,9 +111,9 @@
             {/if}
           </div>
 
-          {#if account.expired}
+          {#if account.needsAttention}
             <p class="px-2 py-1 text-xs leading-relaxed text-muted">
-              {account.name} refused the saved login. Chats using {account.name} models pause until you log in again.
+              Needs attention: <span class="font-mono text-2xs">{account.provider.problem}</span>
             </p>
           {:else if limits.length > 0}
             <div class="flex flex-col">
@@ -174,29 +179,26 @@
 
       {#each summary.signedOut as provider (provider.id)}
         <section>
-          <div class={appletHeadingClass}>{accountDisplayName(provider.id)}</div>
+          <div class={appletHeadingClass}>{providerLabel(provider)}</div>
           <div class="flex h-7 items-center gap-2 px-2 text-xs text-muted">
             <span>Not signed in</span>
-            <Button variant="ghost" size="xs" class="ml-auto" onclick={() => startLogin(provider.id)}>Log In</Button>
+            <Button variant="ghost" size="xs" class="ml-auto" onclick={() => startLogin(provider)}>Log In</Button>
           </div>
         </section>
       {/each}
     </div>
 
     {#snippet actions()}
-      {#if leading.expired}
+      {#if leading.needsAttention}
         <Button variant="ghost" size="xs" onclick={openAccounts}>Accounts…</Button>
-        <Button variant="accent" size="xs" onclick={() => startLogin(leading.provider.id)}>Log In</Button>
+        {#if leading.provider.actions.login}
+          <Button variant="accent" size="xs" onclick={() => startLogin(leading.provider)}>Log In</Button>
+        {/if}
       {:else}
         <span class="mr-auto truncate text-2xs text-subtle">
           {formatUpdatedAge(leading.usage, nowMs) ?? 'Not updated yet'}
         </span>
-        <Button
-          variant="ghost"
-          size="xs"
-          disabled={accountsState.refreshing}
-          onclick={() => void refreshHostUsage(host)}
-        >
+        <Button variant="ghost" size="xs" disabled={accountsState.refreshing} onclick={() => refreshHostUsage(host)}>
           {#if accountsState.refreshing}<Spinner size={10} />{/if}
           Refresh
         </Button>

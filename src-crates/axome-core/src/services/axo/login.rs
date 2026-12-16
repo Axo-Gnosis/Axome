@@ -187,10 +187,9 @@ impl AxoService {
             self.provider_models(&engine, &mut state, folder, &provider)
                 .await?
         };
-        if !models
-            .providers()
-            .iter()
-            .any(|info| info.id == provider && info.login)
+        if !super::providers::provider_actions(&models, &provider)
+            .await?
+            .login
         {
             return Err(ApiError::InvalidArgument(format!(
                 "{provider} does not support login"

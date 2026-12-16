@@ -7,6 +7,7 @@
   import { Input, Textarea } from '$lib/components/ui/input'
   import { Select } from '$lib/components/ui/select'
   import { StatusDot } from '$lib/components/ui/status-dot'
+  import { credentialSourceLabel } from '$lib/features/accounts/providers'
   import { SelectorPicker } from '$lib/features/chat/elements/model-picker'
   import { formatCount } from '$lib/features/chat/format'
   import { notify } from '$lib/features/notifications/state.svelte'
@@ -81,18 +82,11 @@
   }
 
   function searchSourceLabel(provider: AxoSearchProviderStatus): string {
-    switch (provider.source.kind) {
-      case 'config':
-        return 'Configured'
-      case 'apiKey':
-        return 'Stored key'
-      case 'oauth':
-        return 'Logged in'
-      case 'env':
-        return `Env: ${provider.source.name}`
-      case 'none':
-        return provider.requiresKey ? 'Not configured' : 'Keyless default'
-    }
+    const { source } = provider
+    if (source === null) return provider.requiresKey ? 'Not configured' : 'Keyless default'
+    if (source.kind === 'config') return 'Configured'
+    if (source.kind === 'env') return `Env: ${source.name}`
+    return credentialSourceLabel(source)
   }
 
   function formatBytes(bytes: number): string {
@@ -388,7 +382,7 @@
         {/snippet}
         <div class="flex items-center gap-2">
           {#if provider.id !== 'searxng'}
-            {#if provider.source.kind === 'apiKey'}
+            {#if provider.source?.kind === 'apiKey'}
               <Button size="sm" variant="ghost" disabled={webBusy} onclick={() => removeSearchKey(provider.id)}
                 >Remove</Button
               >
@@ -400,7 +394,7 @@
               onclick={() => {
                 keyTarget = provider
                 keyValue = ''
-              }}>{provider.source.kind === 'apiKey' ? 'Update key' : 'Set key'}</Button
+              }}>{provider.source?.kind === 'apiKey' ? 'Update key' : 'Set key'}</Button
             >
           {:else}
             <Badge variant={provider.configured ? 'success' : 'default'}

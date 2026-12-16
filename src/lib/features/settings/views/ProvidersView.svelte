@@ -11,14 +11,17 @@
   import { platform } from '$lib/platform'
   import type { AxoProvider, AxoProvidersPayload } from '$lib/types/backend'
   import { getErrorMessage } from '$lib/utils/client-error'
-  import ProviderCredentials, {
+  import {
     credentialReminder,
+    isAccount,
     isConfigured,
     isReady,
     providerStatus,
     sourceDetail,
     sourceLabel
-  } from './ProviderCredentials.svelte'
+  } from '$lib/features/accounts/providers'
+  import ProviderCredentials from './ProviderCredentials.svelte'
+  import ProviderIdentity from './ProviderIdentity.svelte'
   import SettingsSection from '../dialog/SettingsSection.svelte'
   import { setSettingsPage } from '../dialog/state.svelte'
 
@@ -33,14 +36,16 @@
   let error = $state<string | null>(null)
   let query = $state('')
 
-  const all = $derived((providers.data?.providers ?? []).filter((provider) => !provider.login))
+  const all = $derived((providers.data?.providers ?? []).filter((provider) => !isAccount(provider)))
   const configuredCount = $derived(all.filter(isConfigured).length)
   const readyModels = $derived(all.filter(isReady).reduce((sum, provider) => sum + provider.models, 0))
   const matches = $derived.by(() => {
     const needle = query.trim().toLowerCase()
     if (!needle) return all
-    return all.filter(
-      (provider) => provider.id.includes(needle) || provider.env.some((name) => name.toLowerCase().includes(needle))
+    return all.filter((provider) =>
+      [provider.name, provider.id, provider.via ?? '', ...(provider.methods.key?.env ?? [])].some((text) =>
+        text.toLowerCase().includes(needle)
+      )
     )
   })
   const configured = $derived(matches.filter(isConfigured))
@@ -119,22 +124,14 @@
       {@const label = sourceLabel(provider)}
       <article class="flex flex-col gap-2.5 rounded-lg border border-edge bg-surface p-3">
         <header class="flex items-center gap-2.5">
-          <span
-            aria-hidden="true"
-            class="grid size-8 shrink-0 place-items-center rounded-md border border-edge bg-raised font-mono text-md uppercase
-                   {live ? 'text-accent' : 'text-subtle'}">{provider.id[0]}</span
-          >
-          <div class="flex min-w-0 flex-1 flex-col">
-            <span class="truncate text-md font-semibold text-bright" title={provider.id}>{provider.id}</span>
-            <span class="text-xs text-muted">{provider.models} {provider.models === 1 ? 'model' : 'models'}</span>
-          </div>
+          <ProviderIdentity {provider} {live} detail="{provider.models} {provider.models === 1 ? 'model' : 'models'}" />
           <StatusDot tone={status.tone} label={status.label} />
         </header>
         {#if label}
           <div><Badge>{label}</Badge></div>
         {/if}
-        {#if provider.status.kind === 'error'}
-          <p class="text-xs text-danger">{provider.status.message}</p>
+        {#if provider.problem !== null}
+          <p class="text-xs text-danger">{provider.problem}</p>
         {/if}
         {#if detail}
           <p class="truncate font-mono text-xs text-subtle" title={detail}>{detail}</p>

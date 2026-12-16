@@ -5,6 +5,22 @@ Surveys of axo as Axome sees it. Each was made by a read-only subagent against a
 - **Labels:** claims marked [INFERENCE] were not verified directly.
 - **Axome side:** reports cite Axome at its HEAD of the day where they mention it. Axome had not changed between the `6cdaeb4` and `843cd73` surveys; later surveys follow Axome's own adoption work.
 
+## axo `22fad44` (2026-12-15): pin-bump survey from `81c906f`
+
+Written during the adoption from axo's public source and a real build. The topic is [T18](../plan.md#t18-axo-81c906f-provider-sign-in-status-and-the-combined-workspace), slice 3.
+
+| File | Question |
+|---|---|
+| [`axo-22fad44/provider-status.md`](axo-22fad44/provider-status.md) | What the batched provider-status read covers, what Axome adopts, and what it deliberately leaves on single status checks |
+
+## axo `81c906f` (2026-12-15): pin-bump survey from `1ff7741` and Axo-Extras `f3f7539`
+
+Written during the adoption from axo's public source and docs; its break list comes from a real build. The topic is [T18](../plan.md#t18-axo-81c906f-provider-sign-in-status-and-the-combined-workspace).
+
+| File | Question |
+|---|---|
+| [`axo-81c906f/providers.md`](axo-81c906f/providers.md) | What the combined workspace, the provider auth contract and logout, the test transport, WebSockets, subscription login choices, extension manifest auth and the `proc://`/`agent://` change mean for Axome; what broke |
+
 ## axo `1ff7741` (2026-12-08): pin-bump survey from `35dcb4d`
 
 Written during the adoption, so its break list comes from a real build and some behaviors from Axome's own tests. The topic is [T17](../plan.md#t17-axo-1ff7741-file-changes-across-the-session-tree).

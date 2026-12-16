@@ -43,7 +43,13 @@ pub enum ChatServiceTier {
 pub struct ChatModel {
     /// "provider/id" selector.
     pub selector: String,
+    /// Stable provider id.
     pub provider: String,
+    /// The provider's display name.
+    pub provider_name: String,
+    /// The service the provider reaches this model through, when it is not the provider itself.
+    pub via: Option<String>,
+    /// The extension id that contributes the provider.
     pub origin: Option<String>,
     pub name: String,
     /// Supported levels, lowest first; `[Off]` without reasoning.
