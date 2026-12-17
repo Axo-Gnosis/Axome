@@ -86,20 +86,6 @@
             src = ./.;
           };
 
-          desktopPackaging = pkgs.callPackage ./nix/packaging/desktop.nix {
-            inherit axome version;
-            src = ./.;
-          };
-
-          serverPackaging = pkgs.callPackage ./nix/packaging/server.nix {
-            inherit axome-server version webFrontend;
-            src = ./.;
-          };
-
-          cliPackaging = pkgs.callPackage ./nix/packaging/cli.nix {
-            inherit axome-cli version;
-            src = ./.;
-          };
         in
         {
           inherit
@@ -109,25 +95,9 @@
             axome-cli
             ;
           frontend-web = webFrontend;
-          deb = desktopPackaging.deb;
-          rpm = desktopPackaging.rpm;
-          generate-aur = desktopPackaging.generate-aur;
-          server-deb = serverPackaging.deb;
-          server-rpm = serverPackaging.rpm;
-          server-tarball = serverPackaging.tarball;
-          cli-deb = cliPackaging.deb;
-          cli-rpm = cliPackaging.rpm;
-          cli-tarball = cliPackaging.tarball;
           default = axome;
         }
       );
-
-      apps = forAllSystems (system: {
-        generate-aur = {
-          type = "app";
-          program = "${self.packages.${system}.generate-aur}/bin/generate-aur";
-        };
-      });
 
       nixosModules.axome-server = import ./nix/modules/axome-server.nix { inherit self; };
       homeManagerModules = rec {

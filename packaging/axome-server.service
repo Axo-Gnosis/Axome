@@ -1,0 +1,11 @@
+[Unit]
+Description=Axome remote workspace server
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/axome-server serve --listen 0.0.0.0:7420
+Restart=on-failure
+KillMode=mixed
+
+[Install]
+WantedBy=default.target

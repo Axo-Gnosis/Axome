@@ -1,0 +1,5 @@
+#!/bin/sh
+# Launcher for packaged and tarball installs; resolves through the /usr/bin symlink
+# so both share one layout: bin/ (this), libexec/ (binary), lib/axome/bun, share/axome/web.
+base="$(dirname "$(dirname "$(readlink -f "$0")")")"
+exec "$base/libexec/axome-server" --web-assets-dir "$base/share/axome/web" "$@"

@@ -1,0 +1,28 @@
+# nfpm config for the axome-server deb and rpm; the release workflow sets
+# APP_VERSION and PKG_ARCH (amd64 or arm64) and stages the tree under stage/.
+name: axome-server
+arch: ${PKG_ARCH}
+platform: linux
+version: ${APP_VERSION}
+version_schema: none
+section: devel
+priority: optional
+maintainer: Chris Toph <toph@ryot.foo>
+homepage: https://github.com/TophC7/Axome
+license: AGPL-3.0-or-later
+description: |-
+  Headless Axome daemon for remote workspaces
+  Axome server is a headless daemon for running coding-agent CLIs in remote workspaces.
+depends:
+  - git
+contents:
+  - src: stage/axome-server
+    dst: /usr/lib/axome-server
+    type: tree
+  - src: /usr/lib/axome-server/bin/axome-server
+    dst: /usr/bin/axome-server
+    type: symlink
+  - src: packaging/axome-server.service
+    dst: /usr/lib/systemd/user/axome-server.service
+  - src: LICENSE
+    dst: /usr/share/doc/axome-server/LICENSE

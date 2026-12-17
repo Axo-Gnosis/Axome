@@ -1,0 +1,26 @@
+# nfpm config for the axome-cli deb and rpm; the release workflow sets
+# APP_VERSION and PKG_ARCH (amd64 or arm64) and stages the tree under stage/.
+name: axome-cli
+arch: ${PKG_ARCH}
+platform: linux
+version: ${APP_VERSION}
+version_schema: none
+section: devel
+priority: optional
+maintainer: Chris Toph <toph@ryot.foo>
+homepage: https://github.com/TophC7/Axome
+license: AGPL-3.0-or-later
+description: |-
+  Terminal client and one-shot CLI for Axo and Axome
+  Axome CLI is a terminal client and one-shot CLI for Axo and Axome.
+depends:
+  - git
+contents:
+  - src: stage/axome-cli
+    dst: /usr/lib/axome-cli
+    type: tree
+  - src: /usr/lib/axome-cli/bin/axome-cli
+    dst: /usr/bin/axome-cli
+    type: symlink
+  - src: LICENSE
+    dst: /usr/share/doc/axome-cli/LICENSE

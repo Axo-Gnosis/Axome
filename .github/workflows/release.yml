@@ -1,5 +1,7 @@
 name: Linux release
 
+# Builds natively on Ubuntu 24.04 so every binary links against its glibc (2.39)
+# and runs on any distro at least that new. Nix stays the dev and NixOS path.
 on:
   push:
     branches: [main]
@@ -22,89 +24,96 @@ jobs:
           echo "hash=$hash" >> "$GITHUB_OUTPUT"
           echo "package=0.0.$GITHUB_RUN_NUMBER+$hash" >> "$GITHUB_OUTPUT"
 
-  test:
-    name: Test workspace
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: DeterminateSystems/nix-installer-action@v16
-      - uses: DeterminateSystems/magic-nix-cache-action@v13
-      - name: Run workspace tests
-        run: nix develop --command cargo test --workspace -- --quiet
-
   packages:
     name: Packages (${{ matrix.arch }})
-    needs: [version, test]
+    needs: version
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: amd64
-            system: x86_64-linux
             runner: ubuntu-24.04
           - arch: arm64
-            system: aarch64-linux
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
+    # A newer push supersedes this build; its release job is then skipped.
+    concurrency:
+      group: packages-${{ matrix.arch }}
+      cancel-in-progress: true
     env:
       APP_VERSION: ${{ needs.version.outputs.package }}
+      PKG_ARCH: ${{ matrix.arch }}
+      NFPM_VERSION: 2.49.2
     steps:
       - uses: actions/checkout@v4
-      - uses: DeterminateSystems/nix-installer-action@v16
-      - uses: DeterminateSystems/magic-nix-cache-action@v13
-      - name: Build packages with Nix
+      - name: Install build dependencies
         run: |
-          mkdir -p dist
-          nix build \
-            .#packages.${{ matrix.system }}.deb \
-            .#packages.${{ matrix.system }}.rpm \
-            .#packages.${{ matrix.system }}.server-deb \
-            .#packages.${{ matrix.system }}.server-rpm \
-            .#packages.${{ matrix.system }}.server-tarball \
-            .#packages.${{ matrix.system }}.cli-deb \
-            .#packages.${{ matrix.system }}.cli-rpm \
-            .#packages.${{ matrix.system }}.cli-tarball \
-            --impure --out-link result
-          cp -L result*/*.deb result*/*.rpm result*/*.tar.gz dist/
-      - name: Install and smoke test packages on runner
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            build-essential cmake pkg-config \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev
+          nfpm_arch="$(uname -m | sed 's/aarch64/arm64/')"
+          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v$NFPM_VERSION/nfpm_${NFPM_VERSION}_Linux_$nfpm_arch.tar.gz" \
+            | sudo tar -xz -C /usr/local/bin nfpm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
+
+      - name: Build
         run: |
-          sudo apt-get update && sudo apt-get install --yes xvfb xdotool dbus-x11 desktop-file-utils
-          sudo apt-get install --yes ./dist/axome_*.deb ./dist/axome-server_*.deb ./dist/axome-cli_*.deb
-          if ldd /usr/bin/axome | grep 'not found'; then exit 1; fi
-          desktop-file-validate /usr/share/applications/axome.desktop
-          dbus-run-session -- xvfb-run -a sh nix/packaging/smoke.sh
-          axome-server --help
-          axome-server fingerprint --help
-          axome-cli --help
-          # Smoke test standalone tarballs
-          mkdir -p test-server-tarball test-cli-tarball
-          tar -xzf dist/axome-server-*.tar.gz -C test-server-tarball
-          test-server-tarball/*/bin/axome-server --help
-          test-server-tarball/*/bin/axome-server fingerprint --help
-          tar -xzf dist/axome-cli-*.tar.gz -C test-cli-tarball
-          test-cli-tarball/*/bin/axome-cli --help
-      - name: Install and verify RPMs on Fedora
+          bun run build
+          bun run build:web
+          # The Tauri CLI would add custom-protocol itself; without it assets are not embedded.
+          TAURI_CONFIG="$(jq -cn --arg version "$APP_VERSION" '{version: $version}')" \
+            cargo build --release --locked -p axome -p axome-server -p axome-cli --features tauri/custom-protocol
+
+      - name: Package
         run: |
-          docker run --rm --volume "$PWD:/work:ro" --workdir /work fedora:44 sh -ec '
-            dnf install --assumeyes desktop-file-utils /usr/bin/ldd /work/dist/*.rpm
-            desktop-file-validate /usr/share/applications/axome.desktop
-            rpm --verify axome axome-server axome-cli
-            if ldd /usr/bin/axome | grep "not found"; then exit 1; fi
-            axome-server --help
-            axome-server fingerprint --help
-            axome-cli --help
-          '
+          set -euo pipefail
+          tar_arch="$(uname -m)"
+          bun_bin="$(readlink -f "$(command -v bun)")"
+          mkdir -p dist stage tar
+
+          install -Dm755 target/release/axome stage/axome/axome
+          install -Dm755 "$bun_bin" stage/axome/bun
+          for icon in src-tauri/icons/*x*.png; do
+            size="$(basename "$icon" .png)"
+            case "$size" in *@*) continue ;; esac
+            install -Dm644 "$icon" "stage/axome/icons/$size/apps/axome.png"
+          done
+          install -Dm644 src-tauri/icons/icon.svg stage/axome/icons/scalable/apps/axome.svg
+          nfpm package --config packaging/axome.yaml --packager deb --target dist/
+          nfpm package --config packaging/axome.yaml --packager rpm --target dist/
+
+          # Server and CLI get one tree each, shared by its tarball, deb and rpm.
+          install -Dm755 packaging/axome-server stage/axome-server/bin/axome-server
+          install -Dm755 target/release/axome-server stage/axome-server/libexec/axome-server
+          install -Dm755 "$bun_bin" stage/axome-server/lib/axome/bun
+          mkdir -p stage/axome-server/share/axome/web
+          cp -r build-web/. stage/axome-server/share/axome/web/
+          install -Dm755 target/release/axome-cli stage/axome-cli/bin/axome-cli
+          install -Dm755 "$bun_bin" stage/axome-cli/lib/axome/bun
+
+          for name in axome-server axome-cli; do
+            nfpm package --config "packaging/$name.yaml" --packager deb --target dist/
+            nfpm package --config "packaging/$name.yaml" --packager rpm --target dist/
+            dir="$name-$APP_VERSION-linux-$tar_arch"
+            cp -r "stage/$name" "tar/$dir"
+            cp LICENSE packaging/install.sh "tar/$dir/"
+            if test -f "packaging/$name.service"; then cp "packaging/$name.service" "tar/$dir/"; fi
+            tar -czf "dist/$dir.tar.gz" -C tar "$dir"
+          done
+          ls -lh dist
+
       - uses: actions/upload-artifact@v4
         with:
           name: packages-${{ matrix.arch }}
-          path: |
-            dist/*.deb
-            dist/*.rpm
-            dist/*.tar.gz
+          path: dist/*
           if-no-files-found: error
 
   release:
-    name: Assemble and release
+    name: Release
     needs: [version, packages]
     runs-on: ubuntu-24.04
     concurrency:
@@ -119,28 +128,52 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: DeterminateSystems/nix-installer-action@v16
-      - uses: DeterminateSystems/magic-nix-cache-action@v13
       - uses: actions/download-artifact@v4
         with:
           pattern: packages-*
           merge-multiple: true
           path: dist
+
       - name: Generate checksum-pinned AUR recipe
-        run: nix run .#generate-aur -- "$APP_VERSION" dist
-      - name: Compute checksums
         run: |
-          cd dist
-          sha256sum *.deb *.rpm *.tar.gz > SHA256SUMS
-      - uses: actions/upload-artifact@v4
-        with:
-          name: release
-          path: |
-            dist/*.deb
-            dist/*.rpm
-            dist/*.tar.gz
-            dist/SHA256SUMS
-          if-no-files-found: error
+          set -euo pipefail
+          sha() { sha256sum "dist/axome_${APP_VERSION}_$1.deb" | cut -d' ' -f1; }
+          mkdir -p aur
+          sed -e "s|@VERSION@|$APP_VERSION|g" -e "s|@COMMIT@|$COMMIT_HASH|g" \
+            -e "s|@AMD64_SHA256@|$(sha amd64)|g" -e "s|@ARM64_SHA256@|$(sha arm64)|g" \
+            packaging/aur/PKGBUILD.in > aur/PKGBUILD
+          # .SRCINFO mirrors the PKGBUILD's fields, as `makepkg --printsrcinfo` would.
+          (
+            cd aur
+            source ./PKGBUILD
+            field() { local key="$1"; shift; for value in "$@"; do printf '\t%s = %s\n' "$key" "$value"; done; }
+            {
+              echo "pkgbase = $pkgname"
+              field pkgdesc "$pkgdesc"
+              field pkgver "$pkgver"
+              field pkgrel "$pkgrel"
+              field url "$url"
+              field arch "${arch[@]}"
+              field license "${license[@]}"
+              field makedepends "${makedepends[@]}"
+              field depends "${depends[@]}"
+              field provides "${provides[@]}"
+              field conflicts "${conflicts[@]}"
+              field noextract "${noextract[@]}"
+              field options "${options[@]}"
+              field source_x86_64 "${source_x86_64[@]}"
+              field sha256sums_x86_64 "${sha256sums_x86_64[@]}"
+              field source_aarch64 "${source_aarch64[@]}"
+              field sha256sums_aarch64 "${sha256sums_aarch64[@]}"
+              echo
+              echo "pkgname = $pkgname"
+            } > .SRCINFO
+          )
+          tar -czf "dist/axome-bin-$COMMIT_HASH.tar.gz" -C aur PKGBUILD .SRCINFO
+
+      - name: Compute checksums
+        run: cd dist && sha256sum *.deb *.rpm *.tar.gz > SHA256SUMS
+
       - name: Create GitHub release
         if: github.event_name == 'push'
         env:

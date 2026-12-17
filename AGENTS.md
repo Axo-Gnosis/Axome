@@ -42,7 +42,7 @@ Axophyte ("Axo") may also be the persona you are running as. Its instructions go
 
 ## Working Rules
 
-- Nix is the source of truth for development environment and packaging.
+- Nix is the source of truth for the development environment and the Nix packages. GitHub release artifacts (`.deb`, `.rpm`, tarballs) are built natively on Ubuntu 24.04 by `.github/workflows/release.yml` from `packaging/`, so they link against a distro glibc instead of Nix's.
 - Prefer `nix develop` and `nix build` over ad hoc host setup.
 - Use `bun`, not `pnpm` or `npm`.
 - Use Bun through the Nix environment; manage Bun dependency reproducibility with `bun2nix`.

@@ -456,7 +456,7 @@ Slices 1–7 run on `614089b`; slice 8 waits for the handoff.
 - **Q70. Extension runtime inputs.** Recommendation ([`extension-runtime-inputs.md`](research/axo-deda8e6/extension-runtime-inputs.md)):
   - **Bun:** shipped inside every Axome package, found by one rule: `<directory of the Axome executable>/../lib/axome/bun`.
     - Nix desktop and server packages put a link to `${pkgs.bun}/bin/bun` there.
-    - `.deb`/`.rpm` install Bun's binary there, patched to the system loader like `axome` itself.
+    - `.deb`/`.rpm`/tarballs install Bun's official binary there.
     - Dev runs fall back to `bun` on PATH (the dev shell has it).
 
     Axome adds Bun's directory to the extensions' PATH so dependency scripts that call `bun` work. Missing Bun shows "Bun unavailable" and does not stop the app. Only the bundled Bun is used ([P35](design.md#decisions)).

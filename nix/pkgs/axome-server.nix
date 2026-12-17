@@ -55,7 +55,6 @@ let
 in
 pkgs.runCommand "axome-server-${version}"
   {
-    passthru = { inherit unwrapped; };
     meta = {
       description = "Headless Axome daemon for remote workspaces";
       license = lib.licenses.agpl3Plus;
