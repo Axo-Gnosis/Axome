@@ -4,6 +4,7 @@ import type { ChatController } from '$lib/features/chat/controller.svelte'
 import { formatCount } from '$lib/features/chat/format'
 import type { ChatItemId } from '$lib/features/chat/identity'
 import { isActiveJob } from '$lib/features/chat/jobs'
+import { releaseChatModels } from '$lib/features/chat/models.svelte'
 import * as chats from '$lib/features/chat/registry'
 import { confirmAsync } from '$lib/features/confirm/service.svelte'
 import { textModelRevision } from '$lib/features/editor/renderers/monaco/text/modelCache'
@@ -343,7 +344,10 @@ export async function runWithWorktreeClose<T>(
         continue
       }
       succeeded = true
-      if (options?.removing) invalidateSessionIndexes(within)
+      if (options?.removing) {
+        invalidateSessionIndexes(within)
+        releaseChatModels(within)
+      }
       const closing = new Set([...checked.tabs].filter((tab) => getRightTab(tab.id) === tab).map((tab) => tab.id))
       await closeRightTabs((tab) => checked.tabs.has(tab) && canDiscard(tab, consent, closing))
       // The host drains PTYs and LSP; do not send Stop a second time from the client.

@@ -28,6 +28,10 @@
   } = $props()
 
   const componentContext = getAllContexts()
+  // Read through deriveds: a parent that re-renders with equal values must not render the document again.
+  const text = $derived(source)
+  const folder = $derived(folderPath)
+  const file = $derived(filePath)
   let rendered = $state.raw<Awaited<ReturnType<typeof renderMarkdown>> | null>(null)
   let error = $state<string | null>(null)
   let root: HTMLDivElement
@@ -57,7 +61,7 @@
   }
 
   $effect(() => {
-    const nextContext = JSON.stringify([folderPath ?? null, filePath ?? null])
+    const nextContext = JSON.stringify([folder ?? null, file ?? null])
     if (context !== undefined && context !== nextContext) {
       invalidateImages()
       rendered = null
@@ -67,7 +71,7 @@
 
     const current = ++generation
     const used = new Set<string>()
-    const loader = folderPath ? (images ??= createMarkdownImageLoader(folderPath)) : null
+    const loader = folder ? (images ??= createMarkdownImageLoader(folder)) : null
     const loadLocalImage = loader
       ? (path: string) => {
           // A superseded render cannot start new loads.
@@ -77,7 +81,7 @@
         }
       : undefined
     // Keep displayed URLs alive until the next document replaces their nodes.
-    renderMarkdown(source, folderPath, filePath, loadLocalImage).then(
+    renderMarkdown(text, folder, file, loadLocalImage).then(
       async (result) => {
         if (current !== generation) return
         unmountCodeBlocks()

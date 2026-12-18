@@ -6,7 +6,7 @@
   import ChatEmptyStage from './ChatEmptyStage.svelte'
   import type { ChatRegistryEntry } from '$lib/features/chat/registry'
   import { forkAndOpenChat } from '$lib/features/workbench/actions.svelte'
-  import { getChatModels, MODELS_HINT } from '$lib/features/chat/models.svelte'
+  import { getChatModels, holdChatModels, loadChatModels, MODELS_HINT } from '$lib/features/chat/models.svelte'
   import { chatShortcut } from '$lib/features/chat/keymap/bindings.svelte'
   import { ChatKeys, setChatKeys, type KeyScope } from '$lib/features/chat/keymap/router.svelte'
   import { TranscriptNav } from '$lib/features/chat/keymap/nav.svelte'
@@ -59,9 +59,13 @@
   const { controller, view } = untrack(() => entry)
   const folderPath = $derived(controller.folderPath)
   const sessionId = $derived(controller.sessionId)
-  const onFork = (entryId: string) => void forkAndOpenChat(controller, entryId)
+  // Forking copies the path into a new session, so it needs a connection but not an idle chat.
+  const onFork = $derived(
+    controller.connection === 'live' ? (entryId: string) => void forkAndOpenChat(controller, entryId) : undefined
+  )
   const chat = $derived(controller.state)
   $effect(() => controller.holdExtensions())
+  $effect(() => holdChatModels(folderPath))
   const models = $derived(getChatModels(folderPath))
   const catalog = $derived(models.catalog)
   const available = $derived(catalog?.models ?? [])
@@ -94,9 +98,10 @@
   const modelUnavailable = $derived(!!model && !!catalog && !current)
   const thinking = $derived(chat?.live.selected.thinking ?? 'off')
   const levels = $derived(current?.thinking ?? THINKING_LEVELS)
-  const disabled = $derived(controller.connection !== 'live' || !model || !!chat?.live.maintenance)
-  const modelDisabled = $derived(disabled || !available.length)
-  const canSend = $derived(!disabled && !modelUnavailable && hasContent(controller.draft))
+  // Sends and session commands wait for a connected session that is not in maintenance; the draft never waits.
+  const paused = $derived(controller.connection !== 'live' || !!chat?.live.maintenance)
+  const modelDisabled = $derived(paused || !available.length)
+  const canSend = $derived(!paused && !!model && !modelUnavailable && hasContent(controller.draft))
   const imageWarning = $derived(current?.images === false && controller.draft.some(isImagePart))
   const owner = $derived({ folderPath, sessionId })
   const canBranch = $derived(controller.connection === 'live' && !controller.busy)
@@ -280,7 +285,7 @@
   const surface: KeyScope = {
     commands: {
       cycleThinking: () => {
-        if (disabled || !levels.length) return false
+        if (paused || !model || !levels.length) return false
         configure('thinking', { level: levels[(levels.indexOf(thinking) + 1) % levels.length] })
       },
       pickModel: () => {
@@ -359,7 +364,6 @@
                 {controller}
                 {folderPath}
                 {sessionId}
-                {canBranch}
                 {onFork}
                 {now}
                 {expansion}
@@ -460,6 +464,14 @@
                 >
               </ComposerNote>
             {/if}
+            {#if models.error && turns.length}
+              <ComposerNote tone="danger">
+                <span class="min-w-0 truncate">Models didn't load: {models.error}</span>
+                {#snippet action()}
+                  <Button variant="ghost" size="xs" onclick={() => void loadChatModels(folderPath)}>Retry</Button>
+                {/snippet}
+              </ComposerNote>
+            {/if}
             <PromptInput
               bind:this={composer}
               bind:parts={controller.draft}
@@ -475,8 +487,12 @@
               {keywordMatches}
               onStop={running ? () => void stop() : undefined}
               onLeaveUp={() => nav.enter()}
-              {disabled}
-              blocked={modelUnavailable ? `${model} is no longer available. Pick another model to continue.` : null}
+              {paused}
+              blocked={modelUnavailable
+                ? `${model} is no longer available. Pick another model to continue.`
+                : chat && !model
+                  ? 'Pick a model to start.'
+                  : null}
               placeholder={pendingAsks.length ? 'Or reply here to steer instead…' : running ? 'Steer axo…' : 'Ask axo…'}
               commands={chat?.commands ?? []}
               {onSubmit}
@@ -490,7 +506,6 @@
                   tooltipSide="top"
                   size="md"
                   class="hover:bg-raised"
-                  {disabled}
                   onclick={() => void attachFile()}
                 >
                   <Icon icon={PaperclipIcon} size={14} />
@@ -523,7 +538,7 @@
                   {levels}
                   side="top"
                   align="end"
-                  {disabled}
+                  disabled={paused || !model}
                   onSelect={(level) => configure('thinking', { level })}
                   onTierSelect={(tier) => configure('tier', { tier: tier ?? 'standard' })}
                 >

@@ -80,7 +80,6 @@
     controller,
     folderPath,
     sessionId,
-    canBranch,
     onFork,
     now,
     expansion,
@@ -99,7 +98,6 @@
     controller: ChatController
     folderPath: string
     sessionId: string | null
-    canBranch: boolean
     onFork?: (entryId: string) => void
     now: number
     expansion: BlockView
@@ -533,7 +531,7 @@
         <IconButton
           tooltip="Fork"
           class="shrink-0 text-subtle"
-          disabled={!canBranch || !onFork}
+          disabled={!onFork}
           onclick={() => onFork?.(lastAssistant.id)}><Icon icon={GitForkIcon} size={14} /></IconButton
         >
       {/if}

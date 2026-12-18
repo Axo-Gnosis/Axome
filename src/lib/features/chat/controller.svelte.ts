@@ -145,8 +145,10 @@ export class ChatController {
     const parts = this.#seed
     if (!parts || !this.#ready || this.connection !== 'live') return
     this.#seed = null
-    this.draft = parts
-    await this.send()
+    // Sent directly: the draft may already hold what the user typed while the chat connected.
+    const sent = await this.#withSession((folder, id) => this.#deliver(folder, id, parts))
+    // A failed seed lands in the composer for a manual retry, ahead of anything typed.
+    if (!sent) this.draft = prependQueuedParts(parts, this.draft)
   }
 
   get busy(): boolean {
@@ -203,8 +205,7 @@ export class ChatController {
     this.connection = 'attaching'
     const generation = this.#generation
     try {
-      if (sessionId) void loadChatModels(folderPath)
-      else {
+      if (!sessionId) {
         await loadChatModels(folderPath)
         if (generation !== this.#generation) return
         const { catalog, error } = getChatModels(folderPath)
@@ -433,12 +434,15 @@ export class ChatController {
     }
   }
 
+  /** Steers a running turn, otherwise starts one. */
+  #deliver(folder: string, id: string, parts: ChatPart[]): Promise<unknown> {
+    return this.state?.live.running
+      ? backend.chat.steer(folder, id, parts)
+      : backend.chat.prompt(folder, id, crypto.randomUUID(), parts)
+  }
+
   async send(): Promise<void> {
-    return this.#submitDraft((folder, id, parts) =>
-      this.state?.live.running
-        ? backend.chat.steer(folder, id, parts)
-        : backend.chat.prompt(folder, id, crypto.randomUUID(), parts)
-    )
+    return this.#submitDraft((folder, id, parts) => this.#deliver(folder, id, parts))
   }
 
   async #submitDraft(operation: (folder: string, id: string, parts: ChatPart[]) => Promise<unknown>): Promise<void> {

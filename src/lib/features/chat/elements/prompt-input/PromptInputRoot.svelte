@@ -71,6 +71,7 @@
     parts = $bindable([]),
     disabled = false,
     blocked = null,
+    paused = false,
     placeholder,
     commands,
     models = [],
@@ -101,6 +102,8 @@
     parts?: ChatPart[]
     disabled?: boolean
     blocked?: string | null
+    /** Pause submissions without making the draft read-only. */
+    paused?: boolean
     placeholder: string
     commands: ChatCommand[]
     models?: ChatModel[]
@@ -173,7 +176,7 @@
   // The built-in command being typed, re-read on every editor change.
   let line = $state.raw<CommandLine | null>(null)
   const canSend = $derived(
-    !disabled && !submitting && (!blocked || !!line || !!mode || !!registered) && hasContent(parts)
+    !disabled && !paused && !submitting && (!blocked || !!line || !!mode || !!registered) && hasContent(parts)
   )
   let dismissed = ''
   let active = $state(0)
@@ -399,7 +402,7 @@
     void tick().then(() => view?.focus())
   }
   async function submit(followUp = false): Promise<void> {
-    if (disabled || submitting) return
+    if (disabled || paused || submitting) return
     closeText()
     validation = null
     const fail = (message: string, name: string | null, caret: number, link?: ExtensionSettingsTarget) => {

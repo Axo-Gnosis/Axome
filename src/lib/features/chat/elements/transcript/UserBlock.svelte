@@ -248,7 +248,7 @@
       <IconButton tooltip="Edit" class="text-subtle" disabled={!canBranch} onclick={() => controller.startEdit(entry)}
         ><Icon icon={PencilIcon} size={14} /></IconButton
       >
-      <IconButton tooltip="Fork" class="text-subtle" disabled={!canBranch || !onFork} onclick={() => onFork?.(entry.id)}
+      <IconButton tooltip="Fork" class="text-subtle" disabled={!onFork} onclick={() => onFork?.(entry.id)}
         ><Icon icon={GitForkIcon} size={14} /></IconButton
       >
       <IconButton tooltip="Copy" class="text-subtle" onclick={() => void copyToClipboard(partsText(entry.body.parts))}

@@ -6,6 +6,16 @@ export function splitTokens(query: string): string[] {
   return query.split(/\s+/).filter(Boolean)
 }
 
+/** A test for "every word of `query` appears in the given text", ignoring case. An empty query matches everything. */
+export function wordMatcher(query: string): (...text: (string | null | undefined)[]) => boolean {
+  const words = splitTokens(query.toLowerCase())
+  if (!words.length) return () => true
+  return (...text) => {
+    const haystack = text.join(' ').toLowerCase()
+    return words.every((word) => haystack.includes(word))
+  }
+}
+
 export function hasToken(query: string, token: string): boolean {
   const lower = token.toLowerCase()
   return splitTokens(query).some((t) => t.toLowerCase() === lower)

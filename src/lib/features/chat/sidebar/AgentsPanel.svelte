@@ -14,7 +14,7 @@
   import { AgentBlock, UserBlock } from '$lib/features/chat/elements/transcript'
   import ExtensionDiagnostics from '$lib/features/chat/elements/transcript/ExtensionDiagnostics.svelte'
   import { isActiveJob, jobTone, pickJob, transcriptJobs } from '$lib/features/chat/jobs'
-  import { getChatModels } from '$lib/features/chat/models.svelte'
+  import { getChatModels, holdChatModels } from '$lib/features/chat/models.svelte'
   import { ChatKeys, setChatKeys } from '$lib/features/chat/keymap/router.svelte'
   import { TranscriptNav } from '$lib/features/chat/keymap/nav.svelte'
   import type { BlockView } from '$lib/features/chat/view'
@@ -98,6 +98,7 @@
     return () => ctrl.release()
   })
 
+  $effect(() => holdChatModels(folderPath))
   const models = $derived(getChatModels(folderPath))
   const available = $derived(models.catalog?.models ?? [])
   const childState = $derived(childController?.state ?? null)
@@ -231,7 +232,6 @@
                     controller={childController}
                     {folderPath}
                     sessionId={selectedChild.kind.sessionId}
-                    canBranch={false}
                     now={childAskTime ?? now}
                     expansion="collapsed"
                     {overrides}
@@ -254,7 +254,7 @@
                   models={available}
                   extensions={childController.extensions}
                   running={childState?.live.running ?? false}
-                  disabled={childController.connection !== 'live'}
+                  paused={childController.connection !== 'live'}
                   placeholder={childAsking
                     ? 'Or reply here to steer instead…'
                     : childState?.live.running

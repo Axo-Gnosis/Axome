@@ -19,8 +19,16 @@
 <script lang="ts">
   import { Button } from '$lib/components/ui/button'
   import { Chip } from '$lib/components/ui/chip'
-  import * as Command from '$lib/components/ui/command'
-  import { PaletteFooter, paletteSurfaceVariants } from '$lib/components/ui/command'
+  import { tick, untrack } from 'svelte'
+  import {
+    commandGroupHeadingVariants,
+    commandItemVariants,
+    paletteEmptyVariants,
+    PaletteFooter,
+    PaletteSearch,
+    paletteSurfaceVariants
+  } from '$lib/components/ui/command'
+  import { FixedHeightVirtualList } from '$lib/components/ui/virtual-list'
   import { inputVariants } from '$lib/components/ui/input'
   import * as Popover from '$lib/components/ui/popover'
   import * as Tooltip from '$lib/components/ui/tooltip'
@@ -28,7 +36,7 @@
   import Icon from '$lib/icons/Icon.svelte'
   import type { ChatModel, ChatModelRole } from '$lib/types/backend'
   import { cn } from '$lib/utils/cn'
-  import { splitTokens } from '$lib/utils/queryTokens'
+  import { pickerRows, type PickerRow } from './rows'
   import { ArrowDown01Icon, CheckIcon } from '@hugeicons/core-free-icons'
   import { resolveSelector, TIER_LABELS, type SelectorParts } from './selector'
 
@@ -64,10 +72,13 @@
     onSelect: (value: string) => void
   } = $props()
 
+  // One height for every row, headings included: the virtual list positions rows by index.
+  const ROW_HEIGHT_PX = 28
+  const id = $props.id()
   let search = $state('')
-
-  // Grouped by stable provider id: two providers may share a display name.
-  const providers = $derived([...Map.groupBy(models, (model) => model.provider)])
+  let list: { scrollToIndex(index: number): void } | undefined = $state()
+  // The highlighted row by key, so it survives the list changing under it; null is the first choosable row.
+  let activeKey = $state<string | null>(null)
 
   const resolved = $derived(resolveSelector(value, models, roles))
   const parts = $derived(resolved?.parts ?? null)
@@ -100,14 +111,75 @@
     open = false
   }
 
+  const rows = $derived(pickerRows({ models, roles, none, typed: offerTyped ? typed : null, search }))
+  const selectedKey = $derived(
+    currentRole ? `role:${currentRole.name}` : parts?.model ? `model:${parts.model}` : value === '' ? 'none' : null
+  )
+  const activeIndex = $derived.by(() => {
+    const found = rows.findIndex((row) => row.kind !== 'heading' && row.key === activeKey)
+    return found >= 0 ? found : rows.findIndex((row) => row.kind !== 'heading')
+  })
+
+  function pick(row: PickerRow) {
+    if (row.kind === 'none') choose('')
+    else if (row.kind === 'typed') choose(row.value)
+    else if (row.kind === 'role') choose(`@${row.role.name}`)
+    else if (row.kind === 'model') choose(row.model.selector)
+  }
+
+  /** Highlights row `index` and brings it into view: the nearest edge when it is drawn, centred when it is not. */
+  function activate(index: number) {
+    const row = rows[index]
+    if (!row || row.kind === 'heading') return
+    activeKey = row.key
+    void tick().then(() => {
+      const element = document.getElementById(`${id}-row-${index}`)
+      if (element) element.scrollIntoView({ block: 'nearest' })
+      else list?.scrollToIndex(index)
+    })
+  }
+
+  /** The next choosable row from `from` in `step` direction, or -1. */
+  function choosable(from: number, step: 1 | -1): number {
+    for (let index = from; index >= 0 && index < rows.length; index += step) {
+      if (rows[index].kind !== 'heading') return index
+    }
+    return -1
+  }
+
+  function onSearchKey(event: KeyboardEvent) {
+    if (event.isComposing) return
+    const key = event.key
+    const down = key === 'ArrowDown' || (event.ctrlKey && (key === 'n' || key === 'j'))
+    const up = key === 'ArrowUp' || (event.ctrlKey && (key === 'p' || key === 'k'))
+    if (key === 'Enter') {
+      event.preventDefault()
+      if (rows[activeIndex]) pick(rows[activeIndex])
+      return
+    }
+    if (!down && !up) return
+    event.preventDefault()
+    const step = down ? 1 : -1
+    let target: number
+    if (event.metaKey) target = choosable(down ? rows.length - 1 : 0, down ? -1 : 1)
+    else if (event.altKey) {
+      // The first choosable row of the next or previous group.
+      const headings = rows.flatMap((row, index) => (row.kind === 'heading' ? [index] : []))
+      const here = headings.findLastIndex((index) => index <= activeIndex)
+      const heading = headings[here + step]
+      target = heading === undefined ? -1 : choosable(heading, 1)
+    } else target = choosable(activeIndex + step, step)
+    if (target >= 0) activate(target)
+  }
+
   $effect(() => {
     if (!open) search = ''
   })
-  // Every typed word must appear in the row's selector, name, provider or origin; rows keep catalog order.
-  // (Command's default fuzzy score matches scattered letters, so "sol" hit "SOnnet … (Latest)".)
-  function filter(value: string, search: string, keywords: string[] = []): number {
-    const haystack = [value, ...keywords].join(' ').toLowerCase()
-    return splitTokens(search.toLowerCase()).every((word) => haystack.includes(word)) ? 1 : 0
+
+  function revealChoice() {
+    activeKey = untrack(() => selectedKey)
+    const index = untrack(() => activeIndex)
+    if (index >= 0) void tick().then(() => list?.scrollToIndex(index))
   }
 </script>
 
@@ -142,6 +214,50 @@
 
 {#snippet check(selected: boolean)}
   {#if selected}<Icon icon={CheckIcon} size={12} class="shrink-0 text-accent" />{/if}
+{/snippet}
+
+{#snippet row(item: PickerRow, index: number)}
+  {#if item.kind === 'heading'}
+    <div
+      role="presentation"
+      style:height="{ROW_HEIGHT_PX}px"
+      class={cn(commandGroupHeadingVariants(), 'flex items-center py-0')}
+    >
+      <span class="uppercase" title={item.title}>{item.label}</span>
+      {#if item.via}<span class="ms-1.5">via {item.via}</span>{/if}
+      {#if item.origin}<span class="ms-2 font-mono">{item.origin}</span>{/if}
+    </div>
+  {:else}
+    {@const active = index === activeIndex}
+    <button
+      type="button"
+      role="option"
+      id={`${id}-row-${index}`}
+      tabindex="-1"
+      aria-selected={active}
+      data-selected={active ? '' : undefined}
+      style:height="{ROW_HEIGHT_PX}px"
+      class={cn(commandItemVariants(), 'w-full min-w-0 py-0 text-left')}
+      onpointermove={() => {
+        if (!active) activeKey = item.key
+      }}
+      onmousedown={(event) => event.preventDefault()}
+      onclick={() => pick(item)}
+    >
+      {#if item.kind === 'none'}
+        <span class="flex-1 text-muted italic">{none}</span>
+      {:else if item.kind === 'typed'}
+        <span class="flex-1 truncate">Use <span class="font-mono text-bright">{item.value}</span></span>
+      {:else if item.kind === 'role'}
+        <Chip tone="accent" class="font-mono">@{item.role.name}</Chip>
+        <span class="min-w-0 flex-1 truncate text-xs text-muted">{roleTarget(item.role)}</span>
+      {:else}
+        <span class="min-w-0 flex-1 truncate">{item.model.name}</span>
+        <span class="shrink-0 text-xs text-subtle">{formatTokens(item.model.contextWindow)}</span>
+      {/if}
+      {@render check(item.key === selectedKey)}
+    </button>
+  {/if}
 {/snippet}
 
 <Popover.Root bind:open>
@@ -188,66 +304,43 @@
   </Tooltip.Root>
 
   <Popover.Content {side} {align} class={paletteSurfaceVariants({ class: 'w-104 p-0' })}>
-    <Command.Root class="rounded-lg bg-transparent" {label} {filter}>
-      <Command.Input placeholder="Search models and roles…" bind:value={search} />
-      <Command.List class="max-h-80 overflow-y-auto">
-        {#if invalidTyped}
-          <p role="status" class="px-3 py-1.5 text-sm text-danger-bright">Invalid model selector</p>
-        {:else if !offerTyped}
-          <Command.Empty>No matches</Command.Empty>
-        {/if}
-        {#if none}
-          <Command.Group>
-            <Command.Item value={`none ${none}`} onSelect={() => choose('')}>
-              <span class="flex-1 text-muted italic">{none}</span>
-              {@render check(value === '')}
-            </Command.Item>
-          </Command.Group>
-        {/if}
-        {#if offerTyped}
-          <Command.Group forceMount>
-            <Command.Item value={`typed ${typed}`} forceMount onSelect={() => choose(typed)}>
-              <span class="flex-1 truncate">Use <span class="font-mono text-bright">{typed}</span></span>
-            </Command.Item>
-          </Command.Group>
-        {/if}
-        {#if roles?.length}
-          <Command.Group heading="Roles">
-            {#each roles as role (role.name)}
-              <Command.Item
-                value={`@${role.name}`}
-                keywords={[role.name, role.model ?? '']}
-                onSelect={() => choose(`@${role.name}`)}
-              >
-                <Chip tone="accent" class="font-mono">@{role.name}</Chip>
-                <span class="min-w-0 flex-1 truncate text-xs text-muted">{roleTarget(role)}</span>
-                {@render check(currentRole?.name === role.name)}
-              </Command.Item>
-            {/each}
-          </Command.Group>
-        {/if}
-        {#each providers as [provider, list] (provider)}
-          <Command.Group>
-            {#snippet headingContent()}
-              <span class="uppercase" title={provider}>{list[0].providerName}</span>
-              {#if list[0].via}<span class="ms-1.5 normal-case">via {list[0].via}</span>{/if}
-              {#if list[0].origin}<span class="ms-2 font-mono">{list[0].origin}</span>{/if}
-            {/snippet}
-            {#each list as model (model.selector)}
-              <Command.Item
-                value={model.selector}
-                keywords={[model.name, model.provider, model.providerName, model.via ?? '', model.origin ?? '']}
-                onSelect={() => choose(model.selector)}
-              >
-                <span class="min-w-0 flex-1 truncate">{model.name}</span>
-                <span class="shrink-0 text-xs text-subtle">{formatTokens(model.contextWindow)}</span>
-                {@render check(parts?.model === model.selector)}
-              </Command.Item>
-            {/each}
-          </Command.Group>
-        {/each}
-      </Command.List>
-    </Command.Root>
+    <PaletteSearch>
+      {#snippet children(inputClass)}
+        <input
+          class={inputClass}
+          role="combobox"
+          aria-label={label}
+          aria-expanded={true}
+          aria-controls={`${id}-rows`}
+          aria-activedescendant={activeIndex >= 0 ? `${id}-row-${activeIndex}` : undefined}
+          aria-autocomplete="list"
+          placeholder="Search models and roles…"
+          spellcheck={false}
+          autocomplete="off"
+          value={search}
+          oninput={(event) => {
+            search = event.currentTarget.value
+            activeKey = null
+            void tick().then(() => list?.scrollToIndex(0))
+          }}
+          onkeydown={onSearchKey}
+        />
+      {/snippet}
+    </PaletteSearch>
+    <div
+      {@attach revealChoice}
+      id={`${id}-rows`}
+      role="listbox"
+      aria-label={label}
+      class="max-h-80 overflow-x-hidden overflow-y-auto p-1"
+    >
+      {#if invalidTyped}
+        <p role="status" class="px-2 py-1.5 text-sm text-danger-bright">Invalid model selector</p>
+      {:else if !rows.length}
+        <p class={paletteEmptyVariants()}>No matches</p>
+      {/if}
+      <FixedHeightVirtualList bind:this={list} items={rows} rowHeight={ROW_HEIGHT_PX} key={(row) => row.key} {row} />
+    </div>
     <PaletteFooter hints={[{ keys: ['↵'], label: 'select' }]} />
   </Popover.Content>
 </Popover.Root>

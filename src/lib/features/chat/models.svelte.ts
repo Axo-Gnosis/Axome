@@ -1,91 +1,119 @@
+import { untrack } from 'svelte'
 import { backend } from '$lib/api/backend'
 import type { ChatModelCatalog, SettingsChangedEvent } from '$lib/types/backend'
 import { getErrorMessage } from '$lib/utils/client-error'
-import { splitRemotePath } from '$lib/utils/paths'
+import { serverOf } from '$lib/utils/paths'
 
-type ModelState = { catalog: ChatModelCatalog | null; loading: boolean; error: string | null }
+type ModelState = { catalog: ChatModelCatalog | null; error: string | null }
+
+interface Entry {
+  state: ModelState
+  /** Views showing this folder's catalog; only a held entry refetches on a change. */
+  holders: number
+  /** The catalog was never loaded, failed to load, or changed on the host since it was read. */
+  stale: boolean
+  /** JSON of `state.catalog`, so an unchanged response leaves the catalog and its readers alone. */
+  json: string
+  load: Promise<void> | null
+  /** A change arrived during `load`. */
+  again: boolean
+}
 
 export const MODELS_HINT = 'Add a provider in Settings › Providers.'
 
-const states = new Map<string, ModelState>()
-const loads = new Map<string, Promise<void>>()
-const queued = new Map<string, Promise<void>>()
-const generations = new Map<string, number>()
+const entries = new Map<string, Entry>()
 
-function currentGeneration(folderPath: string): number {
-  return generations.get(folderPath) ?? 0
-}
-
-export function getChatModels(folderPath: string): ModelState {
-  const existing = states.get(folderPath)
-  if (existing) return existing
-  const state = $state<ModelState>({ catalog: null, loading: false, error: null })
-  states.set(folderPath, state)
-  return state
-}
-
-export function loadChatModels(folderPath: string, force = false): Promise<void> {
-  const existing = loads.get(folderPath)
-  // A provider change must fetch again after any pre-change request has settled.
-  if (existing) {
-    if (!force) return existing
-    let next = queued.get(folderPath)
-    if (!next) {
-      const generation = currentGeneration(folderPath)
-      next = existing.then(() => {
-        if (queued.get(folderPath) === next) queued.delete(folderPath)
-        if (currentGeneration(folderPath) !== generation) return
-        return loadChatModels(folderPath, true)
-      })
-      queued.set(folderPath, next)
-    }
-    return next
+function entryOf(folderPath: string): Entry {
+  let entry = entries.get(folderPath)
+  if (!entry) {
+    const state = $state<ModelState>({ catalog: null, error: null })
+    entry = { state, holders: 0, stale: true, json: '', load: null, again: false }
+    entries.set(folderPath, entry)
   }
-  const state = getChatModels(folderPath)
-  if (state.catalog && !force) return Promise.resolve()
+  return entry
+}
 
-  const generation = currentGeneration(folderPath)
-  state.loading = true
-  state.error = null
+function fetchModels(folderPath: string, entry: Entry): Promise<void> {
+  entry.stale = false
+  entry.again = false
+  const current = () => entries.get(folderPath) === entry
   const load = backend.chat
     .models(folderPath)
-    .then((catalog) => {
-      if (currentGeneration(folderPath) !== generation) return
-      state.catalog = catalog
+    .then(
+      (catalog) => {
+        if (!current()) return
+        const json = JSON.stringify(catalog)
+        if (json !== entry.json) {
+          entry.json = json
+          entry.state.catalog = catalog
+        }
+        entry.state.error = null
+      },
+      (error: unknown) => {
+        if (!current()) return
+        entry.stale = true
+        entry.state.error = getErrorMessage(error)
+      }
+    )
+    .then(() => {
+      if (!current()) return
+      entry.load = null
+      // A change during the request: a shown catalog is read again, a hidden one waits for its next reader.
+      if (entry.again && entry.holders > 0) return fetchModels(folderPath, entry)
+      if (entry.again) entry.stale = true
     })
-    .catch((error: unknown) => {
-      if (currentGeneration(folderPath) !== generation) return
-      state.error = getErrorMessage(error)
-    })
-    .finally(() => {
-      if (loads.get(folderPath) === load) loads.delete(folderPath)
-      if (currentGeneration(folderPath) !== generation) return
-      state.loading = false
-    })
-  loads.set(folderPath, load)
+  entry.load = load
   return load
 }
 
-export function releaseChatModelsFolder(folderPath: string): void {
-  generations.set(folderPath, currentGeneration(folderPath) + 1)
-  states.delete(folderPath)
-  loads.delete(folderPath)
-  queued.delete(folderPath)
+function invalidate(folderPath: string, entry: Entry): void {
+  if (entry.load) entry.again = true
+  else if (entry.holders > 0) void fetchModels(folderPath, entry)
+  else entry.stale = true
 }
 
-export async function reloadChatModels(server: string | null): Promise<void> {
-  await Promise.all(
-    [...states.keys()]
-      .filter((folder) => (splitRemotePath(folder)?.server ?? null) === server)
-      .map((folder) => loadChatModels(folder, true))
-  )
+/** The folder's catalog as last read; `holdChatModels` or `loadChatModels` is what fetches it. */
+export function getChatModels(folderPath: string): ModelState {
+  return entryOf(folderPath).state
 }
 
-/** Settings changes affect every loaded folder in the layer's scope. */
+/** Resolves once the folder's catalog is current, or its load failed (`error` is then set). */
+export function loadChatModels(folderPath: string): Promise<void> {
+  const entry = entryOf(folderPath)
+  if (entry.load) return entry.load
+  return entry.stale ? fetchModels(folderPath, entry) : Promise.resolve()
+}
+
+/**
+ * Keeps the folder's catalog loaded and current while a view shows it; returns the release.
+ * Safe to call from an effect: only the caller's own reads are tracked.
+ */
+export function holdChatModels(folderPath: string): () => void {
+  const entry = entryOf(folderPath)
+  entry.holders++
+  untrack(() => void loadChatModels(folderPath))
+  return () => {
+    entry.holders--
+  }
+}
+
+/** Drops the catalogs of removed folders. */
+export function releaseChatModels(gone: (folderPath: string) => boolean): void {
+  for (const folderPath of [...entries.keys()]) if (gone(folderPath)) entries.delete(folderPath)
+}
+
+/** The registry or extensions of `server` changed. */
+export function reloadChatModels(server: string | null): void {
+  for (const [folderPath, entry] of entries) {
+    if (serverOf(folderPath) === server) invalidate(folderPath, entry)
+  }
+}
+
+/** Settings changes affect every folder in the layer's scope. */
 export function refreshChatModels(event: SettingsChangedEvent): void {
-  if (event.layer === 'global') {
-    for (const folder of states.keys()) void loadChatModels(folder, true)
-  } else if (event.folder_path && states.has(event.folder_path)) {
-    void loadChatModels(event.folder_path, true)
+  if (event.layer === 'global') for (const [folderPath, entry] of entries) invalidate(folderPath, entry)
+  else if (event.folder_path) {
+    const entry = entries.get(event.folder_path)
+    if (entry) invalidate(event.folder_path, entry)
   }
 }

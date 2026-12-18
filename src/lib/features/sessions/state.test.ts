@@ -1,24 +1,14 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import test from 'node:test'
-import { compileModule } from 'svelte/compiler'
-import ts from 'typescript'
 import { registerHostTransport, type HostTransport } from '$lib/api/transport'
 import type { SessionIndexSnapshot } from '$lib/types/backend'
+import { loadRuneModule } from '$lib/utils/runeModule'
 import type * as SessionState from './state.svelte'
 
-const source = readFileSync(new URL('./state.svelte.ts', import.meta.url), 'utf8')
-const javascript = ts.transpileModule(source, {
-  compilerOptions: { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext }
-}).outputText
-const compiled = compileModule(javascript, { filename: 'state.svelte.js', generate: 'server' }).js.code
-const code = compiled.replace(
-  /from (['"])([^'"]+)\1/g,
-  (_match, _quote, specifier: string) => `from ${JSON.stringify(import.meta.resolve(specifier))}`
+const { activateSessionsFolder, getSessionIndex, observeSessionsCache } = await loadRuneModule<typeof SessionState>(
+  import.meta,
+  './state.svelte.ts'
 )
-const { activateSessionsFolder, getSessionIndex, observeSessionsCache } = (await import(
-  `data:text/javascript;base64,${Buffer.from(code).toString('base64')}`
-)) as typeof SessionState
 
 const snapshot: SessionIndexSnapshot = {
   sessions: [],

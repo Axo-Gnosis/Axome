@@ -95,8 +95,8 @@
         refreshShellListings(event)
         refreshLoadedSessionIndexes((folderPath) => event.layer === 'global' || folderPath === event.folder_path)
       }),
-      backend.axo.onModelsChanged(({ server }) => void reloadChatModels(server)),
-      backend.axo.onExtensionsChanged(({ server }) => void reloadChatModels(server)),
+      backend.axo.onModelsChanged(({ server }) => reloadChatModels(server)),
+      backend.axo.onExtensionsChanged(({ server }) => reloadChatModels(server)),
       backend.axo.onExtensionStopped(({ server, id, folder, problem }) => {
         if (disposed) return
         const hostFolder = server ? (folder ?? `axome://${server}/`) : null

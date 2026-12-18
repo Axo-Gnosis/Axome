@@ -14,7 +14,7 @@
   import Icon from '$lib/icons/Icon.svelte'
   import type { AxoPiCredentials, AxoPiMethod, AxoPiSignInOption, AxoProvider } from '$lib/types/backend'
   import { getErrorMessage } from '$lib/utils/client-error'
-  import { splitTokens } from '$lib/utils/queryTokens'
+  import { wordMatcher } from '$lib/utils/queryTokens'
   import { CheckIcon } from '@hugeicons/core-free-icons'
 
   let {
@@ -102,8 +102,7 @@
 
   // Every typed word must appear in the row's name, id, method or key names; rows keep their order.
   function filter(value: string, query: string, keywords: string[] = []): number {
-    const haystack = [value, ...keywords].join(' ').toLowerCase()
-    return splitTokens(query.toLowerCase()).every((word) => haystack.includes(word)) ? 1 : 0
+    return wordMatcher(query)(value, ...keywords) ? 1 : 0
   }
 
   function pick(provider: AxoProvider) {

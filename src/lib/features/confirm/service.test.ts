@@ -1,23 +1,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
-import { compileModule } from 'svelte/compiler'
-import ts from 'typescript'
+import { loadRuneModule } from '$lib/utils/runeModule'
 import type * as ConfirmService from './service.svelte'
 
-// Compile runes as Svelte does; server output lets queue logic run without a DOM.
-const source = readFileSync(new URL('./service.svelte.ts', import.meta.url), 'utf8')
-const javascript = ts.transpileModule(source, {
-  compilerOptions: { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext }
-}).outputText
-const compiled = compileModule(javascript, { filename: 'service.svelte.js', generate: 'server' }).js.code
-const code = compiled.replace(/(['"])(svelte\/[^'"]+)\1/g, (_match, _quote, specifier: string) =>
-  JSON.stringify(import.meta.resolve(specifier))
+const { confirmAsync, getPendingRequest, resolvePendingConfirm } = await loadRuneModule<typeof ConfirmService>(
+  import.meta,
+  './service.svelte.ts'
 )
-// Static import cannot execute runes; load the runtime-compiled module instead.
-const { confirmAsync, getPendingRequest, resolvePendingConfirm } = (await import(
-  `data:text/javascript;base64,${Buffer.from(code).toString('base64')}`
-)) as typeof ConfirmService
 
 test('confirmation queue fences stale callbacks, busy repeats, cancellation, and failures', async () => {
   let runs = 0

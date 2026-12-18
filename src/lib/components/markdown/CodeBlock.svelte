@@ -40,6 +40,8 @@
     depth?: number
   } = $props()
 
+  // Read through a derived so an equal `code` from a re-rendered parent does not highlight again.
+  const text = $derived(code)
   const trimmedLang = $derived(lang.trim().split(/\s+/, 1)[0] ?? '')
   const normalizedLang = $derived((trimmedLang.split(',', 1)[0] ?? '').toLowerCase())
   const displayLang = $derived(label ?? (trimmedLang || 'text'))
@@ -69,7 +71,7 @@
 
   $effect(() => {
     if (previewing) return
-    const source = code
+    const source = text
     const language = normalizedLang
     if (PLAIN_LANGS.has(language) || !source) {
       highlighted = null
