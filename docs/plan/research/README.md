@@ -5,6 +5,14 @@ Surveys of axo as Axome sees it. Each was made by a read-only subagent against a
 - **Labels:** claims marked [INFERENCE] were not verified directly.
 - **Axome side:** reports cite Axome at its HEAD of the day where they mention it. Axome had not changed between the `6cdaeb4` and `843cd73` surveys; later surveys follow Axome's own adoption work.
 
+## axo `c8f9c69` (2026-12-18): pin-bump survey from `5d562c9`
+
+Written while landing both sides of the change, from axo's source and a real build against the pinned revision. The topic is [T6](../plan.md#t6-modes) and [P58](../design.md#decisions).
+
+| File | Question |
+|---|---|
+| [`axo-c8f9c69/review-lifecycle.md`](axo-c8f9c69/review-lifecycle.md) | How a reviewed `yield` ends the run, how the pending review is read from the journal and settled, what Axome adopts and what it leaves to its own review actions |
+
 ## axo `5d562c9` (2026-12-16): pin-bump survey from `f3c9bd5`
 
 Written during the adoption from axo's source and a real build against the pinned revision. The topic is the [T20 follow-up](../plan.md#t20-axo-f3c9bd5-model-and-provider-blocking).

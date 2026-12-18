@@ -353,6 +353,8 @@ pub enum ChatEntryBody {
     },
     ModeChange {
         mode: Option<String>,
+        /// The reviewed result whose acceptance ended the mode.
+        accepted: Option<ChatAcceptedResult>,
     },
     ModelChange {
         model: String,
@@ -752,6 +754,14 @@ pub struct ChatLive {
     pub files_revision: u64,
 }
 
+/// A reviewed mode result the user accepted, recorded on the `mode_change` it ended.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatAcceptedResult {
+    pub call_id: String,
+    pub result: serde_json::Value,
+}
+
 /// A mode result awaiting review, mirroring `axo::PendingResult`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -861,12 +871,23 @@ pub struct ChatModeInfo {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum ChatPlanThen {
-    /// The run ends after saving.
+    /// Nothing follows.
     Save,
-    /// The run continues and implements the plan.
+    /// A new turn implements the plan.
     Work,
-    /// The run ends, the session compacts, then a new turn implements the plan.
+    /// The session compacts, then a new turn implements the plan.
     CompactWork,
+}
+
+/// The message that starts implementing the plan saved at `path`. The desktop composes the
+/// same pair in `PlanReview.svelte`.
+pub fn plan_work_parts(path: &str) -> Vec<ChatPart> {
+    vec![
+        ChatPart::Text {
+            text: "Implement the plan in ".into(),
+        },
+        ChatPart::File { path: path.into() },
+    ]
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

@@ -2369,7 +2369,10 @@ mod tests {
             ChatEntry {
                 id: "m0".into(),
                 timestamp: String::new(),
-                body: ChatEntryBody::ModeChange { mode: None },
+                body: ChatEntryBody::ModeChange {
+                    mode: None,
+                    accepted: None,
+                },
             },
             user_entry("u1", "first", None),
             user_entry("u2", "second", Some("u1")),

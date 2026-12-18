@@ -19,7 +19,7 @@ use crate::launch::LaunchOptions;
 use anyhow::{Context, Result};
 use axome_protocol::{
     axo::AxoLoginStatus,
-    chat::{ChatEvent, ChatModelCatalog},
+    chat::{ChatEvent, ChatModelCatalog, ChatPart},
 };
 use crossterm::event::EventStream;
 use futures_util::StreamExt;
@@ -288,7 +288,16 @@ impl App<'_> {
         if let Err(err) = self.attach_session(id.clone()).await {
             self.state.set_toast(format!("Attach failed: {err}"), true);
         } else if let Err(err) = launch
-            .setup(backend, &self.state.folder, &id, prompt, false)
+            .setup(
+                backend,
+                &self.state.folder,
+                &id,
+                prompt
+                    .map(|text| ChatPart::Text { text })
+                    .into_iter()
+                    .collect(),
+                false,
+            )
             .await
         {
             self.state.set_toast(format!("Setup failed: {err}"), true);
@@ -334,7 +343,7 @@ impl App<'_> {
             if let Some(id) = existing {
                 return self.attach_session(id).await;
             }
-            return self.new_chat(None).await;
+            return self.new_chat(Vec::new()).await;
         }
         let data = FolderData::load(self.backend, folder).await;
         let id = open_or_create(existing, async {
@@ -355,7 +364,9 @@ impl App<'_> {
         Ok(())
     }
 
-    async fn new_chat(&mut self, prompt: Option<String>) -> Result<()> {
+    /// Creates and attaches a fresh session, then sends `parts` as its first message
+    /// (none when empty).
+    async fn new_chat(&mut self, parts: Vec<ChatPart>) -> Result<()> {
         let launch = LaunchOptions::default();
         let id = launch
             .create(
@@ -374,7 +385,7 @@ impl App<'_> {
             .await
             .ok();
         launch
-            .setup(self.backend, &self.state.folder, &id, prompt, false)
+            .setup(self.backend, &self.state.folder, &id, parts, false)
             .await
     }
 

@@ -7,6 +7,7 @@
   import { chatShortcut } from '$lib/features/chat/keymap/bindings.svelte'
   import { getTranscriptNav } from '$lib/features/chat/keymap/nav.svelte'
   import { getChatKeys } from '$lib/features/chat/keymap/router.svelte'
+  import { ReviewAction } from '$lib/features/chat/reviewAction.svelte'
 
   type Action = () => Promise<string | null>
 
@@ -34,26 +35,23 @@
   const keys = getChatKeys()
   let feedbackField = $state<HTMLTextAreaElement | null>(null)
   let feedback = $state('')
-  let error = $state<string | null>(null)
-  // Set while an action runs; a successful action resolves the review, which unmounts the card.
-  let busy = $state(false)
-  const locked = $derived(disabled || busy)
+  // Accept and Dismiss resolve the review, which unmounts the card; Request Changes keeps it until the agent yields again.
+  const action = new ReviewAction()
+  const locked = $derived(disabled || action.busy)
   const canRevise = $derived(!locked && feedback.trim().length > 0)
 
-  async function run(action: Action) {
-    if (locked) return
-    busy = true
-    error = null
-    try {
-      error = await action()
-    } finally {
-      busy = false
-    }
+  async function run(work: Action) {
+    if (!locked) await action.run(work)
   }
 
   const accept = () => run(onAccept)
   const revise = () => {
-    if (canRevise) void run(() => onRevise(feedback.trim()))
+    if (!canRevise) return
+    void run(async () => {
+      const failure = await onRevise(feedback.trim())
+      if (failure === null) feedback = ''
+      return failure
+    })
   }
   const dismiss = () => run(onDismiss)
 </script>
@@ -103,7 +101,7 @@
       Dismiss <KeyHint keys={chatShortcut('dismiss')} />
     </Button>
   </div>
-  {#if error}
-    <p role="alert" class="text-sm whitespace-pre-wrap text-danger">{error}</p>
+  {#if action.error}
+    <p role="alert" class="text-sm whitespace-pre-wrap text-danger">{action.error}</p>
   {/if}
 </section>

@@ -160,7 +160,7 @@ test('leading content has no fabricated user and leading selections are dropped'
       entry('thinking', { kind: 'thinkingChange', thinking: 'high', serviceTier: null }),
       entry('tier', { kind: 'serviceTierChange', serviceTier: 'fast' }),
       entry('agent', { kind: 'agentChange', agent: 'reviewer' }),
-      entry('mode', { kind: 'modeChange', mode: 'plan' }),
+      entry('mode', { kind: 'modeChange', mode: 'plan', accepted: null }),
       message,
       user,
       work
@@ -179,7 +179,7 @@ test('leading content has no fabricated user and leading selections are dropped'
   assert.equal(turns[1].id, user.id)
   const setupOnly = [
     entry('agent', { kind: 'agentChange', agent: 'reviewer' }),
-    entry('mode', { kind: 'modeChange', mode: 'plan' })
+    entry('mode', { kind: 'modeChange', mode: 'plan', accepted: null })
   ]
   assert.deepEqual(transcriptTurns(setupOnly, null, live), [])
 })
@@ -195,7 +195,7 @@ test('setup changes are not transcript steps', () => {
       thinking('t1', 'medium'),
       entry('a1', { kind: 'agentChange', agent: 'reviewer' }),
       { ...user, id: 'u2' },
-      entry('m1', { kind: 'modeChange', mode: 'plan' }),
+      entry('m1', { kind: 'modeChange', mode: 'plan', accepted: null }),
       thinking('t4', 'high'),
       { ...user, id: 'u3' }
     ],
@@ -374,7 +374,7 @@ test('later config entries add no steps and maintenance joins the turn without e
       { id: 'model', timestamp: '2026-01-01T01:00:00Z', body: { kind: 'modelChange', model: 'x/y' } },
       { id: 'tier', timestamp: '2026-01-01T01:00:01Z', body: { kind: 'serviceTierChange', serviceTier: 'fast' } },
       { id: 'agent', timestamp: '2026-01-01T01:00:02Z', body: { kind: 'agentChange', agent: 'reviewer' } },
-      { id: 'mode', timestamp: '2026-01-01T01:00:03Z', body: { kind: 'modeChange', mode: 'plan' } },
+      { id: 'mode', timestamp: '2026-01-01T01:00:03Z', body: { kind: 'modeChange', mode: 'plan', accepted: null } },
       { id: 'compact', timestamp: '2026-01-01T01:00:05Z', body: { kind: 'compaction', summary: 's', tokensBefore: 1 } }
     ],
     null,

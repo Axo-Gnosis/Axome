@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use crate::editor::TextEditAction;
-use axome_protocol::chat::ChatAskBlock;
+use axome_protocol::chat::{plan_work_parts, ChatAskBlock};
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -993,11 +993,17 @@ impl App<'_> {
         let Some(action) = draft.selected() else {
             return;
         };
+        // axo refuses to settle a review mid-turn; Dismiss only leaves the mode.
+        if self.state.is_running() && !matches!(action, ReviewAction::Dismiss) {
+            self.state.set_toast("Wait for the turn to finish", false);
+            return;
+        }
         let Some(sid) = self.state.session_id().map(ToOwned::to_owned) else {
             return;
         };
         let call_id = draft.call_id.clone();
         let folder = self.state.folder.clone();
+        let revised = matches!(action, ReviewAction::Revise);
         let result = match action {
             ReviewAction::AcceptPlan(accept) => {
                 let save_as = draft.save_as.clone();
@@ -1041,7 +1047,13 @@ impl App<'_> {
             }
         };
         match result {
-            Ok(()) => self.state.focus = Focus::Composer,
+            Ok(()) => {
+                // Request Changes keeps the review until the agent yields again.
+                if let Some(draft) = self.state.review_draft.as_mut().filter(|_| revised) {
+                    draft.feedback.clear();
+                }
+                self.state.focus = Focus::Composer;
+            }
             Err(message) => self.state.set_toast(message, true),
         }
     }
@@ -1072,8 +1084,7 @@ impl App<'_> {
             })?;
         match accept {
             PlanAccept::WorkInNewSession => {
-                let prompt = format!("Implement the saved plan at `{saved}`.");
-                if let Err(err) = self.new_chat(Some(prompt)).await {
+                if let Err(err) = self.new_chat(plan_work_parts(&saved)).await {
                     self.state.set_toast(
                         format!("Saved plan to {saved}, but handoff failed: {err}"),
                         true,

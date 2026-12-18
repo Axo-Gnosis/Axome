@@ -5,6 +5,7 @@
   import type { ChatController } from '$lib/features/chat/controller.svelte'
   import { record } from '$lib/utils/record'
   import { newChat } from '$lib/features/workbench/actions.svelte'
+  import { ReviewAction } from '$lib/features/chat/reviewAction.svelte'
   import type { ChatPlanThen, ChatReview } from '$lib/types/backend'
 
   let {
@@ -20,38 +21,31 @@
   const id = $props.id()
   const result = $derived(record(review.result))
   const title = $derived(typeof result.title === 'string' ? result.title : '')
-  const canReview = $derived(controller.connection === 'live' && !controller.readOnly)
+  const canReview = $derived(controller.connection === 'live' && !controller.readOnly && !controller.busy)
   let saveAsDraft = $state<string | null>(null)
   const saveAs = $derived(saveAsDraft ?? (typeof result.saveAs === 'string' ? result.saveAs : ''))
   const freeze = () => {
     saveAsDraft ??= saveAs
   }
   let feedback = $state('')
-  let error = $state<string | null>(null)
-  let busy = $state(false)
-  const locked = $derived(!canReview || busy)
+  const action = new ReviewAction()
+  const locked = $derived(!canReview || action.busy)
   const canAccept = $derived(!locked && !!saveAs.trim())
   const canRevise = $derived(!locked && !!feedback.trim())
 
-  async function run(action: () => Promise<string | null>) {
-    if (busy) return
+  function run(work: () => Promise<string | null>) {
     freeze()
-    busy = true
-    error = null
-    try {
-      error = await action()
-    } finally {
-      busy = false
-    }
+    void action.run(work)
   }
 
   function accept(then: ChatPlanThen, newSession = false) {
     const path = saveAs.trim()
     if (!canAccept || !path) return
-    void run(async () => {
+    run(async () => {
       const outcome = await controller.acceptPlan(review.callId, path, then)
       if ('error' in outcome) return outcome.error
       if (newSession) {
+        // The Rust twin is `plan_work_parts` in axome-protocol.
         await newChat(owner.folderPath, {
           kind: 'send',
           parts: [
@@ -67,7 +61,11 @@
   function revise() {
     const message = feedback.trim()
     if (!canRevise || !message) return
-    void run(() => controller.reviseResult(review.callId, message))
+    run(async () => {
+      const failure = await controller.reviseResult(review.callId, message)
+      if (failure === null) feedback = ''
+      return failure
+    })
   }
 </script>
 
@@ -112,8 +110,8 @@
       <Button type="button" size="xs" disabled={!canAccept} onclick={() => accept('save')}>Save Only</Button>
       <Button type="button" size="xs" disabled={!canRevise} onclick={revise}>Request Changes</Button>
     </div>
-    {#if error}
-      <p role="alert" class="text-sm whitespace-pre-wrap text-danger">{error}</p>
+    {#if action.error}
+      <p role="alert" class="text-sm whitespace-pre-wrap text-danger">{action.error}</p>
     {/if}
   </div>
 </SidebarDivision>

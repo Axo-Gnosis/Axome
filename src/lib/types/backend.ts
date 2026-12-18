@@ -487,7 +487,7 @@ export type ChatEntryBody =
   | { kind: 'thinkingChange'; thinking: ChatThinking; serviceTier: ChatServiceTier | null }
   | { kind: 'serviceTierChange'; serviceTier: ChatServiceTier }
   | { kind: 'agentChange'; agent: string | null }
-  | { kind: 'modeChange'; mode: string | null }
+  | { kind: 'modeChange'; mode: string | null; accepted: { callId: string; result: unknown } | null }
   | { kind: 'compaction'; summary: string; tokensBefore: number }
   | { kind: 'branchSummary'; summary: string }
   | { kind: 'contextMoved'; blocks: number }

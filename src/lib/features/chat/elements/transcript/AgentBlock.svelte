@@ -170,7 +170,7 @@
   // Consecutive steps sit flush; everything else keeps the block's gap.
   const TIGHT = '[&>[data-slot=work-block]+[data-slot=work-block]]:-mt-3'
   const reviews = $derived(controller.state?.live.reviews ?? [])
-  const canReview = $derived(controller.connection === 'live' && !controller.readOnly)
+  const canReview = $derived(controller.connection === 'live' && !controller.readOnly && !controller.busy)
   const retry = $derived(turn.running ? (controller.state?.live.retry ?? null) : null)
   const canStop = $derived(turn.running && controller.connection === 'live' && !controller.readOnly)
   // All visible messages belong to one reply, with one copy/fork/details footer.
@@ -356,7 +356,14 @@
     {#if step.call.name === 'yield'}
       {@const review = reviews.find((review) => review.callId === step.call.callId)}
       <!-- Match `callId` (axo's tool call id), never `id` (the transcript step id). -->
-      <YieldReceipt call={step.call} {review} {folderPath} {sessionId} {onOpenPlan} />
+      <YieldReceipt
+        call={step.call}
+        {review}
+        accepted={controller.acceptedResults.get(step.call.callId)}
+        {folderPath}
+        {sessionId}
+        {onOpenPlan}
+      />
       {#if review && !review.plan}
         <ReviewCard
           {review}

@@ -877,7 +877,23 @@ fn entry_with(entries: &[SeqEntry], at: usize, index: &TranscriptIndex<'_>) -> O
         Entry::AgentChange { agent, .. } => ChatEntryBody::AgentChange {
             agent: agent.clone(),
         },
-        Entry::ModeChange { mode, .. } => ChatEntryBody::ModeChange { mode: mode.clone() },
+        Entry::ModeChange {
+            mode,
+            result,
+            cause,
+            ..
+        } => ChatEntryBody::ModeChange {
+            mode: mode.clone(),
+            accepted: match (result, cause) {
+                (Some(result), Some(axo::ChangeCause::Tool { call_id })) => {
+                    Some(ChatAcceptedResult {
+                        call_id: call_id.clone(),
+                        result: result.clone(),
+                    })
+                }
+                _ => None,
+            },
+        },
         Entry::ModelChange {
             provider, model_id, ..
         } => ChatEntryBody::ModelChange {
@@ -2198,14 +2214,18 @@ mod tests {
                 base: base("mc1", Some("ac1")),
                 mode: Some("plan".into()),
                 restore: None,
+                result: None,
             },
             submission("s2", Some("mc1"), SubmissionKind::Prompt),
             user("u2", Some("s2"), "s2"),
             Entry::ModeChange {
-                cause: None,
+                cause: Some(axo::ChangeCause::Tool {
+                    call_id: "y1".into(),
+                }),
                 base: base("mc2", Some("u2")),
                 mode: None,
                 restore: None,
+                result: Some(serde_json::json!({"plan": "ok"})),
             },
             Entry::AgentChange {
                 cause: None,
@@ -2222,12 +2242,19 @@ mod tests {
         assert_eq!(
             entry(&entries, 4).unwrap().body,
             ChatEntryBody::ModeChange {
-                mode: Some("plan".into())
+                mode: Some("plan".into()),
+                accepted: None,
             }
         );
         assert_eq!(
             entry(&entries, 7).unwrap().body,
-            ChatEntryBody::ModeChange { mode: None }
+            ChatEntryBody::ModeChange {
+                mode: None,
+                accepted: Some(ChatAcceptedResult {
+                    call_id: "y1".into(),
+                    result: serde_json::json!({"plan": "ok"}),
+                }),
+            }
         );
         assert_eq!(
             entry(&entries, 8).unwrap().body,

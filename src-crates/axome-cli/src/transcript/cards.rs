@@ -552,6 +552,14 @@ pub(super) fn tool_result_extra(
             }
         }
     }
+    // A reviewed mode `yield`, direct or through `call`, submits its result and ends the turn.
+    if let Some(mode) = details
+        .filter(|d| d.get("outcome").and_then(|o| o.as_str()) == Some("submitted"))
+        .and_then(|d| d.get("mode"))
+        .and_then(|m| m.as_str())
+    {
+        parts.push(format!("{mode} result"));
+    }
     if !deliverables.is_empty() {
         parts.push(format!("{} deliverable(s)", deliverables.len()));
     }

@@ -412,7 +412,7 @@ impl RelayState {
             auto_paused: snapshot.auto_paused,
             jobs,
             reviews: snapshot
-                .pending_results
+                .pending_result
                 .into_iter()
                 .map(|result| chat_review(&modes, result.call_id, result.mode, result.result))
                 .collect(),
@@ -1137,15 +1137,8 @@ impl RelayState {
                     mode.clone(),
                     result.clone(),
                 );
-                match self
-                    .live
-                    .reviews
-                    .iter_mut()
-                    .find(|r| r.call_id == review.call_id)
-                {
-                    Some(slot) => *slot = review,
-                    None => self.live.reviews.push(review),
-                }
+                // A session has at most one pending review.
+                self.live.reviews = vec![review];
                 changed = true;
             }
             SessionEvent::ModeResultResolved { call_id, .. } => {

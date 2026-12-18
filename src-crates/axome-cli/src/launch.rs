@@ -90,7 +90,7 @@ impl LaunchOptions {
         backend: &Backend,
         folder: &str,
         id: &str,
-        prompt: Option<String>,
+        parts: Vec<ChatPart>,
         apply_overrides: bool,
     ) -> Result<()> {
         if let Some(persona) = &self.persona {
@@ -108,12 +108,8 @@ impl LaunchOptions {
                 })
                 .await?;
         }
-        match (&self.mode, prompt) {
-            (Some(mode), prompt) => {
-                let parts = prompt
-                    .map(|text| ChatPart::Text { text })
-                    .into_iter()
-                    .collect();
+        match &self.mode {
+            Some(mode) => {
                 let (id, mode) = (id.to_owned(), mode.clone());
                 backend
                     .in_folder(folder, move |h, folder| {
@@ -121,15 +117,15 @@ impl LaunchOptions {
                     })
                     .await
             }
-            (None, Some(text)) => {
+            None if parts.is_empty() => Ok(()),
+            None => {
                 let (id, request_id) = (id.to_owned(), uuid::Uuid::new_v4().to_string());
                 backend
                     .in_folder(folder, move |h, folder| {
-                        h.chat_prompt(folder, id, request_id, vec![ChatPart::Text { text }])
+                        h.chat_prompt(folder, id, request_id, parts)
                     })
                     .await
             }
-            (None, None) => Ok(()),
         }
     }
 }

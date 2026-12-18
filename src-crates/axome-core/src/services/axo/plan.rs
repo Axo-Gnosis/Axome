@@ -6,11 +6,14 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use axome_protocol::chat::{ChatPart, ChatPlanThen};
+use async_trait::async_trait;
+use axo_agent::{BeforeToolCallContext, ToolCallDecision, ToolError};
+use axome_protocol::chat::{plan_work_parts, ChatPlanThen};
 use serde_json::{json, Value};
+use tokio_util::sync::CancellationToken;
 
 use super::{axo_error, config, convert, AxoService, Held};
-use crate::errors::ApiError;
+use crate::{errors::ApiError, HostDirs};
 
 /// Compactions retried after `Busy`, when something else took the idle slot first.
 const COMPACT_RETRIES: usize = 3;
@@ -61,25 +64,36 @@ impl AxoService {
         } else {
             convert::display_path(&target, folder)
         };
-        let message = matches!(then, ChatPlanThen::Work).then(|| {
-            format!("The plan is saved at {path}. Plan mode has ended. Implement the plan now.")
-        });
-        // axo settles a review once and validates the replacement against the mode's own
-        // schema; on any refusal the review stays pending and only our new file is removed.
-        let accepted = held.session.accept_result(
-            &call_id,
-            axo::AcceptResultOptions {
-                replacement: Some(json!({ "title": title, "file": path, "saveAs": save_as })),
-                message,
-            },
-        );
+        // axo validates the replacement against the mode's own schema. The blank message keeps
+        // a mode's `result.then` from running: the review action alone decides what follows.
+        let accepted = held
+            .session
+            .accept_result(
+                &call_id,
+                axo::AcceptResultOptions {
+                    replacement: Some(json!({ "title": title, "file": path, "saveAs": save_as })),
+                    message: Some(String::new()),
+                },
+            )
+            .await;
         if let Err(error) = accepted {
-            blocking(move || {
-                remove_created(&target);
-                Ok(())
-            })
-            .await?;
-            return Err(axo_error(error));
+            // An error can follow the recorded acceptance (a failed setup latch); the saved
+            // file is then the accepted result and stays. Only a refusal removes it.
+            let pending = held
+                .session
+                .attach(Some(u64::MAX))
+                .await
+                .live
+                .pending_result;
+            if pending.is_some_and(|pending| pending.call_id == call_id) {
+                blocking(move || {
+                    remove_created(&target);
+                    Ok(())
+                })
+                .await?;
+                return Err(axo_error(error));
+            }
+            tracing::warn!(%error, "plan accepted, but axo reported an error afterwards");
         }
         // Resolved again so the deleted path is still contained in this session's
         // `local://` root at deletion time; `remove_file` never follows a final symlink.
@@ -95,15 +109,17 @@ impl AxoService {
             }
             Err(error) => tracing::warn!(%error, "accepted plan draft no longer resolves; kept"),
         }
-        if matches!(then, ChatPlanThen::CompactWork) {
-            self.compact_then_work(&held, call_id, path.clone());
+        match then {
+            ChatPlanThen::Save => {}
+            ChatPlanThen::Work => self.work_on_plan(&held, call_id, path.clone(), false),
+            ChatPlanThen::CompactWork => self.work_on_plan(&held, call_id, path.clone(), true),
         }
         Ok(path)
     }
 
-    /// After the accepting run ends: compact, then start a turn that implements the plan.
-    /// The task holds its own pin, so the session stays loaded until it finishes.
-    fn compact_then_work(&self, held: &Held<'_>, call_id: String, path: String) {
+    /// Starts the turn that implements the saved plan, after compacting when asked. The task
+    /// holds its own pin, so the session stays loaded until the prompt is submitted.
+    fn work_on_plan(&self, held: &Held<'_>, call_id: String, path: String, compact: bool) {
         let Some(service) = self.this.upgrade() else {
             return;
         };
@@ -116,7 +132,7 @@ impl AxoService {
             };
             let failure = async {
                 let mut retries = 0;
-                loop {
+                while compact {
                     if !held.wait_idle().await {
                         return None;
                     }
@@ -135,14 +151,8 @@ impl AxoService {
                 if !held.wait_idle().await {
                     return None;
                 }
-                let parts = vec![
-                    ChatPart::Text {
-                        text: "Implement the plan in ".into(),
-                    },
-                    ChatPart::File { path },
-                ];
                 held.live
-                    .prompt(format!("plan-{call_id}"), parts)
+                    .prompt(format!("plan-{call_id}"), plan_work_parts(&path))
                     .await
                     .err()
                     .map(|error| error.to_string())
@@ -195,19 +205,9 @@ pub(super) fn save_plan(
     save_as: &str,
     draft: &Path,
 ) -> Result<PathBuf, ApiError> {
-    let relative = Path::new(save_as);
-    if relative.extension() != Some(std::ffi::OsStr::new("md"))
-        || !relative
-            .components()
-            .all(|component| matches!(component, Component::Normal(_)))
-    {
-        return Err(ApiError::InvalidArgument(format!(
-            "Invalid plan path: {save_as}"
-        )));
-    }
     let io =
         |path: &Path, error: std::io::Error| ApiError::Io(format!("{}: {error}", path.display()));
-    let target = plans_dir.join(relative);
+    let target = plan_target(plans_dir, save_as)?;
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent).map_err(|error| io(parent, error))?;
     }
@@ -233,6 +233,66 @@ pub(super) fn save_plan(
         return Err(io(&target, error));
     }
     Ok(target)
+}
+
+/// `plans_dir/save_as`, when `save_as` is a relative `.md` path of plain components.
+pub(super) fn plan_target(plans_dir: &Path, save_as: &str) -> Result<PathBuf, ApiError> {
+    let relative = Path::new(save_as);
+    if relative.extension() != Some(std::ffi::OsStr::new("md"))
+        || !relative
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+    {
+        return Err(ApiError::InvalidArgument(format!(
+            "Invalid plan path: {save_as}"
+        )));
+    }
+    Ok(plans_dir.join(relative))
+}
+
+/// Refuses a plan mode's `yield` whose `saveAs` already exists under `plansDir`, so the
+/// agent picks a free name before the user sees a review.
+pub(super) struct PlanNames {
+    pub dirs: HostDirs,
+    pub folder: PathBuf,
+}
+
+#[async_trait]
+impl axo::ToolPolicy for PlanNames {
+    async fn before_tool_call(
+        &self,
+        scope: &axo::ToolScope,
+        call: BeforeToolCallContext<'_>,
+        _cancel: &CancellationToken,
+    ) -> Result<ToolCallDecision, ToolError> {
+        let call = call.tool_call;
+        if call.name != "yield" || !scope.mode.as_deref().is_some_and(convert::mode_is_plan) {
+            return Ok(ToolCallDecision::Allow);
+        }
+        let Some(save_as) = call.arguments.get("saveAs").and_then(Value::as_str) else {
+            return Ok(ToolCallDecision::Allow);
+        };
+        let Ok(dir) = config::plans_dir(&self.dirs, &self.folder) else {
+            return Ok(ToolCallDecision::Allow);
+        };
+        let Ok(target) = plan_target(&self.folder.join(&dir), save_as) else {
+            return Ok(ToolCallDecision::Allow);
+        };
+        if !tokio::fs::try_exists(&target).await.unwrap_or(false) {
+            return Ok(ToolCallDecision::Allow);
+        }
+        Ok(ToolCallDecision::Block {
+            reason: Some(format!(
+                "{save_as} already exists in {dir}. Existing plans are never overwritten: pick a different saveAs and call yield again."
+            )),
+            terminate: false,
+            origin: None,
+        })
+    }
+
+    fn origin(&self) -> Option<&str> {
+        Some("axome")
+    }
 }
 
 /// Removes a target this action created with `create_new`.

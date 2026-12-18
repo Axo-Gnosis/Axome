@@ -76,6 +76,16 @@ export class ChatController {
     const chat = this.state
     return chat ? transcriptTurns(chat.entries, chat.streaming, chat.live) : []
   })
+  /** Accepted mode results by the `yield` call id they came from, read from the `modeChange` that recorded them. */
+  readonly acceptedResults = $derived(
+    new Map(
+      (this.state?.entries ?? []).flatMap((entry) =>
+        entry.body.kind === 'modeChange' && entry.body.accepted
+          ? [[entry.body.accepted.callId, entry.body.accepted.result] as const]
+          : []
+      )
+    )
+  )
   readonly personas = $derived.by(() => {
     const chat = this.state
     return chat && !chat.isChild

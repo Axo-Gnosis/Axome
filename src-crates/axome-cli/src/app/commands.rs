@@ -402,7 +402,7 @@ impl App<'_> {
     }
 
     pub(super) async fn start_new_session(&mut self) {
-        match self.new_chat(None).await {
+        match self.new_chat(Vec::new()).await {
             Ok(()) => self.state.set_toast("Started new chat session.", false),
             Err(err) => self
                 .state

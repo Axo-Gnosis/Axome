@@ -61,7 +61,7 @@ cargo run -p axome-cli
 axome-cli [OPTIONS] [PROMPT]
 ```
 
-Running `axome-cli` in a terminal opens the fullscreen TUI in the current directory. Passing `-p` / `--print`, `--json`, or piping stdin/stdout runs in one-shot print mode instead.
+Running `axome-cli` in a terminal opens the fullscreen TUI in the current directory. Passing `-p` / `--print`, `--json`, or piping stdin/stdout runs in one-shot print mode instead. A print-mode turn that ends with a result awaiting review (for example in `--mode plan`) exits with an error, since nothing is saved until the review is accepted; open the session in the TUI or desktop app to accept it. Review actions in the TUI, like the desktop's, wait while a turn runs; **Dismiss** stays available.
 
 ### Options
 

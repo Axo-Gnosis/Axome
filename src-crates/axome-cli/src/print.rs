@@ -5,7 +5,7 @@ use std::io::{self, IsTerminal, Read, Write};
 
 use anyhow::{anyhow, Context, Result};
 use axome_protocol::chat::{
-    ChatBlock, ChatDelta, ChatEntryBody, ChatEvent, ChatRunOutcome, ChatState,
+    ChatBlock, ChatDelta, ChatEntryBody, ChatEvent, ChatPart, ChatRunOutcome, ChatState,
 };
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -72,7 +72,13 @@ pub async fn run_print(backend: &Backend, opts: PrintOptions) -> Result<()> {
     let output = PrintOutput::start(io::stdout(), io::stderr(), opts.json, snapshot)?;
 
     opts.launch
-        .setup(backend, &opts.folder, &session_id, Some(opts.prompt), true)
+        .setup(
+            backend,
+            &opts.folder,
+            &session_id,
+            vec![ChatPart::Text { text: opts.prompt }],
+            true,
+        )
         .await?;
 
     output.stream(&mut sub.events).await
@@ -99,6 +105,7 @@ impl<W: Write, E: Write> PrintOutput<W, E> {
     async fn stream(mut self, events: &mut UnboundedReceiver<ChatEvent>) -> Result<()> {
         let mut streamed_any_text = false;
         let mut saw_running = false;
+        let mut awaiting_review = false;
         let mut failed_msg = None;
 
         let failure = loop {
@@ -151,6 +158,11 @@ impl<W: Write, E: Write> PrintOutput<W, E> {
                     ChatEntryBody::RunEnd { outcome, reason } => {
                         break if matches!(outcome, ChatRunOutcome::Failed) {
                             Some(reason.unwrap_or_else(|| "turn failed".into()))
+                        } else if awaiting_review {
+                            // A reviewed mode's `yield` ends the turn; nothing is saved yet.
+                            Some(failed_msg.unwrap_or_else(|| {
+                                "the turn ended with a result awaiting review; open the session to accept it".into()
+                            }))
                         } else {
                             failed_msg
                         };
@@ -158,6 +170,7 @@ impl<W: Write, E: Write> PrintOutput<W, E> {
                     _ => {}
                 },
                 ChatEvent::Live { live } => {
+                    awaiting_review = !live.reviews.is_empty();
                     if live.running {
                         saw_running = true;
                     } else if saw_running && live.questions.is_empty() && live.reviews.is_empty() {
@@ -347,7 +360,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn exhaustion_while_awaiting_review_is_not_success() {
+    async fn run_end_with_a_pending_review_is_not_success() {
         let snapshot = Box::new(test_chat());
         let mut running = snapshot.live.clone();
         running.running = true;
@@ -367,6 +380,13 @@ mod tests {
             ChatEvent::Live {
                 live: Box::new(reviewing),
             },
+            entry(
+                "run-end",
+                ChatEntryBody::RunEnd {
+                    outcome: ChatRunOutcome::Done,
+                    reason: None,
+                },
+            ),
         ]);
         let mut stdout = Vec::new();
         let error = PrintOutput::start(&mut stdout, io::sink(), false, snapshot)
@@ -378,7 +398,7 @@ mod tests {
         assert_eq!(stdout, b"partial answer\n");
         assert_eq!(
             error.to_string(),
-            "chat event stream ended before the turn completed"
+            "the turn ended with a result awaiting review; open the session to accept it"
         );
     }
 

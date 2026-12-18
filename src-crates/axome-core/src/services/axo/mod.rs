@@ -666,6 +666,10 @@ impl AxoService {
                 tools,
                 schemes: self.host_schemes(folder),
                 commands: commands::host_commands(),
+                tool_policies: vec![Arc::new(plan::PlanNames {
+                    dirs: self.dirs.clone(),
+                    folder: folder.to_owned(),
+                })],
                 ..Default::default()
             },
             recovery: RecoveryPolicy::Resume,
@@ -1643,11 +1647,13 @@ impl AxoService {
         id: &str,
         call_id: String,
     ) -> Result<(), ApiError> {
-        self.live(folder, id)
-            .await?
-            .session
-            .dismiss(&call_id)
-            .map_err(axo_error)
+        let held = self.live(folder, id).await?;
+        // Dismissing a review discards the result and leaves the mode.
+        if held.review(&call_id).is_some() {
+            held.session.set_mode(None).await.map_err(axo_error)
+        } else {
+            held.session.dismiss(&call_id).map_err(axo_error)
+        }
     }
     pub(crate) async fn set_agent(
         &self,
@@ -1728,6 +1734,7 @@ impl AxoService {
             .await?
             .session
             .accept_result(&call_id, axo::AcceptResultOptions::default())
+            .await
             .map_err(axo_error)
     }
     pub(crate) async fn revise_result(
@@ -1737,11 +1744,21 @@ impl AxoService {
         call_id: String,
         feedback: String,
     ) -> Result<(), ApiError> {
-        self.live(folder, id)
-            .await?
-            .session
-            .revise_result(&call_id, feedback)
-            .map_err(axo_error)
+        if feedback.trim().is_empty() {
+            return Err(ApiError::InvalidArgument(
+                "Feedback must not be blank".into(),
+            ));
+        }
+        let held = self.live(folder, id).await?;
+        held.review(&call_id)
+            .ok_or_else(|| ApiError::NotFound("No pending review".into()))?;
+        // Requesting changes is an ordinary message; the review stays until the agent yields again.
+        held.live
+            .prompt(
+                format!("revise-{}", uuid::Uuid::new_v4()),
+                vec![ChatPart::Text { text: feedback }],
+            )
+            .await
     }
     pub(crate) async fn background(
         &self,
