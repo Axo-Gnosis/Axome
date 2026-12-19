@@ -198,8 +198,8 @@ impl WorkspaceRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axome_client::RemoteError;
     use axome_protocol::rpc::WireError;
-    use axome_remote::RemoteError;
 
     #[test]
     fn nested_worktree_paths_never_cross_hosts() {

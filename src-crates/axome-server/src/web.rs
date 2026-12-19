@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     future::{Future, IntoFuture},
+    net::IpAddr,
     path::PathBuf,
     str::FromStr,
     sync::{
@@ -251,6 +252,10 @@ pub(crate) async fn run(
                 ))
                 .layer(middleware::map_request(forget_modified_since)),
         )
+        .layer(middleware::from_fn_with_state(
+            state.allowed_origins.clone(),
+            check_host,
+        ))
         .with_state(state.clone());
     let server = axum::serve(listener, routes)
         .with_graceful_shutdown({
@@ -304,11 +309,36 @@ pub(crate) fn parse_origin(value: &str) -> Option<Origin> {
     Some((scheme, host, port))
 }
 
+// Check every route before the WebSocket origin rules: matching Origin and Host
+// alone does not rule out DNS rebinding.
+async fn check_host(
+    State(allowed): State<Arc<[Origin]>>,
+    request: axum::extract::Request,
+    next: middleware::Next,
+) -> Response {
+    let mut hosts = request.headers().get_all(header::HOST).iter();
+    let Some((host, _)) = hosts
+        .next()
+        .and_then(|value| authority(value.to_str().ok()?, "http"))
+    else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let ip = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&host);
+    let trusted = host == "localhost"
+        || ip.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+        || allowed.iter().any(|(_, name, _)| name == &host);
+    if hosts.next().is_some() || !trusted {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    next.run(request).await
+}
+
 /// The page's own origin, or one `web.allowedOrigins` trusts.
 fn trusted_origin(headers: &HeaderMap, allowed: &[Origin]) -> bool {
-    if headers.get_all(header::ORIGIN).iter().count() != 1
-        || headers.get_all(header::HOST).iter().count() != 1
-    {
+    if headers.get_all(header::ORIGIN).iter().count() != 1 {
         return false;
     }
     let Some(origin) = headers

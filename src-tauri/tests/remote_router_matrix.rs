@@ -2,6 +2,11 @@
 
 use crate::common;
 
+use axome_client::{
+    tls::server_config,
+    wire::{read_frame, write_frame},
+    Identity, RemoteClient,
+};
 use axome_lib::{
     host_events::{DesktopEvent, EventSink},
     router::{Target, WorkspaceRouter},
@@ -16,11 +21,6 @@ use axome_protocol::{
     settings::TypographySettings,
 };
 use axome_protocol::{errors::ApiError, local::HostDirs, rpc::HostEventWire};
-use axome_remote::{
-    tls::server_config,
-    wire::{read_frame, write_frame},
-    Identity, RemoteClient,
-};
 use axome_server::ServerHandle;
 use std::{
     fs, future::Future, io::ErrorKind, net::UdpSocket, path::PathBuf, sync::Arc, time::Duration,
@@ -318,7 +318,7 @@ async fn passive_discovery_does_not_claim_remote_worktrees(
     router.claim_folder(remote_linked.clone()).await?;
     assert!(matches!(
         client.call(&request()).await,
-        Err(axome_remote::RemoteError::Wire(
+        Err(axome_client::RemoteError::Wire(
             axome_protocol::rpc::WireError::InvalidArgument { .. }
         ))
     ));
@@ -1023,8 +1023,8 @@ async fn local_only_ops_reach_local_service(fixture: &Fixture) -> anyhow::Result
     let mut workspace = fixture.workspace("local-only-repo")?;
     let router = &workspace.router;
     let client = fixture.client().await?;
-    let service = axome_remote::local::discover(&fixture.dirs)?;
-    let local = axome_remote::local::connect(&fixture.endpoint, &fixture.dirs, &service).await?;
+    let service = axome_client::local::discover(&fixture.dirs)?;
+    let local = axome_client::local::connect(&fixture.endpoint, &fixture.dirs, &service).await?;
     await_events(
         router,
         &mut workspace.events,
@@ -1041,7 +1041,7 @@ async fn local_only_ops_reach_local_service(fixture: &Fixture) -> anyhow::Result
     );
     assert!(matches!(
         fixture.client().await?.server_config_get().await,
-        Err(axome_remote::RemoteError::Wire(
+        Err(axome_client::RemoteError::Wire(
             WireError::Unauthorized { .. }
         ))
     ));
@@ -1125,7 +1125,7 @@ async fn local_only_ops_reach_local_service(fixture: &Fixture) -> anyhow::Result
         )
         .await?
         .project_touch()
-        .map_err(axome_remote::RemoteError::Wire)?
+        .map_err(axome_client::RemoteError::Wire)?
         .into_iter()
         .map(|folder| folder.path)
         .collect::<Vec<_>>(),

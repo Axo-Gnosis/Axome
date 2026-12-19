@@ -1,5 +1,5 @@
+use axome_client::wire::{self, JSON_TAG, RAW_TAG};
 use axome_protocol::rpc::MAX_FRAME_BYTES;
-use axome_remote::wire::{self, JSON_TAG, RAW_TAG};
 use axum::{
     body::Bytes,
     extract::ws::{CloseFrame, Message, WebSocket},

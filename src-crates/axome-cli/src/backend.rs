@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
+use axome_client::{client::client_endpoint, local, wire::read_frame, RemoteClient, RemoteError};
 use axome_protocol::{
     axo::AxoExtensionProblem,
     chat::{ChatEvent, ChatState},
@@ -13,7 +14,6 @@ use axome_protocol::{
     memory::MemoryCaptureRun,
     rpc::{ChatDown, HostEventWire, Open},
 };
-use axome_remote::{client::client_endpoint, local, wire::read_frame, RemoteClient, RemoteError};
 use tokio::{runtime::Runtime, sync::mpsc};
 
 /// Lightweight, cloneable host notifications for the CLI event loop.

@@ -2,6 +2,7 @@
 use crate::support;
 
 use anyhow::{Context, Result};
+use axome_client::{wire::read_frame, RemoteClient, RemoteError};
 use axome_core::services::{app_state_kv::AppStateKvService, db::DatabaseService};
 use axome_protocol::{
     folder::{PathRootKind, SavedProject},
@@ -11,7 +12,6 @@ use axome_protocol::{
         SettingsLayerKind, TypographySettings, WindowSettings,
     },
 };
-use axome_remote::{wire::read_frame, RemoteClient, RemoteError};
 use std::{fs, path::Path, time::Duration};
 use support::Daemon;
 use tokio::time::timeout;

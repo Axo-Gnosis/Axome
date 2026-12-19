@@ -4,6 +4,7 @@ use super::{
 };
 use crate::host_events::DesktopEvent;
 use crate::host_events::EventSink;
+use axome_client::{wire::read_frame, Fingerprint, Identity, RemoteClient};
 use axome_protocol::errors::ApiError;
 use axome_protocol::{
     active_work::ActiveWorkSnapshot,
@@ -13,7 +14,6 @@ use axome_protocol::{
         WindowSettings,
     },
 };
-use axome_remote::{wire::read_frame, Fingerprint, Identity, RemoteClient};
 use parking_lot::Mutex;
 use std::{
     collections::{BTreeMap, HashMap},

@@ -3,11 +3,11 @@ use crate::{
     support::{serve_dirs, Daemon},
 };
 use anyhow::Result;
+use axome_client::{local, wire::read_frame, RemoteError};
 use axome_protocol::{
     rpc::{HostEventWire, Open, WireError},
     settings::RemoteSettings,
 };
-use axome_remote::{local, wire::read_frame, RemoteError};
 use axome_server::{serve, AlreadyRunning};
 use std::{collections::BTreeMap, fs, os::unix::fs::MetadataExt, time::Duration};
 

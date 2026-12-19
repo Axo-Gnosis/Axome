@@ -19,7 +19,7 @@ tauri-build = { version = "2", features = ["codegen"] }
 
 [dependencies]
 axome-protocol = { path = "../src-crates/axome-protocol" }
-axome-remote = { path = "../src-crates/axome-remote" }
+axome-client = { path = "../src-crates/axome-client" }
 tauri = { version = "2", features = ["protocol-asset"] }
 tauri-plugin-dialog = { version = "2", default-features = false, features = ["xdg-portal"] }
 tauri-plugin-deep-link = "2"

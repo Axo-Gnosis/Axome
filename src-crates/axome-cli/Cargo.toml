@@ -10,7 +10,7 @@ name = "axome-cli"
 path = "src/main.rs"
 
 [dependencies]
-axome-remote = { path = "../axome-remote" }
+axome-client = { path = "../axome-client" }
 quinn.workspace = true
 axome-protocol = { path = "../axome-protocol" }
 anyhow.workspace = true

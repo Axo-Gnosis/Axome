@@ -168,7 +168,13 @@ async fn connect(addr: SocketAddr, route: &str, origin: Option<&str>) -> Result<
     )
 }
 async fn rejected(addr: SocketAddr, route: &str, origin: Option<&str>, code: u16) -> Result<()> {
-    let err = timeout(WAIT, connect_async(ws_request(addr, route, origin)?))
+    rejected_request(ws_request(addr, route, origin)?, code).await
+}
+async fn rejected_request(
+    request: tokio_tungstenite::tungstenite::http::Request<()>,
+    code: u16,
+) -> Result<()> {
+    let err = timeout(WAIT, connect_async(request))
         .await
         .context("websocket rejection timed out")?
         .expect_err("unexpected websocket upgrade");
@@ -292,10 +298,13 @@ async fn success(ws: &mut Socket, id: u64, request: Request) -> Result<Reply> {
         .map_err(|e| anyhow::anyhow!("RPC failed: {e:?}"))
 }
 async fn http(addr: SocketAddr, route: &str) -> Result<String> {
+    http_with_host(addr, route, &addr.to_string()).await
+}
+async fn http_with_host(addr: SocketAddr, route: &str, host: &str) -> Result<String> {
     let mut socket = TcpStream::connect(addr).await?;
     socket
         .write_all(
-            format!("GET {route} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").as_bytes(),
+            format!("GET {route} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes(),
         )
         .await?;
     let mut response = Vec::new();
@@ -402,6 +411,16 @@ async fn startup_and_policy(f: &Fixture) -> Result<()> {
     assert!(http(f.addr(), "/workspace/deep/link")
         .await?
         .contains("AXOME-WEB-INDEX-7751"));
+    // DNS rebinding: the browser sends a matching Host and Origin to loopback.
+    let mut rebound = ws_request(f.addr(), "/ws", Some("http://evil.example"))?;
+    rebound
+        .headers_mut()
+        .insert("Host", "evil.example".parse()?);
+    rejected_request(rebound, 403).await?;
+    assert!(http_with_host(f.addr(), "/", "evil.example")
+        .await?
+        .starts_with("HTTP/1.1 403"));
+
     let (mut owner, id) = f.control().await?;
     let stream_route = format!("/ws/stream?connection_id={id}");
     for origin in [

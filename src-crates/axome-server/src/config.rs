@@ -1,9 +1,9 @@
 use anyhow::{anyhow, bail, ensure, Context};
+use axome_client::Identity;
 use axome_core::{errors::ApiError, services::settings::patch_jsonc_key};
 use axome_protocol::server_config::{
     ServerConfig, ServerConfigView, WebConfig, SERVER_CONFIG_FILE,
 };
-use axome_remote::Identity;
 use serde_json::Value;
 use std::{
     fs,

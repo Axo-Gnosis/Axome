@@ -82,7 +82,7 @@
             target = "web";
           };
 
-          axome = pkgs.callPackage ./nix/pkgs/axome.nix {
+          axome-desktop-unwrapped = pkgs.callPackage ./nix/pkgs/axome.nix {
             inherit
               craneLib
               frontend
@@ -99,6 +99,16 @@
             src = ./.;
           };
 
+          axome = pkgs.symlinkJoin {
+            pname = "axome";
+            inherit version;
+            inherit (axome-desktop-unwrapped) meta;
+            paths = [
+              axome-desktop-unwrapped
+              axome-server
+            ];
+          };
+
           axome-cli = pkgs.callPackage ./nix/pkgs/axome-cli.nix {
             inherit craneLib version;
             workspaceSourceFilter = common.workspaceSourceFilter;
@@ -110,6 +120,7 @@
           inherit
             frontend
             axome
+            axome-desktop-unwrapped
             axome-server
             axome-cli
             ;

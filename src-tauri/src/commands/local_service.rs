@@ -1,6 +1,6 @@
 use crate::app_state::AppState;
+use axome_client::local::{self, LocalServiceError};
 use axome_protocol::{errors::ApiError, local::HostDirs};
-use axome_remote::local::{self, LocalServiceError};
 use tauri::State;
 
 #[tauri::command]

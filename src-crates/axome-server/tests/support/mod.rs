@@ -1,5 +1,5 @@
 use anyhow::{bail, Context, Result};
-use axome_remote::{Identity, RemoteClient, RemoteError};
+use axome_client::{Identity, RemoteClient, RemoteError};
 use axome_server::{auth, serve, ServeOptions, ServerHandle};
 use std::{
     fs::{self, OpenOptions},

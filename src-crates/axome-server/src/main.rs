@@ -1,6 +1,6 @@
 use anyhow::Context;
+use axome_client::Identity;
 use axome_core::{run_supervisor, HostDirs, SUPERVISOR_ROUTE};
-use axome_remote::Identity;
 use axome_server::{pairing, serve, AlreadyRunning, ServeOptions};
 use clap::{Parser, Subcommand};
 use std::{ffi::OsStr, net::SocketAddr, path::PathBuf, process::ExitCode};
@@ -91,7 +91,7 @@ async fn run() -> anyhow::Result<()> {
         Command::Serve { listen } => {
             tracing_subscriber::fmt()
                 .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-                    EnvFilter::new("axome_server=info,axome_core=info,axome_remote=info")
+                    EnvFilter::new("axome_server=info,axome_core=info,axome_client=info")
                 }))
                 .init();
             let handle = serve(ServeOptions {

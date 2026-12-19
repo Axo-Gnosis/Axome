@@ -1,7 +1,7 @@
 use crate::folders::FolderRegistry;
+use axome_client::Fingerprint;
 use axome_core::Host;
 use axome_protocol::rpc::WireError;
-use axome_remote::Fingerprint;
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,

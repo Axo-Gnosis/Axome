@@ -3,12 +3,12 @@ use super::{
     RouterInner,
 };
 use crate::host_events::EventSink;
+use axome_client::wire::{read_frame, write_frame};
 use axome_protocol::errors::ApiError;
 use axome_protocol::{
     lsp::LspEvent,
     rpc::{LspDown, LspUp, Open},
 };
-use axome_remote::wire::{read_frame, write_frame};
 use parking_lot::Mutex;
 use std::{
     collections::HashMap,

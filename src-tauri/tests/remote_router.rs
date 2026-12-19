@@ -1,6 +1,7 @@
 use crate::common;
 
 use anyhow::Context;
+use axome_client::Identity;
 use axome_lib::{
     host_events::{DesktopEvent, EventSink},
     router::{Target, WorkspaceRouter},
@@ -11,7 +12,6 @@ use axome_protocol::{
     pty::{PtyEvent, PtyKind, PtyReplay},
     rpc::PtyCursor,
 };
-use axome_remote::Identity;
 use serde_json::json;
 use std::{fs, sync::Arc, time::Duration};
 use tempfile::tempdir;

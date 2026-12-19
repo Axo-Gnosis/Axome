@@ -1,7 +1,7 @@
 use anyhow::Context;
+use axome_client::Identity;
 use axome_lib::{host_events::DesktopEvent, router::WorkspaceRouter};
 use axome_protocol::{errors::ApiError, local::HostDirs, rpc::HostEventWire};
-use axome_remote::Identity;
 use axome_server::{auth::append_authorized, serve, ServeOptions, ServerHandle};
 use serde_json::{json, Value};
 use std::{fs, path::Path, process::Command, sync::Arc, time::Duration};

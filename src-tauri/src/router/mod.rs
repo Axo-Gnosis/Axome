@@ -14,13 +14,13 @@ pub use target::{reject_remote, Target};
 
 use crate::host_events::{DesktopEvent, EventSink};
 use crate::windows::document::WindowDocument;
+use axome_client::{client::client_endpoint, Identity, RemoteError};
 use axome_protocol::{
     chat::ChatEvent,
     errors::ApiError,
     local::HostDirs,
     rpc::{Reply, Request},
 };
-use axome_remote::{client::client_endpoint, Identity, RemoteError};
 use chats::ChatAttachments;
 use file_streams::FileStreams;
 use lsp_streams::LspStreams;

@@ -1,10 +1,10 @@
 use super::{target::LOCAL, RouterInner, WorkspaceRouter};
 use crate::host_events::DesktopEvent;
-use axome_protocol::errors::ApiError;
-use axome_remote::{
+use axome_client::{
     local::{self, LocalServiceError},
     RemoteClient,
 };
+use axome_protocol::errors::ApiError;
 use serde::Serialize;
 use std::sync::atomic::Ordering;
 

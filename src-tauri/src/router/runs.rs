@@ -1,12 +1,12 @@
 use super::{remotes::Backoff, RouterInner};
 use crate::host_events::EventSink;
 use crate::windows::document::{next_attachment, RunView, RunViewSubscriber, WindowDocument};
+use axome_client::wire::{read_tagged_frame, write_frame, write_raw_frame, Frame};
 use axome_protocol::errors::ApiError;
 use axome_protocol::{
     pty::{PtyEvent, PtyKind, PtyReplay},
     rpc::{Open, PtyCursor, PtyDown, PtyUp},
 };
-use axome_remote::wire::{read_tagged_frame, write_frame, write_raw_frame, Frame};
 use parking_lot::Mutex;
 use std::{
     collections::HashMap,
@@ -394,7 +394,7 @@ fn acknowledge(
 async fn send_upstream(
     send: &mut quinn::SendStream,
     message: &Upstream,
-) -> Result<(), axome_remote::RemoteError> {
+) -> Result<(), axome_client::RemoteError> {
     match message {
         Upstream::Bytes(bytes) => write_raw_frame(send, bytes).await,
         Upstream::Control(control) => write_frame(send, control).await,
@@ -428,7 +428,7 @@ fn consume_output(
 async fn evict_closed(
     router: &Weak<RouterInner>,
     server: &str,
-    client: &Arc<axome_remote::RemoteClient>,
+    client: &Arc<axome_client::RemoteClient>,
 ) {
     if !client.is_closed() {
         return;

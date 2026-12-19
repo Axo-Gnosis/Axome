@@ -1,21 +1,23 @@
 use crate::{
     config, dispatch, events,
-    instance::Instance,
+    instance::{private_dir, Instance},
     open::{serve_open, OpenOutcome},
     session::{cleanup_session, Session},
     stream::{StreamReader, StreamWriter},
     web::{self, WebHeartbeat},
 };
 use anyhow::Context;
-use axome_core::{services::completed_runs::CompletedRunStore, Host, HostDirs, HostOptions};
-use axome_protocol::local::LOCAL_CLIENT_STEM;
-use axome_protocol::rpc::{Open, Response, WireError, MAX_FRAME_BYTES, MAX_REQUEST_FRAME_BYTES};
-use axome_remote::{
+use axome_client::{
     tls::{peer_fingerprint, server_config},
     wire::{read_frame_with_limit, write_frame},
     Fingerprint, Identity,
 };
-use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use axome_core::{services::completed_runs::CompletedRunStore, Host, HostDirs, HostOptions};
+use axome_protocol::local::LOCAL_CLIENT_STEM;
+use axome_protocol::rpc::{Open, Response, WireError, MAX_FRAME_BYTES, MAX_REQUEST_FRAME_BYTES};
+use std::{
+    fs, io, net::SocketAddr, os::unix::fs::PermissionsExt, path::PathBuf, sync::Arc, time::Duration,
+};
 use tokio::{
     sync::{broadcast, watch, Mutex, Semaphore},
     task::{JoinHandle, JoinSet},
@@ -80,6 +82,15 @@ pub async fn serve(options: ServeOptions) -> anyhow::Result<ServerHandle> {
         .unwrap_or_else(|| config::default_path(&options.dirs.config));
     let loaded = config::load(&config_path)?;
     let instance = Arc::new(Instance::acquire(&options.dirs)?);
+    private_dir(&options.dirs.config)?;
+    const DB_FILE: &str = "server.db";
+    for suffix in ["", "-wal", "-shm"] {
+        let path = options.dirs.data.join(format!("{DB_FILE}{suffix}"));
+        match fs::set_permissions(path, fs::Permissions::from_mode(0o600)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            result => result?,
+        }
+    }
     let web = if let Some(web_config) = &loaded.web {
         let assets = config::resolve_web_assets(
             web_config,
@@ -107,7 +118,7 @@ pub async fn serve(options: ServeOptions) -> anyhow::Result<ServerHandle> {
     let fingerprint = identity.fingerprint();
     let (host_events, _) = broadcast::channel(HOST_EVENT_CAPACITY);
     let event_sender = host_events.clone();
-    let mut host_options = HostOptions::new(options.dirs, "server.db");
+    let mut host_options = HostOptions::new(options.dirs, DB_FILE);
     host_options.bun = options.bun;
     host_options.supervision = loaded.supervision;
     let host = Arc::new(Host::new(

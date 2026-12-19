@@ -1,5 +1,5 @@
+use axome_client::RemoteError;
 use axome_protocol::{errors::ApiError, paths::split_remote_path};
-use axome_remote::RemoteError;
 use std::path::PathBuf;
 
 pub(crate) const LOCAL: &str = "";

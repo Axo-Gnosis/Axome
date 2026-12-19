@@ -1,4 +1,4 @@
-use axome_remote::Fingerprint;
+use axome_client::Fingerprint;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::{

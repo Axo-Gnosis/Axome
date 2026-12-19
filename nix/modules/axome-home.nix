@@ -23,8 +23,8 @@ in
 
     package = lib.mkOption {
       type = lib.types.nullOr lib.types.package;
-      default = self.packages.${pkgs.stdenv.hostPlatform.system}.axome;
-      defaultText = lib.literalExpression "self.packages.<system>.axome";
+      default = self.packages.${pkgs.stdenv.hostPlatform.system}.axome-desktop-unwrapped;
+      defaultText = lib.literalExpression "self.packages.<system>.axome-desktop-unwrapped";
       description = ''
         Axome desktop package to install. Set to `null` on headless hosts or CLI-only setups
         (e.g. with `programs.axome.cli.enable = true` or `axome-server`, both of which read the

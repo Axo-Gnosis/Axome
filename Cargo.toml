@@ -5,7 +5,7 @@ members = [
   "src-crates/axome-protocol",
   "src-crates/axome-core",
   "src-crates/axome-browser",
-  "src-crates/axome-remote",
+  "src-crates/axome-client",
   "src-crates/axome-server",
   "src-crates/axome-cli",
 ]

@@ -383,13 +383,13 @@ export function createWebHostTransport(options: WebHostTransportOptions): WebHos
                 typeof replace_destination !== 'boolean'
               )
                 return
-              if (replace_destination) emitLocal('file-deleted', { filePath: new_path, releasedClaims: [] })
-              payload = { folderPath: folder_path, oldPath: old_path, newPath: new_path, movedClaims: {} }
+              if (replace_destination) emitLocal('file-deleted', { filePath: new_path })
+              payload = { folderPath: folder_path, oldPath: old_path, newPath: new_path }
               break
             }
             case 'file_deleted':
               if (typeof payload !== 'string') return
-              payload = { filePath: payload, releasedClaims: [] }
+              payload = { filePath: payload }
               break
             case 'projects_changed': {
               if (payload === null || typeof payload !== 'object' || !('projects' in payload)) return
@@ -414,6 +414,7 @@ export function createWebHostTransport(options: WebHostTransportOptions): WebHos
               break
             }
             case 'models_changed':
+            case 'usage_changed':
             case 'extensions_changed':
               payload = { server: null }
               break

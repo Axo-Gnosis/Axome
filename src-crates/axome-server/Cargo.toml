@@ -21,7 +21,7 @@ path = "src/main.rs"
 [dependencies]
 axome-core = { path = "../axome-core" }
 axome-protocol = { path = "../axome-protocol" }
-axome-remote = { path = "../axome-remote" }
+axome-client = { path = "../axome-client" }
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["signal"] }

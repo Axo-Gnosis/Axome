@@ -21,7 +21,7 @@ pub fn run(invoke_handler: impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + '
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "axome_lib=info,axome_remote=info".into()),
+                .unwrap_or_else(|_| "axome_lib=info,axome_client=info".into()),
         )
         .init();
 

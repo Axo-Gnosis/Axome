@@ -7,6 +7,7 @@ use crate::{
     runs::RunRegistry,
     session::{unauthorized, Session},
 };
+use axome_client::Fingerprint;
 use axome_core::{errors::ApiError, Host};
 use axome_protocol::{
     git::{GitWorktreeCheckout, GitWorktreeList, GitWorktreeOp, GitWorktreeResult},
@@ -14,7 +15,6 @@ use axome_protocol::{
     rpc::{Reply, Request, Response, RunStatus, WireError, MAX_WHOLE_FILE_BYTES},
     server_config::ServerConfigView,
 };
-use axome_remote::Fingerprint;
 use std::{path::PathBuf, sync::Arc};
 use tokio::sync::Mutex;
 

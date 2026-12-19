@@ -1,11 +1,11 @@
 use super::RouterInner;
 use crate::host_events::EventSink;
+use axome_client::wire::read_frame;
 use axome_protocol::errors::ApiError;
 use axome_protocol::{
     chat::ChatEvent,
     rpc::{ChatDown, Open, WireError},
 };
-use axome_remote::wire::read_frame;
 use parking_lot::Mutex;
 use std::{
     collections::HashMap,

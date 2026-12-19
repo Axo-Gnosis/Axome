@@ -1,8 +1,8 @@
 use crate::{auth, config};
 use anyhow::{bail, Context};
+use axome_client::Fingerprint;
 use axome_core::errors::ApiError;
 use axome_protocol::server_config::ServerConfig;
-use axome_remote::Fingerprint;
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,

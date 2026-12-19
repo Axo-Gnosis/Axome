@@ -1,5 +1,9 @@
 use crate::support;
 use anyhow::{bail, Context, Result};
+use axome_client::{
+    wire::{read_frame, read_tagged_frame, write_frame, write_raw_frame, Frame},
+    Fingerprint, Identity, RemoteClient, RemoteError,
+};
 use axome_protocol::{
     files::DirEntry,
     git::GitSummary,
@@ -10,10 +14,6 @@ use axome_protocol::{
         RunStatus, WireError, MAX_REQUEST_FRAME_BYTES, MAX_STREAMS_PER_CONNECTION,
         MAX_WHOLE_FILE_BYTES,
     },
-};
-use axome_remote::{
-    wire::{read_frame, read_tagged_frame, write_frame, write_raw_frame, Frame},
-    Fingerprint, Identity, RemoteClient, RemoteError,
 };
 use axome_server::auth;
 use std::{
@@ -591,8 +591,8 @@ async fn pairing_persists_and_dispatches_host_operations() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn file_read_stream_assembles_and_caps() -> Result<()> {
+    use axome_client::wire::read_tagged_frame_with_limit;
     use axome_protocol::rpc::{FileReadDown, MAX_FILE_CHUNK_BYTES};
-    use axome_remote::wire::read_tagged_frame_with_limit;
     use sha2::Digest;
 
     let fixture = Daemon::start(None).await?;

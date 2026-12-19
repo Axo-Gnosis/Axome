@@ -652,8 +652,8 @@ name = "axome"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "axome-client",
  "axome-protocol",
- "axome-remote",
  "axome-server",
  "hex",
  "parking_lot 0.12.5",
@@ -703,8 +703,8 @@ name = "axome-cli"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "axome-client",
  "axome-protocol",
- "axome-remote",
  "axome-server",
  "base64 0.23.1",
  "chrono",
@@ -726,6 +726,23 @@ dependencies = [
  "unicode-segmentation",
  "unicode-width",
  "uuid",
+]
+
+[[package]]
+name = "axome-client"
+version = "0.0.0"
+dependencies = [
+ "axome-protocol",
+ "hex",
+ "quinn",
+ "rcgen",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
@@ -792,30 +809,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "axome-remote"
-version = "0.0.0"
-dependencies = [
- "axome-protocol",
- "hex",
- "quinn",
- "rcgen",
- "rustls",
- "serde",
- "serde_json",
- "sha2 0.11.1",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
-]
-
-[[package]]
 name = "axome-server"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "axome-client",
  "axome-core",
  "axome-protocol",
- "axome-remote",
  "axum",
  "chrono",
  "clap",

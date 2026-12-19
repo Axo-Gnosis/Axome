@@ -1,15 +1,15 @@
+use axome_client::Fingerprint;
 use axome_protocol::{
     local::{HostDirs, ServiceEndpoint},
     rpc::ALPN,
 };
-use axome_remote::Fingerprint;
 use std::{
     fmt,
     fs::{self, File, TryLockError},
     io,
     net::SocketAddr,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
-    path::PathBuf,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
 };
 
 #[derive(Debug)]
@@ -35,12 +35,17 @@ pub(crate) struct Instance {
     endpoint: PathBuf,
 }
 
+pub(crate) fn private_dir(path: &Path) -> io::Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+}
+
 impl Instance {
     pub fn acquire(dirs: &HostDirs) -> anyhow::Result<Self> {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&dirs.data)?;
+        private_dir(&dirs.data)?;
         let lock = File::options()
             .write(true)
             .create(true)
