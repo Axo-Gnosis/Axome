@@ -4,7 +4,7 @@ pub mod deep_links;
 mod gdk_env;
 pub mod pipe;
 pub mod service;
-pub mod windows;
+mod windows;
 
 use crate::deep_links::{deep_link_arg, launch_path_args};
 use app_state::AppState;
@@ -98,9 +98,10 @@ pub fn run(invoke_handler: impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + '
                         .map_err(|e| e.to_string())
                 }),
             )));
-            let windows = Arc::clone(&state.windows);
             let manifest = WindowCoordinatorService::load_manifest(&state.manifest_path)?;
             app.manage(state);
+            let state = app.state::<AppState>();
+            let windows = &state.windows;
 
             for entry in manifest.windows {
                 windows

@@ -39,7 +39,7 @@ This is the live planning document for adopting axo in Axome; the pinned revisio
 | [T19](#t19-pi-bridge-and-billed-totals) | axo `22fad44`: pi as a built-in provider bridge, billed cost totals | n/a | 15 | Implemented ([P55](design.md#decisions)); desktop smoke pending |
 | [T20](#t20-axo-f3c9bd5-model-and-provider-blocking) | axo `f3c9bd5`: model policy layers, blocking models and providers, one Providers page | n/a | 16 | Implemented ([P57](design.md#decisions)); desktop smoke pending |
 
-[P49–P51](design.md#decisions) record the chat-first layout, per-client restore, and project split navigation. [D25](design.md#decisions) replaces the desktop host with a service shared by local clients. File placement, terminal tabs, and finished-run listing are implemented without changes to the axo API.
+[P49–P51](design.md#decisions) record the chat-first layout, per-client restore, and project split navigation. [D25](design.md#decisions) replaces the desktop host with a service shared by local clients. [D26](design.md#decisions) moves connections to other machines into that service. Desktop and web share a client; external opens use the last focused window, and file tabs no longer register window claims. None of this changes the axo API.
 
 ```mermaid
 flowchart LR
@@ -95,7 +95,7 @@ How each new entry, event and message renders is decided in its topic; the migra
 - **Q3.** Supervision: process group or cgroup?
 - **Q4.** Settings UI scope: which axo settings Axome surfaces (retry, `bash.promoteAfterMs`, `subagents.*`, `modelRoles`), and where project trust decisions come from.
 
-**Decisions:** [D1](design.md#decisions), [D2](design.md#decisions), [D3](design.md#decisions), [D4](design.md#decisions). [D25](design.md#decisions) updates Q1 and Q3: only `axome-server` opens `server.db` and supervises commands. The desktop and CLI discover it through `service.json` in the same XDG data directory.
+**Decisions:** [D1](design.md#decisions), [D2](design.md#decisions), [D3](design.md#decisions), [D4](design.md#decisions). [D25](design.md#decisions) updates Q1 and Q3: only `axome-server` opens `server.db` and supervises commands. The desktop and CLI use `axome-client` to discover it through `service.json` in the same XDG data directory. Under [D26](design.md#decisions), only the service dials other machines. Its certificate fingerprint identifies the machine for both direct pairings and a coordinator’s shared list; local clients still use `local-client.pem`.
 
 ---
 
@@ -370,7 +370,7 @@ Slices 1–7 run on `614089b`; slice 8 waits for the handoff.
 2. **Registry lifetime (P21).** Build the engine once per host; `models.jsonc`/`extendedContext` changes call `Models::reload` (error kept as `models_error`, last good registry kept); credential actions stop invalidating; **Refresh models** runs `reload` + `refresh` and reports errors; the model picker shows a loading state while the first catalog fetch runs.
 3. **Generic login (P23).** `login.rs` implements `LoginInteraction` as a current-state view (`url`, `deviceCode`, `progress`, and at most one `prompt` or `select`). Questions await an answer by id; dropping the task cancels. Protocol, RPC, `backend.ts` and the Providers login dialog carry that view. The provider's prompt accepts a pasted redirect, with a loopback explanation on remote hosts. Any provider with `login` can start one.
 4. **Provider cards (P24).** `login` replaces `oauth` on the wire; Log in and Add key independent; Remove/Log out only for stored credentials; environment hint; per-provider auth status from the backend (`available_models` already checks auth per provider: return the reason instead of dropping it).
-5. **Model freshness (P22).** `HostEvent::ModelsChanged` (global, not folder-claimed) through desktop and server event mappings; emitted after key set/remove, login and Refresh models; the chat catalog cache, `axoModels` Settings states and Providers view refetch on it.
+5. **Model freshness (P22).** `HostEvent::ModelsChanged` (global, not folder-claimed) through the service and shared client event mappings; emitted after key set/remove, login and Refresh models; the chat catalog cache, `axoModels` Settings states and Providers view refetch on it.
 6. **Grounded search (P26).** `WebTools` gets the registry; grounded credentials via `Models::auth` for a registry model of the chosen provider; delete the Codex refresh in `web/auth.rs`; the grounded-model field resolves selectors (roles included) through `Models::find`; unset uses `@dash` when it lands on a grounded provider, else the hardcoded default.
 7. **Unavailable model and copy (P25, P27).** Composer marks a selected model missing from the catalog as unavailable and blocks Send with a pick-another hint; `extendedContext` description explains the standard-price cap. README: login dialog, provider cards, Refresh models, `refreshInterval`/`catalogUrl`, grounded default.
 8. **After the handoff lands.** Bump again; subscribe to `Models::subscribe` (S) and emit `ModelsChanged` from it; route Log out/Remove through `Models::logout` (L).

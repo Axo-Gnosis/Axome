@@ -7,7 +7,7 @@ import type { IntegrationCatalog, LanguageFormatterPolicy, SettingsPage } from '
 let catalogs = $state.raw<Record<string, IntegrationCatalog>>({})
 const loads = new Map<string, Promise<IntegrationCatalog>>()
 
-/** '' for this host (desktop, or the server in the web UI); the server name for axome:// paths. */
+/** '' for the local service; the machine ID for remote folders. */
 export function integrationHostKey(folderPath?: string | null): string {
   return hostOf(folderPath) ?? ''
 }

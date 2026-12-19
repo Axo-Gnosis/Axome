@@ -32,7 +32,7 @@ pub async fn write_frame<T: Serialize>(
 }
 
 /// Write one JSON frame with a caller-selected body limit.
-pub async fn write_frame_with_limit<T: Serialize>(
+pub(crate) async fn write_frame_with_limit<T: Serialize>(
     send: &mut (impl AsyncWrite + Unpin),
     value: &T,
     limit: usize,

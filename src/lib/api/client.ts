@@ -22,7 +22,7 @@ export interface HostClientOptions {
   onLspDisconnected(folderPath: string): void
 }
 
-export interface HostClient extends HostTransport {
+interface HostClient extends HostTransport {
   ready: Promise<void>
   dispose(): void
 }

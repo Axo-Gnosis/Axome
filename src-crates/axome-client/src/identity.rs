@@ -30,7 +30,7 @@ impl Fingerprint {
         id.parse().map_err(RemoteError::Identity)
     }
 
-    pub fn of_cert(cert: &CertificateDer<'_>) -> Self {
+    pub(crate) fn of_cert(cert: &CertificateDer<'_>) -> Self {
         Self(Sha256::digest(cert.as_ref()).into())
     }
 }
@@ -58,8 +58,8 @@ impl FromStr for Fingerprint {
 
 /// Certificate and private key used for mutual TLS.
 pub struct Identity {
-    pub cert: CertificateDer<'static>,
-    pub key: PrivateKeyDer<'static>,
+    pub(crate) cert: CertificateDer<'static>,
+    pub(crate) key: PrivateKeyDer<'static>,
 }
 
 impl Identity {
@@ -384,8 +384,8 @@ mod tests {
     #[test]
     fn identity_is_stable_and_secure() {
         let directory = tempfile::tempdir().unwrap();
-        let first = Identity::load_or_generate(directory.path(), "client").unwrap();
-        let second = Identity::load_or_generate(directory.path(), "client").unwrap();
+        let first = Identity::load_or_generate(directory.path(), "fixture").unwrap();
+        let second = Identity::load_or_generate(directory.path(), "fixture").unwrap();
         assert_eq!(first.fingerprint(), second.fingerprint());
 
         #[cfg(unix)]
@@ -396,7 +396,7 @@ mod tests {
                 0o700
             );
             assert_eq!(
-                fs::metadata(directory.path().join("client.pem"))
+                fs::metadata(directory.path().join("fixture.pem"))
                     .unwrap()
                     .permissions()
                     .mode()
@@ -409,9 +409,9 @@ mod tests {
     #[test]
     fn corrupt_identity_is_never_replaced() {
         let directory = tempfile::tempdir().unwrap();
-        let identity_path = directory.path().join("client.pem");
+        let identity_path = directory.path().join("fixture.pem");
         fs::write(&identity_path, b"keep this identity").unwrap();
-        assert!(Identity::load_or_generate(directory.path(), "client").is_err());
+        assert!(Identity::load_or_generate(directory.path(), "fixture").is_err());
         assert_eq!(fs::read(identity_path).unwrap(), b"keep this identity");
     }
 
@@ -419,22 +419,22 @@ mod tests {
     fn mismatched_certificate_and_key_are_rejected_without_replacement() {
         let first = tempfile::tempdir().unwrap();
         let second = tempfile::tempdir().unwrap();
-        Identity::load_or_generate(first.path(), "client").unwrap();
-        Identity::load_or_generate(second.path(), "client").unwrap();
+        Identity::load_or_generate(first.path(), "fixture").unwrap();
+        Identity::load_or_generate(second.path(), "fixture").unwrap();
 
-        let first_pem = fs::read_to_string(first.path().join("client.pem")).unwrap();
-        let second_pem = fs::read_to_string(second.path().join("client.pem")).unwrap();
+        let first_pem = fs::read_to_string(first.path().join("fixture.pem")).unwrap();
+        let second_pem = fs::read_to_string(second.path().join("fixture.pem")).unwrap();
         let key_marker = "-----BEGIN PRIVATE KEY-----";
         let mismatched = format!(
             "{}{}",
             &first_pem[..first_pem.find(key_marker).unwrap()],
             &second_pem[second_pem.find(key_marker).unwrap()..]
         );
-        let identity_path = second.path().join("client.pem");
+        let identity_path = second.path().join("fixture.pem");
         fs::write(&identity_path, mismatched).unwrap();
         let before = fs::read(&identity_path).unwrap();
 
-        assert!(Identity::load_or_generate(second.path(), "client").is_err());
+        assert!(Identity::load_or_generate(second.path(), "fixture").is_err());
         assert_eq!(fs::read(identity_path).unwrap(), before);
     }
 
@@ -449,7 +449,7 @@ mod tests {
                 let barrier = Arc::clone(&barrier);
                 thread::spawn(move || {
                     barrier.wait();
-                    Identity::load_or_generate(&path, "client")
+                    Identity::load_or_generate(&path, "fixture")
                         .unwrap()
                         .fingerprint()
                 })
@@ -473,8 +473,8 @@ mod tests {
 
         let config = directory.path().join("config");
         fs::create_dir(&config).unwrap();
-        std::os::unix::fs::symlink(&secret, config.join("client.pem")).unwrap();
-        let linked = Identity::load_or_generate(&config, "client").unwrap();
+        std::os::unix::fs::symlink(&secret, config.join("fixture.pem")).unwrap();
+        let linked = Identity::load_or_generate(&config, "fixture").unwrap();
         assert_eq!(linked.fingerprint(), created.fingerprint());
 
         fs::set_permissions(&secret, fs::Permissions::from_mode(0o644)).unwrap();
@@ -492,9 +492,9 @@ mod tests {
     #[test]
     fn dangling_identity_link_is_never_replaced() {
         let directory = tempfile::tempdir().unwrap();
-        let link = directory.path().join("client.pem");
+        let link = directory.path().join("fixture.pem");
         std::os::unix::fs::symlink(directory.path().join("not-yet-decrypted"), &link).unwrap();
-        assert!(Identity::load_or_generate(directory.path(), "client").is_err());
+        assert!(Identity::load_or_generate(directory.path(), "fixture").is_err());
         assert!(fs::symlink_metadata(&link)
             .unwrap()
             .file_type()

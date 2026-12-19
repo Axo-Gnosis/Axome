@@ -47,11 +47,11 @@ pub(crate) fn launch_path_args(argv: &[String], cwd: Option<&Path>) -> Vec<Strin
 /// Validate without rewriting the link; the frontend decodes it exactly once.
 pub(crate) fn parse_workspace_link(link: &str) -> Option<String> {
     let rest = link.strip_prefix("axome://")?;
-    let server = &rest[..rest.find('/').unwrap_or(rest.len())];
-    // Only a bare server id: userinfo, ports, queries, and fragments would make
+    let machine = &rest[..rest.find('/').unwrap_or(rest.len())];
+    // Only a bare machine id: userinfo, ports, queries, and fragments would make
     // the target ambiguous.
-    if server.is_empty()
-        || !server
+    if machine.is_empty()
+        || !machine
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
         || rest

@@ -60,10 +60,6 @@ pub struct WindowCoordinatorService {
 }
 
 impl WindowCoordinatorService {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     fn track_cleanup(&self) -> std::sync::mpsc::Sender<()> {
         let (finished, pending) = std::sync::mpsc::channel();
         let mut cleanup = self.pending_cleanup.lock();
@@ -220,7 +216,7 @@ mod tests {
 
     #[test]
     fn final_shutdown_waits_for_window_cleanup_without_locking_the_queue() {
-        let service = Arc::new(WindowCoordinatorService::new());
+        let service = Arc::new(WindowCoordinatorService::default());
         let finished = service.track_cleanup();
         let waiter = service.clone();
         let (exited, exit) = channel();
@@ -268,7 +264,7 @@ mod tests {
 
     #[test]
     fn sibling_close_persists_live_windows_and_final_close_keeps_a_fallback() {
-        let service = WindowCoordinatorService::new();
+        let service = WindowCoordinatorService::default();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("desktop/windows.json");
         add_window(&service, "sibling", 1);
@@ -295,7 +291,7 @@ mod tests {
 
     #[test]
     fn explicit_quit_preserves_all_live_windows_before_teardown() {
-        let service = WindowCoordinatorService::new();
+        let service = WindowCoordinatorService::default();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("desktop/windows.json");
         add_window(&service, "workbench-a", 1);
@@ -319,7 +315,7 @@ mod tests {
 
     #[test]
     fn test_focus_order_mru() {
-        let service = WindowCoordinatorService::new();
+        let service = WindowCoordinatorService::default();
         add_window(&service, "workbench-a", 1);
         add_window(&service, "workbench-b", 2);
 

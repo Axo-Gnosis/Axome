@@ -170,9 +170,6 @@ export const backend = {
     },
     statePut(key: string, valueJson: string): Promise<void> {
       return call<void>('app_state_put', { key, valueJson })
-    },
-    stateDelete(key: string): Promise<void> {
-      return call<void>('app_state_delete', { key })
     }
   },
 
@@ -227,12 +224,6 @@ export const backend = {
     }
   },
 
-  service: {
-    quit(): Promise<void> {
-      return call('service_quit')
-    }
-  },
-
   runs: {
     onStatus(handler: (event: RunStatusEvent) => void): Promise<Unsubscribe> {
       return getHostTransport().subscribe('run-status', handler)
@@ -260,9 +251,6 @@ export const backend = {
   projects: {
     list(): Promise<SavedProject[]> {
       return call<SavedProject[]>('projects_list')
-    },
-    add(path: string): Promise<SavedProject[]> {
-      return call<SavedProject[]>('project_add', { path })
     },
     remove(path: string): Promise<SavedProject[]> {
       return call<SavedProject[]>('project_remove', { path })

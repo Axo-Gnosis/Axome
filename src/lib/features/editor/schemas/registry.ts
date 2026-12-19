@@ -17,7 +17,7 @@ export interface SchemaEntry {
   id: string
   /** Globs matched against model URIs, e.g. `['**\/.axome/tasks.jsonc']`. */
   fileMatch: string[]
-  /** Model-URI prefix the schema is confined to, e.g. 'file:///' or 'axome://<server>/'. */
+  /** Model-URI prefix the schema is confined to, e.g. 'file:///' or 'axome://<machine-id>/'. */
   folderUri: string
   /** JSON Schema object. */
   schema: unknown

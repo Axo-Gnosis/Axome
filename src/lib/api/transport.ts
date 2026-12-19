@@ -28,7 +28,7 @@ export type PtySinks = {
 }
 
 export interface PtyStreamHandle extends StreamHandle<void> {
-  /** Web start acknowledgement, before its separate replay socket is ready. */
+  /** Start acknowledgement, before the separate replay stream is ready. */
   readonly started?: Promise<void>
   write(data: Uint8Array): Promise<void>
   resize(cols: number, rows: number): Promise<void>

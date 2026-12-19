@@ -23,11 +23,11 @@ pub enum RemoteError {
 }
 
 impl RemoteError {
-    pub fn transport(context: impl std::fmt::Display, error: impl std::fmt::Display) -> Self {
+    fn transport(context: impl std::fmt::Display, error: impl std::fmt::Display) -> Self {
         Self::Transport(format!("{context}: {error}"))
     }
 
-    pub fn identity(context: impl std::fmt::Display, error: impl std::fmt::Display) -> Self {
+    fn identity(context: impl std::fmt::Display, error: impl std::fmt::Display) -> Self {
         Self::Identity(format!("{context}: {error}"))
     }
 }

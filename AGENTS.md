@@ -51,10 +51,10 @@ Axophyte ("Axo") may also be the persona you are running as. Its instructions go
 - Use the system `git` CLI rather than `git2` unless the repo explicitly changes direction.
 - Keep the frontend as a SvelteKit SPA with SSR disabled.
 - Match the existing module split:
-  - Svelte routes/components/stores in `src/`
-  - Tauri commands in `src-tauri/src/commands/`
-  - desktop client logic in `src-tauri/src/` (`router/`, `windows/`); neither it nor `src-crates/axome-cli` embeds the engine
-  - service in `src-crates/axome-server`; only it runs the engine in `src-crates/axome-core`
+  - Svelte routes/components/stores in `src/`; shared desktop and web client in `src/lib/api/`
+  - native shell in `src-tauri/src/` (windows, OS integration, service lifecycle and a frame pipe); native commands in `src-tauri/src/commands/`
+  - QUIC client, identity and local service discovery in `src-crates/axome-client`; terminal client in `src-crates/axome-cli`
+  - service and routing between machines in `src-crates/axome-server`; only it runs the engine in `src-crates/axome-core`
   - serialized models in `src-crates/axome-protocol`
 - Frontend rules (Svelte 5, SvelteKit, UI component wrappers, Tailwind styling) live in `src/AGENTS.md`; read it before writing or editing anything under `src/`.
 - Keep sessions and terminal runs host-managed. The service owns them, not the desktop process; quitting a client detaches even its last view. A client retains chats as main views and files, diffs, shells, and tasks as per-project split tabs. Switching or hiding views never stops work. Project claims own folder-scoped services (Git, LSP, explorer, notes, tasks, Nix); a file tab uses its document’s actual host and path without claiming another project.

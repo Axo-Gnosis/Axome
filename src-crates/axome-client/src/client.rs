@@ -13,7 +13,6 @@ use futures_util::{stream, Stream};
 use serde::Serialize;
 use std::{
     collections::VecDeque,
-    future::Future,
     net::{IpAddr, SocketAddr},
     sync::Arc,
     time::Duration,
@@ -232,18 +231,13 @@ impl RemoteClient {
         .await
     }
 
-    #[doc(hidden)]
     pub fn connection(&self) -> &quinn::Connection {
         &self.connection
     }
 
     /// Resolve when QUIC closes locally or remotely.
-    pub fn closed(&self) -> impl Future<Output = quinn::ConnectionError> + '_ {
+    pub fn closed(&self) -> impl std::future::Future<Output = quinn::ConnectionError> + '_ {
         self.connection.closed()
-    }
-
-    pub fn is_closed(&self) -> bool {
-        self.connection.close_reason().is_some()
     }
 
     pub fn close(&self) {

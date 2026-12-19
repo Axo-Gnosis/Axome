@@ -46,7 +46,7 @@ pub struct LspServerConfigRecord {
     pub settings: Option<Value>,
 }
 
-/// One paired `axome-server`, keyed by the `<server>` segment of `axome://<server>/…`.
+/// One directly paired machine, keyed by its display name.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct RemoteSettings {
@@ -383,12 +383,12 @@ pub enum SettingsDiagnosticSeverity {
 }
 
 /// Which machine resolved the layer a diagnostic came from. A remote workspace
-/// shows both at once: the daemon's layers plus this desktop's.
+/// shows both at once: the remote machine's layers plus the local service's.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SettingsOrigin {
     /// Resolved by the process that produced the payload. For a remote
-    /// workspace the desktop router retags the daemon's own as `Host`.
+    /// workspace the frontend retags the remote service's diagnostics as `Host`.
     Desktop,
     /// Resolved on the paired daemon that hosts the folder.
     Host,

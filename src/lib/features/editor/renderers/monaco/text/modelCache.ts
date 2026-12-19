@@ -52,11 +52,11 @@ function untitledKey(tabId: string): string {
   return `untitled:${tabId}`
 }
 
-/** Scheme of remote model URIs; authority identifies the server. */
+/** Scheme of remote model URIs; authority identifies the machine. */
 export const REMOTE_MODEL_SCHEME = 'axome'
 
-/** A remote workspace keeps its `axome://<server>` authority in the model URI:
- * two servers' identical absolute paths must stay distinct models.
+/** A remote workspace keeps its `axome://<machine-id>` authority in the model URI:
+ * two machines' identical absolute paths must stay distinct models.
  *
  * Split by hand rather than parsed: `Uri.parse` reads `#` and `?` in a file
  * name as a fragment or query and silently truncates the path. */
@@ -76,7 +76,7 @@ export function modelWorkspacePath(uri: Uri): string | null {
   return uri.scheme === REMOTE_MODEL_SCHEME ? locationKey(uri.authority, uri.path) : null
 }
 
-/** Host-absolute path, without a remote model's server authority. */
+/** Host-absolute path, without the machine ID. */
 export function modelHostPath(uri: Uri): string | null {
   if (uri.scheme === 'file') return uri.fsPath
   return uri.scheme === REMOTE_MODEL_SCHEME ? uri.path : null

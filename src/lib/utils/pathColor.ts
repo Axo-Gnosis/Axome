@@ -32,9 +32,8 @@ const colorCache = new Map<string, string>()
 const MAX_CACHE_ENTRIES = 256
 
 /**
- * Deterministic CSS color for a project path. Hashes the server-local path, so
- * a remote folder keeps its color whether reached as `axome://<server>/...`
- * from desktop or as a plain path from that server's web client.
+ * Hash only the absolute path so a folder keeps its color when opened
+ * locally or through another machine.
  */
 export function getPathColor(path: string): string {
   const cached = colorCache.get(path)

@@ -4,6 +4,8 @@ Fullscreen terminal client and one-shot CLI for [axo](https://git.ryot.foo/toph/
 
 `axome-cli` connects over QUIC to the Axome service on this computer and renders an alternate-screen TUI built with `ratatui` and `crossterm`. It shares desktop Axome's configuration, credentials, sessions, model roles, extensions, memory, and Nix environment detection.
 
+Unlike the desktop and web app, the CLI can’t select another [machine](../../README.md#allow-other-machines-to-connect), even if it’s paired or on a shared list. `-C` takes a local directory. To work on another computer, SSH into it and run `axome-cli` there.
+
 Install the matching `axome-server` package too. The first client starts `axome-server.service` through your systemd user manager. Without a unit, run `axome-server serve` in another terminal first. Quitting the TUI detaches without stopping chats. Inline `!` / `!!` commands run in the CLI itself, using the project environment from the service. In print mode, Ctrl+C or a broken output pipe stops the submitted turn; an unavailable or incompatible service reports the error on stderr and exits with code 2. See [The Axome service](../../README.md#the-axome-service) and the [upgrade note](../../README.md#upgrade-note).
 
 ## Install

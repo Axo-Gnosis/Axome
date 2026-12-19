@@ -178,13 +178,13 @@ export interface AxoUsageLimit {
   spend: AxoUsageSpend | null
 }
 
-export interface AxoUsageSpend {
+interface AxoUsageSpend {
   used: number
   limit: number | null
   currency: string
 }
 
-export interface AxoKeyAuth {
+interface AxoKeyAuth {
   /** Environment variables checked in order. */
   env: string[]
   /** The provider also runs without a key. */
@@ -192,16 +192,16 @@ export interface AxoKeyAuth {
 }
 
 /** How a provider can sign in; all absent means it needs no credential. */
-export interface AxoAuthMethods {
+interface AxoAuthMethods {
   key: AxoKeyAuth | null
   login: boolean
   external: boolean
 }
 
-export type AxoAuthState = 'signedIn' | 'signedOut' | 'notNeeded'
+type AxoAuthState = 'signedIn' | 'signedOut' | 'notNeeded'
 
 /** What the host may offer now. */
-export interface AxoAuthActions {
+interface AxoAuthActions {
   setKey: boolean
   login: boolean
   logout: boolean
@@ -246,7 +246,7 @@ export interface AxoProviderModel {
  * Why a tick cannot show a model: `foreign` another policy layer blocks it (see `blockedBy`),
  * `blocked` a block regex matches, `excluded` an allow regex list it must pass leaves it out.
  */
-export type AxoModelLock = 'foreign' | 'blocked' | 'excluded'
+type AxoModelLock = 'foreign' | 'blocked' | 'excluded'
 
 export type AxoModelRuleSide = 'allow' | 'block'
 /** `add` appends unless already listed; `remove` drops every copy. */
@@ -276,7 +276,7 @@ export interface AxoProvidersPayload {
 }
 
 export type AxoPiCredentials = 'shared' | 'separate'
-export type AxoPiState = 'off' | 'starting' | 'running' | 'failed'
+type AxoPiState = 'off' | 'starting' | 'running' | 'failed'
 
 export interface AxoPiStatus {
   enabled: boolean
@@ -289,7 +289,7 @@ export interface AxoPiStatus {
 
 export type AxoPiMethod = 'oauth' | 'apiKey'
 
-export interface AxoPiSignInMethod {
+interface AxoPiSignInMethod {
   method: AxoPiMethod
   label: string
 }
@@ -305,7 +305,7 @@ export interface AxoLoginStarted {
   loginId: string
 }
 
-export type AxoLoginQuestion = { id: number; message: string } & (
+type AxoLoginQuestion = { id: number; message: string } & (
   | { kind: 'prompt'; placeholder: string | null; secret: boolean }
   | { kind: 'select'; options: { id: string; label: string }[] }
 )
@@ -334,7 +334,7 @@ export interface AxoSearchProviderStatus {
   source: AxoCredentialSource | null
 }
 
-export interface AxoDocsSourceInfo {
+interface AxoDocsSourceInfo {
   key: string
   kind: string
   docPath: string
@@ -379,8 +379,8 @@ export interface ChatUsage {
   costBilled: boolean
 }
 
-export type ChatStopReason = 'stop' | 'length' | 'toolUse' | 'error' | 'aborted'
-export type ChatRunOutcome = 'done' | 'aborted' | 'failed' | 'interrupted'
+type ChatStopReason = 'stop' | 'length' | 'toolUse' | 'error' | 'aborted'
+type ChatRunOutcome = 'done' | 'aborted' | 'failed' | 'interrupted'
 
 export interface ChatEntry {
   id: string
@@ -396,7 +396,7 @@ export type ChatPart =
   | { type: 'content'; name: string; /** Base64. */ bytes: string }
   | { type: 'saved'; url: string; image: boolean }
 
-export type ChatKiller = 'model' | 'host'
+type ChatKiller = 'model' | 'host'
 
 export type ChatCommandExit =
   | { type: 'exited'; code: number }
@@ -406,7 +406,7 @@ export type ChatCommandExit =
   | { type: 'aborted' }
   | { type: 'interrupted' }
 
-export interface ChatTeamRef {
+interface ChatTeamRef {
   id: string
   member: string
   name: string | null
@@ -452,10 +452,10 @@ export type ChatNotice =
   | { kind: 'extension'; id: string; text: string }
 
 /** Who submitted a user entry when it did not come directly from the user. */
-export type ChatSender = { kind: 'agent'; name: string | null } | { kind: 'extension'; id: string }
+type ChatSender = { kind: 'agent'; name: string | null } | { kind: 'extension'; id: string }
 
 /** Why a request failed, when Axome renders it specially. */
-export type ChatFailure = 'providerUnavailable' | 'modelBlocked'
+type ChatFailure = 'providerUnavailable' | 'modelBlocked'
 
 export type ChatEntryBody =
   | {
@@ -512,7 +512,7 @@ export interface ChatToolRun {
   details: unknown | null
 }
 
-export type ChatQueueKind = 'steer' | 'followUp'
+type ChatQueueKind = 'steer' | 'followUp'
 
 export interface ChatQueued {
   submissionId: string
@@ -558,7 +558,7 @@ export type ChatAskBlock =
       default: number | null
     }
 
-export type ChatAnswerValue = string | number | string[]
+type ChatAnswerValue = string | number | string[]
 
 export interface ChatAnswer {
   id: string
@@ -635,7 +635,7 @@ export interface ChatJob {
   kind: ChatJobKind
 }
 
-export type ChatToolExposure = 'direct' | 'deferred'
+type ChatToolExposure = 'direct' | 'deferred'
 
 export interface ChatSessionTool {
   name: string
@@ -647,9 +647,9 @@ export interface ChatSessionTool {
   allowedInMode: boolean
 }
 
-export type ChatOutputStream = 'stdout' | 'stderr' | 'merged'
+type ChatOutputStream = 'stdout' | 'stderr' | 'merged'
 
-export interface ChatOutputChunk {
+interface ChatOutputChunk {
   stream: ChatOutputStream
   text: string
 }
@@ -669,7 +669,7 @@ export interface ChatLiveSummary {
   activeChildren: number
 }
 
-export type ChatNestedCellState = 'running' | 'done' | 'error'
+type ChatNestedCellState = 'running' | 'done' | 'error'
 
 export interface ChatNestedProgress {
   rootCallId: string
@@ -707,7 +707,7 @@ export interface ChatSetup {
 }
 
 /** The persona and mode an assistant reply ran under. */
-export interface ChatReplySetup {
+interface ChatReplySetup {
   agent: string | null
   mode: string | null
 }
@@ -745,9 +745,9 @@ export interface ChatReview {
   plan: boolean
 }
 
-export type ChatCommandPolicy = 'alongside' | 'when_idle' | 'queued'
+type ChatCommandPolicy = 'alongside' | 'when_idle' | 'queued'
 
-export type ChatCommandKind =
+type ChatCommandKind =
   | { kind: 'builtin'; /** Inlined JSON Schema object. */ parameters: Record<string, unknown> }
   | { kind: 'skill'; argumentHint: string | null }
   | { kind: 'mode'; argumentHint: string | null }
@@ -769,7 +769,7 @@ export interface ChatSkillInfo {
   argumentHint: string | null
 }
 
-export type ChatAgentRunAs = 'root' | 'subagent' | 'any'
+type ChatAgentRunAs = 'root' | 'subagent' | 'any'
 
 export interface ChatAgentInfo {
   name: string
@@ -785,7 +785,7 @@ export interface ChatAgentInfo {
   path: string | null
 }
 
-export interface ChatModeInfo {
+interface ChatModeInfo {
   name: string
   description: string
   argumentHint: string | null
@@ -805,7 +805,7 @@ export interface ChatModeInfo {
 /** What follows accepting a reviewed plan. */
 export type ChatPlanThen = 'save' | 'work' | 'compactWork'
 
-export interface ChatKeywordInfo {
+interface ChatKeywordInfo {
   name: string
   description: string
   requiresTools: string[]
@@ -821,7 +821,7 @@ export interface ChatToolbox {
   diagnostics: string[]
 }
 
-export interface ChatPromptSection {
+interface ChatPromptSection {
   name: string
   body: string
 }
@@ -845,7 +845,7 @@ export interface ChatLocalFiles {
 }
 
 /** A file under the session's `local://` root. */
-export interface ChatLocalFile {
+interface ChatLocalFile {
   /** Relative to the `local://` root, `/`-separated. */
   path: string
   size: number
@@ -872,7 +872,7 @@ export interface ChatState {
   toolbox: ChatToolbox
 }
 
-export type ChatDelta =
+type ChatDelta =
   | { type: 'start' }
   | { type: 'text'; index: number; text: string }
   | { type: 'thinking'; index: number; text: string }
@@ -966,7 +966,7 @@ export interface NixSettings {
   evalTimeoutSecs: number
 }
 
-export interface ExplorerSettings {
+interface ExplorerSettings {
   exclude: Record<string, boolean>
   excludeGitignore: boolean
   compactFolders: boolean
@@ -1008,20 +1008,20 @@ export interface GitChangedEvent {
   error: string | null
 }
 
-export interface FormattingLanguageSettings {
+interface FormattingLanguageSettings {
   formatter: string
 }
 
 export type FormattingSettings = Record<string, FormattingLanguageSettings>
 
-export interface ShellPresetSettings {
+interface ShellPresetSettings {
   command?: string | null
   args: string[]
   env: Record<string, string>
   startup?: string | null
 }
 
-export interface ShellSettings {
+interface ShellSettings {
   binaryPathOverride?: string | null
   extraArgs: string[]
   defaultPreset?: string | null
@@ -1033,7 +1033,7 @@ export interface ShellConfig {
   extraArgs: string[]
 }
 
-export interface ShellPresetEntry {
+interface ShellPresetEntry {
   name: string
   shell: string
 }
@@ -1044,7 +1044,7 @@ export interface ShellListing {
   default_preset: string | null
 }
 
-export type MachineSource = 'direct' | 'coordinator'
+type MachineSource = 'direct' | 'coordinator'
 export interface Machine {
   id: string
   name: string
@@ -1102,7 +1102,7 @@ export interface FileReadProgress {
   total: number
 }
 
-export interface EffectiveLspServerSettings {
+interface EffectiveLspServerSettings {
   enabled: boolean
   binaryPathOverride: string | null
   extraArgs: string[]
@@ -1110,28 +1110,28 @@ export interface EffectiveLspServerSettings {
   settings: unknown | null
 }
 
-export interface GitSettings {
+interface GitSettings {
   worktreeCopy: Record<string, boolean>
 }
 
-export type AxoQueueMode = 'all' | 'one-at-a-time'
-export type AxoDevShellMode = 'off' | 'direnv' | 'nix'
+type AxoQueueMode = 'all' | 'one-at-a-time'
+type AxoDevShellMode = 'off' | 'direnv' | 'nix'
 export type AxoProjectAccess = 'ignore' | 'read' | 'trust'
-export type AxoSummaryRequest = 'live' | 'separate'
-export type AxoContextFiles = boolean | Record<string, boolean> | 'nested'
-export type AxoCacheTtl = '5m' | '1h'
-export type AxoCacheWarming = 'off' | 'streaming' | 'idle'
+type AxoSummaryRequest = 'live' | 'separate'
+type AxoContextFiles = boolean | Record<string, boolean> | 'nested'
+type AxoCacheTtl = '5m' | '1h'
+type AxoCacheWarming = 'off' | 'streaming' | 'idle'
 
-export interface AxoCacheTtlSettings {
+interface AxoCacheTtlSettings {
   root: AxoCacheTtl | null
   child: AxoCacheTtl
 }
 
-export interface AxoReadSettings {
+interface AxoReadSettings {
   outlineMinBytes: number
 }
 
-export interface AxoCodemodeSettings {
+interface AxoCodemodeSettings {
   enabled: boolean
   promoteAfterMs: number
   cpuMs: number
@@ -1141,7 +1141,7 @@ export interface AxoCodemodeSettings {
   maxOutputTokens: number
 }
 
-export interface AxoBashSettings {
+interface AxoBashSettings {
   devShell: AxoDevShellMode
   devShellRef: string
   devShellWatch: string[]
@@ -1151,22 +1151,22 @@ export interface AxoBashSettings {
   blockToolViews: boolean
 }
 
-export interface AxoAskSettings {
+interface AxoAskSettings {
   timeoutMs: number | null
 }
 
-export interface AxoProjectFiles {
+interface AxoProjectFiles {
   skills: boolean
   config: boolean
 }
 
-export interface AxoProjectSettings {
+interface AxoProjectSettings {
   files: AxoProjectFiles
   access: AxoProjectAccess
   paths: Record<string, AxoProjectAccess>
 }
 
-export interface AxoCompactionSettings {
+interface AxoCompactionSettings {
   enabled: boolean
   maxContext: number | null
   reserveTokens: number | null
@@ -1174,20 +1174,20 @@ export interface AxoCompactionSettings {
   summaryRequest: AxoSummaryRequest
 }
 
-export interface AxoRetrySettings {
+interface AxoRetrySettings {
   maxRetries: number
   baseDelayMs: number
   maxDelayMs: number
 }
 
-export type AxoTierOnModelChange = 'reset' | 'keep'
-export type AxoSubagentTier = 'standard' | 'inherit'
+type AxoTierOnModelChange = 'reset' | 'keep'
+type AxoSubagentTier = 'standard' | 'inherit'
 
-export interface AxoServiceTierSettings {
+interface AxoServiceTierSettings {
   onModelChange: AxoTierOnModelChange
 }
 
-export interface AxoSubagentSettings {
+interface AxoSubagentSettings {
   maxDepth: number
   maxConcurrent: number
   maxTurns: number
@@ -1197,26 +1197,26 @@ export interface AxoSubagentSettings {
   contextFiles: AxoContextFiles
 }
 
-export interface AxoKeywordSettings {
+interface AxoKeywordSettings {
   enabled: boolean
   disabled: string[]
 }
 
-export interface AxoWebSearchSettings {
+interface AxoWebSearchSettings {
   enabled: boolean
   providers: string[]
   searxngUrl: string | null
   groundedModel: string | null
 }
 
-export interface AxoDocsSettings {
+interface AxoDocsSettings {
   enabled: boolean
   ttlHours: number
   retentionDays: number
   sources: string[]
 }
 
-export interface AxoBrowserSettings {
+interface AxoBrowserSettings {
   enabled: boolean
   headless: boolean
   cdpUrl: string | null
@@ -1251,7 +1251,7 @@ export interface AxoModelPolicyRulesWire {
 }
 
 /** Unticked entries (`block`, exact `provider` or `provider/model`) plus global and per-provider regex `rules`. */
-export interface AxoModelPolicy {
+interface AxoModelPolicy {
   block: string[]
   rules?: AxoModelPolicyRulesWire
 }
@@ -1293,11 +1293,11 @@ export interface AxoSettings {
   browser: AxoBrowserSettings
 }
 
-export interface MemoryBank {
+interface MemoryBank {
   path: string | null
 }
 
-export interface MemoryCapture {
+interface MemoryCapture {
   compaction: boolean
   close: boolean
   notify: boolean
@@ -1340,7 +1340,7 @@ export interface PredictSuggestion {
   confidence: number
 }
 
-export type PredictModelState =
+type PredictModelState =
   | { state: 'off' }
   | { state: 'missing' }
   | { state: 'downloading'; received: number; total: number }
@@ -1352,8 +1352,8 @@ export interface PredictStatus {
   model: PredictModelState
 }
 
-export type MemoryCaptureTrigger = 'compaction' | 'close'
-export type MemoryFactOutcome = 'new' | 'updated' | 'known'
+type MemoryCaptureTrigger = 'compaction' | 'close'
+type MemoryFactOutcome = 'new' | 'updated' | 'known'
 
 export interface MemoryCaptureQuery {
   sessionId: string | null
@@ -1392,7 +1392,7 @@ export interface MemoryCaptureRun {
   facts: MemoryCapturedFact[]
 }
 
-export interface EffectiveSettings {
+interface EffectiveSettings {
   axo: AxoSettings
   memory: MemorySettings
   predict: PredictSettings
@@ -1407,11 +1407,11 @@ export interface EffectiveSettings {
   remotes: Record<string, { address: string; fingerprint: string }>
 }
 
-export type SettingsLayerKind = 'global' | 'folder'
-export type SettingsDiagnosticCode = 'parse_error' | 'invalid_value' | 'unknown_key'
-export type SettingsDiagnosticSeverity = 'warning' | 'error'
-/** Machine that resolved the layer: this desktop, or the daemon hosting a remote folder. */
-export type SettingsOrigin = 'desktop' | 'host'
+type SettingsLayerKind = 'global' | 'folder'
+type SettingsDiagnosticCode = 'parse_error' | 'invalid_value' | 'unknown_key'
+type SettingsDiagnosticSeverity = 'warning' | 'error'
+/** Service that resolved the layer: the local hub or the machine hosting a remote folder. */
+type SettingsOrigin = 'desktop' | 'host'
 
 export interface SettingsDiagnostic {
   layer: SettingsLayerKind
@@ -1457,12 +1457,12 @@ export interface SettingsPayload {
   shell: ShellSettings
 }
 
-export type LspTraceLevel = 'off' | 'messages' | 'verbose'
-export type LspServerConnectionStatus = 'connected' | 'missing' | 'error' | 'disabled'
-export type LspTransportTraceDirection = 'incoming' | 'outgoing' | 'stderr'
-export type SettingsPageKind = 'language' | 'nix'
+type LspTraceLevel = 'off' | 'messages' | 'verbose'
+type LspServerConnectionStatus = 'connected' | 'missing' | 'error' | 'disabled'
+type LspTransportTraceDirection = 'incoming' | 'outgoing' | 'stderr'
+type SettingsPageKind = 'language' | 'nix'
 
-export interface LanguageContribution {
+interface LanguageContribution {
   id: string
   label: string
   aliases: string[]
@@ -1481,7 +1481,7 @@ export interface LspDocumentSelector {
 // for autocomplete/validation; `section` hints which LSP workspace
 // configuration section the JSON is expected to slot into; `defaults`
 // seeds the JSON editor when the user has no settings yet.
-export interface LspServerSettingsDescriptor {
+interface LspServerSettingsDescriptor {
   section: string | null
   defaults: unknown
   schema: unknown
@@ -1494,7 +1494,7 @@ export interface LanguageFormatterPolicy {
   default: string
 }
 
-export interface FormatterOption {
+interface FormatterOption {
   id: string
   label: string
 }
@@ -1508,16 +1508,16 @@ export interface SettingsPage {
   server_definition_ids: string[]
 }
 
-export interface IntegrationRuntimeCatalog {
+interface IntegrationRuntimeCatalog {
   languages: LanguageContribution[]
   formatter_policies: LanguageFormatterPolicy[]
 }
 
-export interface IntegrationSettingsCatalog {
+interface IntegrationSettingsCatalog {
   pages: SettingsPage[]
 }
 
-export interface IntegrationDiagnostic {
+interface IntegrationDiagnostic {
   integration_id: string | null
   path: string
   message: string
@@ -1536,7 +1536,7 @@ export interface IntegrationGrammar {
   grammar: Record<string, unknown>
 }
 
-export type FormatterAvailability = 'available' | 'missing'
+type FormatterAvailability = 'available' | 'missing'
 
 export interface FormatterStatus {
   formatter_id: string
@@ -1559,7 +1559,7 @@ export interface LspServerConfig {
   settings: unknown | null
 }
 
-export interface LspServerStatus {
+interface LspServerStatus {
   server_definition_id: string
   integration_id: string
   integration_label: string
@@ -1795,7 +1795,7 @@ export interface GitBrief {
   behind: number | null
 }
 
-export type GitRefKind = 'branch' | 'remote_branch' | 'tag'
+type GitRefKind = 'branch' | 'remote_branch' | 'tag'
 
 export interface GitRef {
   kind: GitRefKind
@@ -1852,7 +1852,7 @@ export interface FileDiff {
   deletions: number | null
 }
 
-export type DiffPatchOmitted = 'binary' | 'too_large'
+type DiffPatchOmitted = 'binary' | 'too_large'
 
 /** One file's `diff --git` section; header lines only when `omitted` is set. */
 export interface DiffFilePatch {
@@ -1906,7 +1906,7 @@ export interface TaskDefinition {
 
 export type NoteColor = 'red' | 'orange' | 'yellow' | 'green' | 'teal' | 'blue' | 'purple'
 
-export interface NoteComment {
+interface NoteComment {
   id: number
   text: string
   /** This comment closed the note. */
@@ -1964,9 +1964,9 @@ export interface StashEntry {
 // `#[serde(rename_all = "camelCase")]` so JSON keys match the TS
 // shape directly.
 
-export type BranchKind = 'local' | 'remote'
+type BranchKind = 'local' | 'remote'
 
-export interface BranchCommitRef {
+interface BranchCommitRef {
   hash: string
   shortHash: string
   subject: string
@@ -1999,7 +1999,7 @@ export interface ProjectActivity {
 
 // NIX ENVIRONMENT //
 
-export type NixEnvStatus = 'pending' | 'evaluating' | 'ready' | 'error' | 'timeout'
+type NixEnvStatus = 'pending' | 'evaluating' | 'ready' | 'error' | 'timeout'
 
 export interface NixDiagnostic {
   message: string
@@ -2036,12 +2036,12 @@ export interface AxoExtensions {
   diagnostics: AxoExtensionDiagnostic[]
 }
 
-export interface AxoBun {
+interface AxoBun {
   path: string | null
   searched: string[]
 }
 
-export interface AxoProjectExtensions {
+interface AxoProjectExtensions {
   folder: string
   access: AxoProjectAccess
   rootExists: boolean
@@ -2050,7 +2050,7 @@ export interface AxoProjectExtensions {
   diagnostics: AxoExtensionDiagnostic[]
 }
 
-export type AxoExtensionOrigin = 'installed' | 'userFolder' | 'projectFolder' | 'missing'
+type AxoExtensionOrigin = 'installed' | 'userFolder' | 'projectFolder' | 'missing'
 
 export type AxoExtensionPhase = 'cold' | 'installing' | 'starting' | 'ready' | 'restarting' | 'disabled' | 'unavailable'
 
@@ -2059,7 +2059,7 @@ export interface AxoExtensionProblem {
   message: string
 }
 
-export type AxoExtensionProblemKind =
+type AxoExtensionProblemKind =
   'bun' | 'notFound' | 'invalid' | 'dependenciesMissing' | 'dependencyInstall' | 'load' | 'crash' | 'setup'
 
 export interface AxoExtension {
@@ -2084,13 +2084,13 @@ export interface AxoExtensionAdds {
   spawnHook: boolean
 }
 
-export interface AxoExtensionProvider {
+interface AxoExtensionProvider {
   id: string
   models: number
   login: boolean
 }
 
-export interface AxoExtensionInstall {
+interface AxoExtensionInstall {
   origin: string
   revision: string | null
   gitRef: string | null
@@ -2099,7 +2099,7 @@ export interface AxoExtensionInstall {
   previous: AxoExtensionCopy | null
 }
 
-export interface AxoExtensionCopy {
+interface AxoExtensionCopy {
   revision: string | null
   installedAt: number | null
 }
@@ -2115,7 +2115,7 @@ export interface AxoProviderCollision {
   hidden: AxoHiddenProvider
 }
 
-export type AxoHiddenProvider =
+type AxoHiddenProvider =
   { type: 'extension'; id: string } | { type: 'loaded' } | { type: 'registered' } | { type: 'layer' }
 
 export interface AxoExtensionDiagnostic {

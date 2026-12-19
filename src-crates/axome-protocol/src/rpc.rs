@@ -79,16 +79,17 @@ fn deserialize_exit<'de, D: serde::Deserializer<'de>>(
 /// Callback rows have this grammar:
 /// `#[route(key)] Variant => method(arg: Type, ...) -> ReturnType;`.
 ///
-/// Route keys name how the desktop router picks a host for the call:
+/// The envelope selects the destination. Route keys describe how the service
+/// dispatches the operation there:
 /// - `project_path`, `path`, `folder_path`: that argument is a workspace path.
-/// - `folder_read`: `folder_path` selects the host; its filesystem read is admitted without a claim.
-/// - `document`: `project_path` selects the host for document I/O without a folder claim.
-/// - `opt_folder_path`: an optional `folder_path`; `None` is local.
-/// - `server`: no path at all; the caller passes the server explicitly.
+/// - `folder_read`: filesystem read admitted without a claim on `folder_path`.
+/// - `document`: document I/O under `project_path` without a folder claim.
+/// - `opt_folder_path`: an optional `folder_path`; `None` means host-wide.
+/// - `server`: host-wide, with no path argument.
 /// - `run`: keyed by a registered run id.
 /// - `lsp`: keyed by a registered LSP session id.
 /// - `connection`: handled by the daemon connection rather than routed to a host.
-/// - `none`: host-global; always the local host.
+/// - `none`: host-global, without a workspace argument.
 /// - `local`: host-global; the service accepts only clients on this computer.
 #[macro_export]
 macro_rules! axome_rpc_ops {

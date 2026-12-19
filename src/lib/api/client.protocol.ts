@@ -124,7 +124,7 @@ export type EventFrame =
   | { type: 'host_status'; host: string; status: MachineStatus }
   | { type: 'service_stopping'; quit: boolean }
 
-export type ControlMessage =
+type ControlMessage =
   { id: number; response: { Ok: { method: string; params: unknown } } | { Err: unknown } } | { event: EventFrame }
 
 export function decodeControlMessage(raw: string): ControlMessage {

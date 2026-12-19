@@ -17,6 +17,7 @@ Register new features, views, and actions as commands so they are discoverable i
 - [ ] Split device preferences from host settings and group Settings by which machine they affect.
 - [ ] Reach hosts outside the local network with iroh.
 - [ ] Connect `axome-cli` directly to a remote service.
+- [ ] Check tray activation across desktops: click-to-open depends on the panel. **Open Axome** in the menu should always work.
 
 ### UI
 

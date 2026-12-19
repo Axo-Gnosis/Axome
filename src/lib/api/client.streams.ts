@@ -218,7 +218,7 @@ type WatchOwner = {
   registered: boolean
 }
 
-export interface Streams {
+interface Streams {
   call<T>(method: string, params: object): Promise<T> | undefined
   /** Binary-safe project file read sharing the text facade's queue, slots, and cancellation by request ID. */
   readFileBytes(request: FileReadRequest): Promise<FileBytes>

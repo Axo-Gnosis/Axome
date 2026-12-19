@@ -94,17 +94,29 @@ systemctl --user stop axome-server.service
 journalctl --user -u axome-server
 ```
 
-**Stopping or restarting interrupts work for all connected clients.** For a user unit, the desktop command palette also offers **Restart Axome Service** and **Stop Axome Service**, with a working-chat count when known. Use the palette to stop from an open desktop so reconnect won’t start the unit again. Manage a manually started service in its own terminal.
+The service shows a tray icon where the desktop panel supports it, even after you close the last window. **Open Axome** (`axome --show`) raises the most recently focused window or opens one if needed. Some panels do this on click; others show the menu. **New Window** opens another window. To hide the icon, set `"tray": false` in `~/.config/axome/server.jsonc` and restart the service. The NixOS system service disables it by default.
+
+**Stopping or restarting interrupts work for all clients of this service.** The tray’s **Quit Axome** stops the service and closes its desktop windows. If chats are busy, terminals are running or the count is unknown, confirm with **Stop work and quit**. The desktop command palette’s **Stop Axome Service** also works for a manually started service. For a systemd user service, use **Restart Service** in the tray or **Restart Axome Service** in the palette.
 
 With the flake’s `homeManagerModules.axome`, `programs.axome.service.enable` defaults to true with the desktop or CLI unless NixOS already runs the service for that user. Set `programs.axome.service.startAtLogin = true` for login startup (default false); `programs.axome.service.package` selects the server package (default: the flake’s `axome-server`). Restart when ready to use an updated service. With standalone Home Manager, disable the user unit yourself if a system unit already serves that account.
 
 ### Upgrade note
 
-Moving from the embedded desktop engine? Update the desktop, CLI and **all** servers together. The QUIC protocol is now `axome/2`; older versions can’t connect. Desktop and CLI installs now need the matching server package.
+**Update every machine together**, including the desktop, CLI and service. The wire format changed without a version bump: old and new builds both say `axome/2` but can’t talk to each other. Finish running work, close clients and stop services before migrating.
 
-1. Finish running work, quit your clients and stop your services. Before the first new launch, run `.axome/scripts/migrate-service-db.fish` once from this checkout as the desktop user. The script checks for `axome` and `axome-server` processes under your account only and requires an unlocked data directory. It moves `axome.db` to `server.db`, including SQLite sidecars. If both exist, desktop data wins: the old server database is kept as `server.db.pre-service`, not merged. No desktop database means nothing to move. Window positions reset once.
+If you’re still moving from the embedded desktop engine, follow the steps below first. Otherwise skip to [Machine IDs](#machine-ids). Desktop and CLI installs need the matching server package.
+
+1. Before the first new launch, run `.axome/scripts/migrate-service-db.fish` once from this checkout as the desktop user. The script checks for `axome` and `axome-server` processes under your account only and requires an unlocked data directory. It moves `axome.db` to `server.db`, including SQLite sidecars. If both exist, desktop data wins: the old server database is kept as `server.db.pre-service`, not merged. No desktop database means nothing to move. Window positions reset once.
 2. On packaged servers that should remain reachable, set `"listen": "0.0.0.0:7420"` in `~/.config/axome/server.jsonc` before starting the new service. The NixOS server module already sets this by default.
 3. Remove `--data-dir`, `--cache-dir` and `--bun` from `axome-cli` invocations. Its `--config-dir` now affects only `cli.json` presentation preferences.
+
+#### Machine IDs
+
+1. With Axome still stopped, run `.axome/scripts/migrate-machine-ids.fish` once on each machine with saved remotes, as the user who runs Axome. Do this **before** changing the names in `settings.jsonc`. The script uses their fingerprints to update saved locations in `server.db` and backs it up as `server.db.pre-machine-ids` before writing. Add `--dry-run` to preview.
+2. Remove `externalFolderOpenMode` and `externalFileOpenMode` from settings. Both are gone: external opens use the most recently focused window or a new one if none is open.
+3. Start the updated services and **pair every machine again**. Use **Re-pair** in **Settings → Machines** with a fresh [pairing link](#allow-other-machines-to-connect). Each service now uses one machine key (`server.pem` by default) for both incoming and outgoing connections. It no longer uses `client.pem`.
+
+Saved window layouts for **remote projects** reset once. They’re stored in the webview under the old machine name, outside the database the script updates.
 
 ## Why I built Axome
 
@@ -354,9 +366,11 @@ The **Notes** view in the right rail holds small things you jot down for a folde
 
 ### Work on remote hosts or in the browser
 
-The desktop uses QUIC with mutual TLS for both local and paired hosts. Multiple clients can use the same service and share its saved projects and active work. Disconnecting leaves chats, shells and tasks running locally and remotely.
+Press `Ctrl+O` in the desktop or browser to open a folder on any machine known to the service you’re using. That service connects to the other machines over QUIC with mutual TLS. Projects and running work live on the machine you open. Disconnecting leaves chats, shells and tasks running there. A paired device can use this computer, but can’t connect through it to a third machine.
 
-The optional browser interface connects directly to the service over `/ws`. It’s off by default and separate from QUIC pairing. **The web listener has no authentication and grants access as the service user.** Keep it on loopback.
+The browser interface is off by default. With a packaged service, add `"web": {}` to `~/.config/axome/server.jsonc`, restart and open `http://127.0.0.1:7421`. Use the desktop to manage machines, devices, pairing and network access. **The web listener has no login. Anyone who can reach it can work as the service user, including on machines that service can reach.** Keep it on loopback.
+
+Every web request, including static files and WebSocket connections, needs a `Host` of `localhost`, a loopback IP or a hostname listed in `web.allowedOrigins`. WebSockets also require the page’s own origin or an explicitly allowed origin. Behind a reverse proxy, list the full public origin in `server.jsonc`, for example `"web": { "allowedOrigins": ["https://axome.example.org"] }`. Include the port if nonstandard. Forward the public `Host` and original `Origin`, support WebSocket upgrades on `/ws` and `/ws/stream`, and enforce authentication and HTTPS at the proxy. **The allow-list is not authentication.**
 
 Each desktop window and browser tab keeps its own open items, active project, and right pane for each project. You can open the same file in two desktop windows without Axome redirecting focus. A browser tab with no saved layout starts from the last layout saved in that browser; once initialized, changes in one tab don't replace another tab's layout, even on reload. Browser tabs also use independent language-server sessions, so closing one tab does not interrupt code intelligence in another.
 
@@ -368,11 +382,23 @@ Closing a desktop window or browser tab, switching projects, or hiding the split
 
 By default the service listens only on `127.0.0.1:7420`. On the computer you want to reach:
 
-1. In the desktop app, open **Settings → Remote Servers → This computer** and turn on **Allow other machines to connect**. This listens on all IPv4 interfaces. Only a local client can change it. A read-only config or `--listen` override disables the switch.
+1. In the desktop app, open **Settings → Machines → This computer** and turn on **Allow other machines to connect**. This listens on all IPv4 interfaces. A read-only config or `--listen` override disables the switch.
 2. Choose **Restart service** to apply the change. Turning access off also requires a restart. Allow the UDP port through your firewall for trusted networks only.
-3. Choose **Pair a device** and privately send the single-use link to the other computer. It expires after 10 minutes. Paste it in **Settings → Remote Servers → Pairing** there, verify the fingerprint and confirm the name.
+3. Choose **Pair a device** and privately send the single-use link to the other computer. It expires after 10 minutes. Paste it in **Settings → Machines** there, verify the fingerprint and confirm the name.
+
+This is a **direct link**. If you paste a workstation’s link on a laptop, the workstation appears under **Machines** on the laptop, and the laptop is a **Paired device** on the workstation. Pair in the opposite direction for access both ways. Renaming a machine changes its label, not its ID. Removing it forgets the outgoing connection; to revoke incoming access and disconnect a device, remove it under **Paired devices** on the computer it can open. Entries from `authorizedKeysFile` are read-only here.
 
 For a headless install, use the `axome-server` release package or the flake’s `packages.<system>.axome-server`. Packaged servers need an explicit `"listen": "0.0.0.0:7420"` in `~/.config/axome/server.jsonc` for remote access. Start or restart the service, then run `axome-server pair` (add `--host hostname` if the detected address isn’t reachable). The `nixosModules.axome-server` system unit defaults to that network address; manage it as a system service, not with `--user`.
+
+#### Share a machine list
+
+For several computers, choose one to keep the list (the **coordinator**). It must accept network connections. Turn on **Keep my machine list on this computer** under **This computer**, or set `"coordinator": true` in `server.jsonc`, then restart the service.
+
+- Choose **Add a machine to my list** (`axome-server pair --join`) for a **join link**. Paste it on the joining computer just like a direct link. **Pair a device** (`axome-server pair`) still grants access only to the coordinator, not its list.
+- Join only a coordinator you trust: it decides which machines can connect to yours. Members connect directly to one another, not through the coordinator. Only members that accept connections are advertised to the others. If the observed IP and listening port aren’t reachable by peers, set `"advertiseAddress": "workstation.example.org:7420"` on the machine being advertised and restart it.
+- Members keep the last synced list while the coordinator is offline. **Hide** only hides a row; remove a member under **List members** on the coordinator. Others receive changes when they sync. A machine can belong to only one list, and a coordinator can’t join another. **Leave list** keeps direct pairings, including the coordinator.
+
+#### Service configuration
 
 To manage settings without installing the desktop, use `homeManagerModules.axome` with `programs.axome.package = null`. Enable `programs.axome.cli.enable` for the terminal client, or `programs.axome.service.enable` for just the user service. To give a NixOS server its own configuration, point `services.axome-server.xdgConfigHome` elsewhere.
 
@@ -388,11 +414,11 @@ direct binaries with delegated cgroups.
 
 ### Sharing configuration across machines
 
-A remote chat uses its host’s providers, roles, definitions, tools, memory and project environment. Appearance, window preferences, shortcuts and paired servers stay on the desktop you’re using.
+A remote chat uses its host’s providers, roles, definitions, tools, memory and project environment. Appearance, window preferences, shortcuts and direct pairings come from the service you connect to.
 
 - **Share selected files** by symlink or network path, not the whole Axome directory. Point `memory.banks.<name>.path` at shared Markdown notes; each machine keeps its own index. Avoid editing the same note concurrently. Definitions under `~/.config/axome/axo/` (agents, modes, skills, keywords, prompts and `AGENTS.md`) and extension sources can be shared for reading. Changes from another machine may need a new chat or reload.
 - **Prefer local copies of `settings.jsonc` and `models.jsonc`.** Symlinks work, but file watchers can miss remote edits and simultaneous saves can overwrite each other. Settings also contain device preferences.
-- **Keep private per machine:** data and cache directories, SQLite databases, chat journals, credentials, installed extensions and their data, service discovery files, and all pairing keys and identities (including `client.pem` and `server.pem` in the config directory). Network filesystem locks aren’t a safe way to share live state.
+- **Keep private per machine:** data and cache directories, SQLite databases, chat journals, credentials, installed extensions and their data, service discovery files, and all pairing keys and identities (including the machine key `server.pem` in the config directory and the local client key `local-client.pem` in the data directory). Network filesystem locks aren’t a safe way to share live state.
 
 ## Worth knowing
 
@@ -418,13 +444,13 @@ bun run app:dev
 
 - `bun run app:dev -- --real` stops your installed user service and runs the development service **on your real data**. Close installed clients first. Afterwards, restart it with `systemctl --user start axome-server.service`.
 - `bun run app:dev -- --no-service` uses an already running service in your current XDG environment.
-- `.axome/scripts/dev-remote.fish` runs isolated local and paired services for remote testing.
+- `.axome/scripts/dev-remote.fish` starts an isolated local service and a second machine named `dev`. Both the desktop and the live web frontend use the local service to reach `dev`. Use `--web-only` to skip the desktop. The script adds the Vite origin `http://127.0.0.1:1430` to the local service’s `web.allowedOrigins`.
 
 The shell pins a Rust nightly so rustc can type-check a large crate on several threads. Dev builds keep incremental compilation, line numbers and optimized local inference, but skip optimization for most dependencies.
 
 The dev shell provides AWS-LC, SQLite and Zstandard through `pkg-config` so Cargo need not compile their C sources. This doesn’t add a system-library requirement to the release packages.
 
-Build and run from the checkout (stable Rust, release optimizations, embedded UI). If needed, run `nix run .#axome-server -- serve` in another terminal first:
+Build and run from the checkout (stable Rust, release optimizations, embedded UI). The default `axome` package includes the desktop, service and systemd user unit. Home Manager uses `axome-desktop-unwrapped` and supplies its own unit. If you haven’t installed a unit, run `./result/bin/axome-server serve --desktop ./result/bin/axome` in another terminal after building. `--desktop` tells the tray which executable to launch; otherwise it looks for `axome` on `PATH`.
 
 ```sh
 nix build

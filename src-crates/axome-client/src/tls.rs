@@ -154,7 +154,7 @@ pub fn server_config(identity: &crate::Identity) -> Result<quinn::ServerConfig, 
     Ok(config)
 }
 
-pub fn client_config(
+pub(crate) fn client_config(
     identity: &crate::Identity,
     expected: Fingerprint,
 ) -> Result<quinn::ClientConfig, RemoteError> {

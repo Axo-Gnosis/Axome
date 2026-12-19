@@ -1,11 +1,10 @@
 use crate::windows::WindowCoordinatorService;
 use axome_protocol::local::HostDirs;
 use std::path::PathBuf;
-use std::sync::Arc;
 
 pub struct AppState {
     pub manifest_path: PathBuf,
-    pub windows: Arc<WindowCoordinatorService>,
+    pub windows: WindowCoordinatorService,
 }
 
 pub fn is_dev_app(app: &tauri::AppHandle) -> bool {
@@ -21,7 +20,7 @@ impl AppState {
         });
         Self {
             manifest_path,
-            windows: Arc::new(WindowCoordinatorService::new()),
+            windows: WindowCoordinatorService::default(),
         }
     }
 }
