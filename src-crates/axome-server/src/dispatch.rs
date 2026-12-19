@@ -1,9 +1,10 @@
 use crate::{
     auth,
     config::RunningConfig,
+    coordinator,
     events::HostEvents,
     folders::{require_absolute, FolderOperation, FolderRegistry},
-    pairing, relay,
+    membership, pairing, relay,
     runs::RunRegistry,
     session::{unauthorized, Session},
 };
@@ -11,7 +12,9 @@ use axome_client::Fingerprint;
 use axome_core::{errors::ApiError, Host};
 use axome_protocol::{
     git::{GitWorktreeCheckout, GitWorktreeList, GitWorktreeOp, GitWorktreeResult},
-    machines::{Machine, MachineSource, PairedDevice},
+    machines::{
+        Machine, MachineSource, Member, MemberMachine, Membership, PairedDevice, Reachable,
+    },
     pairing::PairLink,
     pty::{PtyKind, TerminalAction},
     rpc::{
@@ -35,6 +38,7 @@ pub(crate) struct ServerContext {
     pub quit: Arc<tokio::sync::Notify>,
     pub revoked: tokio::sync::broadcast::Sender<Fingerprint>,
     pub pairing: Mutex<()>,
+    pub membership: Mutex<Option<membership::Worker>>,
     pub folders: Arc<FolderRegistry>,
     pub host_events: HostEvents,
     pub runs: RunRegistry,
@@ -44,6 +48,13 @@ pub(crate) struct ServerContext {
 }
 
 impl ServerContext {
+    pub(crate) fn machines_changed(&self) {
+        let _ = self.host_events.send(Arc::new(EventFrame::Host {
+            host: None,
+            event: HostEventWire::MachinesChanged(()),
+        }));
+    }
+
     pub(crate) fn request_quit(&self) {
         let _ = self
             .host_events
@@ -63,6 +74,8 @@ impl ServerContext {
                 path: crate::config::default_path(&host.dirs.config),
                 bound: axome_protocol::server_config::ServerConfig::default().listen,
                 listen: None,
+                coordinator: false,
+                advertise_address: None,
             },
             events,
         )
@@ -87,6 +100,7 @@ impl ServerContext {
             revoked: tokio::sync::broadcast::channel(128).0,
             config,
             pairing: Mutex::new(()),
+            membership: Mutex::new(None),
             folders: Arc::new(FolderRegistry::default()),
             host_events,
             lsp: crate::lsp_stream::LspStreams::new(),
@@ -142,6 +156,11 @@ macro_rules! dispatch_operation {
     (#[route(local)] ServerConfigGet => $($rest:tt)*) => {};
     (#[route(local)] ServerConfigSetNetwork => $($rest:tt)*) => {};
     (#[route(local)] PairingCreate => $($rest:tt)*) => {};
+    (#[route(local)] MembershipGet => $($rest:tt)*) => {};
+    (#[route(local)] MembershipLeave => $($rest:tt)*) => {};
+    (#[route(local)] MembersList => $($rest:tt)*) => {};
+    (#[route(local)] MemberRemove => $($rest:tt)*) => {};
+    (#[route(local)] ServerConfigSetCoordinator => $($rest:tt)*) => {};
     (#[route(connection)] $($rest:tt)*) => {};
     (#[route(run)] $($rest:tt)*) => {};
     (
@@ -308,22 +327,33 @@ impl DispatchRuntime<'_> {
     }
 
     async fn machines_list(&self) -> Result<Vec<Machine>, WireError> {
-        self.remotes()
-            .await?
-            .into_iter()
-            .map(|(name, remote)| {
+        self.on_host(|host| {
+            let mut machines = Vec::new();
+            for (name, remote) in host.settings_get_effective(None)?.settings.remotes {
                 let key = remote
                     .fingerprint
                     .parse::<Fingerprint>()
                     .map_err(ApiError::InvalidArgument)?;
-                Ok(Machine {
+                machines.push(Machine {
                     id: key.id(),
                     name,
                     address: remote.address,
                     source: MachineSource::Direct,
-                })
-            })
-            .collect()
+                });
+            }
+            for machine in membership::machines(&host.dirs.data)? {
+                if !machines.iter().any(|direct| direct.id == machine.id) {
+                    machines.push(Machine {
+                        id: machine.id,
+                        name: machine.name,
+                        address: machine.address,
+                        source: MachineSource::Coordinator,
+                    });
+                }
+            }
+            Ok(machines)
+        })
+        .await
     }
 
     async fn machine_pair(
@@ -341,6 +371,29 @@ impl DispatchRuntime<'_> {
             .fingerprint
             .parse::<Fingerprint>()
             .map_err(ApiError::InvalidArgument)?;
+        let joining = if link.join {
+            let guard = self.context.membership.lock().await;
+            if self.context.config.coordinator
+                || self
+                    .on_local(|_, config| Ok(crate::config::load(&config.path)?.coordinator))
+                    .await?
+            {
+                return Err(ApiError::InvalidArgument(
+                    "A coordinator cannot join another list.".into(),
+                )
+                .into());
+            }
+            if let Some(managed) = self.membership_get().await? {
+                return Err(ApiError::InvalidArgument(format!(
+                    "Already managed by {}. Leave it first.",
+                    managed.coordinator_name
+                ))
+                .into());
+            }
+            Some(guard)
+        } else {
+            None
+        };
         let expected = self.remotes().await?;
         if expected.contains_key(&name) != replace {
             return Err(ApiError::InvalidArgument(if replace {
@@ -358,14 +411,20 @@ impl DispatchRuntime<'_> {
         let client = relay::dial(self.context, &address, key)
             .await
             .map_err(unavailable)?;
-        let result = client.pair(&link.token, &name).await;
-        client.close();
-        result.map_err(|error| match error {
-            axome_client::RemoteError::Wire(WireError::Unauthorized { message }) => {
-                WireError::InvalidArgument { message }
-            }
-            other => unavailable(other),
-        })?;
+        let label = if link.join {
+            crate::config::machine_name()
+        } else {
+            name.clone()
+        };
+        client
+            .pair(&link.token, &label, link.join)
+            .await
+            .map_err(|error| match error {
+                axome_client::RemoteError::Wire(WireError::Unauthorized { message }) => {
+                    WireError::InvalidArgument { message }
+                }
+                other => unavailable(other),
+            })?;
         let mut remotes = expected.clone();
         let old = remotes.insert(
             name.clone(),
@@ -377,9 +436,14 @@ impl DispatchRuntime<'_> {
         let unchanged = expected == remotes;
         self.on_host(move |host| host.settings_replace_remotes(expected, remotes))
             .await?;
-        // Re-pairing can restore access without changing the watched settings.
-        if unchanged {
-            self.machines_changed();
+        if let Some(mut slot) = joining {
+            membership::join(self.context, &mut slot, key, client).await?;
+        } else {
+            client.close();
+            // Re-pairing can restore access without changing the watched settings.
+            if unchanged {
+                self.context.machines_changed();
+            }
         }
         if let Some(previous) = old
             .and_then(|entry| entry.fingerprint.parse::<Fingerprint>().ok())
@@ -427,11 +491,73 @@ impl DispatchRuntime<'_> {
             .await
     }
 
-    fn machines_changed(&self) {
-        let _ = self.context.host_events.send(Arc::new(EventFrame::Host {
-            host: None,
-            event: HostEventWire::MachinesChanged(()),
-        }));
+    async fn membership_get(&self) -> Result<Option<Membership>, WireError> {
+        self.on_local(|host, _| {
+            Ok(membership::get(
+                &host.dirs.data,
+                &host.settings_get_effective(None)?.settings.remotes,
+            )?)
+        })
+        .await
+    }
+
+    async fn membership_leave(&self) -> Result<(), WireError> {
+        self.require_local().await?;
+        Ok(membership::leave(self.context).await?)
+    }
+
+    async fn members_list(&self) -> Result<Vec<Member>, WireError> {
+        self.on_local(|host, _| Ok(coordinator::list(&host.dirs.data)?))
+            .await
+    }
+
+    async fn member_remove(&self, id: String) -> Result<(), WireError> {
+        self.require_local().await?;
+        let key =
+            Fingerprint::from_id(&id).map_err(|e| ApiError::InvalidArgument(e.to_string()))?;
+        self.remove_peer(key, true).await
+    }
+
+    async fn machines_leave(&self) -> Result<(), WireError> {
+        let (key, _, _) = self.member_peer().await?;
+        let _pairing = self.context.pairing.lock().await;
+        if !self
+            .on_host(move |host| Ok(coordinator::remove(&host.dirs.data, &key.id())?))
+            .await?
+        {
+            return Err(unauthorized("not a member"));
+        }
+        // Voluntary leave keeps the direct pairing.
+        self.context.machines_changed();
+        Ok(())
+    }
+
+    async fn member_peer(
+        &self,
+    ) -> Result<(Fingerprint, std::net::IpAddr, Option<std::net::IpAddr>), WireError> {
+        let session = self.session.lock().await;
+        match (
+            self.context.config.coordinator,
+            session.fingerprint,
+            session.peer,
+        ) {
+            (true, Some(key), Some(peer)) => Ok((key, peer, session.local_ip)),
+            _ => Err(unauthorized("not a member")),
+        }
+    }
+
+    async fn machines_sync(
+        &self,
+        reachable: Option<Reachable>,
+    ) -> Result<Vec<MemberMachine>, WireError> {
+        let (key, peer, local) = self.member_peer().await?;
+        let _pairing = self.context.pairing.lock().await;
+        let context = self.context.clone();
+        tokio::task::spawn_blocking(move || {
+            coordinator::sync(&context, key, peer, local, reachable)
+        })
+        .await
+        .map_err(ApiError::from)?
     }
 
     async fn devices_list(&self) -> Result<Vec<PairedDevice>, WireError> {
@@ -445,6 +571,10 @@ impl DispatchRuntime<'_> {
         let key = fingerprint
             .parse::<Fingerprint>()
             .map_err(ApiError::InvalidArgument)?;
+        self.remove_peer(key, false).await
+    }
+
+    async fn remove_peer(&self, key: Fingerprint, member: bool) -> Result<(), WireError> {
         let extra = self.context.authorized_keys_file.clone();
         let _pairing = self.context.pairing.lock().await;
         self.on_host(move |host| {
@@ -453,14 +583,22 @@ impl DispatchRuntime<'_> {
                     "declared in configuration".into(),
                 ));
             }
-            if !auth::remove(&host.dirs.config, key)? {
+            if member
+                && !coordinator::list(&host.dirs.data)?
+                    .iter()
+                    .any(|m| m.id == key.id())
+            {
+                return Err(ApiError::NotFound(format!("Unknown member {}", key.id())));
+            }
+            if !auth::remove(&host.dirs.config, key)? && !member {
                 return Err(ApiError::NotFound(format!("Unknown device {key}")));
             }
+            coordinator::remove(&host.dirs.data, &key.id())?;
             Ok(())
         })
         .await?;
         let _ = self.context.revoked.send(key);
-        self.machines_changed();
+        self.context.machines_changed();
         Ok(())
     }
 
@@ -482,12 +620,35 @@ impl DispatchRuntime<'_> {
             .await
     }
 
-    async fn pairing_create(&self, host: Option<String>) -> Result<String, WireError> {
+    async fn server_config_set_coordinator(
+        &self,
+        enabled: bool,
+    ) -> Result<ServerConfigView, WireError> {
+        self.require_local().await?;
+        let _joining = self.context.membership.lock().await;
+        if enabled && self.membership_get().await?.is_some() {
+            return Err(
+                ApiError::InvalidArgument("Leave the managed machine list first.".into()).into(),
+            );
+        }
+        self.on_local(move |_, config| config.set_coordinator(enabled))
+            .await
+    }
+
+    async fn pairing_create(&self, host: Option<String>, join: bool) -> Result<String, WireError> {
         let _pairing = self.context.pairing.lock().await;
+        let key = self.context.identity.fingerprint();
         self.on_local(move |engine, config| {
-            pairing::create_link(&engine.dirs.config, &config.path, host, config.listen)
-                .map(|pairing| pairing.link)
-                .map_err(|error| error.downcast::<ApiError>().unwrap_or_else(ApiError::from))
+            pairing::issue(
+                &engine.dirs.config,
+                host,
+                config.bound,
+                key,
+                config.coordinator,
+                join,
+            )
+            .map(|pairing| pairing.link)
+            .map_err(|error| error.downcast::<ApiError>().unwrap_or_else(ApiError::from))
         })
         .await
     }
@@ -901,37 +1062,46 @@ impl DispatchRuntime<'_> {
         .map_err(ApiError::from)?
     }
 
-    async fn pair(&self, token: String, name: String) -> Result<(), WireError> {
+    async fn pair(&self, token: String, name: String, join: bool) -> Result<(), WireError> {
         let session = self.session.lock().await;
         let fingerprint = session
             .fingerprint
             .ok_or_else(|| WireError::InvalidArgument {
                 message: "pairing is unavailable over web".to_owned(),
             })?;
-        if session.authorized {
-            return Ok(());
+        if join && !self.context.config.coordinator {
+            return Err(ApiError::InvalidArgument("Not a coordinator".into()).into());
         }
         drop(session);
-
         let _pairing = self.context.pairing.lock().await;
-        if self.session.lock().await.authorized {
-            return Ok(());
-        }
-        let config_dir = self.host.dirs.config.clone();
+        let extra = self.context.authorized_keys_file.clone();
+        let dirs = self.host.dirs.clone();
         let persisted = tokio::task::spawn_blocking(move || -> Result<bool, WireError> {
-            let valid = auth::consume_pairing_token(&config_dir, &token).map_err(|error| {
-                WireError::Io {
-                    message: format!("consume pairing token: {error}"),
-                }
-            })?;
+            // A shared key can become a direct pairing; only a direct grant
+            // survives leaving the list. A join always needs its own token.
+            let authorized = auth::directly_authorized(&dirs.config, fingerprint, extra.as_deref());
+            if authorized && !join {
+                return Ok(true);
+            }
+            let valid =
+                auth::consume_pairing_token(&dirs.config, &token, join).map_err(|error| {
+                    WireError::Io {
+                        message: format!("consume pairing token: {error}"),
+                    }
+                })?;
             if !valid {
                 return Ok(false);
             }
-            auth::append_authorized(&config_dir, fingerprint, &name).map_err(|error| {
-                WireError::Io {
-                    message: format!("persist authorized client: {error}"),
-                }
-            })?;
+            if !authorized {
+                auth::append_authorized(&dirs.config, fingerprint, &name).map_err(|error| {
+                    WireError::Io {
+                        message: format!("persist authorized client: {error}"),
+                    }
+                })?;
+            }
+            if join {
+                coordinator::join(&dirs.data, fingerprint, name).map_err(ApiError::from)?;
+            }
             Ok(true)
         })
         .await
@@ -942,7 +1112,7 @@ impl DispatchRuntime<'_> {
             return Err(unauthorized("invalid or expired pairing token"));
         }
         self.session.lock().await.authorized = true;
-        self.machines_changed();
+        self.context.machines_changed();
         Ok(())
     }
 }

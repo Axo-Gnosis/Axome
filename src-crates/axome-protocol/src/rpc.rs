@@ -159,7 +159,17 @@ macro_rules! axome_rpc_ops {
             #[route(local)]
             ServerConfigSetNetwork => server_config_set_network(enabled: bool) -> $crate::server_config::ServerConfigView;
             #[route(local)]
-            PairingCreate => pairing_create(host: Option<String>) -> String;
+            ServerConfigSetCoordinator => server_config_set_coordinator(enabled: bool) -> $crate::server_config::ServerConfigView;
+            #[route(local)]
+            PairingCreate => pairing_create(host: Option<String>, join: bool) -> String;
+            #[route(local)]
+            MembershipGet => membership_get() -> Option<$crate::machines::Membership>;
+            #[route(local)]
+            MembershipLeave => membership_leave() -> ();
+            #[route(local)]
+            MembersList => members_list() -> Vec<$crate::machines::Member>;
+            #[route(local)]
+            MemberRemove => member_remove(id: String) -> ();
             #[route(none)]
             SettingsCreateGlobalFile => settings_create_global_file() -> $crate::settings::SettingsFileResult;
             #[route(none)]
@@ -761,10 +771,11 @@ macro_rules! axome_rpc_ops {
                 run_id: String,
             ) -> $crate::rpc::RunStatus;
             #[route(connection)]
-            Pair => pair(
-                token: String,
-                name: String,
-            ) -> ();
+            Pair => pair(token: String, name: String, join: bool) -> ();
+            #[route(connection)]
+            MachinesSync => machines_sync(reachable: Option<$crate::machines::Reachable>) -> Vec<$crate::machines::MemberMachine>;
+            #[route(connection)]
+            MachinesLeave => machines_leave() -> ();
         }
     };
 }

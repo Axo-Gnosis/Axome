@@ -40,6 +40,9 @@ enum Command {
     Pair {
         #[arg(long)]
         host: Option<String>,
+        /// Invite a member to this coordinator’s machine list.
+        #[arg(long)]
+        join: bool,
         #[arg(long)]
         listen: Option<SocketAddr>,
     },
@@ -123,8 +126,8 @@ async fn run() -> anyhow::Result<()> {
             handle.shutdown().await;
             signal_result?;
         }
-        Command::Pair { host, listen } => {
-            let pairing = pairing::create_link(&dirs.config, &config_file, host, listen)?;
+        Command::Pair { host, listen, join } => {
+            let pairing = pairing::create_link(&dirs.config, &config_file, host, listen, join)?;
             println!("Pairing token: {}", pairing.token);
             println!("Valid for 10 minutes");
             println!("Server fingerprint: {}", pairing.fingerprint);

@@ -6,7 +6,17 @@
   import { Input } from '$lib/components/ui/input'
   import { notify } from '$lib/features/notifications/state.svelte'
   import { getMachines } from './state.svelte'
-  import { pairCommand, pairForm, parsePairLink } from './pairing.svelte'
+  import { fingerprintKey, pairCommand, pairForm, parsePairLink } from './pairing.svelte'
+
+  let {
+    network,
+    turnOn,
+    joinBlocked
+  }: {
+    network?: boolean
+    turnOn?: () => void
+    joinBlocked?: string
+  } = $props()
 
   const machines = $derived(getMachines())
   let busy = $state(false)
@@ -16,7 +26,6 @@
   const link = $derived(parsePairLink(input))
   const typingLink = $derived(input.startsWith('axome-pair:'))
   const linkAddress = $derived(link ? `${link.host.includes(':') ? `[${link.host}]` : link.host}:${link.port}` : null)
-  const fingerprintKey = (fingerprint: string) => fingerprint.replace(/^SHA256:/i, '').toLowerCase()
 
   const match = $derived(
     link &&
@@ -36,7 +45,8 @@
 
   const name = $derived(pairForm.name ?? suggestedName)
   const validName = $derived(/^[A-Za-z0-9_-]+$/.test(name))
-  const existing = $derived(machines.find((machine) => machine.name === name))
+  const existing = $derived(machines.find((machine) => machine.source === 'direct' && machine.name === name))
+  const blocked = $derived(link?.join && joinBlocked)
   const repairTarget = $derived(pairForm.name !== null && existing ? pairForm.name : null)
   const identityChanged = $derived(!!existing && !!link && existing.id !== fingerprintKey(link.fingerprint))
   const addressChanged = $derived(!!existing && !!linkAddress && existing.address !== linkAddress)
@@ -61,14 +71,18 @@
   }
 
   async function pair(): Promise<void> {
-    if (busy || !link || !validName) return
+    if (busy || !link || !validName || blocked) return
     busy = true
     error = ''
+    const { join } = link
+    const submitted = input
     const replacing = !!existing
     try {
-      await backend.machines.pair(input, name, replacing)
-      notify.success(replacing ? `Re-paired ${name}` : `Paired ${name}`)
-      reset()
+      const machine = await backend.machines.pair(submitted, name, replacing)
+      notify.success(
+        join ? `Joined ${machine.name}'s machines` : replacing ? `Re-paired ${machine.name}` : `Paired ${machine.name}`
+      )
+      if (submitted === input) reset()
     } catch {
       // Never surface backend text here: authentication errors may contain the submitted secret.
       error =
@@ -155,9 +169,25 @@
           <span class="font-mono">{linkAddress}</span>.
         </p>
       {/if}
+      {#if blocked}
+        <p class="text-sm text-danger" role="alert">{blocked}</p>
+      {:else if link.join}
+        <p class="text-sm text-fg">
+          Join {name}'s machines. You'll be able to open {name} and the machines on its list. {name} decides which machines
+          can open this one.
+        </p>
+        {#if network === false}
+          <div class="flex items-center gap-2 text-sm text-muted">
+            Others can't open this machine.
+            <Button type="button" size="xs" disabled={busy || !turnOn} onclick={turnOn}>Turn on?</Button>
+          </div>
+        {/if}
+      {:else}
+        <p class="text-sm text-fg">Pair with {name}. You'll be able to open {name}.</p>
+      {/if}
       <div class="flex justify-end">
-        <Button type="submit" size="sm" variant="accent" disabled={busy || !validName}>
-          {busy ? 'Pairing…' : existing ? `Re-pair ${name}` : `Pair ${name}`}
+        <Button type="submit" size="sm" variant="accent" disabled={busy || !validName || !!blocked}>
+          {busy ? 'Pairing…' : link.join ? 'Join list' : existing ? `Re-pair ${name}` : `Pair ${name}`}
         </Button>
       </div>
     </div>

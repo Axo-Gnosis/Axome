@@ -3,12 +3,14 @@
 pub mod auth;
 mod chat_stream;
 pub mod config;
+mod coordinator;
 mod dispatch;
 mod events;
 mod file_stream;
 mod folders;
 mod instance;
 mod lsp_stream;
+mod membership;
 mod open;
 pub mod pairing;
 mod pty_stream;

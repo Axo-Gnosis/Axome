@@ -11,6 +11,8 @@ use tokio::sync::{watch, Mutex};
 
 pub(crate) struct Session {
     pub fingerprint: Option<Fingerprint>,
+    pub peer: Option<std::net::IpAddr>,
+    pub local_ip: Option<std::net::IpAddr>,
     pub authorized: bool,
     pub local: bool,
     /// Only local QUIC clients and this service's web page can route.
@@ -28,6 +30,8 @@ impl Session {
     pub(crate) fn new(fingerprint: Option<Fingerprint>, authorized: bool, local: bool) -> Self {
         Self {
             fingerprint,
+            peer: None,
+            local_ip: None,
             authorized,
             local,
             can_route: local,

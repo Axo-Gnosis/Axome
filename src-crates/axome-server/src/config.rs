@@ -46,24 +46,32 @@ pub(crate) struct RunningConfig {
     pub machine_id: String,
     pub path: PathBuf,
     pub bound: SocketAddr,
+    pub coordinator: bool,
+    pub advertise_address: Option<String>,
     pub listen: Option<SocketAddr>,
+}
+
+pub(crate) fn machine_name() -> String {
+    fs::read_to_string("/proc/sys/kernel/hostname")
+        .or_else(|_| fs::read_to_string("/etc/hostname"))
+        .map(|name| name.trim().to_owned())
+        .unwrap_or_else(|_| "localhost".into())
 }
 
 impl RunningConfig {
     pub fn view(&self) -> Result<ServerConfigView, ApiError> {
-        let listen = self.listen.unwrap_or(load(&self.path)?.listen);
+        let config = load(&self.path)?;
+        let listen = self.listen.unwrap_or(config.listen);
         Ok(ServerConfigView {
             machine_id: self.machine_id.clone(),
-            machine_name: fs::read_to_string("/proc/sys/kernel/hostname")
-                .or_else(|_| fs::read_to_string("/etc/hostname"))
-                .map(|name| name.trim().to_owned())
-                .unwrap_or_else(|_| "localhost".into()),
+            machine_name: machine_name(),
+            coordinator: self.coordinator,
             listen: listen.to_string(),
-            network: !listen.ip().is_loopback(),
+            network: !listen.ip().to_canonical().is_loopback(),
             config_path: self.path.to_string_lossy().into_owned(),
             writable: writable(&self.path),
             listen_overridden: self.listen.is_some(),
-            restart_required: listen != self.bound,
+            restart_required: listen != self.bound || self.coordinator != config.coordinator,
         })
     }
 
@@ -73,18 +81,35 @@ impl RunningConfig {
                 "Listen address is set by --listen".into(),
             ));
         }
+        let config = load(&self.path)?;
+        if !enabled && config.coordinator {
+            return Err(ApiError::InvalidArgument(
+                "Turn off the coordinator first".into(),
+            ));
+        }
+        self.patch(
+            "listen",
+            enabled.then(|| Value::String(format!("0.0.0.0:{}", config.listen.port()))),
+        )
+    }
+
+    pub fn set_coordinator(&self, enabled: bool) -> Result<ServerConfigView, ApiError> {
+        if enabled && !self.view()?.network {
+            return Err(ApiError::InvalidArgument(
+                r#"Turn on "Allow other machines to connect" first"#.into(),
+            ));
+        }
+        self.patch("coordinator", enabled.then_some(Value::Bool(true)))
+    }
+
+    fn patch(&self, key: &str, value: Option<Value>) -> Result<ServerConfigView, ApiError> {
         if !writable(&self.path) {
             return Err(ApiError::InvalidArgument(format!(
                 "Read-only config file: {}",
                 self.path.display()
             )));
         }
-        let port = load(&self.path)?.listen.port();
-        patch_jsonc_key(
-            &self.path,
-            "listen",
-            enabled.then(|| Value::String(format!("0.0.0.0:{port}"))),
-        )?;
+        patch_jsonc_key(&self.path, key, value)?;
         self.view()
     }
 }

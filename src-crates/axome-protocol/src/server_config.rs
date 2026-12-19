@@ -21,6 +21,10 @@ pub enum Supervision {
 pub struct ServerConfig {
     /// UDP `host:port` for clients. Defaults to loopback (`127.0.0.1:7420`).
     pub listen: SocketAddr,
+    /// Manage a shared machine list. Requires a non-loopback listener.
+    pub coordinator: bool,
+    /// Reachable host:port to share instead of the observed IP and listen port.
+    pub advertise_address: Option<String>,
     /// Absolute path to a provisioned identity (certificate + private key PEM,
     /// see `axome-server keygen`), like sshd's `HostKey`. Unset means
     /// `<config-dir>/server.pem`, generated on first start.
@@ -44,6 +48,7 @@ pub struct ServerConfigView {
     pub machine_name: String,
     pub listen: String,
     pub network: bool,
+    pub coordinator: bool,
     pub config_path: String,
     pub writable: bool,
     pub listen_overridden: bool,
@@ -54,6 +59,8 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             listen: SocketAddr::from(([127, 0, 0, 1], DEFAULT_SERVER_PORT)),
+            coordinator: false,
+            advertise_address: None,
             identity_file: None,
             authorized_keys_file: None,
             tray: true,

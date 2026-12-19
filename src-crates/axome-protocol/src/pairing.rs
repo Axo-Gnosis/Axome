@@ -6,6 +6,7 @@ pub struct PairLink {
     pub port: u16,
     pub fingerprint: String,
     pub token: String,
+    pub join: bool,
 }
 
 impl PairLink {
@@ -22,10 +23,11 @@ impl fmt::Display for PairLink {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "axome-pair://{}/{}/{}",
+            "axome-pair://{}/{}/{}{}",
             self.address(),
             self.fingerprint,
-            self.token
+            self.token,
+            if self.join { "?join" } else { "" }
         )
     }
 }
@@ -37,7 +39,8 @@ impl FromStr for PairLink {
         let rest = value
             .strip_prefix("axome-pair://")
             .ok_or("pairing scheme must be axome-pair://")?;
-        let mut parts = rest.split('/');
+        let join = rest.ends_with("?join");
+        let mut parts = rest.strip_suffix("?join").unwrap_or(rest).split('/');
         let authority = parts.next().ok_or("missing host segment")?;
         let fingerprint = parts
             .next()
@@ -98,6 +101,7 @@ impl FromStr for PairLink {
             port,
             fingerprint: format!("SHA256:{}", hex.to_ascii_lowercase()),
             token: token.to_owned(),
+            join,
         })
     }
 }
@@ -113,6 +117,11 @@ mod tests {
             let value = format!("axome-pair://{host}:7420/{fingerprint}/token");
             let parsed: PairLink = value.parse().unwrap();
             assert_eq!(parsed.to_string(), value);
+            let join = format!("{value}?join");
+            let parsed: PairLink = join.parse().unwrap();
+            assert!(parsed.join);
+            assert_eq!(parsed.token, "token");
+            assert_eq!(parsed.to_string(), join);
         }
         for (value, segment) in [
             (format!("axome-pair://host:7420/{fingerprint}"), "token"),

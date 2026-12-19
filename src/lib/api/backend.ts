@@ -18,6 +18,8 @@ import type {
   Machine,
   MachineStatus,
   MachineStatusEvent,
+  Member,
+  Membership,
   PairedDevice,
   RunStatusEvent,
   CompletedTerminalItem,
@@ -187,6 +189,12 @@ export const backend = {
     remove(id: string): Promise<void> {
       return call('machine_remove', { id })
     },
+    membership(): Promise<Membership | null> {
+      return call('membership_get')
+    },
+    leave(): Promise<void> {
+      return call('membership_leave')
+    },
     onChanged(handler: () => void): Promise<Unsubscribe> {
       return getHostTransport().subscribe('machines-changed', handler)
     },
@@ -198,6 +206,15 @@ export const backend = {
     },
     async reconnect(host: string): Promise<void> {
       await callOnHost('app_runtime_info', locationKey(host, '/'))
+    }
+  },
+
+  members: {
+    list(): Promise<Member[]> {
+      return call('members_list')
+    },
+    remove(id: string): Promise<void> {
+      return call('member_remove', { id })
     }
   },
 
@@ -228,12 +245,15 @@ export const backend = {
     },
     setNetwork(enabled: boolean): Promise<ServerConfigView> {
       return call('server_config_set_network', { enabled })
+    },
+    setCoordinator(enabled: boolean): Promise<ServerConfigView> {
+      return call('server_config_set_coordinator', { enabled })
     }
   },
 
   pairing: {
-    create(host: string | null): Promise<string> {
-      return call('pairing_create', { host })
+    create(host: string | null, join: boolean): Promise<string> {
+      return call('pairing_create', { host, join })
     }
   },
 

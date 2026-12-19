@@ -46,8 +46,10 @@ export interface FolderEntry {
 
 export interface ServerConfigView {
   machineId: string
+  machineName: string
   listen: string
   network: boolean
+  coordinator: boolean
   configPath: string
   writable: boolean
   listenOverridden: boolean
@@ -1059,6 +1061,20 @@ export interface MachineStatus {
 export interface MachineStatusEvent {
   host: string
   status: MachineStatus
+}
+
+export interface Membership {
+  coordinatorId: string
+  coordinatorName: string
+  syncedAt: string
+}
+
+export interface Member {
+  id: string
+  name: string
+  address: string | null
+  joinedAt: string
+  lastSeen: string | null
 }
 
 export interface PairedDevice {

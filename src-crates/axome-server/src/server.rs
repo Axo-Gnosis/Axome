@@ -91,6 +91,11 @@ pub async fn serve(options: ServeOptions) -> anyhow::Result<ServerHandle> {
         .config_file
         .unwrap_or_else(|| config::default_path(&options.dirs.config));
     let loaded = config::load(&config_path)?;
+    let listen = options.listen.unwrap_or(loaded.listen);
+    anyhow::ensure!(
+        !loaded.coordinator || !listen.ip().to_canonical().is_loopback(),
+        "a coordinator cannot listen on loopback"
+    );
     let instance = Arc::new(Instance::acquire(&options.dirs)?);
     private_dir(&options.dirs.config)?;
     const DB_FILE: &str = "server.db";
@@ -123,7 +128,6 @@ pub async fn serve(options: ServeOptions) -> anyhow::Result<ServerHandle> {
     } else {
         None
     };
-    let listen = options.listen.unwrap_or(loaded.listen);
     let identity = config::identity(&options.dirs.config, &loaded)?;
     let fingerprint = identity.fingerprint();
     let (host_events, _) = broadcast::channel(HOST_EVENT_CAPACITY);
@@ -167,6 +171,8 @@ pub async fn serve(options: ServeOptions) -> anyhow::Result<ServerHandle> {
             machine_id: fingerprint.id(),
             path: config_path,
             bound: local_addr,
+            coordinator: loaded.coordinator,
+            advertise_address: loaded.advertise_address,
             listen: options.listen,
         },
         host_events,
@@ -179,6 +185,7 @@ pub async fn serve(options: ServeOptions) -> anyhow::Result<ServerHandle> {
         .transpose()?;
     let (shutdown, shutdown_rx) = watch::channel(false);
     instance.publish(local_addr, fingerprint)?;
+    crate::membership::resume(&context).await?;
     let quit = Arc::clone(&context.quit);
     let tray = loaded.tray.then(|| {
         tokio::spawn(crate::tray::run(
@@ -275,6 +282,7 @@ async fn supervise(
             tracing::error!(%error, "tray task failed");
         }
     }
+    crate::membership::stop(&context).await;
     let admission = Arc::clone(&host.admission).write_owned().await;
     if let Err(error) = tokio::task::spawn_blocking(move || {
         let _admission = admission;
@@ -367,13 +375,18 @@ async fn run_connection(
         return;
     };
     let mut revoked = context.revoked.subscribe();
-    let config_dir = host.dirs.config.clone();
+    let dirs = host.dirs.clone();
     let static_keys = context.authorized_keys_file.clone();
     let local =
         fingerprint == context.local_client && connection.remote_address().ip().is_loopback();
     let authorized = local
         || match tokio::task::spawn_blocking(move || {
-            crate::auth::is_authorized(&config_dir, fingerprint, static_keys.as_deref())
+            crate::auth::is_authorized(
+                &dirs.config,
+                &dirs.data,
+                fingerprint,
+                static_keys.as_deref(),
+            )
         })
         .await
         {
@@ -386,11 +399,10 @@ async fn run_connection(
     if !authorized {
         tracing::info!(%fingerprint, "unpaired client connected; pair it or add this fingerprint to authorized keys");
     }
-    let session = Arc::new(Mutex::new(Session::new(
-        Some(fingerprint),
-        authorized,
-        local,
-    )));
+    let mut session = Session::new(Some(fingerprint), authorized, local);
+    session.peer = Some(connection.remote_address().ip().to_canonical());
+    session.local_ip = connection.local_ip().map(|ip| ip.to_canonical());
+    let session = Arc::new(Mutex::new(session));
     let mut streams = JoinSet::new();
 
     loop {

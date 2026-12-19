@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { getHostConnection } from '$lib/api/hostConnection.svelte'
   import { backend } from '$lib/api/backend'
   import * as Alert from '$lib/components/ui/alert'
   import { Button } from '$lib/components/ui/button'
@@ -7,62 +6,30 @@
   import { Switch } from '$lib/components/ui/switch'
   import { getLocalWorkingChatCount } from '$lib/features/active-work/state.svelte'
   import { confirmServiceAction } from '$lib/features/app-actions/actions.svelte'
-  import { machineName } from '$lib/features/machines/state.svelte'
   import { platform } from '$lib/platform'
-  import type { ServerConfigView } from '$lib/types/backend'
-  import { getErrorMessage } from '$lib/utils/client-error'
+  import type { LocalService } from './localService.svelte'
   import SettingRow from '../dialog/SettingRow.svelte'
   import SettingsSection from '../dialog/SettingsSection.svelte'
 
-  let config = $state<ServerConfigView>()
-  let link = $state('')
-  let error = $state('')
-  let busy = $state(false)
-  let revision = 0
+  let { service, managed }: { service: LocalService; managed: boolean } = $props()
+  const { config, busy, link, error } = $derived(service)
   const count = $derived(getLocalWorkingChatCount())
 
-  // A reconnect replaces the service, invalidating any pending response or link.
-  async function perform<T>(request: Promise<T>, apply: (result: T) => void) {
-    const current = ++revision
-    busy = true
-    error = ''
-    try {
-      const next = await request
-      if (current === revision) apply(next)
-    } catch (cause) {
-      if (current === revision) error = getErrorMessage(cause)
-    } finally {
-      if (current === revision) busy = false
-    }
+  function createLink(join: boolean) {
+    return service.perform(backend.pairing.create(null, join), (value) => (service.link = value))
   }
-
-  function load(enabled?: boolean) {
-    link = ''
-    const request = enabled === undefined ? backend.serverConfig.get() : backend.serverConfig.setNetwork(enabled)
-    return perform(request, (next) => (config = next))
-  }
-
-  $effect(() => {
-    if (getHostConnection() === 'connected') void load()
-  })
-
-  $effect(() => {
-    if (!link) return
-    const timer = setTimeout(() => (link = ''), 10 * 60_000)
-    return () => clearTimeout(timer)
-  })
 </script>
 
 <SettingsSection title="This computer">
   {#if error}<p role="alert" class="text-sm text-danger">{error}</p>{/if}
   {#if config}
     {@const { listenOverridden, writable, configPath, machineId } = config}
-    <SettingRow label="Name" as="div">{machineName(null)}</SettingRow>
+    <SettingRow label="Name" as="div">{config.machineName}</SettingRow>
     <SettingRow label="Machine ID" as="div">
       {#snippet description()}
         <span class="font-mono break-all select-text">{machineId}</span>
       {/snippet}
-      <Button size="xs" disabled={busy} onclick={() => perform(platform.clipboard.writeText(machineId), () => {})}
+      <Button size="xs" disabled={busy} onclick={() => service.perform(platform.clipboard.writeText(machineId))}
         >Copy ID</Button
       >
     </SettingRow>
@@ -73,11 +40,26 @@
             Set by the service's --listen option
           {:else if !writable}
             Managed by a read-only config file: <span class="font-mono break-all">{configPath}</span>
+          {:else if service.coordinator}
+            Turn off the shared machine list first to stop accepting connections.
           {/if}
         {/snippet}
         <Switch
-          bind:checked={() => config?.network ?? false, (enabled) => void load(enabled)}
-          disabled={busy || listenOverridden || !writable}
+          bind:checked={() => config?.network ?? false, (enabled) => void service.setNetwork(enabled)}
+          disabled={service.networkDisabled}
+        />
+      </SettingRow>
+      <SettingRow label="Keep my machine list on this computer">
+        {#snippet description()}
+          {#if managed}
+            Leave the current list first.
+          {:else if !config.network}
+            Requires “Allow other machines to connect”.
+          {/if}
+        {/snippet}
+        <Switch
+          bind:checked={() => service.coordinator, (enabled) => void service.setCoordinator(enabled)}
+          disabled={busy || !writable || !config.network || managed}
         />
       </SettingRow>
       {#if config.restartRequired}
@@ -89,30 +71,33 @@
         </Alert.Root>
       {:else if config.network}
         {#if link}
-          <SettingRow label="Pairing link" as="div">
+          <SettingRow label={link.endsWith('?join') ? 'Join link' : 'Pairing link'} as="div">
             {#snippet description()}
               <span class="block font-mono break-all select-text">{link}</span>
               Valid for 10 minutes
             {/snippet}
-            <Button size="sm" disabled={busy} onclick={() => perform(platform.clipboard.writeText(link), () => {})}
+            <Button size="sm" disabled={busy} onclick={() => service.perform(platform.clipboard.writeText(link))}
               >Copy</Button
             >
+            <Button size="sm" variant="ghost" onclick={() => (service.link = '')}>Done</Button>
           </SettingRow>
         {:else}
-          <Button
-            class="self-start"
-            size="sm"
-            disabled={busy}
-            onclick={() => perform(backend.pairing.create(null), (value) => (link = value))}>Pair a device</Button
-          >
+          <div class="flex flex-wrap gap-2">
+            {#if config.coordinator}
+              <Button size="sm" disabled={busy} onclick={() => createLink(true)}>Add a machine to my list</Button>
+            {/if}
+            <Button size="sm" disabled={busy} onclick={() => createLink(false)}>Pair a device</Button>
+          </div>
         {/if}
       {/if}
     {:else}
       <SettingRow label="Allow other machines to connect" as="div">{config.network ? 'On' : 'Off'}</SettingRow>
+      <SettingRow label="Keep my machine list on this computer" as="div">{config.coordinator ? 'On' : 'Off'}</SettingRow
+      >
     {/if}
   {:else if busy}
     <Spinner label="Loading service settings" />
   {:else}
-    <Button class="self-start" size="sm" onclick={() => load()}>Retry</Button>
+    <Button class="self-start" size="sm" onclick={() => service.load()}>Retry</Button>
   {/if}
 </SettingsSection>

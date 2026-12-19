@@ -219,11 +219,12 @@ impl RemoteClient {
         Ok((send, recv))
     }
 
-    pub async fn pair(&self, token: &str, name: &str) -> Result<(), RemoteError> {
+    pub async fn pair(&self, token: &str, name: &str, join: bool) -> Result<(), RemoteError> {
         self.call_as(
             None,
             &Request::Pair {
                 token: token.to_owned(),
+                join,
                 name: name.to_owned(),
             },
             Reply::pair,

@@ -5,18 +5,23 @@
  */
 export const pairForm = $state<{ input: string; name: string | null }>({ input: '', name: null })
 
+export function fingerprintKey(fingerprint: string): string {
+  return fingerprint.replace(/^SHA256:/i, '').toLowerCase()
+}
+
 /** Preview only. The backend validates the original link before connecting. */
-export function parsePairLink(link: string): { host: string; port: number; fingerprint: string; name: string } | null {
+export function parsePairLink(link: string) {
   try {
     const url = new URL(link)
+    const join = url.search === '?join' && link.endsWith('?join')
     const parts = url.pathname.split('/')
     if (
       url.protocol !== 'axome-pair:' ||
       !url.hostname ||
       url.username ||
       url.password ||
-      url.search ||
-      url.hash ||
+      (link.includes('?') && !join) ||
+      link.includes('#') ||
       !url.port ||
       parts.length !== 3 ||
       !/^(?:SHA256:)?[a-fA-F0-9]{64}$/i.test(parts[1]) ||
@@ -27,7 +32,7 @@ export function parsePairLink(link: string): { host: string; port: number; finge
     if (port < 1 || port > 65535) return null
     const host = url.hostname.replace(/^\[|\]$/g, '')
     if (!/^[A-Za-z0-9_.:-]+$/.test(host)) return null
-    return { host, port, fingerprint: parts[1], name: host.replace(/[^A-Za-z0-9_-]/g, '-') || 'remote' }
+    return { join, host, port, fingerprint: parts[1], name: host.replace(/[^A-Za-z0-9_-]/g, '-') || 'remote' }
   } catch {
     return null
   }

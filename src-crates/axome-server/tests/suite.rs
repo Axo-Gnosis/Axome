@@ -1,3 +1,4 @@
+mod coordinator;
 mod host_ops;
 mod loopback;
 mod relay;

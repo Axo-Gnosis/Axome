@@ -19,13 +19,27 @@ const TOKEN_LIFETIME_SECONDS: i64 = 10 * 60;
 struct PendingToken {
     token: String,
     expires_at: i64,
+    join: bool,
 }
 
 /// `extra` is an operator-managed key file (e.g. from the NixOS module) that is
 /// read-only to the server; pairing only ever appends to the config-dir file.
-pub fn is_authorized(config_dir: &Path, fingerprint: Fingerprint, extra: Option<&Path>) -> bool {
-    let primary = config_dir.join(AUTHORIZED_KEYS);
-    file_contains_fingerprint(&primary, fingerprint)
+pub fn is_authorized(
+    config_dir: &Path,
+    data_dir: &Path,
+    fingerprint: Fingerprint,
+    extra: Option<&Path>,
+) -> bool {
+    directly_authorized(config_dir, fingerprint, extra)
+        || crate::membership::authorized(data_dir, &fingerprint.id())
+}
+
+pub(crate) fn directly_authorized(
+    config_dir: &Path,
+    fingerprint: Fingerprint,
+    extra: Option<&Path>,
+) -> bool {
+    file_contains_fingerprint(&config_dir.join(AUTHORIZED_KEYS), fingerprint)
         || extra.is_some_and(|path| file_contains_fingerprint(path, fingerprint))
 }
 
@@ -120,11 +134,12 @@ pub fn append_authorized(
     file.sync_data()
 }
 
-pub fn write_pairing_token(config_dir: &Path) -> io::Result<String> {
+pub fn write_pairing_token(config_dir: &Path, join: bool) -> io::Result<String> {
     fs::create_dir_all(config_dir)?;
     let token = Uuid::new_v4().simple().to_string();
     let pending = PendingToken {
         token: token.clone(),
+        join,
         expires_at: Utc::now().timestamp() + TOKEN_LIFETIME_SECONDS,
     };
     let contents = serde_json::to_vec(&pending).map_err(io::Error::other)?;
@@ -141,7 +156,11 @@ pub fn write_pairing_token(config_dir: &Path) -> io::Result<String> {
     Ok(token)
 }
 
-pub(crate) fn consume_pairing_token(config_dir: &Path, presented: &str) -> io::Result<bool> {
+pub(crate) fn consume_pairing_token(
+    config_dir: &Path,
+    presented: &str,
+    join: bool,
+) -> io::Result<bool> {
     let path = config_dir.join(PAIRING_TOKEN);
     let contents = match fs::read(&path) {
         Ok(contents) => contents,
@@ -152,7 +171,10 @@ pub(crate) fn consume_pairing_token(config_dir: &Path, presented: &str) -> io::R
         Ok(pending) => pending,
         Err(_) => return Ok(false),
     };
-    if Utc::now().timestamp() >= pending.expires_at || presented != pending.token {
+    if Utc::now().timestamp() >= pending.expires_at
+        || presented != pending.token
+        || join != pending.join
+    {
         return Ok(false);
     }
     fs::remove_file(path)?;
@@ -175,19 +197,13 @@ mod tests {
         append_authorized(config_dir.path(), paired, "laptop").unwrap();
         fs::write(&extra, format!("# nix\n{declared} desktop\n")).unwrap();
 
-        assert!(is_authorized(config_dir.path(), paired, Some(&extra)));
-        assert!(is_authorized(config_dir.path(), declared, Some(&extra)));
-        assert!(!is_authorized(config_dir.path(), declared, None));
-        assert!(!is_authorized(config_dir.path(), stranger, Some(&extra)));
-        assert!(is_authorized(
-            config_dir.path(),
-            paired,
-            Some(&config_dir.path().join("missing"))
-        ));
-        assert!(!is_authorized(
-            config_dir.path(),
-            stranger,
-            Some(&config_dir.path().join("missing"))
-        ));
+        let dir = config_dir.path();
+        let missing = dir.join("missing");
+        assert!(is_authorized(dir, dir, paired, Some(&extra)));
+        assert!(is_authorized(dir, dir, declared, Some(&extra)));
+        assert!(!is_authorized(dir, dir, declared, None));
+        assert!(!is_authorized(dir, dir, stranger, Some(&extra)));
+        assert!(is_authorized(dir, dir, paired, Some(&missing)));
+        assert!(!is_authorized(dir, dir, stranger, Some(&missing)));
     }
 }

@@ -72,7 +72,7 @@ async fn local_identity_connects_without_pairing() -> Result<()> {
         Err(RemoteError::Wire(WireError::InvalidArgument { .. }))
     ));
     assert!(
-        matches!(client.pairing_create(None).await, Err(RemoteError::Wire(WireError::InvalidArgument { message })) if message == r#"Turn on "Allow other machines to connect" first"#)
+        matches!(client.pairing_create(None, false).await, Err(RemoteError::Wire(WireError::InvalidArgument { message })) if message == r#"Turn on "Allow other machines to connect" first"#)
     );
     client.close();
     daemon.handle.shutdown().await;

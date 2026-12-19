@@ -86,7 +86,7 @@ pub(crate) async fn close_machine(context: &ServerContext, id: &str) {
     }
 }
 
-async fn machine_address(
+pub(crate) async fn machine_address(
     context: &ServerContext,
     fingerprint: Fingerprint,
 ) -> Result<String, String> {
@@ -98,6 +98,13 @@ async fn machine_address(
             .into_values()
             .find(|remote| remote.fingerprint.parse().ok() == Some(fingerprint))
             .map(|remote| remote.address)
+            .or_else(|| {
+                crate::membership::machines(&dirs.data)
+                    .ok()?
+                    .into_iter()
+                    .find(|machine| machine.id == fingerprint.id())
+                    .map(|machine| machine.address)
+            })
             .ok_or_else(|| "Unknown machine".to_owned())
     })
     .await
@@ -261,6 +268,11 @@ async fn copy(mut reader: StreamReader, mut writer: StreamWriter) {
     writer.reset().await;
 }
 
+pub(crate) async fn backoff(delay: &mut u64) {
+    tokio::time::sleep(Duration::from_secs(*delay)).await;
+    *delay = (*delay * 2).min(30);
+}
+
 async fn maintain(
     context: Arc<ServerContext>,
     fingerprint: Fingerprint,
@@ -319,7 +331,7 @@ async fn maintain(
         status(MachineState::Unreachable, Some(message));
         tokio::select! {
             _ = wake.notified() => delay = 1,
-            _ = tokio::time::sleep(Duration::from_secs(delay)) => delay = (delay * 2).min(30),
+            _ = backoff(&mut delay) => {},
         }
         state.send_replace(None);
         address = machine_address(&context, fingerprint).await;

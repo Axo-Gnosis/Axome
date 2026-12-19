@@ -20,10 +20,35 @@ pub fn create_link(
     config_file: &Path,
     host: Option<String>,
     listen: Option<SocketAddr>,
+    join: bool,
 ) -> anyhow::Result<PairingLink> {
     let config = config::load(config_file)?;
     let listen = resolve_listen(&config, listen);
-    if listen.ip().is_loopback() {
+    let fingerprint = config::identity(config_dir, &config)?.fingerprint();
+    issue(
+        config_dir,
+        host,
+        listen,
+        fingerprint,
+        config.coordinator,
+        join,
+    )
+}
+
+pub(crate) fn issue(
+    config_dir: &Path,
+    host: Option<String>,
+    listen: SocketAddr,
+    fingerprint: Fingerprint,
+    coordinator: bool,
+    join: bool,
+) -> anyhow::Result<PairingLink> {
+    if join && !coordinator {
+        return Err(
+            ApiError::InvalidArgument("Only a coordinator can create a join link".into()).into(),
+        );
+    }
+    if listen.ip().to_canonical().is_loopback() {
         return Err(ApiError::InvalidArgument(
             r#"Turn on "Allow other machines to connect" first"#.into(),
         )
@@ -32,12 +57,16 @@ pub fn create_link(
     let host = host
         .map(Ok)
         .unwrap_or_else(|| first_non_loopback_address().map(|address| address.to_string()))?;
-    authority_host(&host)?;
-    let port = listen.port();
-    let identity = config::identity(config_dir, &config)?;
-    let token = auth::write_pairing_token(config_dir)?;
-    let fingerprint = identity.fingerprint();
-    let link = pairing_link(&host, port, &fingerprint.to_string(), &token)?;
+    let host = authority_host(&host)?;
+    let token = auth::write_pairing_token(config_dir, join)?;
+    let link = axome_protocol::pairing::PairLink {
+        host,
+        port: listen.port(),
+        fingerprint: fingerprint.to_string(),
+        token: token.clone(),
+        join,
+    }
+    .to_string();
 
     Ok(PairingLink {
         link,
@@ -48,11 +77,6 @@ pub fn create_link(
 
 fn resolve_listen(config: &ServerConfig, listen: Option<SocketAddr>) -> SocketAddr {
     listen.unwrap_or(config.listen)
-}
-
-fn pairing_link(host: &str, port: u16, fingerprint: &str, token: &str) -> anyhow::Result<String> {
-    let host = authority_host(host)?;
-    Ok(format!("axome-pair://{host}:{port}/{fingerprint}/{token}"))
 }
 
 fn authority_host(host: &str) -> anyhow::Result<String> {
@@ -84,7 +108,7 @@ fn ipv6_authority(address: Ipv6Addr) -> anyhow::Result<String> {
     if address.is_unicast_link_local() {
         bail!("IPv6 link-local pairing hosts require unsupported scope identifiers");
     }
-    Ok(format!("[{address}]"))
+    Ok(address.to_string())
 }
 
 fn valid_reg_name(host: &str) -> bool {
@@ -192,8 +216,24 @@ impl Drop for InterfaceList {
 
 #[cfg(test)]
 mod tests {
-    use super::{pairing_link, resolve_listen, usable_address};
+    use super::{authority_host, resolve_listen, usable_address};
     use std::{fs, net::IpAddr};
+
+    fn pairing_link(
+        host: &str,
+        port: u16,
+        fingerprint: &str,
+        token: &str,
+    ) -> anyhow::Result<String> {
+        Ok(axome_protocol::pairing::PairLink {
+            host: authority_host(host)?,
+            port,
+            fingerprint: fingerprint.to_owned(),
+            token: token.to_owned(),
+            join: false,
+        }
+        .to_string())
+    }
 
     #[test]
     fn configured_or_explicit_listen_port_is_advertised() {

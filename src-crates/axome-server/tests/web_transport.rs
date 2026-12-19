@@ -452,7 +452,8 @@ async fn startup_and_policy(f: &Fixture) -> Result<()> {
             30,
             Request::Pair {
                 token: "unused".into(),
-                name: "browser".into()
+                name: "browser".into(),
+                join: false
             }
         )
         .await?,

@@ -47,6 +47,10 @@ pub struct Daemon {
 
 impl Daemon {
     pub async fn start(server_config: Option<serde_json::Value>) -> Result<Self> {
+        Self::start_at(server_config, "127.0.0.1:0").await
+    }
+
+    pub async fn start_at(server_config: Option<serde_json::Value>, listen: &str) -> Result<Self> {
         let config = tempfile::tempdir()?;
         let data = tempfile::tempdir()?;
         let identity_dir = tempfile::tempdir()?;
@@ -55,7 +59,9 @@ impl Daemon {
         }
         let identity = Identity::load_or_generate(identity_dir.path(), "peer")?;
         let endpoint = quinn::Endpoint::client("0.0.0.0:0".parse()?)?;
-        let handle = serve(serve_dirs(config.path(), data.path())).await?;
+        let mut options = serve_dirs(config.path(), data.path());
+        options.listen = Some(listen.parse()?);
+        let handle = serve(options).await?;
         Ok(Self {
             config,
             data,
@@ -70,7 +76,8 @@ impl Daemon {
             host: self.handle.local_addr.ip().to_string(),
             port: self.handle.local_addr.port(),
             fingerprint: self.handle.fingerprint.to_string(),
-            token: auth::write_pairing_token(self.config.path())?,
+            token: auth::write_pairing_token(self.config.path(), false)?,
+            join: false,
         }
         .to_string())
     }
@@ -98,9 +105,9 @@ impl Daemon {
     }
 
     pub async fn paired_client(&self) -> Result<RemoteClient> {
-        let token = auth::write_pairing_token(self.config.path())?;
+        let token = auth::write_pairing_token(self.config.path(), false)?;
         let client = self.client().await?;
-        client.pair(&token, "test client").await?;
+        client.pair(&token, "test client", false).await?;
         Ok(client)
     }
 

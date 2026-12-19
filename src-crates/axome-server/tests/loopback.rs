@@ -425,22 +425,26 @@ async fn pairing_persists_and_dispatches_host_operations() -> Result<()> {
     wait_closed(&unpaired).await;
 
     let bad_token = fixture.client().await?;
-    assert_unauthorized(bad_token.pair("not-the-token", "intruder").await);
+    assert_unauthorized(bad_token.pair("not-the-token", "intruder", false).await);
     wait_closed(&bad_token).await;
 
     fs::write(
         fixture.config.path().join("pairing-token"),
-        r#"{"token":"expired-token","expires_at":0}"#,
+        r#"{"token":"expired-token","expires_at":0,"join":false}"#,
     )?;
     let expired_token = fixture.client().await?;
-    assert_unauthorized(expired_token.pair("expired-token", "old client").await);
+    assert_unauthorized(
+        expired_token
+            .pair("expired-token", "old client", false)
+            .await,
+    );
     wait_closed(&expired_token).await;
 
     fs::create_dir(fixture.config.path().join("authorized_keys"))?;
-    let doomed_token = auth::write_pairing_token(fixture.config.path())?;
+    let doomed_token = auth::write_pairing_token(fixture.config.path(), false)?;
     let persistence_failure = fixture.client().await?;
     let result = persistence_failure
-        .pair(&doomed_token, "cannot persist")
+        .pair(&doomed_token, "cannot persist", false)
         .await;
     assert!(matches!(
         result,
@@ -451,7 +455,7 @@ async fn pairing_persists_and_dispatches_host_operations() -> Result<()> {
     persistence_failure.close();
     fs::remove_dir(fixture.config.path().join("authorized_keys"))?;
 
-    let token = auth::write_pairing_token(fixture.config.path())?;
+    let token = auth::write_pairing_token(fixture.config.path(), false)?;
     assert_eq!(
         fs::metadata(fixture.config.path().join("pairing-token"))?
             .permissions()
@@ -460,7 +464,7 @@ async fn pairing_persists_and_dispatches_host_operations() -> Result<()> {
         0o600
     );
     let pairing_client = fixture.client().await?;
-    pairing_client.pair(&token, "test\nlaptop").await?;
+    pairing_client.pair(&token, "test\nlaptop", false).await?;
     assert_eq!(
         fs::read_to_string(fixture.config.path().join("authorized_keys"))?,
         format!("{} test-laptop\n", fixture.identity.fingerprint())
@@ -733,12 +737,14 @@ async fn file_read_stream_assembles_and_caps() -> Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn one_use_token_has_one_winner_across_connections() -> Result<()> {
     let fixture = Daemon::start(None).await?;
-    let token = auth::write_pairing_token(fixture.config.path())?;
+    let token = auth::write_pairing_token(fixture.config.path(), false)?;
     let first = fixture.client().await?;
     let second = fixture.client_as_new_identity().await?;
 
-    let (first_result, second_result) =
-        tokio::join!(first.pair(&token, "first"), second.pair(&token, "second"));
+    let (first_result, second_result) = tokio::join!(
+        first.pair(&token, "first", false),
+        second.pair(&token, "second", false)
+    );
     assert_eq!(
         usize::from(first_result.is_ok()) + usize::from(second_result.is_ok()),
         1
