@@ -46,23 +46,6 @@ pub struct LspServerConfigRecord {
     pub settings: Option<Value>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Default)]
-#[serde(rename_all = "camelCase")]
-pub enum ExternalFolderOpenMode {
-    #[default]
-    NewWindow,
-    FocusedWindow,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Default)]
-#[serde(rename_all = "camelCase")]
-pub enum ExternalFileOpenMode {
-    #[default]
-    PreferFolder,
-    FocusedWindow,
-    NewWindow,
-}
-
 /// One paired `axome-server`, keyed by the `<server>` segment of `axome://<server>/…`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
@@ -78,8 +61,6 @@ pub struct RemoteSettings {
 pub struct WindowSettings {
     /// Theme preference. Current built-in value is system.
     pub theme: String,
-    pub external_folder_open_mode: ExternalFolderOpenMode,
-    pub external_file_open_mode: ExternalFileOpenMode,
     /// Initial directory for the project picker.
     pub home_folder: Option<String>,
     /// Show the Subscriptions usage applet at the foot of the sidebar rail.
@@ -93,8 +74,6 @@ impl Default for WindowSettings {
     fn default() -> Self {
         Self {
             theme: "system".to_string(),
-            external_folder_open_mode: ExternalFolderOpenMode::default(),
-            external_file_open_mode: ExternalFileOpenMode::default(),
             home_folder: None,
             show_subscriptions_applet: true,
             subscriptions_warn_at: Some(80),

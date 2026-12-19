@@ -1,45 +1,28 @@
 <script lang="ts">
   import { onMount } from 'svelte'
-  import { setHostConnection } from '$lib/api/hostConnection.svelte'
   import { registerHostTransport } from '$lib/api/transport'
   import { createHostClient } from '$lib/api/client'
   import { createWebCarrier } from '$lib/api/carrier.web'
   import AppShell from '$lib/features/app-shell/AppShell.svelte'
   import WorkbenchPage from '$lib/features/app-shell/WorkbenchPage.svelte'
   import { releaseAllEntries } from '$lib/features/chat/registry'
-  import { notify } from '$lib/features/notifications/state.svelte'
   import * as terminals from '$lib/features/terminal/registry'
   import { flushWorkbench, stopWorkbenchPersistence } from '$lib/features/workbench/persistence'
   import { getDirtyTextSurfaceCount } from '$lib/features/workbench/surfaces/text/buffers.svelte'
   import { installPlatform } from '$lib/platform'
   import { createWebPlatform } from '$lib/platform/web'
-  import { getErrorMessage, logClientError } from '$lib/utils/client-error'
-  import { createWebRecovery } from './recovery'
+  import { logClientError } from '$lib/utils/client-error'
+  import { createHostRecovery } from '$lib/features/app-shell/recovery'
 
   let phase = $state<'starting' | 'ready' | 'leaving'>('starting')
 
   onMount(() => {
-    const recovery = createWebRecovery()
+    const recovery = createHostRecovery()
     // The dev daemon lists Vite's origin in web.allowedOrigins.
     const origin = import.meta.env.DEV
       ? ((import.meta.env.VITE_AXOME_ORIGIN as string | undefined) ?? 'http://127.0.0.1:7431')
       : window.location.href
-    const transport = createHostClient(createWebCarrier(origin), {
-      onConnectionState(state) {
-        if (phase === 'leaving') return
-        if (state === 'reconnecting') recovery.onDisconnected()
-        setHostConnection(state)
-      },
-      onReconnected() {
-        if (phase === 'leaving') return
-        void recovery.onReconnected().catch((error: unknown) => {
-          if (phase === 'leaving') return
-          logClientError('web recovery failed', { error })
-          notify.error('Could not restore web connection', getErrorMessage(error))
-        })
-      },
-      onLspDisconnected: recovery.onLspDisconnected
-    })
+    const transport = createHostClient(createWebCarrier(origin), recovery)
 
     installPlatform(createWebPlatform())
     registerHostTransport(transport)

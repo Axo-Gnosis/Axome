@@ -26,8 +26,6 @@ tauri-plugin-deep-link = "2"
 tauri-plugin-opener = "2"
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
-hex.workspace = true
 uuid.workspace = true
 tokio.workspace = true
 futures-util.workspace = true
@@ -41,7 +39,6 @@ tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
 wl-clipboard-rs = "0.9.3"
 
 [dev-dependencies]
-tauri = { version = "2", features = ["test"] }
 anyhow.workspace = true
 axome-server = { path = "../src-crates/axome-server" }
 tempfile = "3"

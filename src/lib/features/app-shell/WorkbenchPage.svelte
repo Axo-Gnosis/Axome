@@ -6,40 +6,25 @@
   import WorkbenchView from '$lib/features/app-shell/WorkbenchView.svelte'
   import { initProjectsState } from '$lib/features/projects/state.svelte'
   import { loadShells } from '$lib/features/shells/state.svelte'
-  import { getOpenItems, reconcile } from '$lib/features/workbench/openItems.svelte'
-  import { findDiskTab, getOpenPaneFolders, setActiveRightTab } from '$lib/features/workbench/rightPane.svelte'
+  import { reconcile } from '$lib/features/workbench/openItems.svelte'
   import { openFolder, openInProject, restoreWorkbench } from '$lib/features/workbench/state.svelte'
   import { ensureTextFileSyncListeners, openDiskFile } from '$lib/features/workbench/surfaces/text/service.svelte'
   import type { OpenTarget } from '$lib/types/backend'
   import { describeClientError, logClientError } from '$lib/utils/client-error'
   import { markDeepLinksReady } from '$lib/features/machines/deepLink.svelte'
-  import { resolveLaunchPath } from '$lib/features/machines/state.svelte'
+  import { resolveWorkspaceLink } from '$lib/features/machines/state.svelte'
   import { notify } from '$lib/features/notifications/state.svelte'
 
   let bootstrapping = $state(true)
   let bootstrapError = $state<string | null>(null)
-  // Native routes external file opens to windows that have a containing project open.
-  const openFolders = $derived(
-    [...new Set([...getOpenItems().map(({ folderPath }) => folderPath), ...getOpenPaneFolders()])].sort().join('\n')
-  )
-  $effect(() => {
-    const folders = openFolders ? openFolders.split('\n') : []
-    void platform.native?.window
-      .setOpenFolders(folders)
-      .catch((error) => logClientError('open folders report failed', { error }))
-  })
 
   async function openTarget(target: OpenTarget): Promise<void> {
     try {
-      const folder = await resolveLaunchPath(target.folder_path)
       if (target.type === 'folder') {
-        await openFolder(folder)
+        const path = target.folder_path
+        await openFolder(path.startsWith('axome://') ? await resolveWorkspaceLink(path) : path)
       } else {
-        // Reveal an existing tab in its own pane; switching only if that pane is not visible.
-        const path = await resolveLaunchPath(target.path)
-        const tab = findDiskTab(path)
-        if (tab) await openInProject(tab.folderPath, () => setActiveRightTab(tab.id))
-        else await openInProject(folder, (folderPath) => openDiskFile(folderPath, path))
+        await openInProject(target.folder_path, (folderPath) => openDiskFile(folderPath, target.path))
       }
     } catch (error) {
       notify.error('Failed to open path', describeClientError(error))

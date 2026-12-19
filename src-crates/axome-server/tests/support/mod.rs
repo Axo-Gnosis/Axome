@@ -33,6 +33,7 @@ pub fn serve_dirs(config: &Path, data: &Path) -> ServeOptions {
         web_assets_dir: None,
         bun: None,
         web_heartbeat: Default::default(),
+        desktop_command: None,
     }
 }
 
@@ -52,7 +53,7 @@ impl Daemon {
         if let Some(contents) = server_config {
             fs::write(config.path().join("server.jsonc"), contents.to_string())?;
         }
-        let identity = Identity::load_or_generate(identity_dir.path(), "client")?;
+        let identity = Identity::load_or_generate(identity_dir.path(), "peer")?;
         let endpoint = quinn::Endpoint::client("0.0.0.0:0".parse()?)?;
         let handle = serve(serve_dirs(config.path(), data.path())).await?;
         Ok(Self {
@@ -62,6 +63,16 @@ impl Daemon {
             identity,
             handle,
         })
+    }
+
+    pub fn pair_link(&self) -> Result<String> {
+        Ok(axome_protocol::pairing::PairLink {
+            host: self.handle.local_addr.ip().to_string(),
+            port: self.handle.local_addr.port(),
+            fingerprint: self.handle.fingerprint.to_string(),
+            token: auth::write_pairing_token(self.config.path())?,
+        }
+        .to_string())
     }
 
     pub async fn client(&self) -> Result<RemoteClient, RemoteError> {
@@ -76,7 +87,7 @@ impl Daemon {
 
     pub async fn client_as_new_identity(&self) -> Result<RemoteClient> {
         let dir = tempfile::tempdir()?;
-        let identity = Identity::load_or_generate(dir.path(), "client")?;
+        let identity = Identity::load_or_generate(dir.path(), "peer")?;
         Ok(RemoteClient::connect(
             &self.endpoint,
             self.handle.local_addr,

@@ -163,8 +163,6 @@ export interface DiffTab extends TabBase {
 export interface TextTab extends TabBase {
   kind: 'text'
   target: TextTarget
-  /** Disk path of this tab's native claim; not saved in the layout. */
-  claimPath?: string
   temporary: boolean
 }
 

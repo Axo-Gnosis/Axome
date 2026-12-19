@@ -1,4 +1,4 @@
-// The web page's control connection to its server; null on desktop.
+// The current document’s control connection to its local service.
 
 import type { HostConnectionState } from '$lib/api/client'
 

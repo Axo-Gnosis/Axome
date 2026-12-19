@@ -1,4 +1,4 @@
-use crate::{host_events::EventSink, service::LocalService};
+use crate::{service::LocalService, EventSink};
 use axome_client::{
     wire::{read_tagged_bytes, write_tagged_bytes},
     RemoteClient, RemoteError,

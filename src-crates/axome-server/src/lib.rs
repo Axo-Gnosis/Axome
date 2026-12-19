@@ -27,6 +27,7 @@ mod test_future {
 }
 #[cfg(test)]
 pub(crate) mod test_support;
+mod tray;
 mod web;
 
 pub use instance::AlreadyRunning;

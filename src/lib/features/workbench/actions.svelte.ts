@@ -16,7 +16,6 @@ import { invalidateSessionIndexes, setSessionArchived, setSessionPinned } from '
 import { terminalItemKey, type TerminalDescriptor } from '$lib/features/terminal/identity'
 import { terminalAction } from '$lib/features/terminal/lifecycle'
 import * as terminals from '$lib/features/terminal/registry'
-import { platform } from '$lib/platform'
 import { getErrorMessage } from '$lib/utils/client-error'
 import { isPathWithin, normalizeAbsolutePath } from '$lib/utils/paths'
 import { clearActiveProject, getActiveFolderPath, setActiveProject } from './focus.svelte'
@@ -28,15 +27,7 @@ import {
   getSelectionRevision,
   removeOpenItems
 } from './openItems.svelte'
-import {
-  closeRightTab,
-  closeRightTabs,
-  getActiveRightTab,
-  getAllRightTabs,
-  getRightTab,
-  releaseRightTabClaim,
-  restoreRightTabClaim
-} from './rightPane.svelte'
+import { closeRightTab, closeRightTabs, getActiveRightTab, getAllRightTabs, getRightTab } from './rightPane.svelte'
 import { activateOpenItem, selectChatView } from './state.svelte'
 import { getDirtyTextSurfaceCount, isLastTextReference, isTextSurfaceDirty } from './surfaces/text/buffers.svelte'
 import { textTargetName } from './document'
@@ -270,13 +261,8 @@ export async function runWithWorktreeClose<T>(
 ): Promise<T | null> {
   const within = (path: string) => roots.some((root) => isPathWithin(root, path))
   const overlaps = (path: string) => within(path) || roots.some((root) => isPathWithin(path, root))
-  const releasedFiles = new Map<TextTab, string>()
-  const overlapsClaim = (tab: TextTab) => tab.claimPath !== undefined && overlaps(tab.claimPath)
   const affectedTab = (tab: RightTab) =>
-    within(tab.folderPath) ||
-    (tab.kind === 'text' &&
-      tab.target.kind === 'disk' &&
-      (releasedFiles.has(tab) || overlaps(tab.target.path) || overlapsClaim(tab)))
+    within(tab.folderPath) || (tab.kind === 'text' && tab.target.kind === 'disk' && overlaps(tab.target.path))
   const consent: DiscardConsent = new Map()
   const releasedFolders = new Set<string>()
   let releasedFocus: { path: string; selection: number } | undefined
@@ -297,11 +283,6 @@ export async function runWithWorktreeClose<T>(
         await releaseFolder(path)
         releasedFolders.add(path)
       })
-      for (const tab of tabs) {
-        if (tab.kind !== 'text' || !overlapsClaim(tab)) continue
-        const path = await releaseRightTabClaim(tab)
-        if (path) releasedFiles.set(tab, path)
-      }
 
       // Daemon path RPCs can own folders even without an explicit focus claim.
       const items = getOpenItems().filter((item) => within(item.folderPath))
@@ -319,12 +300,7 @@ export async function runWithWorktreeClose<T>(
       const focus = getActiveFolderPath()
       if (focus && overlaps(focus)) continue
       const currentClosing = new Set(currentTabs.map((tab) => tab.id))
-      if (
-        currentTabs.some(
-          (tab) => !canDiscard(tab, consent, currentClosing) || (tab.kind === 'text' && overlapsClaim(tab))
-        )
-      )
-        continue
+      if (currentTabs.some((tab) => !canDiscard(tab, consent, currentClosing))) continue
       return { tabs: new Set(currentTabs), items: new Map(items.map((item) => [item.key, item])) }
     }
   }
@@ -363,14 +339,6 @@ export async function runWithWorktreeClose<T>(
       return result
     }
   } finally {
-    for (const [tab, path] of releasedFiles) {
-      if (succeeded && options?.removing && within(path)) continue
-      try {
-        await restoreRightTabClaim(tab, path)
-      } catch (error) {
-        notify.warning('Could not restore file claim', `${path}: ${getErrorMessage(error)}`)
-      }
-    }
     const focus = releasedFocus
     if (focus && (!succeeded || !within(focus.path))) {
       await setActiveProject(focus.path, () => {}, {

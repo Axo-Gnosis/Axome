@@ -107,6 +107,14 @@
               axome-desktop-unwrapped
               axome-server
             ];
+            # The unit's tray launches this package's desktop app. A hand-run
+            # `axome-server serve` finds the same `axome` on PATH.
+            postBuild = ''
+              unit=lib/systemd/user/axome-server.service
+              rm "$out/$unit"
+              substitute "${axome-server}/$unit" "$out/$unit" \
+                --replace-fail "bin/axome-server serve" "bin/axome-server serve --desktop ${axome-desktop-unwrapped}/bin/axome"
+            '';
           };
 
           axome-cli = pkgs.callPackage ./nix/pkgs/axome-cli.nix {

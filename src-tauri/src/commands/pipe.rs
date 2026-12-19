@@ -18,7 +18,7 @@
 //!   occupies the entire invoke payload, so the u32 stream ID is a header.
 //! - `invoke('pipe_stream_close', { stream })` idempotently detaches that stream.
 
-use crate::{app_state::AppState, host_events::channel_sink, pipe::Pipes, service::LocalService};
+use crate::{pipe::Pipes, service::LocalService};
 use axome_protocol::errors::ApiError;
 use std::sync::Arc;
 use tauri::{
@@ -38,11 +38,8 @@ pub async fn pipe_open(
         .open(
             window.label().to_owned(),
             service,
-            channel_sink(messages),
-            move || {
-                app.state::<AppState>().router.hold_local_autostart();
-                app.exit(0);
-            },
+            Arc::new(move |text| messages.send(text).map_err(|error| error.to_string())),
+            move || app.exit(0),
         )
         .await
 }

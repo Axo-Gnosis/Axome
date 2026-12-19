@@ -44,6 +44,13 @@ pub(crate) struct ServerContext {
 }
 
 impl ServerContext {
+    pub(crate) fn request_quit(&self) {
+        let _ = self
+            .host_events
+            .send(Arc::new(EventFrame::ServiceStopping { quit: true }));
+        self.quit.notify_one();
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test(host: &Host, events: HostEvents) -> Self {
         Self::new(
@@ -459,11 +466,7 @@ impl DispatchRuntime<'_> {
 
     async fn service_quit(&self) -> Result<(), WireError> {
         self.require_local().await?;
-        let _ = self
-            .context
-            .host_events
-            .send(Arc::new(EventFrame::ServiceStopping { quit: true }));
-        self.context.quit.notify_one();
+        self.context.request_quit();
         Ok(())
     }
 

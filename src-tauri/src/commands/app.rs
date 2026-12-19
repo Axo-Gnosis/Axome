@@ -1,10 +1,7 @@
-use crate::app_state::AppState;
-use crate::router::Target;
-use axome_protocol::app::AppRuntimeInfo;
 use axome_protocol::errors::ApiError;
+use axome_protocol::paths::split_remote_path;
 use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
 use tauri_plugin_opener::OpenerExt;
 
 #[derive(Serialize)]
@@ -14,152 +11,20 @@ pub struct ClipboardFiles {
 }
 
 #[tauri::command]
-pub async fn app_runtime_info(app: tauri::AppHandle) -> Result<AppRuntimeInfo, ApiError> {
+pub async fn open_path(app: tauri::AppHandle, path: String) -> Result<(), ApiError> {
+    super::require_local(&path)?;
     tokio::task::spawn_blocking(move || {
-        let package = app.package_info();
-        read_runtime_info(package.name.clone(), package.version.to_string())
+        app.opener()
+            .open_path(path, None::<&str>)
+            .map_err(|error| ApiError::Internal(error.to_string()))
     })
     .await
-    .map_err(|error| ApiError::Internal(error.to_string()))
-}
-
-#[tauri::command]
-pub async fn service_runtime_info(
-    state: tauri::State<'_, AppState>,
-) -> Result<AppRuntimeInfo, ApiError> {
-    state.router.service_runtime_info().await
-}
-
-#[tauri::command]
-pub fn local_service_status(
-    state: tauri::State<'_, AppState>,
-) -> crate::router::LocalServiceStatus {
-    state.router.local_service_status()
-}
-
-/// Return package metadata, process memory, and aggregate process-tree CPU time.
-fn read_runtime_info(name: String, version: String) -> AppRuntimeInfo {
-    let status = std::fs::read_to_string("/proc/self/status").ok();
-    AppRuntimeInfo {
-        name,
-        version,
-        memory_bytes: status
-            .as_deref()
-            .and_then(|value| parse_proc_status_value(value, "VmRSS:"))
-            .and_then(|kib| kib.checked_mul(1024)),
-        app_cpu_time_ticks: read_process_tree_cpu_time_ticks(std::process::id()),
-        system_cpu_time_ticks: std::fs::read_to_string("/proc/stat")
-            .ok()
-            .and_then(|value| parse_system_cpu_time_ticks(&value)),
-        thread_count: status
-            .as_deref()
-            .and_then(|value| parse_proc_status_value(value, "Threads:"))
-            .and_then(|value| u32::try_from(value).ok()),
-        // Exclude the directory descriptor opened by read_dir itself.
-        file_descriptor_count: std::fs::read_dir("/proc/self/fd")
-            .ok()
-            .map(|entries| entries.filter_map(Result::ok).count().saturating_sub(1) as u32),
-    }
-}
-
-#[derive(Debug)]
-struct ProcessStat {
-    pid: u32,
-    parent_pid: u32,
-    cpu_time_ticks: u64,
-}
-
-fn read_process_tree_cpu_time_ticks(root_pid: u32) -> Option<u64> {
-    let processes = std::fs::read_dir("/proc")
-        .ok()?
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let pid = entry.file_name().to_str()?.parse::<u32>().ok()?;
-            let stat = std::fs::read_to_string(entry.path().join("stat")).ok()?;
-            let parsed = parse_process_stat(&stat)?;
-            (parsed.pid == pid).then_some(parsed)
-        })
-        .collect::<Vec<_>>();
-
-    process_tree_cpu_time_ticks(root_pid, &processes)
-}
-
-fn process_tree_cpu_time_ticks(root_pid: u32, processes: &[ProcessStat]) -> Option<u64> {
-    let by_pid = processes
-        .iter()
-        .map(|process| (process.pid, process))
-        .collect::<HashMap<_, _>>();
-    if !by_pid.contains_key(&root_pid) {
-        return None;
-    }
-
-    let mut children = HashMap::<u32, Vec<u32>>::new();
-    for process in processes {
-        children
-            .entry(process.parent_pid)
-            .or_default()
-            .push(process.pid);
-    }
-
-    let mut total = 0u64;
-    let mut stack = vec![root_pid];
-    let mut visited = HashSet::new();
-    while let Some(pid) = stack.pop() {
-        if !visited.insert(pid) {
-            continue;
-        }
-        let process = by_pid.get(&pid)?;
-        total = total.checked_add(process.cpu_time_ticks)?;
-        if let Some(process_children) = children.get(&pid) {
-            stack.extend(process_children);
-        }
-    }
-    Some(total)
-}
-
-fn parse_process_stat(stat: &str) -> Option<ProcessStat> {
-    let name_start = stat.find('(')?;
-    let name_end = stat.rfind(')')?;
-    let pid = stat[..name_start].trim().parse::<u32>().ok()?;
-    let mut fields = stat[name_end + 1..].split_whitespace();
-    let parent_pid = fields.nth(1)?.parse::<u32>().ok()?;
-    fields.nth(8)?;
-    let cpu_time_ticks = (0..4)
-        .try_fold(0i128, |total, _| {
-            let value = fields.next()?.parse::<i64>().ok()?;
-            total.checked_add(i128::from(value))
-        })
-        .and_then(|total| u64::try_from(total).ok())?;
-
-    Some(ProcessStat {
-        pid,
-        parent_pid,
-        cpu_time_ticks,
-    })
-}
-
-fn parse_system_cpu_time_ticks(stat: &str) -> Option<u64> {
-    let mut fields = stat
-        .lines()
-        .find(|line| line.starts_with("cpu "))?
-        .split_whitespace()
-        .skip(1);
-    (0..8).try_fold(0u64, |total, _| {
-        total.checked_add(fields.next()?.parse::<u64>().ok()?)
-    })
-}
-
-fn parse_proc_status_value(status: &str, key: &str) -> Option<u64> {
-    status
-        .lines()
-        .find_map(|line| line.strip_prefix(key))
-        .and_then(|value| value.split_whitespace().next())
-        .and_then(|value| value.parse().ok())
+    .map_err(|error| ApiError::Internal(error.to_string()))?
 }
 
 #[tauri::command]
 pub async fn file_reveal(app: tauri::AppHandle, path: String) -> Result<(), ApiError> {
-    crate::router::reject_remote("file_reveal", &path)?;
+    super::require_local(&path)?;
     // The Linux opener uses blocking zbus, which enters its own Tokio runtime.
     // Keep it off async workers to avoid a nested-runtime panic.
     tokio::task::spawn_blocking(move || {
@@ -227,9 +92,9 @@ pub async fn clipboard_copy_files(paths: Vec<String>, op: String) -> Result<(), 
 
     let uris = paths
         .iter()
-        .map(|path| match Target::parse(path)? {
-            Target::Local(_) => Ok(format!("file://{}", encode_path(path))),
-            Target::Remote { server, path } => Ok(format!("axome://{server}{}", encode_path(path))),
+        .map(|path| match split_remote_path(path)? {
+            None => Ok(format!("file://{}", encode_path(path))),
+            Some((server, path)) => Ok(format!("axome://{server}{}", encode_path(path))),
         })
         .collect::<Result<Vec<String>, ApiError>>()?;
     // Format: "op\nuri1\nuri2"; NO trailing newline.

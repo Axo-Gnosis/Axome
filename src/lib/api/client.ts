@@ -12,7 +12,6 @@ import {
   utf8ByteLength,
   type EventFrame
 } from './client.protocol'
-import type { FileBytes, FileReadRequest } from './client.files'
 import { createStreams } from './client.streams'
 
 export type HostConnectionState = 'connecting' | 'connected' | 'reconnecting'
@@ -25,8 +24,6 @@ export interface HostClientOptions {
 
 export interface HostClient extends HostTransport {
   ready: Promise<void>
-  statuses(): Record<string, MachineStatus>
-  readFileBytes(request: FileReadRequest): Promise<FileBytes>
   dispose(): void
 }
 
@@ -428,7 +425,7 @@ export function createHostClient(carrier: Carrier, options: HostClientOptions): 
       await enqueue(path, intent, token, method === 'files_watch_dirs', false, method === 'folder_release')
       return undefined as T
     }
-    return rawRpc<T>(method === 'service_runtime_info' ? 'app_runtime_info' : method, params, undefined, hostFolder)
+    return rawRpc<T>(method, params, undefined, hostFolder)
   }
 
   options.onConnectionState('connecting')

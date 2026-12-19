@@ -10,6 +10,11 @@ test('startup keeps desktop host routing out of daemon RPC arguments', async () 
       calls.push(args)
       return null as T
     },
+    statuses: () => ({}),
+    reconnect() {},
+    readFileBytes() {
+      throw new Error('Unexpected file read')
+    },
     subscribe() {
       throw new Error('Unexpected subscription')
     },

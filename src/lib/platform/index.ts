@@ -1,5 +1,5 @@
 import type { Unsubscribe } from '$lib/api/transport'
-import type { OpenTarget, SettingsFileResult, ShortcutsFileResult } from '$lib/types/backend'
+import type { OpenTarget, SettingsFileResult } from '$lib/types/backend'
 
 export type OsDropEvent =
   | { type: 'enter' | 'drop'; paths: string[]; position: { x: number; y: number } }
@@ -24,8 +24,6 @@ export interface NativePlatform {
   window: {
     create(): Promise<string>
     ready(): Promise<void>
-    /** Project folders this window has open, for external file routing. */
-    setOpenFolders(folders: string[]): Promise<void>
     openTargetFinished(target: OpenTarget): Promise<void>
     onCloseRequested(handler: (event: { preventDefault(): void }) => void): Promise<Unsubscribe>
     onOpenTarget(handler: (target: OpenTarget) => void): Promise<Unsubscribe>
@@ -44,14 +42,12 @@ export interface NativePlatform {
     openInTerminal(path: string): Promise<void>
     clipboardCopyFiles(paths: string[], op: 'copy' | 'cut'): Promise<void>
     clipboardReadFiles(): Promise<{ op: 'copy' | 'cut'; paths: string[] } | null>
-    claimFile(filePath: string): Promise<void>
-    releaseFile(filePath: string): Promise<void>
   }
   settings: {
     openGlobalFile(): Promise<SettingsFileResult>
     openModelsFile(): Promise<SettingsFileResult>
   }
-  shortcuts: { openGlobalFile(): Promise<ShortcutsFileResult> }
+  shortcuts: { openGlobalFile(): Promise<SettingsFileResult> }
   deepLinks: {
     take(): Promise<string[]>
     onOpen(handler: () => void): Promise<Unsubscribe>

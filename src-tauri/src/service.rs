@@ -1,4 +1,4 @@
-use crate::host_events::EventSink;
+use crate::EventSink;
 use axome_client::client::client_endpoint;
 use axome_client::{
     local::{self, LocalServiceError},
@@ -11,18 +11,26 @@ use std::sync::LazyLock;
 
 const STOPPED: &str = "Axome service is stopped.";
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(
     tag = "state",
     rename_all = "camelCase",
     rename_all_fields = "camelCase"
 )]
 pub enum LocalServiceStatus {
+    #[default]
     Starting,
-    Connected { version: String },
+    Connected {
+        version: String,
+    },
     Reconnecting,
-    Unavailable { message: String, can_start: bool },
-    Incompatible { service_version: String },
+    Unavailable {
+        message: String,
+        can_start: bool,
+    },
+    Incompatible {
+        service_version: String,
+    },
 }
 
 /// Shared discovery and autostart policy, never a shared QUIC session.
@@ -36,7 +44,7 @@ pub struct LocalService {
 #[derive(Default)]
 struct State {
     held: bool,
-    status: Option<LocalServiceStatus>,
+    status: LocalServiceStatus,
 }
 
 impl LocalService {
@@ -49,7 +57,7 @@ impl LocalService {
         }
     }
 
-    pub fn status(&self) -> Option<LocalServiceStatus> {
+    pub fn status(&self) -> LocalServiceStatus {
         self.state.lock().status.clone()
     }
 
@@ -57,11 +65,11 @@ impl LocalService {
         let mut state = self.state.lock();
         if let Some(held) = held {
             state.held = held;
-        } else if state.held && status == LocalServiceStatus::Reconnecting {
+        } else if state.held {
             return;
         }
-        if state.status.as_ref() != Some(&status) {
-            state.status = Some(status.clone());
+        if state.status != status {
+            state.status = status.clone();
             drop(state);
             let _ = (self.notify)(status);
         }
@@ -86,7 +94,34 @@ impl LocalService {
         self.update(LocalServiceStatus::Reconnecting, None);
     }
 
-    pub async fn quit(&self) -> Result<(), ApiError> {
+    pub async fn restart(&self) -> Result<(), ApiError> {
+        let dirs = self.dirs.clone();
+        tokio::task::spawn_blocking(move || {
+            let service = local::discover_running(&dirs)
+                .map_err(|error| ApiError::Remote(error.to_string()))?;
+            if !service.managed {
+                return Err(ApiError::InvalidArgument(
+                    "This service was started by hand; restart it there".into(),
+                ));
+            }
+            local::restart_unit().map_err(|error| ApiError::Remote(error.to_string()))
+        })
+        .await
+        .map_err(|error| ApiError::Internal(error.to_string()))??;
+        self.retry();
+        Ok(())
+    }
+
+    pub async fn stop(&self) -> Result<(), ApiError> {
+        self.hold_autostart();
+        let result = self.quit().await;
+        if result.is_err() {
+            self.retry();
+        }
+        result
+    }
+
+    async fn quit(&self) -> Result<(), ApiError> {
         let remote = |e: LocalServiceError| ApiError::Remote(e.to_string());
         let service = local::discover(&self.dirs).map_err(remote)?;
         let client = local::connect(&self.endpoint, &self.dirs, &service)
@@ -98,19 +133,14 @@ impl LocalService {
     }
 
     pub async fn connect(&self) -> Result<RemoteClient, ApiError> {
-        let held = self.state.lock().held;
+        if self.state.lock().held {
+            return Err(ApiError::Remote(STOPPED.into()));
+        }
         let set_status = |status| self.update(status, None);
-        match self.dial_local(held).await {
+        match self.dial_local().await {
             Ok((client, version)) => {
                 set_status(LocalServiceStatus::Connected { version });
                 Ok(client)
-            }
-            Err(LocalServiceError::NotRunning) if held => {
-                set_status(LocalServiceStatus::Unavailable {
-                    message: STOPPED.into(),
-                    can_start: true,
-                });
-                Err(ApiError::Remote(STOPPED.into()))
             }
             Err(error) => {
                 let message = error.to_string();
@@ -131,12 +161,8 @@ impl LocalService {
         }
     }
 
-    async fn dial_local(&self, held: bool) -> Result<(RemoteClient, String), LocalServiceError> {
-        let service = if held {
-            local::discover(&self.dirs)?
-        } else {
-            local::ensure_running(&self.dirs).await?
-        };
+    async fn dial_local(&self) -> Result<(RemoteClient, String), LocalServiceError> {
+        let service = local::ensure_running(&self.dirs).await?;
         let client = local::connect(&self.endpoint, &self.dirs, &service).await?;
         let vars = [
             "DISPLAY",

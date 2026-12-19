@@ -1,12 +1,8 @@
-#![recursion_limit = "256"]
-
 mod app_state;
 pub mod commands;
 pub mod deep_links;
 mod gdk_env;
-pub mod host_events;
 pub mod pipe;
-pub mod router;
 pub mod service;
 pub mod windows;
 
@@ -15,7 +11,9 @@ use app_state::AppState;
 use std::path::Path;
 use std::sync::Arc;
 use tauri::{Emitter, Manager};
-use windows::{focus_window, WindowCoordinatorService};
+use windows::WindowCoordinatorService;
+
+pub type EventSink<T> = Arc<dyn Fn(T) -> Result<(), String> + Send + Sync>;
 
 pub fn run(invoke_handler: impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static) {
     let nvidia_gl_quirk = gdk_env::configure();
@@ -39,23 +37,20 @@ pub fn run(invoke_handler: impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + '
         // which routes them before this callback runs.
         .plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
             let state = app.state::<AppState>();
-            if let Some(url) = deep_link_arg(&argv) {
-                // Reuse the last active workbench; pairing must not spawn a
-                // blank window or interfere with normal multi-window launches.
-                // Workspace links already picked their window via the
-                // folder-open setting; refocusing here would undo that.
-                if url.scheme() != "axome-pair" {
-                    return;
+            // The plugin already opened workspace links. Pairing links are
+            // queued separately and need a visible workbench to claim them.
+            let link = deep_link_arg(&argv);
+            if argv.iter().skip(1).any(|arg| arg == "--show")
+                || link
+                    .as_ref()
+                    .is_some_and(|url| url.scheme() == "axome-pair")
+            {
+                if let Err(error) = state.windows.show_workbench(app) {
+                    tracing::error!(%error, "Failed to show workbench");
                 }
-                if let Some(window) = state
-                    .windows
-                    .get_focused_window_label()
-                    .and_then(|label| app.get_webview_window(&label))
-                {
-                    focus_window(app, window.label());
-                } else if let Err(error) = state.windows.create_workbench_window(app, None) {
-                    tracing::error!("Failed to create window for deep link: {error}");
-                }
+                return;
+            }
+            if link.is_some() {
                 return;
             }
             let paths = launch_path_args(&argv, Some(Path::new(&cwd)));
@@ -80,6 +75,10 @@ pub fn run(invoke_handler: impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + '
         .on_page_load(|webview, payload| {
             if payload.event() == tauri::webview::PageLoadEvent::Started {
                 webview.state::<Arc<pipe::Pipes>>().revoke(webview.label());
+                webview
+                    .state::<AppState>()
+                    .windows
+                    .mark_loading(webview.label());
             }
         })
         .on_window_event(|window, event| {
@@ -89,21 +88,16 @@ pub fn run(invoke_handler: impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + '
         })
         .setup(|app| {
             let handle = app.handle().clone();
+            let dirs = axome_protocol::local::HostDirs::from_env()?;
+            let state = AppState::new(app.handle(), &dirs);
             app.manage(Arc::new(service::LocalService::new(
-                axome_protocol::local::HostDirs::from_env()?,
+                dirs,
                 Arc::new(move |status| {
                     handle
                         .emit("local-service-status", status)
                         .map_err(|e| e.to_string())
                 }),
             )));
-            let state = AppState::new(app.handle())?;
-            let router = state.router.clone();
-            tauri::async_runtime::spawn(async move {
-                if let Err(error) = router.connect_local().await {
-                    tracing::warn!(%error, "Local service connection failed");
-                }
-            });
             let windows = Arc::clone(&state.windows);
             let manifest = WindowCoordinatorService::load_manifest(&state.manifest_path)?;
             app.manage(state);

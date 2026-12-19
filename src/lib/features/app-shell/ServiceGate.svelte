@@ -3,15 +3,17 @@
   import { Button } from '$lib/components/ui/button'
   import * as Dialog from '$lib/components/ui/dialog'
   import { Spinner } from '$lib/components/ui/progress'
-  import { markActiveWorkDisconnected, refreshActiveWork } from '$lib/features/active-work/state.svelte'
+  import { getHostConnection } from '$lib/api/hostConnection.svelte'
+  import { getHostTransport } from '$lib/api/transport'
   import { suspendKeybindings } from '$lib/features/command-palette/shortcuts/keybindings.svelte'
   import { requireNative, type LocalServiceStatus } from '$lib/platform'
-  import { getErrorMessage, logClientError } from '$lib/utils/client-error'
+  import { getErrorMessage } from '$lib/utils/client-error'
 
-  let { children }: { children: Snippet } = $props()
+  let { children, ready }: { children: Snippet; ready: Promise<void> } = $props()
   const native = requireNative()
   let status = $state<LocalServiceStatus>({ state: 'starting' })
   let entered = $state(false)
+  const connected = $derived(getHostConnection() === 'connected')
   let busy = $state(false)
   let error = $state('')
   let unsubscribe: (() => void) | undefined
@@ -20,16 +22,8 @@
 
   function update(next: LocalServiceStatus) {
     revision++
-    if (entered && next.state !== status.state) {
-      if (next.state === 'connected') {
-        void refreshActiveWork().catch((cause) => logClientError('Local active work refresh failed', { cause }))
-      } else if (status.state === 'connected') {
-        markActiveWorkDisconnected()
-      }
-    }
     status = next
     error = ''
-    if (next.state === 'connected') entered = true
   }
 
   async function connect(action?: 'restart' | 'retry') {
@@ -39,7 +33,10 @@
     try {
       unsubscribe ??= await native.service.onStatus(update)
       if (disposed) return unsubscribe()
-      if (action) await native.service[action]()
+      if (action) {
+        await native.service[action]()
+        getHostTransport().reconnect()
+      }
       // A status event during the read supersedes the snapshot.
       const current = revision
       const snapshot = await native.service.status()
@@ -52,7 +49,13 @@
   }
 
   onMount(() => {
-    void native.window.ready().catch((cause) => logClientError('Window ready failed', { cause }))
+    // Native discovery can report connected before pipe_open has returned to this window.
+    void ready.then(
+      () => {
+        entered = true
+      },
+      () => {}
+    )
     void connect()
     return () => {
       disposed = true
@@ -61,7 +64,7 @@
   })
 
   $effect(() => {
-    if (entered && status.state !== 'connected') return suspendKeybindings()
+    if (entered && !connected) return suspendKeybindings()
   })
 </script>
 
@@ -91,7 +94,7 @@
 
 {#if entered}
   {@render children()}
-  {#if status.state !== 'connected'}
+  {#if !connected}
     <Dialog.Root open={true}>
       <Dialog.Content escapeKeydownBehavior="ignore" interactOutsideBehavior="ignore">
         <Dialog.Title class="sr-only">Axome Service</Dialog.Title>

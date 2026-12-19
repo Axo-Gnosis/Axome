@@ -1,4 +1,4 @@
-import { displayLocation, resolveLaunchPath } from '$lib/features/machines/state.svelte'
+import { displayLocation, resolveLaunchPath, resolveWorkspaceLink } from '$lib/features/machines/state.svelte'
 import { backend } from '$lib/api/backend'
 import { notify } from '$lib/features/notifications/state.svelte'
 import { getErrorMessage } from '$lib/utils/client-error'
@@ -8,7 +8,7 @@ import { revealPath } from '$lib/features/files/explorer.svelte'
 import { openFolder, openInProject } from '$lib/features/workbench/state.svelte'
 import { openDiskFile, openTextFile, type TextRevealTarget } from '$lib/features/workbench/surfaces/text/service.svelte'
 import { platform } from '$lib/platform'
-import { parseFilePathAndLocation, parseLinkTarget, parseWorkspaceLink, type ParsedLinkTarget } from './parseLink'
+import { parseFilePathAndLocation, parseLinkTarget, type ParsedLinkTarget } from './parseLink'
 import { isSchemeUrl } from '$lib/utils/urls'
 import { NOTE_SCHEME, parseNoteUrl } from '$lib/features/chat/parts/parts'
 import { revealNote } from '$lib/features/notes/navigation.svelte'
@@ -164,9 +164,7 @@ async function handleUriLink(
 
   if (scheme === 'axome') {
     const { filePath, reveal } = parseFilePathAndLocation(fullUrl)
-    const link = parseWorkspaceLink(filePath)
-    if (!link) throw new Error('Invalid machine link')
-    return openFileLocation(await resolveLaunchPath(locationKey(link.host, link.path)), reveal, folderPath)
+    return openFileLocation(await resolveWorkspaceLink(filePath), reveal, folderPath)
   }
 
   if (scheme === 'issue' || scheme === 'pr') {

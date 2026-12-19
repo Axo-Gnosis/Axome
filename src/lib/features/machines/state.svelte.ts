@@ -1,5 +1,6 @@
 import { backend } from '$lib/api/backend'
 import type { Machine, MachineStatus } from '$lib/types/backend'
+import { parseWorkspaceLink } from '$lib/features/workbench/links/parseLink'
 import { getErrorMessage, logClientError } from '$lib/utils/client-error'
 import { locationKey, splitLocation, type HostId } from '$lib/utils/location'
 
@@ -46,7 +47,13 @@ export function resolveMachine(nameOrId: string): HostId | null {
   return inventory?.find(({ name }) => name === nameOrId)?.id ?? null
 }
 
-/** Native launch paths have already been decoded by deep_links.rs. */
+export async function resolveWorkspaceLink(raw: string): Promise<string> {
+  const link = parseWorkspaceLink(raw)
+  if (!link) throw new Error('Invalid machine link')
+  return resolveLaunchPath(locationKey(link.host, link.path))
+}
+
+/** Resolve a machine name in an already decoded location. */
 export async function resolveLaunchPath(key: string): Promise<string> {
   const { host, path } = splitLocation(key)
   if (!host) return path

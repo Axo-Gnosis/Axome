@@ -86,11 +86,11 @@ export type FileWatchRequest = {
 export type FileWatchSinks = { onChanged: () => void }
 
 export interface HostTransport {
-  statuses?(): Record<string, MachineStatus>
-  readFileBytes?(request: FileReadRequest): Promise<Pick<FileBytes, 'bytes'>>
+  statuses(): Record<string, MachineStatus>
+  readFileBytes(request: FileReadRequest): Promise<FileBytes>
   /** Retry the existing connection without adding any user actions to replay. */
-  reconnect?(): void
-  /** Host-global calls can select a desktop host without adding to the daemon's params. */
+  reconnect(): void
+  /** Host-global calls can select a host without adding to the daemon's params. */
   call<T>(method: string, params: object, hostFolder?: string | null): Promise<T>
   subscribe<T>(event: string, handler: (payload: T) => void): Promise<Unsubscribe>
   openStream(request: PtyStreamRequest, sinks: PtySinks): PtyStreamHandle

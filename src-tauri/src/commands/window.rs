@@ -20,19 +20,6 @@ pub fn window_ready(window: WebviewWindow, state: State<'_, AppState>) -> Result
         .map_err(ApiError::Internal)
 }
 
-/// Project folders this window has open, for external file routing.
-#[tauri::command]
-pub fn window_set_open_folders(
-    window: WebviewWindow,
-    folders: Vec<String>,
-    state: State<'_, AppState>,
-) -> Result<(), ApiError> {
-    state
-        .windows
-        .set_open_folders(window.label(), folders)
-        .map_err(ApiError::InvalidArgument)
-}
-
 #[tauri::command]
 pub fn window_open_target_finished(
     window: WebviewWindow,
@@ -43,22 +30,4 @@ pub fn window_open_target_finished(
         .windows
         .open_target_finished(window.label(), &target)
         .map_err(ApiError::InvalidArgument)
-}
-
-#[tauri::command]
-pub fn window_claim_file(
-    window: WebviewWindow,
-    file_path: String,
-    state: State<'_, AppState>,
-) -> Result<(), ApiError> {
-    state.windows.claim_file(window.label(), &file_path)
-}
-
-#[tauri::command]
-pub fn window_release_file(
-    window: WebviewWindow,
-    file_path: String,
-    state: State<'_, AppState>,
-) -> Result<(), ApiError> {
-    state.windows.release_file(window.label(), &file_path)
 }

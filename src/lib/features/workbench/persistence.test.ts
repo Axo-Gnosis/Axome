@@ -159,7 +159,7 @@ test('local and remote folders with the same path keep separate panes and focus'
   assert.deepEqual(Object.keys(loadRightPanes()), paths)
 })
 
-test('restores pane order, selection and disk authority without persisting claims or terminal runtime state', () => {
+test('restores pane order, selection and disk authority without persisting terminal runtime state', () => {
   useClient('window', null)
   const folderPath = '/repo'
   const sources: DiffSource[] = [
@@ -194,7 +194,6 @@ test('restores pane order, selection and disk authority without persisting claim
     id: 'file',
     folderPath,
     target: { kind: 'disk', path: 'axome://elsewhere/file\\name.txt#L2:3' },
-    claimPath: 'axome://elsewhere/file\\name.txt#L2:3',
     temporary: false
   }
   const snapshot: RightTab = {
@@ -244,7 +243,6 @@ test('restores pane order, selection and disk authority without persisting claim
   const raw = JSON.parse(localStorage.getItem('axome:workbench:desktop:v1:window:rightPanes')!)
   assert.equal('activeTabId' in raw[folderPath], false)
   assert.equal(raw[folderPath].tabs.length, 9)
-  assert.equal('claim' in raw[folderPath].tabs[0], false)
   assert.deepEqual(raw[remote].tabs, [
     {
       kind: 'terminal',

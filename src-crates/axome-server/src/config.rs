@@ -54,6 +54,10 @@ impl RunningConfig {
         let listen = self.listen.unwrap_or(load(&self.path)?.listen);
         Ok(ServerConfigView {
             machine_id: self.machine_id.clone(),
+            machine_name: fs::read_to_string("/proc/sys/kernel/hostname")
+                .or_else(|_| fs::read_to_string("/etc/hostname"))
+                .map(|name| name.trim().to_owned())
+                .unwrap_or_else(|_| "localhost".into()),
             listen: listen.to_string(),
             network: !listen.ip().is_loopback(),
             config_path: self.path.to_string_lossy().into_owned(),

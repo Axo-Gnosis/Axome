@@ -1,21 +1,13 @@
-mod claims;
-pub mod document;
 mod manifest;
 mod open;
 
-use self::claims::ClaimTarget;
-use self::document::WindowDocument;
 use self::manifest::{WindowBounds, WindowManifestEntry};
-pub(crate) use self::open::focus_window;
 pub use self::open::OpenTarget;
 use crate::app_state::AppState;
-use axome_protocol::errors::ApiError;
 use axome_protocol::local::HostDirs;
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use tauri::{Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 
 #[derive(Clone, Debug)]
@@ -26,12 +18,6 @@ struct LiveWindowRecord {
     focus_order: usize,
     ready: bool,
     pending_open_targets: Vec<OpenTarget>,
-    folder_claims: HashSet<PathBuf>,
-    /// Project folders with open panes or items, reported by the frontend.
-    open_folders: Vec<PathBuf>,
-    // Canonical path -> logical open paths and their reference counts. A move
-    // can affect an alias without moving its target (or the other way around).
-    file_claims: HashMap<String, HashMap<String, usize>>,
 }
 
 enum WindowClose {
@@ -43,35 +29,31 @@ enum WindowClose {
 #[derive(Default)]
 struct WindowRecords {
     windows: HashMap<String, LiveWindowRecord>,
-    terminal_documents: HashMap<String, WindowDocument>,
-    // Keep claims until resource cleanup, but exclude destroyed windows from restore.
-    destroyed: HashSet<String>,
     final_window: Option<WindowManifestEntry>,
-    reservations: HashMap<uuid::Uuid, Vec<ClaimTarget>>,
-}
-
-impl std::ops::Deref for WindowRecords {
-    type Target = HashMap<String, LiveWindowRecord>;
-    fn deref(&self) -> &Self::Target {
-        &self.windows
-    }
-}
-
-impl std::ops::DerefMut for WindowRecords {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.windows
-    }
 }
 
 impl WindowRecords {
-    fn live_windows(&self) -> impl Iterator<Item = &LiveWindowRecord> {
-        self.values()
-            .filter(|record| !self.destroyed.contains(&record.label))
+    fn most_recent(&self) -> Option<&LiveWindowRecord> {
+        self.windows
+            .values()
+            .max_by_key(|record| record.focus_order)
+    }
+
+    fn next_focus_order(&self) -> usize {
+        self.most_recent()
+            .map_or(1, |record| record.focus_order.saturating_add(1))
+    }
+
+    fn window_mut(&mut self, label: &str) -> Result<&mut LiveWindowRecord, String> {
+        self.windows
+            .get_mut(label)
+            .ok_or_else(|| format!("unknown window label: {label}"))
     }
 }
 
+#[derive(Default)]
 pub struct WindowCoordinatorService {
-    records: Arc<Mutex<WindowRecords>>,
+    records: Mutex<WindowRecords>,
     manifest_write: Mutex<()>,
     exit_requested: AtomicBool,
     pending_cleanup: Mutex<Vec<std::sync::mpsc::Receiver<()>>>,
@@ -79,12 +61,7 @@ pub struct WindowCoordinatorService {
 
 impl WindowCoordinatorService {
     pub fn new() -> Self {
-        Self {
-            records: Arc::new(Mutex::new(WindowRecords::default())),
-            manifest_write: Mutex::new(()),
-            exit_requested: AtomicBool::new(false),
-            pending_cleanup: Mutex::new(Vec::new()),
-        }
+        Self::default()
     }
 
     fn track_cleanup(&self) -> std::sync::mpsc::Sender<()> {
@@ -113,7 +90,7 @@ impl WindowCoordinatorService {
             label: format!("workbench-{}", uuid::Uuid::new_v4()),
             bounds: None,
             maximized: false,
-            focus_order: self.next_focus_order(),
+            focus_order: self.records.lock().next_focus_order(),
         });
         let label = entry.label.clone();
         let state = app.state::<AppState>();
@@ -125,13 +102,6 @@ impl WindowCoordinatorService {
         let builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::App("index.html".into()))
             .data_directory(HostDirs::from_env()?.data.join(webview_dir))
             .title(app.package_info().name.clone())
-            .on_page_load(|window, payload| {
-                if payload.event() == tauri::webview::PageLoadEvent::Started {
-                    if let Some(state) = window.try_state::<AppState>() {
-                        state.windows.reload_document(&window);
-                    }
-                }
-            })
             .maximized(entry.maximized)
             .min_inner_size(800.0, 500.0);
         let (builder, valid_bounds) = manifest::restore_bounds(app, builder, entry.bounds.as_ref());
@@ -139,11 +109,7 @@ impl WindowCoordinatorService {
             .build()
             .map_err(|error| format!("failed to create window {label}: {error}"))?;
 
-        let mut records = self.records.lock();
-        records
-            .terminal_documents
-            .insert(label.clone(), WindowDocument::new(label.clone()));
-        records.insert(
+        self.records.lock().windows.insert(
             label.clone(),
             LiveWindowRecord {
                 label: label.clone(),
@@ -152,13 +118,8 @@ impl WindowCoordinatorService {
                 focus_order: entry.focus_order,
                 ready: false,
                 pending_open_targets: Vec::new(),
-                folder_claims: HashSet::new(),
-                open_folders: Vec::new(),
-                file_claims: HashMap::new(),
             },
         );
-
-        drop(records);
 
         let event_app = app.clone();
         let event_label = label.clone();
@@ -202,13 +163,8 @@ impl WindowCoordinatorService {
 
     fn record_focus(&self, label: &str) {
         let mut records = self.records.lock();
-        let next = records
-            .values()
-            .map(|record| record.focus_order)
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1);
-        if let Some(record) = records.get_mut(label) {
+        let next = records.next_focus_order();
+        if let Some(record) = records.windows.get_mut(label) {
             record.focus_order = next;
         }
     }
@@ -223,17 +179,11 @@ impl WindowCoordinatorService {
 
     fn mark_destroyed(&self, label: &str) -> Option<WindowClose> {
         let mut records = self.records.lock();
-        let entry = records.get(label)?.manifest_entry();
-        if !records.destroyed.insert(label.to_owned()) {
-            return None;
-        }
-        if let Some(document) = records.terminal_documents.get(label) {
-            document.revoke();
-        }
+        let entry = records.windows.remove(label)?.manifest_entry();
         if self.is_exit_requested() {
             return Some(WindowClose::Exit);
         }
-        if records.live_windows().next().is_none() {
+        if records.windows.is_empty() {
             records.final_window = Some(entry);
             return Some(WindowClose::Final);
         }
@@ -241,78 +191,18 @@ impl WindowCoordinatorService {
     }
 
     pub fn window_count(&self) -> usize {
-        self.records.lock().live_windows().count()
+        self.records.lock().windows.len()
     }
 
-    pub(crate) fn owner_closed(&self, label: &str) -> bool {
-        let records = self.records.lock();
-        records.get(label).is_none() || records.destroyed.contains(label)
-    }
-
-    pub(crate) fn terminal_document(&self, label: &str) -> Result<WindowDocument, ApiError> {
-        self.records
-            .lock()
-            .terminal_documents
-            .get(label)
-            .filter(|doc| !doc.is_revoked())
-            .cloned()
-            .ok_or_else(|| ApiError::NotFound(format!("Window is closed: {label}")))
-    }
-
-    fn reload_document(&self, window: &WebviewWindow) {
-        let label = window.label();
-        let outgoing = {
-            let mut records = self.records.lock();
-            let Some(document) = records.terminal_documents.get_mut(label) else {
-                return;
-            };
-            if document.is_revoked() {
-                return;
-            }
-            document.revoke();
-            let outgoing = std::mem::replace(document, WindowDocument::new(label.to_owned()));
-            if let Some(record) = records.get_mut(label) {
-                record.ready = false;
-            }
-            outgoing
-        };
-        let state = window.state::<AppState>();
-        state.router.release_terminal_document(&outgoing);
-        state.router.release_window_streams(label);
-    }
-
-    fn next_focus_order(&self) -> usize {
-        self.records
-            .lock()
-            .values()
-            .map(|record| record.focus_order)
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1)
-    }
-
-    fn remove_window(&self, label: &str) -> Vec<PathBuf> {
-        let mut records = self.records.lock();
-        let Some(record) = records.remove(label) else {
-            return Vec::new();
-        };
-        records.destroyed.remove(label);
-        records.terminal_documents.remove(label);
-        record
-            .folder_claims
-            .into_iter()
-            .filter(|folder| {
-                !records
-                    .values()
-                    .any(|record| record.folder_claims.contains(folder))
-            })
-            .collect()
+    pub(crate) fn mark_loading(&self, label: &str) {
+        if let Some(record) = self.records.lock().windows.get_mut(label) {
+            record.ready = false;
+        }
     }
 }
 
 fn finish_window_close(app: &tauri::AppHandle, label: &str, close: WindowClose) {
     let state = app.state::<AppState>();
-    release_window_resources(&state, label);
     crate::deep_links::window_closed(app, label);
     if matches!(close, WindowClose::Sibling) {
         if let Err(error) = state.windows.save_manifest(&state.manifest_path) {
@@ -321,19 +211,11 @@ fn finish_window_close(app: &tauri::AppHandle, label: &str, close: WindowClose) 
     }
 }
 
-fn release_window_resources(state: &AppState, label: &str) {
-    let final_folders = state.windows.remove_window(label);
-    state.router.release_window(label);
-    for folder in final_folders {
-        state.router.release_folder(&folder.to_string_lossy());
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
     use std::sync::mpsc::{channel, TryRecvError};
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     #[test]
@@ -370,8 +252,8 @@ mod tests {
         service.wait_for_cleanup();
     }
 
-    pub(super) fn add_window(service: &WindowCoordinatorService, label: &str, focus_order: usize) {
-        service.records.lock().insert(
+    fn add_window(service: &WindowCoordinatorService, label: &str, focus_order: usize) {
+        service.records.lock().windows.insert(
             label.to_string(),
             LiveWindowRecord {
                 label: label.to_string(),
@@ -380,9 +262,6 @@ mod tests {
                 focus_order,
                 ready: false,
                 pending_open_targets: Vec::new(),
-                folder_claims: HashSet::new(),
-                open_folders: Vec::new(),
-                file_claims: HashMap::new(),
             },
         );
     }
@@ -403,13 +282,10 @@ mod tests {
         let manifest = service.current_manifest();
         assert_eq!(manifest.windows.len(), 1);
         assert_eq!(manifest.windows[0].label, "final");
-        // Native destruction can outrun resource teardown for both windows.
         assert!(matches!(
             service.mark_destroyed("final"),
             Some(WindowClose::Final)
         ));
-        service.remove_window("final");
-        service.remove_window("sibling");
         service.save_manifest(&path).unwrap();
 
         let reopened = WindowCoordinatorService::load_manifest(&path).unwrap();
@@ -431,12 +307,10 @@ mod tests {
             service.mark_destroyed("workbench-a"),
             Some(WindowClose::Exit)
         ));
-        service.remove_window("workbench-a");
         assert!(matches!(
             service.mark_destroyed("workbench-b"),
             Some(WindowClose::Exit)
         ));
-        service.remove_window("workbench-b");
         let manifest = WindowCoordinatorService::load_manifest(&path).unwrap();
         assert_eq!(manifest.windows.len(), 2);
         assert_eq!(manifest.windows[0].label, "workbench-a");
@@ -459,26 +333,5 @@ mod tests {
             service.get_focused_window_label().as_deref(),
             Some("workbench-b")
         );
-    }
-
-    #[test]
-    fn shared_file_occupancy_routes_to_the_latest_focused_window() {
-        let service = WindowCoordinatorService::new();
-        add_window(&service, "first", 1);
-        add_window(&service, "second", 2);
-        let file = "/repo/src/main.rs";
-
-        service.claim_file("first", file).unwrap();
-        service.claim_file("second", file).unwrap();
-        let routed = || service.most_recent_file_window(Path::new(file));
-        assert_eq!(routed().as_deref(), Some("second"));
-        service.record_focus("first");
-        assert_eq!(routed().as_deref(), Some("first"));
-        service.release_file("first", file).unwrap();
-        assert_eq!(routed().as_deref(), Some("second"));
-        service.mark_destroyed("second");
-        assert_eq!(routed(), None);
-        service.remove_window("second");
-        assert!(service.reserve_worktree_roots(&["/repo".into()]).is_ok());
     }
 }

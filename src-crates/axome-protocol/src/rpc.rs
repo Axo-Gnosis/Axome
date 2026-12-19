@@ -160,11 +160,6 @@ macro_rules! axome_rpc_ops {
             ServerConfigSetNetwork => server_config_set_network(enabled: bool) -> $crate::server_config::ServerConfigView;
             #[route(local)]
             PairingCreate => pairing_create(host: Option<String>) -> String;
-            #[route(local)]
-            SettingsReplaceRemotes => settings_replace_remotes(
-                expected: std::collections::BTreeMap<String, $crate::settings::RemoteSettings>,
-                remotes: std::collections::BTreeMap<String, $crate::settings::RemoteSettings>,
-            ) -> ();
             #[route(none)]
             SettingsCreateGlobalFile => settings_create_global_file() -> $crate::settings::SettingsFileResult;
             #[route(none)]

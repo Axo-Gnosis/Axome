@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte'
+  import { getHostConnection } from '$lib/api/hostConnection.svelte'
   import { backend } from '$lib/api/backend'
   import * as Alert from '$lib/components/ui/alert'
   import { Button } from '$lib/components/ui/button'
@@ -42,18 +42,8 @@
     return perform(request, (next) => (config = next))
   }
 
-  onMount(() => {
-    const listener = platform.native?.service
-      .onStatus(({ state }) => {
-        if (state === 'connected') void load()
-      })
-      .catch((cause) => {
-        error = getErrorMessage(cause)
-      })
-    void load()
-    return () => {
-      void listener?.then((stop) => stop?.())
-    }
+  $effect(() => {
+    if (getHostConnection() === 'connected') void load()
   })
 
   $effect(() => {

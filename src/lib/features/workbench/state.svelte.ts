@@ -66,7 +66,7 @@ export function openInProject<T>(
 
 export async function restoreWorkbench(): Promise<void> {
   hydrateOpenItems()
-  await restoreRightPanes()
+  restoreRightPanes()
   const saved = loadLastActiveProject()
   if (saved) {
     await setActiveProject(saved, (path) => selectFolderChat(path, true), { resolve: true })

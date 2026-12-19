@@ -8,8 +8,7 @@ use axome_protocol::{
     folder::{PathRootKind, SavedProject},
     rpc::{HostEventWire, Open, Reply, Request, WireError},
     settings::{
-        EffectiveSettings, ExternalFileOpenMode, ExternalFolderOpenMode, NixSettings,
-        SettingsLayerKind, TypographySettings, WindowSettings,
+        EffectiveSettings, NixSettings, SettingsLayerKind, TypographySettings, WindowSettings,
     },
 };
 use std::{fs, path::Path, time::Duration};
@@ -684,8 +683,6 @@ async fn settings_scenarios() -> Result<()> {
 
     let window = WindowSettings {
         theme: "test-theme".to_owned(),
-        external_folder_open_mode: ExternalFolderOpenMode::FocusedWindow,
-        external_file_open_mode: ExternalFileOpenMode::NewWindow,
         home_folder: Some("/tmp/home-folder".to_owned()),
         show_subscriptions_applet: false,
         subscriptions_warn_at: Some(90),

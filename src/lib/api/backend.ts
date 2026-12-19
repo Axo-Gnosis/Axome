@@ -143,79 +143,76 @@ import type {
 } from '$lib/types/backend'
 
 // Keep the command names and argument shapes at the host facade boundary.
-function invoke<T>(method: string, params: object = {}): Promise<T> {
+function call<T>(method: string, params: object = {}): Promise<T> {
   return getHostTransport().call<T>(method, params)
 }
 
 // Host selection belongs to the transport, not to the daemon RPC payload.
-function invokeOnHost<T>(method: string, hostFolder: string | null | undefined, params: object = {}): Promise<T> {
+function callOnHost<T>(method: string, hostFolder: string | null | undefined, params: object = {}): Promise<T> {
   return getHostTransport().call<T>(method, params, hostFolder ?? null)
 }
 
 export const backend = {
   activityMap: {
     get(): Promise<ActivityMapSnapshot> {
-      return invoke<ActivityMapSnapshot>('activity_map_get')
+      return call<ActivityMapSnapshot>('activity_map_get')
     }
   },
 
   app: {
     runtimeInfo(): Promise<AppRuntimeInfo> {
-      return invoke<AppRuntimeInfo>('app_runtime_info')
-    },
-    serviceRuntimeInfo(): Promise<AppRuntimeInfo> {
-      return invoke<AppRuntimeInfo>('service_runtime_info')
+      return call<AppRuntimeInfo>('app_runtime_info')
     },
     stateGet(key: string): Promise<string | null> {
-      return invoke<string | null>('app_state_get', { key })
+      return call<string | null>('app_state_get', { key })
     },
     statePut(key: string, valueJson: string): Promise<void> {
-      return invoke<void>('app_state_put', { key, valueJson })
+      return call<void>('app_state_put', { key, valueJson })
     },
     stateDelete(key: string): Promise<void> {
-      return invoke<void>('app_state_delete', { key })
+      return call<void>('app_state_delete', { key })
     }
   },
 
   machines: {
     list(): Promise<Machine[]> {
-      return invoke('machines_list')
+      return call('machines_list')
     },
     pair(link: string, name: string, replace: boolean): Promise<Machine> {
-      return invoke('machine_pair', { link, name, replace })
+      return call('machine_pair', { link, name, replace })
     },
     rename(id: string, name: string): Promise<void> {
-      return invoke('machine_rename', { id, name })
+      return call('machine_rename', { id, name })
     },
     remove(id: string): Promise<void> {
-      return invoke('machine_remove', { id })
+      return call('machine_remove', { id })
     },
     onChanged(handler: () => void): Promise<Unsubscribe> {
       return getHostTransport().subscribe('machines-changed', handler)
     },
     statuses(): Record<string, MachineStatus> {
-      return getHostTransport().statuses?.() ?? {}
+      return getHostTransport().statuses()
     },
     onStatus(handler: (event: MachineStatusEvent) => void): Promise<Unsubscribe> {
       return getHostTransport().subscribe('machine-status', handler)
     },
     async reconnect(host: string): Promise<void> {
-      await invokeOnHost('app_runtime_info', locationKey(host, '/'))
+      await callOnHost('app_runtime_info', locationKey(host, '/'))
     }
   },
 
   devices: {
     list(): Promise<PairedDevice[]> {
-      return invoke('devices_list')
+      return call('devices_list')
     },
     remove(fingerprint: string): Promise<void> {
-      return invoke('device_remove', { fingerprint })
+      return call('device_remove', { fingerprint })
     }
   },
 
   service: {
     quit(): Promise<void> {
-      return invoke('service_quit')
+      return call('service_quit')
     }
   },
 
@@ -227,34 +224,34 @@ export const backend = {
 
   serverConfig: {
     get(): Promise<ServerConfigView> {
-      return invoke('server_config_get')
+      return call('server_config_get')
     },
     setNetwork(enabled: boolean): Promise<ServerConfigView> {
-      return invoke('server_config_set_network', { enabled })
+      return call('server_config_set_network', { enabled })
     }
   },
 
   pairing: {
     create(host: string | null): Promise<string> {
-      return invoke('pairing_create', { host })
+      return call('pairing_create', { host })
     }
   },
 
   projects: {
     list(): Promise<SavedProject[]> {
-      return invoke<SavedProject[]>('projects_list')
+      return call<SavedProject[]>('projects_list')
     },
     add(path: string): Promise<SavedProject[]> {
-      return invoke<SavedProject[]>('project_add', { path })
+      return call<SavedProject[]>('project_add', { path })
     },
     remove(path: string): Promise<SavedProject[]> {
-      return invoke<SavedProject[]>('project_remove', { path })
+      return call<SavedProject[]>('project_remove', { path })
     },
     touch(path: string): Promise<SavedProject[]> {
-      return invoke<SavedProject[]>('project_touch', { path })
+      return call<SavedProject[]>('project_touch', { path })
     },
     menuConfig(folderPath: string): Promise<ProjectMenuConfig> {
-      return invoke<ProjectMenuConfig>('project_menu_config', { folderPath })
+      return call<ProjectMenuConfig>('project_menu_config', { folderPath })
     },
     onChanged(handler: (projects: SavedProject[]) => void): Promise<Unsubscribe> {
       return getHostTransport().subscribe('projects-changed', handler)
@@ -263,7 +260,7 @@ export const backend = {
 
   activeWork: {
     list(server: string | null): Promise<ActiveWorkSnapshot | null> {
-      return invoke<ActiveWorkSnapshot | null>('active_work_list', server === null ? {} : { server })
+      return call<ActiveWorkSnapshot | null>('active_work_list', server === null ? {} : { server })
     },
     onChanged(handler: (server: string | null, connected?: boolean) => void): Promise<Unsubscribe> {
       return getHostTransport().subscribe<{ server: string; connected?: boolean } | null>(
@@ -274,97 +271,100 @@ export const backend = {
   },
 
   folders: {
+    env(folderPath: string): Promise<Record<string, string>> {
+      return call('folder_env', { folderPath })
+    },
     claim(folderPath: string): Promise<void> {
-      return invoke<void>('folder_claim', { folderPath })
+      return call<void>('folder_claim', { folderPath })
     },
     /** Canonicalize a folder path; rejects missing paths and non-directories. */
     resolve(path: string): Promise<FolderInfo> {
-      return invoke<FolderInfo>('folder_resolve', { path })
+      return call<FolderInfo>('folder_resolve', { path })
     },
     listEntries(path: string, showHidden: boolean): Promise<FolderEntry[]> {
-      return invoke<FolderEntry[]>('folder_list_entries', { path, showHidden })
+      return call<FolderEntry[]>('folder_list_entries', { path, showHidden })
     },
     /** Where the browser's path bar starts for a folder; remote roots come back as `axome://` paths. */
     pathRoot(path: string): Promise<PathRoot> {
-      return invoke<PathRoot>('folder_path_root', { path })
+      return call<PathRoot>('folder_path_root', { path })
     },
     /** Canonical home folder of `server`, or of this host when omitted. */
     async home(server?: string | null): Promise<string> {
-      const home = await invokeOnHost<string>('folder_home', server ? locationKey(server, '/') : null)
+      const home = await callOnHost<string>('folder_home', server ? locationKey(server, '/') : null)
       return locationKey(server ?? null, home)
     },
     /** Canonical process working folder of `server`, or of this host when omitted. */
     async workingDirectory(server?: string | null): Promise<string> {
-      const path = await invokeOnHost<string>('folder_working_directory', server ? locationKey(server, '/') : null)
+      const path = await callOnHost<string>('folder_working_directory', server ? locationKey(server, '/') : null)
       return locationKey(server ?? null, path)
     },
     /** Drop this client's host resources scoped to a folder. */
     release(folderPath: string): Promise<void> {
-      return invoke<void>('folder_release', { folderPath })
+      return call<void>('folder_release', { folderPath })
     }
   },
 
   chat: {
     models(folderPath: string): Promise<ChatModelCatalog> {
-      return invoke<ChatModelCatalog>('chat_models', { folderPath })
+      return call<ChatModelCatalog>('chat_models', { folderPath })
     },
     create(folderPath: string, model: string, thinking: ChatThinking, serviceTier: ChatServiceTier): Promise<string> {
-      return invoke<string>('chat_create', { folderPath, model, thinking, serviceTier })
+      return call<string>('chat_create', { folderPath, model, thinking, serviceTier })
     },
     prompt(folderPath: string, sessionId: string, requestId: string, parts: ChatPart[]): Promise<void> {
-      return invoke<void>('chat_prompt', { folderPath, sessionId, requestId, parts })
+      return call<void>('chat_prompt', { folderPath, sessionId, requestId, parts })
     },
     steer(folderPath: string, sessionId: string, parts: ChatPart[]): Promise<void> {
-      return invoke<void>('chat_steer', { folderPath, sessionId, parts })
+      return call<void>('chat_steer', { folderPath, sessionId, parts })
     },
     followUp(folderPath: string, sessionId: string, parts: ChatPart[]): Promise<void> {
-      return invoke<void>('chat_follow_up', { folderPath, sessionId, parts })
+      return call<void>('chat_follow_up', { folderPath, sessionId, parts })
     },
     withdraw(folderPath: string, sessionId: string, submissionId: string): Promise<ChatPart[]> {
-      return invoke<ChatPart[]>('chat_withdraw', { folderPath, sessionId, submissionId })
+      return call<ChatPart[]>('chat_withdraw', { folderPath, sessionId, submissionId })
     },
     sendNow(folderPath: string, sessionId: string): Promise<void> {
-      return invoke<void>('chat_send_now', { folderPath, sessionId })
+      return call<void>('chat_send_now', { folderPath, sessionId })
     },
     abort(folderPath: string, sessionId: string): Promise<void> {
-      return invoke<void>('chat_abort', { folderPath, sessionId })
+      return call<void>('chat_abort', { folderPath, sessionId })
     },
     close(folderPath: string, sessionId: string): Promise<void> {
-      return invoke<void>('chat_close', { folderPath, sessionId })
+      return call<void>('chat_close', { folderPath, sessionId })
     },
     answer(folderPath: string, sessionId: string, callId: string, answers: ChatAnswer[]): Promise<void> {
-      return invoke<void>('chat_answer', { folderPath, sessionId, callId, answers })
+      return call<void>('chat_answer', { folderPath, sessionId, callId, answers })
     },
     dismiss(folderPath: string, sessionId: string, callId: string): Promise<void> {
-      return invoke<void>('chat_dismiss', { folderPath, sessionId, callId })
+      return call<void>('chat_dismiss', { folderPath, sessionId, callId })
     },
     /** Runs a catalog command with its accepted JSON arguments. */
     runCommand(folderPath: string, sessionId: string, name: string, args: Record<string, unknown>): Promise<void> {
-      return invoke<void>('chat_run_command', { folderPath, sessionId, name, args })
+      return call<void>('chat_run_command', { folderPath, sessionId, name, args })
     },
     resolveLink(folderPath: string, sessionId: string, url: string): Promise<ChatLinkTarget> {
-      return invoke<ChatLinkTarget>('chat_resolve_link', { folderPath, sessionId, url })
+      return call<ChatLinkTarget>('chat_resolve_link', { folderPath, sessionId, url })
     },
     navigate(folderPath: string, sessionId: string, entryId: string | null): Promise<void> {
-      return invoke<void>('chat_navigate', { folderPath, sessionId, entryId })
+      return call<void>('chat_navigate', { folderPath, sessionId, entryId })
     },
     selectBranch(folderPath: string, sessionId: string, entryId: string): Promise<void> {
-      return invoke<void>('chat_select_branch', { folderPath, sessionId, entryId })
+      return call<void>('chat_select_branch', { folderPath, sessionId, entryId })
     },
     fork(folderPath: string, sessionId: string, entryId: string): Promise<ChatForkInfo> {
-      return invoke<ChatForkInfo>('chat_fork', { folderPath, sessionId, entryId })
+      return call<ChatForkInfo>('chat_fork', { folderPath, sessionId, entryId })
     },
     background(folderPath: string, sessionId: string, callId: string): Promise<boolean> {
-      return invoke<boolean>('chat_background', { folderPath, sessionId, callId })
+      return call<boolean>('chat_background', { folderPath, sessionId, callId })
     },
     killJob(folderPath: string, sessionId: string, jobId: string): Promise<boolean> {
-      return invoke<boolean>('chat_kill_job', { folderPath, sessionId, jobId })
+      return call<boolean>('chat_kill_job', { folderPath, sessionId, jobId })
     },
     resumeWakes(folderPath: string, sessionId: string): Promise<void> {
-      return invoke<void>('chat_resume_wakes', { folderPath, sessionId })
+      return call<void>('chat_resume_wakes', { folderPath, sessionId })
     },
     resume(folderPath: string, sessionId: string): Promise<void> {
-      return invoke<void>('chat_resume', { folderPath, sessionId })
+      return call<void>('chat_resume', { folderPath, sessionId })
     },
     watchJob(
       folderPath: string,
@@ -372,49 +372,49 @@ export const backend = {
       attachId: string,
       jobId: string | null
     ): Promise<ChatJobOutput | null> {
-      return invoke<ChatJobOutput | null>('chat_watch_job', { folderPath, sessionId, attachId, jobId })
+      return call<ChatJobOutput | null>('chat_watch_job', { folderPath, sessionId, attachId, jobId })
     },
     contextDetails(folderPath: string, sessionId: string): Promise<ChatContextDetails> {
-      return invoke<ChatContextDetails>('chat_context_details', { folderPath, sessionId })
+      return call<ChatContextDetails>('chat_context_details', { folderPath, sessionId })
     },
     localFiles(folderPath: string, sessionId: string): Promise<ChatLocalFiles> {
-      return invoke<ChatLocalFiles>('chat_local_files', { folderPath, sessionId })
+      return call<ChatLocalFiles>('chat_local_files', { folderPath, sessionId })
     },
     /** The chat tree's file changes: net per file overall, and per group of root entries. */
     changes(folderPath: string, sessionId: string, groups: ChatChangeGroup[]): Promise<ChatChanges> {
-      return invoke<ChatChanges>('chat_changes', { folderPath, sessionId, groups })
+      return call<ChatChanges>('chat_changes', { folderPath, sessionId, groups })
     },
     changeDiff(folderPath: string, before: ChatBlob | null, after: ChatBlob | null): Promise<DiffFileContent> {
-      return invoke<DiffFileContent>('chat_change_diff', { folderPath, before, after })
+      return call<DiffFileContent>('chat_change_diff', { folderPath, before, after })
     },
     nestedCalls(folderPath: string, sessionId: string, rootCallId: string): Promise<ChatNestedToolCall[]> {
-      return invoke<ChatNestedToolCall[]>('chat_nested_calls', { folderPath, sessionId, rootCallId })
+      return call<ChatNestedToolCall[]>('chat_nested_calls', { folderPath, sessionId, rootCallId })
     },
     /** Switches the persona; null selects Default. */
     setAgent(folderPath: string, sessionId: string, agent: string | null): Promise<void> {
-      return invoke<void>('chat_set_agent', { folderPath, sessionId, agent })
+      return call<void>('chat_set_agent', { folderPath, sessionId, agent })
     },
     /** Enters a mode (null exits), then submits `parts` when non-empty. */
     setMode(folderPath: string, sessionId: string, mode: string | null, parts: ChatPart[]): Promise<void> {
-      return invoke<void>('chat_set_mode', { folderPath, sessionId, mode, parts })
+      return call<void>('chat_set_mode', { folderPath, sessionId, mode, parts })
     },
     /** Names the session as the user's choice, keeping its icon; null or a blank name clears both. */
     setTitle(folderPath: string, sessionId: string, title: string | null): Promise<void> {
-      return invoke<void>('chat_set_title', { folderPath, sessionId, title })
+      return call<void>('chat_set_title', { folderPath, sessionId, title })
     },
     /** Asks the session's model for a new title and icon, replacing the current ones. */
     regenerateTitle(folderPath: string, sessionId: string): Promise<void> {
-      return invoke<void>('chat_regenerate_title', { folderPath, sessionId })
+      return call<void>('chat_regenerate_title', { folderPath, sessionId })
     },
     /** Keyword occurrences per text, in UTF-16 offsets. */
     keywordMatches(folderPath: string, sessionId: string, texts: string[]): Promise<ChatKeywordMatch[][]> {
-      return invoke<ChatKeywordMatch[][]>('chat_keyword_matches', { folderPath, sessionId, texts })
+      return call<ChatKeywordMatch[][]>('chat_keyword_matches', { folderPath, sessionId, texts })
     },
     acceptResult(folderPath: string, sessionId: string, callId: string): Promise<void> {
-      return invoke<void>('chat_accept_result', { folderPath, sessionId, callId })
+      return call<void>('chat_accept_result', { folderPath, sessionId, callId })
     },
     reviseResult(folderPath: string, sessionId: string, callId: string, feedback: string): Promise<void> {
-      return invoke<void>('chat_revise_result', { folderPath, sessionId, callId, feedback })
+      return call<void>('chat_revise_result', { folderPath, sessionId, callId, feedback })
     },
     /** Saves a reviewed plan under `plansDir` and accepts it; resolves to the saved path. */
     acceptPlan(
@@ -424,7 +424,7 @@ export const backend = {
       saveAs: string,
       then: ChatPlanThen
     ): Promise<string> {
-      return invoke<string>('chat_accept_plan', { folderPath, sessionId, callId, saveAs, then })
+      return call<string>('chat_accept_plan', { folderPath, sessionId, callId, saveAs, then })
     },
     attach(params: ChatStreamRequest['params'], sinks: ChatSinks): StreamHandle<void> {
       return getHostTransport().openStream({ method: 'chat_attach', params }, sinks)
@@ -433,10 +433,10 @@ export const backend = {
 
   shells: {
     list(): Promise<ShellListing> {
-      return invoke<ShellListing>('shell_list')
+      return call<ShellListing>('shell_list')
     },
     listForFolder(folderPath: string): Promise<ShellListing> {
-      return invoke<ShellListing>('shell_list_for_folder', { folderPath })
+      return call<ShellListing>('shell_list_for_folder', { folderPath })
     },
     start(params: ShellStreamRequest['params'], sinks: PtySinks): PtyStreamHandle {
       return getHostTransport().openStream({ method: 'shell_start', params }, sinks)
@@ -450,54 +450,54 @@ export const backend = {
     },
     /** End the process; the run stays listed as finished with its exit code and output tail. */
     stop(folderPath: string, runId: string, identity: TerminalIdentity): Promise<void> {
-      return invoke<void>('terminal_action', { folderPath, runId, terminal: identity, action: 'stop' })
+      return call<void>('terminal_action', { folderPath, runId, terminal: identity, action: 'stop' })
     },
     /** Kill if live and discard the run. Closing a missing run succeeds. */
     close(folderPath: string, runId: string, identity: TerminalIdentity): Promise<void> {
-      return invoke<void>('terminal_action', { folderPath, runId, terminal: identity, action: 'close' })
+      return call<void>('terminal_action', { folderPath, runId, terminal: identity, action: 'close' })
     },
     /** Finished runs of one project, newest first, shared by every client of its host. */
     listCompleted(folderPath: string): Promise<CompletedTerminalItem[]> {
-      return invoke<CompletedTerminalItem[]>('list_completed_terminals', { folderPath })
+      return call<CompletedTerminalItem[]>('list_completed_terminals', { folderPath })
     }
   },
 
   git: {
     listWorktrees(path: string): Promise<GitWorktreeList> {
-      return invoke<GitWorktreeList>('git_worktree_list', { path })
+      return call<GitWorktreeList>('git_worktree_list', { path })
     },
     defaultWorktreePath(path: string, checkout: GitWorktreeCheckout, root: string | null = null): Promise<string> {
-      return invoke<string>('git_worktree_default_path', { path, checkout, root })
+      return call<string>('git_worktree_default_path', { path, checkout, root })
     },
     worktree(path: string, op: GitWorktreeOp): Promise<GitWorktreeResult> {
-      return invoke<GitWorktreeResult>('git_worktree', { path, op })
+      return call<GitWorktreeResult>('git_worktree', { path, op })
     },
     getSummary(path: string): Promise<GitSummary> {
-      return invoke<GitSummary>('git_get_summary', { path })
+      return call<GitSummary>('git_get_summary', { path })
     },
     /** Branch, changed-path count and ahead/behind from one `git status`; for project cards. */
     getBrief(path: string): Promise<GitBrief> {
-      return invoke<GitBrief>('git_get_brief', { path })
+      return call<GitBrief>('git_get_brief', { path })
     },
     /** Arm or repair the folder's git watcher; idempotent and silent on non-repos. */
     watch(projectPath: string): Promise<void> {
-      return invoke<void>('git_watch', { projectPath })
+      return call<void>('git_watch', { projectPath })
     },
     onChanged(handler: (event: GitChangedEvent) => void): Promise<Unsubscribe> {
       return getHostTransport().subscribe('git-changed', handler)
     },
     getGraph(path: string, limit = 100): Promise<GraphCommit[]> {
-      return invoke<GraphCommit[]>('git_get_graph', { path, limit })
+      return call<GraphCommit[]>('git_get_graph', { path, limit })
     },
     getCommitDetail(path: string, hash: string): Promise<CommitDetail | null> {
-      return invoke<CommitDetail | null>('git_get_commit_detail', {
+      return call<CommitDetail | null>('git_get_commit_detail', {
         path,
         hash
       })
     },
     /** Return file content at a git revision (ref and path validated server-side). */
     showFile(projectPath: string, gitRef: string, filePath: string): Promise<string> {
-      return invoke<string>('git_show_file', { projectPath, gitRef, filePath })
+      return call<string>('git_show_file', { projectPath, gitRef, filePath })
     },
     /**
      * Load one file's contents for a working-tree, commit or stash diff.
@@ -509,113 +509,113 @@ export const backend = {
       oldPath: string | null,
       status: FileDiff['status']
     ): Promise<DiffFileContent> {
-      return invoke<DiffFileContent>('diff_get_file', { path, source, filePath, oldPath, status })
+      return call<DiffFileContent>('diff_get_file', { path, source, filePath, oldPath, status })
     },
     /** Per-file patches for a whole diff source, in one git call. Untracked working files are not included. */
     getDiffPatch(path: string, source: DiffSource, pathspecs: string[] = []): Promise<DiffFilePatch[]> {
-      return invoke<DiffFilePatch[]>('diff_get_patch', { path, source, pathspecs })
+      return call<DiffFilePatch[]>('diff_get_patch', { path, source, pathspecs })
     },
 
     // Write operations
     paths(path: string, op: GitPathsOp): Promise<void> {
-      return invoke<void>('git_paths', { path, op })
+      return call<void>('git_paths', { path, op })
     },
     getFullPatch(path: string): Promise<string | null> {
-      return invoke<string | null>('git_get_full_patch', { path })
+      return call<string | null>('git_get_full_patch', { path })
     },
     getPathPatch(path: string, files: string[], staged: boolean | null = null): Promise<string | null> {
-      return invoke<string | null>('git_get_path_patch', {
+      return call<string | null>('git_get_path_patch', {
         path,
         files,
         staged
       })
     },
     getQuickDiffData(projectPath: string, filePath: string): Promise<GitQuickDiffData> {
-      return invoke<GitQuickDiffData>('git_get_quick_diff_data', {
+      return call<GitQuickDiffData>('git_get_quick_diff_data', {
         projectPath,
         filePath
       })
     },
     stageFileContent(projectPath: string, filePath: string, content: string | null): Promise<void> {
-      return invoke<void>('git_stage_file_content', {
+      return call<void>('git_stage_file_content', {
         projectPath,
         filePath,
         content
       })
     },
     commit(path: string, message: string, options: Partial<GitCommitOptions> = {}): Promise<string> {
-      return invoke<string>('git_commit', {
+      return call<string>('git_commit', {
         path,
         message,
         options: { amend: false, all: false, signOff: false, noVerify: false, ...options }
       })
     },
     undoLastCommit(path: string): Promise<string> {
-      return invoke<string>('git_undo_last_commit', { path })
+      return call<string>('git_undo_last_commit', { path })
     },
     remote(path: string, op: GitRemoteOp): Promise<void> {
-      return invoke<void>('git_remote', { path, op })
+      return call<void>('git_remote', { path, op })
     },
     stash(path: string, op: GitStashOp): Promise<void> {
-      return invoke<void>('git_stash', { path, op })
+      return call<void>('git_stash', { path, op })
     },
     stashCount(path: string): Promise<number> {
-      return invoke<number>('git_stash_count', { path })
+      return call<number>('git_stash_count', { path })
     },
     stashList(path: string): Promise<StashEntry[]> {
-      return invoke<StashEntry[]>('git_stash_list', { path })
+      return call<StashEntry[]>('git_stash_list', { path })
     },
     stashFiles(path: string, index: number): Promise<FileDiff[]> {
-      return invoke<FileDiff[]>('git_stash_files', { path, index })
+      return call<FileDiff[]>('git_stash_files', { path, index })
     },
     init(path: string): Promise<void> {
-      return invoke<void>('git_init', { path })
+      return call<void>('git_init', { path })
     },
     cloneInPlace(path: string, url: string): Promise<void> {
-      return invoke<void>('git_clone_in_place', { path, url })
+      return call<void>('git_clone_in_place', { path, url })
     },
 
     listBranches(path: string): Promise<BranchSummary[]> {
-      return invoke<BranchSummary[]>('git_list_branches', { path })
+      return call<BranchSummary[]>('git_list_branches', { path })
     },
     listRemotes(path: string): Promise<GitRemote[]> {
-      return invoke<GitRemote[]>('git_list_remotes', { path })
+      return call<GitRemote[]>('git_list_remotes', { path })
     },
     getBranchCommits(path: string, branch: string, limit = 5): Promise<GraphCommit[]> {
-      return invoke<GraphCommit[]>('git_get_branch_commits', { path, branch, limit })
+      return call<GraphCommit[]>('git_get_branch_commits', { path, branch, limit })
     },
     listTags(path: string): Promise<GitTag[]> {
-      return invoke<GitTag[]>('git_list_tags', { path })
+      return call<GitTag[]>('git_list_tags', { path })
     },
     tag(path: string, op: GitTagOp): Promise<void> {
-      return invoke<void>('git_tag', { path, op })
+      return call<void>('git_tag', { path, op })
     },
     remoteConfig(path: string, op: GitRemoteConfigOp): Promise<void> {
-      return invoke<void>('git_remote_config', { path, op })
+      return call<void>('git_remote_config', { path, op })
     },
     history(path: string, op: GitHistoryOp): Promise<void> {
-      return invoke<void>('git_history', { path, op })
+      return call<void>('git_history', { path, op })
     },
     diffRange(path: string, base: string, target: string | null): Promise<FileDiff[]> {
-      return invoke<FileDiff[]>('git_diff_range', { path, base, target })
+      return call<FileDiff[]>('git_diff_range', { path, base, target })
     },
     mergedBranches(path: string): Promise<string[]> {
-      return invoke<string[]>('git_merged_branches', { path })
+      return call<string[]>('git_merged_branches', { path })
     },
     branch(path: string, op: GitBranchOp): Promise<void> {
-      return invoke<void>('git_branch', { path, op })
+      return call<void>('git_branch', { path, op })
     },
     sequencer(path: string, operation: GitOperationKind, action: GitSequencerAction): Promise<void> {
-      return invoke<void>('git_sequencer', { path, operation, action })
+      return call<void>('git_sequencer', { path, operation, action })
     },
     conflicts(path: string, op: GitConflictsOp): Promise<void> {
-      return invoke<void>('git_conflicts', { path, op })
+      return call<void>('git_conflicts', { path, op })
     }
   },
 
   files: {
     stat(folderPath: string, filePath: string): Promise<FileStat> {
-      return invoke<FileStat>('file_stat', { projectPath: folderPath, filePath })
+      return call<FileStat>('file_stat', { projectPath: folderPath, filePath })
     },
     /** `version` and `size` are the approved stat; the open re-checks that identity once. */
     readStream(
@@ -625,21 +625,21 @@ export const backend = {
       version: string,
       size: number
     ): Promise<FileContent> {
-      return invoke<FileContent>('file_read_stream', { requestId, projectPath: folderPath, filePath, version, size })
+      return call<FileContent>('file_read_stream', { requestId, projectPath: folderPath, filePath, version, size })
     },
     cancelReadStream(requestId: string): Promise<void> {
-      return invoke<void>('file_read_stream_cancel', { requestId })
+      return call<void>('file_read_stream_cancel', { requestId })
     },
     onReadProgress(handler: (event: FileReadProgress) => void): Promise<Unsubscribe> {
       return getHostTransport().subscribe('file-read-progress', handler)
     },
     /** One directory as the explorer renders it. `dirPath` '' is the project root. */
     readDir(projectPath: string, dirPath: string, showHidden: boolean): Promise<ExplorerDirEntry[]> {
-      return invoke<ExplorerDirEntry[]>('files_read_dir', { projectPath, dirPath, showHidden })
+      return call<ExplorerDirEntry[]>('files_read_dir', { projectPath, dirPath, showHidden })
     },
     /** Flat searchable path list for Quick Open and the sidebar filter. */
     listPaths(projectPath: string, showHidden: boolean): Promise<ExplorerPathList> {
-      return invoke<ExplorerPathList>('files_list_paths', { projectPath, showHidden })
+      return call<ExplorerPathList>('files_list_paths', { projectPath, showHidden })
     },
     /** This stream watches one entry without claiming, focusing, or saving its parent. */
     async watch(projectPath: string, filePath: string, signal: AbortSignal, onChanged: () => void): Promise<void> {
@@ -660,7 +660,7 @@ export const backend = {
     },
     /** Watch exactly the directories currently rendered. */
     watchDirs(projectPath: string, dirs: string[]): Promise<void> {
-      return invoke<void>('files_watch_dirs', { projectPath, dirs })
+      return call<void>('files_watch_dirs', { projectPath, dirs })
     },
     onChanged(handler: (event: FilesChangedEvent) => void): Promise<Unsubscribe> {
       return getHostTransport().subscribe('files-changed', handler)
@@ -676,7 +676,7 @@ export const backend = {
      * Files over 16 MiB reject with `{ kind: 'tooLarge', size, limit }`; those stream.
      */
     read(projectPath: string, filePath: string): Promise<FileContent> {
-      return invoke<FileContent>('file_read', { projectPath, filePath })
+      return call<FileContent>('file_read', { projectPath, filePath })
     },
     /**
      * `expectedVersion` is the version the caller last read; a mismatch rejects
@@ -689,16 +689,16 @@ export const backend = {
       content: string,
       expectedVersion: string | null = null
     ): Promise<string> {
-      return invoke<string>('file_write', { projectPath, filePath, content, expectedVersion })
+      return call<string>('file_write', { projectPath, filePath, content, expectedVersion })
     },
     createDir(projectPath: string, dirPath: string): Promise<void> {
-      return invoke<void>('file_create_dir', { projectPath, dirPath })
+      return call<void>('file_create_dir', { projectPath, dirPath })
     },
     rename(projectPath: string, oldPath: string, newPath: string): Promise<void> {
-      return invoke<void>('file_rename', { projectPath, oldPath, newPath })
+      return call<void>('file_rename', { projectPath, oldPath, newPath })
     },
     delete(projectPath: string, filePath: string, permanent = false): Promise<void> {
-      return invoke<void>('file_delete', { projectPath, filePath, permanent })
+      return call<void>('file_delete', { projectPath, filePath, permanent })
     },
     paste(
       projectPath: string,
@@ -709,7 +709,7 @@ export const backend = {
       renameMap?: Record<string, string>,
       permanent = false
     ): Promise<FilePasteMapping[]> {
-      return invoke<FilePasteMapping[]>('file_paste', {
+      return call<FilePasteMapping[]>('file_paste', {
         projectPath,
         targetDir,
         op,
@@ -720,7 +720,7 @@ export const backend = {
       })
     },
     pasteCollisions(projectPath: string, targetDir: string, sources: string[]): Promise<FilePasteCollision[]> {
-      return invoke<FilePasteCollision[]>('file_paste_collisions', {
+      return call<FilePasteCollision[]>('file_paste_collisions', {
         projectPath,
         targetDir,
         sources
@@ -730,21 +730,21 @@ export const backend = {
 
   sessionIndex: {
     get(folderPath: string): Promise<SessionIndexSnapshot> {
-      return invoke<SessionIndexSnapshot>('session_index_get', { folderPath })
+      return call<SessionIndexSnapshot>('session_index_get', { folderPath })
     },
     /** Schedules source refreshes and returns the cache with refreshing flags set. */
     refresh(folderPath: string): Promise<SessionIndexSnapshot> {
-      return invoke<SessionIndexSnapshot>('session_index_refresh', { folderPath })
+      return call<SessionIndexSnapshot>('session_index_refresh', { folderPath })
     },
     setArchived(folderPath: string, sessionId: string, archived: boolean): Promise<SessionIndexSnapshot> {
-      return invoke<SessionIndexSnapshot>('session_index_set_archived', {
+      return call<SessionIndexSnapshot>('session_index_set_archived', {
         folderPath,
         sessionId,
         archived
       })
     },
     setPinned(folderPath: string, sessionId: string, pinned: boolean): Promise<SessionIndexSnapshot> {
-      return invoke<SessionIndexSnapshot>('session_index_set_pinned', {
+      return call<SessionIndexSnapshot>('session_index_set_pinned', {
         folderPath,
         sessionId,
         pinned
@@ -760,28 +760,28 @@ export const backend = {
       return getHostTransport().subscribe('nix-changed', handler)
     },
     detect(folderPath: string): Promise<NixDetection> {
-      return invoke<NixDetection>('nix_detect', { folderPath })
+      return call<NixDetection>('nix_detect', { folderPath })
     },
     select(folderPath: string, nixFile: string): Promise<NixEnvRecord> {
-      return invoke<NixEnvRecord>('nix_select', { folderPath, nixFile })
+      return call<NixEnvRecord>('nix_select', { folderPath, nixFile })
     },
     evaluate(folderPath: string): Promise<NixEnvRecord> {
-      return invoke<NixEnvRecord>('nix_evaluate', { folderPath })
+      return call<NixEnvRecord>('nix_evaluate', { folderPath })
     },
     clear(folderPath: string): Promise<void> {
-      return invoke<void>('nix_clear', { folderPath })
+      return call<void>('nix_clear', { folderPath })
     },
     lint(folderPath: string, filePath: string): Promise<NixDiagnostic[]> {
-      return invoke<NixDiagnostic[]>('nix_lint', { folderPath, filePath })
+      return call<NixDiagnostic[]>('nix_lint', { folderPath, filePath })
     }
   },
 
   axo: {
     models(folderPath?: string | null): Promise<ChatModel[]> {
-      return invokeOnHost('axo_models', folderPath)
+      return callOnHost('axo_models', folderPath)
     },
     providers(scopeFolder: string | null = null, folderPath?: string | null): Promise<AxoProvidersPayload> {
-      return invokeOnHost('axo_providers', folderPath, { scopeFolder })
+      return callOnHost('axo_providers', folderPath, { scopeFolder })
     },
     setProviderKey(
       provider: string,
@@ -789,25 +789,25 @@ export const backend = {
       scopeFolder: string | null = null,
       folderPath?: string | null
     ): Promise<void> {
-      return invokeOnHost('axo_provider_set_key', folderPath, { provider, key, scopeFolder })
+      return callOnHost('axo_provider_set_key', folderPath, { provider, key, scopeFolder })
     },
     removeProvider(provider: string, scopeFolder: string | null = null, folderPath?: string | null): Promise<void> {
-      return invokeOnHost('axo_provider_remove', folderPath, { provider, scopeFolder })
+      return callOnHost('axo_provider_remove', folderPath, { provider, scopeFolder })
     },
     refreshModels(folderPath?: string | null): Promise<void> {
-      return invokeOnHost('axo_models_refresh', folderPath)
+      return callOnHost('axo_models_refresh', folderPath)
     },
     /** Lists `provider`'s models again. */
     relistProvider(provider: string, folderPath?: string | null): Promise<void> {
-      return invokeOnHost('axo_provider_relist', folderPath, { provider })
+      return callOnHost('axo_provider_relist', folderPath, { provider })
     },
     /** Every model of each provider, blocked or not, by provider id. */
     providerModels(providers: string[], folderPath?: string | null): Promise<Record<string, AxoProviderModel[]>> {
-      return invokeOnHost('axo_provider_models', folderPath, { providers })
+      return callOnHost('axo_provider_models', folderPath, { providers })
     },
     /** Ticks or unticks `target`, a provider id or a `provider/model` selector, in the global policy. */
     setModelPolicy(target: string, enabled: boolean, folderPath?: string | null): Promise<void> {
-      return invokeOnHost('axo_model_policy_set', folderPath, { target, enabled })
+      return callOnHost('axo_model_policy_set', folderPath, { target, enabled })
     },
     /**
      * Adds or removes one regex in the global (`provider` null) or a provider's rules. Resolves
@@ -820,7 +820,7 @@ export const backend = {
       pattern: string,
       folderPath?: string | null
     ): Promise<void> {
-      return invokeOnHost('axo_model_policy_edit', folderPath, { provider, side, op, pattern })
+      return callOnHost('axo_model_policy_edit', folderPath, { provider, side, op, pattern })
     },
     /** Validates and counts `patterns` over `provider`'s model ids, or with `provider` null over the selectors of `providers`. */
     previewModelPolicy(
@@ -829,14 +829,14 @@ export const backend = {
       patterns: string[],
       folderPath?: string | null
     ): Promise<AxoModelRulePreview> {
-      return invokeOnHost('axo_model_policy_preview', folderPath, { provider, providers, patterns })
+      return callOnHost('axo_model_policy_preview', folderPath, { provider, providers, patterns })
     },
     usage(folderPath?: string | null): Promise<Record<string, AxoAccountUsage>> {
-      return invokeOnHost('axo_usage', folderPath)
+      return callOnHost('axo_usage', folderPath)
     },
     /** Asks the host for fresh usage reports from `providers`; resolves to the failures by provider id. */
     refreshUsage(providers: string[], folderPath?: string | null): Promise<Record<string, string>> {
-      return invokeOnHost('axo_usage_refresh', folderPath, { providers })
+      return callOnHost('axo_usage_refresh', folderPath, { providers })
     },
     onModelsChanged(handler: (event: { server: string | null }) => void): Promise<Unsubscribe> {
       return getHostTransport().subscribe('models-changed', handler)
@@ -845,47 +845,47 @@ export const backend = {
       return getHostTransport().subscribe('usage-changed', handler)
     },
     extensions(scopeFolder: string | null, folderPath?: string | null): Promise<AxoExtensions> {
-      return invokeOnHost('axo_extensions_get', folderPath, { scopeFolder })
+      return callOnHost('axo_extensions_get', folderPath, { scopeFolder })
     },
     setExtensionsEnabled(enabled: AxoEnabledExtension[], folderPath?: string | null): Promise<void> {
-      return invokeOnHost('axo_extensions_set_enabled', folderPath, { enabled })
+      return callOnHost('axo_extensions_set_enabled', folderPath, { enabled })
     },
     setProjectExtensionsEnabled(
       scopeFolder: string,
       enabled: AxoEnabledExtension[],
       folderPath?: string | null
     ): Promise<void> {
-      return invokeOnHost('axo_project_extensions_set_enabled', folderPath, { scopeFolder, enabled })
+      return callOnHost('axo_project_extensions_set_enabled', folderPath, { scopeFolder, enabled })
     },
     retryExtension(id: string, scopeFolder: string | null, folderPath?: string | null): Promise<void> {
-      return invokeOnHost('axo_extension_retry', folderPath, { id, scopeFolder })
+      return callOnHost('axo_extension_retry', folderPath, { id, scopeFolder })
     },
     reloadExtension(id: string, scopeFolder: string | null, folderPath?: string | null): Promise<void> {
-      return invokeOnHost('axo_extension_reload', folderPath, { id, scopeFolder })
+      return callOnHost('axo_extension_reload', folderPath, { id, scopeFolder })
     },
     installExtensionDependencies(id: string, scopeFolder: string | null, folderPath?: string | null): Promise<void> {
-      return invokeOnHost('axo_extension_install_dependencies', folderPath, { id, scopeFolder })
+      return callOnHost('axo_extension_install_dependencies', folderPath, { id, scopeFolder })
     },
     inspectExtension(source: AxoExtensionSource, folderPath?: string | null): Promise<AxoExtensionStage> {
-      return invokeOnHost('axo_extension_inspect', folderPath, { source })
+      return callOnHost('axo_extension_inspect', folderPath, { source })
     },
     discardExtensionStage(stageId: string, folderPath?: string | null): Promise<void> {
-      return invokeOnHost('axo_extension_stage_discard', folderPath, { stageId })
+      return callOnHost('axo_extension_stage_discard', folderPath, { stageId })
     },
     installExtension(stageId: string, replaceOrigin: boolean, folderPath?: string | null): Promise<AxoInstallOutcome> {
-      return invokeOnHost('axo_extension_install', folderPath, { stageId, replaceOrigin })
+      return callOnHost('axo_extension_install', folderPath, { stageId, replaceOrigin })
     },
     rollbackExtension(id: string, folderPath?: string | null): Promise<void> {
-      return invokeOnHost('axo_extension_rollback', folderPath, { id })
+      return callOnHost('axo_extension_rollback', folderPath, { id })
     },
     uninstallExtension(id: string, deleteData: boolean, folderPath?: string | null): Promise<void> {
-      return invokeOnHost('axo_extension_uninstall', folderPath, { id, deleteData })
+      return callOnHost('axo_extension_uninstall', folderPath, { id, deleteData })
     },
     extensionsMemory(scopeFolder: string | null, folderPath?: string | null): Promise<AxoRunnerMemory[]> {
-      return invokeOnHost('axo_extensions_memory', folderPath, { scopeFolder })
+      return callOnHost('axo_extensions_memory', folderPath, { scopeFolder })
     },
     checkExtensionsBun(folderPath?: string | null): Promise<void> {
-      return invokeOnHost('axo_extensions_check_bun', folderPath)
+      return callOnHost('axo_extensions_check_bun', folderPath)
     },
     onExtensionsChanged(handler: (event: { server: string | null }) => void): Promise<Unsubscribe> {
       return getHostTransport().subscribe('extensions-changed', handler)
@@ -905,63 +905,63 @@ export const backend = {
       scopeFolder: string | null = null,
       folderPath?: string | null
     ): Promise<AxoLoginStarted> {
-      return invokeOnHost('axo_login_start', folderPath, { provider, scopeFolder })
+      return callOnHost('axo_login_start', folderPath, { provider, scopeFolder })
     },
     piSignInOptions(folderPath?: string | null): Promise<AxoPiSignInOption[]> {
-      return invokeOnHost('axo_pi_sign_in_options', folderPath)
+      return callOnHost('axo_pi_sign_in_options', folderPath)
     },
     piSignInStart(provider: string, method: AxoPiMethod, folderPath?: string | null): Promise<AxoLoginStarted> {
-      return invokeOnHost('axo_pi_sign_in_start', folderPath, { provider, method })
+      return callOnHost('axo_pi_sign_in_start', folderPath, { provider, method })
     },
     loginSubmit(loginId: string, questionId: number, answer: string, folderPath?: string | null): Promise<void> {
-      return invokeOnHost('axo_login_submit', folderPath, { loginId, questionId, answer })
+      return callOnHost('axo_login_submit', folderPath, { loginId, questionId, answer })
     },
     loginStatus(loginId: string, folderPath?: string | null): Promise<AxoLoginStatus> {
-      return invokeOnHost('axo_login_status', folderPath, { loginId })
+      return callOnHost('axo_login_status', folderPath, { loginId })
     },
     loginCancel(loginId: string, folderPath?: string | null): Promise<void> {
-      return invokeOnHost('axo_login_cancel', folderPath, { loginId })
+      return callOnHost('axo_login_cancel', folderPath, { loginId })
     },
     keywords(folderPath?: string | null): Promise<AxoKeywordInfo[]> {
-      return invokeOnHost('axo_keywords', folderPath)
+      return callOnHost('axo_keywords', folderPath)
     },
     webToolsStatus(folderPath?: string | null): Promise<AxoWebToolsStatusPayload> {
-      return invokeOnHost('axo_web_tools_status', folderPath)
+      return callOnHost('axo_web_tools_status', folderPath)
     },
     setSearchKey(provider: string, key: string, folderPath?: string | null): Promise<void> {
-      return invokeOnHost('axo_search_key_set', folderPath, { provider, key })
+      return callOnHost('axo_search_key_set', folderPath, { provider, key })
     },
     removeSearchKey(provider: string, folderPath?: string | null): Promise<void> {
-      return invokeOnHost('axo_search_key_remove', folderPath, { provider })
+      return callOnHost('axo_search_key_remove', folderPath, { provider })
     },
     refreshDocs(source: string | null, folderPath?: string | null): Promise<void> {
-      return invokeOnHost('axo_docs_refresh', folderPath, { source })
+      return callOnHost('axo_docs_refresh', folderPath, { source })
     },
     removeDocs(source: string | null, folderPath?: string | null): Promise<void> {
-      return invokeOnHost('axo_docs_remove', folderPath, { source })
+      return callOnHost('axo_docs_remove', folderPath, { source })
     }
   },
 
   memory: {
     status(folderPath?: string | null): Promise<MemoryStatus> {
-      return invokeOnHost('memory_status', folderPath)
+      return callOnHost('memory_status', folderPath)
     },
     retryDownload(folderPath?: string | null): Promise<void> {
-      return invokeOnHost('memory_retry_download', folderPath)
+      return callOnHost('memory_retry_download', folderPath)
     },
     ensureBank(name: string, folderPath?: string | null): Promise<string> {
-      return invokeOnHost('memory_ensure_bank', folderPath, { name })
+      return callOnHost('memory_ensure_bank', folderPath, { name })
     },
     captures(query: MemoryCaptureQuery, folderPath?: string | null): Promise<MemoryCaptureRun[]> {
-      return invokeOnHost('memory_captures', folderPath, { query })
+      return callOnHost('memory_captures', folderPath, { query })
     },
     revertFact(factId: number, folderPath?: string | null): Promise<MemoryCaptureRun> {
-      return invokeOnHost('memory_capture_revert', folderPath, { factId })
+      return callOnHost('memory_capture_revert', folderPath, { factId })
     },
     /** The active bank name for a folder; `null` when memory is off for it. */
     folder(folderPath: string): Promise<string | null> {
       const scopeFolder = splitLocation(folderPath).path
-      return invokeOnHost('memory_folder', folderPath, { scopeFolder })
+      return callOnHost('memory_folder', folderPath, { scopeFolder })
     },
     onCaptureChanged(
       handler: (event: { server: string | null; capture: MemoryCaptureRun; notify: boolean }) => void
@@ -974,91 +974,100 @@ export const backend = {
   predict: {
     /** `before` and `after` come from the one run of typed text holding the caret. */
     complete(before: string, after: string): Promise<PredictSuggestion | null> {
-      return invoke('predict_complete', { before, after })
+      return call('predict_complete', { before, after })
     },
     status(): Promise<PredictStatus> {
-      return invoke('predict_status')
+      return call('predict_status')
     },
     /** Forgets everything learned. */
     reset(): Promise<void> {
-      return invoke('predict_reset')
+      return call('predict_reset')
     },
     /** Imports past user prompts from local Axo chat history; returns prompt count. */
     seed(): Promise<number> {
-      return invoke('predict_seed')
+      return call('predict_seed')
     }
   },
 
   settings: {
     setMemory(settings: MemorySettings, folderPath?: string): Promise<MemorySettings> {
-      return invokeOnHost<MemorySettings>('settings_set_memory', folderPath, { settings })
+      return callOnHost<MemorySettings>('settings_set_memory', folderPath, { settings })
     },
     setPredict(settings: PredictSettings): Promise<PredictSettings> {
-      return invoke('settings_set_predict', { settings })
+      return call('settings_set_predict', { settings })
     },
     setAxo(patch: Record<string, unknown>, folderPath?: string): Promise<AxoSettings> {
-      return invokeOnHost('settings_set_axo', folderPath, { patch })
+      return callOnHost('settings_set_axo', folderPath, { patch })
     },
     // Resolved global settings for the host that owns `folderPath`, without project overrides.
     get(folderPath?: string): Promise<SettingsPayload> {
-      return invokeOnHost<SettingsPayload>('settings_get', folderPath)
+      return callOnHost<SettingsPayload>('settings_get', folderPath)
     },
     getEffective(folderPath?: string): Promise<EffectiveSettingsPayload> {
-      return invoke<EffectiveSettingsPayload>('settings_get_effective', { folderPath: folderPath ?? null })
+      return call<EffectiveSettingsPayload>('settings_get_effective', { folderPath: folderPath ?? null })
+    },
+    createGlobalFile(): Promise<SettingsFileResult> {
+      return call('settings_create_global_file')
+    },
+    createModelsFile(): Promise<SettingsFileResult> {
+      return call('axo_create_models_file')
     },
     openFolderFile(folderPath: string): Promise<SettingsFileResult> {
-      return invoke<SettingsFileResult>('settings_open_folder_file', { folderPath })
+      return call<SettingsFileResult>('settings_open_folder_file', { folderPath })
     },
     onChanged(handler: (event: SettingsChangedEvent) => void): Promise<Unsubscribe> {
       return getHostTransport().subscribe('settings-changed', handler)
     },
     setWindow(settings: WindowSettings): Promise<WindowSettings> {
-      return invoke<WindowSettings>('settings_set_window', { settings })
+      return call<WindowSettings>('settings_set_window', { settings })
     },
     setTypography(settings: TypographySettings): Promise<TypographySettings> {
-      return invoke<TypographySettings>('settings_set_typography', { settings })
+      return call<TypographySettings>('settings_set_typography', { settings })
     },
     setNix(settings: NixSettings, folderPath?: string): Promise<NixSettings> {
-      return invokeOnHost<NixSettings>('settings_set_nix', folderPath, { settings })
+      return callOnHost<NixSettings>('settings_set_nix', folderPath, { settings })
     },
     setFormatting(formatting: FormattingSettings, folderPath?: string): Promise<FormattingSettings> {
-      return invokeOnHost<FormattingSettings>('settings_set_formatting', folderPath, { formatting })
+      return callOnHost<FormattingSettings>('settings_set_formatting', folderPath, { formatting })
     },
     setShellConfig(config: ShellConfig, folderPath?: string): Promise<ShellConfig> {
-      return invokeOnHost<ShellConfig>('settings_set_shell_config', folderPath, { config })
+      return callOnHost<ShellConfig>('settings_set_shell_config', folderPath, { config })
     }
   },
 
   shortcuts: {
+    createGlobalFile(): Promise<SettingsFileResult> {
+      return call('shortcuts_create_global_file')
+    },
     getGlobal(): Promise<ShortcutsFilePayload> {
-      return invoke<ShortcutsFilePayload>('shortcuts_get_global')
+      return call<ShortcutsFilePayload>('shortcuts_get_global')
     },
     setGlobal(value: unknown): Promise<ShortcutsFilePayload> {
-      return invoke<ShortcutsFilePayload>('shortcuts_set_global', { value })
+      return call<ShortcutsFilePayload>('shortcuts_set_global', { value })
     }
   },
 
   integrations: {
     getCatalog(folderPath?: string | null): Promise<IntegrationCatalog> {
-      return invokeOnHost<IntegrationCatalog>('integrations_get_catalog', folderPath)
+      return callOnHost<IntegrationCatalog>('integrations_get_catalog', folderPath)
     },
     getGrammars(folderPath?: string | null): Promise<IntegrationGrammar[]> {
-      return invokeOnHost<IntegrationGrammar[]>('integrations_get_grammars', folderPath)
+      return callOnHost<IntegrationGrammar[]>('integrations_get_grammars', folderPath)
     },
     reload(folderPath?: string | null): Promise<void> {
-      return invokeOnHost<void>('integrations_reload', folderPath)
+      return callOnHost<void>('integrations_reload', folderPath)
     }
   },
 
   environment: {
     reload(folderPath?: string | null): Promise<void> {
-      return invokeOnHost<void>('environment_reload', folderPath)
+      return callOnHost<void>('environment_reload', folderPath)
     }
   },
 
   configSchemas: {
     list(folderPath?: string | null): Promise<ConfigSchemaEntry[]> {
-      return invokeOnHost<ConfigSchemaEntry[]>('config_schemas_list', folderPath)
+      return callOnHost<ConfigSchemaEntry[]>('config_schemas_list', folderPath)
     }
   },
 
@@ -1067,23 +1076,23 @@ export const backend = {
       return getHostTransport().subscribe('notes-changed', handler)
     },
     list(folderPath: string): Promise<Note[]> {
-      return invoke<Note[]>('notes_list', { folderPath })
+      return call<Note[]>('notes_list', { folderPath })
     },
     save(folderPath: string, input: NoteInput): Promise<NoteSaved> {
-      return invoke<NoteSaved>('notes_save', { folderPath, input })
+      return call<NoteSaved>('notes_save', { folderPath, input })
     },
     archive(folderPath: string, noteId: string, archived: boolean): Promise<void> {
-      return invoke<void>('notes_archive', { folderPath, noteId, archived })
+      return call<void>('notes_archive', { folderPath, noteId, archived })
     },
     delete(folderPath: string, noteId: string): Promise<NoteDeleted> {
-      return invoke<NoteDeleted>('notes_delete', { folderPath, noteId })
+      return call<NoteDeleted>('notes_delete', { folderPath, noteId })
     },
     /** The checked project-relative path of an existing note's attachment file. */
     resolveAttachment(folderPath: string, noteId: string, name: string): Promise<string> {
-      return invoke<string>('notes_resolve_attachment', { folderPath, noteId, name })
+      return call<string>('notes_resolve_attachment', { folderPath, noteId, name })
     },
     renameTag(folderPath: string, from: string, to: string | null): Promise<void> {
-      return invoke<void>('notes_rename_tag', { folderPath, from, to })
+      return call<void>('notes_rename_tag', { folderPath, from, to })
     }
   },
 
@@ -1093,7 +1102,7 @@ export const backend = {
     },
     /** Return the parsed task list for a folder. Empty array when no `.axome/tasks.jsonc` exists. */
     list(folderPath: string): Promise<TaskDefinition[]> {
-      return invoke<TaskDefinition[]>('tasks_list', { folderPath })
+      return call<TaskDefinition[]>('tasks_list', { folderPath })
     },
     start(params: TaskStreamRequest['params'], sinks: PtySinks): PtyStreamHandle {
       return getHostTransport().openStream({ method: 'tasks_start', params }, sinks)
@@ -1102,21 +1111,21 @@ export const backend = {
 
   formatting: {
     format(folderPath: string, filePath: string, formatterId: string, content: string): Promise<string> {
-      return invoke<string>('formatting_format', { folderPath, filePath, formatterId, content })
+      return call<string>('formatting_format', { folderPath, filePath, formatterId, content })
     },
     listFormatters(folderPath?: string | null): Promise<FormatterStatus[]> {
-      return invoke<FormatterStatus[]>('formatting_list_formatters', { folderPath: folderPath ?? null })
+      return call<FormatterStatus[]>('formatting_list_formatters', { folderPath: folderPath ?? null })
     }
   },
 
   lsp: {
     listServers(folderPath?: string): Promise<LspServerSettingsEntry[]> {
-      return invoke<LspServerSettingsEntry[]>('lsp_list_servers', {
+      return call<LspServerSettingsEntry[]>('lsp_list_servers', {
         folderPath: folderPath ?? null
       })
     },
     setServerConfig(config: LspServerConfig, folderPath?: string): Promise<LspServerConfig> {
-      return invokeOnHost<LspServerConfig>('lsp_set_server_config', folderPath, { config })
+      return callOnHost<LspServerConfig>('lsp_set_server_config', folderPath, { config })
     },
     start(
       sessionId: string,
@@ -1134,10 +1143,10 @@ export const backend = {
       )
     },
     send(sessionId: string, messageJson: string): Promise<void> {
-      return invoke<void>('lsp_send', { sessionId, messageJson })
+      return call<void>('lsp_send', { sessionId, messageJson })
     },
     stop(sessionId: string): Promise<void> {
-      return invoke<void>('lsp_stop', { sessionId })
+      return call<void>('lsp_stop', { sessionId })
     }
   }
 }

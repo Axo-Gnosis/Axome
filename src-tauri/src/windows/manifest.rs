@@ -83,7 +83,8 @@ impl WindowCoordinatorService {
     pub(super) fn current_manifest(&self) -> WindowManifest {
         let records = self.records.lock();
         let mut windows: Vec<_> = records
-            .live_windows()
+            .windows
+            .values()
             .map(LiveWindowRecord::manifest_entry)
             .collect();
         // Tauri requests automatic exit after the final window is destroyed.
@@ -101,7 +102,7 @@ impl WindowCoordinatorService {
         let minimized = window.is_minimized().unwrap_or(false);
         let maximized = window.is_maximized().unwrap_or(false);
         let mut records = self.records.lock();
-        let Some(record) = records.get_mut(label) else {
+        let Some(record) = records.windows.get_mut(label) else {
             return;
         };
         record.maximized = maximized;

@@ -8,7 +8,6 @@ import {
   removeTextRightTabs
 } from '$lib/features/workbench/rightPane.svelte'
 import { logClientError } from '$lib/utils/client-error'
-import { isPathWithin } from '$lib/utils/paths'
 import { projectDiskTarget, type DiskTarget, type SnapshotTarget } from '$lib/features/workbench/document'
 import { revealTextTab, type TextRevealTarget } from './buffers.svelte'
 
@@ -21,19 +20,18 @@ export interface OpenTextOptions {
 
 let fileSyncListeners: Promise<void> | null = null
 
-/** Install window-targeted coordinator listeners once for this webview. */
+/** Install host file event listeners once per client. */
 export function ensureTextFileSyncListeners(): Promise<void> {
   if (fileSyncListeners) return fileSyncListeners
 
   fileSyncListeners = Promise.all([
-    backend.files.onPathChanged(({ oldPath, newPath, movedClaims }) => {
-      void moveTextRightTabs((path, claimPath) => {
-        if (claimPath && movedClaims) return movedClaims[claimPath] ?? null
-        return isPathWithin(oldPath, path) ? `${newPath}${path.slice(oldPath.length)}` : null
-      }).catch((error) => logClientError('file move update failed', { oldPath, newPath, error }))
+    backend.files.onPathChanged(({ oldPath, newPath }) => {
+      void moveTextRightTabs(oldPath, newPath).catch((error) =>
+        logClientError('file move update failed', { oldPath, newPath, error })
+      )
     }),
-    backend.files.onDeleted(({ filePath, releasedClaims }) => {
-      void removeTextRightTabs(filePath, releasedClaims).catch((error) =>
+    backend.files.onDeleted(({ filePath }) => {
+      void removeTextRightTabs(filePath).catch((error) =>
         logClientError('file removal update failed', { filePath, error })
       )
     })

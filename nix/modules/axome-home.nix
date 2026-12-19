@@ -94,7 +94,9 @@ in
         X-SwitchMethod = "keep-old";
       };
       Service = {
-        ExecStart = "${cfg.service.package}/bin/axome-server serve";
+        ExecStart =
+          "${cfg.service.package}/bin/axome-server serve"
+          + lib.optionalString (cfg.package != null) " --desktop ${cfg.package}/bin/axome";
         Restart = "on-failure";
         KillMode = "mixed";
       };

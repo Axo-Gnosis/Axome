@@ -274,7 +274,7 @@ Use `Ctrl+Shift+P` for workbench commands, `Ctrl+P` to find files, or `Ctrl+O` t
 
 A file link opens in the split of the project it came from, even when the file lives outside that project. The editor reads and saves on the file's actual host. Outside files don't participate in that project's Git, language server, file comparison, or task `${file}` substitution.
 
-On desktop, `axome <file>` first raises the tab if the file is already open, including a tab in an inactive project. Otherwise, **Prefer Existing Folder Window** uses the focused window's visible project if it contains the file, then the deepest containing open project, breaking ties by recent window focus. With no match, it opens a new window rooted at the Git root or the file's parent. **Focused Window** puts the file in the current window's visible project even if it is outside that project, falling back to the Git root or parent if no project is visible. **New Window** opens a fresh window at that root. Exact tabs win in all three modes. Directories keep their separate routing setting. Linux desktop registration covers directories and the Axome scheme; Axome does not register defaults for regular file types.
+On desktop, files and folders opened from the command line or another application go to the most recently focused window, or a new window if none is open. For a file, Axome opens its Git root or, outside a repository, its parent folder. Linux desktop registration covers directories and the Axome scheme; Axome does not register defaults for regular file types.
 
 ### Isolate work with Git worktrees
 

@@ -1,18 +1,19 @@
-use crate::support::{init_repo, serve_dirs, Daemon};
+use crate::{
+    service::{local_client, machines_changed},
+    support::{init_repo, serve_dirs, Daemon},
+};
 use anyhow::{bail, Result};
 use axome_client::{
-    local,
     wire::{read_frame, read_tagged_frame, write_raw_frame, Frame},
-    Identity, RemoteClient, RemoteError,
+    RemoteClient, RemoteError,
 };
 use axome_protocol::{
     machines::MachineState,
     pty::{PtyEvent, PtyKind},
     rpc::{EventFrame, HostEventWire, Open, PtyDown, Reply, Request, Response, WireError},
-    settings::RemoteSettings,
 };
-use axome_server::{auth, serve};
-use std::{collections::BTreeMap, fs, time::Duration};
+use axome_server::serve;
+use std::{fs, time::Duration};
 use tokio::time::timeout;
 
 const WAIT: Duration = Duration::from_secs(15);
@@ -20,33 +21,11 @@ const WAIT: Duration = Duration::from_secs(15);
 async fn paired_hub() -> Result<(Daemon, Daemon, RemoteClient, String)> {
     let a = Daemon::start(None).await?;
     let b = Daemon::start(None).await?;
-    let identity = Identity::load(&a.config.path().join("server.pem"))?;
-    let pairing = RemoteClient::connect(
-        &a.endpoint,
-        b.handle.local_addr,
-        &identity,
-        b.handle.fingerprint,
-    )
-    .await?;
-    pairing
-        .pair(&auth::write_pairing_token(b.config.path())?, "A")
-        .await?;
-    pairing.close();
-    let dirs = serve_dirs(a.config.path(), a.data.path()).dirs;
-    let client = local::connect(&a.endpoint, &dirs, &local::discover(&dirs)?).await?;
-    let id = b.handle.fingerprint.id();
-    client
-        .settings_replace_remotes(
-            BTreeMap::new(),
-            BTreeMap::from([(
-                "B".into(),
-                RemoteSettings {
-                    address: b.handle.local_addr.to_string(),
-                    fingerprint: b.handle.fingerprint.to_string(),
-                },
-            )]),
-        )
-        .await?;
+    let client = local_client(&a).await?;
+    let id = client
+        .machine_pair(b.pair_link()?, "B".into(), false)
+        .await?
+        .id;
     Ok((a, b, client, id))
 }
 
@@ -191,23 +170,22 @@ async fn loss_fails_requests_and_reconnects_without_another_open() -> Result<()>
     client.call(Some(&id), &request).await?;
     expect_status(&mut events, &id, MachineState::Connected).await?;
     let mut options = serve_dirs(b.config.path(), b.data.path());
+    let b_address = b.handle.local_addr.to_string();
     options.listen = Some(b.handle.local_addr);
     b.handle.shutdown().await;
     expect_status(&mut events, &id, MachineState::Unreachable).await?;
     // Make a retry fail immediately rather than waiting for the QUIC handshake timeout.
-    let remotes = client.settings_get_effective(None).await?.settings.remotes;
-    let mut invalid = remotes.clone();
-    invalid.get_mut("B").unwrap().address = "missing-port".into();
-    client
-        .settings_replace_remotes(remotes.clone(), invalid.clone())
-        .await?;
+    let path = a.config.path().join("settings.jsonc");
+    let saved = fs::read_to_string(&path)?;
+    fs::write(&path, saved.replace(&b_address, "missing-port"))?;
+    machines_changed(&mut events).await?;
     assert!(matches!(
         client.call(Some(&id), &request).await,
         Err(RemoteError::Wire(WireError::HostUnavailable {host, message}))
             if host == id && message.contains("missing-port")
     ));
     expect_status(&mut events, &id, MachineState::Unreachable).await?;
-    client.settings_replace_remotes(invalid, remotes).await?;
+    fs::write(path, saved)?;
     let restarted = serve(options).await?;
     expect_status(&mut events, &id, MachineState::Connected).await?;
     client.call(Some(&id), &request).await?;

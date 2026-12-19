@@ -8,7 +8,8 @@ import { save } from '@tauri-apps/plugin-dialog'
 import { openUrl } from '@tauri-apps/plugin-opener'
 import { hostOf } from '$lib/utils/location'
 import { loadStreamedAsset } from './assets'
-import type { OpenTarget, SettingsFileResult, ShortcutsFileResult } from '$lib/types/backend'
+import { backend } from '$lib/api/backend'
+import type { OpenTarget, SettingsFileResult } from '$lib/types/backend'
 import type { NativePlatform, OsDropEvent, Platform } from './index'
 
 function onEvent<T>(name: string, handler: (payload: T) => void): Promise<() => void> {
@@ -17,6 +18,12 @@ function onEvent<T>(name: string, handler: (payload: T) => void): Promise<() => 
 
 function onWindowEvent<T>(name: string, handler: (payload: T) => void): Promise<() => void> {
   return getCurrentWindow().listen<T>(name, ({ payload }) => handler(payload))
+}
+
+async function openSettingsFile(created: Promise<SettingsFileResult>): Promise<SettingsFileResult> {
+  const result = await created
+  await invoke<void>('open_path', { path: result.path })
+  return result
 }
 
 const native: NativePlatform = {
@@ -30,7 +37,6 @@ const native: NativePlatform = {
   window: {
     create: () => invoke<string>('window_create'),
     ready: () => invoke<void>('window_ready'),
-    setOpenFolders: (folders) => invoke<void>('window_set_open_folders', { folders }),
     openTargetFinished: (target) => invoke<void>('window_open_target_finished', { target }),
     onCloseRequested: (handler) => getCurrentWindow().onCloseRequested(handler),
     onOpenTarget: (handler) => onWindowEvent<OpenTarget>('open-target', handler),
@@ -42,17 +48,19 @@ const native: NativePlatform = {
   },
   files: {
     reveal: (path) => invoke<void>('file_reveal', { path }),
-    openInTerminal: (path) => invoke<void>('folder_open_in_terminal', { path }),
+    async openInTerminal(path) {
+      if (hostOf(path)) throw new Error('External terminals require a local folder')
+      const env = await backend.folders.env(path)
+      await invoke<void>('folder_open_in_terminal', { path, env })
+    },
     clipboardCopyFiles: (paths, op) => invoke<void>('clipboard_copy_files', { paths, op }),
-    clipboardReadFiles: () => invoke<{ op: 'copy' | 'cut'; paths: string[] } | null>('clipboard_read_files'),
-    claimFile: (filePath) => invoke<void>('window_claim_file', { filePath }),
-    releaseFile: (filePath) => invoke<void>('window_release_file', { filePath })
+    clipboardReadFiles: () => invoke<{ op: 'copy' | 'cut'; paths: string[] } | null>('clipboard_read_files')
   },
   settings: {
-    openGlobalFile: () => invoke<SettingsFileResult>('settings_open_global_file'),
-    openModelsFile: () => invoke<SettingsFileResult>('axo_open_models_file')
+    openGlobalFile: () => openSettingsFile(backend.settings.createGlobalFile()),
+    openModelsFile: () => openSettingsFile(backend.settings.createModelsFile())
   },
-  shortcuts: { openGlobalFile: () => invoke<ShortcutsFileResult>('shortcuts_open_global_file') },
+  shortcuts: { openGlobalFile: () => openSettingsFile(backend.shortcuts.createGlobalFile()) },
   deepLinks: {
     take: () => invoke<string[]>('deep_link_take'),
     onOpen: (handler) => onEvent<void>('deep-link-open', handler)

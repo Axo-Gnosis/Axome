@@ -41,6 +41,6 @@ export async function reconnectProjectHost(folderPath: string): Promise<void> {
     await backend.machines.reconnect(server)
     await refreshActiveWork(folderPath)
   } else {
-    getHostTransport().reconnect?.()
+    getHostTransport().reconnect()
   }
 }

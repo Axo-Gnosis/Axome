@@ -22,7 +22,6 @@
   let { open = $bindable(false) }: { open?: boolean } = $props()
   type Sample = { info?: AppRuntimeInfo; cpuPercent?: number; error?: string }
   let app = $state<Sample>({})
-  let service = $state<Sample>({})
 
   let projectCount = $derived(getSavedProjects().length)
   let liveChatCount = $derived(getActiveChats().length)
@@ -88,34 +87,24 @@
   $effect(() => {
     if (open) return sample(backend.app.runtimeInfo, (next) => (app = next))
   })
-
-  $effect(() => {
-    if (open && platform.native) return sample(backend.app.serviceRuntimeInfo, (next) => (service = next))
-  })
 </script>
 
-{#snippet resources(title: 'Resources' | 'Service', data: Sample)}
-  <div class="mt-3 mb-2 text-2xs tracking-widest text-subtle uppercase">{title}</div>
+{#snippet resources(data: Sample)}
+  <div class="mt-3 mb-2 text-2xs tracking-widest text-subtle uppercase">Service Resources</div>
   {#if data.error}
     <p class="font-sans text-danger">{data.error}</p>
   {:else}
     <dl class="grid grid-cols-[5.5rem_1fr] gap-x-3 gap-y-1">
-      {#if title === 'Service'}
-        <dt class="text-success">Version</dt>
-        <dd class="text-fg">{data.info?.version ?? '…'}</dd>
-      {/if}
       <dt class="text-success">CPU</dt>
       <dd class="text-fg" title="Process tree as a share of total machine CPU capacity">
         {data.cpuPercent == null ? 'Sampling…' : formatCpuPercent(data.cpuPercent)}
       </dd>
       <dt class="text-success">Memory</dt>
       <dd class="text-fg">{formatBytes(data.info?.memory_bytes)}</dd>
-      {#if title === 'Resources'}
-        <dt class="text-success">Threads</dt>
-        <dd class="text-fg">{data.info?.thread_count ?? 'Unavailable'}</dd>
-        <dt class="text-success">Open FDs</dt>
-        <dd class="text-fg">{data.info?.file_descriptor_count ?? 'Unavailable'}</dd>
-      {/if}
+      <dt class="text-success">Threads</dt>
+      <dd class="text-fg">{data.info?.thread_count ?? 'Unavailable'}</dd>
+      <dt class="text-success">Open FDs</dt>
+      <dd class="text-fg">{data.info?.file_descriptor_count ?? 'Unavailable'}</dd>
     </dl>
   {/if}
 {/snippet}
@@ -153,8 +142,7 @@
         <dd class="text-fg">{liveTerminalCount} running</dd>
       </dl>
 
-      {@render resources('Resources', app)}
-      {#if platform.native}{@render resources('Service', service)}{/if}
+      {@render resources(app)}
 
       <div class="mt-3 flex h-1.5 overflow-hidden rounded-full" aria-hidden="true">
         <span class="flex-1 bg-danger"></span>

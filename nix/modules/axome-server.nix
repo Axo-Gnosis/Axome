@@ -16,6 +16,7 @@ let
   serverConfig = (pkgs.formats.json { }).generate "axome-server.jsonc" (
     {
       inherit (cfg) listen supervision;
+      tray = false;
     }
     // lib.optionalAttrs (cfg.identityFile != null) { identityFile = cfg.identityFile; }
     // lib.optionalAttrs (cfg.authorizedKeys != [ ]) {

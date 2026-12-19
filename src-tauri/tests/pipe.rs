@@ -1,7 +1,7 @@
 use crate::common;
 use anyhow::Context;
 use axome_client::wire::RAW_TAG;
-use axome_lib::{host_events::EventSink, pipe::Pipes, service::LocalService};
+use axome_lib::{pipe::Pipes, service::LocalService, EventSink};
 use axome_protocol::local::HostDirs;
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
@@ -14,7 +14,7 @@ fn channel<T: Send + 'static>() -> (EventSink<T>, mpsc::UnboundedReceiver<T>) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn call_event_and_pty() -> anyhow::Result<()> {
-    let Some(home) = common::isolated_home("common::pipe::call_event_and_pty") else {
+    let Some(home) = common::isolated_home("pipe::call_event_and_pty") else {
         return Ok(());
     };
     let dirs = HostDirs::under(&home);

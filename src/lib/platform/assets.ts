@@ -19,9 +19,13 @@ export async function loadStreamedAsset(
   const cancel = () => void backend.files.cancelReadStream(requestId).catch(() => {})
   signal.addEventListener('abort', cancel, { once: true })
   try {
-    const { readFileBytes } = getHostTransport()
-    if (!readFileBytes) throw new Error('Binary file reads unavailable')
-    const { bytes } = await readFileBytes({ requestId, projectPath, filePath, version: stat.version, size: stat.size })
+    const { bytes } = await getHostTransport().readFileBytes({
+      requestId,
+      projectPath,
+      filePath,
+      version: stat.version,
+      size: stat.size
+    })
     signal.throwIfAborted()
     const url = URL.createObjectURL(new Blob([bytes], { type: mediaMimeType(filePath) }))
     return { url, dispose: () => URL.revokeObjectURL(url) }

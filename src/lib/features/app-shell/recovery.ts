@@ -1,3 +1,6 @@
+import type { HostClientOptions } from '$lib/api/client'
+import { setHostConnection } from '$lib/api/hostConnection.svelte'
+import { refreshMachines } from '$lib/features/machines/state.svelte'
 import { markActiveWorkDisconnected, refreshActiveWork } from '$lib/features/active-work/state.svelte'
 import { invalidateLspServerEntries, refreshLspFolderEnvironment } from '$lib/features/editor/lsp/registry'
 import { markProjectFilesStale } from '$lib/features/files/projectFiles.svelte'
@@ -17,7 +20,7 @@ import { refreshTasks } from '$lib/features/tasks/state.svelte'
 import { getActiveFolderPath } from '$lib/features/workbench/state.svelte'
 import { getErrorMessage, logClientError } from '$lib/utils/client-error'
 
-export function createWebRecovery() {
+export function createHostRecovery(): HostClientOptions & { dispose(): void } {
   const lostLspFolders = new Map<string, number>()
   let generation = 0
   let lossRevision = 0
@@ -66,7 +69,7 @@ export function createWebRecovery() {
             await refreshLspFolderEnvironment(folderPath)
             if (active() && lostLspFolders.get(folderPath) === revision) lostLspFolders.delete(folderPath)
           } catch (error) {
-            if (active()) logClientError('web LSP recovery failed', { folderPath, error })
+            if (active()) logClientError('LSP recovery failed', { folderPath, error })
           }
         })
       )
@@ -89,6 +92,7 @@ export function createWebRecovery() {
       { label: 'settings', run: () => loadSettings(getSettingsLoadFolder(folder)) },
       { label: 'extensions', run: () => refreshExtensionsForServer(null) },
       { label: 'projects', run: () => refreshProjects() },
+      { label: 'machines', run: refreshMachines },
       { label: 'active work', run: () => refreshActiveWork() }
     ]
 
@@ -135,7 +139,7 @@ export function createWebRecovery() {
     for (let index = 0; index < results.length; index++) {
       const result = results[index]
       if (result.status !== 'rejected') continue
-      logClientError('web recovery failed', { operation: jobs[index].label, error: result.reason })
+      logClientError('Host recovery failed', { operation: jobs[index].label, error: result.reason })
       notify.error(`Could not refresh ${jobs[index].label}`, getErrorMessage(result.reason))
     }
   }
@@ -147,5 +151,20 @@ export function createWebRecovery() {
     lostLspFolders.clear()
   }
 
-  return { onDisconnected, onLspDisconnected, onReconnected, dispose }
+  return {
+    onConnectionState(state) {
+      if (disposed) return
+      if (state === 'reconnecting') onDisconnected()
+      setHostConnection(state)
+    },
+    onReconnected() {
+      void onReconnected().catch((error: unknown) => {
+        if (disposed) return
+        logClientError('Host recovery failed', { error })
+        notify.error('Could not restore connection', getErrorMessage(error))
+      })
+    },
+    onLspDisconnected,
+    dispose
+  }
 }

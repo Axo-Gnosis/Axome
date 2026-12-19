@@ -6,12 +6,10 @@ use anyhow::Result;
 use axome_client::{local, wire::read_frame, Fingerprint, RemoteClient, RemoteError};
 use axome_protocol::{
     machines::MachineSource,
-    pairing::PairLink,
     rpc::{EventFrame, HostEventWire, Open, Request, WireError},
-    settings::RemoteSettings,
 };
-use axome_server::{auth, serve, AlreadyRunning};
-use std::{collections::BTreeMap, fs, os::unix::fs::MetadataExt, time::Duration};
+use axome_server::{serve, AlreadyRunning};
+use std::{fs, os::unix::fs::MetadataExt, time::Duration};
 use tokio::time::timeout;
 
 #[tokio::test]
@@ -76,22 +74,6 @@ async fn local_identity_connects_without_pairing() -> Result<()> {
     assert!(
         matches!(client.pairing_create(None).await, Err(RemoteError::Wire(WireError::InvalidArgument { message })) if message == r#"Turn on "Allow other machines to connect" first"#)
     );
-    let remotes = BTreeMap::from([(
-        "test".into(),
-        RemoteSettings {
-            address: "example.org:7420".into(),
-            ..Default::default()
-        },
-    )]);
-    client
-        .settings_replace_remotes(BTreeMap::new(), remotes.clone())
-        .await?;
-    assert!(
-        matches!(client.settings_replace_remotes(BTreeMap::new(), BTreeMap::new()).await, Err(RemoteError::Wire(WireError::InvalidArgument { message })) if message == "Remote settings changed; retry")
-    );
-    client
-        .settings_replace_remotes(remotes, BTreeMap::new())
-        .await?;
     client.close();
     daemon.handle.shutdown().await;
     Ok(())
@@ -136,12 +118,12 @@ async fn paired_loopback_client_is_not_local() -> Result<()> {
     Ok(())
 }
 
-async fn local_client(daemon: &Daemon) -> Result<RemoteClient> {
+pub(crate) async fn local_client(daemon: &Daemon) -> Result<RemoteClient> {
     let dirs = serve_dirs(daemon.config.path(), daemon.data.path()).dirs;
     Ok(local::connect(&daemon.endpoint, &dirs, &local::discover(&dirs)?).await?)
 }
 
-async fn machines_changed(events: &mut quinn::RecvStream) -> Result<()> {
+pub(crate) async fn machines_changed(events: &mut quinn::RecvStream) -> Result<()> {
     timeout(Duration::from_secs(5), async {
         loop {
             if matches!(
@@ -213,13 +195,7 @@ async fn machines_follow_pair_rename_remove_and_hand_edits() -> Result<()> {
     let observer = local_client(&a).await?;
     let (_send, mut events) = observer.open_stream(None, Open::Events).await?;
     settings_barrier(&observer, &mut events, None).await?;
-    let link = PairLink {
-        host: b.handle.local_addr.ip().to_string(),
-        port: b.handle.local_addr.port(),
-        fingerprint: b.handle.fingerprint.to_string(),
-        token: auth::write_pairing_token(b.config.path())?,
-    }
-    .to_string();
+    let link = b.pair_link()?;
     assert!(matches!(
         client.machine_pair(link.clone(), "B".into(), true).await,
         Err(RemoteError::Wire(WireError::InvalidArgument { .. }))

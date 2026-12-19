@@ -110,7 +110,7 @@
           id: 'window',
           view: WindowView,
           label: 'Window',
-          description: 'Default folder for browsing, system title bar, and where external files and folders open.',
+          description: 'Default folder for browsing and system title bar.',
           icon: icon(AppWindowIcon),
           native: true
         },

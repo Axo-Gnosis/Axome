@@ -124,7 +124,7 @@ test('host recovery reclaims, rewatches and reattaches only that host; control r
     ])
     calls.length = streams.length = 0
     disconnect()
-    client.reconnect?.()
+    client.reconnect()
     await flush()
     assert.equal(calls.length, 6)
     assert.equal(streams.length, 6)

@@ -16,13 +16,10 @@ export interface FilePathChangedPayload {
   oldPath: string
   newPath: string
   folderPath: string
-  /** Logical paths retargeted by the desktop's canonical claim table. */
-  movedClaims?: Record<string, string>
 }
 
 export interface FileDeletedPayload {
   filePath: string
-  releasedClaims?: string[]
 }
 
 export type OpenTarget =
@@ -948,13 +945,8 @@ export interface ChatChanges {
   groups: Record<string, ChatFileChange[]>
 }
 
-export type ExternalFolderOpenMode = 'newWindow' | 'focusedWindow'
-export type ExternalFileOpenMode = 'preferFolder' | 'focusedWindow' | 'newWindow'
-
 export interface WindowSettings {
   theme: string
-  externalFolderOpenMode?: ExternalFolderOpenMode
-  externalFileOpenMode?: ExternalFileOpenMode
   homeFolder?: string | null
   showSubscriptionsApplet?: boolean
   subscriptionsWarnAt?: number | null
@@ -1428,10 +1420,6 @@ export interface ShortcutsFilePayload {
   path: string
   loaded: boolean
   value: unknown
-}
-
-export interface ShortcutsFileResult {
-  path: string
 }
 
 export interface SettingsChangedEvent {

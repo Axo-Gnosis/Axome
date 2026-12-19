@@ -104,7 +104,7 @@ impl Instance {
 /// systemd sets `SYSTEMD_EXEC_PID` to the unit's main process. Children of
 /// another unit (a shell in an Axome terminal) inherit it with a different pid,
 /// which `INVOCATION_ID` alone cannot tell apart.
-fn started_by_systemd() -> bool {
+pub(crate) fn started_by_systemd() -> bool {
     std::env::var("SYSTEMD_EXEC_PID")
         .ok()
         .and_then(|pid| pid.parse::<u32>().ok())

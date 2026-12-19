@@ -84,6 +84,7 @@ mod tests {
             web_assets_dir: None,
             bun: None,
             web_heartbeat: Default::default(),
+            desktop_command: None,
         }))?;
         // Never fall through to starting the user's installed service in a test.
         local::discover(&dirs)?;

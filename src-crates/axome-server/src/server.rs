@@ -44,6 +44,8 @@ pub struct ServeOptions {
     /// Defaults to `<dirs.config>/server.jsonc`.
     pub config_file: Option<PathBuf>,
     pub listen: Option<SocketAddr>,
+    /// Tray launcher. Defaults to `axome` on PATH.
+    pub desktop_command: Option<PathBuf>,
     /// Frontend used when the config sets no `web.assetsDir`.
     pub web_assets_dir: Option<PathBuf>,
     pub bun: Option<PathBuf>,
@@ -178,6 +180,14 @@ pub async fn serve(options: ServeOptions) -> anyhow::Result<ServerHandle> {
     let (shutdown, shutdown_rx) = watch::channel(false);
     instance.publish(local_addr, fingerprint)?;
     let quit = Arc::clone(&context.quit);
+    let tray = loaded.tray.then(|| {
+        tokio::spawn(crate::tray::run(
+            options.desktop_command.unwrap_or_else(|| "axome".into()),
+            Arc::clone(&host),
+            Arc::clone(&context),
+            shutdown_rx.clone(),
+        ))
+    });
     let task = tokio::spawn(supervise(
         Arc::clone(&instance),
         endpoint,
@@ -188,6 +198,7 @@ pub async fn serve(options: ServeOptions) -> anyhow::Result<ServerHandle> {
         request_permits,
         shutdown.clone(),
         shutdown_rx,
+        tray,
     ));
 
     Ok(ServerHandle {
@@ -217,6 +228,7 @@ async fn supervise(
     request_permits: Arc<Semaphore>,
     stop: watch::Sender<bool>,
     shutdown: watch::Receiver<bool>,
+    tray: Option<JoinHandle<()>>,
 ) {
     let mut quic = tokio::spawn(run_server(
         endpoint,
@@ -256,6 +268,12 @@ async fn supervise(
         }
     } else if let Err(error) = quic.await {
         tracing::error!(%error, "QUIC listener failed");
+    }
+    if let Some(tray) = tray {
+        let _ = stop.send(true);
+        if let Err(error) = tray.await {
+            tracing::error!(%error, "tray task failed");
+        }
     }
     let admission = Arc::clone(&host.admission).write_owned().await;
     if let Err(error) = tokio::task::spawn_blocking(move || {

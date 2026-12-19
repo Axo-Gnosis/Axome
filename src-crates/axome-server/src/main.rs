@@ -33,6 +33,9 @@ enum Command {
     Serve {
         #[arg(long)]
         listen: Option<SocketAddr>,
+        /// Desktop executable for the tray. Defaults to `axome` on PATH.
+        #[arg(long, value_name = "PATH")]
+        desktop: Option<PathBuf>,
     },
     Pair {
         #[arg(long)]
@@ -43,7 +46,6 @@ enum Command {
     /// Print the server's fingerprint, or that of an identity file (like `ssh-keygen -lf`).
     Fingerprint { file: Option<PathBuf> },
     /// Write a new identity to FILE and print its fingerprint (like `ssh-keygen -f`).
-    /// Works for desktops too: provision it as `~/.config/axome/client.pem`.
     Keygen { file: PathBuf },
 }
 
@@ -88,7 +90,7 @@ async fn run() -> anyhow::Result<()> {
         .unwrap_or_else(|| axome_server::config::default_path(&dirs.config));
 
     match cli.command {
-        Command::Serve { listen } => {
+        Command::Serve { listen, desktop } => {
             tracing_subscriber::fmt()
                 .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| {
                     EnvFilter::new("axome_server=info,axome_core=info,axome_client=info")
@@ -98,6 +100,7 @@ async fn run() -> anyhow::Result<()> {
                 dirs,
                 config_file: Some(config_file),
                 listen,
+                desktop_command: desktop,
                 web_assets_dir: cli.web_assets_dir,
                 bun: cli.bun,
                 web_heartbeat: Default::default(),

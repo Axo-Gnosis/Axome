@@ -28,6 +28,8 @@ pub struct ServerConfig {
     /// Absolute path to a read-only list of trusted client fingerprints, one
     /// `SHA256:<hex> [name]` per line, checked alongside paired clients.
     pub authorized_keys_file: Option<PathBuf>,
+    /// Show the Axome icon when a desktop tray is available.
+    pub tray: bool,
     /// Command process supervision; cgroup requires delegated cgroup access.
     pub supervision: Supervision,
     /// Serves the browser frontend when present. It has no authentication and
@@ -39,6 +41,7 @@ pub struct ServerConfig {
 #[serde(rename_all = "camelCase")]
 pub struct ServerConfigView {
     pub machine_id: String,
+    pub machine_name: String,
     pub listen: String,
     pub network: bool,
     pub config_path: String,
@@ -53,6 +56,7 @@ impl Default for ServerConfig {
             listen: SocketAddr::from(([127, 0, 0, 1], DEFAULT_SERVER_PORT)),
             identity_file: None,
             authorized_keys_file: None,
+            tray: true,
             supervision: Supervision::default(),
             web: None,
         }

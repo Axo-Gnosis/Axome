@@ -41,6 +41,11 @@ test('session index loads are bounded, shared and dropped on final release', asy
         unsubscribes++
       })
     },
+    statuses: () => ({}),
+    reconnect() {},
+    readFileBytes() {
+      throw new Error('Unexpected file read')
+    },
     openStream: () => {
       throw new Error('Unexpected stream')
     }

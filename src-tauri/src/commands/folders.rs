@@ -1,9 +1,7 @@
-use crate::app_state::AppState;
-use crate::router::Target;
 use axome_protocol::errors::ApiError;
 use axome_protocol::paths::resolve_folder;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 #[cfg(target_os = "linux")]
 use std::process::{Command, Stdio};
 
@@ -36,54 +34,6 @@ pub async fn folder_select_directory(
     Ok(Some(folder.to_string_lossy().into_owned()))
 }
 
-#[tauri::command]
-pub async fn folder_claim(
-    window: tauri::WebviewWindow,
-    folder_path: String,
-    state: tauri::State<'_, AppState>,
-) -> Result<(), ApiError> {
-    state
-        .windows
-        .claim_folder(window.label(), folder_key(&folder_path)?)
-        .map_err(ApiError::InvalidArgument)?;
-    state.router.claim_folder(folder_path).await
-}
-
-/// Release this window's ownership of a folder. Per-window resources are
-/// always removed; shared folder resources live until the final owner leaves.
-#[tauri::command]
-pub async fn folder_release(
-    window: tauri::WebviewWindow,
-    folder_path: String,
-    state: tauri::State<'_, AppState>,
-) -> Result<(), ApiError> {
-    // A previously canonical path remains the resource key if the folder was
-    // deleted before its tab closed.
-    let folder = folder_key(&folder_path).unwrap_or_else(|_| PathBuf::from(&folder_path));
-    let is_last_owner = state
-        .windows
-        .release_folder(window.label(), &folder)
-        .map_err(ApiError::InvalidArgument)?;
-    if is_last_owner {
-        state.router.release_folder_strict(folder_path).await?;
-    } else {
-        state
-            .router
-            .release_folder_watch(window.label(), &folder_path)
-            .await?;
-    }
-    Ok(())
-}
-
-/// Remote workspaces are owned by their `axome://` URI; local folders by their
-/// canonical path.
-fn folder_key(folder_path: &str) -> Result<PathBuf, ApiError> {
-    match Target::parse(folder_path)? {
-        Target::Remote { .. } => Ok(PathBuf::from(folder_path)),
-        Target::Local(_) => resolve_folder(folder_path),
-    }
-}
-
 /// Spawn a detached system terminal emulator rooted at the given path.
 ///
 /// Detection order (Linux): $TERMINAL env, then a fallback list of
@@ -92,15 +42,10 @@ fn folder_key(folder_path: &str) -> Result<PathBuf, ApiError> {
 #[tauri::command]
 pub async fn folder_open_in_terminal(
     path: String,
-    state: tauri::State<'_, AppState>,
+    env: HashMap<String, String>,
 ) -> Result<(), ApiError> {
-    // A terminal emulator on this machine cannot cd into another host.
-    crate::router::reject_remote("folder_open_in_terminal", &path)?;
+    super::require_local(&path)?;
     let folder = resolve_folder(&path)?;
-    let env = state
-        .router
-        .folder_env(folder.to_string_lossy().into_owned())
-        .await?;
     spawn_terminal(&folder, &env)
 }
 

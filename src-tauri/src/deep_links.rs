@@ -15,7 +15,7 @@ pub(crate) fn deep_link_arg(argv: &[String]) -> Option<tauri::Url> {
 }
 
 /// Resolve existing launch paths lexically, preserving symlink path forms.
-/// `axome://` remote workspaces name no local file; they are only decoded.
+/// Leave workspace links encoded for the frontend.
 pub(crate) fn launch_path_args(argv: &[String], cwd: Option<&Path>) -> Vec<String> {
     argv.iter()
         .skip(1)
@@ -44,8 +44,7 @@ pub(crate) fn launch_path_args(argv: &[String], cwd: Option<&Path>) -> Vec<Strin
         .collect()
 }
 
-/// Decode an external `axome://server/path` link exactly once into the opaque
-/// internal workspace path; downstream code never decodes it again.
+/// Validate without rewriting the link; the frontend decodes it exactly once.
 pub(crate) fn parse_workspace_link(link: &str) -> Option<String> {
     let rest = link.strip_prefix("axome://")?;
     let server = &rest[..rest.find('/').unwrap_or(rest.len())];
@@ -76,7 +75,7 @@ pub(crate) fn parse_workspace_link(link: &str) -> Option<String> {
         return None;
     }
     let path = percent_decode_str(encoded).decode_utf8().ok()?;
-    (!path.contains('\0')).then(|| format!("axome://{server}{path}"))
+    (!path.contains('\0')).then(|| link.to_owned())
 }
 
 #[derive(Default)]
@@ -108,8 +107,7 @@ pub fn init(app: &tauri::AppHandle) -> Result<(), tauri_plugin_deep_link::Error>
     Ok(())
 }
 
-/// Workspace links honor the external folder-open setting like any launch
-/// path; only pairing links (which carry secrets) queue for one workbench.
+/// Only pairing links (which carry secrets) use the separate deep-link queue.
 fn open(app: &tauri::AppHandle, urls: Vec<tauri::Url>) {
     let mut pairing: Vec<String> = Vec::new();
     for url in urls {
@@ -226,9 +224,9 @@ mod tests {
     }
 
     /// A lone URL argument belongs to the deep-link plugin; several arguments
-    /// reach argv routing, which must decode remote workspaces the same way.
+    /// reach argv routing, which must preserve the same raw workspace links.
     #[test]
-    fn launch_path_args_decodes_remote_workspace_uris() {
+    fn launch_path_args_preserves_remote_workspace_uris() {
         let argv = vec![
             "axome".into(),
             "axome://homelab/home/me/my%20project".into(),
@@ -236,29 +234,19 @@ mod tests {
         ];
         assert_eq!(
             launch_path_args(&argv, None),
-            vec!["axome://homelab/home/me/my project".to_owned()]
+            vec!["axome://homelab/home/me/my%20project".to_owned()]
         );
     }
 
     #[test]
-    fn workspace_links_decode_once_and_reject_ambiguous_forms() {
-        for (link, expected) in [
-            (
-                "axome://BuildBox/my%20repo/%E6%96%87%E4%BB%B6",
-                "axome://BuildBox/my repo/文件",
-            ),
-            (
-                "axome://BuildBox/literal%2520name",
-                "axome://BuildBox/literal%20name",
-            ),
-            ("axome://BuildBox/a%23b%3Fc", "axome://BuildBox/a#b?c"),
-            ("axome://BuildBox", "axome://BuildBox/"),
+    fn workspace_links_preserve_escapes_and_reject_ambiguous_forms() {
+        for link in [
+            "axome://BuildBox/my%20repo/%E6%96%87%E4%BB%B6",
+            "axome://BuildBox/literal%2520name",
+            "axome://BuildBox/a%23b%3Fc",
+            "axome://BuildBox",
         ] {
-            assert_eq!(
-                parse_workspace_link(link).as_deref(),
-                Some(expected),
-                "{link}"
-            );
+            assert_eq!(parse_workspace_link(link).as_deref(), Some(link));
         }
         for link in [
             "axome://user@host/repo",
