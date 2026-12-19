@@ -5,6 +5,10 @@ Surveys of axo as Axome sees it. Each was made by a read-only subagent against a
 - **Labels:** claims marked [INFERENCE] were not verified directly.
 - **Axome side:** reports cite Axome at its HEAD of the day where they mention it. Axome had not changed between the `6cdaeb4` and `843cd73` surveys; later surveys follow Axome's own adoption work.
 
+## axo `216afb8` (2026-12-18): pin-bump survey from `c8f9c69`
+
+[Build changes](axo-216afb8/build.md): what carries over to Axome and what stays in axo’s development shell.
+
 ## axo `c8f9c69` (2026-12-18): pin-bump survey from `5d562c9`
 
 Written while landing both sides of the change, from axo's source and a real build against the pinned revision. The topic is [T6](../plan.md#t6-modes) and [P58](../design.md#decisions).
