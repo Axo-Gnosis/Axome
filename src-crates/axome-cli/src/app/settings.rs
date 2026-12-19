@@ -176,16 +176,22 @@ impl App<'_> {
             SettingAction::OpenFile(file) => {
                 let created = match file {
                     SettingsFile::Global => {
-                        self.backend.call(|h| h.settings_create_global_file()).await
+                        self.backend
+                            .call(async |c| c.settings_create_global_file().await)
+                            .await
                     }
                     SettingsFile::Folder => {
                         self.backend
-                            .in_folder(&self.state.folder, |h, folder| {
-                                h.settings_open_folder_file(folder)
+                            .in_folder(&self.state.folder, async |c, folder| {
+                                c.settings_open_folder_file(folder).await
                             })
                             .await
                     }
-                    SettingsFile::Models => self.backend.call(|h| h.axo_create_models_file()).await,
+                    SettingsFile::Models => {
+                        self.backend
+                            .call(async |c| c.axo_create_models_file().await)
+                            .await
+                    }
                 };
                 if let Ok(res) = created {
                     let _ = self.open_in_external_editor(Path::new(&res.path));
@@ -205,7 +211,11 @@ impl App<'_> {
     }
 
     async fn patch_axo_setting(&mut self, patch: serde_json::Value, ok_msg: &str) {
-        match self.backend.call(move |h| h.settings_set_axo(patch)).await {
+        match self
+            .backend
+            .call(async |c| c.settings_set_axo(patch).await)
+            .await
+        {
             Ok(_) => {
                 self.reload_settings().await;
                 self.state.set_toast(ok_msg, false);
@@ -215,10 +225,18 @@ impl App<'_> {
     }
 
     async fn save_memory_settings(&mut self, mem: MemorySettings) {
-        match self.backend.call(move |h| h.settings_set_memory(mem)).await {
+        match self
+            .backend
+            .call(async |c| c.settings_set_memory(mem).await)
+            .await
+        {
             Ok(_) => {
                 self.reload_settings().await;
-                self.state.memory_status = self.backend.call(|h| h.memory_status()).await.ok();
+                self.state.memory_status = self
+                    .backend
+                    .call(async |c| c.memory_status().await)
+                    .await
+                    .ok();
                 self.state.set_toast("Updated memory settings", false);
             }
             Err(err) => self
@@ -230,7 +248,7 @@ impl App<'_> {
     async fn save_predict_settings(&mut self, pred: PredictSettings) {
         match self
             .backend
-            .call(move |h| h.settings_set_predict(pred))
+            .call(async |c| c.settings_set_predict(pred).await)
             .await
         {
             Ok(_) => {

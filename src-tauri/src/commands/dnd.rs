@@ -1,4 +1,4 @@
-use axome_core::errors::ApiError;
+use axome_protocol::errors::ApiError;
 use uuid::Uuid;
 
 #[tauri::command]

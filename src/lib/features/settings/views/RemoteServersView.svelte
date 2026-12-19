@@ -11,6 +11,7 @@
   import { StatusDot } from '$lib/components/ui/status-dot'
   import { getRemoteStatus, refreshRemoteStatus, watchRemoteStatuses } from '$lib/features/remotes/status.svelte'
   import type { RemoteSettings } from '$lib/types/backend'
+  import LocalServiceSection from './LocalServiceSection.svelte'
   import SettingRow from '../dialog/SettingRow.svelte'
   import SettingsSection from '../dialog/SettingsSection.svelte'
 
@@ -96,6 +97,8 @@
     field?.focus()
   }
 </script>
+
+{#if platform.native}<LocalServiceSection />{/if}
 
 <SettingsSection title="This Device">
   <SettingRow label="Fingerprint" as="div">

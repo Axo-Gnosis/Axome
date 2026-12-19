@@ -2033,11 +2033,13 @@ mod tree_tests {
     use super::*;
     use crate::state::test_chat;
     use crate::tree::jump_branch;
-    use axome_core::{TreeAssistantBlock, TreeJournal, TreeRecord, TreeRecordKind};
     use axome_protocol::chat::{ChatEntry, ChatEntryBody};
+    use axome_protocol::chat::{
+        ChatTreeAssistantBlock, ChatTreeJournal, ChatTreeRecord, ChatTreeRecordKind,
+    };
 
-    fn record(id: &str, parent: Option<&str>, kind: TreeRecordKind) -> TreeRecord {
-        TreeRecord {
+    fn record(id: &str, parent: Option<&str>, kind: ChatTreeRecordKind) -> ChatTreeRecord {
+        ChatTreeRecord {
             id: id.into(),
             parent_id: parent.map(Into::into),
             kind,
@@ -2068,19 +2070,19 @@ mod tree_tests {
 
     #[test]
     fn open_tree_refresh_keeps_selection_and_real_entry_ids() {
-        let user = |text: &str| TreeRecordKind::User { text: text.into() };
-        let tool = || TreeAssistantBlock::Tool {
+        let user = |text: &str| ChatTreeRecordKind::User { text: text.into() };
+        let tool = || ChatTreeAssistantBlock::Tool {
             name: "tool".into(),
             arguments: serde_json::Value::Null,
         };
-        let tree = SessionTree::from_journal(TreeJournal {
+        let tree = SessionTree::from_journal(ChatTreeJournal {
             records: vec![
                 record("u", None, user("hi")),
                 record(
                     "a",
                     Some("u"),
-                    TreeRecordKind::Assistant {
-                        blocks: vec![tool(), tool(), TreeAssistantBlock::Text("ok".into())],
+                    ChatTreeRecordKind::Assistant {
+                        blocks: vec![tool(), tool(), ChatTreeAssistantBlock::Text("ok".into())],
                     },
                 ),
                 record("b", Some("a"), user("pick B")),

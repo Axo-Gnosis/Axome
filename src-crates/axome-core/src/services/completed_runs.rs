@@ -1,9 +1,6 @@
-//! Durable transcripts of daemon runs that already exited.
-//!
-//! A daemon outlives its desktop, so a run can finish while nobody is
-//! attached. Keeping each retained transcript in memory leaks a run's worth
-//! of output and loses it on daemon restart; the daemon opts into this store
-//! while desktop Hosts retain completed runs in memory for their own lifetime.
+//! Durable transcripts of completed service runs. A run can finish without
+//! any clients attached; storing its output here frees memory and preserves
+//! replay across service restarts.
 
 use crate::services::db::DatabaseService;
 use axome_protocol::{

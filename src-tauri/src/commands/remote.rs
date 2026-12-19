@@ -1,5 +1,5 @@
 use crate::{app_state::AppState, router::RemoteStatus};
-use axome_core::errors::ApiError;
+use axome_protocol::errors::ApiError;
 use axome_protocol::{active_work::ActiveWorkSnapshot, settings::RemoteSettings};
 
 const REMOTE_IN_USE: &str = "Cannot rename or remove this remote while a window is using it, an open is pending, or a worktree is reserved.";

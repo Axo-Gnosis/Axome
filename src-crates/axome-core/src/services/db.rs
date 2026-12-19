@@ -1,8 +1,9 @@
 use parking_lot::{Mutex, MutexGuard};
-use refinery::embed_migrations;
+use refinery::{embed_migrations, error::Kind};
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{info, warn};
 
 embed_migrations!("migrations");
@@ -36,8 +37,7 @@ pub struct DatabaseService {
 }
 
 /// Open the writer connection, apply its PRAGMAs and run every pending
-/// migration. Fails when the on-disk schema is incompatible with the
-/// embedded migrations (refinery checksum mismatch, missing tables).
+/// migration.
 fn open_migrated(db_path: &Path) -> Result<Connection, anyhow::Error> {
     let mut writer = Connection::open(db_path)?;
     // WAL is per-database (the journal_mode pragma persists), but
@@ -55,13 +55,35 @@ fn open_migrated(db_path: &Path) -> Result<Connection, anyhow::Error> {
     Ok(writer)
 }
 
+fn preserve_incompatible(db_path: &Path) -> anyhow::Result<PathBuf> {
+    let seconds = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let backup = db_path.with_added_extension(format!("incompatible-{seconds}"));
+    let files = ["", "-wal", "-shm"].map(|suffix| {
+        let append = |path: &Path| {
+            let mut name = path.as_os_str().to_owned();
+            name.push(suffix);
+            PathBuf::from(name)
+        };
+        (append(db_path), append(&backup))
+    });
+    for (_, target) in &files {
+        anyhow::ensure!(
+            !target.try_exists()?,
+            "Backup already exists: {}",
+            target.display()
+        );
+    }
+    for (source, target) in files {
+        if source == db_path || source.try_exists()? {
+            std::fs::rename(source, target)?;
+        }
+    }
+    Ok(backup)
+}
+
 impl DatabaseService {
-    /// Open (or create) the database at the given path and run all
-    /// pending migrations on the writer connection. An incompatible
-    /// existing file is deleted and recreated: pre-release schema resets
-    /// discard app state, Nix env cache, and completed-run transcripts.
-    /// Project issue databases are separate and untouched here. Builds
-    /// the read pool after migrations succeed.
+    /// Open (or create) the database and run pending migrations before
+    /// building the read pool.
     pub fn new(db_path: PathBuf) -> Result<Self, anyhow::Error> {
         // Ensure the parent directory exists
         if let Some(parent) = db_path.parent() {
@@ -71,13 +93,22 @@ impl DatabaseService {
         let writer = match open_migrated(&db_path) {
             Ok(conn) => conn,
             Err(error) => {
-                warn!(
-                    "Database at {} is incompatible ({error}); recreating it",
-                    db_path.display()
-                );
-                for suffix in ["", "-wal", "-shm"] {
-                    let _ = std::fs::remove_file(format!("{}{suffix}", db_path.display()));
+                if !matches!(
+                    error
+                        .downcast_ref::<refinery::Error>()
+                        .map(refinery::Error::kind),
+                    Some(Kind::DivergentVersion(..) | Kind::MissingVersion(_))
+                ) {
+                    return Err(error);
                 }
+                // Keep the old file. The fresh DB loses pins, archive marks, app state,
+                // Nix env settings and cache, completed-run transcripts and the rebuildable
+                // session index. Project issue databases are separate and untouched.
+                let backup = preserve_incompatible(&db_path)?;
+                warn!(
+                    "Moved incompatible database to {} ({error}); starting fresh",
+                    backup.display()
+                );
                 open_migrated(&db_path)?
             }
         };
@@ -159,6 +190,58 @@ impl<'a> ReadGuard<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unknown_applied_version_preserves_the_old_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        open_migrated(&path)
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO refinery_schema_history VALUES (999999, 'future', '2025-01-01T00:00:00Z', '1');",
+            )
+            .unwrap();
+
+        let db = DatabaseService::new(path.clone()).unwrap();
+        let backup = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .strip_prefix("db.sqlite.incompatible-")
+                    .is_some_and(|seconds| seconds.parse::<u64>().is_ok())
+            })
+            .unwrap();
+        let has_future_version = |conn: &Connection| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM refinery_schema_history WHERE version = 999999)",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap()
+        };
+        assert!(has_future_version(&Connection::open(backup).unwrap()));
+        assert!(path.is_file());
+        assert!(!has_future_version(db.read().conn()));
+        db.write()
+            .conn()
+            .execute_batch("DELETE FROM app_state")
+            .unwrap();
+    }
+
+    #[test]
+    fn unopenable_database_is_left_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        std::fs::create_dir(&path).unwrap();
+        let wal = dir.path().join("db.sqlite-wal");
+        std::fs::write(&wal, b"untouched").unwrap();
+        assert!(DatabaseService::new(path.clone()).is_err());
+        assert!(path.is_dir());
+        assert_eq!(std::fs::read(wal).unwrap(), b"untouched");
+    }
 
     #[test]
     fn a_database_from_another_schema_history_is_recreated() {

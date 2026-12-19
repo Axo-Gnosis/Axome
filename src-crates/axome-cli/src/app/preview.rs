@@ -109,7 +109,7 @@ impl App<'_> {
                 .backend
                 .in_folder(&self.state.folder, {
                     let (session_id, url) = (session_id.to_owned(), format!("local://{relative}"));
-                    move |h, folder| h.chat_resolve_link(folder, session_id, url)
+                    async |c, folder| c.chat_resolve_link(folder, session_id, url).await
                 })
                 .await?;
             (preview_file_path(link)?, None)

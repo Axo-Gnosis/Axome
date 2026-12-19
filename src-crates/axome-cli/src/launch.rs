@@ -62,10 +62,11 @@ impl LaunchOptions {
         })?;
         let model = model.to_owned();
         backend
-            .in_folder(folder, move |h, folder| {
-                h.chat_create(folder, model, thinking, tier)
+            .in_folder(folder, async |c, folder| {
+                c.chat_create(folder, model, thinking, tier).await
             })
             .await
+            .map_err(Into::into)
     }
 
     fn override_commands(
@@ -97,14 +98,16 @@ impl LaunchOptions {
             let agent = (!persona.eq_ignore_ascii_case("default")).then(|| persona.clone());
             let id = id.to_owned();
             backend
-                .in_folder(folder, move |h, folder| h.chat_set_agent(folder, id, agent))
+                .in_folder(folder, async |c, folder| {
+                    c.chat_set_agent(folder, id, agent).await
+                })
                 .await?;
         }
         for (command, key, value) in self.override_commands(apply_overrides) {
             let (id, args) = (id.to_owned(), serde_json::json!({ (key): value }));
             backend
-                .in_folder(folder, move |h, folder| {
-                    h.chat_run_command(folder, id, command.into(), args)
+                .in_folder(folder, async |c, folder| {
+                    c.chat_run_command(folder, id, command.into(), args).await
                 })
                 .await?;
         }
@@ -112,8 +115,8 @@ impl LaunchOptions {
             Some(mode) => {
                 let (id, mode) = (id.to_owned(), mode.clone());
                 backend
-                    .in_folder(folder, move |h, folder| {
-                        h.chat_set_mode(folder, id, Some(mode), parts)
+                    .in_folder(folder, async |c, folder| {
+                        c.chat_set_mode(folder, id, Some(mode), parts).await
                     })
                     .await
             }
@@ -121,12 +124,13 @@ impl LaunchOptions {
             None => {
                 let (id, request_id) = (id.to_owned(), uuid::Uuid::new_v4().to_string());
                 backend
-                    .in_folder(folder, move |h, folder| {
-                        h.chat_prompt(folder, id, request_id, parts)
+                    .in_folder(folder, async |c, folder| {
+                        c.chat_prompt(folder, id, request_id, parts).await
                     })
                     .await
             }
         }
+        .map_err(Into::into)
     }
 }
 

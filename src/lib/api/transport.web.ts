@@ -1,5 +1,3 @@
-import { resolveProjectFile } from '$lib/utils/paths'
-import type { FilePasteMapping } from '$lib/types/backend'
 import type { HostTransport } from './transport'
 import {
   decodeControlMessage,
@@ -47,6 +45,8 @@ const MAX_PENDING = 256
 const reconnectDelays = [1000, 2000, 4000, 8000, 16000, 30000]
 const eventNames: Record<string, string> = {
   files_changed: 'files-changed',
+  file_moved: 'file-path-changed',
+  file_deleted: 'file-deleted',
   git_changed: 'git-changed',
   settings_changed: 'settings-changed',
   tasks_changed: 'tasks-changed',
@@ -373,6 +373,24 @@ export function createWebHostTransport(options: WebHostTransportOptions): WebHos
           if (!name) throw new Error(`Unknown host event: ${kind}`)
           let { payload } = frame.event
           switch (kind) {
+            case 'file_moved': {
+              if (!payload || typeof payload !== 'object') return
+              const { folder_path, old_path, new_path, replace_destination } = payload as Record<string, unknown>
+              if (
+                typeof folder_path !== 'string' ||
+                typeof old_path !== 'string' ||
+                typeof new_path !== 'string' ||
+                typeof replace_destination !== 'boolean'
+              )
+                return
+              if (replace_destination) emitLocal('file-deleted', { filePath: new_path, releasedClaims: [] })
+              payload = { folderPath: folder_path, oldPath: old_path, newPath: new_path, movedClaims: {} }
+              break
+            }
+            case 'file_deleted':
+              if (typeof payload !== 'string') return
+              payload = { filePath: payload, releasedClaims: [] }
+              break
             case 'projects_changed': {
               if (payload === null || typeof payload !== 'object' || !('projects' in payload)) return
               const { projects } = payload
@@ -502,29 +520,7 @@ export function createWebHostTransport(options: WebHostTransportOptions): WebHos
       await enqueue(path, intent, token, method === 'files_watch_dirs', false, method === 'folder_release')
       return undefined as T
     }
-    const result = await rawRpc<T>(method, params)
-    if (method === 'file_rename') {
-      const { projectPath, oldPath, newPath } = params as { projectPath: string; oldPath: string; newPath: string }
-      emitLocal('file-path-changed', {
-        folderPath: projectPath,
-        oldPath: resolveProjectFile(projectPath, oldPath),
-        newPath: resolveProjectFile(projectPath, newPath)
-      })
-    } else if (method === 'file_delete') {
-      const { projectPath, filePath } = params as { projectPath: string; filePath: string }
-      emitLocal('file-deleted', { filePath: resolveProjectFile(projectPath, filePath) })
-    } else if (method === 'file_paste' && (params as { op?: string }).op === 'cut') {
-      const { projectPath } = params as { projectPath: string }
-      for (const mapping of result as FilePasteMapping[]) {
-        emitLocal('file-deleted', { filePath: resolveProjectFile(projectPath, mapping.destination) })
-        emitLocal('file-path-changed', {
-          folderPath: projectPath,
-          oldPath: mapping.source,
-          newPath: resolveProjectFile(projectPath, mapping.destination)
-        })
-      }
-    }
-    return result
+    return rawRpc<T>(method, params)
   }
 
   options.onConnectionState('connecting')

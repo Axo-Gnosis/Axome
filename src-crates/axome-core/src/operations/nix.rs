@@ -23,8 +23,12 @@ impl Drop for NixEvalGuard<'_> {
 }
 
 impl Host {
+    pub fn folder_env(&self, folder_path: String) -> Result<HashMap<String, String>, ApiError> {
+        Ok(self.folder_env_for_path(&resolve_folder(&folder_path)?))
+    }
+
     /// Resolve one child environment; unavailable Nix state falls back to the host.
-    pub fn folder_env(&self, folder: &Path) -> HashMap<String, String> {
+    pub(crate) fn folder_env_for_path(&self, folder: &Path) -> HashMap<String, String> {
         env::folder_env(&self.db, folder)
     }
 

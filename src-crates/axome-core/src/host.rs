@@ -3,7 +3,6 @@ use crate::events::{deliver, EventSink, HostEvent};
 use crate::services::completed_runs::{CompletedRun, RunIdentity};
 use crate::services::folders::resolve_folder;
 use crate::services::integrations::IntegrationService;
-use crate::services::pty::{validate_dimensions, PtyViewSubscriber, PtyWindow};
 use crate::services::{
     axo::AxoService, db::DatabaseService, env::EnvironmentService,
     file_watcher::FileWatcherService, files::FileService, git::GitService,
@@ -57,7 +56,7 @@ pub struct Host {
     pub(crate) git: Arc<GitService>,
     pub(crate) files: FileService,
     pub(crate) lsp: LspService,
-    pub tasks: TaskService,
+    pub(crate) tasks: TaskService,
     pub(crate) settings_watchers: SettingsWatcherService,
     pub file_watchers: FileWatcherService,
     pub(crate) git_watchers: GitWatcherService,
@@ -203,44 +202,8 @@ impl Host {
         (removed, outcome)
     }
 
-    /// A window leaves without stopping host-owned processes.
-    pub fn release_window(&self, window: &PtyWindow) {
-        self.pty.release_window(window);
-        self.file_watchers.release_subscriber(window.label());
-        self.lsp.kill_owner(window.label());
-    }
-
     pub(crate) fn forget_run(&self, run_id: &str) {
         self.tasks.release_singleton_by_run_id(run_id);
-    }
-
-    /// Retire any run, including its discovery, singleton lease and transcript.
-    pub fn discard_run(&self, run_id: &str) -> Result<(), ApiError> {
-        self.runs.with_run(run_id, |runs| {
-            self.pty.kill(run_id).map_err(ApiError::Pty)?;
-            runs.release(run_id)?;
-            self.forget_run(run_id);
-            Ok(())
-        })
-    }
-
-    pub fn pty_attach_view(
-        &self,
-        run_id: &str,
-        folder_path: &str,
-        kind: PtyKind,
-        cols: u16,
-        rows: u16,
-        subscriber: PtyViewSubscriber,
-    ) -> Result<u64, ApiError> {
-        validate_dimensions(cols, rows).map_err(ApiError::InvalidArgument)?;
-        let expected = RunIdentity {
-            folder: resolve_folder(folder_path)?,
-            kind,
-        };
-        self.runs.with_start(run_id, |runs| {
-            runs.attach_view(run_id, &expected, &self.pty, &subscriber, cols, rows)
-        })
     }
 
     /// Resolve verified live or archived replay under the same gate as launch and stop.
@@ -273,12 +236,11 @@ impl Host {
         })
     }
 
-    pub fn settings_generation(&self) -> u64 {
+    pub(crate) fn settings_generation(&self) -> u64 {
         self.settings_watchers.generation()
     }
 
-    /// Gracefully terminate local PTYs and language servers while detaching
-    /// adopted runs whose backend owns their remote lifetime.
+    /// Shut down the service and stop its PTYs and language servers.
     pub fn shutdown(&self) -> (usize, usize) {
         self.predict.shutdown();
         self.session_index.shutdown();

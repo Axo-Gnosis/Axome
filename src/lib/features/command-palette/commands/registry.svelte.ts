@@ -32,6 +32,7 @@ import {
 import { serverOf } from '$lib/utils/paths'
 import { openSettingsPage } from '$lib/features/settings/dialog/actions'
 import {
+  confirmServiceAction,
   newChatInActiveFolder,
   newNoteInActiveFolder,
   newEmptyFile,
@@ -264,6 +265,26 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
       keywords: ['manage', 'pair', 'remote', 'server'],
       native: true,
       run: openRemoteManager
+    }),
+    appCommand({
+      id: 'restart-axome-service',
+      label: 'Restart Axome Service',
+      group: 'General',
+      icon: RefreshCwIcon,
+      keywords: ['restart', 'local', 'server'],
+      native: true,
+      dangerous: true,
+      run: () => confirmServiceAction('restart')
+    }),
+    appCommand({
+      id: 'stop-axome-service',
+      label: 'Stop Axome Service',
+      group: 'General',
+      icon: ServerIcon,
+      keywords: ['stop', 'local', 'server'],
+      native: true,
+      dangerous: true,
+      run: () => confirmServiceAction('stop')
     }),
     appCommand({
       id: 'settings',

@@ -1,13 +1,15 @@
 use super::App;
 use crate::state::{AppState, ChatInvalidation, DrawerKind};
 use crate::transcript::build_turn_change_groups;
-use anyhow::Result;
 use axome_protocol::{
     axo::AxoExtensions,
     chat::{ChatChanges, ChatContextDetails, ChatLocalFiles},
+    errors::ApiError,
     memory::{MemoryCaptureQuery, MemoryCaptureRun, MemoryStatus},
     notes::Note,
 };
+
+type Result<T> = std::result::Result<T, ApiError>;
 
 const CAPTURE_LIMIT: u32 = 10;
 
@@ -165,7 +167,9 @@ impl App<'_> {
                 let id = id?;
                 PanelData::Context(
                     backend
-                        .in_folder(folder, move |h, folder| h.chat_context_details(folder, id))
+                        .in_folder(folder, async |c, folder| {
+                            c.chat_context_details(folder, id).await
+                        })
                         .await,
                 )
             }
@@ -176,27 +180,31 @@ impl App<'_> {
                         bank: None,
                         limit: CAPTURE_LIMIT,
                     };
-                    Some(backend.call(move |h| h.memory_captures(query)).await)
+                    Some(backend.call(async |c| c.memory_captures(query).await).await)
                 };
                 let (status, captures) =
-                    tokio::join!(backend.call(|h| h.memory_status()), captures);
+                    tokio::join!(backend.call(async |c| c.memory_status().await), captures);
                 PanelData::Memory(status, captures)
             }
             DrawerKind::Notes => PanelData::Notes(
                 backend
-                    .in_folder(folder, |h, folder| h.notes_list(folder))
+                    .in_folder(folder, async |c, folder| c.notes_list(folder).await)
                     .await,
             ),
             DrawerKind::Extensions => PanelData::Extensions(
                 backend
-                    .in_folder(folder, |h, folder| h.axo_extensions_get(Some(folder)))
+                    .in_folder(folder, async |c, folder| {
+                        c.axo_extensions_get(Some(folder)).await
+                    })
                     .await,
             ),
             DrawerKind::Changes | DrawerKind::Plan => {
                 let id = id?;
                 PanelData::Local(
                     backend
-                        .in_folder(folder, move |h, folder| h.chat_local_files(folder, id))
+                        .in_folder(folder, async |c, folder| {
+                            c.chat_local_files(folder, id).await
+                        })
                         .await,
                 )
             }
@@ -210,8 +218,8 @@ impl App<'_> {
             build_turn_change_groups(&chat.entries),
         );
         self.backend
-            .in_folder(&self.state.folder, move |h, folder| {
-                h.chat_changes(folder, sid, groups)
+            .in_folder(&self.state.folder, async |c, folder| {
+                c.chat_changes(folder, sid, groups).await
             })
             .await
     }

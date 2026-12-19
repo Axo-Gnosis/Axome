@@ -1,13 +1,11 @@
 use crate::app_state::AppState;
 use crate::router::Target;
-use axome_core::errors::ApiError;
-#[cfg(target_os = "linux")]
-use axome_core::services::env::EnvironmentService;
-use axome_core::services::folders::resolve_folder;
+use axome_protocol::errors::ApiError;
+use axome_protocol::paths::resolve_folder;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::process::{Command, Stdio};
-use tauri::Manager;
 
 /// Open a native directory picker and return the selected canonical path.
 #[tauri::command]
@@ -44,9 +42,6 @@ pub async fn folder_claim(
     folder_path: String,
     state: tauri::State<'_, AppState>,
 ) -> Result<(), ApiError> {
-    let _admission = std::sync::Arc::clone(&state.host.admission)
-        .read_owned()
-        .await;
     state
         .windows
         .claim_folder(window.label(), folder_key(&folder_path)?)
@@ -62,9 +57,6 @@ pub async fn folder_release(
     folder_path: String,
     state: tauri::State<'_, AppState>,
 ) -> Result<(), ApiError> {
-    let admission = std::sync::Arc::clone(&state.host.admission)
-        .read_owned()
-        .await;
     // A previously canonical path remains the resource key if the folder was
     // deleted before its tab closed.
     let folder = folder_key(&folder_path).unwrap_or_else(|_| PathBuf::from(&folder_path));
@@ -72,21 +64,13 @@ pub async fn folder_release(
         .windows
         .release_folder(window.label(), &folder)
         .map_err(ApiError::InvalidArgument)?;
-    let app = window.app_handle().clone();
-    tokio::task::spawn_blocking(move || {
-        let _admission = admission;
-        let state = app.state::<AppState>();
-        state
-            .host
-            .file_watchers
-            .release_subscriber_folder(window.label(), &folder);
-        if is_last_owner {
-            state.host.release_folder(&folder);
-        }
-    })
-    .await?;
     if is_last_owner {
         state.router.release_folder_strict(folder_path).await?;
+    } else {
+        state
+            .router
+            .release_folder_watch(window.label(), &folder_path)
+            .await?;
     }
     Ok(())
 }
@@ -96,7 +80,7 @@ pub async fn folder_release(
 fn folder_key(folder_path: &str) -> Result<PathBuf, ApiError> {
     match Target::parse(folder_path)? {
         Target::Remote { .. } => Ok(PathBuf::from(folder_path)),
-        Target::Local => resolve_folder(folder_path),
+        Target::Local(_) => resolve_folder(folder_path),
     }
 }
 
@@ -106,15 +90,22 @@ fn folder_key(folder_path: &str) -> Result<PathBuf, ApiError> {
 /// common emulators. The child is fully detached (stdio nulled) so
 /// closing Axome does not nuke the user's shell.
 #[tauri::command]
-pub async fn folder_open_in_terminal(path: String) -> Result<(), ApiError> {
+pub async fn folder_open_in_terminal(
+    path: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), ApiError> {
     // A terminal emulator on this machine cannot cd into another host.
     crate::router::reject_remote("folder_open_in_terminal", &path)?;
     let folder = resolve_folder(&path)?;
-    spawn_terminal(&folder)
+    let env = state
+        .router
+        .folder_env(folder.to_string_lossy().into_owned())
+        .await?;
+    spawn_terminal(&folder, &env)
 }
 
 #[cfg(target_os = "linux")]
-fn spawn_terminal(cwd: &Path) -> Result<(), ApiError> {
+fn spawn_terminal(cwd: &Path, env: &HashMap<String, String>) -> Result<(), ApiError> {
     // Setting Command::current_dir isn't enough for emulators that
     // re-exec via dbus activation (gnome-terminal, konsole) or single-
     // instance sockets (kitty, wezterm) -- those drop the spawner's cwd
@@ -158,7 +149,7 @@ fn spawn_terminal(cwd: &Path) -> Result<(), ApiError> {
     for (prog, args) in candidates {
         match Command::new(&prog)
             .env_clear()
-            .envs(&EnvironmentService::current().base)
+            .envs(env)
             .args(&args)
             .current_dir(cwd)
             .stdin(Stdio::null())
@@ -214,7 +205,7 @@ fn terminal_cwd_args(program: &str, cwd: &str) -> Vec<String> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn spawn_terminal(_cwd: &Path) -> Result<(), ApiError> {
+fn spawn_terminal(_cwd: &Path, _env: &HashMap<String, String>) -> Result<(), ApiError> {
     Err(ApiError::Internal(
         "Open in terminal is only implemented on Linux".into(),
     ))

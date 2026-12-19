@@ -1,7 +1,7 @@
 import type { Unsubscribe } from '$lib/api/transport'
 import type {
   OpenTarget,
-  RemoteRunStatusEvent,
+  RunStatusEvent,
   RemoteSettings,
   RemoteStatus,
   RemoteStatusEvent,
@@ -14,7 +14,21 @@ export type OsDropEvent =
   | { type: 'over'; position: { x: number; y: number } }
   | { type: 'leave' }
 
+export type LocalServiceStatus =
+  | { state: 'starting' }
+  | { state: 'connected'; version: string }
+  | { state: 'reconnecting' }
+  | { state: 'unavailable'; message: string; canStart: boolean }
+  | { state: 'incompatible'; serviceVersion: string }
+
 export interface NativePlatform {
+  service: {
+    status(): Promise<LocalServiceStatus>
+    onStatus(handler: (status: LocalServiceStatus) => void): Promise<Unsubscribe>
+    retry(): Promise<void>
+    restart(): Promise<void>
+    stop(): Promise<void>
+  }
   window: {
     create(): Promise<string>
     ready(): Promise<void>
@@ -63,7 +77,9 @@ export interface NativePlatform {
     rename(server: string, name: string): Promise<void>
     remove(server: string): Promise<void>
     onStatus(handler: (event: RemoteStatusEvent) => void): Promise<Unsubscribe>
-    onRunStatus(handler: (event: RemoteRunStatusEvent) => void): Promise<Unsubscribe>
+  }
+  runs: {
+    onStatus(handler: (event: RunStatusEvent) => void): Promise<Unsubscribe>
   }
   zoom: { setZoom(level: number): Promise<void> }
 }

@@ -4,6 +4,7 @@ pub mod dnd;
 pub mod files;
 pub mod folders;
 pub mod git;
+pub mod local_service;
 pub mod lsp;
 pub mod remote;
 pub mod runs;
@@ -14,7 +15,7 @@ pub mod tasks;
 pub mod window;
 
 use crate::app_state::AppState;
-use axome_core::errors::ApiError;
+use axome_protocol::errors::ApiError;
 use axome_protocol::settings::SettingsFileResult;
 use tauri_plugin_opener::OpenerExt;
 
@@ -31,13 +32,13 @@ pub(super) fn open_file(
     Ok(result)
 }
 
-/// Host-global operations run on the server that owns the given folder URI, else on the desktop.
+/// Host-global operations run on the paired service for a folder URI, otherwise on the local service.
 fn target_server(folder_path: Option<&str>) -> Result<Option<String>, ApiError> {
     use crate::router::Target;
     match folder_path {
         Some(path) => match Target::parse(path)? {
             Target::Remote { server, .. } => Ok(Some(server.to_owned())),
-            Target::Local => Ok(None),
+            Target::Local(_) => Ok(None),
         },
         None => Ok(None),
     }
@@ -180,6 +181,14 @@ macro_rules! invoke_handler {
             app_state_put,
             app_state_delete,
             app::app_runtime_info,
+            app::service_runtime_info,
+            app::local_service_status,
+            local_service::local_service_retry,
+            local_service::local_service_restart,
+            local_service::local_service_stop,
+            server_config_get,
+            server_config_set_network,
+            pairing_create,
             // Window commands
             window::window_create,
             window::window_ready,

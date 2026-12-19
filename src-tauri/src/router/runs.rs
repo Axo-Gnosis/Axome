@@ -1,10 +1,7 @@
 use super::{remotes::Backoff, RouterInner};
-use axome_core::{
-    errors::ApiError,
-    events::EventSink,
-    services::pty::{next_attachment, PtyView, PtyViewSubscriber, PtyWindow, RunBackend},
-    Host,
-};
+use crate::host_events::EventSink;
+use crate::windows::document::{next_attachment, RunView, RunViewSubscriber, WindowDocument};
+use axome_protocol::errors::ApiError;
 use axome_protocol::{
     pty::{PtyEvent, PtyKind, PtyReplay},
     rpc::{Open, PtyCursor, PtyDown, PtyUp},
@@ -28,82 +25,68 @@ pub(super) enum Upstream {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-pub(super) struct RemoteTerminal {
+pub(super) struct Terminal {
     pub server: String,
     pub folder_path: String,
     pub kind: PtyKind,
 }
 
-struct RemoteView {
-    view: PtyView,
+struct ViewStream {
+    view: RunView,
     ready: bool,
     up: mpsc::Sender<Upstream>,
     stream: JoinHandle<()>,
 }
 
-impl Drop for RemoteView {
+impl Drop for ViewStream {
     fn drop(&mut self) {
         self.stream.abort();
     }
 }
 
-struct RemoteRun {
-    terminal: RemoteTerminal,
-    views: HashMap<u64, RemoteView>,
+struct Run {
+    terminal: Terminal,
+    views: HashMap<u64, ViewStream>,
 }
 
 #[derive(Default)]
-pub(crate) struct RemoteRunService {
-    runs: Mutex<HashMap<String, RemoteRun>>,
+pub(crate) struct RunStreams {
+    runs: Mutex<HashMap<String, Run>>,
 }
 
-impl RemoteRunService {
+impl RunStreams {
     pub fn new() -> Self {
         Self::default()
     }
 
-    pub(super) fn validate_start(
-        &self,
-        host: &Host,
-        run_id: &str,
-        terminal: &RemoteTerminal,
-    ) -> Result<(), ApiError> {
-        validate_start(&self.runs.lock(), host, run_id, terminal)
+    pub(super) fn validate_start(&self, run_id: &str, terminal: &Terminal) -> Result<(), ApiError> {
+        validate_start(&self.runs.lock(), run_id, terminal)
     }
 
-    pub(super) fn adopt(
+    pub(super) fn attach(
         &self,
         router: &Arc<RouterInner>,
         run_id: String,
-        terminal: RemoteTerminal,
-        subscriber: PtyViewSubscriber,
+        terminal: Terminal,
+        subscriber: RunViewSubscriber,
         dimensions: (u16, u16),
     ) -> Result<(u64, oneshot::Receiver<Result<(), ApiError>>), ApiError> {
-        let host = &router.host;
         let mut runs = self.runs.lock();
-        validate_start(&runs, host, &run_id, &terminal)?;
+        validate_start(&runs, &run_id, &terminal)?;
         if subscriber.view.window.is_revoked() {
             return Err(ApiError::NotFound("Terminal view is closed".into()));
         }
-        if !runs.contains_key(&run_id) {
-            host.pty
-                .adopt(run_id.clone(), Box::new(RemoteProxy))
-                .map_err(ApiError::Pty)?;
-            runs.insert(
-                run_id.clone(),
-                RemoteRun {
-                    terminal: terminal.clone(),
-                    views: HashMap::new(),
-                },
-            );
-        }
+        let run = runs.entry(run_id.clone()).or_insert_with(|| Run {
+            terminal: terminal.clone(),
+            views: HashMap::new(),
+        });
         let token = next_attachment();
         let (up, up_rx) = mpsc::channel(INPUT_QUEUE_CAPACITY);
         let (ready, result) = oneshot::channel();
         let task_run_id = run_id.clone();
         let router = Arc::downgrade(router);
         let stream = tokio::spawn(async move {
-            let result = run_view_stream(
+            run_view_stream(
                 &router,
                 &task_run_id,
                 &terminal,
@@ -116,26 +99,18 @@ impl RemoteRunService {
             )
             .await;
             if let Some(router) = router.upgrade() {
-                if let Err(error) = result {
-                    tracing::debug!(run_id = %task_run_id, %error, "remote PTY view ended");
-                }
-                router
-                    .remote_runs
-                    .finish_view(&router.host, &task_run_id, token);
+                router.runs.remove_view(&task_run_id, token, |_| true);
             }
         });
-        runs.get_mut(&run_id)
-            .expect("proxy registered")
-            .views
-            .insert(
-                token,
-                RemoteView {
-                    view: subscriber.view,
-                    ready: false,
-                    up,
-                    stream,
-                },
-            );
+        run.views.insert(
+            token,
+            ViewStream {
+                view: subscriber.view,
+                ready: false,
+                up,
+                stream,
+            },
+        );
         Ok((token, result))
     }
 
@@ -171,67 +146,47 @@ impl RemoteRunService {
         window: &str,
         token: u64,
         message: Upstream,
-    ) -> Option<Result<(), ApiError>> {
+    ) -> Result<(), ApiError> {
         let runs = self.runs.lock();
-        let view = runs.get(run_id)?.views.get(&token)?;
-        if view.view.window.label() != window || view.view.window.is_revoked() || !view.ready {
-            return Some(Err(ApiError::Pty("No active remote PTY attachment".into())));
-        }
-        Some(
-            view.up
-                .try_send(message)
-                .map_err(|error| ApiError::Pty(format!("remote PTY input unavailable: {error}"))),
-        )
+        let view = runs
+            .get(run_id)
+            .and_then(|run| run.views.get(&token))
+            .filter(|view| {
+                view.view.window.label() == window && !view.view.window.is_revoked() && view.ready
+            })
+            .ok_or_else(|| ApiError::Pty("No active PTY attachment".into()))?;
+        view.up
+            .try_send(message)
+            .map_err(|error| ApiError::Pty(format!("PTY input unavailable: {error}")))
     }
 
-    pub fn detach_view(&self, host: &Host, run_id: &str, window: &str, token: u64) -> bool {
-        let mut runs = self.runs.lock();
-        let Some(run) = runs.get_mut(run_id) else {
-            return false;
-        };
-        if !run
-            .views
-            .get(&token)
-            .is_some_and(|view| view.view.window.label() == window)
-        {
-            return false;
-        }
-        run.views.remove(&token);
-        remove_empty(&mut runs, host, run_id);
-        true
+    pub fn detach_view(&self, run_id: &str, window: &str, token: u64) {
+        self.remove_view(run_id, token, |view| view.window.label() == window);
     }
 
-    pub fn release_document(&self, host: &Host, window: &PtyWindow) {
-        self.release_views(host, |view| view.window.same_document(window));
+    pub fn release_document(&self, window: &WindowDocument) {
+        self.release_views(|view| view.window.same_document(window));
     }
 
-    pub fn release_owner(&self, host: &Host, owner: &str) {
-        self.release_views(host, |view| view.window.label() == owner);
+    pub fn release_owner(&self, owner: &str) {
+        self.release_views(|view| view.window.label() == owner);
     }
 
-    fn release_views(&self, host: &Host, mut matches: impl FnMut(&PtyView) -> bool) {
-        let mut runs = self.runs.lock();
-        let mut empty = Vec::new();
-        for (id, run) in runs.iter_mut() {
+    fn release_views(&self, mut matches: impl FnMut(&RunView) -> bool) {
+        self.runs.lock().retain(|_, run| {
             run.views.retain(|_, view| !matches(&view.view));
-            if run.views.is_empty() {
-                empty.push(id.clone());
-            }
-        }
-        for id in empty {
-            remove_empty(&mut runs, host, &id);
-        }
+            !run.views.is_empty()
+        });
     }
 
-    /// Drop this desktop's views of a run its daemon closed.
-    pub fn closed(&self, host: &Host, run_id: &str, server: &str, kind: &PtyKind) {
+    /// Drop this desktop's views of a run its service closed.
+    pub fn closed(&self, run_id: &str, server: &str, kind: &PtyKind) {
         let mut runs = self.runs.lock();
-        if let Some(run) = runs
-            .get_mut(run_id)
-            .filter(|run| run.terminal.server == server && &run.terminal.kind == kind)
+        if runs
+            .get(run_id)
+            .is_some_and(|run| run.terminal.server == server && &run.terminal.kind == kind)
         {
-            run.views.clear();
-            remove_empty(&mut runs, host, run_id);
+            runs.remove(run_id);
         }
     }
 
@@ -242,63 +197,34 @@ impl RemoteRunService {
             .map(|run| run.terminal.server.clone())
     }
 
-    fn complete_from_view(&self, host: &Host, run_id: &str, token: u64, code: Option<i32>) {
-        let runs = self.runs.lock();
-        // A detached stream must not report exit for a reused run ID.
-        if runs
-            .get(run_id)
-            .is_some_and(|run| run.views.contains_key(&token))
-        {
-            let _ = host.pty.complete_adopted(run_id, code);
-        }
-    }
-
-    fn finish_view(&self, host: &Host, run_id: &str, token: u64) {
+    fn remove_view(&self, run_id: &str, token: u64, matches: impl FnOnce(&RunView) -> bool) {
         let mut runs = self.runs.lock();
-        if let Some(run) = runs.get_mut(run_id) {
+        let Some(run) = runs.get_mut(run_id) else {
+            return;
+        };
+        if run
+            .views
+            .get(&token)
+            .is_some_and(|view| matches(&view.view))
+        {
             run.views.remove(&token);
-            remove_empty(&mut runs, host, run_id);
+            if run.views.is_empty() {
+                runs.remove(run_id);
+            }
         }
-    }
-}
-
-fn remove_empty(runs: &mut HashMap<String, RemoteRun>, host: &Host, run_id: &str) {
-    if runs.get(run_id).is_some_and(|run| run.views.is_empty()) {
-        let _ = host.pty.detach_adopted(run_id);
-        runs.remove(run_id);
     }
 }
 
 fn validate_start(
-    runs: &HashMap<String, RemoteRun>,
-    host: &Host,
+    runs: &HashMap<String, Run>,
     run_id: &str,
-    terminal: &RemoteTerminal,
+    terminal: &Terminal,
 ) -> Result<(), ApiError> {
     match runs.get(run_id) {
         Some(run) if &run.terminal != terminal => Err(ApiError::InvalidArgument(format!(
             "run id is already bound to different metadata: {run_id}"
         ))),
-        None if host.pty.run_state(run_id).is_some() => Err(ApiError::InvalidArgument(format!(
-            "run id is already bound to a local PTY: {run_id}"
-        ))),
         _ => Ok(()),
-    }
-}
-
-/// Keeps the shared local PTY ID reserved. Remote input always travels on its
-/// own view's stream, and only folder-routed stop can stop the daemon process.
-struct RemoteProxy;
-
-impl RunBackend for RemoteProxy {
-    fn write(&self, _: &[u8]) -> Result<(), String> {
-        Err("Remote input requires a view attachment".into())
-    }
-    fn resize(&self, _: u16, _: u16) -> Result<(), String> {
-        Err("Remote resize requires a view attachment".into())
-    }
-    fn kill(&self) -> Result<(), String> {
-        Err("Remote stop requires a routed folder".into())
     }
 }
 
@@ -306,14 +232,14 @@ impl RunBackend for RemoteProxy {
 async fn run_view_stream(
     router: &Weak<RouterInner>,
     run_id: &str,
-    terminal: &RemoteTerminal,
+    terminal: &Terminal,
     token: u64,
     sink: EventSink<PtyReplay>,
     cursor: PtyCursor,
     mut up: mpsc::Receiver<Upstream>,
     (cols, rows): (u16, u16),
     ready: oneshot::Sender<Result<(), ApiError>>,
-) -> Result<(), ApiError> {
+) {
     let mut ready = Some(ready);
     let result = stream_loop(
         router,
@@ -329,21 +255,20 @@ async fn run_view_stream(
     .await;
     if let Some(ready) = ready {
         let _ = ready.send(result);
-        return Ok(());
+        return;
     }
     if let Err(error) = &result {
         let _ = sink(PtyReplay::Closed {
             message: error.to_string(),
         });
     }
-    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn stream_loop(
     router: &Weak<RouterInner>,
     run_id: &str,
-    terminal: &RemoteTerminal,
+    terminal: &Terminal,
     token: u64,
     sink: &EventSink<PtyReplay>,
     mut cursor: PtyCursor,
@@ -420,15 +345,10 @@ async fn stream_loop(
                             synced = true;
                             backoff.reset();
                         } else if sequence > cursor.event_sequence {
-                            let exit = if let PtyEvent::Exit { code, .. } = event { Some(code) } else { None };
+                            let exit = matches!(event, PtyEvent::Exit { .. });
                             sink(PtyReplay::Event { sequence, event }).map_err(ApiError::Pty)?;
                             cursor.event_sequence = sequence;
-                            if let Some(code) = exit {
-                                if let Some(inner) = router.upgrade() {
-                                    inner.remote_runs.complete_from_view(&inner.host, run_id, token, code);
-                                }
-                                if synced { return Ok(()); }
-                            }
+                            if exit && synced { return Ok(()); }
                         }
                     }
                     Ok(Frame::Json(PtyDown::Closed { error })) => return Err(error.into()),
@@ -458,7 +378,7 @@ fn acknowledge(
         return Err(ApiError::NotFound("Terminal view is closed".into()));
     };
     if let Some(reply) = ready.take() {
-        if !inner.remote_runs.ready(run_id, token) {
+        if !inner.runs.ready(run_id, token) {
             let error = ApiError::NotFound("Terminal view is closed".into());
             let _ = reply.send(Err(ApiError::NotFound("Terminal view is closed".into())));
             return Err(error);
@@ -486,7 +406,7 @@ fn consume_output(
     sink: &EventSink<PtyReplay>,
     mut body: Vec<u8>,
 ) -> Result<(), ApiError> {
-    let invalid = || ApiError::Pty("Invalid remote PTY output offset".into());
+    let invalid = || ApiError::Pty("Invalid PTY output offset".into());
     let start = u64::from_be_bytes(body.get(..8).ok_or_else(invalid)?.try_into().unwrap());
     if cursor.incarnation.is_none() || start != cursor.output_offset {
         return Err(invalid());

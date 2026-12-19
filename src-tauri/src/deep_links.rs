@@ -38,7 +38,7 @@ pub(crate) fn launch_path_args(argv: &[String], cwd: Option<&Path>) -> Vec<Strin
             } else {
                 cwd?.join(path)
             };
-            let path = axome_core::services::folders::normalize_absolute_path(&path);
+            let path = axome_protocol::paths::normalize_absolute_path(&path);
             (path.is_file() || path.is_dir()).then(|| path.to_string_lossy().into_owned())
         })
         .collect()

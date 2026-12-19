@@ -76,7 +76,6 @@ jobs:
           mkdir -p dist stage tar
 
           install -Dm755 target/release/axome stage/axome/axome
-          install -Dm755 "$bun_bin" stage/axome/bun
           for icon in src-tauri/icons/*x*.png; do
             size="$(basename "$icon" .png)"
             case "$size" in *@*) continue ;; esac
@@ -93,7 +92,6 @@ jobs:
           mkdir -p stage/axome-server/share/axome/web
           cp -r build-web/. stage/axome-server/share/axome/web/
           install -Dm755 target/release/axome-cli stage/axome-cli/bin/axome-cli
-          install -Dm755 "$bun_bin" stage/axome-cli/lib/axome/bun
 
           for name in axome-server axome-cli; do
             nfpm package --config "packaging/$name.yaml" --packager deb --target dist/
@@ -137,10 +135,12 @@ jobs:
       - name: Generate checksum-pinned AUR recipe
         run: |
           set -euo pipefail
-          sha() { sha256sum "dist/axome_${APP_VERSION}_$1.deb" | cut -d' ' -f1; }
+          sha() { sha256sum "dist/${1}_${APP_VERSION}_$2.deb" | cut -d' ' -f1; }
           mkdir -p aur
           sed -e "s|@VERSION@|$APP_VERSION|g" -e "s|@COMMIT@|$COMMIT_HASH|g" \
-            -e "s|@AMD64_SHA256@|$(sha amd64)|g" -e "s|@ARM64_SHA256@|$(sha arm64)|g" \
+            -e "s|@AMD64_SHA256@|$(sha axome amd64)|g" -e "s|@ARM64_SHA256@|$(sha axome arm64)|g" \
+            -e "s|@SERVER_AMD64_SHA256@|$(sha axome-server amd64)|g" \
+            -e "s|@SERVER_ARM64_SHA256@|$(sha axome-server arm64)|g" \
             packaging/aur/PKGBUILD.in > aur/PKGBUILD
           # .SRCINFO mirrors the PKGBUILD's fields, as `makepkg --printsrcinfo` would.
           (

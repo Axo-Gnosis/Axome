@@ -21,7 +21,7 @@ impl Host {
     ) -> Result<Vec<LspServerSettingsEntry>, ApiError> {
         let (project_path, env) = if let Some(folder_path) = folder_path.as_deref() {
             let folder = resolve_folder(folder_path)?;
-            let env = self.folder_env(&folder);
+            let env = self.folder_env_for_path(&folder);
             (Some(folder), env)
         } else {
             (None, EnvironmentService::current().with_nix(None))
@@ -74,7 +74,6 @@ impl Host {
 
     pub fn lsp_start(
         &self,
-        owner_id: Option<String>,
         session_id: String,
         folder_path: String,
         server_definition_id: String,
@@ -102,18 +101,12 @@ impl Host {
             )));
         }
 
-        let env = self.folder_env(&folder);
+        let env = self.folder_env_for_path(&folder);
         let resolved =
             resolve_launch(server, &config, &env, &root_path).map_err(ApiError::Internal)?;
 
-        self.lsp.spawn(
-            session_id,
-            &folder,
-            owner_id,
-            config.trace,
-            resolved,
-            events,
-        )
+        self.lsp
+            .spawn(session_id, &folder, config.trace, resolved, events)
     }
 
     pub fn lsp_send(&self, session_id: String, message_json: String) -> Result<(), ApiError> {

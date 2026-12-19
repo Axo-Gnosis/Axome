@@ -7,13 +7,10 @@ use tracing::{info, warn};
 
 /// Host values a folder's Nix shell must never override; its capture can hold stale session values.
 const HOST_AUTHORITATIVE_VARS: &[&str] = &[
-    "HOME",
-    "USER",
-    "LOGNAME",
-    "SHELL",
-    "LANG",
-    "LC_ALL",
-    "LC_CTYPE",
+    "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE",
+];
+
+const SESSION_VARS: &[&str] = &[
     "DISPLAY",
     "WAYLAND_DISPLAY",
     "XDG_RUNTIME_DIR",
@@ -22,6 +19,24 @@ const HOST_AUTHORITATIVE_VARS: &[&str] = &[
     "XDG_SESSION_TYPE",
     "SSH_AUTH_SOCK",
 ];
+
+static ADOPTED: LazyLock<RwLock<HashMap<String, String>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+/// Merge only session integration variables supplied by a local desktop.
+pub fn adopt_session(mut vars: HashMap<String, String>) -> bool {
+    let mut current = CURRENT.write();
+    let mut adopted = ADOPTED.write();
+    vars.retain(|key, value| {
+        SESSION_VARS.contains(&key.as_str()) && adopted.get(key) != Some(value)
+    });
+    if vars.is_empty() {
+        return false;
+    }
+    adopted.extend(vars.clone());
+    Arc::make_mut(&mut current).base.extend(vars);
+    true
+}
 
 static CURRENT: LazyLock<RwLock<Arc<EnvironmentService>>> =
     LazyLock::new(|| RwLock::new(Arc::new(EnvironmentService::new())));
@@ -37,12 +52,6 @@ static LAUNCH_ENV: LazyLock<HashMap<String, String>> = LazyLock::new(|| {
             .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?))),
     )
 });
-
-/// Snapshot the launch environment. Call first in `main`, before this process edits its own
-/// environment; hosts that never edit it may rely on the lazy capture in `EnvironmentService::new`.
-pub fn capture_launch_env() {
-    LazyLock::force(&LAUNCH_ENV);
-}
 
 /// Undo launcher edits recorded as `AXOME_ORIG_<NAME>` and drop the records.
 fn restore_originals(vars: impl IntoIterator<Item = (String, String)>) -> HashMap<String, String> {
@@ -126,6 +135,7 @@ pub(crate) fn resolve_bun(
     (None, searched)
 }
 
+#[derive(Clone)]
 pub struct EnvironmentService {
     pub detected_shell: String,
     /// Launch environment (launcher edits undone), resolved through the login shell.
@@ -152,8 +162,11 @@ impl EnvironmentService {
     }
 
     pub fn reload() {
-        let environment = Arc::new(Self::new());
-        *CURRENT.write() = environment;
+        let mut environment = Self::new();
+        // Probe outside the lock, then apply any adoption that raced the probe.
+        let mut current = CURRENT.write();
+        environment.base.extend(ADOPTED.read().clone());
+        *current = Arc::new(environment);
     }
 
     /// Tests inject fake tools here instead of through the launch snapshot.
@@ -182,7 +195,9 @@ impl EnvironmentService {
         for (key, value) in nix {
             if key == "PATH" {
                 merged.insert(key.clone(), merge_paths(value, self.path()));
-            } else if !HOST_AUTHORITATIVE_VARS.contains(&key.as_str()) {
+            } else if !HOST_AUTHORITATIVE_VARS.contains(&key.as_str())
+                && !SESSION_VARS.contains(&key.as_str())
+            {
                 merged.insert(key.clone(), value.clone());
             }
         }
@@ -428,7 +443,11 @@ mod tests {
             ("PATH".to_string(), "/nix/bin:/usr/bin".to_string()),
             ("NEW_VAR".to_string(), "from-nix".to_string()),
         ]);
-        for (index, &key) in HOST_AUTHORITATIVE_VARS.iter().enumerate() {
+        for (index, &key) in HOST_AUTHORITATIVE_VARS
+            .iter()
+            .chain(SESSION_VARS)
+            .enumerate()
+        {
             if index % 2 == 0 {
                 base.insert(key.to_string(), format!("host-{key}"));
             }
@@ -439,7 +458,7 @@ mod tests {
             base,
         };
         let merged = env.with_nix(Some(&nix));
-        for &key in HOST_AUTHORITATIVE_VARS {
+        for &key in HOST_AUTHORITATIVE_VARS.iter().chain(SESSION_VARS) {
             assert_eq!(merged.get(key), env.base.get(key), "{key}");
         }
         assert_eq!(merged["PATH"], "/nix/bin:/usr/bin");

@@ -11,6 +11,13 @@ Register new features, views, and actions as commands so they are discoverable i
 - Memory: gate folder-level `memory.bank`/`memory.banks` on Workspace Trust (D4) once it exists; today any opened repo may point memory at any bank or path.
 - pi service tiers (design in `extras/axo-pi/README.md` § Open work).
 
+### Service
+
+- [ ] Support keeping work running after logout (systemd user lingering).
+- [ ] Split device preferences from host settings and group Settings by which machine they affect.
+- [ ] Reach hosts outside the local network with iroh.
+- [ ] Connect `axome-cli` directly to a remote service.
+
 ### UI
 
 - [ ] Overscroll feature
@@ -60,10 +67,8 @@ Register new features, views, and actions as commands so they are discoverable i
 
 ### Startup
 
-- [ ] Render the workbench before all startup work finishes
-  `WorkbenchPage.svelte` starts shell and integration catalog loading in the background. The path that gates rendering registers the desktop open-target listener, waits for saved projects and text-file sync listeners, then runs `restoreWorkbench` in `workbench/state.svelte.ts`. Restore loads retained items (`openItems.svelte.ts`), restores right panes (reclaiming desktop files in `rightPane.svelte.ts`), then resolves and claims the last active project (`focus.svelte.ts`) and opens its chat, preferring a retained chat. The page then waits for active-work reconciliation and, on desktop, signals `window.ready()` and enables deep links before showing the workbench.
-- [ ] Investigate shell and task reattachment on Reload View
-  `reloadView` in `src/lib/features/app-actions/actions.svelte.ts` confirms dirty text on desktop before reloading; the web unload guard handles it on web. Check whether live shells and tasks reattach and whether task output survives a reload before deciding if users need a warning.
+- [ ] Show the workbench while projects and saved views restore.
+  `ServiceGate.svelte` shows the window immediately, but `WorkbenchPage.svelte` waits for project loading, file listeners and `restoreWorkbench()` before rendering the workspace.
 
 ### File Handling & File Explorer
 
@@ -94,7 +99,7 @@ Register new features, views, and actions as commands so they are discoverable i
 
 ### Performance
 
-- [ ] Switch desktop PTY `Channel<Vec<u8>>` to `tauri::ipc::InvokeResponseBody::Raw`
-  Desktop shell start, task start, and PTY view attachment output channels still send JSON number arrays (~3.5× binary size), decoded via `new Uint8Array(bytes)` in `transport.desktop.ts`. Web/remote already use raw frames.
+- [ ] Send desktop PTY output as raw bytes across the Tauri bridge.
+  Shells, tasks and view attachments use `Channel<PtyReplay>`; output bytes still cross as JSON number arrays and `transport.desktop.ts` converts them to `Uint8Array`. Keep replay offsets and control frames intact.
 - [ ] Revisit git reconcile polling
   `git_watcher` now pushes `GitChanged` events and invalidates the 300 ms summary cache, yet the active folder still polls every 2 s (`RECONCILE_INTERVAL_MS`). Decide whether the poll can be slowed or dropped.

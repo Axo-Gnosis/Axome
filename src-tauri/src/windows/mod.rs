@@ -1,17 +1,19 @@
 mod claims;
+pub mod document;
 mod manifest;
 mod open;
 
 use self::claims::ClaimTarget;
+use self::document::WindowDocument;
 use self::manifest::{WindowBounds, WindowManifestEntry};
 pub(crate) use self::open::focus_window;
 pub use self::open::OpenTarget;
 use crate::app_state::AppState;
-use axome_core::errors::ApiError;
-use axome_core::services::pty::PtyWindow;
+use axome_protocol::errors::ApiError;
+use axome_protocol::local::HostDirs;
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::{Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
@@ -41,7 +43,7 @@ enum WindowClose {
 #[derive(Default)]
 struct WindowRecords {
     windows: HashMap<String, LiveWindowRecord>,
-    terminal_documents: HashMap<String, PtyWindow>,
+    terminal_documents: HashMap<String, WindowDocument>,
     // Keep claims until resource cleanup, but exclude destroyed windows from restore.
     destroyed: HashSet<String>,
     final_window: Option<WindowManifestEntry>,
@@ -70,6 +72,7 @@ impl WindowRecords {
 
 pub struct WindowCoordinatorService {
     records: Arc<Mutex<WindowRecords>>,
+    manifest_write: Mutex<()>,
     exit_requested: AtomicBool,
     pending_cleanup: Mutex<Vec<std::sync::mpsc::Receiver<()>>>,
 }
@@ -78,6 +81,7 @@ impl WindowCoordinatorService {
     pub fn new() -> Self {
         Self {
             records: Arc::new(Mutex::new(WindowRecords::default())),
+            manifest_write: Mutex::new(()),
             exit_requested: AtomicBool::new(false),
             pending_cleanup: Mutex::new(Vec::new()),
         }
@@ -91,7 +95,7 @@ impl WindowCoordinatorService {
         finished
     }
 
-    /// Native close cleanup must finish before the final manifest save and Host shutdown.
+    /// Native close cleanup must finish before the final manifest save.
     pub(crate) fn wait_for_cleanup(&self) {
         let cleanup = std::mem::take(&mut *self.pending_cleanup.lock());
         for job in cleanup {
@@ -119,7 +123,7 @@ impl WindowCoordinatorService {
             "webview"
         };
         let builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::App("index.html".into()))
-            .data_directory(state.host.dirs.data.join(webview_dir))
+            .data_directory(HostDirs::from_env()?.data.join(webview_dir))
             .title(app.package_info().name.clone())
             .on_page_load(|window, payload| {
                 if payload.event() == tauri::webview::PageLoadEvent::Started {
@@ -138,7 +142,7 @@ impl WindowCoordinatorService {
         let mut records = self.records.lock();
         records
             .terminal_documents
-            .insert(label.clone(), PtyWindow::new(label.clone()));
+            .insert(label.clone(), WindowDocument::new(label.clone()));
         records.insert(
             label.clone(),
             LiveWindowRecord {
@@ -189,8 +193,9 @@ impl WindowCoordinatorService {
             }
         });
 
-        if !restoring && app.try_state::<AppState>().is_some() {
-            self.save_manifest(app)?;
+        if !restoring {
+            self.save_manifest(&state.manifest_path)
+                .map_err(|error| error.to_string())?;
         }
         Ok(window)
     }
@@ -244,7 +249,7 @@ impl WindowCoordinatorService {
         records.get(label).is_none() || records.destroyed.contains(label)
     }
 
-    pub(crate) fn terminal_document(&self, label: &str) -> Result<PtyWindow, ApiError> {
+    pub(crate) fn terminal_document(&self, label: &str) -> Result<WindowDocument, ApiError> {
         self.records
             .lock()
             .terminal_documents
@@ -265,20 +270,15 @@ impl WindowCoordinatorService {
                 return;
             }
             document.revoke();
-            let outgoing = std::mem::replace(document, PtyWindow::new(label.to_owned()));
+            let outgoing = std::mem::replace(document, WindowDocument::new(label.to_owned()));
             if let Some(record) = records.get_mut(label) {
                 record.ready = false;
             }
             outgoing
         };
-        let app = window.app_handle().clone();
-        tauri::async_runtime::spawn_blocking(move || {
-            let state = app.state::<AppState>();
-            let _admission = state.host.admission.blocking_read();
-            state.host.release_window(&outgoing);
-            state.router.release_terminal_document(&outgoing);
-            state.router.release_window_streams(outgoing.label());
-        });
+        let state = window.state::<AppState>();
+        state.router.release_terminal_document(&outgoing);
+        state.router.release_window_streams(label);
     }
 
     fn next_focus_order(&self) -> usize {
@@ -315,44 +315,24 @@ fn finish_window_close(app: &tauri::AppHandle, label: &str, close: WindowClose) 
     release_window_resources(&state, label);
     crate::deep_links::window_closed(app, label);
     if matches!(close, WindowClose::Sibling) {
-        if let Err(error) = state.windows.save_manifest(app) {
+        if let Err(error) = state.windows.save_manifest(&state.manifest_path) {
             tracing::error!(%label, %error, "Failed to persist window close");
         }
     }
 }
 
 fn release_window_resources(state: &AppState, label: &str) {
-    let document = state
-        .windows
-        .records
-        .lock()
-        .terminal_documents
-        .get(label)
-        .cloned();
     let final_folders = state.windows.remove_window(label);
-    if let Some(document) = document {
-        let _admission = state.host.admission.blocking_read();
-        state.host.release_window(&document);
-    }
-    // Remote LSP servers have no local Host entry. Like local LSP servers,
-    // they are released only for the closing window. Daemon PTYs stay live.
     state.router.release_window(label);
     for folder in final_folders {
-        release_folder_resources(state, &folder);
+        state.router.release_folder(&folder.to_string_lossy());
     }
-}
-
-/// Evict the shared resources of a folder that lost its last owning window.
-pub(crate) fn release_folder_resources(state: &AppState, folder: &Path) {
-    state.router.release_folder(&folder.to_string_lossy());
-    let _admission = state.host.admission.blocking_read();
-    state.host.release_folder(folder);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rusqlite::Connection;
+    use std::path::Path;
     use std::sync::mpsc::{channel, TryRecvError};
     use std::time::{Duration, Instant};
 
@@ -390,19 +370,6 @@ mod tests {
         service.wait_for_cleanup();
     }
 
-    pub(super) fn connection() -> Connection {
-        let conn = Connection::open_in_memory().expect("open in-memory database");
-        conn.execute_batch(
-            "CREATE TABLE app_state (
-                key TEXT PRIMARY KEY,
-                value_json TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            );",
-        )
-        .expect("create app_state table");
-        conn
-    }
-
     pub(super) fn add_window(service: &WindowCoordinatorService, label: &str, focus_order: usize) {
         service.records.lock().insert(
             label.to_string(),
@@ -423,10 +390,11 @@ mod tests {
     #[test]
     fn sibling_close_persists_live_windows_and_final_close_keeps_a_fallback() {
         let service = WindowCoordinatorService::new();
-        let conn = connection();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop/windows.json");
         add_window(&service, "sibling", 1);
         add_window(&service, "final", 2);
-        service.save_manifest_with(&conn).unwrap();
+        service.save_manifest(&path).unwrap();
 
         assert!(matches!(
             service.mark_destroyed("sibling"),
@@ -442,9 +410,9 @@ mod tests {
         ));
         service.remove_window("final");
         service.remove_window("sibling");
-        service.save_manifest_with(&conn).unwrap();
+        service.save_manifest(&path).unwrap();
 
-        let reopened = WindowCoordinatorService::load_manifest(&conn).unwrap();
+        let reopened = WindowCoordinatorService::load_manifest(&path).unwrap();
         assert_eq!(reopened.windows.len(), 1);
         assert_eq!(reopened.windows[0].label, "final");
     }
@@ -452,11 +420,12 @@ mod tests {
     #[test]
     fn explicit_quit_preserves_all_live_windows_before_teardown() {
         let service = WindowCoordinatorService::new();
-        let conn = connection();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop/windows.json");
         add_window(&service, "workbench-a", 1);
         add_window(&service, "workbench-b", 2);
         service.request_exit();
-        service.save_manifest_with(&conn).unwrap();
+        service.save_manifest(&path).unwrap();
 
         assert!(matches!(
             service.mark_destroyed("workbench-a"),
@@ -468,7 +437,7 @@ mod tests {
             Some(WindowClose::Exit)
         ));
         service.remove_window("workbench-b");
-        let manifest = WindowCoordinatorService::load_manifest(&conn).unwrap();
+        let manifest = WindowCoordinatorService::load_manifest(&path).unwrap();
         assert_eq!(manifest.windows.len(), 2);
         assert_eq!(manifest.windows[0].label, "workbench-a");
         assert_eq!(manifest.windows[1].label, "workbench-b");

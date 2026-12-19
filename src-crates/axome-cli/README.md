@@ -2,23 +2,26 @@
 
 Fullscreen terminal client and one-shot CLI for [axo](https://git.ryot.foo/toph/axo) and [Axome](../../README.md).
 
-`axome-cli` runs directly on `axome-core` in-process and renders an alternate-screen TUI built with `ratatui` and `crossterm`. It shares desktop Axome's configuration, credentials, sessions, model roles, extensions, memory, and Nix environment detection.
+`axome-cli` connects over QUIC to the Axome service on this computer and renders an alternate-screen TUI built with `ratatui` and `crossterm`. It shares desktop Axome's configuration, credentials, sessions, model roles, extensions, memory, and Nix environment detection.
+
+Install the matching `axome-server` package too. The first client starts `axome-server.service` through your systemd user manager. Without a unit, run `axome-server serve` in another terminal first. Quitting the TUI detaches without stopping chats. Inline `!` / `!!` commands run in the CLI itself, using the project environment from the service. In print mode, Ctrl+C or a broken output pipe stops the submitted turn; an unavailable or incompatible service reports the error on stderr and exits with code 2. See [The Axome service](../../README.md#the-axome-service) and the [upgrade note](../../README.md#upgrade-note).
 
 ## Install
 
 ### Nix
 
-Try it directly with flakes enabled:
+With flakes enabled, start the service if needed, then run the client in another terminal:
 
 ```sh
+nix run github:tophc7/Axome#axome-server -- serve
 nix run github:tophc7/Axome#axome-cli
 ```
 
-Or add `packages.<system>.axome-cli` to `home.packages` / `environment.systemPackages`.
+For a persistent install, use Home Manager below or install both `packages.<system>.axome-cli` and `packages.<system>.axome-server` and make the server’s user unit available.
 
 ### Home Manager
 
-`homeManagerModules.axome` manages shared `~/.config/axome` settings and can install `axome-cli` alongside or instead of desktop Axome:
+`homeManagerModules.axome` installs the on-demand service by default with either client. Set `programs.axome.service.startAtLogin = true` to start it at login.
 
 ```nix
 # Desktop + CLI
@@ -37,19 +40,23 @@ programs.axome = {
 
 Prebuilt `x86_64` (`amd64`) and `aarch64` (`arm64`) packages are attached to each [GitHub Release](https://github.com/TophC7/Axome/releases/latest):
 
-- **Debian / Ubuntu:** `sudo apt install ./axome-cli_*_$(dpkg --print-architecture).deb`
-- **Fedora:** `sudo dnf install ./axome-cli-*-1.$(uname -m).rpm`
-- **Portable tarball (any Linux distro, including Arch):**
+Download the matching `axome-cli` and `axome-server` files from the same release.
+
+- **Debian / Ubuntu:** `sudo apt install ./axome-{cli,server}_*_$(dpkg --print-architecture).deb`
+- **Fedora:** `sudo dnf install ./axome-{cli,server}-*-1.$(uname -m).rpm`
+- **Portable tarballs (including Arch):**
 
 ```sh
-tar -xf axome-cli-*-linux-$(uname -m).tar.gz
-cd axome-cli-*-linux-$(uname -m)
-./install.sh # installs to /usr/local by default; override with PREFIX=~/.local
+for name in axome-server axome-cli; do
+  tar -xf "$name"-*-linux-$(uname -m).tar.gz
+  PREFIX="$HOME/.local" "$name"-*-linux-$(uname -m)/install.sh
+done
+systemctl --user daemon-reload
 ```
 
 ### From source
 
-Inside the repo's `nix develop` shell:
+Inside the repo’s `nix develop` shell, run `cargo run -p axome-server -- serve` if needed, then in another dev shell:
 
 ```sh
 cargo run -p axome-cli
@@ -78,10 +85,7 @@ Running `axome-cli` in a terminal opens the fullscreen TUI in the current direct
 | `--mode <MODE>` | Initial mode (for example `plan`, `research`) |
 | `--persona <NAME>` | Root persona name (or `default`) |
 | `--json` | Emit structured JSONL events in print mode |
-| `--config-dir <DIR>` | Override config directory (`~/.config/axome`) |
-| `--data-dir <DIR>` | Override data directory (`~/.local/share/axome`) |
-| `--cache-dir <DIR>` | Override cache directory (`~/.cache/axome`) |
-| `--bun <PATH>` | Path to the Bun executable for Axo extensions |
+| `--config-dir <DIR>` | Directory for CLI presentation preferences (`cli.json`) only |
 
 ### Examples
 
@@ -137,8 +141,8 @@ In **Providers & Accounts** (`Ctrl+L`), each row shows the provider's name and i
 
 ## Storage and configuration
 
-`axome-cli` uses the same XDG paths as desktop Axome unless overridden with `--config-dir`, `--data-dir`, or `--cache-dir`:
+The service uses these XDG paths by default:
 
 - **Config:** `~/.config/axome/` (`settings.jsonc`, `models.jsonc`, `axo/`, plus `cli.json` for CLI theme preference)
-- **Data:** `~/.local/share/axome/` (`axome.db`, `axo/auth.json`, `axo/sessions/`, `memory/`, `predict/`)
+- **Data:** `~/.local/share/axome/` (`server.db`, `axo/auth.json`, `axo/sessions/`, `memory/`, `predict/`)
 - **Cache:** `~/.cache/axome/`

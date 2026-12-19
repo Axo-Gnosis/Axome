@@ -16,8 +16,8 @@ import { hostRoot } from '$lib/utils/paths'
 
 let settings = $state<SettingsPayload | null>(null)
 /**
- * Remote folder whose daemon owns the host sections in `settings`, or null
- * when they came from this desktop. Reads, writes and the dialog caption all
+ * Remote folder whose paired service owns the host sections in `settings`, or null
+ * for the local service. Reads, writes and the dialog caption all
  * follow it, so what is on screen and the file a save lands in agree even
  * while the active folder moves under an in-flight request.
  */
@@ -26,7 +26,7 @@ let inFlightLoad: { host: string | null; promise: Promise<SettingsPayload> } | n
 let loadGeneration = 0
 
 type DesktopSettings = Pick<SettingsPayload, 'window' | 'typography' | 'predict'>
-/** This desktop's own sections, loaded apart from any remote daemon so fonts and window chrome survive its outage. */
+/** Load window settings from the local service so a paired service outage cannot affect fonts or chrome. */
 let desktopSettings = $state<DesktopSettings | null>(null)
 let desktopGeneration = 0
 
@@ -56,7 +56,7 @@ async function fetchSettings(host: string | null): Promise<SettingsPayload> {
   // write, so a folder override can't ride a save into the global file.
   // Folder-effective settings stay for execution and diagnostics. Window and
   // typography are read from `desktopSettings`; `local` lands there even when
-  // the daemon rejects.
+  // the paired service rejects.
   const [remote] = await Promise.all([backend.settings.get(host), local])
   return remote
 }
@@ -67,9 +67,8 @@ export function invalidateSettingsLoad(): void {
 }
 
 export async function loadSettings(folderPath: string | null): Promise<SettingsPayload> {
-  // A remote folder's daemon owns its host sections; anything else is this
-  // desktop's. Both are read as that host's global layer, the one the setters
-  // write.
+  // Read the global layer that the setters write: the paired service for
+  // a remote folder, the local service otherwise.
   const host = hostRoot(folderPath)
   if (inFlightLoad?.host === host) return inFlightLoad.promise
 
@@ -92,7 +91,7 @@ export async function loadSettings(folderPath: string | null): Promise<SettingsP
 
 let windowSaves: Promise<unknown> = Promise.resolve()
 
-/** Merges `patch` into this desktop's window settings. Saves run in order so each merges into the last saved value. */
+/** Merges `patch` into the local service's window settings. Saves run in order so each merges into the last saved value. */
 export function patchWindowSettings(patch: Partial<WindowSettings>): Promise<void> {
   const save = windowSaves.then(async () => {
     if (!desktopSettings) throw new Error('Window settings have not loaded')
@@ -185,8 +184,8 @@ export async function saveLspServerConfig(nextConfig: LspServerConfig, host: str
 }
 
 /**
- * Remote folder whose daemon owns the loaded host sections, or null for this
- * desktop. Host-section editors key their drafts on it so a workspace switch
+ * Remote folder whose paired service owns the loaded host sections, or null for the
+ * local service. Host-section editors key their drafts on it so a workspace switch
  * re-seeds them from the new owner's values instead of writing the old ones.
  */
 export function getSettingsHost(): string | null {

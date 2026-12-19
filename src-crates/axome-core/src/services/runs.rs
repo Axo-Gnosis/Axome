@@ -2,9 +2,7 @@
 
 use crate::errors::ApiError;
 use crate::services::completed_runs::{CompletedRun, CompletedRunStore, RunIdentity};
-use crate::services::pty::{
-    next_attachment, CompletedRunSink, PtyRunState, PtyService, PtyViewSubscriber,
-};
+use crate::services::pty::{CompletedRunSink, PtyRunState, PtyService};
 use axome_protocol::{pty::CompletedTerminalItem, rpc::RunStatus};
 use parking_lot::{Mutex, RwLock};
 use std::collections::{HashMap, HashSet};
@@ -176,7 +174,7 @@ impl RunCoordinator {
         Ok(ids)
     }
 
-    /// Set once, before daemon runs start. Desktop hosts leave transcripts in memory.
+    /// Configure transcript retention once, before the service starts any runs.
     pub(crate) fn configure_completed_runs(&self, store: Arc<CompletedRunStore>) {
         let mut state = self.state.lock();
         assert!(
@@ -272,20 +270,9 @@ impl RunGuard<'_> {
         run_id: &str,
         expected: &RunIdentity,
         pty: &PtyService,
-        subscriber: Option<&PtyViewSubscriber>,
-        cols: u16,
-        rows: u16,
-    ) -> Result<Option<Option<u64>>, ApiError> {
+    ) -> Result<bool, ApiError> {
         if !self.existing(run_id, expected, pty)? {
-            return Ok(None);
-        }
-        if let Some(subscriber) = subscriber {
-            if subscriber.view.window.is_revoked() {
-                return Ok(Some(None));
-            }
-            return self
-                .attach_view(run_id, expected, pty, subscriber, cols, rows)
-                .map(|token| Some(Some(token)));
+            return Ok(false);
         }
         if pty.run_state(run_id).is_some()
             || self.store().map_or(Ok(false), |store| {
@@ -295,36 +282,10 @@ impl RunGuard<'_> {
                     .map_err(ApiError::Internal)
             })?
         {
-            Ok(Some(None))
+            Ok(true)
         } else {
             Err(unavailable(run_id))
         }
-    }
-
-    pub(crate) fn attach_view(
-        &self,
-        run_id: &str,
-        expected: &RunIdentity,
-        pty: &PtyService,
-        subscriber: &PtyViewSubscriber,
-        cols: u16,
-        rows: u16,
-    ) -> Result<u64, ApiError> {
-        if subscriber.view.window.is_revoked() || !self.existing(run_id, expected, pty)? {
-            return Err(unavailable(run_id));
-        }
-        if pty.run_state(run_id).is_some() {
-            match pty.attach_view(run_id, subscriber.clone(), cols, rows) {
-                Ok(token) => return Ok(token),
-                Err(error) if pty.run_state(run_id).is_some() => return Err(ApiError::Pty(error)),
-                Err(_) => {} // The live entry may have moved to the archive.
-            }
-        }
-        let completed = self.archive(run_id, expected)?;
-        for frame in completed.replay(subscriber.cursor) {
-            (subscriber.sink)(frame).map_err(ApiError::Pty)?;
-        }
-        Ok(next_attachment()) // The replay is finite; there is no live subscription to release.
     }
 
     pub(crate) fn archive(
@@ -511,7 +472,6 @@ mod tests {
     use crate::events::EventSink;
     use crate::events::HostEvent;
     use crate::host::{Host, PtyStreamAttachment};
-    use crate::services::pty::{PtyView, PtyWindow};
     use axome_protocol::pty::PtyEvent;
     use axome_protocol::pty::PtyReplay;
     use axome_protocol::rpc::PtyCursor;
@@ -558,19 +518,17 @@ mod tests {
         }
     }
 
-    fn view(window: PtyWindow, sink: EventSink<PtyReplay>) -> PtyViewSubscriber {
-        PtyViewSubscriber {
-            view: PtyView {
-                window,
-                id: "terminal".into(),
-            },
-            cursor: PtyCursor::default(),
-            sink,
+    fn attach(
+        host: &Host,
+        id: &str,
+        folder: &str,
+        kind: RunKind,
+        sink: EventSink<PtyReplay>,
+    ) -> Result<u64, ApiError> {
+        match host.pty_attach_stream(id, folder, kind, sink, PtyCursor::default())? {
+            PtyStreamAttachment::Live(token) => Ok(token),
+            PtyStreamAttachment::Archived(_) => panic!("expected an in-memory run"),
         }
-    }
-
-    fn subscriber() -> PtyViewSubscriber {
-        view(PtyWindow::new("window".into()), Arc::new(|_| Ok(())))
     }
 
     fn task() -> RunKind {
@@ -671,7 +629,7 @@ mod tests {
             "tasks": [{ "id": "once", "label": "Once", "command": "exec sleep 60", "singleton": true, "shell": "task" }]
         }).to_string()).unwrap();
         let launch_shell = |id: &str, preset: &str| {
-            host.shell_start(id.into(), folder.clone(), Some(preset.into()), 80, 24, None)
+            host.shell_start(id.into(), folder.clone(), Some(preset.into()), 80, 24)
         };
         assert!(matches!(
             launch_shell("failed", "bad"),
@@ -682,22 +640,27 @@ mod tests {
         launch_shell("natural", "exit").unwrap();
         assert_eq!(observed(), ["natural"]);
         assert!(observed().is_empty());
-        host.discard_run("natural").unwrap(); // Completed-only eviction.
+        close(
+            host,
+            "natural",
+            folder.clone(),
+            RunKind::Shell {
+                preset: Some("exit".into()),
+            },
+        )
+        .unwrap();
+        // Closing a finished run invalidates completed listings, not live membership.
+        assert!(observed().is_empty());
         no_signal();
 
-        let sub = subscriber();
-        let window = sub.view.window.clone();
-        let start = |id: &str, sub| {
-            host.tasks_start(id.into(), folder.clone(), "once".into(), None, 80, 24, sub)
+        let start = |id: &str| {
+            host.tasks_start(id.into(), folder.clone(), "once".into(), None, 80, 24)
                 .unwrap()
         };
-        let token = start("stopped", Some(sub)).unwrap();
+        start("stopped");
+        let token = attach(host, "stopped", &folder, task(), Arc::new(|_| Ok(()))).unwrap();
         assert_eq!(observed(), ["stopped"]);
-        assert!(host
-            .pty
-            .detach_view("stopped", window.label(), token)
-            .unwrap());
-        host.release_window(&window);
+        assert!(host.pty.detach_attachment("stopped", token).unwrap());
         assert_eq!(
             host.active_work_list().unwrap().terminals[0].run_id,
             "stopped"
@@ -724,7 +687,6 @@ mod tests {
                     None,
                     80,
                     24,
-                    None,
                     Some(Box::new(move |_, _| {
                         exiting.send(()).unwrap();
                         let _ = continue_exit.recv_timeout(Duration::from_secs(5));
@@ -744,7 +706,7 @@ mod tests {
         assert!(observed().is_empty());
         release_exit.send(()).unwrap();
 
-        start("shutdown", None);
+        start("shutdown");
         assert_eq!(observed(), ["shutdown"]);
         assert_eq!(host.shutdown().0, 1);
         assert!(observed().is_empty());
@@ -803,7 +765,6 @@ mod tests {
                 None,
                 80,
                 24,
-                None,
             )
             .unwrap();
         wait_until(|| {
@@ -842,7 +803,7 @@ mod tests {
         for (id, folder) in [("project", project.path()), ("unrelated", unrelated.path())] {
             project
                 .host
-                .tasks_start(id.into(), folder, "once".into(), None, 80, 24, None)
+                .tasks_start(id.into(), folder, "once".into(), None, 80, 24)
                 .unwrap();
         }
         // The shell creates each pid file before it writes the pid, so wait for the content.
@@ -886,7 +847,6 @@ mod tests {
                 None,
                 80,
                 24,
-                None,
             )
             .unwrap();
         close(&project.host, "project-again", project.path(), task()).unwrap();
@@ -913,7 +873,6 @@ mod tests {
                 None,
                 80,
                 24,
-                None,
             )
             .unwrap();
         wait_until(|| {
@@ -969,9 +928,8 @@ mod tests {
                 "shell-count",
             ),
         ] {
-            let attach = |folder: String, kind| {
-                host.pty_attach_view("run", &folder, kind, 80, 24, subscriber())
-            };
+            let attach =
+                |folder: String, kind| attach(host, "run", &folder, kind, Arc::new(|_| Ok(())));
             assert!(matches!(
                 attach(fixture.path(), kind.clone()),
                 Err(ApiError::NotFound(_))
@@ -980,17 +938,11 @@ mod tests {
             assert!(!fixture.folder.join(count).exists());
             match kind {
                 RunKind::Shell { .. } => {
-                    host.shell_start("run".into(), fixture.path(), None, 80, 24, None)
+                    host.shell_start("run".into(), fixture.path(), None, 80, 24)
                 }
-                RunKind::Task { .. } => host.tasks_start(
-                    "run".into(),
-                    fixture.path(),
-                    "once".into(),
-                    None,
-                    80,
-                    24,
-                    None,
-                ),
+                RunKind::Task { .. } => {
+                    host.tasks_start("run".into(), fixture.path(), "once".into(), None, 80, 24)
+                }
             }
             .unwrap();
             wait_until(|| fs::read(fixture.folder.join(count)).is_ok_and(|bytes| bytes == b"x"));
@@ -1019,15 +971,7 @@ mod tests {
         let folder = fixture.path();
         fixture
             .host
-            .tasks_start(
-                "run".into(),
-                folder.clone(),
-                "once".into(),
-                None,
-                80,
-                24,
-                None,
-            )
+            .tasks_start("run".into(), folder.clone(), "once".into(), None, 80, 24)
             .unwrap();
         wait_until(|| fixture.host.run_status("run").unwrap().exited.is_some());
         let output = Arc::new(Mutex::new(Vec::new()));
@@ -1042,17 +986,7 @@ mod tests {
             }
             Ok(())
         });
-        fixture
-            .host
-            .pty_attach_view(
-                "run",
-                &folder,
-                task(),
-                80,
-                24,
-                view(PtyWindow::new("window".into()), subscriber),
-            )
-            .unwrap();
+        attach(&fixture.host, "run", &folder, task(), subscriber).unwrap();
         assert!(String::from_utf8_lossy(&output.lock()).contains("retained-tail"));
         assert!(events
             .lock()
@@ -1072,7 +1006,7 @@ mod tests {
                     let folder = folder.clone();
                     let host = &fixture.host;
                     scope.spawn(move || {
-                        host.tasks_start("race".into(), folder, "once".into(), None, 80, 24, None)
+                        host.tasks_start("race".into(), folder, "once".into(), None, 80, 24)
                     })
                 })
                 .collect();
@@ -1085,8 +1019,8 @@ mod tests {
         close(&fixture.host, "race", fixture.path(), task()).unwrap();
     }
 
-    #[tokio::test]
-    async fn discard_run_clears_record_before_same_id_restart() {
+    #[test]
+    fn close_clears_record_before_same_id_restart() {
         let fixture = Fixture::new("true");
         fs::write(
             fixture.folder.join(".axome/settings.jsonc"),
@@ -1100,16 +1034,16 @@ mod tests {
         )
         .unwrap();
         let host = &fixture.host;
-        let start = || host.shell_start("discarded".into(), fixture.path(), None, 80, 24, None);
+        let start = || host.shell_start("discarded".into(), fixture.path(), None, 80, 24);
         start().unwrap();
         wait_until(|| fs::read(fixture.folder.join("spawned")).is_ok_and(|bytes| bytes == b"x"));
         assert!(host.run_status("discarded").unwrap().live);
         assert!(host.runs.state.lock().records.contains_key("discarded"));
-        let run_cursor = || host.pty.cursor("discarded").unwrap().unwrap();
+        let run_cursor = || host.pty.cursor("discarded").unwrap();
         wait_until(|| run_cursor().output_offset == 6);
         let old_cursor = run_cursor();
 
-        host.discard_run("discarded").unwrap();
+        close(host, "discarded", fixture.path(), shell()).unwrap();
         let status = host.run_status("discarded").unwrap();
         assert!(!status.live);
         assert_eq!(status.exited, None);
@@ -1124,16 +1058,17 @@ mod tests {
 
         let delivered = Arc::new(Mutex::new(Vec::new()));
         let frames = Arc::clone(&delivered);
-        let mut subscriber = view(
-            PtyWindow::new("window".into()),
+        host.pty_attach_stream(
+            "discarded",
+            &fixture.path(),
+            shell(),
             Arc::new(move |frame| {
                 frames.lock().push(frame);
                 Ok(())
             }),
-        );
-        subscriber.cursor = old_cursor;
-        host.pty_attach_view("discarded", &fixture.path(), shell(), 80, 24, subscriber)
-            .unwrap();
+            old_cursor,
+        )
+        .unwrap();
         assert!(matches!(
             delivered.lock().as_slice(),
             [PtyReplay::Reset { cursor, lost_bytes: 0 },
@@ -1143,12 +1078,12 @@ mod tests {
              if cursor.incarnation == new_cursor.incarnation && cursor.output_offset == 0
                 && cursor.event_sequence == 0 && bytes == b"output"
         ));
-        host.discard_run("discarded").unwrap();
+        close(host, "discarded", fixture.path(), shell()).unwrap();
     }
 
     #[cfg(unix)]
     #[test]
-    fn native_views_share_shell_and_task_until_host_shutdown() {
+    fn streams_share_shell_and_task_until_host_shutdown() {
         let command = r#"stty -echo; printf 'ready\n'; while IFS= read -r line; do printf 'received:%s ' "$line"; stty size; done"#;
         let fixture = Fixture::new(command);
         fs::write(
@@ -1176,15 +1111,16 @@ mod tests {
             ),
             ("task", task()),
         ] {
-            let first = PtyWindow::new("first".into());
-            let second = PtyWindow::new("second".into());
-            let collect = |window| {
+            let collect = || {
                 let output = Arc::new(Mutex::new(Vec::new()));
                 let seen = Arc::clone(&output);
                 let events = Arc::new(Mutex::new(Vec::new()));
                 let lifecycle = Arc::clone(&events);
-                let subscriber = view(
-                    window,
+                let token = attach(
+                    host,
+                    id,
+                    &fixture.path(),
+                    kind.clone(),
                     Arc::new(move |frame| {
                         match frame {
                             PtyReplay::Output { bytes, .. } => seen.lock().extend(bytes),
@@ -1193,39 +1129,25 @@ mod tests {
                         }
                         Ok(())
                     }),
-                );
-                (subscriber, output, events)
+                )
+                .unwrap();
+                (token, output, events)
             };
-            let (first_view, a_output, a_events) = collect(first.clone());
-            let a = match &kind {
-                RunKind::Shell { preset } => host.shell_start(
-                    id.into(),
-                    fixture.path(),
-                    preset.clone(),
-                    80,
-                    24,
-                    Some(first_view),
-                ),
-                RunKind::Task { .. } => host.tasks_start(
-                    id.into(),
-                    fixture.path(),
-                    "once".into(),
-                    None,
-                    80,
-                    24,
-                    Some(first_view),
-                ),
+            match &kind {
+                RunKind::Shell { preset } => {
+                    host.shell_start(id.into(), fixture.path(), preset.clone(), 80, 24)
+                }
+                RunKind::Task { .. } => {
+                    host.tasks_start(id.into(), fixture.path(), "once".into(), None, 80, 24)
+                }
             }
-            .unwrap()
-            .expect("start token");
+            .unwrap();
+            let (a, a_output, a_events) = collect();
             let saw = |output: &Mutex<Vec<u8>>, text: &str| {
                 String::from_utf8_lossy(&output.lock()).contains(text)
             };
             wait_until(|| saw(&a_output, "ready"));
-            let (second_view, b_output, b_events) = collect(second.clone());
-            let b = host
-                .pty_attach_view(id, &fixture.path(), kind.clone(), 90, 30, second_view)
-                .unwrap();
+            let (b, b_output, b_events) = collect();
             let started = |events: &Mutex<Vec<PtyEvent>>| {
                 events
                     .lock()
@@ -1247,16 +1169,13 @@ mod tests {
                 b_events.lock().last(),
                 Some(PtyEvent::Synced { .. })
             ));
-            let backend = |token, owner| host.pty.attachment_backend(id, token, Some(owner));
-            backend(a, "first").unwrap().resize(100, 40).unwrap();
-            backend(b, "second").unwrap().resize(110, 50).unwrap();
-            backend(a, "first").unwrap().write(b"from-first\n").unwrap();
+            let backend = |token| host.pty.attachment_backend(id, token);
+            backend(a).unwrap().resize(100, 40).unwrap();
+            backend(b).unwrap().resize(110, 50).unwrap();
+            backend(a).unwrap().write(b"from-first\n").unwrap();
             wait_until(|| saw(&b_output, "received:from-first 50 110"));
-            backend(a, "first").unwrap().resize(120, 60).unwrap();
-            backend(b, "second")
-                .unwrap()
-                .write(b"from-second\n")
-                .unwrap();
+            backend(a).unwrap().resize(120, 60).unwrap();
+            backend(b).unwrap().write(b"from-second\n").unwrap();
             for output in [&a_output, &b_output] {
                 wait_until(|| saw(output, "received:from-second 60 120"));
                 let output = output.lock();
@@ -1267,15 +1186,9 @@ mod tests {
                         < text.find("received:from-second").unwrap()
                 );
             }
-            host.release_window(&first);
-            assert!(backend(a, "first").is_err());
-            assert!(host
-                .pty_attach_view(id, &fixture.path(), kind, 80, 24, collect(first).0)
-                .is_err());
-            backend(b, "second")
-                .unwrap()
-                .write(b"still-running\n")
-                .unwrap();
+            assert!(host.pty.detach_attachment(id, a).unwrap());
+            assert!(backend(a).is_err());
+            backend(b).unwrap().write(b"still-running\n").unwrap();
             wait_until(|| saw(&b_output, "received:still-running"));
             assert!(!saw(&a_output, "still-running"));
             assert!(host.run_status(id).unwrap().live);
@@ -1296,35 +1209,19 @@ mod tests {
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let release_rx = Mutex::new(release_rx);
-        let subscriber = Arc::new(move |frame| {
-            if matches!(
-                frame,
-                PtyReplay::Event {
-                    event: PtyEvent::Started { .. },
-                    ..
-                }
-            ) {
+        *fixture.host.pty.startup_hook.lock() = Some(Arc::new(move |id, pid| {
+            if id == "slow" && pid.is_none() {
                 entered_tx.send(()).unwrap();
                 release_rx
                     .lock()
                     .recv_timeout(Duration::from_secs(5))
                     .unwrap();
             }
-            Ok(())
-        });
+        }));
         std::thread::scope(|scope| {
             let host = &fixture.host;
             let folder = fixture.path();
-            let start = scope.spawn(move || {
-                host.shell_start(
-                    "slow".into(),
-                    folder,
-                    None,
-                    80,
-                    24,
-                    Some(view(PtyWindow::new("window".into()), subscriber)),
-                )
-            });
+            let start = scope.spawn(move || host.shell_start("slow".into(), folder, None, 80, 24));
             entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
             let (stopped_tx, stopped_rx) = std::sync::mpsc::channel();
             let folder = fixture.path();
@@ -1335,7 +1232,7 @@ mod tests {
             let (other_tx, other_rx) = std::sync::mpsc::channel();
             let folder = fixture.path();
             scope.spawn(move || {
-                let result = host.shell_start("other".into(), folder, None, 80, 24, None);
+                let result = host.shell_start("other".into(), folder, None, 80, 24);
                 other_tx.send(result).unwrap();
             });
             let other = other_rx.recv_timeout(Duration::from_secs(2));
@@ -1372,7 +1269,7 @@ mod tests {
             let host = Arc::clone(&fixture.host);
             let folder = fixture.path();
             let queued = tokio::task::spawn_blocking(move || {
-                host.tasks_start("queued".into(), folder, "once".into(), None, 80, 24, None)
+                host.tasks_start("queued".into(), folder, "once".into(), None, 80, 24)
             });
             fixture.host.shutdown();
             let _ = release_tx.send(());
@@ -1595,16 +1492,8 @@ mod tests {
             )));
         let host = &fixture.host;
         let folder = fixture.path();
-        host.tasks_start(
-            "run".into(),
-            folder.clone(),
-            "once".into(),
-            None,
-            80,
-            24,
-            None,
-        )
-        .unwrap();
+        host.tasks_start("run".into(), folder.clone(), "once".into(), None, 80, 24)
+            .unwrap();
         wait_until(|| {
             host.pty.run_state("run").is_none() && host.run_status("run").unwrap().exited.is_some()
         });
@@ -1685,47 +1574,27 @@ mod tests {
         assert!(archived(&fixture.host, "closed", &fixture.path(), task()).is_err());
     }
 
-    struct KillOnSecondTry {
-        attempts: Arc<std::sync::atomic::AtomicUsize>,
-    }
-
-    impl crate::services::pty::RunBackend for KillOnSecondTry {
-        fn write(&self, _: &[u8]) -> Result<(), String> {
-            Ok(())
-        }
-        fn resize(&self, _: u16, _: u16) -> Result<(), String> {
-            Ok(())
-        }
-        fn kill(&self) -> Result<(), String> {
-            match self
-                .attempts
-                .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
-            {
+    #[test]
+    fn failed_stop_keeps_run_and_singleton_retryable() {
+        let fixture = Fixture::new("exec sleep 60");
+        let host = &fixture.host;
+        host.tasks_start(
+            "stubborn".into(),
+            fixture.path(),
+            "once".into(),
+            None,
+            80,
+            24,
+        )
+        .unwrap();
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = Arc::clone(&attempts);
+        host.pty.set_stop_hook("stubborn", move || {
+            match observed.fetch_add(1, std::sync::atomic::Ordering::AcqRel) {
                 0 => Err("kill failed".into()),
                 _ => Ok(()),
             }
-        }
-    }
-
-    #[test]
-    fn failed_stop_keeps_run_and_singleton_retryable() {
-        let fixture = Fixture::new("true");
-        let host = &fixture.host;
-        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        host.runs.with_run("stubborn", |runs| {
-            runs.reserve("stubborn", fixture.folder.clone(), task());
         });
-        host.tasks
-            .register_singleton(fixture.folder.clone(), "once".into(), "stubborn".into())
-            .unwrap();
-        host.pty
-            .adopt(
-                "stubborn".into(),
-                Box::new(KillOnSecondTry {
-                    attempts: Arc::clone(&attempts),
-                }),
-            )
-            .unwrap();
         let stop = || close(host, "stubborn", fixture.path(), task());
         assert!(matches!(stop(), Err(ApiError::Pty(_))));
         assert!(host.runs.state.lock().records.contains_key("stubborn"));

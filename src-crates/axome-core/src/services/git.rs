@@ -1974,17 +1974,6 @@ impl GitService {
         }
     }
 
-    /// Resolve the current git identity for `path`. Prefers `user.email`,
-    /// falls back to `user.name`. Returns `None` when neither is set.
-    pub fn current_user_identity(&self, path: &Path) -> Option<String> {
-        self.git_config_value(path, "user.email")
-            .or_else(|| self.git_config_value(path, "user.name"))
-    }
-
-    fn git_config_value(&self, path: &Path, key: &str) -> Option<String> {
-        git_line(path, &["config", "--get", key])
-    }
-
     pub fn show_file(&self, repo: &Path, rev: &str, file: &str) -> Option<String> {
         git_show_raw_text(repo, &format!("{rev}:{file}"))
     }

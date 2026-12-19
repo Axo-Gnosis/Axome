@@ -1,6 +1,5 @@
 use super::WindowCoordinatorService;
 use crate::app_state::AppState;
-use axome_core::services::settings_resolution::resolve_effective_settings_for_folder_path;
 use axome_protocol::settings::{ExternalFileOpenMode, ExternalFolderOpenMode};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -33,11 +32,6 @@ impl WindowCoordinatorService {
         let canonical = requested
             .canonicalize()
             .map_err(|error| format!("Cannot open path {}: {error}", requested.display()))?;
-        let state = app.state::<AppState>();
-        let window = resolve_effective_settings_for_folder_path(&state.host.dirs, None)
-            .settings
-            .window;
-
         if canonical.is_dir() {
             return self.route_open_folder(
                 app,
@@ -55,11 +49,16 @@ impl WindowCoordinatorService {
             ));
         }
 
-        let (label, folder) = self.route_file(&canonical, window.external_file_open_mode);
+        let mode = app
+            .state::<AppState>()
+            .router
+            .window_settings()
+            .external_file_open_mode;
+        let (label, folder) = self.route_file(&canonical, mode);
         let folder = folder
             .or_else(|| git_root(&canonical))
             .or_else(|| canonical.parent().map(Path::to_path_buf))
-            .unwrap_or_else(|| PathBuf::from("/"));
+            .ok_or("file has no parent")?;
         let target = OpenTarget::File {
             folder_path: folder.to_string_lossy().into_owned(),
             path: canonical.to_string_lossy().into_owned(),
@@ -144,10 +143,7 @@ impl WindowCoordinatorService {
 
     fn route_open_folder(&self, app: &tauri::AppHandle, folder_path: String) -> Result<(), String> {
         let state = app.state::<AppState>();
-        let mode = resolve_effective_settings_for_folder_path(&state.host.dirs, None)
-            .settings
-            .window
-            .external_folder_open_mode;
+        let mode = state.router.window_settings().external_folder_open_mode;
         let target = OpenTarget::Folder { folder_path };
         match mode {
             ExternalFolderOpenMode::FocusedWindow => match self.get_focused_window_label() {
@@ -253,7 +249,18 @@ impl WindowCoordinatorService {
 }
 
 fn git_root(file: &Path) -> Option<PathBuf> {
-    axome_core::services::git::GitService::repo_root(file.parent()?)
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(file.parent()?)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Path::new(std::str::from_utf8(&output.stdout).ok()?.trim())
+        .canonicalize()
+        .ok()
 }
 
 pub(crate) fn focus_window(app: &tauri::AppHandle, label: &str) {

@@ -1,7 +1,7 @@
 //! Interactive tabbed Settings view (`Alt+,` or Command Palette -> Settings).
 //!
 //! Edits Axome's global `~/.config/axome/settings.jsonc` live through
-//! `axome-core`'s typed settings endpoints (`settings_set_axo`,
+//! the service’s typed settings endpoints (`settings_set_axo`,
 //! `settings_set_memory`, `settings_set_predict`), including full Model Roles
 //! management (`@default`, `@reason`, `@work`, `@dash`, `@conduct`, `@memory`,
 //! plus custom roles).

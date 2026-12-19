@@ -1,23 +1,22 @@
 use super::{
-    target::{remote_error, Target},
-    RouterInner, WorkspaceRouter,
+    target::{remote_error, Target, LOCAL},
+    LocalServiceStatus, RouterInner, WorkspaceRouter,
 };
 use crate::host_events::DesktopEvent;
-use axome_core::{
-    errors::ApiError,
-    events::{EventSink, HostEvent},
-    services::settings_resolution::resolve_effective_settings_for_folder_path,
-    HostDirs,
-};
+use crate::host_events::EventSink;
+use axome_protocol::errors::ApiError;
 use axome_protocol::{
     active_work::ActiveWorkSnapshot,
     rpc::{HostEventWire, Open, Reply, Request},
-    settings::{EffectiveSettingsPayload, RemoteSettings, SettingsDiagnostic, SettingsOrigin},
+    settings::{
+        EffectiveSettingsPayload, RemoteSettings, SettingsDiagnostic, SettingsOrigin,
+        WindowSettings,
+    },
 };
 use axome_remote::{wire::read_frame, Fingerprint, Identity, RemoteClient};
 use parking_lot::Mutex;
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     str::FromStr,
     sync::{Arc, Weak},
     time::Duration,
@@ -37,20 +36,8 @@ fn validate_server_name(name: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn remote_entries(
-    value: serde_json::Value,
-) -> Result<serde_json::Map<String, serde_json::Value>, ApiError> {
-    match value {
-        serde_json::Value::Null => Ok(serde_json::Map::new()),
-        serde_json::Value::Object(entries) => Ok(entries),
-        _ => Err(ApiError::InvalidArgument(
-            "remotes settings must be an object".into(),
-        )),
-    }
-}
-
 pub(super) struct CachedRemote {
-    pub(super) config: RemoteSettings,
+    pub(super) config: Option<RemoteSettings>,
     pub(super) client: Arc<RemoteClient>,
 }
 
@@ -73,8 +60,17 @@ impl Default for RemoteStatus {
 
 #[derive(Clone, Default)]
 pub(super) struct FolderClaim {
-    pub(super) dirs: Option<Vec<String>>,
+    dirs_by_owner: HashMap<String, Vec<String>>,
     pub(super) git: bool,
+}
+
+impl FolderClaim {
+    fn watch_dirs(&self) -> Vec<String> {
+        let mut dirs: Vec<_> = self.dirs_by_owner.values().flatten().cloned().collect();
+        dirs.sort_unstable();
+        dirs.dedup();
+        dirs
+    }
 }
 
 pub(super) struct RemoteSlot {
@@ -114,25 +110,62 @@ impl Drop for RemoteSlot {
     }
 }
 
+type RemoteConfigs = BTreeMap<String, RemoteSettings>;
+
+#[derive(Default)]
 pub(super) struct SettingsCache {
-    pub(super) generation: u64,
-    pub(super) remotes: HashMap<String, RemoteSettings>,
+    // Open routing runs synchronously and must not wait for an in-flight RPC.
+    window: Mutex<WindowSettings>,
+    remotes: AsyncMutex<Option<Arc<RemoteConfigs>>>,
 }
 
 impl WorkspaceRouter {
-    pub async fn active_work_servers(&self) -> Result<Vec<String>, ApiError> {
-        self.inner.refresh_settings().await?;
-        let mut servers: Vec<_> = self
-            .inner
-            .settings
+    pub fn window_settings(&self) -> WindowSettings {
+        self.inner.settings.window.lock().clone()
+    }
+
+    /// Remove the old document's entries before a reload can reuse its label.
+    pub(crate) fn release_watch_owner(&self, owner: &str) {
+        for (server, slot) in self.inner.remotes.lock().iter() {
+            for (folder, claim) in slot.claims.lock().iter_mut() {
+                if claim.dirs_by_owner.remove(owner).is_none() {
+                    continue;
+                }
+                let inner = Arc::clone(&self.inner);
+                let slot = Arc::clone(slot);
+                let server = server.clone();
+                let folder = folder.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(error) = inner.sync_watch_dirs(&server, &slot, folder).await {
+                        tracing::warn!(%server, %error, "explorer watch release failed");
+                    }
+                });
+            }
+        }
+    }
+
+    pub(crate) async fn release_folder_watch(
+        &self,
+        owner: &str,
+        folder: &str,
+    ) -> Result<(), ApiError> {
+        let target = Target::parse(folder)?;
+        let path = Target::normalize_remote_path(target.host_path())?;
+        let server = target.server();
+        let slot = self.inner.slot(server);
+        let removed = slot
+            .claims
             .lock()
-            .await
-            .remotes
-            .keys()
-            .cloned()
-            .collect();
-        servers.sort_unstable();
-        Ok(servers)
+            .get_mut(&path)
+            .is_some_and(|claim| claim.dirs_by_owner.remove(owner).is_some());
+        if removed {
+            self.inner.sync_watch_dirs(server, &slot, path).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn active_work_servers(&self) -> Result<Vec<String>, ApiError> {
+        Ok(self.inner.remote_configs().await?.keys().cloned().collect())
     }
 
     /// Each authority has its own request and deadline. `None` means no observation,
@@ -141,20 +174,17 @@ impl WorkspaceRouter {
         &self,
         server: Option<&str>,
     ) -> Result<Option<ActiveWorkSnapshot>, ApiError> {
-        let Some(server) = server else {
-            return self.local(|host| host.active_work_list()).await.map(Some);
+        let server = server.unwrap_or(LOCAL);
+        let config = if server == LOCAL {
+            None
+        } else {
+            let Some(config) = self.inner.remote_configs().await?.get(server).cloned() else {
+                return Ok(None);
+            };
+            Some(config)
         };
-        self.inner.refresh_settings().await?;
-        let config = self
-            .inner
-            .settings
-            .lock()
-            .await
-            .remotes
-            .get(server)
-            .cloned();
         let slot = self.inner.remotes.lock().get(server).cloned();
-        let (Some(config), Some(slot)) = (config, slot) else {
+        let Some(slot) = slot else {
             return Ok(None);
         };
         let client = slot
@@ -191,15 +221,7 @@ impl WorkspaceRouter {
     }
 
     pub async fn remote_status(&self, server: &str) -> Result<RemoteStatus, ApiError> {
-        self.inner.refresh_settings().await?;
-        if !self
-            .inner
-            .settings
-            .lock()
-            .await
-            .remotes
-            .contains_key(server)
-        {
+        if !self.inner.remote_configs().await?.contains_key(server) {
             return Err(ApiError::NotFound(format!(
                 "Unknown remote server `{server}`"
             )));
@@ -227,9 +249,8 @@ impl WorkspaceRouter {
             .parse::<axome_protocol::pairing::PairLink>()
             .map_err(|error| ApiError::InvalidArgument(error.to_string()))?;
         let _guard = self.inner.remote_management.lock().await;
-        let dirs = self.inner.host.dirs.clone();
-        let remotes = tokio::task::spawn_blocking(move || resolve_remote_configs(&dirs)).await?;
-        if remotes.contains_key(name) != replace {
+        let expected = self.settings_get_effective(None).await?.settings.remotes;
+        if expected.contains_key(name) != replace {
             return Err(ApiError::InvalidArgument(if replace {
                 format!("Remote `{name}` no longer exists; use Pair instead")
             } else {
@@ -255,48 +276,24 @@ impl WorkspaceRouter {
             address: link.address(),
             fingerprint: link.fingerprint,
         };
-        let expected = remotes
-            .get(name)
-            .map(serde_json::to_value)
-            .transpose()
-            .map_err(|error| ApiError::Internal(error.to_string()))?;
-        let saved_name = name.to_owned();
-        let saved_entry =
-            serde_json::to_value(&entry).map_err(|error| ApiError::Internal(error.to_string()))?;
-        let persisted = self
-            .local(move |host| {
-                host.settings_update_global_section("remotes", |value| {
-                    let mut entries = remote_entries(value)?;
-                    if entries.get(&saved_name) != expected.as_ref() {
-                        return Err(ApiError::InvalidArgument(
-                            "Remote settings changed during pairing; retry".into(),
-                        ));
-                    }
-                    entries.insert(saved_name, saved_entry);
-                    Ok(serde_json::Value::Object(entries))
-                })
-            })
-            .await;
-        if let Err(error) = persisted {
+        let mut remotes = expected.clone();
+        remotes.insert(name.to_owned(), entry.clone());
+        if let Err(error) = self.settings_replace_remotes(expected, remotes).await {
             client.close();
             return Err(error);
         }
-        self.inner
-            .settings
-            .lock()
-            .await
-            .remotes
-            .insert(name.into(), entry.clone());
+        *self.inner.settings.remotes.lock().await = None;
         let slot = self.inner.slot(name);
         let client = Arc::new(client);
         let mut cached = slot.cached.lock().await;
         if let Some(old) = cached.replace(CachedRemote {
-            config: entry.clone(),
+            config: Some(entry.clone()),
             client: Arc::clone(&client),
         }) {
             old.client.close();
         }
         self.inner.observe_client(name, &slot, &client);
+        self.inner.ensure_events(name, &slot);
         Ok(entry)
     }
 
@@ -305,28 +302,22 @@ impl WorkspaceRouter {
             validate_server_name(name)?;
         }
         let _guard = self.inner.remote_management.lock().await;
-        let server = server.to_owned();
-        let name = name.map(str::to_owned);
-        self.local(move |host| {
-            host.settings_update_global_section("remotes", |value| {
-                let mut entries = remote_entries(value)?;
-                if name.as_ref().is_some_and(|name| entries.contains_key(name)) {
-                    return Err(ApiError::InvalidArgument(
-                        "Remote name already exists".into(),
-                    ));
-                }
-                let entry = entries.remove(&server).ok_or_else(|| {
-                    ApiError::NotFound(format!("Unknown remote server `{server}`"))
-                })?;
-                if let Some(name) = &name {
-                    entries.insert(name.clone(), entry);
-                }
-                Ok(serde_json::Value::Object(entries))
-            })?;
-            Ok(())
-        })
-        .await?;
-        self.inner.refresh_settings().await
+        let expected = self.settings_get_effective(None).await?.settings.remotes;
+        if name.is_some_and(|name| expected.contains_key(name)) {
+            return Err(ApiError::InvalidArgument(
+                "Remote name already exists".into(),
+            ));
+        }
+        let mut remotes = expected.clone();
+        let entry = remotes
+            .remove(server)
+            .ok_or_else(|| ApiError::NotFound(format!("Unknown remote server `{server}`")))?;
+        if let Some(name) = name {
+            remotes.insert(name.to_owned(), entry);
+        }
+        self.settings_replace_remotes(expected, remotes).await?;
+        *self.inner.settings.remotes.lock().await = None;
+        self.inner.remote_configs().await.map(|_| ())
     }
 }
 
@@ -336,13 +327,14 @@ impl RouterInner {
     pub(super) async fn client_identity(&self) -> Result<Arc<Identity>, ApiError> {
         self.identity
             .get_or_try_init(|| async {
-                let dir = self.host.dirs.config.clone();
+                let dir = self.dirs.config.clone();
                 tokio::task::spawn_blocking(move || {
                     Identity::load_or_generate(&dir, "client")
                         .map(Arc::new)
                         .map_err(|error| ApiError::Remote(format!("client identity: {error}")))
                 })
-                .await?
+                .await
+                .map_err(|error| ApiError::Internal(error.to_string()))?
             })
             .await
             .map(Arc::clone)
@@ -365,8 +357,10 @@ impl RouterInner {
         server: &str,
     ) -> Result<Arc<RemoteClient>, ApiError> {
         let result = self.connect_client(server).await;
-        if let Err(error) = &result {
-            self.set_status(server, RemoteStatus::error(error.to_string()));
+        if server != LOCAL {
+            if let Err(error) = &result {
+                self.set_status(server, RemoteStatus::error(error.to_string()));
+            }
         }
         result
     }
@@ -375,15 +369,23 @@ impl RouterInner {
         self: &Arc<Self>,
         server: &str,
     ) -> Result<Arc<RemoteClient>, ApiError> {
-        self.refresh_settings().await?;
-        let config = {
-            let settings = self.settings.lock().await;
-            settings.remotes.get(server).cloned()
-        }
-        .ok_or_else(|| ApiError::NotFound(format!("Unknown remote server `{server}`")))?;
-        let fingerprint = Fingerprint::from_str(&config.fingerprint).map_err(|_| {
-            ApiError::InvalidArgument(format!("Invalid fingerprint for remote `{server}`"))
-        })?;
+        let config =
+            if server == LOCAL {
+                None
+            } else {
+                let remotes = self.remote_configs().await?;
+                Some(remotes.get(server).cloned().ok_or_else(|| {
+                    ApiError::NotFound(format!("Unknown remote server `{server}`"))
+                })?)
+            };
+        self.configured_client(server, config).await
+    }
+
+    async fn configured_client(
+        self: &Arc<Self>,
+        server: &str,
+        config: Option<RemoteSettings>,
+    ) -> Result<Arc<RemoteClient>, ApiError> {
         let slot = self.slot(server);
         let mut cached = slot.cached.lock().await;
         if let Some(existing) = cached.as_ref() {
@@ -394,19 +396,25 @@ impl RouterInner {
         if let Some(stale) = cached.take() {
             stale.client.close();
         }
-        self.set_status(server, RemoteStatus::reconnecting(None));
-
-        let identity = self.client_identity().await?;
-        let client =
+        let client = Arc::new(if let Some(config) = &config {
+            self.set_status(server, RemoteStatus::reconnecting(None));
+            let fingerprint = Fingerprint::from_str(&config.fingerprint).map_err(|_| {
+                ApiError::InvalidArgument(format!("Invalid fingerprint for remote `{server}`"))
+            })?;
+            let identity = self.client_identity().await?;
             RemoteClient::connect_host(&self.endpoint, &config.address, identity, fingerprint)
                 .await
-                .map(Arc::new)
-                .map_err(|error| remote_error(server, error))?;
+                .map_err(|error| remote_error(server, error))?
+        } else {
+            self.connect_local_service().await?
+        });
         *cached = Some(CachedRemote {
             config,
             client: Arc::clone(&client),
         });
-        self.observe_client(server, &slot, &client);
+        if server != LOCAL {
+            self.observe_client(server, &slot, &client);
+        }
         self.ensure_events(server, &slot);
         Ok(client)
     }
@@ -438,17 +446,30 @@ impl RouterInner {
         });
     }
 
-    pub(super) async fn refresh_settings(&self) -> Result<(), ApiError> {
-        let generation = self.host.settings_generation();
-        let mut settings = self.settings.lock().await;
-        if settings.generation == generation {
-            return Ok(());
+    async fn reload_settings(self: &Arc<Self>) {
+        *self.settings.remotes.lock().await = None;
+        if let Err(error) = self.remote_configs().await {
+            tracing::warn!(%error, "local settings refresh failed");
         }
-        let dirs = self.host.dirs.clone();
-        let remotes = tokio::task::spawn_blocking(move || resolve_remote_configs(&dirs)).await?;
-        settings.generation = generation;
-        let previous = std::mem::replace(&mut settings.remotes, remotes.clone());
-        drop(settings);
+    }
+
+    async fn remote_configs(self: &Arc<Self>) -> Result<Arc<RemoteConfigs>, ApiError> {
+        let mut cache = self.settings.remotes.lock().await;
+        if let Some(remotes) = &*cache {
+            return Ok(Arc::clone(remotes));
+        }
+        // Connecting to LOCAL never depends on the settings it supplies.
+        let settings = self
+            .configured_client(LOCAL, None)
+            .await?
+            .settings_get_effective(None)
+            .await
+            .map_err(|error| remote_error(LOCAL, error))?
+            .settings;
+        *self.settings.window.lock() = settings.window;
+        let remotes = Arc::new(settings.remotes);
+        *cache = Some(Arc::clone(&remotes));
+        drop(cache);
 
         let slots: Vec<_> = self
             .remotes
@@ -457,10 +478,10 @@ impl RouterInner {
             .map(|(server, slot)| (server.clone(), Arc::clone(slot)))
             .collect();
         for (server, slot) in slots {
-            let expected = remotes.get(&server);
-            if expected.is_some() && previous.get(&server) == expected {
+            if server == LOCAL {
                 continue;
             }
+            let expected = remotes.get(&server);
             if expected.is_none() {
                 self.remotes.lock().remove(&server);
                 slot.stop_events();
@@ -468,7 +489,7 @@ impl RouterInner {
             let mut cached = slot.cached.lock().await;
             if cached
                 .as_ref()
-                .is_some_and(|cached| Some(&cached.config) != expected)
+                .is_some_and(|cached| cached.config.as_ref() != expected)
             {
                 if let Some(stale) = cached.take() {
                     stale.client.close();
@@ -478,7 +499,7 @@ impl RouterInner {
                 }
             }
         }
-        Ok(())
+        Ok(remotes)
     }
 
     pub(crate) async fn evict(&self, server: &str, failed: &Arc<RemoteClient>) {
@@ -493,10 +514,14 @@ impl RouterInner {
         {
             if let Some(stale) = cached.take() {
                 stale.client.close();
-                self.set_status(
-                    server,
-                    RemoteStatus::reconnecting(Some("Remote connection lost".into())),
-                );
+                if server == LOCAL {
+                    self.set_local_status(LocalServiceStatus::Reconnecting);
+                } else {
+                    self.set_status(
+                        server,
+                        RemoteStatus::reconnecting(Some("Remote connection lost".into())),
+                    );
+                }
             }
         }
     }
@@ -505,18 +530,42 @@ impl RouterInner {
         self: &Arc<Self>,
         server: &str,
         folder: &str,
-        dirs: Option<Vec<String>>,
+        watch: Option<(String, Vec<String>)>,
         git: bool,
-    ) {
+    ) -> Arc<RemoteSlot> {
         let slot = self.slot(server);
         let mut claims = slot.claims.lock();
         let claim = claims.entry(folder.to_owned()).or_default();
-        if let Some(dirs) = dirs {
-            claim.dirs = Some(dirs);
+        if let Some((owner, dirs)) = watch {
+            claim.dirs_by_owner.insert(owner, dirs);
         }
         claim.git |= git;
         drop(claims);
         self.ensure_events(server, &slot);
+        slot
+    }
+
+    pub(super) async fn sync_watch_dirs(
+        self: &Arc<Self>,
+        server: &str,
+        slot: &RemoteSlot,
+        project_path: String,
+    ) -> Result<(), ApiError> {
+        // Serialize updates with reconnect replay and final folder release. Always
+        // send the latest union, not a snapshot from before acquiring the lock.
+        let _restore = slot.claim_restore.lock().await;
+        let Some(dirs) = slot
+            .claims
+            .lock()
+            .get(&project_path)
+            .map(FolderClaim::watch_dirs)
+        else {
+            return Ok(());
+        };
+        self.call_reply(server, Request::FilesWatchDirs { project_path, dirs })
+            .await?
+            .files_watch_dirs()
+            .map_err(ApiError::from)
     }
 
     pub(super) fn ensure_events(self: &Arc<Self>, server: &str, slot: &Arc<RemoteSlot>) {
@@ -557,15 +606,15 @@ async fn run_events(router: Weak<RouterInner>, slot: Weak<RemoteSlot>, server: S
             backoff.wait().await;
             continue;
         };
+        if server == LOCAL {
+            // Global changes may have been missed while disconnected.
+            router_now.reload_settings().await;
+        }
         restore_claims(&server, &slot_now, &client).await;
         backoff.reset();
-        let _ = (router_now.events)(DesktopEvent::ExtensionsChanged {
-            server: server.clone(),
-        });
-        // Read again once events can cover changes made during subscription setup.
-        let _ = (router_now.events)(DesktopEvent::ActiveWorkChanged {
-            server: server.clone(),
-        });
+        // Cover changes made during subscription setup.
+        let _ = (router_now.events)(tag(&server, HostEventWire::ExtensionsChanged(())));
+        let _ = (router_now.events)(tag(&server, HostEventWire::ActiveWorkChanged(())));
         drop(router_now);
         drop(slot_now);
 
@@ -573,11 +622,15 @@ async fn run_events(router: Weak<RouterInner>, slot: Weak<RemoteSlot>, server: S
             tokio::select! {
                 frame = read_frame::<HostEventWire>(&mut recv) => match frame {
                     Ok(event) => {
-                        if let Some(event) = remote_host_event(&server, event) {
-                            let Some(router_now) = router.upgrade() else { return };
-                            if let Err(error) = (router_now.events)(event) {
-                                tracing::warn!(%server, %error, "remote host event delivery failed");
-                            }
+                        if server != LOCAL && matches!(event, HostEventWire::ProjectsChanged { .. }) {
+                            continue;
+                        }
+                        let Some(router_now) = router.upgrade() else { return };
+                        if server == LOCAL && matches!(&event, HostEventWire::SettingsChanged(change) if change.folder_path.is_none()) {
+                            router_now.reload_settings().await;
+                        }
+                        if let Err(error) = (router_now.events)(tag(&server, event)) {
+                            tracing::warn!(%server, %error, "remote host event delivery failed");
                         }
                     }
                     Err(error) => {
@@ -618,7 +671,8 @@ async fn restore_claims(server: &str, slot: &RemoteSlot, client: &RemoteClient) 
             tracing::warn!(%server, %folder, %error, "remote folder claim restoration failed");
             continue;
         }
-        if let Some(dirs) = claim.dirs {
+        if !claim.dirs_by_owner.is_empty() {
+            let dirs = claim.watch_dirs();
             let result = client
                 .call_as(
                     &Request::FilesWatchDirs {
@@ -648,83 +702,43 @@ async fn restore_claims(server: &str, slot: &RemoteSlot, client: &RemoteClient) 
     }
 }
 
-fn remote_host_event(server: &str, event: HostEventWire) -> Option<DesktopEvent> {
-    Some(DesktopEvent::Host(match event {
-        HostEventWire::FilesChanged(mut event) => {
-            event.folder_path = Target::remote_uri(server, &event.folder_path);
-            HostEvent::FilesChanged(event)
+fn tag(server: &str, mut event: HostEventWire) -> DesktopEvent {
+    if server != LOCAL {
+        let qualify = |path: &mut String| *path = Target::remote_uri(server, path);
+        match &mut event {
+            HostEventWire::FilesChanged(event) => qualify(&mut event.folder_path),
+            HostEventWire::GitChanged(event) => qualify(&mut event.folder_path),
+            HostEventWire::SettingsChanged(event) => {
+                if let Some(folder) = &mut event.folder_path {
+                    qualify(folder);
+                }
+                tag_host_diagnostics(&mut event.diagnostics, server);
+            }
+            HostEventWire::FileMoved {
+                folder_path,
+                old_path,
+                new_path,
+                ..
+            } => {
+                qualify(folder_path);
+                qualify(old_path);
+                qualify(new_path);
+            }
+            HostEventWire::FileDeleted(path)
+            | HostEventWire::TasksChanged(path)
+            | HostEventWire::NixChanged(path)
+            | HostEventWire::SessionsChanged(path)
+            | HostEventWire::NotesChanged(path)
+            | HostEventWire::ExtensionStopped {
+                folder: Some(path), ..
+            } => qualify(path),
+            _ => {}
         }
-        HostEventWire::GitChanged(mut event) => {
-            event.folder_path = Target::remote_uri(server, &event.folder_path);
-            HostEvent::GitChanged(event)
-        }
-        HostEventWire::SettingsChanged(mut event) => {
-            event.folder_path = event
-                .folder_path
-                .map(|folder| Target::remote_uri(server, &folder));
-            // Diagnostics from the daemon's layers must not read as local ones.
-            tag_host_diagnostics(&mut event.diagnostics, server);
-            HostEvent::SettingsChanged(event)
-        }
-        HostEventWire::TasksChanged(folder) => {
-            HostEvent::TasksChanged(Target::remote_uri(server, &folder))
-        }
-        HostEventWire::NixChanged(folder) => {
-            HostEvent::NixChanged(Target::remote_uri(server, &folder))
-        }
-        HostEventWire::SessionsChanged(folder) => {
-            HostEvent::SessionsChanged(Target::remote_uri(server, &folder))
-        }
-        HostEventWire::NotesChanged(folder) => {
-            HostEvent::NotesChanged(Target::remote_uri(server, &folder))
-        }
-        HostEventWire::ActiveWorkChanged(()) => {
-            return Some(DesktopEvent::ActiveWorkChanged {
-                server: server.into(),
-            });
-        }
-        HostEventWire::ModelsChanged(()) => {
-            return Some(DesktopEvent::ModelsChanged {
-                server: server.into(),
-            })
-        }
-        HostEventWire::UsageChanged(()) => {
-            return Some(DesktopEvent::UsageChanged {
-                server: server.into(),
-            })
-        }
-        HostEventWire::ExtensionsChanged(()) => {
-            return Some(DesktopEvent::ExtensionsChanged {
-                server: server.into(),
-            });
-        }
-        HostEventWire::MemoryCaptureChanged(event) => {
-            return Some(DesktopEvent::MemoryCaptureChanged {
-                server: server.into(),
-                event,
-            });
-        }
-        HostEventWire::ExtensionStopped {
-            id,
-            folder,
-            problem,
-        } => {
-            return Some(DesktopEvent::ExtensionStopped {
-                server: server.into(),
-                id,
-                folder: folder.map(|folder| Target::remote_uri(server, &folder)),
-                problem,
-            });
-        }
-        HostEventWire::ProjectsChanged { .. } => {
-            return None;
-        }
-    }))
-}
-
-fn resolve_remote_configs(dirs: &HostDirs) -> HashMap<String, RemoteSettings> {
-    let resolved = resolve_effective_settings_for_folder_path(dirs, None);
-    resolved.settings.remotes.into_iter().collect()
+    }
+    DesktopEvent::Service {
+        server: (server != LOCAL).then(|| server.to_owned()),
+        event,
+    }
 }
 
 /// Retag diagnostics resolved by `server`'s daemon: `Host` origin, and paths in

@@ -51,7 +51,7 @@ impl Host {
     ) -> Result<Vec<FormatterStatus>, ApiError> {
         let env = if let Some(folder_path) = folder_path.as_deref() {
             let folder = resolve_folder(folder_path)?;
-            self.folder_env(&folder)
+            self.folder_env_for_path(&folder)
         } else {
             EnvironmentService::current().with_nix(None)
         };
@@ -95,7 +95,7 @@ impl Host {
         folder_path: &str,
     ) -> Result<(String, HashMap<String, String>), ApiError> {
         let folder = resolve_folder(folder_path)?;
-        let env = self.folder_env(&folder);
+        let env = self.folder_env_for_path(&folder);
         Ok((folder.to_string_lossy().into_owned(), env))
     }
 }

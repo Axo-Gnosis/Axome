@@ -7,8 +7,10 @@ mod dispatch;
 mod events;
 mod file_stream;
 mod folders;
+mod instance;
 mod lsp_stream;
 mod open;
+pub mod pairing;
 mod pty_stream;
 mod runs;
 mod server;
@@ -26,5 +28,6 @@ mod test_future {
 pub(crate) mod test_support;
 mod web;
 
+pub use instance::AlreadyRunning;
 pub use server::{serve, ServeOptions, ServerHandle};
 pub use web::WebHeartbeat;

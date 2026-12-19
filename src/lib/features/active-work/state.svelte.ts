@@ -39,6 +39,13 @@ export function getActiveChats(): ActiveChat[] {
   return activeWork.chats
 }
 
+export function getLocalWorkingChatCount(): number | null {
+  if (!available.has(null)) return null
+  return activeWork.chats.filter(
+    ({ folderPath, summary }) => serverOf(folderPath) === null && summary.tone === 'working'
+  ).length
+}
+
 export function getActiveTerminals(): ActiveTerminalItem[] {
   return activeWork.terminals
 }

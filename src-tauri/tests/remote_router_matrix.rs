@@ -2,14 +2,11 @@
 
 use crate::common;
 
-use axome_core::{
-    errors::ApiError,
-    events::{EventSink, HostEvent},
-    services::pty::{PtyView, PtyViewSubscriber, PtyWindow},
-    Host,
+use axome_lib::{
+    host_events::{DesktopEvent, EventSink},
+    router::{Target, WorkspaceRouter},
+    windows::document::{RunView, RunViewSubscriber, WindowDocument},
 };
-use axome_lib::host_events::DesktopEvent;
-use axome_lib::router::{Target, WorkspaceRouter};
 use axome_protocol::folder::{PathRootKind, SavedProject};
 use axome_protocol::rpc::{Open, Reply, Request, Response, WireError};
 use axome_protocol::{
@@ -18,6 +15,7 @@ use axome_protocol::{
     pty::{PtyKind, TerminalAction},
     settings::TypographySettings,
 };
+use axome_protocol::{errors::ApiError, local::HostDirs, rpc::HostEventWire};
 use axome_remote::{
     tls::server_config,
     wire::{read_frame, write_frame},
@@ -39,12 +37,11 @@ use chat_worktree::{add_linked_worktree, seed_chat, SESSION_ID};
 /// own host still shows up as a `axome://` path in the error.
 const PROBE: &str = "axome-matrix-probe";
 
-/// One daemon and one desktop configuration for this binary, owned by the
-/// runtime that also serves the daemon. The server runs as tasks on that
-/// runtime: if it outlived the runtime it was started on, every later call
-/// would talk to a daemon whose tasks no longer run.
+/// Each scenario owns two independent services on the same runtime.
 struct Fixture {
     root: TempDir,
+    dirs: HostDirs,
+    local: ServerHandle,
     server: ServerHandle,
     endpoint: quinn::Endpoint,
     identity: Identity,
@@ -53,9 +50,12 @@ struct Fixture {
 impl Fixture {
     async fn start(root: TempDir) -> anyhow::Result<Self> {
         let (server, identity, _) = common::start_loop(root.path()).await?;
-
+        let dirs = HostDirs::under(root.path());
+        let local = common::start_service(&dirs).await?;
         Ok(Self {
             root,
+            dirs,
+            local,
             server,
             endpoint: quinn::Endpoint::client("0.0.0.0:0".parse()?)?,
             identity,
@@ -72,9 +72,8 @@ impl Fixture {
         .await?)
     }
 
-    /// Stops the daemon while its runtime is still alive, then releases the
-    /// scratch directory.
     async fn shutdown(self) {
+        self.local.shutdown().await;
         self.server.shutdown().await;
     }
 
@@ -84,20 +83,9 @@ impl Fixture {
         let path = self.root.path().join(name);
         common::init_repo(&path)?;
 
-        let (send, events) = mpsc::unbounded_channel();
-        let sink: EventSink<DesktopEvent> =
-            Arc::new(move |event| send.send(event).map_err(|error| error.to_string()));
-        let desktop = Arc::clone(&sink);
-        let mut dirs = axome_core::HostDirs::under(self.root.path());
-        dirs.data = dirs.data.join(name);
-        let host = Arc::new(Host::new(
-            axome_core::HostOptions::new(dirs, "test.db"),
-            Arc::new(move |event| desktop(DesktopEvent::Host(event))),
-        )?);
-        let router = WorkspaceRouter::with_events(Arc::clone(&host), sink);
+        let (router, events) = common::router(&self.dirs);
         let remote = format!("axome://loop{}", path.display());
         Ok(Workspace {
-            host,
             router,
             remote,
             path,
@@ -107,12 +95,48 @@ impl Fixture {
 }
 
 struct Workspace {
-    host: Arc<Host>,
     router: WorkspaceRouter,
     /// The `axome://` URI the frontend would hand every command.
     remote: String,
     path: PathBuf,
     events: mpsc::UnboundedReceiver<DesktopEvent>,
+}
+
+/// Prove that the service is delivering events before a one-shot mutation.
+async fn await_events(
+    router: &WorkspaceRouter,
+    events: &mut mpsc::UnboundedReceiver<DesktopEvent>,
+    folder: &str,
+) -> anyhow::Result<()> {
+    bounded("event subscription readiness", async {
+        let mut retry = tokio::time::interval(Duration::from_millis(100));
+        loop {
+            tokio::select! {
+                _ = retry.tick() => router.nix_clear(folder.to_owned()).await?,
+                event = events.recv() => {
+                    if let DesktopEvent::Service {event: HostEventWire::NixChanged(path), ..} = event.expect("event sink closed") {
+                        if path == folder { return Ok(()); }
+                    }
+                }
+            }
+        }
+    }).await
+}
+
+async fn next_projects(events: &mut mpsc::UnboundedReceiver<DesktopEvent>) -> Vec<SavedProject> {
+    bounded("local project event", async {
+        loop {
+            if let DesktopEvent::Service {
+                server,
+                event: HostEventWire::ProjectsChanged { projects },
+            } = events.recv().await.expect("event sink closed")
+            {
+                assert_eq!(server, None);
+                return projects;
+            }
+        }
+    })
+    .await
 }
 
 /// Every call is bounded, so a daemon that stops answering names the operation
@@ -131,7 +155,7 @@ async fn bounded<T>(method: &str, operation: impl Future<Output = T>) -> T {
 
 /// A routed call may fail — an empty probe path is meant to fail — but it must
 /// fail on the host that owns the folder. Three shapes say it did not: a remote
-/// URI in the message (the desktop's own `Host` got the path), a local
+/// URI in the message (the local service got the path), a local
 /// `Folder not found` for the workspace (the same fall-through with the scheme
 /// stripped), and the router's own connectivity errors (the call never left
 /// this machine).
@@ -228,8 +252,8 @@ matrix_test!(
     settings_effective_merges_desktop_sections
 );
 matrix_test!(
-    matrix_local_only_ops_stay_on_desktop,
-    local_only_ops_stay_on_desktop
+    matrix_local_only_ops_reach_local_service,
+    local_only_ops_reach_local_service
 );
 
 async fn passive_discovery_does_not_claim_remote_worktrees(
@@ -371,17 +395,9 @@ async fn remote_chat_close_after_worktree_removal(fixture: &Fixture) -> anyhow::
     let root = fixture.root.path();
     let linked = root.join("chat-close-linked");
     add_linked_worktree(&workspace.path, &linked)?;
-    let desktop_dirs = axome_core::HostDirs::under(root);
-    seed_chat(
-        &desktop_dirs.config,
-        &desktop_dirs.data.join("chat-close"),
-        &workspace.path,
-    )?;
-    seed_chat(
-        &root.join("server-config"),
-        &root.join("server-data"),
-        &linked,
-    )?;
+    seed_chat(&fixture.dirs.config, &fixture.dirs.data, &workspace.path)?;
+    let remote_dirs = HostDirs::under(&root.join("remote"));
+    seed_chat(&remote_dirs.config, &remote_dirs.data, &linked)?;
     let folder = fs::canonicalize(&linked)?.to_str().unwrap().to_owned();
     let local = fs::canonicalize(&workspace.path)?
         .to_str()
@@ -428,9 +444,7 @@ async fn remote_chat_close_after_worktree_removal(fixture: &Fixture) -> anyhow::
 async fn projects_and_active_work_list(fixture: &Fixture) -> anyhow::Result<()> {
     let unconnected = UdpSocket::bind("127.0.0.1:0")?;
     unconnected.set_nonblocking(true)?;
-    let settings_path = axome_core::HostDirs::under(fixture.root.path())
-        .config
-        .join("settings.jsonc");
+    let settings_path = fixture.dirs.settings_path();
     let mut settings: serde_json::Value = serde_json::from_slice(&fs::read(&settings_path)?)?;
     settings["remotes"]["unconnected"] = serde_json::json!({
         "address": unconnected.local_addr()?.to_string(),
@@ -476,8 +490,8 @@ async fn projects_and_active_work_list(fixture: &Fixture) -> anyhow::Result<()> 
         .await?;
     assert!(direct.chats.is_empty() && direct.terminals.is_empty());
 
-    // Pairing caches a live connection without subscribing to events. The
-    // peer stays connected while returning an error and then a wrong variant.
+    // Keep the paired connection and its event subscription alive while the
+    // peer returns an error and then a wrong variant.
     let identity = Identity::load_or_generate(&fixture.root.path().join("failing"), "server")?;
     let endpoint = quinn::Endpoint::server(server_config(&identity)?, "127.0.0.1:0".parse()?)?;
     let link = format!(
@@ -494,9 +508,16 @@ async fn projects_and_active_work_list(fixture: &Fixture) -> anyhow::Result<()> 
             }),
             Ok(Reply::Pair(())),
         ];
+        let mut events = None;
         for (index, reply) in replies.iter().enumerate() {
-            let (mut send, mut recv) = connection.accept_bi().await?;
-            let open = read_frame::<Open>(&mut recv).await?;
+            let (mut send, open) = loop {
+                let (send, mut recv) = connection.accept_bi().await?;
+                let open = read_frame::<Open>(&mut recv).await?;
+                if !matches!(open, Open::Events) {
+                    break (send, open);
+                }
+                assert!(events.replace((send, recv)).is_none());
+            };
             if index == 0 {
                 assert!(matches!(open, Open::Rpc(Request::Pair { .. })));
             } else {
@@ -524,10 +545,11 @@ async fn projects_and_active_work_list(fixture: &Fixture) -> anyhow::Result<()> 
             .await?;
     }
 
-    // The desktop reserves the remote run ID for input routing, but only the
-    // daemon lists it as active work.
-    assert!(workspace.host.pty.run_state("remote-shell").is_some());
-    assert_eq!(workspace.host.pty.live_run_ids(), ["local-shell"]);
+    assert_eq!(
+        router.server_for_run("remote-shell").as_deref(),
+        Some("loop")
+    );
+    assert_eq!(router.server_for_run("local-shell").as_deref(), Some(""));
     for query in ["failed reply", "invalid reply"] {
         assert!(bounded(query, router.active_work_list(Some("failing")))
             .await
@@ -568,10 +590,10 @@ async fn projects_and_active_work_list(fixture: &Fixture) -> anyhow::Result<()> 
     Ok(())
 }
 
-fn terminal_view() -> PtyViewSubscriber {
-    PtyViewSubscriber {
-        view: PtyView {
-            window: PtyWindow::new("matrix-window".into()),
+fn terminal_view() -> RunViewSubscriber {
+    RunViewSubscriber {
+        view: RunView {
+            window: WindowDocument::new("matrix-window".into()),
             id: "terminal".into(),
         },
         cursor: Default::default(),
@@ -677,9 +699,9 @@ async fn remote_stop_without_proxy(fixture: &Fixture) -> anyhow::Result<()> {
         "stop returned before the daemon removed the shell"
     );
     assert_eq!(
-        router.server_for_run(id),
-        None,
-        "stop must not create a proxy"
+        router.server_for_run(id).as_deref(),
+        Some(""),
+        "remote close must preserve the local stream"
     );
     assert!(
         router.run_status(id.into()).await?.live,
@@ -795,8 +817,8 @@ async fn remote_spawn_arms_and_workspace_uris(fixture: &Fixture) -> anyhow::Resu
 
 async fn remote_file_rename_emits_desktop_file_moved(fixture: &Fixture) -> anyhow::Result<()> {
     let mut workspace = fixture.workspace("rename-repo")?;
-    // The router echoes the URI it was given, so window claims keep matching.
-    let folder = Target::remote_uri("loop", &workspace.path.to_string_lossy());
+    let folder = workspace.remote.clone();
+    await_events(&workspace.router, &mut workspace.events, &folder).await?;
 
     bounded(
         "file_rename",
@@ -809,46 +831,51 @@ async fn remote_file_rename_emits_desktop_file_moved(fixture: &Fixture) -> anyho
     .await?;
     assert!(workspace.path.join("renamed.txt").exists());
 
-    let moved = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            match workspace.events.recv().await.expect("event channel closed") {
-                DesktopEvent::Host(HostEvent::FileMoved {
-                    folder_path,
-                    old_path,
-                    new_path,
-                    replace_destination,
-                }) => return (folder_path, old_path, new_path, replace_destination),
-                _ => continue,
-            }
-        }
-    })
-    .await
-    .expect("remote rename must emit a desktop FileMoved event");
-
-    assert_eq!(moved.0, PathBuf::from(&folder));
-    assert_eq!(moved.1, PathBuf::from(format!("{folder}/hello.txt")));
-    assert_eq!(moved.2, PathBuf::from(format!("{folder}/renamed.txt")));
-    assert!(!moved.3);
-
     bounded(
         "file_delete",
         workspace
             .router
-            .file_delete(workspace.remote.clone(), "renamed.txt".to_owned(), true),
+            .file_delete(folder.clone(), "renamed.txt".to_owned(), true),
     )
     .await?;
-    let deleted = tokio::time::timeout(Duration::from_secs(5), async {
+
+    // FileDeleted follows FileMoved on the same service stream. Count every
+    // file-path-changed source through that marker, including any local echo.
+    bounded("remote rename and delete events", async {
+        let mut moved = 0;
         loop {
-            if let DesktopEvent::Host(HostEvent::FileDeleted(path)) =
-                workspace.events.recv().await.expect("event channel closed")
-            {
-                return path;
+            match workspace.events.recv().await.expect("event channel closed") {
+                DesktopEvent::Service {
+                    server,
+                    event:
+                        HostEventWire::FileMoved {
+                            folder_path,
+                            old_path,
+                            new_path,
+                            replace_destination,
+                        },
+                } => {
+                    assert_eq!(server.as_deref(), Some("loop"));
+                    assert_eq!(folder_path, folder);
+                    assert_eq!(old_path, format!("{folder}/hello.txt"));
+                    assert_eq!(new_path, format!("{folder}/renamed.txt"));
+                    assert!(!replace_destination);
+                    moved += 1;
+                }
+                DesktopEvent::Service {
+                    server,
+                    event: HostEventWire::FileDeleted(path),
+                } => {
+                    assert_eq!(server.as_deref(), Some("loop"));
+                    assert_eq!(path, format!("{folder}/renamed.txt"));
+                    assert_eq!(moved, 1, "expected exactly one file-path-changed");
+                    break;
+                }
+                _ => {}
             }
         }
     })
-    .await
-    .expect("remote delete must emit a desktop FileDeleted event");
-    assert_eq!(deleted, PathBuf::from(format!("{folder}/renamed.txt")));
+    .await;
 
     Ok(())
 }
@@ -992,10 +1019,35 @@ async fn settings_effective_merges_desktop_sections(fixture: &Fixture) -> anyhow
 /// A second daemon event on a distinct folder brackets the catalog mutation in
 /// its broadcast stream. Observing it proves the desktop sink has processed
 /// the intervening remote event; no sleep-based absence check is needed.
-async fn local_only_ops_stay_on_desktop(fixture: &Fixture) -> anyhow::Result<()> {
+async fn local_only_ops_reach_local_service(fixture: &Fixture) -> anyhow::Result<()> {
     let mut workspace = fixture.workspace("local-only-repo")?;
     let router = &workspace.router;
     let client = fixture.client().await?;
+    let service = axome_remote::local::discover(&fixture.dirs)?;
+    let local = axome_remote::local::connect(&fixture.endpoint, &fixture.dirs, &service).await?;
+    await_events(
+        router,
+        &mut workspace.events,
+        &workspace.path.to_string_lossy(),
+    )
+    .await?;
+    await_events(router, &mut workspace.events, &workspace.remote).await?;
+
+    // Only a locally trusted connection may perform a route(local) RPC.
+    let config = bounded("server_config_get", router.server_config_get()).await?;
+    assert_eq!(
+        config.config_path,
+        local.server_config_get().await?.config_path
+    );
+    assert!(matches!(
+        fixture.client().await?.server_config_get().await,
+        Err(axome_remote::RemoteError::Wire(
+            WireError::Unauthorized { .. }
+        ))
+    ));
+
+    // route(none) operations are available on both services, but only this
+    // computer's state and project catalog should change.
     let key = "desktop-matrix".to_owned();
     let formatted = "{\n  \"marker\": \"desktop\"\n}\n".to_owned();
     bounded(
@@ -1004,39 +1056,17 @@ async fn local_only_ops_stay_on_desktop(fixture: &Fixture) -> anyhow::Result<()>
     )
     .await?;
     assert_eq!(
-        bounded(
-            "app_state_get",
-            tokio::task::spawn_blocking({
-                let host = Arc::clone(&workspace.host);
-                let key = key.clone();
-                move || host.app_state_get(key)
-            })
-        )
-        .await??,
-        Some(formatted.clone()),
-        "router must persist exact opaque bytes to desktop Host DB"
+        bounded("local app_state_get", local.app_state_get(key.clone())).await?,
+        Some(formatted),
+        "local service must persist exact opaque bytes"
     );
     assert_eq!(
-        bounded(
-            "daemon app_state_get",
-            client.call(&Request::AppStateGet { key: key.clone() }),
-        )
-        .await?
-        .app_state_get()
-        .map_err(axome_remote::RemoteError::Wire)?,
-        None,
-        "router's local-only KV write must not reach daemon DB"
+        bounded("remote app_state_get", client.app_state_get(key.clone())).await?,
+        None
     );
     bounded("app_state_delete", router.app_state_delete(key.clone())).await?;
     assert_eq!(
-        bounded(
-            "app_state_get deleted",
-            tokio::task::spawn_blocking({
-                let host = Arc::clone(&workspace.host);
-                move || host.app_state_get(key)
-            })
-        )
-        .await??,
+        bounded("local app_state_get deleted", local.app_state_get(key)).await?,
         None
     );
 
@@ -1051,32 +1081,14 @@ async fn local_only_ops_stay_on_desktop(fixture: &Fixture) -> anyhow::Result<()>
     let touched = bounded("project_touch", router.project_touch(local_uri.clone())).await?;
     assert_eq!(touched[0].added_at, touched[0].last_opened_at);
     assert_eq!(paths(touched.clone()), vec![local_uri.clone()]);
-    match bounded("desktop project event", workspace.events.recv()).await {
-        Some(DesktopEvent::Host(HostEvent::ProjectsChanged(folders))) => {
-            assert_eq!(folders, touched)
-        }
-        Some(_) => panic!("desktop project mutation emitted wrong event"),
-        None => panic!("desktop event sink closed"),
-    }
+    assert_eq!(next_projects(&mut workspace.events).await, touched);
     assert_eq!(
-        bounded(
-            "projects_list persisted",
-            tokio::task::spawn_blocking({
-                let host = Arc::clone(&workspace.host);
-                move || host.projects_list()
-            })
-        )
-        .await??,
+        bounded("local projects_list", local.projects_list()).await?,
         touched
     );
     assert!(
-        client
-            .call(&Request::ProjectsList {})
-            .await?
-            .projects_list()
-            .map_err(axome_remote::RemoteError::Wire)?
-            .is_empty(),
-        "desktop touch must not reach the daemon"
+        client.projects_list().await?.is_empty(),
+        "desktop touch must not reach the remote"
     );
 
     let home = PathBuf::from(std::env::var_os("HOME").expect("isolated HOME missing"));
@@ -1101,32 +1113,8 @@ async fn local_only_ops_stay_on_desktop(fixture: &Fixture) -> anyhow::Result<()>
     assert!(matches!(root.kind, PathRootKind::Home));
     assert_eq!(root.label, "Home");
 
-    // NixClear synchronously publishes a folder-scoped remote event. Retry
-    // readiness while the router's event subscription opens, then use a
-    // different folder for the post-mutation marker so no old event can
-    // masquerade as the barrier.
-    bounded("remote event subscription readiness", async {
-        let mut retry = tokio::time::interval(Duration::from_millis(100));
-        loop {
-            retry.tick().await;
-            router.nix_clear(workspace.remote.clone()).await?;
-            while let Ok(event) = workspace.events.try_recv() {
-                if let DesktopEvent::Host(HostEvent::NixChanged(path)) = event {
-                    if path == workspace.remote {
-                        return anyhow::Ok(());
-                    }
-                }
-            }
-            if let Ok(Some(DesktopEvent::Host(HostEvent::NixChanged(path)))) =
-                tokio::time::timeout(Duration::from_millis(100), workspace.events.recv()).await
-            {
-                if path == workspace.remote {
-                    return anyhow::Ok(());
-                }
-            }
-        }
-    })
-    .await?;
+    // Use a distinct folder for the post-mutation marker so no readiness
+    // event can masquerade as the barrier.
     let remote_project = "axome://remote-only/not-a-desktop-path".to_owned();
     assert_eq!(
         bounded(
@@ -1155,10 +1143,16 @@ async fn local_only_ops_stay_on_desktop(fixture: &Fixture) -> anyhow::Result<()>
                 .await
                 .expect("desktop event sink closed")
             {
-                DesktopEvent::Host(HostEvent::ProjectsChanged(paths)) => {
-                    panic!("daemon projects leaked into desktop sink: {paths:?}")
+                DesktopEvent::Service {
+                    event: HostEventWire::ProjectsChanged { projects },
+                    ..
+                } => {
+                    panic!("daemon projects leaked into desktop sink: {projects:?}")
                 }
-                DesktopEvent::Host(HostEvent::NixChanged(path)) if path == marker_uri => break,
+                DesktopEvent::Service {
+                    event: HostEventWire::NixChanged(path),
+                    ..
+                } if path == marker_uri => break,
                 _ => {}
             }
         }
@@ -1173,12 +1167,6 @@ async fn local_only_ops_stay_on_desktop(fixture: &Fixture) -> anyhow::Result<()>
         bounded("project_remove", router.project_remove(local_uri)).await?,
         Vec::<SavedProject>::new()
     );
-    match bounded("desktop project removal event", workspace.events.recv()).await {
-        Some(DesktopEvent::Host(HostEvent::ProjectsChanged(paths))) => {
-            assert!(paths.is_empty())
-        }
-        Some(_) => panic!("desktop project removal emitted wrong event"),
-        None => panic!("desktop event sink closed"),
-    }
+    assert!(next_projects(&mut workspace.events).await.is_empty());
     Ok(())
 }

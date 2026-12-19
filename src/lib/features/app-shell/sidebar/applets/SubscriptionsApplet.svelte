@@ -1,7 +1,7 @@
 <!--
   @component
   SubscriptionsApplet — rail-foot applet showing subscription usage limits for
-  the active host (local desktop or remote server). Renders nothing when hidden
+  the active host (local or paired service). Renders nothing when hidden
   in settings or when no usage-capable account is signed in.
 -->
 

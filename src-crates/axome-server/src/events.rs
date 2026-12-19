@@ -31,7 +31,20 @@ pub(crate) fn to_wire(event: HostEvent) -> Option<HostEventWire> {
             folder,
             problem,
         }),
-        HostEvent::FileMoved { .. } | HostEvent::FileDeleted(_) => None,
+        HostEvent::FileMoved {
+            folder_path,
+            old_path,
+            new_path,
+            replace_destination,
+        } => Some(HostEventWire::FileMoved {
+            folder_path: folder_path.to_string_lossy().into_owned(),
+            old_path: old_path.to_string_lossy().into_owned(),
+            new_path: new_path.to_string_lossy().into_owned(),
+            replace_destination,
+        }),
+        HostEvent::FileDeleted(path) => Some(HostEventWire::FileDeleted(
+            path.to_string_lossy().into_owned(),
+        )),
     }
 }
 
@@ -121,6 +134,15 @@ pub(crate) async fn claimed(session: &Mutex<Session>, event: &HostEventWire) -> 
         | HostEventWire::ExtensionsChanged(())
         | HostEventWire::MemoryCaptureChanged(_)
         | HostEventWire::ExtensionStopped { .. } => return true,
+        HostEventWire::FileMoved { folder_path, .. } => Some(folder_path.as_str()),
+        HostEventWire::FileDeleted(path) => {
+            return session
+                .lock()
+                .await
+                .folders
+                .iter()
+                .any(|folder| Path::new(path).starts_with(folder));
+        }
         HostEventWire::FilesChanged(event) => Some(event.folder_path.as_str()),
         HostEventWire::GitChanged(event) => Some(event.folder_path.as_str()),
         HostEventWire::SettingsChanged(event) => match event.folder_path.as_deref() {

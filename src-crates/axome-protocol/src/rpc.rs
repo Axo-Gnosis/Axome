@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 /// Protocol version selected during the QUIC TLS handshake. Bump on any
 /// wire-incompatible change once released; there is no negotiation.
-pub const ALPN: &[u8] = b"axome/1";
+pub const ALPN: &[u8] = b"axome/2";
 /// Maximum encoded `Open` frame body accepted before a connection is paired,
 /// and the ceiling every non-RPC open is written with: pairing metadata,
 /// stream ids, and cursors are tiny, so an unauthenticated peer can never
@@ -82,13 +82,14 @@ fn deserialize_exit<'de, D: serde::Deserializer<'de>>(
 /// Route keys name how the desktop router picks a host for the call:
 /// - `project_path`, `path`, `folder_path`: that argument is a workspace path.
 /// - `folder_read`: `folder_path` selects the host; its filesystem read is admitted without a claim.
-/// - `folder_host`: `folder_path` only selects the host and is not passed to the host operation.
+/// - `document`: `project_path` selects the host for document I/O without a folder claim.
 /// - `opt_folder_path`: an optional `folder_path`; `None` is local.
 /// - `server`: no path at all; the caller passes the server explicitly.
 /// - `run`: keyed by a registered run id.
 /// - `lsp`: keyed by a registered LSP session id.
 /// - `connection`: handled by the daemon connection rather than routed to a host.
 /// - `none`: host-global; always the local host.
+/// - `local`: host-global; the service accepts only clients on this computer.
 #[macro_export]
 macro_rules! axome_rpc_ops {
     ($callback:ident) => {
@@ -117,6 +118,8 @@ macro_rules! axome_rpc_ops {
             FolderClaim => folder_claim(folder_path: String) -> ();
             #[route(folder_path)]
             FolderRelease => folder_release(folder_path: String) -> ();
+            #[route(folder_read)]
+            FolderEnv => folder_env(folder_path: String) -> std::collections::HashMap<String, String>;
             #[route(path)]
             FolderPathRoot => folder_path_root(path: String) -> $crate::folder::PathRoot;
             #[route(server)]
@@ -135,6 +138,25 @@ macro_rules! axome_rpc_ops {
             IntegrationsReload => integrations_reload() -> ();
             #[route(server)]
             EnvironmentReload => environment_reload() -> ();
+            #[route(local)]
+            EnvironmentAdopt => environment_adopt(vars: std::collections::HashMap<String, String>) -> ();
+            #[route(local)]
+            ServerConfigGet => server_config_get() -> $crate::server_config::ServerConfigView;
+            #[route(local)]
+            ServerConfigSetNetwork => server_config_set_network(enabled: bool) -> $crate::server_config::ServerConfigView;
+            #[route(local)]
+            PairingCreate => pairing_create(host: Option<String>) -> String;
+            #[route(local)]
+            SettingsReplaceRemotes => settings_replace_remotes(
+                expected: std::collections::BTreeMap<String, $crate::settings::RemoteSettings>,
+                remotes: std::collections::BTreeMap<String, $crate::settings::RemoteSettings>,
+            ) -> ();
+            #[route(none)]
+            SettingsCreateGlobalFile => settings_create_global_file() -> $crate::settings::SettingsFileResult;
+            #[route(none)]
+            AxoCreateModelsFile => axo_create_models_file() -> $crate::settings::SettingsFileResult;
+            #[route(none)]
+            ShortcutsCreateGlobalFile => shortcuts_create_global_file() -> $crate::settings::SettingsFileResult;
             #[route(server)]
             ConfigSchemasList => config_schemas_list() -> Vec<$crate::config_schemas::ConfigSchemaEntry>;
             #[route(none)]
@@ -639,7 +661,9 @@ macro_rules! axome_rpc_ops {
             ChatSendNow => chat_send_now(folder_path: String, session_id: String) -> ();
             #[route(folder_path)]
             ChatAbort => chat_abort(folder_path: String, session_id: String) -> ();
-            #[route(folder_host)]
+            #[route(folder_path)]
+            ChatTree => chat_tree(folder_path: String, session_id: String) -> Option<$crate::chat::ChatTreeJournal>;
+            #[route(folder_path)]
             ChatClose => chat_close(folder_path: String, session_id: String) -> ();
             #[route(folder_path)]
             ChatResume => chat_resume(folder_path: String, session_id: String) -> ();
@@ -922,14 +946,17 @@ pub enum PtyUp {
 }
 
 /// Wire-safe mirror of `axome_core::events::HostEvent`.
-///
-/// Mutation bookkeeping (`FileMoved` and `FileDeleted`) is intentionally
-/// absent: those describe a mutation the desktop itself requested, so the
-/// router emits them locally with URI paths after the remote call succeeds.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
 pub enum HostEventWire {
     FilesChanged(crate::files::FilesChangedEvent),
+    FileMoved {
+        folder_path: String,
+        old_path: String,
+        new_path: String,
+        replace_destination: bool,
+    },
+    FileDeleted(String),
     GitChanged(crate::git::GitChangedEvent),
     SettingsChanged(crate::settings::SettingsChangedEvent),
     TasksChanged(String),
@@ -954,7 +981,7 @@ pub enum HostEventWire {
     },
 }
 
-/// Wire mirror of `axome_core::errors::ApiError` plus transport-level auth.
+/// Wire mirror of `crate::errors::ApiError` plus transport-level auth.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WireError {

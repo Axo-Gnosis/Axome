@@ -76,7 +76,7 @@ pub enum ImageSource<'a> {
     },
     /// Local image file on disk (`@path` mentions or dropped files).
     LocalPath { key: String, path: PathBuf },
-    /// Session-scoped `local://...` attachment resolved via `Host::chat_resolve_link`.
+    /// Session-scoped `local://...` attachment resolved by the service (`chat_resolve_link`).
     SavedUrl {
         key: String,
         session_id: String,

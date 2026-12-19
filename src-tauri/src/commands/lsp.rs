@@ -1,6 +1,6 @@
 use crate::app_state::AppState;
 use crate::host_events::channel_sink;
-use axome_core::errors::ApiError;
+use axome_protocol::errors::ApiError;
 use axome_protocol::lsp::LspEvent;
 
 #[tauri::command]

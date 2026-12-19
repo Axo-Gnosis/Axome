@@ -179,12 +179,16 @@ impl Fixture {
     }
 
     async fn attach(&self, id: &str, attach_id: &str) -> Events {
+        self.attach_with_sink(id, attach_id).await.0
+    }
+
+    async fn attach_with_sink(&self, id: &str, attach_id: &str) -> (Events, EventSink<ChatEvent>) {
         let (events, sink) = collector();
         self.service
-            .attach(&self.folder, id, attach_id.into(), sink)
+            .attach(&self.folder, id, attach_id.into(), sink.clone())
             .await
             .unwrap();
-        events
+        (events, sink)
     }
 
     async fn prompt(&self, id: &str, text: &str, events: &Events, runs: usize) {
@@ -508,7 +512,7 @@ fn last_user(entries: &[ChatEntry]) -> &ChatEntry {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn tree_reads_the_held_journal_only_for_its_folder() {
-    use super::tree::{TreeAssistantBlock, TreeRecordKind};
+    use axome_protocol::chat::{ChatTreeAssistantBlock, ChatTreeRecordKind};
 
     let fixture = Fixture::new(vec![ScriptedTurn::Reply(reply_text("hello"))]).await;
     let id = fixture.create().await;
@@ -522,12 +526,12 @@ async fn tree_reads_the_held_journal_only_for_its_folder() {
     let user = journal
         .records
         .iter()
-        .position(|r| matches!(&r.kind, TreeRecordKind::User { text } if text == "hi"))
+        .position(|r| matches!(&r.kind, ChatTreeRecordKind::User { text } if text == "hi"))
         .expect("user record");
     assert!(journal.records[user + 1..].iter().any(|r| matches!(
         &r.kind,
-        TreeRecordKind::Assistant { blocks }
-            if blocks == &[TreeAssistantBlock::Text("hello".into())]
+        ChatTreeRecordKind::Assistant { blocks }
+            if blocks == &[ChatTreeAssistantBlock::Text("hello".into())]
     )));
     assert!(fixture.service.tree(&fixture.dir, &id).is_err());
 }
@@ -900,10 +904,10 @@ async fn idle_session_unloads_and_reopens() {
     }
     let fixture = Fixture::new(vec![ScriptedTurn::Reply(reply_text("hello"))]).await;
     let id = fixture.create().await;
-    let events = fixture.attach(&id, "a").await;
+    let (events, sink) = fixture.attach_with_sink(&id, "a").await;
     fixture.prompt(&id, "hi", &events, 1).await;
     let before = entries(&events.lock());
-    fixture.service.detach(&id, "a");
+    fixture.service.detach_sink(&id, "a", &sink);
     wait_until(|| fixture.service.loaded() == 0).await;
     assert_eq!(fixture.service.loaded(), 0);
     let reopened = fixture.attach(&id, "reopened").await;
@@ -1283,7 +1287,7 @@ async fn saved_parts_survive_retirement_reopen_and_editable_fork() {
     }
     let fixture = Fixture::new(replies()).await;
     let id = fixture.create().await;
-    let events = fixture.attach(&id, "saved").await;
+    let (events, sink) = fixture.attach_with_sink(&id, "saved").await;
     submit_parts(&fixture, &id, &events).await;
     let user = last_user(&entries(&events.lock())).clone();
     let ChatEntryBody::User { parts, .. } = &user.body else {
@@ -1299,7 +1303,7 @@ async fn saved_parts_survive_retirement_reopen_and_editable_fork() {
         image: true,
     };
     assert_eq!(parts, &expected);
-    fixture.service.detach(&id, "saved");
+    fixture.service.detach_sink(&id, "saved", &sink);
     wait_until(|| fixture.service.loaded() == 0).await;
     let reopened = fixture.attach(&id, "reopened-parts").await;
     assert_eq!(last_user(&entries(&reopened.lock())), &user);
@@ -1338,7 +1342,7 @@ async fn saved_parts_survive_retirement_reopen_and_editable_fork() {
 async fn links_resolve_loaded_and_unloaded_without_recovery_or_writes() {
     let fixture = Fixture::new(replies()).await;
     let id = fixture.create().await;
-    let events = fixture.attach(&id, "links").await;
+    let (events, sink) = fixture.attach_with_sink(&id, "links").await;
     submit_parts(&fixture, &id, &events).await;
     let path = session_path(&fixture, &id);
     let artifacts = path.with_extension("").join("artifacts");
@@ -1373,7 +1377,7 @@ async fn links_resolve_loaded_and_unloaded_without_recovery_or_writes() {
     for (file, hash) in files.iter().zip(&file_hashes) {
         assert_eq!(&sha256(file), hash);
     }
-    fixture.service.detach(&id, "links");
+    fixture.service.detach_sink(&id, "links", &sink);
     wait_until(|| fixture.service.loaded() == 0).await;
     fixture.service.wait_retiring(&id).await;
     // A dangling run_start would trigger recovery if URL resolution opened this session.
@@ -1429,10 +1433,10 @@ async fn new_and_reopened_sessions_discover_skill_argument_hints() {
     }
     let fixture = Fixture::new(replies()).await;
     let id = fixture.create().await;
-    let events = fixture.attach(&id, "catalog").await;
+    let (events, sink) = fixture.attach_with_sink(&id, "catalog").await;
     fixture.prompt(&id, "persist", &events, 1).await;
     write_skill(&fixture.folder, "zz-new", "<name> [tone]", "Greet $1.");
-    let loaded = fixture.attach(&id, "loaded-catalog").await;
+    let (loaded, loaded_sink) = fixture.attach_with_sink(&id, "loaded-catalog").await;
     let catalog = |events: &Events| {
         let events = events.lock();
         let Some(ChatEvent::Snapshot { state }) = events.first() else {
@@ -1445,8 +1449,10 @@ async fn new_and_reopened_sessions_discover_skill_argument_hints() {
         .any(|command| command.name == "zz-new"));
     let fresh = fixture.create().await;
     let fresh_events = fixture.attach(&fresh, "fresh-catalog").await;
-    fixture.service.detach(&id, "catalog");
-    fixture.service.detach(&id, "loaded-catalog");
+    fixture.service.detach_sink(&id, "catalog", &sink);
+    fixture
+        .service
+        .detach_sink(&id, "loaded-catalog", &loaded_sink);
     wait_until(|| !fixture.service.sessions.lock().contains_key(&id)).await;
     let reopened = fixture.attach(&id, "reopened-catalog").await;
     for events in [&fresh_events, &reopened] {
@@ -1533,11 +1539,11 @@ async fn unwritten_sessions_are_reclaimed_after_grace() {
     // also require the second create and attach to finish within the orphan's grace.
     assert!(fixture.service.sessions.lock().contains_key(&orphan));
     let id = fixture.create().await;
-    fixture.attach(&id, "a").await;
-    fixture.service.detach(&id, "a");
+    let (_, sink) = fixture.attach_with_sink(&id, "a").await;
+    fixture.service.detach_sink(&id, "a", &sink);
     assert!(fixture.service.sessions.lock().contains_key(&id));
-    fixture.attach(&id, "b").await;
-    fixture.service.detach(&id, "b");
+    let (_, sink) = fixture.attach_with_sink(&id, "b").await;
+    fixture.service.detach_sink(&id, "b", &sink);
     wait_until(|| fixture.service.loaded() == 0).await;
 }
 
@@ -1609,7 +1615,7 @@ async fn active_job_keeps_detached_session_loaded_until_completion() {
         ScriptedTurn::Reply(reply_text("finished")),
     ]).await;
     let id = fixture.create().await;
-    let events = fixture.attach(&id, "a").await;
+    let (events, sink) = fixture.attach_with_sink(&id, "a").await;
     fixture.prompt(&id, "start a job", &events, 1).await;
     {
         let sessions = fixture.service.sessions.lock();
@@ -1617,7 +1623,7 @@ async fn active_job_keeps_detached_session_loaded_until_completion() {
         assert_eq!(jobs.len(), 1);
         assert!(matches!(jobs[0].status, axo::JobStatus::Running));
     }
-    fixture.service.detach(&id, "a");
+    fixture.service.detach_sink(&id, "a", &sink);
     assert_eq!(
         fixture.service.loaded(),
         1,
@@ -1764,7 +1770,7 @@ fn chat_close_succeeds_after_folder_is_deleted() {
     assert_eq!(host.axo.loaded(), 1);
     std::fs::remove_dir_all(&folder).unwrap();
     assert!(!folder.exists());
-    host.chat_close(session_id).unwrap();
+    host.chat_close(folder_str, session_id).unwrap();
     assert_eq!(host.axo.loaded(), 0);
     host.axo.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
@@ -2022,7 +2028,7 @@ async fn background_watch_job_live_and_unloaded_and_kill_job() {
     ])
     .await;
     let id = fixture.create().await;
-    let events = fixture.attach(&id, "a").await;
+    let (events, sink) = fixture.attach_with_sink(&id, "a").await;
 
     fixture
         .service
@@ -2088,7 +2094,7 @@ async fn background_watch_job_live_and_unloaded_and_kill_job() {
     assert!(!live_out.capture_failed);
     wait_settled(&events, 2).await;
 
-    fixture.service.detach(&id, "a");
+    fixture.service.detach_sink(&id, "a", &sink);
     wait_until(|| fixture.service.loaded() == 0).await;
 
     let unloaded_out = fixture
@@ -2170,7 +2176,7 @@ async fn active_work_follows_chat_activity() {
     ])
     .await;
     let id = fixture.create().await;
-    let events = fixture.attach(&id, "a").await;
+    let (events, sink) = fixture.attach_with_sink(&id, "a").await;
     let has_active_work_event = || {
         fixture
             .host_events
@@ -2211,7 +2217,7 @@ async fn active_work_follows_chat_activity() {
     .await;
 
     fixture.host_events.lock().clear();
-    fixture.service.detach(&id, "a");
+    fixture.service.detach_sink(&id, "a", &sink);
     wait_until(|| has_active_work_event() && fixture.service.active_chats().is_empty()).await;
     assert_eq!(fixture.service.loaded(), 0);
 }
@@ -2325,7 +2331,7 @@ async fn child_readonly_resume_pinning_and_close_lifecycle() {
         .lane("m2", vec![ScriptedTurn::Reply(reply_text("child done"))]);
 
     let root_id = fixture.create().await;
-    let root_events = fixture.attach(&root_id, "a").await;
+    let (root_events, sink) = fixture.attach_with_sink(&root_id, "a").await;
     fixture.prompt(&root_id, "hello", &root_events, 1).await;
 
     let root_session = fixture.service.sessions.lock()[&root_id].session.clone();
@@ -2352,7 +2358,7 @@ async fn child_readonly_resume_pinning_and_close_lifecycle() {
     drop(child);
     drop(root_session);
     wait_settled(&root_events, 2).await;
-    fixture.service.detach(&root_id, "a");
+    fixture.service.detach_sink(&root_id, "a", &sink);
     wait_until(|| fixture.service.loaded() == 0).await;
     fixture.service.wait_retiring(&root_id).await;
     let child_events = fixture.attach(&child_id, "b").await;
@@ -2404,8 +2410,8 @@ async fn child_readonly_resume_pinning_and_close_lifecycle() {
     assert_eq!(active.len(), 1);
     assert_eq!(active[0].session_id, root_id);
 
-    let _root_events2 = fixture.attach(&root_id, "a2").await;
-    fixture.service.detach(&root_id, "a2");
+    let (_root_events2, sink) = fixture.attach_with_sink(&root_id, "a2").await;
+    fixture.service.detach_sink(&root_id, "a2", &sink);
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(fixture.service.loaded(), 2);
 
@@ -2949,7 +2955,7 @@ async fn search_docs_indexes_llms_txt_and_doc_scheme_resolves_live_and_closed() 
     ])
     .await;
     let id = fixture.create().await;
-    let events = fixture.attach(&id, "a").await;
+    let (events, sink) = fixture.attach_with_sink(&id, "a").await;
     fixture
         .prompt(&id, "look up ClientBuilder timeout", &events, 1)
         .await;
@@ -2980,7 +2986,7 @@ async fn search_docs_indexes_llms_txt_and_doc_scheme_resolves_live_and_closed() 
     ));
 
     // Closed session resolve_link also resolves doc://
-    fixture.service.detach(&id, "a");
+    fixture.service.detach_sink(&id, "a", &sink);
     wait_until(|| fixture.service.loaded() == 0).await;
     let closed_target = fixture
         .service

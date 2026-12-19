@@ -22,14 +22,13 @@ mod theme;
 mod transcript;
 mod tree;
 
-use std::ffi::OsStr;
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{anyhow, Context, Result};
-use axome_core::{run_supervisor, HostDirs, HostOptions, SUPERVISOR_ROUTE};
 use axome_protocol::chat::{ChatServiceTier, ChatThinking};
+use axome_protocol::local::HostDirs;
 use clap::{Parser, ValueEnum};
 
 use crate::backend::Backend;
@@ -132,21 +131,9 @@ struct Cli {
     #[arg(long = "json")]
     json: bool,
 
-    /// Override Axome config directory (~/.config/axome).
+    /// Directory for CLI presentation preferences (cli.json) only.
     #[arg(long = "config-dir")]
     config_dir: Option<PathBuf>,
-
-    /// Override Axome data directory (~/.local/share/axome).
-    #[arg(long = "data-dir")]
-    data_dir: Option<PathBuf>,
-
-    /// Override Axome cache directory (~/.cache/axome).
-    #[arg(long = "cache-dir")]
-    cache_dir: Option<PathBuf>,
-
-    /// Path to Bun executable for Axo extensions.
-    #[arg(long = "bun")]
-    bun: Option<PathBuf>,
 }
 
 impl Cli {
@@ -164,20 +151,8 @@ impl Cli {
 }
 
 fn main() -> ExitCode {
-    // Handle `axo`'s self-invoked subprocess supervisor route before anything else.
-    let mut args = std::env::args_os();
-    if args.nth(1).as_deref() == Some(OsStr::new(SUPERVISOR_ROUTE)) {
-        return run_supervisor(args);
-    }
-
-    let result = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .context("build tokio runtime")
-        .and_then(|rt| rt.block_on(async_main()));
-
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
+    match run() {
+        Ok(code) => code,
         Err(err) => {
             eprintln!("axome-cli error: {err:#}");
             ExitCode::FAILURE
@@ -185,7 +160,7 @@ fn main() -> ExitCode {
     }
 }
 
-async fn async_main() -> Result<()> {
+fn run() -> Result<ExitCode> {
     let mut cli = Cli::parse();
     let is_print = cli.print_prompt.is_some()
         || cli.json
@@ -215,41 +190,41 @@ async fn async_main() -> Result<()> {
     if let Some(config_dir) = cli.config_dir {
         dirs.config = config_dir;
     }
-    if let Some(data_dir) = cli.data_dir {
-        dirs.data = data_dir;
-    }
-    if let Some(cache_dir) = cli.cache_dir {
-        dirs.cache = cache_dir;
-    }
-    let mut options = HostOptions::new(dirs, "axome.db");
-    options.bun = cli.bun;
-    let backend = Backend::new(options)?;
-
-    let outcome = if is_print {
-        print::run_print(
-            &backend,
-            print::PrintOptions {
-                folder: folder_str,
-                prompt: prompt.expect("resolved print prompt"),
-                launch,
-                json: cli.json,
-            },
-        )
-        .await
-    } else {
-        app::run_interactive(
-            &backend,
-            app::InteractiveOptions {
-                folder: folder_str,
-                initial_prompt: prompt,
-                launch,
-            },
-        )
-        .await
+    let backend = match Backend::connect(dirs) {
+        Ok(backend) => backend,
+        Err(error) if is_print => {
+            eprintln!("axome-cli error: {error}");
+            return Ok(ExitCode::from(2));
+        }
+        Err(error) => return Err(error),
     };
-
-    backend.shutdown().await;
-    outcome
+    let outcome = backend.runtime.block_on(async {
+        if is_print {
+            print::run_print(
+                &backend,
+                print::PrintOptions {
+                    folder: folder_str,
+                    prompt: prompt.expect("resolved print prompt"),
+                    launch,
+                    json: cli.json,
+                },
+            )
+            .await
+        } else {
+            app::run_interactive(
+                &backend,
+                app::InteractiveOptions {
+                    folder: folder_str,
+                    initial_prompt: prompt,
+                    launch,
+                },
+            )
+            .await
+        }
+    });
+    backend.shutdown();
+    outcome?;
+    Ok(ExitCode::SUCCESS)
 }
 
 #[cfg(test)]

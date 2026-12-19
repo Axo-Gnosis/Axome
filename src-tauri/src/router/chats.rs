@@ -1,5 +1,6 @@
 use super::RouterInner;
-use axome_core::{errors::ApiError, events::EventSink, Host};
+use crate::host_events::EventSink;
+use axome_protocol::errors::ApiError;
 use axome_protocol::{
     chat::ChatEvent,
     rpc::{ChatDown, Open, WireError},
@@ -10,7 +11,7 @@ use std::{
     collections::HashMap,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Weak,
+        Weak,
     },
     time::Duration,
 };
@@ -23,14 +24,14 @@ pub(crate) struct ChatAttachments {
 
 struct Attachment {
     owner: String,
-    session_id: String,
     generation: u64,
-    target: AttachTarget,
+    task: JoinHandle<()>,
 }
 
-enum AttachTarget {
-    Local,
-    Remote { task: JoinHandle<()> },
+impl Drop for Attachment {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 impl ChatAttachments {
@@ -41,19 +42,7 @@ impl ChatAttachments {
         }
     }
 
-    pub(crate) fn attach_local(&self, attach_id: String, owner: String, session_id: String) {
-        self.attachments.lock().insert(
-            attach_id,
-            Attachment {
-                owner,
-                session_id,
-                generation: self.next_generation.fetch_add(1, Ordering::Relaxed),
-                target: AttachTarget::Local,
-            },
-        );
-    }
-
-    pub(crate) fn attach_remote(
+    pub(crate) fn attach(
         &self,
         router: Weak<RouterInner>,
         attach_id: String,
@@ -71,7 +60,7 @@ impl ChatAttachments {
             attach_id.clone(),
             server,
             path,
-            session_id.clone(),
+            session_id,
             generation,
             events,
         ));
@@ -79,35 +68,20 @@ impl ChatAttachments {
             attach_id,
             Attachment {
                 owner,
-                session_id,
                 generation,
-                target: AttachTarget::Remote { task },
+                task,
             },
         );
     }
 
-    pub(crate) fn detach(&self, attach_id: &str, host: &Arc<Host>) {
-        let attachment = self.attachments.lock().remove(attach_id);
-        if let Some(attachment) = attachment {
-            attachment.detach(attach_id, host);
-        }
+    pub(crate) fn detach(&self, attach_id: &str) {
+        self.attachments.lock().remove(attach_id);
     }
 
-    pub(crate) fn release_owner(&self, owner: &str, host: &Arc<Host>) {
-        let released: Vec<_> = {
-            let mut attachments = self.attachments.lock();
-            let ids: Vec<_> = attachments
-                .iter()
-                .filter(|(_, attachment)| attachment.owner == owner)
-                .map(|(id, _)| id.clone())
-                .collect();
-            ids.into_iter()
-                .filter_map(|id| attachments.remove(&id).map(|attachment| (id, attachment)))
-                .collect()
-        };
-        for (id, attachment) in released {
-            attachment.detach(&id, host);
-        }
+    pub(crate) fn release_owner(&self, owner: &str) {
+        self.attachments
+            .lock()
+            .retain(|_, attachment| attachment.owner != owner);
     }
 
     fn current(&self, attach_id: &str, generation: u64) -> bool {
@@ -124,15 +98,6 @@ impl ChatAttachments {
             .is_some_and(|attachment| attachment.generation == generation)
         {
             attachments.remove(attach_id);
-        }
-    }
-}
-
-impl Attachment {
-    fn detach(self, attach_id: &str, host: &Arc<Host>) {
-        match self.target {
-            AttachTarget::Local => host.chat_detach(&self.session_id, attach_id),
-            AttachTarget::Remote { task } => task.abort(),
         }
     }
 }

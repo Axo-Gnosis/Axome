@@ -26,8 +26,6 @@ let
       clang
       pkg-config
       wrapGAppsHook3
-      # --run needs a shell wrapper; wrapGAppsHook3 may bring the binary one.
-      makeShellWrapper
     ];
 
     buildInputs = runtimeLibraries;
@@ -79,25 +77,6 @@ craneLib.buildPackage (
     postInstall = ''
       install -Dm644 src-tauri/icons/128x128.png $out/share/icons/hicolor/128x128/apps/axome.png
       install -Dm644 ${desktopFile} $out/share/applications/axome.desktop
-      mkdir -p "$out/lib/axome"
-      ln -s "${pkgs.bun}/bin/bun" "$out/lib/axome/bun"
-    '';
-
-    dontWrapGApps = true;
-    # Record each variable's pre-wrapper value first so Axome can undo the
-    # wrapper for the processes it launches (see services/env.rs).
-    postFixup = ''
-      recordOriginals=()
-      for name in $(printf '%s\n' "''${gappsWrapperArgs[@]}" \
-          | awk 'take { print; take = 0 } /^--(prefix|suffix|set|set-default|unset|prefix-each|suffix-each|prefix-contents|suffix-contents)$/ { take = 1 }' \
-          | sort -u); do
-        recordOriginals+=(--run "export AXOME_ORIG_$name=\"\''${$name-__AXOME_UNSET__}\"")
-      done
-      wrapProgramShell $out/bin/axome \
-        "''${recordOriginals[@]}" \
-        "''${gappsWrapperArgs[@]}" \
-        --set-default PLAYWRIGHT_NODE_EXE "${lib.getExe pkgs.nodejs}" \
-        --set-default PLAYWRIGHT_CLI_JS "${pkgs.playwright-driver}/cli.js"
     '';
 
     meta = {

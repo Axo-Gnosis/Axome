@@ -18,7 +18,7 @@ import { terminalAction } from '$lib/features/terminal/lifecycle'
 import * as terminals from '$lib/features/terminal/registry'
 import { platform } from '$lib/platform'
 import { getErrorMessage } from '$lib/utils/client-error'
-import { isPathWithin, normalizeAbsolutePath, splitRemotePath } from '$lib/utils/paths'
+import { isPathWithin, normalizeAbsolutePath } from '$lib/utils/paths'
 import { clearActiveProject, getActiveFolderPath, setActiveProject } from './focus.svelte'
 import type { OpenItem, RightTab, TabId, TextTab } from './model'
 import {
@@ -310,7 +310,7 @@ export async function runWithWorktreeClose<T>(
         ...tabs.map((tab) => tab.folderPath).filter(within),
         ...items.map((item) => item.folderPath)
       ])) {
-        if (releasedFolders.has(path) || (platform.native && !splitRemotePath(path))) continue
+        if (releasedFolders.has(path)) continue
         await releaseFolder(path)
         releasedFolders.add(path)
       }

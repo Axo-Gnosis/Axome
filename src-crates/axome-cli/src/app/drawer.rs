@@ -88,8 +88,8 @@ impl App<'_> {
                 if let Some(sid) = self.state.session_id().map(ToOwned::to_owned) {
                     let _ = self
                         .backend
-                        .in_folder(&self.state.folder, move |h, folder| {
-                            h.chat_regenerate_title(folder, sid)
+                        .in_folder(&self.state.folder, async |c, folder| {
+                            c.chat_regenerate_title(folder, sid).await
                         })
                         .await;
                     self.state.set_toast("Regenerating title…", false);
@@ -109,8 +109,8 @@ impl App<'_> {
                 if let Some(sid) = self.state.session_id().map(ToOwned::to_owned) {
                     let _ = self
                         .backend
-                        .in_folder(&self.state.folder, move |h, folder| {
-                            h.chat_resume_wakes(folder, sid)
+                        .in_folder(&self.state.folder, async |c, folder| {
+                            c.chat_resume_wakes(folder, sid).await
                         })
                         .await;
                 }
@@ -142,15 +142,17 @@ impl App<'_> {
                         .unwrap_or(true);
                     match self
                         .backend
-                        .in_folder(&self.state.folder, move |h, folder| {
-                            h.notes_archive(folder, id, archived)
+                        .in_folder(&self.state.folder, async |c, folder| {
+                            c.notes_archive(folder, id, archived).await
                         })
                         .await
                     {
                         Ok(_) => {
                             if let Ok(notes) = self
                                 .backend
-                                .in_folder(&self.state.folder, |h, folder| h.notes_list(folder))
+                                .in_folder(&self.state.folder, async |c, folder| {
+                                    c.notes_list(folder).await
+                                })
                                 .await
                             {
                                 self.state.notes = notes;
@@ -175,15 +177,17 @@ impl App<'_> {
                 if let Some(DrawerTarget::Note(id)) = self.state.drawer.selected().cloned() {
                     match self
                         .backend
-                        .in_folder(&self.state.folder, move |h, folder| {
-                            h.notes_delete(folder, id)
+                        .in_folder(&self.state.folder, async |c, folder| {
+                            c.notes_delete(folder, id).await
                         })
                         .await
                     {
                         Ok(_) => {
                             if let Ok(notes) = self
                                 .backend
-                                .in_folder(&self.state.folder, |h, folder| h.notes_list(folder))
+                                .in_folder(&self.state.folder, async |c, folder| {
+                                    c.notes_list(folder).await
+                                })
                                 .await
                             {
                                 self.state.notes = notes;
@@ -245,7 +249,7 @@ impl App<'_> {
                     .in_folder(&self.state.folder, {
                         let (sid, attach_id, jid) =
                             (sid.to_owned(), sub.attach_id.clone(), jid.to_owned());
-                        move |h, folder| h.chat_watch_job(folder, sid, attach_id, Some(jid))
+                        async |c, folder| c.chat_watch_job(folder, sid, attach_id, Some(jid)).await
                     })
                     .await
                 {
@@ -298,7 +302,7 @@ impl App<'_> {
             .backend
             .in_folder(&self.state.folder, {
                 let (before, after) = (file.before.clone(), file.after.clone());
-                move |h, folder| h.chat_change_diff(folder, before, after)
+                async |c, folder| c.chat_change_diff(folder, before, after).await
             })
             .await
         {
@@ -359,7 +363,7 @@ impl App<'_> {
                         .backend
                         .in_folder(&self.state.folder, {
                             let (sid, jid) = (sid.to_owned(), jid.to_owned());
-                            move |h, folder| h.chat_kill_job(folder, sid, jid)
+                            async |c, folder| c.chat_kill_job(folder, sid, jid).await
                         })
                         .await;
                 }
@@ -370,7 +374,7 @@ impl App<'_> {
                         .backend
                         .in_folder(&self.state.folder, {
                             let cid = cid.to_owned();
-                            move |h, folder| h.chat_abort(folder, cid)
+                            async |c, folder| c.chat_abort(folder, cid).await
                         })
                         .await;
                 }
@@ -385,8 +389,8 @@ impl App<'_> {
         };
         if let Err(err) = self
             .backend
-            .in_folder(&self.state.folder, move |h, folder| {
-                h.chat_resume(folder, cid)
+            .in_folder(&self.state.folder, async |c, folder| {
+                c.chat_resume(folder, cid).await
             })
             .await
         {
@@ -409,8 +413,8 @@ impl App<'_> {
         if let Some(cid) = call_id {
             let _ = self
                 .backend
-                .in_folder(&self.state.folder, move |h, folder| {
-                    h.chat_background(folder, sid, cid)
+                .in_folder(&self.state.folder, async |c, folder| {
+                    c.chat_background(folder, sid, cid).await
                 })
                 .await;
         }
@@ -438,11 +442,11 @@ impl App<'_> {
         let (ext_id, scope) = (id.clone(), folder.clone());
         let res = if reload {
             self.backend
-                .call(move |h| h.axo_extension_reload(ext_id, scope))
+                .call(async |c| c.axo_extension_reload(ext_id, scope).await)
                 .await
         } else {
             self.backend
-                .call(move |h| h.axo_extension_retry(ext_id, scope))
+                .call(async |c| c.axo_extension_retry(ext_id, scope).await)
                 .await
         };
         match res {

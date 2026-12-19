@@ -18,18 +18,18 @@ overrides:
   deb:
     depends:
       - git
+      - axome-server (= ${APP_VERSION})
       - libgtk-3-0t64 | libgtk-3-0
       - libwebkit2gtk-4.1-0
   rpm:
     depends:
       - git
+      - axome-server = ${APP_VERSION}
       - gtk3
       - webkit2gtk4.1
 contents:
   - src: stage/axome/axome
     dst: /usr/bin/axome
-  - src: stage/axome/bun
-    dst: /usr/lib/axome/bun
   - src: src-tauri/axome.desktop
     dst: /usr/share/applications/axome.desktop
   - src: stage/axome/icons

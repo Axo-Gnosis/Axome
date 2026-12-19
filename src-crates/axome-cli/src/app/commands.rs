@@ -45,8 +45,8 @@ impl App<'_> {
                 };
                 match self
                     .backend
-                    .in_folder(&self.state.folder, move |h, folder| {
-                        h.chat_set_mode(folder, sid, mode, parts)
+                    .in_folder(&self.state.folder, async |c, folder| {
+                        c.chat_set_mode(folder, sid, mode, parts).await
                     })
                     .await
                 {
@@ -63,8 +63,8 @@ impl App<'_> {
                 };
                 match self
                     .backend
-                    .in_folder(&self.state.folder, move |h, folder| {
-                        h.chat_run_command(folder, sid, name, args)
+                    .in_folder(&self.state.folder, async |c, folder| {
+                        c.chat_run_command(folder, sid, name, args).await
                     })
                     .await
                 {
@@ -85,19 +85,22 @@ impl App<'_> {
                 let res = if self.state.is_running() {
                     if follow_up {
                         self.backend
-                            .in_folder(&folder, move |h, folder| {
-                                h.chat_follow_up(folder, sid, parts)
+                            .in_folder(&folder, async |c, folder| {
+                                c.chat_follow_up(folder, sid, parts).await
                             })
                             .await
                     } else {
                         self.backend
-                            .in_folder(&folder, move |h, folder| h.chat_steer(folder, sid, parts))
+                            .in_folder(&folder, async |c, folder| {
+                                c.chat_steer(folder, sid, parts).await
+                            })
                             .await
                     }
                 } else {
                     self.backend
-                        .in_folder(&folder, move |h, folder| {
-                            h.chat_prompt(folder, sid, uuid::Uuid::new_v4().to_string(), parts)
+                        .in_folder(&folder, async |c, folder| {
+                            c.chat_prompt(folder, sid, uuid::Uuid::new_v4().to_string(), parts)
+                                .await
                         })
                         .await
                 };
@@ -114,7 +117,7 @@ impl App<'_> {
 
     async fn run_cli_command(&mut self, command: LocalCommand, arg: &str) {
         match command {
-            LocalCommand::Quit => self.request_quit(),
+            LocalCommand::Quit => self.should_quit = true,
             LocalCommand::Help => self.overlay = Some(Overlay::Help),
             LocalCommand::Resume => {
                 if arg.is_empty() {
@@ -161,8 +164,8 @@ impl App<'_> {
                     let args = json!({ "tier": if arg.is_empty() { "standard" } else { arg } });
                     let _ = self
                         .backend
-                        .in_folder(&self.state.folder, move |h, folder| {
-                            h.chat_run_command(folder, sid, "tier".into(), args)
+                        .in_folder(&self.state.folder, async |c, folder| {
+                            c.chat_run_command(folder, sid, "tier".into(), args).await
                         })
                         .await;
                 }
@@ -176,8 +179,8 @@ impl App<'_> {
                     };
                     let _ = self
                         .backend
-                        .in_folder(&self.state.folder, move |h, folder| {
-                            h.chat_set_agent(folder, sid, target)
+                        .in_folder(&self.state.folder, async |c, folder| {
+                            c.chat_set_agent(folder, sid, target).await
                         })
                         .await;
                 }
@@ -190,8 +193,8 @@ impl App<'_> {
                     if let Some(sid) = self.state.session_id().map(ToOwned::to_owned) {
                         let _ = self
                             .backend
-                            .in_folder(&self.state.folder, move |h, folder| {
-                                h.chat_regenerate_title(folder, sid)
+                            .in_folder(&self.state.folder, async |c, folder| {
+                                c.chat_regenerate_title(folder, sid).await
                             })
                             .await;
                     }
@@ -200,8 +203,8 @@ impl App<'_> {
                         let title = Some(arg.to_owned());
                         let _ = self
                             .backend
-                            .in_folder(&self.state.folder, move |h, folder| {
-                                h.chat_set_title(folder, sid, title)
+                            .in_folder(&self.state.folder, async |c, folder| {
+                                c.chat_set_title(folder, sid, title).await
                             })
                             .await;
                     }
@@ -227,7 +230,9 @@ impl App<'_> {
     pub(super) async fn open_nix_overlay(&mut self) {
         self.state.nix = self
             .backend
-            .in_folder(&self.state.folder, |h, folder| h.nix_detect(folder))
+            .in_folder(&self.state.folder, async |c, folder| {
+                c.nix_detect(folder).await
+            })
             .await
             .ok();
         self.overlay = Some(Overlay::Nix { selected: 0 });
@@ -236,7 +241,9 @@ impl App<'_> {
     pub(super) async fn open_worktrees_overlay(&mut self) {
         self.state.worktrees = self
             .backend
-            .in_folder(&self.state.folder, |h, folder| h.git_worktree_list(&folder))
+            .in_folder(&self.state.folder, async |c, folder| {
+                c.git_worktree_list(folder).await
+            })
             .await
             .ok();
         self.overlay = Some(Overlay::Worktrees {
@@ -299,8 +306,8 @@ impl App<'_> {
                 if let Some(sid) = self.state.session_id().map(ToOwned::to_owned) {
                     let _ = self
                         .backend
-                        .in_folder(&self.state.folder, move |h, folder| {
-                            h.chat_regenerate_title(folder, sid)
+                        .in_folder(&self.state.folder, async |c, folder| {
+                            c.chat_regenerate_title(folder, sid).await
                         })
                         .await;
                 }
@@ -314,7 +321,7 @@ impl App<'_> {
                 self.refresh_usage().await;
             }
             PaletteAction::Help => self.overlay = Some(Overlay::Help),
-            PaletteAction::Quit => self.request_quit(),
+            PaletteAction::Quit => self.should_quit = true,
         }
     }
 
@@ -439,13 +446,14 @@ impl App<'_> {
         let next = next_effort(cur, &supported);
         let _ = self
             .backend
-            .in_folder(&self.state.folder, move |h, folder| {
-                h.chat_run_command(
+            .in_folder(&self.state.folder, async |c, folder| {
+                c.chat_run_command(
                     folder,
                     sid,
                     "thinking".into(),
                     json!({ "level": thinking_label(next) }),
                 )
+                .await
             })
             .await;
         self.state
@@ -456,8 +464,9 @@ impl App<'_> {
         if let Some(sid) = self.state.session_id().map(ToOwned::to_owned) {
             if let Err(err) = self
                 .backend
-                .in_folder(&self.state.folder, move |h, folder| {
-                    h.chat_run_command(folder, sid, "compact".into(), json!({}))
+                .in_folder(&self.state.folder, async |c, folder| {
+                    c.chat_run_command(folder, sid, "compact".into(), json!({}))
+                        .await
                 })
                 .await
             {
@@ -489,8 +498,8 @@ impl App<'_> {
         };
         match self
             .backend
-            .in_folder(&self.state.folder, move |h, folder| {
-                h.chat_fork(folder, sid, entry_id)
+            .in_folder(&self.state.folder, async |c, folder| {
+                c.chat_fork(folder, sid, entry_id).await
             })
             .await
         {
@@ -513,8 +522,8 @@ impl App<'_> {
         if let Some(sid) = self.state.session_id().map(ToOwned::to_owned) {
             let _ = self
                 .backend
-                .in_folder(&self.state.folder, move |h, folder| {
-                    h.chat_abort(folder, sid)
+                .in_folder(&self.state.folder, async |c, folder| {
+                    c.chat_abort(folder, sid).await
                 })
                 .await;
         }
@@ -531,8 +540,8 @@ impl App<'_> {
         let sub_id = first.submission_id.clone();
         match self
             .backend
-            .in_folder(&self.state.folder, move |h, folder| {
-                h.chat_withdraw(folder, sid, sub_id)
+            .in_folder(&self.state.folder, async |c, folder| {
+                c.chat_withdraw(folder, sid, sub_id).await
             })
             .await
         {
@@ -593,18 +602,6 @@ impl App<'_> {
             "Inline images: on (terminal does not advertise Kitty graphics)"
         };
         self.state.set_toast(label, false);
-    }
-
-    pub(super) fn request_quit(&mut self) {
-        if self.state.has_active_background_work() {
-            self.state.confirm_close_active = true;
-            self.state.set_toast(
-                "Active turn or background jobs running. Press Enter/y to stop & quit, any other key to stay.",
-                true,
-            );
-        } else {
-            self.should_quit = true;
-        }
     }
 
     pub(super) fn open_in_external_editor(&mut self, path: &Path) -> anyhow::Result<()> {
@@ -706,8 +703,8 @@ impl App<'_> {
 
         match self
             .backend
-            .in_folder(&self.state.folder, move |h, folder| {
-                h.chat_navigate(folder, sid, anchor)
+            .in_folder(&self.state.folder, async |c, folder| {
+                c.chat_navigate(folder, sid, anchor).await
             })
             .await
         {
@@ -749,8 +746,8 @@ impl App<'_> {
         let (sid, target) = (chat.session_id.clone(), target_id.clone());
         if self
             .backend
-            .in_folder(&self.state.folder, move |h, folder| {
-                h.chat_select_branch(folder, sid, target)
+            .in_folder(&self.state.folder, async |c, folder| {
+                c.chat_select_branch(folder, sid, target).await
             })
             .await
             .is_ok()
@@ -768,7 +765,7 @@ impl App<'_> {
         };
         match self
             .backend
-            .call(move |h| h.memory_capture_revert(fid))
+            .call(async |c| c.memory_capture_revert(fid).await)
             .await
         {
             Ok(updated) => {

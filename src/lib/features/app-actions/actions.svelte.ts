@@ -3,6 +3,8 @@
 
 import { backend } from '$lib/api/backend'
 import { platform, requireNative } from '$lib/platform'
+import { getLocalWorkingChatCount } from '$lib/features/active-work/state.svelte'
+import { confirmAsync } from '$lib/features/confirm/service.svelte'
 import { notify } from '$lib/features/notifications/state.svelte'
 import { getErrorMessage } from '$lib/utils/client-error'
 import { refreshLoadedSessionIndexes } from '$lib/features/sessions/state.svelte'
@@ -54,6 +56,27 @@ export async function reloadEnvironment(): Promise<void> {
     )
   } catch (error) {
     notify.error('Reload environment failed', getErrorMessage(error))
+  }
+}
+
+export async function confirmServiceAction(action: 'restart' | 'stop'): Promise<void> {
+  const verb = action === 'restart' ? 'Restart' : 'Stop'
+  const count = getLocalWorkingChatCount()
+  const warning =
+    count === null
+      ? 'Working chats will be interrupted.'
+      : count === 0
+        ? '0 chats are working.'
+        : `${count} ${count === 1 ? 'chat is' : 'chats are'} working and will be interrupted.`
+  try {
+    await confirmAsync({
+      title: `${verb} Axome Service`,
+      message: `${warning}\nRunning terminals on this computer will stop.`,
+      confirmLabel: `${verb} service`,
+      run: requireNative().service[action]
+    })
+  } catch (error) {
+    notify.error(`${verb} service failed`, getErrorMessage(error))
   }
 }
 

@@ -1,5 +1,6 @@
 use crate::{
     config, dispatch, events,
+    instance::Instance,
     open::{serve_open, OpenOutcome},
     session::{cleanup_session, Session},
     stream::{StreamReader, StreamWriter},
@@ -7,11 +8,12 @@ use crate::{
 };
 use anyhow::Context;
 use axome_core::{services::completed_runs::CompletedRunStore, Host, HostDirs, HostOptions};
+use axome_protocol::local::LOCAL_CLIENT_STEM;
 use axome_protocol::rpc::{Open, Response, WireError, MAX_FRAME_BYTES, MAX_REQUEST_FRAME_BYTES};
 use axome_remote::{
     tls::{peer_fingerprint, server_config},
     wire::{read_frame_with_limit, write_frame},
-    Fingerprint,
+    Fingerprint, Identity,
 };
 use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
@@ -50,14 +52,25 @@ pub struct ServerHandle {
     pub fingerprint: Fingerprint,
     shutdown: watch::Sender<bool>,
     task: JoinHandle<()>,
+    _instance: Arc<Instance>,
 }
 
 impl ServerHandle {
-    pub async fn shutdown(self) {
+    pub async fn closed(&self) {
+        self.shutdown.closed().await;
+    }
+
+    pub async fn shutdown(mut self) {
         let _ = self.shutdown.send(true);
-        if let Err(error) = self.task.await {
+        if let Err(error) = (&mut self.task).await {
             tracing::error!(%error, "server task failed during shutdown");
         }
+    }
+}
+
+impl Drop for ServerHandle {
+    fn drop(&mut self) {
+        let _ = self.shutdown.send(true);
     }
 }
 
@@ -66,6 +79,7 @@ pub async fn serve(options: ServeOptions) -> anyhow::Result<ServerHandle> {
         .config_file
         .unwrap_or_else(|| config::default_path(&options.dirs.config));
     let loaded = config::load(&config_path)?;
+    let instance = Arc::new(Instance::acquire(&options.dirs)?);
     let web = if let Some(web_config) = &loaded.web {
         let assets = config::resolve_web_assets(
             web_config,
@@ -121,8 +135,16 @@ pub async fn serve(options: ServeOptions) -> anyhow::Result<ServerHandle> {
     let endpoint = quinn::Endpoint::server(quic_config, listen)
         .with_context(|| format!("bind QUIC server to {listen}"))?;
     let local_addr = endpoint.local_addr()?;
+    let local_client =
+        Identity::load_or_generate(&host.dirs.data, LOCAL_CLIENT_STEM)?.fingerprint();
     let context = Arc::new(dispatch::ServerContext::new(
         loaded.authorized_keys_file,
+        local_client,
+        config::RunningConfig {
+            path: config_path,
+            bound: local_addr,
+            listen: options.listen,
+        },
         host_events,
     ));
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
@@ -132,7 +154,9 @@ pub async fn serve(options: ServeOptions) -> anyhow::Result<ServerHandle> {
         .map(|(listener, ..)| listener.local_addr())
         .transpose()?;
     let (shutdown, shutdown_rx) = watch::channel(false);
+    instance.publish(local_addr, fingerprint)?;
     let task = tokio::spawn(supervise(
+        Arc::clone(&instance),
         endpoint,
         web,
         host,
@@ -149,10 +173,13 @@ pub async fn serve(options: ServeOptions) -> anyhow::Result<ServerHandle> {
         fingerprint,
         shutdown,
         task,
+        _instance: instance,
     })
 }
 
 async fn supervise(
+    // A dropped handle still has to drain the host before another service can start.
+    _instance: Arc<Instance>,
     endpoint: quinn::Endpoint,
     web_listener: Option<(
         tokio::net::TcpListener,
@@ -299,21 +326,28 @@ async fn run_connection(
     };
     let config_dir = host.dirs.config.clone();
     let static_keys = context.authorized_keys_file.clone();
-    let authorized = match tokio::task::spawn_blocking(move || {
-        crate::auth::is_authorized(&config_dir, fingerprint, static_keys.as_deref())
-    })
-    .await
-    {
-        Ok(authorized) => authorized,
-        Err(error) => {
-            tracing::warn!(%error, "authorized key lookup task failed");
-            false
-        }
-    };
+    let local =
+        fingerprint == context.local_client && connection.remote_address().ip().is_loopback();
+    let authorized = local
+        || match tokio::task::spawn_blocking(move || {
+            crate::auth::is_authorized(&config_dir, fingerprint, static_keys.as_deref())
+        })
+        .await
+        {
+            Ok(authorized) => authorized,
+            Err(error) => {
+                tracing::warn!(%error, "authorized key lookup task failed");
+                false
+            }
+        };
     if !authorized {
         tracing::info!(%fingerprint, "unpaired client connected; pair it or add this fingerprint to authorized keys");
     }
-    let session = Arc::new(Mutex::new(Session::new(Some(fingerprint), authorized)));
+    let session = Arc::new(Mutex::new(Session::new(
+        Some(fingerprint),
+        authorized,
+        local,
+    )));
     let mut streams = JoinSet::new();
 
     loop {

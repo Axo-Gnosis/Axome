@@ -1,14 +1,11 @@
 use super::{LiveWindowRecord, WindowCoordinatorService};
-use crate::app_state::AppState;
-use axome_core::services::app_state_kv::AppStateKvService;
-use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
+use std::{fs, io, path::Path};
 use tauri::{
-    AppHandle, Manager, PhysicalPosition, PhysicalSize, WebviewWindow, WebviewWindowBuilder,
-    WindowEvent, Wry,
+    AppHandle, PhysicalPosition, PhysicalSize, WebviewWindow, WebviewWindowBuilder, WindowEvent,
+    Wry,
 };
 
-const MANIFEST_KEY: &str = "window_manifest";
 const MANIFEST_VERSION: u32 = 1;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -60,26 +57,27 @@ impl LiveWindowRecord {
 }
 
 impl WindowCoordinatorService {
-    pub fn load_manifest(conn: &Connection) -> Result<WindowManifest, String> {
-        match AppStateKvService::get(conn, MANIFEST_KEY)? {
-            Some(json) => serde_json::from_str(&json)
-                .map_err(|error| format!("window manifest parse failed: {error}")),
-            None => Ok(WindowManifest::default()),
+    pub fn load_manifest(path: &Path) -> io::Result<WindowManifest> {
+        match fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("window manifest parse failed: {error}"),
+                )
+            }),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(WindowManifest::default()),
+            Err(error) => Err(error),
         }
     }
 
-    pub fn save_manifest(&self, app: &tauri::AppHandle) -> Result<(), String> {
-        let state = app
-            .try_state::<AppState>()
-            .ok_or_else(|| "AppState is not initialized".to_string())?;
-        let db = state.host.db.write();
-        self.save_manifest_with(db.conn())
-    }
-
-    pub fn save_manifest_with(&self, conn: &Connection) -> Result<(), String> {
-        let json = serde_json::to_string(&self.current_manifest())
-            .map_err(|error| format!("window manifest serialization failed: {error}"))?;
-        AppStateKvService::put(conn, MANIFEST_KEY, &json)
+    pub fn save_manifest(&self, path: &Path) -> io::Result<()> {
+        // Serialize the snapshot with its write: native close callbacks run concurrently.
+        let _writer = self.manifest_write.lock();
+        let bytes = serde_json::to_vec(&self.current_manifest())?;
+        fs::create_dir_all(path.parent().expect("manifest has a desktop directory"))?;
+        let temp = path.with_extension("tmp");
+        fs::write(&temp, bytes)?;
+        fs::rename(temp, path)
     }
 
     pub(super) fn current_manifest(&self) -> WindowManifest {
@@ -205,21 +203,18 @@ fn bounds_intersect_rect(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::windows::tests::connection;
-
     #[test]
-    fn missing_manifest_defaults_but_invalid_data_and_db_errors_propagate() {
-        let conn = connection();
-        let manifest = WindowCoordinatorService::load_manifest(&conn).unwrap();
+    fn missing_manifest_defaults_but_invalid_data_and_io_errors_propagate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("windows.json");
+        let manifest = WindowCoordinatorService::load_manifest(&path).unwrap();
         assert!(manifest.windows.is_empty());
         assert_eq!(manifest.version, MANIFEST_VERSION);
 
-        AppStateKvService::put(&conn, MANIFEST_KEY, "invalid JSON").unwrap();
-        let error = WindowCoordinatorService::load_manifest(&conn).unwrap_err();
-        assert!(error.contains("window manifest parse failed"));
-
-        let conn = Connection::open_in_memory().unwrap();
-        assert!(WindowCoordinatorService::load_manifest(&conn).is_err());
+        fs::write(&path, "invalid JSON").unwrap();
+        let error = WindowCoordinatorService::load_manifest(&path).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(WindowCoordinatorService::load_manifest(dir.path()).is_err());
     }
 
     #[test]

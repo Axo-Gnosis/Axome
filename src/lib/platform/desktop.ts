@@ -10,7 +10,7 @@ import { splitRemotePath } from '$lib/utils/paths'
 import { loadStreamedAsset } from './assets'
 import type {
   OpenTarget,
-  RemoteRunStatusEvent,
+  RunStatusEvent,
   RemoteSettings,
   RemoteStatus,
   RemoteStatusEvent,
@@ -28,6 +28,13 @@ function onWindowEvent<T>(name: string, handler: (payload: T) => void): Promise<
 }
 
 const native: NativePlatform = {
+  service: {
+    status: () => invoke('local_service_status'),
+    onStatus: (handler) => onEvent('local-service-status', handler),
+    retry: () => invoke('local_service_retry'),
+    restart: () => invoke('local_service_restart'),
+    stop: () => invoke('local_service_stop')
+  },
   window: {
     create: () => invoke<string>('window_create'),
     ready: () => invoke<void>('window_ready'),
@@ -74,8 +81,10 @@ const native: NativePlatform = {
     reconnect: (server) => invoke<void>('remote_reconnect', { server }),
     rename: (server, name) => invoke<void>('rename_remote', { server, name }),
     remove: (server) => invoke<void>('remove_remote', { server }),
-    onStatus: (handler) => onEvent<RemoteStatusEvent>('remote-status', handler),
-    onRunStatus: (handler) => onEvent<RemoteRunStatusEvent>('remote-run-status', handler)
+    onStatus: (handler) => onEvent<RemoteStatusEvent>('remote-status', handler)
+  },
+  runs: {
+    onStatus: (handler) => onEvent<RunStatusEvent>('run-status', handler)
   },
   zoom: { setZoom: (level) => getCurrentWebview().setZoom(level) }
 }

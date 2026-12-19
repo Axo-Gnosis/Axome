@@ -1,9 +1,9 @@
 [Unit]
-Description=Axome remote workspace server
+Description=Axome service
 After=network.target
 
 [Service]
-ExecStart=/usr/bin/axome-server serve --listen 0.0.0.0:7420
+ExecStart=/usr/bin/axome-server serve
 Restart=on-failure
 KillMode=mixed
 

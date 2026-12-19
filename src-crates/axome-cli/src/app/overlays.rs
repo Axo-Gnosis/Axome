@@ -86,8 +86,8 @@ impl App<'_> {
                                 keep = false;
                                 match self
                                     .backend
-                                    .in_folder(&self.state.folder, move |h, folder| {
-                                        h.chat_navigate(folder, sid, Some(entry_id))
+                                    .in_folder(&self.state.folder, async |c, folder| {
+                                        c.chat_navigate(folder, sid, Some(entry_id)).await
                                     })
                                     .await
                                 {
@@ -133,8 +133,8 @@ impl App<'_> {
                     if let Some(sid) = self.state.session_id().map(ToOwned::to_owned) {
                         let _ = self
                             .backend
-                            .in_folder(&self.state.folder, move |h, folder| {
-                                h.chat_set_title(folder, sid, title)
+                            .in_folder(&self.state.folder, async |c, folder| {
+                                c.chat_set_title(folder, sid, title).await
                             })
                             .await;
                     }
@@ -160,15 +160,17 @@ impl App<'_> {
                         };
                         match self
                             .backend
-                            .in_folder(&self.state.folder, move |h, folder| {
-                                h.notes_save(folder, note_input)
+                            .in_folder(&self.state.folder, async |c, folder| {
+                                c.notes_save(folder, note_input).await
                             })
                             .await
                         {
                             Ok(saved) => {
                                 if let Ok(notes) = self
                                     .backend
-                                    .in_folder(&self.state.folder, |h, folder| h.notes_list(folder))
+                                    .in_folder(&self.state.folder, async |c, folder| {
+                                        c.notes_list(folder).await
+                                    })
                                     .await
                                 {
                                     self.state.notes = notes;
@@ -242,7 +244,9 @@ impl App<'_> {
                             for proj in &self.state.saved_projects {
                                 if let Ok(snap) = self
                                     .backend
-                                    .in_folder(&proj.path, |h, folder| h.session_index_get(folder))
+                                    .in_folder(&proj.path, async |c, folder| {
+                                        c.session_index_get(folder).await
+                                    })
                                     .await
                                 {
                                     if !snap.sessions.is_empty() {
@@ -272,14 +276,14 @@ impl App<'_> {
                         if let Some((folder, sid, pinned, archived)) = target {
                             let result = if key == 'p' {
                                 self.backend
-                                    .in_folder(&folder, move |h, folder| {
-                                        h.session_index_set_pinned(folder, sid, pinned)
+                                    .in_folder(&folder, async |c, folder| {
+                                        c.session_index_set_pinned(folder, sid, pinned).await
                                     })
                                     .await
                             } else {
                                 self.backend
-                                    .in_folder(&folder, move |h, folder| {
-                                        h.session_index_set_archived(folder, sid, archived)
+                                    .in_folder(&folder, async |c, folder| {
+                                        c.session_index_set_archived(folder, sid, archived).await
                                     })
                                     .await
                             };
@@ -313,11 +317,15 @@ impl App<'_> {
                         }
                     }
                     (false, true, KeyCode::Char('x')) => {
-                        let sid = rows(&self.state, selected)
+                        let target = rows(&self.state, selected)
                             .get(*selected)
-                            .map(|(_, s)| s.session_id.clone());
-                        if let Some(sid) = sid {
-                            if let Err(err) = self.backend.call(move |h| h.chat_close(sid)).await {
+                            .map(|&(folder, s)| (folder.to_owned(), s.session_id.clone()));
+                        if let Some((folder, sid)) = target {
+                            if let Err(err) = self
+                                .backend
+                                .call(async |c| c.chat_close(folder, sid).await)
+                                .await
+                            {
                                 self.state.set_toast(format!("Close failed: {err}"), true);
                             } else {
                                 self.state.set_toast("Closed chat session on host.", false);
@@ -356,9 +364,13 @@ impl App<'_> {
                 }
                 (true, KeyCode::Char('r')) => {
                     let refreshed = async {
-                        self.backend.call(|h| h.axo_models_refresh()).await?;
                         self.backend
-                            .in_folder(&self.state.folder, |h, folder| h.chat_models(folder))
+                            .call(async |c| c.axo_models_refresh().await)
+                            .await?;
+                        self.backend
+                            .in_folder(&self.state.folder, async |c, folder| {
+                                c.chat_models(folder).await
+                            })
                             .await
                     }
                     .await;
@@ -430,11 +442,15 @@ impl App<'_> {
                     KeyCode::Char('c') => {
                         let _ = self
                             .backend
-                            .in_folder(&self.state.folder, |h, folder| h.nix_clear(folder))
+                            .in_folder(&self.state.folder, async |c, folder| {
+                                c.nix_clear(folder).await
+                            })
                             .await;
                         self.state.nix = self
                             .backend
-                            .in_folder(&self.state.folder, |h, folder| h.nix_detect(folder))
+                            .in_folder(&self.state.folder, async |c, folder| {
+                                c.nix_detect(folder).await
+                            })
                             .await
                             .ok();
                         self.state.set_toast("Cleared Nix environment.", false);
@@ -446,7 +462,9 @@ impl App<'_> {
                             self.paint();
                             if let Err(err) = self
                                 .backend
-                                .in_folder(&folder, move |h, folder| h.nix_select(folder, file))
+                                .in_folder(&folder, async |c, folder| {
+                                    c.nix_select(folder, file).await
+                                })
                                 .await
                             {
                                 self.state
@@ -454,7 +472,9 @@ impl App<'_> {
                             } else {
                                 match self
                                     .backend
-                                    .in_folder(&folder, |h, folder| h.nix_evaluate(folder))
+                                    .in_folder(&folder, async |c, folder| {
+                                        c.nix_evaluate(folder).await
+                                    })
                                     .await
                                 {
                                     Ok(rec) => self
@@ -468,7 +488,7 @@ impl App<'_> {
                             }
                             self.state.nix = self
                                 .backend
-                                .in_folder(&folder, |h, folder| h.nix_detect(folder))
+                                .in_folder(&folder, async |c, folder| c.nix_detect(folder).await)
                                 .await
                                 .ok();
                             keep = false;
@@ -497,22 +517,24 @@ impl App<'_> {
                                 let path_checkout = checkout.clone();
                                 match self
                                     .backend
-                                    .in_folder(&folder, move |h, folder| {
-                                        h.git_worktree_default_path(&folder, path_checkout, None)
+                                    .in_folder(&folder, async |c, folder| {
+                                        c.git_worktree_default_path(folder, path_checkout, None)
+                                            .await
                                     })
                                     .await
                                 {
                                     Ok(dest) => {
                                         match self
                                             .backend
-                                            .in_folder(&folder, move |h, folder| {
-                                                h.git_worktree(
-                                                    &folder,
+                                            .in_folder(&folder, async |c, folder| {
+                                                c.git_worktree(
+                                                    folder,
                                                     GitWorktreeOp::Add {
                                                         destination: dest,
                                                         checkout,
                                                     },
                                                 )
+                                                .await
                                             })
                                             .await
                                         {
@@ -569,16 +591,16 @@ impl App<'_> {
                                     };
                                     let res = self
                                         .backend
-                                        .in_folder(&self.state.folder, move |h, folder| {
-                                            h.git_worktree(&folder, op)
+                                        .in_folder(&self.state.folder, async |c, folder| {
+                                            c.git_worktree(folder, op).await
                                         })
                                         .await;
                                     match res {
                                         Ok(_) => {
                                             self.state.worktrees = self
                                                 .backend
-                                                .in_folder(&self.state.folder, |h, folder| {
-                                                    h.git_worktree_list(&folder)
+                                                .in_folder(&self.state.folder, async |c, folder| {
+                                                    c.git_worktree_list(folder).await
                                                 })
                                                 .await
                                                 .ok();
@@ -633,7 +655,7 @@ impl App<'_> {
                         if !val.is_empty() {
                             match self
                                 .backend
-                                .call(move |h| h.axo_provider_set_key(provider, val, scope))
+                                .call(async |c| c.axo_provider_set_key(provider, val, scope).await)
                                 .await
                             {
                                 Ok(()) => {
@@ -657,7 +679,10 @@ impl App<'_> {
                 KeyCode::Esc => {
                     let lid = active.login_id.clone();
                     sheet.mode = ProvidersMode::List;
-                    let _ = self.backend.call(move |h| h.axo_login_cancel(lid)).await;
+                    let _ = self
+                        .backend
+                        .call(async |c| c.axo_login_cancel(lid).await)
+                        .await;
                 }
                 KeyCode::Up => {
                     active.option_idx = active.option_idx.saturating_sub(1);
@@ -680,7 +705,7 @@ impl App<'_> {
                             let (lid, qid) = (active.login_id.clone(), q.id);
                             let _ = self
                                 .backend
-                                .call(move |h| h.axo_login_submit(lid, qid, answer))
+                                .call(async |c| c.axo_login_submit(lid, qid, answer).await)
                                 .await;
                         }
                     } else {
@@ -727,7 +752,7 @@ impl App<'_> {
                             Some((ProviderAction::Remove, id, label, scope)) => {
                                 let result = self
                                     .backend
-                                    .call(move |h| h.axo_provider_remove(id, scope))
+                                    .call(async |c| c.axo_provider_remove(id, scope).await)
                                     .await;
                                 self.reload_providers().await;
                                 match result {
@@ -752,7 +777,7 @@ impl App<'_> {
                             Some((ProviderAction::Login, id, label, scope)) => {
                                 match self
                                     .backend
-                                    .call(move |h| h.axo_login_start(id, scope))
+                                    .call(async |c| c.axo_login_start(id, scope).await)
                                     .await
                                 {
                                     // The tick poll is the only status reader, so a
@@ -806,8 +831,8 @@ impl App<'_> {
                     .to_owned();
                 let args = json!({ "model": selector });
                 self.backend
-                    .in_folder(&folder, move |h, folder| {
-                        h.chat_run_command(folder, sid, "model".into(), args)
+                    .in_folder(&folder, async |c, folder| {
+                        c.chat_run_command(folder, sid, "model".into(), args).await
                     })
                     .await
                     .map(|()| format!("Role {selector} ({info})"))
@@ -819,8 +844,9 @@ impl App<'_> {
                 let (model_sid, args) = (sid.clone(), json!({ "model": selector }));
                 match self
                     .backend
-                    .in_folder(&folder, move |h, folder| {
-                        h.chat_run_command(folder, model_sid, "model".into(), args)
+                    .in_folder(&folder, async |c, folder| {
+                        c.chat_run_command(folder, model_sid, "model".into(), args)
+                            .await
                     })
                     .await
                 {
@@ -829,8 +855,9 @@ impl App<'_> {
                         let result = if let Some(effort) = effort {
                             let args = json!({ "level": thinking_label(effort) });
                             self.backend
-                                .in_folder(&folder, move |h, folder| {
-                                    h.chat_run_command(folder, sid, "thinking".into(), args)
+                                .in_folder(&folder, async |c, folder| {
+                                    c.chat_run_command(folder, sid, "thinking".into(), args)
+                                        .await
                                 })
                                 .await
                         } else {
@@ -847,8 +874,8 @@ impl App<'_> {
             ModelChoice::Persona(name, _) => {
                 let agent = name.map(str::to_owned);
                 self.backend
-                    .in_folder(&folder, move |h, folder| {
-                        h.chat_set_agent(folder, sid, agent)
+                    .in_folder(&folder, async |c, folder| {
+                        c.chat_set_agent(folder, sid, agent).await
                     })
                     .await
                     .map(|()| format!("Persona: {}", name.unwrap_or("Default")))
@@ -858,8 +885,8 @@ impl App<'_> {
                 let label = tier_label(tier);
                 let args = json!({ "tier": label });
                 self.backend
-                    .in_folder(&folder, move |h, folder| {
-                        h.chat_run_command(folder, sid, "tier".into(), args)
+                    .in_folder(&folder, async |c, folder| {
+                        c.chat_run_command(folder, sid, "tier".into(), args).await
                     })
                     .await
                     .map(|()| format!("Tier: {label}"))
@@ -880,8 +907,8 @@ impl App<'_> {
         };
         let journal = self
             .backend
-            .in_folder(&self.state.folder, move |h, folder| {
-                h.chat_tree(folder, sid)
+            .in_folder(&self.state.folder, async |c, folder| {
+                c.chat_tree(folder, sid).await
             })
             .await;
         let tree = match journal.ok().flatten().and_then(SessionTree::from_journal) {
@@ -915,8 +942,8 @@ impl App<'_> {
     pub(super) async fn open_sessions_overlay(&mut self) {
         self.state.sessions = self
             .backend
-            .in_folder(&self.state.folder, |h, folder| {
-                h.session_index_refresh(folder)
+            .in_folder(&self.state.folder, async |c, folder| {
+                c.session_index_refresh(folder).await
             })
             .await
             .ok();
@@ -946,12 +973,12 @@ impl App<'_> {
     /// provider for a fresh usage report.
     pub(super) async fn reload_providers(&mut self) {
         let folder = &self.state.folder;
-        let providers = self
-            .backend
-            .in_folder(folder, |h, folder| h.axo_providers(Some(folder)));
+        let providers = self.backend.in_folder(folder, async |c, folder| {
+            c.axo_providers(Some(folder)).await
+        });
         let catalog = self
             .backend
-            .in_folder(folder, |h, folder| h.chat_models(folder));
+            .in_folder(folder, async |c, folder| c.chat_models(folder).await);
         self.state.providers = providers.await.ok();
         self.state.catalog = catalog.await.ok();
         let _ = self.read_cached_usage().await;
@@ -962,7 +989,11 @@ impl App<'_> {
     /// toast naming the failed provider IDs; returns whether everything succeeded.
     pub(super) async fn refresh_usage(&mut self) -> bool {
         let mut failures = Vec::new();
-        match self.backend.call(|h| h.axo_usage_refresh(None)).await {
+        match self
+            .backend
+            .call(async |c| c.axo_usage_refresh(None).await)
+            .await
+        {
             Ok(failed) if failed.is_empty() => {}
             // Only IDs: a provider's error text is not ours to vouch for.
             Ok(failed) => failures.push(format!(
@@ -983,7 +1014,7 @@ impl App<'_> {
 
     /// Replaces the cached usage only on a successful read.
     async fn read_cached_usage(&mut self) -> anyhow::Result<()> {
-        self.state.usage = self.backend.call(|h| h.axo_usage()).await?;
+        self.state.usage = self.backend.call(async |c| c.axo_usage().await).await?;
         Ok(())
     }
 }

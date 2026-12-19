@@ -1509,25 +1509,17 @@ impl AxoService {
         Ok(())
     }
 
-    pub(crate) fn detach(&self, id: &str, attach_id: &str) {
-        self.remove_subscriber(id, attach_id, None);
-    }
-
     /// Detaches only while `sink` is still the registered one, so a stale
     /// stream cannot remove the subscriber that replaced it under the same id.
     pub(crate) fn detach_sink(&self, id: &str, attach_id: &str, sink: &EventSink<ChatEvent>) {
-        self.remove_subscriber(id, attach_id, Some(sink));
-    }
-
-    fn remove_subscriber(&self, id: &str, attach_id: &str, only: Option<&EventSink<ChatEvent>>) {
         if let Some(live) = self.sessions.lock().get(id) {
-            live.unsubscribe(attach_id, only);
+            live.unsubscribe(attach_id, sink);
         }
         {
             let mut readonly = self.readonly_subscribers.lock();
             if let Some(subs) = readonly.get_mut(id) {
-                subs.retain(|(existing, sink)| {
-                    existing != attach_id || only.is_some_and(|only| !live::same_sink(sink, only))
+                subs.retain(|(existing, held)| {
+                    existing != attach_id || !live::same_sink(held, sink)
                 });
                 if subs.is_empty() {
                     readonly.remove(id);
@@ -2144,7 +2136,7 @@ impl AxoService {
         &self,
         folder: &Path,
         id: &str,
-    ) -> Result<Option<tree::TreeJournal>, ApiError> {
+    ) -> Result<Option<ChatTreeJournal>, ApiError> {
         self.ensure_open()?;
         let held = self
             .held(folder, id)?

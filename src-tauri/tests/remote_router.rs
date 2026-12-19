@@ -1,22 +1,19 @@
 use crate::common;
 
 use anyhow::Context;
-use axome_core::{
-    errors::ApiError,
-    events::{EventSink, HostEvent},
-    services::pty::{PtyView, PtyViewSubscriber, PtyWindow},
-    Host,
+use axome_lib::{
+    host_events::{DesktopEvent, EventSink},
+    router::{Target, WorkspaceRouter},
+    windows::document::{RunView, RunViewSubscriber, WindowDocument},
 };
-use axome_lib::host_events::DesktopEvent;
-use axome_lib::router::{Target, WorkspaceRouter};
+use axome_protocol::{errors::ApiError, local::HostDirs, rpc::HostEventWire};
 use axome_protocol::{
     pty::{PtyEvent, PtyKind, PtyReplay},
     rpc::PtyCursor,
 };
 use axome_remote::Identity;
-use axome_server::{serve, ServeOptions};
 use serde_json::json;
-use std::{fs, path::Path, sync::Arc, time::Duration};
+use std::{fs, sync::Arc, time::Duration};
 use tempfile::tempdir;
 use tokio::{sync::mpsc, time::timeout};
 
@@ -47,9 +44,9 @@ async fn terminal_view(
     launch: bool,
 ) -> (Result<u64, ApiError>, mpsc::UnboundedReceiver<PtyDelivery>) {
     let (sink, receive) = pty_sinks();
-    let subscriber = PtyViewSubscriber {
-        view: PtyView {
-            window: PtyWindow::new(window.into()),
+    let subscriber = RunViewSubscriber {
+        view: RunView {
+            window: WindowDocument::new(window.into()),
             id: "terminal".into(),
         },
         cursor: PtyCursor::default(),
@@ -166,49 +163,24 @@ fn count_bytes(haystack: &[u8], needle: &[u8]) -> usize {
 }
 // Match an external config edit: commit atomically, then wait for the watcher
 // to invalidate the router's settings cache before the next assertion.
-async fn write_remotes(host: &Host, remotes: serde_json::Value) -> anyhow::Result<()> {
-    host.watch_settings_paths(None);
-    let generation = host.settings_generation();
-    let staged = tempfile::NamedTempFile::new_in(&host.dirs.config)?;
-    serde_json::to_writer(staged.as_file(), &json!({ "remotes": remotes }))?;
-    staged.persist(host.dirs.settings_path())?;
-    timeout(Duration::from_secs(5), async {
-        while host.settings_generation() == generation {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await?;
-    Ok(())
-}
-
-async fn probe_remote_file_watch(
+async fn write_remotes(
+    dirs: &HostDirs,
     events: &mut mpsc::UnboundedReceiver<DesktopEvent>,
-    repository: &Path,
-    remote_folder: &str,
-    dir: &str,
+    remotes: serde_json::Value,
 ) -> anyhow::Result<()> {
-    let probe = repository.join(dir).join("watch-probe.txt");
-    // Watch registration and the daemon's event subscription run on separate
-    // streams. Keep generating changes until both paths are ready.
+    while events.try_recv().is_ok() {}
+    let staged = tempfile::NamedTempFile::new_in(&dirs.config)?;
+    serde_json::to_writer(staged.as_file(), &json!({ "remotes": remotes }))?;
+    staged.persist(dirs.settings_path())?;
     timeout(Duration::from_secs(5), async {
-        let mut retry = tokio::time::interval(Duration::from_millis(400));
-        loop {
-            tokio::select! {
-                _ = retry.tick() => fs::write(&probe, "changed\n")?,
-                event = events.recv() => {
-                    if let DesktopEvent::Host(HostEvent::FilesChanged(event)) =
-                        event.expect("host event channel closed")
-                    {
-                        if event.folder_path == remote_folder && event.dirs.iter().any(|d| d == dir) {
-                            return Ok(());
-                        }
-                    }
-                }
+        while let Some(event) = events.recv().await {
+            if matches!(event, DesktopEvent::Service {server: None, event: HostEventWire::SettingsChanged(change)} if change.folder_path.is_none()) {
+                return Ok(());
             }
         }
+        anyhow::bail!("desktop event channel closed")
     })
-    .await
-    .with_context(|| format!("timed out waiting for remote file watch on {}", probe.display()))?
+    .await.context("router did not observe global settings edit")?
 }
 
 #[test]
@@ -239,37 +211,15 @@ async fn desktop_remote_router_loopback_inner() -> anyhow::Result<()> {
     let (server, desktop_identity, remote_settings) = common::start_loop(temporary.path()).await?;
     let server_address = server.local_addr;
     let server_fingerprint = server.fingerprint;
-    let settings_path = axome_core::HostDirs::under(temporary.path()).settings_path();
+    let dirs = HostDirs::under(temporary.path());
+    let settings_path = dirs.settings_path();
+    let local = common::start_service(&dirs).await?;
+    let (router, mut events) = common::router(&dirs);
 
-    let (host_events_send, mut host_events_receive) = mpsc::unbounded_channel();
-    let host_events: EventSink<DesktopEvent> = Arc::new(move |event| {
-        host_events_send
-            .send(event)
-            .map_err(|error| error.to_string())
-    });
-    let desktop = Arc::clone(&host_events);
-    let host = Arc::new(Host::new(
-        axome_core::HostOptions::new(axome_core::HostDirs::under(temporary.path()), "test.db"),
-        Arc::new(move |event| desktop(DesktopEvent::Host(event))),
-    )?);
-    let router = WorkspaceRouter::with_events(Arc::clone(&host), host_events);
-
-    // Pairing has its own daemon: this desktop is already authorized on `loop`.
-    let pairing_config = temporary.path().join("pairing-config");
-    let pairing_server = serve(ServeOptions {
-        dirs: axome_core::HostDirs {
-            config: pairing_config.clone(),
-            data: temporary.path().join("pairing-data"),
-            cache: temporary.path().join("pairing-cache"),
-        },
-        listen: Some("127.0.0.1:0".parse()?),
-        config_file: None,
-        web_assets_dir: None,
-        bun: None,
-        web_heartbeat: Default::default(),
-    })
-    .await?;
-    let token = axome_server::auth::write_pairing_token(&pairing_config)?;
+    // Pairing has its own daemon: this desktop is already authorized on loop.
+    let pairing_dirs = HostDirs::under(&temporary.path().join("pairing"));
+    let pairing_server = common::start_service(&pairing_dirs).await?;
+    let token = axome_server::auth::write_pairing_token(&pairing_dirs.config)?;
     let pair_link = format!(
         "axome-pair://{}/{}/{}",
         pairing_server.local_addr, pairing_server.fingerprint, token
@@ -316,10 +266,7 @@ async fn desktop_remote_router_loopback_inner() -> anyhow::Result<()> {
                 connected: false,
                 last_error: Some(_),
                 ..
-            } = host_events_receive
-                .recv()
-                .await
-                .expect("host event channel closed")
+            } = events.recv().await.expect("host event channel closed")
             {
                 if server == "paired" {
                     break;
@@ -361,13 +308,13 @@ async fn desktop_remote_router_loopback_inner() -> anyhow::Result<()> {
     started?;
     router.release_window("closing-window");
     assert!(
-        host.pty.run_state("window-close-run").is_none(),
-        "closing a window must detach its proxy"
+        router.server_for_run("window-close-run").is_none(),
+        "closing a window must detach its stream"
     );
     router.release_window("closing-window");
     assert!(
-        host.pty.run_state("foreign-window-run").is_some(),
-        "closing a window must leave another window's proxy attached"
+        router.server_for_run("foreign-window-run").is_some(),
+        "closing a window must leave another window's stream attached"
     );
     common::close_shell(&router, "foreign-window-run", &remote_repository.clone()).await?;
     assert!(
@@ -403,7 +350,7 @@ async fn desktop_remote_router_loopback_inner() -> anyhow::Result<()> {
         use sha2::{Digest, Sha256};
         let body = vec![b'x'; 20 * 1024 * 1024];
         fs::write(repository.join("large.txt"), &body)?;
-        let expected_hash = axome_core::encode_hex(&Sha256::digest(&body));
+        let expected_hash = hex::encode(Sha256::digest(&body));
         for (index, folder) in [
             remote_repository.clone(),
             repository.to_string_lossy().into_owned(),
@@ -544,10 +491,11 @@ async fn desktop_remote_router_loopback_inner() -> anyhow::Result<()> {
             vec![String::new()],
         )
         .await?;
-    probe_remote_file_watch(&mut host_events_receive, &repository, &canonical_uri, "").await?;
+    common::probe_file_watch(&mut events, &repository, &canonical_uri, "").await?;
 
     write_remotes(
-        &host,
+        &dirs,
+        &mut events,
         json!({
             "loop": {
                 "address": "not-a-socket",
@@ -559,11 +507,12 @@ async fn desktop_remote_router_loopback_inner() -> anyhow::Result<()> {
     let changed_address = router
         .file_read(remote_repository.clone(), "hello.txt".into())
         .await
-        .expect_err("settings generation change must invalidate cached address");
+        .expect_err("settings edit must invalidate cached address");
     assert!(changed_address.to_string().contains("cannot resolve"));
 
     write_remotes(
-        &host,
+        &dirs,
+        &mut events,
         json!({
             "loop": {
                 "address": server_address.to_string(),
@@ -576,11 +525,11 @@ async fn desktop_remote_router_loopback_inner() -> anyhow::Result<()> {
         router
             .file_read(remote_repository.clone(), "hello.txt".into())
             .await
-            .expect_err("settings generation change must invalidate cached pin"),
+            .expect_err("settings edit must invalidate cached pin"),
         ApiError::InvalidArgument(_)
     ));
 
-    write_remotes(&host, json!({})).await?;
+    write_remotes(&dirs, &mut events, json!({})).await?;
     assert!(router
         .file_read(remote_repository.clone(), "hello.txt".into())
         .await
@@ -588,7 +537,7 @@ async fn desktop_remote_router_loopback_inner() -> anyhow::Result<()> {
         .to_string()
         .contains("Unknown remote server"));
 
-    write_remotes(&host, remote_settings.clone()).await?;
+    write_remotes(&dirs, &mut events, remote_settings.clone()).await?;
     assert_eq!(
         router
             .file_read(remote_repository.clone(), "hello.txt".into())
@@ -604,31 +553,20 @@ async fn desktop_remote_router_loopback_inner() -> anyhow::Result<()> {
     let server_fingerprint = Identity::create(&server_key)?.fingerprint();
     let declared_keys = temporary.path().join("declared-keys");
     fs::write(&declared_keys, "")?;
-    let declared_config = temporary.path().join("declared-config");
-    fs::create_dir_all(&declared_config)?;
+    let declared_dirs = HostDirs::under(&temporary.path().join("declared"));
+    let declared_config = &declared_dirs.config;
+    fs::create_dir_all(declared_config)?;
     fs::write(
         declared_config.join("server.jsonc"),
         json!({ "identityFile": server_key, "authorizedKeysFile": declared_keys }).to_string(),
     )?;
-    let declared_server = serve(ServeOptions {
-        dirs: axome_core::HostDirs {
-            config: declared_config.clone(),
-            data: temporary.path().join("declared-data"),
-            cache: temporary.path().join("declared-cache"),
-        },
-        listen: Some("127.0.0.1:0".parse()?),
-        config_file: None,
-        web_assets_dir: None,
-        bun: None,
-        web_heartbeat: Default::default(),
-    })
-    .await?;
+    let declared_server = common::start_service(&declared_dirs).await?;
     let mut remotes = remote_settings.clone();
     remotes["declared"] = json!({
         "address": declared_server.local_addr.to_string(),
         "fingerprint": server_fingerprint.to_string(),
     });
-    write_remotes(&host, remotes).await?;
+    write_remotes(&dirs, &mut events, remotes).await?;
     let declared_repository = Target::remote_uri("declared", &repository.to_string_lossy());
     // Rejection may be an RPC error or the daemon closing QUIC; test access, not wording.
     router
@@ -657,7 +595,7 @@ async fn desktop_remote_router_loopback_inner() -> anyhow::Result<()> {
     assert_eq!(admitted.content, "sentinel\n");
     assert!(!declared_config.join("authorized_keys").exists());
     declared_server.shutdown().await;
-    write_remotes(&host, remote_settings.clone()).await?;
+    write_remotes(&dirs, &mut events, remote_settings.clone()).await?;
     router
         .files_watch_dirs(
             "desktop-window".into(),
@@ -721,7 +659,7 @@ async fn desktop_remote_router_loopback_inner() -> anyhow::Result<()> {
         )));
     // Use a different directory so a queued event from the first watch cannot
     // be mistaken for a notification from the restored watch.
-    probe_remote_file_watch(&mut host_events_receive, &repository, &canonical_uri, "src").await?;
+    common::probe_file_watch(&mut events, &repository, &canonical_uri, "src").await?;
     let original_pid = before_loss
         .iter()
         .find_map(|delivery| match delivery {
@@ -900,22 +838,9 @@ async fn desktop_remote_router_loopback_inner() -> anyhow::Result<()> {
         "__BEFORE_DETACH__",
     )
     .await;
-    assert_eq!(
-        host.shutdown().0,
-        0,
-        "remote shutdown must detach, not kill"
-    );
+    // Closing the desktop must detach, not kill the service's run.
     drop(router);
-    drop(host);
-
-    let host = Arc::new(Host::new(
-        axome_core::HostOptions::new(
-            axome_core::HostDirs::under(temporary.path()),
-            "axome-restarted.db",
-        ),
-        Arc::new(|_| Ok(())),
-    )?);
-    let router = WorkspaceRouter::new(Arc::clone(&host));
+    let router = WorkspaceRouter::new(dirs.clone());
     let (resumed, mut resumed_deliveries) = terminal_view(
         &router,
         "detached-run",
@@ -961,16 +886,7 @@ async fn desktop_remote_router_loopback_inner() -> anyhow::Result<()> {
         .windows(b"\x1eCOMPLETED_TAIL\x1f".len())
         .any(|window| window == b"\x1eCOMPLETED_TAIL\x1f"));
     drop(router);
-    drop(host);
-
-    let host = Arc::new(Host::new(
-        axome_core::HostOptions::new(
-            axome_core::HostDirs::under(temporary.path()),
-            "axome-replayed.db",
-        ),
-        Arc::new(|_| Ok(())),
-    )?);
-    let router = WorkspaceRouter::new(Arc::clone(&host));
+    let (router, mut events) = common::router(&dirs);
     let (replayed, mut replayed_deliveries) = terminal_view(
         &router,
         "completed-run",
@@ -1011,7 +927,8 @@ async fn desktop_remote_router_loopback_inner() -> anyhow::Result<()> {
     )
     .await;
     write_remotes(
-        &host,
+        &dirs,
+        &mut events,
         json!({
             "loop": {
                 "address": "axome-unreachable.invalid:7420",
@@ -1026,7 +943,7 @@ async fn desktop_remote_router_loopback_inner() -> anyhow::Result<()> {
             .is_err(),
         "an unreachable daemon must fail the close; nothing is queued"
     );
-    write_remotes(&host, remote_settings.clone()).await?;
+    write_remotes(&dirs, &mut events, remote_settings.clone()).await?;
     common::close_shell(&router, "orphan-run", &remote_repository).await?;
     let (missing, _) = terminal_view(
         &router,
@@ -1041,6 +958,8 @@ async fn desktop_remote_router_loopback_inner() -> anyhow::Result<()> {
         "close must actually stop the daemon run: {missing:?}"
     );
 
+    drop(router);
+    local.shutdown().await;
     server.shutdown().await;
     Ok(())
 }

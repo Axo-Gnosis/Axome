@@ -95,7 +95,7 @@ struct Control {
 impl Control {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            session: Arc::new(Mutex::new(Session::new(None, true))),
+            session: Arc::new(Mutex::new(Session::new(None, true, false))),
             budget: Arc::new(Semaphore::new(MAX_STREAMS_PER_CONNECTION as usize)),
             live_ids: StdMutex::new(HashSet::new()),
             close_code: AtomicU16::new(close_code::NORMAL),

@@ -1,5 +1,5 @@
 use crate::app_state::AppState;
-use axome_core::errors::ApiError;
+use axome_protocol::errors::ApiError;
 
 #[tauri::command]
 pub async fn git_watch(

@@ -602,7 +602,7 @@ async fn file_read_stream_assembles_and_caps() -> Result<()> {
     let path = repo.path().join("large.txt");
     let contents: Vec<u8> = (0..20 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
     fs::write(&path, &contents)?;
-    let expected_version = axome_core::encode_hex(&sha2::Sha256::digest(&contents));
+    let expected_version = hex::encode(sha2::Sha256::digest(&contents));
     let stat = client
         .call_as(
             &Request::FileStat {
@@ -1752,7 +1752,7 @@ async fn pty_stream_replays_from_cursor_without_killing_run() -> Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn completed_run_replays_from_disk_after_daemon_restart() -> Result<()> {
     const TAIL: &[u8] = b"TRANSCRIPT-TAIL-4be71c";
-    let mut fixture = Daemon::start(None).await?;
+    let fixture = Daemon::start(None).await?;
     let repo = tempfile::tempdir()?;
     init_repo(repo.path())?;
     let client = fixture.paired_client().await?;
@@ -1780,7 +1780,7 @@ async fn completed_run_replays_from_disk_after_daemon_restart() -> Result<()> {
     drop(send);
     drop(recv);
 
-    fixture.restart().await?;
+    let fixture = fixture.restart().await?;
     let client = fixture.client().await?;
     let status = run_status(&client, run_id).await?;
     assert!(!status.live);

@@ -15,7 +15,6 @@ let
       filter = workspaceSourceFilter craneLib;
     };
     strictDeps = true;
-    # axome-browser's playwright-rs pulls native-tls/openssl-sys; rquickjs-sys compiles QuickJS C sources.
     nativeBuildInputs = with pkgs; [
       clang
       pkg-config
@@ -29,7 +28,6 @@ let
     '';
     cargoExtraArgs = "--locked -p axome-cli";
     cargoTestExtraArgs = "-p axome-cli";
-    PLAYWRIGHT_SKIP_DRIVER_DOWNLOAD = "1";
   };
 
   cliCargoArtifacts = craneLib.buildDepsOnly (
@@ -44,22 +42,11 @@ let
         (builtins.fromTOML (builtins.readFile (src + "/src-crates/axome-cli/Cargo.toml"))).package.version;
     }
   );
-
-  # Keep lib/axome/bun inside unwrapped so the outer package exposes only bin/axome-cli
-  # and cannot collide with desktop axome in home.packages or systemPackages.
-  unwrapped = craneLib.buildPackage (
-    cliArgs
-    // {
-      cargoArtifacts = cliCargoArtifacts;
-      postInstall = ''
-        mkdir -p "$out/lib/axome"
-        ln -s "${pkgs.bun}/bin/bun" "$out/lib/axome/bun"
-      '';
-    }
-  );
 in
-pkgs.runCommand "axome-cli-${version}"
-  {
+craneLib.buildPackage (
+  cliArgs
+  // {
+    cargoArtifacts = cliCargoArtifacts;
     meta = {
       description = "Fullscreen terminal client and one-shot CLI for Axome";
       license = lib.licenses.agpl3Plus;
@@ -67,13 +54,4 @@ pkgs.runCommand "axome-cli-${version}"
       mainProgram = "axome-cli";
     };
   }
-  ''
-    mkdir -p "$out/bin"
-    cat > "$out/bin/axome-cli" <<'EOF'
-    #!${pkgs.runtimeShell}
-    export PLAYWRIGHT_NODE_EXE="''${PLAYWRIGHT_NODE_EXE:-${lib.getExe pkgs.nodejs}}"
-    export PLAYWRIGHT_CLI_JS="''${PLAYWRIGHT_CLI_JS:-${pkgs.playwright-driver}/cli.js}"
-    exec "${unwrapped}/bin/axome-cli" "$@"
-    EOF
-    chmod +x "$out/bin/axome-cli"
-  ''
+)

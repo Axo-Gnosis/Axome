@@ -1,7 +1,9 @@
 use crate::{
     auth,
+    config::RunningConfig,
     events::HostEvents,
     folders::{require_absolute, FolderOperation, FolderRegistry},
+    pairing,
     runs::RunRegistry,
     session::{unauthorized, Session},
 };
@@ -10,12 +12,16 @@ use axome_protocol::{
     git::{GitWorktreeCheckout, GitWorktreeList, GitWorktreeOp, GitWorktreeResult},
     pty::{PtyKind, TerminalAction},
     rpc::{Reply, Request, Response, RunStatus, WireError, MAX_WHOLE_FILE_BYTES},
+    server_config::ServerConfigView,
 };
+use axome_remote::Fingerprint;
 use std::{path::PathBuf, sync::Arc};
 use tokio::sync::Mutex;
 
 pub(crate) struct ServerContext {
     pub authorized_keys_file: Option<PathBuf>,
+    pub local_client: Fingerprint,
+    config: RunningConfig,
     pub pairing: Mutex<()>,
     pub folders: Arc<FolderRegistry>,
     pub host_events: HostEvents,
@@ -26,9 +32,30 @@ pub(crate) struct ServerContext {
 }
 
 impl ServerContext {
-    pub(crate) fn new(authorized_keys_file: Option<PathBuf>, host_events: HostEvents) -> Self {
+    #[cfg(test)]
+    pub(crate) fn for_test(host: &Host, events: HostEvents) -> Self {
+        Self::new(
+            None,
+            Fingerprint([1; 32]),
+            RunningConfig {
+                path: crate::config::default_path(&host.dirs.config),
+                bound: axome_protocol::server_config::ServerConfig::default().listen,
+                listen: None,
+            },
+            events,
+        )
+    }
+
+    pub(crate) fn new(
+        authorized_keys_file: Option<PathBuf>,
+        local_client: Fingerprint,
+        config: RunningConfig,
+        host_events: HostEvents,
+    ) -> Self {
         Self {
             authorized_keys_file,
+            local_client,
+            config,
             pairing: Mutex::new(()),
             folders: Arc::new(FolderRegistry::default()),
             host_events,
@@ -58,6 +85,7 @@ macro_rules! dispatch_operation {
             self.document_io($project_path, move |host, root| host.$method(root, $file_path)).await
         }
     };
+    (#[route(folder_path)] ChatClose => $($rest:tt)*) => {};
     (#[route($route:ident)] FolderClaim => $($rest:tt)*) => {};
     (#[route($route:ident)] FolderRelease => $($rest:tt)*) => {};
     (#[route($route:ident)] FolderResolve => $($rest:tt)*) => {};
@@ -74,6 +102,9 @@ macro_rules! dispatch_operation {
     (#[route($route:ident)] TasksStart => $($rest:tt)*) => {};
     (#[route(folder_read)] TerminalAction => $($rest:tt)*) => {};
     (#[route($route:ident)] LspStart => $($rest:tt)*) => {};
+    (#[route(local)] ServerConfigGet => $($rest:tt)*) => {};
+    (#[route(local)] ServerConfigSetNetwork => $($rest:tt)*) => {};
+    (#[route(local)] PairingCreate => $($rest:tt)*) => {};
     (#[route(connection)] $($rest:tt)*) => {};
     (#[route(run)] $($rest:tt)*) => {};
     (
@@ -129,15 +160,13 @@ macro_rules! dispatch_operation {
         }
     };
     (
-        #[route(folder_host)]
+        #[route(local)]
         $variant:ident => $method:ident(
-            $folder_path:ident: $folder_path_type:ty,
-            $($argument:ident: $argument_type:ty),+ $(,)?
+            $($argument:ident: $argument_type:ty),* $(,)?
         ) -> $return_type:ty;
     ) => {
-        async fn $method(&self, $folder_path: $folder_path_type, $($argument: $argument_type),+) -> Result<$return_type, WireError> {
-            require_absolute(&$folder_path, stringify!($folder_path))?;
-            self.on_host(move |host| host.$method($($argument),+)).await
+        async fn $method(&self, $($argument: $argument_type),*) -> Result<$return_type, WireError> {
+            self.on_local(move |host, _| host.$method($($argument),*)).await
         }
     };
     (
@@ -207,6 +236,39 @@ pub(crate) async fn handle(
 }
 
 impl DispatchRuntime<'_> {
+    async fn on_local<T: Send + 'static>(
+        &self,
+        op: impl FnOnce(&Host, &RunningConfig) -> Result<T, ApiError> + Send + 'static,
+    ) -> Result<T, WireError> {
+        if !self.session.lock().await.local {
+            return Err(unauthorized("only available to clients on this computer"));
+        }
+        let context = Arc::clone(self.context);
+        self.on_host(move |host| op(host, &context.config)).await
+    }
+
+    async fn server_config_get(&self) -> Result<ServerConfigView, WireError> {
+        self.on_local(|_, config| config.view()).await
+    }
+
+    async fn server_config_set_network(
+        &self,
+        enabled: bool,
+    ) -> Result<ServerConfigView, WireError> {
+        self.on_local(move |_, config| config.set_network(enabled))
+            .await
+    }
+
+    async fn pairing_create(&self, host: Option<String>) -> Result<String, WireError> {
+        let _pairing = self.context.pairing.lock().await;
+        self.on_local(move |engine, config| {
+            pairing::create_link(&engine.dirs.config, &config.path, host, config.listen)
+                .map(|pairing| pairing.link)
+                .map_err(|error| error.downcast::<ApiError>().unwrap_or_else(ApiError::from))
+        })
+        .await
+    }
+
     async fn on_host<T: Send + 'static>(
         &self,
         op: impl FnOnce(&Arc<Host>) -> Result<T, ApiError> + Send + 'static,
@@ -240,6 +302,17 @@ impl DispatchRuntime<'_> {
             .folders
             .claim(self.host, self.session, path, field)
             .await
+    }
+
+    async fn chat_close(&self, folder_path: String, session_id: String) -> Result<(), WireError> {
+        let folder = self.claim(&folder_path, "folder_path").await;
+        let close = move |host: &Arc<Host>| host.chat_close(folder_path, session_id);
+        match folder {
+            Ok(folder) => self.on_host_admitted(folder, close).await,
+            // The host still owns the session after its worktree is removed.
+            Err(WireError::NotFound { .. }) => self.on_host(close).await,
+            Err(error) => Err(error),
+        }
     }
 
     async fn folder_claim(&self, folder_path: String) -> Result<(), WireError> {
@@ -422,7 +495,7 @@ impl DispatchRuntime<'_> {
         &self,
         run_id: String,
         folder_path: String,
-        start: impl FnOnce(&Host, String, String) -> Result<Option<u64>, ApiError> + Send + 'static,
+        start: impl FnOnce(&Host, String, String) -> Result<(), ApiError> + Send + 'static,
     ) -> Result<(), WireError> {
         let folder = self.claim(&folder_path, "folder_path").await?;
         let host = Arc::clone(self.host);
@@ -485,7 +558,7 @@ impl DispatchRuntime<'_> {
         rows: u16,
     ) -> Result<(), WireError> {
         self.start_run(run_id, folder_path, move |host, id, folder| {
-            host.shell_start(id, folder, preset, cols, rows, None)
+            host.shell_start(id, folder, preset, cols, rows)
         })
         .await
     }
@@ -500,7 +573,7 @@ impl DispatchRuntime<'_> {
         rows: u16,
     ) -> Result<(), WireError> {
         self.start_run(run_id, folder_path, move |host, id, folder| {
-            host.tasks_start(id, folder, task_id, active_file_path, cols, rows, None)
+            host.tasks_start(id, folder, task_id, active_file_path, cols, rows)
         })
         .await
     }
@@ -552,7 +625,6 @@ impl DispatchRuntime<'_> {
             let start_host = Arc::clone(&host);
             tokio::task::spawn_blocking(move || {
                 start_host.lsp_start(
-                    Some(owner),
                     id,
                     folder_path,
                     server_definition_id,
@@ -718,7 +790,7 @@ mod tests {
                 .unwrap(),
             );
             let (events, _) = tokio::sync::broadcast::channel(4);
-            let context = Arc::new(ServerContext::new(None, events));
+            let context = Arc::new(ServerContext::for_test(&host, events));
             Self {
                 scratch,
                 host,

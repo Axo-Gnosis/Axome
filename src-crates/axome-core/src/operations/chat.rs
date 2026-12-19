@@ -1,9 +1,7 @@
-use crate::{
-    errors::ApiError, events::EventSink, services::folders::resolve_folder, Host, TreeJournal,
-};
+use crate::{errors::ApiError, events::EventSink, services::folders::resolve_folder, Host};
 use axome_protocol::chat::{
     ChatAnswer, ChatEvent, ChatForkInfo, ChatJobOutput, ChatLinkTarget, ChatModelCatalog, ChatPart,
-    ChatServiceTier, ChatThinking,
+    ChatServiceTier, ChatThinking, ChatTreeJournal,
 };
 
 impl Host {
@@ -82,7 +80,7 @@ impl Host {
         self.axo.block_on(self.axo.abort(&folder, &session_id))?
     }
 
-    pub fn chat_close(&self, session_id: String) -> Result<(), ApiError> {
+    pub fn chat_close(&self, _folder_path: String, session_id: String) -> Result<(), ApiError> {
         self.axo.block_on(self.axo.close(&session_id))?
     }
 
@@ -249,7 +247,7 @@ impl Host {
         &self,
         folder_path: String,
         session_id: String,
-    ) -> Result<Option<TreeJournal>, ApiError> {
+    ) -> Result<Option<ChatTreeJournal>, ApiError> {
         let folder = resolve_folder(&folder_path)?;
         self.axo.tree(&folder, &session_id)
     }
@@ -383,10 +381,6 @@ impl Host {
         let folder = resolve_folder(&folder_path)?;
         self.axo
             .block_on(self.axo.attach(&folder, &session_id, attach_id, events))?
-    }
-
-    pub fn chat_detach(&self, session_id: &str, attach_id: &str) {
-        self.axo.detach(session_id, attach_id);
     }
 
     pub fn chat_detach_sink(&self, session_id: &str, attach_id: &str, sink: &EventSink<ChatEvent>) {

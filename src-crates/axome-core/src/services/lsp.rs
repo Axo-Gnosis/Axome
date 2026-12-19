@@ -49,7 +49,6 @@ struct LiveLspSession {
     stdin: std::process::ChildStdin,
     process: Arc<LspProcess>,
     trace: LspTraceLevel,
-    owner_id: Option<String>,
 }
 
 struct LspProcess {
@@ -170,7 +169,6 @@ impl LspService {
         &self,
         session_id: String,
         project_root: &Path,
-        owner_id: Option<String>,
         trace: LspTraceLevel,
         resolved: ResolvedLspCommand,
         events: EventSink<LspEvent>,
@@ -237,7 +235,6 @@ impl LspService {
                     stdin,
                     process: Arc::clone(&process),
                     trace,
-                    owner_id,
                 },
             );
             (stdout, stderr)
@@ -374,31 +371,6 @@ impl LspService {
                 failures.join("; ")
             ))
         }
-    }
-
-    pub fn kill_owner(&self, owner_id: &str) -> usize {
-        let live_sessions: Vec<_> = {
-            let mut registry = self.registry.lock();
-            let ids: Vec<_> = registry
-                .sessions
-                .iter()
-                .filter(|(_, live)| live.owner_id.as_deref() == Some(owner_id))
-                .map(|(id, _)| id.clone())
-                .collect();
-            ids.into_iter()
-                .filter_map(|id| registry.sessions.remove(&id))
-                .collect()
-        };
-        let total = live_sessions.len();
-        for live in live_sessions {
-            if let Err(error) = live.process.signal_kill() {
-                warn!(
-                    "Failed to kill LSP process {}: {error}",
-                    live.process.session_id
-                );
-            }
-        }
-        total
     }
 
     pub fn kill_all(&self) -> usize {
@@ -788,7 +760,6 @@ mod tests {
                     .spawn(
                         id.to_owned(),
                         project,
-                        Some("test-owner".to_owned()),
                         LspTraceLevel::Off,
                         ResolvedLspCommand {
                             program: which::which("sh").unwrap().to_string_lossy().into_owned(),
@@ -887,7 +858,7 @@ mod tests {
             let other = test.folder("other");
             let removed = test.spawn("same-id", &target, &target, DESCENDANT);
             let group = removed.pid as libc::pid_t;
-            assert_eq!(test.service.kill_owner("test-owner"), 1);
+            assert_eq!(test.service.kill_all(), 1);
             assert!(!test.service.is_alive("same-id"));
             wait_until(|| matches!(removed.exit.result(), Some(Ok(_))));
             assert!(!groups_terminated(&[group]).unwrap());
@@ -923,7 +894,7 @@ mod tests {
             let process = test.spawn("group", &project, &project, DESCENDANT);
             let group = process.pid as libc::pid_t;
             assert_ne!(group, unsafe { libc::getpgrp() });
-            assert_eq!(test.service.kill_owner("test-owner"), 1);
+            assert_eq!(test.service.kill_all(), 1);
             wait_until(|| matches!(process.exit.result(), Some(Ok(_))));
             assert!(test
                 .service

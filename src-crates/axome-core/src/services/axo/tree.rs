@@ -8,57 +8,10 @@ use std::io::{BufRead, BufReader};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+use axome_protocol::chat::{
+    ChatTreeAssistantBlock, ChatTreeJournal, ChatTreeRecord, ChatTreeRecordKind,
+};
 use serde_json::Value;
-
-/// One persisted session's tree, in journal order.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct TreeJournal {
-    pub records: Vec<TreeRecord>,
-    /// `(target entry id, label)` in journal order; a later label for a target wins.
-    pub labels: Vec<(String, String)>,
-}
-
-/// One journal entry with its raw (unbridged) parent link.
-#[derive(Debug, Clone, PartialEq)]
-pub struct TreeRecord {
-    pub id: String,
-    pub parent_id: Option<String>,
-    pub kind: TreeRecordKind,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum TreeRecordKind {
-    /// Text blocks joined with a space, or the plain string content.
-    User {
-        text: String,
-    },
-    Assistant {
-        blocks: Vec<TreeAssistantBlock>,
-    },
-    /// Not shown (tool results, system messages, unknown entry types); children of a
-    /// skipped entry belong to its nearest shown ancestor.
-    Skipped,
-    Compaction {
-        tokens_before: u64,
-    },
-    BranchSummary {
-        summary: String,
-    },
-    ModelChange {
-        provider: String,
-        model_id: String,
-    },
-    /// `thinking_level_change`, `service_tier_change`, `agent_change` or `mode_change`.
-    SetupChange {
-        kind: String,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum TreeAssistantBlock {
-    Text(String),
-    Tool { name: String, arguments: Value },
-}
 
 /// Reads the journal of session `id` in `folder`: the held session's file when given, else the
 /// first matching file under `sessions_root`. `None` when no file passes validation.
@@ -67,7 +20,7 @@ pub(super) fn read(
     sessions_root: &Path,
     folder: &Path,
     id: &str,
-) -> Option<TreeJournal> {
+) -> Option<ChatTreeJournal> {
     match held {
         Some(path) => read_verified(path, folder, id),
         None => candidates(sessions_root, id)
@@ -108,7 +61,7 @@ fn candidates(root: &Path, id: &str) -> Vec<PathBuf> {
 
 /// Opens `path` without following a final symlink or blocking on special files, then checks
 /// the descriptor is a regular file whose header names `id` in `folder`.
-fn read_verified(path: &Path, folder: &Path, id: &str) -> Option<TreeJournal> {
+fn read_verified(path: &Path, folder: &Path, id: &str) -> Option<ChatTreeJournal> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -125,8 +78,8 @@ fn read_verified(path: &Path, folder: &Path, id: &str) -> Option<TreeJournal> {
     Some(decode(lines.map_while(Result::ok)))
 }
 
-fn decode(lines: impl Iterator<Item = String>) -> TreeJournal {
-    let mut journal = TreeJournal::default();
+fn decode(lines: impl Iterator<Item = String>) -> ChatTreeJournal {
+    let mut journal = ChatTreeJournal::default();
     for line in lines {
         let Ok(val) = serde_json::from_str::<Value>(line.trim()) else {
             continue;
@@ -156,7 +109,7 @@ fn decode(lines: impl Iterator<Item = String>) -> TreeJournal {
                     .or_else(|| val.get("parent_id"))
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned);
-                journal.records.push(TreeRecord {
+                journal.records.push(ChatTreeRecord {
                     id: id.to_owned(),
                     parent_id,
                     kind: kind(ty, &val),
@@ -167,21 +120,21 @@ fn decode(lines: impl Iterator<Item = String>) -> TreeJournal {
     journal
 }
 
-fn kind(ty: &str, val: &Value) -> TreeRecordKind {
+fn kind(ty: &str, val: &Value) -> ChatTreeRecordKind {
     let str_field = |name: &str| val.get(name).and_then(Value::as_str).unwrap_or("");
     match ty {
         "message" => message(val.get("message").unwrap_or(val)),
-        "compaction" => TreeRecordKind::Compaction {
+        "compaction" => ChatTreeRecordKind::Compaction {
             tokens_before: val
                 .get("tokensBefore")
                 .or_else(|| val.get("tokens_before"))
                 .and_then(Value::as_u64)
                 .unwrap_or(0),
         },
-        "branch_summary" => TreeRecordKind::BranchSummary {
+        "branch_summary" => ChatTreeRecordKind::BranchSummary {
             summary: str_field("summary").to_owned(),
         },
-        "model_change" => TreeRecordKind::ModelChange {
+        "model_change" => ChatTreeRecordKind::ModelChange {
             provider: str_field("provider").to_owned(),
             model_id: val
                 .get("modelId")
@@ -191,18 +144,18 @@ fn kind(ty: &str, val: &Value) -> TreeRecordKind {
                 .to_owned(),
         },
         "thinking_level_change" | "service_tier_change" | "agent_change" | "mode_change" => {
-            TreeRecordKind::SetupChange {
+            ChatTreeRecordKind::SetupChange {
                 kind: ty.to_owned(),
             }
         }
-        _ => TreeRecordKind::Skipped,
+        _ => ChatTreeRecordKind::Skipped,
     }
 }
 
-fn message(msg: &Value) -> TreeRecordKind {
+fn message(msg: &Value) -> ChatTreeRecordKind {
     let content = msg.get("content");
     match msg.get("role").and_then(Value::as_str).unwrap_or("") {
-        "toolResult" | "tool_result" | "system" => TreeRecordKind::Skipped,
+        "toolResult" | "tool_result" | "system" => ChatTreeRecordKind::Skipped,
         "user" => {
             let text = match content {
                 Some(Value::Array(blocks)) => blocks
@@ -214,16 +167,16 @@ fn message(msg: &Value) -> TreeRecordKind {
                 Some(Value::String(text)) => text.clone(),
                 _ => String::new(),
             };
-            TreeRecordKind::User { text }
+            ChatTreeRecordKind::User { text }
         }
-        _ => TreeRecordKind::Assistant {
+        _ => ChatTreeRecordKind::Assistant {
             blocks: content
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
                 .filter_map(
                     |block| match block.get("type").and_then(Value::as_str).unwrap_or("") {
-                        "toolCall" | "tool_call" => Some(TreeAssistantBlock::Tool {
+                        "toolCall" | "tool_call" => Some(ChatTreeAssistantBlock::Tool {
                             name: block
                                 .get("name")
                                 .and_then(Value::as_str)
@@ -234,7 +187,7 @@ fn message(msg: &Value) -> TreeRecordKind {
                         "text" => block
                             .get("text")
                             .and_then(Value::as_str)
-                            .map(|text| TreeAssistantBlock::Text(text.to_owned())),
+                            .map(|text| ChatTreeAssistantBlock::Text(text.to_owned())),
                         _ => None,
                     },
                 )
@@ -269,8 +222,8 @@ mod tests {
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
     }
 
-    fn user(text: &str) -> TreeRecordKind {
-        TreeRecordKind::User { text: text.into() }
+    fn user(text: &str) -> ChatTreeRecordKind {
+        ChatTreeRecordKind::User { text: text.into() }
     }
 
     /// The CLI's former `tree/journal.rs` fixture plus every field alias it accepted.
@@ -303,7 +256,7 @@ mod tests {
             .iter()
             .map(|r| (r.id.as_str(), r.parent_id.as_deref(), r.kind.clone()))
             .collect();
-        let tool = |name: &str, arguments| TreeAssistantBlock::Tool {
+        let tool = |name: &str, arguments| ChatTreeAssistantBlock::Tool {
             name: name.into(),
             arguments,
         };
@@ -314,41 +267,41 @@ mod tests {
                 (
                     "a",
                     Some("u"),
-                    TreeRecordKind::Assistant {
+                    ChatTreeRecordKind::Assistant {
                         blocks: vec![
                             tool("tool", Value::Null),
                             tool("read", json!({"path": "x"})),
-                            TreeAssistantBlock::Text("ok".into()),
+                            ChatTreeAssistantBlock::Text("ok".into()),
                         ]
                     }
                 ),
-                ("r", Some("a"), TreeRecordKind::Skipped),
-                ("r2", Some("r"), TreeRecordKind::Skipped),
+                ("r", Some("a"), ChatTreeRecordKind::Skipped),
+                ("r2", Some("r"), ChatTreeRecordKind::Skipped),
                 ("b", Some("r"), user("B")),
                 ("c", Some("r"), user("C1 C2")),
                 (
                     "k",
                     Some("c"),
-                    TreeRecordKind::Compaction {
+                    ChatTreeRecordKind::Compaction {
                         tokens_before: 12000
                     }
                 ),
                 (
                     "k2",
                     Some("k"),
-                    TreeRecordKind::Compaction { tokens_before: 5 }
+                    ChatTreeRecordKind::Compaction { tokens_before: 5 }
                 ),
                 (
                     "s",
                     Some("k2"),
-                    TreeRecordKind::BranchSummary {
+                    ChatTreeRecordKind::BranchSummary {
                         summary: "went left".into()
                     }
                 ),
                 (
                     "m",
                     Some("s"),
-                    TreeRecordKind::ModelChange {
+                    ChatTreeRecordKind::ModelChange {
                         provider: "p".into(),
                         model_id: "x".into()
                     }
@@ -356,7 +309,7 @@ mod tests {
                 (
                     "m2",
                     Some("m"),
-                    TreeRecordKind::ModelChange {
+                    ChatTreeRecordKind::ModelChange {
                         provider: "p".into(),
                         model_id: "y".into()
                     }
@@ -364,11 +317,11 @@ mod tests {
                 (
                     "g",
                     Some("m2"),
-                    TreeRecordKind::SetupChange {
+                    ChatTreeRecordKind::SetupChange {
                         kind: "agent_change".into()
                     }
                 ),
-                ("z", Some("g"), TreeRecordKind::Skipped),
+                ("z", Some("g"), ChatTreeRecordKind::Skipped),
             ]
         );
         // A null label is ignored rather than clearing the earlier one.

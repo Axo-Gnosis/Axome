@@ -6,7 +6,7 @@ pub mod deep_links;
 mod gdk_env;
 pub mod host_events;
 pub mod router;
-mod windows;
+pub mod windows;
 
 use crate::deep_links::{deep_link_arg, launch_path_args};
 use app_state::AppState;
@@ -16,21 +16,12 @@ use tauri::Manager;
 use windows::{focus_window, WindowCoordinatorService};
 
 pub fn run(invoke_handler: impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static) {
-    axome_core::services::env::capture_launch_env();
-    // Cap candle's CPU matmul thread pool to 4 unless overridden: small local
-    // models (SmolLM2-135M, bge-small) lose latency to barrier overhead on
-    // high-core CPUs. Called after capture_launch_env so child shells stay clean.
-    for name in ["CANDLE_NUM_THREADS", "RAYON_NUM_THREADS"] {
-        if std::env::var_os(name).is_none_or(|value| value.is_empty()) {
-            std::env::set_var(name, "4");
-        }
-    }
     let nvidia_gl_quirk = gdk_env::configure();
 
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "axome_lib=info,axome_core=info".into()),
+                .unwrap_or_else(|_| "axome_lib=info,axome_remote=info".into()),
         )
         .init();
 
@@ -85,11 +76,14 @@ pub fn run(invoke_handler: impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + '
         .manage(deep_links::DeepLinks::default())
         .setup(|app| {
             let state = AppState::new(app.handle())?;
+            let router = state.router.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(error) = router.connect_local().await {
+                    tracing::warn!(%error, "Local service connection failed");
+                }
+            });
             let windows = Arc::clone(&state.windows);
-            let manifest = {
-                let db = state.host.db.write();
-                WindowCoordinatorService::load_manifest(db.conn()).map_err(std::io::Error::other)?
-            };
+            let manifest = WindowCoordinatorService::load_manifest(&state.manifest_path)?;
             app.manage(state);
 
             for entry in manifest.windows {
@@ -134,19 +128,13 @@ pub fn run(invoke_handler: impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + '
             let state = app_handle.state::<AppState>();
             state.windows.request_exit();
             state.windows.wait_for_cleanup();
-            if let Err(error) = state.windows.save_manifest(app_handle) {
+            if let Err(error) = state.windows.save_manifest(&state.manifest_path) {
                 tracing::error!("Failed to save window manifest on exit: {error}");
             }
         }
         tauri::RunEvent::Exit => {
             let state = app_handle.state::<AppState>();
             state.windows.wait_for_cleanup();
-            let (cleaned, lsp_cleaned) = state.host.shutdown();
-            tracing::info!(
-                "App exit cleanup finished, killed {} PTY sessions and {} LSP sessions",
-                cleaned,
-                lsp_cleaned
-            );
         }
         _ => {}
     });

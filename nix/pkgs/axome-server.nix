@@ -55,20 +55,20 @@ let
 in
 pkgs.runCommand "axome-server-${version}"
   {
+    nativeBuildInputs = [ pkgs.makeWrapper ];
     meta = {
-      description = "Headless Axome daemon for remote workspaces";
+      description = "Axome service for local and remote workspaces";
       license = lib.licenses.agpl3Plus;
       platforms = lib.platforms.linux;
       mainProgram = "axome-server";
     };
   }
   ''
-    mkdir -p "$out/bin"
-    cat > "$out/bin/axome-server" <<'EOF'
-    #!${pkgs.runtimeShell}
-    export PLAYWRIGHT_NODE_EXE="''${PLAYWRIGHT_NODE_EXE:-${lib.getExe pkgs.nodejs}}"
-    export PLAYWRIGHT_CLI_JS="''${PLAYWRIGHT_CLI_JS:-${pkgs.playwright-driver}/cli.js}"
-    exec "${unwrapped}/bin/axome-server" --web-assets-dir "${webFrontend}" --bun "${pkgs.bun}/bin/bun" "$@"
-    EOF
-    chmod +x "$out/bin/axome-server"
+    makeWrapper "${unwrapped}/bin/axome-server" "$out/bin/axome-server" \
+      --set-default PLAYWRIGHT_NODE_EXE "${lib.getExe pkgs.nodejs}" \
+      --set-default PLAYWRIGHT_CLI_JS "${pkgs.playwright-driver}/cli.js" \
+      --add-flags "--web-assets-dir ${webFrontend} --bun ${pkgs.bun}/bin/bun"
+    mkdir -p "$out/lib/systemd/user"
+    substitute ${src + "/packaging/axome-server.service"} "$out/lib/systemd/user/axome-server.service" \
+      --replace-fail /usr/bin/axome-server "$out/bin/axome-server"
   ''

@@ -32,6 +32,7 @@ const descriptor: TerminalDescriptor = {
 const view = { update() {}, openLink() {}, canFocus: () => false }
 
 test('releasing all views forgets managers without stopping host runs', async (t) => {
+  installPlatform({ native: null } as Platform)
   const first = terminals.getOrCreate(shell, view)
   const second = terminals.getOrCreate({ ...shell, runId: 'run-2' }, view)
   const stop = t.mock.method(backend.pty, 'stop', async () => {})

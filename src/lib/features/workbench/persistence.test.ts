@@ -217,7 +217,7 @@ test('restores pane order, selection and disk authority without persisting claim
     status: 'running',
     exitCode: 0
   }
-  // Local desktop runs end with the app; only host runs are worth reattaching.
+  // Every run lives in a service, so local and remote terminals both reattach.
   const remote = 'axome://host/repo'
   const remoteTerminal: RightTab = { ...terminal, folderPath: remote, id: 'remote-terminal', runId: 'remote-run' }
   const tabs: RightTab[] = [
@@ -243,7 +243,7 @@ test('restores pane order, selection and disk authority without persisting claim
 
   const raw = JSON.parse(localStorage.getItem('axome:workbench:desktop:v1:window:rightPanes')!)
   assert.equal('activeTabId' in raw[folderPath], false)
-  assert.equal(raw[folderPath].tabs.length, 8)
+  assert.equal(raw[folderPath].tabs.length, 9)
   assert.equal('claim' in raw[folderPath].tabs[0], false)
   assert.deepEqual(raw[remote].tabs, [
     {
@@ -266,7 +266,7 @@ test('restores pane order, selection and disk authority without persisting claim
   assert.equal(pane.workMode, true)
   assert.equal(restored['/empty'].splitOpen, false)
   const ids = pane.tabs.map((tab) => tab.id)
-  assert.equal(new Set(ids).size, tabs.length - 3)
+  assert.equal(new Set(ids).size, tabs.length - 2)
   const [restoredTerminal] = restored[remote].tabs
   assert.ok(restoredTerminal.kind === 'terminal')
   assert.deepEqual(
@@ -274,8 +274,11 @@ test('restores pane order, selection and disk authority without persisting claim
     ['remote-run', 'unknown', null]
   )
   assert.ok(ids.every((id) => id.startsWith('tab-') && !tabs.some((tab) => tab.id === id)))
+  const localTerminal = pane.tabs.at(-1)
+  assert.ok(localTerminal?.kind === 'terminal')
+  assert.deepEqual([localTerminal.runId, localTerminal.status], ['shell-run', 'unknown'])
   assert.deepEqual(
-    pane.tabs.map((tab) => {
+    pane.tabs.slice(0, -1).map((tab) => {
       if (tab.kind === 'text') return tab.target
       assert.ok(tab.kind === 'diff')
       assert.equal(tab.initialFile, 'file.txt')

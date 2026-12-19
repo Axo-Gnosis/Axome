@@ -1,6 +1,6 @@
 use super::{OpenTarget, WindowCoordinatorService, WindowRecords};
-use axome_core::errors::ApiError;
-use axome_core::services::folders::normalize_absolute_path;
+use axome_protocol::errors::ApiError;
+use axome_protocol::paths::normalize_absolute_path;
 use parking_lot::Mutex;
 use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -25,7 +25,7 @@ impl ClaimTarget {
     fn lexical(value: &str, folder: bool) -> Result<Self, ApiError> {
         use crate::router::Target;
         let (server, path) = match Target::parse(value)? {
-            Target::Local => {
+            Target::Local(_) => {
                 let absolute = std::path::absolute(value)?;
                 // File opens resolve `..` lexically before any symlink lookup.
                 (

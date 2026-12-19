@@ -872,7 +872,6 @@ pub struct AppState {
     pub last_esc_at: Option<Instant>,
     pub tick: u64,
     pub toast: Option<Toast>,
-    pub confirm_close_active: bool,
     pub show_images: bool,
     pub images_supported: bool,
     pub project_colors: bool,
@@ -923,7 +922,6 @@ impl AppState {
             last_esc_at: None,
             tick: 0,
             toast: None,
-            confirm_close_active: false,
             show_images: true,
             images_supported: false,
             project_colors: true,
@@ -969,12 +967,6 @@ impl AppState {
                     )
                 })
         })
-    }
-
-    pub fn has_active_background_work(&self) -> bool {
-        self.chat
-            .as_ref()
-            .is_some_and(|c| c.live.running || c.live.jobs.iter().any(|j| j.status.is_active()))
     }
 
     pub fn session_id(&self) -> Option<&str> {

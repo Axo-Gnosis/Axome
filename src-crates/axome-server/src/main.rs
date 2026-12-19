@@ -1,9 +1,7 @@
-mod pairing;
-
 use anyhow::Context;
 use axome_core::{run_supervisor, HostDirs, SUPERVISOR_ROUTE};
 use axome_remote::Identity;
-use axome_server::{serve, ServeOptions};
+use axome_server::{pairing, serve, AlreadyRunning, ServeOptions};
 use clap::{Parser, Subcommand};
 use std::{ffi::OsStr, net::SocketAddr, path::PathBuf, process::ExitCode};
 use tracing_subscriber::EnvFilter;
@@ -64,7 +62,11 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("Error: {error:?}");
-            ExitCode::FAILURE
+            if error.is::<AlreadyRunning>() {
+                ExitCode::from(3)
+            } else {
+                ExitCode::FAILURE
+            }
         }
     }
 }
@@ -110,11 +112,20 @@ async fn run() -> anyhow::Result<()> {
                 tracing::info!("web listening on http://{addr}");
             }
             tracing::info!("fingerprint {}", handle.fingerprint);
-            let signal_result = wait_for_shutdown().await;
+            let signal_result = tokio::select! {
+                result = wait_for_shutdown() => result,
+                _ = handle.closed() => Err(anyhow::anyhow!("service listener stopped unexpectedly")),
+            };
             handle.shutdown().await;
             signal_result?;
         }
-        Command::Pair { host, listen } => pairing::run(&dirs.config, &config_file, host, listen)?,
+        Command::Pair { host, listen } => {
+            let pairing = pairing::create_link(&dirs.config, &config_file, host, listen)?;
+            println!("Pairing token: {}", pairing.token);
+            println!("Valid for 10 minutes");
+            println!("Server fingerprint: {}", pairing.fingerprint);
+            println!("Pairing link: {}", pairing.link);
+        }
         Command::Fingerprint { file } => {
             let identity = match file {
                 Some(file) => Identity::load(&file)?,

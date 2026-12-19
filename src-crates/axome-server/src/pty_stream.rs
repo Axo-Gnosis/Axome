@@ -130,7 +130,7 @@ impl RunFanout {
             let Some(token) = entry.attachment else {
                 return Ok(());
             };
-            let backend = host.pty.attachment_backend(run_id, token, None)?;
+            let backend = host.pty.attachment_backend(run_id, token)?;
             match input {
                 Frame::Raw(bytes) => backend.write(&bytes),
                 Frame::Json(PtyUp::Resize { cols, rows }) => {
@@ -470,7 +470,6 @@ async fn write_stream_error(send: &mut StreamWriter, error: WireError) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axome_core::services::pty::RunBackend;
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -480,23 +479,18 @@ mod tests {
         release: Mutex<mpsc::Receiver<()>>,
     }
 
-    impl RunBackend for GatedBackend {
-        fn write(&self, data: &[u8]) -> Result<(), String> {
-            self.entered.send(()).unwrap();
-            self.release.lock().recv().unwrap();
-            self.writes.lock().push(data.to_vec());
-            Ok(())
+    impl GatedBackend {
+        fn input(&self, fanout: &RunFanout, stream: u64, data: &[u8]) -> Result<(), String> {
+            fanout.with_input(stream, |_| {
+                self.entered.send(()).unwrap();
+                self.release
+                    .lock()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+                self.writes.lock().push(data.to_vec());
+                Ok(())
+            })
         }
-        fn resize(&self, _: u16, _: u16) -> Result<(), String> {
-            Ok(())
-        }
-        fn kill(&self) -> Result<(), String> {
-            Ok(())
-        }
-    }
-
-    fn input(fanout: &RunFanout, host: &Host, stream: u64, bytes: &[u8]) -> Result<(), String> {
-        fanout.with_input(stream, |_| host.pty.write("run", bytes))
     }
 
     #[test]
@@ -516,22 +510,17 @@ mod tests {
         let writes = Arc::new(Mutex::new(Vec::new()));
         let (entered_tx, entered) = mpsc::channel();
         let (release, release_rx) = mpsc::channel();
-        host.pty
-            .adopt(
-                "run".into(),
-                Box::new(GatedBackend {
-                    writes: Arc::clone(&writes),
-                    entered: entered_tx,
-                    release: Mutex::new(release_rx),
-                }),
-            )
-            .unwrap();
+        let backend = Arc::new(GatedBackend {
+            writes: Arc::clone(&writes),
+            entered: entered_tx,
+            release: Mutex::new(release_rx),
+        });
         let fanout = Arc::new(RunFanout::new());
         let (old, _) = fanout.begin().unwrap();
 
         let writing = {
-            let (host, fanout) = (Arc::clone(&host), Arc::clone(&fanout));
-            std::thread::spawn(move || input(&fanout, &host, old, b"accepted"))
+            let (backend, fanout) = (Arc::clone(&backend), Arc::clone(&fanout));
+            std::thread::spawn(move || backend.input(&fanout, old, b"accepted"))
         };
         entered.recv_timeout(Duration::from_secs(5)).unwrap();
         let (finished_tx, finished) = mpsc::channel();
@@ -551,7 +540,7 @@ mod tests {
         finishing.join().unwrap();
 
         // Queued input for the closed stream never reaches the backend.
-        input(&fanout, &host, old, b"queued").unwrap();
+        backend.input(&fanout, old, b"queued").unwrap();
         assert!(
             entered.try_recv().is_err(),
             "fenced input reached the backend"
@@ -562,8 +551,8 @@ mod tests {
         let (current, _) = fanout.begin().unwrap();
         fanout.finish(&host, "run", old);
         let writing = {
-            let (host, fanout) = (Arc::clone(&host), Arc::clone(&fanout));
-            std::thread::spawn(move || input(&fanout, &host, current, b"current"))
+            let (backend, fanout) = (Arc::clone(&backend), Arc::clone(&fanout));
+            std::thread::spawn(move || backend.input(&fanout, current, b"current"))
         };
         entered.recv_timeout(Duration::from_secs(5)).unwrap();
         release.send(()).unwrap();

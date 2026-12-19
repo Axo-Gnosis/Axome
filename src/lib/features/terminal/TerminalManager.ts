@@ -72,7 +72,7 @@ export class TerminalManager {
   private readonly errorListeners = new Set<ErrorListener>()
   private reconnecting = false
   private readonly reconnectListeners = new Set<(reconnecting: boolean) => void>()
-  private stopRemoteStatus: (() => void) | null = null
+  private stopRunStatus: (() => void) | null = null
 
   // Startup can fail before a renderer exists; host bytes instead replay from the host.
   private pendingNotice: Uint8Array | null = null
@@ -83,17 +83,17 @@ export class TerminalManager {
     readonly behavior: TerminalBehavior,
     private readonly view: TerminalViewBindings
   ) {
-    if (splitRemotePath(folderPath) && platform.native) {
-      void platform.native.remotes
-        .onRunStatus((event) => {
+    if (platform.native) {
+      void platform.native.runs
+        .onStatus((event) => {
           if (this.disposed || this.runState === 'idle' || event.runId !== this.id) return
           this.setReconnecting(event.state === 'reconnecting')
         })
         .then((stop) => {
           if (this.disposed) stop()
-          else this.stopRemoteStatus = stop
+          else this.stopRunStatus = stop
         })
-        .catch((error) => console.error('Remote run status listener failed:', error))
+        .catch((error) => console.error('Run status listener failed:', error))
     }
   }
 
@@ -406,8 +406,8 @@ export class TerminalManager {
   }
 
   private disposeSurface(): void {
-    this.stopRemoteStatus?.()
-    this.stopRemoteStatus = null
+    this.stopRunStatus?.()
+    this.stopRunStatus = null
     this.setReconnecting(false)
     this.reconnectListeners.clear()
     this.detach()

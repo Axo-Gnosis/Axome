@@ -133,8 +133,6 @@ function rightTabToPersisted(tab: RightTab): PersistedRightTab | null {
             temporary: tab.temporary
           }
     case 'terminal': {
-      // Local desktop runs end with the app; only host runs can be reattached.
-      if (platform.native && !splitRemotePath(tab.folderPath)) return null
       const { folderPath, runId, terminalKind, label, preset, taskId } = tab
       return { kind: 'terminal', folderPath, runId, terminalKind, label, preset, taskId }
     }

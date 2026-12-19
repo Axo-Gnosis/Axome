@@ -1,5 +1,7 @@
 pub mod client;
 pub mod identity;
+pub mod local;
+mod ops;
 pub mod tls;
 pub mod wire;
 

@@ -3,7 +3,7 @@ use crate::host::Host;
 use crate::services::completed_runs::RunIdentity;
 use crate::services::env::EnvironmentService;
 use crate::services::folders::resolve_folder;
-use crate::services::pty::{validate_dimensions, PtyViewSubscriber};
+use crate::services::pty::validate_dimensions;
 use crate::services::runs::RunKind;
 use crate::services::settings_resolution::resolve_effective_settings_for_folder_path;
 use crate::services::shells;
@@ -17,8 +17,7 @@ impl Host {
         preset: Option<String>,
         cols: u16,
         rows: u16,
-        subscriber: Option<PtyViewSubscriber>,
-    ) -> Result<Option<u64>, ApiError> {
+    ) -> Result<(), ApiError> {
         validate_dimensions(cols, rows).map_err(ApiError::InvalidArgument)?;
         let folder = resolve_folder(&folder_path)?;
         let kind = RunKind::Shell {
@@ -29,15 +28,8 @@ impl Host {
             kind: kind.clone(),
         };
         self.runs.with_start(&run_id, |runs| {
-            if let Some(token) = runs.reuse(
-                &run_id,
-                &expected,
-                &self.pty,
-                subscriber.as_ref(),
-                cols,
-                rows,
-            )? {
-                return Ok(token);
+            if runs.reuse(&run_id, &expected, &self.pty)? {
+                return Ok(());
             }
             let completed = runs.reserve(&run_id, folder.clone(), kind);
             let result = (|| {
@@ -46,12 +38,12 @@ impl Host {
                 let launch = shells::resolve(
                     &effective.settings.shell,
                     preset.as_deref(),
-                    self.folder_env(&folder),
+                    self.folder_env_for_path(&folder),
                     &EnvironmentService::current().detected_shell,
                 )
                 .map_err(ApiError::RunLaunchRejected)?;
                 let args: Vec<&str> = launch.args.iter().map(String::as_str).collect();
-                let token = self.pty.spawn(
+                self.pty.spawn(
                     run_id.clone(),
                     &folder,
                     &launch.cmd,
@@ -60,13 +52,12 @@ impl Host {
                     Some(&launch.env),
                     cols,
                     rows,
-                    subscriber,
                     None,
                     completed,
                 )?;
-                Ok((launch.startup, token))
+                Ok(launch.startup)
             })();
-            let (startup, token) = match result {
+            let startup = match result {
                 Ok(startup) => startup,
                 Err(error @ (ApiError::RunLaunchRejected(_) | ApiError::InvalidArgument(_))) => {
                     runs.abort(&run_id);
@@ -81,7 +72,7 @@ impl Host {
                     return Err(ApiError::Pty(error));
                 }
             }
-            Ok(token)
+            Ok(())
         })
     }
 
@@ -97,7 +88,7 @@ impl Host {
 
     pub fn shell_list_for_folder(&self, folder_path: String) -> Result<ShellListing, ApiError> {
         let folder = resolve_folder(&folder_path)?;
-        let env = self.folder_env(&folder);
+        let env = self.folder_env_for_path(&folder);
         let effective = resolve_effective_settings_for_folder_path(&self.dirs, Some(&folder));
         Ok(shells::listing(
             &effective.settings.shell,

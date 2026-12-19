@@ -19,7 +19,7 @@ pub enum Supervision {
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct ServerConfig {
-    /// UDP `host:port` for desktop connections.
+    /// UDP `host:port` for clients. Defaults to loopback (`127.0.0.1:7420`).
     pub listen: SocketAddr,
     /// Absolute path to a provisioned identity (certificate + private key PEM,
     /// see `axome-server keygen`), like sshd's `HostKey`. Unset means
@@ -35,10 +35,21 @@ pub struct ServerConfig {
     pub web: Option<WebConfig>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerConfigView {
+    pub listen: String,
+    pub network: bool,
+    pub config_path: String,
+    pub writable: bool,
+    pub listen_overridden: bool,
+    pub restart_required: bool,
+}
+
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
-            listen: SocketAddr::from(([0, 0, 0, 0], DEFAULT_SERVER_PORT)),
+            listen: SocketAddr::from(([127, 0, 0, 1], DEFAULT_SERVER_PORT)),
             identity_file: None,
             authorized_keys_file: None,
             supervision: Supervision::default(),

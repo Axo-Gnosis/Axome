@@ -1,12 +1,12 @@
-use crate::host_events::{desktop_event_sink, DesktopEvent};
+use crate::host_events::desktop_event_sink;
 use crate::router::WorkspaceRouter;
 use crate::windows::WindowCoordinatorService;
-use axome_core::{Host, HostDirs, HostOptions};
+use axome_protocol::local::HostDirs;
+use std::path::PathBuf;
 use std::sync::Arc;
 
-/// Desktop ownership and IPC adapters around the local host.
 pub struct AppState {
-    pub host: Arc<Host>,
+    pub manifest_path: PathBuf,
     pub router: WorkspaceRouter,
     pub windows: Arc<WindowCoordinatorService>,
 }
@@ -19,19 +19,15 @@ impl AppState {
     pub fn new(app_handle: &tauri::AppHandle) -> Result<Self, Box<dyn std::error::Error>> {
         let windows = Arc::new(WindowCoordinatorService::new());
         let events = desktop_event_sink(app_handle.clone(), Arc::clone(&windows));
-        let desktop = Arc::clone(&events);
-        let db_name = if is_dev_app(app_handle) {
-            "axome-dev.db"
+        let dirs = HostDirs::from_env()?;
+        let manifest_path = dirs.data.join("desktop").join(if is_dev_app(app_handle) {
+            "windows-dev.json"
         } else {
-            "axome.db"
-        };
-        let host = Arc::new(Host::new(
-            HostOptions::new(HostDirs::from_env()?, db_name),
-            Arc::new(move |event| desktop(DesktopEvent::Host(event))),
-        )?);
-        let router = WorkspaceRouter::with_events(Arc::clone(&host), events);
+            "windows.json"
+        });
+        let router = WorkspaceRouter::with_events(dirs, events);
         Ok(Self {
-            host,
+            manifest_path,
             router,
             windows,
         })

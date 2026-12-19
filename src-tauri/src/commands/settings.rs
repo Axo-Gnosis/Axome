@@ -1,5 +1,5 @@
 use crate::app_state::AppState;
-use axome_core::errors::ApiError;
+use axome_protocol::errors::ApiError;
 use axome_protocol::settings::SettingsFileResult;
 
 #[tauri::command]
@@ -7,10 +7,7 @@ pub async fn settings_open_global_file(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<SettingsFileResult, ApiError> {
-    let result = state
-        .router
-        .local(|host| host.settings_create_global_file())
-        .await?;
+    let result = state.router.settings_create_global_file().await?;
     super::open_file(&app, result, "global settings file")
 }
 
@@ -19,6 +16,6 @@ pub async fn axo_open_models_file(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<SettingsFileResult, ApiError> {
-    let result = state.host.axo_create_models_file()?;
+    let result = state.router.axo_create_models_file().await?;
     super::open_file(&app, result, "models file")
 }

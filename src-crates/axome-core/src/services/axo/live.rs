@@ -1560,16 +1560,14 @@ impl LiveSession {
         Ok(())
     }
 
-    pub(super) fn unsubscribe(&self, attach_id: &str, only: Option<&EventSink<ChatEvent>>) {
+    pub(super) fn unsubscribe(&self, attach_id: &str, sink: &EventSink<ChatEvent>) {
         let mut state = self.state.lock();
         // The id was re-registered by a newer stream; its subscriber and watcher stay.
-        let replaced = only.is_some_and(|sink| {
-            state
-                .subscribers
-                .iter()
-                .any(|(id, held)| id == attach_id && !same_sink(held, sink))
-        });
-        if replaced {
+        if state
+            .subscribers
+            .iter()
+            .any(|(id, held)| id == attach_id && !same_sink(held, sink))
+        {
             return;
         }
         state.subscribers.retain(|(id, _)| id != attach_id);

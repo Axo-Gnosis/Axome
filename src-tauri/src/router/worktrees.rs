@@ -3,7 +3,7 @@ use super::{
     Target, WorkspaceRouter,
 };
 use crate::windows::WindowCoordinatorService;
-use axome_core::errors::ApiError;
+use axome_protocol::errors::ApiError;
 use axome_protocol::{
     branch::BranchSummary,
     git::{GitWorktreeCheckout, GitWorktreeList, GitWorktreeOp, GitWorktreeResult},
@@ -56,25 +56,20 @@ fn inventory_roots(
 
 impl WorkspaceRouter {
     pub async fn git_worktree_list(&self, path: String) -> Result<GitWorktreeList, ApiError> {
-        if let Target::Remote {
-            server,
-            path: native_path,
-        } = Target::parse(&path)?
-        {
-            let mut inventory = self
-                .call_reply(
-                    server,
-                    Request::GitWorktreeList {
-                        path: native_path.to_owned(),
-                    },
-                )
-                .await?
-                .git_worktree_list()
-                .map_err(ApiError::from)?;
-            qualify_inventory(server, &mut inventory);
-            return Ok(inventory);
-        }
-        self.local(move |host| host.git_worktree_list(&path)).await
+        let target = Target::parse(&path)?;
+        let server = target.server();
+        let mut inventory = self
+            .call_reply(
+                server,
+                Request::GitWorktreeList {
+                    path: target.host_path().to_owned(),
+                },
+            )
+            .await?
+            .git_worktree_list()
+            .map_err(ApiError::from)?;
+        qualify_inventory(server, &mut inventory);
+        Ok(inventory)
     }
 
     pub async fn git_worktree_default_path(
@@ -87,53 +82,42 @@ impl WorkspaceRouter {
             .as_deref()
             .map(|root| worktree_host_path(&path, root))
             .transpose()?;
-        if let Target::Remote {
-            server,
-            path: native_path,
-        } = Target::parse(&path)?
-        {
-            let destination = self
-                .call_reply(
-                    server,
-                    Request::GitWorktreeDefaultPath {
-                        path: native_path.to_owned(),
-                        checkout,
-                        root,
-                    },
-                )
-                .await?
-                .git_worktree_default_path()
-                .map_err(ApiError::from)?;
-            return Ok(Target::remote_uri(server, &destination));
-        }
-        self.local(move |host| host.git_worktree_default_path(&path, checkout, root))
-            .await
+        let target = Target::parse(&path)?;
+        let server = target.server();
+        let destination = self
+            .call_reply(
+                server,
+                Request::GitWorktreeDefaultPath {
+                    path: target.host_path().to_owned(),
+                    checkout,
+                    root,
+                },
+            )
+            .await?
+            .git_worktree_default_path()
+            .map_err(ApiError::from)?;
+        Ok(Target::remote_uri(server, &destination))
     }
 
     pub async fn git_list_branches(&self, path: String) -> Result<Vec<BranchSummary>, ApiError> {
-        if let Target::Remote {
-            server,
-            path: native_path,
-        } = Target::parse(&path)?
-        {
-            let mut branches = self
-                .call_reply(
-                    server,
-                    Request::GitListBranches {
-                        path: native_path.to_owned(),
-                    },
-                )
-                .await?
-                .git_list_branches()
-                .map_err(ApiError::from)?;
-            for branch in &mut branches {
-                if let Some(path) = &mut branch.worktree_path {
-                    *path = Target::remote_uri(server, path);
-                }
+        let target = Target::parse(&path)?;
+        let server = target.server();
+        let mut branches = self
+            .call_reply(
+                server,
+                Request::GitListBranches {
+                    path: target.host_path().to_owned(),
+                },
+            )
+            .await?
+            .git_list_branches()
+            .map_err(ApiError::from)?;
+        for branch in &mut branches {
+            if let Some(path) = &mut branch.worktree_path {
+                *path = Target::remote_uri(server, path);
             }
-            return Ok(branches);
         }
-        self.local(move |host| host.git_list_branches(path)).await
+        Ok(branches)
     }
 
     /// This command owns its reservation and task through completion, even if
@@ -174,83 +158,40 @@ impl WorkspaceRouter {
             },
             GitWorktreeOp::Prune => GitWorktreeOp::Prune,
         };
-        if let Target::Remote {
-            server,
-            path: native_path,
-        } = Target::parse(&path)?
-        {
-            let server = server.to_owned();
-            let native_path = native_path.to_owned();
-            let reservation = if destructive {
-                let inventory = self.git_worktree_list(path.clone()).await?;
-                Some(
-                    windows
-                        .reserve_worktree_roots(&inventory_roots(&inventory, &op)?)
-                        .map_err(ApiError::InvalidArgument)?,
-                )
-            } else {
-                None
-            };
-            let router = self.clone();
-            return tokio::spawn(async move {
-                let _reservation = reservation;
-                // Never replay a mutation after a transport failure: Git may
-                // already have completed it without delivering its response.
-                let client = router.inner.client(&server).await?;
-                let request = Request::GitWorktree {
-                    path: native_path,
-                    op: native_op,
-                };
-                let reply = client
-                    .call(&request)
-                    .await
-                    .map_err(|error| remote_error(&server, error))?;
-                let mut result = reply.git_worktree().map_err(ApiError::from)?;
-                match &mut result {
-                    GitWorktreeResult::Added { path, .. } => {
-                        *path = Target::remote_uri(&server, path)
-                    }
-                    GitWorktreeResult::Migrated { main_path, .. } => {
-                        *main_path = Target::remote_uri(&server, main_path)
-                    }
-                    _ => {}
-                }
-                Ok(result)
-            })
-            .await?;
-        }
-        if !destructive {
-            return self
-                .local(move |host| host.git_worktree(&path, native_op))
-                .await;
-        }
-        let preflight_path = path.clone();
-        let preflight_op = native_op.clone();
-        let roots = self
-            .local(move |host| host.git_worktree_affected_roots(&preflight_path, &preflight_op))
-            .await?;
-        let reservation = windows
-            .reserve_worktree_roots(&roots)
-            .map_err(ApiError::InvalidArgument)?;
-        let host = Arc::clone(&self.inner.host);
+        let target = Target::parse(&path)?;
+        let server = target.server().to_owned();
+        let native_path = target.host_path().to_owned();
+        let reservation = if destructive {
+            let inventory = self.git_worktree_list(path.clone()).await?;
+            Some(
+                windows
+                    .reserve_worktree_roots(&inventory_roots(&inventory, &op)?)
+                    .map_err(ApiError::InvalidArgument)?,
+            )
+        } else {
+            None
+        };
+        let router = self.clone();
         tokio::spawn(async move {
-            let admission = Arc::clone(&host.admission).write_owned().await;
-            tokio::task::spawn_blocking(move || {
-                let _reservation = reservation;
-                let _admission = admission;
-                let current = host.git_worktree_affected_roots(&path, &native_op)?;
-                if current != roots {
-                    return Err(ApiError::InvalidArgument(
-                        "Worktree ownership roots changed; refresh and try again".into(),
-                    ));
+            let _reservation = reservation;
+            // Never replay a mutation after a transport failure: Git may
+            // already have completed it without delivering its response.
+            let client = router.inner.client(&server).await?;
+            let mut result = client
+                .git_worktree(native_path, native_op)
+                .await
+                .map_err(|error| remote_error(&server, error))?;
+            match &mut result {
+                GitWorktreeResult::Added { path, .. } => *path = Target::remote_uri(&server, path),
+                GitWorktreeResult::Migrated { main_path, .. } => {
+                    *main_path = Target::remote_uri(&server, main_path)
                 }
-                let (_, outcome) = host.drain_worktree_roots(&current);
-                outcome?;
-                host.git_worktree(&path, native_op)
-            })
-            .await?
+                _ => {}
+            }
+            Ok(result)
         })
-        .await?
+        .await
+        .map_err(|error| ApiError::Internal(error.to_string()))?
     }
 }
 
@@ -294,43 +235,5 @@ mod tests {
         assert!(
             matches!(error, ApiError::WorktreeHasChanges { path, .. } if path == "axome://one/worktrees/topic")
         );
-    }
-
-    #[tokio::test]
-    async fn cancelled_local_waiter_does_not_unfence_blocking_host_work() {
-        let folder = tempfile::tempdir().unwrap();
-        let host = Arc::new(
-            axome_core::Host::new(
-                axome_core::HostOptions::new(axome_core::HostDirs::under(folder.path()), "test.db"),
-                Arc::new(|_| Ok(())),
-            )
-            .unwrap(),
-        );
-        let router = WorkspaceRouter::new(Arc::clone(&host));
-        let (entered, started) = tokio::sync::oneshot::channel();
-        let (release, blocked) = std::sync::mpsc::channel();
-        let operation = tokio::spawn(async move {
-            router
-                .local(move |host| {
-                    entered.send(()).unwrap();
-                    blocked.recv().unwrap();
-                    host.app_state_put("admission-test".into(), "\"completed\"".into())
-                })
-                .await
-        });
-        started.await.unwrap();
-        operation.abort();
-        assert!(operation.await.unwrap_err().is_cancelled());
-        assert!(host.admission.try_write().is_err());
-        release.send(()).unwrap();
-        let writer =
-            tokio::time::timeout(std::time::Duration::from_secs(2), host.admission.write())
-                .await
-                .unwrap();
-        assert_eq!(
-            host.app_state_get("admission-test".into()).unwrap(),
-            Some("\"completed\"".into())
-        );
-        drop(writer);
     }
 }

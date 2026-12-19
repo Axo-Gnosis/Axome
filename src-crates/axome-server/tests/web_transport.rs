@@ -968,7 +968,7 @@ async fn file_read_and_shutdown(f: Fixture) -> Result<()> {
         next_tagged::<FileReadDown>(&mut stream).await?,
         Tagged::Raw(chunk) if chunk == bytes
     ));
-    let digest = axome_core::encode_hex(&Sha256::digest(bytes));
+    let digest = hex::encode(Sha256::digest(bytes));
     match next_tagged::<FileReadDown>(&mut stream).await? {
         Tagged::Json(FileReadDown::Complete { version }) => assert_eq!(version, digest),
         other => bail!("expected FileRead completion: {other:?}"),

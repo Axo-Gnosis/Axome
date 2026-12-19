@@ -304,7 +304,7 @@ mod tests {
                     .unwrap(),
                 );
                 let (broadcast, _) = tokio::sync::broadcast::channel(4);
-                let context = Arc::new(ServerContext::new(None, broadcast));
+                let context = Arc::new(ServerContext::for_test(&host, broadcast));
                 let a = Arc::new(paired_session("a"));
                 let b = Arc::new(paired_session("b"));
                 let path = folder.to_string_lossy().into_owned();

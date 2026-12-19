@@ -85,11 +85,10 @@ impl Daemon {
         Ok(client)
     }
 
-    pub async fn restart(&mut self) -> Result<()> {
-        let handle = serve(serve_dirs(self.config.path(), self.data.path())).await?;
-        let previous = std::mem::replace(&mut self.handle, handle);
-        previous.shutdown().await;
-        Ok(())
+    pub async fn restart(mut self) -> Result<Self> {
+        self.handle.shutdown().await;
+        self.handle = serve(serve_dirs(self.config.path(), self.data.path())).await?;
+        Ok(self)
     }
 }
 

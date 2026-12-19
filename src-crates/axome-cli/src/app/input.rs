@@ -279,7 +279,9 @@ impl App<'_> {
                                 .backend
                                 .in_folder(&self.state.folder, {
                                     let call_id = call_id.clone();
-                                    move |h, folder| h.chat_nested_calls(folder, sid, call_id)
+                                    async |c, folder| {
+                                        c.chat_nested_calls(folder, sid, call_id).await
+                                    }
                                 })
                                 .await
                             {
@@ -335,20 +337,6 @@ impl App<'_> {
     }
 
     async fn handle_key(&mut self, key: KeyEvent) {
-        if self.state.confirm_close_active {
-            match key.code {
-                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                    self.state.confirm_close_active = false;
-                    self.should_quit = true;
-                }
-                _ => {
-                    self.state.confirm_close_active = false;
-                    self.state.set_toast("Quit cancelled.", false);
-                }
-            }
-            return;
-        }
-
         if self.overlay.is_some() {
             self.handle_overlay_key(key).await;
             return;
@@ -358,14 +346,14 @@ impl App<'_> {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         match (ctrl, alt, key.code) {
             (true, false, KeyCode::Char('q')) => {
-                self.request_quit();
+                self.should_quit = true;
                 return;
             }
             (true, false, KeyCode::Char('c')) => {
                 if self.state.is_running() {
                     self.abort_active_run().await;
                 } else {
-                    self.request_quit();
+                    self.should_quit = true;
                 }
                 return;
             }
@@ -453,8 +441,8 @@ impl App<'_> {
                     if let Some(sid) = self.state.session_id().map(ToOwned::to_owned) {
                         let _ = self
                             .backend
-                            .in_folder(&self.state.folder, move |h, folder| {
-                                h.chat_dismiss(folder, sid, call_id)
+                            .in_folder(&self.state.folder, async |c, folder| {
+                                c.chat_dismiss(folder, sid, call_id).await
                             })
                             .await;
                         self.state.focus = Focus::Composer;
@@ -490,8 +478,8 @@ impl App<'_> {
                 if let Some(sid) = self.state.session_id().map(ToOwned::to_owned) {
                     if let Err(err) = self
                         .backend
-                        .in_folder(&self.state.folder, move |h, folder| {
-                            h.chat_resume_wakes(folder, sid)
+                        .in_folder(&self.state.folder, async |c, folder| {
+                            c.chat_resume_wakes(folder, sid).await
                         })
                         .await
                     {
@@ -655,8 +643,8 @@ impl App<'_> {
                     if let Some(sid) = self.state.session_id().map(ToOwned::to_owned) {
                         let _ = self
                             .backend
-                            .in_folder(&self.state.folder, move |h, folder| {
-                                h.chat_send_now(folder, sid)
+                            .in_folder(&self.state.folder, async |c, folder| {
+                                c.chat_send_now(folder, sid).await
                             })
                             .await;
                     }
@@ -930,8 +918,8 @@ impl App<'_> {
         let call_id = questions.call_id.clone();
         if let Err(err) = self
             .backend
-            .in_folder(&self.state.folder, move |h, folder| {
-                h.chat_answer(folder, sid, call_id, answers)
+            .in_folder(&self.state.folder, async |c, folder| {
+                c.chat_answer(folder, sid, call_id, answers).await
             })
             .await
         {
@@ -1022,16 +1010,16 @@ impl App<'_> {
                     draft.feedback.clone()
                 };
                 self.backend
-                    .in_folder(&folder, move |h, folder| {
-                        h.chat_revise_result(folder, sid, call_id, feedback)
+                    .in_folder(&folder, async |c, folder| {
+                        c.chat_revise_result(folder, sid, call_id, feedback).await
                     })
                     .await
                     .map_err(|err| format!("{failed}: {err}"))
             }
             ReviewAction::AcceptResult => self
                 .backend
-                .in_folder(&folder, move |h, folder| {
-                    h.chat_accept_result(folder, sid, call_id)
+                .in_folder(&folder, async |c, folder| {
+                    c.chat_accept_result(folder, sid, call_id).await
                 })
                 .await
                 .map_err(|err| format!("Accept failed: {err}")),
@@ -1039,8 +1027,8 @@ impl App<'_> {
                 // Dismiss always returns focus; a failure leaves nothing to retry here.
                 let _ = self
                     .backend
-                    .in_folder(&folder, move |h, folder| {
-                        h.chat_dismiss(folder, sid, call_id)
+                    .in_folder(&folder, async |c, folder| {
+                        c.chat_dismiss(folder, sid, call_id).await
                     })
                     .await;
                 Ok(())
@@ -1070,8 +1058,9 @@ impl App<'_> {
         let then = accept.then();
         let saved = self
             .backend
-            .in_folder(&self.state.folder, move |h, folder| {
-                h.chat_accept_plan(folder, sid, call_id, save_as, then)
+            .in_folder(&self.state.folder, async |c, folder| {
+                c.chat_accept_plan(folder, sid, call_id, save_as, then)
+                    .await
             })
             .await
             .map_err(|err| {

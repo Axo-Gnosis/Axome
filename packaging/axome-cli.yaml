@@ -13,8 +13,15 @@ license: AGPL-3.0-or-later
 description: |-
   Terminal client and one-shot CLI for Axo and Axome
   Axome CLI is a terminal client and one-shot CLI for Axo and Axome.
-depends:
-  - git
+overrides:
+  deb:
+    depends:
+      - axome-server (= ${APP_VERSION})
+      - git
+  rpm:
+    depends:
+      - axome-server = ${APP_VERSION}
+      - git
 contents:
   - src: stage/axome-cli
     dst: /usr/lib/axome-cli

@@ -652,14 +652,13 @@ name = "axome"
 version = "0.0.0"
 dependencies = [
  "anyhow",
- "axome-core",
  "axome-protocol",
  "axome-remote",
  "axome-server",
+ "hex",
  "parking_lot 0.12.5",
  "percent-encoding",
  "quinn",
- "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -704,8 +703,9 @@ name = "axome-cli"
 version = "0.0.0"
 dependencies = [
  "anyhow",
- "axome-core",
  "axome-protocol",
+ "axome-remote",
+ "axome-server",
  "base64 0.23.1",
  "chrono",
  "clap",
@@ -715,11 +715,13 @@ dependencies = [
  "image",
  "mmdflux",
  "pulldown-cmark",
+ "quinn",
  "ratatui",
  "serde",
  "serde_json",
  "similar",
  "syntect",
+ "tempfile",
  "tokio",
  "unicode-segmentation",
  "unicode-width",
@@ -778,10 +780,14 @@ dependencies = [
 name = "axome-protocol"
 version = "0.0.0"
 dependencies = [
+ "anyhow",
  "indexmap 2.14.2",
+ "rusqlite",
  "schemars 0.8.22",
  "serde",
  "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
  "uuid",
 ]
 
@@ -814,6 +820,7 @@ dependencies = [
  "chrono",
  "clap",
  "futures-util",
+ "hex",
  "jsonc-parser",
  "libc",
  "parking_lot 0.12.5",

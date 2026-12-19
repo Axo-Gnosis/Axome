@@ -1,50 +1,54 @@
 mod chats;
 mod file_streams;
+mod local;
+mod lsp_streams;
 mod ops;
-mod remote_lsp;
-mod remote_runs;
 pub mod remotes;
+mod runs;
 mod target;
 mod worktrees;
 
-use crate::host_events::DesktopEvent;
-use chats::ChatAttachments;
-use file_streams::FileStreams;
+pub use local::LocalServiceStatus;
 pub use remotes::RemoteStatus;
-use remotes::{RemoteSlot, SettingsCache};
-use target::remote_error;
 pub use target::{reject_remote, Target};
 
-use axome_core::{
-    errors::ApiError,
-    events::{EventSink, HostEvent},
-    Host,
-};
+use crate::host_events::{DesktopEvent, EventSink};
+use crate::windows::document::WindowDocument;
 use axome_protocol::{
     chat::ChatEvent,
+    errors::ApiError,
+    local::HostDirs,
     rpc::{Reply, Request},
 };
 use axome_remote::{client::client_endpoint, Identity, RemoteError};
+use chats::ChatAttachments;
+use file_streams::FileStreams;
+use lsp_streams::LspStreams;
 use parking_lot::Mutex;
-use remote_runs::RemoteRunService;
+use remotes::{RemoteSlot, SettingsCache};
+use runs::RunStreams;
 use std::{
     collections::HashMap,
-    sync::{Arc, LazyLock},
+    sync::{atomic::AtomicBool, Arc, LazyLock},
 };
-use tokio::sync::{Mutex as AsyncMutex, OnceCell};
+use target::remote_error;
+use tokio::sync::{watch, Mutex as AsyncMutex, OnceCell};
+
 pub(crate) struct RouterInner {
-    pub(crate) host: Arc<Host>,
+    dirs: HostDirs,
+    local_status: watch::Sender<LocalServiceStatus>,
+    local_autostart_held: AtomicBool,
     events: EventSink<DesktopEvent>,
     remotes: Mutex<HashMap<String, Arc<RemoteSlot>>>,
     /// Bound on first remote use: QUIC needs a live runtime; setup has none.
     endpoint: LazyLock<quinn::Endpoint>,
-    settings: AsyncMutex<SettingsCache>,
+    settings: SettingsCache,
     identity: OnceCell<Arc<Identity>>,
     remote_management: AsyncMutex<()>,
     file_streams: FileStreams,
-    pub(crate) remote_runs: RemoteRunService,
-    pub(crate) remote_lsp: remote_lsp::RemoteLspService,
-    pub(crate) chats: ChatAttachments,
+    runs: RunStreams,
+    lsp: LspStreams,
+    chats: ChatAttachments,
 }
 
 #[derive(Clone)]
@@ -53,33 +57,23 @@ pub struct WorkspaceRouter {
 }
 
 impl WorkspaceRouter {
-    pub fn new(host: Arc<Host>) -> Self {
-        Self::with_events(host, Arc::new(|_| Ok(())))
+    pub fn new(dirs: HostDirs) -> Self {
+        Self::with_events(dirs, Arc::new(|_| Ok(())))
     }
 
-    /// Host ops are synchronous and may block on git, the filesystem or child
-    /// processes; every local call leaves the async runtime here.
-    pub(crate) async fn local<T: Send + 'static>(
-        &self,
-        op: impl FnOnce(&Arc<Host>) -> Result<T, ApiError> + Send + 'static,
-    ) -> Result<T, ApiError> {
-        self.inner.local(op).await
-    }
-
-    pub fn with_events(host: Arc<Host>, events: EventSink<DesktopEvent>) -> Self {
+    pub fn with_events(dirs: HostDirs, events: EventSink<DesktopEvent>) -> Self {
         Self {
             inner: Arc::new(RouterInner {
-                host,
+                dirs,
+                local_status: watch::Sender::new(LocalServiceStatus::Starting),
+                local_autostart_held: AtomicBool::new(false),
                 endpoint: LazyLock::new(client_endpoint),
                 remotes: Mutex::new(HashMap::new()),
-                settings: AsyncMutex::new(SettingsCache {
-                    generation: u64::MAX,
-                    remotes: HashMap::new(),
-                }),
+                settings: SettingsCache::default(),
                 identity: OnceCell::new(),
                 events,
-                remote_runs: RemoteRunService::new(),
-                remote_lsp: remote_lsp::RemoteLspService::new(),
+                runs: RunStreams::new(),
+                lsp: LspStreams::new(),
                 chats: ChatAttachments::new(),
                 remote_management: AsyncMutex::new(()),
                 file_streams: FileStreams::new(),
@@ -87,14 +81,9 @@ impl WorkspaceRouter {
         }
     }
 
-    /// Ordered client messages: a remote session's stream, a local server's
-    /// stdin. Not a table op because ordering rules out a fresh RPC stream.
+    /// Use the session stream to preserve message order across sends.
     pub async fn lsp_send(&self, session_id: String, message_json: String) -> Result<(), ApiError> {
-        if let Some(result) = self.inner.remote_lsp.send(&session_id, &message_json) {
-            return result;
-        }
-        self.local(move |host| host.lsp_send(session_id, message_json))
-            .await
+        self.inner.lsp.send(&session_id, message_json)
     }
 
     pub async fn chat_attach(
@@ -106,54 +95,24 @@ impl WorkspaceRouter {
         owner: String,
     ) -> Result<(), ApiError> {
         let target = Target::parse(&folder_path)?;
-        match target {
-            Target::Local => {
-                let host_attach_id = attach_id.clone();
-                let host_session_id = session_id.clone();
-                let host_events = Arc::clone(&events);
-                let result = self
-                    .local(move |host| {
-                        host.chat_attach(folder_path, host_session_id, host_attach_id, host_events)
-                    })
-                    .await;
-                match result {
-                    Ok(()) => self.inner.chats.attach_local(attach_id, owner, session_id),
-                    Err(error) => {
-                        let missing = matches!(&error, ApiError::NotFound(_));
-                        let _ = events(ChatEvent::Closed {
-                            message: error.to_string(),
-                            missing,
-                        });
-                    }
-                }
-            }
-            Target::Remote { server, path } => {
-                self.inner.chats.attach_remote(
-                    Arc::downgrade(&self.inner),
-                    attach_id,
-                    owner,
-                    server.to_owned(),
-                    path.to_owned(),
-                    session_id,
-                    events,
-                );
-            }
-        }
+        self.inner.chats.attach(
+            Arc::downgrade(&self.inner),
+            attach_id,
+            owner,
+            target.server().to_owned(),
+            target.host_path().to_owned(),
+            session_id,
+            events,
+        );
         Ok(())
     }
 
     pub async fn chat_detach(&self, attach_id: String) {
-        let inner = Arc::clone(&self.inner);
-        let _ = self
-            .local(move |host| {
-                inner.chats.detach(&attach_id, host);
-                Ok(())
-            })
-            .await;
+        self.inner.chats.detach(&attach_id);
     }
 
     pub fn server_for_run(&self, run_id: &str) -> Option<String> {
-        self.inner.remote_runs.server_for(run_id)
+        self.inner.runs.server_for(run_id)
     }
 
     /// Force the same QUIC close path used by a real network loss.
@@ -174,11 +133,9 @@ impl WorkspaceRouter {
     /// Explicit folder claims are restored on reconnect; discovery and project
     /// metadata reads do not claim folders.
     pub async fn claim_folder(&self, folder_path: String) -> Result<(), ApiError> {
-        let Target::Remote { server, path } = Target::parse(&folder_path)? else {
-            return Ok(());
-        };
-        let server = server.to_owned();
-        let path = Target::normalize_remote_path(path)?;
+        let target = Target::parse(&folder_path)?;
+        let server = target.server().to_owned();
+        let path = Target::normalize_remote_path(target.host_path())?;
         let slot = self.inner.slot(&server);
         let router = self.clone();
         tokio::spawn(async move {
@@ -190,7 +147,8 @@ impl WorkspaceRouter {
                 .folder_claim()
                 .map_err(ApiError::from)
         })
-        .await?
+        .await
+        .map_err(|error| ApiError::Internal(error.to_string()))?
     }
 
     /// Window teardown retains its nonblocking policy. Checked worktree closure
@@ -200,17 +158,15 @@ impl WorkspaceRouter {
         let folder_path = folder_path.to_owned();
         tauri::async_runtime::spawn(async move {
             if let Err(error) = router.release_folder_strict(folder_path).await {
-                tracing::warn!(%error, "remote folder release failed");
+                tracing::warn!(%error, "folder release failed");
             }
         });
     }
 
     pub async fn release_folder_strict(&self, folder_path: String) -> Result<(), ApiError> {
-        let Target::Remote { server, path } = Target::parse(&folder_path)? else {
-            return Ok(());
-        };
-        let server = server.to_owned();
-        let path = Target::normalize_remote_path(path)?;
+        let target = Target::parse(&folder_path)?;
+        let server = target.server().to_owned();
+        let path = Target::normalize_remote_path(target.host_path())?;
         let slot = self.inner.remotes.lock().get(&server).cloned();
         let Some(slot) = slot else {
             return Ok(());
@@ -231,39 +187,29 @@ impl WorkspaceRouter {
                 .map_err(ApiError::from)?;
             Ok(())
         })
-        .await?
+        .await
+        .map_err(|error| ApiError::Internal(error.to_string()))?
     }
 
     async fn call_reply(&self, server: &str, request: Request) -> Result<Reply, ApiError> {
         self.inner.call_reply(server, request).await
     }
 
-    /// Release streams and remote PTY views owned by a closing window.
+    /// Release streams and PTY views owned by a closing window.
     pub fn release_window(&self, owner: &str) {
         self.release_window_streams(owner);
-        self.inner
-            .remote_runs
-            .release_owner(&self.inner.host, owner);
+        self.inner.runs.release_owner(owner);
     }
 
     pub(crate) fn release_window_streams(&self, owner: &str) {
+        self.release_watch_owner(owner);
         self.inner.file_streams.release_owner(owner);
-        self.inner.remote_lsp.release_owner(owner);
-        self.inner.chats.release_owner(owner, &self.inner.host);
+        self.inner.lsp.release_owner(owner);
+        self.inner.chats.release_owner(owner);
     }
 
-    pub(crate) fn release_terminal_document(&self, window: &axome_core::services::pty::PtyWindow) {
-        self.inner
-            .remote_runs
-            .release_document(&self.inner.host, window);
-    }
-
-    /// A remote mutation runs inside the daemon's `Host`, whose `FileMoved`
-    /// and `FileDeleted` events are local bookkeeping the events stream never
-    /// carries. Re-emitting them here against workspace URIs keeps window
-    /// claims and the editor's path tracking identical to a local folder.
-    fn emit(&self, event: HostEvent) -> Result<(), ApiError> {
-        (self.inner.events)(DesktopEvent::Host(event)).map_err(ApiError::Internal)
+    pub(crate) fn release_terminal_document(&self, window: &WindowDocument) {
+        self.inner.runs.release_document(window);
     }
 
     /// This desktop's identity fingerprint, listed by paired servers.
@@ -278,23 +224,8 @@ impl WorkspaceRouter {
 }
 
 impl RouterInner {
-    /// Host ops are synchronous and may block on git, the filesystem or child
-    /// processes; every local call leaves the async runtime here.
-    async fn local<T: Send + 'static>(
-        &self,
-        op: impl FnOnce(&Arc<Host>) -> Result<T, ApiError> + Send + 'static,
-    ) -> Result<T, ApiError> {
-        let admission = Arc::clone(&self.host.admission).read_owned().await;
-        let host = Arc::clone(&self.host);
-        tokio::task::spawn_blocking(move || {
-            let _admission = admission;
-            op(&host)
-        })
-        .await?
-    }
-
     pub(crate) fn emit_run_status(&self, run_id: &str, state: &str) {
-        let _ = (self.events)(DesktopEvent::RemoteRunStatus {
+        let _ = (self.events)(DesktopEvent::RunStatus {
             run_id: run_id.into(),
             state: state.into(),
         });

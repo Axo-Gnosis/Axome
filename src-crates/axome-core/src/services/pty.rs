@@ -225,58 +225,7 @@ pub(crate) fn stop_process(
 /// Receives a finished retained transcript. Called outside PTY/stream locks.
 pub type CompletedRunSink = Arc<dyn Fn(CompletedRun) + Send + Sync>;
 
-/// Revoked on reload or close. Launches may finish; only views are revoked.
-#[derive(Clone)]
-pub struct PtyWindow {
-    label: String,
-    revoked: Arc<AtomicBool>,
-}
-
-impl PtyWindow {
-    pub fn new(label: String) -> Self {
-        Self {
-            label,
-            revoked: Arc::default(),
-        }
-    }
-
-    pub fn label(&self) -> &str {
-        &self.label
-    }
-
-    pub fn is_revoked(&self) -> bool {
-        self.revoked.load(Ordering::Acquire)
-    }
-
-    pub fn revoke(&self) {
-        self.revoked.store(true, Ordering::Release);
-    }
-
-    pub fn same_document(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.revoked, &other.revoked)
-    }
-}
-
-#[derive(Clone)]
-pub struct PtyView {
-    pub window: PtyWindow,
-    pub id: String,
-}
-
-impl PtyView {
-    pub fn same_view(&self, other: &Self) -> bool {
-        self.window.label() == other.window.label() && self.id == other.id
-    }
-}
-
-#[derive(Clone)]
-pub struct PtyViewSubscriber {
-    pub view: PtyView,
-    pub cursor: PtyCursor,
-    pub sink: EventSink<PtyReplay>,
-}
-
-pub fn next_attachment() -> u64 {
+fn next_attachment() -> u64 {
     NEXT_ATTACHMENT
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
             next.checked_add(1)
@@ -289,31 +238,6 @@ pub fn validate_dimensions(cols: u16, rows: u16) -> Result<(), String> {
         return Err("PTY dimensions must be positive".into());
     }
     Ok(())
-}
-
-struct Attachment {
-    // Native views use this for replacement, window release and input authorization.
-    view: Option<PtyView>,
-    sink: EventSink<PtyReplay>,
-}
-
-impl Attachment {
-    fn native(subscriber: PtyViewSubscriber) -> Self {
-        Self {
-            view: Some(subscriber.view),
-            sink: subscriber.sink,
-        }
-    }
-
-    fn matches_window(&self, window: Option<&str>) -> bool {
-        self.view.as_ref().map(|view| view.window.label()) == window
-    }
-
-    fn is_revoked(&self) -> bool {
-        self.view
-            .as_ref()
-            .is_some_and(|view| view.window.is_revoked())
-    }
 }
 
 #[derive(Clone)]
@@ -351,7 +275,7 @@ struct Retained {
 }
 
 struct PtyStreamState {
-    attachments: HashMap<u64, Attachment>,
+    attachments: HashMap<u64, EventSink<PtyReplay>>,
     retained: Vec<Retained>,
     retained_bytes: usize,
     overflow_warned: bool,
@@ -363,23 +287,6 @@ struct PtyStreamState {
 }
 
 impl PtyStreamState {
-    fn register(&mut self, attachment: Attachment) -> Option<u64> {
-        if let Some(view) = &attachment.view {
-            if view.window.is_revoked() {
-                return None;
-            }
-            self.attachments.retain(|_, current| {
-                !current
-                    .view
-                    .as_ref()
-                    .is_some_and(|current| current.same_view(view))
-            });
-        }
-        let token = next_attachment();
-        self.attachments.insert(token, attachment);
-        Some(token)
-    }
-
     fn retain(&mut self, start_offset: u64, event_sequence: u64, payload: Payload) {
         match payload {
             Payload::Output(bytes) => {
@@ -493,14 +400,10 @@ impl PtyStream {
             }
         };
 
-        state.attachments.retain(|_, attachment| {
-            if attachment.is_revoked() {
-                return false;
-            }
-            if let Err(error) =
-                payload
-                    .clone()
-                    .send_replay(&attachment.sink, start_offset, event_sequence)
+        state.attachments.retain(|_, sink| {
+            if let Err(error) = payload
+                .clone()
+                .send_replay(sink, start_offset, event_sequence)
             {
                 warn!(run_id = %self.run_id, %error, "PTY subscriber channel closed");
                 return false;
@@ -523,18 +426,8 @@ impl PtyStream {
         );
     }
 
-    fn detach(&self, token: u64, window: Option<&str>) -> bool {
-        let mut state = self.state.lock();
-        if state
-            .attachments
-            .get(&token)
-            .is_some_and(|attachment| attachment.matches_window(window))
-        {
-            state.attachments.remove(&token);
-            true
-        } else {
-            false
-        }
+    fn detach(&self, token: u64) -> bool {
+        self.state.lock().attachments.remove(&token).is_some()
     }
 
     fn emit_synced(
@@ -603,24 +496,12 @@ impl PtyStream {
     }
 
     fn attach_from(&self, sink: EventSink<PtyReplay>, cursor: PtyCursor) -> Result<u64, String> {
-        self.replay_attachment(
-            &mut self.state.lock(),
-            Attachment { view: None, sink },
-            cursor,
-        )
-    }
-
-    fn replay_attachment(
-        &self,
-        state: &mut PtyStreamState,
-        attachment: Attachment,
-        cursor: PtyCursor,
-    ) -> Result<u64, String> {
-        self.replay_to(state, &attachment.sink, cursor)?;
-        self.emit_synced(state, &attachment.sink)?;
-        state
-            .register(attachment)
-            .ok_or_else(|| format!("PTY view unavailable: {}", self.run_id))
+        let mut state = self.state.lock();
+        self.replay_to(&state, &sink, cursor)?;
+        self.emit_synced(&state, &sink)?;
+        let token = next_attachment();
+        state.attachments.insert(token, sink);
+        Ok(token)
     }
 
     fn is_completed(&self) -> bool {
@@ -659,14 +540,8 @@ impl PtyStream {
     }
 }
 
-/// Process control behind a tracked run.
-pub trait RunBackend: Send + Sync {
-    fn write(&self, data: &[u8]) -> Result<(), String>;
-    fn resize(&self, cols: u16, rows: u16) -> Result<(), String>;
-    fn kill(&self) -> Result<(), String>;
-}
-
-struct LocalBackend {
+/// Input handle pinned to one PTY incarnation.
+pub struct LocalBackend {
     master: Mutex<Box<dyn MasterPty + Send>>,
     writer: Mutex<Box<dyn Write + Send>>,
     child: Mutex<Box<dyn portable_pty::Child + Send + Sync>>,
@@ -768,8 +643,8 @@ struct PendingPtyExit {
     backend: Arc<LocalBackend>,
 }
 
-impl RunBackend for LocalBackend {
-    fn write(&self, data: &[u8]) -> Result<(), String> {
+impl LocalBackend {
+    pub fn write(&self, data: &[u8]) -> Result<(), String> {
         let mut writer = self.writer.lock();
         writer
             .write_all(data)
@@ -779,7 +654,7 @@ impl RunBackend for LocalBackend {
             .map_err(|error| format!("PTY flush failed: {error}"))
     }
 
-    fn resize(&self, cols: u16, rows: u16) -> Result<(), String> {
+    pub fn resize(&self, cols: u16, rows: u16) -> Result<(), String> {
         self.master
             .lock()
             .resize(PtySize {
@@ -789,10 +664,6 @@ impl RunBackend for LocalBackend {
                 pixel_height: 0,
             })
             .map_err(|error| format!("PTY resize failed: {error}"))
-    }
-
-    fn kill(&self) -> Result<(), String> {
-        self.stop(Instant::now() + PROCESS_STOP_TIMEOUT)
     }
 }
 
@@ -815,43 +686,26 @@ struct RunEntryState {
     listed: bool,
 }
 
-#[derive(Clone)]
 enum RunSlot {
     Reserved,
     Local(Arc<LocalRun>),
-    Adopted {
-        backend: Arc<dyn RunBackend>,
-        status: PtyRunState,
-    },
     Retired,
 }
 
-impl RunSlot {
-    fn stop(&self, deadline: Instant) -> Result<(), String> {
-        match self {
-            Self::Local(run) => run.stop(deadline),
-            Self::Adopted {
-                backend,
-                status: PtyRunState::Live,
-            } => backend.kill(),
-            _ => Ok(()),
-        }
-    }
-}
-
 impl RunEntry {
-    fn local(&self, run_id: &str) -> Result<Option<Arc<LocalRun>>, String> {
+    fn local(&self) -> Option<Arc<LocalRun>> {
         match &self.state.lock().run {
-            RunSlot::Local(run) => Ok(Some(Arc::clone(run))),
-            RunSlot::Adopted { .. } => Err(format!("PTY run is not local: {run_id}")),
-            _ => Ok(None),
+            RunSlot::Local(run) => Some(Arc::clone(run)),
+            _ => None,
         }
     }
 
     fn stop(&self, deadline: Instant) -> Result<(), String> {
         // A pending write or stop must not hold the run entry lock.
-        let run = self.state.lock().run.clone();
-        run.stop(deadline)
+        if let Some(run) = self.local() {
+            run.stop(deadline)?;
+        }
+        Ok(())
     }
 }
 
@@ -860,6 +714,8 @@ struct LocalRun {
     shutdown: AtomicBool,
     finalized: AtomicBool,
     stream: PtyStream,
+    #[cfg(test)]
+    stop_hook: Mutex<Option<Box<dyn Fn() -> Result<(), String> + Send>>>,
 }
 
 impl LocalRun {
@@ -869,6 +725,10 @@ impl LocalRun {
     }
 
     fn stop(&self, deadline: Instant) -> Result<(), String> {
+        #[cfg(test)]
+        if let Some(hook) = self.stop_hook.lock().as_ref() {
+            hook()?;
+        }
         self.backend.stop(deadline)?;
         self.fence();
         Ok(())
@@ -884,7 +744,7 @@ pub struct PtyService {
     runs: Arc<PtyRuns>,
     pending_exits: Arc<Mutex<HashMap<u64, Arc<PendingPtyExit>>>>,
     #[cfg(test)]
-    startup_hook: Mutex<Option<Arc<dyn Fn(&str, Option<u32>) + Send + Sync>>>,
+    pub(crate) startup_hook: Mutex<Option<Arc<dyn Fn(&str, Option<u32>) + Send + Sync>>>,
 }
 
 struct PtyRuns {
@@ -948,10 +808,12 @@ impl PtyRuns {
             .collect()
     }
 
-    fn publish(&self, run_id: &str, entry: &Arc<RunEntry>, run: RunSlot) -> Result<(), String> {
-        // Adopted entries reserve IDs for routing, but only local children
-        // contribute to this host's active work.
-        let listed = matches!(run, RunSlot::Local(_));
+    fn publish(
+        &self,
+        run_id: &str,
+        entry: &Arc<RunEntry>,
+        run: Arc<LocalRun>,
+    ) -> Result<(), String> {
         {
             let mut state = entry.state.lock();
             let runs = self.entries.lock();
@@ -962,12 +824,10 @@ impl PtyRuns {
             {
                 return Err(format!("PTY startup cancelled: {run_id}"));
             }
-            state.run = run;
-            state.listed = listed;
+            state.run = RunSlot::Local(run);
+            state.listed = true;
         }
-        if listed {
-            (self.on_live_change)();
-        }
+        (self.on_live_change)();
         Ok(())
     }
 
@@ -1002,7 +862,8 @@ impl PtyRuns {
 }
 
 impl PtyService {
-    pub fn new() -> Self {
+    #[cfg(test)]
+    fn new() -> Self {
         Self::with_live_change(|| {})
     }
 
@@ -1022,13 +883,21 @@ impl PtyService {
     fn local(&self, run_id: &str) -> Result<Arc<LocalRun>, String> {
         self.runs
             .entry(run_id)?
-            .local(run_id)?
+            .local()
             .ok_or_else(|| format!("No active PTY run: {run_id}"))
     }
 
-    /// Spawn a local PTY and return the token if its initial view was registered.
+    #[cfg(test)]
+    pub(crate) fn set_stop_hook(
+        &self,
+        id: &str,
+        hook: impl Fn() -> Result<(), String> + Send + 'static,
+    ) {
+        *self.local(id).unwrap().stop_hook.lock() = Some(Box::new(hook));
+    }
+
     /// Duplicate IDs are rejected without touching the existing process.
-    pub fn spawn(
+    pub(crate) fn spawn(
         &self,
         run_id: String,
         project_root: &Path,
@@ -1038,10 +907,9 @@ impl PtyService {
         env: Option<&HashMap<String, String>>,
         cols: u16,
         rows: u16,
-        subscriber: Option<PtyViewSubscriber>,
         on_exit: Option<Box<dyn FnOnce(&str, Option<i32>) + Send>>,
         completed: Option<CompletedRunSink>,
-    ) -> Result<Option<u64>, ApiError> {
+    ) -> Result<(), ApiError> {
         validate_dimensions(cols, rows).map_err(ApiError::RunLaunchRejected)?;
         let project_root = project_root.canonicalize().map_err(|error| {
             ApiError::RunLaunchRejected(format!("Failed to resolve PTY project folder: {error}"))
@@ -1162,22 +1030,13 @@ impl PtyService {
             )));
         }
 
-        let stream = PtyStream::new(run_id.clone());
-        let token = subscriber.and_then(|subscriber| {
-            let mut state = stream.state.lock();
-            if subscriber.view.window.is_revoked() {
-                return None;
-            }
-            stream
-                .replay_to(&state, &subscriber.sink, subscriber.cursor)
-                .ok()?;
-            state.register(Attachment::native(subscriber))
-        });
         let local = Arc::new(LocalRun {
             backend: Arc::clone(&backend),
             shutdown: AtomicBool::new(false),
             finalized: AtomicBool::new(false),
-            stream,
+            stream: PtyStream::new(run_id.clone()),
+            #[cfg(test)]
+            stop_hook: Mutex::default(),
         });
         // The reader waits for publication; OS reaping is independent of reads.
         let (start_tx, start_rx) = std::sync::mpsc::sync_channel::<()>(0);
@@ -1295,10 +1154,7 @@ impl PtyService {
                 "Failed to spawn reader thread: {error}; cleanup: {stopped:?}"
             )));
         }
-        if let Err(error) = self
-            .runs
-            .publish(&run_id, &entry, RunSlot::Local(Arc::clone(&local)))
-        {
+        if let Err(error) = self.runs.publish(&run_id, &entry, Arc::clone(&local)) {
             local.fence();
             let stopped = backend.stop(Instant::now() + PROCESS_STOP_TIMEOUT);
             if stopped.is_ok() {
@@ -1310,84 +1166,12 @@ impl PtyService {
         local.stream.emit(PtyEvent::Started { run_id, pid });
         let _ = start_tx.send(());
 
-        Ok(token)
-    }
-
-    /// Adopt a non-local run. Duplicate ids are rejected instead of replacing
-    /// the existing run because replacement could orphan its remote process.
-    pub fn adopt(&self, run_id: String, backend: Box<dyn RunBackend>) -> Result<(), String> {
-        let entry = self.runs.reserve(&run_id)?;
-        self.runs.publish(
-            &run_id,
-            &entry,
-            RunSlot::Adopted {
-                backend: Arc::from(backend),
-                status: PtyRunState::Live,
-            },
-        )
+        Ok(())
     }
 
     /// Detach a single cursor-aware attachment without affecting other subscribers.
     pub fn detach_attachment(&self, run_id: &str, token: u64) -> Result<bool, String> {
-        Ok(self.local(run_id)?.stream.detach(token, None))
-    }
-
-    /// Replay and replace only the matching view, after resizing the current run.
-    pub fn attach_view(
-        &self,
-        run_id: &str,
-        subscriber: PtyViewSubscriber,
-        cols: u16,
-        rows: u16,
-    ) -> Result<u64, String> {
-        validate_dimensions(cols, rows)?;
-        let entry = self.runs.entry(run_id)?;
-        let local = entry
-            .local(run_id)?
-            .ok_or_else(|| format!("No active PTY run: {run_id}"))?;
-        let stream = &local.stream;
-        if subscriber.view.window.is_revoked() || local.shutdown.load(Ordering::Acquire) {
-            return Err(format!("PTY view unavailable: {run_id}"));
-        }
-        if !stream.is_completed() {
-            local.backend.resize(cols, rows)?;
-        }
-        let mut state = stream.state.lock();
-        if !matches!(&entry.state.lock().run, RunSlot::Local(current) if Arc::ptr_eq(current, &local))
-            || local.shutdown.load(Ordering::Acquire)
-        {
-            return Err(format!("PTY run was retired: {run_id}"));
-        }
-        let cursor = subscriber.cursor;
-        stream.replay_attachment(&mut state, Attachment::native(subscriber), cursor)
-    }
-
-    pub fn detach_view(&self, run_id: &str, window: &str, token: u64) -> Result<bool, String> {
-        let Ok(entry) = self.runs.entry(run_id) else {
-            return Ok(false);
-        };
-        Ok(entry
-            .local(run_id)?
-            .is_some_and(|local| local.stream.detach(token, Some(window))))
-    }
-
-    pub fn release_window(&self, window: &PtyWindow) {
-        window.revoke();
-        for (id, entry) in self.runs.snapshot() {
-            if let Ok(Some(local)) = entry.local(&id) {
-                local
-                    .stream
-                    .state
-                    .lock()
-                    .attachments
-                    .retain(|_, attachment| {
-                        !attachment
-                            .view
-                            .as_ref()
-                            .is_some_and(|view| view.window.same_document(window))
-                    });
-            }
-        }
+        Ok(self.local(run_id)?.stream.detach(token))
     }
 
     /// Attach a cursor-aware subscriber to a retained run.
@@ -1395,7 +1179,7 @@ impl PtyService {
     /// Reset, replay, Synced, and live deliveries all use one ordered sink while
     /// stream state is locked. The sink may therefore update its cursor from
     /// each delivery without sampling mutable PTY state after the send.
-    pub fn attach_from(
+    pub(crate) fn attach_from(
         &self,
         run_id: &str,
         sink: EventSink<PtyReplay>,
@@ -1408,33 +1192,26 @@ impl PtyService {
         local.stream.attach_from(sink, cursor)
     }
 
-    /// Cursor after all locally emitted output and events. Adopted runs have no local replay.
-    pub fn cursor(&self, run_id: &str) -> Result<Option<PtyCursor>, String> {
-        let Ok(entry) = self.runs.entry(run_id) else {
-            return Ok(None);
-        };
-        Ok(entry.local(run_id)?.map(|local| {
+    #[cfg(test)]
+    pub(crate) fn cursor(&self, run_id: &str) -> Option<PtyCursor> {
+        self.local(run_id).ok().map(|local| {
             let state = local.stream.state.lock();
             PtyCursor {
                 incarnation: Some(local.stream.incarnation),
                 output_offset: state.output_offset,
                 event_sequence: state.event_sequence,
             }
-        }))
+        })
     }
 
     pub fn run_state(&self, run_id: &str) -> Option<PtyRunState> {
-        let run = self.runs.entry(run_id).ok()?.state.lock().run.clone();
-        match run {
-            RunSlot::Local(local) => Some(
-                local
-                    .stream
-                    .exit_code()
-                    .map_or(PtyRunState::Live, PtyRunState::Completed),
-            ),
-            RunSlot::Adopted { status, .. } => Some(status),
-            _ => None,
-        }
+        let local = self.local(run_id).ok()?;
+        Some(
+            local
+                .stream
+                .exit_code()
+                .map_or(PtyRunState::Live, PtyRunState::Completed),
+        )
     }
 
     /// Finish time and exit code of a retained local run that already exited.
@@ -1453,39 +1230,13 @@ impl PtyService {
         }
     }
 
-    /// Remember the first exit reported by an adopted backend, even if the code is unknown.
-    pub fn complete_adopted(&self, run_id: &str, code: Option<i32>) -> Result<(), String> {
-        let entry = self.runs.entry(run_id)?;
-        let mut state = entry.state.lock();
-        let RunSlot::Adopted { status, .. } = &mut state.run else {
-            return Err(format!("PTY run is not adopted: {run_id}"));
-        };
-        if *status == PtyRunState::Live {
-            *status = PtyRunState::Completed(code);
+    /// Write shell startup input before any stream has attached.
+    pub(crate) fn write(&self, run_id: &str, data: &[u8]) -> Result<(), String> {
+        let local = self.local(run_id)?;
+        if !local.available_for_input() {
+            return Err(format!("No active PTY run: {run_id}"));
         }
-        Ok(())
-    }
-
-    fn input_backend(&self, run_id: &str) -> Result<Arc<dyn RunBackend>, String> {
-        let run = self.runs.entry(run_id)?.state.lock().run.clone();
-        match run {
-            RunSlot::Local(local) if local.available_for_input() => Ok(local.backend.clone()),
-            RunSlot::Adopted {
-                backend,
-                status: PtyRunState::Live,
-            } => Ok(backend),
-            _ => Err(format!("No active PTY run: {run_id}")),
-        }
-    }
-
-    /// Write data to a live run.
-    pub fn write(&self, run_id: &str, data: &[u8]) -> Result<(), String> {
-        self.input_backend(run_id)?.write(data)
-    }
-
-    /// Resize a live run.
-    pub fn resize(&self, run_id: &str, cols: u16, rows: u16) -> Result<(), String> {
-        self.input_backend(run_id)?.resize(cols, rows)
+        local.backend.write(data)
     }
 
     /// Validate the token and capture its backend together. An already admitted
@@ -1494,31 +1245,20 @@ impl PtyService {
         &self,
         run_id: &str,
         token: u64,
-        window: Option<&str>,
-    ) -> Result<Arc<dyn RunBackend>, String> {
+    ) -> Result<Arc<LocalBackend>, String> {
         let local = self.local(run_id)?;
         let state = local.stream.state.lock();
-        let current = state.attachments.get(&token).is_some_and(|attachment| {
-            attachment.matches_window(window) && !attachment.is_revoked()
-        });
-        if !current || state.exit_code.is_some() || local.shutdown.load(Ordering::Acquire) {
+        if !state.attachments.contains_key(&token)
+            || state.exit_code.is_some()
+            || local.shutdown.load(Ordering::Acquire)
+        {
             return Err(format!("No active PTY attachment: {run_id}"));
         }
         Ok(local.backend.clone())
     }
 
-    /// Retire a desktop proxy without stopping its daemon process.
-    pub fn detach_adopted(&self, run_id: &str) -> Result<(), String> {
-        let entry = self.runs.entry(run_id)?;
-        if !matches!(entry.state.lock().run, RunSlot::Adopted { .. }) {
-            return Err(format!("PTY run is not adopted: {run_id}"));
-        }
-        self.runs.retire(run_id, &entry);
-        Ok(())
-    }
-
-    /// Stop and retire a run explicitly, including live adopted backends.
-    pub fn kill(&self, run_id: &str) -> Result<(), String> {
+    /// Stop and retire a run explicitly.
+    pub(crate) fn kill(&self, run_id: &str) -> Result<(), String> {
         self.kill_until(run_id, Instant::now() + PROCESS_STOP_TIMEOUT)
     }
 
@@ -1587,7 +1327,7 @@ impl PtyService {
     }
 
     /// Sorted IDs of this host's published local children, excluding completed runs.
-    pub fn live_run_ids(&self) -> Vec<String> {
+    pub(crate) fn live_run_ids(&self) -> Vec<String> {
         let mut ids: Vec<_> = self
             .runs
             .snapshot()
@@ -1598,8 +1338,8 @@ impl PtyService {
         ids
     }
 
-    /// Stop all local processes and drop adopted proxies without stopping their backends.
-    pub fn kill_all(&self) -> usize {
+    /// Stop all service-owned processes.
+    pub(crate) fn kill_all(&self) -> usize {
         let mut killed = 0;
         for (id, entry) in self.runs.snapshot() {
             let Some(run) = self.runs.retire(&id, &entry) else {
@@ -1613,7 +1353,7 @@ impl PtyService {
                     }
                 }
                 RunSlot::Reserved => killed += 1,
-                RunSlot::Adopted { .. } | RunSlot::Retired => {}
+                RunSlot::Retired => {}
             }
         }
         killed
@@ -1625,21 +1365,18 @@ mod tests {
     use super::*;
 
     fn spawn_sh(service: &PtyService, id: &str, script: &str) -> Result<(), ApiError> {
-        service
-            .spawn(
-                id.to_string(),
-                &std::env::current_dir().unwrap(),
-                "sh",
-                &["-c", script],
-                None,
-                None,
-                80,
-                24,
-                None,
-                None,
-                None,
-            )
-            .map(|_| ())
+        service.spawn(
+            id.to_string(),
+            &std::env::current_dir().unwrap(),
+            "sh",
+            &["-c", script],
+            None,
+            None,
+            80,
+            24,
+            None,
+            None,
+        )
     }
 
     struct LocalFixture {
@@ -1669,7 +1406,6 @@ mod tests {
                     None,
                     80,
                     24,
-                    None,
                     None,
                     None,
                 )
@@ -1725,7 +1461,6 @@ mod tests {
                 Some(&env),
                 80,
                 24,
-                None,
                 None,
                 None,
             )
@@ -1786,7 +1521,7 @@ mod tests {
         let fixture = LocalFixture::new();
         fixture.spawn("retired", "exec sleep 60");
         let entry = fixture.service.runs.entry("retired").unwrap();
-        let local = entry.local("retired").unwrap().unwrap();
+        let local = entry.local().unwrap();
         let backend = &local.backend;
         local.fence();
         fixture.service.runs.retire("retired", &entry);
@@ -1824,7 +1559,7 @@ mod tests {
         let fixture = LocalFixture::new();
         fixture.spawn("reused", "exec sleep 60");
         let old_entry = fixture.service.runs.entry("reused").unwrap();
-        let old = old_entry.local("reused").unwrap().unwrap();
+        let old = old_entry.local().unwrap();
         old.fence();
         fixture.service.runs.retire("reused", &old_entry);
         fixture
@@ -1838,7 +1573,6 @@ mod tests {
                 None,
                 80,
                 24,
-                None,
                 None,
                 None,
             )
@@ -1862,41 +1596,18 @@ mod tests {
 
     #[test]
     fn drain_reports_removal_before_a_later_stop_fails() {
-        struct FailSecondStop(Arc<AtomicU64>);
-
-        impl RunBackend for FailSecondStop {
-            fn write(&self, _: &[u8]) -> Result<(), String> {
-                Ok(())
-            }
-
-            fn resize(&self, _: u16, _: u16) -> Result<(), String> {
-                Ok(())
-            }
-
-            fn kill(&self) -> Result<(), String> {
-                if self.0.fetch_add(1, Ordering::Relaxed) == 1 {
+        let fixture = LocalFixture::new();
+        let stopped = Arc::new(AtomicU64::new(0));
+        for id in ["one", "two"] {
+            fixture.spawn(id, "exec sleep 60");
+            let stopped = Arc::clone(&stopped);
+            fixture.service.set_stop_hook(id, move || {
+                if stopped.fetch_add(1, Ordering::Relaxed) == 1 {
                     Err("second stop failed".into())
                 } else {
                     Ok(())
                 }
-            }
-        }
-
-        let fixture = LocalFixture::new();
-        let stopped = Arc::new(AtomicU64::new(0));
-        for id in ["one", "two"] {
-            fixture
-                .service
-                .adopt(id.into(), Box::new(FailSecondStop(Arc::clone(&stopped))))
-                .unwrap();
-            fixture
-                .service
-                .runs
-                .entry(id)
-                .unwrap()
-                .state
-                .lock()
-                .project_root = Some(fixture.root.clone());
+            });
         }
 
         let (removed, outcome) = fixture.service.drain_roots(
@@ -1973,28 +1684,6 @@ mod tests {
         })
     }
 
-    fn view(window: PtyWindow, sink: EventSink<PtyReplay>) -> PtyViewSubscriber {
-        PtyViewSubscriber {
-            view: PtyView {
-                window,
-                id: "terminal".into(),
-            },
-            cursor: PtyCursor::default(),
-            sink,
-        }
-    }
-
-    fn native_stream(deliveries: Arc<Mutex<Vec<Delivery>>>) -> PtyStream {
-        let stream = PtyStream::new("run".into());
-        let subscriber = view(PtyWindow::new("window".into()), channels(deliveries));
-        stream
-            .state
-            .lock()
-            .register(Attachment::native(subscriber))
-            .unwrap();
-        stream
-    }
-
     #[derive(Debug, PartialEq)]
     enum ReplayDelivery {
         Reset(PtyCursor, u64),
@@ -2020,46 +1709,6 @@ mod tests {
             Ok(())
         })
     }
-    struct BlockingBackend {
-        entered: std::sync::mpsc::Sender<()>,
-        release: Mutex<std::sync::mpsc::Receiver<()>>,
-        killed: Arc<AtomicBool>,
-    }
-
-    impl RunBackend for BlockingBackend {
-        fn write(&self, _: &[u8]) -> Result<(), String> {
-            self.entered.send(()).unwrap();
-            self.release.lock().recv().unwrap();
-            Ok(())
-        }
-        fn resize(&self, _: u16, _: u16) -> Result<(), String> {
-            Ok(())
-        }
-        fn kill(&self) -> Result<(), String> {
-            self.killed.store(true, Ordering::Release);
-            Ok(())
-        }
-    }
-
-    struct FakeBackend {
-        killed: Arc<AtomicBool>,
-    }
-
-    impl RunBackend for FakeBackend {
-        fn write(&self, _data: &[u8]) -> Result<(), String> {
-            Ok(())
-        }
-
-        fn resize(&self, _cols: u16, _rows: u16) -> Result<(), String> {
-            Ok(())
-        }
-
-        fn kill(&self) -> Result<(), String> {
-            self.killed.store(true, Ordering::Release);
-            Ok(())
-        }
-    }
-
     fn error_event() -> PtyEvent {
         PtyEvent::Error {
             run_id: "run".to_string(),
@@ -2070,21 +1719,28 @@ mod tests {
     #[test]
     fn test_output_before_exit_draining() {
         let deliveries = Arc::new(Mutex::new(Vec::new()));
-        let sink = native_stream(Arc::clone(&deliveries));
+        let sink = PtyStream::new("run".into());
+        sink.attach_from(channels(Arc::clone(&deliveries)), PtyCursor::default())
+            .unwrap();
 
         sink.emit_output(b"tail".to_vec());
         sink.complete(Some(0));
 
         assert_eq!(
             *deliveries.lock(),
-            vec![Delivery::Output(b"tail".to_vec()), Delivery::Event("exit"),]
+            vec![
+                Delivery::Event("synced"),
+                Delivery::Output(b"tail".to_vec()),
+                Delivery::Event("exit"),
+            ]
         );
     }
 
     #[test]
-    fn retains_history_with_an_active_view() {
-        let active = Arc::new(Mutex::new(Vec::new()));
-        let sink = native_stream(active);
+    fn retains_history_with_an_active_stream() {
+        let sink = PtyStream::new("run".into());
+        sink.attach_from(channels(Arc::default()), PtyCursor::default())
+            .unwrap();
         sink.emit_output(b"A".to_vec());
         sink.emit_output(b"B".to_vec());
 
@@ -2270,38 +1926,27 @@ mod tests {
             .unwrap()
             .stream
             .emit_output(b"retained".to_vec());
-        service
-            .adopt(
-                "other".into(),
-                Box::new(FakeBackend {
-                    killed: Arc::new(AtomicBool::new(false)),
-                }),
-            )
-            .unwrap();
+        spawn_sh(&service, "other", "exec sleep 60").unwrap();
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let release_rx = Mutex::new(release_rx);
         let (write, attached) = std::thread::scope(|scope| {
             let service = &service;
             let attach = scope.spawn(move || {
-                service.attach_view(
+                service.attach_from(
                     "replay",
-                    view(
-                        PtyWindow::new("window".into()),
-                        Arc::new(move |frame| {
-                            if let PtyReplay::Output { bytes, .. } = frame {
-                                assert_eq!(bytes, b"retained");
-                                entered_tx.send(()).unwrap();
-                                release_rx
-                                    .lock()
-                                    .recv_timeout(std::time::Duration::from_secs(5))
-                                    .unwrap();
-                            }
-                            Ok(())
-                        }),
-                    ),
-                    80,
-                    24,
+                    Arc::new(move |frame| {
+                        if let PtyReplay::Output { bytes, .. } = frame {
+                            assert_eq!(bytes, b"retained");
+                            entered_tx.send(()).unwrap();
+                            release_rx
+                                .lock()
+                                .recv_timeout(std::time::Duration::from_secs(5))
+                                .unwrap();
+                        }
+                        Ok(())
+                    }),
+                    PtyCursor::default(),
                 )
             });
             entered_rx
@@ -2326,87 +1971,6 @@ mod tests {
     }
 
     #[test]
-    fn shutdown_detaches_adopted_backends_but_explicit_stop_kills_them() {
-        let (signal, notifications) = std::sync::mpsc::channel();
-        let service = PtyService::with_live_change(move || signal.send(()).unwrap());
-        let killed = Arc::new(AtomicBool::new(false));
-        let backend = || {
-            Box::new(FakeBackend {
-                killed: Arc::clone(&killed),
-            })
-        };
-        let adopt = || service.adopt("proxy".into(), backend()).unwrap();
-        adopt();
-        assert_eq!(service.run_state("proxy"), Some(PtyRunState::Live));
-        assert!(service.live_run_ids().is_empty());
-        service.detach_adopted("proxy").unwrap();
-        adopt();
-        assert!(notifications.try_recv().is_err());
-        spawn_sh(&service, "local", "sleep 60").unwrap();
-        assert!(service.adopt("local".into(), backend()).is_err());
-        assert_eq!(service.live_run_ids(), ["local"]);
-        notifications.try_recv().unwrap();
-        assert_eq!(service.kill_all(), 1);
-        notifications.try_recv().unwrap();
-        assert!(notifications.try_recv().is_err());
-        assert_eq!(service.run_state("proxy"), None);
-        assert!(!killed.load(Ordering::Acquire));
-        adopt();
-        service.kill("proxy").unwrap();
-        assert!(killed.load(Ordering::Acquire));
-    }
-
-    #[test]
-    fn adopted_status_keeps_first_exit_and_rejects_local_attachments() {
-        let service = PtyService::new();
-        let killed = Arc::new(AtomicBool::new(false));
-        let backend = || {
-            Box::new(FakeBackend {
-                killed: Arc::clone(&killed),
-            })
-        };
-        service.adopt("proxy".into(), backend()).unwrap();
-        assert!(service.adopt("proxy".into(), backend()).is_err());
-        assert!(spawn_sh(&service, "proxy", "exit 0").is_err());
-        let not_local = "PTY run is not local: proxy";
-        assert_eq!(service.cursor("proxy").err().as_deref(), Some(not_local));
-        assert_eq!(
-            service
-                .attach_from("proxy", Arc::new(|_| Ok(())), PtyCursor::default())
-                .unwrap_err(),
-            not_local
-        );
-        let window = PtyWindow::new("window".into());
-        let subscriber = view(window, channels(Arc::default()));
-        assert_eq!(
-            service
-                .attach_view("proxy", subscriber, 80, 24)
-                .unwrap_err(),
-            not_local
-        );
-        assert_eq!(
-            service.detach_attachment("proxy", 1).unwrap_err(),
-            not_local
-        );
-        assert_eq!(
-            service.detach_view("proxy", "window", 1).unwrap_err(),
-            not_local
-        );
-
-        service.complete_adopted("proxy", None).unwrap();
-        service.complete_adopted("proxy", Some(7)).unwrap();
-        assert_eq!(
-            service.run_state("proxy"),
-            Some(PtyRunState::Completed(None))
-        );
-        assert!(service.write("proxy", b"after exit").is_err());
-        service.kill("proxy").unwrap();
-        assert!(!killed.load(Ordering::Acquire));
-        assert_eq!(service.run_state("proxy"), None);
-        assert!(service.cursor("proxy").unwrap().is_none());
-    }
-
-    #[test]
     fn stale_attachment_cannot_detach_replacement() {
         let sink = PtyStream::new("run".into());
         let first = sink
@@ -2422,10 +1986,10 @@ mod tests {
             )
             .unwrap();
 
-        assert!(sink.detach(first, None));
-        assert!(!sink.detach(first, None));
+        assert!(sink.detach(first));
+        assert!(!sink.detach(first));
         assert!(sink.state.lock().attachments.contains_key(&second));
-        assert!(sink.detach(second, None));
+        assert!(sink.detach(second));
         assert!(sink.state.lock().attachments.is_empty());
     }
 
@@ -2469,14 +2033,10 @@ mod tests {
         );
         let deliveries = Arc::new(Mutex::new(Vec::new()));
         service
-            .attach_view(
+            .attach_from(
                 "detached",
-                view(
-                    PtyWindow::new("window".into()),
-                    channels(Arc::clone(&deliveries)),
-                ),
-                80,
-                24,
+                channels(Arc::clone(&deliveries)),
+                PtyCursor::default(),
             )
             .unwrap();
         assert_eq!(
@@ -2502,7 +2062,7 @@ mod tests {
                 callback_service.run_state("archived"),
                 Some(PtyRunState::Completed(Some(0)))
             );
-            assert!(callback_service.cursor("archived").unwrap().is_some());
+            assert!(callback_service.cursor("archived").is_some());
             *callback_transcript.lock() = Some(run);
         });
         service
@@ -2515,7 +2075,6 @@ mod tests {
                 None,
                 80,
                 24,
-                None,
                 None,
                 Some(archive),
             )
@@ -2567,7 +2126,7 @@ mod tests {
                     spawn_sh(service, "other", "sleep 60").map_err(|error| error.to_string())?;
                     let operations = (|| {
                         service.write("other", b"echo independent\n")?;
-                        service.resize("other", 100, 30)
+                        service.local("other")?.backend.resize(100, 30)
                     })();
                     let stopped = service.kill("other");
                     operations?;
@@ -2635,28 +2194,24 @@ mod tests {
 
     #[test]
     fn blocked_backend_write_does_not_hold_registry_or_fence_kill() {
-        let service = Arc::new(PtyService::new());
+        struct BlockingWriter(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+        impl Write for BlockingWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.send(()).unwrap();
+                self.1.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let service = PtyService::new();
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let killed = Arc::new(AtomicBool::new(false));
-        service
-            .adopt(
-                "blocked".into(),
-                Box::new(BlockingBackend {
-                    entered: entered_tx,
-                    release: Mutex::new(release_rx),
-                    killed: Arc::clone(&killed),
-                }),
-            )
-            .unwrap();
-        service
-            .adopt(
-                "other".into(),
-                Box::new(FakeBackend {
-                    killed: Arc::new(AtomicBool::new(false)),
-                }),
-            )
-            .unwrap();
+        spawn_sh(&service, "blocked", "exec sleep 60").unwrap();
+        spawn_sh(&service, "other", "exec sleep 60").unwrap();
+        let blocked = service.local("blocked").unwrap();
+        *blocked.backend.writer.lock() = Box::new(BlockingWriter(entered_tx, release_rx));
         std::thread::scope(|scope| {
             let writer = scope.spawn(|| service.write("blocked", b"data"));
             entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -2666,7 +2221,7 @@ mod tests {
                 progress_tx
                     .send((|| {
                         service.write("other", b"independent")?;
-                        service.resize("other", 80, 24)?;
+                        service.local("other")?.backend.resize(80, 24)?;
                         service.kill("blocked")
                     })())
                     .unwrap();
@@ -2678,7 +2233,7 @@ mod tests {
                 .expect("blocked write prevented unrelated I/O or kill")
                 .unwrap();
         });
-        assert!(killed.load(Ordering::Acquire));
+        assert!(matches!(blocked.backend.exit.result(), Some(Ok(_))));
         service.kill("other").unwrap();
     }
     #[test]
@@ -2789,8 +2344,8 @@ mod tests {
         let token_c = sink.attach_from(sink_c, PtyCursor::default()).unwrap();
 
         // Explicit detach of A leaves B intact.
-        assert!(sink.detach(token_a, None));
-        assert!(!sink.detach(token_a, None));
+        assert!(sink.detach(token_a));
+        assert!(!sink.detach(token_a));
 
         // Closing C causes only C to be removed on next emit; B keeps receiving.
         fail_c.store(true, Ordering::Release);
@@ -2805,30 +2360,21 @@ mod tests {
             .iter()
             .any(|d| matches!(d, ReplayDelivery::Output(_, bytes) if bytes == b"only-b")));
         // C was evicted on failure, so detaching C now returns false.
-        assert!(!sink.detach(token_c, None));
+        assert!(!sink.detach(token_c));
     }
 
     #[test]
-    fn replacing_a_native_view_keeps_network_replay_and_live_delivery_ordered() {
+    fn reattaching_one_stream_keeps_peer_replay_and_live_delivery_ordered() {
         let fixture = LocalFixture::new();
         let service = &fixture.service;
-        let window = PtyWindow::new("window".into());
+        fixture.spawn("shared", "exec sleep 60");
         let initial = Arc::new(Mutex::new(Vec::new()));
         let old = service
-            .spawn(
-                "shared".into(),
-                &fixture.root,
-                "sh",
-                &["-c", "exec sleep 60"],
-                None,
-                None,
-                80,
-                24,
-                Some(view(window.clone(), channels(Arc::clone(&initial)))),
-                None,
-                None,
+            .attach_from(
+                "shared",
+                channels(Arc::clone(&initial)),
+                PtyCursor::default(),
             )
-            .unwrap()
             .unwrap();
         let local = service.local("shared").unwrap();
         local.stream.emit_output(b"before".to_vec());
@@ -2842,44 +2388,38 @@ mod tests {
             )
             .unwrap();
         assert_eq!(local.backend.master.lock().get_size().unwrap().cols, 80);
-        assert!(!service.detach_attachment("shared", old).unwrap());
-        assert!(!service
-            .detach_view("shared", window.label(), token)
-            .unwrap());
 
         let broken = Arc::new(|frame| match frame {
             PtyReplay::Output { .. } => Err("closed".into()),
             _ => Ok(()),
         });
         assert!(service
-            .attach_view("shared", view(window.clone(), broken), 90, 25)
+            .attach_from("shared", broken, PtyCursor::default())
             .is_err());
-        assert!(service
-            .attachment_backend("shared", old, Some(window.label()))
-            .is_ok());
+        assert!(service.attachment_backend("shared", old).is_ok());
 
         let replacement = Arc::new(Mutex::new(Vec::new()));
-        let mut resumed = view(window.clone(), replay_sink(Arc::clone(&replacement)));
-        resumed.cursor = service.cursor("shared").unwrap().unwrap();
-        let new = service.attach_view("shared", resumed, 100, 30).unwrap();
-        assert_ne!(old, new);
-        assert!(!service.detach_view("shared", window.label(), old).unwrap());
-        let net_backend = service.attachment_backend("shared", token, None).unwrap();
-        let native_backend = service
-            .attachment_backend("shared", new, Some(window.label()))
+        let cursor = service.cursor("shared").unwrap();
+        assert!(service.detach_attachment("shared", old).unwrap());
+        let new = service
+            .attach_from("shared", replay_sink(Arc::clone(&replacement)), cursor)
             .unwrap();
-        assert!(Arc::ptr_eq(&net_backend, &native_backend));
-        assert_eq!(local.backend.master.lock().get_size().unwrap().cols, 100);
+        assert_ne!(old, new);
+        assert!(!service.detach_attachment("shared", old).unwrap());
+        let net_backend = service.attachment_backend("shared", token).unwrap();
+        let resumed = service.attachment_backend("shared", new).unwrap();
+        assert!(Arc::ptr_eq(&net_backend, &resumed));
         net_backend.resize(120, 40).unwrap();
         assert_eq!(local.backend.master.lock().get_size().unwrap().cols, 120);
 
         local.stream.emit_output(b"live".to_vec());
-        service.release_window(&window);
+        assert!(service.detach_attachment("shared", new).unwrap());
         local.stream.emit_output(b"network-only".to_vec());
         assert_eq!(
             *initial.lock(),
             [
                 Delivery::Event("started"),
+                Delivery::Event("synced"),
                 Delivery::Output(b"before".to_vec())
             ]
         );

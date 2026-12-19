@@ -1,8 +1,6 @@
+use crate::windows::document::{RunView, RunViewSubscriber};
 use crate::{app_state::AppState, host_events::channel_sink};
-use axome_core::{
-    errors::ApiError,
-    services::pty::{PtyView, PtyViewSubscriber},
-};
+use axome_protocol::errors::ApiError;
 use axome_protocol::{
     pty::{PtyKind, PtyReplay},
     rpc::PtyCursor,
@@ -15,15 +13,15 @@ pub(super) fn view_subscriber(
     view_id: String,
     cursor: PtyCursor,
     delivery: Channel<PtyReplay>,
-) -> Result<PtyViewSubscriber, ApiError> {
+) -> Result<RunViewSubscriber, ApiError> {
     if view_id.is_empty() {
         return Err(ApiError::InvalidArgument(
             "Terminal view ID cannot be empty".into(),
         ));
     }
     let window = state.windows.terminal_document(window.label())?;
-    Ok(PtyViewSubscriber {
-        view: PtyView {
+    Ok(RunViewSubscriber {
+        view: RunView {
             window,
             id: view_id,
         },

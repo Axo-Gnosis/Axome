@@ -1,6 +1,6 @@
 use super::runs::view_subscriber;
 use crate::app_state::AppState;
-use axome_core::errors::ApiError;
+use axome_protocol::errors::ApiError;
 use axome_protocol::{pty::PtyReplay, rpc::PtyCursor};
 
 #[tauri::command]

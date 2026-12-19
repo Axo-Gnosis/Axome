@@ -39,6 +39,7 @@ import type {
   AxoLoginStatus,
   AxoKeywordInfo,
   AppRuntimeInfo,
+  ServerConfigView,
   BranchSummary,
   ChatAnswer,
   ChatBlob,
@@ -157,6 +158,9 @@ export const backend = {
     runtimeInfo(): Promise<AppRuntimeInfo> {
       return invoke<AppRuntimeInfo>('app_runtime_info')
     },
+    serviceRuntimeInfo(): Promise<AppRuntimeInfo> {
+      return invoke<AppRuntimeInfo>('service_runtime_info')
+    },
     stateGet(key: string): Promise<string | null> {
       return invoke<string | null>('app_state_get', { key })
     },
@@ -165,6 +169,21 @@ export const backend = {
     },
     stateDelete(key: string): Promise<void> {
       return invoke<void>('app_state_delete', { key })
+    }
+  },
+
+  serverConfig: {
+    get(): Promise<ServerConfigView> {
+      return invoke('server_config_get')
+    },
+    setNetwork(enabled: boolean): Promise<ServerConfigView> {
+      return invoke('server_config_set_network', { enabled })
+    }
+  },
+
+  pairing: {
+    create(host: string | null): Promise<string> {
+      return invoke('pairing_create', { host })
     }
   },
 

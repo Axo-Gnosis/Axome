@@ -2,10 +2,7 @@
 use crate::support;
 
 use anyhow::{Context, Result};
-use axome_core::{
-    services::{app_state_kv::AppStateKvService, db::DatabaseService},
-    Host, HostOptions,
-};
+use axome_core::services::{app_state_kv::AppStateKvService, db::DatabaseService};
 use axome_protocol::{
     folder::{PathRootKind, SavedProject},
     rpc::{HostEventWire, Open, Reply, Request, WireError},
@@ -64,7 +61,7 @@ async fn assert_projects_event(
     Ok(())
 }
 
-async fn kv_and_projects(daemon: &mut Daemon) -> Result<()> {
+async fn kv_and_projects(daemon: Daemon) -> Result<Daemon> {
     let unpaired = daemon.client().await?;
     assert_wire_error(
         unpaired
@@ -137,7 +134,7 @@ async fn kv_and_projects(daemon: &mut Daemon) -> Result<()> {
         Some(latest)
     );
     client.close();
-    daemon.restart().await?;
+    let daemon = daemon.restart().await?;
     let client = daemon.paired_client().await?;
     assert_eq!(
         client
@@ -346,18 +343,7 @@ async fn kv_and_projects(daemon: &mut Daemon) -> Result<()> {
     );
     second.close();
     client.close();
-    Ok(())
-}
-
-// File creation is native-only; use a local Host sharing the daemon's test config.
-fn file_fixture(daemon: &Daemon) -> Result<Host> {
-    Host::new(
-        HostOptions::new(
-            support::serve_dirs(daemon.config.path(), daemon.data.path()).dirs,
-            "fixture.db",
-        ),
-        std::sync::Arc::new(|_| Ok(())),
-    )
+    Ok(daemon)
 }
 
 async fn shortcuts(client: &RemoteClient, daemon: &Daemon) -> Result<()> {
@@ -370,8 +356,7 @@ async fn shortcuts(client: &RemoteClient, daemon: &Daemon) -> Result<()> {
     assert_eq!(missing.value, serde_json::json!({}));
     assert!(!path.exists());
 
-    let fixture = file_fixture(daemon)?;
-    let created = fixture.shortcuts_create_global_file()?;
+    let created = client.shortcuts_create_global_file().await?;
     assert_eq!(created.path, path_string(&path));
     let template = fs::read_to_string(&path)?;
     assert_eq!(
@@ -387,7 +372,7 @@ async fn shortcuts(client: &RemoteClient, daemon: &Daemon) -> Result<()> {
         serde_json::from_str::<serde_json::Value>(&template)?
     );
     assert_eq!(
-        fixture.shortcuts_create_global_file()?.path,
+        client.shortcuts_create_global_file().await?.path,
         path_string(&path)
     );
     assert_eq!(fs::read_to_string(&path)?, template);
@@ -410,7 +395,7 @@ async fn shortcuts(client: &RemoteClient, daemon: &Daemon) -> Result<()> {
         format!("{}\n", serde_json::to_string_pretty(&value)?)
     );
     assert_eq!(
-        fixture.shortcuts_create_global_file()?.path,
+        client.shortcuts_create_global_file().await?.path,
         path_string(&path)
     );
     assert_eq!(
@@ -511,8 +496,7 @@ fn host_operations_over_paired_quic() -> Result<()> {
         .enable_all()
         .build()?;
     runtime.block_on(async {
-        let mut daemon = Daemon::start(None).await?;
-        kv_and_projects(&mut daemon).await?;
+        let daemon = kv_and_projects(Daemon::start(None).await?).await?;
         let client = daemon.paired_client().await?;
         let actual_home = client
             .call_as(&Request::FolderHome {}, Reply::folder_home)
@@ -638,13 +622,15 @@ async fn settings_scenarios() -> Result<()> {
     assert!(missing.diagnostics.is_empty());
     assert!(!path.exists(), "reading a missing layer must not create it");
 
-    let fixture = file_fixture(&daemon)?;
-    let created = fixture.settings_create_global_file()?;
+    let created = client.settings_create_global_file().await?;
     assert_eq!(Path::new(&created.path), path);
     assert_eq!(fs::read_to_string(&path)?, "{\n}\n");
     let existing = "{\n  \"explorer\": { \"compactFolders\": false }\n}\n";
     fs::write(&path, existing)?;
-    assert_eq!(fixture.settings_create_global_file()?.path, created.path);
+    assert_eq!(
+        client.settings_create_global_file().await?.path,
+        created.path
+    );
     assert_eq!(fs::read_to_string(&path)?, existing);
     assert!(!daemon_effective(&client).await?.explorer.compact_folders);
 
@@ -742,7 +728,7 @@ async fn daemon_effective(client: &RemoteClient) -> Result<EffectiveSettings> {
         .settings)
 }
 
-async fn settings_barrier(
+pub(crate) async fn settings_barrier(
     client: &RemoteClient,
     first: &mut quinn::RecvStream,
     second: Option<&mut quinn::RecvStream>,

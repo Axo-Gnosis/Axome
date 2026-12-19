@@ -39,7 +39,7 @@ This is the live planning document for adopting axo in Axome; the pinned revisio
 | [T19](#t19-pi-bridge-and-billed-totals) | axo `22fad44`: pi as a built-in provider bridge, billed cost totals | n/a | 15 | Implemented ([P55](design.md#decisions)); desktop smoke pending |
 | [T20](#t20-axo-f3c9bd5-model-and-provider-blocking) | axo `f3c9bd5`: model policy layers, blocking models and providers, one Providers page | n/a | 16 | Implemented ([P57](design.md#decisions)); desktop smoke pending |
 
-[P49–P51](design.md#decisions) record the chat-first layout, host and client lifetimes, per-client restore, and project split navigation. File placement, terminal tabs, and finished-run listing are implemented without changes to the axo API.
+[P49–P51](design.md#decisions) record the chat-first layout, per-client restore, and project split navigation. [D25](design.md#decisions) replaces the desktop host with a service shared by local clients. File placement, terminal tabs, and finished-run listing are implemented without changes to the axo API.
 
 ```mermaid
 flowchart LR
@@ -95,7 +95,7 @@ How each new entry, event and message renders is decided in its topic; the migra
 - **Q3.** Supervision: process group or cgroup?
 - **Q4.** Settings UI scope: which axo settings Axome surfaces (retry, `bash.promoteAfterMs`, `subagents.*`, `modelRoles`), and where project trust decisions come from.
 
-**Decisions:** [D1](design.md#decisions), [D2](design.md#decisions), [D3](design.md#decisions), [D4](design.md#decisions).
+**Decisions:** [D1](design.md#decisions), [D2](design.md#decisions), [D3](design.md#decisions), [D4](design.md#decisions). [D25](design.md#decisions) updates Q1 and Q3: only `axome-server` opens `server.db` and supervises commands. The desktop and CLI discover it through `service.json` in the same XDG data directory.
 
 ---
 
@@ -148,7 +148,7 @@ How each new entry, event and message renders is decided in its topic; the migra
 - **Q15.** Closing a tab or the app with running jobs: stop, keep the session alive, or block. Axome's idle unload would drop the session, which stops its commands and children [INFERENCE: read from code, not run].
 - **Q16.** History views: how to label "was running when the session closed".
 
-**Decisions:** [D12](design.md#decisions), [D16](design.md#decisions), [D17](design.md#decisions).
+**Decisions:** [D12](design.md#decisions), [D16](design.md#decisions), [D17](design.md#decisions). [D25](design.md#decisions) updates Q15: quitting a client leaves jobs and subagents running. Explicit **Close Chat** still stops them after confirmation.
 
 ---
 
@@ -283,7 +283,7 @@ Stage A on `cd12162` added mode commands, set-mode-then-steer with attachments i
 - **Q41.** When Axome may unload a session, now that a session owns jobs and children (ties to Q15).
 - **Q42.** Does Axome keep its own registry of live sessions for a window-wide activity view?
 
-**Decisions:** [D17](design.md#decisions), [D20](design.md#decisions), [D23](design.md#decisions).
+**Decisions:** [D17](design.md#decisions), [D20](design.md#decisions), [D23](design.md#decisions). Under [D25](design.md#decisions) the service tracks live sessions across clients. Losing the last view is not a request to stop active work.
 
 ---
 

@@ -5,6 +5,7 @@
   import { registerHostTransport } from '$lib/api/transport'
   import { desktopHostTransport } from '$lib/api/transport.desktop'
   import AppShell from '$lib/features/app-shell/AppShell.svelte'
+  import ServiceGate from '$lib/features/app-shell/ServiceGate.svelte'
   import type { Snippet } from 'svelte'
 
   installPlatform(desktopPlatform)
@@ -13,4 +14,6 @@
   let { children }: { children: Snippet } = $props()
 </script>
 
-<AppShell>{@render children()}</AppShell>
+<ServiceGate>
+  <AppShell>{@render children()}</AppShell>
+</ServiceGate>

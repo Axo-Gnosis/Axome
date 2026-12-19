@@ -2,7 +2,7 @@ use super::{
     target::{remote_error, Target},
     RouterInner, WorkspaceRouter,
 };
-use axome_core::errors::ApiError;
+use axome_protocol::errors::ApiError;
 use axome_protocol::rpc::{FileWatchDown, Open};
 use parking_lot::Mutex;
 use std::{collections::HashMap, sync::Arc};
@@ -159,56 +159,37 @@ impl FileStreams {
             .map_err(|error| ApiError::Internal(error.to_string()))?;
         let mut bytes = Vec::with_capacity(size as usize);
         progress(0, size)?;
-        let final_version = if let Target::Remote { server, path } = Target::parse(&project_path)? {
-            let client = inner.client(server).await?;
-            let (mut send, mut recv) = client
-                .open_stream(Open::FileRead {
-                    project_path: path.into(),
-                    file_path,
-                    version,
-                })
+        let target = Target::parse(&project_path)?;
+        let server = target.server();
+        let client = inner.client(server).await?;
+        let (mut send, mut recv) = client
+            .open_stream(Open::FileRead {
+                project_path: target.host_path().into(),
+                file_path,
+                version,
+            })
+            .await
+            .map_err(|error| remote_error(server, error))?;
+        let _ = send.finish();
+        let mut hash = Sha256::new();
+        let final_version = loop {
+            match read_tagged_frame_with_limit::<FileReadDown>(&mut recv, MAX_FILE_CHUNK_BYTES)
                 .await
-                .map_err(|error| remote_error(server, error))?;
-            let _ = send.finish();
-            let mut hash = Sha256::new();
-            loop {
-                match read_tagged_frame_with_limit::<FileReadDown>(&mut recv, MAX_FILE_CHUNK_BYTES)
-                    .await
-                    .map_err(|error| remote_error(server, error))?
-                {
-                    Frame::Raw(chunk) => {
-                        append_file_chunk(&mut bytes, &chunk, size)?;
-                        hash.update(&chunk);
-                        progress(bytes.len() as u64, size)?;
-                    }
-                    // The daemon's version is trusted only once our own hash agrees.
-                    Frame::Json(FileReadDown::Complete { version }) => {
-                        if axome_core::encode_hex(&hash.finalize()) != version {
-                            return Err(ApiError::Remote("File stream hash mismatch".into()));
-                        }
-                        break version;
-                    }
-                    Frame::Json(FileReadDown::Error { error }) => return Err(error.into()),
+                .map_err(|error| remote_error(server, error))?
+            {
+                Frame::Raw(chunk) => {
+                    append_file_chunk(&mut bytes, &chunk, size)?;
+                    hash.update(&chunk);
+                    progress(bytes.len() as u64, size)?;
                 }
-            }
-        } else {
-            let mut reader = inner
-                .local(move |host| host.file_open_read_stream(project_path, file_path, version))
-                .await?;
-            // Chunks land straight in the presized buffer; the reader hashes
-            // exactly the bytes it appends, so its version is this content's.
-            loop {
-                let (next_reader, next_bytes, count) = tokio::task::spawn_blocking(move || {
-                    let count = reader.read_chunk(&mut bytes);
-                    (reader, bytes, count)
-                })
-                .await?;
-                reader = next_reader;
-                bytes = next_bytes;
-                if count? == 0 {
-                    break reader.version();
+                // The daemon's version is trusted only once our own hash agrees.
+                Frame::Json(FileReadDown::Complete { version }) => {
+                    if hex::encode(hash.finalize()) != version {
+                        return Err(ApiError::Remote("File stream hash mismatch".into()));
+                    }
+                    break version;
                 }
-                progress(bytes.len() as u64, size)?;
+                Frame::Json(FileReadDown::Error { error }) => return Err(error.into()),
             }
         };
         if bytes.len() as u64 != size {
@@ -305,33 +286,25 @@ impl WorkspaceRouter {
                 .send(event)
                 .map_err(|error| ApiError::Internal(error.to_string()))
         };
-        if let Target::Remote { server, path } = Target::parse(&project_path)? {
-            let client = self.inner.client(server).await?;
-            let (mut send, mut recv) = client
-                .open_stream(Open::FileWatch {
-                    project_path: path.to_owned(),
-                    file_path,
-                })
+        let target = Target::parse(&project_path)?;
+        let server = target.server();
+        let client = self.inner.client(server).await?;
+        let (mut send, mut recv) = client
+            .open_stream(Open::FileWatch {
+                project_path: target.host_path().to_owned(),
+                file_path,
+            })
+            .await
+            .map_err(|error| remote_error(server, error))?;
+        let _ = send.finish();
+        loop {
+            match axome_remote::wire::read_frame(&mut recv)
                 .await
-                .map_err(|error| remote_error(server, error))?;
-            let _ = send.finish();
-            loop {
-                match axome_remote::wire::read_frame(&mut recv)
-                    .await
-                    .map_err(|error| remote_error(server, error))?
-                {
-                    FileWatchDown::Error { error } => return Err(error.into()),
-                    event => emit(event)?,
-                }
+                .map_err(|error| remote_error(server, error))?
+            {
+                FileWatchDown::Error { error } => return Err(error.into()),
+                event => emit(event)?,
             }
         }
-        let mut watch = self
-            .local(move |host| host.file_watch(project_path, file_path))
-            .await?;
-        emit(FileWatchDown::Ready)?;
-        while watch.changed().await {
-            emit(FileWatchDown::Changed)?;
-        }
-        Ok(())
     }
 }

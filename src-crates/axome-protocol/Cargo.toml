@@ -5,7 +5,14 @@ edition = "2021"
 license = "AGPL-3.0-or-later"
 publish = false
 
+[features]
+host = ["dep:anyhow", "dep:rusqlite", "dep:tokio"]
+
 [dependencies]
+anyhow = { workspace = true, optional = true }
+rusqlite = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+thiserror = "2"
 serde.workspace = true
 serde_json.workspace = true
 schemars.workspace = true

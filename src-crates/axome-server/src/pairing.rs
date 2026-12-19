@@ -1,34 +1,49 @@
+use crate::{auth, config};
 use anyhow::{bail, Context};
+use axome_core::errors::ApiError;
 use axome_protocol::server_config::ServerConfig;
-use axome_server::{auth, config};
+use axome_remote::Fingerprint;
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
     ptr,
 };
 
-pub fn run(
+pub struct PairingLink {
+    pub link: String,
+    pub token: String,
+    pub fingerprint: Fingerprint,
+}
+
+pub fn create_link(
     config_dir: &Path,
     config_file: &Path,
     host: Option<String>,
     listen: Option<SocketAddr>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<PairingLink> {
+    let config = config::load(config_file)?;
+    let listen = resolve_listen(&config, listen);
+    if listen.ip().is_loopback() {
+        return Err(ApiError::InvalidArgument(
+            r#"Turn on "Allow other machines to connect" first"#.into(),
+        )
+        .into());
+    }
     let host = host
         .map(Ok)
         .unwrap_or_else(|| first_non_loopback_address().map(|address| address.to_string()))?;
     authority_host(&host)?;
-    let config = config::load(config_file)?;
-    let port = resolve_listen(&config, listen).port();
+    let port = listen.port();
     let identity = config::identity(config_dir, &config)?;
     let token = auth::write_pairing_token(config_dir)?;
     let fingerprint = identity.fingerprint();
     let link = pairing_link(&host, port, &fingerprint.to_string(), &token)?;
 
-    println!("Pairing token: {token}");
-    println!("Valid for 10 minutes");
-    println!("Server fingerprint: {fingerprint}");
-    println!("Pairing link: {link}");
-    Ok(())
+    Ok(PairingLink {
+        link,
+        token,
+        fingerprint,
+    })
 }
 
 fn resolve_listen(config: &ServerConfig, listen: Option<SocketAddr>) -> SocketAddr {
@@ -187,7 +202,7 @@ mod tests {
             .path()
             .join(axome_protocol::server_config::SERVER_CONFIG_FILE);
         fs::write(&config, r#"{ "listen": "0.0.0.0:8123" }"#).unwrap();
-        let config = axome_server::config::load(&config).unwrap();
+        let config = crate::config::load(&config).unwrap();
 
         let configured = resolve_listen(&config, None);
         assert_eq!(

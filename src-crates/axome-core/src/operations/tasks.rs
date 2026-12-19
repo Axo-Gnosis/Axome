@@ -3,7 +3,7 @@ use crate::host::Host;
 use crate::services::completed_runs::RunIdentity;
 use crate::services::env::EnvironmentService;
 use crate::services::folders::resolve_folder;
-use crate::services::pty::{validate_dimensions, CompletedRunSink, PtyViewSubscriber};
+use crate::services::pty::{validate_dimensions, CompletedRunSink};
 use crate::services::runs::RunKind;
 use crate::services::settings_resolution::resolve_effective_settings_for_folder_path;
 use crate::services::shells;
@@ -37,8 +37,7 @@ impl Host {
         active_file_path: Option<String>,
         cols: u16,
         rows: u16,
-        subscriber: Option<PtyViewSubscriber>,
-    ) -> Result<Option<u64>, ApiError> {
+    ) -> Result<(), ApiError> {
         validate_dimensions(cols, rows).map_err(ApiError::InvalidArgument)?;
         let folder = resolve_folder(&folder_path)?;
         let kind = RunKind::Task {
@@ -49,15 +48,8 @@ impl Host {
             kind: kind.clone(),
         };
         self.runs.with_start(&run_id, |runs| {
-            if let Some(token) = runs.reuse(
-                &run_id,
-                &expected,
-                &self.pty,
-                subscriber.as_ref(),
-                cols,
-                rows,
-            )? {
-                return Ok(token);
+            if runs.reuse(&run_id, &expected, &self.pty)? {
+                return Ok(());
             }
             let completed = runs.reserve(&run_id, folder.clone(), kind);
             let result = self.spawn_task(
@@ -67,7 +59,6 @@ impl Host {
                 active_file_path,
                 cols,
                 rows,
-                subscriber,
                 completed,
             );
             // A PTY error after spawn retains the run and singleton so a
@@ -90,16 +81,15 @@ impl Host {
         active_file_path: Option<String>,
         cols: u16,
         rows: u16,
-        subscriber: Option<PtyViewSubscriber>,
         completed: Option<CompletedRunSink>,
-    ) -> Result<Option<u64>, ApiError> {
+    ) -> Result<(), ApiError> {
         let task = self
             .tasks
             .find(&folder, &task_id)
             .map_err(ApiError::RunLaunchRejected)?
             .ok_or_else(|| ApiError::RunLaunchRejected(format!("Task not found: {task_id}")))?;
 
-        let base_env = self.folder_env(&folder);
+        let base_env = self.folder_env_for_path(&folder);
         let resolved = self
             .tasks
             .resolve(&task, &folder, active_file_path.as_deref(), &base_env);
@@ -169,7 +159,6 @@ impl Host {
             Some(&env),
             cols,
             rows,
-            subscriber,
             on_exit,
             completed,
         );

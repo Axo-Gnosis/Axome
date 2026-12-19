@@ -72,11 +72,14 @@ impl App<'_> {
             );
             return;
         }
-        let env = self
-            .backend
-            .folder_env(self.state.folder.clone())
-            .await
-            .unwrap_or_else(|_| std::env::vars().collect());
+        let env = match self.backend.folder_env(self.state.folder.clone()).await {
+            Ok(env) => env,
+            Err(error) => {
+                self.state
+                    .set_toast(format!("Could not load shell environment: {error}"), true);
+                return;
+            }
+        };
         let folder = self.state.folder.clone();
         let run_idx = self.state.shell_runs.len();
         self.state.shell_runs.push(LocalShellRun {

@@ -6,7 +6,7 @@ license = "AGPL-3.0-or-later"
 publish = false
 
 [dependencies]
-axome-protocol = { path = "../axome-protocol" }
+axome-protocol = { path = "../axome-protocol", features = ["host"] }
 axome-browser = { path = "../axome-browser" }
 serde.workspace = true
 serde_json.workspace = true

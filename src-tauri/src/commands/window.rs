@@ -1,6 +1,6 @@
 use crate::app_state::AppState;
 use crate::windows::OpenTarget;
-use axome_core::errors::ApiError;
+use axome_protocol::errors::ApiError;
 use tauri::{AppHandle, Manager, State, WebviewWindow};
 
 #[tauri::command]

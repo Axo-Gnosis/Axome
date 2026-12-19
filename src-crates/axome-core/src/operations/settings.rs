@@ -7,11 +7,12 @@ use crate::{
 };
 use axome_protocol::settings::{
     EffectiveSettingsPayload, FormattingSettings, MemorySettings, NixSettings, PredictSettings,
-    SettingsFileResult, SettingsLayerKind, SettingsPayload, ShellConfigRecord, TypographySettings,
-    WindowSettings,
+    RemoteSettings, SettingsFileResult, SettingsLayerKind, SettingsPayload, ShellConfigRecord,
+    TypographySettings, WindowSettings,
 };
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
+use std::collections::BTreeMap;
+use std::path::Path;
 
 impl Host {
     pub fn settings_get(&self) -> Result<SettingsPayload, ApiError> {
@@ -35,11 +36,10 @@ impl Host {
         &self,
         folder_path: Option<String>,
     ) -> Result<EffectiveSettingsPayload, ApiError> {
-        // Remote workspaces have no local folder layer: the daemon owns their
-        // files, and the desktop's own settings still govern this window.
         let folder_path = folder_path
-            .filter(|path| !path.starts_with("axome://"))
-            .map(PathBuf::from);
+            .as_deref()
+            .map(crate::services::folders::resolve_folder)
+            .transpose()?;
         self.watch_settings_paths(folder_path.as_deref());
         let resolved =
             resolve_effective_settings_for_folder_path(&self.dirs, folder_path.as_deref());
@@ -50,7 +50,7 @@ impl Host {
     }
 
     /// Atomically update a section against its latest committed value.
-    pub fn settings_update_global_section(
+    pub(crate) fn settings_update_global_section(
         &self,
         section: &str,
         update: impl FnOnce(Value) -> Result<Value, ApiError>,
@@ -60,6 +60,23 @@ impl Host {
         self.settings_watchers
             .notify(SettingsLayerKind::Global, None);
         Ok(())
+    }
+
+    pub fn settings_replace_remotes(
+        &self,
+        expected: BTreeMap<String, RemoteSettings>,
+        remotes: BTreeMap<String, RemoteSettings>,
+    ) -> Result<(), ApiError> {
+        self.settings_update_global_section("remotes", |section| {
+            let current: Option<BTreeMap<String, RemoteSettings>> = serde_json::from_value(section)
+                .map_err(|error| ApiError::InvalidArgument(format!("Invalid remotes: {error}")))?;
+            if current.unwrap_or_default() != expected {
+                return Err(ApiError::InvalidArgument(
+                    "Remote settings changed; retry".into(),
+                ));
+            }
+            serde_json::to_value(remotes).map_err(|error| ApiError::Internal(error.to_string()))
+        })
     }
 
     pub fn settings_create_global_file(&self) -> Result<SettingsFileResult, ApiError> {

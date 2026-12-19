@@ -59,13 +59,15 @@ impl FolderData {
     async fn load(backend: &Backend, folder: String) -> Self {
         let scan = folder.clone();
         let (catalog, settings, sessions, nix, git_brief, bank, notes, files) = tokio::join!(
-            backend.in_folder(&folder, |h, folder| h.chat_models(folder)),
-            backend.in_folder(&folder, |h, folder| h.settings_get_effective(Some(folder))),
-            backend.in_folder(&folder, |h, folder| h.session_index_get(folder)),
-            backend.in_folder(&folder, |h, folder| h.nix_detect(folder)),
-            backend.in_folder(&folder, |h, folder| h.git_get_brief(folder)),
-            backend.in_folder(&folder, |h, folder| h.memory_folder(folder)),
-            backend.in_folder(&folder, |h, folder| h.notes_list(folder)),
+            backend.in_folder(&folder, async |c, folder| c.chat_models(folder).await),
+            backend.in_folder(&folder, async |c, folder| c
+                .settings_get_effective(Some(folder))
+                .await),
+            backend.in_folder(&folder, async |c, folder| c.session_index_get(folder).await),
+            backend.in_folder(&folder, async |c, folder| c.nix_detect(folder).await),
+            backend.in_folder(&folder, async |c, folder| c.git_get_brief(folder).await),
+            backend.in_folder(&folder, async |c, folder| c.memory_folder(folder).await),
+            backend.in_folder(&folder, async |c, folder| c.notes_list(folder).await),
             tokio::task::spawn_blocking(move || scan_project_files(Path::new(&scan), 4000)),
         );
         Self {
@@ -153,10 +155,10 @@ pub async fn run_interactive(backend: &Backend, opts: InteractiveOptions) -> Res
         stipple_rows: 0,
     };
 
-    app.bootstrap(opts.launch, opts.initial_prompt).await;
+    let mut host_events = backend.subscribe_host_events().await?;
+    app.bootstrap(opts.launch, opts.initial_prompt).await?;
     app.paint();
 
-    let mut host_events = backend.subscribe_host_events();
     let mut term_events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(180));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -202,8 +204,8 @@ pub async fn run_interactive(backend: &Backend, opts: InteractiveOptions) -> Res
                 }
                 true
             }
-            Ok(notice) = host_events.recv() => {
-                app.handle_host_notice(notice).await;
+            notice = host_events.recv() => {
+                app.handle_host_notice(notice.context("Axome service event stream closed")?).await;
                 true
             }
             maybe_shell = shell::recv_shell(&mut app.active_shell) => {
@@ -246,13 +248,14 @@ async fn recv_opt(sub: &mut Option<ChatSubscription>) -> Result<ChatEvent, Strin
 }
 
 impl App<'_> {
-    async fn bootstrap(&mut self, launch: LaunchOptions, prompt: Option<String>) {
+    async fn bootstrap(&mut self, launch: LaunchOptions, prompt: Option<String>) -> Result<()> {
         let backend = self.backend;
         let folder = self.state.folder.clone();
+        backend.set_folder(&folder, None).await?;
         let (data, usage, status, ()) = tokio::join!(
             FolderData::load(backend, folder),
-            backend.call(|h| h.axo_usage()),
-            backend.call(|h| h.memory_status()),
+            backend.call(async |c| c.axo_usage().await),
+            backend.call(async |c| c.memory_status().await),
             self.touch_project(),
         );
         self.install_folder(data);
@@ -273,14 +276,14 @@ impl App<'_> {
                         "No configured model found. Set an API key or log in with OAuth.",
                         false,
                     );
-                    return;
+                    return Ok(());
                 };
                 match launch.create(backend, &self.state.folder, catalog).await {
                     Ok(id) => id,
                     Err(err) => {
                         self.state
                             .set_toast(format!("Failed to create chat: {err}"), true);
-                        return;
+                        return Ok(());
                     }
                 }
             }
@@ -302,6 +305,7 @@ impl App<'_> {
         {
             self.state.set_toast(format!("Setup failed: {err}"), true);
         }
+        Ok(())
     }
 
     fn install_folder(&mut self, data: FolderData) {
@@ -327,10 +331,12 @@ impl App<'_> {
     async fn touch_project(&mut self) {
         let touched = self
             .backend
-            .in_folder(&self.state.folder, |h, folder| h.project_touch(folder));
+            .in_folder(&self.state.folder, async |c, folder| {
+                c.project_touch(folder).await
+            });
         let projects = match touched.await {
             Ok(projects) => projects,
-            Err(_) => match self.backend.call(|h| h.projects_list()).await {
+            Err(_) => match self.backend.call(async |c| c.projects_list().await).await {
                 Ok(projects) => projects,
                 Err(_) => return,
             },
@@ -357,6 +363,9 @@ impl App<'_> {
         })
         .await?;
         let (snapshot, sub) = self.backend.chat_attach(data.folder.clone(), id).await?;
+        self.backend
+            .set_folder(&data.folder, Some(&self.state.folder))
+            .await?;
         self.state.close_chat();
         self.install_folder(data);
         self.install_session(snapshot, sub).await;
@@ -381,7 +390,9 @@ impl App<'_> {
         self.attach_session(id.clone()).await?;
         self.state.git_brief = self
             .backend
-            .in_folder(&self.state.folder, |h, folder| h.git_get_brief(folder))
+            .in_folder(&self.state.folder, async |c, folder| {
+                c.git_get_brief(folder).await
+            })
             .await
             .ok();
         launch
@@ -426,12 +437,12 @@ impl App<'_> {
 
     async fn reload_settings(&mut self) {
         let folder = &self.state.folder;
-        let settings = self
-            .backend
-            .in_folder(folder, |h, folder| h.settings_get_effective(Some(folder)));
+        let settings = self.backend.in_folder(folder, async |c, folder| {
+            c.settings_get_effective(Some(folder)).await
+        });
         let catalog = self
             .backend
-            .in_folder(folder, |h, folder| h.chat_models(folder));
+            .in_folder(folder, async |c, folder| c.chat_models(folder).await);
         self.state.settings = settings.await.ok();
         self.state.catalog = catalog.await.ok();
     }
@@ -478,31 +489,34 @@ impl App<'_> {
         let (backend, folder) = (self.backend, self.state.folder.as_str());
         match notice {
             HostNotice::ModelsChanged => {
-                let catalog = backend.in_folder(folder, |h, folder| h.chat_models(folder));
+                let catalog =
+                    backend.in_folder(folder, async |c, folder| c.chat_models(folder).await);
                 self.state.catalog = catalog.await.ok();
             }
             HostNotice::UsageChanged => {
-                if let Ok(u) = backend.call(|h| h.axo_usage()).await {
+                if let Ok(u) = backend.call(async |c| c.axo_usage().await).await {
                     self.state.usage = u;
                 }
             }
             HostNotice::ExtensionsChanged => {
-                let extensions =
-                    backend.in_folder(folder, |h, folder| h.axo_extensions_get(Some(folder)));
+                let extensions = backend.in_folder(folder, async |c, folder| {
+                    c.axo_extensions_get(Some(folder)).await
+                });
                 self.state.extensions = extensions.await.ok();
             }
             HostNotice::SessionsChanged => {
-                let sessions = backend.in_folder(folder, |h, folder| h.session_index_get(folder));
+                let sessions =
+                    backend.in_folder(folder, async |c, folder| c.session_index_get(folder).await);
                 self.state.sessions = sessions.await.ok();
             }
             HostNotice::NotesChanged => {
-                let notes = backend.in_folder(folder, |h, folder| h.notes_list(folder));
+                let notes = backend.in_folder(folder, async |c, folder| c.notes_list(folder).await);
                 if let Ok(notes) = notes.await {
                     self.state.notes = notes;
                 }
             }
             HostNotice::NixChanged => {
-                let nix = backend.in_folder(folder, |h, folder| h.nix_detect(folder));
+                let nix = backend.in_folder(folder, async |c, folder| c.nix_detect(folder).await);
                 self.state.nix = nix.await.ok();
             }
             HostNotice::MemoryCaptureChanged(run) => self.state.update_capture(run),
@@ -535,7 +549,9 @@ impl App<'_> {
         }
 
         if let Some(login_id) = self.pending_login().map(|login| login.login_id.clone()) {
-            let status = self.backend.call(move |h| h.axo_login_status(login_id));
+            let status = self
+                .backend
+                .call(async |c| c.axo_login_status(login_id).await);
             if let Ok(status) = status.await {
                 if let Some(active) = self.pending_login() {
                     let done = matches!(status, AxoLoginStatus::Done);
@@ -576,8 +592,8 @@ impl App<'_> {
             let texts = vec![text.clone()];
             let matches = self
                 .backend
-                .in_folder(&self.state.folder, move |h, folder| {
-                    h.chat_keyword_matches(folder, sid, texts)
+                .in_folder(&self.state.folder, async |c, folder| {
+                    c.chat_keyword_matches(folder, sid, texts).await
                 });
             if let Ok(mut matches) = matches.await {
                 self.composer.keywords = matches.pop().unwrap_or_default();
@@ -589,7 +605,7 @@ impl App<'_> {
         }
         let suggestion = self
             .backend
-            .call(move |h| h.predict_complete(text, String::new()));
+            .call(async |c| c.predict_complete(text, String::new()).await);
         if let Ok(Some(sug)) = suggestion.await {
             self.composer.ghost = Some(sug.text);
         } else {
@@ -630,13 +646,11 @@ impl App<'_> {
                     session_id,
                     url,
                 } => {
-                    let backend = self.backend.clone();
+                    let client = self.backend.client.clone();
                     let folder = self.state.folder.clone();
                     tokio::spawn(async move {
-                        let target = backend.in_folder(&folder, move |h, folder| {
-                            h.chat_resolve_link(folder, session_id, url)
-                        });
-                        let prepared = match target.await {
+                        let prepared = match client.chat_resolve_link(folder, session_id, url).await
+                        {
                             Ok(axome_protocol::chat::ChatLinkTarget::File {
                                 path,
                                 is_dir: false,

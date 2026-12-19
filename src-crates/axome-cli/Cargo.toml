@@ -10,7 +10,8 @@ name = "axome-cli"
 path = "src/main.rs"
 
 [dependencies]
-axome-core = { path = "../axome-core" }
+axome-remote = { path = "../axome-remote" }
+quinn.workspace = true
 axome-protocol = { path = "../axome-protocol" }
 anyhow.workspace = true
 base64.workspace = true
@@ -27,7 +28,11 @@ serde.workspace = true
 serde_json.workspace = true
 similar = "3"
 syntect = { version = "5", default-features = false, features = ["default-syntaxes", "regex-fancy"] }
-tokio = { workspace = true, features = ["io-util", "process"] }
+tokio = { workspace = true, features = ["io-util", "process", "signal"] }
 unicode-segmentation = "1.12"
 unicode-width = "0.2"
 uuid.workspace = true
+
+[dev-dependencies]
+axome-server = { path = "../axome-server" }
+tempfile = "3"

@@ -47,6 +47,15 @@ export interface FolderEntry {
   is_dir: boolean
 }
 
+export interface ServerConfigView {
+  listen: string
+  network: boolean
+  configPath: string
+  writable: boolean
+  listenOverridden: boolean
+  restartRequired: boolean
+}
+
 export interface AppRuntimeInfo {
   name: string
   version: string
@@ -1055,7 +1064,7 @@ export interface RemoteStatusEvent extends RemoteStatus {
   server: string
 }
 
-export interface RemoteRunStatusEvent {
+export interface RunStatusEvent {
   runId: string
   state: 'reconnecting' | 'connected' | 'disconnected'
 }

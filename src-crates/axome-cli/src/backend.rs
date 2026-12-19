@@ -1,21 +1,22 @@
-//! In-process host operations for fullscreen and print clients.
+//! QUIC connection to this computer's Axome service.
 
 use std::collections::HashMap;
-use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
-use axome_core::{errors::ApiError, events::HostEvent, Host, HostOptions};
 use axome_protocol::{
     axo::AxoExtensionProblem,
     chat::{ChatEvent, ChatState},
+    errors::ApiError,
+    local::HostDirs,
     memory::MemoryCaptureRun,
+    rpc::{ChatDown, HostEventWire, Open},
 };
+use axome_remote::{client::client_endpoint, local, wire::read_frame, RemoteClient, RemoteError};
+use tokio::{runtime::Runtime, sync::mpsc};
 
-use tokio::sync::{broadcast, mpsc};
-
-/// Lightweight, cloneable host notifications broadcast to the CLI event loop.
+/// Lightweight, cloneable host notifications for the CLI event loop.
 #[derive(Debug, Clone)]
 pub enum HostNotice {
     ModelsChanged,
@@ -37,7 +38,6 @@ pub enum HostNotice {
 pub struct ChatSubscription {
     pub attach_id: String,
     pub events: mpsc::UnboundedReceiver<ChatEvent>,
-    detach: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl ChatSubscription {
@@ -63,7 +63,58 @@ impl ChatSubscription {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn reconnect_to_service_can_reattach_after_cli_shutdown() -> Result<()> {
+        use axome_protocol::chat::{ChatServiceTier, ChatThinking};
+        let root = tempfile::tempdir()?;
+        let dirs = HostDirs::under(root.path());
+        let folder = root.path().to_string_lossy().into_owned();
+        std::fs::create_dir_all(&dirs.config)?;
+        std::fs::write(
+            dirs.models_path(),
+            r#"{"providers":{"test":{"api":"openai-completions","baseUrl":"http://127.0.0.1:9/v1","models":[{"id":"m","input":["text"]}]}}}"#,
+        )?;
+        let runtime = Runtime::new()?;
+        let service = runtime.block_on(axome_server::serve(axome_server::ServeOptions {
+            dirs: dirs.clone(),
+            listen: Some("127.0.0.1:0".parse()?),
+            config_file: None,
+            web_assets_dir: None,
+            bun: None,
+            web_heartbeat: Default::default(),
+        }))?;
+        // Never fall through to starting the user's installed service in a test.
+        local::discover(&dirs)?;
+        let first = Backend::connect(dirs.clone())?;
+        let id = first.runtime.block_on(async {
+            first.set_folder(&folder, None).await?;
+            let id = first
+                .in_folder(&folder, async |c, path| {
+                    c.chat_create(
+                        path,
+                        "test/m".into(),
+                        ChatThinking::Off,
+                        ChatServiceTier::default(),
+                    )
+                    .await
+                })
+                .await?;
+            let _sub = first.chat_attach(folder.clone(), id.clone()).await?;
+            first.shutdown();
+            Ok::<_, anyhow::Error>(id)
+        })?;
+        drop(first);
+        local::discover(&dirs)?;
+        let next = Backend::connect(dirs)?;
+        let (snapshot, _sub) = next
+            .runtime
+            .block_on(next.chat_attach(folder, id.clone()))?;
+        assert_eq!(snapshot.session_id, id);
+        next.shutdown();
+        runtime.block_on(service.shutdown());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn initialized_subscription_preserves_events_after_snapshot() {
@@ -75,7 +126,6 @@ mod tests {
         let sub = ChatSubscription {
             attach_id: "new".into(),
             events,
-            detach: None,
         };
         let (snapshot, mut active) = sub.initialize(&id).await.unwrap();
         assert_eq!(snapshot.session_id, id);
@@ -101,7 +151,7 @@ mod tests {
                 state: Box::new(crate::state::test_chat()),
             }),
         ] {
-            let (tx, events) = mpsc::unbounded_channel();
+            let (tx, mut events) = mpsc::unbounded_channel();
             let has_message = matches!(
                 event,
                 Some(ChatEvent::Closed { .. } | ChatEvent::Error { .. })
@@ -109,152 +159,170 @@ mod tests {
             if let Some(event) = event {
                 tx.send(event).unwrap();
             } else {
-                drop(tx);
+                events.close();
             }
-            let detached = Arc::new(AtomicBool::new(false));
-            let flag = detached.clone();
             let sub = ChatSubscription {
                 attach_id: "a".into(),
                 events,
-                detach: Some(Box::new(move || flag.store(true, Ordering::SeqCst))),
             };
             let err = sub.initialize("other").await.err().unwrap();
             if has_message {
                 assert_eq!(err.to_string(), "gone");
             }
-            assert!(detached.load(Ordering::SeqCst));
+            assert!(tx.is_closed());
         }
     }
 }
 
-impl Drop for ChatSubscription {
-    fn drop(&mut self) {
-        if let Some(detach) = self.detach.take() {
-            detach();
-        }
-    }
-}
-
-/// In-process [`Backend`] backed directly by [`axome_core::Host`].
-#[derive(Clone)]
-pub struct Backend {
-    host: Arc<Host>,
-    events_tx: broadcast::Sender<HostNotice>,
-}
-
-impl Backend {
-    /// Creates an in-process Axome host from resolved options. Must be called
-    /// inside a Tokio runtime.
-    pub fn new(options: HostOptions) -> Result<Self> {
-        let (events_tx, _) = broadcast::channel(128);
-        let tx = events_tx.clone();
-        let host = Arc::new(Host::new(
-            options,
-            Arc::new(move |event| {
-                if let Some(notice) = map_host_event(event) {
-                    let _ = tx.send(notice);
-                }
-                Ok(())
-            }),
-        )?);
-        Ok(Self { host, events_tx })
-    }
-
-    /// Axome config directory the host resolved (overrides already applied).
-    pub(crate) fn config_dir(&self) -> &Path {
-        &self.host.dirs.config
-    }
-
-    /// Runs a synchronous host operation on the blocking pool. The returned
-    /// future owns everything it needs, so callers may keep mutating state.
-    pub(crate) fn call<T, F>(&self, f: F) -> impl Future<Output = Result<T>>
-    where
-        T: Send + 'static,
-        F: FnOnce(&Host) -> Result<T, ApiError> + Send + 'static,
-    {
-        let host = Arc::clone(&self.host);
-        async move {
-            tokio::task::spawn_blocking(move || f(&host))
-                .await
-                .map_err(|err| anyhow!("backend task failed: {err}"))?
-                .map_err(anyhow::Error::from)
-        }
-    }
-
-    /// [`Self::call`] for folder-scoped operations: owns `folder` before
-    /// spawning and hands it to `f`.
-    pub(crate) fn in_folder<T, F>(&self, folder: &str, f: F) -> impl Future<Output = Result<T>>
-    where
-        T: Send + 'static,
-        F: FnOnce(&Host, String) -> Result<T, ApiError> + Send + 'static,
-    {
-        let folder = folder.to_owned();
-        self.call(move |host| f(host, folder))
-    }
-}
-
-fn map_host_event(event: HostEvent) -> Option<HostNotice> {
+fn map_host_event(event: HostEventWire) -> Option<HostNotice> {
     match event {
-        HostEvent::ModelsChanged => Some(HostNotice::ModelsChanged),
-        HostEvent::UsageChanged => Some(HostNotice::UsageChanged),
-        HostEvent::ExtensionsChanged => Some(HostNotice::ExtensionsChanged),
-        HostEvent::SessionsChanged(_) => Some(HostNotice::SessionsChanged),
-        HostEvent::NotesChanged(_) => Some(HostNotice::NotesChanged),
-        HostEvent::NixChanged(_) => Some(HostNotice::NixChanged),
-        HostEvent::SettingsChanged(_) => Some(HostNotice::SettingsChanged),
-        HostEvent::MemoryCaptureChanged(ev) => Some(HostNotice::MemoryCaptureChanged(ev.capture)),
-        HostEvent::ExtensionStopped { id, problem, .. } => {
+        HostEventWire::ModelsChanged(()) => Some(HostNotice::ModelsChanged),
+        HostEventWire::UsageChanged(()) => Some(HostNotice::UsageChanged),
+        HostEventWire::ExtensionsChanged(()) => Some(HostNotice::ExtensionsChanged),
+        HostEventWire::SessionsChanged(_) => Some(HostNotice::SessionsChanged),
+        HostEventWire::NotesChanged(_) => Some(HostNotice::NotesChanged),
+        HostEventWire::NixChanged(_) => Some(HostNotice::NixChanged),
+        HostEventWire::SettingsChanged(_) => Some(HostNotice::SettingsChanged),
+        HostEventWire::MemoryCaptureChanged(ev) => {
+            Some(HostNotice::MemoryCaptureChanged(ev.capture))
+        }
+        HostEventWire::ExtensionStopped { id, problem, .. } => {
             Some(HostNotice::ExtensionStopped { id, problem })
         }
         _ => None,
     }
 }
 
+fn api_error(error: RemoteError) -> ApiError {
+    match error {
+        RemoteError::Wire(error) => error.into(),
+        error => ApiError::Remote(error.to_string()),
+    }
+}
+
+pub struct Backend {
+    pub runtime: Runtime,
+    pub client: Arc<RemoteClient>,
+    dirs: HostDirs,
+}
+
 impl Backend {
-    pub(crate) fn subscribe_host_events(&self) -> broadcast::Receiver<HostNotice> {
-        self.events_tx.subscribe()
+    pub fn connect(dirs: HostDirs) -> Result<Self> {
+        let runtime = Runtime::new()?;
+        let client = runtime.block_on(async {
+            let service = local::ensure_running(&dirs).await?;
+            local::connect(&client_endpoint(), &dirs, &service).await
+        })?;
+        Ok(Self {
+            runtime,
+            client: Arc::new(client),
+            dirs,
+        })
+    }
+
+    pub(crate) fn config_dir(&self) -> &Path {
+        &self.dirs.config
+    }
+
+    pub(crate) async fn call<T>(
+        &self,
+        op: impl AsyncFnOnce(&RemoteClient) -> Result<T, RemoteError>,
+    ) -> Result<T, ApiError> {
+        op(&self.client).await.map_err(api_error)
+    }
+
+    pub(crate) async fn in_folder<T>(
+        &self,
+        folder: &str,
+        op: impl AsyncFnOnce(&RemoteClient, String) -> Result<T, RemoteError>,
+    ) -> Result<T, ApiError> {
+        op(&self.client, folder.to_owned()).await.map_err(api_error)
+    }
+
+    pub(crate) async fn set_folder(&self, path: &str, previous: Option<&str>) -> Result<()> {
+        self.client
+            .folder_claim(path.to_owned())
+            .await
+            .map_err(api_error)?;
+        if let Some(previous) = previous {
+            self.client
+                .folder_release(previous.to_owned())
+                .await
+                .map_err(api_error)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn subscribe_host_events(&self) -> Result<mpsc::Receiver<HostNotice>> {
+        let (_, mut recv) = self.client.open_stream(Open::Events).await?;
+        let (tx, rx) = mpsc::channel(128);
+        tokio::spawn(async move {
+            while let Ok(event) = read_frame(&mut recv).await {
+                if let Some(notice) = map_host_event(event) {
+                    if tx.send(notice).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        Ok(rx)
     }
 
     pub(crate) async fn chat_attach(
         &self,
-        folder: String,
+        folder_path: String,
         session_id: String,
     ) -> Result<(Box<ChatState>, ChatSubscription)> {
         let attach_id = uuid::Uuid::new_v4().to_string();
-        let (tx, rx) = mpsc::unbounded_channel();
-        let sink: axome_core::events::EventSink<ChatEvent> = Arc::new(move |event| {
-            tx.send(event)
-                .map_err(|_| "chat subscriber closed".to_owned())
-        });
-        let sid_attach = session_id.clone();
-        let aid_attach = attach_id.clone();
-        let sink_attach = Arc::clone(&sink);
-        self.call(move |h| h.chat_attach(folder, sid_attach, aid_attach, sink_attach))
+        let (send, recv) = self
+            .client
+            .open_stream(Open::Chat {
+                attach_id: attach_id.clone(),
+                folder_path,
+                session_id: session_id.clone(),
+            })
             .await?;
-
-        let host_drop = Arc::clone(&self.host);
-        let sid_drop = session_id.clone();
-        let aid_drop = attach_id.clone();
-        ChatSubscription {
-            attach_id,
-            events: rx,
-            detach: Some(Box::new(move || {
-                host_drop.chat_detach_sink(&sid_drop, &aid_drop, &sink);
-            })),
-        }
-        .initialize(&session_id)
-        .await
+        let (tx, events) = mpsc::unbounded_channel();
+        tokio::spawn(forward_chat(send, recv, tx));
+        ChatSubscription { attach_id, events }
+            .initialize(&session_id)
+            .await
     }
 
     pub(crate) async fn folder_env(&self, folder: String) -> Result<HashMap<String, String>> {
-        let host = Arc::clone(&self.host);
-        tokio::task::spawn_blocking(move || host.folder_env(Path::new(&folder)))
-            .await
-            .map_err(|err| anyhow!("env task failed: {err}"))
+        Ok(self.call(async |c| c.folder_env(folder).await).await?)
     }
 
-    pub(crate) async fn shutdown(&self) {
-        let host = Arc::clone(&self.host);
-        let _ = tokio::task::spawn_blocking(move || host.shutdown()).await;
+    pub(crate) fn shutdown(&self) {
+        self.client.close();
+    }
+}
+
+// The service detaches when we drop the send half, including on snapshot timeout.
+async fn forward_chat(
+    _send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+    tx: mpsc::UnboundedSender<ChatEvent>,
+) {
+    loop {
+        let frame = tokio::select! {
+            _ = tx.closed() => break,
+            frame = read_frame::<ChatDown>(&mut recv) => frame,
+        };
+        let event = match frame {
+            Ok(ChatDown::Event { event }) => *event,
+            Ok(ChatDown::Closed { error }) => ChatEvent::Closed {
+                missing: matches!(error, axome_protocol::rpc::WireError::NotFound { .. }),
+                message: ApiError::from(error).to_string(),
+            },
+            Err(error) => ChatEvent::Closed {
+                message: error.to_string(),
+                missing: false,
+            },
+        };
+        let closed = matches!(event, ChatEvent::Closed { .. });
+        if tx.send(event).is_err() || closed {
+            break;
+        }
     }
 }

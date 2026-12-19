@@ -1,9 +1,11 @@
-#![allow(dead_code)] // each test binary uses a subset
-
+use anyhow::Context;
+use axome_lib::{host_events::DesktopEvent, router::WorkspaceRouter};
+use axome_protocol::{errors::ApiError, local::HostDirs, rpc::HostEventWire};
 use axome_remote::Identity;
 use axome_server::{auth::append_authorized, serve, ServeOptions, ServerHandle};
 use serde_json::{json, Value};
-use std::{fs, path::Path, process::Command};
+use std::{fs, path::Path, process::Command, sync::Arc, time::Duration};
+use tokio::{sync::mpsc, time::timeout};
 
 // Each isolated test spawns its own subprocess so HOME/git remain isolated for its lifetime.
 pub fn isolated_home(test_path: &str) -> Option<std::path::PathBuf> {
@@ -21,6 +23,7 @@ pub fn isolated_home(test_path: &str) -> Option<std::path::PathBuf> {
     let status = Command::new(std::env::current_exe().expect("test executable"))
         .args(["--exact", test_path, "--nocapture"])
         .env(MARKER, test_path)
+        .env("AXOME_NO_AUTOSTART", "1")
         .env("HOME", &home)
         .env("GIT_CONFIG_GLOBAL", &git_config)
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -50,22 +53,59 @@ pub fn init_repo(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub async fn start_loop(root: &Path) -> anyhow::Result<(ServerHandle, Identity, Value)> {
-    let server_config = root.join("server-config");
-    let server = serve(ServeOptions {
-        dirs: axome_core::HostDirs {
-            config: server_config.clone(),
-            data: root.join("server-data"),
-            cache: root.join("server-cache"),
-        },
+pub async fn start_service(dirs: &HostDirs) -> anyhow::Result<ServerHandle> {
+    serve(ServeOptions {
+        dirs: dirs.clone(),
         listen: Some("127.0.0.1:0".parse()?),
         config_file: None,
         web_assets_dir: None,
         bun: None,
         web_heartbeat: Default::default(),
     })
-    .await?;
-    let desktop_config = axome_core::HostDirs::under(root).config;
+    .await
+}
+
+pub fn router(dirs: &HostDirs) -> (WorkspaceRouter, mpsc::UnboundedReceiver<DesktopEvent>) {
+    let (send, events) = mpsc::unbounded_channel();
+    let sink = Arc::new(move |event| send.send(event).map_err(|error| error.to_string()));
+    (WorkspaceRouter::with_events(dirs.clone(), sink), events)
+}
+
+pub async fn probe_file_watch(
+    events: &mut mpsc::UnboundedReceiver<DesktopEvent>,
+    repository: &Path,
+    folder: &str,
+    dir: &str,
+) -> anyhow::Result<()> {
+    let probe = repository.join(dir).join("watch-probe.txt");
+    // Watch registration and the daemon's event subscription run on separate
+    // streams. Keep generating changes until both paths are ready.
+    timeout(Duration::from_secs(5), async {
+        let mut retry = tokio::time::interval(Duration::from_millis(400));
+        loop {
+            tokio::select! {
+                _ = retry.tick() => fs::write(&probe, "changed\n")?,
+                event = events.recv() => {
+                    if let DesktopEvent::Service { server, event: HostEventWire::FilesChanged(event) } =
+                        event.expect("host event channel closed")
+                    {
+                        if event.folder_path == folder && event.dirs.iter().any(|d| d == dir) {
+                            assert_eq!(server.is_some(), folder.starts_with("axome://"));
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .with_context(|| format!("timed out waiting for file watch on {}", probe.display()))?
+}
+
+pub async fn start_loop(root: &Path) -> anyhow::Result<(ServerHandle, Identity, Value)> {
+    let dirs = HostDirs::under(&root.join("remote"));
+    let server = start_service(&dirs).await?;
+    let desktop_config = HostDirs::under(root).config;
     fs::create_dir_all(&desktop_config)?;
     let remotes = json!({
         "loop": {
@@ -78,15 +118,15 @@ pub async fn start_loop(root: &Path) -> anyhow::Result<(ServerHandle, Identity, 
         serde_json::to_vec(&json!({ "remotes": remotes }))?,
     )?;
     let identity = Identity::load_or_generate(&desktop_config, "client")?;
-    append_authorized(&server_config, identity.fingerprint(), "router-test")?;
+    append_authorized(&dirs.config, identity.fingerprint(), "router-test")?;
     Ok((server, identity, remotes))
 }
 
 pub async fn close_shell(
-    router: &axome_lib::router::WorkspaceRouter,
+    router: &WorkspaceRouter,
     run_id: &str,
     folder: &str,
-) -> Result<(), axome_core::errors::ApiError> {
+) -> Result<(), ApiError> {
     router
         .terminal_action(
             folder.into(),

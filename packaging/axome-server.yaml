@@ -11,8 +11,8 @@ maintainer: Chris Toph <toph@ryot.foo>
 homepage: https://github.com/TophC7/Axome
 license: AGPL-3.0-or-later
 description: |-
-  Headless Axome daemon for remote workspaces
-  Axome server is a headless daemon for running coding-agent CLIs in remote workspaces.
+  Axome service for local and remote workspaces
+  Runs coding-agent chats and terminals for Axome clients.
 depends:
   - git
 contents:

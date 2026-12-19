@@ -12,9 +12,10 @@ Axome is a passion project in active development, built around a simple idea: pu
 
 ## Try it
 
-With [Nix](https://nixos.org/) and flakes enabled:
+With [Nix](https://nixos.org/) and flakes enabled, start the [Axome service](#the-axome-service) if it isn't already running, then launch the desktop in another terminal:
 
 ```sh
+nix run github:tophc7/Axome#axome-server -- serve
 nix run github:tophc7/Axome
 ```
 
@@ -23,24 +24,24 @@ Configure a model provider or sign in to a subscription account under **Settings
 <details>
 <summary>Install on Debian, Fedora, or Arch</summary>
 
-Packages use your distribution's GTK, WebKitGTK, and graphics drivers.
+The desktop needs the matching `axome-server` package. Download both from the same release; the Arch package bundles both. Packages use your distribution’s GTK, WebKitGTK, and graphics drivers.
 
 ### Debian
 
-Download the `.deb` for your architecture from [GitHub Releases](https://github.com/TophC7/Axome/releases/latest), then install:
+Download both `.deb` files for your architecture from [GitHub Releases](https://github.com/TophC7/Axome/releases/latest), then install:
 
 ```sh
-sudo apt install ./axome_*_$(dpkg --print-architecture).deb
+sudo apt install ./axome_*_$(dpkg --print-architecture).deb ./axome-server_*_$(dpkg --print-architecture).deb
 ```
 
 Available for Debian 13+ and Ubuntu 24.04+ on `amd64` and `arm64`. To update, install a newer release with the same command.
 
 ### Fedora
 
-Download the `.rpm` for your architecture from [GitHub Releases](https://github.com/TophC7/Axome/releases/latest), then install:
+Download both `.rpm` files for your architecture from [GitHub Releases](https://github.com/TophC7/Axome/releases/latest), then install:
 
 ```sh
-sudo dnf install ./axome-*-1.$(uname -m).rpm
+sudo dnf install ./axome-[0-9]*-1.$(uname -m).rpm ./axome-server-*-1.$(uname -m).rpm
 ```
 
 Supports Fedora 40+ on `x86_64` and `aarch64`. To update, install a newer release with the same command.
@@ -70,13 +71,40 @@ Supports `x86_64` and `aarch64`.
 
 ### Terminal client
 
-Axome also includes `axome-cli`, a fullscreen terminal client and one-shot CLI for [axo](https://git.ryot.foo/toph/axo) and Axome that shares the same configuration, providers, and sessions:
+`axome-cli` is a fullscreen terminal client and one-shot CLI. It connects only to this computer’s service, sharing the desktop’s settings, providers and sessions. Quitting the TUI leaves chats running. With the service running as above:
 
 ```sh
 nix run github:tophc7/Axome#axome-cli
 ```
 
-Linux `.deb`, `.rpm`, and portable `.tar.gz` builds (`x86_64` and `aarch64`) are published alongside desktop and server releases. In the CLI, `Ctrl+L` opens **Providers & Accounts**: up to ten providers fill the space available, with cached subscription usage below them. `Enter` logs in (or enters a key when login is not offered), `k` enters a key on a provider that also logs in, and `d` removes or logs out; the sheet header shows only the selected row's allowed keys. Each row shows how many of its models are shown and whether it is blocked; blocking is changed in the desktop or web app's **Settings → Providers**. `r` refreshes usage for every provider on the host, whichever row is selected, and an error toast names any provider that failed. See [src-crates/axome-cli/README.md](src-crates/axome-cli/README.md) for flags, shortcuts, and Home Manager setup.
+For Linux `.deb`, `.rpm`, and portable `.tar.gz` builds (`x86_64` and `aarch64`), install `axome-cli` and `axome-server` from the same release.
+
+In the CLI, `Ctrl+L` opens **Providers & Accounts**: up to ten providers fill the space available, with cached subscription usage below them. `Enter` logs in (or enters a key when login is not offered), `k` enters a key on a provider that also logs in, and `d` removes or logs out; the sheet header shows only the selected row's allowed keys. Each row shows how many of its models are shown and whether it is blocked; blocking is changed in the desktop or web app's **Settings → Providers**. `r` refreshes usage for every provider on the host, whichever row is selected, and an error toast names any provider that failed. See [src-crates/axome-cli/README.md](src-crates/axome-cli/README.md) for flags, shortcuts, and Home Manager setup.
+
+## The Axome service
+
+`axome-server` runs chats, background jobs, shells, tasks and language servers, and manages files, settings, credentials and the database. Only one instance can run per data directory. Closing every client leaves work running **while the service is running**. Logging out may stop a user service.
+
+If the service isn’t running, the first desktop or CLI client runs `systemctl --user start axome-server.service`. Without a user unit, run `axome-server serve` yourself. The desktop shows a reconnect screen if it loses the connection; use **Retry** after fixing the problem.
+
+```sh
+systemctl --user enable axome-server.service   # start at login instead of on first use
+systemctl --user restart axome-server.service
+systemctl --user stop axome-server.service
+journalctl --user -u axome-server
+```
+
+**Stopping or restarting interrupts work for all connected clients.** For a user unit, the desktop command palette also offers **Restart Axome Service** and **Stop Axome Service**, with a working-chat count when known. Use the palette to stop from an open desktop so reconnect won’t start the unit again. Manage a manually started service in its own terminal.
+
+With the flake’s `homeManagerModules.axome`, `programs.axome.service.enable` defaults to true with the desktop or CLI unless NixOS already runs the service for that user. Set `programs.axome.service.startAtLogin = true` for login startup (default false); `programs.axome.service.package` selects the server package (default: the flake’s `axome-server`). Restart when ready to use an updated service. With standalone Home Manager, disable the user unit yourself if a system unit already serves that account.
+
+### Upgrade note
+
+Moving from the embedded desktop engine? Update the desktop, CLI and **all** servers together. The QUIC protocol is now `axome/2`; older versions can’t connect. Desktop and CLI installs now need the matching server package.
+
+1. Finish running work, quit your clients and stop your services. Before the first new launch, run `.axome/scripts/migrate-service-db.fish` once from this checkout as the desktop user. The script checks for `axome` and `axome-server` processes under your account only and requires an unlocked data directory. It moves `axome.db` to `server.db`, including SQLite sidecars. If both exist, desktop data wins: the old server database is kept as `server.db.pre-service`, not merged. No desktop database means nothing to move. Window positions reset once.
+2. On packaged servers that should remain reachable, set `"listen": "0.0.0.0:7420"` in `~/.config/axome/server.jsonc` before starting the new service. The NixOS server module already sets this by default.
+3. Remove `--data-dir`, `--cache-dir` and `--bun` from `axome-cli` invocations. Its `--config-dir` now affects only `cli.json` presentation preferences.
 
 ## Why I built Axome
 
@@ -174,7 +202,7 @@ Axo chats run on [axo](https://git.ryot.foo/toph/axo), an embeddable agent-harne
 - **Bundled keyword:** writing `orchestrate` in a message has the agent split the request across subagents and integrate their results, and switches the chat to `@conduct`, which stays for later turns. Turn it off with the keyword toggles in **Settings → Behavior**.
 - **Bundled modes:** `/research`, `/plan`, `/plan:roadmap` and `/plan:step` (see **Plan and research modes** below), overridable with `.md` files in `~/.config/axome/axo/modes/` and `.axome/axo/modes/`.
 - **Your files:** user prompts, agents, modes, keywords and skills live in `~/.config/axome/axo/{prompts,agents,modes,keywords,skills}` and `~/.config/axome/axo/AGENTS.md`; a folder adds `.axome/axo/{prompts,agents,modes,keywords,skills}` (alongside `.agents/skills`). In the editor, their frontmatter offers key and value completion and hover descriptions, and flags invalid values (and, in agent files, unknown keys). Credentials are stored in `~/.local/share/axome/axo/auth.json`, sessions in `~/.local/share/axome/axo/sessions/`, and the model catalog cache in `~/.cache/axome/axo/`.
-- **Session lifecycle:** the host runs chats and terminals. Switching chats or projects doesn't stop them, and detaching or reloading a view doesn't end a chat. **Close Chat** ends the session on the host running it, even if its worktree has since been removed, without deleting its history. When background jobs or subagents are active, choose **Stop and Close** to stop them and close the chat, or **Cancel** to keep it running. Axome also asks for confirmation before closing if it can't verify whether background work is active.
+- **Session lifecycle:** the service keeps chats and terminals running when you switch projects, reload a view or quit the desktop. **Close Chat** ends the session on the host running it, even if its worktree has since been removed, without deleting its history. When background jobs or subagents are active, choose **Stop and Close** to stop them and close the chat, or **Cancel** to keep it running. Axome also asks for confirmation before closing if it can't verify whether background work is active.
 
 **Plan and research modes.** Four modes are bundled. Only you can enter them (`/name`, optionally followed by a prompt), they run on `@reason`, and they are overridable like any mode:
 
@@ -326,17 +354,27 @@ The **Notes** view in the right rail holds small things you jot down for a folde
 
 ### Work on remote hosts or in the browser
 
-Run `axome-server` on another Linux machine to open remote projects from the desktop app over QUIC (with mTLS fingerprint pairing), or enable its web listener to use Axome directly in a browser. Web clients connect directly over `/ws` with no `?workbench=` URLs and no "Takeover" or "Open Elsewhere" lockouts. Multiple desktop and browser clients can attach to the same host at once and share its saved projects and active work. Disconnecting or closing a window or browser tab leaves chats, shells, and tasks running on a remote daemon as long as the daemon is still running.
+The desktop uses QUIC with mutual TLS for both local and paired hosts. Multiple clients can use the same service and share its saved projects and active work. Disconnecting leaves chats, shells and tasks running locally and remotely.
+
+The optional browser interface connects directly to the service over `/ws`. It’s off by default and separate from QUIC pairing. **The web listener has no authentication and grants access as the service user.** Keep it on loopback.
 
 Each desktop window and browser tab keeps its own open items, active project, and right pane for each project. You can open the same file in two desktop windows without Axome redirecting focus. A browser tab with no saved layout starts from the last layout saved in that browser; once initialized, changes in one tab don't replace another tab's layout, even on reload. Browser tabs also use independent language-server sessions, so closing one tab does not interrupt code intelligence in another.
 
-Closing a desktop window while another remains open, switching projects, or hiding the split detaches terminal views without stopping their runs. A restored terminal tab attaches by run ID; it never reruns its command. Restart closes the run and starts a new one in the same tab. You can attach to the same terminal from multiple clients; the last resize wins. Quitting desktop stops local terminals. Closing a client connected to a daemon, including a browser tab, leaves daemon runs alone.
+Closing a desktop window or browser tab, switching projects, or hiding the split detaches terminal views without stopping their runs. The desktop saves both local and remote terminal tabs. After a reload or relaunch, restored tabs reattach by run ID without rerunning commands. Both show a reconnecting state when the connection drops. Restart closes the run and starts a new one in the same tab. You can attach to the same terminal from multiple clients; the last resize wins.
 
-**Stop** ends execution for every attached client but keeps the finished run in its tab and in **Projects**. **Close Tab** (including × and middle-click) stops a live run and releases it; dismissing a finished row with × does the same for a finished run. If the run's host is unreachable, Stop and Close fail and the tab stays; reconnect and try again. The daemon keeps a rolling output tail for at most 200 finished runs for seven days. Exit records remain discoverable until dismissed even after the tail expires; opening one shows **Terminal output expired**. Local finished runs are kept for the life of the desktop app, and local terminal tabs are not restored after it quits.
+**Stop** ends execution for every attached client but keeps the finished run in its tab and in **Projects**. **Close Tab** (including × and middle-click) stops a live run and releases it; dismissing a finished row with × does the same for a finished run. If the run's host is unreachable, Stop and Close fail and the tab stays; reconnect and try again. Each service, local or remote, keeps a rolling output tail for at most 200 finished runs for seven days. Exit records remain discoverable until dismissed even after the tail expires; opening one shows **Terminal output expired**.
 
-The flake exports `packages.<system>.axome-server`, `packages.<system>.axome-cli`, `nixosModules.axome-server`, and `homeManagerModules.axome` for declarative setups, alongside `.deb`, `.rpm`, and tarball server and CLI artifacts on GitHub Releases.
+### Allow other machines to connect
 
-The server, the CLI, and the desktop app read the same per-user configuration (`~/.config/axome/settings.jsonc`, `models.jsonc`, `axo/`). On a headless host, manage it with `homeManagerModules.axome` and `programs.axome.package = null`, which skips the desktop app (add `programs.axome.cli.enable = true` if you want `axome-cli` installed). To give a server its own configuration instead, point `services.axome-server.xdgConfigHome` elsewhere.
+By default the service listens only on `127.0.0.1:7420`. On the computer you want to reach:
+
+1. In the desktop app, open **Settings → Remote Servers → This computer** and turn on **Allow other machines to connect**. This listens on all IPv4 interfaces. Only a local client can change it. A read-only config or `--listen` override disables the switch.
+2. Choose **Restart service** to apply the change. Turning access off also requires a restart. Allow the UDP port through your firewall for trusted networks only.
+3. Choose **Pair a device** and privately send the single-use link to the other computer. It expires after 10 minutes. Paste it in **Settings → Remote Servers → Pairing** there, verify the fingerprint and confirm the name.
+
+For a headless install, use the `axome-server` release package or the flake’s `packages.<system>.axome-server`. Packaged servers need an explicit `"listen": "0.0.0.0:7420"` in `~/.config/axome/server.jsonc` for remote access. Start or restart the service, then run `axome-server pair` (add `--host hostname` if the detected address isn’t reachable). The `nixosModules.axome-server` system unit defaults to that network address; manage it as a system service, not with `--user`.
+
+To manage settings without installing the desktop, use `homeManagerModules.axome` with `programs.axome.package = null`. Enable `programs.axome.cli.enable` for the terminal client, or `programs.axome.service.enable` for just the user service. To give a NixOS server its own configuration, point `services.axome-server.xdgConfigHome` elsewhere.
 
 Set `"supervision": "processGroup"` (the default) or `"supervision": "cgroup"` in
 `~/.config/axome/server.jsonc` to choose command process supervision. Cgroup mode
@@ -348,13 +386,21 @@ The NixOS module exposes `services.axome-server.supervision`, defaulting to
 to disable delegation. Supported cgroup deployments are the NixOS module and
 direct binaries with delegated cgroups.
 
+### Sharing configuration across machines
+
+A remote chat uses its host’s providers, roles, definitions, tools, memory and project environment. Appearance, window preferences, shortcuts and paired servers stay on the desktop you’re using.
+
+- **Share selected files** by symlink or network path, not the whole Axome directory. Point `memory.banks.<name>.path` at shared Markdown notes; each machine keeps its own index. Avoid editing the same note concurrently. Definitions under `~/.config/axome/axo/` (agents, modes, skills, keywords, prompts and `AGENTS.md`) and extension sources can be shared for reading. Changes from another machine may need a new chat or reload.
+- **Prefer local copies of `settings.jsonc` and `models.jsonc`.** Symlinks work, but file watchers can miss remote edits and simultaneous saves can overwrite each other. Settings also contain device preferences.
+- **Keep private per machine:** data and cache directories, SQLite databases, chat journals, credentials, installed extensions and their data, service discovery files, and all pairing keys and identities (including `client.pem` and `server.pem` in the config directory). Network filesystem locks aren’t a safe way to share live state.
+
 ## Worth knowing
 
 - **Active development, Linux-first.** Expect rough edges and changes as the project grows. I do daily-drive it however, so it's stable enough.
 - **Sessions in the same project share its working tree.** Multiple chats or terminals in one project do not create isolated worktrees; create a separate worktree for independent edits.
-- **Where Axome keeps things.** The desktop app and `axome-server` share one XDG layout: config in `~/.config/axome`, data in `~/.local/share/axome` (desktop `axome.db` and its webview storage under `webview/`, or `axome-dev.db` and `webview-dev/` under `bun app:dev`, server `server.db`), cache in `~/.cache/axome`. `axome-server` relocates each with `--config-dir`, `--data-dir` and `--cache-dir`, or through `XDG_*_HOME`; the NixOS module sets those variables through its `xdgConfigHome`, `xdgDataHome` and `xdgCacheHome` options. All config files use `camelCase` keys and values; old `snake_case` keys are reported as unknown settings.
+- **Where Axome keeps things.** Config lives in `~/.config/axome`, data in `~/.local/share/axome`, cache in `~/.cache/axome` (override with `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`). The service stores `server.db`, `service.lock`, `service.json` and its private local client identity `local-client.pem` in the data directory. Local clients must see that same directory. The desktop keeps `desktop/windows.json` and `webview/` there (`desktop/windows-dev.json` and `webview-dev/` for debug builds). The server accepts `--config-dir`, `--data-dir` and `--cache-dir`; the NixOS module sets the XDG variables via `xdgConfigHome`, `xdgDataHome` and `xdgCacheHome`. Config files use `camelCase`; old `snake_case` keys are reported as unknown settings.
 - **Integrations.** Language support and formatters are bundled as integrations. Additional packages use `<data dir>/integrations/<id>/integration.json`; the old package directory is not read. Run **Reload Integrations** from the command palette to reload the active host's catalog.
-- **Coming from Sworm?** Global settings, app-owned state (the cached session index, Nix env cache) and server state start fresh under the Axome names; nothing in `~/.config/sworm`, `~/.local/share/dev.sworm` or `~/.cache/sworm` is read or migrated. Only per-project folders carry over: rename each repo's `.sworm/` to `.axome/` (its old `issues.db` is no longer read), then update `.sworm/` paths and `dev.sworm.*` integration IDs in its settings and tasks. Remote desktop and `axome-server` must both be Axome builds; the wire protocol is `axome/1`.
+- **Coming from Sworm?** Global settings, app-owned state (the cached session index, Nix env cache) and server state start fresh under the Axome names; nothing in `~/.config/sworm`, `~/.local/share/dev.sworm` or `~/.cache/sworm` is read or migrated. Only per-project folders carry over: rename each repo's `.sworm/` to `.axome/` (its old `issues.db` is no longer read), then update `.sworm/` paths and `dev.sworm.*` integration IDs in its settings and tasks. Remote desktop and `axome-server` must both be Axome builds; the wire protocol is `axome/2`.
 
 ## Development
 
@@ -368,11 +414,17 @@ bun install
 bun run app:dev
 ```
 
-The shell pins a Rust nightly so rustc can type-check a large crate on several threads. Dev builds keep incremental compilation, line numbers and optimized local inference, but skip optimization for most dependencies. Plain `cargo build` and `bun app:dev` use the same **Axome (Dev)** identity and database. Switching between them no longer changes the Tauri config.
+`bun run app:dev` builds and starts a private service with config, data and cache under `$XDG_STATE_HOME/axome-dev/` (default `~/.local/state/axome-dev/`, kept off the checkout in case it is a network share), listening on `127.0.0.1:7440`. The script stops its service on exit. Development modes disable client autostart (`AXOME_NO_AUTOSTART=1`).
+
+- `bun run app:dev -- --real` stops your installed user service and runs the development service **on your real data**. Close installed clients first. Afterwards, restart it with `systemctl --user start axome-server.service`.
+- `bun run app:dev -- --no-service` uses an already running service in your current XDG environment.
+- `.axome/scripts/dev-remote.fish` runs isolated local and paired services for remote testing.
+
+The shell pins a Rust nightly so rustc can type-check a large crate on several threads. Dev builds keep incremental compilation, line numbers and optimized local inference, but skip optimization for most dependencies.
 
 The dev shell provides AWS-LC, SQLite and Zstandard through `pkg-config` so Cargo need not compile their C sources. This doesn’t add a system-library requirement to the release packages.
 
-Build and run the Nix package from the checkout (stable Rust, release optimizations, embedded UI):
+Build and run from the checkout (stable Rust, release optimizations, embedded UI). If needed, run `nix run .#axome-server -- serve` in another terminal first:
 
 ```sh
 nix build

@@ -12,6 +12,7 @@ use tokio::sync::{watch, Mutex};
 pub(crate) struct Session {
     pub fingerprint: Option<Fingerprint>,
     pub authorized: bool,
+    pub local: bool,
     pub subscriber_id: String,
     pub folders: HashSet<PathBuf>,
     pub folder_aliases: HashMap<PathBuf, PathBuf>,
@@ -20,10 +21,11 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    pub(crate) fn new(fingerprint: Option<Fingerprint>, authorized: bool) -> Self {
+    pub(crate) fn new(fingerprint: Option<Fingerprint>, authorized: bool, local: bool) -> Self {
         Self {
             fingerprint,
             authorized,
+            local,
             subscriber_id: uuid::Uuid::new_v4().to_string(),
             folders: HashSet::new(),
             folder_aliases: HashMap::new(),
@@ -91,7 +93,7 @@ pub(crate) async fn cleanup_session(
 
 #[cfg(test)]
 pub(crate) fn paired_session(id: &str) -> Mutex<Session> {
-    let mut session = Session::new(Some(Fingerprint([0; 32])), true);
+    let mut session = Session::new(Some(Fingerprint([0; 32])), true, false);
     session.subscriber_id = id.into();
     Mutex::new(session)
 }

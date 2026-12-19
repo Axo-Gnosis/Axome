@@ -1,9 +1,11 @@
-use axome_core::{errors::ApiError, services::folders::split_remote_path};
+use axome_protocol::{errors::ApiError, paths::split_remote_path};
 use axome_remote::RemoteError;
 use std::path::PathBuf;
 
+pub(crate) const LOCAL: &str = "";
+
 pub enum Target<'a> {
-    Local,
+    Local(&'a str),
     Remote { server: &'a str, path: &'a str },
 }
 
@@ -12,11 +14,27 @@ impl<'a> Target<'a> {
     pub fn parse(project_path: &'a str) -> Result<Self, ApiError> {
         Ok(match split_remote_path(project_path)? {
             Some((server, path)) => Self::Remote { server, path },
-            None => Self::Local,
+            None => Self::Local(project_path),
         })
     }
 
+    pub fn server(&self) -> &'a str {
+        match self {
+            Self::Local(_) => LOCAL,
+            Self::Remote { server, .. } => server,
+        }
+    }
+
+    pub fn host_path(&self) -> &'a str {
+        match self {
+            Self::Local(path) | Self::Remote { path, .. } => path,
+        }
+    }
+
     pub fn remote_uri(server: &str, path: &str) -> String {
+        if server == LOCAL {
+            return path.to_owned();
+        }
         format!("axome://{server}/{}", path.trim_start_matches('/'))
     }
 
@@ -51,46 +69,33 @@ impl<'a> Target<'a> {
     }
 }
 
-/// Absolute URI of a workspace-relative path inside a remote folder.
-pub(super) fn remote_child_uri(server: &str, folder: &str, relative: &str) -> PathBuf {
-    let folder = folder.trim_end_matches('/');
-    let relative = relative.trim_start_matches('/');
-    PathBuf::from(Target::remote_uri(server, &format!("{folder}/{relative}")))
-}
-
-/// Clipboard sources name files on the host that owns them. A local path here
-/// would be a file the daemon cannot see, and another server's URI a file
-/// neither host can reach, so both are refused instead of silently pasting
-/// whatever happens to exist at that path on the daemon.
-pub(super) fn remote_paste_source(server: &str, source: &str) -> Result<String, ApiError> {
+/// Clipboard sources must belong to the destination host.
+pub(super) fn paste_source(server: &str, source: &str) -> Result<String, ApiError> {
     match Target::parse(source)? {
-        Target::Remote {
-            server: origin,
-            path,
-        } if origin == server => Ok(path.to_owned()),
+        target if target.server() == server => Ok(target.host_path().to_owned()),
+        Target::Remote { server: origin, .. } if server == LOCAL => Err(ApiError::Remote(format!(
+            "pasting remote files from `{origin}` into a local workspace is not supported"
+        ))),
         Target::Remote { server: origin, .. } => Err(ApiError::Remote(format!(
             "cannot paste files from `{origin}` into a workspace on `{server}`"
         ))),
-        Target::Local => Err(ApiError::Remote(format!(
+        Target::Local(_) => Err(ApiError::Remote(format!(
             "pasting local files into a remote workspace is not supported: {source}"
         ))),
     }
 }
 
-pub(super) fn remote_paste_sources(
-    server: &str,
-    sources: &[String],
-) -> Result<Vec<String>, ApiError> {
+pub(super) fn paste_sources(server: &str, sources: &[String]) -> Result<Vec<String>, ApiError> {
     sources
         .iter()
-        .map(|source| remote_paste_source(server, source))
+        .map(|source| paste_source(server, source))
         .collect()
 }
 
 /// Refuse a remote target for a command that can only act on this machine.
 pub fn reject_remote(command: &str, path: &str) -> Result<(), ApiError> {
     match Target::parse(path)? {
-        Target::Local => Ok(()),
+        Target::Local(_) => Ok(()),
         Target::Remote { .. } => Err(ApiError::Remote(format!(
             "{command} is not supported on remote workspaces"
         ))),
@@ -99,20 +104,15 @@ pub fn reject_remote(command: &str, path: &str) -> Result<(), ApiError> {
 
 /// Nested worktree paths must stay on the same host as the repository route.
 pub(super) fn worktree_host_path(route: &str, nested: &str) -> Result<String, ApiError> {
-    match (Target::parse(route)?, Target::parse(nested)?) {
-        (Target::Local, Target::Local) => Ok(nested.to_owned()),
-        (
-            Target::Remote { server, .. },
-            Target::Remote {
-                server: owner,
-                path,
-            },
-        ) if server == owner => Ok(path.to_owned()),
-        _ => Err(ApiError::InvalidArgument(format!(
-            "Worktree paths must be on the same host as {route}: {nested}"
-        ))),
+    let target = Target::parse(nested)?;
+    if target.server() == Target::parse(route)?.server() {
+        return Ok(target.host_path().to_owned());
     }
+    Err(ApiError::InvalidArgument(format!(
+        "Worktree paths must be on the same host as {route}: {nested}"
+    )))
 }
+
 pub(crate) fn remote_error(server: &str, error: RemoteError) -> ApiError {
     match error {
         RemoteError::Wire(error) => {
@@ -129,7 +129,11 @@ pub(crate) fn remote_error(server: &str, error: RemoteError) -> ApiError {
         RemoteError::Connection(message)
         | RemoteError::Timeout(message)
         | RemoteError::Transport(message)
-        | RemoteError::Identity(message) => ApiError::Remote(format!("{server}: {message}")),
+        | RemoteError::Identity(message) => ApiError::Remote(if server == LOCAL {
+            message
+        } else {
+            format!("{server}: {message}")
+        }),
     }
 }
 
@@ -143,15 +147,4 @@ pub(crate) fn daemon_root_path(server: &str, root_path: &str) -> String {
         }) if owner == server => path.to_owned(),
         _ => root_path.to_owned(),
     }
-}
-
-pub(super) fn reject_remote_sources(sources: &[String]) -> Result<(), ApiError> {
-    for source in sources {
-        if let Target::Remote { server, .. } = Target::parse(source)? {
-            return Err(ApiError::Remote(format!(
-                "pasting remote files from `{server}` into a local workspace is not supported"
-            )));
-        }
-    }
-    Ok(())
 }

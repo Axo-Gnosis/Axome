@@ -1,5 +1,9 @@
-use super::{target::remote_error, RouterInner};
-use axome_core::{errors::ApiError, events::EventSink};
+use super::{
+    target::{remote_error, LOCAL},
+    RouterInner,
+};
+use crate::host_events::EventSink;
+use axome_protocol::errors::ApiError;
 use axome_protocol::{
     lsp::LspEvent,
     rpc::{LspDown, LspUp, Open},
@@ -33,16 +37,14 @@ enum SessionState {
         up: mpsc::Sender<String>,
         /// Aborting the pump drops the send stream, which is the daemon's kill
         /// signal, and aborts the stream's reader with it.
-        task: JoinHandle<()>,
+        _task: AbortOnDrop,
     },
-    /// The stream ended, so the remote server died with it. The slot is kept:
-    /// this session id must report the failure rather than let its traffic fall
-    /// through to the local host, which has no server for it.
+    /// Kept until the client stops the session or reclaims its id.
     Ended,
 }
 
 /// One stream's exclusive claim on a session id.
-struct RemoteLspSession {
+struct LspSession {
     server: String,
     owner_id: Option<String>,
     /// Teardown is applied by lease, never by session id alone, so a dying
@@ -52,13 +54,13 @@ struct RemoteLspSession {
 }
 
 /// LSP sessions running on a daemon, each one owning a QUIC stream whose close
-/// kills the remote server. Sessions are never resumed: Monaco re-initializes.
-pub(crate) struct RemoteLspService {
-    sessions: Mutex<HashMap<String, RemoteLspSession>>,
+/// kills the language server. Sessions are never resumed: Monaco re-initializes.
+pub(crate) struct LspStreams {
+    sessions: Mutex<HashMap<String, LspSession>>,
     next_lease: AtomicU64,
 }
 
-impl RemoteLspService {
+impl LspStreams {
     pub(crate) fn new() -> Self {
         Self {
             sessions: Mutex::new(HashMap::new()),
@@ -98,9 +100,6 @@ impl RemoteLspService {
         let mut sessions = self.sessions.lock();
         if let Some(session) = sessions.get(session_id) {
             if !matches!(session.state, SessionState::Ended) {
-                // Same shape as the local host's refusal: a reloaded webview
-                // leaves its own stream running, and only the id's owner may
-                // replace it.
                 return Err(ApiError::LspAlreadyActive {
                     session_id: session_id.to_owned(),
                 });
@@ -109,7 +108,7 @@ impl RemoteLspService {
         let lease = self.next_lease.fetch_add(1, Ordering::Relaxed);
         sessions.insert(
             session_id.to_owned(),
-            RemoteLspSession {
+            LspSession {
                 server: server.to_owned(),
                 owner_id,
                 lease,
@@ -134,11 +133,16 @@ impl RemoteLspService {
             })
             .await
             .map_err(|error| remote_error(server, error))?;
+        let service = if server == LOCAL {
+            "Local service"
+        } else {
+            server
+        };
         match timeout(READY_TIMEOUT, read_frame::<LspDown>(&mut recv)).await {
             Ok(Ok(LspDown::Ready)) => {}
             Ok(Ok(LspDown::Event { event })) => {
                 return Err(ApiError::Remote(format!(
-                    "{server}: LSP stream answered with an event before it was ready: {event:?}"
+                    "{service}: LSP stream answered with an event before it was ready: {event:?}"
                 )))
             }
             Ok(Err(error)) => {
@@ -147,7 +151,7 @@ impl RemoteLspService {
             }
             Err(_) => {
                 return Err(ApiError::Remote(format!(
-                    "{server}: LSP stream did not open in time"
+                    "{service}: LSP stream did not open in time"
                 )))
             }
         }
@@ -161,7 +165,7 @@ impl RemoteLspService {
                 // is undoing instead of racing ahead of it.
                 session.state = SessionState::Running {
                     up,
-                    task: tokio::spawn(pump(
+                    _task: AbortOnDrop(tokio::spawn(pump(
                         Arc::downgrade(router),
                         session_id.to_owned(),
                         lease,
@@ -169,41 +173,34 @@ impl RemoteLspService {
                         recv,
                         up_rx,
                         events,
-                    )),
+                    ))),
                 };
                 Ok(())
             }
             // Cancelled or window-closed while the stream opened. Dropping the
             // stream here is the daemon's kill signal, so nothing is stranded.
             _ => Err(ApiError::Remote(format!(
-                "{server}: LSP session {session_id} was released while it started"
+                "{service}: LSP session {session_id} was released while it started"
             ))),
         }
     }
 
-    /// `None` when this session is local, so the caller falls back to `Host`.
-    /// A claimed session always answers, even when its stream is gone: routing
-    /// remote traffic to the local host would silently start a second server.
-    pub(crate) fn send(
-        &self,
-        session_id: &str,
-        message_json: &str,
-    ) -> Option<Result<(), ApiError>> {
+    pub(crate) fn send(&self, session_id: &str, message_json: String) -> Result<(), ApiError> {
         let sessions = self.sessions.lock();
-        let session = sessions.get(session_id)?;
-        Some(match &session.state {
-            SessionState::Running { up, .. } => {
-                up.try_send(message_json.to_owned()).map_err(|error| {
-                    ApiError::Remote(format!("remote LSP session is unavailable: {error}"))
-                })
-            }
+        let session = sessions
+            .get(session_id)
+            .ok_or_else(|| ApiError::NotFound(format!("Unknown LSP session: {session_id}")))?;
+        match &session.state {
+            SessionState::Running { up, .. } => up
+                .try_send(message_json)
+                .map_err(|error| ApiError::Remote(format!("LSP session is unavailable: {error}"))),
             SessionState::Opening => Err(ApiError::Remote(format!(
-                "remote LSP session {session_id} is still starting"
+                "LSP session {session_id} is still starting"
             ))),
             SessionState::Ended => Err(ApiError::Remote(format!(
-                "remote LSP session {session_id} has ended"
+                "LSP session {session_id} has ended"
             ))),
-        })
+        }
     }
 
     pub(crate) fn server_for(&self, session_id: &str) -> Option<String> {
@@ -216,10 +213,7 @@ impl RemoteLspService {
     /// Drop the stream. The daemon kills the server when it closes, so this is
     /// both the local teardown and the remote one.
     pub(crate) fn cancel(&self, session_id: &str) {
-        let released = self.sessions.lock().remove(session_id);
-        if let Some(session) = released {
-            session.abort();
-        }
+        self.sessions.lock().remove(session_id);
     }
 
     /// Drop a session whose stream already ended, reporting whether that was
@@ -238,22 +232,11 @@ impl RemoteLspService {
         false
     }
 
-    /// Window-close parity with `Host::lsp.kill_owner`: a closed window's LSP
-    /// servers die with it, wherever they run. Session ids are per window, so
-    /// this never reaches another window's servers.
+    /// Session ids are per window, so this never reaches another window's servers.
     pub(crate) fn release_owner(&self, owner_id: &str) {
-        let released: Vec<RemoteLspSession> = {
-            let mut sessions = self.sessions.lock();
-            let ids: Vec<String> = sessions
-                .iter()
-                .filter(|(_, session)| session.owner_id.as_deref() == Some(owner_id))
-                .map(|(session_id, _)| session_id.clone())
-                .collect();
-            ids.iter().filter_map(|id| sessions.remove(id)).collect()
-        };
-        for session in released {
-            session.abort();
-        }
+        self.sessions
+            .lock()
+            .retain(|_, session| session.owner_id.as_deref() != Some(owner_id));
     }
 
     /// Give up a lease that never reached `Running`; a newer lease keeps its slot.
@@ -275,22 +258,6 @@ impl RemoteLspService {
             if session.lease == lease {
                 session.state = SessionState::Ended;
             }
-        }
-    }
-}
-
-impl RemoteLspSession {
-    fn abort(self) {
-        if let SessionState::Running { task, .. } = self.state {
-            task.abort();
-        }
-    }
-}
-
-impl Drop for RemoteLspService {
-    fn drop(&mut self) {
-        for (_, session) in self.sessions.get_mut().drain() {
-            session.abort();
         }
     }
 }
@@ -352,7 +319,7 @@ async fn pump(
         });
     }
     if let Some(router) = router.upgrade() {
-        router.remote_lsp.end(&session_id, lease);
+        router.lsp.end(&session_id, lease);
     }
 }
 
@@ -377,7 +344,7 @@ async fn read_down(
             }
             Ok(LspDown::Ready) => {}
             Err(error) => {
-                tracing::debug!(%session_id, %error, "remote LSP stream ended");
+                tracing::debug!(%session_id, %error, "LSP stream ended");
                 return;
             }
         }
@@ -388,7 +355,7 @@ async fn read_down(
 mod tests {
     use super::*;
 
-    fn state_of(service: &RemoteLspService, session_id: &str) -> Option<&'static str> {
+    fn state_of(service: &LspStreams, session_id: &str) -> Option<&'static str> {
         service
             .sessions
             .lock()
@@ -402,7 +369,7 @@ mod tests {
 
     #[test]
     fn a_live_session_id_cannot_be_claimed_twice() {
-        let service = RemoteLspService::new();
+        let service = LspStreams::new();
         let lease = service
             .claim("gopls:/w", "daemon", Some("window-a".to_owned()))
             .expect("first claim");
@@ -419,7 +386,7 @@ mod tests {
 
     #[test]
     fn a_stale_stream_cannot_release_its_replacement() {
-        let service = RemoteLspService::new();
+        let service = LspStreams::new();
         let stale = service.claim("gopls:/w", "daemon", None).expect("claim");
         service.end("gopls:/w", stale);
         let fresh = service.claim("gopls:/w", "daemon", None).expect("reclaim");
@@ -436,22 +403,25 @@ mod tests {
     }
 
     #[test]
-    fn a_claimed_session_never_falls_back_to_the_local_host() {
-        let service = RemoteLspService::new();
+    fn only_running_sessions_accept_messages() {
+        let service = LspStreams::new();
         let lease = service.claim("gopls:/w", "daemon", None).expect("claim");
 
-        assert!(matches!(service.send("gopls:/w", "{}"), Some(Err(_))));
+        assert!(service.send("gopls:/w", "{}".into()).is_err());
         service.end("gopls:/w", lease);
-        assert!(matches!(service.send("gopls:/w", "{}"), Some(Err(_))));
+        assert!(service.send("gopls:/w", "{}".into()).is_err());
 
         service.cancel("gopls:/w");
-        assert!(service.send("gopls:/w", "{}").is_none());
+        assert!(matches!(
+            service.send("gopls:/w", "{}".into()),
+            Err(ApiError::NotFound(_))
+        ));
         assert_eq!(state_of(&service, "gopls:/w"), None);
     }
 
     #[test]
     fn a_dead_stream_needs_no_stop_request() {
-        let service = RemoteLspService::new();
+        let service = LspStreams::new();
         let lease = service.claim("gopls:/w", "daemon", None).expect("claim");
 
         assert!(
@@ -464,6 +434,9 @@ mod tests {
             !service.cancel_if_ended("gopls:/w"),
             "the slot is gone, so a repeat stop must not claim a dead session"
         );
-        assert!(service.send("gopls:/w", "{}").is_none());
+        assert!(matches!(
+            service.send("gopls:/w", "{}".into()),
+            Err(ApiError::NotFound(_))
+        ));
     }
 }

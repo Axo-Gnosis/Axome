@@ -1,5 +1,5 @@
 { self }:
-{
+args@{
   config,
   lib,
   pkgs,
@@ -7,6 +7,10 @@
 }:
 let
   cfg = config.programs.axome;
+  # Integrated Home Manager can see the system unit. Standalone users sharing
+  # its account must set programs.axome.service.enable = false themselves.
+  systemServer = args.osConfig.services.axome-server or { };
+  systemManaged = systemServer.enable or false && systemServer.user == config.home.username;
   settingsDir = "${config.xdg.configHome}/axome";
 in
 {
@@ -39,6 +43,24 @@ in
       };
     };
 
+    service = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = (cfg.package != null || cfg.cli.enable) && !systemManaged;
+        defaultText = "Enabled with the desktop or CLI unless NixOS runs the service for this user.";
+        description = "Install the Axome service and its on-demand systemd user unit.";
+      };
+
+      startAtLogin = lib.mkEnableOption "starting the Axome service at login instead of on first use";
+
+      package = lib.mkOption {
+        type = lib.types.package;
+        default = self.packages.${pkgs.stdenv.hostPlatform.system}.axome-server;
+        defaultText = lib.literalExpression "self.packages.<system>.axome-server";
+        description = "Axome service package to install and run.";
+      };
+    };
+
     settings = lib.mkOption {
       type = lib.types.attrsOf (pkgs.formats.json { }).type;
       default = { };
@@ -60,9 +82,30 @@ in
 
   config = lib.mkIf cfg.enable {
     home.packages =
-      lib.optional (cfg.package != null) cfg.package ++ lib.optional cfg.cli.enable cfg.cli.package;
+      lib.optional (cfg.package != null) cfg.package
+      ++ lib.optional cfg.cli.enable cfg.cli.package
+      ++ lib.optional cfg.service.enable cfg.service.package;
+
+    systemd.user.services.axome-server = lib.mkIf cfg.service.enable {
+      Unit = {
+        Description = "Axome service";
+        After = [ "network.target" ];
+        # Upgrades must not interrupt active chats or terminals.
+        X-SwitchMethod = "keep-old";
+      };
+      Service = {
+        ExecStart = "${cfg.service.package}/bin/axome-server serve";
+        Restart = "on-failure";
+        KillMode = "mixed";
+      };
+      Install.WantedBy = lib.optional cfg.service.startAtLogin "default.target";
+    };
 
     assertions = [
+      {
+        assertion = !(systemManaged && cfg.service.enable);
+        message = "Disable programs.axome.service.enable: NixOS already runs axome-server for this user.";
+      }
       {
         assertion = cfg.identityFile == null || !lib.hasPrefix builtins.storeDir cfg.identityFile;
         message = "programs.axome.identityFile must not be a Nix store path; the store is world-readable.";

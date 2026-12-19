@@ -4,6 +4,63 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+/// One persisted session's tree, in journal order.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatTreeJournal {
+    pub records: Vec<ChatTreeRecord>,
+    /// `(target entry id, label)` in journal order; a later label for a target wins.
+    pub labels: Vec<(String, String)>,
+}
+
+/// One journal entry with its raw (unbridged) parent link.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatTreeRecord {
+    pub id: String,
+    pub parent_id: Option<String>,
+    pub kind: ChatTreeRecordKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ChatTreeRecordKind {
+    /// Text blocks joined with a space, or the plain string content.
+    User {
+        text: String,
+    },
+    Assistant {
+        blocks: Vec<ChatTreeAssistantBlock>,
+    },
+    /// Not shown (tool results, system messages, unknown entry types); children of a
+    /// skipped entry belong to its nearest shown ancestor.
+    Skipped,
+    Compaction {
+        tokens_before: u64,
+    },
+    BranchSummary {
+        summary: String,
+    },
+    ModelChange {
+        provider: String,
+        model_id: String,
+    },
+    /// `thinking_level_change`, `service_tier_change`, `agent_change` or `mode_change`.
+    SetupChange {
+        kind: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ChatTreeAssistantBlock {
+    Text(String),
+    Tool {
+        name: String,
+        arguments: serde_json::Value,
+    },
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum ChatThinking {

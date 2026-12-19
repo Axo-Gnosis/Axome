@@ -74,6 +74,14 @@ impl SettingsService {
         update: impl FnOnce(Value) -> Result<Value, ApiError>,
     ) -> Result<(), ApiError> {
         Self::validate_top_level_section(section)?;
+        Self::update_key(path, section, |value| update(value).map(Some))
+    }
+
+    fn update_key(
+        path: &Path,
+        section: &str,
+        update: impl FnOnce(Value) -> Result<Option<Value>, ApiError>,
+    ) -> Result<(), ApiError> {
         let _guard = Self::mutation_lock();
         let original = match std::fs::read_to_string(path) {
             Ok(original) => original,
@@ -96,8 +104,8 @@ impl SettingsService {
             .map(Value::take)
             .unwrap_or(Value::Null);
         let value = update(previous)?;
-        let patched =
-            patch_top_level_section(&original, section, &value).map_err(ApiError::Internal)?;
+        let patched = patch_top_level_section(&original, section, value.as_ref())
+            .map_err(ApiError::Internal)?;
         if !root.is_object() && !root.is_null() {
             return Err(ApiError::InvalidArgument(
                 "Settings root must be an object".to_string(),
@@ -198,12 +206,27 @@ impl SettingsService {
     }
 }
 
-fn patch_top_level_section(original: &str, section: &str, value: &Value) -> Result<String, String> {
+/// Set or remove a top-level key without rewriting unrelated JSONC.
+pub fn patch_jsonc_key(path: &Path, key: &str, value: Option<Value>) -> Result<(), ApiError> {
+    SettingsService::update_key(path, key, |_| Ok(value))
+}
+
+fn patch_top_level_section(
+    original: &str,
+    section: &str,
+    value: Option<&Value>,
+) -> Result<String, String> {
     let root = CstRootNode::parse(original, &ParseOptions::default())
         .map_err(|error| format!("Failed to parse settings JSONC: {error}"))?;
     let object = root
         .object_value_or_create()
         .ok_or_else(|| "Settings JSONC root must be an object".to_string())?;
+    let Some(value) = value else {
+        if let Some(property) = object.get(section) {
+            property.remove();
+        }
+        return Ok(root.to_string());
+    };
     let input = serde_value_to_cst_input(value)?;
 
     match object.get(section) {
@@ -305,6 +328,22 @@ mod tests {
     }
 
     #[test]
+    fn patch_jsonc_key_preserves_comments() {
+        let root = temp_root("server-config");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("server.jsonc");
+        fs::write(&path, "{\n  // Keep this.\n  \"web\": {}\n}\n").unwrap();
+        for value in [Some(json!("0.0.0.0:7420")), None] {
+            patch_jsonc_key(&path, "listen", value.clone()).unwrap();
+            assert!(fs::read_to_string(&path).unwrap().contains("// Keep this."));
+            let layer = SettingsService::read_jsonc_layer_or_empty(&path).unwrap();
+            assert_eq!(layer.value.get("listen"), value.as_ref());
+            assert_eq!(layer.value["web"], json!({}));
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn patch_preserves_unknown_keys_and_untouched_comments() {
         let original = r#"{
   // Untouched comment must stay.
@@ -319,10 +358,10 @@ mod tests {
         let patched = patch_top_level_section(
             original,
             "typography",
-            &json!({
+            Some(&json!({
                 "terminalFontFamily": "Iosevka",
                 "terminalFontSize": 15
-            }),
+            })),
         )
         .expect("patch succeeds");
 
@@ -345,7 +384,7 @@ mod tests {
 }
 "#,
             "formatting",
-            &json!({ "json": { "formatter": "biome" } }),
+            Some(&json!({ "json": { "formatter": "biome" } })),
         )
         .expect("patch succeeds");
 
@@ -360,7 +399,7 @@ mod tests {
 
     #[test]
     fn patch_creates_object_for_empty_file() {
-        let patched = patch_top_level_section("", "general", &json!({ "theme": "system" }))
+        let patched = patch_top_level_section("", "general", Some(&json!({ "theme": "system" })))
             .expect("patch succeeds");
 
         let parsed = jsonc_parser::parse_to_serde_value::<Value>(&patched, &Default::default())
@@ -370,7 +409,7 @@ mod tests {
 
     #[test]
     fn patch_rejects_non_object_root() {
-        let error = patch_top_level_section("[]", "general", &json!({ "theme": "system" }))
+        let error = patch_top_level_section("[]", "general", Some(&json!({ "theme": "system" })))
             .expect_err("non-object root rejected");
 
         assert!(error.contains("root must be an object"));

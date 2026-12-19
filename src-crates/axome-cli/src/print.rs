@@ -49,7 +49,9 @@ pub async fn run_print(backend: &Backend, opts: PrintOptions) -> Result<()> {
     let index = if opts.launch.continue_latest && opts.launch.resume.is_none() {
         Some(
             backend
-                .in_folder(&opts.folder, |h, folder| h.session_index_get(folder))
+                .in_folder(&opts.folder, async |c, folder| {
+                    c.session_index_get(folder).await
+                })
                 .await?,
         )
     } else {
@@ -59,7 +61,7 @@ pub async fn run_print(backend: &Backend, opts: PrintOptions) -> Result<()> {
         Some(id) => id,
         None => {
             let catalog = backend
-                .in_folder(&opts.folder, |h, folder| h.chat_models(folder))
+                .in_folder(&opts.folder, async |c, folder| c.chat_models(folder).await)
                 .await?;
             opts.launch.create(backend, &opts.folder, &catalog).await?
         }
@@ -71,6 +73,8 @@ pub async fn run_print(backend: &Backend, opts: PrintOptions) -> Result<()> {
 
     let output = PrintOutput::start(io::stdout(), io::stderr(), opts.json, snapshot)?;
 
+    // Register before submission so an interrupt during the prompt RPC is not lost.
+    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     opts.launch
         .setup(
             backend,
@@ -81,7 +85,20 @@ pub async fn run_print(backend: &Backend, opts: PrintOptions) -> Result<()> {
         )
         .await?;
 
-    output.stream(&mut sub.events).await
+    let error = tokio::select! {
+        _ = interrupt.recv() => anyhow!("interrupted"),
+        result = output.stream(&mut sub.events) => match result {
+            Err(error) if error.is::<io::Error>() => error,
+            other => return other,
+        },
+    };
+    backend
+        .in_folder(&opts.folder, async |c, folder| {
+            c.chat_abort(folder, session_id).await
+        })
+        .await
+        .context("could not stop the interrupted turn")?;
+    Err(error)
 }
 
 struct PrintOutput<W, E> {
@@ -123,8 +140,8 @@ impl<W: Write, E: Write> PrintOutput<W, E> {
                     delta: ChatDelta::Text { text, .. },
                 } => {
                     if !self.json {
-                        let _ = self.stdout.write_all(text.as_bytes());
-                        let _ = self.stdout.flush();
+                        self.stdout.write_all(text.as_bytes())?;
+                        self.stdout.flush()?;
                     }
                     streamed_any_text = true;
                 }
@@ -145,10 +162,10 @@ impl<W: Write, E: Write> PrintOutput<W, E> {
                         if !self.json && !streamed_any_text {
                             for b in blocks {
                                 if let ChatBlock::Text { text } = b {
-                                    let _ = self.stdout.write_all(text.as_bytes());
+                                    self.stdout.write_all(text.as_bytes())?;
                                 }
                             }
-                            let _ = self.stdout.flush();
+                            self.stdout.flush()?;
                         }
                         streamed_any_text = false;
                         if let Some(err) = error {
@@ -185,8 +202,8 @@ impl<W: Write, E: Write> PrintOutput<W, E> {
         };
 
         if !self.json {
-            let _ = writeln!(self.stdout);
-            let _ = self.stdout.flush();
+            writeln!(self.stdout)?;
+            self.stdout.flush()?;
         }
 
         if let Some(err) = failure {
@@ -197,7 +214,7 @@ impl<W: Write, E: Write> PrintOutput<W, E> {
 }
 
 fn emit_json(stdout: &mut impl Write, ev: &ChatEvent) -> Result<()> {
-    serde_json::to_writer(&mut *stdout, ev)?;
+    serde_json::to_writer(&mut *stdout, ev).map_err(io::Error::from)?;
     stdout.write_all(b"\n")?;
     stdout.flush()?;
     Ok(())
@@ -357,6 +374,26 @@ mod tests {
 
         assert_eq!(stdout, b"hello world\n");
         assert_eq!(stderr, b"[tool] read\n");
+    }
+
+    #[tokio::test]
+    async fn broken_stdout_reaches_turn_cancellation_in_both_formats() {
+        for json in [false, true] {
+            let (writer, reader) = std::os::unix::net::UnixStream::pair().unwrap();
+            drop(reader);
+            // The turn has already started; break the pipe on the first delta.
+            let output = PrintOutput {
+                stdout: writer,
+                stderr: io::sink(),
+                json,
+            };
+            let mut events = queued_events([text_delta("answer")]);
+            let error = output.stream(&mut events).await.unwrap_err();
+            assert_eq!(
+                error.downcast::<io::Error>().unwrap().kind(),
+                io::ErrorKind::BrokenPipe
+            );
+        }
     }
 
     #[tokio::test]

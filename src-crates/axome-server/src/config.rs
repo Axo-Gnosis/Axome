@@ -1,9 +1,13 @@
 use anyhow::{anyhow, bail, ensure, Context};
-use axome_protocol::server_config::{ServerConfig, WebConfig, SERVER_CONFIG_FILE};
+use axome_core::{errors::ApiError, services::settings::patch_jsonc_key};
+use axome_protocol::server_config::{
+    ServerConfig, ServerConfigView, WebConfig, SERVER_CONFIG_FILE,
+};
 use axome_remote::Identity;
 use serde_json::Value;
 use std::{
     fs,
+    net::SocketAddr,
     path::{Path, PathBuf},
 };
 
@@ -36,6 +40,72 @@ pub fn load(path: &Path) -> anyhow::Result<ServerConfig> {
         }
     }
     Ok(config)
+}
+
+pub(crate) struct RunningConfig {
+    pub path: PathBuf,
+    pub bound: SocketAddr,
+    pub listen: Option<SocketAddr>,
+}
+
+impl RunningConfig {
+    pub fn view(&self) -> Result<ServerConfigView, ApiError> {
+        let listen = self.listen.unwrap_or(load(&self.path)?.listen);
+        Ok(ServerConfigView {
+            listen: listen.to_string(),
+            network: !listen.ip().is_loopback(),
+            config_path: self.path.to_string_lossy().into_owned(),
+            writable: writable(&self.path),
+            listen_overridden: self.listen.is_some(),
+            restart_required: listen != self.bound,
+        })
+    }
+
+    pub fn set_network(&self, enabled: bool) -> Result<ServerConfigView, ApiError> {
+        if self.listen.is_some() {
+            return Err(ApiError::InvalidArgument(
+                "Listen address is set by --listen".into(),
+            ));
+        }
+        if !writable(&self.path) {
+            return Err(ApiError::InvalidArgument(format!(
+                "Read-only config file: {}",
+                self.path.display()
+            )));
+        }
+        let port = load(&self.path)?.listen.port();
+        patch_jsonc_key(
+            &self.path,
+            "listen",
+            enabled.then(|| Value::String(format!("0.0.0.0:{port}"))),
+        )?;
+        self.view()
+    }
+}
+
+fn writable(path: &Path) -> bool {
+    let target = match path.symlink_metadata() {
+        Ok(_) => path,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+        Err(_) => return false,
+    };
+    let Ok(resolved) = target.canonicalize() else {
+        return false;
+    };
+    let Ok(metadata) = resolved.metadata() else {
+        return false;
+    };
+    if resolved.starts_with("/nix/store") || metadata.permissions().readonly() {
+        return false;
+    }
+    let Ok(name) = std::ffi::CString::new(resolved.as_os_str().as_encoded_bytes()) else {
+        return false;
+    };
+    // SAFETY: name is a live, NUL-terminated path for the duration of access().
+    unsafe { libc::access(name.as_ptr(), libc::W_OK) == 0 }
 }
 
 /// The daemon's TLS identity: the provisioned `identityFile`, else one
