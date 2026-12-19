@@ -199,21 +199,19 @@ impl CompletedRunStore {
             .map_err(|error| format!("read completed run status: {error}"))
     }
 
-    /// Finished runs of one folder, newest first, without reading their output.
-    pub(crate) fn list(&self, folder: &Path) -> Result<Vec<CompletedTerminalItem>, String> {
+    /// Finished runs, newest first, without reading their output.
+    pub(crate) fn list(&self) -> Result<Vec<CompletedTerminalItem>, String> {
         let db = self.db.read();
         let read_error = |error| format!("list completed runs: {error}");
         let mut statement = db
             .conn()
             .prepare(
                 "SELECT run_id, identity_json, finished_at, exit_code, output_expired
-                   FROM completed_runs WHERE json_extract(identity_json, '$.folder') = ?1
+                   FROM completed_runs
                   ORDER BY finished_at DESC",
             )
             .map_err(read_error)?;
-        let mut rows = statement
-            .query([folder.to_string_lossy()])
-            .map_err(read_error)?;
+        let mut rows = statement.query([]).map_err(read_error)?;
         let mut items = Vec::new();
         while let Some(row) = rows.next().map_err(read_error)? {
             let Some(identity) = decode_identity(row.get(1).map_err(read_error)?)? else {
@@ -416,10 +414,14 @@ mod tests {
         store.put(&run("new"), |_| {}).unwrap();
         host.configure_completed_runs(Arc::clone(&store));
 
-        let listed = host.list_completed_terminals(folder_path.clone()).unwrap();
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].exit_code, Some(7));
-        assert!(!listed[0].output_available);
+        let listed = host.list_completed_terminals().unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].run_id, "new");
+        assert_eq!(listed[0].folder_path, "/repo");
+        assert!(listed[0].output_available);
+        assert_eq!(listed[1].run_id, "old");
+        assert_eq!(listed[1].exit_code, Some(7));
+        assert!(!listed[1].output_available);
         let attach = host.pty_attach_stream(
             "old",
             &folder_path,
@@ -435,10 +437,9 @@ mod tests {
         let close = axome_protocol::pty::TerminalAction::Close;
         host.terminal_action(folder_path.clone(), "old".into(), shell, close)
             .unwrap();
-        assert!(host
-            .list_completed_terminals(folder_path)
-            .unwrap()
-            .is_empty());
+        let remaining = host.list_completed_terminals().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].run_id, "new");
         assert_eq!(store.exit_status("old").unwrap(), None);
         host.shutdown();
     }

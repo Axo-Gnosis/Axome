@@ -10,7 +10,7 @@ use axome_protocol::{
         ChatThinking, ChatToolbox,
     },
     notes::Note,
-    session::IndexedSession,
+    session::ChatRow,
 };
 
 use crate::model_choices;
@@ -34,7 +34,7 @@ pub struct CompletionContext<'a> {
     pub catalog: Option<&'a ChatModelCatalog>,
     pub settings: &'a AxoSettings,
     pub toolbox: Option<&'a ChatToolbox>,
-    pub sessions: &'a [IndexedSession],
+    pub sessions: &'a [ChatRow],
     pub notes: &'a [Note],
     pub current_model: Option<&'a str>,
     pub running: bool,
@@ -414,7 +414,7 @@ pub(super) fn build_arg_completions(
             let items: Vec<ArgItem> = ctx
                 .sessions
                 .iter()
-                .filter(|s| parsed.matches("", s))
+                .filter(|s| parsed.matches(s))
                 .take(10)
                 .map(|s| {
                     let title = s

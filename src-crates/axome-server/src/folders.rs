@@ -137,6 +137,7 @@ impl FolderRegistry {
         {
             let mut session = session.lock().await;
             if session.folders.insert(operation.folder.clone()) {
+                host.retain_folder(&operation.folder);
                 self.states
                     .lock()
                     .get_mut(&operation.folder)

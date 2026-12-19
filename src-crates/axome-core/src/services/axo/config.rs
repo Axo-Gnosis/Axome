@@ -170,6 +170,13 @@ pub(super) fn host_setting(
     Ok(None)
 }
 
+pub(crate) fn home_folder(dirs: &HostDirs) -> Result<Option<String>, axo::Error> {
+    Ok(
+        read_settings(&dirs.settings_path(), SettingsLayerKind::Global)?
+            .and_then(|settings| settings.get("homeFolder")?.as_str().map(str::to_owned)),
+    )
+}
+
 /// The folder's `plansDir` as configured (relative to the folder, or absolute), else the default.
 pub(super) fn plans_dir(dirs: &HostDirs, folder: &Path) -> Result<String, axo::Error> {
     Ok(host_setting(dirs, folder, "plansDir")?

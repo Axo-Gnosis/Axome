@@ -216,15 +216,13 @@ impl App<'_> {
             Overlay::Sessions {
                 query,
                 selected,
-                all_projects,
-                cross_project_sessions,
+                all_chats,
+                chats,
             } => {
-                // Rows are filtered and sorted only for keys that use them,
-                // with the selection clamped to the current matches first.
-                let rows = |state, selected: &mut usize| {
+                let rows = |selected: &mut usize| {
                     let rows = filter_sessions(
-                        state,
-                        all_projects.then_some(cross_project_sessions.as_slice()),
+                        chats,
+                        (!*all_chats).then_some(self.state.folder.as_str()),
                         query,
                     );
                     *selected = (*selected).min(rows.len().saturating_sub(1));
@@ -237,90 +235,41 @@ impl App<'_> {
                         self.start_new_session().await;
                     }
                     (false, false, KeyCode::Tab) => {
-                        *all_projects = !*all_projects;
+                        *all_chats = !*all_chats;
                         *selected = 0;
-                        // Fetched once per sheet; retried while no project had sessions.
-                        if *all_projects && cross_project_sessions.is_empty() {
-                            for proj in &self.state.saved_projects {
-                                if let Ok(snap) = self
-                                    .backend
-                                    .in_folder(&proj.path, async |c, folder| {
-                                        c.session_index_get(folder).await
-                                    })
-                                    .await
-                                {
-                                    if !snap.sessions.is_empty() {
-                                        cross_project_sessions
-                                            .push((proj.path.clone(), snap.sessions));
-                                    }
-                                }
-                            }
-                        }
                     }
                     (false, false, KeyCode::Up) => {
-                        rows(&self.state, selected);
+                        rows(selected);
                         *selected = selected.saturating_sub(1);
                     }
                     (false, false, KeyCode::Down) => {
-                        let len = rows(&self.state, selected).len();
+                        let len = rows(selected).len();
                         *selected = (*selected + 1).min(len.saturating_sub(1));
                     }
                     (false, true, KeyCode::Char(key @ ('a' | 'p'))) => {
-                        let target =
-                            rows(&self.state, selected)
-                                .get(*selected)
-                                .map(|&(folder, s)| {
-                                    let sid = s.session_id.clone();
-                                    (folder.to_owned(), sid, !s.pinned, !s.archived)
-                                });
-                        if let Some((folder, sid, pinned, archived)) = target {
+                        if let Some(row) = rows(selected).get(*selected) {
+                            let folder = row.folder_path.clone();
+                            let sid = row.session_id.clone();
                             let result = if key == 'p' {
+                                let pinned = !row.pinned;
                                 self.backend
-                                    .in_folder(&folder, async |c, folder| {
-                                        c.session_index_set_pinned(folder, sid, pinned).await
-                                    })
+                                    .call(async |c| c.chat_set_pinned(folder, sid, pinned).await)
                                     .await
                             } else {
                                 self.backend
-                                    .in_folder(&folder, async |c, folder| {
-                                        c.session_index_set_archived(folder, sid, archived).await
-                                    })
+                                    .call(async |c| c.chat_done(folder, sid).await)
                                     .await
                             };
-                            match result {
-                                Ok(snapshot) => {
-                                    // Re-append the mutated project so equal-date ties stay
-                                    // stable; the current folder joins only a fetched cache.
-                                    let cached = !cross_project_sessions.is_empty();
-                                    cross_project_sessions.retain(|(path, _)| path != &folder);
-                                    if folder == self.state.folder {
-                                        if cached && !snapshot.sessions.is_empty() {
-                                            cross_project_sessions
-                                                .push((folder, snapshot.sessions.clone()));
-                                        }
-                                        self.state.sessions = Some(snapshot);
-                                    } else if !snapshot.sessions.is_empty() {
-                                        cross_project_sessions.push((folder, snapshot.sessions));
-                                    }
-                                    let len = filter_sessions(
-                                        &self.state,
-                                        all_projects.then_some(cross_project_sessions.as_slice()),
-                                        query,
-                                    )
-                                    .len();
-                                    *selected = (*selected).min(len.saturating_sub(1));
-                                }
-                                Err(error) => self
-                                    .state
-                                    .set_toast(format!("Session update failed: {error}"), true),
+                            if let Err(error) = result {
+                                self.state
+                                    .set_toast(format!("Chat update failed: {error}"), true);
                             }
                         }
                     }
                     (false, true, KeyCode::Char('x')) => {
-                        let target = rows(&self.state, selected)
-                            .get(*selected)
-                            .map(|&(folder, s)| (folder.to_owned(), s.session_id.clone()));
-                        if let Some((folder, sid)) = target {
+                        if let Some(row) = rows(selected).get(*selected) {
+                            let folder = row.folder_path.clone();
+                            let sid = row.session_id.clone();
                             if let Err(err) = self
                                 .backend
                                 .call(async |c| c.chat_close(folder, sid).await)
@@ -333,12 +282,16 @@ impl App<'_> {
                         }
                     }
                     (false, false, KeyCode::Enter) => {
-                        let target = rows(&self.state, selected)
-                            .get(*selected)
-                            .map(|&(folder, s)| (folder.to_owned(), s.session_id.clone()));
-                        if let Some((folder, sid)) = target {
+                        if let Some(row) = rows(selected).get(*selected) {
                             keep = false;
-                            if let Err(err) = self.switch_folder(folder, Some(sid)).await {
+                            if let Err(err) = self
+                                .open_session(
+                                    row.folder_path.clone(),
+                                    row.session_id.clone(),
+                                    row.done,
+                                )
+                                .await
+                            {
                                 self.state.set_toast(format!("Open failed: {err}"), true);
                             }
                         }
@@ -940,18 +893,19 @@ impl App<'_> {
     }
 
     pub(super) async fn open_sessions_overlay(&mut self) {
-        self.state.sessions = self
-            .backend
-            .in_folder(&self.state.folder, async |c, folder| {
-                c.session_index_refresh(folder).await
-            })
-            .await
-            .ok();
+        let chats = match self.backend.chats().await {
+            Ok(chats) => chats,
+            Err(err) => {
+                self.state
+                    .set_toast(format!("Could not list chats: {err}"), true);
+                return;
+            }
+        };
         self.overlay = Some(Overlay::Sessions {
             query: String::new(),
             selected: 0,
-            all_projects: false,
-            cross_project_sessions: Vec::new(),
+            all_chats: false,
+            chats,
         });
     }
 

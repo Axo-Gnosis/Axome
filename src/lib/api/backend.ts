@@ -25,7 +25,6 @@ import type {
   CompletedTerminalItem,
   ProjectMenuConfig,
   AxoSettings,
-  SavedProject,
   AxoExtensions,
   AxoEnabledExtension,
   AxoExtensionProblem,
@@ -55,6 +54,8 @@ import type {
   ChatChangeGroup,
   ChatChanges,
   ChatContextDetails,
+  ChatCopied,
+  ChatList,
   ChatForkInfo,
   ChatJobOutput,
   ChatLinkTarget,
@@ -75,7 +76,6 @@ import type {
   DiffFileContent,
   DiffFilePatch,
   DiffSource,
-  ActivityMapSnapshot,
   EffectiveSettingsPayload,
   ExplorerDirEntry,
   ExplorerPathList,
@@ -99,7 +99,6 @@ import type {
   PredictSuggestion,
   TypographySettings,
   WindowSettings,
-  GitBrief,
   GitBranchOp,
   GitCommitOptions,
   GitConflictsOp,
@@ -136,7 +135,6 @@ import type {
   PathRoot,
   ShellConfig,
   ShellListing,
-  SessionIndexSnapshot,
   SettingsChangedEvent,
   SettingsFileResult,
   SettingsPayload,
@@ -157,12 +155,6 @@ function callOnHost<T>(method: string, hostFolder: string | null | undefined, pa
 }
 
 export const backend = {
-  activityMap: {
-    get(): Promise<ActivityMapSnapshot> {
-      return call<ActivityMapSnapshot>('activity_map_get')
-    }
-  },
-
   app: {
     runtimeInfo(): Promise<AppRuntimeInfo> {
       return call<AppRuntimeInfo>('app_runtime_info')
@@ -262,24 +254,6 @@ export const backend = {
     }
   },
 
-  projects: {
-    list(): Promise<SavedProject[]> {
-      return call<SavedProject[]>('projects_list')
-    },
-    remove(path: string): Promise<SavedProject[]> {
-      return call<SavedProject[]>('project_remove', { path })
-    },
-    touch(path: string): Promise<SavedProject[]> {
-      return call<SavedProject[]>('project_touch', { path })
-    },
-    menuConfig(folderPath: string): Promise<ProjectMenuConfig> {
-      return call<ProjectMenuConfig>('project_menu_config', { folderPath })
-    },
-    onChanged(handler: (projects: SavedProject[]) => void): Promise<Unsubscribe> {
-      return getHostTransport().subscribe('projects-changed', handler)
-    }
-  },
-
   activeWork: {
     list(server: string | null): Promise<ActiveWorkSnapshot | null> {
       return call<ActiveWorkSnapshot | null>('active_work_list', server === null ? {} : { server })
@@ -293,6 +267,9 @@ export const backend = {
   },
 
   folders: {
+    menuConfig(folderPath: string): Promise<ProjectMenuConfig> {
+      return call<ProjectMenuConfig>('project_menu_config', { folderPath })
+    },
     env(folderPath: string): Promise<Record<string, string>> {
       return call('folder_env', { folderPath })
     },
@@ -323,6 +300,40 @@ export const backend = {
     /** Drop this client's host resources scoped to a folder. */
     release(folderPath: string): Promise<void> {
       return call<void>('folder_release', { folderPath })
+    }
+  },
+
+  chats: {
+    list(server: string | null): Promise<ChatList> {
+      return call('chats_list', server === null ? {} : { server })
+    },
+    async home(server?: string | null): Promise<string> {
+      const home = await callOnHost<string>('chats_home', server ? locationKey(server, '/') : null)
+      return locationKey(server ?? null, home)
+    },
+    setPinned(folderPath: string, sessionId: string, pinned: boolean): Promise<void> {
+      return call('chat_set_pinned', { folderPath, sessionId, pinned })
+    },
+    done(folderPath: string, sessionId: string): Promise<void> {
+      return call('chat_done', { folderPath, sessionId })
+    },
+    seen(folderPath: string, sessionId: string): Promise<void> {
+      return call('chat_seen', { folderPath, sessionId })
+    },
+    async copyTo(source: string, sessionId: string, target: string): Promise<ChatCopied> {
+      const { host: sourceHost, path: folderPath } = splitLocation(source)
+      const { host: targetHost, path: targetFolder } = splitLocation(target)
+      const result = await call<ChatCopied>('chat_transfer', {
+        sourceHost,
+        folderPath,
+        sessionId,
+        targetHost,
+        targetFolder
+      })
+      return { folderPath: locationKey(targetHost, result.folderPath), sessionId: result.sessionId }
+    },
+    onChanged(handler: (server: string | null) => void): Promise<Unsubscribe> {
+      return getHostTransport().subscribe<{ server: string | null }>('chats-changed', ({ server }) => handler(server))
     }
   },
 
@@ -478,9 +489,9 @@ export const backend = {
     close(folderPath: string, runId: string, identity: TerminalIdentity): Promise<void> {
       return call<void>('terminal_action', { folderPath, runId, terminal: identity, action: 'close' })
     },
-    /** Finished runs of one project, newest first, shared by every client of its host. */
-    listCompleted(folderPath: string): Promise<CompletedTerminalItem[]> {
-      return call<CompletedTerminalItem[]>('list_completed_terminals', { folderPath })
+    /** Finished runs on one machine, newest first. */
+    listCompleted(server: string | null): Promise<CompletedTerminalItem[]> {
+      return call('list_completed_terminals', server === null ? {} : { server })
     }
   },
 
@@ -496,10 +507,6 @@ export const backend = {
     },
     getSummary(path: string): Promise<GitSummary> {
       return call<GitSummary>('git_get_summary', { path })
-    },
-    /** Branch, changed-path count and ahead/behind from one `git status`; for project cards. */
-    getBrief(path: string): Promise<GitBrief> {
-      return call<GitBrief>('git_get_brief', { path })
     },
     /** Arm or repair the folder's git watcher; idempotent and silent on non-repos. */
     watch(projectPath: string): Promise<void> {
@@ -747,33 +754,6 @@ export const backend = {
         targetDir,
         sources
       })
-    }
-  },
-
-  sessionIndex: {
-    get(folderPath: string): Promise<SessionIndexSnapshot> {
-      return call<SessionIndexSnapshot>('session_index_get', { folderPath })
-    },
-    /** Schedules source refreshes and returns the cache with refreshing flags set. */
-    refresh(folderPath: string): Promise<SessionIndexSnapshot> {
-      return call<SessionIndexSnapshot>('session_index_refresh', { folderPath })
-    },
-    setArchived(folderPath: string, sessionId: string, archived: boolean): Promise<SessionIndexSnapshot> {
-      return call<SessionIndexSnapshot>('session_index_set_archived', {
-        folderPath,
-        sessionId,
-        archived
-      })
-    },
-    setPinned(folderPath: string, sessionId: string, pinned: boolean): Promise<SessionIndexSnapshot> {
-      return call<SessionIndexSnapshot>('session_index_set_pinned', {
-        folderPath,
-        sessionId,
-        pinned
-      })
-    },
-    onChanged(handler: (event: { folderPath: string }) => void): Promise<Unsubscribe> {
-      return getHostTransport().subscribe('sessions-changed', handler)
     }
   },
 

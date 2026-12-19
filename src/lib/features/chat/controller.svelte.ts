@@ -28,7 +28,8 @@ type ChatTarget =
   | { kind: 'observe-existing'; folderPath: string; sessionId: string }
 
 export interface ChatCallbacks {
-  onSessionId: (sessionId: string | null) => void
+  onSessionId: (sessionId: string) => void
+  onMissing: () => void
   onInfo: (title: string | null, icon: string | null) => void
   onChild: () => void
 }
@@ -145,6 +146,8 @@ export class ChatController {
   #handle: StreamHandle<void> | null = null
   #generation = 0
   #closing = false
+  #draftMoves = $state(0)
+  #submitting = 0
   #attachId = $state<string | null>(null)
   #watchSeq = 0
   #watchChain: Promise<void> = Promise.resolve()
@@ -387,24 +390,9 @@ export class ChatController {
         break
       case 'closed':
         if (this.#closing) return
-        if (event.missing) {
-          if (!this.#observeExisting) {
-            this.#sessionId = null
-            this.#callbacks?.onSessionId(null)
-            this.state = null
-            this.#reconcileAsks()
-            this.editing = null
-            this.error = null
-            notify.info('Started a new chat', 'The previous axo session no longer exists.')
-            void this.attach().catch(() => {})
-          } else {
-            this.connection = 'closed'
-            this.error = event.message || 'The axo session no longer exists.'
-          }
-        } else {
-          this.connection = 'closed'
-          this.error = event.message
-        }
+        this.connection = 'closed'
+        this.error = event.message || (event.missing ? 'The axo session no longer exists.' : null)
+        if (event.missing) this.#callbacks?.onMissing()
         break
       case 'reconnecting':
         this.connection = 'reconnecting'
@@ -459,10 +447,20 @@ export class ChatController {
     }
   }
 
-  async close(): Promise<void> {
+  get relocating(): boolean {
+    return this.#draftMoves > 0
+  }
+
+  holdDraftMove(): () => void {
+    this.#draftMoves++
+    return () => this.#draftMoves--
+  }
+
+  async closeDraft(): Promise<void> {
     const folderPath = this.folderPath
-    const sessionId = this.sessionId
-    if (!folderPath || !sessionId) return
+    const sessionId = this.sessionId ?? (await this.#creating?.catch(() => null))
+    if (!folderPath || !sessionId || this.turns.length) return
+    if (this.#submitting) throw new Error('Wait for the message to finish sending.')
     this.#closing = true
     try {
       await backend.chat.close(folderPath, sessionId)
@@ -487,8 +485,21 @@ export class ChatController {
     const parts = this.draft
     if (!this.#validateParts(parts)) return
     const generation = this.#generation
-    const result = await this.#withSession((folder, id) => operation(folder, id, parts))
+    const result = await this.#withSession(this.#composerAction((folder, id) => operation(folder, id, parts)))
     if (result && generation === this.#generation && this.draft === parts) this.draft = []
+  }
+
+  #composerAction(operation: (folder: string, id: string) => Promise<unknown>) {
+    return async (folder: string, id: string) => {
+      if (this.relocating || this.#closing) throw new Error('The draft is moving to another folder.')
+      this.#submitting++
+      try {
+        if (this.readOnly && !this.state?.isChild) await backend.chat.resume(folder, id)
+        await operation(folder, id)
+      } finally {
+        this.#submitting--
+      }
+    }
   }
 
   #validateParts(parts: ChatPart[]): boolean {
@@ -502,7 +513,7 @@ export class ChatController {
 
   /** Runs a catalog command; resolves to its error message, or null once it ran or began. */
   runCommand(name: string, args: Record<string, unknown>): Promise<string | null> {
-    return this.#attempt((folder, id) => backend.chat.runCommand(folder, id, name, args))
+    return this.#attempt(this.#composerAction((folder, id) => backend.chat.runCommand(folder, id, name, args)))
   }
 
   /** Switches the persona; null selects Default. Resolves to the error message, or null. */
@@ -512,7 +523,7 @@ export class ChatController {
 
   /** Enters a mode (null exits) and submits `parts` when non-empty. Resolves to the error message, or null. */
   setMode(mode: string | null, parts: ChatPart[] = []): Promise<string | null> {
-    return this.#attempt((folder, id) => backend.chat.setMode(folder, id, mode, parts))
+    return this.#attempt(this.#composerAction((folder, id) => backend.chat.setMode(folder, id, mode, parts)))
   }
 
   /** Puts back what the running request uses, or what the last reply ran with, in `pendingSetup` order. Resolves to the first error message, or null. */

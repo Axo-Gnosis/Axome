@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Result};
 use axome_protocol::{
     chat::{ChatModelCatalog, ChatPart, ChatServiceTier, ChatThinking},
-    session::SessionIndexSnapshot,
+    session::ChatRow,
 };
 
 use crate::backend::Backend;
@@ -18,18 +18,22 @@ pub(crate) struct LaunchOptions {
     pub(crate) persona: Option<String>,
 }
 
+pub(crate) fn folder_chats(mut chats: Vec<ChatRow>, folder: &str) -> Vec<ChatRow> {
+    chats.retain(|row| row.folder_path == folder);
+    chats
+}
+
 impl LaunchOptions {
-    pub(crate) fn target(&self, index: Option<&SessionIndexSnapshot>) -> Option<String> {
+    pub(crate) fn target(&self, chats: &[ChatRow]) -> Option<String> {
         if let Some(id) = &self.resume {
             return Some(id.clone());
         }
         if !self.continue_latest {
             return None;
         }
-        index?
-            .sessions
+        chats
             .iter()
-            .find(|session| !session.archived)
+            .find(|session| !session.done)
             .map(|session| session.session_id.clone())
     }
 
@@ -137,61 +141,51 @@ impl LaunchOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axome_protocol::{
-        chat::{ChatModel, ChatModelRole},
-        session::IndexedSession,
-    };
+    use axome_protocol::chat::{ChatModel, ChatModelRole};
 
-    fn indexed(id: &str, archived: bool, pinned: bool) -> IndexedSession {
-        IndexedSession {
+    fn indexed(folder: &str, id: &str, done: bool, pinned: bool) -> ChatRow {
+        ChatRow {
             session_id: id.into(),
+            folder_path: folder.into(),
+            unseen: false,
             title: None,
             icon: None,
             last_message: None,
             message_count: None,
             updated_at: None,
             model: None,
-            archived,
+            done,
             pinned,
         }
     }
 
     #[test]
-    fn resume_beats_continue_and_continue_uses_unarchived_index_order() {
-        let mut index = SessionIndexSnapshot {
-            sessions: vec![
-                indexed("archived", true, false),
-                indexed("latest", false, false),
-                indexed("older-pinned", false, true),
-            ],
-            refreshing: false,
-            last_refreshed_at: None,
-            error: None,
-            warning: None,
-        };
+    fn resume_beats_continue_and_continue_skips_done_and_other_folders() {
+        let all = vec![
+            indexed("other", "elsewhere", false, false),
+            indexed("here", "done", true, false),
+            indexed("here", "latest", false, false),
+            indexed("here", "older-pinned", false, true),
+        ];
+        let chats = folder_chats(all.clone(), "here");
         let mut launch = LaunchOptions {
             resume: Some("requested".into()),
             continue_latest: true,
             ..Default::default()
         };
-        assert_eq!(launch.target(Some(&index)).as_deref(), Some("requested"));
+        assert_eq!(launch.target(&chats).as_deref(), Some("requested"));
         launch.resume = None;
-        assert_eq!(launch.target(Some(&index)).as_deref(), Some("latest"));
+        assert_eq!(launch.target(&chats).as_deref(), Some("latest"));
+        assert_eq!(launch.target(&[]), None);
         // The picker deliberately orders pins ahead of the launch target.
-        let mut state = crate::state::AppState::new("project".into());
-        state.sessions = Some(index.clone());
-        let rows = crate::overlays::filter_sessions(&state, None, "");
-        assert_eq!(rows[0].1.session_id, "older-pinned");
+        let rows = crate::overlays::filter_sessions(&all, Some("here"), "");
+        assert_eq!(rows[0].session_id, "older-pinned");
         assert_eq!(rows.len(), 2);
-        let cross = [("other".into(), vec![indexed("hidden", true, true)])];
-        let rows = crate::overlays::filter_sessions(&state, Some(&cross), "is:archived is:pinned");
-        assert_eq!(
-            (rows[0].0, rows[0].1.session_id.as_str()),
-            ("other", "hidden")
-        );
-        index.sessions.clear();
-        assert_eq!(launch.target(Some(&index)), None);
-        assert_eq!(launch.target(None), None);
+        let rows = crate::overlays::filter_sessions(&all, None, "is:done is:pinned");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].session_id, "done");
+        let rows = crate::overlays::filter_sessions(&all, None, "path:other");
+        assert_eq!(rows[0].session_id, "elsewhere");
     }
 
     #[test]

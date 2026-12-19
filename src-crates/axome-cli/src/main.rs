@@ -91,15 +91,15 @@ struct Cli {
     /// Optional positional prompt (starts interactive chat or one-shot when stdin is piped).
     prompt: Option<String>,
 
-    /// Working directory for the session (defaults to current directory).
+    /// Working directory for the chat (defaults to current directory).
     #[arg(short = 'C', long = "dir", value_name = "DIR")]
     dir: Option<PathBuf>,
 
-    /// Resume a specific session ID.
+    /// Resume a chat by session ID, reopening it if Done.
     #[arg(short = 'r', long = "resume", value_name = "SESSION_ID")]
     resume: Option<String>,
 
-    /// Continue the most recent session in the folder.
+    /// Continue the most recent chat in the folder that is not Done.
     #[arg(short = 'c', long = "continue")]
     continue_latest: bool,
 
@@ -239,7 +239,7 @@ mod tests {
                     .unwrap()
                     .take_launch_options(is_print);
             assert_eq!(launch.continue_latest, is_print);
-            assert_eq!(launch.target(None).as_deref(), Some("requested"));
+            assert_eq!(launch.target(&[]).as_deref(), Some("requested"));
         }
         assert!(
             Cli::try_parse_from(["axome-cli", "--continue"])

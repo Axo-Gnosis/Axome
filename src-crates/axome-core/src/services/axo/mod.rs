@@ -1,7 +1,7 @@
 mod bundled;
 mod changes;
 mod commands;
-mod config;
+pub(crate) mod config;
 mod convert;
 mod engine;
 mod env;
@@ -40,6 +40,7 @@ use axome_protocol::axo_settings::{AxoModelPolicy, AxoSettings};
 use axome_protocol::chat::*;
 use axome_protocol::memory::MemoryCaptureTrigger;
 use axome_protocol::server_config::Supervision;
+use axome_protocol::session::ChatCopied;
 use config::HostSettings;
 use engine::Engine;
 use extensions::{ExtensionOwner, ExtensionState, ProviderExtensionOrigin, SessionExtensions};
@@ -123,7 +124,8 @@ pub(crate) struct AxoService {
     notes: Arc<NotesService>,
     login: tokio::sync::Mutex<Option<login::Login>>,
     sessions: Mutex<HashMap<String, Arc<LiveSession>>>,
-    // Attachments to closed child sessions, by session id: (attach id, sink).
+    scope_release_deferred: Mutex<HashSet<PathBuf>>,
+    // Attachments to read-only sessions, by session id: (attach id, sink).
     readonly_subscribers: Mutex<HashMap<String, Vec<Subscriber>>>,
     // Reopening must wait for the retiring Session to release its file lock.
     retiring: Mutex<HashMap<String, RetiringSlot>>,
@@ -138,7 +140,7 @@ type Subscriber = (String, EventSink<ChatEvent>);
 
 enum Loaded<'a> {
     Live(Held<'a>),
-    /// A child whose root is not loaded; nothing was opened.
+    /// A Done root or a child whose root is not loaded.
     RootClosed {
         engine: Arc<Engine>,
         infos: Vec<axo::SessionInfo>,
@@ -210,7 +212,7 @@ pub(crate) fn project_access(_folder: &Path) -> ProjectAccess {
     ProjectAccess::Trust
 }
 
-pub(super) fn axo_error(error: axo::Error) -> ApiError {
+pub(crate) fn axo_error(error: axo::Error) -> ApiError {
     match &error {
         axo::Error::Busy => {
             ApiError::InvalidArgument("axo is busy: a run or maintenance is active".into())
@@ -226,6 +228,7 @@ pub(super) fn axo_error(error: axo::Error) -> ApiError {
         | axo::Error::ChildSession { .. }
         | axo::Error::UnknownModelRole(_)
         | axo::Error::InvalidModelSelector { .. }
+        | axo::Error::InvalidArchive { .. }
         | axo::Error::InvalidInput(_) => ApiError::InvalidArgument(error.to_string()),
         axo::Error::EntryNotFound(_)
         | axo::Error::NoPendingQuestion(_)
@@ -322,6 +325,7 @@ impl AxoService {
                 gate: tokio::sync::Mutex::new(()),
                 login: tokio::sync::Mutex::new(None),
                 sessions: Mutex::new(HashMap::new()),
+                scope_release_deferred: Mutex::default(),
                 readonly_subscribers: Mutex::new(HashMap::new()),
                 retiring: Mutex::new(HashMap::new()),
                 opening: tokio::sync::Mutex::new(()),
@@ -734,6 +738,9 @@ impl AxoService {
         let infos = engine.axo.list_sessions(folder).await.map_err(axo_error)?;
         let (info, root_info) = find_session_and_root(&infos, id)?;
         if info.spawn.is_none() {
+            if !open_root && self.is_done(&info.id) {
+                return Ok(Loaded::RootClosed { engine, infos });
+            }
             return self
                 .reopen(folder, &info.path, &engine)
                 .await
@@ -878,6 +885,21 @@ impl AxoService {
         items
     }
 
+    fn is_done(&self, id: &str) -> bool {
+        self.index
+            .get()
+            .and_then(Weak::upgrade)
+            .is_some_and(|index| index.is_done(id))
+    }
+
+    fn run_ended(&self, id: &str) {
+        if let Some(index) = self.index.get().and_then(Weak::upgrade) {
+            if let Err(error) = index.set_unseen(id, true) {
+                tracing::warn!(%error, id, "could not mark chat unseen");
+            }
+        }
+    }
+
     fn schedule_refresh(&self, folder: &Path) {
         if let Some(index) = self.index.get().and_then(Weak::upgrade) {
             index.schedule(folder);
@@ -963,9 +985,14 @@ impl AxoService {
             let service = self.this.clone();
             let task = runtime.spawn(async move {
                 live.release().await;
-                if capture && live.conversed() {
-                    if let Some(service) = service.upgrade() {
+                if let Some(service) = service.upgrade() {
+                    if capture && live.conversed() {
                         service.memory_capture(&live, MemoryCaptureTrigger::Close, None);
+                    }
+                    if live.root_id.is_none() {
+                        service
+                            .release_deferred_scope(&live.engine, &live.folder)
+                            .await;
                     }
                 }
             });
@@ -1491,7 +1518,7 @@ impl AxoService {
         }
     }
 
-    pub(crate) async fn resume(&self, folder: &Path, id: &str) -> Result<(), ApiError> {
+    pub(crate) async fn resume(&self, folder: &Path, id: &str) -> Result<String, ApiError> {
         self.ensure_open()?;
         let Loaded::Live(held) = self.load(folder, id, true).await? else {
             return Err(ApiError::NotFound(
@@ -1506,7 +1533,7 @@ impl AxoService {
         for (attach_id, sink) in subs {
             let _ = held.subscribe(attach_id, sink);
         }
-        Ok(())
+        Ok(held.root_id.clone().unwrap_or_else(|| held.id.clone()))
     }
 
     /// Detaches only while `sink` is still the registered one, so a stale
@@ -1527,6 +1554,66 @@ impl AxoService {
             }
         }
         self.maybe_unload(id);
+    }
+
+    fn require_idle_root(&self, id: &str, busy_message: &str) -> Result<(), ApiError> {
+        if let Some(live) = self.sessions.lock().get(id) {
+            if live.root_id.is_some() {
+                return Err(ApiError::NotFound(format!("chat {id}")));
+            }
+            if live.busy() {
+                return Err(ApiError::InvalidArgument(busy_message.into()));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn finish(&self, id: &str) -> Result<(), ApiError> {
+        self.require_idle_root(id, "Stop the chat before marking it done")?;
+        self.close(id).await
+    }
+
+    pub(crate) async fn pack(
+        &self,
+        folder: &Path,
+        id: &str,
+        archive: &Path,
+    ) -> Result<(), ApiError> {
+        self.require_idle_root(id, "Stop the chat before copying it")?;
+        let axo = self.axo().await?;
+        let infos = axo.list_sessions(folder).await.map_err(axo_error)?;
+        let (info, _) = find_session_and_root(&infos, id)?;
+        if info.spawn.is_some() {
+            return Err(ApiError::NotFound(format!("chat {id}")));
+        }
+        let size = axo
+            .pack_session(&info.path, archive)
+            .await
+            .map_err(axo_error)?
+            .bytes;
+        if size > axome_protocol::rpc::MAX_CHAT_ARCHIVE_BYTES {
+            let _ = tokio::fs::remove_file(archive).await;
+            return Err(ApiError::InvalidArgument(format!("This chat's files are too large to copy ({size}). Remove large files from its scratch folder first.")));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn unpack(
+        &self,
+        archive: &Path,
+        folder: &Path,
+    ) -> Result<ChatCopied, ApiError> {
+        let unpacked = self
+            .axo()
+            .await?
+            .unpack_session(archive, folder)
+            .await
+            .map_err(axo_error)?;
+        self.schedule_refresh(folder);
+        Ok(ChatCopied {
+            folder_path: folder.to_string_lossy().into_owned(),
+            session_id: unpacked.id,
+        })
     }
 
     pub(crate) async fn close(&self, id: &str) -> Result<(), ApiError> {
@@ -2245,24 +2332,35 @@ impl AxoService {
         &self,
         folder: &Path,
     ) -> Result<(Vec<history::HistoryRow>, usize), String> {
+        Ok(history::summarize(
+            self.history_infos(Some(folder.to_owned()))?,
+            folder,
+        ))
+    }
+
+    pub(crate) fn list_all_history(
+        &self,
+    ) -> Result<Vec<(PathBuf, Vec<history::HistoryRow>, usize)>, String> {
+        Ok(history::summarize_all(self.history_infos(None)?))
+    }
+
+    fn history_infos(&self, folder: Option<PathBuf>) -> Result<Vec<axo::SessionInfo>, String> {
         let runtime = self.runtime().ok_or("axo has no runtime")?;
         let service = self.this.upgrade().ok_or("axo service dropped")?;
-        let listing_folder = folder.to_owned();
         // Index workers can outlive runtime shutdown. Keep timer/IO futures owned
         // by the runtime so shutdown cancels them; only block on their join here.
         let listing = runtime.spawn(async move {
-            service
-                .axo()
-                .await?
-                .list_sessions(&listing_folder)
-                .await
-                .map_err(axo_error)
+            let axo = service.axo().await?;
+            match folder {
+                Some(folder) => axo.list_sessions(&folder).await,
+                None => axo.list_all_sessions().await,
+            }
+            .map_err(axo_error)
         });
-        let infos = runtime
+        runtime
             .block_on(listing)
             .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())?;
-        Ok(history::summarize(infos, folder))
+            .map_err(|e| e.to_string())
     }
 
     pub(crate) fn shutdown(&self) {

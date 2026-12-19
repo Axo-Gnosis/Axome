@@ -1,4 +1,4 @@
-//! Axo journal listings replace one folder's cache atomically.
+//! Machine-wide root chat index, refreshed by a startup sweep and per-folder events.
 
 use std::{
     collections::HashMap,
@@ -6,10 +6,10 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-use axome_protocol::session::{IndexedSession, LastMessage, MessageRole, SessionIndexSnapshot};
+use axome_protocol::session::{ChatList, ChatRow, LastMessage, MessageRole};
 use chrono::{SecondsFormat, Utc};
 use parking_lot::Mutex;
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use rusqlite::{params, Connection, Row, Transaction};
 use tokio::{
     runtime::Handle,
     sync::{RwLock, Semaphore},
@@ -26,14 +26,18 @@ use crate::{
     },
 };
 
-pub(super) fn commit_listing(
-    conn: &Connection,
+fn commit_listing(
+    tx: &Transaction<'_>,
     folder: &str,
     refreshed_at: &str,
     sessions: &[HistoryRow],
-    warning: Option<&str>,
+    skipped: usize,
 ) -> rusqlite::Result<()> {
-    let tx = conn.unchecked_transaction()?;
+    let warning = match skipped {
+        0 => None,
+        1 => Some("1 history entry couldn't be read".into()),
+        count => Some(format!("{count} history entries couldn't be read")),
+    };
     tx.execute(
         "INSERT INTO session_index_folders (folder_path, refreshed_at, warning)
          VALUES (?1, ?2, ?3)
@@ -69,7 +73,7 @@ pub(super) fn commit_listing(
             ])?;
         }
     }
-    tx.commit()
+    Ok(())
 }
 
 fn record_failure(conn: &Connection, folder: &str, error: &str) -> rusqlite::Result<()> {
@@ -86,93 +90,65 @@ fn text(row: &Row<'_>, index: usize) -> rusqlite::Result<Option<String>> {
     Ok(row.get_ref(index)?.as_str().ok().map(str::to_owned))
 }
 
-pub(super) fn load_snapshot(
-    conn: &Connection,
-    folder: &str,
-    refreshing: bool,
-) -> rusqlite::Result<SessionIndexSnapshot> {
-    let tx = conn.unchecked_transaction()?;
-    let (last_refreshed_at, error, warning) = tx
-        .query_row(
-            "SELECT refreshed_at, error, warning FROM session_index_folders WHERE folder_path = ?1",
-            [folder],
-            |row| Ok((text(row, 0)?, text(row, 1)?, text(row, 2)?)),
-        )
-        .optional()?
-        .unwrap_or_default();
-    let mut statement = tx.prepare(
-        "SELECT i.session_id, i.title, i.updated_at, i.model, i.last_message, i.last_message_role,
-                i.message_count, m.mark IS 'archived', i.icon, m.mark IS 'pinned'
-         FROM indexed_sessions i
-         LEFT JOIN session_marks m USING (session_id)
-         WHERE i.folder_path = ?1 ORDER BY i.updated_at DESC, i.session_id",
+fn read_chats(conn: &Connection) -> rusqlite::Result<Vec<ChatRow>> {
+    let mut statement = conn.prepare(
+        "SELECT i.folder_path, i.session_id, i.title, i.updated_at, i.model,
+                i.last_message, i.last_message_role, i.message_count, i.icon, f.mark, COALESCE(f.unseen, 0)
+         FROM indexed_sessions i LEFT JOIN chat_flags f USING (session_id)
+         ORDER BY i.updated_at DESC, i.session_id",
     )?;
-    let rows = statement.query_map([folder], |row| {
-        let Some(session_id) = text(row, 0)? else {
+    let rows = statement.query_map([], |row| {
+        let (Some(folder_path), Some(session_id)) = (text(row, 0)?, text(row, 1)?) else {
             return Ok(None);
         };
-        let role = match row.get_ref(5)?.as_str().ok() {
+        let role = match row.get_ref(6)?.as_str().ok() {
             Some("user") => Some(MessageRole::User),
             Some("agent") => Some(MessageRole::Agent),
             _ => None,
         };
-        let last_message = role
-            .zip(text(row, 4)?)
-            .map(|(role, text)| LastMessage { role, text });
-        Ok(Some(IndexedSession {
+        let mark = row.get_ref(9)?.as_str().ok();
+        Ok(Some(ChatRow {
+            folder_path,
             session_id,
-            title: text(row, 1)?,
+            title: text(row, 2)?,
+            updated_at: text(row, 3)?,
+            model: text(row, 4)?,
+            last_message: role
+                .zip(text(row, 5)?)
+                .map(|(role, text)| LastMessage { role, text }),
+            message_count: row.get(7)?,
             icon: text(row, 8)?,
-            updated_at: text(row, 2)?,
-            model: text(row, 3)?,
-            last_message,
-            message_count: row.get(6)?,
-            archived: row.get(7)?,
-            pinned: row.get(9)?,
+            pinned: mark == Some("pinned"),
+            done: mark == Some("done"),
+            unseen: row.get(10)?,
         }))
     })?;
-    Ok(SessionIndexSnapshot {
-        sessions: rows
-            .filter_map(Result::transpose)
-            .collect::<rusqlite::Result<_>>()?,
-        refreshing,
-        last_refreshed_at,
-        error,
-        warning,
-    })
+    rows.filter_map(Result::transpose).collect()
 }
 
 /// A session carries at most one mark; setting one replaces the other.
 #[derive(Clone, Copy)]
 pub(crate) enum Mark {
     Pinned,
-    Archived,
+    Done,
 }
 
 impl Mark {
     fn as_str(self) -> &'static str {
         match self {
             Mark::Pinned => "pinned",
-            Mark::Archived => "archived",
+            Mark::Done => "done",
         }
     }
 }
 
-fn set_mark_row(conn: &Connection, session_id: &str, mark: Mark, on: bool) -> rusqlite::Result<()> {
-    if on {
-        conn.execute(
-            "INSERT INTO session_marks (session_id, mark, marked_at) VALUES (?1, ?2, ?3)
-             ON CONFLICT (session_id) DO UPDATE SET mark = excluded.mark, marked_at = excluded.marked_at",
-            params![session_id, mark.as_str(), now()],
-        )?;
-    } else {
-        conn.execute(
-            "DELETE FROM session_marks WHERE session_id = ?1 AND mark = ?2",
-            params![session_id, mark.as_str()],
-        )?;
-    }
-    Ok(())
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+enum Target {
+    Folder(PathBuf),
+    Sweep,
 }
+
+const WORKERS: u32 = 2;
 
 fn now() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
@@ -186,7 +162,7 @@ struct Job {
 #[derive(Default)]
 struct Jobs {
     closed: bool,
-    active: HashMap<PathBuf, Job>,
+    active: HashMap<Target, Job>,
 }
 
 pub(crate) struct SessionIndexService {
@@ -212,7 +188,7 @@ impl SessionIndexService {
             axo,
             admission,
             runtime: OnceLock::new(),
-            permits: Semaphore::new(2),
+            permits: Semaphore::new(WORKERS as usize),
             jobs: Mutex::new(Jobs::default()),
         })
     }
@@ -228,12 +204,9 @@ impl SessionIndexService {
         let _ = self.runtime();
     }
 
-    fn emit(&self, folder: &Path) {
+    fn emit(&self) {
         if !self.jobs.lock().closed {
-            deliver(
-                &self.events,
-                HostEvent::SessionsChanged(folder.to_string_lossy().into_owned()),
-            );
+            deliver(&self.events, HostEvent::ChatsChanged);
         }
     }
 
@@ -246,21 +219,32 @@ impl SessionIndexService {
     }
 
     pub(crate) fn schedule(self: &Arc<Self>, folder: &Path) {
+        self.enqueue(Target::Folder(folder.to_owned()));
+    }
+
+    pub(crate) fn sweep(self: &Arc<Self>) {
+        self.enqueue(Target::Sweep);
+    }
+
+    fn enqueue(self: &Arc<Self>, target: Target) {
         let Some(handle) = self.runtime() else {
-            tracing::warn!(folder = %folder.display(), "session index refresh requested outside any runtime");
+            tracing::warn!(
+                ?target,
+                "session index refresh requested outside any runtime"
+            );
             return;
         };
         let mut jobs = self.jobs.lock();
         if jobs.closed {
             return;
         }
-        if let Some(job) = jobs.active.get_mut(folder) {
+        if let Some(job) = jobs.active.get_mut(&target) {
             job.dirty = true;
             return;
         }
-        let task = handle.spawn(Arc::clone(self).drain(folder.to_owned()));
+        let task = handle.spawn(Arc::clone(self).drain(target.clone()));
         jobs.active.insert(
-            folder.to_owned(),
+            target,
             Job {
                 dirty: false,
                 abort: task.abort_handle(),
@@ -268,139 +252,210 @@ impl SessionIndexService {
         );
     }
 
-    async fn drain(self: Arc<Self>, folder: PathBuf) {
+    async fn drain(self: Arc<Self>, target: Target) {
+        // A stale sweep must never overwrite a newer folder refresh.
+        let permits = if matches!(target, Target::Sweep) {
+            WORKERS
+        } else {
+            1
+        };
         loop {
-            let Ok(permit) = self.permits.acquire().await else {
+            let Ok(permit) = self.permits.acquire_many(permits).await else {
                 return;
             };
-            // The refresh RPC can finish before this pass starts. Keep admission
-            // with the blocking scan even if the waiting task is cancelled.
+            // Keep admission with the blocking scan even if the waiting task is cancelled.
             let admission = Arc::clone(&self.admission).read_owned().await;
             let this = Arc::clone(&self);
-            let target = folder.clone();
+            let scan = target.clone();
             match tokio::task::spawn_blocking(move || {
                 let _admission = admission;
-                this.pass(&target)
+                this.pass(&scan)
             })
             .await
             {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
-                    tracing::warn!(folder = %folder.display(), %error, "session index refresh failed")
+                    tracing::warn!(?target, %error, "session index refresh failed")
                 }
                 Err(error) => {
-                    tracing::warn!(folder = %folder.display(), %error, "session index worker failed")
+                    tracing::warn!(?target, %error, "session index worker failed")
                 }
             }
             drop(permit);
             let again = {
                 let mut jobs = self.jobs.lock();
-                let Some(job) = jobs.active.get_mut(&folder) else {
+                let Some(job) = jobs.active.get_mut(&target) else {
                     return;
                 };
                 let again = std::mem::take(&mut job.dirty);
                 if !again {
-                    jobs.active.remove(&folder);
+                    jobs.active.remove(&target);
                 }
                 again
             };
-            self.emit(&folder);
+            self.emit();
             if !again {
                 return;
             }
         }
     }
 
-    fn pass(&self, folder: &Path) -> rusqlite::Result<()> {
+    fn pass(&self, target: &Target) -> Result<(), ApiError> {
         if self.jobs.lock().closed {
             return Ok(());
         }
-        let listing = match resolve_folder(&folder.to_string_lossy()) {
-            Ok(current) if current == folder => self.axo.list_history(folder),
-            Ok(_) => Err(format!("Folder changed: {}", folder.display())),
-            Err(error) => Err(error.to_string()),
-        };
-        self.save_pass(folder, listing)
+        match target {
+            Target::Sweep => {
+                // ponytail: a sweep re-summarizes every root journal once per service start; persist (len, mtime) per row if startup scans get slow
+                let listing = self.axo.list_all_history().map_err(ApiError::Internal)?;
+                self.save_sweep(listing)
+            }
+            Target::Folder(folder) => {
+                let listing = match resolve_folder(&folder.to_string_lossy()) {
+                    Ok(current) if current == *folder => self.axo.list_history(folder),
+                    Ok(_) => Err(format!("Folder changed: {}", folder.display())),
+                    Err(error) => Err(error.to_string()),
+                };
+                let folder = folder.to_string_lossy();
+                let db = self.db.write();
+                // Serialize the final write with shutdown: aborting cannot stop a blocking worker.
+                let jobs = self.jobs.lock();
+                if !jobs.closed {
+                    let result = listing.and_then(|(rows, skipped)| {
+                        let tx = db
+                            .conn()
+                            .unchecked_transaction()
+                            .map_err(|e| e.to_string())?;
+                        commit_listing(&tx, &folder, &now(), &rows, skipped)
+                            .and_then(|_| tx.commit())
+                            .map_err(|e| e.to_string())
+                    });
+                    if let Err(error) = result {
+                        record_failure(db.conn(), &folder, &error)?;
+                        return Err(ApiError::Internal(error));
+                    }
+                }
+                Ok(())
+            }
+        }
     }
 
-    fn save_pass(
-        &self,
-        folder: &Path,
-        listing: Result<(Vec<HistoryRow>, usize), String>,
-    ) -> rusqlite::Result<()> {
-        let folder = folder.to_string_lossy();
+    fn save_sweep(&self, listing: Vec<(PathBuf, Vec<HistoryRow>, usize)>) -> Result<(), ApiError> {
         let db = self.db.write();
-        // Serialize the final write with shutdown: aborting the task cannot stop a blocking worker.
         let jobs = self.jobs.lock();
         if jobs.closed {
             return Ok(());
         }
-        match listing {
-            Ok((rows, skipped)) => {
-                let warning = match skipped {
-                    0 => None,
-                    1 => Some("1 history entry couldn't be read".into()),
-                    count => Some(format!("{count} history entries couldn't be read")),
-                };
-                if let Err(error) =
-                    commit_listing(db.conn(), &folder, &now(), &rows, warning.as_deref())
-                {
-                    tracing::warn!(%folder, %error, "could not replace cached session listing");
-                    record_failure(db.conn(), &folder, &error.to_string())?;
-                }
-                Ok(())
-            }
-            Err(error) => record_failure(db.conn(), &folder, &error),
+        let tx = db.conn().unchecked_transaction()?;
+        let stamp = now();
+        let mut folders = Vec::new();
+        for (folder, rows, skipped) in listing {
+            let folder = folder.to_string_lossy();
+            commit_listing(&tx, &folder, &stamp, &rows, skipped)?;
+            folders.push(folder.into_owned());
         }
+        tx.execute(
+            "DELETE FROM session_index_folders WHERE folder_path NOT IN (SELECT value FROM json_each(?1))",
+            [serde_json::json!(folders).to_string()],
+        )?;
+        // One-off for installs that predate the inbox; delete with the inbox_cutover key once they have all started this version.
+        if tx.execute(
+            "INSERT INTO app_state (key, value_json, updated_at) VALUES ('inbox_cutover', 'true', ?1)
+             ON CONFLICT (key) DO NOTHING", [&stamp],
+        )? != 0 {
+            let loaded: Vec<_> = self.axo.active_chats().into_iter().map(|item| item.session_id).collect();
+            tx.execute(
+                "INSERT INTO chat_flags (session_id, mark, marked_at)
+                 SELECT session_id, 'done', ?1 FROM indexed_sessions
+                 WHERE session_id NOT IN (SELECT value FROM json_each(?2))
+                 ON CONFLICT (session_id) DO NOTHING",
+                params![stamp, serde_json::json!(loaded).to_string()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
-    pub(crate) fn folder_snapshot(&self, folder: &Path) -> Result<SessionIndexSnapshot, ApiError> {
-        let refreshing = self.jobs.lock().active.contains_key(folder);
-        Ok(load_snapshot(
-            self.db.read().conn(),
-            &folder.to_string_lossy(),
-            refreshing,
+    pub(crate) fn list(&self) -> Result<ChatList, ApiError> {
+        let refreshing = !self.jobs.lock().active.is_empty();
+        let chats = read_chats(self.db.read().conn())?;
+        Ok(ChatList { chats, refreshing })
+    }
+
+    pub(crate) fn contains(&self, id: &str) -> Result<bool, ApiError> {
+        Ok(self.db.read().conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM indexed_sessions WHERE session_id = ?1)",
+            [id],
+            |row| row.get(0),
         )?)
     }
 
-    /// Set or clear a mark. Marking a session the index has not seen yet schedules a refresh.
-    pub(crate) fn set_mark(
-        self: &Arc<Self>,
-        folder: &Path,
-        session_id: &str,
-        mark: Mark,
-        on: bool,
-    ) -> Result<SessionIndexSnapshot, ApiError> {
-        let needs_refresh = {
+    pub(crate) fn is_done(&self, id: &str) -> bool {
+        self.db
+            .read()
+            .conn()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM chat_flags WHERE session_id = ?1 AND mark = 'done')",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, id, "cannot check Done; keeping chat read-only");
+                true
+            })
+    }
+
+    fn write_flags(
+        &self,
+        id: &str,
+        write: impl FnOnce(&Connection) -> rusqlite::Result<usize>,
+    ) -> Result<bool, ApiError> {
+        let changed = {
             let db = self.db.write();
             let jobs = self.jobs.lock();
             if jobs.closed {
                 return Err(ApiError::Internal("session index is shut down".into()));
             }
-            set_mark_row(db.conn(), session_id, mark, on)?;
-            on && db
-                .conn()
-                .query_row(
-                    "SELECT 1 FROM indexed_sessions WHERE folder_path = ?1 AND session_id = ?2",
-                    params![folder.to_string_lossy(), session_id],
-                    |_| Ok(()),
-                )
-                .optional()?
-                .is_none()
+            let tx = db.conn().unchecked_transaction()?;
+            let changed = write(&tx)? != 0;
+            tx.execute(
+                "DELETE FROM chat_flags WHERE session_id = ?1 AND mark IS NULL AND unseen = 0",
+                [id],
+            )?;
+            tx.commit()?;
+            changed
         };
-        if needs_refresh {
-            self.schedule(folder);
+        if changed {
+            self.emit();
         }
-        self.emit(folder);
-        self.folder_snapshot(folder)
+        Ok(changed)
     }
 
-    pub(crate) fn refresh_folder(
-        self: &Arc<Self>,
-        folder: &Path,
-    ) -> Result<SessionIndexSnapshot, ApiError> {
-        self.schedule(folder);
-        self.folder_snapshot(folder)
+    pub(crate) fn set_mark(&self, id: &str, mark: Mark, on: bool) -> Result<(), ApiError> {
+        self.write_flags(id, |conn| if on {
+            conn.execute(
+                "INSERT INTO chat_flags (session_id, mark, marked_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (session_id) DO UPDATE SET mark = excluded.mark, marked_at = excluded.marked_at,
+                 unseen = CASE WHEN excluded.mark = 'done' THEN 0 ELSE unseen END",
+                params![id, mark.as_str(), now()],
+            )
+        } else {
+            conn.execute(
+                "UPDATE chat_flags SET mark = NULL, marked_at = NULL WHERE session_id = ?1 AND mark = ?2",
+                params![id, mark.as_str()],
+            )
+        })?;
+        Ok(())
+    }
+
+    pub(crate) fn set_unseen(&self, id: &str, on: bool) -> Result<bool, ApiError> {
+        let sql = if on {
+            "INSERT INTO chat_flags (session_id, unseen) VALUES (?1, 1)
+             ON CONFLICT (session_id) DO UPDATE SET unseen = 1 WHERE mark IS NOT 'done' AND unseen = 0"
+        } else {
+            "UPDATE chat_flags SET unseen = 0 WHERE session_id = ?1 AND unseen = 1"
+        };
+        self.write_flags(id, |conn| conn.execute(sql, [id]))
     }
 }
 
@@ -410,82 +465,17 @@ mod tests {
     use crate::{services::notes::NotesService, HostDirs};
     use axome_protocol::server_config::Supervision;
 
-    #[test]
-    fn replacement_is_atomic_and_archive_survives_removal() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = DatabaseService::new(dir.path().join("test.db")).unwrap();
-        let writer = db.write();
-        let conn = writer.conn();
-        let folder = "/work/project";
-        let row = HistoryRow {
-            id: "one".into(),
-            ..Default::default()
-        };
-        commit_listing(
-            conn,
-            folder,
-            "t1",
-            std::slice::from_ref(&row),
-            Some("skipped a file"),
-        )
-        .unwrap();
-        commit_listing(conn, "/work/other", "t1", std::slice::from_ref(&row), None).unwrap();
-        set_mark_row(conn, "one", Mark::Archived, true).unwrap();
-
-        record_failure(conn, folder, "listing failed").unwrap();
-        // Even if the replacement fails after DELETE, the previous rows and timestamp survive.
-        assert!(commit_listing(conn, folder, "t2", &[row.clone(), row.clone()], None).is_err());
-        let snapshot = load_snapshot(conn, folder, false).unwrap();
-        assert_eq!(snapshot.sessions.len(), 1);
-        assert_eq!(snapshot.sessions[0].session_id, "one");
-        assert!(snapshot.sessions[0].archived);
-        assert_eq!(snapshot.last_refreshed_at.as_deref(), Some("t1"));
-        assert_eq!(snapshot.error.as_deref(), Some("listing failed"));
-        assert_eq!(snapshot.warning.as_deref(), Some("skipped a file"));
-
-        commit_listing(conn, folder, "t3", &[], None).unwrap();
-        assert!(load_snapshot(conn, folder, false)
-            .unwrap()
-            .sessions
-            .is_empty());
-        assert_eq!(
-            load_snapshot(conn, "/work/other", false)
-                .unwrap()
-                .sessions
-                .len(),
-            1
-        );
-        commit_listing(conn, folder, "t4", &[row], None).unwrap();
-        assert!(load_snapshot(conn, folder, false).unwrap().sessions[0].archived);
-        // Pinning clears archive and survives index replacement; archiving clears pin.
-        set_mark_row(conn, "one", Mark::Pinned, true).unwrap();
-        // Clearing the other mark leaves this one alone.
-        set_mark_row(conn, "one", Mark::Archived, false).unwrap();
-        let snapshot = load_snapshot(conn, folder, false).unwrap();
-        assert!(snapshot.sessions[0].pinned);
-        assert!(!snapshot.sessions[0].archived);
-        set_mark_row(conn, "one", Mark::Archived, true).unwrap();
-        let snapshot = load_snapshot(conn, folder, false).unwrap();
-        assert!(snapshot.sessions[0].archived);
-        assert!(!snapshot.sessions[0].pinned);
-        set_mark_row(conn, "one", Mark::Archived, false).unwrap();
-        let snapshot = load_snapshot(conn, folder, false).unwrap();
-        assert!(!snapshot.sessions[0].archived);
-        assert!(!snapshot.sessions[0].pinned);
-        assert_eq!(snapshot.error, None);
-        assert_eq!(snapshot.warning, None);
-    }
-
-    #[tokio::test]
-    async fn overlapping_refreshes_complete_again_and_shutdown_fences_a_late_pass() {
+    fn fixture() -> (
+        tempfile::TempDir,
+        Arc<SessionIndexService>,
+        tokio::sync::mpsc::UnboundedReceiver<()>,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let db = Arc::new(DatabaseService::new(dir.path().join("test.db")).unwrap());
-        let folder = dir.path().join("project");
-        std::fs::create_dir(&folder).unwrap();
-        let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
+        let (send, receive) = tokio::sync::mpsc::unbounded_channel();
         let events: EventSink<HostEvent> = Arc::new(move |event| {
-            if let HostEvent::SessionsChanged(path) = event {
-                let _ = send.send(path);
+            if let HostEvent::ChatsChanged = event {
+                let _ = send.send(());
             }
             Ok(())
         });
@@ -497,66 +487,107 @@ mod tests {
             Arc::clone(&events),
             NotesService::new(Arc::clone(&events)),
         );
-        let admission = Arc::new(RwLock::new(()));
-        let service = SessionIndexService::new(db, events, axo, Arc::clone(&admission));
+        let service = SessionIndexService::new(db, events, axo, Arc::new(RwLock::new(())));
+        (dir, service, receive)
+    }
 
-        // Hold the worker at entry so both requests overlap deterministically.
+    fn listing(folder: &str, id: &str, time: &str) -> (PathBuf, Vec<HistoryRow>, usize) {
+        (
+            folder.into(),
+            vec![HistoryRow {
+                id: id.into(),
+                updated_at: Some(time.into()),
+                ..Default::default()
+            }],
+            0,
+        )
+    }
+
+    #[test]
+    fn list_spans_folders_with_flags() {
+        let (_dir, index, _) = fixture();
+        index.save_sweep(vec![]).unwrap();
+        index
+            .save_sweep(vec![listing("/a", "one", "t1"), listing("/b", "two", "t2")])
+            .unwrap();
+        index.set_mark("one", Mark::Pinned, true).unwrap();
+        index.set_mark("one", Mark::Done, false).unwrap();
+        assert!(index.set_unseen("two", true).unwrap());
+        let chats = index.list().unwrap().chats;
+        assert_eq!(chats.len(), 2);
+        assert_eq!(chats[0].folder_path, "/b");
+        assert!(chats[0].unseen);
+        assert_eq!(chats[1].folder_path, "/a");
+        assert!(chats[1].pinned);
+        assert!(index.set_unseen("two", false).unwrap());
+        assert!(!index.set_unseen("two", false).unwrap());
+    }
+
+    #[test]
+    fn done_replaces_pinned_and_clears_unseen() {
+        let (_dir, index, _) = fixture();
+        index.set_mark("one", Mark::Pinned, true).unwrap();
+        index.save_sweep(vec![listing("/a", "one", "t1")]).unwrap();
+        assert!(index.set_unseen("one", true).unwrap());
+        index.set_mark("one", Mark::Done, true).unwrap();
+        assert!(!index.set_unseen("one", true).unwrap());
+        let chat = index.list().unwrap().chats.pop().unwrap();
+        assert!(chat.done && !chat.pinned && !chat.unseen);
+    }
+
+    #[test]
+    fn cutover_marks_unflagged_chats_done_once() {
+        let (_dir, index, _) = fixture();
+        index.set_mark("pinned", Mark::Pinned, true).unwrap();
+        let first = listing("/a", "one", "t1");
+        index
+            .save_sweep(vec![first.clone(), listing("/b", "pinned", "t1")])
+            .unwrap();
+        assert!(index.is_done("one"));
+        assert!(!index.is_done("pinned"));
+        index.set_mark("one", Mark::Done, false).unwrap();
+        index
+            .save_sweep(vec![first, listing("/c", "new", "t2")])
+            .unwrap();
+        assert!(!index.contains("pinned").unwrap());
+        assert!(index.contains("new").unwrap());
+        assert!(!index.is_done("new"));
+        assert!(!index.is_done("one"));
+    }
+
+    #[test]
+    fn failed_replacement_rolls_back_the_whole_sweep() {
+        let (_dir, index, _) = fixture();
+        index.save_sweep(vec![listing("/a", "one", "t1")]).unwrap();
+        let before = index.list().unwrap();
+        let mut bad = listing("/b", "bad", "t2");
+        bad.1.push(bad.1[0].clone());
+        assert!(index
+            .save_sweep(vec![listing("/a", "new", "t2"), bad])
+            .is_err());
+        assert_eq!(index.list().unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn overlapping_refreshes_complete_again_and_shutdown_fences_a_late_pass() {
+        let (dir, service, mut receive) = fixture();
         let permits = service.permits.acquire_many(2).await.unwrap();
-        assert!(service.refresh_folder(&folder).unwrap().refreshing);
-        assert!(service.refresh_folder(&folder).unwrap().refreshing);
-        assert!(
-            receive.try_recv().is_err(),
-            "no notifications when refresh starts"
-        );
+        service.schedule(dir.path());
+        service.schedule(dir.path());
+        assert!(service.list().unwrap().refreshing);
+        assert!(receive.try_recv().is_err());
         drop(permits);
         for _ in 0..2 {
-            let event = tokio::time::timeout(std::time::Duration::from_secs(10), receive.recv())
+            tokio::time::timeout(std::time::Duration::from_secs(10), receive.recv())
                 .await
+                .unwrap()
                 .unwrap();
-            assert_eq!(event.as_deref(), folder.to_str());
         }
-        let completed = service.folder_snapshot(&folder).unwrap();
-        assert!(!completed.refreshing);
-        assert!(completed.last_refreshed_at.is_some(), "{completed:?}");
-
-        service
-            .save_pass(&folder, Err("journal is unreadable".into()))
-            .unwrap();
-        let failed = service.folder_snapshot(&folder).unwrap();
-        assert_eq!(failed.last_refreshed_at, completed.last_refreshed_at);
-        assert_eq!(failed.error.as_deref(), Some("journal is unreadable"));
-
-        // Model removal winning admission after the RPC scheduled its scan.
-        let removal = admission.write().await;
-        assert!(service.refresh_folder(&folder).unwrap().refreshing);
-        std::fs::remove_dir(&folder).unwrap();
-        drop(removal);
-        let event = tokio::time::timeout(std::time::Duration::from_secs(10), receive.recv())
-            .await
-            .unwrap();
-        assert_eq!(event.as_deref(), folder.to_str());
-        let failed = service.folder_snapshot(&folder).unwrap();
-        assert!(!failed.refreshing);
-        assert_eq!(failed.last_refreshed_at, completed.last_refreshed_at);
-        assert!(failed
-            .error
-            .as_deref()
-            .unwrap()
-            .contains("Folder not found"));
-
+        assert!(!service.list().unwrap().refreshing);
         service.shutdown();
         service
-            .save_pass(
-                &folder,
-                Ok((
-                    vec![HistoryRow {
-                        id: "late".into(),
-                        ..Default::default()
-                    }],
-                    0,
-                )),
-            )
+            .save_sweep(vec![listing("/a", "late", "t1")])
             .unwrap();
-        assert_eq!(service.folder_snapshot(&folder).unwrap(), failed);
+        assert!(!service.contains("late").unwrap());
     }
 }

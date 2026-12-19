@@ -1,20 +1,14 @@
 // Workbench restore state is local to a desktop window or browser tab.
 //
 // Stores only view-local layout preferences:
-// - Per-project right-pane tabs, split/work mode
-// - Last active project
-// - Open chat metadata
+// - Per-folder right-pane tabs, split/work mode
+// - Last chat with a transcript
 
 import {
-  chatHostKey,
   generateTabId,
-  newChatItemId,
   type ChatDiffFile,
-  type ChatItemId,
   type CompareFileSide,
   type DiffSource,
-  type OpenItem,
-  type PersistedOpenChatItem,
   type PersistedRightTab,
   type ProjectRightPane,
   type RightTab
@@ -43,10 +37,15 @@ interface PersistedProjectRightPane {
   workMode: boolean
 }
 
+interface LastChat {
+  folderPath: string
+  sessionId: string
+  rootSessionId?: string
+}
+
 interface PersistedWorkbench {
   rightPanes: Record<string, PersistedProjectRightPane>
-  openItems: PersistedOpenChatItem[]
-  activeProject: string | null
+  lastChat: LastChat | null
 }
 
 type RestoreField = keyof PersistedWorkbench
@@ -58,7 +57,7 @@ function requireStorage(name: 'localStorage' | 'sessionStorage'): Storage {
   return storage
 }
 
-function desktopKey(field: RestoreField): string {
+function desktopKey(field: RestoreField | 'openItems' | 'activeProject'): string {
   return `axome:workbench:desktop:v1:${platform.clientId}:${field}`
 }
 
@@ -71,8 +70,7 @@ function parseWebSnapshot(raw: string | null): StoredSnapshot {
   }
   return {
     rightPanes: parsed?.rightPanes ?? {},
-    openItems: parsed?.openItems ?? [],
-    activeProject: parsed?.activeProject ?? null
+    lastChat: parsed?.lastChat ?? null
   }
 }
 
@@ -103,7 +101,7 @@ function readRestoreField(field: RestoreField): unknown {
   return session ? webSnapshot(session)[field] : null
 }
 
-function writeRestoreField<K extends RestoreField>(field: K, value: PersistedWorkbench[K], updateSeed = true): void {
+function writeRestoreField<K extends RestoreField>(field: K, value: PersistedWorkbench[K]): void {
   if (platform.native) {
     const storage = requireStorage('localStorage')
     const key = desktopKey(field)
@@ -118,7 +116,7 @@ function writeRestoreField<K extends RestoreField>(field: K, value: PersistedWor
   const raw = JSON.stringify(snapshot)
   session.setItem(WEB_SESSION_KEY, raw)
   // Replace the seed with this tab's whole snapshot, never merge across tabs.
-  if (updateSeed) requireStorage('localStorage').setItem(WEB_SEED_KEY, raw)
+  requireStorage('localStorage').setItem(WEB_SEED_KEY, raw)
 }
 
 function rightTabToPersisted(tab: RightTab): PersistedRightTab | null {
@@ -414,65 +412,6 @@ function debouncedWriter<T>(label: string, writeNow: (value: T) => void) {
   return { save, flush, discard }
 }
 
-function isChatItemId(value: unknown): value is ChatItemId {
-  return typeof value === 'string' && value.startsWith('chat:') && value.length > 'chat:'.length
-}
-
-export function loadOpenItems(): PersistedOpenChatItem[] {
-  try {
-    const parsed = readRestoreField('openItems')
-    if (!Array.isArray(parsed)) return []
-    const items: PersistedOpenChatItem[] = []
-    const seenHosts = new Set<string>()
-    const seenIds = new Set<ChatItemId>()
-    let migrated = false
-    for (const entry of parsed as Partial<PersistedOpenChatItem>[]) {
-      if (!entry || entry.kind !== 'chat' || typeof entry.sessionId !== 'string' || !entry.sessionId) continue
-      const folderPath = persistedFolderPath(entry.folderPath)
-      if (!folderPath) continue
-      const hostKey = chatHostKey(folderPath, entry.sessionId)
-      if (seenHosts.has(hostKey)) continue
-      seenHosts.add(hostKey)
-
-      let key = entry.key
-      if (!isChatItemId(key) || seenIds.has(key)) {
-        key = newChatItemId()
-        migrated = true
-      }
-      seenIds.add(key)
-      items.push({
-        kind: 'chat',
-        key,
-        folderPath,
-        sessionId: entry.sessionId,
-        title: typeof entry.title === 'string' && entry.title.trim() ? entry.title : 'Untitled Chat',
-        ...(typeof entry.icon === 'string' && entry.icon ? { icon: entry.icon } : {}),
-        ...(entry.isChild === true ? { isChild: true } : {})
-      })
-    }
-    if (migrated && !stopped) {
-      // Give old scoped records an ID once without changing another browser tab's seed on read.
-      try {
-        writeRestoreField('openItems', items, false)
-      } catch (error) {
-        console.warn('Failed to save migrated open items:', error)
-      }
-    }
-    return items
-  } catch {
-    return []
-  }
-}
-
-function writeOpenItemsNow(items: readonly OpenItem[]): void {
-  const serialized: PersistedOpenChatItem[] = []
-  for (const item of items) {
-    if (item.kind !== 'chat' || !item.sessionId) continue
-    serialized.push({ ...item, sessionId: item.sessionId })
-  }
-  writeRestoreField('openItems', serialized)
-}
-
 function writeRightPanesNow(panes: Record<string, ProjectRightPane>): void {
   const serialized: Record<string, PersistedProjectRightPane> = {}
   for (const [key, pane] of Object.entries(panes)) {
@@ -485,45 +424,52 @@ function writeRightPanesNow(panes: Record<string, ProjectRightPane>): void {
 }
 
 const rightPanesWriter = debouncedWriter('right panes', writeRightPanesNow)
-const openItemsWriter = debouncedWriter('open items', writeOpenItemsNow)
 
 export const saveRightPanes = rightPanesWriter.save
-export const saveOpenItems = openItemsWriter.save
-
-export function flushWorkbench(): void {
-  const errors: unknown[] = []
-  for (const writer of [rightPanesWriter, openItemsWriter]) {
-    try {
-      writer.flush()
-    } catch (error) {
-      errors.push(error)
-    }
-  }
-  if (errors.length === 1) throw errors[0]
-  if (errors.length > 1) throw new AggregateError(errors, errors.map(getErrorMessage).join('\n'))
-}
+export const flushWorkbench = rightPanesWriter.flush
 
 export function stopWorkbenchPersistence(): void {
   stopped = true
   rightPanesWriter.discard()
-  openItemsWriter.discard()
 }
 
-export function loadLastActiveProject(): string | null {
+function removeObsoleteFields(): void {
+  if (platform.native) {
+    for (const field of ['openItems', 'activeProject'] as const) globalThis.localStorage?.removeItem(desktopKey(field))
+    return
+  }
+  for (const [name, key] of [
+    ['sessionStorage', WEB_SESSION_KEY],
+    ['localStorage', WEB_SEED_KEY]
+  ] as const) {
+    const storage = globalThis[name]
+    const raw = storage?.getItem(key)
+    if (raw && (raw.includes('"openItems"') || raw.includes('"activeProject"'))) {
+      storage.setItem(key, JSON.stringify(parseWebSnapshot(raw)))
+    }
+  }
+}
+
+export function loadLastChat(): LastChat | null {
   try {
-    const saved = readRestoreField('activeProject')
-    // Accept the prior shape only from the existing per-client storage.
-    return persistedFolderPath(saved && typeof saved === 'object' && 'folderPath' in saved ? saved.folderPath : saved)
+    if (!stopped) removeObsoleteFields()
+    const saved = readRestoreField('lastChat')
+    if (!isRecord(saved) || typeof saved.sessionId !== 'string' || !saved.sessionId) return null
+    const folderPath = persistedFolderPath(saved.folderPath)
+    if (!folderPath) return null
+    const chat: LastChat = { folderPath, sessionId: saved.sessionId }
+    if (typeof saved.rootSessionId === 'string' && saved.rootSessionId) chat.rootSessionId = saved.rootSessionId
+    return chat
   } catch {
     return null
   }
 }
 
-export function saveLastActiveProject(folderPath: string | null): void {
+export function saveLastChat(chat: LastChat | null): void {
   if (stopped) return
   try {
-    writeRestoreField('activeProject', folderPath)
+    writeRestoreField('lastChat', chat)
   } catch (error) {
-    console.warn('Failed to save active project:', error)
+    console.warn('Failed to save last chat:', error)
   }
 }

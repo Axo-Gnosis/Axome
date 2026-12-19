@@ -6,7 +6,7 @@ use crate::services::pty::{CompletedRunSink, PtyRunState, PtyService};
 use axome_protocol::{pty::CompletedTerminalItem, rpc::RunStatus};
 use parking_lot::{Mutex, RwLock};
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 use tracing::warn;
 
@@ -124,22 +124,20 @@ impl RunCoordinator {
         items
     }
 
-    /// Finished runs of a folder, newest first: the daemon's archive, else this
+    /// Finished runs, newest first: the daemon's archive, else this
     /// host's retained in-memory runs.
     pub(crate) fn completed(
         &self,
-        folder: &Path,
         pty: &PtyService,
     ) -> Result<Vec<CompletedTerminalItem>, ApiError> {
         let state = self.state.lock();
         if let Some(store) = state.completed.clone() {
             drop(state);
-            return store.list(folder).map_err(ApiError::Internal);
+            return store.list().map_err(ApiError::Internal);
         }
         let mut items: Vec<_> = state
             .records
             .iter()
-            .filter(|(_, record)| record.folder == folder)
             .filter_map(|(id, record)| {
                 let (finished_at, exit_code) = pty.finished(id)?;
                 Some(CompletedTerminalItem {

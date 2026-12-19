@@ -9,8 +9,7 @@ import { retryCommitPrefs } from '$lib/features/git/commit.svelte'
 import { ensureGitWatch } from '$lib/features/git/state.svelte'
 import { refreshNotesForFolder } from '$lib/features/notes/state.svelte'
 import { notify } from '$lib/features/notifications/state.svelte'
-import { refreshProjects } from '$lib/features/projects/state.svelte'
-import { refreshLoadedSessionIndexes } from '$lib/features/sessions/state.svelte'
+import { refreshChatLists } from '$lib/features/sessions/state.svelte'
 import { loadShells, loadShellsForFolder } from '$lib/features/shells/state.svelte'
 import { detectNix, getNixDetection } from '$lib/features/settings/state/nix.svelte'
 import { getSettingsLoadFolder } from '$lib/features/settings/dialog/state.svelte'
@@ -91,7 +90,7 @@ export function createHostRecovery(): HostClientOptions & { dispose(): void } {
     const jobs: { label: string; run: () => Promise<unknown> | void }[] = [
       { label: 'settings', run: () => loadSettings(getSettingsLoadFolder(folder)) },
       { label: 'extensions', run: () => refreshExtensionsForServer(null) },
-      { label: 'projects', run: () => refreshProjects() },
+      { label: 'chats', run: () => refreshChatLists() },
       { label: 'machines', run: refreshMachines },
       { label: 'active work', run: () => refreshActiveWork() }
     ]
@@ -99,7 +98,6 @@ export function createHostRecovery(): HostClientOptions & { dispose(): void } {
     // Launch discovery is opportunistic and logs failures; the cache reset is synchronous.
     void loadShells().catch(() => {})
     invalidateLspServerEntries()
-    refreshLoadedSessionIndexes(() => true)
 
     if (folder) {
       const open = () => active() && getActiveFolderPath() === folder

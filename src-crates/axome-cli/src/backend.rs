@@ -18,6 +18,7 @@ use axome_protocol::{
     local::HostDirs,
     memory::MemoryCaptureRun,
     rpc::{ChatDown, EventFrame, HostEventWire, Open},
+    session::ChatRow,
 };
 use futures_util::StreamExt;
 use tokio::{runtime::Runtime, sync::mpsc};
@@ -28,7 +29,7 @@ pub enum HostNotice {
     ModelsChanged,
     UsageChanged,
     ExtensionsChanged,
-    SessionsChanged,
+    ChatsChanged,
     NotesChanged,
     NixChanged,
     SettingsChanged,
@@ -189,7 +190,7 @@ fn map_host_event(event: HostEventWire) -> Option<HostNotice> {
         HostEventWire::ModelsChanged(()) => Some(HostNotice::ModelsChanged),
         HostEventWire::UsageChanged(()) => Some(HostNotice::UsageChanged),
         HostEventWire::ExtensionsChanged(()) => Some(HostNotice::ExtensionsChanged),
-        HostEventWire::SessionsChanged(_) => Some(HostNotice::SessionsChanged),
+        HostEventWire::ChatsChanged(()) => Some(HostNotice::ChatsChanged),
         HostEventWire::NotesChanged(_) => Some(HostNotice::NotesChanged),
         HostEventWire::NixChanged(_) => Some(HostNotice::NixChanged),
         HostEventWire::SettingsChanged(_) => Some(HostNotice::SettingsChanged),
@@ -247,6 +248,17 @@ impl Backend {
         op: impl AsyncFnOnce(&RemoteClient, String) -> Result<T, RemoteError>,
     ) -> Result<T, ApiError> {
         op(&self.client, folder.to_owned()).await.map_err(api_error)
+    }
+
+    pub(crate) async fn chats(&self) -> Result<Vec<ChatRow>, ApiError> {
+        Ok(self.call(async |c| c.chats_list().await).await?.chats)
+    }
+
+    pub(crate) async fn resume(&self, folder: &str, id: &str) -> Result<(), ApiError> {
+        self.in_folder(folder, async |c, folder| {
+            c.chat_resume(folder, id.to_owned()).await
+        })
+        .await
     }
 
     pub(crate) async fn set_folder(&self, path: &str, previous: Option<&str>) -> Result<()> {

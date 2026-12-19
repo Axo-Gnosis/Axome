@@ -61,8 +61,6 @@ pub struct RemoteSettings {
 pub struct WindowSettings {
     /// Theme preference. Current built-in value is system.
     pub theme: String,
-    /// Initial directory for the project picker.
-    pub home_folder: Option<String>,
     /// Show the Subscriptions usage applet at the foot of the sidebar rail.
     pub show_subscriptions_applet: bool,
     /// Usage percentage (1..=99) at which the Subscriptions applet warns; null disables warnings.
@@ -74,7 +72,6 @@ impl Default for WindowSettings {
     fn default() -> Self {
         Self {
             theme: "system".to_string(),
-            home_folder: None,
             show_subscriptions_applet: true,
             subscriptions_warn_at: Some(80),
         }
@@ -128,7 +125,7 @@ impl Default for NixSettings {
 }
 
 /// VS Code's `files.exclude` defaults (files.contribution.ts) plus the
-/// freedesktop per-mount trash dirs, which appear when a project sits at a
+/// freedesktop per-mount trash dirs, which appear when a folder sits at a
 /// mount root. `.git` is never a useful explorer row; the rest are droppings.
 pub const DEFAULT_EXPLORER_EXCLUDES: &[&str] = &[
     "**/.git",
@@ -143,7 +140,7 @@ pub const DEFAULT_EXPLORER_EXCLUDES: &[&str] = &[
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct ExplorerSettings {
-    /// Globs hidden from the file explorer, matched against project-relative
+    /// Globs hidden from the file explorer, matched against folder-relative
     /// paths. Layers merge key by key; map a glob to false to keep it listed.
     pub exclude: BTreeMap<String, bool>,
     /// Hide entries matched by `.gitignore`. VS Code parity: off by default,
@@ -201,9 +198,9 @@ pub struct ShellPresetSettings {
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct LspServerSettings {
     pub enabled: bool,
-    /// Optional language server executable override. Project settings can change what Axome executes.
+    /// Optional language server executable override. Folder settings can change what Axome executes.
     pub binary_path_override: Option<String>,
-    /// Additional language server args. Project settings can change what Axome executes.
+    /// Additional language server args. Folder settings can change what Axome executes.
     pub extra_args: Vec<String>,
     pub trace: LspTraceLevel,
     /// Native LSP settings object/value sent to the language server.
@@ -308,7 +305,7 @@ impl Default for PredictSettings {
 
 /// # Axome settings
 ///
-/// Project settings can override executable paths and args for LSP servers. Only trust settings from repositories you trust.
+/// Folder settings can override executable paths and args for LSP servers. Only trust settings from repositories you trust.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Default)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct EffectiveSettings {

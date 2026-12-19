@@ -15,12 +15,8 @@ impl Host {
         Ok(ActiveWorkSnapshot { chats, terminals })
     }
 
-    pub fn list_completed_terminals(
-        &self,
-        folder_path: String,
-    ) -> Result<Vec<CompletedTerminalItem>, ApiError> {
-        self.runs
-            .completed(&resolve_folder(&folder_path)?, &self.pty)
+    pub fn list_completed_terminals(&self) -> Result<Vec<CompletedTerminalItem>, ApiError> {
+        self.runs.completed(&self.pty)
     }
 
     /// Stop keeps the finished run; Close discards it and is idempotent.

@@ -2,6 +2,7 @@
 
 pub mod auth;
 mod chat_stream;
+mod chat_transfer;
 pub mod config;
 mod coordinator;
 mod dispatch;

@@ -915,7 +915,7 @@ fn render_notes_tab(state: &AppState, palette: &Palette, w: usize, body: &mut Dr
     let archived_count = state.notes.len().saturating_sub(open.len());
 
     body.push(Line::from(vec![
-        palette.accent_soft(format!("Project Notes ({})", open.len())),
+        palette.accent_soft(format!("Folder Notes ({})", open.len())),
         Span::raw("  "),
         palette.muted(if archived_count > 0 {
             format!("{archived_count} archived")

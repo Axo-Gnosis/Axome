@@ -7,19 +7,19 @@ import { getLocalWorkingChatCount } from '$lib/features/active-work/state.svelte
 import { confirmAsync } from '$lib/features/confirm/service.svelte'
 import { notify } from '$lib/features/notifications/state.svelte'
 import { getErrorMessage } from '$lib/utils/client-error'
-import { refreshLoadedSessionIndexes } from '$lib/features/sessions/state.svelte'
+import { refreshChatLists } from '$lib/features/sessions/state.svelte'
 import { startDefaultShell, startShell } from '$lib/features/shells/service.svelte'
 import { reloadShellListings } from '$lib/features/shells/state.svelte'
 import { openSettings as openSettingsDialog } from '$lib/features/settings/dialog/state.svelte'
 import { getLastTaskId, rerunLastTask } from '$lib/features/tasks/service.svelte'
 import { openCommandPaletteWithSearch } from '$lib/features/command-palette/state.svelte'
 import { startNewNote } from '$lib/features/notes/navigation.svelte'
-import { confirmDiscardDirtyText, newChat } from '$lib/features/workbench/actions.svelte'
+import { confirmDiscardDirtyText, openDraftAt } from '$lib/features/workbench/actions.svelte'
 import { openTextFile } from '$lib/features/workbench/surfaces/text/service.svelte'
 import { flushWorkbench } from '$lib/features/workbench/persistence'
-import { getVisibleProjectFolder } from '$lib/features/workbench/openItems.svelte'
+import { getSelectedFolder } from '$lib/features/workbench/openItems.svelte'
 import { createUntitledTextTab } from '$lib/features/workbench/rightPane.svelte'
-import { getActiveFolderPath, openFolder } from '$lib/features/workbench/state.svelte'
+import { getActiveFolderPath } from '$lib/features/workbench/state.svelte'
 import { hostOf } from '$lib/utils/location'
 
 /** Managed reload: confirm unsaved, flush persistence, then reload. */
@@ -51,7 +51,7 @@ export async function reloadEnvironment(): Promise<void> {
   try {
     await backend.environment.reload(active)
     await reloadShellListings()
-    refreshLoadedSessionIndexes((folderPath) => hostOf(folderPath) === hostOf(active))
+    await refreshChatLists(hostOf(active))
   } catch (error) {
     notify.error('Reload environment failed', getErrorMessage(error))
   }
@@ -83,7 +83,7 @@ export async function newWindow(): Promise<void> {
 }
 
 export function newEmptyFile(): void {
-  const folderPath = getVisibleProjectFolder()
+  const folderPath = getSelectedFolder()
   if (!folderPath) return
   createUntitledTextTab(folderPath)
 }
@@ -92,7 +92,7 @@ export function newEmptyFile(): void {
 export async function openFolderPicker(): Promise<void> {
   try {
     const path = await requireNative().dialogs.selectDirectory()
-    if (path) await openFolder(path)
+    if (path) await openDraftAt(path)
   } catch (error) {
     notify.error('Open folder failed', getErrorMessage(error))
   }
@@ -111,12 +111,12 @@ export async function openGlobalSettingsFile(): Promise<void> {
 }
 
 export async function openFolderSettingsFile(): Promise<void> {
-  const folderPath = getVisibleProjectFolder()
+  const folderPath = getSelectedFolder()
   if (!folderPath) return
 
   try {
     await backend.settings.openFolderFile(folderPath)
-    if (getVisibleProjectFolder() === folderPath) {
+    if (getSelectedFolder() === folderPath) {
       await openTextFile(folderPath, '.axome/settings.jsonc', { temporary: false })
     }
   } catch (error) {
@@ -125,7 +125,7 @@ export async function openFolderSettingsFile(): Promise<void> {
 }
 
 export function revealActiveFolderInFileManager(): void {
-  const folderPath = getVisibleProjectFolder()
+  const folderPath = getSelectedFolder()
   if (!folderPath || hostOf(folderPath)) return
   void requireNative()
     .files.reveal(folderPath)
@@ -135,7 +135,7 @@ export function revealActiveFolderInFileManager(): void {
 }
 
 export function openActiveFolderInExternalTerminal(): void {
-  const folderPath = getVisibleProjectFolder()
+  const folderPath = getSelectedFolder()
   if (!folderPath) return
   void requireNative()
     .files.openInTerminal(folderPath)
@@ -144,21 +144,13 @@ export function openActiveFolderInExternalTerminal(): void {
     })
 }
 
-export function newChatInActiveFolder(): void {
-  const folderPath = getVisibleProjectFolder()
-  if (!folderPath) return
-  void newChat(folderPath).catch((error) => {
-    notify.error('Open chat failed', getErrorMessage(error))
-  })
-}
-
 export function newNoteInActiveFolder(): void {
-  const folderPath = getVisibleProjectFolder()
+  const folderPath = getSelectedFolder()
   if (folderPath) startNewNote(folderPath)
 }
 
 export function newTerminalSession(): void {
-  const folderPath = getVisibleProjectFolder()
+  const folderPath = getSelectedFolder()
   if (!folderPath) return
   void startDefaultShell(folderPath).catch((error) => {
     notify.error('Open terminal failed', getErrorMessage(error))
@@ -166,7 +158,7 @@ export function newTerminalSession(): void {
 }
 
 export function newTerminalWithPreset(preset: string): void {
-  const folderPath = getVisibleProjectFolder()
+  const folderPath = getSelectedFolder()
   if (!folderPath) return
   void startShell(folderPath, preset).catch((error) => {
     notify.error('Open terminal failed', getErrorMessage(error))
@@ -182,7 +174,7 @@ export function showFiles(): void {
 }
 
 export async function rerunLastFolderTask(): Promise<void> {
-  const folderPath = getVisibleProjectFolder()
+  const folderPath = getSelectedFolder()
   if (!folderPath) return
   if (!getLastTaskId(folderPath)) return
   const runId = await rerunLastTask(folderPath)

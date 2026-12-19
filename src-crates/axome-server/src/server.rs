@@ -99,6 +99,12 @@ pub async fn serve(options: ServeOptions) -> anyhow::Result<ServerHandle> {
     );
     let instance = Arc::new(Instance::acquire(&options.dirs)?);
     private_dir(&options.dirs.config)?;
+    let transfer = options.dirs.cache.join("transfer");
+    match fs::remove_dir_all(&transfer) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        result => result?,
+    }
+    private_dir(&transfer)?;
     const DB_FILE: &str = "server.db";
     for suffix in ["", "-wal", "-shm"] {
         let path = options.dirs.data.join(format!("{DB_FILE}{suffix}"));
@@ -151,6 +157,7 @@ pub async fn serve(options: ServeOptions) -> anyhow::Result<ServerHandle> {
         chrono::Duration::days(COMPLETED_RUN_DAYS),
     ));
     host.configure_completed_runs(Arc::clone(&completed));
+    host.chats_sweep();
 
     let endpoint = loopback_endpoint(&identity, true).await?;
     let local_addr = *endpoint

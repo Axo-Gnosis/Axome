@@ -1,5 +1,4 @@
 use axome_protocol::files::FilesChangedEvent;
-use axome_protocol::folder::SavedProject;
 use axome_protocol::git::GitChangedEvent;
 use axome_protocol::settings::SettingsChangedEvent;
 use std::path::PathBuf;
@@ -21,12 +20,11 @@ pub enum HostEvent {
     FilesChanged(FilesChangedEvent),
     GitChanged(GitChangedEvent),
     SettingsChanged(SettingsChangedEvent),
-    ProjectsChanged(Vec<SavedProject>),
     ActiveWorkChanged,
     MachinesChanged,
     TasksChanged(String),
     NixChanged(String),
-    SessionsChanged(String),
+    ChatsChanged,
     NotesChanged(String),
     FileMoved {
         folder_path: PathBuf,

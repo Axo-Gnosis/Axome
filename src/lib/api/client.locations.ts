@@ -2,6 +2,7 @@ import type {
   ActiveWorkSnapshot,
   BranchSummary,
   ChatLinkTarget,
+  ChatList,
   EffectiveSettingsPayload,
   GitWorktreeList,
   GitWorktreeOp,
@@ -31,10 +32,10 @@ function owner(hosts: Map<string, Host>, id: unknown): Host {
 export function routeRequest(method: string, values: object, owners: Owners, hostFolder?: string | null) {
   const params = toWireParams(values)
   switch (method) {
-    case 'project_add':
-    case 'project_remove':
-    case 'project_touch':
+    case 'chat_transfer':
       return { host: null, params }
+    case 'chats_list':
+    case 'list_completed_terminals':
     case 'active_work_list':
       return { host: typeof params.server === 'string' ? params.server : hostOf(hostFolder), params: {} }
     case 'lsp_stop':
@@ -123,6 +124,9 @@ export function qualifyReply(method: string, host: string, value: unknown): unkn
     case 'settings_get_effective':
       qualifyDiagnostics(host, (value as EffectiveSettingsPayload).diagnostics)
       break
+    case 'chats_list':
+      for (const chat of (value as ChatList).chats) chat.folderPath = key(chat.folderPath)
+      break
     case 'list_completed_terminals':
       for (const item of value as { folderPath: string }[]) item.folderPath = key(item.folderPath)
       break
@@ -176,20 +180,6 @@ export function dispatchHostEvent(
     case 'service_config_changed':
       if (host === null) emit('service-config-changed', payload)
       return
-    case 'projects_changed': {
-      if (host !== null || !Array.isArray(data?.projects)) return
-      if (
-        data.projects.every(
-          (project) =>
-            typeof project?.path === 'string' &&
-            Number.isInteger(project.addedAt) &&
-            Number.isInteger(project.lastOpenedAt)
-        )
-      ) {
-        emit('projects-changed', data.projects)
-      }
-      return
-    }
     case 'file_moved': {
       if (!data) return
       const { folder_path, old_path, new_path, replace_destination } = data
@@ -219,11 +209,11 @@ export function dispatchHostEvent(
       payload = key(payload)
       break
     case 'nix_changed':
-    case 'sessions_changed':
     case 'notes_changed':
       if (typeof payload !== 'string') return
       payload = { folderPath: key(payload) }
       break
+    case 'chats_changed':
     case 'active_work_changed':
     case 'models_changed':
     case 'usage_changed':

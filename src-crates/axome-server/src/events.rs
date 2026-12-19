@@ -12,12 +12,11 @@ pub(crate) fn to_wire(event: HostEvent) -> Option<HostEventWire> {
         HostEvent::FilesChanged(event) => Some(HostEventWire::FilesChanged(event)),
         HostEvent::GitChanged(event) => Some(HostEventWire::GitChanged(event)),
         HostEvent::SettingsChanged(event) => Some(HostEventWire::SettingsChanged(event)),
-        HostEvent::ProjectsChanged(projects) => Some(HostEventWire::ProjectsChanged { projects }),
+        HostEvent::ChatsChanged => Some(HostEventWire::ChatsChanged(())),
         HostEvent::ActiveWorkChanged => Some(HostEventWire::ActiveWorkChanged(())),
         HostEvent::MachinesChanged => Some(HostEventWire::MachinesChanged(())),
         HostEvent::TasksChanged(folder) => Some(HostEventWire::TasksChanged(folder)),
         HostEvent::NixChanged(folder) => Some(HostEventWire::NixChanged(folder)),
-        HostEvent::SessionsChanged(folder) => Some(HostEventWire::SessionsChanged(folder)),
         HostEvent::NotesChanged(folder) => Some(HostEventWire::NotesChanged(folder)),
         HostEvent::ModelsChanged => Some(HostEventWire::ModelsChanged(())),
         HostEvent::UsageChanged => Some(HostEventWire::UsageChanged(())),
@@ -131,9 +130,8 @@ pub(crate) async fn claimed(session: &Mutex<Session>, frame: &EventFrame) -> boo
     let folder = match event {
         HostEventWire::MachinesChanged(())
         | HostEventWire::ServiceConfigChanged(())
-        | HostEventWire::ProjectsChanged { .. }
+        | HostEventWire::ChatsChanged(())
         | HostEventWire::ActiveWorkChanged(())
-        | HostEventWire::SessionsChanged(_)
         | HostEventWire::ModelsChanged(())
         | HostEventWire::UsageChanged(())
         | HostEventWire::ExtensionsChanged(())

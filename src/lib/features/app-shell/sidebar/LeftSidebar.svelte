@@ -4,11 +4,10 @@
 -->
 
 <script lang="ts">
-  import { onDestroy, onMount } from 'svelte'
+  import { onDestroy } from 'svelte'
   import { Button, IconButton } from '$lib/components/ui/button'
   import { ResizeDivider } from '$lib/components/ui/resize-divider'
   import {
-    bindProjectSessionsReveal,
     getLeftSidebarWidth,
     isLeftSidebarPinned,
     setLeftSidebarWidth,
@@ -17,23 +16,22 @@
   import { getCommandShortcut } from '$lib/features/command-palette/shortcuts/registry.svelte'
   import { formatShortcut } from '$lib/features/command-palette/shortcuts/spec'
   import NotificationsApplet from '$lib/features/app-shell/sidebar/applets/NotificationsApplet.svelte'
-  import RemotesApplet from '$lib/features/app-shell/sidebar/applets/RemotesApplet.svelte'
-  import ServerApplet from '$lib/features/app-shell/sidebar/applets/ServerApplet.svelte'
+  import MachinesApplet from './applets/MachinesApplet.svelte'
   import SubscriptionsApplet from '$lib/features/app-shell/sidebar/applets/SubscriptionsApplet.svelte'
   import RailButton from '$lib/features/app-shell/sidebar/RailButton.svelte'
   import AppInfo from './AppInfo.svelte'
   import { openSettings } from '$lib/features/app-actions/actions.svelte'
   import { isSettingsOpen } from '$lib/features/settings/dialog/state.svelte'
   import { getSettingsIssueStatus } from '$lib/features/settings/state/diagnostics.svelte'
-  import { platform } from '$lib/platform'
   import { isNotificationCenterOpen } from '$lib/features/notifications/state.svelte'
-  import { getSavedProjects } from '$lib/features/projects/state.svelte'
-  import SessionsNavigator from '$lib/features/sessions/SessionsNavigator.svelte'
-  import { getActiveFolderPath } from '$lib/features/workbench/focus.svelte'
-  import { selectOpenItem } from '$lib/features/workbench/openItems.svelte'
+  import InboxNavigator from '$lib/features/sessions/InboxNavigator.svelte'
+  import CopyChatDialog from '$lib/features/sessions/CopyChatDialog.svelte'
+  import { getCopyRequest } from '$lib/features/sessions/copy.svelte'
+  import { newChat } from '$lib/features/workbench/actions.svelte'
+  import { getSelectedFolder } from '$lib/features/workbench/openItems.svelte'
   import Icon from '$lib/icons/Icon.svelte'
   import { cn } from '$lib/utils/cn'
-  import { PanelLeftOpenIcon, Settings01Icon } from '@hugeicons/core-free-icons'
+  import { Add01Icon, PanelLeftOpenIcon, Settings01Icon } from '@hugeicons/core-free-icons'
 
   let pinned = $derived(isLeftSidebarPinned())
   const pinShortcut = $derived(formatShortcut(getCommandShortcut('toggle-sidebar')))
@@ -41,9 +39,9 @@
   let resizing = $state(false)
   let resizeStartWidth = 0
   let resizeStartX = 0
-  let savedProjects = $derived(getSavedProjects())
-  let activeFolderPath = $derived(getActiveFolderPath())
-  let navigator: SessionsNavigator | undefined = $state()
+  const copyRequest = $derived(getCopyRequest())
+  let activeFolderPath = $derived(getSelectedFolder())
+  let navigator: InboxNavigator | undefined = $state()
   let footerEl = $state<HTMLDivElement | null>(null)
 
   let hoverOpen = $state(false)
@@ -117,7 +115,6 @@
     hoverOpen = false
   })
 
-  onMount(() => bindProjectSessionsReveal((folder) => void navigator?.revealProject(folder)))
   onDestroy(cancelHoverClose)
 </script>
 
@@ -158,7 +155,7 @@
 >
   <aside
     data-slot={pinned ? 'left-sidebar' : 'left-sidebar-floating'}
-    aria-label="Projects and active work"
+    aria-label="Chats"
     class={cn(
       'relative flex flex-1 flex-col overflow-hidden bg-surface transition-[border-radius,box-shadow] duration-200 ease-drawer motion-reduce:transition-none',
       pinned ? 'rounded-none border-r border-edge shadow-none' : 'rounded-xl border border-edge shadow-popover'
@@ -173,38 +170,42 @@
           variant="text"
           size="xs"
           class="h-7 min-w-0 shrink justify-start truncate rounded-md px-1 py-0 text-left text-lg leading-none font-black tracking-wider text-bright uppercase hover:text-max"
-          onclick={() => {
-            if (savedProjects.length > 0) selectOpenItem('pick-project')
-          }}
-          title={savedProjects.length > 0 ? 'Pick a project' : 'Axome'}
+          onclick={() => void newChat()}
+          title="New chat"
         >
           AXOME
         </Button>
       </div>
 
-      <IconButton
-        size="md"
-        tooltip={pinned ? 'Hide sidebar' : 'Pin sidebar'}
-        shortcut={pinShortcut}
-        tooltipSide="bottom"
-        active={pinned}
-        onclick={toggleLeftSidebarPinned}
-      >
-        <Icon icon={PanelLeftOpenIcon} size={15} />
-      </IconButton>
+      <div class="flex items-center gap-0.5">
+        <IconButton
+          size="md"
+          tooltip="New chat"
+          shortcut={formatShortcut(getCommandShortcut('new-chat'))}
+          onclick={() => void newChat()}
+        >
+          <Icon icon={Add01Icon} size={15} />
+        </IconButton>
+        <IconButton
+          size="md"
+          tooltip={pinned ? 'Hide sidebar' : 'Pin sidebar'}
+          shortcut={pinShortcut}
+          tooltipSide="bottom"
+          active={pinned}
+          onclick={toggleLeftSidebarPinned}
+        >
+          <Icon icon={PanelLeftOpenIcon} size={15} />
+        </IconButton>
+      </div>
     </div>
 
-    <SessionsNavigator bind:this={navigator} onContextMenuOpen={handleContextMenuOpen} />
+    <InboxNavigator bind:this={navigator} onContextMenuOpen={handleContextMenuOpen} />
 
     <!-- Footer -->
     <div bind:this={footerEl} class="flex h-9 shrink-0 items-center justify-between border-t border-edge px-2">
       <div class="flex items-center gap-0.5">
         <NotificationsApplet side="top" anchor={footerEl} />
-        {#if platform.native}
-          <RemotesApplet bind:open={serverOpen} folderPath={activeFolderPath} side="top" anchor={footerEl} />
-        {:else}
-          <ServerApplet bind:open={serverOpen} side="top" anchor={footerEl} />
-        {/if}
+        <MachinesApplet bind:open={serverOpen} side="top" anchor={footerEl} />
         <SubscriptionsApplet bind:open={subsOpen} folderPath={activeFolderPath} side="top" anchor={footerEl} />
       </div>
       <RailButton
@@ -236,3 +237,6 @@
     />
   </aside>
 </div>
+{#if copyRequest}
+  <CopyChatDialog {...copyRequest} />
+{/if}

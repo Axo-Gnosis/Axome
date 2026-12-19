@@ -15,6 +15,9 @@ pub struct AxoSettings {
     pub default_model: Option<String>,
     /// Axome-owned: persona for new chats; axo ignores the key.
     pub default_agent: Option<String>,
+    /// Axome-owned: folder for chats started without one, absolute or starting with `~/`.
+    /// Unset means `~/Axome`; axo ignores the key.
+    pub home_folder: Option<String>,
     /// Axome-owned: where accepted plans are saved, relative to the folder or absolute; axo ignores the key.
     pub plans_dir: String,
     /// Axome-owned: title and icon new chats from their first reply; axo ignores the key.
@@ -54,6 +57,7 @@ impl Default for AxoSettings {
             project_extensions: IndexMap::new(),
             default_model: None,
             default_agent: None,
+            home_folder: None,
             plans_dir: DEFAULT_PLANS_DIR.to_owned(),
             generate_titles: true,
             model_roles: IndexMap::new(),

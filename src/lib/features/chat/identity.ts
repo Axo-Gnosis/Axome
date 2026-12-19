@@ -25,4 +25,5 @@ export interface OpenChatItem {
   /** Comma-separated icon name candidates, as the host reports them. */
   icon?: string
   isChild?: true
+  rootSessionId?: string
 }

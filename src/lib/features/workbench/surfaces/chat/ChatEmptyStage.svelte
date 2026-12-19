@@ -1,55 +1,18 @@
 <script lang="ts">
-  import { machineName } from '$lib/features/machines/state.svelte'
-  import { untrack } from 'svelte'
   import * as Alert from '$lib/components/ui/alert'
   import { BlurFade } from '$lib/components/ui/blur-fade'
   import { Button } from '$lib/components/ui/button'
-  import { Kbd, KbdGroup } from '$lib/components/ui/kbd'
-  import { MagicCard } from '$lib/components/ui/magic-card'
-  import { StatusDot } from '$lib/components/ui/status-dot'
-  import * as Tooltip from '$lib/components/ui/tooltip'
-  import { revealProjectSessions } from '$lib/features/app-shell/leftSidebar.svelte'
-  import { openRightPanel } from '$lib/features/app-shell/rightPanel.svelte'
   import { DEFAULT_PERSONA_DESCRIPTION } from '$lib/features/chat/format'
-  import { getCommandShortcut } from '$lib/features/command-palette/shortcuts/registry.svelte'
-  import { splitShortcut } from '$lib/features/command-palette/shortcuts/spec'
-  import { getGitSummary, gitChangedCount } from '$lib/features/git/state.svelte'
-  import { projectName } from '$lib/features/projects/state.svelte'
-  import {
-    buildSessionItems,
-    EMPTY_INDEX,
-    formatRowTime,
-    isSessionSelected,
-    type SessionItem
-  } from '$lib/features/sessions/items'
-  import SessionRow from '$lib/features/sessions/SessionRow.svelte'
-  import { activateSessionsFolder, getSessionIndex } from '$lib/features/sessions/state.svelte'
-  import { getSessionWorkByFolder } from '$lib/features/sessions/work.svelte'
-  import { startDefaultShell } from '$lib/features/shells/service.svelte'
-  import { getDefaultShellLabel } from '$lib/features/shells/state.svelte'
-  import { openTaskRun } from '$lib/features/tasks/service.svelte'
-  import { getTasksReactive } from '$lib/features/tasks/state.svelte'
-  import { getSelectedItem } from '$lib/features/workbench/openItems.svelte'
-  import { createUntitledTextTab } from '$lib/features/workbench/rightPane.svelte'
+  import LocationPicker from '$lib/features/locations/LocationPicker.svelte'
+  import { openSettingsPage } from '$lib/features/settings/dialog/actions'
+  import { openDraftAt } from '$lib/features/workbench/actions.svelte'
   import Icon from '$lib/icons/Icon.svelte'
-  import NamedIcon from '$lib/icons/NamedIcon.svelte'
   import type { ChatAgentInfo } from '$lib/types/backend'
   import { cn } from '$lib/utils/cn'
   import { getPathColor } from '$lib/utils/pathColor'
   import { splitLocation } from '$lib/utils/location'
-  import { normalizeAbsolutePath } from '$lib/utils/paths'
-  import {
-    ChevronRightIcon,
-    ComputerIcon,
-    FilePlusCornerIcon,
-    GitBranchIcon,
-    PlayIcon,
-    ServerStack01Icon,
-    TerminalIcon,
-    UserIcon
-  } from '@hugeicons/core-free-icons'
-
-  const MAX_CONTINUE_ITEMS = 4
+  import { folderName } from '$lib/utils/paths'
+  import { ChevronRightIcon, UserIcon } from '@hugeicons/core-free-icons'
 
   let {
     folderPath,
@@ -69,52 +32,12 @@
     catalogError: boolean
   } = $props()
 
-  const nowMs = Date.now()
-
-  const remoteInfo = $derived(splitLocation(folderPath))
-  const displayPath = $derived(remoteInfo.path)
-  const folderLabel = $derived(projectName(folderPath))
-  const hostLabel = $derived(machineName(remoteInfo.host))
-  const gitSummary = $derived(getGitSummary(folderPath))
-  const gitChangeCount = $derived(gitChangedCount(gitSummary))
+  const displayPath = $derived(splitLocation(folderPath).path)
 
   const personaCards = $derived([
     { name: null, label: 'Default', description: DEFAULT_PERSONA_DESCRIPTION },
     ...personas.map((agent) => ({ name: agent.name, label: agent.name, description: agent.description }))
   ])
-
-  const folder = $derived(normalizeAbsolutePath(folderPath))
-  $effect(() => {
-    const path = folder
-    return untrack(() => activateSessionsFolder(path))
-  })
-
-  const allContinueItems = $derived.by((): SessionItem[] => {
-    return buildSessionItems({
-      folderPath: folder,
-      ...getSessionWorkByFolder().forFolder(folder),
-      indexed: getSessionIndex(folder).snapshot?.sessions ?? EMPTY_INDEX
-    })
-      .filter((item) => !item.isArchived)
-      .sort((a, b) => {
-        if (a.isActive !== b.isActive) return a.isActive ? -1 : 1
-        return b.updatedMs - a.updatedMs
-      })
-  })
-
-  const continueCandidates = $derived.by(() => {
-    const selected = getSelectedItem()
-    return allContinueItems.filter((item) => item.target.kind !== 'chat' || !isSessionSelected(item, selected))
-  })
-  const continueItems = $derived(continueCandidates.slice(0, MAX_CONTINUE_ITEMS))
-  const defaultShellLabel = $derived(getDefaultShellLabel(folderPath))
-  const terminalShortcutKeys = $derived(splitShortcut(getCommandShortcut('new-terminal')))
-  const tasks = $derived(getTasksReactive(folderPath))
-
-  function itemTime(item: SessionItem): string | null {
-    if (item.tone === 'working') return 'now'
-    return formatRowTime(item.updatedAt, nowMs)
-  }
 </script>
 
 <div data-slot="chat-empty-stage" class="mx-auto flex w-full max-w-3xl flex-1 flex-col justify-center gap-6 py-8">
@@ -129,40 +52,12 @@
             style="color: {getPathColor(folderPath)}"
             aria-hidden="true"
           />
-          <h1 class="truncate text-3xl font-bold text-bright">{folderLabel}</h1>
+          <h1 class="truncate text-3xl font-bold text-bright">{folderName(folderPath)}</h1>
         </span>
         <span class="min-w-0 truncate font-mono text-sm text-subtle" title={displayPath}>{displayPath}</span>
       </div>
 
-      <div
-        class="inline-flex w-fit max-w-full flex-wrap items-stretch divide-x divide-edge overflow-hidden rounded-lg border border-edge bg-surface font-mono text-xs"
-      >
-        <span class="inline-flex items-center gap-1.5 px-3 py-2 text-muted">
-          <Icon icon={remoteInfo.host ? ServerStack01Icon : ComputerIcon} size={13} class="shrink-0" />
-          <span>{hostLabel}</span>
-        </span>
-
-        {#if gitSummary?.branch}
-          <span class="inline-flex items-center gap-1.5 px-3 py-2 text-fg">
-            <Icon icon={GitBranchIcon} size={13} class="shrink-0 text-muted" />
-            <span>{gitSummary.branch}</span>
-          </span>
-        {/if}
-
-        {#if gitChangeCount > 0}
-          <Button
-            type="button"
-            variant="text"
-            size="xs"
-            class="shrink justify-start gap-1.5 px-3 py-2 font-normal whitespace-normal hover:bg-raised/60"
-            onclick={() => openRightPanel('git')}
-          >
-            <StatusDot tone="waiting" size="sm" />
-            <span class="font-medium text-bright">{gitChangeCount}</span>
-            <span>Changed</span>
-          </Button>
-        {/if}
-      </div>
+      <LocationPicker value={folderPath} onChange={(location) => void openDraftAt(location)} />
     </header>
   </BlurFade>
 
@@ -202,96 +97,13 @@
     </BlurFade>
   {/if}
 
-  {#if continueItems.length > 0}
-    <BlurFade delay={0.12} duration={0.4} offset={8}>
-      <section class="flex flex-col gap-2">
-        <div class="flex items-center justify-between gap-2">
-          <h2 class="m-0 text-xs font-semibold tracking-wide text-muted uppercase">Continue in {folderLabel}</h2>
-          <Button
-            variant="text"
-            size="xs"
-            class="px-0 font-mono text-xs text-subtle hover:text-bright"
-            onclick={() => revealProjectSessions(folderPath)}
-          >
-            All {continueCandidates.length} Sessions
-          </Button>
-        </div>
-
-        <Tooltip.Provider delayDuration={400} skipDelayDuration={100}>
-          <div class="divide-y divide-edge overflow-hidden rounded-xl border border-edge bg-surface">
-            {#each continueItems as item (item.key)}
-              <SessionRow {item} variant="continue" timeLabel={itemTime(item)} {nowMs} />
-            {/each}
-          </div>
-        </Tooltip.Provider>
-      </section>
-    </BlurFade>
-  {/if}
-
-  <BlurFade delay={0.16} duration={0.4} offset={8}>
-    <section class="flex flex-col gap-3">
-      <div class="flex items-center gap-3">
-        <div class="h-px flex-1 bg-edge" aria-hidden="true"></div>
-        <span class="font-mono text-xs text-subtle">or start something else</span>
-        <div class="h-px flex-1 bg-edge" aria-hidden="true"></div>
-      </div>
-
-      <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
-        <MagicCard onclick={() => void startDefaultShell(folderPath)}>
-          <div class="flex items-center gap-3 px-4 py-3">
-            <Icon icon={TerminalIcon} size={16} class="shrink-0 text-muted" />
-            <div class="min-w-0 flex-1">
-              <div class="text-sm font-medium text-bright">Terminal</div>
-              <div class="truncate font-mono text-xs text-subtle">{defaultShellLabel}</div>
-            </div>
-            {#if terminalShortcutKeys.length > 0}
-              <KbdGroup>
-                {#each terminalShortcutKeys as key}
-                  <Kbd>{key}</Kbd>
-                {/each}
-              </KbdGroup>
-            {/if}
-          </div>
-        </MagicCard>
-
-        <MagicCard onclick={() => createUntitledTextTab(folderPath)}>
-          <div class="flex items-center gap-3 px-4 py-3">
-            <Icon icon={FilePlusCornerIcon} size={16} class="shrink-0 text-muted" />
-            <div class="min-w-0 flex-1">
-              <div class="text-sm font-medium text-bright">New File</div>
-              <div class="truncate font-mono text-xs text-subtle">opens in the split</div>
-            </div>
-          </div>
-        </MagicCard>
-      </div>
-    </section>
-  </BlurFade>
-
-  {#if tasks.length > 0}
-    <BlurFade delay={0.2} duration={0.4} offset={8}>
-      <section class="flex flex-col gap-2">
-        <h2 class="m-0 text-xs font-semibold tracking-wide text-muted uppercase">Tasks</h2>
-        <div class="flex flex-wrap items-center gap-2">
-          {#each tasks as task (task.id)}
-            <Button
-              type="button"
-              size="sm"
-              class="shrink justify-start gap-1.5 bg-surface/90 text-xs font-normal whitespace-normal"
-              onclick={() => void openTaskRun(folderPath, task)}
-            >
-              <NamedIcon name={task.icon} fallback={PlayIcon} size={12} class="text-muted" />
-              <span>{task.label}</span>
-            </Button>
-          {/each}
-        </div>
-      </section>
-    </BlurFade>
-  {/if}
-
   {#if catalogMessage}
     <BlurFade delay={0.22} duration={0.4} offset={8}>
-      <Alert.Root variant={catalogError ? 'danger' : 'info'}>
+      <Alert.Root variant={catalogError ? 'danger' : 'info'} class="flex items-center justify-between gap-3">
         <Alert.Description>{catalogMessage}</Alert.Description>
+        {#if catalogError}
+          <Button size="sm" onclick={() => openSettingsPage('providers')}>Sign In</Button>
+        {/if}
       </Alert.Root>
     </BlurFade>
   {/if}

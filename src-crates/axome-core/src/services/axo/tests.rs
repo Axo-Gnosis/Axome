@@ -2317,6 +2317,81 @@ fn keyword_matches_count_utf16_units_after_multibyte_text() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn done_root_is_read_only_until_resumed() {
+    if isolated_reopen_test("done_root_is_read_only_until_resumed") {
+        return;
+    }
+    let fixture = Fixture::new(vec![ScriptedTurn::Reply(reply_text("done"))]).await;
+    let mut host = crate::Host::new(
+        crate::HostOptions::new(fixture.service.dirs.clone(), "inbox.db"),
+        Arc::new(|_| Ok(())),
+    )
+    .unwrap();
+    host.axo = fixture.service.clone();
+    host.session_index = crate::services::session_index::SessionIndexService::new(
+        host.db.clone(),
+        host.events.clone(),
+        host.axo.clone(),
+        host.admission.clone(),
+    );
+    host.axo.bind_index(&host.session_index);
+    let id = fixture.create().await;
+    let events = fixture.attach(&id, "a").await;
+    fixture.prompt(&id, "hello", &events, 1).await;
+    wait_until(|| {
+        host.chats_list()
+            .unwrap()
+            .chats
+            .iter()
+            .any(|chat| chat.session_id == id && chat.unseen)
+    })
+    .await;
+    let folder = fixture.folder.to_string_lossy().into_owned();
+    tokio::task::block_in_place(|| host.chat_done(folder.clone(), id.clone())).unwrap();
+    assert!(host.axo.is_done(&id));
+    let events = fixture.attach(&id, "b").await;
+    assert!(
+        matches!(events.lock().last(), Some(ChatEvent::Snapshot { state }) if state.read_only && !state.is_child)
+    );
+    assert_eq!(host.axo.loaded(), 0);
+    let error = host
+        .axo
+        .prompt(&fixture.folder, &id, "no".into(), text_parts("no"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, crate::errors::ApiError::InvalidArgument(message) if message == "Session is read-only until resumed")
+    );
+    tokio::task::block_in_place(|| host.chat_resume(folder, id.clone())).unwrap();
+    assert!(!host.axo.is_done(&id));
+    assert_eq!(host.axo.loaded(), 1);
+    assert!(
+        matches!(events.lock().last(), Some(ChatEvent::Snapshot { state }) if !state.read_only)
+    );
+    host.session_index.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn working_chat_keeps_its_extension_scope_after_release() {
+    let fixture = Fixture::new(vec![ScriptedTurn::HangUntilCancel]).await;
+    let folder = &fixture.folder;
+    std::fs::create_dir_all(folder.join(".axome/axo/extensions")).unwrap();
+    let id = fixture.create().await;
+    let service = &fixture.service;
+    let engine = service.engine().await.unwrap();
+    service
+        .prompt(folder, &id, "first".into(), text_parts("start"))
+        .await
+        .unwrap();
+    wait_until(|| service.sessions.lock()[&id].busy()).await;
+    tokio::task::block_in_place(|| service.release_extension_scope(folder));
+    assert!(engine.extensions.scope_active(folder).await);
+    assert!(service.finish(&id).await.is_err());
+    service.close(&id).await.unwrap();
+    assert!(!engine.extensions.scope_active(folder).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn child_readonly_resume_pinning_and_close_lifecycle() {
     if isolated_reopen_test("child_readonly_resume_pinning_and_close_lifecycle") {
         return;

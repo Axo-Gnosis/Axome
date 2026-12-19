@@ -92,18 +92,11 @@ export interface AppRuntimeInfo {
   file_descriptor_count: number | null
 }
 
-/** Launch options for a project's menu, read without claiming the folder. */
+/** Launch options for a folder menu, read without claiming the folder. */
 export interface ProjectMenuConfig {
   shells: ShellListing
   tasks: TaskDefinition[]
   tasksError: string | null
-}
-
-/** A local or host-qualified project path, with timestamps in epoch milliseconds. */
-export interface SavedProject {
-  path: string
-  addedAt: number
-  lastOpenedAt: number
 }
 
 export interface ActiveChatItem {
@@ -137,24 +130,33 @@ export interface CompletedTerminalItem {
   outputAvailable: boolean
 }
 
-export interface IndexedSession {
+export interface LastMessage {
+  role: 'user' | 'agent'
+  text: string
+}
+
+export interface ChatRow {
   sessionId: string
+  folderPath: string
   title: string | null
   icon: string | null
-  lastMessage: { role: 'user' | 'agent'; text: string } | null
+  lastMessage: LastMessage | null
   messageCount: number | null
   updatedAt: string | null
   model: string | null
-  archived?: boolean
-  pinned?: boolean
+  pinned: boolean
+  done: boolean
+  unseen: boolean
 }
 
-export interface SessionIndexSnapshot {
-  sessions: IndexedSession[]
+export interface ChatList {
+  chats: ChatRow[]
   refreshing: boolean
-  lastRefreshedAt: string | null
-  error: string | null
-  warning: string | null
+}
+
+export interface ChatCopied {
+  folderPath: string
+  sessionId: string
 }
 
 export type ChatThinking = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
@@ -975,7 +977,6 @@ export interface ChatChanges {
 
 export interface WindowSettings {
   theme: string
-  homeFolder?: string | null
   showSubscriptionsApplet?: boolean
   subscriptionsWarnAt?: number | null
 }
@@ -1285,6 +1286,8 @@ interface AxoModelPolicy {
 }
 
 export interface AxoSettings {
+  /** Default folder for new chats on this machine; null selects ~/Axome. */
+  homeFolder: string | null
   extensions: AxoEnabledExtension[]
   projectExtensions: Record<string, AxoEnabledExtension[]>
   defaultModel: string | null
@@ -1812,17 +1815,6 @@ export type GitConflictSide = 'ours' | 'theirs'
 export type GitConflictsOp =
   { kind: 'take_side'; files: string[]; side: GitConflictSide } | { kind: 'delete'; files: string[] }
 
-/** Cheap git state for Home project cards; `changed` counts distinct paths. */
-export interface GitBrief {
-  is_repo: boolean
-  branch: string | null
-  changed: number
-  additions: number
-  deletions: number
-  ahead: number | null
-  behind: number | null
-}
-
 type GitRefKind = 'branch' | 'remote_branch' | 'tag'
 
 export interface GitRef {
@@ -2013,16 +2005,6 @@ export interface BranchSummary {
   ahead: number
   behind: number
   tip: BranchCommitRef
-}
-
-// ACTIVITY MAP //
-
-export type ActivityMapSnapshot = ProjectActivity[]
-
-export interface ProjectActivity {
-  path: string
-  last_active: string
-  daily_counts: [number, number, number, number, number, number, number]
 }
 
 // NIX ENVIRONMENT //

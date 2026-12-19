@@ -4,11 +4,12 @@
   import { platform } from '$lib/platform'
   import { loadIntegrationCatalog } from '$lib/features/integrations/catalog.svelte'
   import WorkbenchView from '$lib/features/app-shell/WorkbenchView.svelte'
-  import { initProjectsState } from '$lib/features/projects/state.svelte'
+  import { initChatLists } from '$lib/features/sessions/state.svelte'
   import { loadShells } from '$lib/features/shells/state.svelte'
   import { reconcile } from '$lib/features/workbench/openItems.svelte'
-  import { openFolder, openInProject, restoreWorkbench } from '$lib/features/workbench/state.svelte'
-  import { ensureTextFileSyncListeners, openDiskFile } from '$lib/features/workbench/surfaces/text/service.svelte'
+  import { openDraftAt } from '$lib/features/workbench/actions.svelte'
+  import { restoreWorkbench } from '$lib/features/workbench/state.svelte'
+  import { ensureTextFileSyncListeners } from '$lib/features/workbench/surfaces/text/service.svelte'
   import type { OpenTarget } from '$lib/types/backend'
   import { describeClientError, logClientError } from '$lib/utils/client-error'
   import { markDeepLinksReady } from '$lib/features/machines/deepLink.svelte'
@@ -22,9 +23,9 @@
     try {
       if (target.type === 'folder') {
         const path = target.folder_path
-        await openFolder(path.startsWith('axome://') ? await resolveWorkspaceLink(path) : path)
+        await openDraftAt(path.startsWith('axome://') ? await resolveWorkspaceLink(path) : path)
       } else {
-        await openInProject(target.folder_path, (folderPath) => openDiskFile(folderPath, target.path))
+        await openDraftAt(target.folder_path, [{ type: 'file', path: target.path }])
       }
     } catch (error) {
       notify.error('Failed to open path', describeClientError(error))
@@ -37,14 +38,14 @@
     const native = platform.native
     let disposed = false
     let unlisten: (() => void) | undefined
-    let projects: ReturnType<typeof initProjectsState> | undefined
+    let lists: ReturnType<typeof initChatLists> | undefined
     let activeWork: ReturnType<typeof initActiveWorkState> | undefined
 
     function dispose(): void {
       if (disposed) return
       disposed = true
       activeWork?.dispose()
-      projects?.dispose()
+      lists?.dispose()
       unlisten?.()
     }
 
@@ -66,9 +67,7 @@
           unlisten = cleanup
         }
 
-        projects = initProjectsState()
-        await projects.ready
-        if (disposed) return
+        lists = initChatLists()
 
         await ensureTextFileSyncListeners()
         if (disposed) return
@@ -76,7 +75,6 @@
         await restoreWorkbench()
         if (disposed) return
 
-        // Restore hydrates retained items before discovery can add or revise them.
         // Host liveness does not gate local workspace or external-open readiness.
         activeWork = initActiveWorkState(reconcile)
 

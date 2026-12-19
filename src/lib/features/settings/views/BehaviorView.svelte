@@ -52,6 +52,17 @@
   }
 </script>
 
+<SettingsSection title="Home">
+  <AxoTextRow
+    {fields}
+    path={['homeFolder']}
+    label="Home Folder"
+    description="Where chats without a folder run on this machine. Empty uses ~/Axome."
+    value={settings?.homeFolder ?? null}
+    placeholder="~/Axome"
+  />
+</SettingsSection>
+
 <SettingsSection title="Persona">
   <AxoTextRow
     {fields}
@@ -68,7 +79,7 @@
     {fields}
     path={['plansDir']}
     label="Plans Directory"
-    description="Where accepted plans are saved. Relative paths start at the project folder."
+    description="Where accepted plans are saved. Relative paths start at the chat's folder."
     value={settings?.plansDir ?? null}
     placeholder=".axome/plans"
   />

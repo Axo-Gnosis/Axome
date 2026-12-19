@@ -57,7 +57,7 @@ Axophyte ("Axo") may also be the persona you are running as. Its instructions go
   - service and routing between machines in `src-crates/axome-server`; only it runs the engine in `src-crates/axome-core`
   - serialized models in `src-crates/axome-protocol`
 - Frontend rules (Svelte 5, SvelteKit, UI component wrappers, Tailwind styling) live in `src/AGENTS.md`; read it before writing or editing anything under `src/`.
-- Keep sessions and terminal runs host-managed. The service owns them, not the desktop process; quitting a client detaches even its last view. A client retains chats as main views and files, diffs, shells, and tasks as per-project split tabs. Switching or hiding views never stops work. Project claims own folder-scoped services (Git, LSP, explorer, notes, tasks, Nix); a file tab uses its document’s actual host and path without claiming another project.
+- Keep sessions and terminal runs host-managed. The service owns them, not the desktop process; quitting a client detaches even its last view. A client retains chats as main views and files, diffs, shells, and tasks as per-folder split tabs. Switching or hiding views never stops work. Folder claims own folder-scoped services (Git, LSP, explorer, notes, tasks, Nix); a file tab uses its document’s actual host and path without claiming another folder.
 
 ## Backward Compatibility
 

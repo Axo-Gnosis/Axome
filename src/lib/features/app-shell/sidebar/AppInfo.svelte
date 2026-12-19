@@ -10,7 +10,6 @@
   import githubIconUrl from '$lib/assets/github.svg?url'
   import appIconUrl from '$lib/assets/axome.svg?url'
   import { getActiveChats, getActiveTerminals } from '$lib/features/active-work/state.svelte'
-  import { getSavedProjects } from '$lib/features/projects/state.svelte'
   import { notify } from '$lib/features/notifications/state.svelte'
   import { getErrorMessage } from '$lib/utils/client-error'
   import type { AppRuntimeInfo } from '$lib/types/backend'
@@ -23,7 +22,6 @@
   type Sample = { info?: AppRuntimeInfo; cpuPercent?: number; error?: string }
   let app = $state<Sample>({})
 
-  let projectCount = $derived(getSavedProjects().length)
   let liveChatCount = $derived(getActiveChats().length)
   let liveTerminalCount = $derived(getActiveTerminals().length)
 
@@ -134,8 +132,6 @@
     <div class="p-3 font-mono text-xs">
       <div class="mb-2 text-2xs tracking-widest text-subtle uppercase">App stats</div>
       <dl class="grid grid-cols-[5.5rem_1fr] gap-x-3 gap-y-1">
-        <dt class="text-accent">Projects</dt>
-        <dd class="text-fg">{projectCount}</dd>
         <dt class="text-accent">Chats</dt>
         <dd class="text-fg">{liveChatCount} live</dd>
         <dt class="text-accent">Terminals</dt>

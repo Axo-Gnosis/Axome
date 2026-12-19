@@ -28,11 +28,10 @@ import {
 import { runNotifiedTask, type RunNotifiedTaskOptions } from '$lib/features/notifications/runNotifiedTask'
 import { notify } from '$lib/features/notifications/state.svelte'
 import { forgetWorktree, refreshWorktreeRepository } from '$lib/features/git/worktrees.svelte'
-import { removeSavedProject } from '$lib/features/projects/state.svelte'
 import { openTaskRun } from '$lib/features/tasks/service.svelte'
-import { runWithWorktreeClose } from '$lib/features/workbench/actions.svelte'
+import { openDraftAt, runWithWorktreeClose } from '$lib/features/workbench/actions.svelte'
 import { getActiveTextFilePath } from '$lib/features/workbench/rightPane.svelte'
-import { getActiveFolderPath, openFolder } from '$lib/features/workbench/state.svelte'
+import { getActiveFolderPath } from '$lib/features/workbench/state.svelte'
 import type {
   GitConflict,
   GitConflictSide,
@@ -1025,7 +1024,7 @@ export async function createWorktree(
         `${displayLocation(result.path)}\n${result.warnings.join('\n')}${!result.copyComplete ? '\nAutomatic setup tasks were skipped.' : ''}`
       )
     }
-    const opened = await openFolder(result.path)
+    const opened = await openDraftAt(result.path)
     if (!opened) {
       notify.error(
         'Worktree created but not opened',
@@ -1036,12 +1035,12 @@ export async function createWorktree(
     notify.success('Worktree created', displayLocation(result.path))
     if (!result.copyComplete) return result
     try {
-      const activeFilePath = getActiveTextFilePath(opened)
-      const tasks = await backend.tasks.list(opened)
+      const activeFilePath = getActiveTextFilePath(result.path)
+      const tasks = await backend.tasks.list(result.path)
       for (const task of tasks) {
         if (task.runOn !== 'worktreeCreated') continue
         try {
-          await openTaskRun(opened, task, { activeFilePath })
+          await openTaskRun(result.path, task, { activeFilePath })
         } catch (error) {
           notify.error(`Setup task failed: ${task.label}`, getErrorMessage(error))
         }
@@ -1097,26 +1096,9 @@ export async function removeWorktree(folderPath: string, worktreePath: string): 
       )
       if (!removed) return
       forgetWorktree(worktreePath)
-      const cleanupErrors: string[] = []
-      try {
-        const projects = await backend.projects.list()
-        for (const { path } of projects) {
-          if (!isPathWithin(worktreePath, path)) continue
-          try {
-            await removeSavedProject(path)
-          } catch (error) {
-            cleanupErrors.push(`${path}: ${getErrorMessage(error)}`)
-          }
-        }
-      } catch (error) {
-        cleanupErrors.push(getErrorMessage(error))
-      }
-      if (cleanupErrors.length > 0) {
-        notify.warning('Worktree removed; project cleanup failed', cleanupErrors.join('\n'))
-      }
       await refreshWorktreeRepository(inventory)
       if (wasActive && inventory.mainPath && getActiveFolderPath() === null) {
-        const opened = await openFolder(inventory.mainPath)
+        const opened = await openDraftAt(inventory.mainPath)
         if (!opened) {
           notify.error(
             'Open primary checkout failed',
@@ -1168,8 +1150,9 @@ export async function migrateWorktreeChanges(folderPath: string, worktreePath: s
           return result
         })
         if (!result) return
-        const opened = await openFolder(mainPath, () => openRightPanel('git'))
-        if (!opened)
+        const opened = await openDraftAt(mainPath)
+        if (opened) openRightPanel('git')
+        else
           notify.error('Open primary checkout failed', `Open ${displayLocation(mainPath)} to inspect migration state.`)
         notify.success(
           'Changes migrated to main',
@@ -1213,7 +1196,7 @@ async function offerOccupiedWorktree(folderPath: string, branchName: string): Pr
     message: `The branch "${branchName}" is checked out in ${displayLocation(occupied.path)}.\n\nOpen that worktree? Changes in this checkout will not be stashed or switched.`,
     confirmLabel: 'Open Worktree'
   })
-  if (proceed) await openFolder(occupied.path)
+  if (proceed) await openDraftAt(occupied.path)
   return true
 }
 
@@ -1232,7 +1215,7 @@ async function handleOccupiedWorktreeError(folderPath: string, error: unknown): 
     message: `The branch "${error.branch}" is checked out in ${occupiedPath}.\n\nOpen that worktree? Any recovery stash already created is retained.`,
     confirmLabel: 'Open Worktree'
   })
-  if (proceed) await openFolder(occupiedPath)
+  if (proceed) await openDraftAt(occupiedPath)
   return true
 }
 

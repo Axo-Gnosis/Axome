@@ -1,238 +1,153 @@
-// Axo journal history cached on the folder's owning host.
-
-import { untrack } from 'svelte'
 import { SvelteMap } from 'svelte/reactivity'
 import { backend } from '$lib/api/backend'
-import type { Unsubscribe } from '$lib/api/transport'
-import type { SessionIndexSnapshot } from '$lib/types/backend'
-import { getErrorMessage } from '$lib/utils/client-error'
-import { normalizeAbsolutePath } from '$lib/utils/paths'
+import { getHostConnection } from '$lib/api/hostConnection.svelte'
+import { chatHostKey } from '$lib/features/chat/identity'
+import { getMachines, machineInventory } from '$lib/features/machines/state.svelte'
+import type { ChatRow } from '$lib/types/backend'
+import { logClientError } from '$lib/utils/client-error'
 
-interface SessionIndexEntry {
-  snapshot: SessionIndexSnapshot | null
-  loading: boolean
-  error: string | null
+type Host = string | null
+type Read = { revision: number; queued: boolean; pending?: Promise<void> }
+
+const lists = new SvelteMap<Host, ChatRow[]>()
+const homes = new SvelteMap<Host, string>()
+const rows = $derived([...lists.values()].flat())
+const byKey = $derived(new Map(rows.map((row) => [chatHostKey(row.folderPath, row.sessionId), row])))
+let feed: { refresh(host?: Host): Promise<void>; dispose(): void } | null = null
+
+export function getChatRows(): readonly ChatRow[] {
+  return rows
 }
 
-type Load = 'cache' | 'refresh' | 'changed'
-
-interface FolderObservation {
-  refs: number
-  refreshRefs: number
-  cacheDone: boolean
-  revision: number
-  pending: Set<Load>
-  mutating: number
+export function getChatRow(folderPath: string, sessionId: string): ChatRow | undefined {
+  return byKey.get(chatHostKey(folderPath, sessionId))
 }
 
-const MAX_INDEX_LOADS = 4
-const EMPTY: SessionIndexEntry = { snapshot: null, loading: true, error: null }
-const entries = new SvelteMap<string, SessionIndexEntry>()
-const observations = new Map<string, FolderObservation>()
-const queued = new Set<string>()
-const inFlight = new Set<string>()
-let subscription: Promise<Unsubscribe> | null = null
-
-export function getSessionIndex(folderPath: string): SessionIndexEntry {
-  return entries.get(normalizeAbsolutePath(folderPath)) ?? EMPTY
-}
-
-function beginRequest(folder: string, observation: FolderObservation): () => boolean {
-  const revision = ++observation.revision
-  return () => observations.get(folder) === observation && observation.revision === revision
-}
-
-function setError(folder: string, error: unknown): void {
-  entries.set(folder, { ...(entries.get(folder) ?? EMPTY), loading: false, error: getErrorMessage(error) })
-}
-
-function listen(): Promise<Unsubscribe> {
-  if (subscription) return subscription
-  const listening = Promise.resolve().then(() =>
-    backend.sessionIndex.onChanged(({ folderPath }) => {
-      if (subscription !== listening) return
-      const folder = normalizeAbsolutePath(folderPath)
-      const observation = observations.get(folder)
-      if (observation) enqueue(folder, observation, 'changed')
-    })
-  )
-  subscription = listening
-  void listening.catch(() => {
-    if (subscription === listening) subscription = null
-  })
-  return listening
-}
-
-async function load(folder: string, observation: FolderObservation, kind: Load): Promise<void> {
-  const current = beginRequest(folder, observation)
-  try {
-    const snapshot = await (kind === 'refresh'
-      ? backend.sessionIndex.refresh(folder)
-      : backend.sessionIndex.get(folder))
-    if (current()) {
-      entries.set(folder, {
-        snapshot,
-        error: snapshot.error,
-        loading:
-          kind === 'cache' &&
-          observation.refreshRefs > 0 &&
-          snapshot.lastRefreshedAt === null &&
-          snapshot.error === null
-      })
-    }
-  } catch (error) {
-    if (current()) setError(folder, error)
-  } finally {
-    if (kind === 'cache' && observations.get(folder) === observation) {
-      observation.cacheDone = true
-      if (observation.refreshRefs > 0) refresh(folder, observation)
-    }
-  }
-}
-
-function drainLoads(): void {
-  for (const folder of queued) {
-    if (inFlight.size >= MAX_INDEX_LOADS) return
-    const observation = observations.get(folder)
-    if (!observation || inFlight.has(folder) || observation.mutating > 0) continue
-    const pending = observation.pending
-    const kind = pending.has('cache') ? 'cache' : pending.has('refresh') ? 'refresh' : 'changed'
-    pending.delete(kind)
-    queued.delete(folder)
-    inFlight.add(folder)
-    void load(folder, observation, kind).finally(() => {
-      inFlight.delete(folder)
-      if (observations.get(folder) === observation && pending.size > 0) queued.add(folder)
-      drainLoads()
-    })
-  }
-}
-
-function enqueue(folder: string, observation: FolderObservation, kind: Load): void {
-  observation.pending.add(kind)
-  queued.add(folder)
-  drainLoads()
-}
-
-function refresh(folder: string, observation: FolderObservation): void {
-  // Subscribe before a refresh that can finish quickly; changes only re-read the cache.
-  const revision = observation.revision
-  void listen().then(
-    () => {
-      if (observations.get(folder) === observation) enqueue(folder, observation, 'refresh')
-    },
-    (error) => {
-      if (observations.get(folder) === observation && observation.revision === revision) setError(folder, error)
-    }
+export function isConnected(host: Host): boolean {
+  return (
+    (getHostConnection() ?? 'connected') === 'connected' &&
+    (host === null || getMachines().some(({ id, state }) => id === host && state === 'connected'))
   )
 }
 
-function observeFolder(path: string, shouldRefresh: boolean): () => void {
-  const folder = normalizeAbsolutePath(path)
-  const observation = observations.get(folder)
-  if (observation) {
-    observation.refs++
-    if (shouldRefresh) {
-      const hadRefresh = observation.refreshRefs++ > 0
-      // Upgrade a cache-only observer once its initial cache read has settled.
-      if (!hadRefresh && observation.cacheDone) refresh(folder, observation)
-    }
-  } else {
-    const first: FolderObservation = {
-      refs: 1,
-      refreshRefs: shouldRefresh ? 1 : 0,
-      cacheDone: false,
-      revision: 0,
-      pending: new Set(),
-      mutating: 0
-    }
-    observations.set(folder, first)
-    void listen()
-    enqueue(folder, first, 'cache')
+export function isHostListed(host: Host): boolean {
+  return lists.has(host)
+}
+
+export function getChatsHome(host: Host): string | null {
+  return homes.get(host) ?? null
+}
+
+export function recentFolders(host: Host, limit = 8): string[] {
+  const home = getChatsHome(host)
+  const recent = new Set<string>()
+  // The service already lists chats newest first.
+  for (const { folderPath } of lists.get(host) ?? []) {
+    if (recent.size >= limit) break
+    if (folderPath !== home) recent.add(folderPath)
+  }
+  return [...recent]
+}
+
+export function refreshChatLists(host?: Host): Promise<void> {
+  return feed?.refresh(host) ?? Promise.resolve()
+}
+
+export function initChatLists(): { dispose(): void } {
+  feed?.dispose()
+  const current = { refresh, dispose }
+  feed = current
+  const reads = new Map<Host, Read>()
+  let connected = new Set<Host>()
+  let stopWatching: (() => void) | undefined
+  let unsubscribe: (() => void) | undefined
+
+  function dispose() {
+    if (feed !== current) return
+    feed = null
+    unsubscribe?.()
+    stopWatching?.()
+    reads.clear()
+    lists.clear()
+    homes.clear()
   }
 
-  let released = false
-  return () => {
-    if (released) return
-    released = true
-    const current = observations.get(folder)
-    if (!current) return
-    if (shouldRefresh) {
-      if (--current.refreshRefs === 0) current.pending.delete('refresh')
+  async function refresh(host?: Host): Promise<void> {
+    if (feed !== current) return
+    if (host === undefined) {
+      await Promise.all([null, ...(machineInventory() ?? []).map(({ id }) => id)].map(refresh))
+      return
     }
-    if (--current.refs > 0) return
-    observations.delete(folder)
-    queued.delete(folder)
-    entries.delete(folder)
-    if (observations.size > 0 || !subscription) return
-    const listening = subscription
-    subscription = null
-    void listening.then((unsubscribe) => unsubscribe()).catch(() => {})
+    let read = reads.get(host)
+    if (!read) {
+      read = { revision: 0, queued: false }
+      reads.set(host, read)
+    }
+    read.queued = true
+    return (read.pending ??= Promise.resolve().then(() => drain(host, read)))
   }
-}
 
-/** Observe history without claiming project focus. The last release drops queued work and fences replies. */
-export function activateSessionsFolder(path: string): () => void {
-  return observeFolder(path, true)
-}
-
-/** Read cached SQLite history and listen to changes without scanning journals on disk. */
-export function observeSessionsCache(path: string): () => void {
-  return observeFolder(path, false)
-}
-
-/** Refresh every observed folder `affects` selects (settings, Nix and environment changes). */
-export function refreshLoadedSessionIndexes(affects: (folderPath: string) => boolean): void {
-  for (const [folder, observation] of observations) {
-    if (observation.refreshRefs > 0 && affects(folder)) refresh(folder, observation)
-  }
-}
-
-async function mutateSessionIndex(
-  path: string,
-  mutate: (folder: string) => Promise<SessionIndexSnapshot>
-): Promise<void> {
-  const folder = normalizeAbsolutePath(path)
-  const observation = observations.get(folder)
-  const current = observation && beginRequest(folder, observation)
-  if (observation) observation.mutating++
-  try {
-    const snapshot = await mutate(folder)
-    if (current?.()) entries.set(folder, { snapshot, loading: false, error: snapshot.error })
-  } finally {
-    if (observation) {
-      observation.mutating--
-      // A cache read fenced by a concurrent mutation must eventually see the committed state.
-      if (observations.get(folder) === observation) enqueue(folder, observation, 'changed')
+  async function drain(host: Host, read: Read) {
+    try {
+      while (reads.get(host) === read && read.queued) {
+        read.queued = false
+        const revision = read.revision
+        const valid = () => reads.get(host) === read && revision === read.revision
+        try {
+          const { chats } = await backend.chats.list(host)
+          if (!valid()) continue
+          lists.set(host, chats)
+          if (!homes.has(host)) {
+            const home = await backend.chats.home(host)
+            if (valid()) homes.set(host, home)
+          }
+        } catch (error) {
+          if (valid()) logClientError('Chat list refresh failed', { host, error })
+        }
+      }
+    } finally {
+      read.pending = undefined
     }
   }
-}
 
-/** Archive or unarchive an indexed session and apply the updated snapshot immediately. */
-export function setSessionArchived(path: string, sessionId: string, archived: boolean): Promise<void> {
-  return mutateSessionIndex(path, (folder) => backend.sessionIndex.setArchived(folder, sessionId, archived))
-}
-
-/** Pin or unpin an indexed session and apply the updated snapshot immediately. */
-export function setSessionPinned(path: string, sessionId: string, pinned: boolean): Promise<void> {
-  return mutateSessionIndex(path, (folder) => backend.sessionIndex.setPinned(folder, sessionId, pinned))
-}
-
-/** Drop invalid history and fence pending reads without releasing the local observers. */
-export function invalidateSessionIndexes(affects: (folderPath: string) => boolean): void {
-  untrack(() => {
-    for (const [folder, observation] of observations) {
-      if (!affects(folder)) continue
-      observations.set(folder, {
-        refs: observation.refs,
-        refreshRefs: observation.refreshRefs,
-        cacheDone: true,
-        revision: 0,
-        pending: new Set(),
-        mutating: 0
-      })
-      queued.delete(folder)
-      entries.set(folder, { snapshot: null, loading: false, error: null })
+  function syncMachines() {
+    const machines = getMachines()
+    const known = new Set<Host>([null, ...machines.map(({ id }) => id)])
+    const online = new Set<Host>()
+    if ((getHostConnection() ?? 'connected') === 'connected') {
+      online.add(null)
+      for (const machine of machines) if (machine.state === 'connected') online.add(machine.id)
     }
-  })
+    for (const [host, read] of reads) {
+      if (!known.has(host)) {
+        reads.delete(host)
+        lists.delete(host)
+        homes.delete(host)
+      } else if (connected.has(host) && !online.has(host)) {
+        // An offline host keeps its last good list, but not replies from the previous connection.
+        read.revision++
+        read.queued = false
+      }
+    }
+    for (const host of known) {
+      if (!reads.has(host) || (online.has(host) && !connected.has(host))) void refresh(host)
+    }
+    connected = online
+  }
+
+  // Subscribe before taking the first snapshot so a fast index sweep cannot be missed.
+  void backend.chats
+    .onChanged((host) => void refresh(host))
+    .then((stop) => {
+      if (feed === current) unsubscribe = stop
+      else stop()
+    })
+    .catch((error) => logClientError('Chat change listener failed', { error }))
+    .finally(() => {
+      if (feed === current)
+        stopWatching = $effect.root(() => {
+          $effect(syncMachines)
+        })
+    })
+  return current
 }

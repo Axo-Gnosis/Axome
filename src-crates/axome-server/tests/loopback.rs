@@ -2563,14 +2563,11 @@ async fn foreign_connection_cannot_start_or_stop_a_leased_lsp_session() -> Resul
 
 async fn list_completed(
     client: &RemoteClient,
-    folder_path: &str,
 ) -> Result<Vec<axome_protocol::pty::CompletedTerminalItem>> {
     Ok(client
         .call_as(
             None,
-            &Request::ListCompletedTerminals {
-                folder_path: folder_path.to_owned(),
-            },
+            &Request::ListCompletedTerminals {},
             Reply::list_completed_terminals,
         )
         .await?)
@@ -2616,7 +2613,7 @@ async fn stopped_task_is_shared_until_any_client_closes_it() -> Result<()> {
     // Client B never attached; the finished run is listed once its archive lands.
     let listed = timeout(SHORT_TIMEOUT, async {
         loop {
-            let items = list_completed(&b, &folder).await?;
+            let items = list_completed(&b).await?;
             if !items.is_empty() {
                 return Ok::<_, anyhow::Error>(items);
             }
@@ -2635,7 +2632,7 @@ async fn stopped_task_is_shared_until_any_client_closes_it() -> Result<()> {
 
     b.call_as(None, &action(TerminalAction::Close), Reply::terminal_action)
         .await?;
-    assert!(list_completed(&a, &folder).await?.is_empty());
-    assert!(list_completed(&b, &folder).await?.is_empty());
+    assert!(list_completed(&a).await?.is_empty());
+    assert!(list_completed(&b).await?.is_empty());
     Ok(())
 }

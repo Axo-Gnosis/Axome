@@ -1,5 +1,5 @@
 use crate::{
-    chat_stream,
+    chat_stream, chat_transfer,
     dispatch::ServerContext,
     file_stream,
     folders::{require_absolute, FolderOperation},
@@ -9,7 +9,9 @@ use crate::{
     stream::{StreamReader, StreamWriter},
 };
 use axome_core::Host;
-use axome_protocol::rpc::{ChatDown, FileReadDown, FileWatchDown, Open, WireError};
+use axome_protocol::rpc::{
+    ChatDown, ChatExportDown, ChatImportDown, FileReadDown, FileWatchDown, Open, WireError,
+};
 use serde::Serialize;
 use std::{sync::Arc, time::Duration};
 use tokio::{
@@ -82,6 +84,27 @@ pub(crate) async fn serve_open(
             )
             .await;
         }
+        Open::ChatExport {
+            folder_path,
+            session_id,
+        } => {
+            if let Err(error) = authorize_path(session, &folder_path, "folder_path").await {
+                return reject_claim(writer, reader, error, |error| ChatExportDown::Error {
+                    error,
+                })
+                .await;
+            }
+            chat_transfer::export(host, folder_path, session_id, writer, reader, shutdown).await;
+        }
+        Open::ChatImport { folder_path } => {
+            if let Err(error) = authorize_path(session, &folder_path, "folder_path").await {
+                return reject_claim(writer, reader, error, |error| ChatImportDown::Error {
+                    error,
+                })
+                .await;
+            }
+            chat_transfer::import(host, folder_path, writer, reader, shutdown).await;
+        }
         Open::Lsp { session_id } => {
             let owner = session.lock().await.subscriber_id.clone();
             lsp_stream::run(host, context, session_id, owner, writer, reader, shutdown).await;
@@ -91,7 +114,7 @@ pub(crate) async fn serve_open(
             file_path,
             version,
         } => {
-            if let Err(error) = authorize_document(session, &project_path).await {
+            if let Err(error) = authorize_path(session, &project_path, "project_path").await {
                 return reject_claim(writer, reader, error, |error| FileReadDown::Error { error })
                     .await;
             }
@@ -110,7 +133,7 @@ pub(crate) async fn serve_open(
             project_path,
             file_path,
         } => {
-            if let Err(error) = authorize_document(session, &project_path).await {
+            if let Err(error) = authorize_path(session, &project_path, "project_path").await {
                 return reject_claim(writer, reader, error, |error| FileWatchDown::Error {
                     error,
                 })
@@ -123,9 +146,13 @@ pub(crate) async fn serve_open(
     OpenOutcome::Complete
 }
 
-async fn authorize_document(session: &Mutex<Session>, path: &str) -> Result<(), WireError> {
+async fn authorize_path(
+    session: &Mutex<Session>,
+    path: &str,
+    field: &str,
+) -> Result<(), WireError> {
     session.lock().await.require_paired()?;
-    require_absolute(path, "project_path")
+    require_absolute(path, field)
 }
 
 async fn claim_folder(

@@ -587,9 +587,7 @@ async fn events_and_correlation(f: &Fixture) -> Result<()> {
         get_state(&mut second, 2, STATE_KEY).await?.as_deref(),
         Some(STATE_VALUE)
     );
-    first
-        .send(request_frame(10, Request::ProjectsList {}))
-        .await?;
+    first.send(request_frame(10, Request::ChatsList {})).await?;
     first
         .send(request_frame(
             11,
@@ -606,11 +604,12 @@ async fn events_and_correlation(f: &Fixture) -> Result<()> {
         }
     }
     assert!(serde_json::from_value::<Response>(
-        replies.remove(&10).context("missing projects reply")?
+        replies.remove(&10).context("missing chats reply")?
     )?
     .unwrap()
-    .projects_list()
+    .chats_list()
     .checked()?
+    .chats
     .is_empty());
     assert_eq!(
         serde_json::from_value::<Response>(replies.remove(&11).context("missing state reply")?)?
@@ -643,25 +642,6 @@ async fn events_and_correlation(f: &Fixture) -> Result<()> {
     .await?
     .folder_claim()
     .checked()?;
-    let (mut emitter, _) = f.control().await?;
-    success(
-        &mut emitter,
-        14,
-        Request::ProjectTouch {
-            path: folder.clone(),
-        },
-    )
-    .await?
-    .project_touch()
-    .checked()?;
-    for client in [&mut first, &mut second] {
-        let payload = event(client, "projects_changed").await?;
-        assert!(payload["projects"]
-            .as_array()
-            .context("project event payload")?
-            .iter()
-            .any(|p| p["path"] == folder.as_str() && p["lastOpenedAt"].is_i64()));
-    }
     // Folder-scoped notifications must not leak across independent claims.
     success(
         &mut first,
@@ -1110,7 +1090,7 @@ async fn heartbeat_liveness(home: &Path) -> Result<()> {
             }
         }
         healthy
-            .send(request_frame(1, Request::ProjectsList {}))
+            .send(request_frame(1, Request::ChatsList {}))
             .await?;
         loop {
             let value = next_text(&mut healthy).await?;
@@ -1132,72 +1112,15 @@ async fn heartbeat_liveness(home: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn global_projects_and_active_work(f: &Fixture) -> Result<()> {
+async fn global_active_work(f: &Fixture) -> Result<()> {
     let (mut client_a, _) = f.control().await?;
-    let (mut client_b, _) = f.control().await?;
-
-    let initial = success(&mut client_a, 1, Request::ProjectsList {})
-        .await?
-        .projects_list()
-        .checked()?;
-    let project_path = format!("{}/extra-project", f.folder());
-    assert!(
-        !initial.iter().any(|p| p.path == project_path),
-        "expected extra project not to be present initially"
-    );
-
-    let added = success(
-        &mut client_a,
-        2,
-        Request::ProjectAdd {
-            path: project_path.clone(),
-        },
-    )
-    .await?
-    .project_add()
-    .checked()?;
-    assert_eq!(added.len(), initial.len() + 1);
-    assert!(added.iter().any(|p| p.path == project_path));
-
-    // Client B receives ProjectsChanged without claiming any folder.
-    let projects_ev = event(&mut client_b, "projects_changed").await?;
-    assert!(projects_ev["projects"]
-        .as_array()
-        .is_some_and(|arr| arr.iter().any(|p| p["path"] == project_path)));
-
-    let listed = success(&mut client_b, 1, Request::ProjectsList {})
-        .await?
-        .projects_list()
-        .checked()?;
-    assert_eq!(listed.len(), initial.len() + 1);
-    assert!(listed.iter().any(|p| p.path == project_path));
-
     let snapshot = success(&mut client_a, 3, Request::ActiveWorkList {})
         .await?
         .active_work_list()
         .checked()?;
     assert!(snapshot.chats.is_empty());
 
-    let removed = success(
-        &mut client_a,
-        4,
-        Request::ProjectRemove {
-            path: project_path.clone(),
-        },
-    )
-    .await?
-    .project_remove()
-    .checked()?;
-    assert_eq!(removed.len(), initial.len());
-    assert!(!removed.iter().any(|p| p.path == project_path));
-
-    let projects_ev = event(&mut client_b, "projects_changed").await?;
-    assert!(projects_ev["projects"]
-        .as_array()
-        .is_some_and(|arr| !arr.iter().any(|p| p["path"] == project_path)));
-
     client_a.close(None).await?;
-    client_b.close(None).await?;
     Ok(())
 }
 
@@ -1404,6 +1327,23 @@ async fn browser_chat_worktree_scenario(host: &Fixture, other: &Fixture) -> Resu
     let (mut control, connection) = host.control().await?;
     let (mut remover, _) = host.control().await?;
     let (mut other_control, other_connection) = other.control().await?;
+    // The first inbox sweep may have filed either seeded journal under Done.
+    for (ws, folder_path) in [
+        (&mut control, folder.clone()),
+        (&mut other_control, other.folder()),
+    ] {
+        success(
+            ws,
+            10,
+            Request::ChatResume {
+                folder_path,
+                session_id: SESSION_ID.into(),
+            },
+        )
+        .await?
+        .chat_resume()
+        .checked()?;
+    }
     let mut chat = attach(host, &connection, &folder).await?;
     let mut other_chat = attach(other, &other_connection, &other.folder()).await?;
 
@@ -1552,9 +1492,9 @@ async fn run(home: &Path) -> Result<()> {
         .await
         .context("scenario terminal_resumes_after_control_loss")?;
     lsp_ownership(&f).await.context("scenario lsp_ownership")?;
-    global_projects_and_active_work(&f)
+    global_active_work(&f)
         .await
-        .context("scenario global_projects_and_active_work")?;
+        .context("scenario global_active_work")?;
     multi_client_pty_and_chat_fanout(&f)
         .await
         .context("scenario multi_client_pty_and_chat_fanout")?;

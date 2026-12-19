@@ -16,7 +16,7 @@ use axome_protocol::{
         POLICY_ORIGIN,
     },
     chat::{ChatAgentRunAs, ChatModel, ChatServiceTier, ChatThinking},
-    session::IndexedSession,
+    session::ChatRow,
 };
 use crossterm::event::KeyCode;
 use ratatui::layout::Rect;
@@ -49,9 +49,8 @@ pub enum Overlay {
     Sessions {
         query: String,
         selected: usize,
-        all_projects: bool,
-        /// Saved projects with sessions, fetched on the first all-projects scope.
-        cross_project_sessions: Vec<ProjectSessions>,
+        all_chats: bool,
+        chats: Vec<ChatRow>,
     },
     Models {
         /// 0 = Roles, 1 = Models, 2 = Personas, 3 = Tiers
@@ -250,7 +249,7 @@ pub const PALETTE_ENTRIES: &[(&str, &str, &str, PaletteAction)] = &[
     ),
     (
         "Session",
-        "Switch / Resume Sessions",
+        "Switch / Resume Chats",
         "/resume / Ctrl+S",
         PaletteAction::OpenSessions,
     ),
@@ -366,7 +365,7 @@ pub const PALETTE_ENTRIES: &[(&str, &str, &str, PaletteAction)] = &[
     ),
     (
         "Panel",
-        "Inspector: Notes (project notes & note://)",
+        "Inspector: Notes (folder notes & note://)",
         "",
         PaletteAction::OpenDrawer(DrawerKind::Notes),
     ),
@@ -382,16 +381,16 @@ pub const PALETTE_ENTRIES: &[(&str, &str, &str, PaletteAction)] = &[
         "Ctrl+E",
         PaletteAction::OpenDrawer(DrawerKind::Extensions),
     ),
-    // Project & Workspace
-    ("Project", "Jot a Project Note", "", PaletteAction::JotNote),
+    // Folder & Workspace
+    ("Folder", "Jot a Folder Note", "", PaletteAction::JotNote),
     (
-        "Project",
+        "Folder",
         "Nix Environment (detect / evaluate)",
         "",
         PaletteAction::OpenNix,
     ),
     (
-        "Project",
+        "Folder",
         "Git Worktrees (list / create / switch)",
         "",
         PaletteAction::OpenWorktrees,
@@ -404,7 +403,7 @@ pub const PALETTE_ENTRIES: &[(&str, &str, &str, PaletteAction)] = &[
     ),
     (
         "View",
-        "Toggle Project Colors (Per-Folder Tint)",
+        "Toggle Folder Colors",
         "",
         PaletteAction::ToggleProjectColors,
     ),
@@ -578,37 +577,19 @@ impl Overlay {
     }
 }
 
-/// One saved project's indexed sessions in the all-projects scope; never empty.
-pub type ProjectSessions = (String, Vec<IndexedSession>);
-
-/// Filters sessions using desktop Axome's search DSL and substring matching,
-/// pinned first then newest (the picker's order, not the index's).
+/// The host returns newest first; the picker also floats pinned chats.
 pub fn filter_sessions<'a>(
-    state: &'a AppState,
-    cross: Option<&'a [ProjectSessions]>,
+    chats: &'a [ChatRow],
+    folder: Option<&str>,
     query: &str,
-) -> Vec<(&'a str, &'a IndexedSession)> {
+) -> Vec<&'a ChatRow> {
     let parsed = SessionQuery::parse(query);
-    let mut out: Vec<_> = match cross {
-        Some(groups) => groups
-            .iter()
-            .flat_map(|(folder, sessions)| sessions.iter().map(move |s| (folder.as_str(), s)))
-            .filter(|(folder, s)| parsed.matches(folder, s))
-            .collect(),
-        None => state
-            .sessions
-            .iter()
-            .flat_map(|index| &index.sessions)
-            .filter(|s| parsed.matches(&state.folder, s))
-            .map(|s| (state.folder.as_str(), s))
-            .collect(),
-    };
-    out.sort_by(|a, b| {
-        b.1.pinned
-            .cmp(&a.1.pinned)
-            .then_with(|| b.1.updated_at.cmp(&a.1.updated_at))
-    });
-    out
+    let mut rows: Vec<_> = chats
+        .iter()
+        .filter(|row| folder.is_none_or(|path| row.folder_path == path) && parsed.matches(row))
+        .collect();
+    rows.sort_by_key(|row| !row.pinned);
+    rows
 }
 
 /// Renders the active overlay as a full-width bottom-anchored sheet into a
@@ -920,11 +901,11 @@ fn render_overlay_content(
         Overlay::Sessions {
             query,
             selected,
-            all_projects,
-            cross_project_sessions,
+            all_chats,
+            chats,
         } => {
-            let scope = if *all_projects {
-                "All Saved Projects"
+            let scope = if *all_chats {
+                "All Chats"
             } else {
                 "Current Folder"
             };
@@ -932,25 +913,22 @@ fn render_overlay_content(
                 Span::raw(format!("Search: {query}█   ")),
                 palette.chip(format!(" {scope} ")),
                 Span::raw("  "),
-                palette.dim("is:pinned|archived · project: · model: · when:today|week|month"),
+                palette.dim("is:pinned|done · path: · model: · when:today|week|month"),
             ]));
             out.push(palette.divider(w));
 
-            let filtered = filter_sessions(
-                state,
-                all_projects.then_some(cross_project_sessions.as_slice()),
-                query,
-            );
+            let filtered =
+                filter_sessions(chats, (!*all_chats).then_some(state.folder.as_str()), query);
             let selected = (*selected).min(filtered.len().saturating_sub(1));
             if filtered.is_empty() {
                 out.push(Line::from(
-                    palette.dim("No matching sessions. Press Ctrl+N to start a new chat."),
+                    palette.dim("No matching chats. Press Ctrl+N to start a new chat."),
                 ));
             } else {
                 let start = selected.saturating_sub(10);
-                for (i, (folder, s)) in filtered.iter().enumerate().skip(start).take(12) {
+                for (i, s) in filtered.iter().enumerate().skip(start).take(12) {
                     let pin = if s.pinned { "★ " } else { "" };
-                    let arch = if s.archived { "[archived] " } else { "" };
+                    let done = if s.done { "[done] " } else { "" };
                     let active = if state.session_id() == Some(s.session_id.as_str()) {
                         "● "
                     } else {
@@ -961,7 +939,8 @@ fn render_overlay_content(
                         .as_deref()
                         .or_else(|| s.last_message.as_ref().map(|m| m.text.as_str()))
                         .unwrap_or("(empty chat)");
-                    let folder_tag = if *all_projects {
+                    let folder_tag = if *all_chats {
+                        let folder = &s.folder_path;
                         let name = std::path::Path::new(folder)
                             .file_name()
                             .and_then(|n| n.to_str())
@@ -973,7 +952,7 @@ fn render_overlay_content(
                     let model = s.model.as_deref().unwrap_or("");
                     let row = Line::from(vec![
                         Span::raw(format!(
-                            "{active}{pin}{arch}{folder_tag}{}  ",
+                            "{active}{pin}{done}{folder_tag}{}  ",
                             truncate_str(title, w.saturating_sub(26), Some("…"))
                         )),
                         palette.muted(model),
@@ -986,9 +965,8 @@ fn render_overlay_content(
                 }
             }
             (
-                "Sessions".into(),
-                "Enter open · Tab scope · Alt+P pin · Alt+A archive · Alt+X close · Ctrl+N new"
-                    .into(),
+                "Chats".into(),
+                "Enter open · Tab scope · Alt+P pin · Alt+A done · Alt+X close · Ctrl+N new".into(),
                 out,
             )
         }
@@ -1213,7 +1191,7 @@ fn render_overlay_content(
                     "Session" => palette.user_badge(" Session "),
                     "Config" => palette.role_badge(" Config  "),
                     "Panel" => palette.ext_badge(" Panel   "),
-                    "Project" => palette.skill_badge(" Project "),
+                    "Folder" => palette.skill_badge(" Folder  "),
                     _ => palette.chip(" Action  "),
                 };
                 let left = Line::from(vec![cat_pill, Span::raw("  "), palette.bright(*label)]);
@@ -1256,7 +1234,7 @@ fn render_overlay_content(
             )));
             out.push(Line::from(format!("Note: {input}█")));
             (
-                "Jot Project Note".into(),
+                "Jot Folder Note".into(),
                 "Enter save · Ctrl+Bksp word · Esc cancel".into(),
                 out,
             )
@@ -1266,7 +1244,10 @@ fn render_overlay_content(
             let rows = [
                 ("Esc Esc / Ctrl+T", "Session Tree (expands from bottom)"),
                 ("Ctrl+P / Alt+,", "Command Palette / Settings & Model Roles"),
-                ("/resume / Ctrl+S", "Resume or switch sessions"),
+                (
+                    "/resume / Ctrl+S",
+                    "Switch chats · Tab for All Chats · Alt+A done",
+                ),
                 ("Ctrl+M / Ctrl+L", "Models & Roles / Providers & OAuth"),
                 (
                     "Ctrl+D / ← → / Tab",
@@ -1280,7 +1261,7 @@ fn render_overlay_content(
                 ),
                 ("Alt+C / Alt+V", "Copy last reply (OSC 52) / Paste image"),
                 ("!cmd / !!cmd", "Local Nix shell / Run & attach output"),
-                ("@ / #", "Mention files / Mention project notes"),
+                ("@ / #", "Mention files / Mention folder notes"),
                 (
                     "Ctrl+Bksp / Ctrl+Del",
                     "Delete word backward / forward (everywhere)",

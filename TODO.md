@@ -68,8 +68,8 @@ Register new features, views, and actions as commands so they are discoverable i
 
 ### Startup
 
-- [ ] Show the workbench while projects and saved views restore.
-  `ServiceGate.svelte` shows the window immediately, but `WorkbenchPage.svelte` waits for project loading, file listeners and `restoreWorkbench()` before rendering the workspace.
+- [ ] Show the workbench while the last chat and split tabs restore.
+  Chat lists now load in the background, but `WorkbenchPage.svelte` still waits for file listeners and `restoreWorkbench()` before rendering the workspace.
 
 ### File Handling & File Explorer
 

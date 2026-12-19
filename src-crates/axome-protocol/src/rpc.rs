@@ -15,6 +15,7 @@ pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_WHOLE_FILE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_STREAM_FILE_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_FILE_CHUNK_BYTES: usize = 1024 * 1024;
+pub const MAX_CHAT_ARCHIVE_BYTES: u64 = 1 << 30;
 /// One events stream, PTY streams, and concurrent RPC streams.
 pub const MAX_STREAMS_PER_CONNECTION: u32 = 256;
 
@@ -103,14 +104,6 @@ macro_rules! axome_rpc_ops {
             AppStateDelete => app_state_delete(key: String) -> ();
             #[route(none)]
             AppRuntimeInfo => app_runtime_info() -> $crate::app::AppRuntimeInfo;
-            #[route(none)]
-            ProjectsList => projects_list() -> Vec<$crate::folder::SavedProject>;
-            #[route(none)]
-            ProjectAdd => project_add(path: String) -> Vec<$crate::folder::SavedProject>;
-            #[route(none)]
-            ProjectRemove => project_remove(path: String) -> Vec<$crate::folder::SavedProject>;
-            #[route(none)]
-            ProjectTouch => project_touch(path: String) -> Vec<$crate::folder::SavedProject>;
             #[route(folder_read)]
             ProjectMenuConfig => project_menu_config(folder_path: String) -> $crate::folder::ProjectMenuConfig;
             #[route(none)]
@@ -129,8 +122,6 @@ macro_rules! axome_rpc_ops {
             FolderWorkingDirectory => folder_working_directory() -> String;
             #[route(none)]
             ShellList => shell_list() -> $crate::shell::ShellListing;
-            #[route(none)]
-            ActivityMapGet => activity_map_get() -> $crate::activity_map::ActivityMapSnapshot;
             #[route(server)]
             IntegrationsGetCatalog => integrations_get_catalog() -> $crate::integrations::IntegrationCatalog;
             #[route(server)]
@@ -646,26 +637,21 @@ macro_rules! axome_rpc_ops {
             TasksList => tasks_list(
                 folder_path: String,
             ) -> Vec<$crate::task::TaskDefinition>;
-            #[route(folder_read)]
-            SessionIndexGet => session_index_get(
-                folder_path: String,
-            ) -> $crate::session::SessionIndexSnapshot;
-            #[route(folder_read)]
-            SessionIndexRefresh => session_index_refresh(
-                folder_path: String,
-            ) -> $crate::session::SessionIndexSnapshot;
-            #[route(folder_path)]
-            SessionIndexSetArchived => session_index_set_archived(
-                folder_path: String,
-                session_id: String,
-                archived: bool,
-            ) -> $crate::session::SessionIndexSnapshot;
-            #[route(folder_path)]
-            SessionIndexSetPinned => session_index_set_pinned(
-                folder_path: String,
-                session_id: String,
-                pinned: bool,
-            ) -> $crate::session::SessionIndexSnapshot;
+            #[route(none)]
+            ChatsList => chats_list() -> $crate::session::ChatList;
+            #[route(none)]
+            ChatsHome => chats_home() -> String;
+            #[route(none)]
+            ChatSetPinned => chat_set_pinned(folder_path: String, session_id: String, pinned: bool) -> ();
+            #[route(none)]
+            ChatDone => chat_done(folder_path: String, session_id: String) -> ();
+            #[route(none)]
+            ChatSeen => chat_seen(folder_path: String, session_id: String) -> ();
+            #[route(none)]
+            ChatCopy => chat_copy(folder_path: String, session_id: String, target_folder: String) -> $crate::session::ChatCopied;
+            #[route(none)]
+            ChatTransfer => chat_transfer(source_host: Option<String>, folder_path: String, session_id: String,
+                                              target_host: Option<String>, target_folder: String) -> $crate::session::ChatCopied;
             #[route(folder_path)]
             ChatModels => chat_models(folder_path: String) -> $crate::chat::ChatModelCatalog;
             #[route(folder_path)]
@@ -762,10 +748,8 @@ macro_rules! axome_rpc_ops {
                 cols: u16,
                 rows: u16,
             ) -> ();
-            #[route(folder_read)]
-            ListCompletedTerminals => list_completed_terminals(
-                folder_path: String,
-            ) -> Vec<$crate::pty::CompletedTerminalItem>;
+            #[route(none)]
+            ListCompletedTerminals => list_completed_terminals() -> Vec<$crate::pty::CompletedTerminalItem>;
             #[route(folder_read)]
             TerminalAction => terminal_action(
                 folder_path: String,
@@ -873,6 +857,13 @@ pub enum Open {
         folder_path: String,
         session_id: String,
     },
+    ChatExport {
+        folder_path: String,
+        session_id: String,
+    },
+    ChatImport {
+        folder_path: String,
+    },
     FileRead {
         project_path: String,
         file_path: String,
@@ -889,6 +880,26 @@ pub enum Open {
 pub enum FileWatchDown {
     Ready,
     Changed,
+    Error { error: WireError },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ChatExportDown {
+    Complete,
+    Error { error: WireError },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ChatImportUp {
+    End,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ChatImportDown {
+    Complete { session_id: String },
     Error { error: WireError },
 }
 
@@ -996,11 +1007,8 @@ pub enum HostEventWire {
     SettingsChanged(crate::settings::SettingsChangedEvent),
     TasksChanged(String),
     NixChanged(String),
-    SessionsChanged(String),
+    ChatsChanged(()),
     NotesChanged(String),
-    ProjectsChanged {
-        projects: Vec<crate::folder::SavedProject>,
-    },
     /// Active chats or terminals changed; clients should refresh `active_work_list`.
     ActiveWorkChanged(()),
     /// The model registry changed: models, providers, or credentials.
@@ -1158,38 +1166,16 @@ mod tests {
     }
 
     #[test]
-    fn project_catalog_uses_routed_paths_and_epoch_milliseconds() {
-        let projects = vec![crate::folder::SavedProject {
-            path: "axome://host/repo".to_owned(),
-            added_at: 1234,
-            last_opened_at: 5678,
-        }];
-        let encoded = serde_json::to_value(HostEventWire::ProjectsChanged {
-            projects: projects.clone(),
-        })
-        .unwrap();
+    fn chats_changed_is_a_machine_wide_invalidation() {
+        let encoded = serde_json::to_value(HostEventWire::ChatsChanged(())).unwrap();
         assert_eq!(
             encoded,
-            serde_json::json!({
-                "kind": "projects_changed",
-                "payload": { "projects": [
-                    { "path": "axome://host/repo", "addedAt": 1234, "lastOpenedAt": 5678 },
-                ] },
-            })
+            serde_json::json!({ "kind": "chats_changed", "payload": null })
         );
-        let HostEventWire::ProjectsChanged { projects: decoded } =
-            serde_json::from_value(encoded).unwrap()
-        else {
-            panic!("decoded event kind changed");
-        };
-        assert_eq!(decoded, projects);
-        assert_eq!(
-            serde_json::to_value(Request::ProjectTouch {
-                path: projects[0].path.clone()
-            })
-            .unwrap(),
-            serde_json::json!({ "method": "project_touch", "params": { "path": "axome://host/repo" } })
-        );
+        assert!(matches!(
+            serde_json::from_value(encoded).unwrap(),
+            HostEventWire::ChatsChanged(())
+        ));
     }
 
     #[test]

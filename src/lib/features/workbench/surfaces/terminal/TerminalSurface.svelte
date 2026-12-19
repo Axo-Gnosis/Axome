@@ -3,7 +3,7 @@
   import { Button } from '$lib/components/ui/button'
   import { StatusDot, statusToneText } from '$lib/components/ui/status-dot'
   import { isTerminalDropActive, terminalDropObserver } from '$lib/features/dnd/adapters/terminal.svelte'
-  import { projectName } from '$lib/features/projects/state.svelte'
+  import { folderName } from '$lib/utils/paths'
   import { restartShell } from '$lib/features/shells/service.svelte'
   import { restartTaskRun } from '$lib/features/tasks/service.svelte'
   import { describeTerminalStatus } from '$lib/features/terminal/behaviors'
@@ -122,7 +122,7 @@
       <span class={statusToneText[terminalStatus.tone]}>{terminalStatus.label}</span>
       <span class="truncate font-mono text-fg">{tab.label}</span>
       <span class="text-subtle">·</span>
-      <span class="shrink-0 font-mono text-muted">{projectName(tab.folderPath)}</span>
+      <span class="shrink-0 font-mono text-muted">{folderName(tab.folderPath)}</span>
     </div>
 
     <div class="flex shrink-0 items-center gap-2">

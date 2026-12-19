@@ -50,8 +50,23 @@ function session() {
   function status(state: string) {
     push(JSON.stringify({ event: { type: 'host_status', host, status: { state, lastError: null, route: null } } }))
   }
-  return { client, calls, streams, status, disconnect: () => disconnect() }
+  return { client, calls, streams, status, disconnect: () => disconnect(), push }
 }
+
+test('chat changes identify the machine even without a folder claim', async () => {
+  const { client, push } = session()
+  const changes: unknown[] = []
+  try {
+    await client.ready
+    await client.subscribe('chats-changed', (change) => changes.push(change))
+    for (const server of [host, undefined]) {
+      push(JSON.stringify({ event: { type: 'host', host: server, event: { kind: 'chats_changed', payload: null } } }))
+    }
+    assert.deepEqual(changes, [{ server: host }, { server: null }])
+  } finally {
+    client.dispose()
+  }
+})
 
 test('remote effective settings overlay uses local global sections and appends local diagnostics', async () => {
   const { client, calls } = session()

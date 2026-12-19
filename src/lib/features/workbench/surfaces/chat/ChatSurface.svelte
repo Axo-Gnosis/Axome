@@ -5,7 +5,10 @@
   import { TidalStipple, type StippleParams } from '$lib/components/ui/tidal-stipple'
   import ChatEmptyStage from './ChatEmptyStage.svelte'
   import type { ChatRegistryEntry } from '$lib/features/chat/registry'
-  import { forkAndOpenChat } from '$lib/features/workbench/actions.svelte'
+  import { getChatRow } from '$lib/features/sessions/state.svelte'
+  import { forkAndOpenChat, reopenChat } from '$lib/features/workbench/actions.svelte'
+  import { getSelectedItem, getDraft } from '$lib/features/workbench/openItems.svelte'
+  import { saveLastChat } from '$lib/features/workbench/persistence'
   import { getChatModels, holdChatModels, loadChatModels, MODELS_HINT } from '$lib/features/chat/models.svelte'
   import { chatShortcut } from '$lib/features/chat/keymap/bindings.svelte'
   import { ChatKeys, setChatKeys, type KeyScope } from '$lib/features/chat/keymap/router.svelte'
@@ -59,9 +62,40 @@
   const { controller, view } = untrack(() => entry)
   const folderPath = $derived(controller.folderPath)
   const sessionId = $derived(controller.sessionId)
+  const rootSessionId = $derived(getSelectedItem()?.rootSessionId)
+  const rootId = $derived(rootSessionId ?? sessionId)
+  const row = $derived(rootId ? getChatRow(folderPath, rootId) : undefined)
+  const unseen = $derived(row?.unseen)
+  const done = $derived(row?.done)
+  const hasTurns = $derived(controller.turns.length > 0)
+
+  $effect(() => {
+    if (rootId && unseen) {
+      void backend.chats
+        .seen(folderPath, rootId)
+        .catch((error) => notify.error('Could not mark chat seen', getErrorMessage(error)))
+    }
+  })
+
+  $effect(() => {
+    if (sessionId && hasTurns) saveLastChat({ folderPath, sessionId, rootSessionId })
+  })
+
+  // Reattach once per Done transition, even if the close arrives after the list update.
+  let retriedDone = false
+  $effect(() => {
+    if (!done) retriedDone = false
+    else if (!retriedDone && controller.connection === 'closed') {
+      retriedDone = true
+      untrack(() => void reconnect())
+    }
+  })
+
   // Forking copies the path into a new session, so it needs a connection but not an idle chat.
   const onFork = $derived(
-    controller.connection === 'live' ? (entryId: string) => void forkAndOpenChat(controller, entryId) : undefined
+    controller.connection === 'live' && !controller.readOnly
+      ? (entryId: string) => void forkAndOpenChat(controller, entryId)
+      : undefined
   )
   const chat = $derived(controller.state)
   $effect(() => controller.holdExtensions())
@@ -99,16 +133,16 @@
   const thinking = $derived(chat?.live.selected.thinking ?? 'off')
   const levels = $derived(current?.thinking ?? THINKING_LEVELS)
   // Sends and session commands wait for a connected session that is not in maintenance; the draft never waits.
-  const paused = $derived(controller.connection !== 'live' || !!chat?.live.maintenance)
-  const modelDisabled = $derived(paused || !available.length)
+  const paused = $derived(controller.relocating || controller.connection !== 'live' || !!chat?.live.maintenance)
+  const modelDisabled = $derived(paused || controller.readOnly || !available.length)
   const canSend = $derived(!paused && !!model && !modelUnavailable && hasContent(controller.draft))
   const imageWarning = $derived(current?.images === false && controller.draft.some(isImagePart))
   const owner = $derived({ folderPath, sessionId })
-  const canBranch = $derived(controller.connection === 'live' && !controller.busy)
+  const canBranch = $derived(controller.connection === 'live' && !controller.readOnly && !controller.busy)
   const root = $derived(!!chat && !chat.isChild)
   const keywordNames = $derived(root ? (chat?.toolbox.keywords ?? []).map((k) => k.name) : [])
   const keywordMatches = $derived.by(() => {
-    if (!root || !sessionId) return undefined
+    if (!root || !sessionId || controller.readOnly) return undefined
     const sid = sessionId
     const folder = folderPath
     return (texts: string[]) => backend.chat.keywordMatches(folder, sid, texts)
@@ -287,7 +321,7 @@
   const surface: KeyScope = {
     commands: {
       cycleThinking: () => {
-        if (paused || !model || !levels.length) return false
+        if (paused || controller.readOnly || !model || !levels.length) return false
         configure('thinking', { level: levels[(levels.indexOf(thinking) + 1) % levels.length] })
       },
       pickModel: () => {
@@ -343,7 +377,7 @@
         scrollState={view.scroll}
         rowMemory={view.rows}
       >
-        {#if !turns.length}
+        {#if !turns.length && getDraft()?.key === getSelectedItem()?.key}
           <ChatEmptyStage
             {folderPath}
             {personas}
@@ -351,7 +385,7 @@
             personaDisabled={controller.connection !== 'live' || controller.readOnly}
             onSelectPersona={(agent) => report(controller.setAgent(agent))}
             {catalogMessage}
-            catalogError={Boolean(models.error)}
+            catalogError={Boolean(catalogMessage)}
           />
         {/if}
         {#snippet row(turn, turnIndex)}
@@ -419,7 +453,7 @@
               <Alert.Description>{controller.error ?? 'The axo connection closed.'}</Alert.Description>
               <Button size="xs" onclick={() => void reconnect()}>Reconnect</Button>
             </Alert.Root>
-          {:else if controller.readOnly}
+          {:else if controller.readOnly && chat?.isChild}
             <div
               class="flex items-center justify-center gap-2 rounded-lg border border-edge bg-surface px-3 py-2 text-xs text-muted"
             >
@@ -429,7 +463,21 @@
               {/if}
             </div>
           {:else}
-            <QueuedMessages {controller} {owner} onEdited={() => composer?.focus()} />
+            {#if controller.readOnly && sessionId}
+              <ComposerNote>
+                Done. Send a message to reopen it.
+                {#snippet action()}
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    disabled={paused}
+                    onclick={() => void reopenChat(folderPath, sessionId!)}>Reopen</Button
+                  >
+                {/snippet}
+              </ComposerNote>
+            {:else}
+              <QueuedMessages {controller} {owner} onEdited={() => composer?.focus()} />
+            {/if}
             {#if hiddenAsk}
               {@const callId = hiddenAsk.callId}
               <ComposerNote tone="waiting">
@@ -548,7 +596,7 @@
                   {levels}
                   side="top"
                   align="end"
-                  disabled={paused || !model}
+                  disabled={paused || controller.readOnly || !model}
                   onSelect={(level) => configure('thinking', { level })}
                   onTierSelect={(tier) => configure('tier', { tier: tier ?? 'standard' })}
                 >

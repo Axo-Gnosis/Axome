@@ -4,8 +4,6 @@ use crate::services::app_state_kv::AppStateKvService;
 use crate::services::runtime_info::read_runtime_info;
 use axome_protocol::app::AppRuntimeInfo;
 
-use super::folder_catalogs::SAVED_PROJECTS_KEY;
-
 impl Host {
     pub fn app_state_get(&self, key: String) -> Result<Option<String>, ApiError> {
         let db = self.db.read();
@@ -34,10 +32,8 @@ impl Host {
 }
 
 fn require_writable_app_state_key(key: &str) -> Result<(), ApiError> {
-    if key == SAVED_PROJECTS_KEY {
-        return Err(ApiError::InvalidArgument(format!(
-            "{key} is reserved; use the project catalog operations"
-        )));
+    if key == "inbox_cutover" {
+        return Err(ApiError::InvalidArgument(format!("{key} is reserved")));
     }
     Ok(())
 }

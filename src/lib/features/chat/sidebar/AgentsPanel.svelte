@@ -19,7 +19,8 @@
   import { TranscriptNav } from '$lib/features/chat/keymap/nav.svelte'
   import type { BlockView } from '$lib/features/chat/view'
   import { modelName } from '$lib/features/chat/format'
-  import { openSessionItem } from '$lib/features/workbench/actions.svelte'
+  import { openChat } from '$lib/features/workbench/actions.svelte'
+  import { getSelectedItem } from '$lib/features/workbench/openItems.svelte'
   import { notify } from '$lib/features/notifications/state.svelte'
   import type { ChatJob, ChatJobKind } from '$lib/types/backend'
   import { getErrorMessage } from '$lib/utils/client-error'
@@ -186,14 +187,14 @@
                 variant="ghost"
                 size="xs"
                 onclick={() =>
-                  openSessionItem({
-                    kind: 'chat',
+                  openChat({
                     folderPath,
                     sessionId: selectedChild.kind.sessionId,
                     title: selectedChild.kind.agent
                       ? `${selectedChild.kind.agent} (${selectedChild.id})`
                       : selectedChild.id,
-                    isChild: true
+                    isChild: true,
+                    rootSessionId: getSelectedItem()?.rootSessionId ?? controller.sessionId ?? undefined
                   })}>Open Chat</Button
               >
             </div>

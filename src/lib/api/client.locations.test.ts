@@ -16,6 +16,9 @@ test('only location arguments determine the destination, and nested schemas keep
     ['file_write', { projectPath: key, content: other }, { project_path: path, content: other }],
     ['chat_prompt', { folderPath: key, parts: [{ path: other }] }, { folder_path: path, parts: [{ path: other }] }],
     ['active_work_list', { server: host }, {}],
+    ['chats_list', { server: host }, {}],
+    ['list_completed_terminals', { server: host }, {}],
+    ['chat_done', { folderPath: key, sessionId: 's' }, { folder_path: path, session_id: 's' }],
     [
       'file_paste',
       { projectPath: key, sources: [key], renameMap: { [key]: 'new' } },
@@ -42,9 +45,11 @@ test('only location arguments determine the destination, and nested schemas keep
   }
   for (const [method, values, params] of cases)
     assert.deepEqual(routeRequest(method, values, owners), { host, params }, method)
-  for (const method of ['project_add', 'project_touch', 'project_remove']) {
-    assert.deepEqual(routeRequest(method, { path: key }, owners), { host: null, params: { path: key } })
-  }
+  const transfer = { sourceHost: host, folderPath: path, sessionId: 's', targetHost: null, targetFolder: '/to' }
+  assert.deepEqual(routeRequest('chat_transfer', transfer, owners, key), {
+    host: null,
+    params: { source_host: host, folder_path: path, session_id: 's', target_host: null, target_folder: '/to' }
+  })
   assert.deepEqual(routeRequest('folder_home', {}, owners, key), { host, params: {} })
   const open = { kind: 'lsp', session_id: 'session' }
   assert.deepEqual(routeOpen(open, owners), { host, open })
@@ -80,6 +85,7 @@ test('remote results qualify only documented locations, including structured err
     ['file_paste_collisions', [{ source: path, destination: path }], [{ source: key, destination: path }]],
     ['settings_open_folder_file', { path }, { path: key }],
     ['list_completed_terminals', [{ folderPath: path }], [{ folderPath: key }]],
+    ['chats_list', { chats: [{ folderPath: path }] }, { chats: [{ folderPath: key }] }],
     [
       'active_work_list',
       { chats: [{ folderPath: path }], terminals: [{ folderPath: path }] },
@@ -114,7 +120,7 @@ test('remote results qualify only documented locations, including structured err
   assert.deepEqual(normalizeWireError({ kind: 'deleted', path }, host), { kind: 'deleted', path })
 })
 
-test('host events retain relative fields and filter remote catalogs', () => {
+test('host events retain relative fields and filter remote machine changes', () => {
   const events: [string, unknown, unknown][] = [
     ['files_changed', { folder_path: path, dirs: ['src'] }, { folder_path: key, dirs: ['src'] }],
     ['git_changed', { folder_path: path }, { folder_path: key }],
@@ -127,7 +133,7 @@ test('host events retain relative fields and filter remote catalogs', () => {
     ['settings_changed', { diagnostics: [{ path }] }, { diagnostics: [{ path: key, origin: 'host' }] }],
     ['tasks_changed', path, key],
     ['nix_changed', path, { folderPath: key }],
-    ['sessions_changed', path, { folderPath: key }],
+    ['chats_changed', null, { server: host }],
     ['notes_changed', path, { folderPath: key }],
     ['active_work_changed', null, { server: host }],
     ['models_changed', null, { server: host }],
@@ -152,11 +158,7 @@ test('host events retain relative fields and filter remote catalogs', () => {
     ['file-path-changed', { folderPath: key, oldPath: locationKey(host, '/old'), newPath: key }]
   ])
   for (const source of [host, null]) {
-    dispatchHostEvent(source, { kind: 'projects_changed', payload: { projects: [] } }, emit)
     dispatchHostEvent(source, { kind: 'machines_changed', payload: null }, emit)
   }
-  assert.deepEqual(received, [
-    ['projects-changed', []],
-    ['machines-changed', null]
-  ])
+  assert.deepEqual(received, [['machines-changed', null]])
 })

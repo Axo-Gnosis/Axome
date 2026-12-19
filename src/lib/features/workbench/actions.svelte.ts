@@ -1,8 +1,7 @@
 import { backend } from '$lib/api/backend'
-import { canObserveActiveWork, getActiveChat } from '$lib/features/active-work/state.svelte'
+import { canObserveActiveWork } from '$lib/features/active-work/state.svelte'
 import type { ChatController } from '$lib/features/chat/controller.svelte'
 import { formatCount } from '$lib/features/chat/format'
-import type { ChatItemId } from '$lib/features/chat/identity'
 import { isActiveJob } from '$lib/features/chat/jobs'
 import { releaseChatModels } from '$lib/features/chat/models.svelte'
 import * as chats from '$lib/features/chat/registry'
@@ -11,45 +10,28 @@ import { textModelRevision } from '$lib/features/editor/renderers/monaco/text/mo
 import { releaseFolder } from '$lib/features/folders/lifecycle'
 import { forgetSidebars } from '$lib/features/folders/sidebar'
 import { notify } from '$lib/features/notifications/state.svelte'
-import type { ChatSessionTarget } from '$lib/features/sessions/openItem'
-import { invalidateSessionIndexes, setSessionArchived, setSessionPinned } from '$lib/features/sessions/state.svelte'
 import { terminalItemKey, type TerminalDescriptor } from '$lib/features/terminal/identity'
 import { terminalAction } from '$lib/features/terminal/lifecycle'
 import * as terminals from '$lib/features/terminal/registry'
 import { getErrorMessage } from '$lib/utils/client-error'
-import { isPathWithin, normalizeAbsolutePath } from '$lib/utils/paths'
-import { clearActiveProject, getActiveFolderPath, setActiveProject } from './focus.svelte'
-import type { OpenItem, RightTab, TabId, TextTab } from './model'
-import {
-  getOpenChatForSession,
-  getOpenItem,
-  getOpenItems,
-  getSelectionRevision,
-  removeOpenItems
-} from './openItems.svelte'
+import { isPathWithin } from '$lib/utils/paths'
+import { clearFolderFocus, getActiveFolderPath, focusFolder } from './focus.svelte'
+import type { OpenChatItem, RightTab, TabId, TextTab } from './model'
+import { getOpenChatForSession, getOpenItems, getSelectionRevision, removeOpenItems } from './openItems.svelte'
+import { saveLastChat } from './persistence'
 import { closeRightTab, closeRightTabs, getActiveRightTab, getAllRightTabs, getRightTab } from './rightPane.svelte'
-import { activateOpenItem, selectChatView } from './state.svelte'
+import { openChat, newChat } from './state.svelte'
 import { getDirtyTextSurfaceCount, isLastTextReference, isTextSurfaceDirty } from './surfaces/text/buffers.svelte'
 import { textTargetName } from './document'
 
-/** Open by client ID when retained; otherwise open the host destination. Returns null on failed focus. */
-export async function openSessionItem(item: ChatSessionTarget): Promise<ChatItemId | null> {
-  if (item.key !== undefined) return (await activateOpenItem(item.key)) ? item.key : null
-  return setActiveProject(item.folderPath, (path) => selectChatView(path, item.sessionId, item))
-}
-
-/** Reuse a draft unless a seed is supplied for the first message of a new chat. */
-export function newChat(folderPath: string, seed?: chats.ChatSeed): Promise<ChatItemId | null> {
-  return setActiveProject(folderPath, (path) => selectChatView(path, null, { seed }))
-}
+export { openChat, newChat, openDraftAt, openSeededChat } from './state.svelte'
 
 /** Fork the source and put the editable message into the opened destination, without sending it. */
 export async function forkAndOpenChat(controller: ChatController, entryId: string): Promise<void> {
   const title = controller.state?.live.title ?? undefined
   const fork = await controller.fork(entryId)
   if (!fork) return
-  const itemId = await openSessionItem({
-    kind: 'chat',
+  const itemId = await openChat({
     folderPath: controller.folderPath,
     sessionId: fork.sessionId,
     title
@@ -163,7 +145,7 @@ function currentChatState(folderPath: string, sessionId: string) {
 async function confirmStopChatWork(folderPath: string, sessionId: string): Promise<boolean> {
   const state = currentChatState(folderPath, sessionId)
   // A cached snapshot is for display. Zero cached jobs does not make a close safe.
-  let message = 'Closing this chat may stop background jobs or subagents. Current work could not be verified.'
+  let message = 'Stopping this chat may stop background jobs or subagents. Current work could not be verified.'
   if (state && !state.readOnly) {
     let commands = 0
     let children = 0
@@ -176,81 +158,69 @@ async function confirmStopChatWork(folderPath: string, sessionId: string): Promi
     const parts: string[] = []
     if (commands > 0) parts.push(formatCount(commands, 'background job'))
     if (children > 0) parts.push(formatCount(children, 'subagent'))
-    message = `Closing this chat will stop ${parts.join(' and ')}.`
+    message = `Stopping this chat will stop ${parts.join(' and ')}.`
   }
-  return confirmAsync({ title: 'Close Chat', message, confirmLabel: 'Stop and Close', cancelLabel: 'Cancel' })
+  return confirmAsync({ title: 'Stop Chat', message, confirmLabel: 'Stop Chat', cancelLabel: 'Cancel' })
 }
 
-function dismissItems(matches: (item: OpenItem) => boolean) {
-  const result = removeOpenItems(matches)
-  for (const item of result.removed) chats.releaseEntry(item.key)
-  return result
-}
-
-/** Dismiss a local view without sending any stop/close to the host. */
-export async function dismissOpenItem(key: string): Promise<void> {
-  const { selectedRemoved, neighborKey } = dismissItems((item) => item.key === key)
-  if (!selectedRemoved) return
-  const revision = getSelectionRevision()
-  const stillClosing = () => getSelectionRevision() === revision
-  if (neighborKey && (await activateOpenItem(neighborKey, stillClosing))) return
-  await clearActiveProject(stillClosing)
-}
-
-/** Explicitly close a live chat in a normalized folder and release its controller. */
-export async function closeChatSession(folderPath: string, sessionId: string): Promise<boolean> {
+export async function stopChat(folderPath: string, sessionId: string): Promise<boolean> {
   try {
     if (!(await confirmStopChatWork(folderPath, sessionId))) return false
-    const controller = controllerForSession(folderPath, sessionId)
-    if (controller) await controller.close()
-    else await backend.chat.close(folderPath, sessionId)
-    const item = getOpenChatForSession(folderPath, sessionId)
-    if (item) await dismissOpenItem(item.key)
+    await backend.chat.close(folderPath, sessionId)
     return true
   } catch (error) {
-    notify.error('Close chat failed', getErrorMessage(error))
+    notify.error('Stop chat failed', getErrorMessage(error))
     return false
   }
 }
 
-async function closeChatIfLive(folderPath: string, sessionId: string): Promise<boolean> {
-  const state = currentChatState(folderPath, sessionId)
-  if ((state && !state.readOnly) || getActiveChat(folderPath, sessionId) || !canObserveActiveWork(folderPath)) {
-    return closeChatSession(folderPath, sessionId)
-  }
-  return true
-}
-
-/** Archive or unarchive an indexed session; a live chat must first pass checked close. */
-export async function archiveSession(folderPath: string, sessionId: string, archived: boolean): Promise<void> {
+export async function markChatDone(folderPath: string, sessionId: string): Promise<boolean> {
   try {
-    const folder = normalizeAbsolutePath(folderPath)
-    if (archived && !(await closeChatIfLive(folder, sessionId))) return
-    await setSessionArchived(folder, sessionId, archived)
-    const retained = archived ? getOpenChatForSession(folder, sessionId) : undefined
-    if (retained) await dismissOpenItem(retained.key)
+    await backend.chats.done(folderPath, sessionId)
+    const selected = removeOpenItems(
+      (item) => item.folderPath === folderPath && (item.sessionId === sessionId || item.rootSessionId === sessionId)
+    )
+    if (selected) {
+      saveLastChat(null)
+      await newChat()
+    }
+    return true
   } catch (error) {
-    notify.error(archived ? 'Archive session failed' : 'Unarchive session failed', getErrorMessage(error))
+    notify.error('Could not mark chat done', getErrorMessage(error))
+    return false
   }
 }
 
-/** Pin or unpin an indexed session in host storage. */
-export async function pinSession(folderPath: string, sessionId: string, pinned: boolean): Promise<void> {
+export async function reopenChat(folderPath: string, sessionId: string): Promise<void> {
   try {
-    await setSessionPinned(normalizeAbsolutePath(folderPath), sessionId, pinned)
+    await backend.chat.resume(folderPath, sessionId)
   } catch (error) {
-    notify.error(pinned ? 'Pin session failed' : 'Unpin session failed', getErrorMessage(error))
+    notify.error('Reopen chat failed', getErrorMessage(error))
   }
 }
 
-/** Close a retained chat from the sidebar. */
-export async function closeOpenItem(item: OpenItem): Promise<boolean> {
-  const current = getOpenItem(item.key)
-  if (!current) return false
-  const { folderPath, sessionId } = current
-  if (current.isChild !== true && sessionId && !(await closeChatIfLive(folderPath, sessionId))) return false
-  await dismissOpenItem(current.key)
-  return true
+export async function pinChat(folderPath: string, sessionId: string, pinned: boolean): Promise<void> {
+  try {
+    await backend.chats.setPinned(folderPath, sessionId, pinned)
+  } catch (error) {
+    notify.error(pinned ? 'Pin chat failed' : 'Unpin chat failed', getErrorMessage(error))
+  }
+}
+
+export async function copyChat(
+  source: { folderPath: string; sessionId: string },
+  target: string,
+  mode: 'continue' | 'fork'
+): Promise<void> {
+  const copied = await backend.chats.copyTo(source.folderPath, source.sessionId, target)
+  // Only a failed copy is safe to retry from the dialog.
+  const errorTitle = "Copied, but couldn't open the copy"
+  try {
+    await openChat(copied, errorTitle)
+  } catch (error) {
+    notify.error(errorTitle, getErrorMessage(error))
+  }
+  if (mode === 'continue') await markChatDone(source.folderPath, source.sessionId)
 }
 
 /** Gather consent and release blockers before the RPC; only dismiss the checked snapshot on success. */
@@ -268,7 +238,7 @@ export async function runWithWorktreeClose<T>(
   let releasedFocus: { path: string; selection: number } | undefined
   let succeeded = false
 
-  async function preflight(): Promise<{ tabs: Set<RightTab>; items: Map<string, OpenItem> } | null> {
+  async function preflight(): Promise<{ tabs: Set<RightTab>; items: Map<string, OpenChatItem> } | null> {
     for (;;) {
       const tabs = getAllRightTabs().filter(affectedTab)
       const closing = new Set(tabs.map((tab) => tab.id))
@@ -278,7 +248,7 @@ export async function runWithWorktreeClose<T>(
         continue // Tabs and edit generations can change while the dialog is open.
       }
 
-      await clearActiveProject(overlaps, async (path) => {
+      await clearFolderFocus(overlaps, async (path) => {
         releasedFocus = { path, selection: getSelectionRevision() }
         await releaseFolder(path)
         releasedFolders.add(path)
@@ -322,17 +292,14 @@ export async function runWithWorktreeClose<T>(
       }
       succeeded = true
       forgetSidebars(within)
-      if (options?.removing) {
-        invalidateSessionIndexes(within)
-        releaseChatModels(within)
-      }
+      if (options?.removing) releaseChatModels(within)
       const closing = new Set([...checked.tabs].filter((tab) => getRightTab(tab.id) === tab).map((tab) => tab.id))
       await closeRightTabs((tab) => checked.tabs.has(tab) && canDiscard(tab, consent, closing))
       // The host drains PTYs and LSP; do not send Stop a second time from the client.
       for (const tab of checked.tabs) {
         if (tab.kind === 'terminal' && getRightTab(tab.id) !== tab) terminals.release(tab.folderPath, tab.runId)
       }
-      dismissItems((item) => checked.items.get(item.key)?.sessionId === item.sessionId)
+      removeOpenItems((item) => checked.items.get(item.key)?.sessionId === item.sessionId)
       if (getAllRightTabs().some((tab) => affectedTab(tab) && !canDiscard(tab, consent))) {
         notify.warning('Unsaved editors kept open', 'Edits made during the worktree operation were not discarded.')
       }
@@ -341,7 +308,7 @@ export async function runWithWorktreeClose<T>(
   } finally {
     const focus = releasedFocus
     if (focus && (!succeeded || !within(focus.path))) {
-      await setActiveProject(focus.path, () => {}, {
+      await focusFolder(focus.path, () => {}, {
         when: () => getActiveFolderPath() === null && getSelectionRevision() === focus.selection
       })
     }

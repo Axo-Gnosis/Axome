@@ -165,6 +165,22 @@ fn is_marker(text: &str) -> bool {
         .any(|notice| text.starts_with(notice))
 }
 
+pub(super) fn summarize_all(
+    infos: Vec<axo::SessionInfo>,
+) -> Vec<(PathBuf, Vec<HistoryRow>, usize)> {
+    let mut folders = HashMap::<_, Vec<_>>::new();
+    for info in infos {
+        folders.entry(info.cwd.clone()).or_default().push(info);
+    }
+    folders
+        .into_iter()
+        .map(|(folder, infos)| {
+            let (rows, skipped) = summarize(infos, &folder);
+            (folder, rows, skipped)
+        })
+        .collect()
+}
+
 pub(super) fn summarize(infos: Vec<axo::SessionInfo>, folder: &Path) -> (Vec<HistoryRow>, usize) {
     let mut skipped = 0;
     let mut seen = HashMap::<String, (Option<DateTime<Utc>>, HistoryRow)>::new();

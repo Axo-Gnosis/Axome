@@ -7,7 +7,7 @@
   import { refreshChatModels, reloadChatModels } from '$lib/features/chat/models.svelte'
   import { refreshNotesForFolder } from '$lib/features/notes/state.svelte'
   import { refreshNixForFolder } from '$lib/features/settings/state/nix.svelte'
-  import { refreshLoadedSessionIndexes } from '$lib/features/sessions/state.svelte'
+  import { refreshChatLists } from '$lib/features/sessions/state.svelte'
   import { refreshShellListings } from '$lib/features/shells/state.svelte'
   import CommandCenter from '$lib/features/command-palette/CommandCenter.svelte'
   import ConfirmHost from '$lib/features/confirm/ConfirmHost.svelte'
@@ -85,14 +85,11 @@
 
     const listeners = [
       backend.runs.onStatus(terminals.updateRunStatus),
-      backend.machines.onStatus(({ host, status }) => {
-        if (status.state === 'connected') refreshLoadedSessionIndexes((path) => hostOf(path) === host)
-      }),
       backend.settings.onChanged((event) => {
         if (event.layer === 'global') void reloadSettings()
         refreshChatModels(event)
         refreshShellListings(event)
-        refreshLoadedSessionIndexes((folderPath) => event.layer === 'global' || folderPath === event.folder_path)
+        if (event.layer === 'global') void refreshChatLists()
       }),
       backend.axo.onModelsChanged(({ server }) => reloadChatModels(server)),
       backend.axo.onExtensionsChanged(({ server }) => reloadChatModels(server)),
@@ -121,7 +118,7 @@
       backend.notes.onChanged(({ folderPath }) => void refreshNotesForFolder(folderPath)),
       backend.nix.onChanged(({ folderPath }) => {
         refreshNixForFolder(folderPath)
-        refreshLoadedSessionIndexes((loaded) => loaded === folderPath)
+        void refreshChatLists(hostOf(folderPath))
       })
     ]
 

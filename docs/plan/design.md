@@ -26,7 +26,7 @@ Axome embeds axo (`/repo/rust/axo`) as a Rust library: the agent loop, sessions,
 
 - Privileged work stays in Rust; the frontend talks through typed invoke and channel wrappers in `src/lib`. Business logic in `src-crates/axome-core`, serialized models in `src-crates/axome-protocol`.
 - axo stays host-agnostic. Anything Axome-specific (approval prompts, UI state, Axome's own registries) lives in Axome; capabilities every host needs are requested from axo.
-- **No data migrations while Axome is in development.** When axo or Axome changes a stored format (credentials, journals, tool records, caches), old data is dropped or re-created; nothing converts it. Don't raise migration as a question.
+- **No compatibility layers.** A format change does not authorize deleting user data. Call out what stops working and use a one-off migration when data needs to carry forward (see Zero inbox D11).
 
 ## Decisions
 
@@ -121,3 +121,22 @@ Recorded as they are made. Each row links the topic in [`plan.md`](plan.md) that
 | D26 | 2026-12-19 | **The local service is the hub.** Supersedes D25’s desktop-only access to paired hosts, P49’s direct desktop connections and per-window file claims, and P51’s external file placement. Desktop and web share one TypeScript client, over a native frame pipe or WebSocket. The service routes requests and streams by machine ID, with plain paths and one upstream connection per client session and destination. One key identifies a machine in both directions; names are labels. Paired devices cannot route onward. The web page may use machines but not manage them. The CLI still targets only its local service. A coordinator shares membership, not traffic; members connect directly. The service owns the tray; closing windows detaches, tray Quit stops the service. External opens target the last focused window or a new one. Project claims, not file tabs, guard worktree removal. | [T1](plan.md#t1-foundation-config-storage-construction), [T9](plan.md#t9-session-lifecycle-and-status) |
 | D27 | 2026-12-19 | **iroh authenticates machines by their Ed25519 public key.** The public key replaces the certificate hash; pair again rather than migrate IDs. Keep `axome/2` and update all machines together. Only the loopback endpoint grants local authority, and only to the local client key. The separate network endpoint treats even that key and loopback callers as remote. | [T1](plan.md#t1-foundation-config-storage-construction) |
 | D28 | 2026-12-19 | **Direct paths preferred, relays supplied by the user.** No bundled, embedded, default or flake-provided relay and no lookup service. Configure relays in Machines or `server.jsonc`; coordinators share them on sync and in join links, never in direct links. Router port mapping is opt-in. Keep iroh’s interface candidates without an interface filter. The coordinator mirror retains reported addresses and `advertiseAddress` covers forwarded ports; no separate last-direct-address cache. | [T1](plan.md#t1-foundation-config-storage-construction) |
+
+### Zero inbox (2026-12-19)
+
+These IDs are local to the zero-inbox plan. They supersede P49’s project navigation and extend D26’s service and external-open decisions.
+
+| # | Decision |
+|---|---|
+| D1 | **Location replaces projects.** A chat runs on one machine in one folder, defaulting to that machine’s Home. Files, Git, notes, tasks and split tabs follow that folder. Folder claims still guard worktree removal; loaded chats keep their extensions even without a visible client. |
+| D2 | **Home belongs to the machine.** Its global `axo.homeFolder` is absolute or starts with `~/`, default `~/Axome`. The service creates it. Remove `window.homeFolder`. |
+| D3 | **New Chat is a draft.** Switching away keeps its text. First submission stores and lists the conversation and fixes its location. Each window caches up to eight views but restores only its last chat alongside per-folder splits. |
+| D4 | **One inbox, one sort.** Pinned (exclusive), Needs You (pending questions and reviews before unseen run endings, excluding explicit stops), Chats, Working, Done. Show five compact Done rows before Show more. Viewing a chat counts as seen. |
+| D5 | **Done closes and unpins.** Busy chats offer Stop instead. Done history stays read-only until explicit Reopen or a new message, even after interruption. |
+| D6 | **Copy a whole chat.** Continue in… marks the original Done after copying. Fork to… leaves it alone. Both include subagents and session files and can cross machines. Fork at a message stays in the same folder. |
+| D7 | **axo packs and unpacks; Axome transports.** At axo `22c92d4`, copying requires an idle root with a conversation. The compressed cap is 1 GiB. Rebase structured records under the old folder, not message text. No working tree transfer. |
+| D8 | **List all connected machines.** Retain dimmed rows for machines that disconnect after being listed in this window. |
+| D9 | **Terminals stay in the split.** The Machines applet lists live and finished terminals across folders, not the chat sidebar. |
+| D10 | **External opens target New Chat.** Set the draft’s folder and attach a supplied file without sending. No routing rules. |
+| D11 | **One-time inbox cutover.** Remove the saved project list. Keep pins, convert archived to Done and mark all other preexisting chats Done on the first machine-wide scan, sparing loaded chats. Derive recent folders from chat history. |
+| D12 | **Search includes Done.** Support `is:`, `host:`, `path:`, `model:` and `when:`. Alternatives within each field, intersection across fields. |

@@ -5,9 +5,8 @@ import { chatHostKey } from '$lib/features/chat/identity'
 import { notify } from '$lib/features/notifications/state.svelte'
 import { openSettingsPageFor } from '$lib/features/settings/dialog/actions'
 import { closeSettings } from '$lib/features/settings/dialog/state.svelte'
-import { openSessionItem } from '$lib/features/workbench/actions.svelte'
+import { openChat, openDraftAt } from '$lib/features/workbench/actions.svelte'
 import { openFileLocation } from '$lib/features/workbench/links/openLink'
-import { openFolder } from '$lib/features/workbench/state.svelte'
 import type { MemoryCaptureQuery, MemoryCaptureRun, MemoryCapturedFact } from '$lib/types/backend'
 import { getErrorMessage } from '$lib/utils/client-error'
 import { hostOf, locationKey } from '$lib/utils/location'
@@ -120,7 +119,7 @@ export async function openNote(hostFolder: string | null, fact: MemoryCapturedFa
 export async function openBank(hostFolder: string | null, bank: string): Promise<void> {
   try {
     const directory = await backend.memory.ensureBank(bank, hostFolder)
-    await openFolder(locationKey(hostOf(hostFolder), directory))
+    await openDraftAt(locationKey(hostOf(hostFolder), directory))
   } catch (error) {
     notify.error('Open memory bank failed', getErrorMessage(error))
   }
@@ -138,8 +137,7 @@ export async function reviewCapture(run: CaptureRun): Promise<void> {
   // A failed or superseded navigation must not leave a reveal for a later visit.
   reveal.current = null
   try {
-    const itemId = await openSessionItem({
-      kind: 'chat',
+    const itemId = await openChat({
       folderPath,
       sessionId: run.sessionId,
       title: run.title ?? 'Chat'

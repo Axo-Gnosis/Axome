@@ -20,7 +20,7 @@ export function startShell(folderPath: string, preset: string | null = null): Pr
 
 export async function startDefaultShell(folderPath: string, listing?: ShellListing): Promise<string | null> {
   try {
-    const { default_preset: preset, presets } = listing ?? (await backend.projects.menuConfig(folderPath)).shells
+    const { default_preset: preset, presets } = listing ?? (await backend.folders.menuConfig(folderPath)).shells
     if (preset !== null && !presets.some(({ name }) => name === preset)) {
       notify.error('Default shell preset unavailable', `${preset} is not defined in this folder's settings.`)
       return null

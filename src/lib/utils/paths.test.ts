@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import {
   basename,
   dirname,
+  folderName,
   isEqualOrParent,
   isPathWithin,
   normalizeAbsolutePath,
@@ -10,6 +11,12 @@ import {
   resolveProjectFile,
   toProjectRelativePath
 } from './paths'
+
+test('folder names omit the machine and trailing slashes but preserve the root', () => {
+  assert.equal(folderName('/repo/src//'), 'src')
+  assert.equal(folderName('axome://h/repo/'), 'repo')
+  assert.equal(folderName('axome://h/'), '/')
+})
 
 test('remote image parents keep the host and literal filename bytes, including at the root', () => {
   assert.equal(dirname('axome://h/a#/x.png'), 'axome://h/a#')

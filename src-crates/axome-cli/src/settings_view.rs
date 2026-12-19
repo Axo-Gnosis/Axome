@@ -82,7 +82,7 @@ impl SettingsEditTarget {
             Self::PlansDir => (
                 "Plans directory".into(),
                 axo.plans_dir.clone(),
-                "Relative to project folder or absolute path",
+                "Relative to folder or absolute path",
             ),
             Self::ReadOutlineMinBytes => (
                 "Read outline threshold (bytes)".into(),
@@ -253,9 +253,9 @@ pub fn rows_for_tab(state: &AppState, tab: usize, theme: ThemeMode) -> Vec<Setti
                 action: SettingAction::Pref(CliToggle::Theme),
             },
             SettingRow {
-                label: "Project colors".into(),
+                label: "Folder colors".into(),
                 value: yes_no(state.project_colors).into(),
-                description: "Tint Axome theme accents, logo, stipple & header to active project"
+                description: "Tint Axome theme accents, logo, stipple & header to active folder"
                     .into(),
                 action: SettingAction::Pref(CliToggle::ProjectColors),
             },
@@ -495,7 +495,7 @@ pub fn rows_for_tab(state: &AppState, tab: usize, theme: ThemeMode) -> Vec<Setti
                 action: SettingAction::OpenFile(SettingsFile::Global),
             },
             SettingRow {
-                label: "Edit project .axome/settings.jsonc".into(),
+                label: "Edit folder .axome/settings.jsonc".into(),
                 value: ".axome/settings.jsonc".into(),
                 description: "Folder overrides in $EDITOR".into(),
                 action: SettingAction::OpenFile(SettingsFile::Folder),
@@ -513,7 +513,7 @@ pub fn rows_for_tab(state: &AppState, tab: usize, theme: ThemeMode) -> Vec<Setti
                 action: SettingAction::Navigate(SettingsSheet::Providers),
             },
             SettingRow {
-                label: "Nix Project Environment".into(),
+                label: "Folder Nix Environment".into(),
                 value: state
                     .nix
                     .as_ref()

@@ -1,128 +1,142 @@
-// Open-work selection. Switching views never stops live work.
+// Chat selection and folder claims are serialized together. Switching views never stops live work.
+import { backend } from '$lib/api/backend'
 import * as chats from '$lib/features/chat/registry'
-import { setActiveProject } from '$lib/features/workbench/focus.svelte'
-import type { ChatItemId, OpenChatItem, TabId } from '$lib/features/workbench/model'
+import { notify } from '$lib/features/notifications/state.svelte'
 import type { TerminalDescriptor } from '$lib/features/terminal/identity'
+import type { ChatPart } from '$lib/types/backend'
+import { getErrorMessage } from '$lib/utils/client-error'
+import { focusFolder } from './focus.svelte'
+import type { ChatItemId, OpenChatItem, TabId } from './model'
 import {
   bindChatSession,
-  getOpenItem,
-  getOpenItems,
+  getDraft,
+  getSelectedFolder,
   getSelectedItem,
-  hydrateOpenItems,
+  removeOpenItems,
   retainChat,
+  retainDraft,
   selectOpenItem,
   updateChatItem
-} from '$lib/features/workbench/openItems.svelte'
-import { loadLastActiveProject } from '$lib/features/workbench/persistence'
-import { openTerminalTab, restoreRightPanes } from '$lib/features/workbench/rightPane.svelte'
+} from './openItems.svelte'
+import { loadLastChat, saveLastChat } from './persistence'
+import { openTerminalTab, restoreRightPanes } from './rightPane.svelte'
 
-export { getActiveFolderPath } from '$lib/features/workbench/focus.svelte'
+export { getActiveFolderPath } from './focus.svelte'
 
-/** Chat selection is published only after its entry exists. Reading never creates one. */
 export function getSelectedChatEntry(): chats.ChatRegistryEntry | null {
   const item = getSelectedItem()
   return item ? (chats.getEntry(item.key) ?? null) : null
 }
 
-function selectFolderChat(folderPath: string, preferRetained = false): void {
-  const retained = preferRetained
-    ? getOpenItems().find((item) => item.folderPath === folderPath && item.sessionId !== null)
-    : undefined
-  if (retained) selectChatItem(retained)
-  else selectChatView(folderPath, null)
-}
-
-/** Resolve and focus a folder before opening its chat and any requested destination. */
-export function openFolder(
-  path: string,
-  afterOpen?: (folderPath: string) => void | Promise<void>
-): Promise<string | null> {
-  return setActiveProject(
-    path,
-    async (folderPath) => {
-      selectFolderChat(folderPath)
-      await afterOpen?.(folderPath)
-      return folderPath
-    },
-    { resolve: true }
-  )
-}
-
-/** Open a destination in a known project; keep its current main view if already focused. */
-export function openInProject<T>(
-  folderPath: string,
-  open: (folderPath: string) => T | Promise<T>,
-  options?: Parameters<typeof setActiveProject<T>>[2]
-): Promise<T | null> {
-  return setActiveProject(
-    folderPath,
-    (path) => {
-      if (getSelectedItem()?.folderPath !== path) selectFolderChat(path, true)
-      return open(path)
-    },
-    options
-  )
-}
-
-export async function restoreWorkbench(): Promise<void> {
-  hydrateOpenItems()
-  restoreRightPanes()
-  const saved = loadLastActiveProject()
-  if (saved) {
-    await setActiveProject(saved, (path) => selectFolderChat(path, true), { resolve: true })
-  }
-}
-
-/** Select a chat within an already claimed project. */
-export function selectChatView(
-  folderPath: string,
-  sessionId: string | null,
-  options?: { title?: string; seed?: chats.ChatSeed; isChild?: true }
-): ChatItemId {
-  const item = retainChat(folderPath, sessionId, {
-    title: options?.title,
-    isChild: options?.isChild,
-    reuseDraft: options?.seed === undefined
-  })
-  return selectChatItem(item, options?.seed)
-}
-
-function selectChatItem(item: OpenChatItem, seed?: chats.ChatSeed): ChatItemId {
+function selectChatItem(item: OpenChatItem): ChatItemId {
   const id = item.key
-  chats.ensureEntry(
-    item,
-    {
-      onSessionId: (sessionId) => {
-        const duplicate = bindChatSession(id, sessionId)
-        if (duplicate) chats.releaseEntry(duplicate)
-      },
-      onInfo: (title, icon) => updateChatItem(id, { title, icon }),
-      onChild: () => updateChatItem(id, { isChild: true })
-    },
-    seed
-  )
+  chats.ensureEntry(item, {
+    onSessionId: (sessionId) => bindChatSession(id, sessionId),
+    onInfo: (title, icon) => updateChatItem(id, { title, icon }),
+    onChild: () => updateChatItem(id, { isChild: true }),
+    onMissing: () => {
+      if (!removeOpenItems((entry) => entry.key === id)) return
+      saveLastChat(null)
+      notify.info('Chat not found', 'The previous axo session no longer exists.')
+      void newChat()
+    }
+  })
   selectOpenItem(id)
   return id
 }
 
-export async function activateOpenItem(key: string, when = () => true): Promise<boolean> {
-  const item = getOpenItem(key)
-  if (!item) return false
-  return (
-    (await setActiveProject(
-      item.folderPath,
-      () => {
-        const current = getOpenItem(key)
-        if (!current) return false
-        selectChatItem(current)
-        return true
-      },
-      { prepare: () => when() && getOpenItem(key) !== undefined }
-    )) === true
+export function openChat(
+  target: { folderPath: string; sessionId: string; title?: string; isChild?: true; rootSessionId?: string },
+  errorTitle?: string
+): Promise<ChatItemId | null> {
+  return focusFolder(target.folderPath, (path) => selectChatItem(retainChat(path, target.sessionId, target)), {
+    errorTitle
+  })
+}
+
+export function openSeededChat(folderPath: string, parts: ChatPart[]): Promise<ChatItemId | null> {
+  return focusFolder(folderPath, (path) => {
+    const id = selectChatItem(retainChat(path, null))
+    chats.getController(id)!.offerSeed(parts)
+    return id
+  })
+}
+
+export async function newChat(): Promise<ChatItemId | null> {
+  try {
+    return await openDraftAt(getDraft()?.folderPath ?? (await backend.chats.home(null)))
+  } catch (error) {
+    notify.error('Could not start chat', getErrorMessage(error))
+    return null
+  }
+}
+
+/** Close only the unwritten session, after the destination has been claimed but before publishing focus. */
+async function prepareDraft(path: string): Promise<boolean> {
+  const draft = getDraft()
+  if (!draft || draft.folderPath === path) return true
+  try {
+    await chats.getController(draft.key)?.closeDraft()
+    return true
+  } catch (error) {
+    notify.error('Could not move draft', getErrorMessage(error))
+    return false
+  }
+}
+
+function selectDraft(path: string, seed: ChatPart[] = []): ChatItemId {
+  const draft = getDraft()
+  const parts = draft && chats.getController(draft.key)?.draft
+  if (draft && draft.folderPath !== path) removeOpenItems((item) => item.key === draft.key)
+  const id = selectChatItem(retainDraft(path))
+  if (parts?.length || seed.length) chats.getController(id)!.draft = [...(parts ?? []), ...seed]
+  return id
+}
+
+// Fence the old composer before queuing focus, including folder resolution and claim.
+async function focusWithDraft<T>(...args: Parameters<typeof focusFolder<T>>): Promise<T | null> {
+  const draft = getDraft()
+  const release = draft && draft.folderPath !== args[0] ? chats.getController(draft.key)?.holdDraftMove() : undefined
+  try {
+    return await focusFolder(...args)
+  } finally {
+    release?.()
+  }
+}
+
+export function openDraftAt(folderPath: string, seed?: ChatPart[]): Promise<ChatItemId | null> {
+  return focusWithDraft(folderPath, (path) => selectDraft(path, seed), { resolve: true, prepare: prepareDraft })
+}
+
+/** Keep the current chat when opening a split in its folder. */
+export function openInFolder<T>(
+  folderPath: string,
+  open: (folderPath: string) => T | Promise<T>,
+  options?: Parameters<typeof focusFolder<T>>[2]
+): Promise<T | null> {
+  return focusWithDraft(
+    folderPath,
+    (path) => {
+      if (getSelectedFolder() !== path) selectDraft(path)
+      return open(path)
+    },
+    {
+      ...options,
+      prepare: async (path) => {
+        if (options?.prepare && !(await options.prepare(path))) return false
+        return getSelectedFolder() === path || prepareDraft(path)
+      }
+    }
   )
+}
+
+export async function restoreWorkbench(): Promise<void> {
+  restoreRightPanes()
+  const saved = loadLastChat()
+  if (!saved || !(await openChat({ ...saved, isChild: saved.rootSessionId ? true : undefined }))) await newChat()
 }
 
 /** Open or reveal the split tab for an existing run. Never launches; mounting attaches. */
 export function attachTerminal(descriptor: TerminalDescriptor): Promise<TabId | null> {
-  return openInProject(descriptor.folderPath, (folderPath) => openTerminalTab({ ...descriptor, folderPath }, 'unknown'))
+  return openInFolder(descriptor.folderPath, (folderPath) => openTerminalTab({ ...descriptor, folderPath }, 'unknown'))
 }

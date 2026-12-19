@@ -4,7 +4,7 @@
   import SidebarDivision from '$lib/components/layout/SidebarDivision.svelte'
   import type { ChatController } from '$lib/features/chat/controller.svelte'
   import { record } from '$lib/utils/record'
-  import { newChat } from '$lib/features/workbench/actions.svelte'
+  import { openSeededChat } from '$lib/features/workbench/actions.svelte'
   import { ReviewAction } from '$lib/features/chat/reviewAction.svelte'
   import type { ChatPlanThen, ChatReview } from '$lib/types/backend'
 
@@ -46,13 +46,10 @@
       if ('error' in outcome) return outcome.error
       if (newSession) {
         // The Rust twin is `plan_work_parts` in axome-protocol.
-        await newChat(owner.folderPath, {
-          kind: 'send',
-          parts: [
-            { type: 'text', text: 'Implement the plan in ' },
-            { type: 'file', path: outcome.path }
-          ]
-        })
+        await openSeededChat(owner.folderPath, [
+          { type: 'text', text: 'Implement the plan in ' },
+          { type: 'file', path: outcome.path }
+        ])
       }
       return null
     })

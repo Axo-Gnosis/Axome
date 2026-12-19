@@ -46,18 +46,15 @@ fn compose_prompt(arg_prompt: Option<String>, stdin_text: String) -> Result<Stri
 }
 
 pub async fn run_print(backend: &Backend, opts: PrintOptions) -> Result<()> {
-    let index = if opts.launch.continue_latest && opts.launch.resume.is_none() {
-        Some(
-            backend
-                .in_folder(&opts.folder, async |c, folder| {
-                    c.session_index_get(folder).await
-                })
-                .await?,
-        )
+    let chats = if opts.launch.continue_latest && opts.launch.resume.is_none() {
+        crate::launch::folder_chats(backend.chats().await?, &opts.folder)
     } else {
-        None
+        Vec::new()
     };
-    let session_id = match opts.launch.target(index.as_ref()) {
+    if let Some(id) = &opts.launch.resume {
+        backend.resume(&opts.folder, id).await?;
+    }
+    let session_id = match opts.launch.target(&chats) {
         Some(id) => id,
         None => {
             let catalog = backend

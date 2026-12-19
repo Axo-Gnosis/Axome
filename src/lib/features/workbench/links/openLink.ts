@@ -5,7 +5,8 @@ import { getErrorMessage } from '$lib/utils/client-error'
 import { hostOf, locationKey } from '$lib/utils/location'
 import { isPathWithin, toProjectRelativePath } from '$lib/utils/paths'
 import { revealPath } from '$lib/features/files/explorer.svelte'
-import { openFolder, openInProject } from '$lib/features/workbench/state.svelte'
+import { openInFolder } from '$lib/features/workbench/state.svelte'
+import { openDraftAt } from '$lib/features/workbench/actions.svelte'
 import { openDiskFile, openTextFile, type TextRevealTarget } from '$lib/features/workbench/surfaces/text/service.svelte'
 import { platform } from '$lib/platform'
 import { parseFilePathAndLocation, parseLinkTarget, type ParsedLinkTarget } from './parseLink'
@@ -20,9 +21,9 @@ import { diskLocation } from '$lib/features/workbench/document'
  */
 async function openNoteLink(url: string, folderPath: string | undefined, reveal?: TextRevealTarget): Promise<boolean> {
   const note = parseNoteUrl(url)
-  if (!folderPath || !note) throw new Error(`Cannot open ${url} outside its project`)
+  if (!folderPath || !note) throw new Error(`Cannot open ${url} outside its folder`)
   return (
-    (await openInProject(folderPath, async (folder) => {
+    (await openInFolder(folderPath, async (folder) => {
       if (note.name === null) {
         revealNote(folder, note.id)
       } else {
@@ -85,7 +86,7 @@ export async function openLink(rawTarget: string, owner?: LinkOwner | null): Pro
       )
       if (resolved.kind === 'file') {
         const opened = resolved.isDir
-          ? (await openFolder(await resolveFileLocationPath(resolved.path, folderPath))) !== null
+          ? (await openDraftAt(await resolveFileLocationPath(resolved.path, folderPath))) !== null
           : await openFileLocation(resolved.path, location.reveal, folderPath)
         return { handled: true, opened }
       }
@@ -245,7 +246,7 @@ export async function resolveFileLocationPath(filePath: string, folderPath?: str
     return `${home}${filePath.slice(1)}`
   }
   if (filePath.startsWith('/')) return locationKey(server, filePath)
-  if (!folderPath) throw new Error(`No active project folder to resolve relative path "${filePath}"`)
+  if (!folderPath) throw new Error(`No active folder to resolve relative path "${filePath}"`)
   // Leave .. and symlinks to the filesystem; lexical normalization changes their meaning.
   return `${folderPath.replace(/\/+$/, '')}/${filePath}`
 }
@@ -264,10 +265,10 @@ export async function openFileLocation(
       if (folderPath && isPathWithin(folderPath, directory.path)) {
         const relative = toProjectRelativePath(folderPath, directory.path)
         if (relative) {
-          return (await openInProject(folderPath, (folder) => revealPath(folder, relative))) !== null
+          return (await openInFolder(folderPath, (folder) => revealPath(folder, relative))) !== null
         }
       }
-      return (await openFolder(directory.path)) !== null
+      return (await openDraftAt(directory.path)) !== null
     }
 
     // Canonicalize the parent, not the filename: preserve .. through symlink parents
@@ -283,7 +284,7 @@ export async function openFileLocation(
       return true
     }
     return (
-      (await openInProject(parent.path, (owner) => openDiskFile(owner, absolutePath, { temporary: false, reveal }))) !==
+      (await openInFolder(parent.path, (owner) => openDiskFile(owner, absolutePath, { temporary: false, reveal }))) !==
       null
     )
   } catch (error) {

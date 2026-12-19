@@ -12,14 +12,13 @@
     commandGroupHeadingVariants
   } from '$lib/components/ui/command'
   import { openFolderPicker } from '$lib/features/app-actions/actions.svelte'
-  import { getRecentProjects, projectName } from '$lib/features/projects/state.svelte'
+  import { recentFolders } from '$lib/features/sessions/state.svelte'
   import { getErrorMessage } from '$lib/utils/client-error'
   import { machineTone } from '$lib/features/machines/machineTone'
   import { getMachines, machineName, resolveMachine } from '$lib/features/machines/state.svelte'
   import { parseWorkspaceLink } from '$lib/features/workbench/links/parseLink'
   import { StatusDot } from '$lib/components/ui/status-dot'
   import { openMachines } from '$lib/features/machines/actions'
-  import { getDesktopSettings } from '$lib/features/settings/state/settings.svelte'
   import { getActiveFolderPath } from '$lib/features/workbench/state.svelte'
   import FileIcon from '$lib/icons/FileIcon.svelte'
   import {
@@ -39,7 +38,7 @@
   import { cn } from '$lib/utils/cn'
   import { logicalKey } from '$lib/utils/keyboardEvent'
   import { hostOf, locationKey, splitLocation } from '$lib/utils/location'
-  import { basename, normalizeAbsolutePath, parentFolder } from '$lib/utils/paths'
+  import { basename, folderName, normalizeAbsolutePath, parentFolder } from '$lib/utils/paths'
   import { createTrackedAsyncLoad } from '$lib/utils/trackedAsyncLoad.svelte'
   import PathBar from './PathBar.svelte'
   import { goToFolder } from './actions'
@@ -88,7 +87,11 @@
   let currentFolder = $derived(getActiveFolderPath())
   const missingRecentPaths = new SvelteSet<string>()
   const servers = $derived(getMachines())
-  const recentProjects = $derived(getRecentProjects(undefined, currentFolder))
+  const recents = $derived(
+    [null, ...servers.map(({ id }) => id)]
+      .flatMap((host) => recentFolders(host))
+      .filter((folder) => folder !== currentFolder)
+  )
   let currentServer = $derived(
     selection ? selection.server : hostOf((editOrigin ? editOrigin.path : path) ?? currentFolder)
   )
@@ -104,7 +107,7 @@
       kind: 'folder',
       section,
       path: folderPath,
-      label: projectName(folderPath),
+      label: folderName(folderPath),
       detail: `${machineName(remote.host)} · ${local}`
     }
   }
@@ -114,10 +117,10 @@
       ? []
       : [
           ...(currentFolder ? [folderLocation(currentFolder, 'Current')] : []),
-          ...recentProjects
-            .filter(({ path }) => !missingRecentPaths.has(path))
+          ...recents
+            .filter((path) => !missingRecentPaths.has(path))
             .slice(0, term ? undefined : 8)
-            .map(({ path }) => folderLocation(path, 'Recent')),
+            .map((path) => folderLocation(path, 'Recent')),
           {
             key: 'server:',
             kind: 'server',
@@ -266,13 +269,6 @@
     if (parent !== path) browse(parent, `folder:${path}`)
   }
 
-  /** The home folder when it lives on `server` (null = this host), else that host's working directory. */
-  async function startPath(server: string | null): Promise<string> {
-    const home = getDesktopSettings()?.window.homeFolder
-    if (home && hostOf(home) === server) return home
-    return backend.folders.workingDirectory(server)
-  }
-
   async function enterServer(server: string | null): Promise<void> {
     if (selection) return
     const generation = ++navigation
@@ -280,7 +276,7 @@
     enteringServer = machineName(server)
     pathError = null
     try {
-      const workingPath = await startPath(server)
+      const workingPath = await backend.folders.workingDirectory(server)
       if (generation === navigation && opening === request) browse(workingPath)
     } catch (error) {
       if (generation === navigation && opening === request) pathError = getErrorMessage(error)
@@ -398,7 +394,7 @@
       const generation = ++navigation
       const opening = request
       try {
-        const workingPath = await startPath(currentServer)
+        const workingPath = await backend.folders.workingDirectory(currentServer)
         if (generation !== navigation || opening !== request || !editing) return
         search = editablePath(workingPath)
       } catch (error) {
@@ -518,7 +514,7 @@
     const connection = getHostConnection()
     if (connection !== null && connection !== 'connected') return
 
-    const candidates = new Set(recentProjects.map(({ path }) => path))
+    const candidates = new Set(recents)
     const offline = new Set(servers.filter(({ state }) => state !== 'connected').map(({ id }) => id))
     untrack(() => {
       for (const missing of missingRecentPaths) {

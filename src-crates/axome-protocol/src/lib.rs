@@ -1,5 +1,4 @@
 pub mod active_work;
-pub mod activity_map;
 pub mod app;
 pub mod axo;
 pub mod axo_settings;
@@ -28,5 +27,3 @@ pub mod session;
 pub mod settings;
 pub mod shell;
 pub mod task;
-
-pub use activity_map::ActivityMapSnapshot;

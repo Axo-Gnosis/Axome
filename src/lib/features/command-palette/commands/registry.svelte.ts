@@ -33,7 +33,6 @@ import { hostOf } from '$lib/utils/location'
 import { openSettingsPage } from '$lib/features/settings/dialog/actions'
 import {
   confirmServiceAction,
-  newChatInActiveFolder,
   newNoteInActiveFolder,
   newEmptyFile,
   newTerminalSession,
@@ -54,8 +53,11 @@ import {
 } from '$lib/features/app-actions/actions.svelte'
 import { getTasksReactive } from '$lib/features/tasks/state.svelte'
 import { getLastTaskId } from '$lib/features/tasks/service.svelte'
-import { closeActiveRightTab } from '$lib/features/workbench/actions.svelte'
-import { getVisibleProjectFolder } from '$lib/features/workbench/openItems.svelte'
+import { getActiveChat } from '$lib/features/active-work/state.svelte'
+import { showCopyChatDialog } from '$lib/features/sessions/copy.svelte'
+import { getChatRow, isConnected } from '$lib/features/sessions/state.svelte'
+import { closeActiveRightTab, newChat, markChatDone } from '$lib/features/workbench/actions.svelte'
+import { getSelectedFolder, getSelectedItem } from '$lib/features/workbench/openItems.svelte'
 import { getActiveRightTab, isSplitOpen, toggleSplit, toggleWorkMode } from '$lib/features/workbench/rightPane.svelte'
 import {
   activeCompareFile,
@@ -65,6 +67,8 @@ import {
 import {
   BellIcon,
   BrainIcon,
+  CheckIcon,
+  GitBranchIcon,
   ClipboardPasteIcon,
   CompassIcon,
   FilePlusCornerIcon,
@@ -130,12 +134,12 @@ function resolve<T>(value: Dynamic<T>): T {
   return typeof value === 'function' ? (value as () => T)() : value
 }
 
-function projectVisible(): boolean {
-  return getVisibleProjectFolder() !== null
+function folderVisible(): boolean {
+  return getSelectedFolder() !== null
 }
 
 function splitVisible(): boolean {
-  return projectVisible() && isSplitOpen()
+  return folderVisible() && isSplitOpen()
 }
 
 function editorVisible(): boolean {
@@ -147,11 +151,11 @@ function canCompareActiveFile(): boolean {
 }
 
 function selectedRightPanelAvailable(): boolean {
-  return !isChatRightPanelView(getRightPanelView()) || projectVisible()
+  return !isChatRightPanelView(getRightPanelView()) || folderVisible()
 }
 
 function lastTaskLabel(): string | null {
-  const folderPath = getVisibleProjectFolder()
+  const folderPath = getSelectedFolder()
   if (!folderPath) return null
   const lastId = getLastTaskId(folderPath)
   if (!lastId) return null
@@ -163,11 +167,44 @@ function appCommand(definition: AppCommandDefinition): AppCommandDefinition {
   return definition
 }
 
-function projectCommand({
-  when = projectVisible,
+function folderCommand({
+  when = folderVisible,
   ...definition
 }: Omit<AppCommandDefinition, 'visible' | 'canRun'> & { when?: () => boolean }): AppCommandDefinition {
   return { ...definition, visible: when, canRun: when }
+}
+
+function chatCommand(
+  id: string,
+  label: string,
+  icon: IconData,
+  mode: 'done' | 'continue' | 'fork'
+): AppCommandDefinition {
+  function target() {
+    const selected = getSelectedItem()
+    if (!selected?.sessionId || selected.isChild || !isConnected(hostOf(selected.folderPath))) return null
+    const { folderPath, sessionId } = selected
+    const row = getChatRow(folderPath, sessionId)
+    if (!row || (mode === 'done' && row.done)) return null
+    const active = getActiveChat(folderPath, sessionId)
+    return active && active.summary.tone !== 'idle' ? null : row
+  }
+  const available = () => target() !== null
+  return {
+    id,
+    label,
+    icon,
+    group: 'Sessions',
+    keywords: ['chat', mode],
+    visible: available,
+    canRun: available,
+    run: () => {
+      const row = target()
+      if (!row) return
+      if (mode === 'done') return markChatDone(row.folderPath, row.sessionId)
+      showCopyChatDialog(row, mode)
+    }
+  }
 }
 
 export function canRunAppCommand(command: Pick<AppCommandDefinition, 'canRun'>): boolean {
@@ -175,8 +212,8 @@ export function canRunAppCommand(command: Pick<AppCommandDefinition, 'canRun'>):
 }
 
 export function getAppCommandDefinitions(): AppCommandDefinition[] {
-  const shellCommands = getShellListing(getVisibleProjectFolder()).presets.map(({ name }) =>
-    projectCommand({
+  const shellCommands = getShellListing(getSelectedFolder()).presets.map(({ name }) =>
+    folderCommand({
       id: `new-terminal:${name}`,
       label: `New Terminal · ${name}`,
       group: 'Sessions',
@@ -208,7 +245,7 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
       showInPalette: false,
       run: toggleCommandPalette
     }),
-    projectCommand({
+    folderCommand({
       id: 'new-file',
       label: 'New File',
       group: 'File',
@@ -332,7 +369,7 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
       native: true,
       run: openGlobalSettingsFile
     }),
-    projectCommand({
+    folderCommand({
       id: 'open-folder-settings',
       label: 'Open Folder Settings',
       group: 'General',
@@ -358,7 +395,7 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
       terminalPolicy: 'skip-shell',
       run: reloadEnvironment
     }),
-    projectCommand({
+    folderCommand({
       id: 'reveal-in-file-manager',
       label: 'Reveal in File Manager',
       group: 'File',
@@ -366,12 +403,12 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
       keywords: ['open', 'folder', 'explorer', 'finder', 'nautilus', 'files'],
       native: true,
       when: () => {
-        const folder = getVisibleProjectFolder()
+        const folder = getSelectedFolder()
         return folder !== null && !hostOf(folder)
       },
       run: revealActiveFolderInFileManager
     }),
-    projectCommand({
+    folderCommand({
       id: 'open-in-external-terminal',
       label: 'Open in External Terminal',
       group: 'File',
@@ -380,15 +417,18 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
       native: true,
       run: openActiveFolderInExternalTerminal
     }),
-    projectCommand({
+    appCommand({
       id: 'new-chat',
       label: 'New Chat',
       group: 'Sessions',
       icon: MessagesSquareIcon,
       keywords: ['new', 'chat', 'axo', 'agent'],
-      run: newChatInActiveFolder
+      run: newChat
     }),
-    projectCommand({
+    chatCommand('mark-chat-done', 'Mark Chat Done', CheckIcon, 'done'),
+    chatCommand('continue-chat-in', 'Continue Chat in…', FolderOpenIcon, 'continue'),
+    chatCommand('fork-chat-to', 'Fork Chat to…', GitBranchIcon, 'fork'),
+    folderCommand({
       id: 'new-note',
       label: 'New Note',
       group: 'Notes',
@@ -398,7 +438,7 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
       terminalPolicy: 'skip-shell',
       run: newNoteInActiveFolder
     }),
-    projectCommand({
+    folderCommand({
       id: 'new-terminal',
       label: 'New Terminal',
       group: 'Sessions',
@@ -409,7 +449,7 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
       run: newTerminalSession
     }),
     ...shellCommands,
-    projectCommand({
+    folderCommand({
       id: 'files.show',
       label: 'Go to File',
       group: 'File',
@@ -419,7 +459,7 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
       terminalPolicy: 'skip-shell-keeps-modals',
       run: showFiles
     }),
-    projectCommand({
+    folderCommand({
       id: 'compare-active-file-with',
       label: 'Compare Active File With…',
       group: 'File',
@@ -431,7 +471,7 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
         if (file) return compareFileWith(file)
       }
     }),
-    projectCommand({
+    folderCommand({
       id: 'compare-active-file-with-clipboard',
       label: 'Compare Active File with Clipboard',
       group: 'File',
@@ -443,7 +483,7 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
         if (file) return compareWithClipboard(file)
       }
     }),
-    projectCommand({
+    folderCommand({
       id: 'tasks.show',
       label: 'Show Tasks',
       group: 'Tasks',
@@ -451,7 +491,7 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
       keywords: ['tasks', 'task', 'run', '!'],
       run: showTasks
     }),
-    projectCommand({
+    folderCommand({
       id: 'tasks.rerun-last',
       label: 'Re-run Last Task',
       group: 'Tasks',
@@ -475,7 +515,7 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
       canRun: () => !isAnyModalOpen(),
       run: toggleLeftSidebarPinned
     }),
-    projectCommand({
+    folderCommand({
       id: 'toggle-right-panel',
       label: () => `${isRightPanelOpen() && selectedRightPanelAvailable() ? 'Hide' : 'Show'} Right Panel`,
       group: 'View',
@@ -486,7 +526,7 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
         else openRightPanel('files')
       }
     }),
-    projectCommand({
+    folderCommand({
       id: 'toggle-split',
       label: () => `${isSplitOpen() ? 'Hide' : 'Show'} Split Pane`,
       group: 'View',
@@ -494,7 +534,7 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
       keywords: ['split', 'editor', 'files', 'terminal', 'pane', 'toggle'],
       run: toggleSplit
     }),
-    projectCommand({
+    folderCommand({
       id: 'toggle-work-mode',
       label: 'Toggle Work Mode',
       group: 'View',
@@ -502,7 +542,7 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
       keywords: ['work', 'mode', 'split', 'editor', 'layout'],
       run: toggleWorkMode
     }),
-    projectCommand({
+    folderCommand({
       id: 'close-tab',
       label: 'Close Tab',
       group: 'View',

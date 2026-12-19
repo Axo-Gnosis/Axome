@@ -1,14 +1,12 @@
 import assert from 'node:assert/strict'
 import test, { afterEach, beforeEach, mock } from 'node:test'
 import { installPlatform, type Platform } from '$lib/platform'
-import type { DiffSource, OpenChatItem, RightTab } from './model'
+import type { DiffSource, RightTab } from './model'
 import {
   flushWorkbench,
-  loadLastActiveProject,
-  loadOpenItems,
+  loadLastChat,
   loadRightPanes,
-  saveLastActiveProject,
-  saveOpenItems,
+  saveLastChat,
   saveRightPanes,
   stopWorkbenchPersistence
 } from './persistence'
@@ -36,32 +34,19 @@ function queuePanes(name: string): void {
   }))
 }
 
-function queueChats(name: string): void {
-  saveOpenItems(() => [
-    {
-      kind: 'chat',
-      key: `chat:${name}`,
-      folderPath: `/${name}`,
-      sessionId: `host-${name}`,
-      title: name
-    }
-  ])
+function chat(name: string) {
+  return { folderPath: '/' + name, sessionId: 'host-' + name }
 }
 
 function writeLayout(name: string): void {
   queuePanes(name)
-  queueChats(name)
-  saveLastActiveProject(`/${name}`)
+  saveLastChat(chat(name))
   flushWorkbench()
 }
 
-function assertLayout(panes: string | null, chats = panes, active = panes): void {
-  assert.deepEqual(Object.keys(loadRightPanes()), panes ? [`/${panes}`] : [])
-  assert.deepEqual(
-    loadOpenItems().map(({ key }) => key),
-    chats ? [`chat:${chats}`] : []
-  )
-  assert.equal(loadLastActiveProject(), active ? `/${active}` : null)
+function assertLayout(panes: string | null, last = panes): void {
+  assert.deepEqual(Object.keys(loadRightPanes()), panes ? ['/' + panes] : [])
+  assert.deepEqual(loadLastChat(), last ? chat(last) : null)
 }
 
 test('ignores legacy keys and initializes a seedless web tab only once', () => {
@@ -88,6 +73,13 @@ test('ignores legacy keys and initializes a seedless web tab only once', () => {
   assertLayout(null)
 })
 
+test('a restored child keeps its root for inbox selection', () => {
+  useClient('window', null)
+  const child = { ...chat('child'), rootSessionId: 'root' }
+  saveLastChat(child)
+  assert.deepEqual(loadLastChat(), child)
+})
+
 test('desktop windows restore independently after either window flushes', () => {
   useClient('window-a', null)
   writeLayout('a')
@@ -98,11 +90,11 @@ test('desktop windows restore independently after either window flushes', () => 
   useClient('window-a', null)
   assertLayout('a')
   writeLayout('a-updated')
-  saveLastActiveProject(null)
+  saveLastChat(null)
   useClient('window-b', null)
   assertLayout('b')
   useClient('window-a', null)
-  assertLayout('a-updated', 'a-updated', null)
+  assertLayout('a-updated', null)
 })
 
 test('web tabs diverge and a fresh tab receives the last writer’s whole snapshot', () => {
@@ -116,23 +108,22 @@ test('web tabs diverge and a fresh tab receives the last writer’s whole snapsh
   writeLayout('b')
 
   useClient('document-a', tabA)
-  saveLastActiveProject(null)
+  saveLastChat(null)
   useClient('document-b', tabB)
-  queueChats('b-updated')
-  flushWorkbench()
+  saveLastChat(chat('b-updated'))
 
   useClient('document-a-reloaded', tabA)
-  assertLayout('a', 'a', null)
+  assertLayout('a', null)
   queuePanes('a-updated')
   flushWorkbench()
   useClient('document-b-reloaded', tabB)
-  assertLayout('b', 'b-updated', 'b')
+  assertLayout('b', 'b-updated')
 
   assert.equal(localStorage.length, 1)
   const seed = JSON.parse(localStorage.getItem(localStorage.key(0)!)!)
-  assert.equal(seed.activeProject, null)
+  assert.equal(seed.lastChat, null)
   useClient('document-c', storage())
-  assertLayout('a-updated', 'a', null)
+  assertLayout('a-updated', null)
 })
 
 test('local and remote folders with the same path keep separate panes and focus', () => {
@@ -153,8 +144,9 @@ test('local and remote folders with the same path keep separate panes and focus'
   )
   flushWorkbench()
   for (const path of paths) {
-    saveLastActiveProject(path)
-    assert.equal(loadLastActiveProject(), path)
+    const target = { folderPath: path, sessionId: 'same' }
+    saveLastChat(target)
+    assert.deepEqual(loadLastChat(), target)
   }
   assert.deepEqual(Object.keys(loadRightPanes()), paths)
 })
@@ -355,54 +347,40 @@ test('reads the previous shape from scoped storage only', () => {
       }
     })
   )
-  assert.equal(loadLastActiveProject(), 'axome://host/repo')
+  assert.equal(loadLastChat(), null)
+  assert.equal(localStorage.getItem(key + 'activeProject'), null)
   assert.deepEqual(Object.keys(loadRightPanes()), ['/repo', 'axome://host/repo'])
 })
 
-test('restores client IDs and keeps equal session IDs on separate hosts', () => {
+test('drops obsolete chat metadata and rejects incomplete last chat identities', () => {
   useClient('window', null)
-  const items: OpenChatItem[] = [
-    { kind: 'chat', key: 'chat:local', folderPath: '/repo', sessionId: 'same', title: 'Local' },
-    { kind: 'chat', key: 'chat:remote-a', folderPath: 'axome://a/repo', sessionId: 'same', title: 'Remote' },
-    {
-      kind: 'chat',
-      key: 'chat:remote-b',
-      folderPath: 'axome://b/repo',
-      sessionId: 'same',
-      title: 'Child',
-      isChild: true
-    }
-  ]
-  saveOpenItems(() => [
-    ...items,
-    { ...items[1], key: 'chat:duplicate', folderPath: 'axome://a/repo/' },
-    { ...items[0], key: 'chat:unbound', sessionId: null }
-  ])
-  flushWorkbench()
-  assert.deepEqual(loadOpenItems(), items)
+  const key = 'axome:workbench:desktop:v1:window:'
+  localStorage.setItem(key + 'openItems', '[]')
+  localStorage.setItem(key + 'lastChat', JSON.stringify({ folderPath: '/repo' }))
+  assert.equal(loadLastChat(), null)
+  assert.equal(localStorage.getItem(key + 'openItems'), null)
+
+  const tab = storage()
+  useClient('document', tab)
+  const old = JSON.stringify({ activeProject: '/repo', openItems: [], lastChat: chat('saved') })
+  tab.setItem('axome:workbench:web:session:v1', old)
+  localStorage.setItem('axome:workbench:web:seed:v1', old)
+  assert.deepEqual(loadLastChat(), chat('saved'))
+  for (const raw of [
+    tab.getItem('axome:workbench:web:session:v1'),
+    localStorage.getItem('axome:workbench:web:seed:v1')
+  ]) {
+    assert.deepEqual(JSON.parse(raw!), { rightPanes: {}, lastChat: chat('saved') })
+  }
 })
 
-test('assigns legacy retained chats a client ID once', () => {
-  useClient('window', null)
-  localStorage.setItem(
-    'axome:workbench:desktop:v1:window:openItems',
-    JSON.stringify([{ kind: 'chat', folderPath: 'axome://host/repo/', sessionId: 'saved', title: 'Saved Chat' }])
-  )
-  const [item] = loadOpenItems()
-  assert.match(item.key, /^chat:/)
-  assert.notEqual(item.key, 'chat:saved')
-  assert.equal(item.folderPath, 'axome://host/repo')
-  assert.deepEqual(loadOpenItems(), [item])
-})
-
-test('retries a failed debounced write on close without retrying its successful sibling', () => {
+test('retries a failed debounced write on close', () => {
   useClient('window', null)
   mock.timers.enable({ apis: ['setTimeout'] })
   const store = localStorage
   const setItem = store.setItem
   const attempts: string[] = []
   const panesKey = 'axome:workbench:desktop:v1:window:rightPanes'
-  const chatsKey = 'axome:workbench:desktop:v1:window:openItems'
   let writable = false
   store.setItem = (key, value) => {
     attempts.push(key)
@@ -415,35 +393,34 @@ test('retries a failed debounced write on close without retrying its successful 
   mock.timers.tick(1000)
   assert.deepEqual(attempts, [panesKey])
 
-  queueChats('chats')
   assert.throws(flushWorkbench, /Pane storage unavailable/)
-  assertLayout(null, 'chats')
-  assert.deepEqual(attempts, [panesKey, panesKey, chatsKey])
+  assertLayout(null)
+  assert.deepEqual(attempts, [panesKey, panesKey])
 
   // Cancel leaves the dirty producer eligible for the next close attempt.
   writable = true
   flushWorkbench()
   mock.timers.tick(200)
-  assertLayout('panes', 'chats', null)
-  assert.deepEqual(attempts, [panesKey, panesKey, chatsKey, panesKey])
+  assertLayout('panes', null)
+  assert.deepEqual(attempts, [panesKey, panesKey, panesKey])
 })
 
 test('a throwing producer stays dirty and produces the latest state on retry', () => {
   useClient('window', null)
   mock.timers.enable({ apis: ['setTimeout'] })
-  let item: OpenChatItem | undefined
-  saveOpenItems(() => {
-    if (!item) throw new Error('Chat layout not ready')
-    return [item]
+  let ready = false
+  saveRightPanes(() => {
+    if (!ready) throw new Error('Layout not ready')
+    return { '/latest': { tabs: [], activeTabId: null, splitOpen: false, workMode: true } }
   })
 
   mock.timers.tick(200)
-  assert.throws(flushWorkbench, /Chat layout not ready/)
+  assert.throws(flushWorkbench, /Layout not ready/)
   assertLayout(null)
 
-  item = { kind: 'chat', key: 'chat:latest', folderPath: '/latest', sessionId: 'session', title: 'Latest' }
+  ready = true
   flushWorkbench()
-  assertLayout(null, 'latest')
+  assertLayout('latest', null)
 })
 
 test('a web seed write failure stays dirty even after the tab snapshot was updated', () => {
@@ -457,15 +434,15 @@ test('a web seed write failure stays dirty even after the tab snapshot was updat
     }
   })
 
-  queueChats('chat')
+  queuePanes('panes')
   assert.throws(flushWorkbench, /Seed storage unavailable/)
-  assertLayout(null, 'chat')
+  assertLayout('panes', null)
   assert.equal(seed.length, 0)
 
   useStorage('localStorage', seed)
   flushWorkbench()
   useClient('new-document', storage())
-  assertLayout(null, 'chat')
+  assertLayout('panes', null)
   assert.equal(seed.length, 1)
 })
 
@@ -477,7 +454,6 @@ test('committed teardown discards queued writes and prevents future saves', () =
   assertLayout('working')
 
   queuePanes('pending')
-  queueChats('pending')
   stopWorkbenchPersistence()
   mock.timers.tick(200)
   flushWorkbench()

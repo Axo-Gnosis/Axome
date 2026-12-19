@@ -4,8 +4,6 @@
 // and feature services can depend on workbench shapes without importing
 // the state store itself.
 
-import type { OpenChatItem } from '$lib/features/chat/identity'
-import type { OpenItem } from '$lib/features/sessions/openItem'
 import type { TerminalStatus } from '$lib/features/terminal/behaviors'
 import type { TerminalDescriptor } from '$lib/features/terminal/identity'
 import type { ChatBlob, ChatFileChange } from '$lib/types/backend'
@@ -20,17 +18,12 @@ export {
   type ChatItemId,
   type OpenChatItem
 } from '$lib/features/chat/identity'
-export type { OpenItem } from '$lib/features/sessions/openItem'
 
 export type TabId = string
 
 export function generateTabId(): TabId {
   return `tab-${crypto.randomUUID()}`
 }
-
-export type MainSurface = OpenItem | { kind: 'fresh-install' } | { kind: 'pick-project' }
-
-export type PersistedOpenChatItem = OpenChatItem & { sessionId: string }
 
 interface TabBase {
   id: TabId

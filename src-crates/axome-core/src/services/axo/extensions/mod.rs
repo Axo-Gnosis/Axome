@@ -254,6 +254,16 @@ fn project_root(folder: &Path) -> PathBuf {
 }
 
 impl ExtensionService {
+    #[cfg(test)]
+    pub(super) async fn scope_active(&self, folder: &Path) -> bool {
+        self.mutation
+            .lock()
+            .await
+            .scopes
+            .get(folder)
+            .is_some_and(|slot| slot.active)
+    }
+
     pub(super) async fn new(
         axo: Arc<axo::Axo>,
         dirs: &HostDirs,
@@ -995,26 +1005,34 @@ impl AxoService {
             .await
     }
 
+    pub(crate) fn retain_extension_scope(&self, folder: &Path) {
+        self.scope_release_deferred.lock().remove(folder);
+    }
+
     pub(crate) fn release_extension_scope(&self, folder: &Path) {
-        // Folder teardown is called from a blocking context. Finish withdrawing
-        // the scope before the caller releases the folder's ownership gate.
-        let Some(runtime) = self.runtime.get() else {
+        // Folder teardown is called from a blocking context under the ownership gate.
+        if let (Some(runtime), Some(engine)) = (self.runtime.get(), self.built.get()) {
+            self.scope_release_deferred.lock().insert(folder.to_owned());
+            runtime.block_on(self.release_deferred_scope(engine, folder));
+        }
+    }
+
+    pub(super) async fn release_deferred_scope(&self, engine: &Engine, folder: &Path) {
+        let ext = &engine.extensions;
+        let mut state = ext.mutation.lock().await;
+        if self.ensure_open().is_err()
+            || self
+                .sessions
+                .lock()
+                .values()
+                .any(|live| live.root_id.is_none() && live.folder == folder)
+            || !self.scope_release_deferred.lock().remove(folder)
+        {
             return;
-        };
-        // The claimed folder path is already canonical and remains its key if
-        // the directory has been deleted or replaced since the claim.
-        runtime.block_on(async {
-            let Some(engine) = self.built.get().cloned() else {
-                return;
-            };
-            let ext = &engine.extensions;
-            let mut state = ext.mutation.lock().await;
-            if self.ensure_open().is_ok() {
-                if let Err(error) = ext.release_scope(&mut state, folder).await {
-                    tracing::warn!(%error, folder = %folder.display(), "extension scope release failed");
-                }
-            }
-        });
+        }
+        if let Err(error) = ext.release_scope(&mut state, folder).await {
+            tracing::warn!(%error, folder = %folder.display(), "extension scope release failed");
+        }
     }
 
     pub(super) async fn owner_for_session<'a>(

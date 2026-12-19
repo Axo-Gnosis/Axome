@@ -15,8 +15,9 @@ pub struct LastMessage {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct IndexedSession {
+pub struct ChatRow {
     pub session_id: String,
+    pub folder_path: String,
     pub title: Option<String>,
     pub icon: Option<String>,
     pub last_message: Option<LastMessage>,
@@ -24,20 +25,22 @@ pub struct IndexedSession {
     pub updated_at: Option<String>,
     /// Model used by the latest assistant turn, not the configured default.
     pub model: Option<String>,
-    #[serde(default)]
-    pub archived: bool,
-    #[serde(default)]
     pub pinned: bool,
+    pub done: bool,
+    /// A run ended since the chat was last on screen.
+    pub unseen: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct SessionIndexSnapshot {
-    pub sessions: Vec<IndexedSession>,
+pub struct ChatList {
+    pub chats: Vec<ChatRow>,
     pub refreshing: bool,
-    /// Last successful listing, even if a later attempt failed.
-    pub last_refreshed_at: Option<String>,
-    pub error: Option<String>,
-    /// Non-fatal problems in the last successful listing.
-    pub warning: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatCopied {
+    pub folder_path: String,
+    pub session_id: String,
 }

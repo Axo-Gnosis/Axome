@@ -5,7 +5,7 @@ import * as terminals from '$lib/features/terminal/registry'
 import type { TerminalTab } from '$lib/features/workbench/model'
 import { openLink } from '$lib/features/workbench/links/openLink'
 import { getRightTab, openTerminalTab, updateTerminalTab } from '$lib/features/workbench/rightPane.svelte'
-import { openInProject } from '$lib/features/workbench/state.svelte'
+import { openInFolder } from '$lib/features/workbench/state.svelte'
 import { isAnyModalOpen } from '$lib/utils/modalRegistry.svelte'
 
 export function getTerminalManager({ folderPath, runId, terminalKind, preset, taskId }: TerminalDescriptor) {
@@ -32,7 +32,7 @@ export function launchTerminal(
 ): Promise<string | null> {
   const { replace, prepare } = options
   const current = () => !replace || getRightTab(replace.id) === replace
-  return openInProject(
+  return openInFolder(
     input.folderPath,
     (folderPath) => {
       const descriptor: TerminalDescriptor = { ...input, kind: 'terminal', folderPath, runId: crypto.randomUUID() }

@@ -54,6 +54,11 @@ export function basename(key: string): string {
   return path.slice(path.lastIndexOf('/') + 1)
 }
 
+export function folderName(path: string): string {
+  const folder = splitLocation(path).path
+  return basename(folder.replace(/\/+$/, '')) || folder
+}
+
 /** Lower-case extension of the file name, '' without one. */
 export function fileExtension(path: string): string {
   const name = basename(path)

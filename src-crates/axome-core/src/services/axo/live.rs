@@ -840,14 +840,15 @@ impl RelayState {
         }
     }
 
-    // Returns (refresh, unload, deferred_nested); registry work must happen after releasing this lock.
+    // Returns (refresh, unload, deferred_nested, run_ended); registry work must happen after releasing this lock.
     fn apply(
         &mut self,
         event: &SessionEvent,
         id: &str,
         session: &axo::Session,
         queue: Option<Vec<ChatQueued>>,
-    ) -> (bool, bool, bool) {
+    ) -> (bool, bool, bool, bool) {
+        let mut run_ended = false;
         let mut refresh = false;
         let mut unload = false;
         let mut changed = false;
@@ -904,7 +905,8 @@ impl RelayState {
                         AgentMessage::Llm(Message::User(_) | Message::System(_))
                         | AgentMessage::Custom(_) => {}
                     },
-                    Entry::RunEnd { .. } => {
+                    Entry::RunEnd { outcome, .. } => {
+                        run_ended = !matches!(outcome, axo::store::RunOutcome::Aborted);
                         self.live.tools.clear();
                         self.prune_nested_runs();
                         self.streaming = None;
@@ -1221,7 +1223,7 @@ impl RelayState {
                 deferred_nested = true;
             }
         }
-        (refresh, unload, deferred_nested)
+        (refresh, unload, deferred_nested, run_ended)
     }
 }
 
@@ -1341,7 +1343,7 @@ impl LiveSession {
                             SessionEvent::Entry(seq) => live.landed(std::iter::once(seq)),
                             _ => None,
                         };
-                        let (refresh, unload, projection_change, deferred_nested) = {
+                        let (refresh, unload, projection_change, deferred_nested, run_ended) = {
                             let mut state = live.state.lock();
                             let is_stream_delta = matches!(
                                 event,
@@ -1350,12 +1352,18 @@ impl LiveSession {
                                         | AgentEvent::ToolExecutionUpdate { .. }
                                 )
                             );
-                            let (refresh, unload, deferred_nested) =
+                            let (refresh, unload, deferred_nested, run_ended) =
                                 state.apply(event, &live.id, &live.session, queue);
                             // Stream deltas update recency, not title, membership or summary.
                             let projection_change =
                                 !is_stream_delta && state.take_projection_change(&session);
-                            (refresh, unload, projection_change, deferred_nested)
+                            (
+                                refresh,
+                                unload,
+                                projection_change,
+                                deferred_nested,
+                                run_ended,
+                            )
                         };
                         if deferred_nested {
                             nested_flush.get_or_insert_with(|| {
@@ -1392,7 +1400,7 @@ impl LiveSession {
                         if started {
                             live.maintenance_starts.send_modify(|starts| *starts += 1);
                         }
-                        live.notify(projection_change, refresh, unload);
+                        live.notify(projection_change, refresh, unload, run_ended);
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         let Some(live) = weak.upgrade() else {
@@ -1458,7 +1466,7 @@ impl LiveSession {
                             live.maintenance_starts.send_modify(|starts| *starts += 1);
                         }
                         events = attach.events;
-                        live.notify(projection_change, true, true);
+                        live.notify(projection_change, true, true, false);
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
@@ -1468,12 +1476,15 @@ impl LiveSession {
         live
     }
 
-    fn notify(&self, projection_changed: bool, refresh: bool, unload: bool) {
+    fn notify(&self, projection_changed: bool, refresh: bool, unload: bool, run_ended: bool) {
         // `unload` covers every transition to idle (Activity) and every rebuild (Lagged).
         if unload {
             self.idle.notify_waiters();
         }
         if let Some(service) = self.service.upgrade() {
+            if run_ended && self.root_id.is_none() {
+                service.run_ended(&self.id);
+            }
             if projection_changed {
                 let registered = service
                     .sessions
@@ -1841,6 +1852,10 @@ impl LiveSession {
             .rev()
             .find(|seq| matches!(seq.entry, Entry::Compaction { .. }))
             .map(|seq| seq.entry.id().map(str::to_owned))
+    }
+
+    pub(super) fn busy(&self) -> bool {
+        self.state.lock().busy()
     }
 
     pub(super) fn idle_and_unattached(&self) -> bool {

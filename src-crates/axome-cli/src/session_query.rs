@@ -1,25 +1,25 @@
 //! Session search DSL mirroring desktop Axome's `query.ts`, shared by the
 //! Sessions picker and `/resume` completion.
 
-use axome_protocol::session::IndexedSession;
+use axome_protocol::session::ChatRow;
 use chrono::{DateTime, Duration, Local, NaiveDate, TimeZone};
 
 /// Parsed session filter.
 ///
 /// Operators:
-/// - `is:pinned`, `is:archived`
-/// - `project:NAME` (substring of the folder path, which includes its basename)
+/// - `is:pinned`, `is:done`
+/// - `path:NAME` (substring of the folder path, which includes its basename)
 /// - `model:NAME` (substring/exact match against normalized model name)
 /// - `when:today|week|month` (local calendar boundaries: today, -6d, -29d)
 ///
 /// Same-kind operators OR together; cross-kind filters AND together.
-/// Archived sessions stay hidden unless `is:archived` is explicitly present.
+/// Done sessions stay hidden unless `is:done` is explicitly present.
 /// Free text uses case-insensitive substring matching across title, last
 /// message, session ID, model, and folder.
 #[derive(Debug, Default)]
 pub struct SessionQuery {
     statuses: Vec<SessionStatusFilter>,
-    projects: Vec<String>,
+    paths: Vec<String>,
     models: Vec<String>,
     /// Inclusive local-midnight cutoff (ms) of the earliest `when:` operator:
     /// OR-ed date windows all end now, so the widest one decides.
@@ -30,7 +30,7 @@ pub struct SessionQuery {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SessionStatusFilter {
     Pinned,
-    Archived,
+    Done,
 }
 
 impl SessionQuery {
@@ -45,8 +45,8 @@ impl SessionQuery {
         for tok in split_query_tokens(&raw.to_lowercase()) {
             match tok.split_once(':') {
                 Some(("is", "pinned")) => q.statuses.push(SessionStatusFilter::Pinned),
-                Some(("is", "archived")) => q.statuses.push(SessionStatusFilter::Archived),
-                Some(("project", v)) if !v.is_empty() => q.projects.push(v.to_owned()),
+                Some(("is", "done")) => q.statuses.push(SessionStatusFilter::Done),
+                Some(("path", v)) if !v.is_empty() => q.paths.push(v.to_owned()),
                 Some(("model", v)) if !v.is_empty() => q.models.push(v.to_owned()),
                 Some(("when", v @ ("today" | "week" | "month"))) => {
                     let days = match v {
@@ -64,22 +64,22 @@ impl SessionQuery {
         q
     }
 
-    pub fn matches(&self, folder: &str, session: &IndexedSession) -> bool {
-        let include_archived = self.statuses.contains(&SessionStatusFilter::Archived);
-        if session.archived && !include_archived {
+    pub fn matches(&self, session: &ChatRow) -> bool {
+        let include_done = self.statuses.contains(&SessionStatusFilter::Done);
+        if session.done && !include_done {
             return false;
         }
         if !self.statuses.is_empty()
             && !self.statuses.iter().any(|st| match st {
                 SessionStatusFilter::Pinned => session.pinned,
-                SessionStatusFilter::Archived => session.archived,
+                SessionStatusFilter::Done => session.done,
             })
         {
             return false;
         }
-        if !self.projects.is_empty() {
-            let lower = folder.to_lowercase();
-            if !self.projects.iter().any(|needle| lower.contains(needle)) {
+        if !self.paths.is_empty() {
+            let lower = session.folder_path.to_lowercase();
+            if !self.paths.iter().any(|needle| lower.contains(needle)) {
                 return false;
             }
         }
@@ -115,7 +115,7 @@ impl SessionQuery {
                 .unwrap_or(""),
             session.session_id,
             session.model.as_deref().unwrap_or(""),
-            folder
+            session.folder_path
         )
         .to_lowercase();
         self.texts.iter().all(|needle| hay.contains(needle))
@@ -173,15 +173,17 @@ mod tests {
     use axome_protocol::session::{LastMessage, MessageRole};
 
     #[test]
-    fn session_search_uses_substring_matching_hides_archived_and_supports_desktop_operators() {
+    fn session_search_uses_substring_matching_hides_done_and_supports_desktop_operators() {
         let now = Local::now();
         let make = |id: &str,
                     title: &str,
                     last: &str,
                     model: Option<&str>,
-                    archived: bool,
+                    done: bool,
                     pinned: bool,
-                    days_ago: i64| IndexedSession {
+                    days_ago: i64| ChatRow {
+            folder_path: "/repo/rust/Axome".into(),
+            unseen: false,
             session_id: id.into(),
             title: Some(title.into()),
             icon: None,
@@ -192,11 +194,11 @@ mod tests {
             message_count: Some(4),
             updated_at: Some((now - Duration::days(days_ago)).to_rfc3339()),
             model: model.map(Into::into),
-            archived,
+            done,
             pinned,
         };
 
-        let s_exact = make(
+        let mut s_exact = make(
             "s-shake",
             "Fix /shake command",
             "tested elide mode",
@@ -215,10 +217,10 @@ mod tests {
             false,
             10,
         );
-        let s_archived = make(
-            "s-arch",
+        let s_done = make(
+            "s-done",
             "Old shake attempt",
-            "archived experiment",
+            "done experiment",
             Some("anthropic/claude-opus-4-20250514"),
             true,
             false,
@@ -227,29 +229,31 @@ mod tests {
         let parse = |raw: &str| SessionQuery::parse_at(raw, now);
 
         let q = parse("shake");
-        assert!(q.matches("/repo/rust/Axome", &s_exact));
-        assert!(!q.matches("/repo/rust/Axome", &s_scattered));
-        // Archived stays hidden unless `is:archived` is explicit.
-        assert!(!q.matches("/repo/rust/Axome", &s_archived));
+        assert!(q.matches(&s_exact));
+        assert!(!q.matches(&s_scattered));
+        // Done stays hidden unless `is:done` is explicit.
+        assert!(!q.matches(&s_done));
 
-        let q_arch = parse("is:archived shake");
-        assert!(q_arch.matches("/repo/rust/Axome", &s_archived));
-        assert!(!q_arch.matches("/repo/rust/Axome", &s_exact));
+        let q_done = parse("is:done shake");
+        assert!(q_done.matches(&s_done));
+        assert!(!q_done.matches(&s_exact));
 
-        let q_ops = parse("model:claude-opus-4 project:axome when:today");
-        assert!(q_ops.matches("/repo/rust/Axome", &s_exact));
-        assert!(!q_ops.matches("/repo/rust/Axome", &s_scattered));
-        assert!(!q_ops.matches("/repo/other", &s_exact));
+        let q_ops = parse("model:claude-opus-4 path:axome when:today");
+        assert!(q_ops.matches(&s_exact));
+        assert!(!q_ops.matches(&s_scattered));
+        s_exact.folder_path = "/repo/other".into();
+        assert!(!q_ops.matches(&s_exact));
 
-        assert!(parse("when:month").matches("/repo/rust/Axome", &s_scattered));
-        assert!(!parse("when:week").matches("/repo/rust/Axome", &s_scattered));
+        assert!(parse("when:month").matches(&s_scattered));
+        assert!(!parse("when:week").matches(&s_scattered));
         // OR-ed dates admit the widest window, in either order.
-        assert!(parse("when:week when:month").matches("/repo/rust/Axome", &s_scattered));
-        assert!(parse("when:month when:today").matches("/repo/rust/Axome", &s_scattered));
-        // Quoted projects keep spaces; unknown operators are free text.
-        assert!(parse("project:\"my repo\"").matches("/home/my repo", &s_exact));
-        assert!(!parse("when:year").matches("/repo/rust/Axome", &s_exact));
-        assert!(parse("is:pinned is:archived").matches("/repo", &s_archived));
+        assert!(parse("when:week when:month").matches(&s_scattered));
+        assert!(parse("when:month when:today").matches(&s_scattered));
+        // Quoted paths keep spaces; unknown operators are free text.
+        s_exact.folder_path = "/home/my repo".into();
+        assert!(parse("path:\"my repo\"").matches(&s_exact));
+        assert!(!parse("when:year").matches(&s_exact));
+        assert!(parse("is:pinned is:done").matches(&s_done));
     }
 
     #[test]
@@ -258,7 +262,9 @@ mod tests {
             .with_ymd_and_hms(2026, 3, 20, 15, 0, 0)
             .earliest()
             .unwrap();
-        let session = |updated_at| IndexedSession {
+        let session = |updated_at| ChatRow {
+            folder_path: "/repo/rust/Axome".into(),
+            unseen: false,
             session_id: "s".into(),
             title: None,
             icon: None,
@@ -266,7 +272,7 @@ mod tests {
             message_count: None,
             updated_at,
             model: None,
-            archived: false,
+            done: false,
             pinned: false,
         };
         let at = |y, m, d, h, min| {
@@ -277,15 +283,15 @@ mod tests {
             session(Some(local.to_rfc3339()))
         };
         let today = SessionQuery::parse_at("when:today", now);
-        assert!(today.matches("", &at(2026, 3, 20, 0, 0)));
-        assert!(!today.matches("", &at(2026, 3, 19, 23, 59)));
+        assert!(today.matches(&at(2026, 3, 20, 0, 0)));
+        assert!(!today.matches(&at(2026, 3, 19, 23, 59)));
         let week = SessionQuery::parse_at("when:week", now);
-        assert!(week.matches("", &at(2026, 3, 14, 0, 0)));
-        assert!(!week.matches("", &at(2026, 3, 13, 23, 59)));
+        assert!(week.matches(&at(2026, 3, 14, 0, 0)));
+        assert!(!week.matches(&at(2026, 3, 13, 23, 59)));
         let month = SessionQuery::parse_at("when:today when:month", now);
-        assert!(month.matches("", &at(2026, 2, 19, 0, 0)));
-        assert!(!month.matches("", &at(2026, 2, 18, 23, 59)));
+        assert!(month.matches(&at(2026, 2, 19, 0, 0)));
+        assert!(!month.matches(&at(2026, 2, 18, 23, 59)));
         // No timestamp never matches a date filter.
-        assert!(!month.matches("", &session(None)));
+        assert!(!month.matches(&session(None)));
     }
 }

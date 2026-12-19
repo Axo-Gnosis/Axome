@@ -2,8 +2,6 @@ import { backend } from '$lib/api/backend'
 import { releaseFolder } from '$lib/features/folders/lifecycle'
 import { rememberSidebar } from '$lib/features/folders/sidebar'
 import { notify } from '$lib/features/notifications/state.svelte'
-import { touchSavedProject } from '$lib/features/projects/state.svelte'
-import { saveLastActiveProject } from '$lib/features/workbench/persistence'
 import { getErrorMessage } from '$lib/utils/client-error'
 import { normalizeAbsolutePath } from '$lib/utils/paths'
 import { commitActivation } from './activation.svelte'
@@ -28,7 +26,6 @@ function publishFocus(folderPath: string | null): void {
   const previous = activeFolderPath
   activeFolderPath = folderPath
   commitActivation(previous, folderPath)
-  saveLastActiveProject(folderPath)
 }
 
 async function releaseClaim(folderPath: string): Promise<void> {
@@ -36,10 +33,15 @@ async function releaseClaim(folderPath: string): Promise<void> {
 }
 
 /** Claim before publishing focus, and finish selection before another request can replace it. */
-export function setActiveProject<T>(
+export function focusFolder<T>(
   path: string,
   select: (folderPath: string, changed: boolean) => T | Promise<T>,
-  options?: { resolve?: boolean; when?: () => boolean; prepare?: (folderPath: string) => boolean | Promise<boolean> }
+  options?: {
+    resolve?: boolean
+    when?: () => boolean
+    prepare?: (folderPath: string) => boolean | Promise<boolean>
+    errorTitle?: string
+  }
 ): Promise<T | null> {
   return queueFocus(async () => {
     if (options?.when && !options.when()) return null
@@ -59,7 +61,7 @@ export function setActiveProject<T>(
         }
       }
     } catch (error) {
-      notify.error('Could not open folder', getErrorMessage(error))
+      notify.error(options?.errorTitle ?? 'Could not open folder', getErrorMessage(error))
       return null
     }
 
@@ -76,11 +78,6 @@ export function setActiveProject<T>(
     }
 
     if (changed) publishFocus(folderPath)
-    if (changed || options?.resolve) {
-      void touchSavedProject(folderPath).catch((error) =>
-        notify.warning('Folder opened; project not saved', getErrorMessage(error))
-      )
-    }
     try {
       return await select(folderPath, changed)
     } finally {
@@ -92,7 +89,7 @@ export function setActiveProject<T>(
   })
 }
 
-export function clearActiveProject(when: (folderPath: string) => boolean, release = releaseClaim): Promise<void> {
+export function clearFolderFocus(when: (folderPath: string) => boolean, release = releaseClaim): Promise<void> {
   return queueFocus(async () => {
     const previous = activeFolderPath
     if (previous === null || !when(previous)) return

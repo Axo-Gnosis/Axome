@@ -126,15 +126,14 @@ impl App<'_> {
                     let target = self
                         .state
                         .sessions
-                        .as_ref()
-                        .and_then(|s| {
-                            s.sessions
-                                .iter()
-                                .find(|x| x.session_id == arg || x.session_id.starts_with(arg))
-                                .map(|x| x.session_id.clone())
-                        })
+                        .iter()
+                        .find(|row| row.session_id.starts_with(arg))
+                        .map(|row| row.session_id.clone())
                         .unwrap_or_else(|| arg.to_owned());
-                    if let Err(err) = self.attach_session(target).await {
+                    if let Err(err) = self
+                        .open_session(self.state.folder.clone(), target, true)
+                        .await
+                    {
                         self.state.set_toast(format!("Resume failed: {err}"), true);
                     }
                 }
@@ -581,9 +580,9 @@ impl App<'_> {
         self.term.invalidate();
         self.state.set_toast(
             if enabled {
-                "Project colors: on"
+                "Folder colors: on"
             } else {
-                "Project colors: off"
+                "Folder colors: off"
             },
             false,
         );

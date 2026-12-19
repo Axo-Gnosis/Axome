@@ -139,6 +139,10 @@ pub(crate) struct Upstream {
 }
 
 impl Upstream {
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+
     pub(crate) fn close(&self) {
         self.task.abort();
         if let Some(Ok(client)) = &*self.state.borrow() {
@@ -188,7 +192,7 @@ impl Upstream {
             })
     }
 
-    async fn open(&self, open: Open) -> Result<(StreamWriter, StreamReader), WireError> {
+    pub(crate) async fn open(&self, open: Open) -> Result<(StreamWriter, StreamReader), WireError> {
         let client = self.client().await?;
         let (send, recv) = client
             .open_stream(None, open)

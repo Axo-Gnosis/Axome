@@ -3,9 +3,8 @@ use crate::support;
 
 use anyhow::{Context, Result};
 use axome_client::{transport::RecvStream, RemoteClient, RemoteError};
-use axome_core::services::{app_state_kv::AppStateKvService, db::DatabaseService};
 use axome_protocol::{
-    folder::{PathRootKind, SavedProject},
+    folder::PathRootKind,
     rpc::{HostEventWire, Open, Reply, Request, WireError},
     settings::{
         EffectiveSettings, NixSettings, SettingsLayerKind, TypographySettings, WindowSettings,
@@ -41,21 +40,7 @@ fn assert_wire_error<T: std::fmt::Debug>(result: Result<T, RemoteError>, expecte
     );
 }
 
-async fn assert_projects_event(recv: &mut RecvStream, expected: &[SavedProject]) -> Result<()> {
-    timeout(WAIT, async {
-        loop {
-            if let HostEventWire::ProjectsChanged { projects } = next_host_event(recv).await? {
-                assert_eq!(projects, expected, "event must carry the committed catalog");
-                return Ok::<(), anyhow::Error>(());
-            }
-        }
-    })
-    .await
-    .context("missing projects-changed event")??;
-    Ok(())
-}
-
-async fn kv_and_projects(daemon: Daemon) -> Result<Daemon> {
+async fn kv(daemon: Daemon) -> Result<Daemon> {
     let unpaired = daemon.client().await?;
     assert_wire_error(
         unpaired
@@ -196,166 +181,6 @@ async fn kv_and_projects(daemon: Daemon) -> Result<Daemon> {
         None
     );
 
-    let get_catalog_state = Request::AppStateGet {
-        key: "saved_projects".into(),
-    };
-    assert!(client
-        .call_as(None, &Request::ProjectsList {}, Reply::projects_list)
-        .await?
-        .is_empty());
-    assert_eq!(
-        client
-            .call_as(None, &get_catalog_state, Reply::app_state_get)
-            .await?,
-        None
-    );
-
-    let local = daemon.data.path().join("catalog-project");
-    fs::create_dir(&local)?;
-    let added = client
-        .call_as(
-            None,
-            &Request::ProjectAdd {
-                path: path_string(&local.join(".")),
-            },
-            Reply::project_add,
-        )
-        .await?;
-    assert_eq!(added[0].path, path_string(&local.canonicalize()?));
-    assert_eq!(added[0].added_at, added[0].last_opened_at);
-    let path = added[0].path.clone();
-    let original_state = client
-        .call_as(None, &get_catalog_state, Reply::app_state_get)
-        .await?;
-    for request in [
-        Request::AppStatePut {
-            key: "saved_projects".into(),
-            value_json: "[]".into(),
-        },
-        Request::AppStateDelete {
-            key: "saved_projects".into(),
-        },
-    ] {
-        assert_wire_error(client.call(None, &request).await, "invalid_argument");
-        assert_eq!(
-            client
-                .call_as(None, &Request::ProjectsList {}, Reply::projects_list)
-                .await?,
-            added,
-        );
-        assert_eq!(
-            client
-                .call_as(None, &get_catalog_state, Reply::app_state_get)
-                .await?,
-            original_state
-        );
-    }
-    assert_eq!(
-        client
-            .call_as(
-                None,
-                &Request::ProjectAdd { path: path.clone() },
-                Reply::project_add
-            )
-            .await?,
-        added
-    );
-    let touched = client
-        .call_as(
-            None,
-            &Request::ProjectTouch { path: path.clone() },
-            Reply::project_touch,
-        )
-        .await?;
-    assert_eq!(touched.len(), 1);
-    assert_eq!(touched[0].added_at, added[0].added_at);
-    assert!(touched[0].last_opened_at >= added[0].last_opened_at);
-    assert_wire_error(
-        client
-            .call(
-                None,
-                &Request::ProjectTouch {
-                    path: "axome:///bad".into(),
-                },
-            )
-            .await,
-        "invalid_argument",
-    );
-
-    for n in 0..13 {
-        let entry = format!("scratch-{n}"); // Retained verbatim even if the local folder does not exist.
-        let touched = client
-            .call_as(
-                None,
-                &Request::ProjectTouch {
-                    path: entry.clone(),
-                },
-                Reply::project_touch,
-            )
-            .await?;
-        assert_eq!(touched.last().unwrap().path, entry);
-        assert_eq!(
-            touched.last().unwrap().added_at,
-            touched.last().unwrap().last_opened_at
-        );
-    }
-    let listed = client
-        .call_as(None, &Request::ProjectsList {}, Reply::projects_list)
-        .await?;
-    assert_eq!(
-        listed.len(),
-        14,
-        "Recent display limits must not truncate storage"
-    );
-
-    let second = daemon.paired_client().await?;
-    let (_first_send, mut first_events) = client.open_stream(None, Open::Events).await?;
-    let (_second_send, mut second_events) = second.open_stream(None, Open::Events).await?;
-    settings_barrier(&client, &mut first_events, Some(&mut second_events)).await?;
-    let entry = "axome://remote//opaque/%2F";
-    let touched = client
-        .call_as(
-            None,
-            &Request::ProjectTouch { path: entry.into() },
-            Reply::project_touch,
-        )
-        .await?;
-    assert_eq!(touched.last().unwrap().path, entry);
-    assert_eq!(touched[..listed.len()], listed);
-    assert_projects_event(&mut first_events, &touched).await?;
-    assert_projects_event(&mut second_events, &touched).await?;
-    let removed = client
-        .call_as(
-            None,
-            &Request::ProjectRemove { path: entry.into() },
-            Reply::project_remove,
-        )
-        .await?;
-    assert_eq!(removed, listed);
-    assert_projects_event(&mut first_events, &removed).await?;
-    assert_projects_event(&mut second_events, &removed).await?;
-
-    // Bypass the public API to simulate corrupt storage in the scratch database.
-    let db = DatabaseService::new(daemon.data.path().join("server.db"))?;
-    let malformed = "not json [";
-    AppStateKvService::put(db.write().conn(), "saved_projects", malformed)
-        .map_err(anyhow::Error::msg)?;
-    for request in [
-        Request::ProjectsList {},
-        Request::ProjectAdd { path: path.clone() },
-        Request::ProjectTouch { path: path.clone() },
-        Request::ProjectRemove { path },
-    ] {
-        assert_wire_error(client.call(None, &request).await, "database");
-    }
-    assert_eq!(
-        client
-            .call_as(None, &get_catalog_state, Reply::app_state_get)
-            .await?
-            .as_deref(),
-        Some(malformed)
-    );
-    second.close();
     client.close();
     Ok(daemon)
 }
@@ -484,14 +309,7 @@ async fn integration_catalog(client: &RemoteClient) -> Result<()> {
     Ok(())
 }
 
-async fn activity_and_root(client: &RemoteClient, home: &Path) -> Result<()> {
-    let project = home.join("project");
-    fs::create_dir(&project)?;
-    assert!(client
-        .call_as(None, &Request::ActivityMapGet {}, Reply::activity_map_get)
-        .await?
-        .is_empty());
-
+async fn folder_root(client: &RemoteClient, home: &Path) -> Result<()> {
     let root = client
         .call_as(
             None,
@@ -531,7 +349,7 @@ fn host_operations_over_paired_quic() -> Result<()> {
         .enable_all()
         .build()?;
     runtime.block_on(async {
-        let daemon = kv_and_projects(Daemon::start(None).await?).await?;
+        let daemon = kv(Daemon::start(None).await?).await?;
         let client = daemon.paired_client().await?;
         let actual_home = client
             .call_as(None, &Request::FolderHome {}, Reply::folder_home)
@@ -551,88 +369,11 @@ fn host_operations_over_paired_quic() -> Result<()> {
         assert_ne!(actual_working_directory, actual_home);
         shortcuts(&client, &daemon).await?;
         integration_catalog(&client).await?;
-        activity_and_root(&client, home.as_path()).await?;
+        folder_root(&client, home.as_path()).await?;
         client.close();
         daemon.handle.shutdown().await;
         Ok(())
     })
-}
-
-#[test]
-fn session_index_over_quic() -> Result<()> {
-    if !support::test_support::isolated("host_ops::session_index_over_quic") {
-        return Ok(());
-    }
-    let home = std::path::PathBuf::from(std::env::var_os("HOME").context("missing HOME")?);
-    let project = home.join("project");
-    support::init_repo(&project)?;
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?
-        .block_on(async {
-            let daemon = Daemon::start(None).await?;
-            let client = daemon.paired_client().await?;
-            let folder = client
-                .call_as(
-                    None,
-                    &Request::FolderResolve {
-                        path: path_string(&project),
-                    },
-                    Reply::folder_resolve,
-                )
-                .await?;
-            client
-                .call_as(
-                    None,
-                    &Request::FolderClaim {
-                        folder_path: folder.path.clone(),
-                    },
-                    Reply::folder_claim,
-                )
-                .await?;
-            let (_events_send, mut events) = client.open_stream(None, Open::Events).await?;
-            settings_barrier(&client, &mut events, None).await?;
-            client
-                .call_as(
-                    None,
-                    &Request::SessionIndexRefresh {
-                        folder_path: folder.path.clone(),
-                    },
-                    Reply::session_index_refresh,
-                )
-                .await?;
-            let snapshot = timeout(WAIT, async {
-                loop {
-                    if let HostEventWire::SessionsChanged(path) =
-                        next_host_event(&mut events).await?
-                    {
-                        if path != folder.path {
-                            continue;
-                        }
-                        let snapshot = client
-                            .call_as(
-                                None,
-                                &Request::SessionIndexGet {
-                                    folder_path: folder.path.clone(),
-                                },
-                                Reply::session_index_get,
-                            )
-                            .await?;
-                        if !snapshot.refreshing {
-                            return Ok::<_, anyhow::Error>(snapshot);
-                        }
-                    }
-                }
-            })
-            .await
-            .context("missing session index refresh completion after sessions-changed event")??;
-            assert!(snapshot.last_refreshed_at.is_some(), "{snapshot:?}");
-            assert_eq!(snapshot.error, None);
-            assert!(snapshot.sessions.is_empty());
-            client.close();
-            daemon.handle.shutdown().await;
-            Ok(())
-        })
 }
 
 #[test]
@@ -680,7 +421,6 @@ async fn settings_scenarios() -> Result<()> {
 
     let window = WindowSettings {
         theme: "test-theme".to_owned(),
-        home_folder: Some("/tmp/home-folder".to_owned()),
         show_subscriptions_applet: false,
         subscriptions_warn_at: Some(90),
     };

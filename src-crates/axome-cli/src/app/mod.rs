@@ -20,6 +20,7 @@ use anyhow::{Context, Result};
 use axome_protocol::{
     axo::AxoLoginStatus,
     chat::{ChatEvent, ChatModelCatalog, ChatPart},
+    session::ChatRow,
 };
 use crossterm::event::EventStream;
 use futures_util::StreamExt;
@@ -47,7 +48,7 @@ struct FolderData {
     folder: String,
     catalog: Option<ChatModelCatalog>,
     settings: Option<axome_protocol::settings::EffectiveSettingsPayload>,
-    sessions: Option<axome_protocol::session::SessionIndexSnapshot>,
+    sessions: Vec<ChatRow>,
     nix: Option<axome_protocol::nix_env::NixDetection>,
     git_brief: Option<axome_protocol::git::GitBrief>,
     bank: Option<String>,
@@ -63,7 +64,7 @@ impl FolderData {
             backend.in_folder(&folder, async |c, folder| c
                 .settings_get_effective(Some(folder))
                 .await),
-            backend.in_folder(&folder, async |c, folder| c.session_index_get(folder).await),
+            backend.chats(),
             backend.in_folder(&folder, async |c, folder| c.nix_detect(folder).await),
             backend.in_folder(&folder, async |c, folder| c.git_get_brief(folder).await),
             backend.in_folder(&folder, async |c, folder| c.memory_folder(folder).await),
@@ -71,10 +72,10 @@ impl FolderData {
             tokio::task::spawn_blocking(move || scan_project_files(Path::new(&scan), 4000)),
         );
         Self {
+            sessions: crate::launch::folder_chats(sessions.unwrap_or_default(), &folder),
             folder,
             catalog: catalog.ok(),
             settings: settings.ok(),
-            sessions: sessions.ok(),
             nix: nix.ok(),
             git_brief: git_brief.ok(),
             bank: bank.ok().flatten(),
@@ -252,17 +253,16 @@ impl App<'_> {
         let backend = self.backend;
         let folder = self.state.folder.clone();
         backend.set_folder(&folder, None).await?;
-        let (data, usage, status, ()) = tokio::join!(
+        let (data, usage, status) = tokio::join!(
             FolderData::load(backend, folder),
             backend.call(async |c| c.axo_usage().await),
             backend.call(async |c| c.memory_status().await),
-            self.touch_project(),
         );
         self.install_folder(data);
         self.state.usage = usage.unwrap_or_default();
         self.state.memory_status = status.ok();
 
-        let id = match launch.target(self.state.sessions.as_ref()) {
+        let id = match launch.target(&self.state.sessions) {
             Some(id) => id,
             None => {
                 let Some(catalog) = self
@@ -288,7 +288,14 @@ impl App<'_> {
                 }
             }
         };
-        if let Err(err) = self.attach_session(id.clone()).await {
+        if let Err(err) = self
+            .open_session(
+                self.state.folder.clone(),
+                id.clone(),
+                launch.resume.is_some(),
+            )
+            .await
+        {
             self.state.set_toast(format!("Attach failed: {err}"), true);
         } else if let Err(err) = launch
             .setup(
@@ -328,22 +335,6 @@ impl App<'_> {
         self.state.worktrees = None;
     }
 
-    async fn touch_project(&mut self) {
-        let touched = self
-            .backend
-            .in_folder(&self.state.folder, async |c, folder| {
-                c.project_touch(folder).await
-            });
-        let projects = match touched.await {
-            Ok(projects) => projects,
-            Err(_) => match self.backend.call(async |c| c.projects_list().await).await {
-                Ok(projects) => projects,
-                Err(_) => return,
-            },
-        };
-        self.state.saved_projects = projects;
-    }
-
     async fn switch_folder(&mut self, folder: String, existing: Option<String>) -> Result<()> {
         if folder == self.state.folder {
             if let Some(id) = existing {
@@ -369,7 +360,6 @@ impl App<'_> {
         self.state.close_chat();
         self.install_folder(data);
         self.install_session(snapshot, sub).await;
-        self.touch_project().await;
         Ok(())
     }
 
@@ -398,6 +388,13 @@ impl App<'_> {
         launch
             .setup(self.backend, &self.state.folder, &id, parts, false)
             .await
+    }
+
+    async fn open_session(&mut self, folder: String, id: String, resume: bool) -> Result<()> {
+        if resume {
+            self.backend.resume(&folder, &id).await?;
+        }
+        self.switch_folder(folder, Some(id)).await
     }
 
     async fn attach_session(&mut self, session_id: String) -> Result<()> {
@@ -504,10 +501,19 @@ impl App<'_> {
                 });
                 self.state.extensions = extensions.await.ok();
             }
-            HostNotice::SessionsChanged => {
-                let sessions =
-                    backend.in_folder(folder, async |c, folder| c.session_index_get(folder).await);
-                self.state.sessions = sessions.await.ok();
+            HostNotice::ChatsChanged => {
+                if let Ok(chats) = backend.chats().await {
+                    if let Some(Overlay::Sessions { chats: rows, .. }) = &mut self.overlay {
+                        self.state.sessions = chats
+                            .iter()
+                            .filter(|row| row.folder_path == folder)
+                            .cloned()
+                            .collect();
+                        *rows = chats;
+                    } else {
+                        self.state.sessions = crate::launch::folder_chats(chats, folder);
+                    }
+                }
             }
             HostNotice::NotesChanged => {
                 let notes = backend.in_folder(folder, async |c, folder| c.notes_list(folder).await);
@@ -676,12 +682,6 @@ impl App<'_> {
             .as_ref()
             .map(|c| c.commands.as_slice())
             .unwrap_or_default();
-        let sessions = self
-            .state
-            .sessions
-            .as_ref()
-            .map(|s| s.sessions.as_slice())
-            .unwrap_or(&[]);
         let toolbox = self.state.chat.as_ref().map(|c| &c.toolbox);
         let current_model = self
             .state
@@ -693,7 +693,7 @@ impl App<'_> {
             catalog: self.state.catalog.as_ref(),
             settings: &self.state.effective_settings().axo,
             toolbox,
-            sessions,
+            sessions: &self.state.sessions,
             notes: &self.state.notes,
             current_model,
             running: self.state.is_running(),

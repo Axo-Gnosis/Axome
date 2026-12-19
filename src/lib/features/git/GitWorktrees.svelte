@@ -10,7 +10,7 @@
   import { migrateWorktreeChanges, pruneWorktrees, removeWorktree } from '$lib/features/git/actions.svelte'
   import { openGitDialog } from './dialogs/host.svelte'
   import * as worktrees from '$lib/features/git/worktrees.svelte'
-  import { openFolder } from '$lib/features/workbench/state.svelte'
+  import { openDraftAt } from '$lib/features/workbench/actions.svelte'
   import {
     TriangleAlertIcon,
     FolderOpenIcon,
@@ -126,7 +126,7 @@
                   aria-disabled={!openable || busy}
                   aria-label={`Open ${worktree.branch ?? 'detached'} worktree: ${label}`}
                   onclick={() => {
-                    if (openable) void runAction(() => openFolder(worktree.path))
+                    if (openable) void runAction(() => openDraftAt(worktree.path))
                   }}
                 >
                   {#if worktree.branch}
@@ -185,7 +185,7 @@
             <ContextMenu.Content>
               <ContextMenu.Item
                 disabled={busy || !openable}
-                onSelect={() => void runAction(() => openFolder(worktree.path))}
+                onSelect={() => void runAction(() => openDraftAt(worktree.path))}
               >
                 <Icon icon={FolderOpenIcon} size={14} />
                 <span>Open Worktree</span>

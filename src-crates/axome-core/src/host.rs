@@ -155,6 +155,10 @@ impl Host {
         deliver(&self.events, event);
     }
 
+    pub fn retain_folder(&self, folder: &Path) {
+        self.axo.retain_extension_scope(folder);
+    }
+
     /// The caller releases ownership before evicting a folder's shared resources.
     pub fn release_folder(&self, folder: &Path) {
         self.settings_watchers.stop(folder);

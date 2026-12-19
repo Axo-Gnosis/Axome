@@ -18,7 +18,7 @@ Object.assign(globalThis, runes)
 const { releaseAllEntries } = await import('$lib/features/chat/registry')
 const { restartShell, startShell } = await import('$lib/features/shells/service.svelte')
 const { closeRightTabWithChecks } = await import('./actions.svelte')
-const { clearActiveProject } = await import('./focus.svelte')
+const { clearFolderFocus } = await import('./focus.svelte')
 const { getOpenItems, reconcile, removeOpenItems, retainChat } = await import('./openItems.svelte')
 const { flushWorkbench } = await import('./persistence')
 const { closeRightTabs, getActiveRightTab, getRightTab, toggleSplit } = await import('./rightPane.svelte')
@@ -45,12 +45,11 @@ function registration(): PtyStreamHandle {
 }
 
 function workbench(t: TestContext) {
-  // Opening a project also initializes its chat controller and view.
+  // Opening a folder also initializes its chat controller and view.
   Object.assign(globalThis, runes)
   installPlatform({ native: null } as Platform)
   t.mock.method(backend.folders, 'claim', async () => {})
   t.mock.method(backend.folders, 'release', async () => {})
-  t.mock.method(backend.projects, 'touch', async () => [])
   const host = {
     start: t.mock.method(backend.shells, 'start', (_params: Parameters<typeof backend.shells.start>[0]) =>
       registration()
@@ -65,7 +64,7 @@ function workbench(t: TestContext) {
       await closeRightTabs(() => true)
       removeOpenItems(() => true)
       releaseAllEntries()
-      await clearActiveProject(
+      await clearFolderFocus(
         () => true,
         async () => {}
       )
@@ -100,7 +99,7 @@ test('attach reveals one tab and hiding or unmounting it never launches or stops
     .attach({} as HTMLElement)
     .dispose()
   toggleSplit(folderPath)
-  await clearActiveProject(
+  await clearFolderFocus(
     () => true,
     async () => {}
   )
@@ -155,7 +154,7 @@ test('restart closes the old run and starts a new run ID in the same tab', async
 test('host snapshots rename retained chats but never add another client’s chat', (t) => {
   workbench(t)
   const summary = { running: true, pendingQuestions: 0, pendingReviews: 0, activeCommands: 0, activeChildren: 0 }
-  const retained = retainChat(folderPath, 'mine', { title: 'Old', reuseDraft: false })
+  const retained = retainChat(folderPath, 'mine', { title: 'Old' })
   reconcile(null, {
     chats: [
       { sessionId: 'mine', folderPath, title: 'Renamed', icon: 'bug', updatedAt: 1, summary },

@@ -925,28 +925,19 @@ fn render_welcome(
         });
     }
 
-    // 4. Recent sessions in this folder to continue directly (matching desktop's empty stage).
-    let mut recent: Vec<&axome_protocol::session::IndexedSession> = state
+    // Recent chats in this folder.
+    let mut recent: Vec<_> = state
         .sessions
-        .as_ref()
-        .map(|snap| {
-            snap.sessions
-                .iter()
-                .filter(|s| {
-                    !s.archived
-                        && s.session_id != chat.session_id
-                        && (s.title.as_deref().is_some_and(|t| !t.trim().is_empty())
-                            || s.last_message.is_some()
-                            || s.message_count.unwrap_or(0) > 0)
-                })
-                .collect()
+        .iter()
+        .filter(|s| {
+            !s.done
+                && s.session_id != chat.session_id
+                && (s.title.as_deref().is_some_and(|t| !t.trim().is_empty())
+                    || s.last_message.is_some()
+                    || s.message_count.unwrap_or(0) > 0)
         })
-        .unwrap_or_default();
-    recent.sort_by(|a, b| {
-        b.pinned
-            .cmp(&a.pinned)
-            .then_with(|| b.updated_at.cmp(&a.updated_at))
-    });
+        .collect();
+    recent.sort_by_key(|row| !row.pinned);
 
     if !recent.is_empty() {
         let total = recent.len();
@@ -2982,7 +2973,7 @@ mod tests {
         use axome_protocol::{
             chat::{ChatModeInfo, ChatSkillInfo},
             git::GitBrief,
-            session::{IndexedSession, SessionIndexSnapshot},
+            session::ChatRow,
         };
 
         let palette = Palette {
@@ -3030,58 +3021,60 @@ mod tests {
         });
         state.memory_bank = Some("remembered context".into());
         let now = chrono::Utc::now();
-        state.sessions = Some(SessionIndexSnapshot {
-            sessions: vec![
-                IndexedSession {
-                    session_id: chat.session_id.clone(),
-                    title: Some("Current Empty".into()),
-                    icon: None,
-                    last_message: None,
-                    message_count: Some(0),
-                    updated_at: Some(now.to_rfc3339()),
-                    model: None,
-                    archived: false,
-                    pinned: false,
-                },
-                IndexedSession {
-                    session_id: "sess-old".into(),
-                    title: Some("Archived thread".into()),
-                    icon: None,
-                    last_message: None,
-                    message_count: Some(4),
-                    updated_at: Some(now.to_rfc3339()),
-                    model: None,
-                    archived: true,
-                    pinned: false,
-                },
-                IndexedSession {
-                    session_id: "sess-recent".into(),
-                    title: Some("Polish CLI welcome".into()),
-                    icon: None,
-                    last_message: None,
-                    message_count: Some(6),
-                    updated_at: Some((now - chrono::Duration::minutes(15)).to_rfc3339()),
-                    model: None,
-                    archived: false,
-                    pinned: false,
-                },
-                IndexedSession {
-                    session_id: "sess-pinned".into(),
-                    title: Some("Main architecture".into()),
-                    icon: None,
-                    last_message: None,
-                    message_count: Some(12),
-                    updated_at: Some((now - chrono::Duration::days(2)).to_rfc3339()),
-                    model: None,
-                    archived: false,
-                    pinned: true,
-                },
-            ],
-            refreshing: false,
-            last_refreshed_at: None,
-            error: None,
-            warning: None,
-        });
+        state.sessions = vec![
+            ChatRow {
+                folder_path: state.folder.clone(),
+                unseen: false,
+                session_id: chat.session_id.clone(),
+                title: Some("Current Empty".into()),
+                icon: None,
+                last_message: None,
+                message_count: Some(0),
+                updated_at: Some(now.to_rfc3339()),
+                model: None,
+                done: false,
+                pinned: false,
+            },
+            ChatRow {
+                folder_path: state.folder.clone(),
+                unseen: false,
+                session_id: "sess-old".into(),
+                title: Some("Done thread".into()),
+                icon: None,
+                last_message: None,
+                message_count: Some(4),
+                updated_at: Some(now.to_rfc3339()),
+                model: None,
+                done: true,
+                pinned: false,
+            },
+            ChatRow {
+                folder_path: state.folder.clone(),
+                unseen: false,
+                session_id: "sess-recent".into(),
+                title: Some("Polish CLI welcome".into()),
+                icon: None,
+                last_message: None,
+                message_count: Some(6),
+                updated_at: Some((now - chrono::Duration::minutes(15)).to_rfc3339()),
+                model: None,
+                done: false,
+                pinned: false,
+            },
+            ChatRow {
+                folder_path: state.folder.clone(),
+                unseen: false,
+                session_id: "sess-pinned".into(),
+                title: Some("Main architecture".into()),
+                icon: None,
+                last_message: None,
+                message_count: Some(12),
+                updated_at: Some((now - chrono::Duration::days(2)).to_rfc3339()),
+                model: None,
+                done: false,
+                pinned: true,
+            },
+        ];
         state.chat = Some(chat);
 
         let mut store = ImageStore::for_tests(false, false);
@@ -3110,7 +3103,7 @@ mod tests {
         assert!(text.contains("Continue"));
         assert!(text.contains("Main architecture"));
         assert!(text.contains("Polish CLI welcome"));
-        assert!(!text.contains("Archived thread"));
+        assert!(!text.contains("Done thread"));
         assert!(!text.contains("Current Empty"));
         // Must not duplicate model/effort/shortcut-wall chrome.
         assert!(!text.contains("zebes/qwen4-35b"));

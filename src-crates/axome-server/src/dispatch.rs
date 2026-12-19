@@ -130,7 +130,7 @@ impl ServerContext {
 struct DispatchRuntime<'a> {
     host: &'a Arc<Host>,
     context: &'a Arc<ServerContext>,
-    session: &'a Mutex<Session>,
+    session: &'a Arc<Mutex<Session>>,
 }
 
 /// One daemon-side method per operation.
@@ -139,6 +139,7 @@ struct DispatchRuntime<'a> {
 /// selection. Handwritten exceptions handle browsing, explicit ownership,
 /// process metadata, streams, and pairing.
 macro_rules! dispatch_operation {
+    (#[route(none)] ChatTransfer => $($rest:tt)*) => {};
     (#[route(none)] MachinesList => $($rest:tt)*) => {};
     (#[route(local)] MachinePair => $($rest:tt)*) => {};
     (#[route(local)] MachineRename => $($rest:tt)*) => {};
@@ -297,7 +298,7 @@ axome_protocol::axome_rpc_ops!(define_dispatch);
 pub(crate) async fn handle(
     host: &Arc<Host>,
     context: &Arc<ServerContext>,
-    session: &Mutex<Session>,
+    session: &Arc<Mutex<Session>>,
     request: Request,
 ) -> Response {
     if !matches!(&request, Request::Pair { .. }) {
@@ -310,6 +311,20 @@ pub(crate) async fn handle(
     }
     .dispatch(request)
     .await
+}
+
+pub(crate) async fn on_host<T: Send + 'static>(
+    host: &Arc<Host>,
+    op: impl FnOnce(&Arc<Host>) -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, WireError> {
+    let admission = Arc::clone(&host.admission).read_owned().await;
+    let host = Arc::clone(host);
+    Ok(tokio::task::spawn_blocking(move || {
+        let _admission = admission;
+        op(&host)
+    })
+    .await
+    .map_err(ApiError::from)??)
 }
 
 fn validate_machine_name(name: &str) -> Result<(), ApiError> {
@@ -833,18 +848,32 @@ impl DispatchRuntime<'_> {
         .await
     }
 
+    async fn chat_transfer(
+        &self,
+        source_host: Option<String>,
+        folder_path: String,
+        session_id: String,
+        target_host: Option<String>,
+        target_folder: String,
+    ) -> Result<axome_protocol::session::ChatCopied, WireError> {
+        crate::chat_transfer::run(
+            self.context,
+            self.host,
+            self.session,
+            source_host,
+            folder_path,
+            session_id,
+            target_host,
+            target_folder,
+        )
+        .await
+    }
+
     async fn on_host<T: Send + 'static>(
         &self,
         op: impl FnOnce(&Arc<Host>) -> Result<T, ApiError> + Send + 'static,
     ) -> Result<T, WireError> {
-        let admission = Arc::clone(&self.host.admission).read_owned().await;
-        let host = Arc::clone(self.host);
-        Ok(tokio::task::spawn_blocking(move || {
-            let _admission = admission;
-            op(&host)
-        })
-        .await
-        .map_err(ApiError::from)??)
+        on_host(self.host, op).await
     }
 
     async fn on_host_admitted<T: Send + 'static>(
@@ -1372,7 +1401,7 @@ mod tests {
             }
         }
 
-        fn runtime<'a>(&'a self, session: &'a Mutex<Session>) -> DispatchRuntime<'a> {
+        fn runtime<'a>(&'a self, session: &'a Arc<Mutex<Session>>) -> DispatchRuntime<'a> {
             DispatchRuntime {
                 host: &self.host,
                 context: &self.context,
@@ -1400,8 +1429,8 @@ mod tests {
             .unwrap()
             .block_on(async {
                 let fixture = WorktreeFixture::new();
-                let observer = paired_session("passive-discovery");
-                let caller = paired_session("mutation");
+                let observer = Arc::new(paired_session("passive-discovery"));
+                let caller = Arc::new(paired_session("mutation"));
                 let writer = Arc::clone(&fixture.host.admission).write_owned().await;
                 let mut brief = Box::pin(handle(
                     &fixture.host,
@@ -1423,17 +1452,7 @@ mod tests {
                     &fixture.host,
                     &fixture.context,
                     &observer,
-                    Request::SessionIndexGet {
-                        folder_path: fixture.linked.clone(),
-                    },
-                ));
-                let mut refresh_index = Box::pin(handle(
-                    &fixture.host,
-                    &fixture.context,
-                    &observer,
-                    Request::SessionIndexRefresh {
-                        folder_path: fixture.linked.clone(),
-                    },
+                    Request::ChatsList {},
                 ));
                 assert!(
                     pending(&mut brief).await,
@@ -1447,20 +1466,11 @@ mod tests {
                     pending(&mut get_index).await,
                     "index read bypassed exclusive admission"
                 );
-                assert!(
-                    pending(&mut refresh_index).await,
-                    "index refresh bypassed exclusive admission"
-                );
                 drop(writer);
-                let (brief, resolve, get_index, refresh_index) =
-                    tokio::join!(brief, resolve, get_index, refresh_index);
+                let (brief, resolve, get_index) = tokio::join!(brief, resolve, get_index);
                 assert!(matches!(brief.unwrap(), Reply::GitGetBrief(_)));
                 assert!(matches!(resolve.unwrap(), Reply::FolderResolve(_)));
-                assert!(matches!(get_index.unwrap(), Reply::SessionIndexGet(_)));
-                assert!(matches!(
-                    refresh_index.unwrap(),
-                    Reply::SessionIndexRefresh(_)
-                ));
+                assert!(matches!(get_index.unwrap(), Reply::ChatsList(_)));
                 assert!(!fixture
                     .host
                     .settings_paths_watched(Path::new(&fixture.linked)));
@@ -1663,7 +1673,7 @@ mod tests {
             .worker_threads(2).enable_all().build().unwrap().block_on(async {
                 let fixture = WorktreeFixture::new();
                 let caller = Arc::new(paired_session("caller"));
-                let other = paired_session("other");
+                let other = Arc::new(paired_session("other"));
                 let linked = Path::new(&fixture.linked);
                 fs::create_dir_all(linked.join(".axome")).unwrap();
                 fs::create_dir(linked.join("sub")).unwrap();

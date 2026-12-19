@@ -6,7 +6,7 @@ Fullscreen terminal client and one-shot CLI for [axo](https://git.ryot.foo/toph/
 
 Unlike the desktop and web app, the CLI can’t select another [machine](../../README.md#allow-other-machines-to-connect), even if it’s paired or on a shared list. `-C` takes a local directory. To work on another computer, SSH into it and run `axome-cli` there.
 
-Install the matching `axome-server` package too. The first client starts `axome-server.service` through your systemd user manager. Without a unit, run `axome-server serve` in another terminal first. Quitting the TUI detaches without stopping chats. Inline `!` / `!!` commands run in the CLI itself, using the project environment from the service. In print mode, Ctrl+C or a broken output pipe stops the submitted turn; an unavailable or incompatible service reports the error on stderr and exits with code 2. See [The Axome service](../../README.md#the-axome-service) and the [upgrade note](../../README.md#upgrade-note).
+Install the matching `axome-server` package too. The first client starts `axome-server.service` through your systemd user manager. Without a unit, run `axome-server serve` in another terminal first. Quitting the TUI detaches without stopping chats. Inline `!` / `!!` commands run in the CLI itself, using the folder environment from the service. In print mode, Ctrl+C or a broken output pipe stops the submitted turn; an unavailable or incompatible service reports the error on stderr and exits with code 2. See [The Axome service](../../README.md#the-axome-service) and the [upgrade note](../../README.md#upgrade-note).
 
 ## Install
 
@@ -78,8 +78,8 @@ Running `axome-cli` in a terminal opens the fullscreen TUI in the current direct
 | --- | --- |
 | `-p, --print <PROMPT>` | Run a single prompt in non-interactive print mode |
 | `-C, --dir <DIR>` | Working directory for the session (defaults to current directory) |
-| `-r, --resume <SESSION_ID>` | Resume a specific session by ID |
-| `-c, --continue` | Continue the most recent unarchived session in the folder |
+| `-r, --resume <SESSION_ID>` | Resume a chat by session ID, reopening it if Done |
+| `-c, --continue` | Continue the most recent chat in the folder that is not Done |
 | `--new` | Start a fresh session in interactive mode |
 | `-m, --model <SELECTOR>` | Model selector (`provider/id` or role such as `@work`) |
 | `--effort <LEVEL>` | Reasoning effort: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |
@@ -109,9 +109,9 @@ axome-cli -p "List the workspace crates" --json
 
 - **Fullscreen scrollable transcript:** Alternate-screen layout with internal scrolling, Markdown rendering (`pulldown-cmark` + `syntect`), ASCII/Unicode Mermaid diagrams (`mmdflux`), live step folding with a rolling 5-line output tail on active tools, clickable code-block copy (OSC 52), inline `ask` prompts, plan and result reviews, and collapsible changed-file summaries directly under `Worked for`.
 - **Session tree and branching:** Bottom-anchored session tree (`Esc Esc` or `Ctrl+T`) with search, filters, branch switching, and forking. Navigating up into the transcript lets you copy (`y`), toggle files (`f`), or edit and branch from an earlier user message.
-- **Multi-line composer:** Slash-command and argument autocomplete (`/resume`, `/theme`, `/mode`, plus session commands, modes, and skills), `@` fuzzy file mentions, `#` project note mentions (`note://`), clipboard image paste (`Alt+V`) and image drop with inline thumbnail cards, inline `!cmd` / `!!cmd` Nix shell escape, paste folding, `axo-predict` ghost text, external `$VISUAL`/`$EDITOR` editing (`Alt+G`), mid-turn steering (`Enter`), and follow-up queuing (`Alt+Enter`).
+- **Multi-line composer:** Slash-command and argument autocomplete (`/resume`, `/theme`, `/mode`, plus session commands, modes, and skills), `@` fuzzy file mentions, `#` folder note mentions (`note://`), clipboard image paste (`Alt+V`) and image drop with inline thumbnail cards, inline `!cmd` / `!!cmd` Nix shell escape, paste folding, `axo-predict` ghost text, external `$VISUAL`/`$EDITOR` editing (`Alt+G`), mid-turn steering (`Enter`), and follow-up queuing (`Alt+Enter`).
 - **Inline terminal images:** Renders composer thumbnails, sent user image attachments, and tool-result images (`read`, screenshots) inline via Kitty Graphics Protocol Unicode placeholders (`U=1`, supported by Ghostty, Kitty, Rio, and tmux passthrough), with an `Inline images` toggle in Settings (`Alt+,`) and Command Palette (`Ctrl+P`).
-- **Resizable inspector drawer (`Ctrl+D`):** Session/Context/Usage, Subagents & Teams, Background Jobs, Session Files and diffs, Toolbox, Notes (jot, archive, insert `note://`), Plan, Memory, and project Nix environment selection.
+- **Resizable inspector drawer (`Ctrl+D`):** Session/Context/Usage, Subagents & Teams, Background Jobs, Session Files and diffs, Toolbox, Notes (jot, archive, insert `note://`), Plan, Memory, and folder Nix environment selection.
 - **Dual themes:** Switch live between `Axome` (desktop Axome warm tokens over a transparent terminal canvas) and `Terminal` (strict 16-color ANSI following your terminal palette) via `/theme`. Preference is saved to `~/.config/axome/cli.json`.
 
 ## Keyboard and mouse shortcuts
@@ -122,7 +122,7 @@ Press `F1` inside `axome-cli` for the built-in reference, or `Ctrl+P` for the Co
 | --- | --- |
 | `Esc Esc` / `Ctrl+T` | Open Session Tree |
 | `Ctrl+P` / `Alt+,` | Command Palette / Settings & Model Roles |
-| `/resume` / `Ctrl+S` | Resume or switch sessions |
+| `/resume` / `Ctrl+S` | Switch chats (`Tab` for All Chats, `Alt+P` to pin, `Alt+A` for Done). Search `is:done` to reopen a chat with `Enter`, or `path:` to filter by folder. |
 | `Ctrl+M` / `Ctrl+L` | Models & Roles / Providers & Accounts |
 | `Ctrl+D` / `Left` `Right` / `Tab` | Toggle inspector panel / switch top tabs / sub-tabs |
 | Drag seam / `<` `>` / `m` | Resize or expand inspector panel |
@@ -130,7 +130,7 @@ Press `F1` inside `axome-cli` for the built-in reference, or `Ctrl+P` for the Co
 | `Alt+Enter` / `Alt+G` | Queue follow-up (or send queued) / edit draft in `$EDITOR` |
 | `Alt+C` / `Alt+V` | Copy last reply via OSC 52 / paste clipboard image |
 | `!cmd` / `!!cmd` | Run local shell command in Nix env / run and attach output |
-| `@` / `#` | Fuzzy file mentions / project note mentions (`note://`) |
+| `@` / `#` | Fuzzy file mentions / folder note mentions (`note://`) |
 | `Ctrl+Backspace` / `Ctrl+Delete` | Delete word backward / forward |
 | `Ctrl+Left` `Right` / `Ctrl+A` `E` | Word jump / line start and end |
 | `Ctrl+U` / `K` / `Z` / `Y` | Kill to line start / end / undo / redo |
@@ -139,7 +139,7 @@ Press `F1` inside `axome-cli` for the built-in reference, or `Ctrl+P` for the Co
 | `Alt+T` / `Alt+A` / `Alt+R` | Cycle effort / focus `ask` / focus review |
 | `Esc` / `Ctrl+Q` | Back out or abort running turn / quit |
 
-In **Providers & Accounts** (`Ctrl+L`), each row shows the provider's name and id, its status or credential problem, credential source, how many of its models are shown out of the total, whether it is blocked (naming the extension when an extension blocks it), and only the actions it allows now; the sheet header lists the selected row's keys. The sheet lists at most ten providers around the selection, fewer when the terminal is short, and uses the remaining lines for cached subscription usage. `Enter` logs in when the provider allows it, otherwise opens the API key prompt; `k` sets a key on a provider that offers both; `d` removes a stored key or logs out (which can also sign out a linked account). Credential keys act only on a visible row; `Esc`, the arrow keys and `r` work regardless. Actions on a provider an extension of the current project contributes apply to that project; all others apply to the host. `r` (and **Refresh Subscription Usage** in the command palette) asks every usage-reporting provider on the host for a fresh report, whichever row is selected, then rereads the cached usage; if the refresh request fails, some providers fail (named by id), or the cache cannot be read, an error toast says so. The usage shown changes only when the cache read succeeds. Only `r` confirms success. The terminal client does not block or allow models; do that in the desktop or web app's **Settings → Providers** or in `axo.modelPolicy`. A chat on a blocked model shows the blocked error as a failed turn.
+In **Providers & Accounts** (`Ctrl+L`), each row shows the provider's name and id, its status or credential problem, credential source, how many of its models are shown out of the total, whether it is blocked (naming the extension when an extension blocks it), and only the actions it allows now; the sheet header lists the selected row's keys. The sheet lists at most ten providers around the selection, fewer when the terminal is short, and uses the remaining lines for cached subscription usage. `Enter` logs in when the provider allows it, otherwise opens the API key prompt; `k` sets a key on a provider that offers both; `d` removes a stored key or logs out (which can also sign out a linked account). Credential keys act only on a visible row; `Esc`, the arrow keys and `r` work regardless. Actions on a provider an extension of the current folder contributes apply to that folder; all others apply to the host. `r` (and **Refresh Subscription Usage** in the command palette) asks every usage-reporting provider on the host for a fresh report, whichever row is selected, then rereads the cached usage; if the refresh request fails, some providers fail (named by id), or the cache cannot be read, an error toast says so. The usage shown changes only when the cache read succeeds. Only `r` confirms success. The terminal client does not block or allow models; do that in the desktop or web app's **Settings → Providers** or in `axo.modelPolicy`. A chat on a blocked model shows the blocked error as a failed turn.
 
 ## Storage and configuration
 

@@ -1,4 +1,3 @@
-import type { ChatPart } from '$lib/types/backend'
 import { ChatController, type ChatCallbacks } from './controller.svelte'
 import type { ChatItemId, OpenChatItem } from './identity'
 import { ChatViewState } from './viewState.svelte'
@@ -8,11 +7,9 @@ export interface ChatRegistryEntry {
   view: ChatViewState
 }
 
-export type ChatSeed = { kind: 'draft' | 'send'; parts: ChatPart[] }
-
 const entries = new Map<ChatItemId, ChatRegistryEntry>()
 
-export function ensureEntry(item: OpenChatItem, callbacks: ChatCallbacks, seed?: ChatSeed): ChatRegistryEntry {
+export function ensureEntry(item: OpenChatItem, callbacks: ChatCallbacks): ChatRegistryEntry {
   let entry = entries.get(item.key)
   if (!entry) {
     const { folderPath, sessionId } = item
@@ -22,13 +19,11 @@ export function ensureEntry(item: OpenChatItem, callbacks: ChatCallbacks, seed?:
         : { kind: 'create-or-recover', folderPath, sessionId },
       callbacks
     )
-    if (seed?.kind === 'draft') controller.draft = seed.parts
     entry = { controller, view: new ChatViewState() }
     entries.set(item.key, entry)
   } else if (item.isChild) {
     entry.controller.observeAsChild()
   }
-  if (seed?.kind === 'send') entry.controller.offerSeed(seed.parts)
   return entry
 }
 

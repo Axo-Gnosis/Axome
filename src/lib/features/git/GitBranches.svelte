@@ -22,7 +22,7 @@
   import { SearchInput } from '$lib/components/ui/input'
   import * as branches from '$lib/features/git/branches.svelte'
   import AheadBehindBadge from '$lib/features/git/AheadBehindBadge.svelte'
-  import { openFolder } from '$lib/features/workbench/state.svelte'
+  import { openDraftAt } from '$lib/features/workbench/actions.svelte'
   import { openRangeDiff } from '$lib/features/workbench/surfaces/diff/service.svelte'
   import {
     addRemote,
@@ -679,7 +679,7 @@
         </ContextMenu.Item>
       {/if}
       {#if worktreePath && !branch.isCurrent}
-        <ContextMenu.Item onSelect={() => void openFolder(worktreePath)}>
+        <ContextMenu.Item onSelect={() => void openDraftAt(worktreePath)}>
           <Icon icon={FolderOpenIcon} size={14} />
           <span>Open Worktree</span>
         </ContextMenu.Item>

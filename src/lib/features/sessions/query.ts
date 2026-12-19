@@ -1,31 +1,16 @@
-// Filter DSL and sort helpers for the Sessions sidebar.
-//
-// Free text matches title, last message, ID, labels (including axo/shell), model, and folder.
-// Operators:
-//   is:active|open|pinned|archived
-//   kind:chat|terminal
-//   project:NAME   substring of project basename or folder path (case-insensitive)
-//   model:NAME     model display name lowercased without spaces
-//   when:today|week|month
-//
-// Archived sessions are hidden unless `is:archived` is present in the query.
-// Same-kind tokens combine with OR; cross-kind tokens AND together.
-// Menus toggle tokens via $lib/utils/queryTokens.
-
 import { modelName } from '$lib/features/chat/format'
-import type { SessionIndexSnapshot } from '$lib/types/backend'
-import { normalizeAbsolutePath } from '$lib/utils/paths'
+import { splitLocation } from '$lib/utils/location'
 import { splitTokens } from '$lib/utils/queryTokens'
-import { calendarBoundaries, isSessionOpen, type SessionItem, type SessionItemKind } from './items'
+import { calendarBoundaries, needsAttention, type SessionItem } from './items'
 
-export type SessionStatusFilter = 'active' | 'open' | 'pinned' | 'archived'
+export type SessionStatusFilter = 'pinned' | 'needs' | 'working' | 'done'
 export type SessionWhenFilter = 'today' | 'week' | 'month'
 
-/** A parsed search: same-kind values OR together, kinds AND. */
+/** Same-field values OR together, fields AND. */
 export interface SessionQuery {
   statuses: SessionStatusFilter[]
-  kinds: SessionItemKind[]
-  projects: string[]
+  hosts: string[]
+  paths: string[]
   models: string[]
   whens: SessionWhenFilter[]
   texts: string[]
@@ -34,82 +19,25 @@ export interface SessionQuery {
 export type SessionSort = 'updated:desc' | 'updated:asc' | 'messages:desc'
 export const DEFAULT_SESSION_SORT: SessionSort = 'updated:desc'
 
-export function isFlatSessionView(query: string, sort: SessionSort): boolean {
-  return query.trim() !== '' || sort !== DEFAULT_SESSION_SORT
-}
-
-export function sessionHistoryFolders({
-  projects,
-  liveFolders,
-  openFolders,
-  expanded,
-  flat
-}: {
-  projects: readonly string[]
-  liveFolders: Iterable<string>
-  openFolders: Iterable<string>
-  expanded: (folderPath: string) => boolean
-  flat: boolean
-}) {
-  const searchable = new Set([...projects, ...liveFolders].map(normalizeAbsolutePath))
-  const observed = new Set([...openFolders].map(normalizeAbsolutePath))
-  if (flat) {
-    for (const folder of searchable) observed.add(folder)
-  } else {
-    for (const path of projects) {
-      const folder = normalizeAbsolutePath(path)
-      if (expanded(folder)) observed.add(folder)
-    }
-  }
-  return { searchable, observed }
-}
-
-export function sessionHistoryAvailability(
-  { snapshot, loading, error }: { snapshot: SessionIndexSnapshot | null; loading: boolean; error: string | null },
-  connected = true
-): 'ready' | 'pending' | 'unavailable' {
-  if (!connected) return 'unavailable'
-  if (loading) return 'pending'
-  if (error !== null || snapshot?.warning != null) return 'unavailable'
-  if (snapshot?.refreshing) return 'pending'
-  return snapshot?.lastRefreshedAt != null ? 'ready' : 'unavailable'
-}
-
 export function parseSessionQuery(raw: string): SessionQuery {
-  const query: SessionQuery = { statuses: [], kinds: [], projects: [], models: [], whens: [], texts: [] }
-  for (const tok of splitTokens(raw.toLowerCase())) {
-    if (tok.startsWith('is:')) {
-      const value = tok.slice(3)
-      if (value === 'active' || value === 'open' || value === 'pinned' || value === 'archived') {
-        query.statuses.push(value)
-        continue
-      }
-    }
-    if (tok.startsWith('kind:')) {
-      const value = tok.slice(5)
-      if (value === 'chat' || value === 'terminal') {
-        query.kinds.push(value)
-        continue
-      }
-    }
-    if (tok.startsWith('project:') && tok.length > 8) {
-      query.projects.push(tok.slice(8))
-      continue
-    }
-    if (tok.startsWith('model:') && tok.length > 6) {
-      query.models.push(tok.slice(6))
-      continue
-    }
-    if (tok.startsWith('when:')) {
-      const value = tok.slice(5)
-      if (value === 'today' || value === 'week' || value === 'month') {
-        query.whens.push(value)
-        continue
-      }
-    }
-    query.texts.push(tok)
+  const query: SessionQuery = { statuses: [], hosts: [], paths: [], models: [], whens: [], texts: [] }
+  for (const token of splitTokens(raw.toLowerCase())) {
+    const colon = token.indexOf(':')
+    const field = colon < 0 ? '' : token.slice(0, colon)
+    const value = token.slice(colon + 1)
+    if (field === 'is' && (value === 'pinned' || value === 'needs' || value === 'working' || value === 'done'))
+      query.statuses.push(value)
+    else if (field === 'when' && (value === 'today' || value === 'week' || value === 'month')) query.whens.push(value)
+    else if (field === 'host' && value) query.hosts.push(value)
+    else if (field === 'path' && value) query.paths.push(value)
+    else if (field === 'model' && value) query.models.push(value)
+    else query.texts.push(token)
   }
   return query
+}
+
+export function machineKey(name: string): string {
+  return name.toLowerCase().replace(/\s+/g, '')
 }
 
 /** The `model:` value for a model: its display name, lowercased, without whitespace so it stays one token. */
@@ -118,69 +46,32 @@ export function modelKey(model: string): string {
 }
 
 function matchesStatus(item: SessionItem, status: SessionStatusFilter): boolean {
-  if (status === 'active') return item.isActive
-  if (status === 'open') return isSessionOpen(item)
-  if (status === 'pinned') return item.isPinned
-  return item.isArchived
-}
-
-function matchesWhen(item: SessionItem, when: SessionWhenFilter, nowMs: number): boolean {
-  const effectiveMs = item.updatedMs > 0 ? item.updatedMs : item.isActive || item.indexed === null ? nowMs : 0
-  if (effectiveMs <= 0) return false
-  const { startOfToday, startOfWeek, startOfMonth } = calendarBoundaries(nowMs)
-  if (when === 'today') return effectiveMs >= startOfToday
-  if (when === 'week') return effectiveMs >= startOfWeek
-  return effectiveMs >= startOfMonth
-}
-
-function matchesProject(projectFolder: string, needle: string): boolean {
-  const lower = projectFolder.toLowerCase()
-  const base =
-    lower
-      .replace(/[\\/]+$/, '')
-      .split(/[\\/]/)
-      .pop() ?? lower
-  return base.includes(needle) || lower.includes(needle)
-}
-
-function searchText(item: SessionItem): string {
-  return [
-    item.title,
-    item.lastMessage?.text ?? '',
-    item.target.kind === 'chat' ? (item.target.sessionId ?? '') : '',
-    item.sourceLabel,
-    item.target.kind === 'terminal' ? 'shell' : '',
-    item.model ?? '',
-    item.target.folderPath
-  ]
-    .join('\n')
-    .toLowerCase()
+  if (status === 'needs') return needsAttention(item)
+  if (status === 'working') return item.tone === 'working'
+  return item[status]
 }
 
 export function matchesSessionItem(item: SessionItem, query: SessionQuery, nowMs = Date.now()): boolean {
-  const { statuses, kinds, projects, models, whens, texts } = query
-  const includeArchived = statuses.includes('archived')
-  if (item.isArchived && !includeArchived) return false
-  if (statuses.length > 0 && !statuses.some((status) => matchesStatus(item, status))) return false
-  if (kinds.length > 0 && !kinds.includes(item.target.kind)) return false
-  if (projects.length > 0 && !projects.some((project) => matchesProject(item.target.folderPath, project))) return false
-  if (models.length > 0 && (item.model === null || !models.includes(modelKey(item.model)))) return false
-  if (whens.length > 0 && !whens.some((when) => matchesWhen(item, when, nowMs))) return false
-  if (texts.length === 0) return true
-  const hay = searchText(item)
+  const { statuses, hosts, paths, models, whens, texts } = query
+  if (statuses.length && !statuses.some((status) => matchesStatus(item, status))) return false
+  if (hosts.length && !hosts.some((host) => machineKey(item.machine).includes(host))) return false
+  if (models.length && (!item.model || !models.includes(modelKey(item.model)))) return false
+  if (whens.length) {
+    const { startOfToday: today, startOfWeek: week, startOfMonth: month } = calendarBoundaries(nowMs)
+    if (!whens.some((when) => item.updatedMs >= { today, week, month }[when])) return false
+  }
+  const { path } = splitLocation(item.folderPath)
+  if (paths.length && !paths.some((needle) => path.toLowerCase().includes(needle))) return false
+  if (!texts.length) return true
+  const hay = [item.title, item.lastMessage?.text, item.sessionId, item.model, path, item.machine]
+    .join('\n')
+    .toLowerCase()
   return texts.every((needle) => hay.includes(needle))
 }
 
-export function sortSessionItems(items: ReadonlyArray<SessionItem>, sort: SessionSort): SessionItem[] {
+export function sortSessionItems(items: readonly SessionItem[], sort: SessionSort): SessionItem[] {
   const list = [...items]
-  if (sort === 'updated:desc') {
-    return list.sort((a, b) => {
-      const aUnindexed = a.indexed === null
-      const bUnindexed = b.indexed === null
-      if (aUnindexed !== bUnindexed) return aUnindexed ? -1 : 1
-      return b.updatedMs - a.updatedMs
-    })
-  }
+  if (sort === 'updated:desc') return list.sort((a, b) => b.updatedMs - a.updatedMs)
   if (sort === 'updated:asc') {
     return list.sort((a, b) => {
       if (a.updatedMs <= 0 && b.updatedMs <= 0) return 0
