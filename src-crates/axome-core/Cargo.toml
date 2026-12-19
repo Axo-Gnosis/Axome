@@ -39,7 +39,7 @@ globset = "0.4"
 thiserror = "2"
 trash = "5"
 portable-pty = "0.9"
-refinery = { version = "0.8", features = ["rusqlite"] }
+refinery = { version = "0.8", default-features = false, features = ["rusqlite"] }
 which = "8"
 sha2.workspace = true
 base64.workspace = true

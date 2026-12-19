@@ -31,7 +31,7 @@ anyhow.workspace = true
 uuid.workspace = true
 parking_lot.workspace = true
 quinn.workspace = true
-axum = { version = "0.8", features = ["ws"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "query", "tokio", "tower-log", "tracing", "ws"] }
 tower-http = { version = "0.6", features = ["fs", "set-header"] }
 futures-util = { version = "0.3", features = ["sink"] }
 tokio-util = { version = "0.7", features = ["rt"] }
@@ -43,4 +43,4 @@ libc = "0.2"
 [dev-dependencies]
 tempfile = "3"
 sha2.workspace = true
-tokio-tungstenite = "0.28"
+tokio-tungstenite = "0.29"

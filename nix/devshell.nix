@@ -26,7 +26,11 @@ pkgs.mkShell {
     pkgs.pkg-config
   ];
 
-  buildInputs = runtimeLibraries;
+  buildInputs = runtimeLibraries ++ [
+    pkgs.aws-lc
+    pkgs.sqlite
+    pkgs.zstd
+  ];
 
   packages = [
     b2n
@@ -66,6 +70,9 @@ pkgs.mkShell {
       [ -n "''${!original+x}" ] || export "$original=''${!1-__AXOME_UNSET__}"
       export "$1=$2"
     }
+    # aws-lc-sys detects pkg-config automatically; the other two require opt-in.
+    axome_export LIBSQLITE3_SYS_USE_PKG_CONFIG "1"
+    axome_export ZSTD_SYS_USE_PKG_CONFIG "1"
     axome_export RUST_SRC_PATH "${rust}/lib/rustlib/src/rust/library"
     # Nightly can type-check large crates in parallel (-Zthreads).
     axome_export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER "clang"

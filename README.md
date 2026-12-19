@@ -370,6 +370,8 @@ bun run app:dev
 
 The shell pins a Rust nightly so rustc can type-check a large crate on several threads. Dev builds keep incremental compilation, line numbers and optimized local inference, but skip optimization for most dependencies. Plain `cargo build` and `bun app:dev` use the same **Axome (Dev)** identity and database. Switching between them no longer changes the Tauri config.
 
+The dev shell provides AWS-LC, SQLite and Zstandard through `pkg-config` so Cargo need not compile their C sources. This doesn’t add a system-library requirement to the release packages.
+
 Build and run the Nix package from the checkout (stable Rust, release optimizations, embedded UI):
 
 ```sh

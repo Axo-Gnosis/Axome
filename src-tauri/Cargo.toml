@@ -43,6 +43,5 @@ wl-clipboard-rs = "0.9.3"
 [dev-dependencies]
 tauri = { version = "2", features = ["test"] }
 anyhow.workspace = true
-chrono.workspace = true
 axome-server = { path = "../src-crates/axome-server" }
 tempfile = "3"
