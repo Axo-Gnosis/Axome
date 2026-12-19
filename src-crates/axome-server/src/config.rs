@@ -43,6 +43,7 @@ pub fn load(path: &Path) -> anyhow::Result<ServerConfig> {
 }
 
 pub(crate) struct RunningConfig {
+    pub machine_id: String,
     pub path: PathBuf,
     pub bound: SocketAddr,
     pub listen: Option<SocketAddr>,
@@ -52,6 +53,7 @@ impl RunningConfig {
     pub fn view(&self) -> Result<ServerConfigView, ApiError> {
         let listen = self.listen.unwrap_or(load(&self.path)?.listen);
         Ok(ServerConfigView {
+            machine_id: self.machine_id.clone(),
             listen: listen.to_string(),
             network: !listen.ip().is_loopback(),
             config_path: self.path.to_string_lossy().into_owned(),

@@ -19,7 +19,7 @@
   } from '$lib/types/backend'
   import { getErrorMessage } from '$lib/utils/client-error'
   import { copyToClipboard } from '$lib/utils/clipboard'
-  import { splitRemotePath } from '$lib/utils/paths'
+  import { hostOf, splitLocation } from '$lib/utils/location'
   import { extensionAddsText, shortRevision, type ExtensionsState } from '../state/extensions.svelte'
 
   let {
@@ -80,7 +80,7 @@
   async function inspect(source?: AxoExtensionSource) {
     if (committing) return
     invalidateInspection()
-    const path = splitRemotePath(folder.trim())?.path ?? folder.trim()
+    const path = splitLocation(folder.trim()).path
     if (!source && tab === 'folder' && !path.startsWith('/')) {
       error = `Enter an absolute folder path on ${hostLabel}.`
       return
@@ -131,7 +131,7 @@
     const current = generation
     browsing = true
     try {
-      const server = host ? splitRemotePath(host)?.server : undefined
+      const server = hostOf(host)
       const path = localBrowser
         ? await localBrowser.dialogs.selectDirectory()
         : await backend.folders
@@ -139,7 +139,7 @@
             .then((home) => (current === generation ? selectFolder({ path: home }) : null))
       if (path && current === generation) {
         invalidateInspection()
-        folder = splitRemotePath(path)?.path ?? path
+        folder = splitLocation(path).path
       }
     } catch (cause) {
       if (current === generation) error = getErrorMessage(cause)

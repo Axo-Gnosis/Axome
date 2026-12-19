@@ -2,7 +2,8 @@
   import { onMount } from 'svelte'
   import { setHostConnection } from '$lib/api/hostConnection.svelte'
   import { registerHostTransport } from '$lib/api/transport'
-  import { createWebHostTransport } from '$lib/api/transport.web'
+  import { createHostClient } from '$lib/api/client'
+  import { createWebCarrier } from '$lib/api/carrier.web'
   import AppShell from '$lib/features/app-shell/AppShell.svelte'
   import WorkbenchPage from '$lib/features/app-shell/WorkbenchPage.svelte'
   import { releaseAllEntries } from '$lib/features/chat/registry'
@@ -19,12 +20,11 @@
 
   onMount(() => {
     const recovery = createWebRecovery()
-    const transport = createWebHostTransport({
-      // `bun run dev:web` serves this shell from Vite; the dev daemon lists that
-      // origin in web.allowedOrigins (.axome/scripts/dev-remote.fish).
-      origin: import.meta.env.DEV
-        ? ((import.meta.env.VITE_AXOME_ORIGIN as string | undefined) ?? 'http://127.0.0.1:7431')
-        : window.location.href,
+    // The dev daemon lists Vite's origin in web.allowedOrigins.
+    const origin = import.meta.env.DEV
+      ? ((import.meta.env.VITE_AXOME_ORIGIN as string | undefined) ?? 'http://127.0.0.1:7431')
+      : window.location.href
+    const transport = createHostClient(createWebCarrier(origin), {
       onConnectionState(state) {
         if (phase === 'leaving') return
         if (state === 'reconnecting') recovery.onDisconnected()
@@ -38,12 +38,10 @@
           notify.error('Could not restore web connection', getErrorMessage(error))
         })
       },
-      onLspDisconnected(serverDefinitionId) {
-        if (phase !== 'leaving') recovery.onLspDisconnected(serverDefinitionId)
-      }
+      onLspDisconnected: recovery.onLspDisconnected
     })
 
-    installPlatform(createWebPlatform({ readFileBytes: (request) => transport.readFileBytes(request) }))
+    installPlatform(createWebPlatform())
     registerHostTransport(transport)
 
     void transport.ready.then(

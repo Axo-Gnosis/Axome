@@ -6,17 +6,9 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 import { readText, writeText } from '@tauri-apps/plugin-clipboard-manager'
 import { save } from '@tauri-apps/plugin-dialog'
 import { openUrl } from '@tauri-apps/plugin-opener'
-import { splitRemotePath } from '$lib/utils/paths'
+import { hostOf } from '$lib/utils/location'
 import { loadStreamedAsset } from './assets'
-import type {
-  OpenTarget,
-  RunStatusEvent,
-  RemoteSettings,
-  RemoteStatus,
-  RemoteStatusEvent,
-  SettingsFileResult,
-  ShortcutsFileResult
-} from '$lib/types/backend'
+import type { OpenTarget, SettingsFileResult, ShortcutsFileResult } from '$lib/types/backend'
 import type { NativePlatform, OsDropEvent, Platform } from './index'
 
 function onEvent<T>(name: string, handler: (payload: T) => void): Promise<() => void> {
@@ -73,19 +65,6 @@ const native: NativePlatform = {
         suggestedName
       })
   },
-  remotes: {
-    pair: (link, name) => invoke<RemoteSettings>('pair_remote', { link, name }),
-    repair: (link, name) => invoke<RemoteSettings>('repair_remote', { link, name }),
-    clientFingerprint: () => invoke<string>('remote_client_fingerprint'),
-    status: (server) => invoke<RemoteStatus>('remote_status', { server }),
-    reconnect: (server) => invoke<void>('remote_reconnect', { server }),
-    rename: (server, name) => invoke<void>('rename_remote', { server, name }),
-    remove: (server) => invoke<void>('remove_remote', { server }),
-    onStatus: (handler) => onEvent<RemoteStatusEvent>('remote-status', handler)
-  },
-  runs: {
-    onStatus: (handler) => onEvent<RunStatusEvent>('run-status', handler)
-  },
   zoom: { setZoom: (level) => getCurrentWebview().setZoom(level) }
 }
 
@@ -106,11 +85,8 @@ export const desktopPlatform: Platform = {
     url: localAssetUrl,
     async load(folderPath, filePath, signal) {
       signal.throwIfAborted()
-      if (splitRemotePath(folderPath)) {
-        return loadStreamedAsset(folderPath, filePath, signal, async (request) => {
-          const bytes = await invoke<ArrayBuffer | number[]>('file_read_bytes', { ...request })
-          return bytes instanceof ArrayBuffer ? bytes : Uint8Array.from(bytes)
-        })
+      if (hostOf(folderPath)) {
+        return loadStreamedAsset(folderPath, filePath, signal)
       }
       return { url: localAssetUrl(folderPath, filePath), dispose() {} }
     }

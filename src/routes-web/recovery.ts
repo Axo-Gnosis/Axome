@@ -1,5 +1,5 @@
 import { markActiveWorkDisconnected, refreshActiveWork } from '$lib/features/active-work/state.svelte'
-import { invalidateLspServerEntries, restartLspServerDefinition } from '$lib/features/editor/lsp/registry'
+import { invalidateLspServerEntries, refreshLspFolderEnvironment } from '$lib/features/editor/lsp/registry'
 import { markProjectFilesStale } from '$lib/features/files/projectFiles.svelte'
 import { retryBranchPrefs } from '$lib/features/git/branches.svelte'
 import { retryCommitPrefs } from '$lib/features/git/commit.svelte'
@@ -18,7 +18,7 @@ import { getActiveFolderPath } from '$lib/features/workbench/state.svelte'
 import { getErrorMessage, logClientError } from '$lib/utils/client-error'
 
 export function createWebRecovery() {
-  const lostLspDefinitions = new Map<string, number>()
+  const lostLspFolders = new Map<string, number>()
   let generation = 0
   let lossRevision = 0
   let connected = true
@@ -35,14 +35,14 @@ export function createWebRecovery() {
     lspTimer = undefined
   }
 
-  function onLspDisconnected(serverDefinitionId: string): void {
+  function onLspDisconnected(folderPath: string): void {
     if (disposed) return
-    lostLspDefinitions.set(serverDefinitionId, ++lossRevision)
+    lostLspFolders.set(folderPath, ++lossRevision)
     scheduleLspRecovery()
   }
 
   function scheduleLspRecovery(): void {
-    if (disposed || !connected || recoveringLsp || lspTimer !== undefined || !lostLspDefinitions.size) return
+    if (disposed || !connected || recoveringLsp || lspTimer !== undefined || !lostLspFolders.size) return
     // The exit event must finish recording registry teardown before a replacement starts.
     lspTimer = window.setTimeout(() => {
       lspTimer = undefined
@@ -57,19 +57,22 @@ export function createWebRecovery() {
     const active = () => !disposed && connected && generation === current
     try {
       await Promise.all(
-        [...lostLspDefinitions].map(async ([id, revision]) => {
+        [...lostLspFolders].map(async ([folderPath, revision]) => {
           if (!active()) return
           try {
-            await restartLspServerDefinition(id, active)
-            if (active() && lostLspDefinitions.get(id) === revision) lostLspDefinitions.delete(id)
+            // A definition ID can be shared by unrelated machines. Rebuild only
+            // the disconnected folder, even when its configuration is unchanged.
+            invalidateLspServerEntries(folderPath)
+            await refreshLspFolderEnvironment(folderPath)
+            if (active() && lostLspFolders.get(folderPath) === revision) lostLspFolders.delete(folderPath)
           } catch (error) {
-            if (active()) logClientError('web LSP recovery failed', { serverDefinitionId: id, error })
+            if (active()) logClientError('web LSP recovery failed', { folderPath, error })
           }
         })
       )
     } finally {
       recoveringLsp = false
-      retryDelay = lostLspDefinitions.size ? Math.min(retryDelay * 2, 30_000) : 1000
+      retryDelay = lostLspFolders.size ? Math.min(retryDelay * 2, 30_000) : 1000
       scheduleLspRecovery()
     }
   }
@@ -141,7 +144,7 @@ export function createWebRecovery() {
     disposed = true
     generation++
     window.clearTimeout(lspTimer)
-    lostLspDefinitions.clear()
+    lostLspFolders.clear()
   }
 
   return { onDisconnected, onLspDisconnected, onReconnected, dispose }

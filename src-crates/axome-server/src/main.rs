@@ -114,6 +114,7 @@ async fn run() -> anyhow::Result<()> {
             tracing::info!("fingerprint {}", handle.fingerprint);
             let signal_result = tokio::select! {
                 result = wait_for_shutdown() => result,
+                _ = handle.quit_requested() => Ok(()),
                 _ = handle.closed() => Err(anyhow::anyhow!("service listener stopped unexpectedly")),
             };
             handle.shutdown().await;

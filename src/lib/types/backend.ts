@@ -48,6 +48,7 @@ export interface FolderEntry {
 }
 
 export interface ServerConfigView {
+  machineId: string
   listen: string
   network: boolean
   configPath: string
@@ -1049,19 +1050,29 @@ export interface ShellListing {
   default_preset: string | null
 }
 
-export interface RemoteSettings {
+export type MachineSource = 'direct' | 'coordinator'
+export interface Machine {
+  id: string
+  name: string
   address: string
+  source: MachineSource
+}
+
+export type MachineState = 'idle' | 'connecting' | 'connected' | 'unreachable'
+export interface MachineStatus {
+  state: MachineState
+  lastError: string | null
+}
+
+export interface MachineStatusEvent {
+  host: string
+  status: MachineStatus
+}
+
+export interface PairedDevice {
   fingerprint: string
-}
-
-export interface RemoteStatus {
-  connected: boolean
-  last_error: string | null
-  state: 'disconnected' | 'reconnecting' | 'connected' | 'error'
-}
-
-export interface RemoteStatusEvent extends RemoteStatus {
-  server: string
+  name: string
+  declared: boolean
 }
 
 export interface RunStatusEvent {
@@ -1385,7 +1396,7 @@ export interface EffectiveSettings {
   formatting: FormattingSettings
   shell: ShellSettings
   lsp: { servers: Record<string, EffectiveLspServerSettings> }
-  remotes: Record<string, RemoteSettings>
+  remotes: Record<string, { address: string; fingerprint: string }>
 }
 
 export type SettingsLayerKind = 'global' | 'folder'

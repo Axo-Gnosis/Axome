@@ -1,6 +1,6 @@
 import { platform } from '$lib/platform'
 import type { AssetHandle } from '$lib/platform'
-import { splitRemotePath } from '$lib/utils/paths'
+import { hostOf, splitLocation } from '$lib/utils/location'
 import { CONTENT_LIMIT, CONTENT_LIMIT_MESSAGE } from '$lib/features/chat/parts/parts'
 
 /**
@@ -9,13 +9,13 @@ import { CONTENT_LIMIT, CONTENT_LIMIT_MESSAGE } from '$lib/features/chat/parts/p
  */
 export function fileReference(path: string, folderPath: string, folder = false): string {
   const root = folderPath.replace(/\/$/, '') + '/'
-  const reference = path.startsWith(root) ? path.slice(root.length) : (splitRemotePath(path)?.path ?? path)
+  const reference = path.startsWith(root) ? path.slice(root.length) : splitLocation(path).path
   return folder ? reference.replace(/\/?$/, '/') : reference
 }
 
 /** Whether `path` is on the same host as `folderPath`, so axo there can open it. */
 export function onHost(path: string, folderPath: string): boolean {
-  return (splitRemotePath(path)?.server ?? null) === (splitRemotePath(folderPath)?.server ?? null)
+  return hostOf(path) === hostOf(folderPath)
 }
 
 /** `name`, or `stem-2.ext`, `stem-3.ext`, … when taken: the numbering axo uses when it saves content. */

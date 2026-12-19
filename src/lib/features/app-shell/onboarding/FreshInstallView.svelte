@@ -10,13 +10,14 @@
   import { openBrowser } from '$lib/features/browser/state.svelte'
   import { getCommandShortcut } from '$lib/features/command-palette/shortcuts/registry.svelte'
   import ShortcutPreview from '$lib/features/command-palette/shortcuts/ShortcutPreview.svelte'
-  import { openRemoteManager } from '$lib/features/remotes/actions'
+  import { openMachines } from '$lib/features/machines/actions'
+  import { platform } from '$lib/platform'
   import { openSettingsPage } from '$lib/features/settings/dialog/actions'
   import { getActiveFolderPath } from '$lib/features/workbench/focus.svelte'
-  import { hostRoot } from '$lib/utils/paths'
+  import { hostRootKey } from '$lib/utils/location'
   import appIconUrl from '$lib/assets/axome.svg?url'
 
-  const host = $derived(hostRoot(getActiveFolderPath()))
+  const host = $derived(hostRootKey(getActiveFolderPath()))
   // Resolve the lazily created state separately so the readiness check tracks its first provider read.
   const accounts = $derived(getHostAccountsState(host))
   const hasReadyProvider = $derived(accounts.providers.some(isReady))
@@ -77,7 +78,7 @@
         </div>
         <div class="flex shrink-0 flex-col items-center gap-1.5">
           <Button variant="default" size="sm" onclick={() => openBrowser()}>Open Folder...</Button>
-          <Button variant="text" size="xs" onclick={() => openRemoteManager()}>Pair a Server</Button>
+          {#if platform.native}<Button variant="text" size="xs" onclick={openMachines}>Pair a Machine</Button>{/if}
         </div>
       </li>
 

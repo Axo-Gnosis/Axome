@@ -31,6 +31,9 @@ pub enum ApiError {
     #[error("Remote error: {0}")]
     Remote(String),
 
+    #[error("Host {host} unavailable: {message}")]
+    HostUnavailable { host: String, message: String },
+
     #[error("Branch not fully merged: {branch}")]
     BranchUnmerged { branch: String, message: String },
 
@@ -90,6 +93,14 @@ impl Serialize for ApiError {
     where
         S: serde::Serializer,
     {
+        if let ApiError::HostUnavailable { host, message } = self {
+            let mut state = serializer.serialize_struct("ApiError", 3)?;
+            state.serialize_field("kind", "hostUnavailable")?;
+            state.serialize_field("host", host)?;
+            state.serialize_field("message", message)?;
+            return state.end();
+        }
+
         if let ApiError::BranchUnmerged { branch, message } = self {
             let mut state = serializer.serialize_struct("ApiError", 3)?;
             state.serialize_field("kind", "branchUnmerged")?;
@@ -205,6 +216,9 @@ impl Serialize for ApiError {
 impl From<ApiError> for WireError {
     fn from(error: ApiError) -> Self {
         match error {
+            ApiError::HostUnavailable { host, message } => {
+                WireError::HostUnavailable { host, message }
+            }
             ApiError::Database(message) => WireError::Database { message },
             ApiError::Pty(message) => WireError::Pty { message },
             ApiError::RunLaunchRejected(message) => WireError::RunLaunchRejected { message },
@@ -239,6 +253,9 @@ impl From<ApiError> for WireError {
 impl From<WireError> for ApiError {
     fn from(error: WireError) -> Self {
         match error {
+            WireError::HostUnavailable { host, message } => {
+                ApiError::HostUnavailable { host, message }
+            }
             WireError::Database { message } => ApiError::Database(message),
             WireError::Pty { message } => ApiError::Pty(message),
             WireError::RunLaunchRejected { message } => ApiError::RunLaunchRejected(message),

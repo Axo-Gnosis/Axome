@@ -3,7 +3,7 @@
 import { tick } from 'svelte'
 import { backend } from '$lib/api/backend'
 import { closeTransientModals, registerModal } from '$lib/utils/modalRegistry.svelte'
-import { serverOf } from '$lib/utils/paths'
+import { hostOf } from '$lib/utils/location'
 
 export interface NavigateBrowserRequest {
   kind?: 'navigate'
@@ -52,7 +52,7 @@ function select(kind: SelectBrowserRequest['kind'], path: string): Promise<Brows
   selectionFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
   const { promise, resolve } = Promise.withResolvers<BrowserSelection | null>()
   resolveSelection = resolve
-  request = { kind, path, server: serverOf(path) }
+  request = { kind, path, server: hostOf(path) }
   return promise
 }
 
@@ -88,14 +88,14 @@ export function closeBrowser(): void {
 /** All selection gestures canonicalize here; a replaced or cancelled request stays settled. */
 export async function completeSelection(path: string, folder: boolean, opening: SelectBrowserRequest): Promise<void> {
   if (request !== opening) return
-  if (serverOf(path) !== opening.server) {
+  if (hostOf(path) !== opening.server) {
     throw new Error('Select a folder on the initiating host.')
   }
   // Files come from listing an already resolved folder.
   if (!folder) return finishSelection({ path, folder })
   const resolved = await backend.folders.resolve(path)
   if (request !== opening) return
-  if (serverOf(resolved.path) !== opening.server) {
+  if (hostOf(resolved.path) !== opening.server) {
     throw new Error('Select a folder on the initiating host.')
   }
   finishSelection({ path: resolved.path, folder })

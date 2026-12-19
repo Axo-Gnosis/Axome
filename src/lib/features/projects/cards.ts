@@ -1,5 +1,6 @@
 import type { ActiveChatItem, ActiveTerminalItem, ProjectActivity, SavedProject } from '$lib/types/backend'
-import { normalizeAbsolutePath, splitRemotePath } from '$lib/utils/paths'
+import { hostOf } from '$lib/utils/location'
+import { normalizeAbsolutePath } from '$lib/utils/paths'
 import { projectName } from './paths'
 
 /** One local project card on the Pick Project view. */
@@ -40,7 +41,7 @@ export function buildProjectCards(
 
   const projects: ProjectCardData[] = []
   for (const item of saved) {
-    if (splitRemotePath(item.path)) continue
+    if (hostOf(item.path)) continue
     const key = normalizeAbsolutePath(item.path)
     const cached = activityByPath.get(key)
     const dailySessionCounts = cached?.daily_counts ?? EMPTY_COUNTS

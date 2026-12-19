@@ -1,13 +1,13 @@
 import type { StatusTone } from '$lib/components/ui/status-dot'
-import type { RemoteStatus } from '$lib/types/backend'
+import type { MachineState } from '$lib/types/backend'
 
-export function remoteTone(state: RemoteStatus['state'] | 'checking'): StatusTone {
+export function machineTone(state: MachineState): StatusTone {
   switch (state) {
     case 'connected':
       return 'success'
-    case 'error':
+    case 'unreachable':
       return 'danger'
-    case 'reconnecting':
+    case 'connecting':
       return 'waiting'
     default:
       return 'idle'

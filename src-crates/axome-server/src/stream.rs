@@ -94,22 +94,30 @@ impl StreamWriter {
             .await
             .map_err(|_| "stream write timed out".to_owned())?
             .map_err(|error| error.to_string()),
+            Self::Web { sink, .. } => write_web(sink, RAW_TAG, prefix, bytes).await,
+        }
+    }
+
+    pub(crate) async fn write_tagged_bytes(&mut self, tag: u8, body: &[u8]) -> Result<(), String> {
+        match self {
+            Self::Quic { send, .. } => timeout(
+                WRITE_TIMEOUT,
+                wire::write_tagged_bytes(send, tag, body, MAX_FRAME_BYTES),
+            )
+            .await
+            .map_err(|_| "stream write timed out".to_owned())?
+            .map_err(|error| error.to_string()),
+            Self::Web { sink, .. } => write_web(sink, tag, &[], body).await,
+        }
+    }
+
+    pub(crate) async fn reset(&mut self) {
+        match self {
+            Self::Quic { send, .. } => {
+                let _ = send.reset(0u32.into());
+            }
             Self::Web { sink, .. } => {
-                let length = prefix
-                    .len()
-                    .checked_add(bytes.len())
-                    .ok_or_else(|| "stream frame size overflow".to_owned())?;
-                if length > MAX_FRAME_BYTES {
-                    return Err(format!("frame exceeds {MAX_FRAME_BYTES}-byte limit"));
-                }
-                let mut frame = Vec::with_capacity(length + 1);
-                frame.push(RAW_TAG);
-                frame.extend_from_slice(prefix);
-                frame.extend_from_slice(bytes);
-                timeout(WRITE_TIMEOUT, sink.send(Message::Binary(frame.into())))
-                    .await
-                    .map_err(|_| "stream write timed out".to_owned())?
-                    .map_err(|error| format!("write stream frame: {error}"))
+                let _ = send_policy_close(sink, 1011).await;
             }
         }
     }
@@ -158,6 +166,24 @@ impl StreamWriter {
             }
         }
     }
+}
+
+async fn write_web(sink: &mut WebSink, tag: u8, prefix: &[u8], bytes: &[u8]) -> Result<(), String> {
+    let length = prefix
+        .len()
+        .checked_add(bytes.len())
+        .ok_or_else(|| "stream frame size overflow".to_owned())?;
+    if length > MAX_FRAME_BYTES {
+        return Err(format!("frame exceeds {MAX_FRAME_BYTES}-byte limit"));
+    }
+    let mut frame = Vec::with_capacity(length + 1);
+    frame.push(tag);
+    frame.extend_from_slice(prefix);
+    frame.extend_from_slice(bytes);
+    timeout(WRITE_TIMEOUT, sink.send(Message::Binary(frame.into())))
+        .await
+        .map_err(|_| "stream write timed out".to_owned())?
+        .map_err(|error| format!("write stream frame: {error}"))
 }
 
 async fn send_policy_close(sink: &mut WebSink, code: u16) -> Result<(), String> {
@@ -214,14 +240,41 @@ impl StreamReader {
     }
 
     pub(crate) async fn read_tagged<T: DeserializeOwned>(&mut self) -> Result<Frame<T>, String> {
+        match self.read_tagged_bytes().await? {
+            Some((JSON_TAG, body)) => {
+                serde_json::from_slice(&body)
+                    .map(Frame::Json)
+                    .map_err(|error| {
+                        if let Self::Web { stop, .. } = self {
+                            signal_stop(stop, 1008);
+                        }
+                        format!("decode stream frame: {error}")
+                    })
+            }
+            Some((RAW_TAG, body)) => Ok(Frame::Raw(body)),
+            Some(_) => unreachable!(),
+            None => Err("stream closed".to_owned()),
+        }
+    }
+
+    pub(crate) async fn read_tagged_bytes(&mut self) -> Result<Option<(u8, Bytes)>, String> {
         match self {
-            Self::Quic(recv) => wire::read_tagged_frame(recv)
-                .await
-                .map_err(|error| error.to_string())
-                .map(|frame| match frame {
-                    wire::Frame::Json(value) => Frame::Json(value),
-                    wire::Frame::Raw(bytes) => Frame::Raw(bytes.into()),
-                }),
+            Self::Quic(recv) => {
+                // Distinguish a FIN between frames from a truncated body: the wire
+                // codec deliberately treats all short reads as transport errors.
+                use tokio::io::AsyncReadExt;
+                let Some(first) = recv
+                    .read_chunk(1, true)
+                    .await
+                    .map_err(|error| error.to_string())?
+                else {
+                    return Ok(None);
+                };
+                wire::read_tagged_bytes(&mut first.bytes.chain(recv), MAX_FRAME_BYTES)
+                    .await
+                    .map(Some)
+                    .map_err(|error| error.to_string())
+            }
             Self::Web { stream, stop } => loop {
                 let message = match stream.next().await {
                     Some(Ok(message)) => message,
@@ -240,22 +293,16 @@ impl StreamReader {
                             signal_stop(stop, 1009);
                             return Err("stream frame exceeds size limit".to_owned());
                         }
-                        let result = match bytes.split_first() {
-                            Some((&JSON_TAG, body)) => serde_json::from_slice(body)
-                                .map(Frame::Json)
-                                .map_err(|error| format!("decode stream frame: {error}")),
-                            Some((&RAW_TAG, _)) => Ok(Frame::Raw(bytes.slice(1..))),
-                            _ => Err("unknown or missing stream frame tag".to_owned()),
-                        };
-                        if result.is_err() {
-                            signal_stop(stop, 1008);
+                        if let Some(&tag @ (JSON_TAG | RAW_TAG)) = bytes.first() {
+                            return Ok(Some((tag, bytes.slice(1..))));
                         }
-                        return result;
+                        signal_stop(stop, 1008);
+                        return Err("unknown or missing stream frame tag".to_owned());
                     }
                     Message::Ping(_) | Message::Pong(_) => continue,
                     Message::Close(_) => {
                         signal_stop(stop, 1000);
-                        return Err("stream closed".to_owned());
+                        return Ok(None);
                     }
                     Message::Text(_) => {
                         signal_stop(stop, 1008);

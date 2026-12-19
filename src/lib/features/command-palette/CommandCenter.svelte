@@ -14,7 +14,6 @@
     CommandGroup as CommandGroupType
   } from '$lib/features/command-palette/commands/types'
   import { getFilePaletteGroups } from '$lib/features/command-palette/commands/files.svelte'
-  import { refreshServers } from '$lib/features/remotes/servers.svelte'
   import { getRecentCommandIds, recordRecentCommand } from '$lib/features/command-palette/commands/recents.svelte'
   import {
     consumePendingInitialSearch,
@@ -86,11 +85,6 @@
       ? getFilePaletteGroups(fileFolderPath, filterQuery, filePick ? settlePaletteFilePick : undefined)
       : []
   )
-
-  $effect(() => {
-    if (!open) return
-    if (paletteMode === 'default') void refreshServers()
-  })
 
   // Files mode reads from a per-folder cache; warm it on entry so the
   // first keystroke after typing `/` already sees results.

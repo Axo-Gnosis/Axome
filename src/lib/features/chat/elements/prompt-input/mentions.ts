@@ -2,7 +2,8 @@ import type { FolderEntry } from '$lib/types/backend'
 import { backend } from '$lib/api/backend'
 import { ensureProjectFiles, getProjectFilePaths } from '$lib/features/files/projectFiles.svelte'
 import { rankPaths } from '$lib/features/files/rankPaths'
-import { basename, dirname, remotePath, serverOf, splitRemotePath } from '$lib/utils/paths'
+import { hostOf, locationKey, splitLocation } from '$lib/utils/location'
+import { basename, dirname } from '$lib/utils/paths'
 import { fileReference } from './attachments'
 
 /** The `@mention` being typed at the end of the text before the caret; group 1 is what follows `@`. */
@@ -44,23 +45,23 @@ async function projectMentionPaths(folder: string, directory: string): Promise<s
 
 /** `relative` (which may climb with `..`) joined onto absolute `base`, keeping an `axome://server` prefix. */
 function joinHostPath(base: string, relative: string): string {
-  const remote = splitRemotePath(base)
+  const remote = splitLocation(base)
   const segments: string[] = []
-  for (const segment of `${remote?.path ?? base}/${relative}`.split('/')) {
+  for (const segment of `${remote.path}/${relative}`.split('/')) {
     if (segment === '..') segments.pop()
     else if (segment && segment !== '.') segments.push(segment)
   }
-  return remotePath(remote?.server, `/${segments.join('/')}`)
+  return locationKey(remote.host, `/${segments.join('/')}`)
 }
 
 /** What the folder `typed` names on the chat's host holds; nothing when it doesn't exist. */
 async function outsideEntries(folder: string, typed: string, hidden: boolean): Promise<FolderEntry[]> {
   try {
-    const server = serverOf(folder)
+    const server = hostOf(folder)
     const base = typed.startsWith('~/')
       ? await backend.folders.home(server)
       : typed.startsWith('/')
-        ? remotePath(server, '/')
+        ? locationKey(server, '/')
         : folder
     return await backend.folders.listEntries(joinHostPath(base, typed.replace(/^~\//, '')), hidden)
   } catch {

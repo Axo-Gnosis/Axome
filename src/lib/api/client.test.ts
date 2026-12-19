@@ -1,0 +1,134 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { locationKey } from '$lib/utils/location'
+import { createHostClient } from './client'
+import { EMPTY_PTY_CURSOR } from './transport'
+
+const host = 'a'.repeat(64)
+const other = 'b'.repeat(64)
+const local = { settings: { window: 1, typography: 2, remotes: {}, shell: 0 }, diagnostics: [{ path: '/local' }] }
+const remote = {
+  settings: { window: 3, typography: 4, remotes: { b: 1 }, shell: 9 },
+  diagnostics: [{ path: '/remote' }]
+}
+
+function session() {
+  const calls: unknown[] = []
+  const streams: unknown[] = []
+  let push!: (message: string) => void
+  let disconnect!: () => void
+  const client = createHostClient(
+    {
+      async openControl(on) {
+        push = on.text
+        disconnect = on.close
+        return {
+          connectionId: 'session',
+          bufferedAmount: () => 0,
+          close: on.close,
+          send(message) {
+            const { id, host, request } = JSON.parse(message)
+            calls.push([host, request.method, request.params])
+            const params = request.method === 'settings_get_effective' ? (host ? remote : local) : null
+            on.text(JSON.stringify({ id, response: { Ok: { method: request.method, params } } }))
+          }
+        }
+      },
+      async openStream(_, text, on) {
+        const { host, open } = JSON.parse(text)
+        streams.push([host, open.kind, open.folder_path ?? open.project_path])
+        const frame =
+          open.kind === 'pty'
+            ? { kind: 'event', sequence: 1, event: { type: 'synced', run_id: open.run_id } }
+            : { kind: 'ready' }
+        on.frame(new TextEncoder().encode('\0' + JSON.stringify(frame)))
+        return { send: async () => {}, close: on.close }
+      }
+    },
+    { onConnectionState() {}, onLspDisconnected() {}, onReconnected() {} }
+  )
+  function status(state: string) {
+    push(JSON.stringify({ event: { type: 'host_status', host, status: { state, lastError: null } } }))
+  }
+  return { client, calls, streams, status, disconnect: () => disconnect() }
+}
+
+test('remote effective settings overlay uses local global sections and appends local diagnostics', async () => {
+  const { client, calls } = session()
+  try {
+    await client.ready
+    const result = await client.call('settings_get_effective', { folderPath: locationKey(host, '/p') })
+    assert.deepEqual(calls, [
+      [host, 'settings_get_effective', { folder_path: '/p' }],
+      [undefined, 'settings_get_effective', { folder_path: null }]
+    ])
+    assert.deepEqual(result, {
+      settings: { ...local.settings, shell: 9 },
+      diagnostics: [{ path: locationKey(host, '/remote'), origin: 'host' }, ...local.diagnostics]
+    })
+  } finally {
+    client.dispose()
+  }
+})
+
+test('host recovery reclaims, rewatches and reattaches only that host; control recovery restores all', async () => {
+  const { client, calls, streams, status, disconnect } = session()
+  const runs: unknown[] = []
+  const flush = () => new Promise<void>((resolve) => setImmediate(resolve))
+  try {
+    await client.ready
+    await client.subscribe('run-status', (event) => runs.push(event))
+    for (const machine of [null, host, other]) {
+      const folderPath = locationKey(machine, '/p')
+      await client.call('folder_claim', { folderPath })
+      await client.call('files_watch_dirs', { projectPath: folderPath, dirs: ['src'] })
+      await client.openStream(
+        { method: 'file_watch', params: { projectPath: folderPath, filePath: 'file' } },
+        { onChanged() {} }
+      ).ready
+      await client.openStream(
+        {
+          method: 'pty_attach_view',
+          params: {
+            folderPath,
+            runId: machine ?? 'local',
+            viewId: 'view',
+            cols: 80,
+            rows: 24,
+            terminal: { type: 'shell' },
+            cursor: EMPTY_PTY_CURSOR
+          }
+        },
+        { onReplay: () => true }
+      ).ready
+    }
+    calls.length = streams.length = 0
+    status('connected')
+    status('unreachable')
+    status('connecting')
+    status('connected')
+    status('connected')
+    await flush()
+    assert.deepEqual(client.statuses(), { [host]: { state: 'connected', lastError: null } })
+    assert.deepEqual(calls, [
+      [host, 'folder_claim', { folder_path: '/p' }],
+      [host, 'files_watch_dirs', { project_path: '/p', dirs: ['src'] }]
+    ])
+    assert.deepEqual(streams, [
+      [host, 'pty', '/p'],
+      [host, 'file_watch', '/p']
+    ])
+    assert.deepEqual(runs, [
+      { runId: host, state: 'reconnecting' },
+      { runId: host, state: 'connected' }
+    ])
+    calls.length = streams.length = 0
+    disconnect()
+    client.reconnect?.()
+    await flush()
+    assert.equal(calls.length, 6)
+    assert.equal(streams.length, 6)
+  } finally {
+    client.dispose()
+  }
+})

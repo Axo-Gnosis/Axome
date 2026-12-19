@@ -17,6 +17,19 @@ static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 pub struct Fingerprint(pub [u8; 32]);
 
 impl Fingerprint {
+    pub fn id(&self) -> String {
+        hex::encode(self.0)
+    }
+
+    pub fn from_id(id: &str) -> Result<Self, RemoteError> {
+        if id.len() != 64 || id.bytes().any(|b| b.is_ascii_uppercase()) {
+            return Err(RemoteError::Identity(
+                "expected a 64-character lowercase hex machine id".into(),
+            ));
+        }
+        id.parse().map_err(RemoteError::Identity)
+    }
+
     pub fn of_cert(cert: &CertificateDer<'_>) -> Self {
         Self(Sha256::digest(cert.as_ref()).into())
     }
@@ -24,7 +37,7 @@ impl Fingerprint {
 
 impl fmt::Display for Fingerprint {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "SHA256:{}", hex::encode(self.0))
+        write!(formatter, "SHA256:{}", self.id())
     }
 }
 
@@ -333,6 +346,13 @@ mod tests {
     #[test]
     fn fingerprint_display_parse_round_trip() {
         let fingerprint = Fingerprint([0xab; 32]);
+        assert_eq!(fingerprint.id(), "ab".repeat(32));
+        assert_eq!(
+            Fingerprint::from_id(&fingerprint.id()).unwrap(),
+            fingerprint
+        );
+        assert!(Fingerprint::from_id(&fingerprint.to_string()).is_err());
+        assert!(Fingerprint::from_id(&fingerprint.id().to_uppercase()).is_err());
         assert_eq!(
             fingerprint.to_string(),
             "SHA256:abababababababababababababababababababababababababababababababab"

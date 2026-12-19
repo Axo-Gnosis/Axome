@@ -128,9 +128,12 @@ impl LspStreams {
     ) -> Result<(), ApiError> {
         let client = router.client(server).await?;
         let (send, mut recv) = client
-            .open_stream(Open::Lsp {
-                session_id: session_id.to_owned(),
-            })
+            .open_stream(
+                None,
+                Open::Lsp {
+                    session_id: session_id.to_owned(),
+                },
+            )
             .await
             .map_err(|error| remote_error(server, error))?;
         let service = if server == LOCAL {

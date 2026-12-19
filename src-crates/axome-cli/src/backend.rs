@@ -12,8 +12,9 @@ use axome_protocol::{
     errors::ApiError,
     local::HostDirs,
     memory::MemoryCaptureRun,
-    rpc::{ChatDown, HostEventWire, Open},
+    rpc::{ChatDown, EventFrame, HostEventWire, Open},
 };
+use futures_util::StreamExt;
 use tokio::{runtime::Runtime, sync::mpsc};
 
 /// Lightweight, cloneable host notifications for the CLI event loop.
@@ -254,10 +255,14 @@ impl Backend {
     }
 
     pub(crate) async fn subscribe_host_events(&self) -> Result<mpsc::Receiver<HostNotice>> {
-        let (_, mut recv) = self.client.open_stream(Open::Events).await?;
+        let events = self.client.events().await?;
         let (tx, rx) = mpsc::channel(128);
         tokio::spawn(async move {
-            while let Ok(event) = read_frame(&mut recv).await {
+            tokio::pin!(events);
+            while let Some(Ok(frame)) = events.next().await {
+                let EventFrame::Host { event, .. } = frame else {
+                    continue;
+                };
                 if let Some(notice) = map_host_event(event) {
                     if tx.send(notice).await.is_err() {
                         break;
@@ -276,11 +281,14 @@ impl Backend {
         let attach_id = uuid::Uuid::new_v4().to_string();
         let (send, recv) = self
             .client
-            .open_stream(Open::Chat {
-                attach_id: attach_id.clone(),
-                folder_path,
-                session_id: session_id.clone(),
-            })
+            .open_stream(
+                None,
+                Open::Chat {
+                    attach_id: attach_id.clone(),
+                    folder_path,
+                    session_id: session_id.clone(),
+                },
+            )
             .await?;
         let (tx, events) = mpsc::unbounded_channel();
         tokio::spawn(forward_chat(send, recv, tx));

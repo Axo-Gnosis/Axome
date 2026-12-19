@@ -3,7 +3,8 @@ import type { StreamHandle } from '$lib/api/transport'
 import { filePathToLanguage, isBinaryFile } from '$lib/features/editor/languageMap'
 import { modelWorkspacePath, REMOTE_MODEL_SCHEME } from '$lib/features/editor/renderers/monaco/text/modelCache'
 import type { LspDocumentSelector, LspEvent, LspServerSettingsEntry } from '$lib/types/backend'
-import { basename, splitRemotePath, toProjectRelativePath } from '$lib/utils/paths'
+import { splitLocation } from '$lib/utils/location'
+import { basename, toProjectRelativePath } from '$lib/utils/paths'
 import { platform } from '$lib/platform'
 
 const LSP_MARKER_OWNER = 'axome-lsp'
@@ -388,7 +389,7 @@ class LspRegistry {
     const existing = this.serverInstances.get(key)
     if (existing) return existing
 
-    const remote = splitRemotePath(context.folderPath)
+    const remote = splitLocation(context.folderPath)
     const settings = entry.config.settings ?? null
     const instance: ServerInstance = {
       key,
@@ -396,8 +397,8 @@ class LspRegistry {
       // different window or browser tab needs its own stream lease.
       sessionId: `${key}@${platform.clientId}`,
       folderPath: context.folderPath,
-      remoteServer: remote?.server ?? null,
-      rootLspPath: remote?.path ?? context.folderPath,
+      remoteServer: remote.host,
+      rootLspPath: remote.path,
       order,
       entry,
       status: 'starting',

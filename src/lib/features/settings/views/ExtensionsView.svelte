@@ -7,7 +7,7 @@
   import { StatusDot } from '$lib/components/ui/status-dot'
   import { Switch } from '$lib/components/ui/switch'
   import type { AxoExtension, AxoProjectAccess } from '$lib/types/backend'
-  import { splitRemotePath } from '$lib/utils/paths'
+  import { splitLocation } from '$lib/utils/location'
   import {
     clearExtensionProjectScroll,
     closeExtensionDetail,
@@ -50,7 +50,7 @@
   // SettingsDialog keys this view on both the owner and its project.
   const controls = untrack(() => createExtensionsState(host, folderPath))
   onDestroy(controls.release)
-  const scopeFolder = $derived(folderPath ? (splitRemotePath(folderPath)?.path ?? folderPath) : null)
+  const scopeFolder = $derived(folderPath ? splitLocation(folderPath).path : null)
   const detailTarget = $derived(getExtensionDetail())
   const projectDetail = $derived(detailTarget?.project ?? false)
   const detail = $derived(

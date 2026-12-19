@@ -142,10 +142,6 @@ pub fn restart_unit() -> Result<(), LocalServiceError> {
     check_unit(systemctl("restart").output())
 }
 
-pub fn stop_unit() -> Result<(), LocalServiceError> {
-    check_unit(systemctl("stop").output())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,4 +1,7 @@
-// Browser control wire conversion. Nested domain values belong to their own schemas.
+import type { MachineStatus } from '$lib/types/backend'
+import { locationKey } from '$lib/utils/location'
+
+// Control wire conversion. Nested domain values belong to their own schemas.
 export const MAX_FRAME_BYTES = 64 * 1024 * 1024
 export const DISCONNECTED = 'Disconnected from server'
 export const OUTCOME_UNKNOWN = 'Disconnected from server; operation outcome may be unknown'
@@ -44,9 +47,11 @@ function field(value: Record<string, unknown>, key: string): string {
 }
 
 /** Preserve ApiError's structured variants for frontend conflict/limit decisions. */
-export function normalizeWireError(value: unknown): Error | Record<string, unknown> {
+export function normalizeWireError(value: unknown, host: string | null = null): Error | Record<string, unknown> {
   if (!record(value) || typeof value.kind !== 'string') return new Error('Remote error: malformed wire error')
   switch (value.kind) {
+    case 'host_unavailable':
+      return { kind: 'hostUnavailable', host: field(value, 'host'), message: field(value, 'message') }
     case 'run_launch_rejected':
       return { kind: 'runLaunchRejected', message: field(value, 'message') }
     case 'branch_unmerged':
@@ -65,7 +70,7 @@ export function normalizeWireError(value: unknown): Error | Record<string, unkno
       return { kind: 'mergeConflicts', message: field(value, 'message') }
     case 'branch_in_worktree': {
       const branch = field(value, 'branch')
-      const path = field(value, 'path')
+      const path = locationKey(host, field(value, 'path'))
       return {
         kind: 'branchInWorktree',
         branch,
@@ -74,7 +79,11 @@ export function normalizeWireError(value: unknown): Error | Record<string, unkno
       }
     }
     case 'worktree_has_changes':
-      return { kind: 'worktreeHasChanges', path: field(value, 'path'), message: field(value, 'message') }
+      return {
+        kind: 'worktreeHasChanges',
+        path: locationKey(host, field(value, 'path')),
+        message: field(value, 'message')
+      }
     case 'conflict_markers': {
       const { paths } = value
       if (!Array.isArray(paths) || !paths.every((path) => typeof path === 'string')) {
@@ -110,13 +119,13 @@ export function normalizeWireError(value: unknown): Error | Record<string, unkno
   }
 }
 
-export type ControlMessage =
-  | { ready: { connection_id: string } }
-  | { ping: number }
-  | { id: number; response: { Ok: { method: string; params: unknown } } | { Err: unknown } }
-  | { event: { kind: string; payload: unknown } }
+export type EventFrame =
+  | { type: 'host'; host?: string; event: { kind: string; payload: unknown } }
+  | { type: 'host_status'; host: string; status: MachineStatus }
+  | { type: 'service_stopping'; quit: boolean }
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+export type ControlMessage =
+  { id: number; response: { Ok: { method: string; params: unknown } } | { Err: unknown } } | { event: EventFrame }
 
 export function decodeControlMessage(raw: string): ControlMessage {
   if (raw.length > MAX_FRAME_BYTES || (raw.length * 3 > MAX_FRAME_BYTES && utf8ByteLength(raw) > MAX_FRAME_BYTES)) {
@@ -129,24 +138,6 @@ export function decodeControlMessage(raw: string): ControlMessage {
     throw new Error('Invalid control message JSON')
   }
   if (!record(value)) throw new Error('Invalid control message')
-  if ('ping' in value) {
-    if (Object.keys(value).length !== 1 || !Number.isSafeInteger(value.ping) || Number(value.ping) < 0)
-      throw new Error('Invalid control heartbeat')
-    return value as ControlMessage
-  }
-  if ('ready' in value) {
-    const ready = value.ready
-    if (
-      Object.keys(value).length !== 1 ||
-      !record(ready) ||
-      Object.keys(ready).length !== 1 ||
-      typeof ready.connection_id !== 'string' ||
-      !UUID.test(ready.connection_id)
-    ) {
-      throw new Error('Invalid control ready message')
-    }
-    return value as ControlMessage
-  }
   if ('id' in value) {
     if (
       Object.keys(value).length !== 2 ||
@@ -167,14 +158,27 @@ export function decodeControlMessage(raw: string): ControlMessage {
     }
     return value as ControlMessage
   }
-  if (
-    Object.keys(value).length === 1 &&
-    'event' in value &&
-    record(value.event) &&
-    typeof value.event.kind === 'string' &&
-    'payload' in value.event
-  ) {
-    return value as ControlMessage
+  if (Object.keys(value).length === 1 && record(value.event)) {
+    const frame = value.event
+    if (frame.type === 'service_stopping' && typeof frame.quit === 'boolean') return value as ControlMessage
+    if (
+      frame.type === 'host_status' &&
+      typeof frame.host === 'string' &&
+      record(frame.status) &&
+      typeof frame.status.state === 'string' &&
+      ['idle', 'connecting', 'connected', 'unreachable'].includes(frame.status.state) &&
+      (frame.status.lastError === null || typeof frame.status.lastError === 'string')
+    )
+      return value as ControlMessage
+    if (
+      frame.type === 'host' &&
+      (frame.host == null || typeof frame.host === 'string') &&
+      record(frame.event) &&
+      typeof frame.event.kind === 'string' &&
+      'payload' in frame.event
+    ) {
+      return value as ControlMessage
+    }
   }
   throw new Error('Invalid control message')
 }

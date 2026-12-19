@@ -4,6 +4,7 @@ use crate::{
     file_stream,
     folders::{require_absolute, FolderOperation},
     lsp_stream, pty_stream,
+    relay::Destination,
     session::Session,
     stream::{StreamReader, StreamWriter},
 };
@@ -25,6 +26,7 @@ pub(crate) enum OpenOutcome {
 
 /// Serve a data open after the transport has checked its connection policy.
 pub(crate) async fn serve_open(
+    destination: Destination,
     open: Open,
     host: Arc<Host>,
     context: Arc<ServerContext>,
@@ -33,6 +35,10 @@ pub(crate) async fn serve_open(
     reader: StreamReader,
     shutdown: watch::Receiver<bool>,
 ) -> OpenOutcome {
+    if let Destination::Machine(upstream) = destination {
+        upstream.stream(open, writer, reader, shutdown).await;
+        return OpenOutcome::Complete;
+    }
     match open {
         Open::Pty {
             run_id,

@@ -4,16 +4,17 @@ use super::{
 };
 use crate::host_events::DesktopEvent;
 use crate::host_events::EventSink;
-use axome_client::{wire::read_frame, Fingerprint, Identity, RemoteClient};
+use axome_client::{Fingerprint, Identity, RemoteClient};
 use axome_protocol::errors::ApiError;
 use axome_protocol::{
     active_work::ActiveWorkSnapshot,
-    rpc::{HostEventWire, Open, Reply, Request},
+    rpc::{EventFrame, HostEventWire, Reply, Request},
     settings::{
         EffectiveSettingsPayload, RemoteSettings, SettingsDiagnostic, SettingsOrigin,
         WindowSettings,
     },
 };
+use futures_util::StreamExt;
 use parking_lot::Mutex;
 use std::{
     collections::{BTreeMap, HashMap},
@@ -198,7 +199,7 @@ impl WorkspaceRouter {
             return Ok(None);
         };
         let mut snapshot = client
-            .call_as(&Request::ActiveWorkList {}, Reply::active_work_list)
+            .call_as(None, &Request::ActiveWorkList {}, Reply::active_work_list)
             .await
             .map_err(|error| remote_error(server, error))?;
         if client.is_closed() {
@@ -599,7 +600,7 @@ async fn run_events(router: Weak<RouterInner>, slot: Weak<RemoteSlot>, server: S
                 continue;
             }
         };
-        let Ok((_send, mut recv)) = client.open_stream(Open::Events).await else {
+        let Ok(events) = client.events().await else {
             router_now.evict(&server, &client).await;
             drop(router_now);
             drop(slot_now);
@@ -618,10 +619,11 @@ async fn run_events(router: Weak<RouterInner>, slot: Weak<RemoteSlot>, server: S
         drop(router_now);
         drop(slot_now);
 
+        tokio::pin!(events);
         loop {
             tokio::select! {
-                frame = read_frame::<HostEventWire>(&mut recv) => match frame {
-                    Ok(event) => {
+                frame = events.next() => match frame {
+                    Some(Ok(EventFrame::Host { host: None, event })) => {
                         if server != LOCAL && matches!(event, HostEventWire::ProjectsChanged { .. }) {
                             continue;
                         }
@@ -633,7 +635,9 @@ async fn run_events(router: Weak<RouterInner>, slot: Weak<RemoteSlot>, server: S
                             tracing::warn!(%server, %error, "remote host event delivery failed");
                         }
                     }
-                    Err(error) => {
+                    Some(Ok(_)) => continue,
+                    None => break,
+                    Some(Err(error)) => {
                         tracing::warn!(%server, %error, "remote events stream lost");
                         break;
                     }
@@ -661,6 +665,7 @@ async fn restore_claims(server: &str, slot: &RemoteSlot, client: &RemoteClient) 
     for (folder, claim) in claims {
         let claim_result = client
             .call_as(
+                None,
                 &Request::FolderClaim {
                     folder_path: folder.clone(),
                 },
@@ -675,6 +680,7 @@ async fn restore_claims(server: &str, slot: &RemoteSlot, client: &RemoteClient) 
             let dirs = claim.watch_dirs();
             let result = client
                 .call_as(
+                    None,
                     &Request::FilesWatchDirs {
                         project_path: folder.clone(),
                         dirs,
@@ -689,6 +695,7 @@ async fn restore_claims(server: &str, slot: &RemoteSlot, client: &RemoteClient) 
         if claim.git {
             let result = client
                 .call_as(
+                    None,
                     &Request::GitWatch {
                         project_path: folder.clone(),
                     },

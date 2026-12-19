@@ -1,7 +1,7 @@
 import { backend } from '$lib/api/backend'
 import type { AxoAccountUsage, AxoModelPolicyRules, AxoModelsFile, AxoPiStatus, AxoProvider } from '$lib/types/backend'
 import { getErrorMessage } from '$lib/utils/client-error'
-import { splitRemotePath } from '$lib/utils/paths'
+import { hostOf } from '$lib/utils/location'
 import { denseModelRules } from './policyRules'
 import { isSignedInAccount } from './providers'
 
@@ -69,7 +69,7 @@ function entryFor(host: string | null): Entry {
       refreshError: null,
       refreshErrors: {}
     })
-    const server = host === null ? null : (splitRemotePath(host)?.server ?? null)
+    const server = hostOf(host)
     entry = {
       host,
       server,

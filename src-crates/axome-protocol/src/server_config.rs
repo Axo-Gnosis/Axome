@@ -38,6 +38,7 @@ pub struct ServerConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerConfigView {
+    pub machine_id: String,
     pub listen: String,
     pub network: bool,
     pub config_path: String,

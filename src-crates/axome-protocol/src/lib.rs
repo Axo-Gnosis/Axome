@@ -14,6 +14,7 @@ pub mod git;
 pub mod integrations;
 pub mod local;
 pub mod lsp;
+pub mod machines;
 pub mod memory;
 pub mod nix_env;
 pub mod notes;

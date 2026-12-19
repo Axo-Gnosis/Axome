@@ -1,4 +1,4 @@
-use crate::folders::FolderRegistry;
+use crate::{events::HostEvents, folders::FolderRegistry, relay::Upstream};
 use axome_client::Fingerprint;
 use axome_core::Host;
 use axome_protocol::rpc::WireError;
@@ -13,6 +13,10 @@ pub(crate) struct Session {
     pub fingerprint: Option<Fingerprint>,
     pub authorized: bool,
     pub local: bool,
+    /// Only local QUIC clients and this service's web page can route.
+    pub can_route: bool,
+    pub upstreams: HashMap<String, Arc<Upstream>>,
+    pub forwarded: HostEvents,
     pub subscriber_id: String,
     pub folders: HashSet<PathBuf>,
     pub folder_aliases: HashMap<PathBuf, PathBuf>,
@@ -26,6 +30,9 @@ impl Session {
             fingerprint,
             authorized,
             local,
+            can_route: local,
+            upstreams: HashMap::new(),
+            forwarded: tokio::sync::broadcast::channel(1024).0,
             subscriber_id: uuid::Uuid::new_v4().to_string(),
             folders: HashSet::new(),
             folder_aliases: HashMap::new(),
@@ -59,6 +66,9 @@ pub(crate) async fn cleanup_session(
 ) -> Result<(), WireError> {
     let (folders, subscriber_id) = {
         let mut session = session.lock().await;
+        for (_, upstream) in session.upstreams.drain() {
+            upstream.close();
+        }
         if let Some((_, stop)) = session.events.take() {
             let _ = stop.send(true);
         }

@@ -296,12 +296,15 @@ async fn stream_loop(
             }
         };
         let (mut send, mut recv) = match client
-            .open_stream(Open::Pty {
-                run_id: run_id.to_owned(),
-                folder_path: terminal.folder_path.clone(),
-                terminal: terminal.kind.clone(),
-                cursor,
-            })
+            .open_stream(
+                None,
+                Open::Pty {
+                    run_id: run_id.to_owned(),
+                    folder_path: terminal.folder_path.clone(),
+                    terminal: terminal.kind.clone(),
+                    cursor,
+                },
+            )
             .await
         {
             Ok(streams) => streams,

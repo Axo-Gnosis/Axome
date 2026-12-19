@@ -2,7 +2,7 @@
 use crate::support;
 
 use anyhow::{Context, Result};
-use axome_client::{wire::read_frame, RemoteClient, RemoteError};
+use axome_client::{RemoteClient, RemoteError};
 use axome_core::services::{app_state_kv::AppStateKvService, db::DatabaseService};
 use axome_protocol::{
     folder::{PathRootKind, SavedProject},
@@ -13,7 +13,7 @@ use axome_protocol::{
     },
 };
 use std::{fs, path::Path, time::Duration};
-use support::Daemon;
+use support::{next_host_event, Daemon};
 use tokio::time::timeout;
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -48,9 +48,7 @@ async fn assert_projects_event(
 ) -> Result<()> {
     timeout(WAIT, async {
         loop {
-            if let HostEventWire::ProjectsChanged { projects } =
-                read_frame::<HostEventWire>(recv).await?
-            {
+            if let HostEventWire::ProjectsChanged { projects } = next_host_event(recv).await? {
                 assert_eq!(projects, expected, "event must carry the committed catalog");
                 return Ok::<(), anyhow::Error>(());
             }
@@ -66,6 +64,7 @@ async fn kv_and_projects(daemon: Daemon) -> Result<Daemon> {
     assert_wire_error(
         unpaired
             .call_as(
+                None,
                 &Request::AppStateGet {
                     key: (KEY).to_owned(),
                 },
@@ -80,6 +79,7 @@ async fn kv_and_projects(daemon: Daemon) -> Result<Daemon> {
     assert_eq!(
         client
             .call_as(
+                None,
                 &Request::AppStateGet {
                     key: KEY.to_owned()
                 },
@@ -90,6 +90,7 @@ async fn kv_and_projects(daemon: Daemon) -> Result<Daemon> {
     );
     client
         .call_as(
+            None,
             &Request::AppStatePut {
                 key: (KEY).to_owned(),
                 value_json: ("{  \"values\": [1]  }").to_owned(),
@@ -100,6 +101,7 @@ async fn kv_and_projects(daemon: Daemon) -> Result<Daemon> {
     assert_eq!(
         client
             .call_as(
+                None,
                 &Request::AppStateGet {
                     key: KEY.to_owned()
                 },
@@ -112,6 +114,7 @@ async fn kv_and_projects(daemon: Daemon) -> Result<Daemon> {
     let latest = "{\n  \"values\": [2],\n  \"mark\": \"latest\"\n}";
     client
         .call_as(
+            None,
             &Request::AppStatePut {
                 key: (KEY).to_owned(),
                 value_json: (latest).to_owned(),
@@ -124,6 +127,7 @@ async fn kv_and_projects(daemon: Daemon) -> Result<Daemon> {
     assert_eq!(
         client
             .call_as(
+                None,
                 &Request::AppStateGet {
                     key: KEY.to_owned()
                 },
@@ -139,6 +143,7 @@ async fn kv_and_projects(daemon: Daemon) -> Result<Daemon> {
     assert_eq!(
         client
             .call_as(
+                None,
                 &Request::AppStateGet {
                     key: KEY.to_owned()
                 },
@@ -153,6 +158,7 @@ async fn kv_and_projects(daemon: Daemon) -> Result<Daemon> {
     assert_eq!(
         other_client
             .call_as(
+                None,
                 &Request::AppStateGet {
                     key: KEY.to_owned()
                 },
@@ -165,6 +171,7 @@ async fn kv_and_projects(daemon: Daemon) -> Result<Daemon> {
     other.handle.shutdown().await;
     client
         .call_as(
+            None,
             &Request::AppStateDelete {
                 key: (KEY).to_owned(),
             },
@@ -173,6 +180,7 @@ async fn kv_and_projects(daemon: Daemon) -> Result<Daemon> {
         .await?;
     client
         .call_as(
+            None,
             &Request::AppStateDelete {
                 key: (KEY).to_owned(),
             },
@@ -182,6 +190,7 @@ async fn kv_and_projects(daemon: Daemon) -> Result<Daemon> {
     assert_eq!(
         client
             .call_as(
+                None,
                 &Request::AppStateGet {
                     key: KEY.to_owned()
                 },
@@ -195,12 +204,12 @@ async fn kv_and_projects(daemon: Daemon) -> Result<Daemon> {
         key: "saved_projects".into(),
     };
     assert!(client
-        .call_as(&Request::ProjectsList {}, Reply::projects_list)
+        .call_as(None, &Request::ProjectsList {}, Reply::projects_list)
         .await?
         .is_empty());
     assert_eq!(
         client
-            .call_as(&get_catalog_state, Reply::app_state_get)
+            .call_as(None, &get_catalog_state, Reply::app_state_get)
             .await?,
         None
     );
@@ -209,6 +218,7 @@ async fn kv_and_projects(daemon: Daemon) -> Result<Daemon> {
     fs::create_dir(&local)?;
     let added = client
         .call_as(
+            None,
             &Request::ProjectAdd {
                 path: path_string(&local.join(".")),
             },
@@ -219,7 +229,7 @@ async fn kv_and_projects(daemon: Daemon) -> Result<Daemon> {
     assert_eq!(added[0].added_at, added[0].last_opened_at);
     let path = added[0].path.clone();
     let original_state = client
-        .call_as(&get_catalog_state, Reply::app_state_get)
+        .call_as(None, &get_catalog_state, Reply::app_state_get)
         .await?;
     for request in [
         Request::AppStatePut {
@@ -230,16 +240,16 @@ async fn kv_and_projects(daemon: Daemon) -> Result<Daemon> {
             key: "saved_projects".into(),
         },
     ] {
-        assert_wire_error(client.call(&request).await, "invalid_argument");
+        assert_wire_error(client.call(None, &request).await, "invalid_argument");
         assert_eq!(
             client
-                .call_as(&Request::ProjectsList {}, Reply::projects_list)
+                .call_as(None, &Request::ProjectsList {}, Reply::projects_list)
                 .await?,
             added,
         );
         assert_eq!(
             client
-                .call_as(&get_catalog_state, Reply::app_state_get)
+                .call_as(None, &get_catalog_state, Reply::app_state_get)
                 .await?,
             original_state
         );
@@ -247,6 +257,7 @@ async fn kv_and_projects(daemon: Daemon) -> Result<Daemon> {
     assert_eq!(
         client
             .call_as(
+                None,
                 &Request::ProjectAdd { path: path.clone() },
                 Reply::project_add
             )
@@ -255,6 +266,7 @@ async fn kv_and_projects(daemon: Daemon) -> Result<Daemon> {
     );
     let touched = client
         .call_as(
+            None,
             &Request::ProjectTouch { path: path.clone() },
             Reply::project_touch,
         )
@@ -264,9 +276,12 @@ async fn kv_and_projects(daemon: Daemon) -> Result<Daemon> {
     assert!(touched[0].last_opened_at >= added[0].last_opened_at);
     assert_wire_error(
         client
-            .call(&Request::ProjectTouch {
-                path: "axome:///bad".into(),
-            })
+            .call(
+                None,
+                &Request::ProjectTouch {
+                    path: "axome:///bad".into(),
+                },
+            )
             .await,
         "invalid_argument",
     );
@@ -275,6 +290,7 @@ async fn kv_and_projects(daemon: Daemon) -> Result<Daemon> {
         let entry = format!("scratch-{n}"); // Retained verbatim even if the local folder does not exist.
         let touched = client
             .call_as(
+                None,
                 &Request::ProjectTouch {
                     path: entry.clone(),
                 },
@@ -288,7 +304,7 @@ async fn kv_and_projects(daemon: Daemon) -> Result<Daemon> {
         );
     }
     let listed = client
-        .call_as(&Request::ProjectsList {}, Reply::projects_list)
+        .call_as(None, &Request::ProjectsList {}, Reply::projects_list)
         .await?;
     assert_eq!(
         listed.len(),
@@ -297,12 +313,13 @@ async fn kv_and_projects(daemon: Daemon) -> Result<Daemon> {
     );
 
     let second = daemon.paired_client().await?;
-    let (_first_send, mut first_events) = client.open_stream(Open::Events).await?;
-    let (_second_send, mut second_events) = second.open_stream(Open::Events).await?;
+    let (_first_send, mut first_events) = client.open_stream(None, Open::Events).await?;
+    let (_second_send, mut second_events) = second.open_stream(None, Open::Events).await?;
     settings_barrier(&client, &mut first_events, Some(&mut second_events)).await?;
     let entry = "axome://remote//opaque/%2F";
     let touched = client
         .call_as(
+            None,
             &Request::ProjectTouch { path: entry.into() },
             Reply::project_touch,
         )
@@ -313,6 +330,7 @@ async fn kv_and_projects(daemon: Daemon) -> Result<Daemon> {
     assert_projects_event(&mut second_events, &touched).await?;
     let removed = client
         .call_as(
+            None,
             &Request::ProjectRemove { path: entry.into() },
             Reply::project_remove,
         )
@@ -332,11 +350,11 @@ async fn kv_and_projects(daemon: Daemon) -> Result<Daemon> {
         Request::ProjectTouch { path: path.clone() },
         Request::ProjectRemove { path },
     ] {
-        assert_wire_error(client.call(&request).await, "database");
+        assert_wire_error(client.call(None, &request).await, "database");
     }
     assert_eq!(
         client
-            .call_as(&get_catalog_state, Reply::app_state_get)
+            .call_as(None, &get_catalog_state, Reply::app_state_get)
             .await?
             .as_deref(),
         Some(malformed)
@@ -348,7 +366,11 @@ async fn kv_and_projects(daemon: Daemon) -> Result<Daemon> {
 
 async fn shortcuts(client: &RemoteClient, daemon: &Daemon) -> Result<()> {
     let missing = client
-        .call_as(&Request::ShortcutsGetGlobal {}, Reply::shortcuts_get_global)
+        .call_as(
+            None,
+            &Request::ShortcutsGetGlobal {},
+            Reply::shortcuts_get_global,
+        )
         .await?;
     let path = daemon.config.path().join("shortcuts.jsonc");
     assert_eq!(missing.path, path_string(&path));
@@ -364,7 +386,11 @@ async fn shortcuts(client: &RemoteClient, daemon: &Daemon) -> Result<()> {
         serde_json::json!({"version":1,"bindings":[],"unboundCommands":[]})
     );
     let loaded = client
-        .call_as(&Request::ShortcutsGetGlobal {}, Reply::shortcuts_get_global)
+        .call_as(
+            None,
+            &Request::ShortcutsGetGlobal {},
+            Reply::shortcuts_get_global,
+        )
         .await?;
     assert!(loaded.loaded);
     assert_eq!(
@@ -380,6 +406,7 @@ async fn shortcuts(client: &RemoteClient, daemon: &Daemon) -> Result<()> {
     let value = serde_json::json!({"version":1,"bindings":[{"command":"toggle-command-palette","key":"Ctrl+P"}],"unboundCommands":[]});
     let set = client
         .call_as(
+            None,
             &Request::ShortcutsSetGlobal {
                 value: value.clone(),
             },
@@ -405,7 +432,11 @@ async fn shortcuts(client: &RemoteClient, daemon: &Daemon) -> Result<()> {
     );
     assert_eq!(
         client
-            .call_as(&Request::ShortcutsGetGlobal {}, Reply::shortcuts_get_global)
+            .call_as(
+                None,
+                &Request::ShortcutsGetGlobal {},
+                Reply::shortcuts_get_global
+            )
             .await?
             .value,
         value
@@ -413,6 +444,7 @@ async fn shortcuts(client: &RemoteClient, daemon: &Daemon) -> Result<()> {
     assert!(matches!(
         client
             .call_as(
+                None,
                 &Request::ShortcutsSetGlobal {
                     value: serde_json::json!([])
                 },
@@ -424,7 +456,11 @@ async fn shortcuts(client: &RemoteClient, daemon: &Daemon) -> Result<()> {
     assert_eq!(fs::read_to_string(&path)?, on_disk);
     assert_eq!(
         client
-            .call_as(&Request::ShortcutsGetGlobal {}, Reply::shortcuts_get_global)
+            .call_as(
+                None,
+                &Request::ShortcutsGetGlobal {},
+                Reply::shortcuts_get_global
+            )
             .await?
             .value,
         value
@@ -435,6 +471,7 @@ async fn shortcuts(client: &RemoteClient, daemon: &Daemon) -> Result<()> {
 async fn integration_catalog(client: &RemoteClient) -> Result<()> {
     let catalog = client
         .call_as(
+            None,
             &Request::IntegrationsGetCatalog {},
             Reply::integrations_get_catalog,
         )
@@ -455,12 +492,13 @@ async fn activity_and_root(client: &RemoteClient, home: &Path) -> Result<()> {
     let project = home.join("project");
     fs::create_dir(&project)?;
     assert!(client
-        .call_as(&Request::ActivityMapGet {}, Reply::activity_map_get)
+        .call_as(None, &Request::ActivityMapGet {}, Reply::activity_map_get)
         .await?
         .is_empty());
 
     let root = client
         .call_as(
+            None,
             &Request::FolderPathRoot {
                 path: path_string(home),
             },
@@ -472,6 +510,7 @@ async fn activity_and_root(client: &RemoteClient, home: &Path) -> Result<()> {
     assert_wire_error(
         client
             .call_as(
+                None,
                 &Request::FolderPathRoot {
                     path: path_string(&home.join("missing-folder")),
                 },
@@ -499,10 +538,11 @@ fn host_operations_over_paired_quic() -> Result<()> {
         let daemon = kv_and_projects(Daemon::start(None).await?).await?;
         let client = daemon.paired_client().await?;
         let actual_home = client
-            .call_as(&Request::FolderHome {}, Reply::folder_home)
+            .call_as(None, &Request::FolderHome {}, Reply::folder_home)
             .await?;
         let actual_working_directory = client
             .call_as(
+                None,
                 &Request::FolderWorkingDirectory {},
                 Reply::folder_working_directory,
             )
@@ -538,6 +578,7 @@ fn session_index_over_quic() -> Result<()> {
             let client = daemon.paired_client().await?;
             let folder = client
                 .call_as(
+                    None,
                     &Request::FolderResolve {
                         path: path_string(&project),
                     },
@@ -546,16 +587,18 @@ fn session_index_over_quic() -> Result<()> {
                 .await?;
             client
                 .call_as(
+                    None,
                     &Request::FolderClaim {
                         folder_path: folder.path.clone(),
                     },
                     Reply::folder_claim,
                 )
                 .await?;
-            let (_events_send, mut events) = client.open_stream(Open::Events).await?;
+            let (_events_send, mut events) = client.open_stream(None, Open::Events).await?;
             settings_barrier(&client, &mut events, None).await?;
             client
                 .call_as(
+                    None,
                     &Request::SessionIndexRefresh {
                         folder_path: folder.path.clone(),
                     },
@@ -565,13 +608,14 @@ fn session_index_over_quic() -> Result<()> {
             let snapshot = timeout(WAIT, async {
                 loop {
                     if let HostEventWire::SessionsChanged(path) =
-                        read_frame::<HostEventWire>(&mut events).await?
+                        next_host_event(&mut events).await?
                     {
                         if path != folder.path {
                             continue;
                         }
                         let snapshot = client
                             .call_as(
+                                None,
                                 &Request::SessionIndexGet {
                                     folder_path: folder.path.clone(),
                                 },
@@ -614,6 +658,7 @@ async fn settings_scenarios() -> Result<()> {
 
     let missing = client
         .call_as(
+            None,
             &Request::SettingsGetEffective { folder_path: None },
             Reply::settings_get_effective,
         )
@@ -634,7 +679,7 @@ async fn settings_scenarios() -> Result<()> {
     assert_eq!(fs::read_to_string(&path)?, existing);
     assert!(!daemon_effective(&client).await?.explorer.compact_folders);
 
-    let (_events_send, mut events) = client.open_stream(Open::Events).await?;
+    let (_events_send, mut events) = client.open_stream(None, Open::Events).await?;
     let generation = settings_barrier(&client, &mut events, None).await?;
 
     let window = WindowSettings {
@@ -647,6 +692,7 @@ async fn settings_scenarios() -> Result<()> {
     };
     let set_window = client
         .call_as(
+            None,
             &Request::SettingsSetWindow {
                 settings: window.clone(),
             },
@@ -670,6 +716,7 @@ async fn settings_scenarios() -> Result<()> {
     };
     let set_typography = client
         .call_as(
+            None,
             &Request::SettingsSetTypography {
                 settings: typography.clone(),
             },
@@ -704,8 +751,7 @@ fn disk_settings(path: &Path) -> Result<serde_json::Value> {
 async fn next_global_settings_event(recv: &mut quinn::RecvStream, after: u64) -> Result<u64> {
     timeout(Duration::from_secs(5), async {
         loop {
-            if let HostEventWire::SettingsChanged(event) = read_frame::<HostEventWire>(recv).await?
-            {
+            if let HostEventWire::SettingsChanged(event) = next_host_event(recv).await? {
                 if event.layer == SettingsLayerKind::Global && event.generation > after {
                     assert_eq!(event.folder_path, None);
                     assert!(event.diagnostics.is_empty());
@@ -721,6 +767,7 @@ async fn next_global_settings_event(recv: &mut quinn::RecvStream, after: u64) ->
 async fn daemon_effective(client: &RemoteClient) -> Result<EffectiveSettings> {
     Ok(client
         .call_as(
+            None,
             &Request::SettingsGetEffective { folder_path: None },
             Reply::settings_get_effective,
         )
@@ -758,7 +805,7 @@ pub(crate) async fn settings_barrier(
                 }
                 _ = attempts.tick() => {
                     let settings = NixSettings { eval_timeout_secs: 41 };
-                    let ready = client.call_as(&Request::SettingsSetNix {
+                    let ready = client.call_as(None, &Request::SettingsSetNix {
                         settings: settings.clone(),
                     }, Reply::settings_set_nix).await?;
                     assert_eq!(ready, settings);

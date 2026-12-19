@@ -1,5 +1,6 @@
 import { platform } from '$lib/platform'
-import { dirname, splitRemotePath } from '$lib/utils/paths'
+import { hostOf } from '$lib/utils/location'
+import { dirname } from '$lib/utils/paths'
 
 export const URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/
 
@@ -31,7 +32,7 @@ export async function markdownImageSrc(
   }
   if (!folderPath) return { url: null, local: true }
   const assets = platform.assets
-  const nativeUrl = !splitRemotePath(folderPath) ? assets.url : undefined
+  const nativeUrl = !hostOf(folderPath) ? assets.url : undefined
   const nativeAssets = Boolean(nativeUrl)
   let homePath: string | undefined
   if (trimmed.startsWith('~/') && allowsHostImagePaths(folderPath, markdownPath, nativeAssets)) {
@@ -55,7 +56,7 @@ function allowsHostImagePaths(
   markdownPath: string | null | undefined,
   nativeAssets: boolean
 ): boolean {
-  return nativeAssets && markdownPath == null && folderPath.startsWith('/') && !splitRemotePath(folderPath)
+  return nativeAssets && markdownPath == null && folderPath.startsWith('/') && !hostOf(folderPath)
 }
 
 export function resolveMarkdownImagePath(

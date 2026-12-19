@@ -11,6 +11,7 @@
 </script>
 
 <script lang="ts">
+  import { displayLocation } from '$lib/features/machines/state.svelte'
   import { backend } from '$lib/api/backend'
   import { IconButton, iconButtonVariants } from '$lib/components/ui/button'
   import * as ContextMenu from '$lib/components/ui/context-menu'
@@ -486,7 +487,7 @@
           <Icon icon={ListTreeIcon} size={11} class={branch.isCurrent ? 'text-accent' : 'text-muted'} />
           <span>{branch.isCurrent ? 'Current worktree' : 'Checked out in another worktree'}</span>
         </div>
-        <div class="font-mono break-all text-muted">{branch.worktreePath}</div>
+        <div class="font-mono break-all text-muted">{displayLocation(branch.worktreePath)}</div>
       </div>
     {/if}
 

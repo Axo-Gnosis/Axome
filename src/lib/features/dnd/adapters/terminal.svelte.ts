@@ -1,4 +1,5 @@
-import { resolveProjectFile, splitRemotePath } from '$lib/utils/paths'
+import { hostOf, splitLocation } from '$lib/utils/location'
+import { resolveProjectFile } from '$lib/utils/paths'
 import { platform } from '$lib/platform'
 import { DND_MIME, type DragPayload } from '$lib/features/dnd/payload'
 import { SvelteSet } from 'svelte/reactivity'
@@ -22,7 +23,7 @@ function clearHover(runKey: string): void {
 
 /** A remote workspace's shell runs on the daemon; this desktop's files are unreachable from it. */
 function acceptsOsFiles(folderPath: string): boolean {
-  return !splitRemotePath(folderPath)
+  return !hostOf(folderPath)
 }
 
 function canAccept(payload: DragPayload | null, folderPath: string): boolean {
@@ -48,7 +49,7 @@ function collectPathsFromPayload(payload: DragPayload, folderPath: string): stri
     if (item.kind === 'file' && !item.isDir) {
       if (item.folderPath !== folderPath) return null
       const absolute = resolveProjectFile(folderPath, item.path)
-      paths.push(splitRemotePath(absolute)?.path ?? absolute)
+      paths.push(splitLocation(absolute).path)
     } else if (item.kind === 'os-files' && acceptsOsFiles(folderPath)) {
       paths.push(...item.paths)
     }

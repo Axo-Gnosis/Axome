@@ -1,6 +1,7 @@
 import { backend } from '$lib/api/backend'
 import { notify } from '$lib/features/notifications/state.svelte'
-import { basename, splitRemotePath } from '$lib/utils/paths'
+import { hostOf } from '$lib/utils/location'
+import { basename } from '$lib/utils/paths'
 import type { IntegrationCatalog, LanguageFormatterPolicy, SettingsPage } from '$lib/types/backend'
 
 let catalogs = $state.raw<Record<string, IntegrationCatalog>>({})
@@ -8,7 +9,7 @@ const loads = new Map<string, Promise<IntegrationCatalog>>()
 
 /** '' for this host (desktop, or the server in the web UI); the server name for axome:// paths. */
 export function integrationHostKey(folderPath?: string | null): string {
-  return splitRemotePath(folderPath ?? '')?.server ?? ''
+  return hostOf(folderPath) ?? ''
 }
 
 export function loadIntegrationCatalog(folderPath?: string | null): Promise<IntegrationCatalog> {

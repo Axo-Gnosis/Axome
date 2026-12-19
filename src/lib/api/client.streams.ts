@@ -1,3 +1,6 @@
+import { hostOf } from '$lib/utils/location'
+import type { Carrier, StreamLink } from './carrier'
+import { routeOpen, type Owners } from './client.locations'
 import type { ChatEvent, FileContent, LspEvent, PtyEvent, TerminalIdentity } from '$lib/types/backend'
 import type {
   ChatSinks,
@@ -16,11 +19,10 @@ import type {
   TaskStreamRequest
 } from './transport'
 import { EMPTY_PTY_CURSOR } from './transport'
-import { FileAssembly, MAX_FILE_BYTES, type FileBytes, type FileReadRequest } from './transport.web.files'
-import { DISCONNECTED, MAX_FRAME_BYTES, normalizeWireError, OUTCOME_UNKNOWN } from './transport.web.protocol'
+import { FileAssembly, MAX_FILE_BYTES, type FileBytes, type FileReadRequest } from './client.files'
+import { utf8ByteLength, DISCONNECTED, MAX_FRAME_BYTES, normalizeWireError, OUTCOME_UNKNOWN } from './client.protocol'
 
 const MAX_OPEN_BYTES = 64 * 1024
-const MAX_BUFFERED_BYTES = MAX_FRAME_BYTES
 const disconnected = () => new Error(OUTCOME_UNKNOWN)
 const cancelled = () => new Error('Invalid argument: File read cancelled')
 const ptyDetached = () => new DOMException('Terminal view detached', 'AbortError')
@@ -28,9 +30,9 @@ const encoder = new TextEncoder()
 const decoder = new TextDecoder('utf-8', { fatal: true })
 const fileTextDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
 
-type GenerationSocket = { socket: WebSocket; generation: number }
 type Open = Record<string, unknown>
-type LiveSocket = GenerationSocket & {
+type LiveSocket = {
+  generation: number
   send(body: Uint8Array, tag: 0 | 1): Promise<void>
   close(): void
   closed: Promise<void>
@@ -38,10 +40,12 @@ type LiveSocket = GenerationSocket & {
 type Frame = { tag: 0 | 1; body: Uint8Array }
 type Rpc = <T>(method: string, params: object, generation?: number) => Promise<T>
 
-type WebStreamsOptions = {
+type StreamsOptions = {
   rpc: Rpc
-  openSocket: (expectedGeneration?: number) => GenerationSocket | null
-  onLspDisconnected: (serverDefinitionId: string) => void
+  owners: Owners
+  carrier: Carrier
+  connectionId(generation: number): string | null
+  onLspDisconnected: (folderPath: string) => void
   emitLocal: (event: string, payload: unknown) => void
 }
 
@@ -69,77 +73,75 @@ function jsonFrame(value: object): Uint8Array {
   return body
 }
 
-/** Installs binary handlers before sending Open. All frame delivery is synchronous and in arrival order. */
-function connect(
-  options: WebStreamsOptions,
+/** Register the owner synchronously. The pipe can deliver output (even EOF)
+ * before its stream ID has made the round trip. */
+async function connect(
+  options: StreamsOptions,
   open: Open,
-  expectedGeneration: number | undefined,
+  generation: number | undefined,
   onFrame: (frame: Frame) => void,
   onClose: (error: Error) => void,
-  onCreated?: (socket: LiveSocket) => void
+  onCreated: (socket: LiveSocket) => void
 ): Promise<LiveSocket> {
-  const connection = options.openSocket(expectedGeneration)
-  if (!connection) return Promise.reject(disconnected())
-  const { socket } = connection
-  socket.binaryType = 'arraybuffer'
-  const opened = Promise.withResolvers<LiveSocket>()
+  if (generation === undefined) throw disconnected()
+  const id = options.connectionId(generation)
+  if (id === null) throw disconnected()
+  const routed = routeOpen(open, options.owners)
   const closed = Promise.withResolvers<void>()
-  const openingTimeout = setTimeout(() => fail(new Error('Stream open timed out')), 30_000)
+  const opened = Promise.withResolvers<LiveSocket>()
+  const timeout = setTimeout(() => fail(new Error('Stream open timed out')), 30_000)
+  let link: StreamLink | undefined
   let active = true
-  const close = () => {
-    if (socket.readyState === WebSocket.CONNECTING || socket.readyState === WebSocket.OPEN) socket.close()
+  function close() {
+    fail(new Error('Stream socket closed'))
   }
-  const fail = (error: Error) => {
+  function fail(error: unknown) {
     if (!active) return
     active = false
-    clearTimeout(openingTimeout)
-    opened.reject(error)
-    close()
-    onClose(error)
+    clearTimeout(timeout)
+    link?.close()
+    closed.resolve()
+    const reason = error instanceof Error ? error : new Error(String(error))
+    opened.reject(reason)
+    onClose(reason)
   }
   const live: LiveSocket = {
-    ...connection,
+    generation,
     close,
     closed: closed.promise,
-    send: async (body, tag) => {
-      if (!active || socket.readyState !== WebSocket.OPEN) throw disconnected()
-      if (body.length > MAX_FRAME_BYTES || socket.bufferedAmount + body.length + 1 > MAX_BUFFERED_BYTES) {
-        throw new Error('Stream send exceeds protocol byte budget')
-      }
+    async send(body, tag) {
+      if (body.length > MAX_FRAME_BYTES) throw new Error('Stream send exceeds protocol byte budget')
+      if (!link) await opened.promise
+      if (!link || !active) throw disconnected()
       const frame = new Uint8Array(body.length + 1)
       frame[0] = tag
       frame.set(body, 1)
-      socket.send(frame)
+      await link.send(frame)
     }
   }
-  onCreated?.(live)
-  socket.onopen = () => {
-    clearTimeout(openingTimeout)
+  onCreated(live)
+  function frame(bytes: Uint8Array) {
+    if (!active) return
     try {
-      const body = encoder.encode(JSON.stringify(open))
-      if (body.length > MAX_OPEN_BYTES) throw new Error('Stream Open exceeds protocol limit')
-      socket.send(body)
-      opened.resolve(live)
-    } catch (error) {
-      fail(error instanceof Error ? error : new Error(String(error)))
-    }
-  }
-  socket.onmessage = ({ data }) => {
-    try {
-      if (!(data instanceof ArrayBuffer)) throw new Error('Expected binary stream frame')
-      const bytes = new Uint8Array(data)
       if (bytes.length < 1 || bytes.length - 1 > MAX_FRAME_BYTES || (bytes[0] !== 0 && bytes[0] !== 1)) {
         throw new Error('Invalid stream frame')
       }
       onFrame({ tag: bytes[0], body: bytes.subarray(1) })
     } catch (error) {
-      fail(error instanceof Error ? error : new Error(String(error)))
+      fail(error)
     }
   }
-  socket.onerror = () => fail(new Error('Stream socket failed'))
-  socket.onclose = () => {
-    closed.resolve()
-    fail(new Error('Stream socket closed'))
+  try {
+    const json = JSON.stringify(routed)
+    if (utf8ByteLength(json) > MAX_OPEN_BYTES) throw new Error('Stream Open exceeds protocol limit')
+    void options.carrier.openStream(id, json, { frame, close }).then((stream) => {
+      clearTimeout(timeout)
+      if (!active) return stream.close()
+      link = stream
+      opened.resolve(live)
+    }, fail)
+  } catch (error) {
+    fail(error)
   }
   return opened.promise
 }
@@ -155,6 +157,7 @@ type PtyOwner = {
   pendingSize: { cols: number; rows: number } | null
   canConnect: boolean
   synced: boolean
+  reconnecting: boolean
   terminal: boolean
   retry: ReturnType<typeof setTimeout> | undefined
   attempts: number
@@ -178,7 +181,7 @@ type ChatOwner = {
 
 type LspOwner = {
   sessionId: string
-  definitionId: string
+  folderPath: string
   disposed: boolean
   exited: boolean
   socket: LiveSocket | null
@@ -206,24 +209,35 @@ type FileOwner = {
   finished: PromiseWithResolvers<void>
 }
 
-export interface WebStreams {
+type WatchOwner = {
+  projectPath: string
+  filePath: string
+  socket: LiveSocket | null
+  sinks: FileWatchSinks
+  ready: PromiseWithResolvers<void>
+  registered: boolean
+}
+
+export interface Streams {
   call<T>(method: string, params: object): Promise<T> | undefined
   /** Binary-safe project file read sharing the text facade's queue, slots, and cancellation by request ID. */
   readFileBytes(request: FileReadRequest): Promise<FileBytes>
   openStream: HostTransport['openStream']
-  controlLost(generation: number): void
-  controlReady(generation: number): void
+  controlLost(generation: number, host?: string): void
+  controlReady(generation: number, host?: string): void
   dispose(): void
 }
 
-export function createWebStreams(options: WebStreamsOptions): WebStreams {
+export function createStreams(options: StreamsOptions): Streams {
+  const { runHosts, lspHosts } = options.owners
+  const offline = new Set<string>()
   const ptys = new Set<PtyOwner>()
   const chats = new Map<string, ChatOwner>()
   const lsps = new Map<string, LspOwner>()
   const stoppedLsps = new Map<string, Promise<void>>()
   const files = new Map<string, FileOwner>()
   const queue: FileOwner[] = []
-  const watches = new Set<LiveSocket>()
+  const watches = new Set<WatchOwner>()
   let slots = 0
   let currentGeneration: number | undefined
   let notifyingLoss = false
@@ -242,6 +256,12 @@ export function createWebStreams(options: WebStreamsOptions): WebStreams {
       }
       throw error
     }
+  }
+
+  function reconnecting(owner: PtyOwner) {
+    if (owner.disposed || owner.terminal || owner.reconnecting) return
+    owner.reconnecting = true
+    options.emitLocal('run-status', { runId: owner.runId, state: 'reconnecting' })
   }
 
   function connectPty(owner: PtyOwner): void {
@@ -281,7 +301,7 @@ export function createWebStreams(options: WebStreamsOptions): WebStreams {
         }
         if (frame.kind === 'closed') {
           owner.terminal = true
-          const error = normalizeWireError(frame.error)
+          const error = normalizeWireError(frame.error, hostOf(owner.folderPath))
           owner.pendingReplay?.reject(error)
           owner.socket?.close()
           owner.sinks.onReplay({
@@ -307,6 +327,10 @@ export function createWebStreams(options: WebStreamsOptions): WebStreams {
           if (!owner.sinks.onReplay({ kind: 'event', sequence, event })) return
           const exited = event.exited === true
           owner.synced = !exited
+          if (owner.reconnecting) {
+            owner.reconnecting = false
+            options.emitLocal('run-status', { runId: owner.runId, state: 'connected' })
+          }
           owner.attempts = 0
           owner.pendingReplay?.resolve()
           if (exited) {
@@ -328,6 +352,7 @@ export function createWebStreams(options: WebStreamsOptions): WebStreams {
         if (owner.socket !== created) return
         owner.socket = null
         owner.synced = false
+        reconnecting(owner)
         schedulePty(owner)
       },
       (socket) => {
@@ -345,6 +370,7 @@ export function createWebStreams(options: WebStreamsOptions): WebStreams {
       owner.disposed ||
       owner.terminal ||
       owner.socket ||
+      offline.has(hostOf(owner.folderPath) ?? '') ||
       currentGeneration === undefined
     )
       return
@@ -369,6 +395,7 @@ export function createWebStreams(options: WebStreamsOptions): WebStreams {
     sinks: PtySinks,
     started = Promise.resolve()
   ): PtyStreamHandle {
+    runHosts.set(runId, hostOf(folderPath))
     const owner: PtyOwner = {
       runId,
       folderPath,
@@ -380,6 +407,7 @@ export function createWebStreams(options: WebStreamsOptions): WebStreams {
       pendingSize: { cols, rows },
       canConnect: false,
       synced: false,
+      reconnecting: false,
       terminal: false,
       retry: undefined,
       attempts: 0,
@@ -429,6 +457,7 @@ export function createWebStreams(options: WebStreamsOptions): WebStreams {
     clearTimeout(owner.retry)
     owner.socket?.close()
     ptys.delete(owner)
+    if (![...ptys].some((other) => other.runId === owner.runId)) runHosts.delete(owner.runId)
   }
 
   function attachChat(owner: ChatOwner): Promise<void> {
@@ -448,7 +477,7 @@ export function createWebStreams(options: WebStreamsOptions): WebStreams {
         }
         if (frame.kind === 'closed') {
           owner.terminal = true
-          const error = normalizeWireError(frame.error)
+          const error = normalizeWireError(frame.error, hostOf(owner.folderPath))
           owner.pendingStartup.resolve()
           owner.sinks.onEvent({
             type: 'closed',
@@ -494,6 +523,7 @@ export function createWebStreams(options: WebStreamsOptions): WebStreams {
   }
 
   function scheduleChat(owner: ChatOwner): void {
+    if (owner.socket || offline.has(hostOf(owner.folderPath) ?? '')) return
     if (owner.retry || owner.disposed || owner.terminal || currentGeneration === undefined) return
     const seconds = Math.min(2 ** owner.attempts++, 30)
     owner.retry = setTimeout(() => {
@@ -543,9 +573,9 @@ export function createWebStreams(options: WebStreamsOptions): WebStreams {
     owner.exited = true
     owner.readyFrame.reject(error)
     owner.rejectStartup(error)
-    // Recovery must record the definition before an exit listener can dispose the stream.
+    // Recovery must record the folder before an exit listener can dispose the stream.
     try {
-      options.onLspDisconnected(owner.definitionId)
+      options.onLspDisconnected(owner.folderPath)
     } catch (callbackError) {
       console.error('LSP disconnect listener failed', callbackError)
     }
@@ -586,7 +616,10 @@ export function createWebStreams(options: WebStreamsOptions): WebStreams {
       } finally {
         owner.socket?.close()
         await owner.socket?.closed
-        if (lsps.get(owner.sessionId) === owner) lsps.delete(owner.sessionId)
+        if (lsps.get(owner.sessionId) === owner) {
+          lsps.delete(owner.sessionId)
+          lspHosts.delete(owner.sessionId)
+        }
       }
     })()
     stoppedLsps.set(owner.sessionId, owner.stopPromise)
@@ -595,7 +628,7 @@ export function createWebStreams(options: WebStreamsOptions): WebStreams {
   }
 
   function openLsp(request: LspStreamRequest, sinks: { onEvent: (event: LspEvent) => void }): StreamHandle<void> {
-    const { sessionId, serverDefinitionId } = request.params
+    const { sessionId, folderPath } = request.params
     if (disposed) throw new Error(DISCONNECTED)
     if (lsps.has(sessionId)) throw new Error('LSP session id already in use')
     stoppedLsps.delete(sessionId)
@@ -604,7 +637,7 @@ export function createWebStreams(options: WebStreamsOptions): WebStreams {
     const started = Promise.withResolvers<void>()
     const owner: LspOwner = {
       sessionId,
-      definitionId: serverDefinitionId,
+      folderPath,
       disposed: false,
       exited: false,
       submitted: false,
@@ -616,7 +649,8 @@ export function createWebStreams(options: WebStreamsOptions): WebStreams {
       sinks,
       rejectStartup: started.reject
     }
-    // Register ownership before opening: Ready may arrive in the first WS message.
+    // The stream opens by ID alone, before the start RPC.
+    lspHosts.set(sessionId, hostOf(folderPath))
     lsps.set(sessionId, owner)
     const handle: StreamHandle<void> = {
       ready: started.promise,
@@ -673,11 +707,14 @@ export function createWebStreams(options: WebStreamsOptions): WebStreams {
       .catch((error) => {
         started.reject(error)
         if (owner.disposed) owner.socket?.close()
-        else if (!owner.exited && owner.socket?.socket.readyState === WebSocket.OPEN) {
+        else if (!owner.exited && owner.socket) {
           // A server refusal is not an unexpected socket loss; relinquish its lease.
           owner.disposed = true
           owner.socket.close()
-          if (lsps.get(owner.sessionId) === owner) lsps.delete(owner.sessionId)
+          if (lsps.get(owner.sessionId) === owner) {
+            lsps.delete(owner.sessionId)
+            lspHosts.delete(owner.sessionId)
+          }
         } else if (!owner.exited) lostLsp(owner, error instanceof Error ? error : new Error(String(error)))
       })
     return handle
@@ -740,7 +777,7 @@ export function createWebStreams(options: WebStreamsOptions): WebStreams {
           }
           const message = JSON.parse(decoder.decode(body)) as { kind: string; version?: string; error?: unknown }
           if (message.kind === 'error') {
-            rejectFile(owner, normalizeWireError(message.error))
+            rejectFile(owner, normalizeWireError(message.error, hostOf(owner.projectPath)))
             return
           }
           if (message.kind !== 'complete' || typeof message.version !== 'string')
@@ -772,10 +809,12 @@ export function createWebStreams(options: WebStreamsOptions): WebStreams {
       if (owner.cancelled || owner.done) socket.close()
       // The socket remains open until the terminal frame, or cancellation. The slot is held through native digest.
       await owner.finished.promise
-      await owner.assembly?.settled
     } catch (error) {
-      rejectFile(owner, error instanceof Error ? error : new Error(String(error)))
+      // A short pipe read can deliver Complete and EOF before open resolves.
+      // Its digest, not the opening promise, now owns the result.
+      if (!owner.assembly?.isComplete) rejectFile(owner, error)
     } finally {
+      await owner.assembly?.settled
       owner.socket?.close()
     }
   }
@@ -855,40 +894,47 @@ export function createWebStreams(options: WebStreamsOptions): WebStreams {
     return undefined
   }
 
-  function openFileWatch(request: FileWatchRequest, sinks: FileWatchSinks): StreamHandle<void> {
-    if (currentGeneration === undefined) throw disconnected()
-    const ready = Promise.withResolvers<void>()
-    const { projectPath, filePath } = request.params
-    let live: LiveSocket | undefined
-    let closed = false
+  function connectWatch(owner: WatchOwner) {
+    const { projectPath, filePath, ready, sinks } = owner
     void connect(
       options,
       { kind: 'file_watch', project_path: projectPath, file_path: filePath },
       currentGeneration,
       ({ tag, body }) => {
-        if (closed) return
         if (tag !== 0) throw new Error('Invalid document watch frame')
         const frame = JSON.parse(decoder.decode(body)) as { kind: string; error?: unknown }
-        if (frame.kind === 'ready') ready.resolve()
-        else if (frame.kind === 'changed') sinks.onChanged()
+        if (frame.kind === 'ready') {
+          if (owner.registered) sinks.onChanged() // Catch up on edits missed during the gap.
+          owner.registered = true
+          ready.resolve()
+        } else if (frame.kind === 'changed') sinks.onChanged()
         else if (frame.kind === 'error') {
-          ready.reject(normalizeWireError(frame.error))
-          live?.close()
+          ready.reject(normalizeWireError(frame.error, hostOf(projectPath)))
+          owner.socket?.close()
         } else throw new Error('Invalid document watch frame')
       },
-      ready.reject,
+      (error) => {
+        owner.socket = null
+        if (!owner.registered) ready.reject(error)
+      },
       (socket) => {
-        live = socket
-        watches.add(socket)
-        void socket.closed.then(() => watches.delete(socket))
+        owner.socket = socket
       }
     ).catch(ready.reject)
+  }
+
+  function openFileWatch(request: FileWatchRequest, sinks: FileWatchSinks): StreamHandle<void> {
+    if (currentGeneration === undefined) throw disconnected()
+    const ready = Promise.withResolvers<void>()
+    const owner: WatchOwner = { ...request.params, sinks, socket: null, ready, registered: false }
+    watches.add(owner)
+    connectWatch(owner)
     return {
       ready: ready.promise,
       dispose() {
-        closed = true
-        live?.close()
+        watches.delete(owner)
         ready.reject(new DOMException('File watch cancelled', 'AbortError'))
+        owner.socket?.close()
       }
     }
   }
@@ -913,42 +959,52 @@ export function createWebStreams(options: WebStreamsOptions): WebStreams {
     call,
     readFileBytes: readFile,
     openStream,
-    controlLost(generation) {
-      if (currentGeneration === generation) currentGeneration = undefined
-      const affected = [...lsps.values()].filter((owner) => owner.generation === generation)
-      // Record every affected definition before any child socket is closed.
+    controlLost(generation, host) {
+      if (host) offline.add(host)
+      else if (currentGeneration === generation) currentGeneration = undefined
+      const affected = [...lsps.values()].filter(
+        (owner) => owner.generation === generation && (!host || lspHosts.get(owner.sessionId) === host)
+      )
+      // Record every affected folder before any child socket is closed.
       notifyingLoss = true
       for (const owner of affected) lostLsp(owner, disconnected(), false)
       notifyingLoss = false
       for (const owner of ptys) {
-        if (owner.generation !== generation) continue
+        if (host && hostOf(owner.folderPath) !== host) continue
         owner.socket?.close()
-        owner.socket = null
-        owner.synced = false
-        if (owner.retry !== undefined) {
-          clearTimeout(owner.retry)
-          owner.retry = undefined
-        }
+        clearTimeout(owner.retry)
+        owner.retry = undefined
       }
       for (const owner of chats.values()) {
-        if (owner.generation !== generation) continue
+        if (host && hostOf(owner.folderPath) !== host) continue
         owner.socket?.close()
-        owner.socket = null
-        if (owner.retry !== undefined) {
-          clearTimeout(owner.retry)
-          owner.retry = undefined
-        }
-        if (!owner.disposed && !owner.terminal) owner.sinks.onEvent({ type: 'reconnecting' })
+        clearTimeout(owner.retry)
+        owner.retry = undefined
       }
       for (const owner of affected) owner.socket?.close()
-      for (const owner of files.values()) rejectFile(owner, disconnected())
-      for (const socket of watches) if (socket.generation === generation) socket.close()
+      for (const owner of files.values()) {
+        if (!host || hostOf(owner.projectPath) === host) rejectFile(owner, disconnected())
+      }
+      for (const watch of watches) {
+        if (!host || hostOf(watch.projectPath) === host) watch.socket?.close()
+      }
     },
-    controlReady(generation) {
+    controlReady(generation, host) {
       if (disposed) return
       currentGeneration = generation
-      for (const owner of ptys) schedulePty(owner)
-      for (const owner of chats.values()) if (!owner.socket && !owner.disposed && !owner.terminal) scheduleChat(owner)
+      if (host) offline.delete(host)
+      else offline.clear()
+      for (const owner of ptys) {
+        if (!host || hostOf(owner.folderPath) === host) connectPty(owner)
+      }
+      for (const owner of chats.values()) {
+        if (host && hostOf(owner.folderPath) !== host) continue
+        if (!owner.socket && !owner.disposed && !owner.terminal) void attachChat(owner).catch(() => scheduleChat(owner))
+      }
+      for (const watch of watches) {
+        if (host && hostOf(watch.projectPath) !== host) continue
+        if (watch.registered && !watch.socket) connectWatch(watch)
+      }
     },
     dispose() {
       if (disposed) return
@@ -970,7 +1026,9 @@ export function createWebStreams(options: WebStreamsOptions): WebStreams {
         owner.assembly?.cancel()
         rejectFile(owner, cancelled())
       }
-      for (const socket of watches) socket.close()
+      for (const watch of watches) watch.socket?.close()
+      runHosts.clear()
+      lspHosts.clear()
       watches.clear()
       chats.clear()
       lsps.clear()

@@ -655,6 +655,7 @@ dependencies = [
  "axome-client",
  "axome-protocol",
  "axome-server",
+ "futures-util",
  "hex",
  "parking_lot 0.12.5",
  "percent-encoding",
@@ -733,6 +734,8 @@ name = "axome-client"
 version = "0.0.0"
 dependencies = [
  "axome-protocol",
+ "bytes",
+ "futures-util",
  "hex",
  "quinn",
  "rcgen",

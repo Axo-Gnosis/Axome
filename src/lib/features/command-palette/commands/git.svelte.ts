@@ -1,3 +1,4 @@
+import { displayLocation } from '$lib/features/machines/state.svelte'
 import type { AppCommandDefinition } from './registry.svelte'
 import { backend } from '$lib/api/backend'
 import { pickAsync } from '$lib/features/confirm/service.svelte'
@@ -145,7 +146,7 @@ async function pickWorktree(
     options: worktrees.map((worktree) => ({
       value: worktree.path,
       label: worktree.branch ?? `Detached ${worktree.head?.slice(0, 8) ?? 'HEAD'}`,
-      description: worktree.path
+      description: displayLocation(worktree.path)
     }))
   })
 }

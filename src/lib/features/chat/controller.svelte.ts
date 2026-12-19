@@ -16,7 +16,7 @@ import type {
   ChatState
 } from '$lib/types/backend'
 import { getErrorMessage } from '$lib/utils/client-error'
-import { hostRoot } from '$lib/utils/paths'
+import { hostRootKey } from '$lib/utils/location'
 import { changeGroups } from './changes'
 import { transcriptTurns, type SetupChange, type FinishedTurns, type Turn } from './turns'
 import { askKey, createAskDraft, validAskBlocks, type AskDraft } from './elements/ask/askDocument'
@@ -204,7 +204,7 @@ export class ChatController {
   holdExtensions(): (() => void) | undefined {
     const folderPath = this.#extensionsFolder
     if (!folderPath) return
-    const state = createExtensionsState(hostRoot(folderPath), folderPath)
+    const state = createExtensionsState(hostRootKey(folderPath), folderPath)
     this.#extensions = state
     return () => {
       if (this.#extensions === state) this.#extensions = null

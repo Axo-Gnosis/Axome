@@ -55,6 +55,7 @@ pub fn desktop_event_sink(
                 app.emit("run-status", json!({ "runId": run_id, "state": state }))
             }
             DesktopEvent::Service { server, event } => match event {
+                HostEventWire::MachinesChanged(()) => Ok(()),
                 HostEventWire::ActiveWorkChanged(()) => {
                     app.emit("active-work-changed", json!({ "server": server }))
                 }

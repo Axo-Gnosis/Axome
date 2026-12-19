@@ -1,13 +1,13 @@
 import { backend } from '$lib/api/backend'
-import { MAX_FILE_BYTES, type FileReadRequest } from '$lib/api/transport.web.files'
+import { MAX_FILE_BYTES } from '$lib/api/client.files'
+import { getHostTransport } from '$lib/api/transport'
 import { mediaMimeType } from '$lib/features/editor/languageMap'
 import type { AssetHandle } from './index'
 
 export async function loadStreamedAsset(
   projectPath: string,
   filePath: string,
-  signal: AbortSignal,
-  readBytes: (request: FileReadRequest) => Promise<BlobPart>
+  signal: AbortSignal
 ): Promise<AssetHandle> {
   signal.throwIfAborted()
   const stat = await backend.files.stat(projectPath, filePath)
@@ -19,7 +19,9 @@ export async function loadStreamedAsset(
   const cancel = () => void backend.files.cancelReadStream(requestId).catch(() => {})
   signal.addEventListener('abort', cancel, { once: true })
   try {
-    const bytes = await readBytes({ requestId, projectPath, filePath, version: stat.version, size: stat.size })
+    const { readFileBytes } = getHostTransport()
+    if (!readFileBytes) throw new Error('Binary file reads unavailable')
+    const { bytes } = await readFileBytes({ requestId, projectPath, filePath, version: stat.version, size: stat.size })
     signal.throwIfAborted()
     const url = URL.createObjectURL(new Blob([bytes], { type: mediaMimeType(filePath) }))
     return { url, dispose: () => URL.revokeObjectURL(url) }

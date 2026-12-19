@@ -1,5 +1,6 @@
 use anyhow::{bail, Context, Result};
-use axome_client::{Identity, RemoteClient, RemoteError};
+use axome_client::{wire::read_frame, Identity, RemoteClient, RemoteError};
+use axome_protocol::rpc::{EventFrame, HostEventWire};
 use axome_server::{auth, serve, ServeOptions, ServerHandle};
 use std::{
     fs::{self, OpenOptions},
@@ -12,6 +13,13 @@ use std::{
 use tempfile::TempDir;
 
 pub const FAKE_LSP_SERVER_ID: &str = "dev.axome.nix::nil";
+
+pub async fn next_host_event(recv: &mut quinn::RecvStream) -> Result<HostEventWire> {
+    match read_frame::<EventFrame>(recv).await? {
+        EventFrame::Host { host: None, event } => Ok(event),
+        other => bail!("expected a local host event, received {other:?}"),
+    }
+}
 
 pub fn serve_dirs(config: &Path, data: &Path) -> ServeOptions {
     ServeOptions {

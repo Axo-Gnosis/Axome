@@ -12,9 +12,14 @@ import {
   type TaskStreamRequest,
   type Unsubscribe
 } from './transport'
-import { remotePath, splitRemotePath } from '$lib/utils/paths'
+import { locationKey, splitLocation } from '$lib/utils/location'
 import type {
   ActiveWorkSnapshot,
+  Machine,
+  MachineStatus,
+  MachineStatusEvent,
+  PairedDevice,
+  RunStatusEvent,
   CompletedTerminalItem,
   ProjectMenuConfig,
   AxoSettings,
@@ -142,7 +147,7 @@ function invoke<T>(method: string, params: object = {}): Promise<T> {
   return getHostTransport().call<T>(method, params)
 }
 
-// Host selection belongs to the desktop router, not to the daemon RPC payload.
+// Host selection belongs to the transport, not to the daemon RPC payload.
 function invokeOnHost<T>(method: string, hostFolder: string | null | undefined, params: object = {}): Promise<T> {
   return getHostTransport().call<T>(method, params, hostFolder ?? null)
 }
@@ -169,6 +174,54 @@ export const backend = {
     },
     stateDelete(key: string): Promise<void> {
       return invoke<void>('app_state_delete', { key })
+    }
+  },
+
+  machines: {
+    list(): Promise<Machine[]> {
+      return invoke('machines_list')
+    },
+    pair(link: string, name: string, replace: boolean): Promise<Machine> {
+      return invoke('machine_pair', { link, name, replace })
+    },
+    rename(id: string, name: string): Promise<void> {
+      return invoke('machine_rename', { id, name })
+    },
+    remove(id: string): Promise<void> {
+      return invoke('machine_remove', { id })
+    },
+    onChanged(handler: () => void): Promise<Unsubscribe> {
+      return getHostTransport().subscribe('machines-changed', handler)
+    },
+    statuses(): Record<string, MachineStatus> {
+      return getHostTransport().statuses?.() ?? {}
+    },
+    onStatus(handler: (event: MachineStatusEvent) => void): Promise<Unsubscribe> {
+      return getHostTransport().subscribe('machine-status', handler)
+    },
+    async reconnect(host: string): Promise<void> {
+      await invokeOnHost('app_runtime_info', locationKey(host, '/'))
+    }
+  },
+
+  devices: {
+    list(): Promise<PairedDevice[]> {
+      return invoke('devices_list')
+    },
+    remove(fingerprint: string): Promise<void> {
+      return invoke('device_remove', { fingerprint })
+    }
+  },
+
+  service: {
+    quit(): Promise<void> {
+      return invoke('service_quit')
+    }
+  },
+
+  runs: {
+    onStatus(handler: (event: RunStatusEvent) => void): Promise<Unsubscribe> {
+      return getHostTransport().subscribe('run-status', handler)
     }
   },
 
@@ -212,10 +265,6 @@ export const backend = {
     list(server: string | null): Promise<ActiveWorkSnapshot | null> {
       return invoke<ActiveWorkSnapshot | null>('active_work_list', server === null ? {} : { server })
     },
-    /** Desktop only: paired authorities to probe independently. */
-    servers(): Promise<string[]> {
-      return invoke<string[]>('active_work_servers')
-    },
     onChanged(handler: (server: string | null, connected?: boolean) => void): Promise<Unsubscribe> {
       return getHostTransport().subscribe<{ server: string; connected?: boolean } | null>(
         'active-work-changed',
@@ -241,13 +290,13 @@ export const backend = {
     },
     /** Canonical home folder of `server`, or of this host when omitted. */
     async home(server?: string | null): Promise<string> {
-      const home = await invokeOnHost<string>('folder_home', server ? remotePath(server, '/') : null)
-      return remotePath(server, home)
+      const home = await invokeOnHost<string>('folder_home', server ? locationKey(server, '/') : null)
+      return locationKey(server ?? null, home)
     },
     /** Canonical process working folder of `server`, or of this host when omitted. */
     async workingDirectory(server?: string | null): Promise<string> {
-      const path = await invokeOnHost<string>('folder_working_directory', server ? remotePath(server, '/') : null)
-      return remotePath(server, path)
+      const path = await invokeOnHost<string>('folder_working_directory', server ? locationKey(server, '/') : null)
+      return locationKey(server ?? null, path)
     },
     /** Drop this client's host resources scoped to a folder. */
     release(folderPath: string): Promise<void> {
@@ -911,7 +960,7 @@ export const backend = {
     },
     /** The active bank name for a folder; `null` when memory is off for it. */
     folder(folderPath: string): Promise<string | null> {
-      const scopeFolder = splitRemotePath(folderPath)?.path ?? folderPath
+      const scopeFolder = splitLocation(folderPath).path
       return invokeOnHost('memory_folder', folderPath, { scopeFolder })
     },
     onCaptureChanged(

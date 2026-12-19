@@ -23,6 +23,7 @@ pub enum HostEvent {
     SettingsChanged(SettingsChangedEvent),
     ProjectsChanged(Vec<SavedProject>),
     ActiveWorkChanged,
+    MachinesChanged,
     TasksChanged(String),
     NixChanged(String),
     SessionsChanged(String),

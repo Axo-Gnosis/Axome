@@ -6,6 +6,7 @@ pub mod folders;
 pub mod git;
 pub mod local_service;
 pub mod lsp;
+pub mod pipe;
 pub mod remote;
 pub mod runs;
 pub mod settings;
@@ -182,7 +183,12 @@ macro_rules! invoke_handler {
             app_state_delete,
             app::app_runtime_info,
             app::service_runtime_info,
-            app::local_service_status,
+            pipe::pipe_open,
+            pipe::pipe_send,
+            pipe::pipe_stream_open,
+            pipe::pipe_stream_send,
+            pipe::pipe_stream_close,
+            local_service::service_status,
             local_service::local_service_retry,
             local_service::local_service_restart,
             local_service::local_service_stop,

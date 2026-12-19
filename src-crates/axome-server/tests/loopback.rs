@@ -10,7 +10,7 @@ use axome_protocol::{
     lsp::LspEvent,
     pty::{PtyEvent, PtyKind, TerminalAction},
     rpc::{
-        HostEventWire, LspDown, LspUp, Open, PtyCursor, PtyDown, Reply, Request, Response,
+        HostEventWire, LspDown, LspUp, Open, PtyCursor, PtyDown, Reply, Request, Response, Routed,
         RunStatus, WireError, MAX_REQUEST_FRAME_BYTES, MAX_STREAMS_PER_CONNECTION,
         MAX_WHOLE_FILE_BYTES,
     },
@@ -23,7 +23,8 @@ use std::{
     time::Duration,
 };
 use support::{
-    enable_fake_lsp, init_repo, mkfifo, once_task, Daemon, StalledTask, FAKE_LSP_SERVER_ID,
+    enable_fake_lsp, init_repo, mkfifo, next_host_event, once_task, Daemon, StalledTask,
+    FAKE_LSP_SERVER_ID,
 };
 use tokio::time::{sleep, timeout};
 
@@ -49,6 +50,7 @@ async fn root_entries(
 ) -> Result<Vec<DirEntry>, RemoteError> {
     client
         .call_as(
+            None,
             &Request::FilesReadDir {
                 project_path: project_path.to_owned(),
                 dir_path: String::new(),
@@ -72,10 +74,6 @@ async fn wait_for_src(client: &RemoteClient, project_path: &str, present: bool) 
     .await
     .context("settings change was not reflected in directory listing")??;
     Ok(())
-}
-
-async fn next_host_event(recv: &mut quinn::RecvStream) -> Result<HostEventWire> {
-    Ok(read_frame::<HostEventWire>(recv).await?)
 }
 
 async fn files_changed_within(
@@ -144,6 +142,7 @@ async fn wait_for_created_file(
 async fn run_status(client: &RemoteClient, run_id: &str) -> Result<RunStatus> {
     Ok(client
         .call_as(
+            None,
             &Request::RunStatus {
                 run_id: run_id.to_owned(),
             },
@@ -155,6 +154,7 @@ async fn run_status(client: &RemoteClient, run_id: &str) -> Result<RunStatus> {
 async fn start_terminal(client: &RemoteClient, run_id: &str, folder_path: &str) -> Result<()> {
     Ok(client
         .call_as(
+            None,
             &Request::ShellStart {
                 run_id: run_id.to_owned(),
                 folder_path: folder_path.to_owned(),
@@ -174,6 +174,7 @@ async fn start_task(
 ) -> Result<(), RemoteError> {
     client
         .call_as(
+            None,
             &Request::TasksStart {
                 run_id: run_id.to_owned(),
                 folder_path: folder_path.to_owned(),
@@ -193,14 +194,17 @@ async fn attach_task(
     folder_path: &str,
 ) -> Result<(), RemoteError> {
     let (_send, mut recv) = client
-        .open_stream(Open::Pty {
-            run_id: run_id.to_owned(),
-            folder_path: folder_path.to_owned(),
-            terminal: PtyKind::Task {
-                task_id: "once".into(),
+        .open_stream(
+            None,
+            Open::Pty {
+                run_id: run_id.to_owned(),
+                folder_path: folder_path.to_owned(),
+                terminal: PtyKind::Task {
+                    task_id: "once".into(),
+                },
+                cursor: PtyCursor::default(),
             },
-            cursor: PtyCursor::default(),
-        })
+        )
         .await?;
     loop {
         match read_tagged_frame::<PtyDown>(&mut recv).await? {
@@ -314,12 +318,15 @@ async fn open_shell(
     mut cursor: PtyCursor,
 ) -> Result<(quinn::SendStream, quinn::RecvStream, PtyCursor)> {
     let (mut send, mut recv) = client
-        .open_stream(Open::Pty {
-            run_id: run_id.to_owned(),
-            folder_path: folder_path.to_owned(),
-            terminal: PtyKind::Shell { preset: None },
-            cursor,
-        })
+        .open_stream(
+            None,
+            Open::Pty {
+                run_id: run_id.to_owned(),
+                folder_path: folder_path.to_owned(),
+                terminal: PtyKind::Shell { preset: None },
+                cursor,
+            },
+        )
         .await?;
     wait_synced(&mut recv, &mut cursor).await?;
     const MARKER: &[u8] = b"AXOME-ECHO-OFF-6a314f";
@@ -372,6 +379,7 @@ async fn pairing_persists_and_dispatches_host_operations() -> Result<()> {
     let oversized_request = fixture.client().await?;
     let oversized_result = oversized_request
         .call_as(
+            None,
             &Request::FileRead {
                 project_path: format!("/{}", "x".repeat(MAX_REQUEST_FRAME_BYTES)),
                 file_path: "ignored".to_string(),
@@ -385,6 +393,7 @@ async fn pairing_persists_and_dispatches_host_operations() -> Result<()> {
     assert_unauthorized(
         unpaired
             .call_as(
+                None,
                 &Request::FilesReadDir {
                     project_path: project_path.clone(),
                     dir_path: String::new(),
@@ -398,11 +407,14 @@ async fn pairing_persists_and_dispatches_host_operations() -> Result<()> {
 
     let unpaired = fixture.client().await?;
     let (_send, mut recv) = unpaired
-        .open_stream(Open::FileRead {
-            project_path: "relative-path".into(),
-            file_path: "unused".into(),
-            version: String::new(),
-        })
+        .open_stream(
+            None,
+            Open::FileRead {
+                project_path: "relative-path".into(),
+                file_path: "unused".into(),
+                version: String::new(),
+            },
+        )
         .await?;
     assert!(matches!(
         timeout(SHORT_TIMEOUT, read_frame(&mut recv)).await??,
@@ -465,6 +477,7 @@ async fn pairing_persists_and_dispatches_host_operations() -> Result<()> {
     let client = fixture.client().await?;
     let entries = client
         .call_as(
+            None,
             &Request::FilesReadDir {
                 project_path: project_path.clone(),
                 dir_path: String::new(),
@@ -482,6 +495,7 @@ async fn pairing_persists_and_dispatches_host_operations() -> Result<()> {
 
     let contents = client
         .call_as(
+            None,
             &Request::FileRead {
                 project_path: project_path.clone(),
                 file_path: "hello.txt".to_string(),
@@ -496,6 +510,7 @@ async fn pairing_persists_and_dispatches_host_operations() -> Result<()> {
     fs::File::create(&oversized_path)?.set_len(MAX_WHOLE_FILE_BYTES as u64 + 1)?;
     let oversized = client
         .call_as(
+            None,
             &Request::FileRead {
                 project_path: project_path.clone(),
                 file_path: "oversized.txt".to_string(),
@@ -512,6 +527,7 @@ async fn pairing_persists_and_dispatches_host_operations() -> Result<()> {
 
     let summary: GitSummary = client
         .call_as(
+            None,
             &Request::GitGetSummary {
                 path: project_path.clone(),
             },
@@ -523,6 +539,7 @@ async fn pairing_persists_and_dispatches_host_operations() -> Result<()> {
 
     let traversal = client
         .call_as(
+            None,
             &Request::FileRead {
                 project_path: project_path.clone(),
                 file_path: "../outside".to_string(),
@@ -538,6 +555,7 @@ async fn pairing_persists_and_dispatches_host_operations() -> Result<()> {
 
     let relative_project = client
         .call_as(
+            None,
             &Request::FileRead {
                 project_path: "relative/project".to_string(),
                 file_path: "hello.txt".to_string(),
@@ -553,6 +571,7 @@ async fn pairing_persists_and_dispatches_host_operations() -> Result<()> {
 
     let missing = client
         .call_as(
+            None,
             &Request::FilesReadDir {
                 project_path: fixture
                     .config
@@ -605,6 +624,7 @@ async fn file_read_stream_assembles_and_caps() -> Result<()> {
     let expected_version = hex::encode(sha2::Sha256::digest(&contents));
     let stat = client
         .call_as(
+            None,
             &Request::FileStat {
                 project_path: repo.path().to_string_lossy().into_owned(),
                 file_path: "large.txt".to_owned(),
@@ -615,11 +635,14 @@ async fn file_read_stream_assembles_and_caps() -> Result<()> {
     assert_eq!(stat.size, contents.len() as u64);
     assert!(stat.regular);
     let (_send, mut recv) = client
-        .open_stream(Open::FileRead {
-            project_path: repo.path().to_string_lossy().into_owned(),
-            file_path: "large.txt".to_owned(),
-            version: stat.version,
-        })
+        .open_stream(
+            None,
+            Open::FileRead {
+                project_path: repo.path().to_string_lossy().into_owned(),
+                file_path: "large.txt".to_owned(),
+                version: stat.version,
+            },
+        )
         .await?;
     let mut assembled = Vec::new();
     loop {
@@ -642,6 +665,7 @@ async fn file_read_stream_assembles_and_caps() -> Result<()> {
     assert_eq!(assembled, contents);
     let stat = client
         .call_as(
+            None,
             &Request::FileStat {
                 project_path: repo.path().to_string_lossy().into_owned(),
                 file_path: "large.txt".to_owned(),
@@ -651,11 +675,14 @@ async fn file_read_stream_assembles_and_caps() -> Result<()> {
         .await?;
     fs::write(&path, b"changed")?;
     let (_send, mut recv) = client
-        .open_stream(Open::FileRead {
-            project_path: repo.path().to_string_lossy().into_owned(),
-            file_path: "large.txt".to_owned(),
-            version: stat.version,
-        })
+        .open_stream(
+            None,
+            Open::FileRead {
+                project_path: repo.path().to_string_lossy().into_owned(),
+                file_path: "large.txt".to_owned(),
+                version: stat.version,
+            },
+        )
         .await?;
     assert!(matches!(
         timeout(
@@ -670,6 +697,7 @@ async fn file_read_stream_assembles_and_caps() -> Result<()> {
     fs::File::create(&path)?.set_len(300 * 1024 * 1024)?;
     let stat = client
         .call_as(
+            None,
             &Request::FileStat {
                 project_path: repo.path().to_string_lossy().into_owned(),
                 file_path: "large.txt".to_owned(),
@@ -678,11 +706,14 @@ async fn file_read_stream_assembles_and_caps() -> Result<()> {
         )
         .await?;
     let (_send, mut recv) = client
-        .open_stream(Open::FileRead {
-            project_path: repo.path().to_string_lossy().into_owned(),
-            file_path: "large.txt".to_owned(),
-            version: stat.version,
-        })
+        .open_stream(
+            None,
+            Open::FileRead {
+                project_path: repo.path().to_string_lossy().into_owned(),
+                file_path: "large.txt".to_owned(),
+                version: stat.version,
+            },
+        )
         .await?;
     assert!(matches!(
         timeout(
@@ -780,6 +811,7 @@ async fn fifo_read_is_rejected_and_shutdown_stays_prompt() -> Result<()> {
     let result = timeout(
         SHORT_TIMEOUT,
         client.call_as(
+            None,
             &Request::FileRead {
                 project_path: repo.path().to_string_lossy().into_owned(),
                 file_path: "pipe".to_string(),
@@ -822,6 +854,7 @@ async fn paired_client_writes_a_large_file_and_still_loses_a_stale_write() -> Re
 
     let seed = client
         .call_as(
+            None,
             &Request::FileWrite {
                 project_path: project_path.to_owned(),
                 file_path: ("big.txt").to_owned(),
@@ -837,6 +870,7 @@ async fn paired_client_writes_a_large_file_and_still_loses_a_stale_write() -> Re
     let version = timeout(
         OUTPUT_TIMEOUT,
         client.call_as(
+            None,
             &Request::FileWrite {
                 project_path: project_path.to_owned(),
                 file_path: ("big.txt").to_owned(),
@@ -853,6 +887,7 @@ async fn paired_client_writes_a_large_file_and_still_loses_a_stale_write() -> Re
     let stored = timeout(
         OUTPUT_TIMEOUT,
         client.call_as(
+            None,
             &Request::FileRead {
                 project_path: project_path.to_owned(),
                 file_path: ("big.txt").to_owned(),
@@ -869,6 +904,7 @@ async fn paired_client_writes_a_large_file_and_still_loses_a_stale_write() -> Re
     let oversized = timeout(
         OUTPUT_TIMEOUT,
         client.call_as(
+            None,
             &Request::FileWrite {
                 project_path: project_path.to_owned(),
                 file_path: ("big.txt").to_owned(),
@@ -887,6 +923,7 @@ async fn paired_client_writes_a_large_file_and_still_loses_a_stale_write() -> Re
 
     let stale = client
         .call_as(
+            None,
             &Request::FileWrite {
                 project_path: project_path.to_owned(),
                 file_path: ("big.txt").to_owned(),
@@ -905,6 +942,7 @@ async fn paired_client_writes_a_large_file_and_still_loses_a_stale_write() -> Re
     let unchanged = timeout(
         OUTPUT_TIMEOUT,
         client.call_as(
+            None,
             &Request::FileRead {
                 project_path: project_path.to_owned(),
                 file_path: ("big.txt").to_owned(),
@@ -1007,10 +1045,13 @@ async fn idle_streams_do_not_starve_paired_requests() -> Result<()> {
     init_repo(repo.path())?;
     let idle = fixture.client().await?;
     let paired = fixture.paired_client().await?;
-    let body = serde_json::to_vec(&Open::Rpc(Request::FileRead {
-        project_path: repo.path().to_string_lossy().into_owned(),
-        file_path: "hello.txt".to_owned(),
-    }))?;
+    let body = serde_json::to_vec(&Routed {
+        host: None,
+        open: Open::Rpc(Request::FileRead {
+            project_path: repo.path().to_string_lossy().into_owned(),
+            file_path: "hello.txt".to_owned(),
+        }),
+    })?;
 
     let mut idle_streams = Vec::new();
     for _ in 0..MAX_STREAMS_PER_CONNECTION {
@@ -1046,11 +1087,12 @@ async fn events_stream_delivers_only_claimed_folder_changes() -> Result<()> {
     let other = tempfile::tempdir()?;
     let project_path = repo.path().to_string_lossy().into_owned();
     let other_path = other.path().to_string_lossy().into_owned();
-    let (_first_send, mut first_events) = first.open_stream(Open::Events).await?;
-    let (_second_send, mut second_events) = second.open_stream(Open::Events).await?;
+    let (_first_send, mut first_events) = first.open_stream(None, Open::Events).await?;
+    let (_second_send, mut second_events) = second.open_stream(None, Open::Events).await?;
 
     first
         .call_as(
+            None,
             &Request::FilesWatchDirs {
                 project_path: project_path.to_owned(),
                 dirs: vec![String::new()],
@@ -1060,6 +1102,7 @@ async fn events_stream_delivers_only_claimed_folder_changes() -> Result<()> {
         .await?;
     second
         .call_as(
+            None,
             &Request::FilesWatchDirs {
                 project_path: other_path.to_owned(),
                 dirs: vec![String::new()],
@@ -1097,11 +1140,12 @@ async fn explicit_folder_claims_keep_each_clients_watch_and_release_independent(
     let folder_path = folder.to_string_lossy().into_owned();
     let first = fixture.paired_client().await?;
     let second = fixture.client().await?;
-    let (_first_send, mut first_events) = first.open_stream(Open::Events).await?;
-    let (_second_send, mut second_events) = second.open_stream(Open::Events).await?;
+    let (_first_send, mut first_events) = first.open_stream(None, Open::Events).await?;
+    let (_second_send, mut second_events) = second.open_stream(None, Open::Events).await?;
 
     first
         .call_as(
+            None,
             &Request::FolderClaim {
                 folder_path: folder_path.to_owned(),
             },
@@ -1110,6 +1154,7 @@ async fn explicit_folder_claims_keep_each_clients_watch_and_release_independent(
         .await?;
     first
         .call_as(
+            None,
             &Request::FolderClaim {
                 folder_path: folder_path.to_owned(),
             },
@@ -1118,6 +1163,7 @@ async fn explicit_folder_claims_keep_each_clients_watch_and_release_independent(
         .await?;
     second
         .call_as(
+            None,
             &Request::FolderClaim {
                 folder_path: folder_path.to_owned(),
             },
@@ -1126,6 +1172,7 @@ async fn explicit_folder_claims_keep_each_clients_watch_and_release_independent(
         .await?;
     first
         .call_as(
+            None,
             &Request::FilesWatchDirs {
                 project_path: folder_path.to_owned(),
                 dirs: vec![String::new()],
@@ -1135,6 +1182,7 @@ async fn explicit_folder_claims_keep_each_clients_watch_and_release_independent(
         .await?;
     second
         .call_as(
+            None,
             &Request::FilesWatchDirs {
                 project_path: folder_path.to_owned(),
                 dirs: vec![String::new()],
@@ -1148,6 +1196,7 @@ async fn explicit_folder_claims_keep_each_clients_watch_and_release_independent(
 
     first
         .call_as(
+            None,
             &Request::FolderRelease {
                 folder_path: folder_path.to_owned(),
             },
@@ -1160,6 +1209,7 @@ async fn explicit_folder_claims_keep_each_clients_watch_and_release_independent(
 
     first
         .call_as(
+            None,
             &Request::FolderRelease {
                 folder_path: folder_path.to_owned(),
             },
@@ -1172,6 +1222,7 @@ async fn explicit_folder_claims_keep_each_clients_watch_and_release_independent(
 
     second
         .call_as(
+            None,
             &Request::FolderRelease {
                 folder_path: folder_path.to_owned(),
             },
@@ -1183,6 +1234,7 @@ async fn explicit_folder_claims_keep_each_clients_watch_and_release_independent(
 
     first
         .call_as(
+            None,
             &Request::FolderClaim {
                 folder_path: folder_path.to_owned(),
             },
@@ -1191,6 +1243,7 @@ async fn explicit_folder_claims_keep_each_clients_watch_and_release_independent(
         .await?;
     first
         .call_as(
+            None,
             &Request::FilesWatchDirs {
                 project_path: folder_path.to_owned(),
                 dirs: vec![String::new()],
@@ -1205,6 +1258,7 @@ async fn explicit_folder_claims_keep_each_clients_watch_and_release_independent(
     fs::remove_dir_all(&folder)?;
     first
         .call_as(
+            None,
             &Request::FolderRelease {
                 folder_path: folder_path.to_owned(),
             },
@@ -1281,6 +1335,7 @@ async fn shell_start_status_and_stop_are_idempotent() -> Result<()> {
     );
     client
         .call_as(
+            None,
             &Request::TerminalAction {
                 terminal: PtyKind::Shell { preset: None },
                 action: TerminalAction::Close,
@@ -1294,6 +1349,7 @@ async fn shell_start_status_and_stop_are_idempotent() -> Result<()> {
     let other = tempfile::tempdir()?;
     let conflicting = client
         .call_as(
+            None,
             &Request::ShellStart {
                 run_id: run_id.to_owned(),
                 folder_path: other.path().to_string_lossy().into_owned(),
@@ -1311,6 +1367,7 @@ async fn shell_start_status_and_stop_are_idempotent() -> Result<()> {
 
     let wrong_kind = client
         .call_as(
+            None,
             &Request::TasksStart {
                 run_id: run_id.to_owned(),
                 folder_path: project_path.clone(),
@@ -1344,6 +1401,7 @@ async fn shell_start_status_and_stop_are_idempotent() -> Result<()> {
 
     client
         .call_as(
+            None,
             &Request::TerminalAction {
                 terminal: PtyKind::Shell { preset: None },
                 action: TerminalAction::Close,
@@ -1355,6 +1413,7 @@ async fn shell_start_status_and_stop_are_idempotent() -> Result<()> {
         .await?;
     client
         .call_as(
+            None,
             &Request::TerminalAction {
                 terminal: PtyKind::Shell { preset: None },
                 action: TerminalAction::Close,
@@ -1392,6 +1451,7 @@ async fn shell_start_status_and_stop_are_idempotent() -> Result<()> {
     assert!(!repo.path().join("stale-incarnation-command").exists());
     client
         .call_as(
+            None,
             &Request::TerminalAction {
                 terminal: PtyKind::Shell { preset: None },
                 action: TerminalAction::Close,
@@ -1448,6 +1508,7 @@ async fn restored_task_never_executes_unknown_run_and_reuses_existing_one() -> R
 
     client
         .call_as(
+            None,
             &Request::TerminalAction {
                 terminal: PtyKind::Task {
                     task_id: "once".into(),
@@ -1481,6 +1542,7 @@ async fn restored_task_never_executes_unknown_run_and_reuses_existing_one() -> R
     .context("explicit restart did not execute task")?;
     client
         .call_as(
+            None,
             &Request::TerminalAction {
                 terminal: PtyKind::Task {
                     task_id: "once".into(),
@@ -1535,6 +1597,7 @@ async fn stalled_start_does_not_block_unrelated_rpc_or_pty_input() -> Result<()>
     timeout(
         SHORT_TIMEOUT,
         other.call_as(
+            None,
             &Request::TerminalAction {
                 terminal: PtyKind::Shell { preset: None },
                 action: TerminalAction::Close,
@@ -1575,6 +1638,7 @@ async fn stalled_start_does_not_block_unrelated_rpc_or_pty_input() -> Result<()>
     );
     other
         .call_as(
+            None,
             &Request::TerminalAction {
                 terminal: PtyKind::Task {
                     task_id: "once".into(),
@@ -1613,14 +1677,17 @@ async fn stop_during_stalled_start_invalidates_the_published_run() -> Result<()>
     // Send Stop while startup is stalled. The gate unit test establishes
     // queued ordering; QUIC only proves the external post-stop outcome here.
     let (mut stop_send, mut stop_recv) = stopper
-        .open_stream(Open::Rpc(Request::TerminalAction {
-            terminal: PtyKind::Task {
-                task_id: "once".into(),
-            },
-            action: TerminalAction::Close,
-            run_id: run_id.to_owned(),
-            folder_path: folder.clone(),
-        }))
+        .open_stream(
+            None,
+            Open::Rpc(Request::TerminalAction {
+                terminal: PtyKind::Task {
+                    task_id: "once".into(),
+                },
+                action: TerminalAction::Close,
+                run_id: run_id.to_owned(),
+                folder_path: folder.clone(),
+            }),
+        )
         .await?;
     stop_send.finish()?;
     let b = "loopback-stop-barrier";
@@ -1629,6 +1696,7 @@ async fn stop_during_stalled_start_invalidates_the_published_run() -> Result<()>
         .context("unrelated start blocked behind pending stop")??;
     stopper
         .call_as(
+            None,
             &Request::TerminalAction {
                 terminal: PtyKind::Shell { preset: None },
                 action: TerminalAction::Close,
@@ -1677,12 +1745,15 @@ async fn pty_stream_replays_from_cursor_without_killing_run() -> Result<()> {
     let folder = repo.path().to_string_lossy().into_owned();
     start_terminal(&client, run_id, &folder).await?;
     let open = |cursor| {
-        client.open_stream(Open::Pty {
-            run_id: run_id.to_owned(),
-            folder_path: folder.clone(),
-            terminal: PtyKind::Shell { preset: None },
-            cursor,
-        })
+        client.open_stream(
+            None,
+            Open::Pty {
+                run_id: run_id.to_owned(),
+                folder_path: folder.clone(),
+                terminal: PtyKind::Shell { preset: None },
+                cursor,
+            },
+        )
     };
 
     let mut cursor = PtyCursor::default();
@@ -1736,6 +1807,7 @@ async fn pty_stream_replays_from_cursor_without_killing_run() -> Result<()> {
 
     client
         .call_as(
+            None,
             &Request::TerminalAction {
                 terminal: PtyKind::Shell { preset: None },
                 action: TerminalAction::Close,
@@ -1791,12 +1863,15 @@ async fn completed_run_replays_from_disk_after_daemon_restart() -> Result<()> {
     );
 
     let (_send, mut resumed) = client
-        .open_stream(Open::Pty {
-            run_id: run_id.to_owned(),
-            folder_path: repo.path().to_string_lossy().into_owned(),
-            terminal: PtyKind::Shell { preset: None },
-            cursor: finished_cursor,
-        })
+        .open_stream(
+            None,
+            Open::Pty {
+                run_id: run_id.to_owned(),
+                folder_path: repo.path().to_string_lossy().into_owned(),
+                terminal: PtyKind::Shell { preset: None },
+                cursor: finished_cursor,
+            },
+        )
         .await?;
     let mut cursor = finished_cursor;
     assert!(matches!(
@@ -1806,12 +1881,15 @@ async fn completed_run_replays_from_disk_after_daemon_restart() -> Result<()> {
     assert_eq!(cursor, finished_cursor);
 
     let (_send, mut recv) = client
-        .open_stream(Open::Pty {
-            run_id: run_id.to_owned(),
-            folder_path: repo.path().to_string_lossy().into_owned(),
-            terminal: PtyKind::Shell { preset: None },
-            cursor: PtyCursor::default(),
-        })
+        .open_stream(
+            None,
+            Open::Pty {
+                run_id: run_id.to_owned(),
+                folder_path: repo.path().to_string_lossy().into_owned(),
+                terminal: PtyKind::Shell { preset: None },
+                cursor: PtyCursor::default(),
+            },
+        )
         .await?;
     let mut cursor = PtyCursor::default();
     read_until_occurrences(&mut recv, &mut cursor, TAIL, 1).await?;
@@ -1822,6 +1900,7 @@ async fn completed_run_replays_from_disk_after_daemon_restart() -> Result<()> {
 
     client
         .call_as(
+            None,
             &Request::TerminalAction {
                 terminal: PtyKind::Shell { preset: None },
                 action: TerminalAction::Close,
@@ -1832,12 +1911,15 @@ async fn completed_run_replays_from_disk_after_daemon_restart() -> Result<()> {
         )
         .await?;
     let (_send, mut recv) = client
-        .open_stream(Open::Pty {
-            run_id: run_id.to_owned(),
-            folder_path: repo.path().to_string_lossy().into_owned(),
-            terminal: PtyKind::Shell { preset: None },
-            cursor: PtyCursor::default(),
-        })
+        .open_stream(
+            None,
+            Open::Pty {
+                run_id: run_id.to_owned(),
+                folder_path: repo.path().to_string_lossy().into_owned(),
+                terminal: PtyKind::Shell { preset: None },
+                cursor: PtyCursor::default(),
+            },
+        )
         .await?;
     assert!(
         matches!(
@@ -1871,12 +1953,15 @@ async fn pty_stream_reopen_fans_out_to_both_streams() -> Result<()> {
     .await?;
     let mut cursor_b = cursor_a;
     let (mut second_send, mut second_recv) = client
-        .open_stream(Open::Pty {
-            run_id: run_id.to_owned(),
-            folder_path: repo.path().to_string_lossy().into_owned(),
-            terminal: PtyKind::Shell { preset: None },
-            cursor: cursor_b,
-        })
+        .open_stream(
+            None,
+            Open::Pty {
+                run_id: run_id.to_owned(),
+                folder_path: repo.path().to_string_lossy().into_owned(),
+                terminal: PtyKind::Shell { preset: None },
+                cursor: cursor_b,
+            },
+        )
         .await?;
     wait_synced(&mut second_recv, &mut cursor_b).await?;
 
@@ -1903,6 +1988,7 @@ async fn pty_stream_reopen_fans_out_to_both_streams() -> Result<()> {
 
     client
         .call_as(
+            None,
             &Request::TerminalAction {
                 terminal: PtyKind::Shell { preset: None },
                 action: TerminalAction::Close,
@@ -1950,6 +2036,7 @@ async fn pty_stream_resumes_after_folder_release_and_quic_disconnect() -> Result
 
     client
         .call_as(
+            None,
             &Request::FolderRelease {
                 folder_path: folder_path.clone(),
             },
@@ -1973,12 +2060,15 @@ async fn pty_stream_resumes_after_folder_release_and_quic_disconnect() -> Result
     let reconnected = fixture.client().await?;
     assert!(run_status(&reconnected, run_id).await?.live);
     let (mut send, mut recv) = reconnected
-        .open_stream(Open::Pty {
-            run_id: run_id.to_owned(),
-            folder_path: folder_path.clone(),
-            terminal: PtyKind::Shell { preset: None },
-            cursor,
-        })
+        .open_stream(
+            None,
+            Open::Pty {
+                run_id: run_id.to_owned(),
+                folder_path: folder_path.clone(),
+                terminal: PtyKind::Shell { preset: None },
+                cursor,
+            },
+        )
         .await?;
     let mut output = read_until_occurrences(&mut recv, &mut cursor, DETACHED, 1).await?;
     write_raw_frame(
@@ -1999,6 +2089,7 @@ async fn pty_stream_resumes_after_folder_release_and_quic_disconnect() -> Result
     );
     reconnected
         .call_as(
+            None,
             &Request::TerminalAction {
                 terminal: PtyKind::Shell { preset: None },
                 action: TerminalAction::Close,
@@ -2022,9 +2113,10 @@ async fn slow_client_recovers_twenty_mebibytes_with_contiguous_offsets() -> Resu
     let client = fixture.paired_client().await?;
     let run_id = "loopback-slow-reader";
     let project_path = repo.path().to_string_lossy().into_owned();
-    let (_events_send, mut events_recv) = client.open_stream(Open::Events).await?;
+    let (_events_send, mut events_recv) = client.open_stream(None, Open::Events).await?;
     client
         .call_as(
+            None,
             &Request::FilesWatchDirs {
                 project_path: project_path.to_owned(),
                 dirs: vec![String::new()],
@@ -2099,6 +2191,7 @@ async fn slow_client_recovers_twenty_mebibytes_with_contiguous_offsets() -> Resu
     assert!(run_status(&client, run_id).await?.live);
     client
         .call_as(
+            None,
             &Request::TerminalAction {
                 terminal: PtyKind::Shell { preset: None },
                 action: TerminalAction::Close,
@@ -2118,9 +2211,12 @@ async fn open_fake_lsp(
     session_id: &str,
 ) -> Result<(quinn::SendStream, quinn::RecvStream, u32)> {
     let (send, mut recv) = client
-        .open_stream(Open::Lsp {
-            session_id: session_id.to_owned(),
-        })
+        .open_stream(
+            None,
+            Open::Lsp {
+                session_id: session_id.to_owned(),
+            },
+        )
         .await?;
     // The daemon registers the session before it answers, so the start below
     // can never outrun its own event sink.
@@ -2131,6 +2227,7 @@ async fn open_fake_lsp(
 
     client
         .call_as(
+            None,
             &Request::LspStart {
                 session_id: session_id.to_owned(),
                 folder_path: repo.to_string_lossy().into_owned(),
@@ -2238,6 +2335,7 @@ async fn a_live_lsp_server_is_refused_by_name_not_by_message() -> Result<()> {
     // start failure alone, so the refusal has to be identifiable as itself.
     let refused = client
         .call_as(
+            None,
             &Request::LspStart {
                 session_id: session_id.to_owned(),
                 folder_path: repo.path().to_string_lossy().into_owned(),
@@ -2297,6 +2395,7 @@ async fn connection_drop_kills_lsp_and_keeps_pty_alive() -> Result<()> {
 
     reconnected
         .call_as(
+            None,
             &Request::TerminalAction {
                 terminal: PtyKind::Shell { preset: None },
                 action: TerminalAction::Close,
@@ -2349,9 +2448,12 @@ async fn duplicate_lsp_stream_is_refused_and_spares_the_live_session() -> Result
     // The session id is leased, so a second stream for it is refused instead of
     // taking the first stream's server over.
     let (duplicate_send, mut duplicate_recv) = client
-        .open_stream(Open::Lsp {
-            session_id: session_id.to_owned(),
-        })
+        .open_stream(
+            None,
+            Open::Lsp {
+                session_id: session_id.to_owned(),
+            },
+        )
         .await?;
     match timeout(SHORT_TIMEOUT, read_frame::<LspDown>(&mut duplicate_recv)).await?? {
         LspDown::Event {
@@ -2399,6 +2501,7 @@ async fn foreign_connection_cannot_start_or_stop_a_leased_lsp_session() -> Resul
     let intruder = fixture.client().await?;
     let stopped = intruder
         .call_as(
+            None,
             &Request::LspStop {
                 session_id: session_id.to_owned(),
             },
@@ -2414,6 +2517,7 @@ async fn foreign_connection_cannot_start_or_stop_a_leased_lsp_session() -> Resul
     );
     let started = intruder
         .call_as(
+            None,
             &Request::LspStart {
                 session_id: session_id.to_owned(),
                 folder_path: repo.path().to_string_lossy().into_owned(),
@@ -2440,6 +2544,7 @@ async fn foreign_connection_cannot_start_or_stop_a_leased_lsp_session() -> Resul
     // The lease holder still owns the stop.
     client
         .call_as(
+            None,
             &Request::LspStop {
                 session_id: session_id.to_owned(),
             },
@@ -2460,6 +2565,7 @@ async fn list_completed(
 ) -> Result<Vec<axome_protocol::pty::CompletedTerminalItem>> {
     Ok(client
         .call_as(
+            None,
             &Request::ListCompletedTerminals {
                 folder_path: folder_path.to_owned(),
             },
@@ -2498,10 +2604,10 @@ async fn stopped_task_is_shared_until_any_client_closes_it() -> Result<()> {
     };
 
     start_task(&a, run_id, &folder).await?;
-    let (_send, mut live) = a.open_stream(open()).await?;
+    let (_send, mut live) = a.open_stream(None, open()).await?;
     let mut cursor = PtyCursor::default();
     read_until_occurrences(&mut live, &mut cursor, b"TAIL-marker", 1).await?;
-    a.call_as(&action(TerminalAction::Stop), Reply::terminal_action)
+    a.call_as(None, &action(TerminalAction::Stop), Reply::terminal_action)
         .await?;
     let code = wait_for_exit(&mut live, &mut cursor, run_id).await?;
 
@@ -2521,11 +2627,11 @@ async fn stopped_task_is_shared_until_any_client_closes_it() -> Result<()> {
     assert_eq!(listed[0].run_id, run_id);
     assert_eq!(listed[0].exit_code, code);
     assert!(listed[0].output_available);
-    let (_send, mut tail) = b.open_stream(open()).await?;
+    let (_send, mut tail) = b.open_stream(None, open()).await?;
     let mut tail_cursor = PtyCursor::default();
     read_until_occurrences(&mut tail, &mut tail_cursor, b"TAIL-marker", 1).await?;
 
-    b.call_as(&action(TerminalAction::Close), Reply::terminal_action)
+    b.call_as(None, &action(TerminalAction::Close), Reply::terminal_action)
         .await?;
     assert!(list_completed(&a, &folder).await?.is_empty());
     assert!(list_completed(&b, &folder).await?.is_empty());

@@ -1,12 +1,14 @@
+import { displayLocation, resolveLaunchPath } from '$lib/features/machines/state.svelte'
 import { backend } from '$lib/api/backend'
 import { notify } from '$lib/features/notifications/state.svelte'
 import { getErrorMessage } from '$lib/utils/client-error'
-import { isPathWithin, remotePath, serverOf, toProjectRelativePath } from '$lib/utils/paths'
+import { hostOf, locationKey } from '$lib/utils/location'
+import { isPathWithin, toProjectRelativePath } from '$lib/utils/paths'
 import { revealPath } from '$lib/features/files/explorer.svelte'
 import { openFolder, openInProject } from '$lib/features/workbench/state.svelte'
 import { openDiskFile, openTextFile, type TextRevealTarget } from '$lib/features/workbench/surfaces/text/service.svelte'
 import { platform } from '$lib/platform'
-import { parseFilePathAndLocation, parseLinkTarget, type ParsedLinkTarget } from './parseLink'
+import { parseFilePathAndLocation, parseLinkTarget, parseWorkspaceLink, type ParsedLinkTarget } from './parseLink'
 import { isSchemeUrl } from '$lib/utils/urls'
 import { NOTE_SCHEME, parseNoteUrl } from '$lib/features/chat/parts/parts'
 import { revealNote } from '$lib/features/notes/navigation.svelte'
@@ -162,7 +164,9 @@ async function handleUriLink(
 
   if (scheme === 'axome') {
     const { filePath, reveal } = parseFilePathAndLocation(fullUrl)
-    return openFileLocation(filePath, reveal, folderPath)
+    const link = parseWorkspaceLink(filePath)
+    if (!link) throw new Error('Invalid machine link')
+    return openFileLocation(await resolveLaunchPath(locationKey(link.host, link.path)), reveal, folderPath)
   }
 
   if (scheme === 'issue' || scheme === 'pr') {
@@ -236,13 +240,13 @@ async function handleIssueOrPrScheme(
 
 /** Resolve a literal filesystem path on the active folder's host, without URL or location parsing. */
 export async function resolveFileLocationPath(filePath: string, folderPath?: string | null): Promise<string> {
-  if (serverOf(filePath) !== null) return filePath
-  const server = serverOf(folderPath)
+  if (hostOf(filePath) !== null) return resolveLaunchPath(filePath)
+  const server = hostOf(folderPath)
   if (filePath === '~' || filePath.startsWith('~/')) {
     const home = await backend.folders.home(server)
     return `${home}${filePath.slice(1)}`
   }
-  if (filePath.startsWith('/')) return remotePath(server, filePath)
+  if (filePath.startsWith('/')) return locationKey(server, filePath)
   if (!folderPath) throw new Error(`No active project folder to resolve relative path "${filePath}"`)
   // Leave .. and symlinks to the filesystem; lexical normalization changes their meaning.
   return `${folderPath.replace(/\/+$/, '')}/${filePath}`
@@ -271,11 +275,11 @@ export async function openFileLocation(
     // Canonicalize the parent, not the filename: preserve .. through symlink parents
     // and keep filenames containing URL fragments or line-like suffixes untouched.
     const entry = diskLocation(targetPath)
-    if (!entry.filePath) throw new Error(`Cannot resolve file "${filePath}"`)
+    if (!entry.filePath) throw new Error(`Cannot resolve file "${displayLocation(filePath)}"`)
     const parent = await backend.folders.resolve(entry.folderPath)
     const absolutePath = `${parent.path.replace(/\/$/, '')}/${entry.filePath}`
     const stat = await backend.files.stat(parent.path, entry.filePath)
-    if (!stat.regular) throw new Error(`Not a regular file: "${filePath}"`)
+    if (!stat.regular) throw new Error(`Not a regular file: "${displayLocation(filePath)}"`)
     if (folderPath) {
       await openDiskFile(folderPath, absolutePath, { temporary: false, reveal })
       return true

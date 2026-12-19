@@ -1,7 +1,7 @@
 import test, { describe } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { FileAssembly } from './transport.web.files'
+import { FileAssembly } from './client.files'
 
 // 0x00, 0xff, and an invalid UTF-8 sequence (0xc3 0x28) must survive untouched.
 const binary = new Uint8Array([0x00, 0xff, 0xc3, 0x28, 0x41])

@@ -6,8 +6,10 @@ use crate::{
 };
 use axome_protocol::chat::ChatPart;
 use axome_protocol::rpc::{
-    Open, OpenRpc, Reply, Request, Response, WireError, MAX_FRAME_BYTES, MAX_REQUEST_FRAME_BYTES,
+    EventFrame, Open, Reply, Request, Response, Routed, WireError, MAX_FRAME_BYTES,
+    MAX_REQUEST_FRAME_BYTES,
 };
+use futures_util::{stream, Stream};
 use serde::Serialize;
 use std::{
     collections::VecDeque,
@@ -122,8 +124,17 @@ impl RemoteClient {
     /// An RPC may carry a file body, so its open frame is bounded by the
     /// whole-frame ceiling rather than the small intake cap. The daemon only
     /// accepts a frame that large once this connection is paired.
-    pub async fn call(&self, request: &Request) -> Result<Reply, RemoteError> {
-        let open = OpenRpc::new(request);
+    pub async fn call(&self, host: Option<&str>, request: &Request) -> Result<Reply, RemoteError> {
+        // Serialize the RPC variant by reference: requests can contain whole files.
+        #[derive(Serialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum BorrowedOpen<'a> {
+            Rpc(&'a Request),
+        }
+        let open = Routed {
+            host: host.map(str::to_owned),
+            open: BorrowedOpen::Rpc(request),
+        };
         let unbounded = match request {
             // Attachments upload up to MAX_CONTENT_BYTES; that takes as long as the link needs.
             Request::ChatPrompt { parts, .. }
@@ -148,13 +159,14 @@ impl RemoteClient {
 
     pub async fn call_as<T>(
         &self,
+        host: Option<&str>,
         request: &Request,
         pick: fn(Reply) -> Result<T, WireError>,
     ) -> Result<T, RemoteError> {
-        pick(self.call(request).await?).map_err(RemoteError::Wire)
+        pick(self.call(host, request).await?).map_err(RemoteError::Wire)
     }
 
-    async fn exchange(&self, open: &OpenRpc<'_>) -> Result<Reply, RemoteError> {
+    async fn exchange(&self, open: &impl Serialize) -> Result<Reply, RemoteError> {
         let (mut send, mut recv) = self.open_frame(open, MAX_FRAME_BYTES).await?;
         send.finish()
             .map_err(|error| RemoteError::transport("finish request stream", error))?;
@@ -170,9 +182,27 @@ impl RemoteClient {
     /// keep working before pairing.
     pub async fn open_stream(
         &self,
+        host: Option<&str>,
         open: Open,
     ) -> Result<(quinn::SendStream, quinn::RecvStream), RemoteError> {
-        self.open_frame(&open, MAX_REQUEST_FRAME_BYTES).await
+        self.open_frame(
+            &Routed {
+                host: host.map(str::to_owned),
+                open,
+            },
+            MAX_REQUEST_FRAME_BYTES,
+        )
+        .await
+    }
+
+    pub async fn events(
+        &self,
+    ) -> Result<impl Stream<Item = Result<EventFrame, RemoteError>>, RemoteError> {
+        let streams = self.open_stream(None, Open::Events).await?;
+        Ok(stream::try_unfold(streams, |(send, mut recv)| async move {
+            let event = read_frame(&mut recv).await?;
+            Ok(Some((event, (send, recv))))
+        }))
     }
 
     async fn open_frame<T: Serialize>(
@@ -191,6 +221,7 @@ impl RemoteClient {
 
     pub async fn pair(&self, token: &str, name: &str) -> Result<(), RemoteError> {
         self.call_as(
+            None,
             &Request::Pair {
                 token: token.to_owned(),
                 name: name.to_owned(),

@@ -10,7 +10,7 @@ import { openFileLocation } from '$lib/features/workbench/links/openLink'
 import { openFolder } from '$lib/features/workbench/state.svelte'
 import type { MemoryCaptureQuery, MemoryCaptureRun, MemoryCapturedFact } from '$lib/types/backend'
 import { getErrorMessage } from '$lib/utils/client-error'
-import { remotePath, serverOf } from '$lib/utils/paths'
+import { hostOf, locationKey } from '$lib/utils/location'
 
 /** A capture run tagged with the host it ran on (`null`: this desktop). */
 export type CaptureRun = MemoryCaptureRun & { server: string | null }
@@ -24,7 +24,7 @@ let reviewRevision = 0
 
 /** The UI path of the folder a run belongs to. */
 function uiFolder(run: CaptureRun): string {
-  return remotePath(run.server, run.folderPath)
+  return locationKey(run.server, run.folderPath)
 }
 
 /** The capture id a pending Review asks this chat to reveal; `null` when it targets another chat. */
@@ -92,14 +92,14 @@ export function sessionCaptures(folderPath: string, sessionId: string | null): C
 
 /** Newest first; every folder on the host of `hostFolder`. */
 export function recentCaptures(hostFolder: string | null, bank: string | null): CaptureRun[] {
-  const server = serverOf(hostFolder)
+  const server = hostOf(hostFolder)
   return sorted((run) => run.server === server && (bank === null || run.bank === bank)).reverse()
 }
 
 export async function loadCaptures(hostFolder: string | null, query: MemoryCaptureQuery): Promise<void> {
   try {
     const loaded = await backend.memory.captures(query, hostFolder)
-    for (const run of loaded) upsert(serverOf(hostFolder), run)
+    for (const run of loaded) upsert(hostOf(hostFolder), run)
   } catch (error) {
     notify.error('Load memory captures failed', getErrorMessage(error))
   }
@@ -107,7 +107,7 @@ export async function loadCaptures(hostFolder: string | null, query: MemoryCaptu
 
 export async function revertFact(hostFolder: string | null, factId: number): Promise<void> {
   try {
-    upsert(serverOf(hostFolder), await backend.memory.revertFact(factId, hostFolder))
+    upsert(hostOf(hostFolder), await backend.memory.revertFact(factId, hostFolder))
   } catch (error) {
     notify.error('Memory change failed', getErrorMessage(error))
   }
@@ -120,7 +120,7 @@ export async function openNote(hostFolder: string | null, fact: MemoryCapturedFa
 export async function openBank(hostFolder: string | null, bank: string): Promise<void> {
   try {
     const directory = await backend.memory.ensureBank(bank, hostFolder)
-    await openFolder(remotePath(serverOf(hostFolder), directory))
+    await openFolder(locationKey(hostOf(hostFolder), directory))
   } catch (error) {
     notify.error('Open memory bank failed', getErrorMessage(error))
   }

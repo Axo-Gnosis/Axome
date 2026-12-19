@@ -22,14 +22,14 @@ import { isChatRightPanelView } from '$lib/features/app-shell/sidebar/panelViews
 import { isAnyModalOpen } from '$lib/utils/modalRegistry.svelte'
 import { zoomIn, zoomOut, zoomReset } from '$lib/features/app-shell/zoom/state.svelte'
 import { openBrowser } from '$lib/features/browser/state.svelte'
-import { getServers, localHostLabel } from '$lib/features/remotes/servers.svelte'
-import { openRemoteManager } from '$lib/features/remotes/actions'
+import { getMachines, machineName } from '$lib/features/machines/state.svelte'
+import { openMachines } from '$lib/features/machines/actions'
 import { toggleCommandPalette } from '$lib/features/command-palette/state.svelte'
 import {
   isIndentRainbowEnabled,
   toggleIndentRainbow
 } from '$lib/features/editor/renderers/monaco/text/indentRainbow.svelte'
-import { serverOf } from '$lib/utils/paths'
+import { hostOf } from '$lib/utils/location'
 import { openSettingsPage } from '$lib/features/settings/dialog/actions'
 import {
   confirmServiceAction,
@@ -186,18 +186,17 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
     })
   )
 
-  const serverCommands = platform.native
-    ? getServers().map(({ name }) =>
-        appCommand({
-          id: `browse-server-${name}`,
-          label: `Browse ${name}`,
-          group: 'Places',
-          icon: ServerIcon,
-          keywords: ['browse', 'remote', 'server', name],
-          run: () => openBrowser({ server: name })
-        })
-      )
-    : []
+  const serverCommands = getMachines().map(({ id, name }) =>
+    appCommand({
+      id: `browse-machine-${id}`,
+      label: `Browse ${name}`,
+      group: 'Places',
+      icon: ServerIcon,
+      keywords: ['browse', 'remote', 'server', name],
+      run: () => openBrowser({ server: id })
+    })
+  )
+
   return [
     appCommand({
       id: 'toggle-command-palette',
@@ -250,21 +249,20 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
     }),
     appCommand({
       id: 'browse-local',
-      label: `Browse ${localHostLabel()}`,
+      label: `Browse ${machineName(null)}`,
       group: 'Places',
       icon: CompassIcon,
-      keywords: ['browse', 'local', 'folder', localHostLabel()],
+      keywords: ['browse', 'local', 'folder', machineName(null)],
       run: () => openBrowser({ server: null })
     }),
     ...serverCommands,
     appCommand({
-      id: 'manage-servers',
-      label: 'Manage Servers…',
+      id: 'machines',
+      label: 'Machines…',
       group: 'Places',
       icon: ServerIcon,
       keywords: ['manage', 'pair', 'remote', 'server'],
-      native: true,
-      run: openRemoteManager
+      run: openMachines
     }),
     appCommand({
       id: 'restart-axome-service',
@@ -369,7 +367,7 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
       native: true,
       when: () => {
         const folder = getVisibleProjectFolder()
-        return folder !== null && !serverOf(folder)
+        return folder !== null && !hostOf(folder)
       },
       run: revealActiveFolderInFileManager
     }),

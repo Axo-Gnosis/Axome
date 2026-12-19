@@ -180,7 +180,7 @@ impl WorkspaceRouter {
             });
             let client = router.inner.client(&server).await?;
             client
-                .call(&Request::FolderRelease { folder_path: path })
+                .call(None, &Request::FolderRelease { folder_path: path })
                 .await
                 .map_err(|error| remote_error(&server, error))?
                 .folder_release()
@@ -237,7 +237,7 @@ impl RouterInner {
         request: Request,
     ) -> Result<Reply, ApiError> {
         let client = self.client(server).await?;
-        let result = client.call(&request).await;
+        let result = client.call(None, &request).await;
         match result {
             Ok(value) => return Ok(value),
             Err(error) if matches!(&error, RemoteError::Connection(_)) || client.is_closed() => {
@@ -247,7 +247,7 @@ impl RouterInner {
         }
 
         let client = self.client(server).await?;
-        let result = client.call(&request).await;
+        let result = client.call(None, &request).await;
         if matches!(&result, Err(RemoteError::Connection(_))) || client.is_closed() {
             self.evict(server, &client).await;
         }

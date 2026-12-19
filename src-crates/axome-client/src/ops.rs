@@ -7,7 +7,7 @@ macro_rules! define_client_op {
         $($arg:ident: $ty:ty),*
     ) -> $ret:ty;) => {
         pub async fn $method(&self, $($arg: $ty),*) -> Result<$ret, RemoteError> {
-            self.call_as(&Request::$variant { $($arg),* }, Reply::$method).await
+            self.call_as(None, &Request::$variant { $($arg),* }, Reply::$method).await
         }
     };
 }

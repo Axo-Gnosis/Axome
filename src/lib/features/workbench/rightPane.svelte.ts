@@ -22,7 +22,7 @@ import {
   moveTextBuffer
 } from '$lib/features/workbench/surfaces/text/buffers.svelte'
 import { getErrorMessage, logClientError } from '$lib/utils/client-error'
-import { isPathWithin, splitRemotePath } from '$lib/utils/paths'
+import { isPathWithin } from '$lib/utils/paths'
 import type { TerminalStatus, TerminalViewPatch } from '$lib/features/terminal/behaviors'
 import { terminalItemKey, type TerminalDescriptor } from '$lib/features/terminal/identity'
 import { isAbsoluteDocumentPath, textProjectFile, textTargetName, type DiskTarget, type TextTarget } from './document'

@@ -1,4 +1,5 @@
-import { isPathWithin, remotePath, splitRemotePath } from '$lib/utils/paths'
+import { locationKey, splitLocation } from '$lib/utils/location'
+import { isPathWithin } from '$lib/utils/paths'
 
 export type DiskTarget = { kind: 'disk'; path: string }
 export type SnapshotTarget = { kind: 'snapshot'; filePath: string; gitRef: string; refLabel?: string }
@@ -15,9 +16,9 @@ export function isRelativeDocumentPath(value: unknown): value is string {
 
 export function isAbsoluteDocumentPath(value: unknown): value is string {
   if (typeof value !== 'string') return false
-  const remote = splitRemotePath(value)
-  if (remote && !/^[\w.-]+$/.test(remote.server)) return false
-  const path = remote?.path ?? value
+  const remote = splitLocation(value)
+  if (remote.host && !/^[\w.-]+$/.test(remote.host)) return false
+  const path = remote.path
   return path.startsWith('/') && (path === '/' || isRelativeDocumentPath(path.slice(1)))
 }
 
@@ -27,11 +28,11 @@ export function projectDiskTarget(folderPath: string, filePath: string): DiskTar
 }
 
 export function diskLocation(path: string): { folderPath: string; filePath: string } {
-  const remote = splitRemotePath(path)
-  const hostPath = remote?.path ?? path
+  const remote = splitLocation(path)
+  const hostPath = remote.path
   const slash = hostPath.lastIndexOf('/')
   return {
-    folderPath: remotePath(remote?.server, hostPath.slice(0, slash) || '/'),
+    folderPath: locationKey(remote.host, hostPath.slice(0, slash) || '/'),
     filePath: hostPath.slice(slash + 1)
   }
 }

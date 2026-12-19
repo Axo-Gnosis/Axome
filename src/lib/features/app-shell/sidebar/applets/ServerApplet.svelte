@@ -10,11 +10,11 @@
   import { Folder01Icon, Search01Icon, ServerIcon } from '@hugeicons/core-free-icons'
   import Icon from '$lib/icons/Icon.svelte'
   import { getHostConnection } from '$lib/api/hostConnection.svelte'
-  import type { WebConnectionState } from '$lib/api/transport.web'
+
   import { goToFolder } from '$lib/features/browser/actions'
   import { openBrowser } from '$lib/features/browser/state.svelte'
   import { getRecentProjects, projectName } from '$lib/features/projects/state.svelte'
-  import { localHostLabel } from '$lib/features/remotes/servers.svelte'
+  import { machineName } from '$lib/features/machines/state.svelte'
   import { parentPath } from '$lib/utils/paths'
   import { cn } from '$lib/utils/cn'
 
@@ -29,7 +29,7 @@
   } = $props()
 
   const SHOWN_RECENTS = 5
-  const CONNECTION: Record<WebConnectionState, ToneStatus> = {
+  const CONNECTION: Record<NonNullable<ReturnType<typeof getHostConnection>>, ToneStatus> = {
     connecting: { tone: 'waiting', text: 'Connecting…' },
     connected: { tone: 'success', text: 'Connected' },
     reconnecting: { tone: 'waiting', text: 'Reconnecting…' }
@@ -44,9 +44,9 @@
   }
 </script>
 
-<span class="sr-only" role="status" aria-live="polite">Server {status.text}</span>
+<span class="sr-only" role="status" aria-live="polite">{machineName(null)} {status.text}</span>
 
-<RailApplet bind:open label="Server" {status} {side} {anchor}>
+<RailApplet bind:open label={machineName(null)} {status} {side} {anchor}>
   {#snippet icon()}
     <Icon icon={ServerIcon} size={16} />
   {/snippet}
@@ -70,6 +70,6 @@
     onclick={() => go(() => openBrowser({ server: null }))}
   >
     <Icon icon={Search01Icon} size={12} class="shrink-0" />
-    <span>Browse {localHostLabel()}…</span>
+    <span>Browse {machineName(null)}…</span>
   </button>
 </RailApplet>

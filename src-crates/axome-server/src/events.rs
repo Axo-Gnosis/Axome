@@ -1,11 +1,11 @@
 use crate::session::Session;
 use axome_client::wire::write_frame;
 use axome_core::events::HostEvent;
-use axome_protocol::rpc::HostEventWire;
+use axome_protocol::rpc::{EventFrame, HostEventWire};
 use std::{path::Path, sync::Arc};
 use tokio::sync::{broadcast, watch, Mutex};
 
-pub(crate) type HostEvents = broadcast::Sender<Arc<HostEventWire>>;
+pub(crate) type HostEvents = broadcast::Sender<Arc<EventFrame>>;
 
 pub(crate) fn to_wire(event: HostEvent) -> Option<HostEventWire> {
     match event {
@@ -14,6 +14,7 @@ pub(crate) fn to_wire(event: HostEvent) -> Option<HostEventWire> {
         HostEvent::SettingsChanged(event) => Some(HostEventWire::SettingsChanged(event)),
         HostEvent::ProjectsChanged(projects) => Some(HostEventWire::ProjectsChanged { projects }),
         HostEvent::ActiveWorkChanged => Some(HostEventWire::ActiveWorkChanged(())),
+        HostEvent::MachinesChanged => Some(HostEventWire::MachinesChanged(())),
         HostEvent::TasksChanged(folder) => Some(HostEventWire::TasksChanged(folder)),
         HostEvent::NixChanged(folder) => Some(HostEventWire::NixChanged(folder)),
         HostEvent::SessionsChanged(folder) => Some(HostEventWire::SessionsChanged(folder)),
@@ -55,7 +56,7 @@ pub(crate) async fn run(
     mut send: quinn::SendStream,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let (generation, mut replaced) = {
+    let (generation, mut replaced, mut forwarded) = {
         let mut session = session.lock().await;
         if let Some((_, stop)) = session.events.take() {
             let _ = stop.send(true);
@@ -67,7 +68,7 @@ pub(crate) async fn run(
         let generation = session.next_events;
         let (stop, replaced) = watch::channel(false);
         session.events = Some((generation, stop));
-        (generation, replaced)
+        (generation, replaced, session.forwarded.subscribe())
     };
     let mut receiver = events.subscribe();
 
@@ -88,18 +89,16 @@ pub(crate) async fn run(
             _ = send.stopped() => break,
             _ = connection.closed() => break,
             event = receiver.recv() => event,
+            event = forwarded.recv() => event,
         };
         let event = match received {
             Ok(event) => event,
             Err(broadcast::error::RecvError::Lagged(skipped)) => {
                 tracing::warn!(skipped, "host events stream lagged");
-                if write_frame(&mut send, &HostEventWire::ExtensionsChanged(()))
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-                continue;
+                Arc::new(EventFrame::Host {
+                    host: None,
+                    event: HostEventWire::ExtensionsChanged(()),
+                })
             }
             Err(broadcast::error::RecvError::Closed) => break,
         };
@@ -124,9 +123,14 @@ pub(crate) async fn run(
     let _ = send.finish();
 }
 
-pub(crate) async fn claimed(session: &Mutex<Session>, event: &HostEventWire) -> bool {
+pub(crate) async fn claimed(session: &Mutex<Session>, frame: &EventFrame) -> bool {
+    // Remote events were already filtered by the upstream session's claims.
+    let EventFrame::Host { host: None, event } = frame else {
+        return true;
+    };
     let folder = match event {
-        HostEventWire::ProjectsChanged { .. }
+        HostEventWire::MachinesChanged(())
+        | HostEventWire::ProjectsChanged { .. }
         | HostEventWire::ActiveWorkChanged(())
         | HostEventWire::SessionsChanged(_)
         | HostEventWire::ModelsChanged(())

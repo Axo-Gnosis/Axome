@@ -1,5 +1,6 @@
 use crate::RemoteError;
 use axome_protocol::rpc::MAX_FRAME_BYTES;
+use bytes::Bytes;
 use serde::{de::DeserializeOwned, Serialize};
 use std::io::{self, Write};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -37,17 +38,7 @@ pub async fn write_frame_with_limit<T: Serialize>(
     limit: usize,
 ) -> Result<(), RemoteError> {
     let bytes = encode_json(value, limit)?;
-    let body_length = bytes.len() - 1;
-    let length = u32::try_from(body_length).map_err(|_| {
-        RemoteError::Transport(format!("frame of {body_length} bytes exceeds u32 length"))
-    })?;
-    send.write_all(&length.to_be_bytes())
-        .await
-        .map_err(|error| RemoteError::transport("write frame length", error))?;
-    send.write_all(&bytes)
-        .await
-        .map_err(|error| RemoteError::transport("write JSON frame", error))?;
-    Ok(())
+    write_tagged_bytes(send, JSON_TAG, &bytes[1..], limit).await
 }
 
 /// Write `u32 body length + raw tag + bytes`.
@@ -65,6 +56,34 @@ pub async fn write_raw_frame_parts<W: AsyncWrite + Unpin>(
     bytes: &[u8],
     limit: usize,
 ) -> Result<(), RemoteError> {
+    write_parts(send, RAW_TAG, prefix, bytes, limit).await
+}
+
+/// Write a bounded frame without interpreting its body.
+pub async fn write_tagged_bytes(
+    send: &mut (impl AsyncWrite + Unpin),
+    tag: u8,
+    body: &[u8],
+    limit: usize,
+) -> Result<(), RemoteError> {
+    write_parts(send, tag, &[], body, limit).await
+}
+
+fn check_tag(tag: u8) -> Result<(), RemoteError> {
+    match tag {
+        JSON_TAG | RAW_TAG => Ok(()),
+        _ => Err(RemoteError::Transport(format!("unknown frame tag {tag}"))),
+    }
+}
+
+async fn write_parts(
+    send: &mut (impl AsyncWrite + Unpin),
+    tag: u8,
+    prefix: &[u8],
+    bytes: &[u8],
+    limit: usize,
+) -> Result<(), RemoteError> {
+    check_tag(tag)?;
     let body_length = prefix
         .len()
         .checked_add(bytes.len())
@@ -79,7 +98,7 @@ pub async fn write_raw_frame_parts<W: AsyncWrite + Unpin>(
     })?;
     let mut header = [0; 5];
     header[..4].copy_from_slice(&length.to_be_bytes());
-    header[4] = RAW_TAG;
+    header[4] = tag;
     send.write_all(&header)
         .await
         .map_err(|error| RemoteError::transport("write frame header", error))?;
@@ -104,6 +123,21 @@ pub async fn read_tagged_frame_with_limit<T: DeserializeOwned>(
     recv: &mut (impl AsyncRead + Unpin),
     limit: usize,
 ) -> Result<Frame<T>, RemoteError> {
+    let (tag, body) = read_tagged_bytes(recv, limit).await?;
+    match tag {
+        JSON_TAG => serde_json::from_slice(&body)
+            .map(Frame::Json)
+            .map_err(|error| RemoteError::transport("decode frame", error)),
+        RAW_TAG => Ok(Frame::Raw(body.into())),
+        _ => unreachable!(),
+    }
+}
+
+/// Read a bounded frame without interpreting its body.
+pub async fn read_tagged_bytes(
+    recv: &mut (impl AsyncRead + Unpin),
+    limit: usize,
+) -> Result<(u8, Bytes), RemoteError> {
     let mut length = [0; 4];
     recv.read_exact(&mut length)
         .await
@@ -119,24 +153,13 @@ pub async fn read_tagged_frame_with_limit<T: DeserializeOwned>(
     recv.read_exact(&mut tag)
         .await
         .map_err(|error| RemoteError::transport("read frame tag", error))?;
-    if !matches!(tag[0], JSON_TAG | RAW_TAG) {
-        return Err(RemoteError::Transport(format!(
-            "unknown frame tag {}",
-            tag[0]
-        )));
-    }
+    check_tag(tag[0])?;
 
     let mut body = vec![0; length];
     recv.read_exact(&mut body)
         .await
         .map_err(|error| RemoteError::transport("read frame body", error))?;
-    match tag[0] {
-        JSON_TAG => serde_json::from_slice(&body)
-            .map(Frame::Json)
-            .map_err(|error| RemoteError::transport("decode frame", error)),
-        RAW_TAG => Ok(Frame::Raw(body)),
-        _ => unreachable!(),
-    }
+    Ok((tag[0], body.into()))
 }
 
 /// Read one JSON frame, rejecting raw frames.

@@ -12,7 +12,9 @@
   import { ensureTextFileSyncListeners, openDiskFile } from '$lib/features/workbench/surfaces/text/service.svelte'
   import type { OpenTarget } from '$lib/types/backend'
   import { describeClientError, logClientError } from '$lib/utils/client-error'
-  import { markDeepLinksReady } from '$lib/features/remotes/deepLink.svelte'
+  import { markDeepLinksReady } from '$lib/features/machines/deepLink.svelte'
+  import { resolveLaunchPath } from '$lib/features/machines/state.svelte'
+  import { notify } from '$lib/features/notifications/state.svelte'
 
   let bootstrapping = $state(true)
   let bootstrapError = $state<string | null>(null)
@@ -29,14 +31,18 @@
 
   async function openTarget(target: OpenTarget): Promise<void> {
     try {
+      const folder = await resolveLaunchPath(target.folder_path)
       if (target.type === 'folder') {
-        await openFolder(target.folder_path)
+        await openFolder(folder)
       } else {
         // Reveal an existing tab in its own pane; switching only if that pane is not visible.
-        const tab = findDiskTab(target.path)
+        const path = await resolveLaunchPath(target.path)
+        const tab = findDiskTab(path)
         if (tab) await openInProject(tab.folderPath, () => setActiveRightTab(tab.id))
-        else await openInProject(target.folder_path, (folderPath) => openDiskFile(folderPath, target.path))
+        else await openInProject(folder, (folderPath) => openDiskFile(folderPath, path))
       }
+    } catch (error) {
+      notify.error('Failed to open path', describeClientError(error))
     } finally {
       await platform.native?.window.openTargetFinished(target)
     }

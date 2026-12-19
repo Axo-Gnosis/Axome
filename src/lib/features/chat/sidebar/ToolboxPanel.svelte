@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { displayLocation } from '$lib/features/machines/state.svelte'
   import { Badge } from '$lib/components/ui/badge'
   import { IconButton } from '$lib/components/ui/button'
   import { Chip } from '$lib/components/ui/chip'
@@ -265,7 +266,9 @@
                         <dt class="text-muted">Definition</dt>
                         <dd
                           class="mt-1 font-mono wrap-anywhere text-fg"
-                          title={item.path.startsWith('/') ? item.path : `${owner.folderPath}/${item.path}`}
+                          title={item.path.startsWith('/')
+                            ? item.path
+                            : `${displayLocation(owner.folderPath)}/${item.path}`}
                         >
                           {item.path}
                         </dd>

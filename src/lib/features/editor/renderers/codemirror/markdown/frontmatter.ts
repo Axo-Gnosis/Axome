@@ -10,7 +10,7 @@ import {
   frontmatterKind,
   hoverFrontmatter
 } from '$lib/features/editor/frontmatter/schema'
-import { splitRemotePath } from '$lib/utils/paths'
+import { splitLocation } from '$lib/utils/location'
 import type { MarkdownContext } from './context'
 
 const DIAGNOSTIC_DELAY_MS = 300
@@ -28,7 +28,7 @@ export function frontmatterSupport(context: MarkdownContext): {
   source: CompletionSource | null
 } {
   const path = context.diskPath
-  const kind = path ? frontmatterKind(splitRemotePath(path)?.path ?? path) : null
+  const kind = path ? frontmatterKind(splitLocation(path).path) : null
   // The path gate: ordinary Markdown gets no schema hints.
   if (!kind) return { extension: [], source: null }
 

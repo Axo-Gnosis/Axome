@@ -1,7 +1,7 @@
 import { requireNative } from '$lib/platform'
 import { notify } from '$lib/features/notifications/state.svelte'
 import { openPairLink } from './actions'
-import { parsePairLink } from './state.svelte'
+import { parsePairLink } from './pairing.svelte'
 
 let resolveReady: () => void
 const ready = new Promise<void>((resolve) => {
@@ -33,7 +33,7 @@ export function initDeepLinks(): () => void {
         }
       }
     } catch {
-      notify.error('Could not receive links', 'Paste the pairing link into Settings → Remote Servers instead.')
+      notify.error('Could not receive links', 'Paste the pairing link into Settings → Machines instead.')
     } finally {
       draining = false
     }
@@ -52,8 +52,7 @@ export function initDeepLinks(): () => void {
       }
     })
     .catch(() => {
-      if (!disposed)
-        notify.error('Could not receive links', 'Paste the pairing link into Settings → Remote Servers instead.')
+      if (!disposed) notify.error('Could not receive links', 'Paste the pairing link into Settings → Machines instead.')
     })
   return () => {
     disposed = true

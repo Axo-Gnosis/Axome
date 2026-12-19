@@ -5,6 +5,7 @@
   then past chats.
 -->
 <script lang="ts">
+  import { displayLocation } from '$lib/features/machines/state.svelte'
   import { untrack } from 'svelte'
   import { backend } from '$lib/api/backend'
   import * as ContextMenu from '$lib/components/ui/context-menu'
@@ -25,7 +26,7 @@
   import { getErrorMessage } from '$lib/utils/client-error'
   import { copyToClipboard } from '$lib/utils/clipboard'
   import { cn } from '$lib/utils/cn'
-  import { splitRemotePath } from '$lib/utils/paths'
+  import { splitLocation } from '$lib/utils/location'
   import {
     CopyIcon,
     Delete02Icon,
@@ -65,7 +66,7 @@
     onContextMenuOpenChange: (open: boolean) => void
   } = $props()
 
-  const remote = $derived(splitRemotePath(folder))
+  const remote = $derived(splitLocation(folder))
   const connected = $derived(isProjectHostConnected(folder))
   const folderWork = $derived(getSessionWorkByFolder().forFolder(folder))
   const items = $derived(getItems(folder))
@@ -247,7 +248,7 @@
           void newChat(folder)
         }
       }}
-      title={folder}
+      title={displayLocation(folder)}
     >
       <span class="flex min-w-0 flex-1 flex-col">
         <span class="flex min-w-0 items-center gap-1.5">
@@ -260,7 +261,7 @@
             transition:sidebarSlide
             class="flex min-w-0 items-center gap-1.5 pt-0.5 pb-0.5 font-mono text-2xs whitespace-nowrap text-subtle"
           >
-            <span class="min-w-0 truncate">{remote ? `${remote.server}:${remote.path}` : folder}</span>
+            <span class="min-w-0 truncate">{displayLocation(folder)}</span>
             {#if git?.is_repo}
               <span>·</span>
               <span class="flex shrink-0 items-center gap-0.5 text-muted">
@@ -304,7 +305,7 @@
           `${counts.terminals} running ${counts.terminals === 1 ? 'terminal' : 'terminals'}`
         )}
       {/if}
-      {#if remote}<Icon icon={ServerIcon} size={12} class="shrink-0 text-muted" />{/if}
+      {#if remote.host}<Icon icon={ServerIcon} size={12} class="shrink-0 text-muted" />{/if}
       <DisclosureChevron open={expanded} size={12} class="shrink-0 text-muted" />
     </SidebarRow>
   </ContextMenu.Trigger>

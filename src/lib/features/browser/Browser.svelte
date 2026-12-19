@@ -14,10 +14,11 @@
   import { openFolderPicker } from '$lib/features/app-actions/actions.svelte'
   import { getRecentProjects, projectName } from '$lib/features/projects/state.svelte'
   import { getErrorMessage } from '$lib/utils/client-error'
-  import { remoteTone } from '$lib/features/remotes/remoteTone'
-  import { getServers, localHostLabel, watchServers, type ServerState } from '$lib/features/remotes/servers.svelte'
+  import { machineTone } from '$lib/features/machines/machineTone'
+  import { getMachines, machineName, resolveMachine } from '$lib/features/machines/state.svelte'
+  import { parseWorkspaceLink } from '$lib/features/workbench/links/parseLink'
   import { StatusDot } from '$lib/components/ui/status-dot'
-  import { openRemoteManager } from '$lib/features/remotes/actions'
+  import { openMachines } from '$lib/features/machines/actions'
   import { getDesktopSettings } from '$lib/features/settings/state/settings.svelte'
   import { getActiveFolderPath } from '$lib/features/workbench/state.svelte'
   import FileIcon from '$lib/icons/FileIcon.svelte'
@@ -34,17 +35,11 @@
   } from '@hugeicons/core-free-icons'
   import Icon from '$lib/icons/Icon.svelte'
   import { platform } from '$lib/platform'
-  import type { FolderEntry } from '$lib/types/backend'
+  import type { FolderEntry, MachineState } from '$lib/types/backend'
   import { cn } from '$lib/utils/cn'
   import { logicalKey } from '$lib/utils/keyboardEvent'
-  import {
-    basename,
-    normalizeAbsolutePath,
-    parentFolder,
-    remotePath,
-    serverOf,
-    splitRemotePath
-  } from '$lib/utils/paths'
+  import { hostOf, locationKey, splitLocation } from '$lib/utils/location'
+  import { basename, normalizeAbsolutePath, parentFolder } from '$lib/utils/paths'
   import { createTrackedAsyncLoad } from '$lib/utils/trackedAsyncLoad.svelte'
   import PathBar from './PathBar.svelte'
   import { goToFolder } from './actions'
@@ -53,7 +48,7 @@
   type Location = { key: string; label: string; detail: string; section: string } & (
     | { kind: 'folder'; path: string }
     | { kind: 'file'; path: string }
-    | { kind: 'server'; server: string | null; state: ServerState }
+    | { kind: 'server'; server: string | null; state: MachineState }
     | { kind: 'manage' }
   )
   type EditOrigin = { path: string | null; selectedKey: string | null; search: string }
@@ -71,7 +66,7 @@
   let open = $derived(request !== null)
   let input = $state<HTMLInputElement | null>(null)
   let list = $state<HTMLDivElement | null>(null)
-  // Null is the locations list. Servers are locations, never a filesystem parent.
+  // Null is the locations list. Machines are locations, never a filesystem parent.
   let path = $state<string | null>(null)
   let search = $state('')
   let selectedKey = $state<string | null>(null)
@@ -92,25 +87,25 @@
 
   let currentFolder = $derived(getActiveFolderPath())
   const missingRecentPaths = new SvelteSet<string>()
-  const servers = $derived(getServers())
-  const recentProjects = $derived(getRecentProjects(platform.native ? undefined : null, currentFolder))
+  const servers = $derived(getMachines())
+  const recentProjects = $derived(getRecentProjects(undefined, currentFolder))
   let currentServer = $derived(
-    selection ? selection.server : serverOf((editOrigin ? editOrigin.path : path) ?? currentFolder)
+    selection ? selection.server : hostOf((editOrigin ? editOrigin.path : path) ?? currentFolder)
   )
   let editing = $derived(editOrigin !== null)
   let parsed = $derived(editing ? parseLocation(search) : null)
   let term = $derived((editing ? (parsed?.leaf ?? '') : search).trim().toLowerCase())
 
   function folderLocation(folderPath: string, section: string): Location {
-    const remote = splitRemotePath(folderPath)
-    const local = remote?.path ?? folderPath
+    const remote = splitLocation(folderPath)
+    const local = remote.path
     return {
       key: `folder:${folderPath}`,
       kind: 'folder',
       section,
       path: folderPath,
       label: projectName(folderPath),
-      detail: `${remote?.server ?? localHostLabel()} · ${local}`
+      detail: `${machineName(remote.host)} · ${local}`
     }
   }
 
@@ -126,19 +121,19 @@
           {
             key: 'server:',
             kind: 'server',
-            section: 'Servers',
-            label: localHostLabel(),
+            section: 'Machines',
+            label: machineName(null),
             detail: 'Working directory',
             server: null,
             state: 'connected'
           },
-          ...servers.map(({ name, state, lastError }): Location => ({
-            key: `server:${name}`,
+          ...servers.map(({ id, name, state, lastError }): Location => ({
+            key: `server:${id}`,
             kind: 'server',
-            section: 'Servers',
+            section: 'Machines',
             label: name,
             detail: lastError ?? state.charAt(0).toUpperCase() + state.slice(1),
-            server: name,
+            server: id,
             state
           })),
           ...(platform.native
@@ -146,8 +141,8 @@
                 {
                   key: 'manage',
                   kind: 'manage',
-                  section: 'Servers',
-                  label: 'Pair or Manage Servers…',
+                  section: 'Machines',
+                  label: 'Pair or Manage Machines…',
                   detail: ''
                 } as const
               ]
@@ -207,7 +202,7 @@
   }
 
   function isPinnedHost(folderPath: string): boolean {
-    return !selection || serverOf(folderPath) === selection.server
+    return !selection || hostOf(folderPath) === selection.server
   }
 
   function browse(folderPath: string, selectedFolderKey: string | null = null): void {
@@ -274,7 +269,7 @@
   /** The home folder when it lives on `server` (null = this host), else that host's working directory. */
   async function startPath(server: string | null): Promise<string> {
     const home = getDesktopSettings()?.window.homeFolder
-    if (home && serverOf(home) === server) return home
+    if (home && hostOf(home) === server) return home
     return backend.folders.workingDirectory(server)
   }
 
@@ -282,7 +277,7 @@
     if (selection) return
     const generation = ++navigation
     const opening = request
-    enteringServer = server ?? localHostLabel()
+    enteringServer = machineName(server)
     pathError = null
     try {
       const workingPath = await startPath(server)
@@ -310,7 +305,7 @@
       case 'manage':
         if (!drill) {
           closeBrowser()
-          openRemoteManager()
+          openMachines()
         }
         break
     }
@@ -334,6 +329,12 @@
     return lookup
   }
 
+  function editablePath(key: string): string {
+    const { host, path } = splitLocation(key)
+    if (!host) return path
+    return locationKey(machineName(host), path.split('/').map(encodeURIComponent).join('/'))
+  }
+
   function parseLocation(value: string): { servers: boolean; dir: string | null; leaf: string } | null {
     const hostDraft = /^axome:\/\/([^/]*)$/.exec(value)
     if (hostDraft) return selection ? null : { servers: true, dir: null, leaf: hostDraft[1] }
@@ -341,16 +342,22 @@
       const home = homes.get(currentServer ?? '')
       if (!home) return null
       value = `${home.replace(/\/$/, '')}/${value.slice(2)}`
+    } else if (value.startsWith('axome://')) {
+      const link = parseWorkspaceLink(value)
+      if (!link) return null
+      const id = resolveMachine(link.host)
+      if (!id) return null
+      value = locationKey(id, link.path)
     }
-    const remote = splitRemotePath(value)
-    const local = remote?.path ?? value
+    const remote = splitLocation(value)
+    const local = remote.path
     if (!local.startsWith('/')) return null
     const slash = local.lastIndexOf('/')
-    const server = remote?.server ?? currentServer
+    const server = remote.host ?? currentServer
     if (selection && server !== selection.server) return null
     return {
       servers: false,
-      dir: normalizeAbsolutePath(remotePath(server, local.slice(0, slash) || '/')),
+      dir: normalizeAbsolutePath(locationKey(server, local.slice(0, slash) || '/')),
       leaf: local.slice(slash + 1)
     }
   }
@@ -386,14 +393,14 @@
 
   async function editLocation(): Promise<void> {
     if (!editing) editOrigin = { path, selectedKey, search }
-    search = path ?? currentFolder ?? ''
+    search = editablePath(path ?? currentFolder ?? '')
     if (!search) {
       const generation = ++navigation
       const opening = request
       try {
         const workingPath = await startPath(currentServer)
         if (generation !== navigation || opening !== request || !editing) return
-        search = workingPath
+        search = editablePath(workingPath)
       } catch (error) {
         if (generation === navigation && opening === request) pathError = getErrorMessage(error)
       }
@@ -422,7 +429,7 @@
     if (!parsed) {
       pathError = selection
         ? 'Enter an absolute path or ~ on the initiating host.'
-        : 'Enter an absolute path, ~, or axome://server/path.'
+        : 'Enter an absolute path, ~, or axome://machine/path.'
     } else if (!parsed.servers && !parsed.leaf && path) {
       if (pickingFiles) return
       if (entriesPath === path) void complete(path)
@@ -459,7 +466,7 @@
       cancelEdit()
     } else if (key === 'Tab' && editing && !event.shiftKey && selected?.kind === 'folder') {
       event.preventDefault()
-      search = `${selected.path.replace(/\/$/, '')}/`
+      search = `${editablePath(selected.path).replace(/\/$/, '')}/`
       void applyLocation()
     } else if (!editing && (search === '' || event.altKey) && (key === 'ArrowRight' || key === 'ArrowLeft')) {
       event.preventDefault()
@@ -507,16 +514,12 @@
   })
 
   $effect(() => {
-    if (open && !selection) return watchServers()
-  })
-
-  $effect(() => {
     if (!request || selection || path !== null) return
     const connection = getHostConnection()
     if (connection !== null && connection !== 'connected') return
 
     const candidates = new Set(recentProjects.map(({ path }) => path))
-    const offline = new Set(servers.filter(({ state }) => state !== 'connected').map(({ name }) => name))
+    const offline = new Set(servers.filter(({ state }) => state !== 'connected').map(({ id }) => id))
     untrack(() => {
       for (const missing of missingRecentPaths) {
         if (!candidates.has(missing)) missingRecentPaths.delete(missing)
@@ -525,7 +528,7 @@
 
     let cancelled = false
     for (const candidate of candidates) {
-      const server = serverOf(candidate)
+      const server = hostOf(candidate)
       if (server && offline.has(server)) continue
       void backend.folders.resolve(candidate).then(
         () => {
@@ -664,7 +667,7 @@
       {/if}
       {#if !selection}
         <Button variant="ghost" size="xs" onclick={() => showLocations(true)}
-          ><Icon icon={ServerIcon} size={12} />Servers</Button
+          ><Icon icon={ServerIcon} size={12} />Machines</Button
         >
       {/if}
       {#if path}
@@ -751,7 +754,7 @@
             {@render locationIcon(row)}
             <span class="min-w-0 truncate">{row.label}</span>
             {#if row.kind === 'server' && row.server}
-              <StatusDot tone={remoteTone(row.state)} label={row.state} />
+              <StatusDot tone={machineTone(row.state)} label={row.state} />
             {/if}
             {#if !path && row.detail}<span class="ml-auto min-w-0 truncate text-xs text-subtle" title={row.detail}
                 >{row.detail}</span

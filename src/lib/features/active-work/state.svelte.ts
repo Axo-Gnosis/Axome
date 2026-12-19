@@ -3,10 +3,10 @@ import { backend } from '$lib/api/backend'
 import { getHostConnection } from '$lib/api/hostConnection.svelte'
 import type { Unsubscribe } from '$lib/api/transport'
 import { chatHostKey } from '$lib/features/chat/identity'
-import { platform } from '$lib/platform'
+import { machineInventory } from '$lib/features/machines/state.svelte'
 import type { ActiveTerminalItem, ActiveWorkSnapshot } from '$lib/types/backend'
 import { logClientError } from '$lib/utils/client-error'
-import { serverOf } from '$lib/utils/paths'
+import { hostOf } from '$lib/utils/location'
 import { projectActiveChats, type ActiveChat } from './projection'
 
 type Host = string | null
@@ -24,7 +24,7 @@ let feed: { refresh(server: Host): Promise<void>; invalidate(server: Host): void
 
 export function canObserveActiveWork(folderPath: string): boolean {
   const connection = getHostConnection()
-  return (connection === null || connection === 'connected') && available.has(serverOf(folderPath))
+  return (connection === null || connection === 'connected') && available.has(hostOf(folderPath))
 }
 
 export function getActiveWork() {
@@ -41,9 +41,8 @@ export function getActiveChats(): ActiveChat[] {
 
 export function getLocalWorkingChatCount(): number | null {
   if (!available.has(null)) return null
-  return activeWork.chats.filter(
-    ({ folderPath, summary }) => serverOf(folderPath) === null && summary.tone === 'working'
-  ).length
+  return activeWork.chats.filter(({ folderPath, summary }) => hostOf(folderPath) === null && summary.tone === 'working')
+    .length
 }
 
 export function getActiveTerminals(): ActiveTerminalItem[] {
@@ -51,7 +50,7 @@ export function getActiveTerminals(): ActiveTerminalItem[] {
 }
 
 export function refreshActiveWork(folderPath?: string): Promise<void> {
-  return feed?.refresh(serverOf(folderPath)) ?? Promise.resolve()
+  return feed?.refresh(hostOf(folderPath)) ?? Promise.resolve()
 }
 
 export function markActiveWorkDisconnected(): void {
@@ -60,7 +59,7 @@ export function markActiveWorkDisconnected(): void {
 
 /** The last successful read of the folder's host; a new object on every refresh. */
 export function getActiveWorkSnapshot(folderPath: string): ActiveWorkSnapshot | undefined {
-  return snapshots.get(serverOf(folderPath))
+  return snapshots.get(hostOf(folderPath))
 }
 
 /** Observe each authority independently; only its successful read is evidence of absence. */
@@ -71,8 +70,6 @@ export function initActiveWorkState(onSnapshot: (server: Host, snapshot: ActiveW
   const current = { refresh, invalidate, dispose }
   feed = current
   const isCurrent = () => feed === current
-  let inventoryRevision = 0
-  const kicked = new Set<string>()
 
   function dispose(): void {
     if (!isCurrent()) return
@@ -143,31 +140,19 @@ export function initActiveWorkState(onSnapshot: (server: Host, snapshot: ActiveW
     void refresh(server).catch((error) => reportReadFailure(server, error))
   }
 
-  async function refreshServers(): Promise<void> {
-    const revision = ++inventoryRevision
-    try {
-      const servers = new Set(await backend.activeWork.servers())
-      if (!isCurrent() || revision !== inventoryRevision) return
-      for (const server of reads.keys()) {
-        if (server === null || servers.has(server)) continue
-        invalidate(server)
-        // Removing a pairing removes its discovery rows, not its retained views or dismissals.
-        snapshots.delete(server)
-        reads.delete(server)
-      }
-      for (const server of servers) {
-        request(server)
-        // Connect a paired host once so its projects show live work before one of its folders is opened.
-        if (kicked.has(server)) continue
-        kicked.add(server)
-        void platform.native?.remotes.reconnect(server).then(
-          () => request(server),
-          () => {}
-        )
-      }
-    } catch (error) {
-      if (isCurrent() && revision === inventoryRevision) logClientError('active work server list failed', { error })
+  function syncMachines(): void {
+    const machines = machineInventory()
+    if (!machines) return
+    const ids = new Set(machines.map(({ id }) => id))
+    for (const server of reads.keys()) {
+      if (server === null || ids.has(server)) continue
+      invalidate(server)
+      // Removing a pairing removes its discovery rows, not retained views or dismissals.
+      snapshots.delete(server)
+      reads.delete(server)
     }
+    // Reading active work is itself a routed request, so also dials idle machines.
+    for (const id of ids) request(id)
   }
 
   function watch(
@@ -201,7 +186,6 @@ export function initActiveWorkState(onSnapshot: (server: Host, snapshot: ActiveW
     return connect(true)
   }
 
-  const native = platform.native
   const changes = watch(
     'change',
     () =>
@@ -212,23 +196,28 @@ export function initActiveWorkState(onSnapshot: (server: Host, snapshot: ActiveW
       }),
     (initial) => {
       request(null)
-      if (native && !initial) void refreshServers()
+      if (!initial) syncMachines()
     }
   )
-  if (native) {
-    const settings = watch(
-      'settings',
-      () =>
-        backend.settings.onChanged(({ layer }) => {
-          if (isCurrent() && layer === 'global') void refreshServers()
-        }),
-      (initial) => {
-        if (!initial) void refreshServers()
-      }
-    )
-    void Promise.all([changes, settings]).then(() => {
-      if (isCurrent()) void refreshServers()
-    })
-  }
+  const statuses = watch(
+    'machine status',
+    () =>
+      backend.machines.onStatus(({ host, status }) => {
+        if (!isCurrent()) return
+        if (status.state === 'connected') request(host)
+        else invalidate(host)
+      }),
+    (initial) => {
+      if (!initial) syncMachines()
+    }
+  )
+  void Promise.all([changes, statuses]).then(() => {
+    if (isCurrent())
+      cleanups.push(
+        $effect.root(() => {
+          $effect(syncMachines)
+        })
+      )
+  })
   return current
 }

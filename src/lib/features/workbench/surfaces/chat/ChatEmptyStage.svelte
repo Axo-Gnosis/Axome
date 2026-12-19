@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { machineName } from '$lib/features/machines/state.svelte'
   import { untrack } from 'svelte'
   import * as Alert from '$lib/components/ui/alert'
   import { BlurFade } from '$lib/components/ui/blur-fade'
@@ -35,7 +36,8 @@
   import type { ChatAgentInfo } from '$lib/types/backend'
   import { cn } from '$lib/utils/cn'
   import { getPathColor } from '$lib/utils/pathColor'
-  import { normalizeAbsolutePath, splitRemotePath } from '$lib/utils/paths'
+  import { splitLocation } from '$lib/utils/location'
+  import { normalizeAbsolutePath } from '$lib/utils/paths'
   import {
     ChevronRightIcon,
     ComputerIcon,
@@ -69,10 +71,10 @@
 
   const nowMs = Date.now()
 
-  const remoteInfo = $derived(splitRemotePath(folderPath))
-  const displayPath = $derived(remoteInfo?.path ?? folderPath)
+  const remoteInfo = $derived(splitLocation(folderPath))
+  const displayPath = $derived(remoteInfo.path)
   const folderLabel = $derived(projectName(folderPath))
-  const hostLabel = $derived(remoteInfo?.server ?? 'This Machine')
+  const hostLabel = $derived(machineName(remoteInfo.host))
   const gitSummary = $derived(getGitSummary(folderPath))
   const gitChangeCount = $derived(gitChangedCount(gitSummary))
 
@@ -129,14 +131,14 @@
           />
           <h1 class="truncate text-3xl font-bold text-bright">{folderLabel}</h1>
         </span>
-        <span class="min-w-0 truncate font-mono text-sm text-subtle" title={folderPath}>{displayPath}</span>
+        <span class="min-w-0 truncate font-mono text-sm text-subtle" title={displayPath}>{displayPath}</span>
       </div>
 
       <div
         class="inline-flex w-fit max-w-full flex-wrap items-stretch divide-x divide-edge overflow-hidden rounded-lg border border-edge bg-surface font-mono text-xs"
       >
         <span class="inline-flex items-center gap-1.5 px-3 py-2 text-muted">
-          <Icon icon={remoteInfo ? ServerStack01Icon : ComputerIcon} size={13} class="shrink-0" />
+          <Icon icon={remoteInfo.host ? ServerStack01Icon : ComputerIcon} size={13} class="shrink-0" />
           <span>{hostLabel}</span>
         </span>
 

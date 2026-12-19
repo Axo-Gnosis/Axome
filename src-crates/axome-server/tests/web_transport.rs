@@ -10,7 +10,7 @@ use axome_protocol::{
     pty::{PtyEvent, PtyKind, TerminalAction},
     rpc::{
         ChatDown, FileReadDown, LspDown, Open, PtyCursor, PtyDown, PtyUp, Reply, Request, Response,
-        WireError,
+        Routed, WireError,
     },
 };
 use axome_server::{serve, ServerHandle, WebHeartbeat};
@@ -118,8 +118,10 @@ impl Fixture {
             Some(&self.origin()),
         )
         .await?;
-        ws.send(Message::Binary(serde_json::to_vec(&open)?.into()))
-            .await?;
+        ws.send(Message::Binary(
+            serde_json::to_vec(&Routed { host: None, open })?.into(),
+        ))
+        .await?;
         Ok(ws)
     }
     async fn attach_shell(&self, connection: &str, run: &str, cursor: PtyCursor) -> Result<Socket> {
@@ -372,8 +374,10 @@ async fn event(ws: &mut Socket, kind: &str) -> Result<Value> {
     timeout(WAIT, async {
         loop {
             let frame = next_text(ws).await?;
-            if frame["event"]["kind"] == kind {
-                return Ok(frame["event"]["payload"].clone());
+            if frame["event"]["event"]["kind"] == kind {
+                assert_eq!(frame["event"]["type"], "host");
+                assert!(frame["event"].get("host").is_none());
+                return Ok(frame["event"]["event"]["payload"].clone());
             }
         }
     })
@@ -493,7 +497,9 @@ async fn startup_and_policy(f: &Fixture) -> Result<()> {
         session_id: "unused".into(),
     };
     let _ = unopened
-        .send(Message::Binary(serde_json::to_vec(&open)?.into()))
+        .send(Message::Binary(
+            serde_json::to_vec(&Routed { host: None, open })?.into(),
+        ))
         .await;
     match timeout(WAIT, unopened.next()).await? {
         None | Some(Ok(Message::Close(_)) | Err(_)) => {}
@@ -684,8 +690,8 @@ async fn events_and_correlation(f: &Fixture) -> Result<()> {
     let foreign = timeout(Duration::from_millis(500), async {
         loop {
             let frame = next_text(&mut second).await?;
-            if frame["event"]["kind"] == "files_changed"
-                && frame["event"]["payload"]["folder_path"] == folder
+            if frame["event"]["event"]["kind"] == "files_changed"
+                && frame["event"]["event"]["payload"]["folder_path"] == folder
             {
                 return Ok::<(), anyhow::Error>(());
             }
@@ -699,8 +705,9 @@ async fn events_and_correlation(f: &Fixture) -> Result<()> {
     let foreign = timeout(Duration::from_millis(500), async {
         loop {
             let frame = next_text(&mut first).await?;
-            if frame["event"]["kind"] == "files_changed"
-                && frame["event"]["payload"]["folder_path"] == other.to_string_lossy().as_ref()
+            if frame["event"]["event"]["kind"] == "files_changed"
+                && frame["event"]["event"]["payload"]["folder_path"]
+                    == other.to_string_lossy().as_ref()
             {
                 return Ok::<(), anyhow::Error>(());
             }

@@ -15,7 +15,7 @@
   import { getActiveWork } from '$lib/features/active-work/state.svelte'
   import { openBrowser } from '$lib/features/browser/state.svelte'
   import { notify } from '$lib/features/notifications/state.svelte'
-  import { getServers, watchServers } from '$lib/features/remotes/servers.svelte'
+  import { getMachines, machineName } from '$lib/features/machines/state.svelte'
   import { buildSessionItems, EMPTY_INDEX, type SessionItem } from '$lib/features/sessions/items'
   import { getSessionWorkByFolder } from '$lib/features/sessions/work.svelte'
   import SessionRow from '$lib/features/sessions/SessionRow.svelte'
@@ -25,7 +25,7 @@
   import type { GitBrief, SavedProject } from '$lib/types/backend'
   import { getErrorMessage } from '$lib/utils/client-error'
   import { timeAgo } from '$lib/utils/date'
-  import { splitRemotePath } from '$lib/utils/paths'
+  import { splitLocation } from '$lib/utils/location'
   import { FolderOpenIcon, RefreshCwIcon } from '@hugeicons/core-free-icons'
   import { getProjectActivity, isActivityMapLoading, loadActivityMap, refreshActivityMap } from './activity.svelte'
   import { buildProjectCards } from './cards'
@@ -60,8 +60,8 @@
 
   let serverStates = $derived.by(() => {
     const map = new Map<string, StatusTone>()
-    for (const server of getServers()) {
-      map.set(server.name, server.state === 'connected' ? 'success' : 'idle')
+    for (const server of getMachines()) {
+      map.set(server.id, server.state === 'connected' ? 'success' : 'idle')
     }
     return map
   })
@@ -69,11 +69,11 @@
   let remoteGroups = $derived.by(() => {
     const byServer = new Map<string, { project: SavedProject; displayPath: string }[]>()
     for (const project of savedProjects) {
-      const remote = splitRemotePath(project.path)
-      if (!remote) continue
-      const list = byServer.get(remote.server) ?? []
+      const remote = splitLocation(project.path)
+      if (!remote.host) continue
+      const list = byServer.get(remote.host) ?? []
       list.push({ project, displayPath: remote.path })
-      byServer.set(remote.server, list)
+      byServer.set(remote.host, list)
     }
     return [...byServer.entries()].map(([server, projects]) => ({
       server,
@@ -110,13 +110,11 @@
   $effect(probeVisibleProjects)
 
   onMount(() => {
-    const stopServers = watchServers()
     void loadActivityMap()
     const timer = setInterval(() => (nowMs = Date.now()), 60_000)
     return () => {
       disposed = true
       clearInterval(timer)
-      stopServers()
     }
   })
 
@@ -200,7 +198,7 @@
     {#each remoteGroups as group (group.server)}
       <BlurFade delay={0.22}>
         <section class="flex flex-col gap-2">
-          <h2 class="m-0 text-xs tracking-widest text-muted uppercase">On {group.server}</h2>
+          <h2 class="m-0 text-xs tracking-widest text-muted uppercase">On {machineName(group.server)}</h2>
           <div class="flex flex-col">
             {#each group.projects as { project, displayPath } (project.path)}
               <Button

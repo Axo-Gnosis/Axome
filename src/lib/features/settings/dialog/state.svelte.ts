@@ -1,7 +1,7 @@
 import { untrack } from 'svelte'
 import type { Attachment } from 'svelte/attachments'
 import { invalidateSettingsLoad } from '../state/settings.svelte'
-import { hostRoot } from '$lib/utils/paths'
+import { hostRootKey } from '$lib/utils/location'
 
 let settingsOpen = $state(false)
 let settingsPage = $state('appearance')
@@ -71,15 +71,15 @@ export function getExtensionContextFolder(): string | null {
 }
 
 export function getSettingsLoadFolder(activeFolder: string | null): string | null {
-  return hostRoot(extensionContext ? extensionContext.host : settingsOpen ? openingFolder : activeFolder)
+  return hostRootKey(extensionContext ? extensionContext.host : settingsOpen ? openingFolder : activeFolder)
 }
 
 export function openExtensionSettings(target: ExtensionSettingsTarget, folderPath: string | null): void {
   openSettings(folderPath)
-  const host = hostRoot(target.hostFolder ?? target.projectFolder)
+  const host = hostRootKey(target.hostFolder ?? target.projectFolder)
   const currentFolder = getExtensionContextFolder()
   const projectFolder =
-    target.projectFolder ?? (currentFolder && hostRoot(currentFolder) === host ? currentFolder : null)
+    target.projectFolder ?? (currentFolder && hostRootKey(currentFolder) === host ? currentFolder : null)
   setSettingsPage('extensions')
   extensionContext = { host, projectFolder }
   extensionDetail = target.id !== null ? { id: target.id, project: target.projectFolder !== null } : null

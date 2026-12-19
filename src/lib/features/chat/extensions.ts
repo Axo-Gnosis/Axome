@@ -1,7 +1,7 @@
 import type { ExtensionSettingsTarget } from '$lib/features/settings/dialog/state.svelte'
 import type { ExtensionsState } from '$lib/features/settings/state/extensions.svelte'
 import type { AxoExtensions } from '$lib/types/backend'
-import { splitRemotePath } from '$lib/utils/paths'
+import { hostOf } from '$lib/utils/location'
 
 export type ExtensionOrigin = { id: string; scoped: boolean }
 
@@ -21,7 +21,7 @@ export function parseExtensionOrigin(label: string | null): ExtensionOrigin | nu
 
 export function chatExtensionTarget(folderPath: string, origin: ExtensionOrigin | null): ExtensionSettingsTarget {
   return {
-    hostFolder: splitRemotePath(folderPath) ? folderPath : null,
+    hostFolder: hostOf(folderPath) ? folderPath : null,
     projectFolder: origin?.scoped ? folderPath : null,
     id: origin?.id ?? null
   }

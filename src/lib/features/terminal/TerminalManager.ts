@@ -20,7 +20,6 @@ import { TerminalLinkProvider } from './TerminalLinkProvider'
 import { WebglAddon } from '@xterm/addon-webgl'
 import { Terminal, type IDisposable } from '@xterm/xterm'
 import { getErrorMessage } from '$lib/utils/client-error'
-import { splitRemotePath } from '$lib/utils/paths'
 
 const textEncoder = new TextEncoder()
 
@@ -72,7 +71,6 @@ export class TerminalManager {
   private readonly errorListeners = new Set<ErrorListener>()
   private reconnecting = false
   private readonly reconnectListeners = new Set<(reconnecting: boolean) => void>()
-  private stopRunStatus: (() => void) | null = null
 
   // Startup can fail before a renderer exists; host bytes instead replay from the host.
   private pendingNotice: Uint8Array | null = null
@@ -82,19 +80,10 @@ export class TerminalManager {
     readonly folderPath: string,
     readonly behavior: TerminalBehavior,
     private readonly view: TerminalViewBindings
-  ) {
-    if (platform.native) {
-      void platform.native.runs
-        .onStatus((event) => {
-          if (this.disposed || this.runState === 'idle' || event.runId !== this.id) return
-          this.setReconnecting(event.state === 'reconnecting')
-        })
-        .then((stop) => {
-          if (this.disposed) stop()
-          else this.stopRunStatus = stop
-        })
-        .catch((error) => console.error('Run status listener failed:', error))
-    }
+  ) {}
+
+  updateRunStatus(reconnecting: boolean): void {
+    if (!this.disposed && this.runState !== 'idle') this.setReconnecting(reconnecting)
   }
 
   private isPtyActive(): boolean {
@@ -406,8 +395,6 @@ export class TerminalManager {
   }
 
   private disposeSurface(): void {
-    this.stopRunStatus?.()
-    this.stopRunStatus = null
     this.setReconnecting(false)
     this.reconnectListeners.clear()
     this.detach()

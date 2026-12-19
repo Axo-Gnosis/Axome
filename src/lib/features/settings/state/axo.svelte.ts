@@ -2,7 +2,7 @@ import { onMount } from 'svelte'
 import { backend } from '$lib/api/backend'
 import type { AxoSettings, ChatModel, ChatModelRole } from '$lib/types/backend'
 import { getErrorMessage } from '$lib/utils/client-error'
-import { splitRemotePath } from '$lib/utils/paths'
+import { hostOf } from '$lib/utils/location'
 import { saveHostSection } from './settings.svelte'
 
 /**
@@ -19,7 +19,7 @@ export function axoModels(
     error: null
   })
   onMount(() => {
-    const server = host === null ? null : (splitRemotePath(host)?.server ?? null)
+    const server = hostOf(host)
     let disposed = false
     let generation = 0
 

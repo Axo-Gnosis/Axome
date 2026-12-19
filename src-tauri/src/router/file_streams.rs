@@ -163,11 +163,14 @@ impl FileStreams {
         let server = target.server();
         let client = inner.client(server).await?;
         let (mut send, mut recv) = client
-            .open_stream(Open::FileRead {
-                project_path: target.host_path().into(),
-                file_path,
-                version,
-            })
+            .open_stream(
+                None,
+                Open::FileRead {
+                    project_path: target.host_path().into(),
+                    file_path,
+                    version,
+                },
+            )
             .await
             .map_err(|error| remote_error(server, error))?;
         let _ = send.finish();
@@ -290,10 +293,13 @@ impl WorkspaceRouter {
         let server = target.server();
         let client = self.inner.client(server).await?;
         let (mut send, mut recv) = client
-            .open_stream(Open::FileWatch {
-                project_path: target.host_path().to_owned(),
-                file_path,
-            })
+            .open_stream(
+                None,
+                Open::FileWatch {
+                    project_path: target.host_path().to_owned(),
+                    file_path,
+                },
+            )
             .await
             .map_err(|error| remote_error(server, error))?;
         let _ = send.finish();

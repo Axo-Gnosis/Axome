@@ -127,6 +127,10 @@ function openStream(
 }
 
 export const desktopHostTransport: HostTransport = {
+  async readFileBytes(request) {
+    const bytes = await invoke<ArrayBuffer | number[]>('file_read_bytes', { ...request })
+    return { bytes: bytes instanceof ArrayBuffer ? new Uint8Array(bytes) : Uint8Array.from(bytes) }
+  },
   call<T>(method: string, params: Record<string, unknown>, hostFolder?: string | null): Promise<T> {
     return invoke<T>(method, hostFolder === undefined ? params : { ...params, folderPath: hostFolder })
   },

@@ -1,5 +1,6 @@
 import { patchRows, type DiffResult } from '$lib/features/chat/lineDiff'
-import { isPathWithin, splitRemotePath } from '$lib/utils/paths'
+import { hostOf, splitLocation } from '$lib/utils/location'
+import { isPathWithin } from '$lib/utils/paths'
 import { record } from '$lib/utils/record'
 import type { ToolStep } from '../../turns'
 
@@ -56,7 +57,7 @@ export interface ToolFileRecord {
 }
 
 export function displayFilePath(path: string, folderPath: string): string {
-  const root = path.startsWith('axome://') ? folderPath : (splitRemotePath(folderPath)?.path ?? folderPath)
+  const root = hostOf(path) ? folderPath : splitLocation(folderPath).path
   return isPathWithin(root, path) ? path.slice(root.replace(/\/+$/, '').length + 1) || '.' : path
 }
 

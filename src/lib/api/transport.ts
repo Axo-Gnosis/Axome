@@ -1,4 +1,5 @@
-import type { ChatEvent, LspEvent, PtyEvent, TerminalIdentity } from '$lib/types/backend'
+import type { FileBytes, FileReadRequest } from './client.files'
+import type { MachineStatus, ChatEvent, LspEvent, PtyEvent, TerminalIdentity } from '$lib/types/backend'
 
 export type Unsubscribe = () => void
 
@@ -85,7 +86,9 @@ export type FileWatchRequest = {
 export type FileWatchSinks = { onChanged: () => void }
 
 export interface HostTransport {
-  /** Retry the existing browser connection without adding any user actions to replay. */
+  statuses?(): Record<string, MachineStatus>
+  readFileBytes?(request: FileReadRequest): Promise<Pick<FileBytes, 'bytes'>>
+  /** Retry the existing connection without adding any user actions to replay. */
   reconnect?(): void
   /** Host-global calls can select a desktop host without adding to the daemon's params. */
   call<T>(method: string, params: object, hostFolder?: string | null): Promise<T>

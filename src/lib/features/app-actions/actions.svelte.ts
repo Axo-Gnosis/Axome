@@ -20,7 +20,7 @@ import { flushWorkbench } from '$lib/features/workbench/persistence'
 import { getVisibleProjectFolder } from '$lib/features/workbench/openItems.svelte'
 import { createUntitledTextTab } from '$lib/features/workbench/rightPane.svelte'
 import { getActiveFolderPath, openFolder } from '$lib/features/workbench/state.svelte'
-import { splitRemotePath } from '$lib/utils/paths'
+import { hostOf } from '$lib/utils/location'
 
 /** Managed reload: confirm unsaved, flush persistence, then reload. */
 export async function reloadView(): Promise<void> {
@@ -51,9 +51,7 @@ export async function reloadEnvironment(): Promise<void> {
   try {
     await backend.environment.reload(active)
     await reloadShellListings()
-    refreshLoadedSessionIndexes(
-      (folderPath) => (splitRemotePath(folderPath)?.server ?? null) === (splitRemotePath(active ?? '')?.server ?? null)
-    )
+    refreshLoadedSessionIndexes((folderPath) => hostOf(folderPath) === hostOf(active))
   } catch (error) {
     notify.error('Reload environment failed', getErrorMessage(error))
   }
@@ -128,7 +126,7 @@ export async function openFolderSettingsFile(): Promise<void> {
 
 export function revealActiveFolderInFileManager(): void {
   const folderPath = getVisibleProjectFolder()
-  if (!folderPath || splitRemotePath(folderPath)) return
+  if (!folderPath || hostOf(folderPath)) return
   void requireNative()
     .files.reveal(folderPath)
     .catch((error) => {

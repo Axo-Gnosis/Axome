@@ -8,7 +8,7 @@ import {
 } from '$lib/features/chat/identity'
 import { getSavedProjects } from '$lib/features/projects/state.svelte'
 import type { ActiveWorkSnapshot } from '$lib/types/backend'
-import { serverOf } from '$lib/utils/paths'
+import { hostOf } from '$lib/utils/location'
 import { commitActivation } from './activation.svelte'
 import type { MainSurface } from './model'
 import { loadOpenItems, saveOpenItems } from './persistence'
@@ -156,7 +156,7 @@ export function reconcile(server: string | null, snapshot: ActiveWorkSnapshot): 
   hydrateOpenItems()
   const chats = projectActiveChats(snapshot.chats)
   const next = items.map((item) => {
-    if (serverOf(item.folderPath) !== server) return item
+    if (hostOf(item.folderPath) !== server) return item
     const key = hostKey(item)
     if (key === null) return item
     const chat = chats.get(key)

@@ -317,7 +317,7 @@ async fn passive_discovery_does_not_claim_remote_worktrees(
     // passive project discovery must not retain a claim.
     router.claim_folder(remote_linked.clone()).await?;
     assert!(matches!(
-        client.call(&request()).await,
+        client.call(None, &request()).await,
         Err(axome_client::RemoteError::Wire(
             axome_protocol::rpc::WireError::InvalidArgument { .. }
         ))
@@ -328,7 +328,7 @@ async fn passive_discovery_does_not_claim_remote_worktrees(
     router.folder_resolve(remote_linked).await?;
     assert!(matches!(
         client
-            .call_as(&request(), axome_protocol::rpc::Reply::git_worktree)
+            .call_as(None, &request(), axome_protocol::rpc::Reply::git_worktree)
             .await?,
         GitWorktreeResult::Removed
     ));
@@ -420,7 +420,7 @@ async fn remote_chat_close_after_worktree_removal(fixture: &Fixture) -> anyhow::
         },
     };
     assert!(matches!(
-        remover.call_as(&request, Reply::git_worktree).await?,
+        remover.call_as(None, &request, Reply::git_worktree).await?,
         GitWorktreeResult::Removed
     ));
     assert!(!linked.exists());
@@ -486,7 +486,7 @@ async fn projects_and_active_work_list(fixture: &Fixture) -> anyhow::Result<()> 
     let direct = fixture
         .client()
         .await?
-        .call_as(&Request::ActiveWorkList {}, Reply::active_work_list)
+        .call_as(None, &Request::ActiveWorkList {}, Reply::active_work_list)
         .await?;
     assert!(direct.chats.is_empty() && direct.terminals.is_empty());
 
@@ -512,7 +512,9 @@ async fn projects_and_active_work_list(fixture: &Fixture) -> anyhow::Result<()> 
         for (index, reply) in replies.iter().enumerate() {
             let (mut send, open) = loop {
                 let (send, mut recv) = connection.accept_bi().await?;
-                let open = read_frame::<Open>(&mut recv).await?;
+                let open = read_frame::<axome_protocol::rpc::Routed<Open>>(&mut recv)
+                    .await?
+                    .open;
                 if !matches!(open, Open::Events) {
                     break (send, open);
                 }
@@ -612,7 +614,7 @@ async fn remote_stop_without_proxy(fixture: &Fixture) -> anyhow::Result<()> {
     let daemon_lists_run = || async {
         let work = bounded(
             "daemon active_work_list",
-            client.call_as(&Request::ActiveWorkList {}, Reply::active_work_list),
+            client.call_as(None, &Request::ActiveWorkList {}, Reply::active_work_list),
         )
         .await?;
         Ok::<_, anyhow::Error>(work.terminals.iter().any(|terminal| terminal.run_id == id))
@@ -629,6 +631,7 @@ async fn remote_stop_without_proxy(fixture: &Fixture) -> anyhow::Result<()> {
     bounded(
         "daemon shell_start",
         client.call_as(
+            None,
             &Request::ShellStart {
                 run_id: id.into(),
                 folder_path: folder.clone(),
@@ -1119,9 +1122,12 @@ async fn local_only_ops_reach_local_service(fixture: &Fixture) -> anyhow::Result
     assert_eq!(
         bounded(
             "daemon project_touch",
-            client.call(&Request::ProjectTouch {
-                path: remote_project.clone(),
-            }),
+            client.call(
+                None,
+                &Request::ProjectTouch {
+                    path: remote_project.clone(),
+                }
+            ),
         )
         .await?
         .project_touch()

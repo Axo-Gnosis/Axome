@@ -1,4 +1,5 @@
 use axome_client::Fingerprint;
+use axome_protocol::machines::PairedDevice;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -28,32 +29,76 @@ pub fn is_authorized(config_dir: &Path, fingerprint: Fingerprint, extra: Option<
         || extra.is_some_and(|path| file_contains_fingerprint(path, fingerprint))
 }
 
-fn file_contains_fingerprint(path: &Path, fingerprint: Fingerprint) -> bool {
-    let contents = match fs::read_to_string(path) {
+fn read_keys(path: &Path) -> String {
+    match fs::read_to_string(path) {
         Ok(contents) => contents,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return false,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
         Err(error) => {
             tracing::warn!(path = %path.display(), %error, "failed to read authorized keys file");
-            return false;
+            String::new()
         }
-    };
+    }
+}
 
-    contents.lines().any(|line| {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            return false;
+fn parse_key(line: &str) -> Option<(Fingerprint, &str)> {
+    let line = line.trim();
+    if line.starts_with('#') {
+        return None;
+    }
+    let value = line.split_whitespace().next()?;
+    match Fingerprint::from_str(value) {
+        Ok(key) => Some((key, line[value.len()..].trim())),
+        Err(error) => {
+            tracing::warn!(fingerprint = value, %error, "skipping invalid authorized key");
+            None
         }
-        let Some(value) = line.split_whitespace().next() else {
-            return false;
-        };
-        match Fingerprint::from_str(value) {
-            Ok(candidate) => candidate == fingerprint,
-            Err(error) => {
-                tracing::warn!(fingerprint = value, %error, "skipping invalid authorized key");
-                false
-            }
+    }
+}
+
+pub(crate) fn file_contains_fingerprint(path: &Path, fingerprint: Fingerprint) -> bool {
+    read_keys(path)
+        .lines()
+        .filter_map(parse_key)
+        .any(|(key, _)| key == fingerprint)
+}
+
+pub fn list(config_dir: &Path, extra: Option<&Path>) -> Vec<PairedDevice> {
+    let primary = config_dir.join(AUTHORIZED_KEYS);
+    let mut devices = Vec::new();
+    for (path, declared) in [(Some(primary.as_path()), false), (extra, true)] {
+        let Some(path) = path else { continue };
+        for (key, name) in read_keys(path).lines().filter_map(parse_key) {
+            devices.push(PairedDevice {
+                fingerprint: key.to_string(),
+                name: name.to_owned(),
+                declared,
+            });
         }
-    })
+    }
+    devices
+}
+
+pub fn remove(config_dir: &Path, fingerprint: Fingerprint) -> io::Result<bool> {
+    let path = config_dir.join(AUTHORIZED_KEYS);
+    let contents = match fs::read_to_string(&path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let kept: String = contents
+        .split_inclusive('\n')
+        .filter(|line| !parse_key(line).is_some_and(|(key, _)| key == fingerprint))
+        .collect();
+    if kept.len() == contents.len() {
+        return Ok(false);
+    }
+    let mut file = tempfile::NamedTempFile::new_in(config_dir)?;
+    file.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o600))?;
+    file.write_all(kept.as_bytes())?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    Ok(true)
 }
 
 pub fn append_authorized(

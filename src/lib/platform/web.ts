@@ -1,13 +1,10 @@
 import { backend } from '$lib/api/backend'
-import type { FileBytes, FileReadRequest } from '$lib/api/transport.web.files'
 import { loadStreamedAsset } from './assets'
 import type { Platform } from './index'
 
 let documentClientId: string | undefined
 
-export function createWebPlatform(options: {
-  readFileBytes: (request: FileReadRequest) => Promise<FileBytes>
-}): Platform {
+export function createWebPlatform(): Platform {
   return {
     clientId: (documentClientId ??= crypto.randomUUID()),
     app: { version: async () => (await backend.app.runtimeInfo()).version },
@@ -36,16 +33,7 @@ export function createWebPlatform(options: {
         })
       }
     },
-    assets: {
-      load(folderPath, filePath, signal) {
-        return loadStreamedAsset(
-          folderPath,
-          filePath,
-          signal,
-          async (request) => (await options.readFileBytes(request)).bytes
-        )
-      }
-    },
+    assets: { load: loadStreamedAsset },
     native: null
   }
 }

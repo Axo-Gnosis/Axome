@@ -59,18 +59,19 @@
     fileTreeDragSource,
     isFileTreeDropActive
   } from '$lib/features/dnd/adapters/file-tree.svelte'
+  import { splitLocation } from '$lib/utils/location'
   import {
     basename,
     dirname,
     isEqualOrParent,
     normalizeAbsolutePath,
     resolveProjectFile,
-    splitRemotePath,
     toProjectRelativePath
   } from '$lib/utils/paths'
 
   let { folderPath }: { folderPath: string } = $props()
-  let remoteFolder = $derived(splitRemotePath(normalizeAbsolutePath(folderPath)))
+  let folderLocation = $derived(splitLocation(normalizeAbsolutePath(folderPath)))
+  let remoteFolder = $derived(folderLocation.host ? folderLocation : null)
 
   // The tree itself loads one directory per expand. The filter box instead
   // needs whole-project reach, so a non-empty query switches to the flat,
@@ -484,7 +485,7 @@
   async function handleCopyPath() {
     if (!contextFilePath) return
     const absolutePath = resolveProjectFile(folderPath, contextFilePath)
-    await platform.clipboard.writeText(splitRemotePath(absolutePath)?.path ?? absolutePath)
+    await platform.clipboard.writeText(splitLocation(absolutePath).path)
   }
 
   async function handleCopyRelativePath() {

@@ -21,7 +21,7 @@ import {
 } from '$lib/features/workbench/model'
 import { platform } from '$lib/platform'
 import { getErrorMessage } from '$lib/utils/client-error'
-import { splitRemotePath } from '$lib/utils/paths'
+import { locationKey, splitLocation } from '$lib/utils/location'
 import {
   isAbsoluteDocumentPath,
   isRelativeDocumentPath,
@@ -332,7 +332,7 @@ function serializeRightPane(pane: ProjectRightPane): PersistedProjectRightPane {
 
 function persistedFolderPath(value: unknown): string | null {
   if (typeof value !== 'string') return null
-  const path = value === '/' || splitRemotePath(value)?.path === '/' ? value : value.replace(/\/$/, '')
+  const path = splitLocation(value).path === '/' ? value : value.replace(/\/$/, '')
   return isAbsoluteDocumentPath(path) ? path : null
 }
 
@@ -351,7 +351,7 @@ export function loadRightPanes(): Record<string, ProjectRightPane> {
         persistedFolderPath(key) ??
         (legacy
           ? ((isRecord(firstTab) ? persistedFolderPath(firstTab.folderPath) : null) ??
-            persistedFolderPath(legacy[1] === 'local' ? legacy[2] : `axome://${legacy[1]}${legacy[2]}`))
+            persistedFolderPath(locationKey(legacy[1] === 'local' ? null : legacy[1], legacy[2])))
           : null)
       if (!path) continue
       const decoded = storedTabs.map((entry) => {

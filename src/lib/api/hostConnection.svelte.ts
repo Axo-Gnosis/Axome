@@ -1,13 +1,13 @@
 // The web page's control connection to its server; null on desktop.
 
-import type { WebConnectionState } from '$lib/api/transport.web'
+import type { HostConnectionState } from '$lib/api/client'
 
-let state = $state<WebConnectionState | null>(null)
+let state = $state<HostConnectionState | null>(null)
 
-export function getHostConnection(): WebConnectionState | null {
+export function getHostConnection(): HostConnectionState | null {
   return state
 }
 
-export function setHostConnection(next: WebConnectionState): void {
+export function setHostConnection(next: HostConnectionState): void {
   state = next
 }

@@ -29,7 +29,7 @@
   import { initWindowDecorations } from './windowDecorations.svelte'
   import { openExtensionSettings } from '$lib/features/settings/dialog/actions'
   import { closeSettings, getSettingsLoadFolder, isSettingsOpen } from '$lib/features/settings/dialog/state.svelte'
-  import { serverOf, splitRemotePath } from '$lib/utils/paths'
+  import { hostOf, locationKey, splitLocation } from '$lib/utils/location'
   import { setupGlobalShortcuts } from '$lib/features/command-palette/shortcuts/keybindings.svelte'
   import { confirmDiscardDirtyText } from '$lib/features/workbench/actions.svelte'
   import { flushWorkbench, stopWorkbenchPersistence } from '$lib/features/workbench/persistence'
@@ -42,7 +42,8 @@
     refreshSettingsDiagnostics
   } from '$lib/features/settings/state/diagnostics.svelte'
   import type { Snippet } from 'svelte'
-  import { initDeepLinks } from '$lib/features/remotes/deepLink.svelte'
+  import { initDeepLinks } from '$lib/features/machines/deepLink.svelte'
+  import { initMachines } from '$lib/features/machines/state.svelte'
   import { startMemoryCaptures } from '$lib/features/memory/captures.svelte'
 
   let { children }: { children: Snippet } = $props()
@@ -73,6 +74,7 @@
 
   onMount(() => {
     const native = platform.native
+    const cleanupMachines = initMachines()
     const cleanupDeepLinks = native ? initDeepLinks() : undefined
     const cleanupWindowDecorations = initWindowDecorations()
     const unbindLspTextOpener = bindLspTextOpener((folderPath, filePath, reveal) =>
@@ -82,13 +84,10 @@
     let disposed = false
 
     const listeners = [
-      ...(native
-        ? [
-            native.remotes.onStatus(({ server, connected }) => {
-              if (connected) refreshLoadedSessionIndexes((path) => serverOf(path) === server)
-            })
-          ]
-        : []),
+      backend.runs.onStatus(terminals.updateRunStatus),
+      backend.machines.onStatus(({ host, status }) => {
+        if (status.state === 'connected') refreshLoadedSessionIndexes((path) => hostOf(path) === host)
+      }),
       backend.settings.onChanged((event) => {
         if (event.layer === 'global') void reloadSettings()
         refreshChatModels(event)
@@ -99,8 +98,8 @@
       backend.axo.onExtensionsChanged(({ server }) => reloadChatModels(server)),
       backend.axo.onExtensionStopped(({ server, id, folder, problem }) => {
         if (disposed) return
-        const hostFolder = server ? (folder ?? `axome://${server}/`) : null
-        const scopeFolder = folder && (splitRemotePath(folder)?.path ?? folder)
+        const hostFolder = server ? (folder ?? locationKey(server, '/')) : null
+        const scopeFolder = folder && splitLocation(folder).path
         const viewDetails = {
           label: 'View Details',
           run: () => openExtensionSettings({ hostFolder, projectFolder: folder, id })
@@ -169,6 +168,7 @@
 
     return () => {
       disposed = true
+      cleanupMachines()
       cleanupDeepLinks?.()
       cleanupWindowDecorations()
       unbindLspTextOpener()

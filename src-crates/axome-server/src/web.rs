@@ -1,13 +1,14 @@
 use crate::{
     dispatch, events,
     open::serve_open,
+    relay::{self, Destination},
     session::{cleanup_session, unauthorized, Session},
     stream::{StreamReader, StreamWriter},
 };
 use axome_core::Host;
 use axome_protocol::rpc::{
-    Open, Request, Response as RpcResponse, MAX_FRAME_BYTES, MAX_REQUEST_FRAME_BYTES,
-    MAX_STREAMS_PER_CONNECTION,
+    EventFrame, Open, Request, Response as RpcResponse, Routed, MAX_FRAME_BYTES,
+    MAX_REQUEST_FRAME_BYTES, MAX_STREAMS_PER_CONNECTION,
 };
 use axum::{
     extract::{
@@ -95,8 +96,10 @@ struct Control {
 
 impl Control {
     fn new() -> Arc<Self> {
+        let mut session = Session::new(None, true, false);
+        session.can_route = true;
         Arc::new(Self {
-            session: Arc::new(Mutex::new(Session::new(None, true, false))),
+            session: Arc::new(Mutex::new(session)),
             budget: Arc::new(Semaphore::new(MAX_STREAMS_PER_CONNECTION as usize)),
             live_ids: StdMutex::new(HashSet::new()),
             close_code: AtomicU16::new(close_code::NORMAL),
@@ -138,6 +141,7 @@ struct Outgoing {
 #[serde(deny_unknown_fields)]
 struct Incoming {
     id: Option<u64>,
+    host: Option<String>,
     request: Option<Request>,
     pong: Option<u32>,
 }
@@ -170,7 +174,7 @@ struct ReplyEnvelope<'a> {
 
 #[derive(Serialize)]
 struct EventEnvelope<'a> {
-    event: &'a axome_protocol::rpc::HostEventWire,
+    event: &'a EventFrame,
 }
 
 impl WebState {
@@ -595,11 +599,12 @@ async fn execute(
 
 async fn read_control(
     mut stream: futures_util::stream::SplitStream<WebSocket>,
-    mut events: broadcast::Receiver<Arc<axome_protocol::rpc::HostEventWire>>,
+    mut events: broadcast::Receiver<Arc<EventFrame>>,
     tx: mpsc::Sender<Outgoing>,
     state: &WebState,
     control: &Arc<Control>,
 ) -> u16 {
+    let mut forwarded = control.session.lock().await.forwarded.subscribe();
     let mut stop = control.stop.subscribe();
     if *stop.borrow() {
         return close_code::NORMAL;
@@ -629,7 +634,10 @@ async fn read_control(
                     expiry.as_mut().reset(Instant::now() + pong_deadline);
                 }
             },
-            event = events.recv() => match event {
+            event = async { tokio::select! {
+                event = events.recv() => event,
+                event = forwarded.recv() => event,
+            }} => match event {
                 Ok(event) => {
                     if events::claimed(&control.session, &event).await {
                         let Ok(text) = serde_json::to_string(&EventEnvelope { event: &event }) else { break close_code::ERROR; };
@@ -648,8 +656,8 @@ async fn read_control(
                     Message::Binary(_) => break close_code::POLICY,
                 };
                 if text.len() > MAX_FRAME_BYTES { break close_code::SIZE; }
-                let (id, request) = match serde_json::from_str::<Incoming>(&text) {
-                    Ok(Incoming { id: None, request: None, pong: Some(pong) }) => {
+                let (id, destination, request) = match serde_json::from_str::<Incoming>(&text) {
+                    Ok(Incoming { id: None, host: None, request: None, pong: Some(pong) }) => {
                         if awaiting_pong == Some(pong) {
                             awaiting_pong = None;
                         } else {
@@ -657,7 +665,7 @@ async fn read_control(
                         }
                         continue;
                     }
-                    Ok(Incoming { id: Some(id), request: Some(request), pong: None }) => (id, request),
+                    Ok(Incoming { id: Some(id), host, request: Some(request), pong: None }) => (id, host, request),
                     _ => break close_code::POLICY,
                 };
                 let Ok(admission) = Arc::clone(&control.budget).try_acquire_owned() else { break close_code::POLICY; };
@@ -669,7 +677,18 @@ async fn read_control(
                 let tx = tx.clone();
                 let reply_control = Arc::clone(control);
                 let admitted = control.admit(|tasks| tasks.spawn(async move {
-                    let dispatched = dispatch::handle(&host, &context, &session, request);
+                    let dispatched = async {
+                        match relay::destination(&context, &session, destination.as_deref()).await? {
+                            Destination::Here => dispatch::handle(&host, &context, &session, request).await,
+                            Destination::Machine(upstream) => {
+                                let mut stop = reply_control.stop.subscribe();
+                                tokio::select! {
+                                    _ = stop.wait_for(|closed| *closed) => Err(unauthorized("Connection was retired")),
+                                    response = upstream.call(&request) => response,
+                                }
+                            }
+                        }
+                    };
                     let Some(response) = execute(&reply_control, requests, dispatched).await else { return; };
                     match serde_json::to_string(&ReplyEnvelope { id, response: &response }) {
                         Ok(text) if text.len() <= MAX_FRAME_BYTES => {
@@ -707,12 +726,18 @@ async fn stream_socket(mut socket: WebSocket, state: WebState, control: Arc<Cont
             }
         }) => result,
     };
-    let open: Result<Open, (u16, &'static str)> = match first {
+    let open: Result<Routed<Open>, (u16, &'static str)> = match first {
         Ok(Some(Ok(Message::Binary(body)))) if body.len() <= MAX_REQUEST_FRAME_BYTES => {
-            match serde_json::from_slice::<Open>(&body) {
-                Ok(Open::Rpc(_) | Open::Events) => {
-                    Err((close_code::POLICY, "unsupported stream open"))
-                }
+            match serde_json::from_slice::<Routed<Open>>(&body) {
+                Ok(
+                    Routed {
+                        open: Open::Rpc(_), ..
+                    }
+                    | Routed {
+                        host: None,
+                        open: Open::Events,
+                    },
+                ) => Err((close_code::POLICY, "unsupported stream open")),
                 Ok(open) => Ok(open),
                 Err(_) => Err((close_code::POLICY, "invalid stream open")),
             }
@@ -737,12 +762,27 @@ async fn stream_socket(mut socket: WebSocket, state: WebState, control: Arc<Cont
     }
     let (sink, stream) = socket.split();
     let (stream_stop, stream_rx) = watch::channel(None);
+    let mut writer = StreamWriter::web(sink, stream_rx);
+    let destination = if matches!(open.open, Open::Events) {
+        Err(relay::routed_events_error())
+    } else {
+        relay::destination(&state.context, &control.session, open.host.as_deref()).await
+    };
+    let destination = match destination {
+        Ok(destination) => destination,
+        Err(error) => {
+            let _ = writer.write_json(&RpcResponse::Err(error)).await;
+            let _ = writer.finish().await;
+            return;
+        }
+    };
     serve_open(
-        open,
+        destination,
+        open.open,
         state.host,
         state.context,
         &control.session,
-        StreamWriter::web(sink, stream_rx),
+        writer,
         StreamReader::web(stream, stream_stop),
         stop,
     )

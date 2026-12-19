@@ -1,13 +1,5 @@
 import type { Unsubscribe } from '$lib/api/transport'
-import type {
-  OpenTarget,
-  RunStatusEvent,
-  RemoteSettings,
-  RemoteStatus,
-  RemoteStatusEvent,
-  SettingsFileResult,
-  ShortcutsFileResult
-} from '$lib/types/backend'
+import type { OpenTarget, SettingsFileResult, ShortcutsFileResult } from '$lib/types/backend'
 
 export type OsDropEvent =
   | { type: 'enter' | 'drop'; paths: string[]; position: { x: number; y: number } }
@@ -67,19 +59,6 @@ export interface NativePlatform {
   osDrop: {
     onEvent(handler: (event: OsDropEvent) => void): Promise<Unsubscribe>
     saveDroppedBytes(bytes: Uint8Array, suggestedName: string): Promise<string>
-  }
-  remotes: {
-    pair(link: string, name: string): Promise<RemoteSettings>
-    repair(link: string, name: string): Promise<RemoteSettings>
-    clientFingerprint(): Promise<string>
-    status(server: string): Promise<RemoteStatus>
-    reconnect(server: string): Promise<void>
-    rename(server: string, name: string): Promise<void>
-    remove(server: string): Promise<void>
-    onStatus(handler: (event: RemoteStatusEvent) => void): Promise<Unsubscribe>
-  }
-  runs: {
-    onStatus(handler: (event: RunStatusEvent) => void): Promise<Unsubscribe>
   }
   zoom: { setZoom(level: number): Promise<void> }
 }

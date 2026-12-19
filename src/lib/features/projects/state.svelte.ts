@@ -1,6 +1,6 @@
 import { backend } from '$lib/api/backend'
 import type { SavedProject } from '$lib/types/backend'
-import { serverOf } from '$lib/utils/paths'
+import { hostOf } from '$lib/utils/location'
 
 export { projectName } from './paths'
 
@@ -11,7 +11,7 @@ let catalogEventRevision = 0
 /** Recent is a display projection; undefined = all hosts, null = the current host. */
 export function getRecentProjects(server?: string | null, exclude?: string | null): SavedProject[] {
   return projectsByLastOpened
-    .filter(({ path }) => path !== exclude && (server === undefined || serverOf(path) === server))
+    .filter(({ path }) => path !== exclude && (server === undefined || hostOf(path) === server))
     .slice(0, 12)
 }
 

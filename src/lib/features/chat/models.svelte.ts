@@ -2,7 +2,7 @@ import { untrack } from 'svelte'
 import { backend } from '$lib/api/backend'
 import type { ChatModelCatalog, SettingsChangedEvent } from '$lib/types/backend'
 import { getErrorMessage } from '$lib/utils/client-error'
-import { serverOf } from '$lib/utils/paths'
+import { hostOf } from '$lib/utils/location'
 
 type ModelState = { catalog: ChatModelCatalog | null; error: string | null }
 
@@ -105,7 +105,7 @@ export function releaseChatModels(gone: (folderPath: string) => boolean): void {
 /** The registry or extensions of `server` changed. */
 export function reloadChatModels(server: string | null): void {
   for (const [folderPath, entry] of entries) {
-    if (serverOf(folderPath) === server) invalidate(folderPath, entry)
+    if (hostOf(folderPath) === server) invalidate(folderPath, entry)
   }
 }
 

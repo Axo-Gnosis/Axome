@@ -1,14 +1,14 @@
 import { getHostConnection } from '$lib/api/hostConnection.svelte'
 import { getHostTransport } from '$lib/api/transport'
 import { getActiveWork, refreshActiveWork } from '$lib/features/active-work/state.svelte'
-import { getRemoteStatus } from '$lib/features/remotes/status.svelte'
+import { getMachines } from '$lib/features/machines/state.svelte'
 import { notify } from '$lib/features/notifications/state.svelte'
 import { openSessionItem } from '$lib/features/workbench/actions.svelte'
 import { getOpenItems } from '$lib/features/workbench/openItems.svelte'
 import { attachTerminal } from '$lib/features/workbench/state.svelte'
-import { platform } from '$lib/platform'
+import { backend } from '$lib/api/backend'
 import { getErrorMessage } from '$lib/utils/client-error'
-import { serverOf } from '$lib/utils/paths'
+import { hostOf } from '$lib/utils/location'
 import { indexSessionWork, type SessionItem } from './items'
 
 const workByFolder = $derived.by(() => {
@@ -22,9 +22,10 @@ export function getSessionWorkByFolder() {
 
 export function isProjectHostConnected(folderPath: string): boolean {
   const connection = getHostConnection()
-  const server = serverOf(folderPath)
+  const server = hostOf(folderPath)
   return (
-    (connection === null || connection === 'connected') && (!server || getRemoteStatus(server)?.connected !== false)
+    (connection === null || connection === 'connected') &&
+    (!server || getMachines().find(({ id }) => id === server)?.state === 'connected')
   )
 }
 
@@ -35,9 +36,9 @@ export function openSessionTarget(target: SessionItem['target']): void {
 }
 
 export async function reconnectProjectHost(folderPath: string): Promise<void> {
-  const server = serverOf(folderPath)
-  if (server && platform.native) {
-    await platform.native.remotes.reconnect(server)
+  const server = hostOf(folderPath)
+  if (server) {
+    await backend.machines.reconnect(server)
     await refreshActiveWork(folderPath)
   } else {
     getHostTransport().reconnect?.()

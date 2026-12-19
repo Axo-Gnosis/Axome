@@ -140,6 +140,20 @@ macro_rules! axome_rpc_ops {
             EnvironmentReload => environment_reload() -> ();
             #[route(local)]
             EnvironmentAdopt => environment_adopt(vars: std::collections::HashMap<String, String>) -> ();
+            #[route(none)]
+            MachinesList => machines_list() -> Vec<$crate::machines::Machine>;
+            #[route(local)]
+            MachinePair => machine_pair(link: String, name: String, replace: bool) -> $crate::machines::Machine;
+            #[route(local)]
+            MachineRename => machine_rename(id: String, name: String) -> ();
+            #[route(local)]
+            MachineRemove => machine_remove(id: String) -> ();
+            #[route(local)]
+            DevicesList => devices_list() -> Vec<$crate::machines::PairedDevice>;
+            #[route(local)]
+            DeviceRemove => device_remove(fingerprint: String) -> ();
+            #[route(local)]
+            ServiceQuit => service_quit() -> ();
             #[route(local)]
             ServerConfigGet => server_config_get() -> $crate::server_config::ServerConfigView;
             #[route(local)]
@@ -817,7 +831,16 @@ axome_rpc_ops!(define_rpc);
 
 pub type Response = Result<Reply, WireError>;
 
-/// First JSON frame on every bidirectional stream.
+/// First JSON frame on every stream: where it goes and what it opens.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Routed<T> {
+    /// Destination machine id. Absent: the service that received the frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    pub open: T,
+}
+
+/// Operation or lifetime stream to open.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Open {
@@ -862,27 +885,6 @@ pub enum FileWatchDown {
 pub enum FileReadDown {
     Complete { version: String },
     Error { error: WireError },
-}
-
-/// `Open::Rpc` without owning the request.
-///
-/// A request can carry a whole file body, so the client writes this instead
-/// of cloning one to build the owned variant. It serializes to exactly the
-/// bytes `Open::Rpc` does, which `open_rpc_flattens_the_typed_request` pins.
-#[derive(Debug, Serialize)]
-pub struct OpenRpc<'a> {
-    kind: &'static str,
-    #[serde(flatten)]
-    request: &'a Request,
-}
-
-impl<'a> OpenRpc<'a> {
-    pub fn new(request: &'a Request) -> Self {
-        Self {
-            kind: "rpc",
-            request,
-        }
-    }
 }
 
 /// Desktop-to-daemon JSON frames on an LSP stream.
@@ -945,10 +947,29 @@ pub enum PtyUp {
     Resize { cols: u16, rows: u16 },
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum EventFrame {
+    /// An event from `host` (absent: this service).
+    Host {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+        event: HostEventWire,
+    },
+    /// This session's connection to another machine changed.
+    HostStatus {
+        host: String,
+        status: crate::machines::MachineStatus,
+    },
+    /// The service is going down. `quit`: deliberate; clients on this computer close.
+    ServiceStopping { quit: bool },
+}
+
 /// Wire-safe mirror of `axome_core::events::HostEvent`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
 pub enum HostEventWire {
+    MachinesChanged(()),
     FilesChanged(crate::files::FilesChangedEvent),
     FileMoved {
         folder_path: String,
@@ -985,6 +1006,10 @@ pub enum HostEventWire {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WireError {
+    HostUnavailable {
+        host: String,
+        message: String,
+    },
     Database {
         message: String,
     },
@@ -1190,36 +1215,27 @@ mod tests {
     }
 
     #[test]
-    fn open_rpc_flattens_the_typed_request() {
-        let open = Open::Rpc(Request::FileRead {
-            project_path: "/repo".to_owned(),
-            file_path: "src/main.rs".to_owned(),
-        });
-        let encoded = serde_json::to_value(&open).unwrap();
-
-        assert_eq!(
-            encoded,
-            serde_json::json!({
-                "kind": "rpc",
-                "method": "file_read",
-                "params": {
-                    "project_path": "/repo",
-                    "file_path": "src/main.rs",
-                },
-            })
-        );
-        assert_eq!(
-            serde_json::to_value(serde_json::from_value::<Open>(encoded.clone()).unwrap()).unwrap(),
-            encoded
-        );
-        let Open::Rpc(request) = &open else {
-            unreachable!("constructed as Open::Rpc");
-        };
-        assert_eq!(
-            serde_json::to_value(OpenRpc::new(request)).unwrap(),
-            encoded,
-            "the borrowed envelope the client writes must match the owned frame"
-        );
+    fn routed_rpc_with_and_without_destination() {
+        use serde_json::{from_value, json, to_value};
+        for host in [Some("ab".repeat(32)), None] {
+            let open = Open::Rpc(Request::FileStat {
+                project_path: "/repo".into(),
+                file_path: "src/main.rs".into(),
+            });
+            let mut expected = json!({"open": {
+                "kind": "rpc", "method": "file_stat",
+                "params": {"project_path": "/repo", "file_path": "src/main.rs"}
+            }});
+            if let Some(id) = &host {
+                expected["host"] = json!(id);
+            }
+            let encoded = to_value(Routed { host, open }).unwrap();
+            assert_eq!(encoded, expected);
+            assert_eq!(
+                to_value(from_value::<Routed<Open>>(encoded).unwrap()).unwrap(),
+                expected
+            );
+        }
     }
 
     #[test]

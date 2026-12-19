@@ -6,7 +6,6 @@
   import { SidebarNote, SidebarRow } from '$lib/components/ui/sidebar-row'
   import * as Tooltip from '$lib/components/ui/tooltip'
   import SidebarDivision from '$lib/components/layout/SidebarDivision.svelte'
-  import { watchRemoteStatuses } from '$lib/features/remotes/status.svelte'
   import { openBrowser } from '$lib/features/browser/state.svelte'
   import { getSavedProjects, projectName } from '$lib/features/projects/state.svelte'
   import { getActiveFolderPath } from '$lib/features/workbench/focus.svelte'
@@ -136,7 +135,6 @@
     return items.sort((a, b) => b.updatedMs - a.updatedMs || a.key.localeCompare(b.key))
   })
 
-  onMount(watchRemoteStatuses)
   onMount(() => {
     const timer = setInterval(() => (nowMs = Date.now()), 60_000)
     return () => clearInterval(timer)

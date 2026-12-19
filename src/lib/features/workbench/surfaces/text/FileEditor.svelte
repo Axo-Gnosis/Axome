@@ -15,7 +15,8 @@
   import { retainedTextModelBase } from '$lib/features/editor/renderers/monaco/text/modelCache'
   import { filePathToLanguage, isBinaryFile, mediaKind } from '$lib/features/editor/languageMap'
   import { lspSelectorsMatch } from '$lib/features/editor/lsp/registry'
-  import { dirname, hostRoot, isMarkdownFile, splitRemotePath } from '$lib/utils/paths'
+  import { hostRootKey, splitLocation } from '$lib/utils/location'
+  import { dirname, isMarkdownFile } from '$lib/utils/paths'
   import { watchFileDir } from '$lib/features/files/explorer.svelte'
   import {
     diskLocation,
@@ -56,8 +57,8 @@
   const projectFile = $derived(textProjectFile(tab))
   const name = $derived(textTargetName(target))
   const io = $derived(diskPath ? diskLocation(diskPath) : null)
-  const markdownFolder = $derived(diskPath ? (hostRoot(diskPath) ?? '/') : folderPath)
-  const markdownFile = $derived(diskPath ? (splitRemotePath(diskPath)?.path ?? diskPath).slice(1) : projectFile)
+  const markdownFolder = $derived(diskPath ? (hostRootKey(diskPath) ?? '/') : folderPath)
+  const markdownFile = $derived(diskPath ? splitLocation(diskPath).path.slice(1) : projectFile)
 
   const WHOLE_FILE_LIMIT = 16 * 1024 * 1024
   const STREAM_FILE_LIMIT = 256 * 1024 * 1024

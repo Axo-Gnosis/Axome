@@ -14,7 +14,7 @@
   import type { ChatChanges, ChatFileChange, ChatState } from '$lib/types/backend'
   import { getErrorMessage } from '$lib/utils/client-error'
   import { buildFileTree, type FileTreeNode } from '$lib/utils/fileTree'
-  import { splitRemotePath } from '$lib/utils/paths'
+  import { splitLocation } from '$lib/utils/location'
   import { SvelteSet } from 'svelte/reactivity'
   import { ledgerFiles } from './ledger'
   import { chatLocalFiles, loadChatLocalFiles } from './localFiles.svelte'
@@ -86,7 +86,7 @@
     }
     return result
   })
-  const prefix = $derived(`${(splitRemotePath(folderPath)?.path ?? folderPath).replace(/\/+$/, '')}/`)
+  const prefix = $derived(`${splitLocation(folderPath).path.replace(/\/+$/, '')}/`)
   const editedChanges = $derived(changes?.session ?? [])
   const groups = $derived.by(() => {
     // Local files get their own group, but use the same absolute ledger paths.

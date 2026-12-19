@@ -31,7 +31,7 @@
   import ProviderLoginDialog from '$lib/features/settings/views/ProviderLoginDialog.svelte'
   import Icon from '$lib/icons/Icon.svelte'
   import type { AxoProvider } from '$lib/types/backend'
-  import { hostRoot } from '$lib/utils/paths'
+  import { hostRootKey } from '$lib/utils/location'
   import { UserAccountIcon } from '@hugeicons/core-free-icons'
 
   let {
@@ -49,7 +49,7 @@
   let loginRequest = $state<LoginRequest | null>(null)
   let nowMs = $state(Date.now())
 
-  const host = $derived(hostRoot(folderPath))
+  const host = $derived(hostRootKey(folderPath))
   const desktop = $derived(getDesktopSettings())
   const enabled = $derived(desktop?.window.showSubscriptionsApplet ?? true)
   const warnAt = $derived(desktop?.window.subscriptionsWarnAt ?? null)

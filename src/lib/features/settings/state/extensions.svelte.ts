@@ -9,7 +9,7 @@ import type {
   AxoProvidersPayload
 } from '$lib/types/backend'
 import { getErrorMessage } from '$lib/utils/client-error'
-import { hostRoot, splitRemotePath } from '$lib/utils/paths'
+import { hostOf, hostRootKey, splitLocation } from '$lib/utils/location'
 
 interface ExtensionCatalog {
   readonly payload: AxoExtensions | null
@@ -165,9 +165,9 @@ function createEntry(host: string | null, scopeFolder: string | null, server: st
 const entries = new Map<string, ExtensionEntry>()
 
 export function createExtensionsState(host: string | null, folderPath: string | null): ExtensionsState {
-  const owner = hostRoot(host)
-  const server = owner ? (splitRemotePath(owner)?.server ?? null) : null
-  const scopeFolder = folderPath ? (splitRemotePath(folderPath)?.path ?? folderPath) : null
+  const owner = hostRootKey(host)
+  const server = hostOf(owner)
+  const scopeFolder = folderPath ? splitLocation(folderPath).path : null
   const key = JSON.stringify([server, scopeFolder])
   const entry = entries.get(key) ?? createEntry(owner, scopeFolder, server)
   entries.set(key, entry)

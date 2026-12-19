@@ -12,7 +12,7 @@ import type {
   WindowSettings
 } from '$lib/types/backend'
 
-import { hostRoot } from '$lib/utils/paths'
+import { hostRootKey } from '$lib/utils/location'
 
 let settings = $state<SettingsPayload | null>(null)
 /**
@@ -69,7 +69,7 @@ export function invalidateSettingsLoad(): void {
 export async function loadSettings(folderPath: string | null): Promise<SettingsPayload> {
   // Read the global layer that the setters write: the paired service for
   // a remote folder, the local service otherwise.
-  const host = hostRoot(folderPath)
+  const host = hostRootKey(folderPath)
   if (inFlightLoad?.host === host) return inFlightLoad.promise
 
   // The newest request owns the store: a slow response for a host the user

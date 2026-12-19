@@ -12,7 +12,8 @@ import { openTextFile } from '$lib/features/workbench/surfaces/text/service.svel
 import { platform } from '$lib/platform'
 import type { GitChange, GitConflict } from '$lib/types/backend'
 import { getErrorMessage } from '$lib/utils/client-error'
-import { resolveProjectFile, splitRemotePath } from '$lib/utils/paths'
+import { hostOf, splitLocation } from '$lib/utils/location'
+import { resolveProjectFile } from '$lib/utils/paths'
 
 export type GitTreeSection = 'staged' | 'changes' | 'merge'
 export type GitTreeMenuTarget =
@@ -107,7 +108,7 @@ export async function copyFullPatch(folderPath: string): Promise<void> {
 export async function copyPath(folderPath: string, path: string): Promise<void> {
   try {
     const absPath = resolveProjectFile(folderPath, path)
-    await platform.clipboard.writeText(splitRemotePath(absPath)?.path ?? absPath)
+    await platform.clipboard.writeText(splitLocation(absPath).path)
   } catch (error) {
     notify.error('Copy path failed', getErrorMessage(error))
   }
@@ -122,12 +123,12 @@ export async function copyRelativePath(path: string): Promise<void> {
 }
 
 export function canRevealInFileManager(folderPath: string): boolean {
-  return !splitRemotePath(folderPath) && platform.native !== null
+  return !hostOf(folderPath) && platform.native !== null
 }
 
 export async function revealInFileManager(folderPath: string, path: string): Promise<void> {
   const native = platform.native
-  if (splitRemotePath(folderPath) || !native) return
+  if (hostOf(folderPath) || !native) return
   try {
     await native.files.reveal(resolveProjectFile(folderPath, path))
   } catch (error) {

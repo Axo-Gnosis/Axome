@@ -1,4 +1,5 @@
-import { normalizeAbsolutePath, splitRemotePath } from './paths'
+import { splitLocation } from './location'
+import { normalizeAbsolutePath } from './paths'
 
 /**
  * MurmurHash3 32-bit finalizer mix.
@@ -40,7 +41,7 @@ export function getPathColor(path: string): string {
   if (cached) return cached
 
   const normalized = normalizeAbsolutePath(path || '/')
-  const hash = hashPath(splitRemotePath(normalized)?.path ?? normalized)
+  const hash = hashPath(splitLocation(normalized).path)
   // Mix each axis separately so nearby hues need not share lightness or chroma.
   const hue = (hash / 0xffffffff) * 360
   const lightness = 0.65 + (fmix32(hash ^ 0x9e3779b9) / 0xffffffff) * 0.15

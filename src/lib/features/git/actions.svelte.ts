@@ -1,3 +1,4 @@
+import { displayLocation } from '$lib/features/machines/state.svelte'
 import { backend } from '$lib/api/backend'
 import { openRightPanel } from '$lib/features/app-shell/rightPanel.svelte'
 import { confirmAsync, pickAsync, promptAsync, type PickOption } from '$lib/features/confirm/service.svelte'
@@ -45,7 +46,8 @@ import type {
   GitWorktreeResult
 } from '$lib/types/backend'
 import { getErrorMessage } from '$lib/utils/client-error'
-import { basename, isPathWithin, remotePath, serverOf } from '$lib/utils/paths'
+import { hostOf, locationKey } from '$lib/utils/location'
+import { basename, isPathWithin } from '$lib/utils/paths'
 import { SvelteSet } from 'svelte/reactivity'
 
 const GIT_ACTION_NOTIFICATIONS = {
@@ -1020,18 +1022,18 @@ export async function createWorktree(
     if (result.warnings.length > 0 || !result.copyComplete) {
       notify.warning(
         result.copyComplete ? 'Worktree setup warnings' : 'Worktree setup incomplete',
-        `${result.path}\n${result.warnings.join('\n')}${!result.copyComplete ? '\nAutomatic setup tasks were skipped.' : ''}`
+        `${displayLocation(result.path)}\n${result.warnings.join('\n')}${!result.copyComplete ? '\nAutomatic setup tasks were skipped.' : ''}`
       )
     }
     const opened = await openFolder(result.path)
     if (!opened) {
       notify.error(
         'Worktree created but not opened',
-        `Open ${result.path} from Worktrees. Git creation will not be retried.`
+        `Open ${displayLocation(result.path)} from Worktrees. Git creation will not be retried.`
       )
       return result
     }
-    notify.success('Worktree created', result.path)
+    notify.success('Worktree created', displayLocation(result.path))
     if (!result.copyComplete) return result
     try {
       const activeFilePath = getActiveTextFilePath(opened)
@@ -1047,13 +1049,13 @@ export async function createWorktree(
     } catch (error) {
       notify.error(
         'Worktree task discovery failed',
-        `${result.path}\n${getErrorMessage(error)} The checkout was retained.`
+        `${displayLocation(result.path)}\n${getErrorMessage(error)} The checkout was retained.`
       )
     }
   } catch (error) {
     notify.error(
       'Worktree created; setup failed',
-      `${result.path}\n${getErrorMessage(error)} Git creation will not be retried.`
+      `${displayLocation(result.path)}\n${getErrorMessage(error)} Git creation will not be retried.`
     )
   }
   return result
@@ -1069,7 +1071,7 @@ export async function removeWorktree(folderPath: string, worktreePath: string): 
       }
       const proceed = await confirmAsync({
         title: 'Remove Worktree?',
-        message: `${worktreePath}\n\nAssociated tabs and local session views will close. The branch is retained. Axome stops its managed terminals and tasks, not live chats or external processes. Stop external terminals and independently daemonized commands before continuing.`,
+        message: `${displayLocation(worktreePath)}\n\nAssociated tabs and local session views will close. The branch is retained. Axome stops its managed terminals and tasks, not live chats or external processes. Stop external terminals and independently daemonized commands before continuing.`,
         confirmLabel: 'Remove Worktree'
       })
       if (!proceed) return
@@ -1088,7 +1090,7 @@ export async function removeWorktree(folderPath: string, worktreePath: string): 
               ? Promise.resolve(null)
               : confirmAsync({
                   title: 'Force Delete Worktree?',
-                  message: `${worktreePath}\n\nTracked, untracked and ignored files in this worktree will be permanently deleted. The branch is retained. This cannot be undone.`,
+                  message: `${displayLocation(worktreePath)}\n\nTracked, untracked and ignored files in this worktree will be permanently deleted. The branch is retained. This cannot be undone.`,
                   confirmLabel: 'Force Delete'
                 })
         }
@@ -1122,9 +1124,12 @@ export async function removeWorktree(folderPath: string, worktreePath: string): 
           )
         }
       }
-      notify.success('Worktree removed', worktreePath)
+      notify.success('Worktree removed', displayLocation(worktreePath))
     },
-    { loading: { title: 'Removing worktree', description: worktreePath }, error: { title: 'Remove worktree failed' } }
+    {
+      loading: { title: 'Removing worktree', description: displayLocation(worktreePath) },
+      error: { title: 'Remove worktree failed' }
+    }
   )
 }
 
@@ -1152,7 +1157,7 @@ export async function migrateWorktreeChanges(folderPath: string, worktreePath: s
       }
       const proceed = await confirmAsync({
         title: 'Migrate Changes to Main?',
-        message: `Source: ${worktreePath}\nMain: ${mainPath}\n\nOpen tabs and local session views in both folders will close. Main must be clean. Staged, unstaged and nonignored untracked changes move to main; ignored files stay behind. The source worktree stays and a named recovery stash is retained, including on success.\n\nAxome stops its managed terminals and tasks, not live chats or external processes. Stop external terminals and independently daemonized commands first.`,
+        message: `Source: ${displayLocation(worktreePath)}\nMain: ${displayLocation(mainPath)}\n\nOpen tabs and local session views in both folders will close. Main must be clean. Staged, unstaged and nonignored untracked changes move to main; ignored files stay behind. The source worktree stays and a named recovery stash is retained, including on success.\n\nAxome stops its managed terminals and tasks, not live chats or external processes. Stop external terminals and independently daemonized commands first.`,
         confirmLabel: 'Migrate Changes'
       })
       if (!proceed) return
@@ -1164,7 +1169,8 @@ export async function migrateWorktreeChanges(folderPath: string, worktreePath: s
         })
         if (!result) return
         const opened = await openFolder(mainPath, () => openRightPanel('git'))
-        if (!opened) notify.error('Open primary checkout failed', `Open ${mainPath} to inspect migration state.`)
+        if (!opened)
+          notify.error('Open primary checkout failed', `Open ${displayLocation(mainPath)} to inspect migration state.`)
         notify.success(
           'Changes migrated to main',
           result.recoveryStash
@@ -1204,7 +1210,7 @@ async function offerOccupiedWorktree(folderPath: string, branchName: string): Pr
   if (!occupied) return false
   const proceed = await confirmAsync({
     title: 'Open Worktree?',
-    message: `The branch "${branchName}" is checked out in ${occupied.path}.\n\nOpen that worktree? Changes in this checkout will not be stashed or switched.`,
+    message: `The branch "${branchName}" is checked out in ${displayLocation(occupied.path)}.\n\nOpen that worktree? Changes in this checkout will not be stashed or switched.`,
     confirmLabel: 'Open Worktree'
   })
   if (proceed) await openFolder(occupied.path)
@@ -1220,8 +1226,7 @@ async function handleOccupiedWorktreeError(folderPath: string, error: unknown): 
   } catch (e) {
     console.error(`Worktree inventory unavailable for ${folderPath}:`, e)
   }
-  const occupiedPath =
-    occupied?.path ?? (serverOf(error.path) ? error.path : remotePath(serverOf(folderPath), error.path))
+  const occupiedPath = occupied?.path ?? (hostOf(error.path) ? error.path : locationKey(hostOf(folderPath), error.path))
   const proceed = await confirmAsync({
     title: 'Open Worktree?',
     message: `The branch "${error.branch}" is checked out in ${occupiedPath}.\n\nOpen that worktree? Any recovery stash already created is retained.`,
@@ -1295,7 +1300,7 @@ export async function checkoutRef(folderPath: string, target: CheckoutTarget): P
                 kind: 'branchInWorktree',
                 branch: localName,
                 path: occupied.path,
-                message: `Branch '${localName}' is checked out in the worktree at ${occupied.path}`
+                message: `Branch '${localName}' is checked out in the worktree at ${displayLocation(occupied.path)}`
               }
               throw error
             }

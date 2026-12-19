@@ -4,6 +4,7 @@
 -->
 
 <script lang="ts">
+  import { displayLocation } from '$lib/features/machines/state.svelte'
   import { TabButton, TabStrip } from '$lib/components/ui/tab-strip'
   import {
     getActiveRightTab,
@@ -47,7 +48,9 @@
         <TabButton
           active={activeTab?.id === tab.id}
           data-tab-id={tab.id}
-          title={tab.kind === 'text' && tab.target.kind === 'disk' ? tab.target.path : `${tab.folderPath} — ${title}`}
+          title={tab.kind === 'text' && tab.target.kind === 'disk'
+            ? displayLocation(tab.target.path)
+            : `${displayLocation(tab.folderPath)} — ${title}`}
           onclick={() => setActiveRightTab(tab.id)}
           ondblclick={() => {
             if (tab.temporary) promoteRightTab(tab.id)

@@ -1,5 +1,5 @@
 /**
- * The pairing form on the Remote Servers settings page. Module state so a
+ * The pairing form on the Machines settings page. Module state so a
  * `axome-pair:` deep link can fill it in before the page mounts. `name` is
  * null until the user picks one; the form suggests one from the link.
  */

@@ -7,6 +7,9 @@ use serde_json::{json, Value};
 use std::{fs, path::Path, process::Command, sync::Arc, time::Duration};
 use tokio::{sync::mpsc, time::timeout};
 
+#[path = "../pipe.rs"]
+mod pipe;
+
 // Each isolated test spawns its own subprocess so HOME/git remain isolated for its lifetime.
 pub fn isolated_home(test_path: &str) -> Option<std::path::PathBuf> {
     const MARKER: &str = "AXOME_ISOLATED_TEST";

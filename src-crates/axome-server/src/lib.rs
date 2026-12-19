@@ -12,6 +12,7 @@ mod lsp_stream;
 mod open;
 pub mod pairing;
 mod pty_stream;
+mod relay;
 mod runs;
 mod server;
 mod session;

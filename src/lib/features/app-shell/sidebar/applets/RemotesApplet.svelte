@@ -1,23 +1,18 @@
-<!--
-  @component
-  RemotesApplet — desktop rail applet for paired servers: each server's
-  state, folders recently opened on it, browsing it, and opening the remote manager.
--->
-
 <script lang="ts">
-  import { onMount } from 'svelte'
   import RailApplet, { appletRowClass, type AppletSide } from './RailApplet.svelte'
   import { Button } from '$lib/components/ui/button'
   import { StatusDot, type ToneStatus } from '$lib/components/ui/status-dot'
   import { Folder01Icon, Search01Icon, ServerIcon } from '@hugeicons/core-free-icons'
   import Icon from '$lib/icons/Icon.svelte'
-  import { getServers, watchServers, type ServerState } from '$lib/features/remotes/servers.svelte'
+  import { getMachines, machineName } from '$lib/features/machines/state.svelte'
+  import type { MachineState } from '$lib/types/backend'
   import { goToFolder } from '$lib/features/browser/actions'
   import { openBrowser } from '$lib/features/browser/state.svelte'
   import { getRecentProjects, projectName } from '$lib/features/projects/state.svelte'
-  import { remoteTone } from '$lib/features/remotes/remoteTone'
-  import { openRemoteManager } from '$lib/features/remotes/actions'
-  import { parentPath, serverOf, splitRemotePath } from '$lib/utils/paths'
+  import { machineTone } from '$lib/features/machines/machineTone'
+  import { openMachines } from '$lib/features/machines/actions'
+  import { hostOf, splitLocation } from '$lib/utils/location'
+  import { parentPath } from '$lib/utils/paths'
   import { cn } from '$lib/utils/cn'
 
   let {
@@ -33,25 +28,22 @@
   } = $props()
 
   const RECENTS_PER_SERVER = 3
-  const STATE_LABEL: Record<ServerState, string> = {
+  const STATE_LABEL: Record<MachineState, string> = {
     connected: 'Connected',
-    reconnecting: 'Reconnecting…',
-    disconnected: 'Offline',
-    error: 'Error',
-    checking: 'Checking…'
+    connecting: 'Connecting…',
+    unreachable: 'Unreachable',
+    idle: 'Idle'
   }
 
-  let servers = $derived(getServers())
-  let here = $derived(serverOf(folderPath))
-  let hereState = $derived(servers.find((s) => s.name === here)?.state ?? null)
-  let connectedCount = $derived(servers.filter((s) => s.state === 'connected').length)
-  let status = $derived<ToneStatus>(
+  const servers = $derived(getMachines())
+  const here = $derived(hostOf(folderPath))
+  const hereState = $derived(servers.find((s) => s.id === here)?.state)
+  const connectedCount = $derived(servers.filter((s) => s.state === 'connected').length)
+  const status = $derived<ToneStatus>(
     here && hereState
-      ? { tone: remoteTone(hereState), text: `${here}: ${STATE_LABEL[hereState]}` }
+      ? { tone: machineTone(hereState), text: `${machineName(here)}: ${STATE_LABEL[hereState]}` }
       : { tone: 'idle', text: `${connectedCount} of ${servers.length} connected` }
   )
-
-  onMount(watchServers)
 
   function go(action: () => Promise<void> | void) {
     open = false
@@ -60,31 +52,31 @@
 </script>
 
 {#if servers.length > 0}
-  <RailApplet bind:open label="Remote servers" {status} {side} {anchor}>
+  <RailApplet bind:open label="Machines" {status} {side} {anchor}>
     {#snippet icon()}
       <Icon icon={ServerIcon} size={16} />
     {/snippet}
 
     <div class="flex max-h-96 flex-col gap-2 overflow-y-auto">
-      {#each servers as server (server.name)}
-        {@const recents = getRecentProjects(server.name).slice(0, RECENTS_PER_SERVER)}
+      {#each servers as server (server.id)}
+        {@const recents = getRecentProjects(server.id).slice(0, RECENTS_PER_SERVER)}
         <section>
           <div class="flex h-6 items-center gap-2 px-2" title={server.lastError ?? undefined}>
-            <StatusDot tone={remoteTone(server.state)} size="sm" />
-            <span class="min-w-0 flex-1 truncate font-mono text-sm {server.name === here ? 'text-bright' : 'text-fg'}">
+            <StatusDot tone={machineTone(server.state)} size="sm" />
+            <span class="min-w-0 flex-1 truncate font-mono text-sm {server.id === here ? 'text-bright' : 'text-fg'}">
               {server.name}
             </span>
-            <span class="shrink-0 text-xs {server.state === 'error' ? 'text-danger' : 'text-subtle'}">
+            <span class="shrink-0 text-xs {server.state === 'unreachable' ? 'text-danger' : 'text-subtle'}">
               {STATE_LABEL[server.state]}
             </span>
           </div>
 
           {#each recents as recent (recent.path)}
-            {@const localPath = splitRemotePath(recent.path)?.path ?? recent.path}
+            {@const localPath = splitLocation(recent.path).path}
             <button
               type="button"
               class={appletRowClass}
-              title={recent.path}
+              title={localPath}
               onclick={() => go(() => goToFolder(recent.path))}
             >
               <Icon icon={Folder01Icon} size={12} class="shrink-0 text-muted" />
@@ -96,7 +88,7 @@
           <button
             type="button"
             class={cn(appletRowClass, 'text-muted')}
-            onclick={() => go(() => openBrowser({ server: server.name }))}
+            onclick={() => go(() => openBrowser({ server: server.id }))}
           >
             <Icon icon={Search01Icon} size={12} class="shrink-0" />
             <span>Browse {server.name}…</span>
@@ -106,7 +98,7 @@
     </div>
 
     {#snippet actions()}
-      <Button variant="ghost" size="xs" onclick={() => go(openRemoteManager)}>Manage servers</Button>
+      <Button variant="ghost" size="xs" onclick={() => go(openMachines)}>Machines</Button>
     {/snippet}
   </RailApplet>
 {/if}

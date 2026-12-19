@@ -3,7 +3,7 @@ use crate::{
     config::RunningConfig,
     events::HostEvents,
     folders::{require_absolute, FolderOperation, FolderRegistry},
-    pairing,
+    pairing, relay,
     runs::RunRegistry,
     session::{unauthorized, Session},
 };
@@ -11,17 +11,29 @@ use axome_client::Fingerprint;
 use axome_core::{errors::ApiError, Host};
 use axome_protocol::{
     git::{GitWorktreeCheckout, GitWorktreeList, GitWorktreeOp, GitWorktreeResult},
+    machines::{Machine, MachineSource, PairedDevice},
+    pairing::PairLink,
     pty::{PtyKind, TerminalAction},
-    rpc::{Reply, Request, Response, RunStatus, WireError, MAX_WHOLE_FILE_BYTES},
+    rpc::{
+        EventFrame, HostEventWire, Reply, Request, Response, RunStatus, WireError,
+        MAX_WHOLE_FILE_BYTES,
+    },
     server_config::ServerConfigView,
+    settings::RemoteSettings,
 };
-use std::{path::PathBuf, sync::Arc};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 use tokio::sync::Mutex;
 
 pub(crate) struct ServerContext {
     pub authorized_keys_file: Option<PathBuf>,
     pub local_client: Fingerprint,
-    config: RunningConfig,
+    pub config: RunningConfig,
+    pub identity: Arc<axome_client::Identity>,
+    pub client_endpoint: std::sync::OnceLock<quinn::Endpoint>,
+    pub dirs: axome_core::HostDirs,
+    pub routing_sessions: parking_lot::Mutex<Vec<std::sync::Weak<Mutex<Session>>>>,
+    pub quit: Arc<tokio::sync::Notify>,
+    pub revoked: tokio::sync::broadcast::Sender<Fingerprint>,
     pub pairing: Mutex<()>,
     pub folders: Arc<FolderRegistry>,
     pub host_events: HostEvents,
@@ -37,7 +49,10 @@ impl ServerContext {
         Self::new(
             None,
             Fingerprint([1; 32]),
+            axome_client::Identity::load_or_generate(&host.dirs.config, "server").unwrap(),
+            host.dirs.clone(),
             RunningConfig {
+                machine_id: Fingerprint([2; 32]).id(),
                 path: crate::config::default_path(&host.dirs.config),
                 bound: axome_protocol::server_config::ServerConfig::default().listen,
                 listen: None,
@@ -49,12 +64,20 @@ impl ServerContext {
     pub(crate) fn new(
         authorized_keys_file: Option<PathBuf>,
         local_client: Fingerprint,
+        identity: axome_client::Identity,
+        dirs: axome_core::HostDirs,
         config: RunningConfig,
         host_events: HostEvents,
     ) -> Self {
         Self {
             authorized_keys_file,
             local_client,
+            identity: Arc::new(identity),
+            client_endpoint: Default::default(),
+            dirs,
+            routing_sessions: Default::default(),
+            quit: Default::default(),
+            revoked: tokio::sync::broadcast::channel(128).0,
             config,
             pairing: Mutex::new(()),
             folders: Arc::new(FolderRegistry::default()),
@@ -77,6 +100,13 @@ struct DispatchRuntime<'a> {
 /// selection. Handwritten exceptions handle browsing, explicit ownership,
 /// process metadata, streams, and pairing.
 macro_rules! dispatch_operation {
+    (#[route(none)] MachinesList => $($rest:tt)*) => {};
+    (#[route(local)] MachinePair => $($rest:tt)*) => {};
+    (#[route(local)] MachineRename => $($rest:tt)*) => {};
+    (#[route(local)] MachineRemove => $($rest:tt)*) => {};
+    (#[route(local)] DevicesList => $($rest:tt)*) => {};
+    (#[route(local)] DeviceRemove => $($rest:tt)*) => {};
+    (#[route(local)] ServiceQuit => $($rest:tt)*) => {};
     (#[route(document)] FileWrite => $($rest:tt)*) => {};
     (#[route(document)] $variant:ident => $method:ident(
         $project_path:ident: $project_type:ty, $file_path:ident: $file_type:ty
@@ -235,16 +265,206 @@ pub(crate) async fn handle(
     .await
 }
 
+fn validate_machine_name(name: &str) -> Result<(), ApiError> {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    {
+        return Err(ApiError::InvalidArgument(
+            "Machine name must match [A-Za-z0-9_-]+".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl DispatchRuntime<'_> {
+    async fn require_local(&self) -> Result<(), WireError> {
+        if !self.session.lock().await.local {
+            return Err(unauthorized("only available to clients on this computer"));
+        }
+        Ok(())
+    }
+
     async fn on_local<T: Send + 'static>(
         &self,
         op: impl FnOnce(&Host, &RunningConfig) -> Result<T, ApiError> + Send + 'static,
     ) -> Result<T, WireError> {
-        if !self.session.lock().await.local {
-            return Err(unauthorized("only available to clients on this computer"));
-        }
+        self.require_local().await?;
         let context = Arc::clone(self.context);
         self.on_host(move |host| op(host, &context.config)).await
+    }
+
+    async fn remotes(&self) -> Result<BTreeMap<String, RemoteSettings>, WireError> {
+        self.on_host(|host| Ok(host.settings_get_effective(None)?.settings.remotes))
+            .await
+    }
+
+    async fn machines_list(&self) -> Result<Vec<Machine>, WireError> {
+        self.remotes()
+            .await?
+            .into_iter()
+            .map(|(name, remote)| {
+                let key = remote
+                    .fingerprint
+                    .parse::<Fingerprint>()
+                    .map_err(ApiError::InvalidArgument)?;
+                Ok(Machine {
+                    id: key.id(),
+                    name,
+                    address: remote.address,
+                    source: MachineSource::Direct,
+                })
+            })
+            .collect()
+    }
+
+    async fn machine_pair(
+        &self,
+        link: String,
+        name: String,
+        replace: bool,
+    ) -> Result<Machine, WireError> {
+        self.require_local().await?;
+        validate_machine_name(&name)?;
+        let link = link
+            .parse::<PairLink>()
+            .map_err(ApiError::InvalidArgument)?;
+        let key = link
+            .fingerprint
+            .parse::<Fingerprint>()
+            .map_err(ApiError::InvalidArgument)?;
+        let expected = self.remotes().await?;
+        if expected.contains_key(&name) != replace {
+            return Err(ApiError::InvalidArgument(if replace {
+                format!("Machine `{name}` no longer exists; use Pair instead")
+            } else {
+                format!("Machine `{name}` already exists; use Re-pair instead")
+            })
+            .into());
+        }
+        let address = link.address();
+        let unavailable = |error: axome_client::RemoteError| WireError::HostUnavailable {
+            host: key.id(),
+            message: error.to_string(),
+        };
+        let client = relay::dial(self.context, &address, key)
+            .await
+            .map_err(unavailable)?;
+        let result = client.pair(&link.token, &name).await;
+        client.close();
+        result.map_err(|error| match error {
+            axome_client::RemoteError::Wire(WireError::Unauthorized { message }) => {
+                WireError::InvalidArgument { message }
+            }
+            other => unavailable(other),
+        })?;
+        let mut remotes = expected.clone();
+        let old = remotes.insert(
+            name.clone(),
+            RemoteSettings {
+                address: address.clone(),
+                fingerprint: link.fingerprint,
+            },
+        );
+        let unchanged = expected == remotes;
+        self.on_host(move |host| host.settings_replace_remotes(expected, remotes))
+            .await?;
+        // Re-pairing can restore access without changing the watched settings.
+        if unchanged {
+            self.machines_changed();
+        }
+        if let Some(previous) = old
+            .and_then(|entry| entry.fingerprint.parse::<Fingerprint>().ok())
+            .filter(|previous| *previous != key)
+        {
+            relay::close_machine(self.context, &previous.id()).await;
+        }
+        Ok(Machine {
+            id: key.id(),
+            name,
+            address,
+            source: MachineSource::Direct,
+        })
+    }
+
+    async fn machine_rename(&self, id: String, name: String) -> Result<(), WireError> {
+        self.change_machine(&id, Some(name)).await
+    }
+
+    async fn machine_remove(&self, id: String) -> Result<(), WireError> {
+        self.change_machine(&id, None).await?;
+        relay::close_machine(self.context, &id).await;
+        Ok(())
+    }
+
+    async fn change_machine(&self, id: &str, name: Option<String>) -> Result<(), WireError> {
+        self.require_local().await?;
+        let key = Fingerprint::from_id(id)
+            .map_err(|error| ApiError::InvalidArgument(error.to_string()))?;
+        let expected = self.remotes().await?;
+        let (current, entry) = expected
+            .iter()
+            .find(|(_, entry)| entry.fingerprint.parse().ok() == Some(key))
+            .ok_or_else(|| ApiError::NotFound(format!("Unknown machine {id}")))?;
+        let mut remotes = expected.clone();
+        remotes.remove(current);
+        if let Some(name) = name {
+            validate_machine_name(&name)?;
+            if expected.contains_key(&name) {
+                return Err(ApiError::InvalidArgument("Machine name already exists".into()).into());
+            }
+            remotes.insert(name, entry.clone());
+        }
+        self.on_host(move |host| host.settings_replace_remotes(expected, remotes))
+            .await
+    }
+
+    fn machines_changed(&self) {
+        let _ = self.context.host_events.send(Arc::new(EventFrame::Host {
+            host: None,
+            event: HostEventWire::MachinesChanged(()),
+        }));
+    }
+
+    async fn devices_list(&self) -> Result<Vec<PairedDevice>, WireError> {
+        let extra = self.context.authorized_keys_file.clone();
+        self.on_local(move |host, _| Ok(auth::list(&host.dirs.config, extra.as_deref())))
+            .await
+    }
+
+    async fn device_remove(&self, fingerprint: String) -> Result<(), WireError> {
+        self.require_local().await?;
+        let key = fingerprint
+            .parse::<Fingerprint>()
+            .map_err(ApiError::InvalidArgument)?;
+        let extra = self.context.authorized_keys_file.clone();
+        let _pairing = self.context.pairing.lock().await;
+        self.on_host(move |host| {
+            if extra.is_some_and(|path| auth::file_contains_fingerprint(&path, key)) {
+                return Err(ApiError::InvalidArgument(
+                    "declared in configuration".into(),
+                ));
+            }
+            if !auth::remove(&host.dirs.config, key)? {
+                return Err(ApiError::NotFound(format!("Unknown device {key}")));
+            }
+            Ok(())
+        })
+        .await?;
+        let _ = self.context.revoked.send(key);
+        self.machines_changed();
+        Ok(())
+    }
+
+    async fn service_quit(&self) -> Result<(), WireError> {
+        self.require_local().await?;
+        let _ = self
+            .context
+            .host_events
+            .send(Arc::new(EventFrame::ServiceStopping { quit: true }));
+        self.context.quit.notify_one();
+        Ok(())
     }
 
     async fn server_config_get(&self) -> Result<ServerConfigView, WireError> {
@@ -719,6 +939,7 @@ impl DispatchRuntime<'_> {
             return Err(unauthorized("invalid or expired pairing token"));
         }
         self.session.lock().await.authorized = true;
+        self.machines_changed();
         Ok(())
     }
 }

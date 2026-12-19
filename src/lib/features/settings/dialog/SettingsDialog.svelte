@@ -38,9 +38,9 @@
   } from '@hugeicons/core-free-icons'
   import Icon, { type IconData } from '$lib/icons/Icon.svelte'
   import { loadSettings } from '$lib/features/settings/state/settings.svelte'
-  import { localHostLabel } from '$lib/features/remotes/servers.svelte'
+  import { machineName } from '$lib/features/machines/state.svelte'
   import { getErrorMessage } from '$lib/utils/client-error'
-  import { hostRoot, serverOf } from '$lib/utils/paths'
+  import { hostOf, hostRootKey } from '$lib/utils/location'
   import { platform } from '$lib/platform'
   import { onMount, untrack, type Component } from 'svelte'
 
@@ -50,7 +50,7 @@
   import NixView from '$lib/features/settings/views/NixView.svelte'
   import ShellView from '$lib/features/settings/views/ShellView.svelte'
   import WindowView from '$lib/features/settings/views/WindowView.svelte'
-  import RemoteServersView from '$lib/features/settings/views/RemoteServersView.svelte'
+  import MachinesView from '$lib/features/settings/views/MachinesView.svelte'
   import ProvidersView from '$lib/features/settings/views/ProvidersView.svelte'
   import RolesView from '$lib/features/settings/views/RolesView.svelte'
   import BehaviorView from '$lib/features/settings/views/BehaviorView.svelte'
@@ -122,12 +122,11 @@
           icon: icon(KeyboardIcon)
         },
         {
-          id: 'remote-servers',
-          view: RemoteServersView,
-          label: 'Remote Servers',
-          description: 'This device’s identity and the servers it connects to.',
-          icon: icon(ServerStack01Icon),
-          native: true
+          id: 'machines',
+          view: MachinesView,
+          label: 'Machines',
+          description: 'This computer, the machines it connects to and its paired devices.',
+          icon: icon(ServerStack01Icon)
         }
       ]
     },
@@ -217,9 +216,9 @@
   ]
 
   const loadFolder = $derived(getSettingsLoadFolder(getActiveFolderPath()))
-  const server = $derived(serverOf(loadFolder))
-  const host = $derived(hostRoot(loadFolder))
-  const hostLabel = $derived(server ?? localHostLabel().toLowerCase())
+  const server = $derived(hostOf(loadFolder))
+  const host = $derived(hostRootKey(loadFolder))
+  const hostLabel = $derived(server ? machineName(server) : machineName(null).toLowerCase())
   let languagePages = $derived(getSettingsPages(host))
   let groups = $derived<NavGroup[]>([
     ...STATIC_GROUPS.map((group) => ({
@@ -484,7 +483,7 @@
             {/if}
             {#if hostSectionServer}
               <p class="text-xs text-subtle">
-                These settings live on <span class="font-mono text-fg">{hostSectionServer}</span>
+                These settings live on <span class="font-mono text-fg">{machineName(hostSectionServer)}</span>
               </p>
             {/if}
           </div>

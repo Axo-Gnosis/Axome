@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { displayLocation } from '$lib/features/machines/state.svelte'
   import { Button, iconButtonVariants } from '$lib/components/ui/button'
   import * as Alert from '$lib/components/ui/alert'
   import * as ContextMenu from '$lib/components/ui/context-menu'
@@ -111,6 +112,7 @@
       <Tooltip.Provider delayDuration={400} skipDelayDuration={100}>
         {#each entry.inventory.worktrees as worktree (worktree.path)}
           {@const openable = canOpen(worktree)}
+          {@const label = displayLocation(worktree.path)}
           <ContextMenu.Root>
             <ContextMenu.Trigger class="contents">
               <Tooltip.Root>
@@ -122,7 +124,7 @@
                     pressed: worktree.isCurrent
                   })} h-auto min-h-8 py-1.5"
                   aria-disabled={!openable || busy}
-                  aria-label={`Open ${worktree.branch ?? 'detached'} worktree: ${worktree.path}`}
+                  aria-label={`Open ${worktree.branch ?? 'detached'} worktree: ${label}`}
                   onclick={() => {
                     if (openable) void runAction(() => openFolder(worktree.path))
                   }}
@@ -157,11 +159,11 @@
                           aria-label="Prunable"
                         />{/if}
                     </span>
-                    <span class="block truncate font-mono text-2xs text-subtle">{worktree.path}</span>
+                    <span class="block truncate font-mono text-2xs text-subtle">{label}</span>
                   </span>
                 </Tooltip.Trigger>
                 <Tooltip.Content side="right" align="center" class="max-w-90 space-y-1">
-                  <div class="font-mono text-xs break-all">{worktree.path}</div>
+                  <div class="font-mono text-xs break-all">{label}</div>
                   {#if worktree.head}<div class="font-mono text-2xs text-muted">{worktree.head}</div>{/if}
                   {#if worktree.bare}<div class="text-xs text-muted">
                       Bare repositories cannot be opened as a worktree.

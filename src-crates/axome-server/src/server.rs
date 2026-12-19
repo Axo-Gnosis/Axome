@@ -2,6 +2,7 @@ use crate::{
     config, dispatch, events,
     instance::{private_dir, Instance},
     open::{serve_open, OpenOutcome},
+    relay::{self, Destination},
     session::{cleanup_session, Session},
     stream::{StreamReader, StreamWriter},
     web::{self, WebHeartbeat},
@@ -14,7 +15,9 @@ use axome_client::{
 };
 use axome_core::{services::completed_runs::CompletedRunStore, Host, HostDirs, HostOptions};
 use axome_protocol::local::LOCAL_CLIENT_STEM;
-use axome_protocol::rpc::{Open, Response, WireError, MAX_FRAME_BYTES, MAX_REQUEST_FRAME_BYTES};
+use axome_protocol::rpc::{
+    EventFrame, Open, Response, Routed, WireError, MAX_FRAME_BYTES, MAX_REQUEST_FRAME_BYTES,
+};
 use std::{
     fs, io, net::SocketAddr, os::unix::fs::PermissionsExt, path::PathBuf, sync::Arc, time::Duration,
 };
@@ -52,12 +55,17 @@ pub struct ServerHandle {
     pub local_addr: SocketAddr,
     pub web_addr: Option<SocketAddr>,
     pub fingerprint: Fingerprint,
+    quit: Arc<tokio::sync::Notify>,
     shutdown: watch::Sender<bool>,
     task: JoinHandle<()>,
     _instance: Arc<Instance>,
 }
 
 impl ServerHandle {
+    pub async fn quit_requested(&self) {
+        self.quit.notified().await;
+    }
+
     pub async fn closed(&self) {
         self.shutdown.closed().await;
     }
@@ -125,7 +133,7 @@ pub async fn serve(options: ServeOptions) -> anyhow::Result<ServerHandle> {
         host_options,
         Arc::new(move |event| {
             if let Some(event) = events::to_wire(event) {
-                let _ = event_sender.send(Arc::new(event));
+                let _ = event_sender.send(Arc::new(EventFrame::Host { host: None, event }));
             }
             Ok(())
         }),
@@ -151,7 +159,10 @@ pub async fn serve(options: ServeOptions) -> anyhow::Result<ServerHandle> {
     let context = Arc::new(dispatch::ServerContext::new(
         loaded.authorized_keys_file,
         local_client,
+        identity,
+        host.dirs.clone(),
         config::RunningConfig {
+            machine_id: fingerprint.id(),
             path: config_path,
             bound: local_addr,
             listen: options.listen,
@@ -166,6 +177,7 @@ pub async fn serve(options: ServeOptions) -> anyhow::Result<ServerHandle> {
         .transpose()?;
     let (shutdown, shutdown_rx) = watch::channel(false);
     instance.publish(local_addr, fingerprint)?;
+    let quit = Arc::clone(&context.quit);
     let task = tokio::spawn(supervise(
         Arc::clone(&instance),
         endpoint,
@@ -182,6 +194,7 @@ pub async fn serve(options: ServeOptions) -> anyhow::Result<ServerHandle> {
         local_addr,
         web_addr,
         fingerprint,
+        quit,
         shutdown,
         task,
         _instance: instance,
@@ -335,6 +348,7 @@ async fn run_connection(
         connection.close(1u32.into(), b"no client certificate");
         return;
     };
+    let mut revoked = context.revoked.subscribe();
     let config_dir = host.dirs.config.clone();
     let static_keys = context.authorized_keys_file.clone();
     let local =
@@ -366,6 +380,13 @@ async fn run_connection(
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
                     connection.close(0u32.into(), b"shutdown");
+                    break;
+                }
+            }
+            notice = revoked.recv(), if !local => {
+                // Fail closed if we missed a revocation during a burst.
+                if notice.map_or(true, |removed| removed == fingerprint) {
+                    connection.close(1u32.into(), b"unauthorized");
                     break;
                 }
             }
@@ -428,9 +449,12 @@ async fn process_stream(
     } else {
         MAX_REQUEST_FRAME_BYTES
     };
-    let open = match timeout(
+    let Routed {
+        host: destination,
+        open,
+    } = match timeout(
         STREAM_READ_TIMEOUT,
-        read_frame_with_limit::<Open>(&mut recv, limit),
+        read_frame_with_limit::<Routed<Open>>(&mut recv, limit),
     )
     .await
     {
@@ -441,6 +465,17 @@ async fn process_stream(
         }
         Err(_) => {
             tracing::warn!("stream open frame timed out");
+            return;
+        }
+    };
+    if destination.is_some() && matches!(open, Open::Events) {
+        write_response(&mut send, &Err(relay::routed_events_error())).await;
+        return;
+    }
+    let destination = match relay::destination(&context, &session, destination.as_deref()).await {
+        Ok(destination) => destination,
+        Err(error) => {
+            write_response(&mut send, &Err(error)).await;
             return;
         }
     };
@@ -460,6 +495,16 @@ async fn process_stream(
             let Ok(_permit) = request_permits.acquire_owned().await else {
                 return;
             };
+            if let Destination::Machine(upstream) = destination {
+                let response = tokio::select! {
+                    _ = connection.closed() => return,
+                    response = upstream.call(&request) => response,
+                };
+                drop(_permit);
+                // An authorization failure there does not revoke this local client.
+                write_response(&mut send, &response).await;
+                return;
+            }
             dispatch::handle(&host, &context, &session, request).await
         }
         Open::Events => {
@@ -475,6 +520,7 @@ async fn process_stream(
         }
         open => {
             let outcome = serve_open(
+                destination,
                 open,
                 host,
                 context,

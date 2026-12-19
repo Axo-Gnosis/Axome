@@ -1,5 +1,5 @@
 import type { editor, Uri } from 'monaco-editor'
-import { splitRemotePath } from '$lib/utils/paths'
+import { locationKey, splitLocation } from '$lib/utils/location'
 
 type Monaco = typeof import('monaco-editor')
 type MonacoModel = editor.ITextModel
@@ -61,11 +61,11 @@ export const REMOTE_MODEL_SCHEME = 'axome'
  * Split by hand rather than parsed: `Uri.parse` reads `#` and `?` in a file
  * name as a fragment or query and silently truncates the path. */
 export function textModelUri(monaco: Monaco, absolutePath: string) {
-  const remote = splitRemotePath(absolutePath)
-  if (!remote) return monaco.Uri.from({ scheme: 'file', path: absolutePath })
+  const remote = splitLocation(absolutePath)
+  if (!remote.host) return monaco.Uri.from({ scheme: 'file', path: absolutePath })
   return monaco.Uri.from({
     scheme: REMOTE_MODEL_SCHEME,
-    authority: remote.server,
+    authority: remote.host,
     path: remote.path
   })
 }
@@ -73,7 +73,7 @@ export function textModelUri(monaco: Monaco, absolutePath: string) {
 /** Workspace-path space: the shape folderPath and openTextFile speak. */
 export function modelWorkspacePath(uri: Uri): string | null {
   if (uri.scheme === 'file') return uri.fsPath
-  return uri.scheme === REMOTE_MODEL_SCHEME ? `${REMOTE_MODEL_SCHEME}://${uri.authority}${uri.path}` : null
+  return uri.scheme === REMOTE_MODEL_SCHEME ? locationKey(uri.authority, uri.path) : null
 }
 
 /** Host-absolute path, without a remote model's server authority. */

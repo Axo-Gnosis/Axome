@@ -1,5 +1,5 @@
 import type { TerminalIdentity } from '$lib/types/backend'
-import { splitRemotePath } from '$lib/utils/paths'
+import { hostOf } from '$lib/utils/location'
 
 /** Placement of one host run. A run ID names one process, ever. */
 export interface TerminalDescriptor {
@@ -18,5 +18,5 @@ export function terminalIdentity({ terminalKind, preset, taskId }: TerminalDescr
 
 /** Run IDs belong to the host that issued them, not the aggregating desktop. */
 export function terminalItemKey(folderPath: string, runId: string): string {
-  return `term:${JSON.stringify([splitRemotePath(folderPath)?.server ?? null, runId])}`
+  return `term:${JSON.stringify([hostOf(folderPath), runId])}`
 }

@@ -6,7 +6,7 @@
   import { Input } from '$lib/components/ui/input'
   import { Select } from '$lib/components/ui/select'
   import { selectFolder } from '$lib/features/browser/state.svelte'
-  import { localHostLabel } from '$lib/features/remotes/servers.svelte'
+  import { machineName } from '$lib/features/machines/state.svelte'
   import { createWorktree } from '$lib/features/git/actions.svelte'
   import * as branches from '$lib/features/git/branches.svelte'
   import BranchListStatus from '$lib/features/git/dialogs/BranchListStatus.svelte'
@@ -17,7 +17,7 @@
   import type { GitWorktreeCheckout } from '$lib/types/backend'
   import { getErrorMessage } from '$lib/utils/client-error'
   import { validateBranchName } from '$lib/utils/git/branchValidation'
-  import { serverOf } from '$lib/utils/paths'
+  import { hostOf, locationKey, splitLocation } from '$lib/utils/location'
 
   let {
     open = $bindable(false),
@@ -33,7 +33,8 @@
   // never redirect an already-open draft or an awaited folder selection.
   const initiatingRootPath = untrack(() => folderPath)
   const initial = untrack(() => initialCheckout ?? ({ kind: 'new_branch', name: '', base: 'HEAD' } as const))
-  const host = serverOf(initiatingRootPath) ?? localHostLabel()
+  const host = $derived(machineName(hostOf(initiatingRootPath)))
+  const rootPath = splitLocation(initiatingRootPath).path
   const refChoicesId = $props.id()
 
   let mode = $state<GitWorktreeCheckout['kind']>(initial.kind)
@@ -79,7 +80,8 @@
   const submitState = runDialogSubmit({
     run: async () => {
       const path = initiatingRootPath
-      const target = destination
+      // The field shows the host-native path; the request needs the location key.
+      const target = locationKey(hostOf(path), destination)
       const selection: GitWorktreeCheckout = { ...checkout }
       await createWorktree(path, target, selection, () => (open = false))
     },
@@ -112,7 +114,7 @@
     void backend.git
       .defaultWorktreePath(initiatingRootPath, selection, root)
       .then((path) => {
-        if (generation === suggestionGeneration && open && !destinationEdited) destination = path
+        if (generation === suggestionGeneration && open && !destinationEdited) destination = splitLocation(path).path
       })
       .catch((error: unknown) => {
         if (generation === suggestionGeneration && open && !destinationEdited) suggestionError = getErrorMessage(error)
@@ -168,7 +170,7 @@
         <fieldset disabled={blocked} class="mt-2 space-y-3">
           <div class="space-y-1 text-xs text-muted">
             <div>Host: <span class="text-fg">{host}</span></div>
-            <div class="truncate font-mono text-2xs text-subtle" title={initiatingRootPath}>{initiatingRootPath}</div>
+            <div class="truncate font-mono text-2xs text-subtle" title={rootPath}>{rootPath}</div>
           </div>
 
           <label class="block space-y-1">

@@ -5,14 +5,16 @@ pub mod commands;
 pub mod deep_links;
 mod gdk_env;
 pub mod host_events;
+pub mod pipe;
 pub mod router;
+pub mod service;
 pub mod windows;
 
 use crate::deep_links::{deep_link_arg, launch_path_args};
 use app_state::AppState;
 use std::path::Path;
 use std::sync::Arc;
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 use windows::{focus_window, WindowCoordinatorService};
 
 pub fn run(invoke_handler: impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static) {
@@ -74,7 +76,27 @@ pub fn run(invoke_handler: impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + '
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .manage(deep_links::DeepLinks::default())
+        .manage(Arc::new(pipe::Pipes::default()))
+        .on_page_load(|webview, payload| {
+            if payload.event() == tauri::webview::PageLoadEvent::Started {
+                webview.state::<Arc<pipe::Pipes>>().revoke(webview.label());
+            }
+        })
+        .on_window_event(|window, event| {
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                window.state::<Arc<pipe::Pipes>>().revoke(window.label());
+            }
+        })
         .setup(|app| {
+            let handle = app.handle().clone();
+            app.manage(Arc::new(service::LocalService::new(
+                axome_protocol::local::HostDirs::from_env()?,
+                Arc::new(move |status| {
+                    handle
+                        .emit("local-service-status", status)
+                        .map_err(|e| e.to_string())
+                }),
+            )));
             let state = AppState::new(app.handle())?;
             let router = state.router.clone();
             tauri::async_runtime::spawn(async move {

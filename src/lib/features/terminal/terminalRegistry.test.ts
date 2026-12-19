@@ -1,6 +1,6 @@
 import { backend } from '$lib/api/backend'
 import type { PtyStreamHandle } from '$lib/api/transport'
-import { normalizeWireError } from '$lib/api/transport.web.protocol'
+import { normalizeWireError } from '$lib/api/client.protocol'
 import { installPlatform, type Platform } from '$lib/platform'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
