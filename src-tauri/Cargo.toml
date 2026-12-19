@@ -15,7 +15,7 @@ name = "axome_lib"
 crate-type = ["lib"]
 
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+tauri-build = { version = "2", features = ["codegen"] }
 
 [dependencies]
 axome-core = { path = "../src-crates/axome-core" }

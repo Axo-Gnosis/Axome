@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 mod app_state;
 pub mod commands;
 pub mod deep_links;
@@ -124,7 +126,7 @@ pub fn run(invoke_handler: impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + '
             Ok(())
         })
         .invoke_handler(invoke_handler)
-        .build(tauri::generate_context!())
+        .build(tauri::tauri_build_context!())
         .expect("error building Axome");
 
     app.run(|app_handle, event| match event {

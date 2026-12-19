@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 mod dirs;
 pub mod errors;
 pub mod events;

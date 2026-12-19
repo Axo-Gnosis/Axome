@@ -2,6 +2,7 @@
   lib,
   pkgs,
   b2n,
+  rust,
   runtimeLibraries,
 }:
 let
@@ -30,9 +31,8 @@ pkgs.mkShell {
   packages = [
     b2n
     pkgs.bun
-    pkgs.cargo
+    rust
     pkgs.cargo-nextest
-    pkgs.clippy
     pkgs.curl
     pkgs.file
     pkgs.forgejo-mcp
@@ -50,9 +50,6 @@ pkgs.mkShell {
     pkgs.openssl
     pkgs.pyright
     pkgs.ripgrep
-    pkgs.rust-analyzer
-    pkgs.rustc
-    pkgs.rustfmt
     pkgs.sccache
     pkgs.shared-mime-info
     pkgs.svelte-language-server
@@ -69,10 +66,12 @@ pkgs.mkShell {
       [ -n "''${!original+x}" ] || export "$original=''${!1-__AXOME_UNSET__}"
       export "$1=$2"
     }
+    axome_export RUST_SRC_PATH "${rust}/lib/rustlib/src/rust/library"
+    # Nightly can type-check large crates in parallel (-Zthreads).
     axome_export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER "clang"
-    axome_export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS "-C link-arg=-fuse-ld=mold"
+    axome_export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS "-C link-arg=-fuse-ld=mold -Zthreads=6"
     axome_export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER "clang"
-    axome_export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS "-C link-arg=-fuse-ld=mold"
+    axome_export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS "-C link-arg=-fuse-ld=mold -Zthreads=6"
     axome_export RUSTC_WRAPPER "${rustcWrapper}/bin/sccache"
     axome_export CARGO_INCREMENTAL "1"
     axome_export LD_LIBRARY_PATH "${lib.makeLibraryPath runtimeLibraries}"

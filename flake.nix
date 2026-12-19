@@ -16,6 +16,10 @@
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
     crane.url = "github:ipetkov/crane";
+    rust-overlay = {
+      url = "github:oxalica/rust-overlay";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
 
     bun2nix = {
       url = "github:nix-community/bun2nix";
@@ -28,6 +32,7 @@
       self,
       nixpkgs,
       crane,
+      rust-overlay,
       bun2nix,
     }:
     let
@@ -48,7 +53,21 @@
         let
           pkgs = pkgsFor system;
           b2n = bun2nix.packages.${system}.default;
-          craneLib = crane.mkLib pkgs;
+          # These packages consume compiled artifacts only. Crane's preliminary
+          # cargo check caches a second set of metadata no build here uses.
+          stable = (rust-overlay.lib.mkRustBin { } pkgs).stable."1.100.1".minimal;
+          craneLib = ((crane.mkLib pkgs).overrideToolchain stable).overrideScope (
+            _: prev: {
+              buildDepsOnly =
+                args:
+                prev.buildDepsOnly (
+                  args
+                  // {
+                    buildPhaseCargoCommand = "cargoWithProfile build ${args.cargoExtraArgs}";
+                  }
+                );
+            }
+          );
           common = import ./nix/pkgs/common.nix { inherit lib; };
           runtimeLibraries = common.runtimeLibsFor pkgs;
 
@@ -120,6 +139,14 @@
         {
           default = pkgs.callPackage ./nix/devshell.nix {
             inherit b2n runtimeLibraries;
+            rust = (rust-overlay.lib.mkRustBin { } pkgs).nightly."2026-12-18".minimal.override {
+              extensions = [
+                "clippy"
+                "rustfmt"
+                "rust-src"
+                "rust-analyzer"
+              ];
+            };
           };
         }
       );

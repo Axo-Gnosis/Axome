@@ -48,8 +48,8 @@ playwright-rs = { version = "0.21", default-features = false, features = ["ring"
 [profile.dev]
 debug = "line-tables-only"
 
+# Keep Cargo's unoptimized dev default except for runtime hot paths below.
 [profile.dev.package."*"]
-opt-level = 1
 debug = 0
 
 [profile.dev.package.candle-core]

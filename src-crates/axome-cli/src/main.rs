@@ -1,5 +1,7 @@
 //! `axome-cli`: fullscreen terminal client and one-shot CLI for Axome.
 
+#![recursion_limit = "256"]
+
 mod app;
 mod backend;
 mod composer;

@@ -366,7 +366,9 @@ bun install
 bun run app:dev
 ```
 
-Build and run the Nix package from the checkout:
+The shell pins a Rust nightly so rustc can type-check a large crate on several threads. Dev builds keep incremental compilation, line numbers and optimized local inference, but skip optimization for most dependencies. Plain `cargo build` and `bun app:dev` use the same **Axome (Dev)** identity and database. Switching between them no longer changes the Tauri config.
+
+Build and run the Nix package from the checkout (stable Rust, release optimizations, embedded UI):
 
 ```sh
 nix build

@@ -23,6 +23,7 @@
     craneLib: path: type:
     (craneLib.filterCargoSources path type)
     || (lib.hasSuffix "tauri.conf.json" path)
+    || (lib.hasSuffix "tauri.dev.conf.json" path)
     || (lib.hasSuffix "axome.desktop" path)
     || (lib.hasInfix "src-crates/axome-core/integrations" path)
     # bundled.rs embeds these Markdown definitions with include_str! in all binaries.
