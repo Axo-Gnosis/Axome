@@ -82,8 +82,11 @@
   let flatNodes = $derived<FileTreeNode<{ path: string }>[]>(buildFileTree(flatPaths.map((path) => ({ path }))))
   let fileTree = $derived(filterActive ? flatNodes : lazyNodes)
   let dimmedPaths = $derived(dimmedPathsFor(folderPath))
+  // A boolean, so effects that wait for the first root listing don't re-run
+  // every time a refresh replaces it.
+  let rootLoaded = $derived(tree.children.has(''))
   let loading = $derived(
-    filterActive ? isProjectFilesLoading(folderPath, tree.showHidden) && flatPaths.length === 0 : !tree.children.has('')
+    filterActive ? isProjectFilesLoading(folderPath, tree.showHidden) && flatPaths.length === 0 : !rootLoaded
   )
   let treeFilter = $derived(buildTreeFilter(fileTree, tree.filterQuery))
 
@@ -361,7 +364,7 @@
   // re-expand when the active path itself changes, mirroring VS Code's
   // "reveal in explorer".
   $effect(() => {
-    tree.children.has('')
+    void rootLoaded
     const folder = folderPath
     const path = activeFilePath
     const tabId = activeTabId

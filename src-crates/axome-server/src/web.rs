@@ -15,6 +15,7 @@ use axum::{
         Query, State,
     },
     http::{header, uri::Authority, HeaderMap, HeaderValue, StatusCode},
+    middleware,
     response::{IntoResponse, Response},
     routing::get,
     Router,
@@ -39,7 +40,7 @@ use tokio::{
 };
 use tokio_util::task::TaskTracker;
 use tower_http::{
-    services::{ServeDir, ServeFile},
+    services::{fs::ServeFileSystemResponseBody, ServeDir, ServeFile},
     set_header::SetResponseHeader,
 };
 
@@ -202,6 +203,14 @@ impl WebState {
     }
 }
 
+/// Nix store files all carry the epoch as their mtime, so honoring
+/// `If-Modified-Since` answers 304 for every new build and the browser keeps
+/// its old shell and chunks.
+async fn forget_modified_since(mut request: axum::extract::Request) -> axum::extract::Request {
+    request.headers_mut().remove(header::IF_MODIFIED_SINCE);
+    request
+}
+
 pub(crate) async fn run(
     listener: TcpListener,
     assets: PathBuf,
@@ -212,13 +221,36 @@ pub(crate) async fn run(
     let routes = Router::new()
         .route("/ws", get(control_upgrade))
         .route("/ws/stream", get(stream_upgrade))
-        // Revalidate every load: a heuristically cached shell from an older
-        // build speaks a stale wire protocol and never gets past the hello.
-        .fallback_service(SetResponseHeader::overriding(
-            ServeDir::new(&assets).fallback(ServeFile::new(assets.join("index.html"))),
-            header::CACHE_CONTROL,
-            HeaderValue::from_static("no-cache"),
-        ))
+        // Content-hashed build output never changes under one name. A missing
+        // chunk is a 404, never the shell, so a stale tab fails loudly; it is
+        // also never cached, so the chunk is found once a matching build lands.
+        .nest_service(
+            "/_app/immutable",
+            SetResponseHeader::overriding(
+                ServeDir::new(assets.join("_app/immutable")),
+                header::CACHE_CONTROL,
+                |response: &Response<ServeFileSystemResponseBody>| {
+                    let status = response.status();
+                    let found = status.is_success() || status == StatusCode::NOT_MODIFIED;
+                    Some(HeaderValue::from_static(if found {
+                        "public, max-age=31536000, immutable"
+                    } else {
+                        "no-store"
+                    }))
+                },
+            ),
+        )
+        // Refetch the shell on every load: one from an older build speaks a
+        // stale wire protocol.
+        .fallback_service(
+            Router::new()
+                .fallback_service(SetResponseHeader::overriding(
+                    ServeDir::new(&assets).fallback(ServeFile::new(assets.join("index.html"))),
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("no-cache"),
+                ))
+                .layer(middleware::map_request(forget_modified_since)),
+        )
         .with_state(state.clone());
     let server = axum::serve(listener, routes)
         .with_graceful_shutdown({

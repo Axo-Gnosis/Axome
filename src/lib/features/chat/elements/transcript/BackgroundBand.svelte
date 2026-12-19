@@ -12,6 +12,7 @@
   import type { ChatMaintenance } from '$lib/types/backend'
   import { cn } from '$lib/utils/cn'
   import { BrainIcon, GitForkIcon, InfoIcon, UnfoldLessIcon } from '@hugeicons/core-free-icons'
+  import { getTranscriptRowMemory } from './rowMemory.svelte'
   import { disclose } from './disclose'
   import type { MaintenanceStep } from './groupSteps'
 
@@ -42,6 +43,7 @@
     onOpenMemory?: () => void
   } = $props()
 
+  const memory = getTranscriptRowMemory()
   type Part = { key: string; label: string; icon?: IconData; live?: boolean; danger?: boolean }
 
   const MAINTENANCE: Record<ChatMaintenance, string> = {
@@ -183,13 +185,19 @@
               code={step.summary}
               lang="markdown"
               label="Compaction summary"
+              bind:wrap={
+                () => memory.get(step.id + ':wrap', false), (value) => memory.set(step.id + ':wrap', value, false)
+              }
+              bind:raw={
+                () => memory.get(step.id + ':raw', false), (value) => memory.set(step.id + ':raw', value, false)
+              }
               bind:expanded={() => view === 'full', (full) => onView(id, full ? 'full' : 'preview')}
               {folderPath}
               {sessionId}
             />
           {:else if step.kind === 'branchSummary'}
             {@render head(GitForkIcon, 'Summarized the branch', '')}
-            <Message.Response text={step.summary} streaming={false} {folderPath} {sessionId} />
+            <Message.Response memoryKey={step.id} text={step.summary} streaming={false} {folderPath} {sessionId} />
           {:else}
             {@render head(InfoIcon, moved(step), '')}
           {/if}

@@ -180,10 +180,9 @@
   }
 
   function gitSourceAttachment(node: FileTreeNode<GitChange>, staged: boolean) {
-    const hasChanges =
-      node.type === 'file'
-        ? node.change !== undefined
-        : getFilesUnderPath(node.path, staged ? stagedFiles : unstagedFiles).length > 0
+    // The tree is built from exactly these changes, so a directory row holds a
+    // change iff it has children; this runs per rendered row, so no file scan.
+    const hasChanges = node.type === 'file' ? node.change !== undefined : node.children.length > 0
     if (!hasChanges) return null
     const key = `${folderPath}:${staged ? 'staged' : 'unstaged'}:${node.type}:${node.path}`
     const cached = gitSourceAttachmentCache.get(key)

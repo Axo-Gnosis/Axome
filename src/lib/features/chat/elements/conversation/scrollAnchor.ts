@@ -8,6 +8,7 @@ const readingAttributes = ['data-scroll-id', 'data-view-id', 'data-turn-id'] as 
 /** A reading position that can survive a transcript remount. Null means follow the latest output. */
 export interface TranscriptScrollState {
   reading: ReadingPosition | null
+  heights?: Map<string, number>
 }
 
 interface ReadingPosition {
@@ -27,6 +28,17 @@ export function captureReadingPosition(
       const id = element.getAttribute(attribute)
       if (id) candidates.push({ attribute, id, offset })
     }
+  }
+  // A bulk disclosure anchor can be a nested header without its own stable id.
+  // Always retain the owning turn so we can mount it before resolving that header.
+  if (anchor && !candidates.some((c) => c.attribute === 'data-turn-id')) {
+    const turn = anchor.candidates[0]?.element.closest<HTMLElement>('[data-turn-id]')
+    if (turn?.dataset.turnId)
+      candidates.push({
+        attribute: 'data-turn-id',
+        id: turn.dataset.turnId,
+        offset: turn.getBoundingClientRect().top - viewport.getBoundingClientRect().top
+      })
   }
   return { top: viewport.scrollTop, spacer, candidates }
 }
@@ -56,7 +68,16 @@ export function captureScrollAnchor(viewport: HTMLElement, content: HTMLElement)
       break
     }
   }
-  if (!element) return null
+  // A fast wheel or page scroll can land above the overscan. Any surviving
+  // visible turn still gives us an exact offset while the missing rows mount.
+  if (!element) {
+    for (const turn of content.querySelectorAll<HTMLElement>('[data-turn-id]')) {
+      const rect = turn.getBoundingClientRect()
+      if (rect.top >= bounds.bottom) break
+      if (rect.bottom > bounds.top) return { candidates: [{ element: turn, offset: rect.top - bounds.top }] }
+    }
+    return null
+  }
   const candidates: ScrollAnchor['candidates'] = []
   while (element && element !== content) {
     const offset = element.getBoundingClientRect().top - bounds.top
@@ -119,11 +140,11 @@ export function captureToggleAnchor(viewport: HTMLElement, target: HTMLElement):
   }
 }
 
-export function restoreScrollAnchor(viewport: HTMLElement, anchor: ScrollAnchor): void {
+export function restoreScrollAnchor(viewport: HTMLElement, anchor: ScrollAnchor, pendingScroll = 0): void {
   const candidate = anchor.candidates.find(
     ({ element }) => element.isConnected && element.getClientRects().length > 0 && viewport.contains(element)
   )
-  if (candidate) offsetFromTop(viewport, candidate.element, candidate.offset)
+  if (candidate) offsetFromTop(viewport, candidate.element, candidate.offset - pendingScroll)
 }
 
 function offsetFromTop(viewport: HTMLElement, element: HTMLElement, offset: number): void {

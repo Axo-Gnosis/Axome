@@ -59,20 +59,22 @@ impl GitWatcherService {
     /// workers are removed so a later call can retry. Setup runs outside the
     /// map lock so one large repository does not stall other folders; `owned`
     /// is re-checked under the lock so a folder released mid-setup never keeps
-    /// a live watcher (callers drop claims before calling `stop`).
+    /// a live watcher (callers drop claims before calling `stop`). Replaced
+    /// watches are dropped after the lock: dropping joins their worker.
     pub fn watch(
         &self,
         events: EventSink<HostEvent>,
         folder: &Path,
         owned: impl FnOnce() -> bool,
     ) -> Result<(), String> {
-        {
+        let failed = {
             let mut folders = self.folders.lock();
             if folders.get(folder).is_some_and(FolderWatch::is_healthy) {
                 return Ok(());
             }
-            drop(folders.remove(folder));
-        }
+            folders.remove(folder)
+        };
+        drop(failed);
 
         let watch = match start_folder_watch(Arc::clone(&self.git), folder, Arc::clone(&events)) {
             Ok(watch) => watch,
@@ -97,7 +99,9 @@ impl GitWatcherService {
             return Ok(());
         }
         tracing::debug!(folder = %folder.display(), "git watcher started");
-        drop(folders.insert(folder.to_path_buf(), watch));
+        let replaced = folders.insert(folder.to_path_buf(), watch);
+        drop(folders);
+        drop(replaced);
         Ok(())
     }
 
@@ -159,6 +163,9 @@ fn start_folder_watch(
         }
     }
 
+    // The sidebar can read status while registration walks the tree. Its
+    // post-arm read must not reuse a result from before coverage was complete.
+    git.invalidate(folder);
     let folder = folder.to_path_buf();
     let healthy = Arc::new(AtomicBool::new(true));
     let worker_health = Arc::clone(&healthy);
@@ -209,6 +216,7 @@ fn run_worker(
     let mut structural_change = false;
     let mut index_changed = false;
     let mut ignore_changed = false;
+    let mut rescan = false;
     let mut refresh_metadata = [false; 2];
 
     loop {
@@ -236,6 +244,18 @@ fn run_worker(
                 return;
             }
             Ok(WorkerMessage::Notify(Ok(event))) => {
+                if event.need_rescan() {
+                    // The kernel event queue overflowed, so changes, including
+                    // new directories, were dropped: re-register everything.
+                    tracing::debug!(folder = %folder.display(), "git watcher rescan");
+                    rescan = true;
+                    pending_scope = Some(GitChangeScope::All);
+                    refresh_metadata = [true; 2];
+                    let now = Instant::now();
+                    first_change.get_or_insert(now);
+                    last_change = Some(now);
+                    continue;
+                }
                 if matches!(&event.kind, EventKind::Access(_)) {
                     continue;
                 }
@@ -258,7 +278,9 @@ fn run_worker(
                     pending_scope = Some(widest_scope(pending_scope, scope));
                 }
                 pending_paths.extend(paths);
-                structural_change |= changes_directory_structure(&coverage.dirs, &event);
+                // Short-circuit: the structure check stats event paths.
+                structural_change =
+                    structural_change || changes_directory_structure(&coverage.dirs, &event);
                 index_changed |= changes_index(&git_dir, &event);
                 ignore_changed |= changes_ignore_rules(&worktree_root, &event);
                 for (dir, refresh) in metadata_trees.iter().zip(&mut refresh_metadata) {
@@ -275,14 +297,14 @@ fn run_worker(
         if flush_at.is_some_and(|deadline| now >= deadline) {
             let paths: Vec<PathBuf> = pending_paths.drain().collect();
             let worktree_changed =
-                match has_relevant_worktree_path(&worktree_root, &coverage.dirs, &paths) {
+                match has_relevant_worktree_path(&worktree_root, coverage, &paths) {
                     Ok(relevant) => relevant,
                     Err(error) => {
                         fail_worker(&git, &folder, &sink, healthy, error);
                         return;
                     }
                 };
-            let rebuild = structural_change && worktree_changed;
+            let rebuild = rescan || (structural_change && worktree_changed);
             if rebuild || index_changed || ignore_changed {
                 let plan = if rebuild {
                     CoveragePlan::Rebuild
@@ -327,6 +349,7 @@ fn run_worker(
             structural_change = false;
             index_changed = false;
             ignore_changed = false;
+            rescan = false;
         }
     }
 
@@ -391,10 +414,12 @@ fn resolve_git_layout(folder: &Path) -> Result<(PathBuf, PathBuf, PathBuf), Stri
     ))
 }
 
-/// Watched worktree directories plus a fingerprint of the tracked-file list
-/// that produced them, so index churn without tracked-set changes is free.
+/// Watched worktree directories plus the tracked-file list that produced
+/// them; its fingerprint makes index churn without tracked-set changes free.
 struct WorktreeCoverage {
     dirs: HashSet<PathBuf>,
+    /// Worktree-relative tracked files, which Git never treats as ignored.
+    tracked: HashSet<PathBuf>,
     tracked_hash: u64,
 }
 
@@ -409,10 +434,20 @@ enum CoveragePlan {
 }
 
 fn collect_worktree_coverage(folder: &Path) -> Result<WorktreeCoverage, String> {
-    let tracked = git_output(folder, &["ls-files", "-z"], "list tracked files")?;
+    let listing = git_output(folder, &["ls-files", "-z"], "list tracked files")?;
+    coverage_from_listing(folder, &listing)
+}
+
+fn coverage_from_listing(folder: &Path, listing: &[u8]) -> Result<WorktreeCoverage, String> {
+    let tracked: HashSet<PathBuf> = listing
+        .split(|byte| *byte == 0)
+        .filter(|raw| !raw.is_empty())
+        .map(tracked_path)
+        .collect();
     Ok(WorktreeCoverage {
         dirs: collect_worktree_dirs(folder, &tracked)?,
-        tracked_hash: hash_bytes(&tracked),
+        tracked,
+        tracked_hash: hash_bytes(listing),
     })
 }
 
@@ -438,23 +473,11 @@ fn tracked_path(raw: &[u8]) -> PathBuf {
 /// Non-ignored directories plus existing ancestors of every tracked file.
 /// `git ls-files` is essential: a tracked file remains visible even when a
 /// later ignore rule matches it.
-fn collect_worktree_dirs(folder: &Path, tracked: &[u8]) -> Result<HashSet<PathBuf>, String> {
+fn collect_worktree_dirs(
+    folder: &Path,
+    tracked: &HashSet<PathBuf>,
+) -> Result<HashSet<PathBuf>, String> {
     let mut dirs = HashSet::from([folder.to_path_buf()]);
-    for raw in tracked
-        .split(|byte| *byte == 0)
-        .filter(|raw| !raw.is_empty())
-    {
-        let relative = tracked_path(raw);
-        let mut parent = relative.parent();
-        while let Some(dir) = parent {
-            let absolute = folder.join(dir);
-            if absolute.is_dir() {
-                dirs.insert(absolute);
-            }
-            parent = dir.parent();
-        }
-    }
-
     let root = folder.to_path_buf();
     let mut walk = ignore::WalkBuilder::new(folder);
     walk.hidden(false)
@@ -477,6 +500,23 @@ fn collect_worktree_dirs(folder: &Path, tracked: &[u8]) -> Result<HashSet<PathBu
             dirs.insert(entry.into_path());
         }
     }
+
+    // Visit each tracked ancestor once: climbing stops at the first directory
+    // already handled, and only directories the walk pruned need a stat.
+    let mut visited = HashSet::new();
+    for relative in tracked {
+        let mut parent = relative.parent();
+        while let Some(dir) = parent.filter(|dir| !dir.as_os_str().is_empty()) {
+            if !visited.insert(dir.to_path_buf()) {
+                break;
+            }
+            let absolute = folder.join(dir);
+            if !dirs.contains(&absolute) && absolute.is_dir() {
+                dirs.insert(absolute);
+            }
+            parent = dir.parent();
+        }
+    }
     Ok(dirs)
 }
 
@@ -486,12 +526,13 @@ fn replace_worktree_watches(
     coverage: &mut WorktreeCoverage,
     plan: CoveragePlan,
 ) -> Result<(), String> {
-    let tracked = git_output(folder, &["ls-files", "-z"], "list tracked files")?;
-    let tracked_hash = hash_bytes(&tracked);
-    if matches!(plan, CoveragePlan::DiffIfTrackedChanged) && tracked_hash == coverage.tracked_hash {
+    let listing = git_output(folder, &["ls-files", "-z"], "list tracked files")?;
+    if matches!(plan, CoveragePlan::DiffIfTrackedChanged)
+        && hash_bytes(&listing) == coverage.tracked_hash
+    {
         return Ok(());
     }
-    let desired = collect_worktree_dirs(folder, &tracked)?;
+    let desired = coverage_from_listing(folder, &listing)?;
     let watched = &mut coverage.dirs;
     if matches!(plan, CoveragePlan::Rebuild) {
         for path in watched.drain() {
@@ -499,22 +540,19 @@ fn replace_worktree_watches(
         }
     } else {
         watched.retain(|path| {
-            let keep = desired.contains(path);
+            let keep = desired.dirs.contains(path);
             if !keep {
                 let _ = watcher.unwatch(path);
             }
             keep
         });
     }
-    for path in desired.difference(watched) {
+    for path in desired.dirs.difference(watched) {
         watcher
             .watch(path, RecursiveMode::NonRecursive)
             .map_err(|error| format!("Failed to watch {}: {error}", path.display()))?;
     }
-    *coverage = WorktreeCoverage {
-        dirs: desired,
-        tracked_hash,
-    };
+    *coverage = desired;
     Ok(())
 }
 
@@ -546,19 +584,26 @@ fn classify_event_paths(
     (scope, worktree)
 }
 
+/// Tracked paths are relevant without asking Git. The remaining untracked
+/// candidates go through `check-ignore --no-index`: with the index loaded,
+/// Git scans every index entry per input path (a 5k-path burst in a 72k-file
+/// repo took seconds) and aborts on paths inside submodules.
 fn has_relevant_worktree_path(
     folder: &Path,
-    watched: &HashSet<PathBuf>,
+    coverage: &WorktreeCoverage,
     paths: &[PathBuf],
 ) -> Result<bool, String> {
     let mut candidates = Vec::new();
     for path in paths {
-        if watched.contains(path) {
+        if coverage.dirs.contains(path) {
             return Ok(true);
         }
         if let Ok(relative) = path.strip_prefix(folder) {
+            if coverage.tracked.contains(relative) {
+                return Ok(true);
+            }
             if !relative.as_os_str().is_empty() {
-                candidates.push(relative.to_string_lossy().into_owned());
+                candidates.push(relative);
             }
         }
     }
@@ -568,16 +613,20 @@ fn has_relevant_worktree_path(
 
     let mut input = Vec::new();
     for path in &candidates {
-        input.extend_from_slice(path.as_bytes());
+        input.extend_from_slice(path.as_os_str().as_encoded_bytes());
         input.push(0);
     }
-    let output = git_with_stdin(folder, &["check-ignore", "--stdin", "-z"], &input)?;
-    let ignored: HashSet<String> = output
+    let output = git_with_stdin(
+        folder,
+        &["check-ignore", "--no-index", "--stdin", "-z"],
+        &input,
+    )?;
+    let ignored: HashSet<PathBuf> = output
         .split(|byte| *byte == 0)
         .filter(|raw| !raw.is_empty())
-        .map(|raw| String::from_utf8_lossy(raw).into_owned())
+        .map(tracked_path)
         .collect();
-    Ok(candidates.iter().any(|path| !ignored.contains(path)))
+    Ok(candidates.iter().any(|path| !ignored.contains(*path)))
 }
 
 fn changes_directory_structure(watched: &HashSet<PathBuf>, event: &notify::Event) -> bool {
@@ -910,10 +959,34 @@ mod tests {
         std::fs::write(repo.join("ignored.log"), "ignored").unwrap();
         std::fs::write(repo.join("tracked.log"), "tracked").unwrap();
         git(&repo, &["add", "-f", "tracked.log"]);
-        let watched = HashSet::from([repo.clone()]);
+        // An embedded repository becomes a gitlink; index-aware check-ignore
+        // aborts on any path below it.
+        let nested = repo.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        git(&nested, &["init", "-q"]);
+        git(
+            &nested,
+            &[
+                "-c",
+                "user.name=Axome Watcher",
+                "-c",
+                "user.email=watcher@example.invalid",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "nested",
+            ],
+        );
+        git(&repo, &["add", "nested"]);
+        let coverage = collect_worktree_coverage(&repo).unwrap();
+        let relevant =
+            |path: &str| has_relevant_worktree_path(&repo, &coverage, &[repo.join(path)]);
 
-        assert!(!has_relevant_worktree_path(&repo, &watched, &[repo.join("ignored.log")]).unwrap());
-        assert!(has_relevant_worktree_path(&repo, &watched, &[repo.join("tracked.log")]).unwrap());
+        assert!(!relevant("ignored.log").unwrap());
+        assert!(relevant("tracked.log").unwrap());
+        assert!(relevant("untracked.txt").unwrap());
+        assert!(relevant("nested/inner.txt").unwrap());
 
         std::fs::remove_dir_all(repo).ok();
     }

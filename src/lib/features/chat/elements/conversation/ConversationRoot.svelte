@@ -12,47 +12,75 @@
   } from './scrollAnchor'
   import { IconButton } from '$lib/components/ui/button'
   import type { Turn } from '$lib/features/chat/turns'
+  import { interactiveTurnIds, type ChatController } from '../../controller.svelte'
+  import { TurnWindow } from './turnWindow.svelte'
   import { getChatKeys } from '$lib/features/chat/keymap/router.svelte'
   import { setTranscriptNav, type TranscriptNav } from '$lib/features/chat/keymap/nav.svelte'
   import { ArrowDown02Icon } from '@hugeicons/core-free-icons'
   import Icon from '$lib/icons/Icon.svelte'
   import { cn } from '$lib/utils/cn'
   import TurnRail from './TurnRail.svelte'
+  import { setTranscriptRowMemory, type TranscriptRowMemory } from '../transcript/rowMemory.svelte'
 
   let {
     nav,
     turns = [],
+    controller,
+    row,
+    tail,
+    rail = true,
     children,
     footer,
     onAskVisibility,
-    scrollState = { reading: null }
+    scrollState = { reading: null },
+    rowMemory
   }: {
     /** Keyboard position in this transcript; its owner also wires the composer it exits to. */
     nav: TranscriptNav
     turns?: Turn[]
+    /** Keeps turns with a pending review, question or inline edit mounted; a windowed transcript without it unmounts them when they scroll away. */
+    controller?: ChatController
+    row?: Snippet<[Turn, number]>
+    tail?: Snippet
+    /** The turn rail, and the short-chat top spacer that lets the first turn rest at the bottom as the rail expects. */
+    rail?: boolean
     children?: Snippet
     footer?: Snippet
     onAskVisibility?: (visibleCallIds: string[]) => void
     /** Optional bookmark belonging to the mounted transcript's tab, not its DOM. */
     scrollState?: TranscriptScrollState
+    /** Open/closed row state belonging to the transcript's tab; omitted, it lasts as long as this mount. */
+    rowMemory?: TranscriptRowMemory
   } = $props()
 
   const keys = getChatKeys()
   // svelte-ignore state_referenced_locally
   setTranscriptNav(nav)
+  // svelte-ignore state_referenced_locally
+  setTranscriptRowMemory(rowMemory)
 
   let viewport: HTMLDivElement | undefined
   let transcript: HTMLDivElement | undefined
   let restoredReading = untrack(() => scrollState.reading)
+  const windowed = untrack(
+    () =>
+      new TurnWindow(
+        () => turns,
+        () => pinned,
+        () => nav.turnId,
+        scrollState
+      )
+  )
+  const pinned = $derived(controller ? interactiveTurnIds(controller, turns) : [])
   let atBottom = $state(restoredReading === null)
   let activeTurnId = $state<string | null>(null)
   let viewportWidth = $state(0)
   let viewportHeight = $state(0)
-  const showRail = $derived(turns.length > 0 && viewportWidth >= 560 && viewportHeight >= 160)
+  const showRail = $derived(rail && turns.length > 0 && viewportWidth >= 560 && viewportHeight >= 160)
   // While moving with the keyboard the rail follows the highlight, not the scroll position.
   const railTurnId = $derived.by(() => {
     if (!nav.visible || nav.active === null) return activeTurnId
-    return nav.activeElement()?.closest<HTMLElement>('[data-turn-id]')?.dataset.turnId ?? activeTurnId
+    return nav.turnId ?? activeTurnId
   })
   // Holds justify-end's top offset during disclosures on short chats so expanding pushes down, not up.
   let lockedSpacer = $state<number | null>(restoredReading?.spacer ?? null)
@@ -67,6 +95,37 @@
   let scrollIdle: ReturnType<typeof setTimeout> | undefined
   // Where our own correction (or browser clamping it absorbed) left scrollTop; scroll events landing elsewhere are navigation.
   let settledTop = Number.NaN
+  type Destination = { element: HTMLElement; edge: 'top' | 'bottom' }
+  let destination: Destination | null = null
+
+  function destinationTop(scroller: HTMLElement, { element, edge }: Destination) {
+    const box = scroller.getBoundingClientRect()
+    const target = element.getBoundingClientRect()
+    return scroller.scrollTop + (edge === 'top' ? target.top - box.top : target.bottom - box.bottom + 8)
+  }
+
+  function syncWindow() {
+    if (!viewport || !row) return
+    if (atBottom) windowed.follow()
+    else windowed.read(viewport.scrollTop - (lockedSpacer ?? overscrollTop))
+  }
+
+  function cancelJump() {
+    destination = null
+    windowed.request(null)
+  }
+
+  function alignDestination() {
+    if (!viewport || !destination?.element.isConnected) return cancelJump()
+    viewport.scrollTop = destinationTop(viewport, destination)
+    settledTop = viewport.scrollTop
+    atBottom = nearBottom(viewport)
+    if (atBottom) cancelJump()
+    anchor = atBottom || !transcript ? null : captureScrollAnchor(viewport, transcript)
+    rememberReading()
+    syncWindow()
+    syncActiveTurn()
+  }
 
   function nearBottom(scroller: HTMLElement): boolean {
     return scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 32
@@ -97,13 +156,17 @@
     userScrolling = true
     revision++
     clearTimeout(scrollIdle)
-    if (!dragging) scrollIdle = setTimeout(endUserScroll, 250)
+    if (!dragging)
+      scrollIdle = setTimeout(() => {
+        endUserScroll()
+        alignDestination()
+      }, 250)
   }
 
   function syncOverscroll(): boolean {
     if (!viewport?.isConnected || !transcript?.isConnected) return false
-    const firstTurn = turns.length ? transcript.querySelector<HTMLElement>('[data-turn-id]') : null
-    const next = firstTurn ? Math.max(16, Math.ceil(viewport.clientHeight - 8 - firstTurn.offsetHeight)) : 16
+    const firstHeight = windowed.firstHeight
+    const next = firstHeight && rail ? Math.max(16, Math.ceil(viewport.clientHeight - 8 - firstHeight)) : 16
     if (next === overscrollTop) return false
     overscrollTop = next
     return true
@@ -136,20 +199,33 @@
     // Our corrections and the clamps they absorbed land on settledTop (or the new maxTop when content shrinks);
     // anything else is navigation (wheel, scrollbar, keys, in-page links, focus scrolling).
     if (
-      !userScrolling &&
-      (Math.abs(viewport.scrollTop - settledTop) < 1 ||
-        (settledTop > maxTop && Math.abs(viewport.scrollTop - maxTop) < 1))
+      Math.abs(viewport.scrollTop - settledTop) < 1 ||
+      (!userScrolling && settledTop > maxTop && Math.abs(viewport.scrollTop - maxTop) < 1)
     ) {
       settledTop = viewport.scrollTop
+      syncWindow()
       syncActiveTurn()
       return
     }
+    // Native focus and in-page links can move the viewport without a wheel or pointer.
+    if (!userScrolling && destination) cancelJump()
+    settledTop = viewport.scrollTop
     atBottom = nearBottom(viewport)
+    syncWindow()
     anchor = atBottom || !transcript ? null : captureScrollAnchor(viewport, transcript)
     rememberReading()
     expansionAnchor.reset()
     beginUserScroll()
     syncActiveTurn()
+    // A scrollbar drag can land entirely in an estimated gap. Resolve its
+    // bookmark as soon as the destination rows have mounted.
+    if (!anchor && !atBottom)
+      void tick().then(() => {
+        if (!viewport || !transcript || anchor || atBottom) return
+        anchor = captureScrollAnchor(viewport, transcript)
+        rememberReading()
+        syncActiveTurn()
+      })
   }
 
   function rememberReading() {
@@ -161,11 +237,13 @@
   // Layout changes are not user scrolling. Ignore the scroll event caused by our correction.
   function restorePosition() {
     if (!viewport?.isConnected || userScrolling) return
+    if (destination?.element.isConnected) return alignDestination()
     if (anchor) restoreScrollAnchor(viewport, anchor)
     else if (atBottom) viewport.scrollTop = viewport.scrollHeight
     // Reapply while markdown and other asynchronous content fill in after remount, until the user moves.
     else if (restoredReading && transcript) restoreReadingPosition(viewport, transcript, restoredReading)
     settledTop = viewport.scrollTop
+    syncWindow()
   }
 
   function finishPreserveScroll(scroller: HTMLElement, content: HTMLElement, current: number) {
@@ -197,6 +275,7 @@
     const content = transcript
     const target = stepId ? transcript.querySelector<HTMLElement>(`[data-view-id="${CSS.escape(stepId)}"]`) : null
     endUserScroll()
+    cancelJump()
     if (lockedSpacer === null) {
       const first = transcript.firstElementChild as HTMLElement | null
       if (first) {
@@ -239,6 +318,8 @@
   }
 
   export function scrollToBottom(): void {
+    cancelJump()
+    windowed.follow()
     endUserScroll()
     expansionAnchor.reset()
     lockedSpacer = null
@@ -246,19 +327,29 @@
     atBottom = true
     rememberReading()
     if (viewport) restorePosition()
+    // The old window can clamp scrollTop while the final rows mount.
+    void tick().then(restorePosition)
     syncActiveTurn()
   }
 
-  function scrollToTurn(turnId: string): void {
+  // A rail jump aligns the end of its turn; a sidebar jump aligns the opened
+  // step. Keep the target mounted through the smooth scroll, then correct for
+  // any estimates replaced on the way there.
+  async function scrollToTurn(turnId: string, viewId?: string) {
     if (!viewport?.isConnected || !transcript?.isConnected) return
-    const target = transcript.querySelector<HTMLElement>(`[data-turn-id="${CSS.escape(turnId)}"]`)
-    if (!target) return
-    const delta = target.getBoundingClientRect().bottom - (viewport.getBoundingClientRect().bottom - 8)
-    const maxTop = Math.max(0, viewport.scrollHeight - viewport.clientHeight)
-    const top = Math.max(0, Math.min(maxTop, viewport.scrollTop + delta))
-    releaseBottom()
+    changing = false
+    windowed.request(turnId)
+    const current = ++revision
+    await tick()
+    if (current !== revision || !transcript || !viewport) return
+    const selector = viewId ? `[data-view-id="${CSS.escape(viewId)}"]` : `[data-turn-id="${CSS.escape(turnId)}"]`
+    const element = transcript.querySelector<HTMLElement>(selector)
+    if (!element) return cancelJump()
     activeTurnId = turnId
-    viewport.scrollTo({ top, behavior: 'smooth' })
+    releaseBottom()
+    destination = { element, edge: viewId ? 'top' : 'bottom' }
+    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    viewport.scrollTo({ top: destinationTop(viewport, destination), behavior: reduced ? 'instant' : 'smooth' })
   }
 
   /** A deliberate move away from the bottom: stop following new output and drop held anchors. */
@@ -279,7 +370,11 @@
     // A stop that just rendered at the bottom of a following view is measured after following catches up,
     // so revealing it doesn't release the bottom.
     if (atBottom) restorePosition()
-    if (element.dataset.turnId) return scrollToTurn(element.dataset.turnId)
+    if (element.dataset.turnId) {
+      void scrollToTurn(element.dataset.turnId)
+      return
+    }
+    cancelJump()
     if (!viewport?.isConnected) return
     const margin = 12
     const view = viewport.getBoundingClientRect()
@@ -296,24 +391,9 @@
     updateAtBottom()
   }
 
-  /** Scroll to the block whose `data-view-id` is `viewId`; the caller opens it first. */
-  export function jumpToView(viewId: string): void {
-    const scroller = viewport
-    const content = transcript
-    if (!scroller?.isConnected || !content?.isConnected) return
-    const find = () => content.querySelector<HTMLElement>(`[data-view-id="${CSS.escape(viewId)}"]`)
-    const target = find()
-    if (!target) return
-    changing = false
-    releaseBottom()
-    const current = revision
-    void tick().then(() => {
-      if (current !== revision || viewport !== scroller || find() !== target) return
-      const delta = target.getBoundingClientRect().top - scroller.getBoundingClientRect().top
-      const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches
-      scroller.scrollTo({ top: scroller.scrollTop + delta, behavior: reducedMotion ? 'instant' : 'smooth' })
-      updateAtBottom()
-    })
+  /** Reveal a step after its owner and the newly opened disclosure have mounted. */
+  export function jumpToView(turnId: string, viewId: string) {
+    void scrollToTurn(turnId, viewId)
   }
 
   function observeAsks(content: HTMLDivElement) {
@@ -387,9 +467,25 @@
 
   export function scrollPage(direction: 1 | -1): void {
     if (!viewport?.isConnected) return
+    cancelJump()
     beginUserScroll()
     viewport.scrollBy({ top: direction * viewport.clientHeight * 0.9 })
     updateAtBottom()
+  }
+
+  // Shift+Tab from the composer, the scroll control or the rail lands on the last focusable row in
+  // DOM order. Mount the last turn first, or a view scrolled back skips every turn below its window.
+  function enterFromBelow(region: HTMLDivElement) {
+    const events = new AbortController()
+    region.addEventListener(
+      'keydown',
+      (event) => {
+        if (event.key !== 'Tab' || !event.shiftKey || event.defaultPrevented) return
+        if (transcript && !transcript.contains(event.target as Node)) windowed.prepare(null, -1)
+      },
+      { signal: events.signal }
+    )
+    return () => events.abort()
   }
 
   // Watches the whole column, so a growing transcript or composer keeps a following view pinned.
@@ -401,9 +497,22 @@
     const events = new AbortController()
     const options = { passive: true, capture: true, signal: events.signal }
     scroller.addEventListener(
+      'scrollend',
+      () => {
+        if (destination && userScrolling && !dragging) {
+          endUserScroll()
+          alignDestination()
+        }
+      },
+      { signal: events.signal }
+    )
+    scroller.addEventListener(
       'wheel',
       (event) => {
-        if (wheelScrolls(event, scroller)) beginUserScroll()
+        if (wheelScrolls(event, scroller)) {
+          cancelJump()
+          beginUserScroll()
+        }
       },
       options
     )
@@ -411,6 +520,7 @@
       'pointerdown',
       (event) => {
         // Touch panning and scrollbar dragging, not clicks on expansion buttons.
+        cancelJump()
         if (event.pointerType !== 'touch' && event.target !== scroller) return
         dragging = true
         beginUserScroll()
@@ -427,32 +537,41 @@
     untrack(() => {
       viewportWidth = scroller.clientWidth
       viewportHeight = scroller.clientHeight
+      windowed.resize(viewportHeight)
       syncOverscroll()
       restorePosition()
     })
-    const observer = new ResizeObserver(() => {
-      if (active && viewport === scroller) {
+    const stop = windowed.observe(
+      scroller,
+      column,
+      () => {
+        // Keep the reading point still *before paint*, even as an overscan row
+        // replaces an estimate mid-wheel. Never undo a pending input event.
+        if (viewport !== scroller || destination) return
+        const pending = userScrolling ? scroller.scrollTop - settledTop : 0
+        if (anchor) restoreScrollAnchor(scroller, anchor, pending)
+        else if (atBottom && !userScrolling) scroller.scrollTop = scroller.scrollHeight
+        else return
+        settledTop = scroller.scrollTop - pending
+      },
+      () => {
+        if (!active || viewport !== scroller) return
         viewportWidth = scroller.clientWidth
         viewportHeight = scroller.clientHeight
-        const resized = syncOverscroll()
-        if (resized) {
-          void tick().then(() => {
-            if (active && viewport === scroller) {
-              restorePosition()
-              syncActiveTurn()
-            }
-          })
-        } else {
-          restorePosition()
-          syncActiveTurn()
-        }
+        windowed.resize(viewportHeight)
+        syncWindow()
+        syncOverscroll()
+        void tick().then(() => {
+          if (active && viewport === scroller) {
+            restorePosition()
+            syncActiveTurn()
+          }
+        })
       }
-    })
-    observer.observe(column)
-    observer.observe(scroller)
+    )
     return () => {
       active = false
-      observer.disconnect()
+      stop()
       events.abort()
       endUserScroll()
       expansionAnchor.reset()
@@ -466,7 +585,13 @@
 </script>
 
 <!-- Scroller sits strictly above the composer so messages clip cleanly at its top pixel with no opaque backdrop. -->
-<div data-slot="conversation" role="region" aria-label="Conversation" class="flex min-h-0 flex-1 flex-col">
+<div
+  data-slot="conversation"
+  role="region"
+  aria-label="Conversation"
+  class="flex min-h-0 flex-1 flex-col"
+  {@attach enterFromBelow}
+>
   <div class="relative flex min-h-0 flex-1 flex-col">
     <div
       bind:this={viewport}
@@ -481,7 +606,7 @@
         <div
           bind:this={transcript}
           {@attach observeAsks}
-          {@attach nav.mount(reveal)}
+          {@attach nav.mount(reveal, windowed.prepare)}
           {@attach keys.scope(() => nav.keys)}
           tabindex="-1"
           aria-label="Transcript"
@@ -489,6 +614,22 @@
           style:padding-top={`${lockedSpacer ?? overscrollTop}px`}
         >
           {#if children}{@render children()}{/if}
+          {#if row}
+            {#each windowed.rows as item (turns[item.index].id)}
+              {@const turn = turns[item.index]}
+              <div
+                data-turn-id={turn.id}
+                {@attach nav.stop('turn:' + turn.id)}
+                {@attach windowed.measure}
+                class="flex min-w-0 shrink-0 flex-col gap-4"
+                style:margin-top={item.before + 'px'}
+                style:margin-bottom={item.after + 'px'}
+              >
+                {@render row(turn, item.index)}
+              </div>
+            {/each}
+          {/if}
+          {#if tail}{@render tail()}{/if}
         </div>
       </div>
     </div>

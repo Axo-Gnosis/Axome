@@ -3,6 +3,7 @@ import type { PtyStreamHandle } from '$lib/api/transport'
 import type { TerminalDescriptor } from '$lib/features/terminal/identity'
 import type { TerminalTab } from '$lib/features/workbench/model'
 import { installPlatform, type Platform } from '$lib/platform'
+import { useScratchStorage } from './testStorage'
 import assert from 'node:assert/strict'
 import { test, type TestContext } from 'node:test'
 
@@ -19,7 +20,7 @@ const { restartShell, startShell } = await import('$lib/features/shells/service.
 const { closeRightTabWithChecks } = await import('./actions.svelte')
 const { clearActiveProject } = await import('./focus.svelte')
 const { getOpenItems, reconcile, removeOpenItems, retainChat } = await import('./openItems.svelte')
-const { stopWorkbenchPersistence } = await import('./persistence')
+const { flushWorkbench } = await import('./persistence')
 const { closeRightTabs, getActiveRightTab, getRightTab, toggleSplit } = await import('./rightPane.svelte')
 const { attachTerminal } = await import('./state.svelte')
 const { getTerminalManager } = await import('./surfaces/terminal/manager')
@@ -47,7 +48,6 @@ function workbench(t: TestContext) {
   // Opening a project also initializes its chat controller and view.
   Object.assign(globalThis, runes)
   installPlatform({ native: null } as Platform)
-  stopWorkbenchPersistence()
   t.mock.method(backend.folders, 'claim', async () => {})
   t.mock.method(backend.folders, 'release', async () => {})
   t.mock.method(backend.projects, 'touch', async () => [])
@@ -58,17 +58,24 @@ function workbench(t: TestContext) {
     stop: t.mock.method(backend.pty, 'stop', async () => {}),
     close: t.mock.method(backend.pty, 'close', async () => {})
   }
+  const restoreStorage = useScratchStorage()
   t.after(async () => {
-    terminals.releaseAll()
-    await closeRightTabs(() => true)
-    removeOpenItems(() => true)
-    releaseAllEntries()
-    await clearActiveProject(
-      () => true,
-      async () => {}
-    )
-    clearAllNotifications()
-    for (const name of Object.keys(runes)) Reflect.deleteProperty(globalThis, name)
+    try {
+      terminals.releaseAll()
+      await closeRightTabs(() => true)
+      removeOpenItems(() => true)
+      releaseAllEntries()
+      await clearActiveProject(
+        () => true,
+        async () => {}
+      )
+      clearAllNotifications()
+      // Write teardown's queued saves now so no timer outlives this test's storage.
+      flushWorkbench()
+    } finally {
+      restoreStorage()
+      for (const name of Object.keys(runes)) Reflect.deleteProperty(globalThis, name)
+    }
   })
   return host
 }

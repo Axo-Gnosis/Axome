@@ -27,6 +27,7 @@
     getNote,
     getNotes,
     getNotesError,
+    isNotesPreview,
     refreshNotesForFolder,
     removeTag,
     renameTag,
@@ -61,6 +62,7 @@
   })
 
   const error = $derived(getNotesError(folderPath))
+  const preview = $derived(isNotesPreview(folderPath))
   const newNoteShortcut = $derived(formatShortcut(getCommandShortcut('new-note')))
   const tags = $derived(tagCounts(getNotes(folderPath)))
   const matches = $derived(searchNotes(folderPath, search))
@@ -176,7 +178,7 @@
       </div>
     </InfoTooltip>
   {/snippet}
-  <div bind:this={root} class="flex h-full flex-col" {@attach keys.listen}>
+  <div bind:this={root} class="flex h-full flex-col" inert={preview} {@attach keys.listen}>
     <div class="flex flex-col gap-2 border-b border-edge p-2">
       <SearchInput bind:value={search} placeholder="Search notes or #tags" aria-label="Search notes" />
       {#if tags.length}

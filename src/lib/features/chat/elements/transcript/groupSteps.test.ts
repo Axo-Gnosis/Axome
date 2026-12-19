@@ -17,7 +17,7 @@ import {
 } from './groupSteps'
 import { toolHeader } from '../tool/toolHeader'
 
-const none = new Map()
+const none = () => new Map()
 
 function tool(id: string, name = 'read', entryId: string | null = id, details: unknown = null): ToolStep {
   return {
@@ -315,7 +315,7 @@ test('job receipts and wakes fold into one job step per work segment', () => {
     done('kill', 'kill', { id: 'bg_30' }, { id: 'bg_30', stopping: true }),
     text('answer')
   ])
-  const segments = segmentSteps(groupSteps(turn.steps), transcriptJobs([turn]))
+  const segments = segmentSteps(groupSteps(turn.steps), () => transcriptJobs([turn]))
   assert.deepEqual(
     segments.map((segment) => segment.kind),
     ['work', 'work', 'text']

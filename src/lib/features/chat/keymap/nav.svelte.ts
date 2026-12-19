@@ -40,8 +40,11 @@ export class TranscriptNav {
   #focused = $state(false)
   #root: HTMLElement | null = null
   #reveal: (element: HTMLElement) => void = () => {}
+  #prepare?: (from: string | null, direction: -1 | 1) => void
+  turnId = $state<string | null>(null)
   #actions = new Map<string, () => StopActions>()
   #lastIndex = -1
+  #turnOffset = 0
   readonly #exit: () => void
 
   constructor(exit: () => void) {
@@ -68,9 +71,10 @@ export class TranscriptNav {
   }
 
   /** Attachment for the transcript element, from the conversation that owns its scrolling. */
-  mount(reveal: (element: HTMLElement) => void) {
+  mount(reveal: (element: HTMLElement) => void, prepare?: (from: string | null, direction: -1 | 1) => void) {
     return (root: HTMLElement) => {
       this.#root = root
+      this.#prepare = prepare
       this.#reveal = reveal
       const events = new AbortController()
       const { signal } = events
@@ -102,7 +106,12 @@ export class TranscriptNav {
       )
       return () => {
         events.abort()
-        if (this.#root === root) this.#root = null
+        if (this.#root === root) {
+          this.#root = null
+          this.#prepare = undefined
+          this.active = this.turnId = null
+          this.#lastIndex = -1
+        }
       }
     }
   }
@@ -130,6 +139,7 @@ export class TranscriptNav {
     const container = within ? this.#root?.querySelector(within) : null
     if (within && !container) return
     const stop = container?.querySelector<HTMLElement>(selector) ?? container?.querySelector<HTMLElement>(STOPS)
+    if (!stop || !this.#visible(stop)) this.#prepare?.(null, -1)
     const target = stop && this.#visible(stop) ? stop : this.#stops().at(-1)
     if (target) this.focus(target)
   }
@@ -210,6 +220,7 @@ export class TranscriptNav {
   #edgeKey(index: number): KeyHandler {
     return (event, context) => {
       if (context.field !== 'none') return false
+      this.#prepare?.(null, index === 0 ? 1 : -1)
       const stop = this.#stops().at(index)
       if (stop) this.focus(stop)
     }
@@ -225,11 +236,17 @@ export class TranscriptNav {
 
   #mark(stop: HTMLElement) {
     this.active = stop.dataset.navStop ?? null
+    const turn = stop.closest<HTMLElement>('[data-turn-id]')
+    this.turnId = turn?.dataset.turnId ?? null
     // Assistive tech follows the highlight the way it would follow focus.
     if (stop.id) this.#root?.setAttribute('aria-activedescendant', stop.id)
     else this.#root?.removeAttribute('aria-activedescendant')
-    const index = this.#stops().indexOf(stop)
-    if (index >= 0) this.#lastIndex = index
+    const stops = this.#stops()
+    const index = stops.indexOf(stop)
+    if (index >= 0) {
+      this.#lastIndex = index
+      this.#turnOffset = turn ? index - stops.indexOf(turn) : 0
+    }
   }
 
   #visible(stop: Element): boolean {
@@ -242,12 +259,17 @@ export class TranscriptNav {
   }
 
   #move(delta: -1 | 1) {
+    this.#prepare?.(this.turnId, delta)
     const stops = this.#stops()
     const current = this.activeElement()
     let at = current ? stops.indexOf(current) : -1
-    // The highlighted stop went away (a question was answered): continue from where it was.
-    if (at < 0 && this.#lastIndex >= 0) at = Math.min(this.#lastIndex, stops.length) - (delta > 0 ? 1 : 0)
-    else if (at < 0) at = delta > 0 ? -1 : stops.length
+    // A question can disappear while highlighted. Its turn stays pinned, but
+    // the number of mounted stops before that turn can change on every scroll.
+    if (at < 0 && this.#lastIndex >= 0) {
+      const owner = stops.findIndex((stop) => stop.dataset.turnId === this.turnId)
+      const index = owner < 0 ? this.#lastIndex : owner + this.#turnOffset
+      at = Math.min(index, stops.length) - (delta > 0 ? 1 : 0)
+    } else if (at < 0) at = delta > 0 ? -1 : stops.length
     const next = stops[at + delta]
     if (next) this.focus(next)
     else if (delta > 0) this.#exit()

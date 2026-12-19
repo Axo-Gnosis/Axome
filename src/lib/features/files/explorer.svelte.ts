@@ -5,6 +5,7 @@ import { isEqualOrParent } from '$lib/utils/paths'
 import { platform } from '$lib/platform'
 import { SvelteMap, SvelteSet } from 'svelte/reactivity'
 import { markProjectFilesStale } from '$lib/features/files/projectFiles.svelte'
+import { createReadQueue } from '$lib/state/readQueue'
 
 // Lazy explorer tree state, one record per open folder.
 //
@@ -40,7 +41,7 @@ export function nextRevealSeq(): number {
 export function getExplorerReveal(folderPath: string): ExplorerReveal | null {
   return reveals.get(folderPath) ?? null
 }
-const inflight = new Map<string, Promise<void>>()
+const reads = new WeakMap<FolderTree, Map<string, ReturnType<typeof createReadQueue>>>()
 const watchTimers = new Map<string, ReturnType<typeof setTimeout>>()
 /** Last directory set handed to the backend watcher, per folder. */
 const watchedSignatures = new Map<string, string>()
@@ -122,51 +123,79 @@ export function isExpanded(folderPath: string, dirPath: string): boolean {
   return getFolderTree(folderPath).expanded.has(dirPath)
 }
 
-function inflightKey(folderPath: string, dirPath: string): string {
-  return `${folderPath}\u0000${dirPath}`
-}
-
+/** One active and one trailing read per listing, even during a checkout. */
 export function loadDir(folderPath: string, dirPath: string, force = false): Promise<void> {
   const tree = folderTreeFor(folderPath)
-  const key = inflightKey(folderPath, dirPath)
-  const existing = inflight.get(key)
-  if (existing && !force) return existing
-  if (!force && tree.children.has(dirPath)) return Promise.resolve()
+  let queues = reads.get(tree)
+  if (!queues) {
+    queues = new Map()
+    reads.set(tree, queues)
+  }
+  let queue = queues.get(dirPath)
+  if (!force && !queue?.busy && tree.children.has(dirPath)) return Promise.resolve()
+  if (!queue) {
+    queue = createReadQueue(() => readListing(tree, folderPath, dirPath))
+    queues.set(dirPath, queue)
+  }
+  return force ? queue.refresh() : queue.load()
+}
 
-  let task: Promise<void>
-  // A forced read chains after the in-flight one so a caller that just mutated
-  // the directory never resolves against the pre-mutation listing.
-  task = (existing ?? Promise.resolve())
-    .then(async () => {
-      try {
-        const entries = await backend.files.readDir(folderPath, dirPath, tree.showHidden)
-        tree.children.set(dirPath, entries)
-        tree.error = null
-        scheduleWatchSync(folderPath)
-      } catch (e) {
-        const message = e instanceof Error ? e.message : String(e)
-        if (dirPath === '') {
-          tree.error = message
-        } else {
-          // A subdirectory that can no longer be read is usually one that was
-          // just deleted; its row disappears with its parent's next listing.
-          tree.children.delete(dirPath)
-          console.warn(`Failed to read ${dirPath}:`, message)
-        }
-      }
-    })
-    .finally(() => {
-      if (inflight.get(key) === task) inflight.delete(key)
-    })
-  inflight.set(key, task)
-  return task
+async function readListing(tree: FolderTree, folderPath: string, dirPath: string): Promise<void> {
+  // Never issue a queued read against a released folder, or publish into a reopened one.
+  if (folders.get(folderPath) !== tree) return
+  const hidden = tree.showHidden
+  try {
+    const entries = await backend.files.readDir(folderPath, dirPath, hidden)
+    if (folders.get(folderPath) !== tree || hidden !== tree.showHidden) return
+    const current = tree.children.get(dirPath)
+    if (!current || !sameListing(current, entries)) tree.children.set(dirPath, entries)
+    if (!dirPath) tree.error = null
+    scheduleWatchSync(folderPath)
+  } catch (e) {
+    if (folders.get(folderPath) !== tree || hidden !== tree.showHidden) return
+    const message = e instanceof Error ? e.message : String(e)
+    if (!dirPath) tree.error = message
+    else {
+      tree.children.delete(dirPath)
+      console.warn(`Failed to read ${dirPath}:`, message)
+    }
+  }
+}
+
+function sameListing(a: ExplorerDirEntry[], b: ExplorerDirEntry[]): boolean {
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i]
+    const y = b[i]
+    if (
+      x.path !== y.path ||
+      x.name !== y.name ||
+      x.is_dir !== y.is_dir ||
+      x.ignored !== y.ignored ||
+      x.excluded !== y.excluded ||
+      x.hops.length !== y.hops.length ||
+      x.hops.some((hop, j) => hop !== y.hops[j])
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
+/**
+ * Mark a collapsed directory expanded and load it. A cached listing may
+ * predate the collapse, and nothing watched or refreshed it while it was
+ * hidden, so it is re-read rather than trusted.
+ */
+function openDir(tree: FolderTree, folderPath: string, dirPath: string): Promise<void> {
+  tree.expanded.add(dirPath)
+  return loadDir(folderPath, dirPath, tree.children.has(dirPath))
 }
 
 export function expandDir(folderPath: string, dirPath: string): void {
   const tree = folderTreeFor(folderPath)
   if (tree.expanded.has(dirPath)) return
-  tree.expanded.add(dirPath)
-  void loadDir(folderPath, dirPath)
+  void openDir(tree, folderPath, dirPath)
 }
 
 export function toggleDir(folderPath: string, dirPath: string): void {
@@ -176,10 +205,7 @@ export function toggleDir(folderPath: string, dirPath: string): void {
     scheduleWatchSync(folderPath)
     return
   }
-  tree.expanded.add(dirPath)
-  // A cached listing may predate the collapse, and nothing watched it while it
-  // was hidden, so re-read rather than trust it.
-  void loadDir(folderPath, dirPath, tree.children.has(dirPath))
+  void openDir(tree, folderPath, dirPath)
 }
 
 /**
@@ -193,11 +219,10 @@ export async function revealPath(folderPath: string, filePath: string): Promise<
   await loadDir(folderPath, '')
 
   let dirPath = ''
-  for (;;) {
+  while (folders.get(folderPath) === tree) {
     const next = tree.children.get(dirPath)?.find((entry) => entry.is_dir && isEqualOrParent(entry.path, filePath))
     if (!next) return
-    tree.expanded.add(next.path)
-    await loadDir(folderPath, next.path)
+    await (tree.expanded.has(next.path) ? loadDir(folderPath, next.path) : openDir(tree, folderPath, next.path))
     dirPath = next.path
   }
 }
@@ -205,8 +230,9 @@ export async function revealPath(folderPath: string, filePath: string): Promise<
 /** Expand to path, then highlight and scroll to it until the active tab next changes. */
 export async function revealInExplorer(folderPath: string, path: string, activation: number): Promise<void> {
   setExplorerFilter(folderPath, '')
+  const tree = getFolderTree(folderPath)
   await revealPath(folderPath, path)
-  reveals.set(folderPath, { path, seq: nextRevealSeq(), activation })
+  if (folders.get(folderPath) === tree) reveals.set(folderPath, { path, seq: nextRevealSeq(), activation })
 }
 
 export function setExplorerFilter(folderPath: string, query: string): void {
@@ -217,14 +243,22 @@ export function setShowHidden(folderPath: string, showHidden: boolean): void {
   const tree = folderTreeFor(folderPath)
   if (tree.showHidden === showHidden) return
   tree.showHidden = showHidden
+  // Include pending listings even if their first response hasn't arrived yet.
   void refreshFolderTree(folderPath)
 }
 
-/** Re-read every listing this folder currently holds. */
-function refreshFolderTree(folderPath: string): Promise<void> {
+/**
+ * Re-read this folder's listings. `expandedOnly` skips the cached listings of
+ * collapsed directories, which `openDir` shows from cache and re-reads on expand; a
+ * change to what a listing contains (hidden files, settings) re-reads all.
+ */
+function refreshFolderTree(folderPath: string, expandedOnly = false): Promise<void> {
   const tree = folders.get(folderPath)
   if (!tree) return Promise.resolve()
-  return Promise.all([...tree.children.keys()].map((dir) => loadDir(folderPath, dir, true))).then(() => undefined)
+  const dirs = expandedOnly
+    ? ['', ...tree.expanded].filter((dir) => tree.children.has(dir))
+    : [...(reads.get(tree)?.keys() ?? [])]
+  return Promise.all(dirs.map((dir) => loadDir(folderPath, dir, true))).then(() => undefined)
 }
 
 /**
@@ -255,6 +289,20 @@ function hopOwners(tree: FolderTree): Map<string, string> {
     }
   }
   return owners
+}
+
+/** The root is the only listing visible on a fresh mount. Don't retain
+ * hidden-file results, filters, expansion state or stale directory watches. */
+export function snapshotFileTree(folderPath: string): ExplorerDirEntry[] | undefined {
+  const tree = folders.get(folderPath)
+  if (tree && !tree.showHidden && !tree.error && !reads.get(tree)?.get('')?.busy) return tree.children.get('')
+}
+
+export function warmFileTree(folderPath: string, root?: ExplorerDirEntry[]): void {
+  ensureFileTreeListeners()
+  const tree = folderTreeFor(folderPath)
+  if (root && !tree.showHidden && !tree.children.has('')) tree.children.set('', root)
+  void loadDir(folderPath, '', !!root)
 }
 
 export function releaseFileTree(folderPath: string): void {
@@ -353,6 +401,6 @@ export function ensureFileTreeListeners(): void {
   // refresh on window focus.
   void platform.focus.onChanged((focused) => {
     if (!focused) return
-    for (const folderPath of [...folders.keys()]) void refreshFolderTree(folderPath)
+    for (const folderPath of [...folders.keys()]) void refreshFolderTree(folderPath, true)
   })
 }

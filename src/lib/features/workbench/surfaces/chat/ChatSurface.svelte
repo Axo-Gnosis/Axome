@@ -232,26 +232,28 @@
   $effect(() => {
     const captureId = revealsIn(folderPath, sessionId)
     const run = captureId === null ? undefined : captures.find((run) => run.id === captureId)
-    const id = run && bandOf(run)
-    if (!id) return
+    const band = run && bandOf(run)
+    if (!band) return
     reveal.current = null
-    overrides[id] = 'preview'
-    void tick().then(() => conversation?.jumpToView(id))
+    overrides[band.id] = 'preview'
+    void tick().then(() => conversation?.jumpToView(band.turnId, band.id))
   })
 
-  /** The id of the band showing a capture run, mirroring where `placedCaptures` puts it. */
-  function bandOf(run: CaptureRun): string | null {
-    for (const [turnId, runs] of placedCaptures.after) if (runs.includes(run)) return `band:after:${turnId}`
+  /** Locate the owning turn even when the capture band isn't mounted. */
+  function bandOf(run: CaptureRun) {
+    for (const [turnId, runs] of placedCaptures.after)
+      if (runs.includes(run)) return { turnId, id: 'band:after:' + turnId }
     for (const turn of turns)
       for (const step of groupSteps(turn.steps))
-        if (step.kind === 'band' && step.steps.some((s) => s.id === run.anchorEntryId)) return step.id
+        if (step.kind === 'band' && step.steps.some((s) => s.id === run.anchorEntryId))
+          return { turnId: turn.id, id: step.id }
     return null
   }
 
   /** Open the turn's work, the step and the tool group holding a step, then scroll to it. */
   async function revealStep(stepId: string) {
     for (const turn of turns) {
-      for (const segment of segmentSteps(groupSteps(turn.steps), jobIndex)) {
+      for (const segment of segmentSteps(groupSteps(turn.steps), () => jobIndex)) {
         if (segment.kind !== 'work') continue
         for (const step of segment.steps) {
           const group = step.kind === 'toolGroup' && step.calls.some((call) => call.id === stepId) ? step : null
@@ -261,7 +263,7 @@
           if (group) overrides[toolGroupFoldId(group)] = 'preview'
           overrides[stepId] = 'preview'
           await tick()
-          conversation?.jumpToView(stepId)
+          conversation?.jumpToView(turn.id, stepId)
           return
         }
       }
@@ -332,7 +334,15 @@
     <div class="relative isolate flex min-h-0 min-w-0 flex-1 flex-col">
       <TidalStipple class="-z-10" params={turns.length ? ACTIVE_STIPPLE : undefined} transitionMs={900} />
       <ExtensionDiagnostics {controller} />
-      <Conversation bind:this={conversation} {nav} {turns} {onAskVisibility} scrollState={view.scroll}>
+      <Conversation
+        bind:this={conversation}
+        {nav}
+        {turns}
+        {controller}
+        {onAskVisibility}
+        scrollState={view.scroll}
+        rowMemory={view.rows}
+      >
         {#if !turns.length}
           <ChatEmptyStage
             {folderPath}
@@ -344,65 +354,65 @@
             catalogError={Boolean(models.error)}
           />
         {/if}
-        {#each turns as turn, turnIndex (turn.id)}
-          <div data-turn-id={turn.id} {@attach nav.stop(`turn:${turn.id}`)} class="flex min-w-0 flex-col gap-4">
-            {#if turn.user}<UserBlock
-                entry={turn.user}
-                {controller}
-                {canBranch}
-                {onFork}
-                {owner}
-                commands={chat?.commands ?? []}
-                models={available}
-              />{/if}
-            {#if turn.steps.length || turn.running || turn.end}
-              <AgentBlock
-                {turn}
-                {turns}
-                jobs={jobIndex}
-                {turnIndex}
-                {controller}
-                {folderPath}
-                {sessionId}
-                {onFork}
-                {now}
-                {expansion}
-                {overrides}
-                {onView}
-                {onOpenJob}
-                onOpenPlan={() => openRightPanel(toRightPanelView('plan'))}
-                captures={placedCaptures.anchored.get(turn.id) ?? []}
-                {onOpenMemory}
-              />
-            {/if}
-            {#if placedCaptures.after.has(turn.id)}
-              {@const id = `band:after:${turn.id}`}
-              <BackgroundBand
-                {id}
-                captures={placedCaptures.after.get(turn.id)}
-                view={overrides[id] ?? (expansion === 'full' ? 'preview' : 'collapsed')}
-                {onView}
-                {folderPath}
-                {sessionId}
-                {onOpenMemory}
-              />
-            {/if}
-          </div>
-        {/each}
-        {#if chat && !turns.length && chat.live.maintenance}
-          <BackgroundBand
-            id="band:live"
-            maintenance={chat.live.maintenance}
-            contextTokens={chat.live.stats.contextTokens}
-            view={overrides['band:live'] ?? 'collapsed'}
-            {onView}
-            {folderPath}
-            {sessionId}
-          />
-        {/if}
-        {#if chat && chat.live.maintenance !== null && chat.live.retry && !(turns.at(-1)?.running ?? false)}
-          <RetryRow retry={chat.live.retry} class="py-2" />
-        {/if}
+        {#snippet row(turn, turnIndex)}
+          {#if turn.user}<UserBlock
+              entry={turn.user}
+              {controller}
+              {canBranch}
+              {onFork}
+              {owner}
+              commands={chat?.commands ?? []}
+              models={available}
+            />{/if}
+          {#if turn.steps.length || turn.running || turn.end}
+            <AgentBlock
+              {turn}
+              {turns}
+              jobs={jobIndex}
+              {turnIndex}
+              {controller}
+              {folderPath}
+              {sessionId}
+              {onFork}
+              {now}
+              {expansion}
+              {overrides}
+              {onView}
+              {onOpenJob}
+              onOpenPlan={() => openRightPanel(toRightPanelView('plan'))}
+              captures={placedCaptures.anchored.get(turn.id) ?? []}
+              {onOpenMemory}
+            />
+          {/if}
+          {#if placedCaptures.after.has(turn.id)}
+            {@const id = `band:after:${turn.id}`}
+            <BackgroundBand
+              {id}
+              captures={placedCaptures.after.get(turn.id)}
+              view={overrides[id] ?? (expansion === 'full' ? 'preview' : 'collapsed')}
+              {onView}
+              {folderPath}
+              {sessionId}
+              {onOpenMemory}
+            />
+          {/if}
+        {/snippet}
+        {#snippet tail()}
+          {#if chat && !turns.length && chat.live.maintenance}
+            <BackgroundBand
+              id="band:live"
+              maintenance={chat.live.maintenance}
+              contextTokens={chat.live.stats.contextTokens}
+              view={overrides['band:live'] ?? 'collapsed'}
+              {onView}
+              {folderPath}
+              {sessionId}
+            />
+          {/if}
+          {#if chat && chat.live.maintenance !== null && chat.live.retry && !(turns.at(-1)?.running ?? false)}
+            <RetryRow retry={chat.live.retry} class="py-2" />
+          {/if}
+        {/snippet}
         {#snippet footer()}
           {#if controller.connection === 'closed'}
             <Alert.Root variant="danger" class="flex items-center justify-between gap-3">

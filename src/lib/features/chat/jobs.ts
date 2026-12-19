@@ -150,9 +150,9 @@ export function transcriptJobs(turns: Turn[]): Map<string, TranscriptJob> {
         continue
       }
       if (step.kind !== 'tool') continue
-      const args = record(step.arguments)
       if (step.name === 'spawn') {
         const receipt = spawnReceipt(step.details)
+        const args = receipt ? record(step.arguments) : {}
         if (receipt?.kind === 'child') {
           Object.assign(entry(receipt.job, 'child', turn.id), {
             title: firstLine(args.task),
@@ -179,19 +179,23 @@ export function transcriptJobs(turns: Turn[]): Map<string, TranscriptJob> {
         }
       } else if (step.name === 'bash') {
         const id = parseBashDetails(step.details).job
-        if (id !== null)
+        if (id !== null) {
+          const args = record(step.arguments)
           Object.assign(entry(id, 'command', turn.id), {
             title: typeof args.command === 'string' ? args.command : '',
             startedAt: step.endedAt
           })
+        }
       } else if (step.name === 'codemode') {
         const id = parseBashDetails(step.details).job
-        if (id !== null)
+        if (id !== null) {
+          const args = record(step.arguments)
           Object.assign(entry(id, 'script', turn.id), {
             kind: 'script' as const,
             title: typeof args.code === 'string' ? firstNonBlankLine(args.code) : '',
             startedAt: step.endedAt
           })
+        }
       } else if (step.name === 'kill') {
         const receipt = killReceipt(step.details)
         if (receipt) {

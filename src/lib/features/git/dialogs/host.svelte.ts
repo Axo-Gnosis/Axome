@@ -2,7 +2,8 @@ import * as branches from '$lib/features/git/branches.svelte'
 import type { BranchSummary, GitWorktreeCheckout } from '$lib/types/backend'
 
 export type GitDialogRequest =
-  | { kind: 'create_branch'; folderPath: string; base: string }
+  /** `base: null` means the current branch, resolved by the dialog from the fresh branch list. */
+  | { kind: 'create_branch'; folderPath: string; base: string | null }
   | { kind: 'create_worktree'; folderPath: string; checkout?: GitWorktreeCheckout }
   | { kind: 'rename_branch'; folderPath: string; branch: string }
   | { kind: 'delete_branch'; folderPath: string; branch: BranchSummary }

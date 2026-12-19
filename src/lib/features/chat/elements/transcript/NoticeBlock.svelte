@@ -7,6 +7,7 @@
   import { Mail01Icon, TriangleAlertIcon } from '@hugeicons/core-free-icons'
 
   let {
+    memoryKey,
     notice,
     timestamp,
     folderPath,
@@ -14,6 +15,7 @@
   }: {
     /** Job wakes fold into their job's card or row. */
     notice: Exclude<ChatNotice, { kind: 'jobWake' }>
+    memoryKey: string
     timestamp: string | null
     folderPath: string
     sessionId: string | null
@@ -31,7 +33,7 @@
       <span>From</span>
       <Chip tone="accent" class="font-mono">{notice.sender}</Chip>
     </div>
-    <Message.Response text={notice.text} streaming={false} {folderPath} {sessionId} />
+    <Message.Response {memoryKey} text={notice.text} streaming={false} {folderPath} {sessionId} />
   </div>
 {:else if notice.kind === 'extension'}
   <div data-slot="notice-block" class="flex min-w-0 flex-col gap-1.5">
@@ -40,7 +42,7 @@
         · <time datetime={timestamp ?? undefined} class="font-mono">{time}</time>
       {/if}
     </div>
-    {#if notice.text}<Message.Response text={notice.text} streaming={false} {folderPath} {sessionId} />{/if}
+    {#if notice.text}<Message.Response {memoryKey} text={notice.text} streaming={false} {folderPath} {sessionId} />{/if}
   </div>
 {:else if notice.kind === 'turnBudget' || notice.kind === 'yieldNudge'}
   <div data-slot="notice-block" class="flex items-center gap-2 text-xs text-warning">

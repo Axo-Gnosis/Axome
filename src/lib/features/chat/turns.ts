@@ -5,9 +5,13 @@ import type {
   ChatEntryBody,
   ChatLive,
   ChatNestedToolCall,
-  ChatServiceTier
+  ChatServiceTier,
+  ChatToolRun
 } from '$lib/types/backend'
 import { record } from '$lib/utils/record'
+
+// One shared value so identity checks on `arguments` hold once the run is gone.
+const NO_ARGUMENTS = Object.freeze({})
 
 export type UserEntry = ChatEntry & { body: Extract<ChatEntryBody, { kind: 'user' }> }
 export type AssistantEntry = ChatEntry & { body: Extract<ChatEntryBody, { kind: 'assistant' }> }
@@ -51,7 +55,59 @@ export type Turn = {
   tier: ChatServiceTier
 }
 
-export function transcriptTurns(entries: ChatEntry[], streaming: ChatBlock[] | null, live: ChatLive): Turn[] {
+// Keep live fields lazy: updating a command's output, for example, should
+// invalidate its own renderer, not reconstruct every turn in the session.
+function toolStep(
+  base: StepBase,
+  block: Extract<ChatBlock, { type: 'toolCall' }>,
+  resultEntry: (ChatEntry & { body: ToolResult }) | undefined,
+  run: ChatToolRun | undefined
+): ToolStep {
+  const result = resultEntry?.body ?? null
+  let name = block.name
+  if (name === 'call') {
+    const args = record(block.arguments)
+    const toolNameComplete = !block.partial || 'args' in args
+    name =
+      toolNameComplete && typeof args.tool === 'string' && args.tool.length > 0
+        ? args.tool
+        : run && run.name !== 'call'
+          ? run.name
+          : result && result.toolName !== 'call'
+            ? result.toolName
+            : 'call'
+  }
+  return {
+    ...base,
+    kind: 'tool',
+    callId: block.id,
+    name,
+    get arguments() {
+      if (block.name !== 'call' || name === 'call') return block.arguments
+      const args = record(block.arguments)
+      return 'args' in args && args.args !== undefined ? args.args : (run?.arguments ?? NO_ARGUMENTS)
+    },
+    status: result ? (result.isError ? 'error' : 'done') : block.partial ? 'writing' : 'running',
+    result,
+    endedAt: resultEntry?.timestamp ?? null,
+    get details() {
+      return result?.details ?? run?.details
+    },
+    get output() {
+      return result?.content ?? run?.output ?? []
+    }
+  }
+}
+
+export type FinishedTurns = WeakMap<NonNullable<Turn['end']>, Turn>
+type TranscriptBlock = ChatBlock & { visible?: boolean }
+
+export function transcriptTurns(
+  entries: ChatEntry[],
+  streaming: TranscriptBlock[] | null,
+  live: ChatLive,
+  finished?: FinishedTurns
+): Turn[] {
   const turns: Turn[] = []
   const results = new Map<string, ChatEntry & { body: ToolResult }>()
   for (const entry of entries) {
@@ -81,53 +137,34 @@ export function transcriptTurns(entries: ChatEntry[], streaming: ChatBlock[] | n
     turns.push(turn)
     return turn
   }
-  function blocks(turn: Turn, content: ChatBlock[], entryId: string | null, timestamp: string | null) {
+  function blocks(turn: Turn, content: TranscriptBlock[], entryId: string | null, timestamp: string | null) {
     // Keyed by position in the turn, not by entry: a streamed message keeps its ID when it is committed,
     // so its blocks update in place instead of remounting (which empties them for a frame).
     const message = turn.assistants.length - (entryId === null ? 0 : 1)
     content.forEach((block, index) => {
       const base = { id: `${turn.id}:${message}:${index}`, entryId, timestamp }
       if (block.type === 'toolCall') {
-        const resultEntry = results.get(block.id)
-        const result = resultEntry?.body ?? null
-        const run = runs.get(block.id)
-        let name = block.name
-        let arguments_ = block.arguments
-        if (name === 'call') {
-          const args = record(block.arguments)
-          const toolNameComplete = !block.partial || 'args' in args
-          name =
-            toolNameComplete && typeof args.tool === 'string' && args.tool.length > 0
-              ? args.tool
-              : run && run.name !== 'call'
-                ? run.name
-                : result && result.toolName !== 'call'
-                  ? result.toolName
-                  : 'call'
-          arguments_ =
-            name !== 'call'
-              ? 'args' in args && args.args !== undefined
-                ? args.args
-                : (run?.arguments ?? {})
-              : block.arguments
-        }
+        turn.steps.push(toolStep(base, block, results.get(block.id), runs.get(block.id)))
+      } else if (block.type === 'text') {
+        // Blank signature blocks have nothing to display. A live block can
+        // track visibility separately from the value read by its message.
+        if (block.visible ?? block.text.trim())
+          turn.steps.push({
+            ...base,
+            kind: 'text',
+            get text() {
+              return block.text
+            }
+          })
+      } else {
         turn.steps.push({
           ...base,
-          kind: 'tool',
-          callId: block.id,
-          name,
-          arguments: arguments_,
-          status: result ? (result.isError ? 'error' : 'done') : block.partial ? 'writing' : 'running',
-          result,
-          endedAt: resultEntry?.timestamp ?? null,
-          details: result?.details ?? run?.details,
-          output: result?.content ?? run?.output ?? []
+          kind: 'thinking',
+          get text() {
+            return block.text
+          },
+          redacted: block.redacted
         })
-      } else if (block.type === 'text') {
-        // A blank block (e.g. one that only carries a provider signature) has nothing to show.
-        if (block.text.trim()) turn.steps.push({ ...base, kind: 'text', text: block.text })
-      } else {
-        turn.steps.push({ ...base, kind: 'thinking', text: block.text, redacted: block.redacted })
       }
     })
   }
@@ -191,6 +228,22 @@ export function transcriptTurns(entries: ChatEntry[], streaming: ChatBlock[] | n
   }
   // Activity `running` also covers standalone maintenance; an ended turn never resumes.
   if (current) current.running = live.running && current.end === null
+  if (finished) {
+    // Each snapshot starts a new cache. Within its append-only journal a run
+    // end fixes the prefix, but maintenance may extend it and results can land late.
+    for (const [index, turn] of turns.entries()) {
+      if (!turn.end) continue
+      const previous = finished.get(turn.end)
+      if (turn.steps.some((step) => step.kind === 'tool' && (runs.has(step.callId) || !step.result))) continue
+      if (
+        previous &&
+        previous.steps.length === turn.steps.length &&
+        previous.steps.every((step) => step.kind !== 'tool' || results.get(step.callId)?.body === step.result)
+      )
+        turns[index] = previous
+      else finished.set(turn.end, turn)
+    }
+  }
   return turns
 }
 

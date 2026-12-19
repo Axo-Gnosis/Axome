@@ -25,6 +25,8 @@
     lang = '',
     label,
     expanded = $bindable(false),
+    wrap = $bindable(false),
+    raw = $bindable(false),
     folderPath,
     sessionId,
     filePath,
@@ -34,6 +36,8 @@
     lang?: string
     label?: string
     expanded?: boolean
+    wrap?: boolean
+    raw?: boolean
     folderPath?: string
     sessionId?: string | null
     filePath?: string | null
@@ -47,14 +51,12 @@
   const displayLang = $derived(label ?? (trimmedLang || 'text'))
   const isPreviewable = $derived(MARKDOWN_FENCE_LANGS.has(normalizedLang) && depth < MAX_PREVIEW_DEPTH)
 
-  let raw = $state(false)
   const previewing = $derived(isPreviewable && !raw)
 
   let previewOverflows = $state(false)
   let rawOverflows = $state(false)
   const overflows = $derived(previewing ? previewOverflows : rawOverflows)
 
-  let wrap = $state(false)
   let copied = $state(false)
   let copyTimer: ReturnType<typeof setTimeout> | undefined
 

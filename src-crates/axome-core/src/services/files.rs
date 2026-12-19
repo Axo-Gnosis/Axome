@@ -630,12 +630,17 @@ fn read_dir_with_filter(
     // Children of an ignored directory are ignored too, and git never descends
     // to say so a second time.
     let parent_ignored = filter.is_ignored(dir_path, true);
+    // Every entry of this directory answers to the same ancestor `.gitignore`
+    // chain, so it is resolved once rather than per entry, and compaction
+    // extends it one directory at a time.
+    let chain = filter.ignore_chain(dir_path);
     let mut entries = read_entries(
         project_path,
         dir_path,
         show_hidden,
         parent_ignored,
         filter,
+        &chain,
         usize::MAX,
     )?;
     // Directories first, then case-insensitive alphabetical.
@@ -647,7 +652,7 @@ fn read_dir_with_filter(
         .into_iter()
         .map(|entry| {
             if entry.is_dir && filter.compact_folders {
-                compact(project_path, entry, show_hidden, filter)
+                compact(project_path, entry, show_hidden, filter, &chain)
             } else {
                 DirEntry {
                     name: entry.name,
@@ -671,25 +676,18 @@ fn read_entries(
     show_hidden: bool,
     parent_ignored: bool,
     filter: &ExplorerFilter,
+    chain: &IgnoreChain<'_>,
     limit: usize,
 ) -> Result<Vec<RawEntry>, ApiError> {
     let abs = project_path.join(dir_path);
-    // Every entry of this directory answers to the same ancestor `.gitignore`
-    // chain, so it is resolved once rather than per entry.
-    let chain = filter.ignore_chain(dir_path);
     let mut out = Vec::new();
     for entry in std::fs::read_dir(&abs)
         .map_err(|e| ApiError::Io(format!("Cannot read {}: {}", abs.display(), e)))?
     {
         let entry = entry.map_err(|e| ApiError::Io(e.to_string()))?;
-        if let Some(survivor) = survivor(
-            &entry,
-            dir_path,
-            show_hidden,
-            parent_ignored,
-            filter,
-            &chain,
-        )? {
+        if let Some(survivor) =
+            survivor(&entry, dir_path, show_hidden, parent_ignored, filter, chain)?
+        {
             out.push(survivor);
             if out.len() >= limit {
                 break;
@@ -754,7 +752,9 @@ fn compact(
     entry: RawEntry,
     show_hidden: bool,
     filter: &ExplorerFilter,
+    parent_chain: &IgnoreChain<'_>,
 ) -> DirEntry {
+    let mut chain = parent_chain.child(&entry.path);
     let mut row = DirEntry {
         name: entry.name,
         path: entry.path,
@@ -765,15 +765,22 @@ fn compact(
     };
 
     for _ in 0..MAX_COMPACT_HOPS {
-        let Ok(mut children) =
-            read_entries(project_path, &row.path, show_hidden, row.ignored, filter, 2)
-        else {
+        let Ok(mut children) = read_entries(
+            project_path,
+            &row.path,
+            show_hidden,
+            row.ignored,
+            filter,
+            &chain,
+            2,
+        ) else {
             break;
         };
         if children.len() != 1 || !children[0].is_dir {
             break;
         }
         let only = children.remove(0);
+        chain = chain.child(&only.path);
         row.name = format!("{}/{}", row.name, only.name);
         row.hops.push(std::mem::replace(&mut row.path, only.path));
         row.ignored = only.ignored;

@@ -74,6 +74,15 @@
   function childItem(event: JobEvent): ChildItem | null {
     return event.kind === 'deliverable' && event.item.kind === 'child' ? event.item : null
   }
+  // Own and member sections each have local indices, so use the position in the original job instead.
+  const itemKeys = $derived.by(() => {
+    const keys = new Map<ChildItem, string>()
+    step.events.forEach((event, i) => {
+      const item = childItem(event)
+      if (item) keys.set(item, step.id + ':' + i)
+    })
+    return keys
+  })
   function finals(events: JobEvent[]): ChildItem[] {
     return events.flatMap((event) => {
       const item = childItem(event)
@@ -174,7 +183,7 @@
         <span class="text-muted">{event.stopping ? 'Stopping' : 'Already stopped'}</span>
       {:else if event.kind === 'deliverable' && event.item.kind === 'child' && event.item.note}
         {@render row('note')}
-        <JobResult item={event.item} tone="note" {folderPath} {sessionId} />
+        <JobResult item={event.item} memoryKey={itemKeys.get(event.item)!} tone="note" {folderPath} {sessionId} />
       {/if}
     {/each}
     {#if live && !step.continues}
@@ -193,7 +202,7 @@
       <span class="text-xs font-semibold tracking-wide text-muted uppercase"
         >{item.partial ? 'Partial Result' : 'Result'}</span
       >
-      <JobResult {item} tone="result" {folderPath} {sessionId} />
+      <JobResult {item} memoryKey={itemKeys.get(item)!} tone="result" {folderPath} {sessionId} />
     </div>
   {/each}
 {/snippet}

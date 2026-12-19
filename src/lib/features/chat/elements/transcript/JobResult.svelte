@@ -3,20 +3,26 @@
   import * as Message from '$lib/features/chat/elements/message'
   import type { ChatDeliverable } from '$lib/types/backend'
   import { cn } from '$lib/utils/cn'
+  import { getTranscriptRowMemory } from './rowMemory.svelte'
 
   let {
     item,
+    memoryKey,
     tone,
     folderPath,
     sessionId
   }: {
     item: Extract<ChatDeliverable, { kind: 'child' }>
+    /** Transcript-unique id for this result, so its expansion survives the row unmounting. */
+    memoryKey: string
     tone: 'note' | 'result'
     folderPath: string
     sessionId: string | null
   } = $props()
 
-  let expanded = $state(false)
+  const memory = getTranscriptRowMemory()
+  const expandedKey = $derived(`job-result:${memoryKey}`)
+  const expanded = $derived(memory.get(expandedKey, false))
 
   const compact = $derived(item.value == null ? '' : JSON.stringify(item.value))
   const pretty = $derived(item.value == null ? '' : JSON.stringify(item.value, null, 2))
@@ -35,13 +41,22 @@
   {#if showText}
     {#if !expanded && isLong}
       <div class="line-clamp-4 whitespace-pre-wrap">{trimmed}</div>
-      <Button variant="text" size="xs" class="self-start px-0" onclick={() => (expanded = true)}
+      <Button variant="text" size="xs" class="self-start px-0" onclick={() => memory.set(expandedKey, true, false)}
         >Show full response</Button
       >
     {:else}
-      <Message.Response text={trimmed} streaming={false} {folderPath} {sessionId} class={markdownClass} />
+      <Message.Response
+        memoryKey={expandedKey}
+        text={trimmed}
+        streaming={false}
+        {folderPath}
+        {sessionId}
+        class={markdownClass}
+      />
       {#if expanded && isLong}
-        <Button variant="text" size="xs" class="self-start px-0" onclick={() => (expanded = false)}>Show less</Button>
+        <Button variant="text" size="xs" class="self-start px-0" onclick={() => memory.set(expandedKey, false, false)}
+          >Show less</Button
+        >
       {/if}
     {/if}
   {/if}

@@ -199,20 +199,16 @@
             </div>
           </div>
           <ExtensionDiagnostics controller={childController} />
-          <Conversation nav={childNav}>
-            {#if childController.connection === 'closed' || !childState}
-              <div class="py-4 text-center text-xs text-muted">
-                {childController.connection === 'closed'
-                  ? (childController.error ?? 'The subagent connection closed.')
-                  : 'Loading subagent transcript…'}
-              </div>
-            {/if}
-            {#each childTurns as turn, turnIndex (turn.id)}
-              <div
-                {@attach childNav.stop(`turn:${turn.id}`)}
-                data-turn-id={turn.id}
-                class="flex min-w-0 flex-col gap-4"
-              >
+          {#key childController}
+            <Conversation nav={childNav} controller={childController} turns={childTurns} rail={false}>
+              {#if childController.connection === 'closed' || !childState}
+                <div class="py-4 text-center text-xs text-muted">
+                  {childController.connection === 'closed'
+                    ? (childController.error ?? 'The subagent connection closed.')
+                    : 'Loading subagent transcript…'}
+                </div>
+              {/if}
+              {#snippet row(turn, turnIndex)}
                 {#if turn.user}
                   <UserBlock
                     entry={turn.user}
@@ -238,38 +234,38 @@
                     {onView}
                   />
                 {/if}
-              </div>
-            {/each}
-            {#snippet footer()}
-              {#if childController.connection !== 'closed' && !controller.readOnly && !childController.readOnly}
-                <QueuedMessages
-                  controller={childController}
-                  owner={{ folderPath, sessionId: selectedChild.kind.sessionId }}
-                  onEdited={() => childComposer?.focus()}
-                />
-                <PromptInput
-                  bind:this={childComposer}
-                  bind:parts={childController.draft}
-                  owner={{ folderPath, sessionId: selectedChild.kind.sessionId }}
-                  models={available}
-                  extensions={childController.extensions}
-                  running={childState?.live.running ?? false}
-                  paused={childController.connection !== 'live'}
-                  placeholder={childAsking
-                    ? 'Or reply here to steer instead…'
-                    : childState?.live.running
-                      ? 'Steer subagent…'
-                      : 'Follow up with subagent…'}
-                  commands={childState?.commands ?? []}
-                  onCommand={(n, a) => childController.runCommand(n, a)}
-                  onSubmit={() => childController.send()}
-                  onFollowUp={() => childController.followUp()}
-                  onStop={stopChild}
-                  onLeaveUp={() => childNav.enter()}
-                />
-              {/if}
-            {/snippet}
-          </Conversation>
+              {/snippet}
+              {#snippet footer()}
+                {#if childController.connection !== 'closed' && !controller.readOnly && !childController.readOnly}
+                  <QueuedMessages
+                    controller={childController}
+                    owner={{ folderPath, sessionId: selectedChild.kind.sessionId }}
+                    onEdited={() => childComposer?.focus()}
+                  />
+                  <PromptInput
+                    bind:this={childComposer}
+                    bind:parts={childController.draft}
+                    owner={{ folderPath, sessionId: selectedChild.kind.sessionId }}
+                    models={available}
+                    extensions={childController.extensions}
+                    running={childState?.live.running ?? false}
+                    paused={childController.connection !== 'live'}
+                    placeholder={childAsking
+                      ? 'Or reply here to steer instead…'
+                      : childState?.live.running
+                        ? 'Steer subagent…'
+                        : 'Follow up with subagent…'}
+                    commands={childState?.commands ?? []}
+                    onCommand={(n, a) => childController.runCommand(n, a)}
+                    onSubmit={() => childController.send()}
+                    onFollowUp={() => childController.followUp()}
+                    onStop={stopChild}
+                    onLeaveUp={() => childNav.enter()}
+                  />
+                {/if}
+              {/snippet}
+            </Conversation>
+          {/key}
         {/if}
       </Resizable.Pane>
     </Resizable.PaneGroup>

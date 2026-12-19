@@ -3,7 +3,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{symlink, PermissionsExt};
-use std::sync::Barrier;
+use std::sync::{Arc, Barrier};
 
 struct Repo {
     parent: PathBuf,

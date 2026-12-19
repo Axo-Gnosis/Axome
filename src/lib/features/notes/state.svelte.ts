@@ -26,8 +26,20 @@ export function hasNotesList(folderPath: string): boolean {
   return lists.get(folderPath)?.loaded ?? false
 }
 
+/** Only cached rows from a restored snapshot are showing: display them, but act on nothing until the list arrives. */
+export function isNotesPreview(folderPath: string): boolean {
+  const entry = lists.get(folderPath)
+  return !!entry && !entry.loaded && entry.notes.length > 0
+}
+
 export function getNotesError(folderPath: string): string | null {
   return lists.get(folderPath)?.error ?? null
+}
+
+/** Restore display rows only; edits require the new claim's list. */
+export function warmNotes(folderPath: string, notes: Note[]): void {
+  if (!lists.has(folderPath)) lists.set(folderPath, { notes, loaded: false, error: null })
+  void ensureNotes(folderPath)
 }
 
 /**
@@ -73,7 +85,10 @@ export function refreshNotesForFolder(folderPath: string): Promise<void> {
             lists.patch(folderPath, { notes, loaded: true, error: null })
           }
         } catch (error) {
-          if (current()) lists.patch(folderPath, { error: getErrorMessage(error) })
+          if (current()) {
+            if (!hasNotesList(folderPath)) lists.patch(folderPath, { notes: [] })
+            lists.patch(folderPath, { error: getErrorMessage(error) })
+          }
         }
       } while (current() && queue.again)
     } finally {
@@ -210,8 +225,9 @@ export function removeTag(folderPath: string, tag: string): Promise<void | null>
   return mutate('remove tag', () => backend.notes.renameTag(folderPath, tag, null))
 }
 
-/** The composer's `#` picker rows: matching open notes. */
+/** The composer's `#` picker rows: matching open notes. Empty until a list arrives, so a cached preview is never offered. */
 export function pickNotes(folderPath: string, query: string): { id: string; label: string; detail?: string }[] {
+  if (!hasNotesList(folderPath)) return []
   return searchNotes(folderPath, query)
     .filter((note) => !note.archived)
     .slice(0, 50)

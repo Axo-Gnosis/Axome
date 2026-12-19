@@ -177,7 +177,11 @@ export function splitTurn(
 }
 
 /** Merge each job's receipts and deliverables into one `JobStep`; receipts that name no job stay rows. */
-function foldJobs(segmentId: string, steps: GroupedStep[], jobs: ReadonlyMap<string, TranscriptJob>): TranscriptStep[] {
+function foldJobs(
+  segmentId: string,
+  steps: GroupedStep[],
+  getJobs: () => ReadonlyMap<string, TranscriptJob>
+): TranscriptStep[] {
   const folded: TranscriptStep[] = []
   const byJob = new Map<string, JobStep>()
   function add(job: string, event?: JobEvent) {
@@ -190,13 +194,13 @@ function foldJobs(segmentId: string, steps: GroupedStep[], jobs: ReadonlyMap<str
     if (event) step.events.push(event)
   }
   function deliver(item: ChatDeliverable) {
-    const { job, member } = resolveJob(item.jobId, jobs) ?? { job: item.jobId, member: null }
+    const { job, member } = resolveJob(item.jobId, getJobs()) ?? { job: item.jobId, member: null }
     add(job, { kind: 'deliverable', member, item })
   }
   for (const step of steps) {
     if (step.kind === 'notice' && step.notice.kind === 'jobWake') {
       for (const ref of step.notice.jobs) {
-        const resolved = resolveJob(ref, jobs)
+        const resolved = resolveJob(ref, getJobs())
         if (resolved) add(resolved.job)
       }
       for (const item of step.notice.deliverables) deliver(item)
@@ -220,12 +224,12 @@ function foldJobs(segmentId: string, steps: GroupedStep[], jobs: ReadonlyMap<str
       if (job) event = { job, event: { kind: 'spawn', member: null, call } }
     } else if (call.name === 'send') {
       const sent = sendReceipt(call.details)
-      const resolved = sent && sent.kind !== 'note' ? resolveJob(sent.to, jobs) : null
+      const resolved = sent && sent.kind !== 'note' ? resolveJob(sent.to, getJobs()) : null
       if (sent && sent.kind !== 'note' && resolved)
         event = { job: resolved.job, event: { kind: 'send', member: resolved.member, call, send: sent.kind } }
     } else if (call.name === 'kill') {
       const killed = killReceipt(call.details)
-      const resolved = killed ? resolveJob(killed.id, jobs) : null
+      const resolved = killed ? resolveJob(killed.id, getJobs()) : null
       if (killed && resolved)
         event = {
           job: resolved.job,
@@ -233,7 +237,9 @@ function foldJobs(segmentId: string, steps: GroupedStep[], jobs: ReadonlyMap<str
         }
     } else if (call.name === 'wait') {
       const waited = waitReceipt(call.details)
-      const targets = (waited?.reason === 'results' ? waited.jobs : []).flatMap((ref) => resolveJob(ref, jobs) ?? [])
+      const targets = (waited?.reason === 'results' ? waited.jobs : []).flatMap(
+        (ref) => resolveJob(ref, getJobs()) ?? []
+      )
       const only = new Set(targets.map((target) => target.job)).size === 1
       const members = new Set(targets.map((target) => target.member))
       if (only) add(targets[0].job, { kind: 'wait', member: members.size === 1 ? targets[0].member : null, call })
@@ -252,7 +258,10 @@ function foldJobs(segmentId: string, steps: GroupedStep[], jobs: ReadonlyMap<str
  * other visible messages stay in order and end the current fold, even while streaming. Inside a fold,
  * each job's coordination receipts and deliverables become one `JobStep`.
  */
-export function segmentSteps(steps: GroupedStep[], jobs: ReadonlyMap<string, TranscriptJob>): TranscriptSegment[] {
+export function segmentSteps(
+  steps: GroupedStep[],
+  getJobs: () => ReadonlyMap<string, TranscriptJob>
+): TranscriptSegment[] {
   type Run = { id: string; narration: TextStep | null; steps: GroupedStep[] }
   const isRun = (item: GroupedStep | Run | undefined): item is Run => !!item && !('kind' in item)
   const runs: (GroupedStep | Run)[] = []
@@ -286,7 +295,9 @@ export function segmentSteps(steps: GroupedStep[], jobs: ReadonlyMap<string, Tra
     titled.push(item)
   }
   const segments = titled.map((run): TranscriptSegment =>
-    isRun(run) ? { kind: 'work', id: run.id, narration: run.narration, steps: foldJobs(run.id, run.steps, jobs) } : run
+    isRun(run)
+      ? { kind: 'work', id: run.id, narration: run.narration, steps: foldJobs(run.id, run.steps, getJobs) }
+      : run
   )
   const later = new Set<string>()
   for (let index = segments.length - 1; index >= 0; index--) {

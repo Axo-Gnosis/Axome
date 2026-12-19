@@ -29,6 +29,7 @@
   import { KeyHint } from '../key-hint'
   import { chatShortcut } from '$lib/features/chat/keymap/bindings.svelte'
   import { pickNotes } from '$lib/features/notes/state.svelte'
+  import { getTranscriptRowMemory } from './rowMemory.svelte'
 
   let {
     entry,
@@ -49,6 +50,8 @@
   } = $props()
 
   let input = $state<PromptInput>()
+  const memory = getTranscriptRowMemory()
+  const partKey = (index: number) => `user-part:${entry.id}:${index}`
   const skill = $derived(invokedCommand(entry.body.parts, commands, 'skill'))
   const keywords = $derived(
     entry.body.keywords.map((name) => ({
@@ -191,7 +194,14 @@
               />{/if}{#each segments(texts[index], marks?.[index] ?? []) as segment}{#if segment.match}{@render keywordMark(
                   segment.text,
                   segment.match.name
-                )}{:else}{segment.text}{/if}{/each}{:else}<PartChip {part} {owner} interactive />{/if}{/each}
+                )}{:else}{segment.text}{/if}{/each}{:else}<PartChip
+              {part}
+              {owner}
+              interactive
+              bind:expanded={
+                () => memory.get(partKey(index), false), (value) => memory.set(partKey(index), value, false)
+              }
+            />{/if}{/each}
       </div>
       {#if unmarked.length}
         <div class="mt-2 flex flex-wrap gap-1.5">

@@ -13,6 +13,7 @@
   import FileIcon from '$lib/icons/FileIcon.svelte'
   import type { ChatFileChange } from '$lib/types/backend'
   import { disclose } from './disclose'
+  import { getTranscriptRowMemory } from './rowMemory.svelte'
 
   let {
     turn,
@@ -34,7 +35,9 @@
   })
   const summary = $derived(summarizeChanges(files))
 
-  let open = $state(false)
+  const memory = getTranscriptRowMemory()
+  const openKey = $derived(`turn-changes:${turn.id}`)
+  const open = $derived(memory.get(openKey, false))
 
   function review(initialFile: string | null) {
     if (!sessionId) return
@@ -56,7 +59,7 @@
       <button
         type="button"
         aria-expanded={open}
-        onclick={() => (open = !open)}
+        onclick={() => memory.set(openKey, !open, false)}
         class="flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded text-left text-sm text-fg transition-colors hover:text-bright focus-visible:shadow-focus-ring focus-visible:outline-none"
       >
         <DisclosureChevron {open} size={14} class="text-muted" />

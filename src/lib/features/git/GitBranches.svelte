@@ -15,7 +15,9 @@
   import { IconButton, iconButtonVariants } from '$lib/components/ui/button'
   import * as ContextMenu from '$lib/components/ui/context-menu'
   import * as DropdownMenu from '$lib/components/ui/dropdown-menu'
+  import { untrack } from 'svelte'
   import * as Tooltip from '$lib/components/ui/tooltip'
+  import BranchListStatus from './dialogs/BranchListStatus.svelte'
   import { SearchInput } from '$lib/components/ui/input'
   import * as branches from '$lib/features/git/branches.svelte'
   import AheadBehindBadge from '$lib/features/git/AheadBehindBadge.svelte'
@@ -45,6 +47,7 @@
   import { basename } from '$lib/utils/paths'
   import { localNameForRemoteRef } from '$lib/features/git/gitRefs'
   import GitCommitRow from '$lib/features/git/GitCommitRow.svelte'
+  import GitCommitList from '$lib/features/git/GitCommitList.svelte'
   import { GRAPH_COLORS } from '$lib/features/git/graph'
   import { openGitDialog } from './dialogs/host.svelte'
   import {
@@ -74,7 +77,8 @@
     Delete02Icon
   } from '@hugeicons/core-free-icons'
   import Icon from '$lib/icons/Icon.svelte'
-  import type { BranchSummary, CommitDetail, GitWorktreeCheckout, GraphCommit } from '$lib/types/backend'
+  import type { BranchSummary, GitWorktreeCheckout, GraphCommit } from '$lib/types/backend'
+  import { createCommitDetails } from './commitDetails'
   import { formatFullDate, timeAgo } from '$lib/utils/date'
   import { SvelteMap } from 'svelte/reactivity'
 
@@ -102,12 +106,13 @@
 
   let expandedBranch = $state<string | null>(null)
   let historyByBranch = new SvelteMap<string, BranchHistoryEntry>()
-  let commitDetailCache = new SvelteMap<string, CommitDetail>()
+  const details = $derived(createCommitDetails(folderPath))
 
   // Mount: load entry. Don't depend on `entry` here; the load
   // populates it.
   $effect(() => {
-    void branches.loadFor(folderPath)
+    const path = folderPath
+    untrack(() => void branches.loadFor(path))
   })
 
   async function runFetch() {
@@ -179,19 +184,6 @@
     return graphColor(branch) ?? GRAPH_COLORS[0]
   }
 
-  async function fetchCommitDetail(hash: string): Promise<CommitDetail | null> {
-    const cached = commitDetailCache.get(hash)
-    if (cached) return cached
-    const path = folderPath
-    const detail = await backend.git.getCommitDetail(path, hash)
-    if (path === folderPath && detail) commitDetailCache.set(hash, detail)
-    return detail
-  }
-
-  function prefetchCommitDetail(hash: string) {
-    if (!commitDetailCache.has(hash)) void fetchCommitDetail(hash)
-  }
-
   async function loadBranchHistory(branch: BranchSummary, limit: number) {
     const requestLimit = limit + 1
     const existing = historyByBranch.get(branch.name)
@@ -235,12 +227,12 @@
     if (!existing) void loadBranchHistory(branch, BRANCH_HISTORY_PAGE_SIZE)
   }
 
-  // Currently checked-out branch. Used for merge / rebase target
-  // labels and as the default base for "+New branch".
+  // Currently checked-out branch. Used for merge / rebase target labels.
   let currentName = $derived(entry?.list.find((b) => b.isCurrent)?.name ?? '')
 
   function openCreateDialog(base?: string) {
-    openGitDialog({ kind: 'create_branch', folderPath, base: base ?? (currentName || 'HEAD') })
+    // No explicit base: the dialog reads the current branch from the fresh list, not this possibly cached one.
+    openGitDialog({ kind: 'create_branch', folderPath, base: base ?? null })
   }
 
   function openCreateWorktreeDialog(branch: BranchSummary) {
@@ -413,9 +405,9 @@
     </DropdownMenu.Root>
   </div>
 
-  <div class="min-h-0 flex-1 overflow-y-auto">
-    {#if !entry}
-      <div class="px-2.5 py-2 text-sm text-subtle">Loading branches…</div>
+  <div class="min-h-0 flex-1 overflow-y-auto" inert={entry?.preview}>
+    {#if !entry || entry.error}
+      <div class="px-2.5 py-2"><BranchListStatus {folderPath} /></div>
     {:else if entry.list.length === 0}
       <div class="px-2.5 py-2 text-sm text-subtle">No branches yet.</div>
     {:else}
@@ -524,17 +516,20 @@
     {:else if !history || history.commits.length === 0}
       <SidebarNote {depth} class="text-subtle">No commits found.</SidebarNote>
     {:else}
-      {#each history.commits as commit (commit.hash)}
-        <GitCommitRow
-          {folderPath}
-          {commit}
-          detail={commitDetailCache.get(commit.hash) ?? null}
-          graphColor={color}
-          showRefs={false}
-          indent={treeIndentValue(depth)}
-          onPrefetch={prefetchCommitDetail}
-        />
-      {/each}
+      <GitCommitList {folderPath} commits={history.commits} {details}>
+        {#snippet children(tether)}
+          {#each history.commits as commit (commit.hash)}
+            <GitCommitRow
+              {commit}
+              graphColor={color}
+              showRefs={false}
+              indent={treeIndentValue(depth)}
+              {tether}
+              onPrefetch={details.prefetch}
+            />
+          {/each}
+        {/snippet}
+      </GitCommitList>
 
       {#if history.loading}
         <SidebarNote {depth} class="text-subtle">Loading commits...</SidebarNote>

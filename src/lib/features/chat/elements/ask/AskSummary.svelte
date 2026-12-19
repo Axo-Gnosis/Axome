@@ -4,6 +4,7 @@
   import * as Message from '$lib/features/chat/elements/message'
   import { formatCount, formatDuration, formatTime } from '../../format'
   import type { ToolStep } from '../../turns'
+  import { getTranscriptRowMemory } from '../transcript/rowMemory.svelte'
   import AskAnswerRow from './AskAnswerRow.svelte'
   import { askKey, askSections } from './askDocument'
   import { parseAskResult } from './askResult'
@@ -18,7 +19,9 @@
     sessionId: string | null
   } = $props()
 
-  let open = $state(false)
+  const memory = getTranscriptRowMemory()
+  const openKey = $derived(`ask-summary:${call.id}`)
+  const open = $derived(memory.get(openKey, false))
   const result = $derived(parseAskResult(call))
   const count = $derived(result.blocks?.filter((block) => block.type !== 'markdown').length ?? 0)
   // One line of the first Markdown block, as plain text, to say what was asked.
@@ -58,7 +61,13 @@
   {:else if result.outcome === 'answered' || result.outcome === 'timedOut' || result.outcome === 'dismissed'}
     {#each askSections(result.blocks) as section, index (index)}
       {#if section.type === 'markdown'}
-        <Message.Response text={section.text} streaming={false} {folderPath} {sessionId} />
+        <Message.Response
+          memoryKey={openKey + ':' + index}
+          text={section.text}
+          streaming={false}
+          {folderPath}
+          {sessionId}
+        />
       {:else}
         <div class="flex min-w-0 flex-col divide-y divide-edge rounded-lg border border-edge">
           {#each section.questions as question (question.id)}
@@ -90,7 +99,7 @@
       </p>
     {/if}
   {:else}
-    <details bind:open class="min-w-0">
+    <details bind:open={() => open, (value) => memory.set(openKey, value, false)} class="min-w-0">
       <summary
         class="flex min-w-0 cursor-pointer list-none items-center gap-2 rounded text-sm focus-visible:shadow-focus-ring focus-visible:outline-none [&::-webkit-details-marker]:hidden"
       >
@@ -101,7 +110,13 @@
       <div class="flex min-w-0 flex-col gap-2 ps-5.5 pt-2">
         {#each result.blocks as block, index (index)}
           {#if block.type === 'markdown'}
-            <Message.Response text={block.text} streaming={false} {folderPath} {sessionId} />
+            <Message.Response
+              memoryKey={openKey + ':' + index}
+              text={block.text}
+              streaming={false}
+              {folderPath}
+              {sessionId}
+            />
           {:else}
             <p class="text-sm wrap-anywhere text-muted">{block.question}</p>
           {/if}

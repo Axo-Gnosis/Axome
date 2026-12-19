@@ -7,6 +7,7 @@
   import { groupVerb, toolHeader, toolIcon } from '../tool/toolHeader'
   import { toolGroupFoldId, type ToolGroupStep } from './groupSteps'
   import RailRow from './RailRow.svelte'
+  import { getTranscriptRowMemory } from './rowMemory.svelte'
   import ToolBlock from './ToolBlock.svelte'
 
   let {
@@ -35,7 +36,9 @@
   const name = $derived(group.calls[0].name)
   const headers = $derived(group.calls.map((call) => toolHeader(call, folderPath)))
   const INITIAL_VISIBLE = 50
-  let showAll = $state(false)
+  const memory = getTranscriptRowMemory()
+  const showAllKey = $derived(`${viewId}:all`)
+  const showAll = $derived(memory.get(showAllKey, false))
   const failed = $derived(group.calls.filter((call) => call.status === 'error').length)
   const running = $derived(group.calls.filter((call) => call.status === 'running' || call.status === 'writing').length)
   const visibleCalls = $derived(
@@ -100,7 +103,10 @@
     {/each}
     {#if hiddenCount > 0}
       <div class="py-1">
-        <MoreButton label={`show remaining ${formatCount(hiddenCount, 'call')}`} onExpand={() => (showAll = true)} />
+        <MoreButton
+          label={`show remaining ${formatCount(hiddenCount, 'call')}`}
+          onExpand={() => memory.set(showAllKey, true, false)}
+        />
       </div>
     {/if}
   </div>

@@ -9,6 +9,7 @@
   import { localHostLabel } from '$lib/features/remotes/servers.svelte'
   import { createWorktree } from '$lib/features/git/actions.svelte'
   import * as branches from '$lib/features/git/branches.svelte'
+  import BranchListStatus from '$lib/features/git/dialogs/BranchListStatus.svelte'
   import DialogError from '$lib/features/git/dialogs/DialogError.svelte'
   import { runDialogSubmit } from '$lib/features/git/dialogs/runDialogSubmit.svelte'
   import { FolderOpenIcon } from '@hugeicons/core-free-icons'
@@ -37,7 +38,7 @@
 
   let mode = $state<GitWorktreeCheckout['kind']>(initial.kind)
   let name = $state(initial.kind === 'new_branch' ? initial.name : '')
-  let existingBranch = $state(initial.kind === 'existing_branch' ? initial.name : '')
+  let pickedExisting = $state(initial.kind === 'existing_branch' ? initial.name : '')
   let base = $state(initial.kind === 'new_branch' ? initial.base : 'HEAD')
   let revision = $state(initial.kind === 'detached' ? initial.rev : 'HEAD')
   let destination = $state('')
@@ -50,13 +51,16 @@
   let suggestionRefresh = $state(0)
   let suggestionGeneration = 0
 
-  let entry = $derived(branches.byFolder.get(initiatingRootPath))
+  // A restored preview list may name branches that no longer exist, so choices wait for the fresh one.
+  let loading = $derived(!branches.hasBranchList(initiatingRootPath))
+  let list = $derived(loading ? [] : (branches.byFolder.get(initiatingRootPath)?.list ?? []))
   let existingOptions = $derived(
-    entry?.list
+    list
       .filter((branch) => branch.kind === 'local' && !branch.isCurrent && branch.worktreePath === null)
-      .map((branch) => branch.name) ?? []
+      .map((branch) => branch.name)
   )
-  let refOptions = $derived([...new Set(['HEAD', ...(entry?.list.map((branch) => branch.name) ?? [])])])
+  let existingBranch = $derived(existingOptions.includes(pickedExisting) ? pickedExisting : '')
+  let refOptions = $derived([...new Set(['HEAD', ...list.map((branch) => branch.name)])])
   let checkout = $derived.by((): GitWorktreeCheckout => {
     if (mode === 'existing_branch') return { kind: 'existing_branch', name: existingBranch }
     if (mode === 'detached') return { kind: 'detached', rev: revision.trim() }
@@ -64,11 +68,12 @@
   })
   let nameError = $derived(mode === 'new_branch' && name.length > 0 ? validateBranchName(name) : null)
   let validCheckout = $derived(
-    mode === 'existing_branch'
-      ? existingOptions.includes(existingBranch)
-      : mode === 'detached'
-        ? revision.trim().length > 0
-        : name.length > 0 && !nameError && base.trim().length > 0
+    !loading &&
+      (mode === 'existing_branch'
+        ? existingBranch.length > 0
+        : mode === 'detached'
+          ? revision.trim().length > 0
+          : name.length > 0 && !nameError && base.trim().length > 0)
   )
 
   const submitState = runDialogSubmit({
@@ -89,10 +94,6 @@
       !suggestionBusy &&
       (destinationEdited || !suggestionError)
   )
-
-  $effect(() => {
-    void branches.loadFor(initiatingRootPath)
-  })
 
   $effect(() => {
     // Picking the same root again is still an explicit request for a fresh suggestion.
@@ -199,6 +200,7 @@
               <span class="text-xs font-medium text-muted">Based On</span>
               <Input
                 bind:value={base}
+                disabled={loading}
                 list={refChoicesId}
                 placeholder="HEAD"
                 class="font-mono text-sm"
@@ -209,23 +211,27 @@
             <label class="block space-y-1">
               <span class="text-xs font-medium text-muted">Branch</span>
               <Select
-                bind:value={existingBranch}
-                disabled={blocked}
+                value={existingBranch}
+                onValueChange={(next) => (pickedExisting = next)}
+                disabled={blocked || loading}
                 class="font-mono"
                 placeholder="Select a local branch"
                 items={existingOptions}
               />
             </label>
-            {#if existingOptions.length === 0}
-              <p class="text-xs text-subtle">No unoccupied local branches available.</p>
-            {:else}
-              <p class="text-xs text-subtle">Branches already checked out in a worktree are excluded.</p>
+            {#if !loading}
+              <p class="text-xs text-subtle">
+                {existingOptions.length === 0
+                  ? 'No unoccupied local branches available.'
+                  : 'Branches already checked out in a worktree are excluded.'}
+              </p>
             {/if}
           {:else}
             <label class="block space-y-1">
               <span class="text-xs font-medium text-muted">Commit or Ref</span>
               <Input
                 bind:value={revision}
+                disabled={loading}
                 list={refChoicesId}
                 placeholder="HEAD"
                 class="font-mono text-sm"
@@ -234,6 +240,8 @@
             </label>
             <p class="text-xs text-subtle">Creates a detached HEAD without a branch.</p>
           {/if}
+
+          <BranchListStatus folderPath={initiatingRootPath} />
 
           <datalist id={refChoicesId}>
             {#each refOptions as ref (ref)}<option value={ref}></option>{/each}

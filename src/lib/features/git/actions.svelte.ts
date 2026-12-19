@@ -26,7 +26,7 @@ import {
 } from '$lib/features/git/state.svelte'
 import { runNotifiedTask, type RunNotifiedTaskOptions } from '$lib/features/notifications/runNotifiedTask'
 import { notify } from '$lib/features/notifications/state.svelte'
-import { forgetWorktree, refreshWorktreeRepository, refreshWorktrees } from '$lib/features/git/worktrees.svelte'
+import { forgetWorktree, refreshWorktreeRepository } from '$lib/features/git/worktrees.svelte'
 import { removeSavedProject } from '$lib/features/projects/state.svelte'
 import { openTaskRun } from '$lib/features/tasks/service.svelte'
 import { runWithWorktreeClose } from '$lib/features/workbench/actions.svelte'
@@ -874,11 +874,14 @@ async function runSequencerAction(folderPath: string, action: GitSequencerAction
       (await runNotifiedGitAction(folderPath, notification, async () => {
         // A failed continue/skip can have consumed a commit before the next conflict.
         // Await its refresh too, then rethrow through the normal notification path.
-        const failure = await runGitAction(folderPath, (path) =>
-          backend.git.sequencer(path, operation.kind, action).then(
-            () => null,
-            (error: unknown) => ({ error })
-          )
+        const failure = await runGitAction(
+          folderPath,
+          (path) =>
+            backend.git.sequencer(path, operation.kind, action).then(
+              () => null,
+              (error: unknown) => ({ error })
+            ),
+          { waitForSummary: true }
         )
         if (failure) throw failure.error
         return true
@@ -972,7 +975,10 @@ async function planConflictResolution(conflicts: GitConflict[]): Promise<Conflic
 async function applyConflictPlan(folderPath: string, plan: ConflictPlan): Promise<boolean> {
   if (plan.staged.length > 0 && !(await stageFiles(folderPath, plan.staged))) return false
   if (plan.deleted.length > 0) {
-    await runGitAction(folderPath, (path) => backend.git.conflicts(path, { kind: 'delete', files: plan.deleted }))
+    // A following Stage All builds its optimistic patch from this summary.
+    await runGitAction(folderPath, (path) => backend.git.conflicts(path, { kind: 'delete', files: plan.deleted }), {
+      waitForSummary: true
+    })
   }
   return true
 }
@@ -1003,20 +1009,14 @@ export async function createWorktree(
   checkout: GitWorktreeCheckout,
   onCreated?: () => void
 ): Promise<Extract<GitWorktreeResult, { kind: 'added' }>> {
-  let result: GitWorktreeResult
-  try {
-    result = await runGitAction(folderPath, (path) =>
-      backend.git.worktree(path, { kind: 'add', destination, checkout })
-    )
-  } catch (error) {
-    await refreshWorktrees(folderPath)
-    throw error
-  }
+  const result = await runGitAction(folderPath, (path) =>
+    backend.git.worktree(path, { kind: 'add', destination, checkout })
+  )
   if (result.kind !== 'added') throw new Error('The host returned an unexpected worktree creation result.')
   onCreated?.()
   try {
-    const inventory = await refreshWorktrees(folderPath)
-    if (inventory) await refreshWorktreeRepository(inventory)
+    // runGitAction already scheduled fresh inventory, refs and status.
+    // Opening the new checkout doesn't depend on any of those reads.
     if (result.warnings.length > 0 || !result.copyComplete) {
       notify.warning(
         result.copyComplete ? 'Worktree setup warnings' : 'Worktree setup incomplete',
@@ -1131,9 +1131,7 @@ export async function removeWorktree(folderPath: string, worktreePath: string): 
 export async function pruneWorktrees(folderPath: string): Promise<void> {
   await runNotifiedTask(
     async () => {
-      const inventory = await backend.git.listWorktrees(folderPath)
       await runGitAction(folderPath, (path) => backend.git.worktree(path, { kind: 'prune' }))
-      await refreshWorktreeRepository(inventory)
     },
     {
       loading: { title: 'Pruning worktrees' },
@@ -1257,8 +1255,10 @@ export async function checkoutRef(folderPath: string, target: CheckoutTarget): P
         target = { kind: 'branch', name: localName }
       }
     }
+    // Compare against fresh status: the cached branch may predate a checkout that just returned.
+    let { dirty, summary } = await dirtyCheck(folderPath)
     // A remote ref can resolve to the branch already checked out; nothing to switch.
-    if (target.kind === 'branch' && getGitSummary(folderPath)?.branch === target.name) return false
+    if (target.kind === 'branch' && summary?.branch === target.name) return false
     const localName = target.kind === 'branch' ? target.name : target.kind === 'remote' ? target.localName : null
     if (localName !== null && (await offerOccupiedWorktree(folderPath, localName))) return false
     const label = target.kind === 'detached' ? target.label : target.kind === 'branch' ? target.name : target.localName
@@ -1268,7 +1268,6 @@ export async function checkoutRef(folderPath: string, target: CheckoutTarget): P
         : target.kind === 'remote'
           ? { kind: 'checkout_remote' as const, remoteName: target.remoteName, localName: target.localName }
           : { kind: 'checkout_detached' as const, rev: target.rev }
-    let { dirty, summary } = await dirtyCheck(folderPath)
     if (!dirty) {
       try {
         await runGitAction(folderPath, (path) => backend.git.branch(path, op))
@@ -1345,7 +1344,13 @@ export async function pickRef(
     })
   ])
   if (!tagList) return null
-  const list = branchesByFolder.get(folderPath)?.list ?? []
+  const entry = branchesByFolder.get(folderPath)
+  if (!entry || entry.preview) return null
+  if (entry.error) {
+    notify.error(options.errorTitle, entry.error)
+    return null
+  }
+  const list = entry.list
   const kindsByName = new Map<string, Set<RefPick['kind']>>()
   for (const branch of list) {
     const kind = branch.kind === 'local' ? 'branch' : 'remote'

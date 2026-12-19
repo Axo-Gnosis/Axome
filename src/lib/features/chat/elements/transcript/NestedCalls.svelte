@@ -11,6 +11,10 @@
   import { groupSteps, type GroupedStep } from './groupSteps'
   import ToolBlock from './ToolBlock.svelte'
   import ToolGroup from './ToolGroup.svelte'
+  import { getTranscriptRowMemory } from './rowMemory.svelte'
+
+  type Fetched =
+    { status: 'loading' } | { status: 'failed'; error: string } | { status: 'loaded'; calls: ChatNestedToolCall[] }
 
   let {
     folderPath,
@@ -56,26 +60,37 @@
     status !== 'writing' && (isLive ? totalCalls > 0 || (liveProgress?.cells.length ?? 0) > 0 : totalCalls > 0)
   )
 
-  let callsOpen = $state(false)
-  let loading = $state(false)
-  let loadError = $state<string | null>(null)
-  let loaded = $state<ChatNestedToolCall[] | null>(null)
+  // The fetched calls are kept with the open state, so a remounted row shows them without refetching.
+  const memory = getTranscriptRowMemory()
+  const key = $derived(`nested-calls:${background ? 'job' : 'call'}:${rootCallId}`)
+  const callsOpen = $derived(memory.get(`${key}:open`, false))
+  const fetched = $derived(memory.get<Fetched | null>(`${key}:fetched`, null))
+  const loading = $derived(fetched?.status === 'loading')
+  const loadError = $derived(fetched?.status === 'failed' ? fetched.error : null)
+  const loaded = $derived(fetched?.status === 'loaded' ? fetched.calls : null)
 
   const grouped = $derived<GroupedStep[]>(
     loaded ? groupSteps(loaded.map((item) => nestedToolStep(rootCallId, item))) : []
   )
 
   async function toggleCalls() {
-    callsOpen = !callsOpen
-    if (!callsOpen || loaded !== null || loading || !sessionId) return
-    loading = true
-    loadError = null
+    const fetchedKey = `${key}:fetched`
+    const open = !callsOpen
+    memory.set(`${key}:open`, open, false)
+    if (!open || loaded !== null || loading || !sessionId) return
+    memory.set(fetchedKey, { status: 'loading' } satisfies Fetched, null)
     try {
-      loaded = await backend.chat.nestedCalls(folderPath, sessionId, rootCallId)
+      const calls = await backend.chat.nestedCalls(folderPath, sessionId, rootCallId)
+      memory.set(fetchedKey, { status: 'loaded', calls } satisfies Fetched, null)
     } catch (error) {
-      loadError = error instanceof Error ? error.message : String(error)
-    } finally {
-      loading = false
+      memory.set(
+        fetchedKey,
+        {
+          status: 'failed',
+          error: error instanceof Error ? error.message : String(error)
+        } satisfies Fetched,
+        null
+      )
     }
   }
 </script>

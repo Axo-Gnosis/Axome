@@ -18,7 +18,7 @@ import type {
 import { getErrorMessage } from '$lib/utils/client-error'
 import { hostRoot } from '$lib/utils/paths'
 import { changeGroups } from './changes'
-import { transcriptTurns, type SetupChange } from './turns'
+import { transcriptTurns, type SetupChange, type FinishedTurns, type Turn } from './turns'
 import { askKey, createAskDraft, validAskBlocks, type AskDraft } from './elements/ask/askDocument'
 import { getChatModels, loadChatModels, MODELS_HINT } from './models.svelte'
 import { CONTENT_LIMIT, CONTENT_LIMIT_MESSAGE, contentBytes, hasContent, prependQueuedParts } from './parts/parts'
@@ -65,16 +65,50 @@ function mergeJobOutput(prev: ChatJobOutput | undefined, event: JobOutputEvent):
   }
 }
 
+// A journal entry is final on arrival. Only its containing list changes; don't
+// turn every block, tool argument and result in history into reactive state.
+function attachedState({ entries: initial, ...snapshot }: ChatState) {
+  let entries = $state.raw(initial)
+  const finished: FinishedTurns = new WeakMap()
+  return {
+    ...snapshot,
+    finished,
+    get entries() {
+      return entries
+    },
+    append(entry: ChatEntry) {
+      entries = [...entries, entry]
+    }
+  }
+}
+
 export class ChatController {
   readonly folderPath: string
   readonly #callbacks: ChatCallbacks | undefined
   #sessionId = $state<string | null>(null)
   #observeExisting: boolean
   #creating: Promise<string> | null = null
-  state = $state<ChatState | null>(null)
+  state = $state<ReturnType<typeof attachedState> | null>(null)
+  // A text block first enters the list when it has something to show. Once
+  // visible, its consumer reads its growing text without invalidating the list.
+  readonly #stream = $derived(
+    this.state?.streaming?.map((block) => {
+      if (block.type !== 'text') return block
+      const visible = $derived(/\S/.test(block.text))
+      return {
+        type: 'text' as const,
+        get visible() {
+          return visible
+        },
+        get text() {
+          return block.text
+        }
+      }
+    })
+  )
   readonly turns = $derived.by(() => {
     const chat = this.state
-    return chat ? transcriptTurns(chat.entries, chat.streaming, chat.live) : []
+    return chat ? transcriptTurns(chat.entries, this.#stream ?? null, chat.live, chat.finished) : []
   })
   /** Accepted mode results by the `yield` call id they came from, read from the `modeChange` that recorded them. */
   readonly acceptedResults = $derived(
@@ -255,7 +289,7 @@ export class ChatController {
           this.#dismissedDiagnostics = []
           this.changes = null
         }
-        this.state = event.state
+        this.state = attachedState(event.state)
         // Also after branch navigation, which changes the answer without a file event.
         this.#refreshChanges(0)
         this.#reconcileAsks()
@@ -268,7 +302,7 @@ export class ChatController {
         break
       case 'entry':
         if (this.state) {
-          this.state.entries.push(event.entry)
+          this.state.append(event.entry)
           if (event.entry.body.kind === 'assistant') this.state.streaming = null
         }
         break
@@ -320,8 +354,12 @@ export class ChatController {
               arguments: delta.arguments,
               partial: delta.partial
             }
-            if (delta.index === blocks.length) blocks.push(block)
-            else blocks[delta.index] = block
+            const previous = blocks[delta.index]
+            if (!previous) blocks.push(block)
+            else if (previous.type === 'toolCall' && previous.id === block.id && previous.name === block.name) {
+              previous.arguments = block.arguments
+              previous.partial = block.partial
+            } else blocks[delta.index] = block
           } else if (delta.index === blocks.length) {
             blocks.push(
               delta.type === 'text'
@@ -713,4 +751,23 @@ export class ChatController {
     this.#changesSeq++
     this.connection = 'detached'
   }
+}
+
+/**
+ * Turns that must stay mounted in a windowed transcript: an unmounted review would lose its
+ * feedback, and an unmounted question or inline edit would drop its keyboard stops or move focus
+ * when recreated.
+ */
+export function interactiveTurnIds(controller: ChatController, turns: Turn[]): string[] {
+  const live = controller.state?.live
+  const editing = controller.editing?.entryId
+  const ids = new Set([...(live?.reviews ?? []), ...(live?.questions ?? [])].map((item) => item.callId))
+  if (!editing && !ids.size) return []
+  return turns
+    .filter(
+      (turn) =>
+        (editing && turn.user?.id === editing) ||
+        turn.steps.some((step) => step.kind === 'tool' && ids.has(step.callId))
+    )
+    .map((turn) => turn.id)
 }

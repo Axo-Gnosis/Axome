@@ -77,6 +77,7 @@
       <div class="cursor-pointer py-0.5" onclick={fold}>
         <!-- Markdown's unlayered defaults otherwise win over these utilities. -->
         <Message.Response
+          memoryKey={thought.id}
           {text}
           streaming={thought.streaming}
           {folderPath}

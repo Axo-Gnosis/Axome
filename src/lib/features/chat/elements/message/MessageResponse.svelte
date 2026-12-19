@@ -4,11 +4,13 @@
   import CodeBlock from '$lib/components/markdown/CodeBlock.svelte'
   import MarkdownRenderer from '$lib/components/markdown/MarkdownRenderer.svelte'
   import { splitMessageBlocks } from '$lib/components/markdown/markdownBlocks'
+  import { getTranscriptRowMemory } from '../transcript/rowMemory.svelte'
   import { cn } from '$lib/utils/cn'
 
   let {
     text,
     streaming,
+    memoryKey,
     folderPath,
     sessionId,
     class: className,
@@ -16,10 +18,12 @@
   }: HTMLAttributes<HTMLDivElement> & {
     text: string
     streaming: boolean
+    memoryKey: string
     folderPath?: string
     sessionId?: string | null
   } = $props()
 
+  const memory = getTranscriptRowMemory()
   let sampled = $state(untrack(() => text))
   let timer: ReturnType<typeof setTimeout> | undefined
   const shown = $derived(streaming ? sampled : text)
@@ -46,7 +50,18 @@
 <div data-slot="message-response" class={cn('flex flex-col gap-3', className)} {...rest}>
   {#each blocks as block, i (i)}
     {#if block.kind === 'code'}
-      <CodeBlock code={block.code} lang={block.lang} {folderPath} {sessionId} />
+      {@const key = 'code:' + memoryKey + ':' + i}
+      <CodeBlock
+        code={block.code}
+        lang={block.lang}
+        {folderPath}
+        {sessionId}
+        bind:expanded={
+          () => memory.get(key + ':expanded', false), (value) => memory.set(key + ':expanded', value, false)
+        }
+        bind:wrap={() => memory.get(key + ':wrap', false), (value) => memory.set(key + ':wrap', value, false)}
+        bind:raw={() => memory.get(key + ':raw', false), (value) => memory.set(key + ':raw', value, false)}
+      />
     {:else}
       <MarkdownRenderer source={block.source} {folderPath} {sessionId} class="p-0" />
     {/if}

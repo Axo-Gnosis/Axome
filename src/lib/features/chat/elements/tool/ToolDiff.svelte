@@ -11,6 +11,7 @@
   import { displayFilePath, editDiff, type ToolFileRecord } from './payload'
   import { record } from '$lib/utils/record'
   import ToolCode from './ToolCode.svelte'
+  import { getTranscriptRowMemory } from '../transcript/rowMemory.svelte'
 
   let {
     call,
@@ -30,6 +31,10 @@
 
   const limit = $derived(view === 'full' ? null : 40)
   const content = $derived(record(call.arguments).content)
+  // Kept per view mode: switching to full still opens every file, as the key block below does.
+  const memory = getTranscriptRowMemory()
+  const fileKey = (index: number) => `tool-diff:${call.id}:${view === 'full' ? 'full' : 'part'}:${index}`
+  const fileOpen = (index: number) => index === 0 || view === 'full'
 </script>
 
 {#key view === 'full'}
@@ -40,7 +45,13 @@
       {@const diff = change?.diff}
       {@const line = diff?.firstChangedLine}
       {@const patch = editDiff(change)}
-      <details class="group/file" open={index === 0 || view === 'full'}>
+      <details
+        class="group/file"
+        bind:open={
+          () => memory.get(fileKey(index), fileOpen(index)),
+          (value) => memory.set(fileKey(index), value, fileOpen(index))
+        }
+      >
         <summary
           class="flex min-w-0 cursor-pointer list-none items-center gap-1.5 px-3 py-2 text-fg hover:text-bright focus-visible:shadow-focus-ring focus-visible:outline-none [&::-webkit-details-marker]:hidden"
         >

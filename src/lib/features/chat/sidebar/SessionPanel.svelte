@@ -1,3 +1,10 @@
+<script lang="ts" module>
+  import { ResultCache, sessionKey } from './resultCache.svelte'
+  import type { ChatContextDetails, ChatContextFile } from '$lib/types/backend'
+
+  const contexts = new ResultCache<ChatContextDetails>(8)
+</script>
+
 <script lang="ts">
   import { backend } from '$lib/api/backend'
   import { getErrorMessage } from '$lib/utils/client-error'
@@ -28,7 +35,6 @@
   import Icon, { type IconData } from '$lib/icons/Icon.svelte'
   import NamedIcon from '$lib/icons/NamedIcon.svelte'
   import { Spinner } from '$lib/components/ui/progress'
-  import type { ChatContextDetails, ChatContextFile } from '$lib/types/backend'
   import { copyToClipboard } from '$lib/utils/clipboard'
   import type { Snippet } from 'svelte'
   import {
@@ -97,12 +103,12 @@
   let expandedFile = $state<string | null>(null)
   let expandedGroup = $state<string | null>(null)
   let expandedSection = $state<string | null>(null)
-  let loaded = $state<{ sessionId: string; details: ChatContextDetails } | null>(null)
+
   let detailsError = $state<string | null>(null)
   const sessionId = $derived(chat?.sessionId)
   const running = $derived(chat?.live.running ?? false)
   const readOnly = $derived(chat?.readOnly ?? false)
-  const details = $derived(loaded && loaded.sessionId === sessionId ? loaded.details : null)
+  const details = $derived(sessionId && !readOnly ? contexts.get(sessionKey(owner.folderPath, sessionId)) : null)
 
   // Fetched on open and whenever a run starts or settles; refetching per entry would
   // copy the whole prompt and context files on every step of a run.
@@ -117,14 +123,11 @@
       return
     }
     let stale = false
-    backend.chat.contextDetails(folder, id).then(
-      (value) => {
-        if (!stale) loaded = { sessionId: id, details: value }
-      },
-      (error) => {
+    contexts
+      .load(sessionKey(folder, id), () => backend.chat.contextDetails(folder, id))
+      .catch((error) => {
         if (!stale) detailsError = getErrorMessage(error)
-      }
-    )
+      })
     return () => {
       stale = true
     }

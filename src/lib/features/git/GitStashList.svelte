@@ -33,7 +33,7 @@
     popStash,
     promptStash
   } from '$lib/features/git/actions.svelte'
-  import { getGitSummary, getStashes, loadStashes } from '$lib/features/git/state.svelte'
+  import { getGitSummary, getStashes, isStashPreview, loadStashes } from '$lib/features/git/state.svelte'
 
   let {
     folderPath,
@@ -100,7 +100,11 @@
   }
 </script>
 
-<div data-slot="git-stashes" class="flex h-full min-h-0 flex-col overflow-hidden text-base">
+<div
+  data-slot="git-stashes"
+  class="flex h-full min-h-0 flex-col overflow-hidden text-base"
+  inert={isStashPreview(folderPath)}
+>
   <div class="flex shrink-0 items-center gap-1.5 border-b border-edge px-2 py-1.5">
     <Button
       size="sm"

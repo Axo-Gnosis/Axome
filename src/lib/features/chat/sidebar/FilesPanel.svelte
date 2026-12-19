@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { backend } from '$lib/api/backend'
   import FileTreeItems from '$lib/components/file-tree/FileTreeItems.svelte'
   import { SidebarNote } from '$lib/components/ui/sidebar-row'
   import { InfoTooltip } from '$lib/components/ui/tooltip'
@@ -12,12 +11,13 @@
   import { getGitSummary } from '$lib/features/git/state.svelte'
   import { openOwnedPath } from '$lib/features/workbench/links/openLink'
   import { openChatDiff } from '$lib/features/workbench/surfaces/diff/service.svelte'
-  import type { ChatChanges, ChatFileChange, ChatLocalFiles, ChatState } from '$lib/types/backend'
+  import type { ChatChanges, ChatFileChange, ChatState } from '$lib/types/backend'
   import { getErrorMessage } from '$lib/utils/client-error'
   import { buildFileTree, type FileTreeNode } from '$lib/utils/fileTree'
   import { splitRemotePath } from '$lib/utils/paths'
   import { SvelteSet } from 'svelte/reactivity'
   import { ledgerFiles } from './ledger'
+  import { chatLocalFiles, loadChatLocalFiles } from './localFiles.svelte'
 
   type SessionFile = {
     path: string
@@ -45,10 +45,11 @@
 
   const sessionId = $derived(chat?.sessionId)
   const running = $derived(chat?.live.running ?? false)
-  let loaded = $state<{ sessionId: string; folder: string; local: ChatLocalFiles } | null>(null)
   let error = $state<string | null>(null)
   let loading = $state(false)
-  const local = $derived(loaded?.sessionId === sessionId && loaded?.folder === folderPath ? loaded.local : null)
+  // The last listing shows at once on remount; only a first load shows as loading.
+  const local = $derived(sessionId ? (chatLocalFiles(folderPath, sessionId) ?? null) : null)
+  const pending = $derived(loading && !local)
   const localFiles = $derived(local?.files ?? [])
 
   $effect(() => {
@@ -60,12 +61,9 @@
     if (!id) return
     let stale = false
     loading = true
-    backend.chat.localFiles(folder, id).then(
-      (result) => {
-        if (!stale) {
-          loaded = { sessionId: id, folder, local: result }
-          loading = false
-        }
+    loadChatLocalFiles(folder, id, { fresh: true }).then(
+      () => {
+        if (!stale) loading = false
       },
       (reason) => {
         if (!stale) {
@@ -193,7 +191,7 @@
     >
   {/snippet}
   <div class="h-full overflow-y-auto">
-    {#if empty && !loading && !error}
+    {#if empty && !pending && !error}
       <SidebarNote>No files yet.</SidebarNote>
     {:else}
       {#each groups as group (group.name)}
@@ -203,7 +201,7 @@
           {/snippet}
           {#if group.name === 'Local' && error}
             <SidebarNote>{error}</SidebarNote>
-          {:else if group.name === 'Local' && loading && !group.count}
+          {:else if group.name === 'Local' && pending}
             <SidebarNote>Loading local files…</SidebarNote>
           {/if}
           {#if group.count}
@@ -236,7 +234,7 @@
                 {/if}
               {/snippet}
             </FileTreeItems>
-          {:else if group.name !== 'Local' || (!loading && !error)}
+          {:else if group.name !== 'Local' || (!pending && !error)}
             <SidebarNote>
               {group.name === 'Local' ? 'No local:// files.' : `No ${group.name.toLowerCase()} files.`}
             </SidebarNote>

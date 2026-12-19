@@ -352,7 +352,7 @@ export function getGitCommandDefinitions(): AppCommandDefinition[] {
       icon: GitBranchPlusIcon,
       keywords: ['git', 'create', 'branch', 'new'],
       when: born,
-      run: (folderPath, summary) => openGitDialog({ kind: 'create_branch', folderPath, base: summary.branch ?? 'HEAD' })
+      run: (folderPath) => openGitDialog({ kind: 'create_branch', folderPath, base: null })
     }),
     gitCommand({
       id: 'git-create-branch-from',

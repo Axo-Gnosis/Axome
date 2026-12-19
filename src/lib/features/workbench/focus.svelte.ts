@@ -1,5 +1,6 @@
 import { backend } from '$lib/api/backend'
 import { releaseFolder } from '$lib/features/folders/lifecycle'
+import { rememberSidebar } from '$lib/features/folders/sidebar'
 import { notify } from '$lib/features/notifications/state.svelte'
 import { touchSavedProject } from '$lib/features/projects/state.svelte'
 import { saveLastActiveProject } from '$lib/features/workbench/persistence'
@@ -83,7 +84,10 @@ export function setActiveProject<T>(
     try {
       return await select(folderPath, changed)
     } finally {
-      if (changed && previous !== null) await releaseClaim(previous)
+      if (changed && previous !== null) {
+        rememberSidebar(previous)
+        await releaseClaim(previous)
+      }
     }
   })
 }

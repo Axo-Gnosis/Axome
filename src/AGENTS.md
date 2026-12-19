@@ -35,4 +35,5 @@
 - The color palette is a warm base16 scheme. All palette colors are available as Tailwind utilities (e.g. `text-accent`, `bg-danger-bg`, `text-success`).
 - Surface hierarchy: `ground` (darkest) → `surface` → `raised` → `overlay` (lightest).
 - Use `group` + `group-hover:` for parent-hover-reveals (e.g. remove buttons).
+- Virtualized lists may instead mount row actions from hover/focus state, so they are not built for every visible row (e.g. `FileTreeItems.svelte`).
 - Use `transition-colors` for hover/focus color transitions — except swept lists (tree/list rows, menu items, nav lists), which take no hover transition at all (VS Code-style instant highlight) so fast mouse sweeps track the cursor.

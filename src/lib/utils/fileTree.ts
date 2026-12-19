@@ -36,18 +36,24 @@ export function buildFileTree<T extends { path: string }>(changes: T[]): FileTre
     lowerName: ''
   }
 
+  // Path-keyed lookup per kind, so wide directories (thousands of changes in
+  // one folder, or a whole-project listing) stay linear instead of scanning
+  // siblings for every segment. A file and a directory may share a path.
+  const files = new Map<string, FileTreeNode<T>>()
+  const dirs = new Map<string, FileTreeNode<T>>()
+
   for (const change of changes) {
     const segments = change.path.split('/')
     let current = root
+    let partialPath = ''
 
     for (let i = 0; i < segments.length; i++) {
       const segment = segments[i]
       const isFile = i === segments.length - 1
-      const partialPath = segments.slice(0, i + 1).join('/')
+      partialPath = i === 0 ? segment : `${partialPath}/${segment}`
+      const byPath = isFile ? files : dirs
 
-      let child: FileTreeNode<T> | undefined = current.children.find(
-        (c) => c.name === segment && c.type === (isFile ? 'file' : 'directory')
-      )
+      let child = byPath.get(partialPath)
 
       if (!child) {
         child = {
@@ -60,6 +66,7 @@ export function buildFileTree<T extends { path: string }>(changes: T[]): FileTre
           lowerName: segment.toLowerCase()
         }
         current.children.push(child)
+        byPath.set(partialPath, child)
       }
 
       if (!isFile) {
@@ -105,10 +112,14 @@ function indexTree<T extends { path: string }>(nodes: FileTreeNode<T>[], next: n
   return next
 }
 
+// Same ordering as `localeCompare` with no arguments, without its per-call
+// collator lookup.
+const nameCollator = new Intl.Collator()
+
 function sortTree(node: FileTreeNode<{ path: string }>): void {
   node.children.sort((a, b) => {
     if (a.type !== b.type) return a.type === 'directory' ? -1 : 1
-    return a.name.localeCompare(b.name)
+    return nameCollator.compare(a.name, b.name)
   })
   for (const child of node.children) {
     if (child.type === 'directory') sortTree(child)

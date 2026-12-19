@@ -9,7 +9,7 @@
   import { activateNixFolder } from '$lib/features/settings/state/nix.svelte'
   import { disposeOsDrop, initOsDrop } from '$lib/features/dnd/os-drop'
   import { platform } from '$lib/platform'
-  import { activateGitFolder } from '$lib/features/git/state.svelte'
+  import { activateSidebar } from '$lib/features/folders/sidebar'
   import MainSurface from './MainSurface.svelte'
   import LeftSidebar from '$lib/features/app-shell/sidebar/LeftSidebar.svelte'
   import UnifiedRightRail from '$lib/features/app-shell/sidebar/UnifiedRightRail.svelte'
@@ -75,9 +75,9 @@
     customSplitRatio = null
   })
 
-  $effect(() => {
+  $effect.pre(() => {
     const path = focusedFolderPath
-    if (path) return untrack(() => activateGitFolder(path))
+    if (path) return untrack(() => activateSidebar(path))
   })
 
   $effect(() => {

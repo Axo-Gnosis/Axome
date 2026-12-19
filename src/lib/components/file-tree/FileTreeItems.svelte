@@ -7,9 +7,7 @@
 
   type NodeAttachment = (element: HTMLElement) => void | (() => void)
   const noopAttachment: NodeAttachment = () => () => {}
-  const rowActionsHiddenClass = 'group-hover/tree-row:hidden group-has-[:focus-visible]/tree-row:hidden'
-  const rowActionsVisibleClass =
-    'hidden items-center gap-0.5 group-hover/tree-row:flex group-has-[:focus-visible]/tree-row:flex'
+
   // Single source of truth for the row's vertical extent. Drives both
   // the virtual list's positioning math and the `style:height` on each
   // row's outer div. Inner buttons inherit via `h-full`.
@@ -63,6 +61,29 @@
   let rows = $derived<FlatTreeRow<T>[]>(flattenVisibleTree(nodes, isCollapsed))
   let list: { scrollToIndex(index: number): void } | undefined = $state()
 
+  // Mount only the controls that can be seen or tabbed into, not three
+  // tooltip trees per visible file every time we scroll or change project.
+  let hovered = $state<string | null>(null)
+  let focused = $state<string | null>(null)
+
+  function actionEvents(path: string) {
+    if (!rowActions) return
+    return {
+      onpointerenter: () => (hovered = path),
+      onpointerleave: () => (hovered = null),
+      onfocusin: (event: FocusEvent) => {
+        if (event.target instanceof Element && event.target.matches(':focus-visible')) focused = path
+      },
+      onfocusout: (event: FocusEvent) => {
+        // Tab moves between siblings. Hiding the target during blur drops
+        // keyboard focus on the body before the next focus event can fire.
+        if (event.relatedTarget instanceof Node && (event.currentTarget as HTMLElement).contains(event.relatedTarget))
+          return
+        focused = null
+      }
+    }
+  }
+
   $effect(() => {
     const request = scrollRequest
     const target = list
@@ -83,6 +104,22 @@
   })
 </script>
 
+{#snippet trailing(node: FileTreeNode<T>)}
+  <div class="mr-2 ml-1 flex shrink-0 items-center justify-end">
+    {#if rowActions && (hovered === node.path || focused === node.path)}
+      <div class="flex items-center gap-0.5">
+        {@render rowActions(node)}
+      </div>
+    {:else if node.type === 'directory'}
+      {#if hasDirChanges?.(node.path)}
+        <span class="size-1.5 shrink-0 rounded-full bg-accent"></span>
+      {/if}
+    {:else if fileTrailing}
+      <div>{@render fileTrailing(node)}</div>
+    {/if}
+  </div>
+{/snippet}
+
 {#snippet directoryRow(node: FileTreeNode<T>, depth: number)}
   {@const sourceAttachment = dndSourceAttachment?.(node) ?? null}
   {@const targetAttachment = dndDirectoryAttachment?.(node) ?? null}
@@ -90,7 +127,7 @@
   {@const active = isActive?.(node.path) ?? false}
   {@const dimmed = isDimmed?.(node) ?? false}
   <div
-    class="group/tree-row relative flex w-full items-center text-sm transition-opacity {dropActive
+    class="relative flex w-full items-center text-sm transition-opacity {dropActive
       ? 'bg-accent/15 text-bright'
       : active
         ? 'bg-accent/10 text-bright'
@@ -98,6 +135,7 @@
     style:height="{ROW_HEIGHT_PX}px"
     role="presentation"
     {@attach targetAttachment ?? noopAttachment}
+    {...actionEvents(node.path)}
     oncontextmenu={(e) => onFileContextMenu?.(e, node)}
   >
     <button
@@ -112,16 +150,7 @@
       <span class="truncate">{node.name}</span>
     </button>
     {#if rowActions || hasDirChanges?.(node.path)}
-      <div class="mr-2 ml-1 flex shrink-0 items-center justify-end">
-        {#if hasDirChanges?.(node.path)}
-          <span class="size-1.5 shrink-0 rounded-full bg-accent {rowActions ? rowActionsHiddenClass : ''}"></span>
-        {/if}
-        {#if rowActions}
-          <div class={rowActionsVisibleClass}>
-            {@render rowActions(node)}
-          </div>
-        {/if}
-      </div>
+      {@render trailing(node)}
     {/if}
   </div>
 {/snippet}
@@ -131,11 +160,12 @@
   {@const active = node.change ? (isActive?.(node.change.path) ?? false) : false}
   {@const dimmed = isDimmed?.(node) ?? false}
   <div
-    class="group/tree-row relative flex w-full items-center text-sm transition-opacity {active
+    class="relative flex w-full items-center text-sm transition-opacity {active
       ? 'bg-accent/10 text-bright'
       : 'text-fg hover:bg-surface'} {dimmed ? 'opacity-30' : ''}"
     style:height="{ROW_HEIGHT_PX}px"
     role="presentation"
+    {...actionEvents(node.path)}
     oncontextmenu={(e) => onFileContextMenu?.(e, node)}
   >
     <button
@@ -151,18 +181,7 @@
       <span class="min-w-0 flex-1 truncate">{node.name}</span>
     </button>
     {#if fileTrailing || rowActions}
-      <div class="mr-2 ml-1 flex shrink-0 items-center justify-end">
-        {#if fileTrailing}
-          <div class={rowActions ? rowActionsHiddenClass : ''}>
-            {@render fileTrailing(node)}
-          </div>
-        {/if}
-        {#if rowActions}
-          <div class={rowActionsVisibleClass}>
-            {@render rowActions(node)}
-          </div>
-        {/if}
-      </div>
+      {@render trailing(node)}
     {/if}
   </div>
 {/snippet}

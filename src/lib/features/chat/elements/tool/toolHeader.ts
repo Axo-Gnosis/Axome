@@ -110,8 +110,11 @@ function callPath(call: ToolStep, records: ToolFileRecord[]): string | null {
   return typeof path === 'string' && (!search || path) ? path : search ? '.' : null
 }
 
+/** The tools whose path can name a memory note. */
+export const NOTE_TOOLS: ReadonlySet<string> = new Set(['read', 'edit', 'write'])
+
 function noteAt(call: ToolStep, path: string | null) {
-  return path !== null && ['read', 'edit', 'write'].includes(call.name) ? memoryNote(path) : null
+  return path !== null && NOTE_TOOLS.has(call.name) ? memoryNote(path) : null
 }
 
 /** The memory note a read, edit, or write call is about; null for any other call. */

@@ -11,6 +11,7 @@
   import { getErrorMessage } from '$lib/utils/client-error'
   import { PencilEdit02Icon } from '@hugeicons/core-free-icons'
   import { ledgerFiles } from './ledger'
+  import { chatLocalFiles, loadChatLocalFiles } from './localFiles.svelte'
   import PlanReview from './PlanReview.svelte'
 
   let {
@@ -30,10 +31,9 @@
   const result = $derived(record(review?.result))
 
   // The local:// root, for recognising drafts among ledger paths while no review names one.
-  let root = $state<{ key: string; path: string } | null>(null)
   let rootError = $state<{ key: string; message: string } | null>(null)
   const ownerKey = $derived(JSON.stringify([owner.folderPath, owner.sessionId]))
-  const localRoot = $derived(root?.key === ownerKey ? root.path : null)
+  const localRoot = $derived(owner.sessionId ? (chatLocalFiles(owner.folderPath, owner.sessionId)?.root ?? null) : null)
 
   $effect(() => {
     const key = ownerKey
@@ -41,14 +41,9 @@
     const sessionId = owner.sessionId
     if (!sessionId) return
     let stale = false
-    backend.chat.localFiles(folder, sessionId).then(
-      (local) => {
-        if (!stale) root = { key, path: local.root }
-      },
-      (reason) => {
-        if (!stale) rootError = { key, message: getErrorMessage(reason) }
-      }
-    )
+    loadChatLocalFiles(folder, sessionId).catch((reason) => {
+      if (!stale) rootError = { key, message: getErrorMessage(reason) }
+    })
     return () => {
       stale = true
     }
@@ -141,7 +136,7 @@
     if (!url.startsWith(LOCAL)) return false
     const path = url.slice(LOCAL.length).replace(/^\/+/, '')
     try {
-      const local = await backend.chat.localFiles(folder, sessionId)
+      const local = await loadChatLocalFiles(folder, sessionId, { fresh: true })
       return !local.files.some((file) => file.path === path)
     } catch {
       return false

@@ -99,7 +99,7 @@
     </Alert.Root>
   {/if}
 
-  <div class="min-h-0 flex-1 overflow-y-auto">
+  <div class="min-h-0 flex-1 overflow-y-auto" inert={entry?.preview}>
     {#if !entry || (entry.loading && !entry.inventory)}
       <div class="flex items-center gap-1.5 px-2.5 py-2 text-sm text-subtle" role="status">
         <Spinner size={12} />

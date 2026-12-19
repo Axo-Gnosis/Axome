@@ -4,9 +4,9 @@
 </script>
 
 <script lang="ts">
-  import { backend } from '$lib/api/backend'
-  import type { CommitDetail } from '$lib/types/backend'
-  import { computeGraph, computeRowRender } from '$lib/features/git/graph'
+  import { createCommitDetails } from './commitDetails'
+  import { computeGraph, computeRowRender, SWIMLANE_HEIGHT } from '$lib/features/git/graph'
+  import { FixedHeightVirtualList } from '$lib/components/ui/virtual-list'
   import ChangedFilesTree from '$lib/features/git/ChangedFilesTree.svelte'
   import { openCommitDiff } from '$lib/features/workbench/surfaces/diff/service.svelte'
   import GitStashList from '$lib/features/git/GitStashList.svelte'
@@ -14,6 +14,7 @@
   import GitWorktrees from '$lib/features/git/GitWorktrees.svelte'
   import GitTags from '$lib/features/git/GitTags.svelte'
   import GitCommitRow from '$lib/features/git/GitCommitRow.svelte'
+  import GitCommitList from '$lib/features/git/GitCommitList.svelte'
   import * as Tooltip from '$lib/components/ui/tooltip'
   import { IconButton } from '$lib/components/ui/button'
   import { SidebarRow } from '$lib/components/ui/sidebar-row'
@@ -27,26 +28,30 @@
     Tag01Icon
   } from '@hugeicons/core-free-icons'
   import Icon from '$lib/icons/Icon.svelte'
-  import { SvelteMap } from 'svelte/reactivity'
+
   import * as branches from '$lib/features/git/branches.svelte'
   import { getGitGraph, getGraphHasMore, getStashCount, loadGraph, loadMoreGraph } from '$lib/features/git/state.svelte'
-  import { untrack } from 'svelte'
+  import { tick, untrack } from 'svelte'
 
   let { folderPath }: { folderPath: string } = $props()
 
   let commits = $derived(getGitGraph(folderPath))
-  let rows = $derived(commits ? computeGraph(commits) : [])
-  let renders = $derived(rows.map(computeRowRender))
+  // Keep the paint data with its row. A tooltip may still read its trigger
+  // during teardown, after a new list has replaced the old indices.
+  const rows = $derived(
+    commits ? computeGraph(commits).map((row) => ({ commit: row.commit, render: computeRowRender(row) })) : []
+  )
   let stashCount = $derived(getStashCount(folderPath))
   let branchEntry = $derived(branches.byFolder.get(folderPath))
   let loadingMore = $state(false)
 
   // Expanded commit state
   let expandedHash = $state<string | null>(null)
-  let expandedDetail = $state<CommitDetail | null>(null)
-
-  // Shared detail cache (tooltip prefetch + expand reuse the same data)
-  let detailCache = new SvelteMap<string, CommitDetail>()
+  const details = $derived(createCommitDetails(folderPath))
+  // The one variable-height file disclosure sits between fixed-height lists.
+  // Their shared wrapper resizes as it loads, so both windows remeasure.
+  const split = $derived(expandedHash ? rows.findIndex((row) => row.commit.hash === expandedHash) + 1 : 0)
+  const expandedDetail = $derived(expandedHash ? details.get(expandedHash) : null)
 
   $effect(() => {
     void loadGraph(folderPath)
@@ -57,43 +62,32 @@
   $effect(() => {
     const hashes = new Set(rows.map((row) => row.commit.hash))
     untrack(() => {
-      if (expandedHash && !hashes.has(expandedHash)) {
-        expandedHash = null
-        expandedDetail = null
-      }
-      for (const hash of [...detailCache.keys()]) {
-        if (!hashes.has(hash)) detailCache.delete(hash)
-      }
+      if (expandedHash && !hashes.has(expandedHash)) expandedHash = null
+      details.retain(hashes)
     })
   })
 
-  /** Fetch commit detail, returning from cache when available. */
-  async function fetchDetail(hash: string): Promise<CommitDetail | null> {
-    const cached = detailCache.get(hash)
-    if (cached) return cached
-    const detail = await backend.git.getCommitDetail(folderPath, hash)
-    if (detail) detailCache.set(hash, detail)
-    return detail
-  }
-
-  /** Prefetch detail on hover so the tooltip opens with data ready. */
-  function prefetchDetail(hash: string) {
-    if (!detailCache.has(hash)) void fetchDetail(hash)
-  }
+  let graph: HTMLDivElement | undefined = $state()
+  let disclosure: HTMLDivElement | undefined = $state()
 
   async function toggleCommit(hash: string) {
-    if (expandedHash === hash) {
-      expandedHash = null
-      expandedDetail = null
-      return
+    const focused = document.activeElement
+    const moving =
+      disclosure &&
+      focused instanceof HTMLElement &&
+      focused.dataset.commitHash === hash &&
+      disclosure.compareDocumentPosition(focused) & Node.DOCUMENT_POSITION_FOLLOWING
+    // A row following the old disclosure moves to the first virtual list.
+    // Remove that disclosure's height from the viewport and restore tab focus.
+    if (moving && disclosure && graph?.parentElement) graph.parentElement.scrollTop -= disclosure.offsetHeight
+    expandedHash = expandedHash === hash ? null : hash
+    if (expandedHash) details.prefetch(hash)
+    if (moving) {
+      await tick()
+      if (document.activeElement === document.body) {
+        graph?.querySelector<HTMLElement>(`[data-commit-hash="${CSS.escape(hash)}"]`)?.focus({ preventScroll: true })
+      }
     }
-
-    expandedHash = hash
-    expandedDetail = null
-
-    const detail = await fetchDetail(hash)
-    if (expandedHash !== hash) return
-    expandedDetail = detail
   }
 
   async function loadMore() {
@@ -109,10 +103,9 @@
   /** Map branch names to their graph lane colors (first occurrence wins). */
   let branchColorMap = $derived.by(() => {
     const map = new Map<string, string>()
-    for (let i = 0; i < rows.length; i++) {
-      const r = renders[i]
-      for (const ref of rows[i].commit.refs) {
-        if (!map.has(ref.name)) map.set(ref.name, r.circle.color)
+    for (const row of rows) {
+      for (const ref of row.commit.refs) {
+        if (!map.has(ref.name)) map.set(ref.name, row.render.circle.color)
       }
     }
     return map
@@ -171,44 +164,63 @@
       <div class="px-2.5 py-2 text-sm text-subtle">No commits found.</div>
     {:else}
       <Tooltip.Provider delayDuration={400} skipDelayDuration={100}>
-        <div class="flex-1 overflow-y-auto">
-          {#each rows as row, i (row.commit.hash)}
-            {@const r = renders[i]}
-            {@const isExpanded = expandedHash === row.commit.hash}
+        <GitCommitList {folderPath} {commits} {details} class="flex-1 overflow-y-auto">
+          {#snippet children(tether)}
+            {#snippet commitRow(row: (typeof rows)[number])}
+              {@const r = row.render}
+              {@const isExpanded = expandedHash === row.commit.hash}
 
-            <GitCommitRow
-              {folderPath}
-              commit={row.commit}
-              render={r}
-              detail={detailCache.get(row.commit.hash) ?? null}
-              graphColor={r.circle.color}
-              active={isExpanded}
-              onRowClick={toggleCommit}
-              onPrefetch={prefetchDetail}
-            />
-
-            {#if isExpanded}
-              <div class="border-t border-edge/30 bg-surface py-1">
-                {#if !expandedDetail}
-                  <div class="px-4 py-1.5 text-xs text-subtle">Loading files...</div>
-                {:else}
-                  {@const detail = expandedDetail}
-                  <ChangedFilesTree
-                    files={detail.files}
-                    open={(path) =>
-                      openCommitDiff(folderPath, row.commit.hash, detail.short_hash, detail.message, path)}
-                  />
-                {/if}
-              </div>
+              <GitCommitRow
+                commit={row.commit}
+                render={r}
+                graphColor={r.circle.color}
+                active={isExpanded}
+                onRowClick={toggleCommit}
+                {tether}
+                onPrefetch={details.prefetch}
+              />
+            {/snippet}
+            <div bind:this={graph}>
+              <FixedHeightVirtualList
+                items={split ? rows.slice(0, split) : rows}
+                rowHeight={SWIMLANE_HEIGHT}
+                row={commitRow}
+                threshold={0}
+                key={(row) => row.commit.hash}
+              />
+              {#if split}
+                {@const row = rows[split - 1]}
+                <div bind:this={disclosure} class="border-t border-edge/30 bg-surface py-1">
+                  {#key expandedHash}
+                    {#if !expandedDetail}
+                      <div class="px-4 py-1.5 text-xs text-subtle">Loading files...</div>
+                    {:else}
+                      {@const detail = expandedDetail}
+                      <ChangedFilesTree
+                        files={detail.files}
+                        open={(path) =>
+                          openCommitDiff(folderPath, row.commit.hash, detail.short_hash, detail.message, path)}
+                      />
+                    {/if}
+                  {/key}
+                </div>
+                <FixedHeightVirtualList
+                  items={rows.slice(split)}
+                  rowHeight={SWIMLANE_HEIGHT}
+                  row={commitRow}
+                  threshold={0}
+                  key={(row) => row.commit.hash}
+                />
+              {/if}
+            </div>
+            {#if getGraphHasMore(folderPath)}
+              <SidebarRow density="compact" tone="muted" disabled={loadingMore} onclick={() => void loadMore()}>
+                <Icon icon={MoreHorizontalIcon} size={13} />
+                <span>{loadingMore ? 'Loading…' : 'Load More'}</span>
+              </SidebarRow>
             {/if}
-          {/each}
-          {#if getGraphHasMore(folderPath)}
-            <SidebarRow density="compact" tone="muted" disabled={loadingMore} onclick={() => void loadMore()}>
-              <Icon icon={MoreHorizontalIcon} size={13} />
-              <span>{loadingMore ? 'Loading…' : 'Load More'}</span>
-            </SidebarRow>
-          {/if}
-        </div>
+          {/snippet}
+        </GitCommitList>
       </Tooltip.Provider>
     {/if}
   {:else if gitSidebarTab === 'stashes'}

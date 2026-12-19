@@ -19,6 +19,7 @@
   import * as branches from '$lib/features/git/branches.svelte'
   import { runGitAction } from '$lib/features/git/state.svelte'
   import { validateBranchName } from '$lib/utils/git/branchValidation'
+  import BranchListStatus from '$lib/features/git/dialogs/BranchListStatus.svelte'
   import DialogError from '$lib/features/git/dialogs/DialogError.svelte'
   import { runDialogSubmit } from '$lib/features/git/dialogs/runDialogSubmit.svelte'
 
@@ -29,15 +30,12 @@
   }: {
     open?: boolean
     folderPath: string
-    defaultBase: string
+    /** An explicit ref (tag, hash, branch), or null for the current branch as the fresh list reports it. */
+    defaultBase: string | null
   } = $props()
 
-  function initialBase(): string {
-    return defaultBase
-  }
-
   let name = $state('')
-  let base = $state(initialBase())
+  let picked = $state<string | null>(null)
   let alsoCheckout = $state(true)
 
   const submitState = runDialogSubmit({
@@ -50,15 +48,19 @@
     onDone: () => (open = false)
   })
 
-  let entry = $derived(branches.byFolder.get(folderPath))
+  // A restored preview list may name branches that no longer exist, so the picker waits for the fresh one.
+  let loading = $derived(!branches.hasBranchList(folderPath))
+  let list = $derived(loading ? [] : (branches.byFolder.get(folderPath)?.list ?? []))
+  let requestedBase = $derived(defaultBase ?? (loading ? '' : (list.find((b) => b.isCurrent)?.name ?? 'HEAD')))
   let baseOptions = $derived.by(() => {
-    const names = entry?.list.map((branch) => branch.name) ?? []
-    const out = new Set<string>(names.includes(defaultBase) ? names : [defaultBase, ...names])
-    return [...out]
+    const names = list.map((branch) => branch.name)
+    return [...new Set(!requestedBase || names.includes(requestedBase) ? names : [requestedBase, ...names])]
   })
+  // A pick the fresh list no longer offers falls back to the requested base.
+  let base = $derived(picked !== null && baseOptions.includes(picked) ? picked : requestedBase)
 
   let nameError = $derived(name.length === 0 ? null : validateBranchName(name))
-  let canSubmit = $derived(name.length > 0 && !nameError && base.length > 0 && !submitState.busy)
+  let canSubmit = $derived(name.length > 0 && !nameError && base.length > 0 && !loading && !submitState.busy)
 </script>
 
 <Dialog.Root bind:open>
@@ -78,8 +80,15 @@
 
         <label class="block space-y-1">
           <span class="text-xs font-medium text-muted">Based on</span>
-          <Select bind:value={base} items={baseOptions} />
+          <Select
+            value={base}
+            onValueChange={(next) => (picked = next)}
+            items={baseOptions}
+            disabled={loading}
+            placeholder="Select a base"
+          />
         </label>
+        <BranchListStatus {folderPath} />
 
         <label class="flex items-center gap-2 text-sm text-fg">
           <Checkbox bind:checked={alsoCheckout} />

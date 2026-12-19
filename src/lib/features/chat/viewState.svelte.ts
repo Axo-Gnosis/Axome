@@ -1,4 +1,5 @@
 import type { TranscriptScrollState } from './elements/conversation/scrollAnchor'
+import { TranscriptRowMemory } from './elements/transcript/rowMemory.svelte'
 import type { BlockView } from './view'
 
 /** Presentation retained per chat without keeping its surface or any DOM alive. */
@@ -10,4 +11,6 @@ export class ChatViewState {
   expansion = $state<BlockView>('collapsed')
   overrides = $state<Record<string, BlockView>>({})
   readonly scroll: TranscriptScrollState = { reading: null }
+  /** Open/closed row state and fetched nested calls; `overrides` resets with the details cycle, this does not. */
+  readonly rows = new TranscriptRowMemory()
 }

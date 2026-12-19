@@ -8,7 +8,6 @@ use axome_protocol::git::{
 };
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Weak};
 
 mod copy;
 
@@ -469,18 +468,7 @@ impl GitService {
         patterns: &BTreeMap<String, bool>,
     ) -> Result<GitWorktreeResult, ApiError> {
         let common = self.worktree_common_dir(path)?;
-        let lock = {
-            let mut locks = self.worktree_locks.lock();
-            locks.retain(|_, lock| lock.strong_count() > 0);
-            match locks.get(Path::new(&common)).and_then(Weak::upgrade) {
-                Some(lock) => lock,
-                None => {
-                    let lock = Arc::new(parking_lot::Mutex::new(()));
-                    locks.insert(PathBuf::from(&common), Arc::downgrade(&lock));
-                    lock
-                }
-            }
-        };
+        let lock = self.worktree_locks.for_path(Path::new(&common));
         let _guard = lock.lock();
         let list = self.list_worktrees(path)?;
         if list.common_dir != common {

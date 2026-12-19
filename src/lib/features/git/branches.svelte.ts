@@ -6,10 +6,11 @@
 
 import { backend } from '$lib/api/backend'
 import { createGitPrefs } from '$lib/features/git/prefs'
-import { onRepoRefresh, runGitAction } from '$lib/features/git/state.svelte'
+import { onRepoRefresh, onRepoWarm, runGitAction } from '$lib/features/git/state.svelte'
 import { createFolderKeyedStore } from '$lib/state/folderKeyedStore.svelte'
 import { platform } from '$lib/platform'
 import type { BranchSummary } from '$lib/types/backend'
+import { getErrorMessage } from '$lib/utils/client-error'
 import { record } from '$lib/utils/record'
 
 // TYPES //
@@ -40,6 +41,9 @@ interface FolderEntry {
   fetching: boolean
   fetchedThisSession: boolean
   lastFetchedAt: number | null
+  preview?: boolean
+  /** A failed first read leaves no usable branch choices. */
+  error?: string | null
 }
 
 // MODULE STATE //
@@ -65,6 +69,16 @@ export const byFolder = {
   get(folderPath: string): FolderEntry | undefined {
     return branchStore.get(folderPath)
   }
+}
+
+/** A list read this session has arrived; a missing entry, a restored preview or a failed read is not one, so offer no choices from it. */
+export function hasBranchList(folderPath: string): boolean {
+  const entry = branchStore.get(folderPath)
+  return !!entry && !entry.preview && !entry.error
+}
+
+export function branchListError(folderPath: string): string | null {
+  return branchStore.get(folderPath)?.error ?? null
 }
 
 /** Forget the folder's branch state; called when the workbench releases the folder. */
@@ -117,6 +131,18 @@ function patchPrefs(folderPath: string, patch: Partial<BranchesViewPrefs>) {
 
 // LIFECYCLE //
 
+/** Show the last list as a preview; activation's warm pass reads the fresh one. */
+export function restoreBranches(folderPath: string, { list, prefs }: FolderEntry) {
+  branchStore.set(folderPath, {
+    list,
+    prefs,
+    preview: true,
+    fetching: false,
+    fetchedThisSession: false,
+    lastFetchedAt: null
+  })
+}
+
 /** Load the branch list once, and retry any preference read that failed. */
 export function loadFor(folderPath: string, options: LoadOptions = {}): Promise<void> {
   const autoFetch = options.autoFetch ?? true
@@ -128,7 +154,7 @@ export function loadFor(folderPath: string, options: LoadOptions = {}): Promise<
       if (branchStore.generation(folderPath) === generation) return autoFetchOnce(folderPath)
     })
   }
-  if (branchStore.has(folderPath)) {
+  if (hasBranchList(folderPath)) {
     if (autoFetch) void autoFetchOnce(folderPath)
     return loadPrefs(folderPath)
   }
@@ -136,15 +162,18 @@ export function loadFor(folderPath: string, options: LoadOptions = {}): Promise<
   let promise: Promise<void>
   promise = (async () => {
     let list: BranchSummary[] = []
+    let error: string | null = null
     try {
       list = await backend.git.listBranches(folderPath)
     } catch (e) {
       console.error(`Failed to load branches for ${folderPath}:`, e)
+      error = getErrorMessage(e)
     }
     if (branchStore.generation(folderPath) !== generation) return
     branchStore.set(folderPath, {
       list,
-      prefs: { ...DEFAULT_PREFS, recent: [] },
+      error,
+      prefs: branchStore.get(folderPath)?.prefs ?? { ...DEFAULT_PREFS, recent: [] },
       fetching: false,
       fetchedThisSession: false,
       lastFetchedAt: null
@@ -158,21 +187,24 @@ export function loadFor(folderPath: string, options: LoadOptions = {}): Promise<
   return promise
 }
 
-/** Re-pull `listBranches` and merge into the entry.
- * Prefs and transient flags survive. Runs as part of every full repo
- * refresh (see `onRepoRefresh` below); not called directly by feature code. */
+/** A first load begun before this invalidation cannot satisfy it. */
 async function refresh(folderPath: string): Promise<void> {
   const generation = branchStore.generation(folderPath)
+  const first = inFlightLoads.get(folderPath)
+  if (first) await first
+  if (!branchStore.has(folderPath) || branchStore.generation(folderPath) !== generation) return
   try {
     const list = await backend.git.listBranches(folderPath)
     if (branchStore.generation(folderPath) !== generation) return
-    branchStore.patch(folderPath, { list })
+    branchStore.patch(folderPath, { list, preview: false, error: null })
   } catch (e) {
     console.error(`Failed to refresh branches for ${folderPath}:`, e)
   }
 }
 
-onRepoRefresh((folderPath) => (branchStore.has(folderPath) ? refresh(folderPath) : undefined))
+onRepoRefresh(refresh)
+// Only opening Branches may contact a remote.
+onRepoWarm((folderPath) => loadFor(folderPath, { autoFetch: false }))
 
 // PREFS //
 
@@ -229,7 +261,7 @@ export function fetchBranches(folderPath: string): Promise<void> {
 
 async function autoFetchOnce(folderPath: string) {
   const current = branchStore.get(folderPath)
-  if (!current || current.fetchedThisSession) return
+  if (!current || current.error || current.preview || current.fetchedThisSession) return
   try {
     await fetchBranches(folderPath)
   } catch (e) {

@@ -182,6 +182,21 @@ pub struct IgnoreChain<'a> {
 }
 
 impl IgnoreChain<'_> {
+    /// The chain for `rel_dir`, a direct child of this chain's directory:
+    /// one new matcher in front of the inherited ones, rather than restating
+    /// every ancestor's `.gitignore` again.
+    pub fn child(&self, rel_dir: &str) -> Self {
+        let mut matchers = Vec::with_capacity(self.matchers.len() + 1);
+        if self.filter.repo_root.is_some() {
+            matchers.push(self.filter.matcher_for(&self.filter.root.join(rel_dir)));
+            matchers.extend(self.matchers.iter().cloned());
+        }
+        IgnoreChain {
+            filter: self.filter,
+            matchers,
+        }
+    }
+
     /// `rel_path` is project-relative with forward slashes and must live in the
     /// directory this chain was built for.
     pub fn is_ignored(&self, rel_path: &str, is_dir: bool) -> bool {

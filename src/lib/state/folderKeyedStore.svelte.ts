@@ -1,3 +1,5 @@
+import { SvelteMap } from 'svelte/reactivity'
+
 export interface FolderPollOptions {
   intervalMs: number
   tick: (folderPath: string) => void | Promise<void>
@@ -10,7 +12,7 @@ interface Poller {
 
 /** Create folder-keyed reactive state with refcounted polling. Keys are canonical folder paths. */
 export function createFolderKeyedStore<T extends object>() {
-  let entries = $state<Map<string, T>>(new Map())
+  const entries = new SvelteMap<string, T>()
   const pollers = new Map<string, Poller>()
   // Retain generations after deletion so reopening cannot accept stale work.
   const generations = new Map<string, number>()
@@ -28,10 +30,7 @@ export function createFolderKeyedStore<T extends object>() {
   }
 
   function set(folderPath: string, entry: T) {
-    if (entries.get(folderPath) === entry) return
-    const next = new Map(entries)
-    next.set(folderPath, entry)
-    entries = next
+    entries.set(folderPath, entry)
   }
 
   function generation(folderPath: string): number {
@@ -76,10 +75,7 @@ export function createFolderKeyedStore<T extends object>() {
   function del(folderPath: string) {
     generations.set(folderPath, generation(folderPath) + 1)
     stopAllPolling(folderPath)
-    if (!entries.has(folderPath)) return
-    const next = new Map(entries)
-    next.delete(folderPath)
-    entries = next
+    entries.delete(folderPath)
   }
 
   return {

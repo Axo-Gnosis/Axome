@@ -1,7 +1,15 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import type { ChatEntry, ChatEntryBody, ChatLive, ChatSetup } from '$lib/types/backend'
-import { compactionTokensAfter, pendingSetup, transcriptTurns, turnDurationMs, turnEndNotice, turnSetup } from './turns'
+import {
+  compactionTokensAfter,
+  pendingSetup,
+  transcriptTurns,
+  turnDurationMs,
+  turnEndNotice,
+  turnSetup,
+  type FinishedTurns
+} from './turns'
 
 const setup: ChatSetup = {
   agent: null,
@@ -89,6 +97,24 @@ const result = entry('result', {
   durationMs: 1
 })
 const end = entry('end', { kind: 'runEnd', outcome: 'done', reason: null })
+
+test('finished turns stay stable across deltas but follow late results and post-run maintenance', () => {
+  const finished: FinishedTurns = new WeakMap()
+  const entries = [user, work, end]
+  const project = () => transcriptTurns(entries, null, live, finished)[0]
+  const pending = project()
+  entries.push(result)
+  const settled = project()
+  assert.notEqual(settled, pending)
+  assert.equal(project(), settled)
+  const [prior] = transcriptTurns(entries, [{ type: 'text', text: 'next' }], { ...live, running: true }, finished)
+  assert.equal(prior, settled)
+  entries.push(entry('move', { kind: 'contextMoved', blocks: 2 }))
+  const extended = project()
+  assert.notEqual(extended, settled)
+  assert.deepEqual(extended, transcriptTurns(entries, null, live)[0])
+  assert.equal(project(), extended)
+})
 
 test('steps retain final text in order and pair tool results', () => {
   const [turn] = transcriptTurns(

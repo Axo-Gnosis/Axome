@@ -1,24 +1,13 @@
-// Folder-keyed git state module using Svelte 5 runes.
-//
-// One entry per open folder holds everything the git sidebar and rail read:
-// the working-tree summary, the commit graph, and the stash count/list.
-// Freshness comes from backend events, in-app mutation refreshes, window-focus
-// refreshes, and a cheap active-folder reconciliation poll. All summary reads
-// funnel through the same coalescing queue so slow `git status` calls never
-// overlap or build a backlog.
-//
-// Two guards keep concurrent reads from fighting a mutation:
-//   - `epoch`: bumped by `runGitAction` when a mutation lands; a summary read
-//     that started before the bump is discarded on arrival.
-//   - `lastApplied`: a summary read never overwrites one that started later.
-// Without them a slow pre-mutation `git status` lands after the post-mutation
-// one and the working tree visibly bounces.
+// Only plain read results survive a focus switch. Reads serialize per resource,
+// not per repo: a slow graph must never delay status, and a watcher storm
+// must never keep a completed action busy.
 
 import { backend } from '$lib/api/backend'
 import { withTrashFallback } from '$lib/features/files/trash'
 import { syncCommitTemplate } from '$lib/features/git/commit.svelte'
 import { withConflictMarkerConfirm } from '$lib/features/git/errors'
 import { discardChanges, stageChanges, unstageChanges } from '$lib/features/git/summaryPatches'
+import { createReadQueue } from '$lib/state/readQueue'
 import { createFolderKeyedStore } from '$lib/state/folderKeyedStore.svelte'
 import { getErrorMessage } from '$lib/utils/client-error'
 import type { GitSummary, GitTag, GraphCommit, StashEntry } from '$lib/types/backend'
@@ -34,15 +23,15 @@ export interface GitFreshness {
 
 interface RepoState extends GitFreshness {
   summary: GitSummary | null
-  /** null = never loaded; loaded once the graph is on screen. */
   graph: GraphCommit[] | null
   graphLimit: number
   graphHasMore: boolean
   tags: GitTag[] | null
-  stashCount: number | null
-  /** null = never loaded; the list is costlier than the count, so only the stash tab loads it. */
   stashes: StashEntry[] | null
-  /** Bumped when the watcher reports a change or a mutation settles; never by the reconcile poll. */
+  /** A stash index or tag name from a prior claim isn't safe to act on. */
+  previewStashes: StashEntry[] | null
+  previewTags: GitTag[] | null
+  /** Bumped once the status read after a watcher change or a settled mutation lands; never by the reconcile poll. */
   revision: number
 }
 
@@ -50,47 +39,57 @@ export type RefreshScope = 'summary' | 'all'
 
 const gitStore = createFolderKeyedStore<RepoState>()
 
-interface RefreshQueue {
-  pendingScope: RefreshScope | null
-  promise: Promise<void>
-}
+type ReadKind = 'summary' | 'graph' | 'stashes' | 'tags' | 'watch' | RepoListener
 
 interface FolderRuntime {
   epoch: number
-  lastApplied: number
   inFlightActions: number
   pendingActionScope: RefreshScope | null
-  loads: Map<'graph' | 'stashes' | 'tags' | 'watch', Promise<void>>
-  refreshQueue: RefreshQueue | null
+  reads: Map<ReadKind, ReturnType<typeof createReadQueue>>
+  confirmed: GitSummary | null
   reconciliation: Promise<void> | null
   activeRefs: number
   activeReady: Promise<void> | null
 }
 
 const runtimes = new Map<string, FolderRuntime>()
-let nextSeq = 0
 
-function ensureEntry(folderPath: string) {
+/** Keep only the first graph page and never cache a speculative stage/discard. */
+export function snapshotGit(folderPath: string) {
+  const entry = gitStore.get(folderPath)
+  const summary = runtimes.get(folderPath)?.confirmed ?? entry?.summary
+  // Don't show Init or Clone until Git confirms there's still no repository.
+  if (!entry || !summary?.is_repo) return
+  return {
+    summary,
+    graph: entry.graph?.slice(0, GRAPH_PAGE_SIZE) ?? null,
+    graphHasMore: entry.graphHasMore || (entry.graph?.length ?? 0) > GRAPH_PAGE_SIZE,
+    stashes: entry.stashes ?? entry.previewStashes,
+    tags: entry.tags ?? entry.previewTags
+  }
+}
+
+function ensureEntry(folderPath: string, snapshot?: ReturnType<typeof snapshotGit>) {
   if (!gitStore.has(folderPath)) {
     gitStore.set(folderPath, {
-      summary: null,
-      graph: null,
+      summary: snapshot?.summary ?? null,
+      graph: snapshot?.graph ?? null,
       graphLimit: GRAPH_PAGE_SIZE,
-      graphHasMore: false,
+      graphHasMore: snapshot?.graphHasMore ?? false,
       tags: null,
-      stashCount: null,
       stashes: null,
+      previewStashes: snapshot?.stashes ?? null,
+      previewTags: snapshot?.tags ?? null,
       revision: 0,
       readError: null,
       watchError: null
     })
     runtimes.set(folderPath, {
       epoch: 0,
-      lastApplied: 0,
       inFlightActions: 0,
       pendingActionScope: null,
-      loads: new Map(),
-      refreshQueue: null,
+      reads: new Map(),
+      confirmed: null,
       reconciliation: null,
       activeRefs: 0,
       activeReady: null
@@ -126,6 +125,7 @@ function summariesEqual(a: GitSummary | null | undefined, b: GitSummary): boolea
     const right = b.changes[i]
     if (
       left.path !== right.path ||
+      left.old_path !== right.old_path ||
       left.status !== right.status ||
       left.staged !== right.staged ||
       left.additions !== right.additions ||
@@ -144,11 +144,23 @@ function summariesEqual(a: GitSummary | null | undefined, b: GitSummary): boolea
   return true
 }
 
-/** Same commits with the same ref decorations; a refresh that changes neither keeps the rendered rows. */
+/** Shallow boundaries, mailmaps and ref decorations may change without moving HEAD. */
 function graphsEqual(a: GraphCommit[] | null, b: GraphCommit[]): boolean {
   if (!a || a.length !== b.length) return false
   for (let i = 0; i < a.length; i++) {
-    if (a[i].hash !== b[i].hash || a[i].refs.length !== b[i].refs.length) return false
+    const previous = a[i]
+    const next = b[i]
+    if (
+      previous.hash !== next.hash ||
+      previous.short_hash !== next.short_hash ||
+      previous.author !== next.author ||
+      previous.message !== next.message ||
+      previous.date !== next.date ||
+      previous.refs.length !== next.refs.length ||
+      previous.parents.length !== next.parents.length ||
+      previous.parents.some((hash, j) => hash !== next.parents[j])
+    )
+      return false
     for (let ref = 0; ref < a[i].refs.length; ref++) {
       const left = a[i].refs[ref]
       const right = b[i].refs[ref]
@@ -205,15 +217,25 @@ export function getGraphHasMore(folderPath: string): boolean {
 }
 
 export function getTags(folderPath: string): GitTag[] | null {
-  return gitStore.get(folderPath)?.tags ?? null
+  const entry = gitStore.get(folderPath)
+  return entry?.tags ?? entry?.previewTags ?? null
+}
+
+export function isTagPreview(folderPath: string): boolean {
+  return !!gitStore.get(folderPath)?.previewTags
 }
 
 export function getStashCount(folderPath: string): number {
-  return gitStore.get(folderPath)?.stashCount ?? 0
+  return getStashes(folderPath)?.length ?? 0
 }
 
 export function getStashes(folderPath: string): StashEntry[] | null {
-  return gitStore.get(folderPath)?.stashes ?? null
+  const entry = gitStore.get(folderPath)
+  return entry?.stashes ?? entry?.previewStashes ?? null
+}
+
+export function isStashPreview(folderPath: string): boolean {
+  return !!gitStore.get(folderPath)?.previewStashes
 }
 
 // REFRESH //
@@ -221,27 +243,22 @@ async function refreshGitNow(folderPath: string): Promise<void> {
   const rt = runtimes.get(folderPath)
   if (!rt) return
   const epoch = rt.epoch
-  const seq = ++nextSeq
   try {
     const summary = await backend.git.getSummary(folderPath)
     // A mutation landed meanwhile; its own refresh follows.
     if (runtimes.get(folderPath) !== rt || rt.epoch !== epoch) return
-    // A read that started later already settled.
-    if (rt.lastApplied > seq) return
-    rt.lastApplied = seq
-    const patch: Partial<RepoState> = { readError: null }
-    if (!summariesEqual(getGitSummary(folderPath), summary)) patch.summary = summary
+    const current = getGitSummary(folderPath)
+    rt.confirmed = current && summariesEqual(current, summary) ? current : summary
+    const patch: Partial<RepoState> = { readError: null, summary: rt.confirmed }
     syncCommitTemplate(folderPath, summary)
     // Non-repositories have nothing to watch; never report that expected state
     // as degraded freshness.
     if (!summary.is_repo) patch.watchError = null
     gitStore.patch(folderPath, patch)
   } catch (error) {
-    if (runtimes.get(folderPath) !== rt || rt.epoch !== epoch || rt.lastApplied > seq) {
-      return
-    }
-    rt.lastApplied = seq
-    gitStore.patch(folderPath, { readError: getErrorMessage(error) })
+    if (runtimes.get(folderPath) !== rt || rt.epoch !== epoch) return
+    // A failed first read cannot validate the previous claim's preview.
+    gitStore.patch(folderPath, { readError: getErrorMessage(error), summary: rt.confirmed })
     console.error(`Failed to refresh git for ${folderPath}:`, error)
   }
 }
@@ -262,26 +279,17 @@ async function refreshGraph(folderPath: string): Promise<void> {
   }
 }
 
-async function refreshStashCount(folderPath: string): Promise<void> {
-  const rt = runtimes.get(folderPath)
-  if (!rt) return
-  try {
-    const stashCount = await backend.git.stashCount(folderPath)
-    if (runtimes.get(folderPath) !== rt) return
-    gitStore.patch(folderPath, { stashCount })
-  } catch (e) {
-    console.error(`Failed to count stashes for ${folderPath}:`, e)
-  }
-}
-
 async function refreshStashes(folderPath: string): Promise<void> {
   const rt = runtimes.get(folderPath)
   if (!rt) return
   try {
     const stashes = await backend.git.stashList(folderPath)
     if (runtimes.get(folderPath) !== rt) return
-    gitStore.patch(folderPath, { stashes, stashCount: stashes.length })
+    // Dates and messages aren't identities. Two different stashes can have
+    // identical metadata; a fresh list must still invalidate expanded files.
+    gitStore.patch(folderPath, { stashes, previewStashes: null })
   } catch (e) {
+    if (runtimes.get(folderPath) === rt) gitStore.patch(folderPath, { previewStashes: null })
     console.error(`Failed to list stashes for ${folderPath}:`, e)
   }
 }
@@ -292,147 +300,154 @@ async function refreshTags(folderPath: string): Promise<void> {
   try {
     const tags = await backend.git.listTags(folderPath)
     if (runtimes.get(folderPath) !== rt) return
-    gitStore.patch(folderPath, { tags })
+    gitStore.patch(folderPath, { tags, previewTags: null })
   } catch (e) {
+    if (runtimes.get(folderPath) === rt) gitStore.patch(folderPath, { previewTags: null })
     console.error(`Failed to list tags for ${folderPath}:`, e)
   }
 }
 
-/** Coalesce a first load per folder+kind; later callers join the in-flight promise. */
-function loadOnce(
-  rt: FolderRuntime,
-  kind: 'graph' | 'stashes' | 'tags' | 'watch',
-  load: () => Promise<void>
-): Promise<void> {
-  const existing = rt.loads.get(kind)
-  if (existing) return existing
-  const promise = load().finally(() => {
-    if (rt.loads.get(kind) === promise) rt.loads.delete(kind)
-  })
-  rt.loads.set(kind, promise)
-  return promise
+function queue(folderPath: string, rt: FolderRuntime, kind: ReadKind, read: () => Promise<void>) {
+  let lane = rt.reads.get(kind)
+  if (!lane) {
+    lane = createReadQueue(async () => {
+      // A trailing read must not resurrect a released folder or cross a rapid reopen.
+      if (runtimes.get(folderPath) === rt) await read()
+    })
+    rt.reads.set(kind, lane)
+  }
+  return lane
 }
 
-/** Load the graph if it was never loaded; refreshes keep it current afterwards. */
+const readers = { summary: refreshGitNow, graph: refreshGraph, tags: refreshTags, stashes: refreshStashes }
+
+function readRepo(folderPath: string, kind: keyof typeof readers, force = false): Promise<void> {
+  const rt = runtimes.get(folderPath)
+  if (!rt) return Promise.resolve()
+  if (!force && gitStore.get(folderPath)?.[kind]) return Promise.resolve()
+  const lane = queue(folderPath, rt, kind, () => readers[kind](folderPath))
+  return force ? lane.refresh() : lane.load()
+}
+
 export function loadGraph(folderPath: string): Promise<void> {
-  const rt = runtimes.get(folderPath)
-  if (!rt || getGitGraph(folderPath)) return Promise.resolve()
-  return loadOnce(rt, 'graph', () =>
-    Promise.all([refreshGraph(folderPath), refreshStashCount(folderPath)]).then(() => undefined)
-  )
+  return readRepo(folderPath, 'graph')
 }
 
-export async function loadMoreGraph(folderPath: string): Promise<void> {
+export function loadMoreGraph(folderPath: string): Promise<void> {
   const entry = gitStore.get(folderPath)
-  if (!entry) return
+  if (!entry) return Promise.resolve()
   gitStore.patch(folderPath, { graphLimit: entry.graphLimit + GRAPH_PAGE_SIZE })
-  await refreshGraph(folderPath)
+  return readRepo(folderPath, 'graph', true)
 }
 
-/** Load tags on first use; full repository refreshes keep them current afterwards. */
 export function loadTags(folderPath: string): Promise<void> {
-  const rt = runtimes.get(folderPath)
-  if (!rt || getTags(folderPath)) return Promise.resolve()
-  return loadOnce(rt, 'tags', () => refreshTags(folderPath))
+  return readRepo(folderPath, 'tags')
 }
 
-/** Load the stash list if it was never loaded; refreshes keep it current afterwards. */
 export function loadStashes(folderPath: string): Promise<void> {
-  const rt = runtimes.get(folderPath)
-  if (!rt || getStashes(folderPath)) return Promise.resolve()
-  return loadOnce(rt, 'stashes', () => refreshStashes(folderPath))
+  return readRepo(folderPath, 'stashes')
 }
 
-type RepoRefreshListener = (folderPath: string) => Promise<void> | void
-const repoListeners = new Set<RepoRefreshListener>()
+type RepoListener = (folderPath: string) => Promise<void> | void
+const repoListeners = new Set<RepoListener>()
+const warmListeners = new Set<RepoListener>()
 
-/** Join every full refresh (branches state subscribes here; it cannot import this module's refresh without a cycle). */
-export function onRepoRefresh(listener: RepoRefreshListener): void {
+/** Re-read a list kept outside this module whenever its repository is fully invalidated. */
+export function onRepoRefresh(listener: RepoListener): void {
   repoListeners.add(listener)
 }
 
-/**
- * Refresh what the folder has loaded. `'summary'` after index-only changes;
- * `'all'` when refs may have moved (graph, stash, branches too).
- */
-async function refreshRepoNow(folderPath: string, scope: RefreshScope): Promise<void> {
-  if (!gitStore.has(folderPath)) return
-  if (scope === 'summary') return refreshGitNow(folderPath)
-  const entry = gitStore.get(folderPath)
-  await Promise.all([
-    refreshGitNow(folderPath),
-    entry?.graph ? refreshGraph(folderPath) : undefined,
-    entry?.stashes ? refreshStashes(folderPath) : refreshStashCount(folderPath),
-    entry?.tags ? refreshTags(folderPath) : undefined,
-    ...[...repoListeners].map((listener) => listener(folderPath))
-  ])
+/** Load a list kept outside this module once per activation, joining any read already started. */
+export function onRepoWarm(listener: RepoListener): void {
+  warmListeners.add(listener)
+}
+
+/** The one place that decides what an activated repository loads. `force`
+ * replaces a restored preview graph, which an ordinary load would keep. */
+function warmRepo(folderPath: string, force: boolean): void {
+  void readRepo(folderPath, 'graph', force)
+  void loadStashes(folderPath)
+  void loadTags(folderPath)
+  for (const listener of warmListeners) void listener(folderPath)
+}
+
+/** Full invalidations include first loads that have not yet published a value.
+ * Resolves once the registered lists have settled; graph, stashes and tags keep loading. */
+function refreshRefs(folderPath: string, rt: FolderRuntime): Promise<void> {
+  for (const kind of ['graph', 'stashes', 'tags'] as const) {
+    if (rt.reads.has(kind)) void readRepo(folderPath, kind, true)
+  }
+  const lists = [...repoListeners].map((listener) =>
+    queue(folderPath, rt, listener, async () => listener(folderPath)).refresh()
+  )
+  return Promise.all(lists).then(() => undefined)
 }
 
 function refreshRepo(folderPath: string, scope: RefreshScope): Promise<void> {
   const rt = runtimes.get(folderPath)
   if (!rt) return Promise.resolve()
-  const existing = rt.refreshQueue
-  if (existing) {
-    existing.pendingScope = scope === 'all' || existing.pendingScope === 'all' ? 'all' : 'summary'
-    return existing.promise
-  }
-
-  const queue: RefreshQueue = { pendingScope: null, promise: Promise.resolve() }
-  queue.promise = (async () => {
-    let currentScope = scope
-    while (runtimes.get(folderPath) === rt) {
-      await refreshRepoNow(folderPath, currentScope)
-      const nextScope = queue.pendingScope
-      if (!nextScope) return
-      queue.pendingScope = null
-      currentScope = nextScope
-    }
-  })().finally(() => {
-    if (rt.refreshQueue === queue) rt.refreshQueue = null
-  })
-  rt.refreshQueue = queue
-  return queue.promise
+  const summary = refreshGit(folderPath)
+  if (scope === 'all') void refreshRefs(folderPath, rt)
+  return summary
 }
 
-/** Refresh only working-tree state through the serialized repo queue. */
 export function refreshGit(folderPath: string): Promise<void> {
-  return refreshRepo(folderPath, 'summary')
+  return readRepo(folderPath, 'summary', true)
 }
 
-/** Refresh matching cache entries, including their hooks, without creating any new entries. */
-export async function refreshLoadedRepositories(affects: (folderPath: string) => boolean): Promise<Set<string>> {
-  const refreshed = new Set([...gitStore.keys()].filter(affects))
-  await Promise.all([...refreshed].map((folderPath) => refreshRepo(folderPath, 'all')))
+/** Fully refresh every loaded repository `affects` selects. Each promise settles
+ * once that repository's registered lists (branches, worktrees) are current. */
+export function refreshLoadedRepositories(affects: (folderPath: string) => boolean): Map<string, Promise<void>> {
+  const refreshed = new Map<string, Promise<void>>()
+  for (const [folderPath, rt] of runtimes) {
+    if (!affects(folderPath)) continue
+    void refreshGit(folderPath)
+    refreshed.set(folderPath, refreshRefs(folderPath, rt))
+  }
   return refreshed
+}
+
+/** Refresh, then bump the revision: readers pair repository content with the
+ * file list, so the bump waits until that list is current. */
+function refreshAndBump(folderPath: string, rt: FolderRuntime, scope: RefreshScope): Promise<void> {
+  const epoch = rt.epoch
+  return refreshRepo(folderPath, scope).finally(() => {
+    if (runtimes.get(folderPath) === rt && rt.epoch === epoch) bumpRevision(folderPath)
+  })
 }
 
 // MUTATE //
 
-/**
- * Run a git mutation against a folder, then refresh. An `optimistic` patch is
- * applied to the summary before the backend call so the UI moves instantly.
- * Success resolves after the refresh; failures reject at once so follow-up
- * prompts don't wait on it, while the refresh restores ground truth behind them.
- */
+/** Git's reply is authoritative for completion. Only callers that consume fresh
+ * state (e.g. a paused sequencer) need to wait for a subsequent status scan. */
 export async function runGitAction<T>(
   folderPath: string,
   fn: (path: string) => Promise<T>,
-  options: { scope?: RefreshScope; optimistic?: (summary: GitSummary) => GitSummary } = {}
+  options: { scope?: RefreshScope; optimistic?: (summary: GitSummary) => GitSummary; waitForSummary?: boolean } = {}
 ): Promise<T> {
   const rt = runtimes.get(folderPath)
   const scope = options.scope ?? 'all'
   const current = rt ? getGitSummary(folderPath) : null
+  if (rt && current && !rt.confirmed) {
+    // A preview may be minutes old. Never mutate a different HEAD/index on
+    // the strength of a click made while its first read was in flight.
+    await rt.reads.get('summary')?.load()
+    if (runtimes.get(folderPath) !== rt || rt.confirmed !== current) {
+      throw new Error('Git status changed. Review the current changes and try again.')
+    }
+  }
+  if (rt) {
+    rt.inFlightActions++
+    rt.epoch++
+  }
   if (options.optimistic && current) gitStore.patch(folderPath, { summary: options.optimistic(current) })
-  if (rt) rt.inFlightActions++
   const settle = (): Promise<void> => {
     if (!rt || runtimes.get(folderPath) !== rt) return Promise.resolve()
     const remaining = --rt.inFlightActions
     rt.epoch++
     const pendingScope = remaining > 0 ? null : rt.pendingActionScope
     if (pendingScope) rt.pendingActionScope = null
-    return refreshRepo(folderPath, scope === 'all' || pendingScope === 'all' ? 'all' : 'summary').finally(() =>
-      bumpRevision(folderPath)
-    )
+    return refreshAndBump(folderPath, rt, scope === 'all' || pendingScope === 'all' ? 'all' : 'summary')
   }
   let result: T
   try {
@@ -441,7 +456,8 @@ export async function runGitAction<T>(
     void settle()
     throw error
   }
-  await settle()
+  const refresh = settle()
+  if (options.waitForSummary) await refresh
   return result
 }
 
@@ -510,7 +526,6 @@ function ensureGitChangedListener(): Promise<void> {
     .onChanged(({ folder_path, scope, error }) => {
       const rt = runtimes.get(folder_path)
       if (!rt) return
-      bumpRevision(folder_path)
       if (error !== null) {
         if (getGitSummary(folder_path)?.is_repo !== false) {
           gitStore.patch(folder_path, { watchError: error })
@@ -519,11 +534,12 @@ function ensureGitChangedListener(): Promise<void> {
         // stay on the cheap refresh path.
         void armGitWatch(folder_path)
       }
+      // The settling action refreshes and bumps for this change too.
       if (rt.inFlightActions > 0) {
         rt.pendingActionScope = scope === 'all' || rt.pendingActionScope === 'all' ? 'all' : 'summary'
         return
       }
-      void refreshRepo(folder_path, scope)
+      void refreshAndBump(folder_path, rt, scope)
     })
     .then(() => undefined)
     .catch((error) => {
@@ -559,10 +575,9 @@ function armGitWatch(folderPath: string): Promise<void> {
   const rt = runtimes.get(folderPath)
   if (!rt) return Promise.resolve()
 
-  return loadOnce(rt, 'watch', async () => {
+  return queue(folderPath, rt, 'watch', async () => {
     try {
-      // Listener registration must win the startup race with both watch
-      // activation and the first status read.
+      // Listen before arming. Activation also reconciles after setup.
       await ensureGitListeners()
       if (runtimes.get(folderPath) !== rt) return
       await backend.git.watch(folderPath)
@@ -573,7 +588,7 @@ function armGitWatch(folderPath: string): Promise<void> {
       }
       console.warn(`Git watch failed for ${folderPath}:`, error)
     }
-  })
+  }).load()
 }
 
 /**
@@ -592,7 +607,7 @@ async function reconcileActiveFolder(folderPath: string, forceFinalPass = false)
     if (forceFinalPass) await refreshRepo(folderPath, scope)
     return
   }
-  if (!forceFinalPass && rt.refreshQueue) return
+  if (!forceFinalPass && (rt.inFlightActions || rt.reads.get('summary')?.busy)) return
 
   const reconciliation = (async () => {
     const wasRepo = gitStore.get(folderPath)?.summary?.is_repo
@@ -604,6 +619,11 @@ async function reconcileActiveFolder(folderPath: string, forceFinalPass = false)
       (state?.watchError || (wasRepo === false && state?.summary?.is_repo === true))
     ) {
       await armGitWatch(folderPath)
+      // Status polls never re-read refs; anything that moved while the watcher
+      // was down (or before the repository existed) needs one full pass.
+      if (runtimes.get(folderPath) === rt && !gitStore.get(folderPath)?.watchError) {
+        await refreshRepo(folderPath, 'all')
+      }
     }
   })().finally(() => {
     if (rt.reconciliation === reconciliation) rt.reconciliation = null
@@ -623,8 +643,8 @@ export async function ensureGitWatch(folderPath: string, scope: RefreshScope = '
 }
 
 /** Reconcile only while this folder is selected in the workbench. */
-export function activateGitFolder(folderPath: string): () => void {
-  ensureEntry(folderPath)
+export function activateGitFolder(folderPath: string, snapshot?: ReturnType<typeof snapshotGit>): () => void {
+  ensureEntry(folderPath, snapshot)
   const rt = runtimes.get(folderPath)!
   const refs = rt.activeRefs++
   gitStore.startPolling(folderPath, {
@@ -632,10 +652,24 @@ export function activateGitFolder(folderPath: string): () => void {
     tick: (path) => reconcileActiveFolder(path)
   })
   if (refs === 0) {
-    const ready: Promise<void> = Promise.resolve().then(() =>
-      runtimes.get(folderPath) === rt && rt.activeReady === ready ? ensureGitWatch(folderPath) : undefined
-    )
-    rt.activeReady = ready
+    // Warm as soon as we know it's a repository, without waiting for the watcher to walk the tree.
+    const armed = armGitWatch(folderPath)
+    rt.activeReady = (async () => {
+      const first = refreshGit(folderPath)
+      if (snapshot) warmRepo(folderPath, true)
+      await first
+      if (runtimes.get(folderPath) !== rt) return
+      const before = rt.confirmed
+      if (!snapshot && before?.is_repo) warmRepo(folderPath, false)
+      await armed
+      if (runtimes.get(folderPath) !== rt) return
+      await refreshGit(folderPath)
+      if (runtimes.get(folderPath) !== rt || !rt.confirmed?.is_repo) return
+      // Equal summaries (including HEAD) keep their identity. Ref-only edits missed during
+      // registration are reconciled on window focus or the next full watcher event.
+      if (!snapshot && !before?.is_repo) warmRepo(folderPath, false)
+      else if (rt.confirmed !== before) void refreshRefs(folderPath, rt)
+    })()
   }
 
   return () => {

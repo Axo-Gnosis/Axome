@@ -9,6 +9,7 @@ import * as chats from '$lib/features/chat/registry'
 import { confirmAsync } from '$lib/features/confirm/service.svelte'
 import { textModelRevision } from '$lib/features/editor/renderers/monaco/text/modelCache'
 import { releaseFolder } from '$lib/features/folders/lifecycle'
+import { forgetSidebars } from '$lib/features/folders/sidebar'
 import { notify } from '$lib/features/notifications/state.svelte'
 import type { ChatSessionTarget } from '$lib/features/sessions/openItem'
 import { invalidateSessionIndexes, setSessionArchived, setSessionPinned } from '$lib/features/sessions/state.svelte'
@@ -344,6 +345,7 @@ export async function runWithWorktreeClose<T>(
         continue
       }
       succeeded = true
+      forgetSidebars(within)
       if (options?.removing) {
         invalidateSessionIndexes(within)
         releaseChatModels(within)

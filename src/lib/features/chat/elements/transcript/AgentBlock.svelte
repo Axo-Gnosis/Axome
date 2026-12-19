@@ -58,6 +58,7 @@
   import WorkBlock from './WorkBlock.svelte'
   import WorkingIndicator from './WorkingIndicator.svelte'
   import { disclose } from './disclose'
+  import { getTranscriptRowMemory } from './rowMemory.svelte'
   import {
     countsLabel,
     groupSteps,
@@ -111,6 +112,8 @@
   } = $props()
   const detailView = $derived(expansion === 'full' ? 'full' : 'collapsed')
   const lastAssistant = $derived(turn.assistants.at(-1))
+  const memory = getTranscriptRowMemory()
+  const errorKey = $derived(`turn-error:${turn.id}`)
   const setup = $derived(turnSetup(turns, turnIndex))
   const tierLabel = $derived.by(() => {
     const first = turn.assistants[0]?.body.serviceTier
@@ -119,7 +122,8 @@
     return first === 'standard' ? null : TIER_LABELS[first]
   })
   const duration = $derived(turnDurationMs(turn, now))
-  const segments = $derived(segmentSteps(groupSteps(turn.steps), jobs))
+  // Only turns that resolve a job reference depend on the changing session index.
+  const segments = $derived(segmentSteps(groupSteps(turn.steps), () => jobs))
   // A band that ends a finished turn renders after its footer.
   const tail = $derived.by(() => {
     const last = segments.at(-1)
@@ -269,7 +273,7 @@
 {/snippet}
 
 {#snippet errorDetails(text: string)}
-  <details class="mt-1">
+  <details class="mt-1" bind:open={() => memory.get(errorKey, false), (value) => memory.set(errorKey, value, false)}>
     <summary class="cursor-pointer focus-visible:shadow-focus-ring focus-visible:outline-none">Error details</summary>
     <p class="mt-1 wrap-anywhere whitespace-pre-wrap">{text}</p>
   </details>
@@ -287,6 +291,7 @@
 {#snippet render(step: TranscriptStep)}
   {#if step.kind === 'text'}
     <Message.Response
+      memoryKey={step.id}
       data-scroll-id={step.id}
       text={step.text}
       streaming={step.entryId === null}
@@ -381,7 +386,7 @@
       <ReceiptRow call={step.call} {onOpenJob} />
     {/if}
   {:else if step.kind === 'notice' && step.notice.kind !== 'jobWake'}
-    <NoticeBlock notice={step.notice} timestamp={step.timestamp} {folderPath} {sessionId} />
+    <NoticeBlock memoryKey={step.id} notice={step.notice} timestamp={step.timestamp} {folderPath} {sessionId} />
   {:else if step.kind === 'band'}
     {@render band(step, turn.running && maintenance !== null && step === flow.at(-1))}
   {/if}

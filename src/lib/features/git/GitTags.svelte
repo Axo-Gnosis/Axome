@@ -7,7 +7,7 @@
   import { createTag, deleteRemoteTag, deleteTag, pushTag } from '$lib/features/git/actions.svelte'
   import { checkoutRef } from '$lib/features/git/actions.svelte'
   import { openGitDialog } from './dialogs/host.svelte'
-  import { getGitSummary, getTags, loadTags } from '$lib/features/git/state.svelte'
+  import { getGitSummary, getTags, isTagPreview, loadTags } from '$lib/features/git/state.svelte'
   import { openCommitDiff, openRangeDiff } from '$lib/features/workbench/surfaces/diff/service.svelte'
   import {
     CloudUploadIcon,
@@ -34,7 +34,11 @@
   })
 </script>
 
-<div data-slot="git-tags" class="flex h-full min-h-0 flex-col overflow-hidden text-base">
+<div
+  data-slot="git-tags"
+  class="flex h-full min-h-0 flex-col overflow-hidden text-base"
+  inert={isTagPreview(folderPath)}
+>
   <div class="flex shrink-0 items-center gap-1.5 border-b border-edge px-2 py-1.5">
     <Button
       size="sm"

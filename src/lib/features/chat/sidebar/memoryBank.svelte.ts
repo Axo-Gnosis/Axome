@@ -1,24 +1,13 @@
 import { backend } from '$lib/api/backend'
+import { ResultCache } from './resultCache.svelte'
 
-/** One lookup for the selected chat folder. `undefined` means not yet loaded. */
+/** Recheck on each selection without dropping a known bank from the rail. */
 export function useFolderMemoryBank(getFolder: () => string | null): () => string | null | undefined {
   const folder = $derived(getFolder())
-  let loaded = $state.raw<{ folder: string; bank: string | null } | null>(null)
-
+  const banks = new ResultCache<string | null>(32)
   $effect(() => {
     const path = folder
-    loaded = null
-    if (path === null) return
-
-    let stale = false
-    const finish = (bank: string | null) => {
-      if (!stale && folder === path) loaded = { folder: path, bank }
-    }
-    void backend.memory.folder(path).then(finish, () => finish(null))
-    return () => {
-      stale = true
-    }
+    if (path !== null) void banks.load(path, () => backend.memory.folder(path).catch(() => null))
   })
-
-  return () => (loaded?.folder === folder ? loaded?.bank : undefined)
+  return () => (folder === null ? undefined : banks.get(folder))
 }

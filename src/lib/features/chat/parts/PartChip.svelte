@@ -18,13 +18,15 @@
   let {
     part,
     owner,
-    interactive = false
+    interactive = false,
+    expanded = $bindable(false)
   }: {
     part: ChatPart
     owner: { folderPath: string; sessionId: string | null }
     interactive?: boolean
+    /** Whether an interactive paste shows its text; bind it to keep the choice past this chip. */
+    expanded?: boolean
   } = $props()
-  let expanded = $state(false)
   let thumbnail = $state<string | null>(null)
   let imageError = $state(false)
   const note = $derived(noteRef(part))

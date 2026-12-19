@@ -13,6 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tracing::warn;
 
@@ -89,6 +90,27 @@ struct CachedSummary {
 struct SummarySlot {
     generation: u64,
     cached: Option<CachedSummary>,
+    shape: SummaryShape,
+}
+
+/// What a path's last summary looked like. It survives invalidation so the next
+/// read can start the commands it will likely need alongside `git status`
+/// instead of after it; a wrong guess only costs one discarded read.
+#[derive(Clone, Copy, Default)]
+struct SummaryShape {
+    repo: bool,
+    staged: bool,
+    unstaged: bool,
+}
+
+impl SummaryShape {
+    fn of(summary: &GitSummary) -> Self {
+        Self {
+            repo: summary.is_repo,
+            staged: summary.staged_count > 0,
+            unstaged: summary.unstaged_count > 0,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -99,10 +121,7 @@ struct CachedAheadBehind {
 }
 
 fn resolve_ahead_behind_refs(path: &Path) -> Option<(String, String)> {
-    let output = git_command(path)
-        .args(["--no-optional-locks", "rev-parse", "HEAD", "@{upstream}"])
-        .output()
-        .ok()?;
+    let output = git_read(path, &["rev-parse", "HEAD", "@{upstream}"]).ok()?;
     if !output.status.success() {
         return None;
     }
@@ -190,7 +209,7 @@ fn parse_graph_commits(stdout: &[u8]) -> Vec<GraphCommit> {
 pub struct GitService {
     summary_cache: Mutex<HashMap<PathBuf, SummarySlot>>,
     ahead_behind_cache: Mutex<HashMap<PathBuf, CachedAheadBehind>>,
-    worktree_locks: Mutex<HashMap<PathBuf, std::sync::Weak<Mutex<()>>>>,
+    worktree_locks: PathLocks,
 }
 
 impl GitService {
@@ -198,7 +217,7 @@ impl GitService {
         Self {
             summary_cache: Mutex::new(HashMap::new()),
             ahead_behind_cache: Mutex::new(HashMap::new()),
-            worktree_locks: Mutex::new(HashMap::new()),
+            worktree_locks: PathLocks::default(),
         }
     }
 
@@ -207,23 +226,25 @@ impl GitService {
     }
 
     /// A fresh cached summary, or the slot generation a new computation
-    /// must hand back to [`Self::store_summary`].
-    fn cached_summary(&self, path: &Path) -> Result<GitSummary, u64> {
+    /// must hand back to [`Self::store_summary`] with the last summary's shape.
+    fn cached_summary(&self, path: &Path) -> Result<GitSummary, (u64, SummaryShape)> {
         let cache = self.summary_cache.lock();
         let Some(slot) = cache.get(path) else {
-            return Err(0);
+            return Err((0, SummaryShape::default()));
         };
         match &slot.cached {
             Some(entry) if entry.at.elapsed() < SUMMARY_CACHE_TTL => Ok(entry.summary.clone()),
-            _ => Err(slot.generation),
+            _ => Err((slot.generation, slot.shape)),
         }
     }
 
     /// Store a summary computed under `generation`; silently dropped when an
     /// invalidation happened since, because the result predates that mutation.
+    /// Its shape is kept either way: it only steers which reads start early.
     fn store_summary(&self, path: &Path, generation: u64, summary: &GitSummary) {
         let mut cache = self.summary_cache.lock();
         let slot = cache.entry(path.to_path_buf()).or_default();
+        slot.shape = SummaryShape::of(summary);
         if slot.generation != generation {
             return;
         }
@@ -262,17 +283,22 @@ impl GitService {
 
     /// Distinguish an ordinary non-repository folder from operational Git
     /// failures such as a missing cwd, unsafe ownership, or broken metadata.
-    fn repository_state(&self, path: &Path) -> Result<bool, String> {
-        let output = git_command(path)
-            .args(["--no-optional-locks", "rev-parse", "--is-inside-work-tree"])
-            .output()
+    /// A work tree yields its Git directory (see [`resolve_git_dir`]).
+    fn repository_state(&self, path: &Path) -> Result<Option<PathBuf>, String> {
+        let output = git_read(path, &["rev-parse", "--is-inside-work-tree", "--git-dir"])
             .map_err(|error| format!("Failed to inspect repository: {error}"))?;
         if output.status.success() {
-            return Ok(String::from_utf8_lossy(&output.stdout).trim() == "true");
+            let text = exact_line(output.stdout, "inspect repository")?;
+            let (inside, git_dir) = text.split_once('\n').unwrap_or((&text, ""));
+            if inside != "true" {
+                return Ok(None);
+            }
+            let git_dir = if git_dir.is_empty() { ".git" } else { git_dir };
+            return Ok(Some(path.join(git_dir)));
         }
         let stderr = String::from_utf8_lossy(&output.stderr);
         if stderr.contains("not a git repository") {
-            Ok(false)
+            Ok(None)
         } else {
             Err(git_failure("inspect repository", &output))
         }
@@ -305,38 +331,60 @@ impl GitService {
     /// Status failures remain errors: only Git's explicit "not a repository"
     /// result becomes a successful `is_repo: false` summary.
     pub fn get_summary(&self, path: &Path) -> Result<GitSummary, String> {
-        let generation = match self.cached_summary(path) {
+        let (generation, shape) = match self.cached_summary(path) {
             Ok(cached) => return Ok(cached),
-            Err(generation) => generation,
+            Err(miss) => miss,
         };
+        let summary = self.read_summary(path, shape)?;
+        self.store_summary(path, generation, &summary);
+        Ok(summary)
+    }
 
-        if !self.repository_state(path)? {
-            let summary = GitSummary::default();
-            self.store_summary(path, generation, &summary);
-            return Ok(summary);
-        }
-
-        let (base_ref, ahead_behind, status, repo_state) = std::thread::scope(|scope| {
-            let base_ref = scope.spawn(|| self.default_base_ref(path));
-            let ahead_behind = scope.spawn(|| self.ahead_behind(path));
-            let status = scope.spawn(|| self.working_status(path));
-            let repo_state = scope.spawn(|| {
-                let git_dir = resolve_git_dir(path);
+    /// One uncached summary read. A path last seen as a repository starts its
+    /// reads alongside the repository check; an unknown or plain folder pays for
+    /// the check first. Either way the check decides the result.
+    fn read_summary(&self, path: &Path, shape: SummaryShape) -> Result<GitSummary, String> {
+        std::thread::scope(|scope| {
+            let spawn_reads = move || {
                 (
-                    read_operation(path, &git_dir),
-                    read_message_template(&git_dir),
+                    scope.spawn(move || self.default_base_ref(path)),
+                    scope.spawn(move || self.ahead_behind(path)),
+                    scope.spawn(move || self.counted_status(path, shape)),
                 )
-            });
-            (
+            };
+            let early = shape.repo.then(spawn_reads);
+            let git_dir = match self.repository_state(path) {
+                Ok(Some(git_dir)) => git_dir,
+                other => {
+                    // A wrong guess: join its reads so their panics cannot escape the scope.
+                    if let Some((base_ref, ahead_behind, status)) = early {
+                        let _ = (base_ref.join(), ahead_behind.join(), status.join());
+                    }
+                    return other.map(|_| GitSummary::default());
+                }
+            };
+            let (base_ref, ahead_behind, status) = early.unwrap_or_else(spawn_reads);
+            let operation = read_operation(path, &git_dir);
+            let message_template = read_message_template(&git_dir);
+            let status = status
+                .join()
+                .map_err(|_| "Git status worker panicked".to_string())
+                .and_then(|result| result)?;
+            Ok(Self::assemble_summary(
                 base_ref.join().unwrap_or(None),
                 ahead_behind.join().unwrap_or((None, None)),
-                status
-                    .join()
-                    .map_err(|_| "Git status worker panicked".to_string())
-                    .and_then(|result| result),
-                repo_state.join().unwrap_or_default(),
-            )
-        });
+                status,
+                (operation, message_template),
+            ))
+        })
+    }
+
+    fn assemble_summary(
+        base_ref: Option<String>,
+        ahead_behind: (Option<i32>, Option<i32>),
+        status: WorkingStatus,
+        repo_state: (Option<GitOperation>, Option<String>),
+    ) -> GitSummary {
         let WorkingStatus {
             branch,
             detached,
@@ -345,7 +393,7 @@ impl GitService {
             upstream,
             changes,
             conflicts,
-        } = status?;
+        } = status;
         let (operation, message_template) = repo_state;
         let (ahead, behind) = ahead_behind;
         let staged_count = changes.iter().filter(|change| change.staged).count() as i32;
@@ -355,7 +403,7 @@ impl GitService {
             .count() as i32;
         let untracked_count = changes.iter().filter(|change| change.status == "?").count() as i32;
 
-        let summary = GitSummary {
+        GitSummary {
             is_repo: true,
             branch,
             base_ref,
@@ -372,9 +420,7 @@ impl GitService {
             operation,
             conflicts,
             message_template,
-        };
-        self.store_summary(path, generation, &summary);
-        Ok(summary)
+        }
     }
 
     /// Branch, distinct changed-path count and upstream ahead/behind from a
@@ -396,21 +442,18 @@ impl GitService {
                     has_staged |= staged.is_some();
                     has_unstaged |= unstaged.is_some();
                 }
+                let sides = std::thread::scope(|scope| {
+                    let side = |enabled: bool, staged: bool| {
+                        enabled.then(|| scope.spawn(move || numstat(path, staged)))
+                    };
+                    [side(has_unstaged, false), side(has_staged, true)]
+                        .map(|side| side.map(|stats| stats.join().unwrap_or_default()))
+                });
                 let mut additions = 0u32;
                 let mut deletions = 0u32;
-                for (enabled, args) in [
-                    (has_unstaged, &NUMSTAT_UNSTAGED[..]),
-                    (has_staged, &NUMSTAT_STAGED[..]),
-                ] {
-                    if !enabled {
-                        continue;
-                    }
-                    for (added, removed) in
-                        parse_numstat(&run_git_capture(path, args)).into_values()
-                    {
-                        additions = additions.saturating_add(u32::try_from(added).unwrap_or(0));
-                        deletions = deletions.saturating_add(u32::try_from(removed).unwrap_or(0));
-                    }
+                for (added, removed) in sides.into_iter().flatten().flat_map(HashMap::into_values) {
+                    additions = additions.saturating_add(u32::try_from(added).unwrap_or(0));
+                    deletions = deletions.saturating_add(u32::try_from(removed).unwrap_or(0));
                 }
                 GitBrief {
                     is_repo: true,
@@ -434,7 +477,45 @@ impl GitService {
         })
     }
 
-    /// Get branch state, changed files and conflicts using porcelain v2 + numstat.
+    /// [`Self::working_status`] with per-file line counts. A side the last
+    /// summary had changes on starts its numstat alongside status and runs even
+    /// if that side is now clean; any other side's numstat starts only after
+    /// status shows changes on it. Counts merge only for sides with changes.
+    fn counted_status(&self, path: &Path, shape: SummaryShape) -> Result<WorkingStatus, String> {
+        std::thread::scope(|scope| {
+            let spawn = |staged: bool| scope.spawn(move || numstat(path, staged));
+            let early_unstaged = shape.unstaged.then(|| spawn(false));
+            let early_staged = shape.staged.then(|| spawn(true));
+            let mut status = match self.working_status(path) {
+                Ok(status) => status,
+                Err(error) => {
+                    for early in [early_unstaged, early_staged].into_iter().flatten() {
+                        let _ = early.join();
+                    }
+                    return Err(error);
+                }
+            };
+            let has_unstaged = status.changes.iter().any(|c| !c.staged && c.status != "?");
+            let has_staged = status.changes.iter().any(|c| c.staged);
+            let unstaged = early_unstaged.or_else(|| has_unstaged.then(|| spawn(false)));
+            let staged = early_staged.or_else(|| has_staged.then(|| spawn(true)));
+            for (handle, side, needed) in
+                [(unstaged, false, has_unstaged), (staged, true, has_staged)]
+            {
+                // Join a wrong guess too, for the same reason as above.
+                let Some(stats) = handle.map(|handle| handle.join().unwrap_or_default()) else {
+                    continue;
+                };
+                if needed {
+                    merge_numstat(&mut status.changes, &stats, side);
+                }
+            }
+            Ok(status)
+        })
+    }
+
+    /// Branch state, changed files and conflicts from one porcelain v2 status;
+    /// line counts stay `None` (see [`Self::counted_status`]).
     fn working_status(&self, path: &Path) -> Result<WorkingStatus, String> {
         let status = status_records(path, false)?.ok_or_else(|| {
             "Failed to read Git status: not a git repository or work tree".to_string()
@@ -473,19 +554,6 @@ impl GitService {
             }
         }
 
-        // Numstat passes are conditional: skip the side that has no
-        // entries from the porcelain pass; `git diff` with no changes
-        // is still a process spawn we don't need to pay for.
-        let has_unstaged = changes.iter().any(|c| !c.staged && c.status != "?");
-        let has_staged = changes.iter().any(|c| c.staged);
-
-        if has_unstaged {
-            merge_numstat(&mut changes, path, &NUMSTAT_UNSTAGED, false);
-        }
-        if has_staged {
-            merge_numstat(&mut changes, path, &NUMSTAT_STAGED, true);
-        }
-
         Ok(WorkingStatus {
             branch: status.branch,
             detached: status.detached,
@@ -515,15 +583,7 @@ impl GitService {
         }
 
         let range = format!("{}...{}", head, upstream);
-        let value = git_command(path)
-            .args([
-                "--no-optional-locks",
-                "rev-list",
-                "--left-right",
-                "--count",
-                &range,
-            ])
-            .output()
+        let value = git_read(path, &["rev-list", "--left-right", "--count", &range])
             .ok()
             .filter(|output| output.status.success())
             .and_then(|output| parse_ahead_behind(&output.stdout))
@@ -593,17 +653,17 @@ impl GitService {
 
     /// Get commit graph data for all branches (for graph visualization).
     pub fn get_graph(&self, path: &Path, limit: usize) -> Vec<GraphCommit> {
-        let output = git_command(path)
-            .args([
-                "--no-optional-locks",
+        let output = git_read(
+            path,
+            &[
                 "log",
                 "--all",
                 "--topo-order",
                 "--decorate=full",
                 &format!("--max-count={}", limit),
                 "--format=%H%n%h%n%P%n%an%n%aI%n%s%n%D",
-            ])
-            .output();
+            ],
+        );
 
         let Ok(output) = output else {
             return Vec::new();
@@ -618,9 +678,9 @@ impl GitService {
 
     /// Get linear commit history reachable from one branch ref.
     pub fn get_branch_commits(&self, path: &Path, branch: &str, limit: usize) -> Vec<GraphCommit> {
-        let output = git_command(path)
-            .args([
-                "--no-optional-locks",
+        let output = git_read(
+            path,
+            &[
                 "log",
                 "--topo-order",
                 "--decorate=full",
@@ -628,8 +688,8 @@ impl GitService {
                 "--format=%H%n%h%n%P%n%an%n%aI%n%s%n%D",
                 branch,
                 "--",
-            ])
-            .output();
+            ],
+        );
 
         let Ok(output) = output else {
             return Vec::new();
@@ -978,14 +1038,14 @@ impl GitService {
                     [] => {
                         return Err(ApiError::InvalidArgument(
                             "Add a remote before publishing".to_string(),
-                        ))
+                        ));
                     }
                     [remote] => (*remote).to_string(),
                     _ if remotes.contains(&"origin") => "origin".to_string(),
                     _ => {
                         return Err(ApiError::InvalidArgument(
                             "Choose a remote to publish to".to_string(),
-                        ))
+                        ));
                     }
                 }
             }
@@ -1042,10 +1102,7 @@ impl GitService {
 
     /// Count stash entries without fetching per-entry file stats.
     pub fn stash_count(&self, path: &Path) -> Result<usize, String> {
-        let output = git_command(path)
-            .args(["--no-optional-locks", "stash", "list"])
-            .output()
-            .map_err(|e| e.to_string())?;
+        let output = git_read(path, &["stash", "list"]).map_err(|e| e.to_string())?;
 
         if !output.status.success() {
             return Ok(0);
@@ -1144,17 +1201,17 @@ impl GitService {
         use axome_protocol::branch::{BranchKind, BranchSummary};
 
         let format = "%(refname)\t%(HEAD)\t%(objectname)\t%(objectname:short)\t%(upstream:short)\t%(upstream:track,nobracket)\t%(authorname)\t%(authordate:iso8601-strict)\t%(contents:subject)";
-        let output = git_command(path)
-            .args([
-                "--no-optional-locks",
+        let output = git_read(
+            path,
+            &[
                 "for-each-ref",
                 "--format",
                 format,
                 "refs/heads",
                 "refs/remotes",
-            ])
-            .output()
-            .map_err(|e| e.to_string())?;
+            ],
+        )
+        .map_err(|e| e.to_string())?;
 
         if !output.status.success() {
             return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
@@ -1264,9 +1321,16 @@ impl GitService {
             .lines()
             .filter_map(|line| {
                 let mut fields = line.split('\0');
-                let [Some(name), Some(object_type), Some(hash), Some(short_hash), Some(peeled),
-                    Some(peeled_short), Some(date), Some(subject)] =
-                    std::array::from_fn(|_| fields.next())
+                let [
+                    Some(name),
+                    Some(object_type),
+                    Some(hash),
+                    Some(short_hash),
+                    Some(peeled),
+                    Some(peeled_short),
+                    Some(date),
+                    Some(subject),
+                ] = std::array::from_fn(|_| fields.next())
                 else {
                     return None;
                 };
@@ -1994,21 +2058,18 @@ enum StatusRecord {
 }
 
 fn status_records(path: &Path, ahead_behind: bool) -> Result<Option<StatusV2>, String> {
-    let mut command = git_command(path);
-    command.args([
-        "--no-optional-locks",
+    let mut args = vec![
         "status",
         "--porcelain=v2",
         "-z",
         "--untracked-files=all",
         "--branch",
-    ]);
+    ];
     if !ahead_behind {
-        command.arg("--no-ahead-behind");
+        args.push("--no-ahead-behind");
     }
-    let output = command
-        .output()
-        .map_err(|error| format!("Failed to read Git status: {error}"))?;
+    let output =
+        git_read(path, &args).map_err(|error| format!("Failed to read Git status: {error}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         if stderr.contains("not a git repository") || stderr.contains("must be run in a work tree")
@@ -2145,6 +2206,8 @@ enum ShowOutput {
 }
 
 fn git_show_bounded(repo: &Path, args: &[&str]) -> ShowOutput {
+    let gate = read_gate(repo);
+    let _read = gate.as_ref().map(|gate| gate.lock());
     let mut child = match git_command(repo)
         .arg("--no-optional-locks")
         .args(args)
@@ -2229,6 +2292,8 @@ impl PatchSection {
 /// line by line so memory stays bounded however large the diff is. A file
 /// over [`MAX_CONTENT_BYTES`] keeps only its header lines.
 fn read_patch_sections(repo: &Path, args: &[&str]) -> Result<Vec<DiffFilePatch>, String> {
+    let gate = read_gate(repo);
+    let _read = gate.as_ref().map(|gate| gate.lock());
     let mut child = git_command(repo)
         .arg("--no-optional-locks")
         .args(args)
@@ -2512,6 +2577,8 @@ fn git_hash_object(repo: &Path, file: &str, content: &str) -> Result<String, Str
 
 pub(crate) fn git_with_stdin(path: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>, String> {
     let action = format!("run git {}", args.first().copied().unwrap_or_default());
+    let gate = read_gate(path);
+    let _read = gate.as_ref().map(|gate| gate.lock());
     let mut child = git_command(path)
         .arg("--no-optional-locks")
         .args(args)
@@ -2557,6 +2624,86 @@ pub(crate) fn git_command(path: &Path) -> Command {
         .env("LANGUAGE", "C")
         .env("LC_ALL", "C.UTF-8");
     command
+}
+
+#[derive(Default)]
+struct PathLocks(Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>);
+
+impl PathLocks {
+    fn for_path(&self, path: &Path) -> Arc<Mutex<()>> {
+        let mut locks = self.0.lock();
+        if let Some(active) = locks.get(path).and_then(Weak::upgrade) {
+            return active;
+        }
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(path.to_owned(), Arc::downgrade(&lock));
+        lock
+    }
+}
+
+/// NFS can stall for seconds when two processes open the same Git metadata
+/// during discovery. Serialize individual reads for that checkout only, never a
+/// composite operation, a network mutation, or another project's work.
+#[cfg(target_os = "linux")]
+fn read_gate(path: &Path) -> Option<Arc<Mutex<()>>> {
+    use std::ffi::CString;
+    use std::mem::MaybeUninit;
+    use std::os::unix::ffi::OsStrExt;
+    use std::sync::LazyLock;
+
+    /// A mount can appear or vanish under a path, so a verdict expires.
+    const VERDICT_TTL: Duration = Duration::from_secs(30);
+    const VERDICT_CAP: usize = 256;
+
+    static READS: LazyLock<PathLocks> = LazyLock::new(PathLocks::default);
+    static VERDICTS: LazyLock<Mutex<HashMap<PathBuf, (bool, Instant)>>> =
+        LazyLock::new(Mutex::default);
+
+    let now = Instant::now();
+    let cached = VERDICTS
+        .lock()
+        .get(path)
+        .filter(|(_, at)| now.duration_since(*at) < VERDICT_TTL)
+        .map(|(nfs, _)| *nfs);
+    let nfs = match cached {
+        Some(nfs) => nfs,
+        None => {
+            let dir = CString::new(path.as_os_str().as_bytes()).ok()?;
+            let mut fs = MaybeUninit::<libc::statfs>::uninit();
+            // SAFETY: dir is a live C string; statfs initializes fs on success.
+            if unsafe { libc::statfs(dir.as_ptr(), fs.as_mut_ptr()) } != 0 {
+                // Unknown, not "local": retry on the next read.
+                return None;
+            }
+            // SAFETY: statfs returned 0, so fs is initialized.
+            let nfs = unsafe { fs.assume_init() }.f_type == libc::NFS_SUPER_MAGIC;
+            let mut verdicts = VERDICTS.lock();
+            if verdicts.len() >= VERDICT_CAP {
+                verdicts.retain(|_, (_, at)| now.duration_since(*at) < VERDICT_TTL);
+                if verdicts.len() >= VERDICT_CAP {
+                    verdicts.clear();
+                }
+            }
+            verdicts.insert(path.to_owned(), (nfs, now));
+            nfs
+        }
+    };
+    nfs.then(|| READS.for_path(path))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_gate(_path: &Path) -> Option<Arc<Mutex<()>>> {
+    None
+}
+
+fn git_read(path: &Path, args: &[&str]) -> std::io::Result<std::process::Output> {
+    let gate = read_gate(path);
+    let _read = gate.as_ref().map(|gate| gate.lock());
+    git_command(path)
+        .arg("--no-optional-locks")
+        .args(args)
+        .output()
 }
 
 /// `checkout` cannot revert unmerged paths, so a discard spanning one would
@@ -2617,11 +2764,7 @@ fn prune_empty_dirs(root: &Path, files: &[PathBuf]) {
 }
 
 pub(crate) fn git_output(folder: &Path, args: &[&str], action: &str) -> Result<Vec<u8>, String> {
-    let output = git_command(folder)
-        .arg("--no-optional-locks")
-        .args(args)
-        .output()
-        .map_err(|error| format!("Failed to {action}: {error}"))?;
+    let output = git_read(folder, args).map_err(|error| format!("Failed to {action}: {error}"))?;
     if output.status.success() {
         Ok(output.stdout)
     } else {
@@ -2636,7 +2779,10 @@ pub(crate) fn git_output_line(
     args: &[&str],
     action: &str,
 ) -> Result<String, String> {
-    let mut bytes = git_output(folder, args, action)?;
+    exact_line(git_output(folder, args, action)?, action)
+}
+
+fn exact_line(mut bytes: Vec<u8>, action: &str) -> Result<String, String> {
     if bytes.last() == Some(&b'\n') {
         bytes.pop();
     }
@@ -3034,10 +3180,19 @@ fn push_status_entries(
     }
 }
 
-/// Run a git numstat command and merge the resulting additions/deletions
-/// into the matching entries in `changes`.
-fn merge_numstat(changes: &mut [GitChange], path: &Path, args: &[&str], staged: bool) {
-    let stats = parse_numstat(&run_git_capture(path, args));
+/// Per-file line counts of the index (`staged`) or of the worktree against it;
+/// empty when git fails.
+fn numstat(path: &Path, staged: bool) -> HashMap<String, (i32, i32)> {
+    let args: &[&str] = if staged {
+        &NUMSTAT_STAGED
+    } else {
+        &NUMSTAT_UNSTAGED
+    };
+    parse_numstat(&run_git_capture(path, args))
+}
+
+/// Merge one side's line counts into its matching entries in `changes`.
+fn merge_numstat(changes: &mut [GitChange], stats: &HashMap<String, (i32, i32)>, staged: bool) {
     for change in changes.iter_mut().filter(|change| change.staged == staged) {
         if let Some(&(additions, deletions)) = stats.get(&change.path) {
             change.additions = Some(additions);
@@ -3049,6 +3204,7 @@ fn merge_numstat(changes: &mut [GitChange], path: &Path, args: &[&str], staged: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use axome_protocol::file_diff::GitStatus;
     use std::process::Command;
 
@@ -3105,7 +3261,7 @@ mod tests {
         let summary = GitSummary::default();
 
         svc.invalidate(path);
-        let stale_generation = svc.cached_summary(path).unwrap_err();
+        let stale_generation = svc.cached_summary(path).unwrap_err().0;
         svc.invalidate(path);
         svc.store_summary(path, stale_generation, &summary);
         assert!(
@@ -3113,7 +3269,7 @@ mod tests {
             "stale store must be dropped"
         );
 
-        let generation = svc.cached_summary(path).unwrap_err();
+        let generation = svc.cached_summary(path).unwrap_err().0;
         svc.store_summary(path, generation, &summary);
         assert!(
             svc.cached_summary(path).is_ok(),
@@ -4299,11 +4455,25 @@ mod tests {
     #[test]
     fn decorations_preserve_ref_kinds_and_drop_non_branch_namespaces() {
         assert_eq!(
-            parse_decorations("HEAD -> refs/heads/main, refs/remotes/origin/main, refs/remotes/origin/HEAD, tag: refs/tags/v1, refs/stash, HEAD"),
+            parse_decorations(
+                "HEAD -> refs/heads/main, refs/remotes/origin/main, refs/remotes/origin/HEAD, tag: refs/tags/v1, refs/stash, HEAD"
+            ),
             vec![
-                GitRef { kind: GitRefKind::Branch, name: "main".to_string(), current: true },
-                GitRef { kind: GitRefKind::RemoteBranch, name: "origin/main".to_string(), current: false },
-                GitRef { kind: GitRefKind::Tag, name: "v1".to_string(), current: false },
+                GitRef {
+                    kind: GitRefKind::Branch,
+                    name: "main".to_string(),
+                    current: true
+                },
+                GitRef {
+                    kind: GitRefKind::RemoteBranch,
+                    name: "origin/main".to_string(),
+                    current: false
+                },
+                GitRef {
+                    kind: GitRefKind::Tag,
+                    name: "v1".to_string(),
+                    current: false
+                },
             ],
         );
     }

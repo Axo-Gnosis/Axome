@@ -125,7 +125,13 @@
   {#if draft && validation}
     {#each askSections(draft.blocks) as part, index (index)}
       {#if part.type === 'markdown'}
-        <Message.Response text={part.text} streaming={false} {folderPath} {sessionId} />
+        <Message.Response
+          memoryKey={'ask:' + pending.callId + ':' + index}
+          text={part.text}
+          streaming={false}
+          {folderPath}
+          {sessionId}
+        />
       {:else}
         <div
           class="flex min-w-0 flex-col divide-y divide-edge overflow-hidden rounded-lg border border-edge bg-surface"
