@@ -1,7 +1,13 @@
 use anyhow::{bail, Context, Result};
-use axome_client::{wire::read_frame, Identity, RemoteClient, RemoteError};
+use axome_client::{
+    transport::{EndpointAddr, Network, NetworkOptions, RecvStream},
+    wire::read_frame,
+    Identity, RemoteClient, RemoteError,
+};
 use axome_protocol::rpc::{EventFrame, HostEventWire};
+use axome_protocol::server_config::SharedRelay;
 use axome_server::{auth, serve, ServeOptions, ServerHandle};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::{
     fs::{self, OpenOptions},
     io::Write,
@@ -14,7 +20,7 @@ use tempfile::TempDir;
 
 pub const FAKE_LSP_SERVER_ID: &str = "dev.axome.nix::nil";
 
-pub async fn next_host_event(recv: &mut quinn::RecvStream) -> Result<HostEventWire> {
+pub async fn next_host_event(recv: &mut RecvStream) -> Result<HostEventWire> {
     match read_frame::<EventFrame>(recv).await? {
         EventFrame::Host { host: None, event } => Ok(event),
         other => bail!("expected a local host event, received {other:?}"),
@@ -40,17 +46,24 @@ pub fn serve_dirs(config: &Path, data: &Path) -> ServeOptions {
 pub struct Daemon {
     pub config: TempDir,
     pub data: TempDir,
-    pub endpoint: quinn::Endpoint,
+    networks: parking_lot::Mutex<Vec<Network>>,
     pub identity: Identity,
     pub handle: ServerHandle,
 }
 
 impl Daemon {
     pub async fn start(server_config: Option<serde_json::Value>) -> Result<Self> {
-        Self::start_at(server_config, "127.0.0.1:0").await
+        Self::start_at(server_config, Some("127.0.0.1:0".parse()?)).await
     }
 
-    pub async fn start_at(server_config: Option<serde_json::Value>, listen: &str) -> Result<Self> {
+    pub async fn start_private() -> Result<Self> {
+        Self::start_at(Some(serde_json::json!({"listen":"127.0.0.1:0"})), None).await
+    }
+
+    async fn start_at(
+        server_config: Option<serde_json::Value>,
+        listen: Option<SocketAddr>,
+    ) -> Result<Self> {
         let config = tempfile::tempdir()?;
         let data = tempfile::tempdir()?;
         let identity_dir = tempfile::tempdir()?;
@@ -58,50 +71,59 @@ impl Daemon {
             fs::write(config.path().join("server.jsonc"), contents.to_string())?;
         }
         let identity = Identity::load_or_generate(identity_dir.path(), "peer")?;
-        let endpoint = quinn::Endpoint::client("0.0.0.0:0".parse()?)?;
         let mut options = serve_dirs(config.path(), data.path());
-        options.listen = Some(listen.parse()?);
+        options.listen = listen;
         let handle = serve(options).await?;
         Ok(Self {
             config,
             data,
-            endpoint,
+            networks: Default::default(),
             identity,
             handle,
         })
     }
 
-    pub fn pair_link(&self) -> Result<String> {
-        Ok(axome_protocol::pairing::PairLink {
-            host: self.handle.local_addr.ip().to_string(),
-            port: self.handle.local_addr.port(),
-            fingerprint: self.handle.fingerprint.to_string(),
-            token: auth::write_pairing_token(self.config.path(), false)?,
-            join: false,
-        }
-        .to_string())
+    pub async fn pair_link(&self, join: bool) -> Result<String> {
+        Ok(crate::service::local_client(self)
+            .await?
+            .pairing_create(Some("127.0.0.1".into()), join)
+            .await?)
+    }
+
+    pub async fn connect(
+        &self,
+        identity: &Identity,
+        addr: SocketAddr,
+    ) -> Result<RemoteClient, RemoteError> {
+        let network = Network::bind(
+            identity,
+            NetworkOptions {
+                listen: None,
+                accept: false,
+                port_mapping: false,
+            },
+        )
+        .await?;
+        let client = RemoteClient::connect(
+            network.endpoint(),
+            EndpointAddr::from_parts(self.handle.id, [iroh::TransportAddr::Ip(addr)]),
+        )
+        .await?;
+        self.networks.lock().push(network);
+        Ok(client)
     }
 
     pub async fn client(&self) -> Result<RemoteClient, RemoteError> {
-        RemoteClient::connect(
-            &self.endpoint,
-            self.handle.local_addr,
-            &self.identity,
-            self.handle.fingerprint,
-        )
-        .await
+        self.connect(&self.identity, self.handle.network_addr.unwrap())
+            .await
     }
 
     pub async fn client_as_new_identity(&self) -> Result<RemoteClient> {
         let dir = tempfile::tempdir()?;
         let identity = Identity::load_or_generate(dir.path(), "peer")?;
-        Ok(RemoteClient::connect(
-            &self.endpoint,
-            self.handle.local_addr,
-            &identity,
-            self.handle.fingerprint,
-        )
-        .await?)
+        Ok(self
+            .connect(&identity, self.handle.network_addr.unwrap())
+            .await?)
     }
 
     pub async fn paired_client(&self) -> Result<RemoteClient> {
@@ -116,6 +138,33 @@ impl Daemon {
         self.handle = serve(serve_dirs(self.config.path(), self.data.path())).await?;
         Ok(self)
     }
+}
+
+pub async fn relay() -> Result<(SharedRelay, iroh_relay::server::Server)> {
+    use iroh_relay::server::{
+        testing::self_signed_tls_certs_and_config, CertConfig, QuicConfig, RelayConfig, RelayUrls,
+        Server, ServerConfig, TlsConfig,
+    };
+    use sha2::{Digest, Sha256};
+    let (certs, server_config) = self_signed_tls_certs_and_config();
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let tls = TlsConfig::from_https_listener(listener, CertConfig::Manual { server_config })?;
+    let url = format!("https://{}", tls.https_bind_addr);
+    let mut relay = RelayConfig::new((Ipv4Addr::LOCALHOST, 0));
+    relay.tls = Some(tls);
+    relay.key_cache_capacity = Some(1024);
+    relay.relay_urls = Some(RelayUrls::new([url.parse()?])?);
+    let mut config = ServerConfig::default();
+    config.relay = Some(relay);
+    config.quic = Some(QuicConfig::new((Ipv4Addr::LOCALHOST, 0)));
+    let server = Server::spawn(config).await?;
+    let shared = SharedRelay {
+        url,
+        token: None,
+        pin: Some(hex::encode(Sha256::digest(certs[0].as_ref()))),
+        quic_port: server.quic_addr().map(|addr| addr.port()),
+    };
+    Ok((shared, server))
 }
 
 pub fn init_repo(path: &Path) -> Result<()> {

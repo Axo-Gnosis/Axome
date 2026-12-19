@@ -2,7 +2,7 @@
 
 Fullscreen terminal client and one-shot CLI for [axo](https://git.ryot.foo/toph/axo) and [Axome](../../README.md).
 
-`axome-cli` connects over QUIC to the Axome service on this computer and renders an alternate-screen TUI built with `ratatui` and `crossterm`. It shares desktop Axome's configuration, credentials, sessions, model roles, extensions, memory, and Nix environment detection.
+`axome-cli` opens an iroh connection to the Axome service on this machine and renders an alternate-screen TUI built with `ratatui` and `crossterm`. It shares desktop Axome's configuration, credentials, sessions, model roles, extensions, memory, and Nix environment detection.
 
 Unlike the desktop and web app, the CLI can’t select another [machine](../../README.md#allow-other-machines-to-connect), even if it’s paired or on a shared list. `-C` takes a local directory. To work on another computer, SSH into it and run `axome-cli` there.
 

@@ -1,7 +1,7 @@
 use crate::{
     dispatch, events,
     open::serve_open,
-    relay::{self, Destination},
+    route::{self, Destination},
     session::{cleanup_session, unauthorized, Session},
     stream::{StreamReader, StreamWriter},
 };
@@ -70,8 +70,6 @@ impl Default for WebHeartbeat {
 pub(crate) struct WebState {
     host: Arc<Host>,
     context: Arc<dispatch::ServerContext>,
-    connections: Arc<Semaphore>,
-    requests: Arc<Semaphore>,
     controls: Arc<StdMutex<HashMap<String, Arc<Control>>>>,
     upgrades: TaskTracker,
     /// Wakes pending hellos. Admission checks and updates hold the controls lock.
@@ -181,16 +179,12 @@ impl WebState {
     pub(crate) fn new(
         host: Arc<Host>,
         context: Arc<dispatch::ServerContext>,
-        connections: Arc<Semaphore>,
-        requests: Arc<Semaphore>,
         allowed_origins: Vec<Origin>,
         heartbeat: WebHeartbeat,
     ) -> Self {
         Self {
             host,
             context,
-            connections,
-            requests,
             controls: Arc::new(StdMutex::new(HashMap::new())),
             upgrades: TaskTracker::new(),
             closing: Arc::new(watch::channel(false).0),
@@ -381,7 +375,7 @@ async fn control_upgrade(
         if *state.closing.borrow() {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
-        let Ok(permit) = Arc::clone(&state.connections).try_acquire_owned() else {
+        let Ok(permit) = Arc::clone(&state.context.permits).try_acquire_owned() else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
         (permit, state.upgrades.token())
@@ -673,12 +667,12 @@ async fn read_control(
                 let host = Arc::clone(&state.host);
                 let context = Arc::clone(&state.context);
                 let session = Arc::clone(&control.session);
-                let requests = Arc::clone(&state.requests);
+                let requests = Arc::clone(&state.context.request_permits);
                 let tx = tx.clone();
                 let reply_control = Arc::clone(control);
                 let admitted = control.admit(|tasks| tasks.spawn(async move {
                     let dispatched = async {
-                        match relay::destination(&context, &session, destination.as_deref()).await? {
+                        match route::destination(&context, &session, destination.as_deref()).await? {
                             Destination::Here => dispatch::handle(&host, &context, &session, request).await,
                             Destination::Machine(upstream) => {
                                 let mut stop = reply_control.stop.subscribe();
@@ -764,9 +758,9 @@ async fn stream_socket(mut socket: WebSocket, state: WebState, control: Arc<Cont
     let (stream_stop, stream_rx) = watch::channel(None);
     let mut writer = StreamWriter::web(sink, stream_rx);
     let destination = if matches!(open.open, Open::Events) {
-        Err(relay::routed_events_error())
+        Err(route::routed_events_error())
     } else {
-        relay::destination(&state.context, &control.session, open.host.as_deref()).await
+        route::destination(&state.context, &control.session, open.host.as_deref()).await
     };
     let destination = match destination {
         Ok(destination) => destination,

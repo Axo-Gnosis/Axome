@@ -260,7 +260,8 @@ export function createHostClient(carrier: Carrier, options: HostClientOptions): 
     unreachable.clear()
     const hosts = [...statuses.keys()]
     statuses.clear()
-    for (const host of hosts) emitLocal('machine-status', { host, status: { state: 'idle', lastError: null } })
+    for (const host of hosts)
+      emitLocal('machine-status', { host, status: { state: 'idle', lastError: null, route: null } })
   }
 
   function event(frame: EventFrame, token: number) {

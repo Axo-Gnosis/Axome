@@ -31,7 +31,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow.workspace = true
 uuid.workspace = true
 parking_lot.workspace = true
-quinn.workspace = true
+iroh.workspace = true
 axum = { version = "0.8", default-features = false, features = ["http1", "query", "tokio", "tower-log", "tracing", "ws"] }
 tower-http = { version = "0.6", features = ["fs", "set-header"] }
 futures-util = { version = "0.3", features = ["sink"] }
@@ -43,6 +43,7 @@ libc = "0.2"
 tempfile = "3"
 
 [dev-dependencies]
+iroh-relay = { version = "1.7", default-features = false, features = ["server", "test-utils", "tls-ring"] }
 hex.workspace = true
 sha2.workspace = true
 tokio-tungstenite = "0.29"

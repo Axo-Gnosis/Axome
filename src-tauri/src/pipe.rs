@@ -1,5 +1,6 @@
 use crate::{service::LocalService, EventSink};
 use axome_client::{
+    transport::SendStream,
     wire::{read_tagged_bytes, write_tagged_bytes},
     RemoteClient, RemoteError,
 };
@@ -61,7 +62,7 @@ struct Pipe {
 }
 
 struct Stream {
-    writer: Arc<AsyncMutex<quinn::SendStream>>,
+    writer: Arc<AsyncMutex<SendStream>>,
     // Removing the entry wakes the pump even if the peer never sends again.
     _close: oneshot::Sender<()>,
 }

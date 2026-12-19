@@ -1,50 +1,63 @@
-/**
- * The pairing form on the Machines settings page. Module state so a
- * `axome-pair:` deep link can fill it in before the page mounts. `name` is
- * null until the user picks one; the form suggests one from the link.
- */
+/** Shared with the deep-link handler. A null name lets the form suggest one from the link. */
 export const pairForm = $state<{ input: string; name: string | null }>({ input: '', name: null })
 
-export function fingerprintKey(fingerprint: string): string {
-  return fingerprint.replace(/^SHA256:/i, '').toLowerCase()
+function addressHost(address: string): string | null {
+  const match = /^([A-Za-z0-9_.-]+|\[[a-fA-F0-9:.]+\]):(\d+)$/.exec(address)
+  if (!match || Number(match[2]) < 1 || Number(match[2]) > 65535) return null
+  const host = match[1]
+  if (!host.startsWith('[')) return host
+  // Only use the URL parser to validate IPv6, never to normalize a machine ID or a DNS hint.
+  if (!URL.canParse(`http://${host}`) || /^\[fe[89ab][0-9a-f]:/i.test(host)) return null
+  return host.slice(1, -1)
+}
+
+function parseRelay(encoded: string): { url: string } | null {
+  if (!/^[A-Za-z0-9_-]+$/.test(encoded)) return null
+  const binary = atob(encoded.replaceAll('-', '+').replaceAll('_', '/'))
+  const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0))
+  const relay = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes))
+  if (typeof relay?.url !== 'string' || !/^https?:\/\//i.test(relay.url) || !URL.canParse(relay.url)) return null
+  if (relay.token != null && typeof relay.token !== 'string') return null
+  if (relay.pin != null && typeof relay.pin !== 'string') return null
+  const port = relay.quicPort
+  if (port != null && (!Number.isInteger(port) || port < 1 || port > 65535)) return null
+  return { url: relay.url }
 }
 
 /** Preview only. The backend validates the original link before connecting. */
 export function parsePairLink(link: string) {
+  const match = /^axome-pair:\/\/([a-f0-9]{64})\/[A-Za-z0-9_-]+(?:\?([^#]+))?$/.exec(link)
+  if (!match) return null
+  const [, id, query] = match
+  const addresses: string[] = []
+  const relays: { url: string }[] = []
+  let join = false
+  let name = 'remote'
   try {
-    const url = new URL(link)
-    const join = url.search === '?join' && link.endsWith('?join')
-    const parts = url.pathname.split('/')
-    if (
-      url.protocol !== 'axome-pair:' ||
-      !url.hostname ||
-      url.username ||
-      url.password ||
-      (link.includes('?') && !join) ||
-      link.includes('#') ||
-      !url.port ||
-      parts.length !== 3 ||
-      !/^(?:SHA256:)?[a-fA-F0-9]{64}$/i.test(parts[1]) ||
-      !/^[A-Za-z0-9_-]+$/.test(parts[2])
-    )
-      return null
-    const port = Number(url.port)
-    if (port < 1 || port > 65535) return null
-    const host = url.hostname.replace(/^\[|\]$/g, '')
-    if (!/^[A-Za-z0-9_.:-]+$/.test(host)) return null
-    return { join, host, port, fingerprint: parts[1], name: host.replace(/[^A-Za-z0-9_-]/g, '-') || 'remote' }
+    for (const parameter of query?.split('&') ?? []) {
+      if (parameter === 'join' && !join) {
+        join = true
+      } else if (parameter.startsWith('a=')) {
+        const address = decodeURIComponent(parameter.slice(2))
+        const host = addressHost(address)
+        if (!host) return null
+        if (!addresses.length) name = host.replace(/[^A-Za-z0-9_-]/g, '-')
+        addresses.push(address)
+      } else if (parameter.startsWith('r=')) {
+        const relay = parseRelay(parameter.slice(2))
+        if (!relay) return null
+        relays.push(relay)
+      } else return null
+    }
   } catch {
     return null
   }
+  if (relays.length && !join) return null
+  return { join, id, addresses, relays, name }
 }
 
-export function pairCommand(address: string): string | null {
-  try {
-    const url = new URL(`https://${address}`)
-    if (url.username || url.password || url.pathname !== '/' || url.search || url.hash || !url.hostname) return null
-    const host = url.hostname.replace(/^\[|\]$/g, '')
-    return `ssh -- '${host.replace(/'/g, "'\\''")}' axome-server pair`
-  } catch {
-    return null
-  }
+export function pairCommand(address: string, join = false): string | null {
+  const host = addressHost(address) ?? addressHost(`${address}:7420`)
+  if (!host || host.startsWith('-')) return null
+  return `ssh ${host} axome-server pair --host ${host}${join ? ' --join' : ''}`
 }

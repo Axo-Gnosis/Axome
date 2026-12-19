@@ -51,7 +51,7 @@ pub fn init_repo(path: &Path) -> anyhow::Result<()> {
 pub async fn start_service(dirs: &HostDirs) -> anyhow::Result<ServerHandle> {
     serve(ServeOptions {
         dirs: dirs.clone(),
-        listen: Some("127.0.0.1:0".parse()?),
+        listen: None,
         config_file: None,
         desktop_command: None,
         web_assets_dir: None,

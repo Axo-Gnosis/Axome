@@ -7,6 +7,13 @@ args@{
 }:
 let
   cfg = config.programs.axome;
+  service = import ./service-options.nix { inherit lib pkgs; };
+  serviceConfig =
+    lib.optionalAttrs cfg.service.network {
+      network = true;
+      inherit (cfg.service) listen;
+    }
+    // service.toConfig cfg.service;
   # Integrated Home Manager can see the system unit. Standalone users sharing
   # its account must set programs.axome.service.enable = false themselves.
   systemServer = args.osConfig.services.axome-server or { };
@@ -43,7 +50,13 @@ in
       };
     };
 
-    service = {
+    service = service.options // {
+      network = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Accept connections from other machines. Open the UDP port of `listen` in your firewall.";
+      };
+
       enable = lib.mkOption {
         type = lib.types.bool;
         default = (cfg.package != null || cfg.cli.enable) && !systemManaged;
@@ -72,10 +85,9 @@ in
       default = null;
       example = lib.literalExpression "config.sops.secrets.axome-identity.path";
       description = ''
-        Provisioned desktop identity (from `axome-server keygen`), linked to
-        `~/.config/axome/client.pem` like an SSH key in `~/.ssh`. Keeps this desktop's fingerprint
-        stable so servers can list it in `authorizedKeys`. Must be mode 0600 or stricter and live
-        outside the Nix store. Unset means Axome generates one on first use.
+        This machine's private key (from `axome-server keygen`), linked to
+        `~/.config/axome/server.pem`. Must be mode 0600 or stricter and live outside
+        the Nix store. Unset means Axome generates one on first use.
       '';
     };
   };
@@ -105,6 +117,10 @@ in
 
     assertions = [
       {
+        assertion = cfg.service.coordinator -> cfg.service.network;
+        message = "programs.axome.service.coordinator needs programs.axome.service.network";
+      }
+      {
         assertion = !(systemManaged && cfg.service.enable);
         message = "Disable programs.axome.service.enable: NixOS already runs axome-server for this user.";
       }
@@ -116,7 +132,10 @@ in
 
     xdg.configFile = lib.mkMerge [
       (lib.mkIf (cfg.identityFile != null) {
-        "axome/client.pem".source = config.lib.file.mkOutOfStoreSymlink cfg.identityFile;
+        "axome/server.pem".source = config.lib.file.mkOutOfStoreSymlink cfg.identityFile;
+      })
+      (lib.mkIf (cfg.service.enable && serviceConfig != { }) {
+        "axome/server.jsonc".source = (pkgs.formats.json { }).generate "axome-server.jsonc" serviceConfig;
       })
       (lib.mkIf (cfg.settings != { }) {
         "axome/settings_source" = {

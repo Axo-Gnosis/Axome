@@ -7,7 +7,7 @@
   import { Spinner } from '$lib/components/ui/progress'
   import { StatusDot } from '$lib/components/ui/status-dot'
   import PairForm from '$lib/features/machines/PairForm.svelte'
-  import { fingerprintKey, pairForm } from '$lib/features/machines/pairing.svelte'
+  import { pairForm } from '$lib/features/machines/pairing.svelte'
   import { machineTone } from '$lib/features/machines/machineTone'
   import {
     getMachines,
@@ -50,7 +50,7 @@
   const joinBlocked = $derived(
     membership
       ? `Already managed by ${membership.coordinatorName}. Leave it first.`
-      : service?.coordinator || service?.config?.coordinator
+      : service?.coordinator
         ? 'A coordinator cannot join another list.'
         : undefined
   )
@@ -130,16 +130,23 @@
 </script>
 
 {#snippet details(machine: MachineView)}
-  <span class="block font-mono break-all">{machine.address}</span>
+  <span class="block font-mono break-all">{machine.addresses[0] ?? 'Through a relay'}</span>
   <span class="flex items-center gap-1.5">
     <StatusDot tone={machineTone(machine.state)} />{machine.state}
+    {#if machine.state === 'connected'}
+      {#if machine.route === 'direct'}
+        <Badge>Direct</Badge>
+      {:else if machine.route === 'relay'}
+        <Badge title="Traffic goes through a relay. It is slower than a direct connection.">Relayed</Badge>
+      {/if}
+    {/if}
     {#if machine === coordinator}<Badge>Coordinator</Badge>{/if}
   </span>
   {#if machine.lastError}<span class="text-danger">{machine.lastError}</span>{/if}
 {/snippet}
 
 {#if service}
-  <LocalServiceSection {service} managed={!!membership} />
+  <LocalServiceSection {service} coordinatorName={membership?.coordinatorName} />
 {/if}
 
 {#if error}
@@ -189,7 +196,9 @@
       {#each members as member (member.id)}
         <SettingRow as="div" label={member.name} class="py-3">
           {#snippet description()}
-            {#if member.address}<span class="block font-mono break-all">{member.address}</span>{/if}
+            {#if member.addresses}
+              <span class="block font-mono break-all">{member.addresses[0] ?? 'Through a relay'}</span>
+            {/if}
             Joined {new Date(member.joinedAt).toLocaleString()} · Last seen {member.lastSeen
               ? new Date(member.lastSeen).toLocaleString()
               : 'never'}
@@ -280,21 +289,21 @@
       <Button size="xs" disabled={loading || busy} onclick={loadDetails}>Refresh</Button>
     {/snippet}
     <div class="divide-y divide-edge">
-      {#each devices as device (device.fingerprint)}
+      {#each devices as device (device.id)}
         <SettingRow as="div" label={device.name || 'Unnamed device'} class="py-3">
           {#snippet description()}
-            <span class="font-mono break-all select-text">{device.fingerprint}</span>
+            <span class="font-mono break-all select-text">{device.id}</span>
           {/snippet}
           {#if device.declared}
             <span class="text-sm text-muted">Managed by configuration</span>
-          {:else if members.some((member) => member.id === fingerprintKey(device.fingerprint))}
+          {:else if members.some((member) => member.id === device.id)}
             <span class="text-sm text-muted">List member</span>
           {:else}
             <Button
               size="xs"
               variant="destructive"
               disabled={busy}
-              onclick={() => perform(() => backend.devices.remove(device.fingerprint))}>Remove</Button
+              onclick={() => perform(() => backend.devices.remove(device.id))}>Remove</Button
             >
           {/if}
         </SettingRow>

@@ -100,23 +100,86 @@ The service shows a tray icon where the desktop panel supports it, even after yo
 
 With the flake’s `homeManagerModules.axome`, `programs.axome.service.enable` defaults to true with the desktop or CLI unless NixOS already runs the service for that user. Set `programs.axome.service.startAtLogin = true` for login startup (default false); `programs.axome.service.package` selects the server package (default: the flake’s `axome-server`). Restart when ready to use an updated service. With standalone Home Manager, disable the user unit yourself if a system unit already serves that account.
 
+### Network access
+
+The service uses two separate iroh endpoints:
+
+- **Local:** the desktop and CLI find a temporary loopback port through `service.json`. Only the local client key is accepted there. This connection never uses relays.
+- **Other machines:** by default, Axome opens this endpoint only when you connect out, on temporary ports. Turn on **Allow other machines to connect** to accept incoming connections too. Even a connection from this computer to that endpoint needs the same authorization as any other machine.
+
+In the desktop’s **Settings → Machines → This computer**, the network and coordinator switches and relay changes apply immediately. Switching network access on or off briefly disconnects this computer’s links to other machines. Outgoing connections normally reconnect in about a second. Local chats, terminals and files stay open. Turning on **Keep my machine list on this computer** also turns on network access. Turn off the coordinator first to disable network access; disabling the coordinator alone leaves access on.
+
+For a headless service, edit `~/.config/axome/server.jsonc`. Set `listen`, `advertiseAddress` and `portMapping` in the file, not the app. Restart after hand edits. These are the defaults:
+
+```json
+{
+  "network": false,
+  "listen": "0.0.0.0:7420",
+  "coordinator": false,
+  "relays": [],
+  "portMapping": false
+}
+```
+
+- `network` controls incoming access; `listen` selects the UDP address when it’s on. A coordinator requires `network: true`. `axome-server serve --listen ADDR` overrides both `network` and `listen` for that run and disables the network switch.
+- `portMapping: true` asks the router to forward a port via UPnP, PCP or NAT-PMP. For a manually forwarded port, set e.g. `"advertiseAddress": "workstation.example.org:17420"`. This adds a hint to pairing links and shared lists alongside addresses from your network interfaces. Use `host:port` with port 1–65535; bracket IPv6 addresses and don’t use link-local IPv6. Invalid addresses prevent startup.
+
+### Reaching another network
+
+Two machines need a reachable address or a relay they both use. Axome ships no relay and uses no public lookup service. Any iroh relay 1.x works. On a LAN or VPN, you may not need one. For computers behind home routers, add the same relay on both, or [share it with a machine list](#share-a-machine-list).
+
+Axome tries direct addresses and relays together. A connection can start **Relayed**, then switch to **Direct** when the machines find a working UDP path. Check the badge in **Settings → Machines**. If no direct path works, the relay carries the encrypted traffic. It can see which IDs communicate and how many bytes they send, not the contents. A relay outage doesn’t interrupt a direct connection. New connections can still use another relay or a reachable address; a connection that depends entirely on the failed relay can lose its path.
+
+In **Relays**, enter the URL and optionally a token and QUIC port, then choose **Add relay**. Axome checks the HTTPS certificate. If it’s not publicly trusted, compare the displayed hash with the one from the relay operator before choosing **Trust and add**. If a self-signed certificate changes, verify the new hash and remove and re-add the relay. **Connected**, **Standby** and **Error** describe the relay, not the path to any one machine.
+
+In `server.jsonc`, each entry in `relays` needs a unique `url` after normalization. A `pin` adds a trusted certificate for all of this machine’s relays; it doesn’t disable public certificate trust. Prefer `https://host[:port]`. `quicPort` is the relay’s UDP address discovery port (default 7842), not the HTTPS port. Plain `http://` has no certificate, skips discovery and ignores `quicPort`; don’t send secrets over HTTP. The app stores an optional bearer `token` inline. In the file you can use an absolute `tokenFile` path instead, never both.
+
+#### Example: a self-signed relay
+
+On a host both machines can reach, install upstream [iroh-relay](https://github.com/n0-computer/iroh/tree/main/iroh-relay) 1.x. In a private directory, generate a certificate, print its pin and generate a shared token:
+
+```sh
+openssl req -x509 -newkey rsa:2048 -nodes -days 365 -subj /CN=relay -keyout relay.key -out relay.crt
+openssl x509 -in relay.crt -outform der | sha256sum
+openssl rand -hex 32
+```
+
+Save this as `relay.toml` beside the files, replacing the token with the last command’s output:
+
+```toml
+http_bind_addr = "127.0.0.1:8080"
+enable_quic_addr_discovery = true
+access.shared_token = ["<shared token>"]
+
+[tls]
+https_bind_addr = "0.0.0.0:8443"
+quic_bind_addr = "0.0.0.0:7842"
+cert_mode = "Manual"
+manual_cert_path = "relay.crt"
+manual_key_path = "relay.key"
+```
+
+Run `iroh-relay --config-path relay.toml` there and allow TCP 8443 and UDP 7842 through the relay host’s firewall. On each Axome machine, add the relay in the app or put this in `server.jsonc` and restart. Substitute the host’s actual IP, the 64 hex digits from `sha256sum` and the same token:
+
+```json
+{
+  "relays": [{
+    "url": "https://192.0.2.10:8443",
+    "pin": "<SHA-256 of relay.crt in DER form>",
+    "token": "<shared token>"
+  }]
+}
+```
+
 ### Upgrade note
 
-**Update every machine together**, including the desktop, CLI and service. The wire format changed without a version bump: old and new builds both say `axome/2` but can’t talk to each other. Finish running work, close clients and stop services before migrating.
+**Update every machine together**, including desktops, CLIs and services. Old and new versions both say `axome/2` but cannot connect to each other. Finish running work, close clients and stop the services first.
 
-If you’re still moving from the embedded desktop engine, follow the steps below first. Otherwise skip to [Machine IDs](#machine-ids). Desktop and CLI installs need the matching server package.
+Machine IDs are now public keys, not certificate fingerprints. **Keep your existing `server.pem`**: Axome reads the private key from it. Pairings aren’t migrated. On each machine, back up the following files before changing them:
 
-1. Before the first new launch, run `.axome/scripts/migrate-service-db.fish` once from this checkout as the desktop user. The script checks for `axome` and `axome-server` processes under your account only and requires an unlocked data directory. It moves `axome.db` to `server.db`, including SQLite sidecars. If both exist, desktop data wins: the old server database is kept as `server.db.pre-service`, not merged. No desktop database means nothing to move. Window positions reset once.
-2. On packaged servers that should remain reachable, set `"listen": "0.0.0.0:7420"` in `~/.config/axome/server.jsonc` before starting the new service. The NixOS server module already sets this by default.
-3. Remove `--data-dir`, `--cache-dir` and `--bun` from `axome-cli` invocations. Its `--config-dir` now affects only `cli.json` presentation preferences.
-
-#### Machine IDs
-
-1. With Axome still stopped, run `.axome/scripts/migrate-machine-ids.fish` once on each machine with saved remotes, as the user who runs Axome. Do this **before** changing the names in `settings.jsonc`. The script uses their fingerprints to update saved locations in `server.db` and backs it up as `server.db.pre-machine-ids` before writing. Add `--dry-run` to preview.
-2. Remove `externalFolderOpenMode` and `externalFileOpenMode` from settings. Both are gone: external opens use the most recently focused window or a new one if none is open.
-3. Start the updated services and **pair every machine again**. Use **Re-pair** in **Settings → Machines** with a fresh [pairing link](#allow-other-machines-to-connect). Each service now uses one machine key (`server.pem` by default) for both incoming and outgoing connections. It no longer uses `client.pem`.
-
-Saved window layouts for **remote projects** reset once. They’re stored in the webview under the old machine name, outside the database the script updates.
+1. In `~/.config/axome/`, remove the `remotes` section from `settings.jsonc` and delete Axome’s `authorized_keys` if present. In `~/.local/share/axome/`, delete `members.json` and `membership.json` if present. Axome ignores old single-address membership copies but doesn’t clean them up for you.
+2. In `server.jsonc`, set `"network": true` on machines that accept connections, including coordinators. Remove any old loopback-only `listen` value to use the new default. For Nix-managed machines, [update the declarations](#declaring-machines-with-nix) with the new IDs instead of editing generated files.
+3. Start the updated services and [pair again](#allow-other-machines-to-connect) or rejoin your list. Saved locations on other machines (`axome://<old id>/…`) no longer resolve. Reopen those folders and files under the new IDs.
 
 ## Why I built Axome
 
@@ -366,7 +429,7 @@ The **Notes** view in the right rail holds small things you jot down for a folde
 
 ### Work on remote hosts or in the browser
 
-Press `Ctrl+O` in the desktop or browser to open a folder on any machine known to the service you’re using. That service connects to the other machines over QUIC with mutual TLS. Projects and running work live on the machine you open. Disconnecting leaves chats, shells and tasks running there. A paired device can use this computer, but can’t connect through it to a third machine.
+Press `Ctrl+O` in the desktop or browser to open a folder on any machine known to the service you’re using. That service connects to the other machines by public key using iroh. Projects and running work live on the machine you open. Disconnecting leaves chats, shells and tasks running there. A paired device can use this computer, but can’t connect through it to a third machine.
 
 The browser interface is off by default. With a packaged service, add `"web": {}` to `~/.config/axome/server.jsonc`, restart and open `http://127.0.0.1:7421`. Use the desktop to manage machines, devices, pairing and network access. **The web listener has no login. Anyone who can reach it can work as the service user, including on machines that service can reach.** Keep it on loopback.
 
@@ -380,23 +443,36 @@ Closing a desktop window or browser tab, switching projects, or hiding the split
 
 ### Allow other machines to connect
 
-By default the service listens only on `127.0.0.1:7420`. On the computer you want to reach:
+A **machine ID** is the machine’s Ed25519 public key: 64 lowercase hex characters. Run `axome-server id` to print it, or `axome-server id FILE` to check a specific key file. The service creates `~/.config/axome/server.pem` on first use. To supply your own key, run `axome-server keygen FILE` (writes a new private key in PKCS#8 PEM format and prints the ID) and set `identityFile` in `server.jsonc` to its absolute path. Share the ID, never the private key.
 
-1. In the desktop app, open **Settings → Machines → This computer** and turn on **Allow other machines to connect**. This listens on all IPv4 interfaces. A read-only config or `--listen` override disables the switch.
-2. Choose **Restart service** to apply the change. Turning access off also requires a restart. Allow the UDP port through your firewall for trusted networks only.
-3. Choose **Pair a device** and privately send the single-use link to the other computer. It expires after 10 minutes. Paste it in **Settings → Machines** there, verify the fingerprint and confirm the name.
+1. On the computer you want to reach, turn on **Settings → Machines → This computer → Allow other machines to connect**. For direct access allow the listening UDP port (default 7420) through the firewall on trusted networks. Otherwise [set up a shared relay](#reaching-another-network).
+2. Choose **Pair a device** and send the link privately. For a headless install, set `"network": true`, start the service and run `axome-server pair` as the service user. Add `--host hostname` to include a hostname with the listening port. Pairing needs the running service; the command exits with status 2 if it’s stopped.
+3. Paste the link in **Settings → Machines** on the other computer, verify the machine ID and confirm the name. Links are single-use and expire after 10 minutes.
 
-This is a **direct link**. If you paste a workstation’s link on a laptop, the workstation appears under **Machines** on the laptop, and the laptop is a **Paired device** on the workstation. Pair in the opposite direction for access both ways. Renaming a machine changes its label, not its ID. Removing it forgets the outgoing connection; to revoke incoming access and disconnect a device, remove it under **Paired devices** on the computer it can open. Entries from `authorizedKeysFile` are read-only here.
+This **direct link** grants access in one direction, regardless of whether traffic uses a relay. It never changes relay settings. Paste a workstation’s link on a laptop and the workstation appears under **Machines** on the laptop. The laptop becomes a **Paired device** on the workstation. Pair in reverse for access both ways. Renaming changes only the label. Removing a machine forgets the outgoing connection; to revoke access and disconnect a device, remove it under **Paired devices** on the computer it can open.
 
-For a headless install, use the `axome-server` release package or the flake’s `packages.<system>.axome-server`. Packaged servers need an explicit `"listen": "0.0.0.0:7420"` in `~/.config/axome/server.jsonc` for remote access. Start or restart the service, then run `axome-server pair` (add `--host hostname` if the detected address isn’t reachable). The `nixosModules.axome-server` system unit defaults to that network address; manage it as a system service, not with `--user`.
+Links start with `axome-pair://<id>/<token>`. The optional query contains a bare `join` flag for shared lists, repeated `a=` hints (percent-encoded `host:port`, e.g. `a=workstation%3A7420`) and, for join links only, repeated `r=` entries (relay JSON encoded as unpadded base64url). Pairing fails immediately if there are no usable address hints and no relays.
+
+Outgoing machines live in the global `settings.jsonc`, keyed by name. Use `"addresses": []` if both machines share a relay and you have no direct hints:
+
+```json
+{
+  "remotes": {
+    "workstation": { "id": "<64 lowercase hex digits>", "addresses": ["workstation.lan:7420"] }
+  }
+}
+```
+
+Incoming access is separate. `~/.config/axome/authorized_keys` contains one `<id> [name]` per line. Set `authorizedKeysFile` in `server.jsonc` to an absolute path for an additional list in the same format. Its entries are read-only in the app.
 
 #### Share a machine list
 
-For several computers, choose one to keep the list (the **coordinator**). It must accept network connections. Turn on **Keep my machine list on this computer** under **This computer**, or set `"coordinator": true` in `server.jsonc`, then restart the service.
+Choose one computer as the **coordinator**. Turn on **Keep my machine list on this computer** under **This computer**, or set both `"network": true` and `"coordinator": true` in `server.jsonc` and restart.
 
-- Choose **Add a machine to my list** (`axome-server pair --join`) for a **join link**. Paste it on the joining computer just like a direct link. **Pair a device** (`axome-server pair`) still grants access only to the coordinator, not its list.
-- Join only a coordinator you trust: it decides which machines can connect to yours. Members connect directly to one another, not through the coordinator. Only members that accept connections are advertised to the others. If the observed IP and listening port aren’t reachable by peers, set `"advertiseAddress": "workstation.example.org:7420"` on the machine being advertised and restart it.
-- Members keep the last synced list while the coordinator is offline. **Hide** only hides a row; remove a member under **List members** on the coordinator. Others receive changes when they sync. A machine can belong to only one list, and a coordinator can’t join another. **Leave list** keeps direct pairings, including the coordinator.
+- Choose **Add a machine to my list** (`axome-server pair --join`) for a **join link**. Paste it on the joining computer and review the relays it adds. Tick **Let my other machines open this computer** to enable incoming access as you join (off by default). **Pair a device** still grants access only to the coordinator, not its list.
+- **Keep join links private even after use.** They include the coordinator’s relay settings, including the actual tokens even when read from `tokenFile`. Encoding doesn’t hide them, and link expiry doesn’t revoke a relay token. Members keep their own relays plus the coordinator’s, updated on sync. Local settings win for the same URL. Edit shared relays on the coordinator.
+- Join only a coordinator you trust: it decides which machines can connect to yours. Only machines accepting connections are advertised. Members connect to one another without sending traffic through the coordinator. They keep the last synced list while it’s offline.
+- **Hide** only hides a row. Remove a member under **List members** on the coordinator; others receive changes on sync. A machine can belong to only one list, and a coordinator can’t join another. **Leave list** drops the shared relays but keeps direct pairings, including the coordinator.
 
 #### Service configuration
 
@@ -411,6 +487,69 @@ The NixOS module exposes `services.axome-server.supervision`, defaulting to
 `"cgroup"`, and enables systemd delegation for that mode. Set it to `"processGroup"`
 to disable delegation. Supported cgroup deployments are the NixOS module and
 direct binaries with delegated cgroups.
+
+#### Declaring machines with Nix
+
+You can grant access in both directions without pairing links or a coordinator. Run `axome-server keygen server.pem` once per machine, in separate private directories. Record each printed ID. Deploy each machine’s own key as a secret outside the Nix store, owned by the service user with mode `0600` or stricter. Never put the key or a relay token in a Nix expression.
+
+Deploy the relay separately (for example, `iroh-relay` from nixpkgs; check the version). For the [self-signed bare-IP relay](#example-a-self-signed-relay), set `pin` to its certificate hash and put the shared token in a private file on each machine. Alternatively, use `access.allowlist` on the relay with both machine IDs instead of `access.shared_token` and omit `tokenFile`. Relay access does not grant Axome access.
+
+For example, share this `machines.nix` between a NixOS host named `studio` and a Home Manager desktop named `laptop`. Replace the placeholders and IP. With a shared relay, neither needs a fixed address:
+
+```nix
+{
+  ids = {
+    studio = "<studio ID>";
+    laptop = "<laptop ID>";
+  };
+  relays = [{
+    url = "https://192.0.2.10:8443";
+    pin = "<64 hex digits from sha256sum>";
+    tokenFile = "/run/secrets/axome-relay-token";
+  }];
+}
+```
+
+On **studio**, import the flake’s `nixosModules.axome-server` and, for the existing user `alice`, `homeManagerModules.axome` through the NixOS Home Manager module. The system service always accepts connections; Home Manager supplies just the outgoing list:
+
+```nix
+let inherit (import ./machines.nix) ids relays; in {
+  services.axome-server = {
+    enable = true;
+    user = "alice";
+    identityFile = "/run/secrets/axome-studio";
+    authorizedKeys = [ "${ids.laptop} laptop" ];
+    inherit relays;
+    openFirewall = true;
+  };
+  home-manager.users.alice.programs.axome = {
+    package = null;
+    service.enable = false;
+    settings.remotes.laptop = { id = ids.laptop; addresses = []; };
+  };
+}
+```
+
+On **laptop**, import `homeManagerModules.axome` in the desktop user’s Home Manager configuration. Here `identityFile` is under `programs.axome`, not `service`; it links the secret to `~/.config/axome/server.pem`:
+
+```nix
+let inherit (import ./machines.nix) ids relays; in {
+  programs.axome = {
+    identityFile = "/run/secrets/axome-laptop";
+    service = {
+      enable = true;
+      network = true;
+      authorizedKeys = [ "${ids.studio} studio" ];
+      inherit relays;
+    };
+    settings.remotes.studio = { id = ids.studio; addresses = []; };
+  };
+}
+```
+
+Home Manager defaults to `network = false`. Open the listening UDP port yourself for direct incoming connections; NixOS’s `openFirewall` does that on studio. Both modules support `listen`, `advertiseAddress`, `portMapping`, `coordinator`, `authorizedKeys` and `relays`. Home Manager requires `network = true` for a coordinator. To invite a machine not managed by Nix, enable a coordinator and issue a join link. Declared peers aren’t automatically list members.
+
+Nix-generated service configuration is read-only in the app. Home Manager leaves `server.jsonc` alone unless the user service is enabled and there’s configuration to write (for example, `network = true` or a relay list). Setting `listen` alone doesn’t enable incoming access or generate a file. Relays received from a coordinator still work because Axome saves them with membership data. Changes to `programs.axome.settings` replace `settings.jsonc`, so include any settings you want to keep.
 
 ### Sharing configuration across machines
 
@@ -440,11 +579,11 @@ bun install
 bun run app:dev
 ```
 
-`bun run app:dev` builds and starts a private service with config, data and cache under `$XDG_STATE_HOME/axome-dev/` (default `~/.local/state/axome-dev/`, kept off the checkout in case it is a network share), listening on `127.0.0.1:7440`. The script stops its service on exit. Development modes disable client autostart (`AXOME_NO_AUTOSTART=1`).
+`bun run app:dev` builds and starts a private service with config, data and cache under `$XDG_STATE_HOME/axome-dev/` (default `~/.local/state/axome-dev/`, kept off the checkout in case it is a network share). The desktop finds it through `service.json` on a temporary loopback port. The script stops its service on exit. Development modes disable client autostart (`AXOME_NO_AUTOSTART=1`).
 
 - `bun run app:dev -- --real` stops your installed user service and runs the development service **on your real data**. Close installed clients first. Afterwards, restart it with `systemctl --user start axome-server.service`.
 - `bun run app:dev -- --no-service` uses an already running service in your current XDG environment.
-- `.axome/scripts/dev-remote.fish` starts an isolated local service and a second machine named `dev`. Both the desktop and the live web frontend use the local service to reach `dev`. Use `--web-only` to skip the desktop. The script adds the Vite origin `http://127.0.0.1:1430` to the local service’s `web.allowedOrigins`.
+- `.axome/scripts/dev-remote.fish` starts an isolated local service and a second machine named `dev`. Both the desktop and the live web frontend use the local service to reach `dev`. Use `--web-only` to skip the desktop. `AXOME_DEV_PORT` and `AXOME_DEV_WEB_PORT` override the simulated remote and web ports. The script allows the Vite origin in `web.allowedOrigins`.
 
 The shell pins a Rust nightly so rustc can type-check a large crate on several threads. Dev builds keep incremental compilation, line numbers and optimized local inference, but skip optimization for most dependencies.
 

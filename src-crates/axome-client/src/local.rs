@@ -1,8 +1,9 @@
-use crate::{Identity, RemoteClient, RemoteError};
+use crate::{parse_id, transport::loopback_endpoint, Identity, RemoteClient, RemoteError};
 use axome_protocol::{
     local::{HostDirs, ServiceEndpoint, SERVICE_UNIT},
     rpc::ALPN,
 };
+use iroh::{EndpointAddr, TransportAddr};
 use std::{
     fs::{self, File, TryLockError},
     io::{self, ErrorKind},
@@ -96,7 +97,6 @@ pub async fn ensure_running(dirs: &HostDirs) -> Result<ServiceEndpoint, LocalSer
 }
 
 pub async fn connect(
-    endpoint: &quinn::Endpoint,
     dirs: &HostDirs,
     service: &ServiceEndpoint,
 ) -> Result<RemoteClient, LocalServiceError> {
@@ -106,8 +106,11 @@ pub async fn connect(
         .address
         .parse()
         .map_err(|error| RemoteError::transport("invalid service address", error))?;
-    let fingerprint = service.fingerprint.parse().map_err(RemoteError::Identity)?;
-    Ok(RemoteClient::connect(endpoint, address, &identity, fingerprint).await?)
+    let addr = EndpointAddr::from_parts(parse_id(&service.id)?, [TransportAddr::Ip(address)]);
+    let endpoint = loopback_endpoint(&identity, false).await?;
+    let mut client = RemoteClient::connect(&endpoint, addr).await?;
+    client.owned = Some(endpoint);
+    Ok(client)
 }
 
 fn systemctl(action: &str) -> Command {
@@ -161,7 +164,7 @@ mod tests {
             version: "1.0".into(),
             protocol: "axome/1".into(),
             address: "127.0.0.1:7420".into(),
-            fingerprint: format!("SHA256:{}", "ab".repeat(32)),
+            id: "ab".repeat(32),
             managed: false,
         };
         let publish = |service: &ServiceEndpoint| {

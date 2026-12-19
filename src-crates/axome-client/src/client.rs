@@ -1,102 +1,31 @@
 use crate::{
-    identity::{Fingerprint, Identity},
-    tls::{client_config, peer_fingerprint},
+    transport::{Connection, Endpoint, EndpointAddr, RecvStream, SendStream},
     wire::{read_frame, write_frame_with_limit},
-    RemoteError,
+    MachineId, RemoteError,
 };
 use axome_protocol::chat::ChatPart;
+use axome_protocol::machines::MachineRoute;
 use axome_protocol::rpc::{
-    EventFrame, Open, Reply, Request, Response, Routed, WireError, MAX_FRAME_BYTES,
+    EventFrame, Open, Reply, Request, Response, Routed, WireError, ALPN, MAX_FRAME_BYTES,
     MAX_REQUEST_FRAME_BYTES,
 };
-use futures_util::{stream, Stream};
+use futures_util::{stream, Stream, StreamExt};
 use serde::Serialize;
-use std::{
-    collections::VecDeque,
-    net::{IpAddr, SocketAddr},
-    sync::Arc,
-    time::Duration,
-};
-use tokio::{
-    task::JoinSet,
-    time::{sleep, timeout},
-};
+use std::time::Duration;
+use tokio::time::timeout;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-const ADDRESS_STAGGER: Duration = Duration::from_millis(250);
 
-/// One authenticated QUIC connection to an Axome server.
+/// One authenticated connection to an Axome server.
 pub struct RemoteClient {
-    _endpoint: quinn::Endpoint,
-    connection: quinn::Connection,
+    connection: Connection,
+    pub(crate) owned: Option<Endpoint>,
 }
 
 impl RemoteClient {
-    /// Resolve a host and race pinned connections across staggered address families.
-    pub async fn connect_host(
-        endpoint: &quinn::Endpoint,
-        address: &str,
-        identity: Arc<Identity>,
-        expected: Fingerprint,
-    ) -> Result<Self, RemoteError> {
-        let addresses = tokio::net::lookup_host(address)
-            .await
-            .map_err(|error| RemoteError::transport(format!("{address}: cannot resolve"), error))?
-            .collect::<Vec<_>>();
-        if addresses.is_empty() {
-            return Err(RemoteError::transport(
-                format!("{address}: cannot resolve"),
-                "no resolved addresses",
-            ));
-        }
-
-        let mut attempts = JoinSet::new();
-        for (index, address) in interleave_addresses(addresses).into_iter().enumerate() {
-            let endpoint = endpoint.clone();
-            let identity = Arc::clone(&identity);
-            attempts.spawn(async move {
-                if index > 0 {
-                    sleep(ADDRESS_STAGGER * index as u32).await;
-                }
-                Self::connect(&endpoint, address, &identity, expected).await
-            });
-        }
-
-        let mut last_error = None;
-        while let Some(result) = attempts.join_next().await {
-            match result {
-                Ok(Ok(client)) => {
-                    attempts.abort_all();
-                    while let Some(loser) = attempts.join_next().await {
-                        if let Ok(Ok(loser)) = loser {
-                            loser.close();
-                        }
-                    }
-                    return Ok(client);
-                }
-                Ok(Err(error)) => last_error = Some(error),
-                Err(error) if !error.is_cancelled() => {
-                    last_error = Some(RemoteError::transport("connection attempt failed", error));
-                }
-                Err(_) => {}
-            }
-        }
-        Err(last_error
-            .unwrap_or_else(|| RemoteError::Transport("connection attempts cancelled".to_owned())))
-    }
-
-    /// Connect only when the server certificate matches the out-of-band fingerprint.
-    pub async fn connect(
-        endpoint: &quinn::Endpoint,
-        addr: SocketAddr,
-        identity: &Identity,
-        expected: Fingerprint,
-    ) -> Result<Self, RemoteError> {
-        let connecting = endpoint
-            .connect_with(client_config(identity, expected)?, addr, "axome")
-            .map_err(|error| RemoteError::transport("start QUIC connection", error))?;
-        let connection = timeout(CONNECT_TIMEOUT, connecting)
+    pub async fn connect(endpoint: &Endpoint, addr: EndpointAddr) -> Result<Self, RemoteError> {
+        let connection = timeout(CONNECT_TIMEOUT, endpoint.connect(addr, ALPN))
             .await
             .map_err(|_| {
                 RemoteError::Transport(format!(
@@ -104,17 +33,31 @@ impl RemoteClient {
                     CONNECT_TIMEOUT.as_secs()
                 ))
             })?
-            .map_err(|error| RemoteError::transport("connect to remote server", error))?;
-        if peer_fingerprint(&connection).is_none() {
-            connection.close(0u32.into(), b"missing server certificate");
-            return Err(RemoteError::Transport(
-                "server did not present a certificate".to_string(),
-            ));
-        }
+            .map_err(|error| RemoteError::transport("connect to machine", error))?;
         Ok(Self {
-            _endpoint: endpoint.clone(),
             connection,
+            owned: None,
         })
+    }
+
+    pub fn remote_id(&self) -> MachineId {
+        self.connection.remote_id()
+    }
+
+    pub fn route(&self) -> Option<MachineRoute> {
+        let paths = self.connection.paths();
+        let path = paths.iter().find(|path| path.is_selected())?;
+        if path.is_relay() {
+            Some(MachineRoute::Relay)
+        } else if path.is_ip() {
+            Some(MachineRoute::Direct)
+        } else {
+            None
+        }
+    }
+
+    pub async fn route_changed(&self) {
+        self.connection.path_events().next().await;
     }
 
     /// Run one request/response exchange. Normal RPCs have a deadline;
@@ -183,7 +126,7 @@ impl RemoteClient {
         &self,
         host: Option<&str>,
         open: Open,
-    ) -> Result<(quinn::SendStream, quinn::RecvStream), RemoteError> {
+    ) -> Result<(SendStream, RecvStream), RemoteError> {
         self.open_frame(
             &Routed {
                 host: host.map(str::to_owned),
@@ -208,7 +151,7 @@ impl RemoteClient {
         &self,
         open: &T,
         limit: usize,
-    ) -> Result<(quinn::SendStream, quinn::RecvStream), RemoteError> {
+    ) -> Result<(SendStream, RecvStream), RemoteError> {
         let (mut send, recv) = self
             .connection
             .open_bi()
@@ -231,12 +174,14 @@ impl RemoteClient {
         .await
     }
 
-    pub fn connection(&self) -> &quinn::Connection {
+    pub fn connection(&self) -> &Connection {
         &self.connection
     }
 
     /// Resolve when QUIC closes locally or remotely.
-    pub fn closed(&self) -> impl std::future::Future<Output = quinn::ConnectionError> + '_ {
+    pub fn closed(
+        &self,
+    ) -> impl std::future::Future<Output = iroh::endpoint::ConnectionError> + '_ {
         self.connection.closed()
     }
 
@@ -245,28 +190,12 @@ impl RemoteClient {
     }
 }
 
-pub fn client_endpoint() -> quinn::Endpoint {
-    quinn::Endpoint::client("[::]:0".parse().expect("valid IPv6 wildcard"))
-        .or_else(|_| quinn::Endpoint::client("0.0.0.0:0".parse().expect("valid IPv4 wildcard")))
-        .expect("bind QUIC client endpoint")
-}
-
-fn interleave_addresses(addresses: Vec<SocketAddr>) -> Vec<SocketAddr> {
-    let Some(first) = addresses.first() else {
-        return addresses;
-    };
-    let first_is_v6 = matches!(first.ip(), IpAddr::V6(_));
-    let (first_family, second_family): (VecDeque<_>, VecDeque<_>) = addresses
-        .into_iter()
-        .partition(|address| matches!(address.ip(), IpAddr::V6(_)) == first_is_v6);
-    let mut families = [first_family, second_family];
-    let mut ordered = Vec::with_capacity(families.iter().map(VecDeque::len).sum());
-    while !families[0].is_empty() || !families[1].is_empty() {
-        for family in &mut families {
-            if let Some(address) = family.pop_front() {
-                ordered.push(address);
-            }
+impl Drop for RemoteClient {
+    fn drop(&mut self) {
+        if let (Some(endpoint), Ok(runtime)) =
+            (self.owned.take(), tokio::runtime::Handle::try_current())
+        {
+            runtime.spawn(async move { endpoint.close().await });
         }
     }
-    ordered
 }

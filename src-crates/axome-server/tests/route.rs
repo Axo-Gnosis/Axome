@@ -23,7 +23,7 @@ async fn paired_hub() -> Result<(Daemon, Daemon, RemoteClient, String)> {
     let b = Daemon::start(None).await?;
     let client = local_client(&a).await?;
     let id = client
-        .machine_pair(b.pair_link()?, "B".into(), false)
+        .machine_pair(b.pair_link(false).await?, "B".into(), false)
         .await?
         .id;
     Ok((a, b, client, id))
@@ -89,7 +89,7 @@ async fn pty_echoes_through_the_hub() -> Result<()> {
     let repo = tempfile::tempdir()?;
     init_repo(repo.path())?;
     let folder_path = repo.path().to_string_lossy().into_owned();
-    let run_id = "relay-shell".to_owned();
+    let run_id = "route-shell".to_owned();
     client
         .call(
             Some(&id),
@@ -142,7 +142,7 @@ async fn pty_echoes_through_the_hub() -> Result<()> {
 }
 
 async fn expect_status(
-    events: &mut quinn::RecvStream,
+    events: &mut axome_client::transport::RecvStream,
     id: &str,
     expected: MachineState,
 ) -> Result<()> {
@@ -170,8 +170,8 @@ async fn loss_fails_requests_and_reconnects_without_another_open() -> Result<()>
     client.call(Some(&id), &request).await?;
     expect_status(&mut events, &id, MachineState::Connected).await?;
     let mut options = serve_dirs(b.config.path(), b.data.path());
-    let b_address = b.handle.local_addr.to_string();
-    options.listen = Some(b.handle.local_addr);
+    let b_address = b.handle.network_addr.unwrap().to_string();
+    options.listen = b.handle.network_addr;
     b.handle.shutdown().await;
     expect_status(&mut events, &id, MachineState::Unreachable).await?;
     // Make a retry fail immediately rather than waiting for the QUIC handshake timeout.
@@ -181,8 +181,7 @@ async fn loss_fails_requests_and_reconnects_without_another_open() -> Result<()>
     machines_changed(&mut events).await?;
     assert!(matches!(
         client.call(Some(&id), &request).await,
-        Err(RemoteError::Wire(WireError::HostUnavailable {host, message}))
-            if host == id && message.contains("missing-port")
+        Err(RemoteError::Wire(WireError::HostUnavailable {host, ..})) if host == id
     ));
     expect_status(&mut events, &id, MachineState::Unreachable).await?;
     fs::write(path, saved)?;

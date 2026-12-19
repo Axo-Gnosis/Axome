@@ -18,7 +18,6 @@ set -l hub_config $root/desktop/config/axome
 
 set -q AXOME_DEV_PORT; or set -l AXOME_DEV_PORT 7430
 set -q AXOME_DEV_WEB_PORT; or set -l AXOME_DEV_WEB_PORT 7431
-set -q AXOME_DEV_HUB_PORT; or set -l AXOME_DEV_HUB_PORT 7441
 
 mkdir -p -m 700 $remote_config $remote_data $hub_config $root/web; or exit 1
 
@@ -31,41 +30,34 @@ build_dev_service; or exit 1
 
 # The hub dials other machines with its own machine key (server.pem).
 printf '{
-  "listen": "127.0.0.1:%s",
   "web": {
     "listen": "127.0.0.1:%s",
     "assetsDir": "%s",
     "allowedOrigins": ["http://127.0.0.1:1430"]
   }
-}\n' $AXOME_DEV_HUB_PORT $AXOME_DEV_WEB_PORT $root/web >$hub_config/server.jsonc
-$dev_server --config-dir $hub_config fingerprint >$root/authorized_keys; or exit 1
+}\n' $AXOME_DEV_WEB_PORT $root/web >$hub_config/server.jsonc
+$dev_server --config-dir $hub_config id >$root/authorized_keys; or exit 1
 
 printf '{ "authorizedKeysFile": "%s" }\n' $root/authorized_keys >$remote_config/server.jsonc
-set -l remote_fingerprint ($dev_server --config-dir $remote_config fingerprint); or exit 1
+set -l remote_id ($dev_server --config-dir $remote_config id); or exit 1
 
 set -l hub_settings $hub_config/settings.jsonc
-if not test -f $hub_settings
-    printf '{
-  "remotes": { "dev": { "address": "127.0.0.1:%s", "fingerprint": "%s" } }
-}\n' $AXOME_DEV_PORT $remote_fingerprint >$hub_settings
-else
-    bun -e '
-      // An ES import, not require(): under CommonJS `bun -e` exits 0 on an uncaught throw.
-      import fs from "node:fs";
-      const [path, port, fp] = process.argv.slice(1);
-      const text = fs.readFileSync(path, "utf-8");
-      const settings = Bun.JSONC.parse(text);
-      const dev = { address: "127.0.0.1:" + port, fingerprint: fp };
-      const current = settings.remotes?.dev;
-      if (current?.address === dev.address && current?.fingerprint === dev.fingerprint) process.exit(0);
-      try { JSON.parse(text); } catch {
-        console.error(`dev-remote: set remotes.dev to ${JSON.stringify(dev)} in ${path}; it has comments a rewrite would drop`);
-        process.exit(1);
-      }
-      settings.remotes = { ...settings.remotes, dev };
-      fs.writeFileSync(path, JSON.stringify(settings, null, 2) + "\n");
-    ' $hub_settings $AXOME_DEV_PORT $remote_fingerprint; or exit 1
-end
+bun -e '
+  // An ES import, not require(): under CommonJS `bun -e` exits 0 on an uncaught throw.
+  import fs from "node:fs";
+  const [path, port, id] = process.argv.slice(1);
+  const text = fs.existsSync(path) ? fs.readFileSync(path, "utf-8") : "{}";
+  const settings = Bun.JSONC.parse(text);
+  const dev = { id, addresses: ["127.0.0.1:" + port] };
+  const current = settings.remotes?.dev;
+  if (current?.id === id && current.addresses?.length === 1 && current.addresses[0] === dev.addresses[0]) process.exit(0);
+  try { JSON.parse(text); } catch {
+    console.error(`dev-remote: set remotes.dev to ${JSON.stringify(dev)} in ${path}; it has comments a rewrite would drop`);
+    process.exit(1);
+  }
+  settings.remotes = { ...settings.remotes, dev };
+  fs.writeFileSync(path, JSON.stringify(settings, null, 2) + "\n");
+' $hub_settings $AXOME_DEV_PORT $remote_id; or exit 1
 
 start_dev_service $remote_data \
     --config-dir $remote_config \
@@ -74,7 +66,7 @@ start_dev_service $remote_data \
     serve --listen 127.0.0.1:$AXOME_DEV_PORT; or exit 1
 set -l remote_pid $dev_service_pid
 
-prepare_dev_root $root/desktop 127.0.0.1:$AXOME_DEV_HUB_PORT; or exit 1
+prepare_dev_root $root/desktop; or exit 1
 start_dev_service $XDG_DATA_HOME/axome serve; or exit 1
 set -l hub_pid $dev_service_pid
 

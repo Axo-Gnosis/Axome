@@ -48,7 +48,7 @@ function session() {
     { onConnectionState() {}, onLspDisconnected() {}, onReconnected() {} }
   )
   function status(state: string) {
-    push(JSON.stringify({ event: { type: 'host_status', host, status: { state, lastError: null } } }))
+    push(JSON.stringify({ event: { type: 'host_status', host, status: { state, lastError: null, route: null } } }))
   }
   return { client, calls, streams, status, disconnect: () => disconnect() }
 }
@@ -109,7 +109,7 @@ test('host recovery reclaims, rewatches and reattaches only that host; control r
     status('connected')
     status('connected')
     await flush()
-    assert.deepEqual(client.statuses(), { [host]: { state: 'connected', lastError: null } })
+    assert.deepEqual(client.statuses(), { [host]: { state: 'connected', lastError: null, route: null } })
     assert.deepEqual(calls, [
       [host, 'folder_claim', { folder_path: '/p' }],
       [host, 'files_watch_dirs', { project_path: '/p', dirs: ['src'] }]

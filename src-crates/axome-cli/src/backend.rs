@@ -1,11 +1,16 @@
-//! QUIC connection to this computer's Axome service.
+//! Local iroh connection to this computer's Axome service.
 
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
-use axome_client::{client::client_endpoint, local, wire::read_frame, RemoteClient, RemoteError};
+use axome_client::{
+    local,
+    transport::{RecvStream, SendStream},
+    wire::read_frame,
+    RemoteClient, RemoteError,
+};
 use axome_protocol::{
     axo::AxoExtensionProblem,
     chat::{ChatEvent, ChatState},
@@ -79,7 +84,7 @@ mod tests {
         let runtime = Runtime::new()?;
         let service = runtime.block_on(axome_server::serve(axome_server::ServeOptions {
             dirs: dirs.clone(),
-            listen: Some("127.0.0.1:0".parse()?),
+            listen: None,
             config_file: None,
             web_assets_dir: None,
             bun: None,
@@ -87,7 +92,10 @@ mod tests {
             desktop_command: None,
         }))?;
         // Never fall through to starting the user's installed service in a test.
-        local::discover(&dirs)?;
+        assert_eq!(
+            local::discover(&dirs)?.address,
+            service.local_addr.to_string()
+        );
         let first = Backend::connect(dirs.clone())?;
         let id = first.runtime.block_on(async {
             first.set_folder(&folder, None).await?;
@@ -213,7 +221,7 @@ impl Backend {
         let runtime = Runtime::new()?;
         let client = runtime.block_on(async {
             let service = local::ensure_running(&dirs).await?;
-            local::connect(&client_endpoint(), &dirs, &service).await
+            local::connect(&dirs, &service).await
         })?;
         Ok(Self {
             runtime,
@@ -309,8 +317,8 @@ impl Backend {
 
 // The service detaches when we drop the send half, including on snapshot timeout.
 async fn forward_chat(
-    _send: quinn::SendStream,
-    mut recv: quinn::RecvStream,
+    _send: SendStream,
+    mut recv: RecvStream,
     tx: mpsc::UnboundedSender<ChatEvent>,
 ) {
     loop {

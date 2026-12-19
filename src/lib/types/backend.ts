@@ -44,6 +44,30 @@ export interface FolderEntry {
   is_dir: boolean
 }
 
+export interface RelayConfig {
+  url: string
+  token?: string
+  tokenFile?: string
+  pin?: string
+  quicPort?: number
+}
+
+export interface RelayView {
+  url: string
+  pin: string | null
+  hasToken: boolean
+  quicPort: number | null
+  managed: boolean
+  home: boolean
+  connected: boolean
+  error: string | null
+}
+
+export interface RelayProbe {
+  trusted: boolean
+  pin: string | null
+}
+
 export interface ServerConfigView {
   machineId: string
   machineName: string
@@ -53,7 +77,9 @@ export interface ServerConfigView {
   configPath: string
   writable: boolean
   listenOverridden: boolean
+  portMapping: boolean
   restartRequired: boolean
+  relays: RelayView[]
 }
 
 export interface AppRuntimeInfo {
@@ -1048,14 +1074,16 @@ type MachineSource = 'direct' | 'coordinator'
 export interface Machine {
   id: string
   name: string
-  address: string
+  addresses: string[]
   source: MachineSource
 }
 
 export type MachineState = 'idle' | 'connecting' | 'connected' | 'unreachable'
+type MachineRoute = 'direct' | 'relay'
 export interface MachineStatus {
   state: MachineState
   lastError: string | null
+  route: MachineRoute | null
 }
 
 export interface MachineStatusEvent {
@@ -1072,13 +1100,13 @@ export interface Membership {
 export interface Member {
   id: string
   name: string
-  address: string | null
+  addresses: string[] | null
   joinedAt: string
   lastSeen: string | null
 }
 
 export interface PairedDevice {
-  fingerprint: string
+  id: string
   name: string
   declared: boolean
 }
@@ -1404,7 +1432,7 @@ interface EffectiveSettings {
   formatting: FormattingSettings
   shell: ShellSettings
   lsp: { servers: Record<string, EffectiveLspServerSettings> }
-  remotes: Record<string, { address: string; fingerprint: string }>
+  remotes: Record<string, { id: string; addresses: string[] }>
 }
 
 type SettingsLayerKind = 'global' | 'folder'

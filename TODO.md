@@ -15,7 +15,7 @@ Register new features, views, and actions as commands so they are discoverable i
 
 - [ ] Support keeping work running after logout (systemd user lingering).
 - [ ] Split device preferences from host settings and group Settings by which machine they affect.
-- [ ] Reach hosts outside the local network with iroh.
+- [ ] Protect machine keys from agent shells.
 - [ ] Connect `axome-cli` directly to a remote service.
 - [ ] Check tray activation across desktops: click-to-open depends on the panel. **Open Axome** in the menu should always work.
 

@@ -4,7 +4,7 @@ use crate::{
     session::{unauthorized, Session},
     stream::{StreamReader, StreamWriter},
 };
-use axome_client::{client::client_endpoint, Fingerprint, RemoteClient, RemoteError};
+use axome_client::{parse_id, MachineId, RemoteClient, RemoteError};
 use axome_core::services::settings_resolution::resolve_effective_settings_for_folder_path;
 use axome_protocol::{
     machines::{MachineState, MachineStatus},
@@ -43,10 +43,10 @@ pub(crate) async fn destination(
     if let Some(upstream) = owner.upstreams.get(id) {
         return Ok(Destination::Machine(upstream.clone()));
     }
-    let fingerprint = Fingerprint::from_id(id).map_err(|error| WireError::InvalidArgument {
+    let key = parse_id(id).map_err(|error| WireError::InvalidArgument {
         message: error.to_string(),
     })?;
-    // Register before looking up the pin: concurrent removal either changes
+    // Register before looking up the hints: concurrent removal either changes
     // what we read or waits for this session lock and closes what we publish.
     if owner.upstreams.is_empty() {
         let weak = Arc::downgrade(session);
@@ -54,17 +54,18 @@ pub(crate) async fn destination(
         sessions.retain(|other| other.strong_count() > 0 && !other.ptr_eq(&weak));
         sessions.push(weak);
     }
-    let address = machine_address(context, fingerprint)
-        .await
-        .map_err(|message| WireError::HostUnavailable {
-            host: id.to_owned(),
-            message,
-        })?;
+    let hints =
+        machine_hints(context, key)
+            .await
+            .map_err(|message| WireError::HostUnavailable {
+                host: id.to_owned(),
+                message,
+            })?;
     let (tx, state) = watch::channel(None);
     let task = tokio::spawn(maintain(
         context.clone(),
-        fingerprint,
-        address,
+        key,
+        hints,
         owner.forwarded.clone(),
         tx,
     ));
@@ -86,24 +87,25 @@ pub(crate) async fn close_machine(context: &ServerContext, id: &str) {
     }
 }
 
-pub(crate) async fn machine_address(
+pub(crate) async fn machine_hints(
     context: &ServerContext,
-    fingerprint: Fingerprint,
-) -> Result<String, String> {
+    key: MachineId,
+) -> Result<Vec<String>, String> {
     let dirs = context.dirs.clone();
+    let id = key.to_string();
     tokio::task::spawn_blocking(move || {
         resolve_effective_settings_for_folder_path(&dirs, None)
             .settings
             .remotes
             .into_values()
-            .find(|remote| remote.fingerprint.parse().ok() == Some(fingerprint))
-            .map(|remote| remote.address)
+            .find(|remote| remote.id == id)
+            .map(|remote| remote.addresses)
             .or_else(|| {
                 crate::membership::machines(&dirs.data)
                     .ok()?
                     .into_iter()
-                    .find(|machine| machine.id == fingerprint.id())
-                    .map(|machine| machine.address)
+                    .find(|machine| machine.id == id)
+                    .map(|machine| machine.addresses)
             })
             .ok_or_else(|| "Unknown machine".to_owned())
     })
@@ -113,16 +115,17 @@ pub(crate) async fn machine_address(
 
 pub(crate) async fn dial(
     context: &ServerContext,
-    address: &str,
-    fingerprint: Fingerprint,
+    id: MachineId,
+    hints: &[String],
 ) -> Result<RemoteClient, RemoteError> {
-    RemoteClient::connect_host(
-        context.client_endpoint.get_or_init(client_endpoint),
-        address,
-        context.identity.clone(),
-        fingerprint,
-    )
-    .await
+    let network = context.network.get(context).await?;
+    let addr = network.address_of(id, hints).await;
+    if addr.addrs.is_empty() {
+        return Err(RemoteError::Transport(
+            "No reachable address or relay".into(),
+        ));
+    }
+    RemoteClient::connect(network.endpoint(), addr).await
 }
 
 // None while dialing. Each backoff gets a fresh wakeup, so concurrent
@@ -275,23 +278,27 @@ pub(crate) async fn backoff(delay: &mut u64) {
 
 async fn maintain(
     context: Arc<ServerContext>,
-    fingerprint: Fingerprint,
-    address: String,
+    key: MachineId,
+    hints: Vec<String>,
     events: HostEvents,
     state: watch::Sender<State>,
 ) {
-    let id = fingerprint.id();
-    let status = |state, last_error| {
+    let id = key.to_string();
+    let status = |state, last_error, route| {
         let _ = events.send(Arc::new(EventFrame::HostStatus {
             host: id.clone(),
-            status: MachineStatus { state, last_error },
+            status: MachineStatus {
+                state,
+                last_error,
+                route,
+            },
         }));
     };
-    let mut address = Ok(address);
+    let mut hints = Ok(hints);
     let mut delay = 1;
     loop {
-        let connected = match address {
-            Ok(address) => dial(&context, &address, fingerprint)
+        let connected = match hints {
+            Ok(hints) => dial(&context, key, &hints)
                 .await
                 .map_err(|error| error.to_string()),
             Err(message) => Err(message),
@@ -303,10 +310,22 @@ async fn maintain(
                     Ok(stream) => {
                         tokio::pin!(stream);
                         state.send_replace(Some(Ok(client.clone())));
-                        status(MachineState::Connected, None);
+                        let mut route = client.route();
+                        status(MachineState::Connected, None, route);
                         delay = 1;
                         loop {
-                            match stream.next().await {
+                            let event = tokio::select! {
+                                event = stream.next() => event,
+                                _ = client.route_changed() => {
+                                    let next = client.route();
+                                    if next != route {
+                                        route = next;
+                                        status(MachineState::Connected, None, route);
+                                    }
+                                    continue;
+                                }
+                            };
+                            match event {
                                 Some(Ok(EventFrame::Host { host: None, event })) => {
                                     let _ = events.send(Arc::new(EventFrame::Host {
                                         host: Some(id.clone()),
@@ -328,12 +347,12 @@ async fn maintain(
         };
         let wake = Arc::new(Notify::new());
         state.send_replace(Some(Err((message.clone(), wake.clone()))));
-        status(MachineState::Unreachable, Some(message));
+        status(MachineState::Unreachable, Some(message), None);
         tokio::select! {
             _ = wake.notified() => delay = 1,
             _ = backoff(&mut delay) => {},
         }
         state.send_replace(None);
-        address = machine_address(&context, fingerprint).await;
+        hints = machine_hints(&context, key).await;
     }
 }

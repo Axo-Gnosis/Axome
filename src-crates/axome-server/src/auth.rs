@@ -1,4 +1,4 @@
-use axome_client::Fingerprint;
+use axome_client::{parse_id, MachineId};
 use axome_protocol::machines::PairedDevice;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -7,7 +7,6 @@ use std::{
     io::{self, Write},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::Path,
-    str::FromStr,
 };
 use uuid::Uuid;
 
@@ -27,20 +26,16 @@ struct PendingToken {
 pub fn is_authorized(
     config_dir: &Path,
     data_dir: &Path,
-    fingerprint: Fingerprint,
+    id: MachineId,
     extra: Option<&Path>,
 ) -> bool {
-    directly_authorized(config_dir, fingerprint, extra)
-        || crate::membership::authorized(data_dir, &fingerprint.id())
+    directly_authorized(config_dir, id, extra)
+        || crate::membership::authorized(data_dir, &id.to_string())
 }
 
-pub(crate) fn directly_authorized(
-    config_dir: &Path,
-    fingerprint: Fingerprint,
-    extra: Option<&Path>,
-) -> bool {
-    file_contains_fingerprint(&config_dir.join(AUTHORIZED_KEYS), fingerprint)
-        || extra.is_some_and(|path| file_contains_fingerprint(path, fingerprint))
+pub(crate) fn directly_authorized(config_dir: &Path, id: MachineId, extra: Option<&Path>) -> bool {
+    file_contains_id(&config_dir.join(AUTHORIZED_KEYS), id)
+        || extra.is_some_and(|path| file_contains_id(path, id))
 }
 
 fn read_keys(path: &Path) -> String {
@@ -54,26 +49,26 @@ fn read_keys(path: &Path) -> String {
     }
 }
 
-fn parse_key(line: &str) -> Option<(Fingerprint, &str)> {
+fn parse_key(line: &str) -> Option<(MachineId, &str)> {
     let line = line.trim();
     if line.starts_with('#') {
         return None;
     }
     let value = line.split_whitespace().next()?;
-    match Fingerprint::from_str(value) {
+    match parse_id(value) {
         Ok(key) => Some((key, line[value.len()..].trim())),
         Err(error) => {
-            tracing::warn!(fingerprint = value, %error, "skipping invalid authorized key");
+            tracing::warn!(id = value, %error, "skipping invalid authorized key");
             None
         }
     }
 }
 
-pub(crate) fn file_contains_fingerprint(path: &Path, fingerprint: Fingerprint) -> bool {
+pub(crate) fn file_contains_id(path: &Path, id: MachineId) -> bool {
     read_keys(path)
         .lines()
         .filter_map(parse_key)
-        .any(|(key, _)| key == fingerprint)
+        .any(|(key, _)| key == id)
 }
 
 pub fn list(config_dir: &Path, extra: Option<&Path>) -> Vec<PairedDevice> {
@@ -83,7 +78,7 @@ pub fn list(config_dir: &Path, extra: Option<&Path>) -> Vec<PairedDevice> {
         let Some(path) = path else { continue };
         for (key, name) in read_keys(path).lines().filter_map(parse_key) {
             devices.push(PairedDevice {
-                fingerprint: key.to_string(),
+                id: key.to_string(),
                 name: name.to_owned(),
                 declared,
             });
@@ -92,7 +87,7 @@ pub fn list(config_dir: &Path, extra: Option<&Path>) -> Vec<PairedDevice> {
     devices
 }
 
-pub fn remove(config_dir: &Path, fingerprint: Fingerprint) -> io::Result<bool> {
+pub fn remove(config_dir: &Path, id: MachineId) -> io::Result<bool> {
     let path = config_dir.join(AUTHORIZED_KEYS);
     let contents = match fs::read_to_string(&path) {
         Ok(contents) => contents,
@@ -101,7 +96,7 @@ pub fn remove(config_dir: &Path, fingerprint: Fingerprint) -> io::Result<bool> {
     };
     let kept: String = contents
         .split_inclusive('\n')
-        .filter(|line| !parse_key(line).is_some_and(|(key, _)| key == fingerprint))
+        .filter(|line| !parse_key(line).is_some_and(|(key, _)| key == id))
         .collect();
     if kept.len() == contents.len() {
         return Ok(false);
@@ -115,11 +110,7 @@ pub fn remove(config_dir: &Path, fingerprint: Fingerprint) -> io::Result<bool> {
     Ok(true)
 }
 
-pub fn append_authorized(
-    config_dir: &Path,
-    fingerprint: Fingerprint,
-    name: &str,
-) -> io::Result<()> {
+pub fn append_authorized(config_dir: &Path, id: MachineId, name: &str) -> io::Result<()> {
     fs::create_dir_all(config_dir)?;
     let name = name.split_whitespace().collect::<Vec<_>>().join("-");
     let name = if name.is_empty() { "unnamed" } else { &name };
@@ -130,7 +121,7 @@ pub fn append_authorized(
         .mode(0o600)
         .open(&path)?;
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-    writeln!(file, "{fingerprint} {name}")?;
+    writeln!(file, "{id} {name}")?;
     file.sync_data()
 }
 
@@ -185,15 +176,15 @@ pub(crate) fn consume_pairing_token(
 mod tests {
     use super::*;
 
-    fn fingerprint(byte: u8) -> Fingerprint {
-        Fingerprint([byte; 32])
+    fn id(byte: u8) -> MachineId {
+        iroh::SecretKey::from_bytes(&[byte; 32]).public()
     }
 
     #[test]
     fn paired_and_operator_keys_both_authorize() {
         let config_dir = tempfile::tempdir().unwrap();
         let extra = config_dir.path().join("operator-keys");
-        let (paired, declared, stranger) = (fingerprint(1), fingerprint(2), fingerprint(3));
+        let (paired, declared, stranger) = (id(1), id(2), id(3));
         append_authorized(config_dir.path(), paired, "laptop").unwrap();
         fs::write(&extra, format!("# nix\n{declared} desktop\n")).unwrap();
 

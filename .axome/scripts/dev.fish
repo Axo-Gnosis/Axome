@@ -43,7 +43,7 @@ if test $mode = --real
         echo 'To restart the installed service: systemctl --user start axome-server.service' >&2
     end
 else
-    prepare_dev_root (dev_state_root axome-dev) 127.0.0.1:7440; or exit 1
+    prepare_dev_root (dev_state_root axome-dev); or exit 1
 end
 
 set -l data_home "$XDG_DATA_HOME"

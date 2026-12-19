@@ -1,11 +1,12 @@
 //! Member-side mirror. One task owns the events stream and is the only writer
 //! until leave or shutdown joins it. Disconnects never invalidate the last copy.
-use crate::{auth, coordinator, dispatch::ServerContext, relay};
-use axome_client::{Fingerprint, RemoteClient};
+use crate::{auth, coordinator, dispatch::ServerContext, route};
+use axome_client::{parse_id, MachineId, RemoteClient};
 use axome_core::{errors::ApiError, HostDirs};
 use axome_protocol::{
-    machines::{MemberMachine, Membership, Reachable},
+    machines::{MemberList, MemberMachine, Membership},
     rpc::{EventFrame, HostEventWire},
+    server_config::SharedRelay,
     settings::RemoteSettings,
 };
 use chrono::Utc;
@@ -21,14 +22,34 @@ struct Mirror {
     coordinator_id: String,
     synced_at: String,
     machines: Vec<MemberMachine>,
+    #[serde(default)]
+    relays: Vec<SharedRelay>,
 }
 
 fn read(data: &Path) -> io::Result<Option<Mirror>> {
-    coordinator::read(data, FILE)
+    let Some(raw) = coordinator::read::<serde_json::Value>(data, FILE)? else {
+        return Ok(None);
+    };
+    // Pre-iroh mirrors used singular addresses and certificate-derived ids.
+    // Leave them on disk, but never authorize or dial those ids as public keys.
+    if raw.get("relays").is_none()
+        && raw["machines"]
+            .as_array()
+            .is_some_and(|machines| machines.iter().all(|m| m.get("address").is_some()))
+    {
+        return Ok(None);
+    }
+    serde_json::from_value(raw)
+        .map(Some)
+        .map_err(io::Error::other)
 }
 
 pub(crate) fn machines(data: &Path) -> io::Result<Vec<MemberMachine>> {
     Ok(read(data)?.map(|m| m.machines).unwrap_or_default())
+}
+
+pub(crate) fn relays(data: &Path) -> io::Result<Vec<SharedRelay>> {
+    Ok(read(data)?.map(|m| m.relays).unwrap_or_default())
 }
 
 pub(crate) fn authorized(data: &Path, id: &str) -> bool {
@@ -49,12 +70,7 @@ pub(crate) fn get(
     Ok(read(data)?.map(|m| {
         let coordinator_name = remotes
             .iter()
-            .find(|(_, remote)| {
-                remote
-                    .fingerprint
-                    .parse::<Fingerprint>()
-                    .is_ok_and(|key| key.id() == m.coordinator_id)
-            })
+            .find(|(_, remote)| remote.id == m.coordinator_id)
             .map(|(name, _)| name.clone())
             .or_else(|| {
                 m.machines
@@ -79,10 +95,10 @@ pub(crate) struct Worker {
 pub(crate) async fn resume(context: &Arc<ServerContext>) -> anyhow::Result<()> {
     if let Some(mirror) = read(&context.dirs.data)? {
         anyhow::ensure!(
-            !context.config.coordinator,
+            !context.config.coordinator(),
             "Leave the managed machine list before enabling the coordinator"
         );
-        let key = Fingerprint::from_id(&mirror.coordinator_id)?;
+        let key = parse_id(&mirror.coordinator_id)?;
         *context.membership.lock().await = Some(start(context.clone(), key, None, None));
     }
     Ok(())
@@ -104,8 +120,9 @@ pub(crate) async fn stop(context: &ServerContext) {
 pub(crate) async fn join(
     context: &Arc<ServerContext>,
     slot: &mut Option<Worker>,
-    key: Fingerprint,
+    key: MachineId,
     client: RemoteClient,
+    relays: Vec<SharedRelay>,
 ) -> Result<(), ApiError> {
     let data = context.dirs.data.clone();
     tokio::task::spawn_blocking(move || {
@@ -113,13 +130,15 @@ pub(crate) async fn join(
             &data,
             FILE,
             &Mirror {
-                coordinator_id: key.id(),
+                coordinator_id: key.to_string(),
                 synced_at: Utc::now().to_rfc3339(),
                 machines: Vec::new(),
+                relays,
             },
         )
     })
     .await??;
+    context.config_changed();
     let (ready, first) = oneshot::channel();
     *slot = Some(start(context.clone(), key, Some(client), Some(ready)));
     // The join is durable even if the first sync fails; retries belong to the worker.
@@ -136,8 +155,8 @@ pub(crate) async fn leave(context: &Arc<ServerContext>) -> Result<(), ApiError> 
     let Some(mirror) = tokio::task::spawn_blocking(move || read(&data)).await?? else {
         return Ok(());
     };
-    let key = Fingerprint::from_id(&mirror.coordinator_id)
-        .map_err(|e| ApiError::InvalidArgument(e.to_string()))?;
+    let key =
+        parse_id(&mirror.coordinator_id).map_err(|e| ApiError::InvalidArgument(e.to_string()))?;
     // A disconnected worker may be backing off. Try once without delaying leave indefinitely.
     let _ = tokio::time::timeout(Duration::from_secs(2), async {
         let client = match client {
@@ -157,6 +176,12 @@ pub(crate) async fn leave(context: &Arc<ServerContext>) -> Result<(), ApiError> 
                 removed.push(mirror.coordinator_id);
             }
             invalidate(context, removed).await;
+            context
+                .network
+                .refresh_relays(context)
+                .await
+                .map_err(|e| ApiError::InvalidArgument(e.to_string()))?;
+            context.config_changed();
         }
         Err(error) => {
             *slot = Some(start(context.clone(), key, None, None));
@@ -166,16 +191,16 @@ pub(crate) async fn leave(context: &Arc<ServerContext>) -> Result<(), ApiError> 
     Ok(())
 }
 
-async fn connect(context: &ServerContext, key: Fingerprint) -> anyhow::Result<RemoteClient> {
-    let address = relay::machine_address(context, key)
+async fn connect(context: &ServerContext, key: MachineId) -> anyhow::Result<RemoteClient> {
+    let address = route::machine_hints(context, key)
         .await
         .map_err(anyhow::Error::msg)?;
-    Ok(relay::dial(context, &address, key).await?)
+    Ok(route::dial(context, key, &address).await?)
 }
 
 fn start(
     context: Arc<ServerContext>,
-    key: Fingerprint,
+    key: MachineId,
     mut client: Option<RemoteClient>,
     mut first: Option<oneshot::Sender<()>>,
 ) -> Worker {
@@ -208,7 +233,7 @@ fn start(
             tracing::warn!(%error, "coordinator sync interrupted");
             tokio::select! {
                 _ = &mut stopped => return None,
-                _ = relay::backoff(&mut delay) => {},
+                _ = route::backoff(&mut delay) => {},
             }
         }
     });
@@ -217,19 +242,14 @@ fn start(
 
 async fn follow(
     context: &ServerContext,
-    key: Fingerprint,
+    key: MachineId,
     client: &RemoteClient,
     stopped: &mut oneshot::Receiver<()>,
     first: &mut Option<oneshot::Sender<()>>,
     delay: &mut u64,
 ) -> anyhow::Result<()> {
     let config = &context.config;
-    let reachable = (!config.bound.ip().to_canonical().is_loopback()).then(|| {
-        match &config.advertise_address {
-            Some(address) => Reachable::Address(address.clone()),
-            None => Reachable::Port(config.bound.port()),
-        }
-    });
+    let network = context.network.get(context).await?;
     let events = tokio::select! {
         _ = &mut *stopped => return Ok(()),
         events = client.events() => events?,
@@ -246,12 +266,18 @@ async fn follow(
     });
     tokio::pin!(events);
     loop {
+        let addresses = config.network().then(|| config.addresses(&network, None));
         let machines = tokio::select! {
             _ = &mut *stopped => return Ok(()),
-            result = client.machines_sync(reachable.clone()) => result?,
+            result = client.machines_sync(addresses.clone()) => result?,
         };
         let dirs = context.dirs.clone();
-        let removed = tokio::task::spawn_blocking(move || replace(&dirs, key, machines)).await??;
+        let (removed, changed) =
+            tokio::task::spawn_blocking(move || replace(&dirs, key, machines)).await??;
+        if changed {
+            context.network.refresh_relays(context).await?;
+            context.config_changed();
+        }
         invalidate(context, removed).await;
         *delay = 1;
         if let Some(ready) = first.take() {
@@ -259,13 +285,17 @@ async fn follow(
         }
         // The pinned stream buffers changes during the request and disk write.
         // Drain that burst into exactly one follow-up, never concurrent syncs.
-        let event = tokio::select! {
+        tokio::select! {
             _ = &mut *stopped => return Ok(()),
-            event = events.next() => event,
-        };
-        event
-            .transpose()?
-            .ok_or_else(|| anyhow::anyhow!("events stream closed"))?;
+            event = events.next() => { event.transpose()?.ok_or_else(|| anyhow::anyhow!("events stream closed"))?; },
+            _ = async {
+                // An update during the RPC predates the new watcher.
+                if addresses == config.network().then(|| config.addresses(&network, None)) {
+                    network.addresses_changed().await;
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }, if config.network() => {},
+        }
         while let Some(event) = events.next().now_or_never() {
             event
                 .transpose()?
@@ -274,28 +304,28 @@ async fn follow(
     }
 }
 
-fn replace(
-    dirs: &HostDirs,
-    key: Fingerprint,
-    machines: Vec<MemberMachine>,
-) -> io::Result<Vec<String>> {
-    let previous = self::machines(&dirs.data)?;
+fn replace(dirs: &HostDirs, key: MachineId, list: MemberList) -> io::Result<(Vec<String>, bool)> {
+    let previous = read(&dirs.data)?;
+    let changed = previous.as_ref().is_none_or(|m| m.relays != list.relays);
     let mirror = Mirror {
-        coordinator_id: key.id(),
+        coordinator_id: key.to_string(),
         synced_at: Utc::now().to_rfc3339(),
-        machines,
+        machines: list.machines,
+        relays: list.relays,
     };
     coordinator::write(&dirs.data, FILE, &mirror)?;
-    Ok(previous
+    let removed = previous
         .into_iter()
+        .flat_map(|m| m.machines)
         .filter(|m| !mirror.machines.iter().any(|new| new.id == m.id))
         .map(|m| m.id)
-        .collect())
+        .collect();
+    Ok((removed, changed))
 }
 
 async fn invalidate(context: &ServerContext, removed: Vec<String>) {
     for id in removed {
-        let Ok(key) = Fingerprint::from_id(&id) else {
+        let Ok(key) = parse_id(&id) else {
             continue;
         };
         let dirs = context.dirs.clone();
@@ -308,8 +338,8 @@ async fn invalidate(context: &ServerContext, removed: Vec<String>) {
         {
             let _ = context.revoked.send(key);
         }
-        if relay::machine_address(context, key).await.is_err() {
-            relay::close_machine(context, &id).await;
+        if route::machine_hints(context, key).await.is_err() {
+            route::close_machine(context, &id).await;
         }
     }
     context.machines_changed();

@@ -1,3 +1,4 @@
+use axome_client::transport::{Connection, RecvStream, SendStream};
 use axome_client::wire::{self, JSON_TAG, RAW_TAG};
 use axome_protocol::rpc::MAX_FRAME_BYTES;
 use axum::{
@@ -26,8 +27,8 @@ pub(crate) enum Frame<T> {
 /// accepting a frame is never just enqueueing it in an unbounded writer actor.
 pub(crate) enum StreamWriter {
     Quic {
-        send: quinn::SendStream,
-        connection: quinn::Connection,
+        send: SendStream,
+        connection: Connection,
     },
     Web {
         sink: WebSink,
@@ -38,7 +39,7 @@ pub(crate) enum StreamWriter {
 
 /// One input stream; dropping its web half signals the associated writer.
 pub(crate) enum StreamReader {
-    Quic(quinn::RecvStream),
+    Quic(RecvStream),
     Web {
         stream: WebStream,
         stop: watch::Sender<Option<u16>>,
@@ -46,7 +47,7 @@ pub(crate) enum StreamReader {
 }
 
 impl StreamWriter {
-    pub(crate) fn quic(send: quinn::SendStream, connection: quinn::Connection) -> Self {
+    pub(crate) fn quic(send: SendStream, connection: Connection) -> Self {
         Self::Quic { send, connection }
     }
 
@@ -206,7 +207,7 @@ fn signal_stop(stop: &watch::Sender<Option<u16>>, code: u16) {
 }
 
 impl StreamReader {
-    pub(crate) fn quic(recv: quinn::RecvStream) -> Self {
+    pub(crate) fn quic(recv: RecvStream) -> Self {
         Self::Quic(recv)
     }
 
@@ -264,13 +265,13 @@ impl StreamReader {
                 // codec deliberately treats all short reads as transport errors.
                 use tokio::io::AsyncReadExt;
                 let Some(first) = recv
-                    .read_chunk(1, true)
+                    .read_chunk(1)
                     .await
                     .map_err(|error| error.to_string())?
                 else {
                     return Ok(None);
                 };
-                wire::read_tagged_bytes(&mut first.bytes.chain(recv), MAX_FRAME_BYTES)
+                wire::read_tagged_bytes(&mut first.chain(recv), MAX_FRAME_BYTES)
                     .await
                     .map(Some)
                     .map_err(|error| error.to_string())

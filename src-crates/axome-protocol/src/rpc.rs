@@ -152,7 +152,7 @@ macro_rules! axome_rpc_ops {
             #[route(local)]
             DevicesList => devices_list() -> Vec<$crate::machines::PairedDevice>;
             #[route(local)]
-            DeviceRemove => device_remove(fingerprint: String) -> ();
+            DeviceRemove => device_remove(id: String) -> ();
             #[route(local)]
             ServiceQuit => service_quit() -> ();
             #[route(local)]
@@ -161,6 +161,12 @@ macro_rules! axome_rpc_ops {
             ServerConfigSetNetwork => server_config_set_network(enabled: bool) -> $crate::server_config::ServerConfigView;
             #[route(local)]
             ServerConfigSetCoordinator => server_config_set_coordinator(enabled: bool) -> $crate::server_config::ServerConfigView;
+            #[route(local)]
+            ServerConfigSetRelay => server_config_set_relay(relay: $crate::server_config::RelayConfig) -> $crate::server_config::ServerConfigView;
+            #[route(local)]
+            ServerConfigRemoveRelay => server_config_remove_relay(url: String) -> $crate::server_config::ServerConfigView;
+            #[route(local)]
+            ServerConfigProbeRelay => server_config_probe_relay(url: String) -> $crate::server_config::RelayProbe;
             #[route(local)]
             PairingCreate => pairing_create(host: Option<String>, join: bool) -> String;
             #[route(local)]
@@ -774,7 +780,7 @@ macro_rules! axome_rpc_ops {
             #[route(connection)]
             Pair => pair(token: String, name: String, join: bool) -> ();
             #[route(connection)]
-            MachinesSync => machines_sync(reachable: Option<$crate::machines::Reachable>) -> Vec<$crate::machines::MemberMachine>;
+            MachinesSync => machines_sync(addresses: Option<Vec<String>>) -> $crate::machines::MemberList;
             #[route(connection)]
             MachinesLeave => machines_leave() -> ();
         }
@@ -977,6 +983,7 @@ pub enum EventFrame {
 #[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
 pub enum HostEventWire {
     MachinesChanged(()),
+    ServiceConfigChanged(()),
     FilesChanged(crate::files::FilesChangedEvent),
     FileMoved {
         folder_path: String,

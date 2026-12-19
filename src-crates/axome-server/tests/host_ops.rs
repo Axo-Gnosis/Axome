@@ -2,7 +2,7 @@
 use crate::support;
 
 use anyhow::{Context, Result};
-use axome_client::{RemoteClient, RemoteError};
+use axome_client::{transport::RecvStream, RemoteClient, RemoteError};
 use axome_core::services::{app_state_kv::AppStateKvService, db::DatabaseService};
 use axome_protocol::{
     folder::{PathRootKind, SavedProject},
@@ -41,10 +41,7 @@ fn assert_wire_error<T: std::fmt::Debug>(result: Result<T, RemoteError>, expecte
     );
 }
 
-async fn assert_projects_event(
-    recv: &mut quinn::RecvStream,
-    expected: &[SavedProject],
-) -> Result<()> {
+async fn assert_projects_event(recv: &mut RecvStream, expected: &[SavedProject]) -> Result<()> {
     timeout(WAIT, async {
         loop {
             if let HostEventWire::ProjectsChanged { projects } = next_host_event(recv).await? {
@@ -745,7 +742,7 @@ fn disk_settings(path: &Path) -> Result<serde_json::Value> {
     Ok(serde_json::from_slice(&fs::read(path)?)?)
 }
 
-async fn next_global_settings_event(recv: &mut quinn::RecvStream, after: u64) -> Result<u64> {
+async fn next_global_settings_event(recv: &mut RecvStream, after: u64) -> Result<u64> {
     timeout(Duration::from_secs(5), async {
         loop {
             if let HostEventWire::SettingsChanged(event) = next_host_event(recv).await? {
@@ -774,8 +771,8 @@ async fn daemon_effective(client: &RemoteClient) -> Result<EffectiveSettings> {
 
 pub(crate) async fn settings_barrier(
     client: &RemoteClient,
-    first: &mut quinn::RecvStream,
-    second: Option<&mut quinn::RecvStream>,
+    first: &mut RecvStream,
+    second: Option<&mut RecvStream>,
 ) -> Result<u64> {
     timeout(WAIT, async {
         // Never cancel a partial frame read between readiness updates.

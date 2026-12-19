@@ -173,6 +173,9 @@ export function dispatchHostEvent(
     case 'machines_changed':
       if (host === null) emit('machines-changed', payload)
       return
+    case 'service_config_changed':
+      if (host === null) emit('service-config-changed', payload)
+      return
     case 'projects_changed': {
       if (host !== null || !Array.isArray(data?.projects)) return
       if (

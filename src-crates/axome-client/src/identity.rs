@@ -1,65 +1,36 @@
 use crate::RemoteError;
-use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
-use sha2::{Digest, Sha256};
+use ed25519_dalek::{
+    pkcs8::{spki::der::pem::LineEnding, DecodePrivateKey, EncodePrivateKey},
+    SigningKey,
+};
+use iroh::SecretKey;
+use rustls::pki_types::{pem::PemObject, PrivateKeyDer};
 use std::{
-    fmt,
     fs::{self, File, OpenOptions},
     io::{self, ErrorKind, Write},
     path::{Component, Path, PathBuf},
-    str::FromStr,
     sync::atomic::{AtomicU64, Ordering},
 };
 
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-/// SHA-256 digest of a certificate's DER encoding.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Fingerprint(pub [u8; 32]);
+pub type MachineId = iroh::EndpointId;
 
-impl Fingerprint {
-    pub fn id(&self) -> String {
-        hex::encode(self.0)
+pub fn parse_id(id: &str) -> Result<MachineId, RemoteError> {
+    let invalid =
+        || RemoteError::Identity("expected a 64-character lowercase hex machine id".into());
+    if id.len() != 64
+        || id
+            .bytes()
+            .any(|b| !b.is_ascii_hexdigit() || b.is_ascii_uppercase())
+    {
+        return Err(invalid());
     }
-
-    pub fn from_id(id: &str) -> Result<Self, RemoteError> {
-        if id.len() != 64 || id.bytes().any(|b| b.is_ascii_uppercase()) {
-            return Err(RemoteError::Identity(
-                "expected a 64-character lowercase hex machine id".into(),
-            ));
-        }
-        id.parse().map_err(RemoteError::Identity)
-    }
-
-    pub(crate) fn of_cert(cert: &CertificateDer<'_>) -> Self {
-        Self(Sha256::digest(cert.as_ref()).into())
-    }
+    id.parse().map_err(|_| invalid())
 }
 
-impl fmt::Display for Fingerprint {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "SHA256:{}", self.id())
-    }
-}
-
-impl FromStr for Fingerprint {
-    type Err = String;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let hex = value
-            .get(..7)
-            .filter(|prefix| prefix.eq_ignore_ascii_case("SHA256:"))
-            .map_or(value, |_| &value[7..]);
-        let mut bytes = [0; 32];
-        hex::decode_to_slice(hex, &mut bytes)
-            .map_err(|error| format!("invalid SHA-256 fingerprint: {error}"))?;
-        Ok(Self(bytes))
-    }
-}
-
-/// Certificate and private key used for mutual TLS.
 pub struct Identity {
-    pub(crate) cert: CertificateDer<'static>,
-    pub(crate) key: PrivateKeyDer<'static>,
+    secret: SecretKey,
 }
 
 impl Identity {
@@ -121,8 +92,12 @@ impl Identity {
         load_existing(path)
     }
 
-    pub fn fingerprint(&self) -> Fingerprint {
-        Fingerprint::of_cert(&self.cert)
+    pub fn id(&self) -> MachineId {
+        self.secret.public()
+    }
+
+    pub(crate) fn secret(&self) -> SecretKey {
+        self.secret.clone()
     }
 }
 
@@ -138,12 +113,10 @@ fn validate_stem(stem: &str) -> Result<(), RemoteError> {
 }
 
 fn generate(dir: &Path, stem: &str) -> Result<TemporaryFiles, RemoteError> {
-    let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519)
-        .map_err(|error| RemoteError::identity("generate Ed25519 key", error))?;
-    let certificate = rcgen::CertificateParams::new(vec!["axome".to_string()])
-        .and_then(|params| params.self_signed(&key_pair))
-        .map_err(|error| RemoteError::identity("generate self-signed certificate", error))?;
-    let contents = format!("{}{}", certificate.pem(), key_pair.serialize_pem());
+    let secret = SecretKey::generate();
+    let contents = SigningKey::from_bytes(&secret.to_bytes())
+        .to_pkcs8_pem(LineEnding::LF)
+        .map_err(|error| RemoteError::identity("encode Ed25519 key", error))?;
 
     let temporary = TemporaryFiles(write_temp(dir, stem, contents.as_bytes())?);
     // Restore owner access stripped by umask before making the file visible.
@@ -156,12 +129,6 @@ fn generate(dir: &Path, stem: &str) -> Result<TemporaryFiles, RemoteError> {
 fn load_existing(identity_path: &Path) -> Result<Identity, RemoteError> {
     require_private_file(identity_path)?;
 
-    let cert = CertificateDer::from_pem_file(identity_path).map_err(|error| {
-        RemoteError::Identity(format!(
-            "cannot read identity certificate {}: {error}",
-            identity_path.display()
-        ))
-    })?;
     let key = PrivateKeyDer::from_pem_file(identity_path).map_err(|error| {
         RemoteError::Identity(format!(
             "cannot read identity key {}: {error}",
@@ -169,18 +136,15 @@ fn load_existing(identity_path: &Path) -> Result<Identity, RemoteError> {
         ))
     })?;
 
-    rustls::sign::CertifiedKey::from_der(
-        vec![cert.clone()],
-        key.clone_key(),
-        &rustls::crypto::ring::default_provider(),
-    )
-    .map_err(|error| {
+    let signing = SigningKey::from_pkcs8_der(key.secret_der()).map_err(|error| {
         RemoteError::Identity(format!(
-            "identity certificate and key do not form a usable pair: {error}"
+            "identity key {} is not an Ed25519 key: {error}",
+            identity_path.display()
         ))
     })?;
-
-    Ok(Identity { cert, key })
+    Ok(Identity {
+        secret: SecretKey::from_bytes(&signing.to_bytes()),
+    })
 }
 
 fn entry_exists(path: &Path) -> Result<bool, RemoteError> {
@@ -344,40 +308,11 @@ mod tests {
     };
 
     #[test]
-    fn fingerprint_display_parse_round_trip() {
-        let fingerprint = Fingerprint([0xab; 32]);
-        assert_eq!(fingerprint.id(), "ab".repeat(32));
-        assert_eq!(
-            Fingerprint::from_id(&fingerprint.id()).unwrap(),
-            fingerprint
-        );
-        assert!(Fingerprint::from_id(&fingerprint.to_string()).is_err());
-        assert!(Fingerprint::from_id(&fingerprint.id().to_uppercase()).is_err());
-        assert_eq!(
-            fingerprint.to_string(),
-            "SHA256:abababababababababababababababababababababababababababababababab"
-        );
-        assert_eq!(fingerprint.to_string().parse(), Ok(fingerprint));
-        assert_eq!(
-            format!("sha256:{}", hex::encode_upper(fingerprint.0)).parse(),
-            Ok(fingerprint)
-        );
-        assert_eq!(
-            "abababababababababababababababababababababababababababababababab".parse(),
-            Ok(fingerprint)
-        );
-    }
-
-    #[test]
-    fn fingerprint_rejects_bad_input() {
-        for value in [
-            "",
-            "SHA256:",
-            "00",
-            "SHA256:abababababababababababababababababababababababababababababababaz",
-            "SHA256:abababababababababababababababababababababababababababababababab00",
-        ] {
-            assert!(value.parse::<Fingerprint>().is_err(), "accepted {value:?}");
+    fn machine_id_round_trip_requires_lowercase_hex() {
+        let id = SecretKey::generate().public();
+        assert_eq!(parse_id(&id.to_string()).unwrap(), id);
+        for value in ["ab".repeat(31), "AB".repeat(32), "zz".repeat(32)] {
+            assert!(parse_id(&value).is_err());
         }
     }
 
@@ -386,7 +321,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let first = Identity::load_or_generate(directory.path(), "fixture").unwrap();
         let second = Identity::load_or_generate(directory.path(), "fixture").unwrap();
-        assert_eq!(first.fingerprint(), second.fingerprint());
+        assert_eq!(first.id(), second.id());
 
         #[cfg(unix)]
         {
@@ -416,29 +351,6 @@ mod tests {
     }
 
     #[test]
-    fn mismatched_certificate_and_key_are_rejected_without_replacement() {
-        let first = tempfile::tempdir().unwrap();
-        let second = tempfile::tempdir().unwrap();
-        Identity::load_or_generate(first.path(), "fixture").unwrap();
-        Identity::load_or_generate(second.path(), "fixture").unwrap();
-
-        let first_pem = fs::read_to_string(first.path().join("fixture.pem")).unwrap();
-        let second_pem = fs::read_to_string(second.path().join("fixture.pem")).unwrap();
-        let key_marker = "-----BEGIN PRIVATE KEY-----";
-        let mismatched = format!(
-            "{}{}",
-            &first_pem[..first_pem.find(key_marker).unwrap()],
-            &second_pem[second_pem.find(key_marker).unwrap()..]
-        );
-        let identity_path = second.path().join("fixture.pem");
-        fs::write(&identity_path, mismatched).unwrap();
-        let before = fs::read(&identity_path).unwrap();
-
-        assert!(Identity::load_or_generate(second.path(), "fixture").is_err());
-        assert_eq!(fs::read(identity_path).unwrap(), before);
-    }
-
-    #[test]
     fn concurrent_generation_keeps_one_identity() {
         let directory = tempfile::tempdir().unwrap();
         let path = Arc::new(directory.path().to_owned());
@@ -449,17 +361,15 @@ mod tests {
                 let barrier = Arc::clone(&barrier);
                 thread::spawn(move || {
                     barrier.wait();
-                    Identity::load_or_generate(&path, "fixture")
-                        .unwrap()
-                        .fingerprint()
+                    Identity::load_or_generate(&path, "fixture").unwrap().id()
                 })
             })
             .collect::<Vec<_>>();
-        let fingerprints = threads
+        let ids = threads
             .into_iter()
             .map(|thread| thread.join().unwrap())
             .collect::<Vec<_>>();
-        assert!(fingerprints.iter().all(|value| *value == fingerprints[0]));
+        assert!(ids.iter().all(|value| *value == ids[0]));
     }
 
     #[cfg(unix)]
@@ -475,7 +385,7 @@ mod tests {
         fs::create_dir(&config).unwrap();
         std::os::unix::fs::symlink(&secret, config.join("fixture.pem")).unwrap();
         let linked = Identity::load_or_generate(&config, "fixture").unwrap();
-        assert_eq!(linked.fingerprint(), created.fingerprint());
+        assert_eq!(linked.id(), created.id());
 
         fs::set_permissions(&secret, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(Identity::load(&secret).is_err());
@@ -487,7 +397,7 @@ mod tests {
     }
 
     // A provisioned link whose secret is not decrypted yet must fail, not be
-    // replaced by a fresh identity with a different fingerprint.
+    // replaced by a fresh identity with a different id.
     #[cfg(unix)]
     #[test]
     fn dangling_identity_link_is_never_replaced() {

@@ -1,34 +1,56 @@
+use crate::server_config::SharedRelay;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
 use std::{fmt, net::Ipv6Addr, str::FromStr};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PairLink {
-    pub host: String,
-    pub port: u16,
-    pub fingerprint: String,
+    pub id: String,
     pub token: String,
     pub join: bool,
+    pub addresses: Vec<String>,
+    pub relays: Vec<SharedRelay>,
 }
 
-impl PairLink {
-    pub fn address(&self) -> String {
-        if self.host.contains(':') {
-            format!("[{}]:{}", self.host, self.port)
-        } else {
-            format!("{}:{}", self.host, self.port)
-        }
+pub fn valid_address(address: &str) -> bool {
+    let Some((host, port)) = address.rsplit_once(':') else {
+        return false;
+    };
+    if !port.bytes().all(|b| b.is_ascii_digit()) || !port.parse::<u16>().is_ok_and(|n| n != 0) {
+        return false;
     }
+    if let Some(ip) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return ip
+            .parse::<Ipv6Addr>()
+            .is_ok_and(|ip| !ip.is_unicast_link_local());
+    }
+    !host.is_empty()
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
 impl fmt::Display for PairLink {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "axome-pair://{}/{}/{}{}",
-            self.address(),
-            self.fingerprint,
-            self.token,
-            if self.join { "?join" } else { "" }
-        )
+        write!(f, "axome-pair://{}/{}", self.id, self.token)?;
+        let mut sep = '?';
+        if self.join {
+            write!(f, "?join")?;
+            sep = '&';
+        }
+        for address in &self.addresses {
+            const ESCAPE: &percent_encoding::AsciiSet =
+                &NON_ALPHANUMERIC.remove(b'.').remove(b'-').remove(b'_');
+            write!(f, "{sep}a={}", utf8_percent_encode(address, ESCAPE))?;
+            sep = '&';
+        }
+        if self.join {
+            for relay in &self.relays {
+                let json = serde_json::to_vec(relay).map_err(|_| fmt::Error)?;
+                write!(f, "&r={}", URL_SAFE_NO_PAD.encode(json))?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -39,105 +61,106 @@ impl FromStr for PairLink {
         let rest = value
             .strip_prefix("axome-pair://")
             .ok_or("pairing scheme must be axome-pair://")?;
-        let join = rest.ends_with("?join");
-        let mut parts = rest.strip_suffix("?join").unwrap_or(rest).split('/');
-        let authority = parts.next().ok_or("missing host segment")?;
-        let fingerprint = parts
-            .next()
-            .filter(|value| !value.is_empty())
-            .ok_or("missing fingerprint segment")?;
-        let token = parts
-            .next()
-            .filter(|value| !value.is_empty())
-            .ok_or("missing token segment")?;
-        if parts.next().is_some() {
-            return Err("unexpected segment after token".to_owned());
+        if rest.contains('#') {
+            return Err("unexpected fragment".into());
         }
-        let (host, port) = if let Some(ipv6) = authority.strip_prefix('[') {
-            let (host, port) = ipv6
-                .split_once(']')
-                .ok_or("invalid host segment: unclosed IPv6 address")?;
-            let address: Ipv6Addr = host
-                .parse()
-                .map_err(|_| "invalid host segment: IPv6 address")?;
-            if address.is_unicast_link_local() {
-                return Err("invalid host segment: scoped IPv6 unsupported".to_owned());
-            }
-            (host, port.strip_prefix(':').ok_or("missing port segment")?)
-        } else {
-            let (host, port) = authority.rsplit_once(':').ok_or("missing port segment")?;
-            if host.is_empty()
-                || !host
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
-            {
-                return Err("invalid host segment".to_owned());
-            }
-            (host, port)
-        };
-        if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
-            return Err("invalid port segment".to_owned());
-        }
-        let port = port
-            .parse::<u16>()
-            .ok()
-            .filter(|port| *port != 0)
-            .ok_or("invalid port segment")?;
-        let hex = fingerprint
-            .get(..7)
-            .filter(|prefix| prefix.eq_ignore_ascii_case("SHA256:"))
-            .map_or(fingerprint, |_| &fingerprint[7..]);
-        if hex.len() != 64 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err("invalid fingerprint segment: expected SHA-256 hex".to_owned());
-        }
-        if !token
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
+        let (id, token) = path.split_once('/').ok_or("missing token segment")?;
+        if id.len() != 64
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
         {
-            return Err("invalid token segment".to_owned());
+            return Err("invalid machine id".into());
         }
-        Ok(Self {
-            host: host.to_owned(),
-            port,
-            fingerprint: format!("SHA256:{}", hex.to_ascii_lowercase()),
-            token: token.to_owned(),
-            join,
-        })
+        if token.is_empty()
+            || !token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err("invalid token segment".into());
+        }
+        let mut link = Self {
+            id: id.into(),
+            token: token.into(),
+            join: false,
+            addresses: Vec::new(),
+            relays: Vec::new(),
+        };
+        for param in query.split('&').filter(|_| !query.is_empty()) {
+            if param == "join" {
+                link.join = true;
+            } else if let Some(encoded) = param.strip_prefix("a=") {
+                let address = percent_decode_str(encoded)
+                    .decode_utf8()
+                    .map_err(|_| "invalid address encoding")?;
+                if !valid_address(&address) {
+                    return Err("invalid address: expected host:port".into());
+                }
+                link.addresses.push(address.into_owned());
+            } else if let Some(encoded) = param.strip_prefix("r=") {
+                let json = URL_SAFE_NO_PAD
+                    .decode(encoded)
+                    .map_err(|_| "invalid relay encoding")?;
+                link.relays
+                    .push(serde_json::from_slice(&json).map_err(|_| "invalid relay JSON")?);
+            } else {
+                return Err("unknown pairing parameter".into());
+            }
+        }
+        if !link.join && !link.relays.is_empty() {
+            return Err("relay requires join".into());
+        }
+        Ok(link)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::PairLink;
+    use super::*;
 
     #[test]
-    fn pair_link_parses_and_rejects() {
-        let fingerprint = format!("SHA256:{}", "ab".repeat(32));
-        for host in ["homelab", "192.0.2.10", "[2001:db8::10]"] {
-            let value = format!("axome-pair://{host}:7420/{fingerprint}/token");
-            let parsed: PairLink = value.parse().unwrap();
-            assert_eq!(parsed.to_string(), value);
-            let join = format!("{value}?join");
-            let parsed: PairLink = join.parse().unwrap();
-            assert!(parsed.join);
-            assert_eq!(parsed.token, "token");
-            assert_eq!(parsed.to_string(), join);
-        }
-        for (value, segment) in [
-            (format!("axome-pair://host:7420/{fingerprint}"), "token"),
-            ("axome-pair://host:7420/bad/token".to_owned(), "fingerprint"),
-            (format!("axome-pair://host:no/{fingerprint}/token"), "port"),
-            (
-                format!("axome-pair://host:65536/{fingerprint}/token"),
-                "port",
-            ),
-            (format!("axome://host:7420/{fingerprint}/token"), "scheme"),
-            (
-                format!("axome-pair://user@host:7420/{fingerprint}/token"),
-                "host",
-            ),
+    fn pair_link_round_trip() {
+        let plain = format!("axome-pair://{}/token-_", "ab".repeat(32));
+        let mut link: PairLink = plain.parse().unwrap();
+        assert_eq!(link.to_string(), plain);
+        link.addresses = vec!["my.host:7420".into(), "[2001:db8::10]:1".into()];
+        assert_eq!(
+            link.to_string(),
+            format!("{plain}?a=my.host%3A7420&a=%5B2001%3Adb8%3A%3A10%5D%3A1")
+        );
+        assert_eq!(link.to_string().parse::<PairLink>().unwrap(), link);
+        link.join = true;
+        link.relays.push(SharedRelay {
+            url: "https://relay".into(),
+            token: Some("secret".into()),
+            pin: None,
+            quic_port: Some(7842),
+        });
+        assert!(link.to_string().starts_with(&format!("{plain}?join&a=")));
+        assert_eq!(link.to_string().parse::<PairLink>().unwrap(), link);
+        link.join = false;
+        assert!(!link.to_string().contains("&r="));
+    }
+
+    #[test]
+    fn invalid_pair_links() {
+        let id = "ab".repeat(32);
+        let plain = format!("axome-pair://{id}/token");
+        let relay = URL_SAFE_NO_PAD.encode(r#"{"url":"https://relay"}"#);
+        for (value, part) in [
+            (format!("axome://{id}/token"), "scheme"),
+            (format!("axome-pair://{}/token", id.to_uppercase()), "id"),
+            (format!("axome-pair://{id}"), "token"),
+            (format!("{plain}/more"), "token"),
+            (format!("{plain}#fragment"), "fragment"),
+            (format!("{plain}?a=host:0"), "address"),
+            (format!("{plain}?a=[fe80::1]:7420"), "address"),
+            (format!("{plain}?r={relay}"), "relay"),
+            (format!("{plain}?join&r=!"), "relay"),
+            (format!("{plain}?extra"), "parameter"),
         ] {
-            assert!(value.parse::<PairLink>().unwrap_err().contains(segment));
+            assert!(value.parse::<PairLink>().unwrap_err().contains(part));
         }
     }
 }

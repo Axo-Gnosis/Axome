@@ -1,5 +1,4 @@
 use crate::EventSink;
-use axome_client::client::client_endpoint;
 use axome_client::{
     local::{self, LocalServiceError},
     RemoteClient,
@@ -7,7 +6,6 @@ use axome_client::{
 use axome_protocol::{errors::ApiError, local::HostDirs};
 use parking_lot::Mutex;
 use serde::Serialize;
-use std::sync::LazyLock;
 
 const STOPPED: &str = "Axome service is stopped.";
 
@@ -36,7 +34,6 @@ pub enum LocalServiceStatus {
 /// Shared discovery and autostart policy, never a shared QUIC session.
 pub struct LocalService {
     dirs: HostDirs,
-    endpoint: LazyLock<quinn::Endpoint>,
     state: Mutex<State>,
     notify: EventSink<LocalServiceStatus>,
 }
@@ -51,7 +48,6 @@ impl LocalService {
     pub fn new(dirs: HostDirs, notify: EventSink<LocalServiceStatus>) -> Self {
         Self {
             dirs,
-            endpoint: LazyLock::new(client_endpoint),
             state: Mutex::default(),
             notify,
         }
@@ -124,9 +120,7 @@ impl LocalService {
     async fn quit(&self) -> Result<(), ApiError> {
         let remote = |e: LocalServiceError| ApiError::Remote(e.to_string());
         let service = local::discover(&self.dirs).map_err(remote)?;
-        let client = local::connect(&self.endpoint, &self.dirs, &service)
-            .await
-            .map_err(remote)?;
+        let client = local::connect(&self.dirs, &service).await.map_err(remote)?;
         let result = client.service_quit().await;
         client.close();
         result.map_err(|e| ApiError::Remote(e.to_string()))
@@ -163,7 +157,7 @@ impl LocalService {
 
     async fn dial_local(&self) -> Result<(RemoteClient, String), LocalServiceError> {
         let service = local::ensure_running(&self.dirs).await?;
-        let client = local::connect(&self.endpoint, &self.dirs, &service).await?;
+        let client = local::connect(&self.dirs, &service).await?;
         let vars = [
             "DISPLAY",
             "WAYLAND_DISPLAY",

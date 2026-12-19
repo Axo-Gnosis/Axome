@@ -1,4 +1,4 @@
-use axome_client::Fingerprint;
+use axome_client::MachineId;
 use axome_protocol::{
     local::{HostDirs, ServiceEndpoint},
     rpc::ALPN,
@@ -72,18 +72,13 @@ impl Instance {
         Ok(instance)
     }
 
-    pub fn publish(&self, bound: SocketAddr, fingerprint: Fingerprint) -> anyhow::Result<()> {
-        let address = if bound.ip().is_unspecified() || bound.ip().is_loopback() {
-            format!("127.0.0.1:{}", bound.port())
-        } else {
-            bound.to_string()
-        };
+    pub fn publish(&self, local: SocketAddr, id: MachineId) -> anyhow::Result<()> {
         let service = ServiceEndpoint {
             pid: std::process::id(),
             version: env!("CARGO_PKG_VERSION").into(),
             protocol: std::str::from_utf8(ALPN)?.into(),
-            address,
-            fingerprint: fingerprint.to_string(),
+            address: local.to_string(),
+            id: id.to_string(),
             managed: started_by_systemd(),
         };
         // NamedTempFile creates a private (0600) file next to the destination.

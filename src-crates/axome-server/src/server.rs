@@ -2,16 +2,16 @@ use crate::{
     config, dispatch, events,
     instance::{private_dir, Instance},
     open::{serve_open, OpenOutcome},
-    relay::{self, Destination},
+    route::{self, Destination},
     session::{cleanup_session, Session},
     stream::{StreamReader, StreamWriter},
     web::{self, WebHeartbeat},
 };
 use anyhow::Context;
 use axome_client::{
-    tls::{peer_fingerprint, server_config},
+    transport::{loopback_endpoint, Connection, Endpoint, RecvStream, SendStream},
     wire::{read_frame_with_limit, write_frame},
-    Fingerprint, Identity,
+    Identity, MachineId,
 };
 use axome_core::{services::completed_runs::CompletedRunStore, Host, HostDirs, HostOptions};
 use axome_protocol::local::LOCAL_CLIENT_STEM;
@@ -22,7 +22,7 @@ use std::{
     fs, io, net::SocketAddr, os::unix::fs::PermissionsExt, path::PathBuf, sync::Arc, time::Duration,
 };
 use tokio::{
-    sync::{broadcast, watch, Mutex, Semaphore},
+    sync::{broadcast, watch, Mutex},
     task::{JoinHandle, JoinSet},
     time::timeout,
 };
@@ -31,8 +31,6 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const STREAM_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const UNAUTHORIZED_ACK_TIMEOUT: Duration = Duration::from_secs(2);
-const MAX_CONNECTIONS: usize = 128;
-const MAX_ACTIVE_REQUESTS: usize = 64;
 const HOST_EVENT_CAPACITY: usize = 1024;
 /// Transcripts of finished runs are bounded by both age and count: a daemon
 /// that ran hundreds of tasks today must not fill its disk either way.
@@ -43,6 +41,7 @@ pub struct ServeOptions {
     pub dirs: HostDirs,
     /// Defaults to `<dirs.config>/server.jsonc`.
     pub config_file: Option<PathBuf>,
+    /// Accept other machines on this address, whatever the config says.
     pub listen: Option<SocketAddr>,
     /// Tray launcher. Defaults to `axome` on PATH.
     pub desktop_command: Option<PathBuf>,
@@ -56,7 +55,8 @@ pub struct ServeOptions {
 pub struct ServerHandle {
     pub local_addr: SocketAddr,
     pub web_addr: Option<SocketAddr>,
-    pub fingerprint: Fingerprint,
+    pub network_addr: Option<SocketAddr>,
+    pub id: MachineId,
     quit: Arc<tokio::sync::Notify>,
     shutdown: watch::Sender<bool>,
     task: JoinHandle<()>,
@@ -92,9 +92,10 @@ pub async fn serve(options: ServeOptions) -> anyhow::Result<ServerHandle> {
         .unwrap_or_else(|| config::default_path(&options.dirs.config));
     let loaded = config::load(&config_path)?;
     let listen = options.listen.unwrap_or(loaded.listen);
+    let network = options.listen.is_some() || loaded.network;
     anyhow::ensure!(
-        !loaded.coordinator || !listen.ip().to_canonical().is_loopback(),
-        "a coordinator cannot listen on loopback"
+        !loaded.coordinator || network,
+        "a coordinator must accept other machines (set \"network\": true)"
     );
     let instance = Arc::new(Instance::acquire(&options.dirs)?);
     private_dir(&options.dirs.config)?;
@@ -129,7 +130,7 @@ pub async fn serve(options: ServeOptions) -> anyhow::Result<ServerHandle> {
         None
     };
     let identity = config::identity(&options.dirs.config, &loaded)?;
-    let fingerprint = identity.fingerprint();
+    let id = identity.id();
     let (host_events, _) = broadcast::channel(HOST_EVENT_CAPACITY);
     let event_sender = host_events.clone();
     let mut host_options = HostOptions::new(options.dirs, DB_FILE);
@@ -151,41 +152,45 @@ pub async fn serve(options: ServeOptions) -> anyhow::Result<ServerHandle> {
     ));
     host.configure_completed_runs(Arc::clone(&completed));
 
-    let mut quic_config = server_config(&identity)?;
-    quic_config
-        .max_incoming(MAX_CONNECTIONS)
-        .incoming_buffer_size(1024 * 1024)
-        .incoming_buffer_size_total(16 * 1024 * 1024);
-
-    let endpoint = quinn::Endpoint::server(quic_config, listen)
-        .with_context(|| format!("bind QUIC server to {listen}"))?;
-    let local_addr = endpoint.local_addr()?;
-    let local_client =
-        Identity::load_or_generate(&host.dirs.data, LOCAL_CLIENT_STEM)?.fingerprint();
+    let endpoint = loopback_endpoint(&identity, true).await?;
+    let local_addr = *endpoint
+        .bound_sockets()
+        .first()
+        .context("no local socket")?;
+    let local_client = Identity::load_or_generate(&host.dirs.data, LOCAL_CLIENT_STEM)?.id();
+    let config = config::RunningConfig::new(id, config_path, options.listen, &loaded);
     let context = Arc::new(dispatch::ServerContext::new(
         loaded.authorized_keys_file,
         local_client,
         identity,
         host.dirs.clone(),
-        config::RunningConfig {
-            machine_id: fingerprint.id(),
-            path: config_path,
-            bound: local_addr,
-            coordinator: loaded.coordinator,
-            advertise_address: loaded.advertise_address,
-            listen: options.listen,
-        },
+        config,
         host_events,
     ));
-    let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-    let request_permits = Arc::new(Semaphore::new(MAX_ACTIVE_REQUESTS));
     let web_addr = web
         .as_ref()
         .map(|(listener, ..)| listener.local_addr())
         .transpose()?;
     let (shutdown, shutdown_rx) = watch::channel(false);
-    instance.publish(local_addr, fingerprint)?;
-    crate::membership::resume(&context).await?;
+    let network_addr = if network {
+        context
+            .network
+            .apply(&host, &context, Some(listen))
+            .await
+            .with_context(|| format!("bind for other machines on {listen}"))?
+    } else {
+        None
+    };
+    context.config.update_network(listen, network_addr);
+    if let Err(error) = async {
+        instance.publish(local_addr, id)?;
+        crate::membership::resume(&context).await
+    }
+    .await
+    {
+        context.network.stop().await;
+        return Err(error);
+    }
     let quit = Arc::clone(&context.quit);
     let tray = loaded.tray.then(|| {
         tokio::spawn(crate::tray::run(
@@ -201,8 +206,6 @@ pub async fn serve(options: ServeOptions) -> anyhow::Result<ServerHandle> {
         web,
         host,
         context,
-        permits,
-        request_permits,
         shutdown.clone(),
         shutdown_rx,
         tray,
@@ -211,7 +214,8 @@ pub async fn serve(options: ServeOptions) -> anyhow::Result<ServerHandle> {
     Ok(ServerHandle {
         local_addr,
         web_addr,
-        fingerprint,
+        network_addr,
+        id,
         quit,
         shutdown,
         task,
@@ -222,7 +226,7 @@ pub async fn serve(options: ServeOptions) -> anyhow::Result<ServerHandle> {
 async fn supervise(
     // A dropped handle still has to drain the host before another service can start.
     _instance: Arc<Instance>,
-    endpoint: quinn::Endpoint,
+    endpoint: Endpoint,
     web_listener: Option<(
         tokio::net::TcpListener,
         PathBuf,
@@ -231,19 +235,15 @@ async fn supervise(
     )>,
     host: Arc<Host>,
     context: Arc<dispatch::ServerContext>,
-    permits: Arc<Semaphore>,
-    request_permits: Arc<Semaphore>,
     stop: watch::Sender<bool>,
     shutdown: watch::Receiver<bool>,
     tray: Option<JoinHandle<()>>,
 ) {
     let mut quic = tokio::spawn(run_server(
         endpoint,
+        true,
         Arc::clone(&host),
         Arc::clone(&context),
-        Arc::clone(&permits),
-        Arc::clone(&request_permits),
-        stop.clone(),
         shutdown.clone(),
     ));
     if let Some((listener, assets, allowed_origins, heartbeat)) = web_listener {
@@ -253,8 +253,6 @@ async fn supervise(
             web::WebState::new(
                 Arc::clone(&host),
                 Arc::clone(&context),
-                permits,
-                request_permits,
                 allowed_origins,
                 heartbeat,
             ),
@@ -282,6 +280,7 @@ async fn supervise(
             tracing::error!(%error, "tray task failed");
         }
     }
+    context.network.stop().await;
     crate::membership::stop(&context).await;
     let admission = Arc::clone(&host.admission).write_owned().await;
     if let Err(error) = tokio::task::spawn_blocking(move || {
@@ -294,13 +293,11 @@ async fn supervise(
     }
 }
 
-async fn run_server(
-    endpoint: quinn::Endpoint,
+pub(crate) async fn run_server(
+    endpoint: Endpoint,
+    local: bool,
     host: Arc<Host>,
     context: Arc<dispatch::ServerContext>,
-    permits: Arc<Semaphore>,
-    request_permits: Arc<Semaphore>,
-    stop: watch::Sender<bool>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let mut connections = JoinSet::new();
@@ -314,17 +311,15 @@ async fn run_server(
             }
             incoming = endpoint.accept() => {
                 let Some(incoming) = incoming else {
-                    let _ = stop.send(true);
                     break;
                 };
-                let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+                let Ok(permit) = Arc::clone(&context.permits).try_acquire_owned() else {
                     incoming.refuse();
                     continue;
                 };
                 let host = Arc::clone(&host);
                 let context = Arc::clone(&context);
                 let mut shutdown = shutdown.clone();
-                let request_permits = Arc::clone(&request_permits);
                 connections.spawn(async move {
                     let _permit = permit;
                     let connecting = match incoming.accept() {
@@ -339,7 +334,7 @@ async fn run_server(
                         result = timeout(HANDSHAKE_TIMEOUT, connecting) => result,
                     };
                     match handshake {
-                        Ok(Ok(connection)) => run_connection(connection, host, context, request_permits, shutdown).await,
+                        Ok(Ok(connection)) => run_connection(connection, local, host, context, shutdown).await,
                         Ok(Err(error)) => tracing::warn!(%error, "QUIC handshake failed"),
                         Err(_) => tracing::warn!("QUIC handshake timed out"),
                     }
@@ -353,40 +348,35 @@ async fn run_server(
         }
     }
 
-    endpoint.close(0u32.into(), b"shutdown");
     while let Some(result) = connections.join_next().await {
         if let Err(error) = result {
             tracing::error!(%error, "connection task failed during shutdown");
         }
     }
-    endpoint.wait_idle().await;
+    if local {
+        endpoint.close().await;
+    }
     // Host shutdown belongs to the combined supervisor, after both listeners drain.
 }
 
 async fn run_connection(
-    connection: quinn::Connection,
+    connection: Connection,
+    local: bool,
     host: Arc<Host>,
     context: Arc<dispatch::ServerContext>,
-    request_permits: Arc<Semaphore>,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let Some(fingerprint) = peer_fingerprint(&connection) else {
-        connection.close(1u32.into(), b"no client certificate");
+    let id = connection.remote_id();
+    if local && id != context.local_client {
+        connection.close(1u32.into(), b"unauthorized");
         return;
-    };
+    }
     let mut revoked = context.revoked.subscribe();
     let dirs = host.dirs.clone();
     let static_keys = context.authorized_keys_file.clone();
-    let local =
-        fingerprint == context.local_client && connection.remote_address().ip().is_loopback();
     let authorized = local
         || match tokio::task::spawn_blocking(move || {
-            crate::auth::is_authorized(
-                &dirs.config,
-                &dirs.data,
-                fingerprint,
-                static_keys.as_deref(),
-            )
+            crate::auth::is_authorized(&dirs.config, &dirs.data, id, static_keys.as_deref())
         })
         .await
         {
@@ -397,12 +387,9 @@ async fn run_connection(
             }
         };
     if !authorized {
-        tracing::info!(%fingerprint, "unpaired client connected; pair it or add this fingerprint to authorized keys");
+        tracing::info!(%id, "unpaired client connected; pair it or add this id to authorized keys");
     }
-    let mut session = Session::new(Some(fingerprint), authorized, local);
-    session.peer = Some(connection.remote_address().ip().to_canonical());
-    session.local_ip = connection.local_ip().map(|ip| ip.to_canonical());
-    let session = Arc::new(Mutex::new(session));
+    let session = Arc::new(Mutex::new(Session::new(Some(id), authorized, local)));
     let mut streams = JoinSet::new();
 
     loop {
@@ -415,7 +402,7 @@ async fn run_connection(
             }
             notice = revoked.recv(), if !local => {
                 // Fail closed if we missed a revocation during a burst.
-                if notice.map_or(true, |removed| removed == fingerprint) {
+                if notice.map_or(true, |removed| removed == id) {
                     connection.close(1u32.into(), b"unauthorized");
                     break;
                 }
@@ -426,14 +413,12 @@ async fn run_connection(
                     let host = Arc::clone(&host);
                     let context = Arc::clone(&context);
                     let session = Arc::clone(&session);
-                    let request_permits = Arc::clone(&request_permits);
                     let stream_shutdown = shutdown.clone();
                     streams.spawn(process_stream(
                         connection,
                         host,
                         context,
                         session,
-                        request_permits,
                         send,
                         recv,
                         stream_shutdown,
@@ -461,13 +446,12 @@ async fn run_connection(
 }
 
 async fn process_stream(
-    connection: quinn::Connection,
+    connection: Connection,
     host: Arc<Host>,
     context: Arc<dispatch::ServerContext>,
     session: Arc<Mutex<Session>>,
-    request_permits: Arc<Semaphore>,
-    mut send: quinn::SendStream,
-    mut recv: quinn::RecvStream,
+    mut send: SendStream,
+    mut recv: RecvStream,
     shutdown: watch::Receiver<bool>,
 ) {
     // A paired client may open an RPC with a file body (writes, formatting
@@ -499,10 +483,10 @@ async fn process_stream(
         }
     };
     if destination.is_some() && matches!(open, Open::Events) {
-        write_response(&mut send, &Err(relay::routed_events_error())).await;
+        write_response(&mut send, &Err(route::routed_events_error())).await;
         return;
     }
-    let destination = match relay::destination(&context, &session, destination.as_deref()).await {
+    let destination = match route::destination(&context, &session, destination.as_deref()).await {
         Ok(destination) => destination,
         Err(error) => {
             write_response(&mut send, &Err(error)).await;
@@ -522,7 +506,11 @@ async fn process_stream(
     let response = match open {
         Open::Rpc(request) => {
             // Bound RPC execution only. Stream intake and response backpressure hold no permit.
-            let Ok(_permit) = request_permits.acquire_owned().await else {
+            let permit = tokio::select! {
+                _ = connection.closed() => return,
+                permit = context.request_permits.acquire() => permit,
+            };
+            let Ok(_permit) = permit else {
                 return;
             };
             if let Destination::Machine(upstream) = destination {
@@ -575,7 +563,7 @@ async fn process_stream(
     }
 }
 
-async fn write_response(send: &mut quinn::SendStream, response: &Response) -> bool {
+async fn write_response(send: &mut SendStream, response: &Response) -> bool {
     match timeout(STREAM_WRITE_TIMEOUT, write_frame(send, response)).await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => {
@@ -594,7 +582,7 @@ async fn write_response(send: &mut quinn::SendStream, response: &Response) -> bo
     true
 }
 
-async fn close_unauthorized(connection: &quinn::Connection, send: &mut quinn::SendStream) {
+async fn close_unauthorized(connection: &Connection, send: &mut SendStream) {
     // Let the peer read the stream error before CONNECTION_CLOSE invalidates in-flight data.
     let _ = timeout(UNAUTHORIZED_ACK_TIMEOUT, send.stopped()).await;
     connection.close(1u32.into(), b"unauthorized");

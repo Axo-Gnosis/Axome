@@ -3,10 +3,11 @@
   import { platform } from '$lib/platform'
   import * as Alert from '$lib/components/ui/alert'
   import { Button } from '$lib/components/ui/button'
+  import { Checkbox } from '$lib/components/ui/checkbox'
   import { Input } from '$lib/components/ui/input'
   import { notify } from '$lib/features/notifications/state.svelte'
   import { getMachines } from './state.svelte'
-  import { fingerprintKey, pairCommand, pairForm, parsePairLink } from './pairing.svelte'
+  import { pairCommand, pairForm, parsePairLink } from './pairing.svelte'
 
   let {
     network,
@@ -14,24 +15,19 @@
     joinBlocked
   }: {
     network?: boolean
-    turnOn?: () => void
+    turnOn?: () => Promise<void>
     joinBlocked?: string
   } = $props()
 
   const machines = $derived(getMachines())
   let busy = $state(false)
+  let openThis = $state(false)
   let error = $state('')
 
   const input = $derived(pairForm.input.trim())
   const link = $derived(parsePairLink(input))
   const typingLink = $derived(input.startsWith('axome-pair:'))
-  const linkAddress = $derived(link ? `${link.host.includes(':') ? `[${link.host}]` : link.host}:${link.port}` : null)
-
-  const match = $derived(
-    link &&
-      (machines.find((machine) => machine.id === fingerprintKey(link.fingerprint)) ??
-        machines.find((machine) => machine.address === linkAddress))
-  )
+  const match = $derived(link && machines.find((machine) => machine.id === link.id))
 
   // Never suggest replacing an unrelated machine with the same name.
   const suggestedName = $derived.by(() => {
@@ -48,17 +44,16 @@
   const existing = $derived(machines.find((machine) => machine.source === 'direct' && machine.name === name))
   const blocked = $derived(link?.join && joinBlocked)
   const repairTarget = $derived(pairForm.name !== null && existing ? pairForm.name : null)
-  const identityChanged = $derived(!!existing && !!link && existing.id !== fingerprintKey(link.fingerprint))
-  const addressChanged = $derived(!!existing && !!linkAddress && existing.address !== linkAddress)
 
   const command = $derived.by(() => {
-    if (!input) return existing ? pairCommand(existing.address) : null
+    if (!input) return existing?.addresses[0] ? pairCommand(existing.addresses[0]) : null
     return typingLink || input.includes('://') ? null : pairCommand(input)
   })
 
   function reset(): void {
     pairForm.input = ''
     pairForm.name = null
+    openThis = false
     error = ''
   }
 
@@ -76,9 +71,11 @@
     error = ''
     const { join } = link
     const submitted = input
+    const submittedName = name
     const replacing = !!existing
     try {
-      const machine = await backend.machines.pair(submitted, name, replacing)
+      if (join && openThis && network === false) await turnOn?.()
+      const machine = await backend.machines.pair(submitted, submittedName, replacing)
       notify.success(
         join ? `Joined ${machine.name}'s machines` : replacing ? `Re-paired ${machine.name}` : `Paired ${machine.name}`
       )
@@ -122,7 +119,10 @@
     spellcheck={false}
     disabled={busy}
     class="font-mono text-sm"
-    oninput={() => (error = '')}
+    oninput={() => {
+      error = ''
+      openThis = false
+    }}
   />
 
   {#if command}
@@ -140,8 +140,10 @@
   {#if link}
     <div class="flex flex-col gap-3 rounded-lg border border-edge bg-surface p-3">
       <dl class="grid grid-cols-[6rem_1fr] gap-x-3 gap-y-1 text-sm">
-        <dt class="text-muted">Host</dt>
-        <dd class="font-mono break-all text-fg">{linkAddress}</dd>
+        <dt class="text-muted">Machine ID</dt>
+        <dd class="font-mono text-fg" title={link.id}>{link.id.slice(0, 8)}…{link.id.slice(-8)}</dd>
+        <dt class="text-muted">Address</dt>
+        <dd class="font-mono break-all text-fg">{link.addresses[0] ?? 'Through a relay'}</dd>
       </dl>
       <label class="flex items-center gap-3">
         <span class="w-24 shrink-0 text-sm text-muted">Name</span>
@@ -154,20 +156,10 @@
       </label>
       {#if !validName}
         <p class="text-sm text-danger" role="alert">Use only letters, numbers, underscores and hyphens.</p>
+      {:else if existing && existing.id !== link.id}
+        <Alert.Root variant="warning">A different machine is saved as “{name}”. Re-pairing replaces it.</Alert.Root>
       {:else if existing}
         <p class="text-xs text-subtle">Replaces the saved pairing for {name}.</p>
-      {/if}
-      {#if identityChanged}
-        <Alert.Root variant="warning">
-          This fingerprint differs from the one saved for {name}. Continue only if the machine was reinstalled or its
-          identity was reset.
-        </Alert.Root>
-      {/if}
-      {#if addressChanged}
-        <p class="text-xs text-subtle">
-          Address changes from <span class="font-mono">{existing?.address}</span> to
-          <span class="font-mono">{linkAddress}</span>.
-        </p>
       {/if}
       {#if blocked}
         <p class="text-sm text-danger" role="alert">{blocked}</p>
@@ -176,11 +168,18 @@
           Join {name}'s machines. You'll be able to open {name} and the machines on its list. {name} decides which machines
           can open this one.
         </p>
-        {#if network === false}
-          <div class="flex items-center gap-2 text-sm text-muted">
-            Others can't open this machine.
-            <Button type="button" size="xs" disabled={busy || !turnOn} onclick={turnOn}>Turn on?</Button>
-          </div>
+        {#if link.relays.length}
+          <p class="text-sm text-fg">
+            Adds {link.relays.length}
+            {link.relays.length === 1 ? 'relay' : 'relays'} from this list:
+            <span class="font-mono break-all">{link.relays.map(({ url }) => url).join(', ')}</span>
+          </p>
+        {/if}
+        {#if network === false && turnOn}
+          <label class="flex items-center gap-2 text-sm text-fg">
+            <Checkbox bind:checked={openThis} disabled={busy} />
+            Let my other machines open this computer
+          </label>
         {/if}
       {:else}
         <p class="text-sm text-fg">Pair with {name}. You'll be able to open {name}.</p>

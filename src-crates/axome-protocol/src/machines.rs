@@ -1,3 +1,4 @@
+use crate::server_config::SharedRelay;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -5,7 +6,7 @@ use serde::{Deserialize, Serialize};
 pub struct Machine {
     pub id: String,
     pub name: String,
-    pub address: String,
+    pub addresses: Vec<String>,
     pub source: MachineSource,
 }
 
@@ -21,6 +22,14 @@ pub enum MachineSource {
 pub struct MachineStatus {
     pub state: MachineState,
     pub last_error: Option<String>,
+    pub route: Option<MachineRoute>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MachineRoute {
+    Direct,
+    Relay,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,7 +44,7 @@ pub enum MachineState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PairedDevice {
-    pub fingerprint: String,
+    pub id: String,
     pub name: String,
     pub declared: bool,
 }
@@ -53,7 +62,8 @@ pub struct Membership {
 pub struct Member {
     pub id: String,
     pub name: String,
-    pub address: Option<String>,
+    /// None when the member does not accept connections.
+    pub addresses: Option<Vec<String>>,
     pub joined_at: String,
     pub last_seen: Option<String>,
 }
@@ -63,12 +73,12 @@ pub struct Member {
 pub struct MemberMachine {
     pub id: String,
     pub name: String,
-    pub address: String,
+    pub addresses: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Reachable {
-    Address(String),
-    Port(u16),
+#[serde(rename_all = "camelCase")]
+pub struct MemberList {
+    pub machines: Vec<MemberMachine>,
+    pub relays: Vec<SharedRelay>,
 }

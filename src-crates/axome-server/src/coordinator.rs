@@ -1,19 +1,15 @@
 //! Coordinator-side roster. All read/modify/write operations run under the
 //! pairing lock, alongside changes to authorized_keys.
 use crate::{auth, config, dispatch::ServerContext, session::unauthorized};
-use axome_client::Fingerprint;
+use axome_client::MachineId;
 use axome_core::errors::ApiError;
 use axome_protocol::{
-    machines::{Member, MemberMachine, Reachable},
+    machines::{Member, MemberList, MemberMachine},
     rpc::WireError,
 };
 use chrono::Utc;
 use serde::{de::DeserializeOwned, Serialize};
-use std::{
-    fs, io,
-    net::{IpAddr, SocketAddr},
-    path::Path,
-};
+use std::{fs, io, path::Path, sync::Arc};
 
 const MEMBERS: &str = "members.json";
 
@@ -40,16 +36,16 @@ pub(crate) fn list(data: &Path) -> io::Result<Vec<Member>> {
     Ok(read(data, MEMBERS)?.unwrap_or_default())
 }
 
-pub(crate) fn join(data: &Path, key: Fingerprint, name: String) -> io::Result<()> {
+pub(crate) fn join(data: &Path, key: MachineId, name: String) -> io::Result<()> {
     let mut members = list(data)?;
-    let id = key.id();
+    let id = key.to_string();
     if let Some(member) = members.iter_mut().find(|m| m.id == id) {
         member.name = name;
     } else {
         members.push(Member {
             id,
             name,
-            address: None,
+            addresses: None,
             joined_at: Utc::now().to_rfc3339(),
             last_seen: None,
         });
@@ -67,60 +63,64 @@ pub(crate) fn remove(data: &Path, id: &str) -> io::Result<bool> {
     Ok(true)
 }
 
-pub(crate) fn sync(
-    context: &ServerContext,
-    key: Fingerprint,
-    peer: IpAddr,
-    local: Option<IpAddr>,
-    reachable: Option<Reachable>,
-) -> Result<Vec<MemberMachine>, WireError> {
-    let data = &context.dirs.data;
-    let mut members = list(data).map_err(ApiError::from)?;
-    let id = key.id();
-    let member = members
-        .iter_mut()
-        .find(|m| m.id == id)
-        .ok_or_else(|| unauthorized("not a member"))?;
-    let address = match reachable {
-        Some(Reachable::Address(address)) => Some(address),
-        Some(Reachable::Port(port)) => Some(SocketAddr::new(peer, port).to_string()),
-        None => None,
-    };
-    // Sync carries no label. Pick up operator edits to the paired device name.
-    let name = auth::list(
-        &context.dirs.config,
-        context.authorized_keys_file.as_deref(),
-    )
-    .into_iter()
-    .find(|device| device.fingerprint == key.to_string())
-    .map(|device| device.name)
-    .unwrap_or_else(|| member.name.clone());
-    let changed = member.address != address || member.name != name;
-    member.address = address;
-    member.name = name;
-    member.last_seen = Some(Utc::now().to_rfc3339());
-    write(data, MEMBERS, &members).map_err(ApiError::from)?;
-    if changed {
-        context.machines_changed();
-    }
-    let mut machines: Vec<_> = members
+pub(crate) async fn sync(
+    context: &Arc<ServerContext>,
+    key: MachineId,
+    mut addresses: Option<Vec<String>>,
+) -> Result<MemberList, WireError> {
+    let network = context
+        .network
+        .current()
+        .await
+        .ok_or_else(|| unauthorized("not a coordinator"))?;
+    let context = context.clone();
+    tokio::task::spawn_blocking(move || {
+        let data = &context.dirs.data;
+        let mut members = list(data).map_err(ApiError::from)?;
+        let id = key.to_string();
+        let member = members
+            .iter_mut()
+            .find(|m| m.id == id)
+            .ok_or_else(|| unauthorized("not a member"))?;
+        if let Some(addresses) = &mut addresses {
+            addresses.sort();
+        }
+        // Sync carries no label. Pick up operator edits to the paired device name.
+        let name = auth::list(
+            &context.dirs.config,
+            context.authorized_keys_file.as_deref(),
+        )
         .into_iter()
-        .filter(|m| m.id != id)
-        .filter_map(|m| {
-            Some(MemberMachine {
-                id: m.id,
-                name: m.name,
-                address: m.address?,
+        .find(|device| device.id == id)
+        .map(|device| device.name)
+        .unwrap_or_else(|| member.name.clone());
+        let changed = member.addresses != addresses || member.name != name;
+        member.addresses = addresses;
+        member.name = name;
+        member.last_seen = Some(Utc::now().to_rfc3339());
+        write(data, MEMBERS, &members).map_err(ApiError::from)?;
+        if changed {
+            context.machines_changed();
+        }
+        let mut machines: Vec<_> = members
+            .into_iter()
+            .filter(|m| m.id != id)
+            .filter_map(|m| {
+                Some(MemberMachine {
+                    id: m.id,
+                    name: m.name,
+                    addresses: m.addresses?,
+                })
             })
-        })
-        .collect();
-    let bound = context.config.bound;
-    machines.push(MemberMachine {
-        id: context.config.machine_id.clone(),
-        name: config::machine_name(),
-        address: context.config.advertise_address.clone().unwrap_or_else(|| {
-            SocketAddr::new(local.unwrap_or(bound.ip()), bound.port()).to_string()
-        }),
-    });
-    Ok(machines)
+            .collect();
+        machines.push(MemberMachine {
+            id: context.config.machine_id.clone(),
+            name: config::machine_name(),
+            addresses: context.config.addresses(&network, None),
+        });
+        let relays = context.config.own_relays().map_err(ApiError::from)?;
+        Ok(MemberList { machines, relays })
+    })
+    .await
+    .map_err(ApiError::from)?
 }

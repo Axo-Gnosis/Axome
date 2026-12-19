@@ -8,10 +8,12 @@
   import { confirmServiceAction } from '$lib/features/app-actions/actions.svelte'
   import { platform } from '$lib/platform'
   import type { LocalService } from './localService.svelte'
+  import RelaysSection from './RelaysSection.svelte'
   import SettingRow from '../dialog/SettingRow.svelte'
   import SettingsSection from '../dialog/SettingsSection.svelte'
 
-  let { service, managed }: { service: LocalService; managed: boolean } = $props()
+  let { service, coordinatorName }: { service: LocalService; coordinatorName?: string } = $props()
+  const managed = $derived(coordinatorName !== undefined)
   const { config, busy, link, error } = $derived(service)
   const count = $derived(getLocalWorkingChatCount())
 
@@ -35,10 +37,13 @@
     </SettingRow>
     <SettingRow label="Allow other machines to connect">
       {#snippet description()}
-        {#if listenOverridden}
-          Set by the service's --listen option
-        {:else if !writable}
+        {#if config.network}
+          <span class="block">Listening on <span class="font-mono">{config.listen}</span></span>
+        {/if}
+        {#if !writable}
           Managed by a read-only config file: <span class="font-mono break-all">{configPath}</span>
+        {:else if listenOverridden}
+          Set by the service's --listen option
         {:else if service.coordinator}
           Turn off the shared machine list first to stop accepting connections.
         {/if}
@@ -53,12 +58,12 @@
         {#if managed}
           Leave the current list first.
         {:else if !config.network}
-          Requires “Allow other machines to connect”.
+          Also lets other machines connect to this computer.
         {/if}
       {/snippet}
       <Switch
         bind:checked={() => service.coordinator, (enabled) => void service.setCoordinator(enabled)}
-        disabled={busy || !writable || !config.network || managed}
+        disabled={busy || !writable || managed}
       />
     </SettingRow>
     {#if config.restartRequired}
@@ -70,7 +75,7 @@
       </Alert.Root>
     {:else if config.network}
       {#if link}
-        <SettingRow label={link.endsWith('?join') ? 'Join link' : 'Pairing link'} as="div">
+        <SettingRow label={link.includes('?join') ? 'Join link' : 'Pairing link'} as="div">
           {#snippet description()}
             <span class="block font-mono break-all select-text">{link}</span>
             Valid for 10 minutes
@@ -95,3 +100,7 @@
     <Button class="self-start" size="sm" onclick={() => service.load()}>Retry</Button>
   {/if}
 </SettingsSection>
+
+{#if config}
+  <RelaysSection {service} {config} {coordinatorName} />
+{/if}

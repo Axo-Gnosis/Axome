@@ -95,7 +95,7 @@ How each new entry, event and message renders is decided in its topic; the migra
 - **Q3.** Supervision: process group or cgroup?
 - **Q4.** Settings UI scope: which axo settings Axome surfaces (retry, `bash.promoteAfterMs`, `subagents.*`, `modelRoles`), and where project trust decisions come from.
 
-**Decisions:** [D1](design.md#decisions), [D2](design.md#decisions), [D3](design.md#decisions), [D4](design.md#decisions). [D25](design.md#decisions) updates Q1 and Q3: only `axome-server` opens `server.db` and supervises commands. The desktop and CLI use `axome-client` to discover it through `service.json` in the same XDG data directory. Under [D26](design.md#decisions), only the service dials other machines. Its certificate fingerprint identifies the machine for both direct pairings and a coordinator’s shared list; local clients still use `local-client.pem`.
+**Decisions:** [D1](design.md#decisions), [D2](design.md#decisions), [D3](design.md#decisions), [D4](design.md#decisions). [D25](design.md#decisions) updates Q1 and Q3: only `axome-server` opens `server.db` and supervises commands. The desktop and CLI use `axome-client` to discover it through `service.json` in the same XDG data directory. Only the service dials other machines ([D26](design.md#decisions)). Under [D27](design.md#decisions), the public key identifies the machine for both direct pairings and a coordinator’s shared list; local clients still use `local-client.pem`.
 
 ---
 

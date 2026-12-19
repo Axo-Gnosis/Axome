@@ -3,7 +3,7 @@ use crate::{
     support::{next_host_event, serve_dirs, Daemon},
 };
 use anyhow::Result;
-use axome_client::{local, wire::read_frame, Fingerprint, RemoteClient, RemoteError};
+use axome_client::{local, wire::read_frame, Identity, RemoteClient, RemoteError};
 use axome_protocol::{
     machines::MachineSource,
     rpc::{EventFrame, HostEventWire, Open, Request, WireError},
@@ -62,31 +62,101 @@ async fn local_identity_connects_without_pairing() -> Result<()> {
     }
     let service = local::discover(&dirs)?;
     assert_eq!(service.address, daemon.handle.local_addr.to_string());
-    assert_eq!(service.fingerprint, daemon.handle.fingerprint.to_string());
-    let client = local::connect(&daemon.endpoint, &dirs, &service).await?;
+    assert_eq!(service.id, daemon.handle.id.to_string());
+    let client = local::connect(&dirs, &service).await?;
     let view = client.server_config_get().await?;
-    assert_eq!(view.machine_id, daemon.handle.fingerprint.id());
-    assert!(view.listen_overridden && !view.network);
+    assert_eq!(view.machine_id, daemon.handle.id.to_string());
+    assert!(view.listen_overridden && view.network);
     assert!(matches!(
         client.server_config_set_network(true).await,
         Err(RemoteError::Wire(WireError::InvalidArgument { .. }))
     ));
-    assert!(
-        matches!(client.pairing_create(None, false).await, Err(RemoteError::Wire(WireError::InvalidArgument { message })) if message == r#"Turn on "Allow other machines to connect" first"#)
-    );
+    client.pairing_create(None, false).await?;
     client.close();
     daemon.handle.shutdown().await;
     Ok(())
 }
 
 #[tokio::test]
-async fn paired_loopback_client_is_not_local() -> Result<()> {
+async fn local_endpoint_refuses_other_keys() -> Result<()> {
+    let daemon = Daemon::start(None).await?;
+    if let Ok(client) = daemon
+        .connect(&daemon.identity, daemon.handle.local_addr)
+        .await
+    {
+        assert!(!matches!(
+            client.folder_home().await,
+            Ok(_) | Err(RemoteError::Wire(_))
+        ));
+        timeout(Duration::from_secs(5), client.closed()).await?;
+    }
+    daemon.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn network_and_coordinator_switches_apply_live() -> Result<()> {
+    let daemon = Daemon::start_private().await?;
+    let client = local_client(&daemon).await?;
+    assert!(daemon.handle.network_addr.is_none());
+    assert!(!client.server_config_get().await?.network);
+    assert!(
+        matches!(client.pairing_create(None, false).await, Err(RemoteError::Wire(WireError::InvalidArgument { message })) if message == r#"Turn on "Allow other machines to connect" first"#)
+    );
+    let view = client.server_config_set_network(true).await?;
+    assert!(view.network && !view.restart_required);
+    let addr: std::net::SocketAddr = view.listen.parse()?;
+    assert_ne!(addr.port(), 0);
+    let peer = daemon.connect(&daemon.identity, addr).await?;
+    let link = daemon
+        .pair_link(false)
+        .await?
+        .parse::<axome_protocol::pairing::PairLink>()
+        .map_err(anyhow::Error::msg)?;
+    peer.pair(&link.token, "peer", false).await?;
+    peer.folder_home().await?;
+    client.folder_home().await?;
+    assert!(!client.server_config_set_network(false).await?.network);
+    timeout(Duration::from_secs(5), peer.closed()).await?;
+    assert!(daemon.connect(&daemon.identity, addr).await.is_err());
+    client.folder_home().await?;
+    daemon.handle.shutdown().await;
+
+    let coordinator = Daemon::start_private().await?;
+    let client = local_client(&coordinator).await?;
+    let view = client.server_config_set_coordinator(true).await?;
+    assert!(view.network && view.coordinator && !view.restart_required);
+    assert!(client.pairing_create(None, true).await?.contains("?join"));
+    assert!(client.server_config_set_network(false).await.is_err());
+    assert!(client.server_config_set_coordinator(false).await?.network);
+    coordinator.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn network_clients_are_never_local() -> Result<()> {
     let daemon = Daemon::start(None).await?;
     let client = daemon.paired_client().await?;
     assert!(
         matches!(client.server_config_get().await, Err(RemoteError::Wire(WireError::Unauthorized { message })) if message == "only available to clients on this computer")
     );
+    let dirs = serve_dirs(daemon.config.path(), daemon.data.path()).dirs;
+    let local = Identity::load(&dirs.local_client_identity_path())?;
     for request in [
+        Request::ServerConfigSetNetwork { enabled: false },
+        Request::PairingCreate {
+            host: None,
+            join: false,
+        },
+        Request::ServerConfigSetRelay {
+            relay: axome_protocol::server_config::RelayConfig {
+                url: "https://test".into(),
+                pin: None,
+                token: None,
+                token_file: None,
+                quic_port: None,
+            },
+        },
         Request::MachinePair {
             link: String::new(),
             name: String::new(),
@@ -98,11 +168,16 @@ async fn paired_loopback_client_is_not_local() -> Result<()> {
         },
         Request::MachineRemove { id: String::new() },
         Request::DevicesList {},
-        Request::DeviceRemove {
-            fingerprint: String::new(),
-        },
+        Request::DeviceRemove { id: String::new() },
         Request::ServiceQuit {},
     ] {
+        let other = daemon
+            .connect(&local, daemon.handle.network_addr.unwrap())
+            .await?;
+        assert!(matches!(
+            other.call(None, &request).await,
+            Err(RemoteError::Wire(WireError::Unauthorized { .. }))
+        ));
         // Unauthorized replies close the connection.
         let client = daemon.client().await?;
         assert!(client.machines_list().await?.is_empty());
@@ -120,10 +195,12 @@ async fn paired_loopback_client_is_not_local() -> Result<()> {
 
 pub(crate) async fn local_client(daemon: &Daemon) -> Result<RemoteClient> {
     let dirs = serve_dirs(daemon.config.path(), daemon.data.path()).dirs;
-    Ok(local::connect(&daemon.endpoint, &dirs, &local::discover(&dirs)?).await?)
+    Ok(local::connect(&dirs, &local::discover(&dirs)?).await?)
 }
 
-pub(crate) async fn machines_changed(events: &mut quinn::RecvStream) -> Result<()> {
+pub(crate) async fn machines_changed(
+    events: &mut axome_client::transport::RecvStream,
+) -> Result<()> {
     timeout(Duration::from_secs(5), async {
         loop {
             if matches!(
@@ -145,7 +222,7 @@ pub(crate) async fn machines_changed(events: &mut quinn::RecvStream) -> Result<(
 async fn removed_device_is_disconnected_and_cannot_reconnect() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let extra = dir.path().join("declared");
-    let key = Fingerprint([7; 32]).to_string();
+    let key = iroh::SecretKey::generate().public().to_string();
     fs::write(&extra, format!("{key} operator device\n"))?;
     let daemon = Daemon::start(Some(serde_json::json!({"authorizedKeysFile": extra}))).await?;
     let client = local_client(&daemon).await?;
@@ -155,10 +232,7 @@ async fn removed_device_is_disconnected_and_cannot_reconnect() -> Result<()> {
     machines_changed(&mut events).await?;
     let devices = client.devices_list().await?;
     assert_eq!(devices.len(), 2);
-    assert_eq!(
-        devices[0].fingerprint,
-        daemon.identity.fingerprint().to_string()
-    );
+    assert_eq!(devices[0].id, daemon.identity.id().to_string());
     assert_eq!(devices[0].name, "test-client");
     assert!(!devices[0].declared);
     assert_eq!(devices[1].name, "operator device");
@@ -166,7 +240,7 @@ async fn removed_device_is_disconnected_and_cannot_reconnect() -> Result<()> {
     assert!(
         matches!(client.device_remove(key).await, Err(RemoteError::Wire(WireError::InvalidArgument {message})) if message == "declared in configuration")
     );
-    client.device_remove(devices[0].fingerprint.clone()).await?;
+    client.device_remove(devices[0].id.clone()).await?;
     machines_changed(&mut events).await?;
     timeout(Duration::from_secs(5), paired.closed()).await?;
     assert_eq!(client.devices_list().await?, devices[1..]);
@@ -175,7 +249,7 @@ async fn removed_device_is_disconnected_and_cannot_reconnect() -> Result<()> {
         0o600
     );
     assert!(matches!(
-        client.device_remove(devices[0].fingerprint.clone()).await,
+        client.device_remove(devices[0].id.clone()).await,
         Err(RemoteError::Wire(WireError::NotFound { .. }))
     ));
     let rejected = daemon.client().await?;
@@ -195,20 +269,23 @@ async fn machines_follow_pair_rename_remove_and_hand_edits() -> Result<()> {
     let observer = local_client(&a).await?;
     let (_send, mut events) = observer.open_stream(None, Open::Events).await?;
     settings_barrier(&observer, &mut events, None).await?;
-    let link = b.pair_link()?;
+    let link = b.pair_link(false).await?;
     assert!(matches!(
         client.machine_pair(link.clone(), "B".into(), true).await,
         Err(RemoteError::Wire(WireError::InvalidArgument { .. }))
     ));
     let mut machine = client.machine_pair(link.clone(), "B".into(), false).await?;
     machines_changed(&mut events).await?;
-    assert_eq!(machine.id, b.handle.fingerprint.id());
+    assert_eq!(machine.id, b.handle.id.to_string());
     assert_eq!(machine.source, MachineSource::Direct);
-    assert_eq!(machine.address, b.handle.local_addr.to_string());
+    assert_eq!(
+        machine.addresses,
+        [b.handle.network_addr.unwrap().to_string()]
+    );
     assert_eq!(observer.machines_list().await?, [machine.clone()]);
     assert_eq!(
-        local_client(&b).await?.devices_list().await?[0].fingerprint,
-        a.handle.fingerprint.to_string()
+        local_client(&b).await?.devices_list().await?[0].id,
+        a.handle.id.to_string()
     );
     assert!(matches!(
         client.machine_pair(link.clone(), "B".into(), false).await,

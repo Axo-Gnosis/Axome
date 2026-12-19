@@ -4,7 +4,7 @@ use crate::{
     file_stream,
     folders::{require_absolute, FolderOperation},
     lsp_stream, pty_stream,
-    relay::Destination,
+    route::Destination,
     session::Session,
     stream::{StreamReader, StreamWriter},
 };

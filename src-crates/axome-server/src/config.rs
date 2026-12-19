@@ -1,14 +1,19 @@
+use crate::{dispatch::ServerContext, membership};
 use anyhow::{anyhow, bail, ensure, Context};
-use axome_client::Identity;
+use axome_client::{transport::Network, Identity, MachineId};
 use axome_core::{errors::ApiError, services::settings::patch_jsonc_key};
 use axome_protocol::server_config::{
-    ServerConfig, ServerConfigView, WebConfig, SERVER_CONFIG_FILE,
+    RelayConfig, RelayView, ServerConfig, ServerConfigView, SharedRelay, WebConfig,
+    SERVER_CONFIG_FILE,
 };
+use parking_lot::RwLock;
 use serde_json::Value;
 use std::{
+    collections::HashSet,
     fs,
     net::SocketAddr,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 pub fn default_path(config_dir: &Path) -> PathBuf {
@@ -39,14 +44,75 @@ pub fn load(path: &Path) -> anyhow::Result<ServerConfig> {
             ensure!(file.is_absolute(), "{field} must be an absolute path");
         }
     }
+    validate_relays(&config.relays)?;
+    if let Some(address) = &config.advertise_address {
+        ensure!(
+            axome_protocol::pairing::valid_address(address),
+            "invalid advertiseAddress: expected host:port"
+        );
+    }
     Ok(config)
+}
+
+fn validate_relays(relays: &[RelayConfig]) -> anyhow::Result<()> {
+    let mut urls = HashSet::new();
+    for relay in relays {
+        let url: iroh::RelayUrl = relay.url.parse().context("invalid relay URL")?;
+        ensure!(
+            matches!(url.scheme(), "http" | "https") && url.has_host() && url.port() != Some(0),
+            "expected an http or https URL"
+        );
+        ensure!(urls.insert(url), "duplicate relay URL: {}", relay.url);
+        ensure!(relay.quic_port != Some(0), "invalid relay quicPort");
+        if let Some(path) = &relay.token_file {
+            ensure!(
+                relay.token.is_none(),
+                "set either token or tokenFile, not both"
+            );
+            ensure!(path.is_absolute(), "tokenFile must be an absolute path");
+        }
+        if let Some(pin) = &relay.pin {
+            let hash = pin
+                .split_once(':')
+                .filter(|(prefix, _)| prefix.eq_ignore_ascii_case("sha256"))
+                .map_or(pin.as_str(), |(_, hash)| hash)
+                .replace(':', "");
+            ensure!(
+                hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
+                "expected a 64-hex certificate pin"
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn shared(relay: &RelayConfig) -> anyhow::Result<SharedRelay> {
+    let token = match &relay.token_file {
+        Some(path) => Some(
+            fs::read_to_string(path)
+                .with_context(|| format!("read relay token {}", path.display()))?
+                .trim()
+                .to_owned(),
+        ),
+        None => relay.token.clone(),
+    };
+    Ok(SharedRelay {
+        url: relay.url.clone(),
+        token,
+        pin: relay.pin.clone(),
+        quic_port: relay.quic_port,
+    })
 }
 
 pub(crate) struct RunningConfig {
     pub machine_id: String,
     pub path: PathBuf,
-    pub bound: SocketAddr,
-    pub coordinator: bool,
+    network: AtomicBool,
+    coordinator: AtomicBool,
+    pub port_mapping: bool,
+    requested: RwLock<Option<SocketAddr>>,
+    bound: RwLock<Option<SocketAddr>>,
+    relays: RwLock<Vec<RelayConfig>>,
     pub advertise_address: Option<String>,
     pub listen: Option<SocketAddr>,
 }
@@ -59,50 +125,165 @@ pub(crate) fn machine_name() -> String {
 }
 
 impl RunningConfig {
-    pub fn view(&self) -> Result<ServerConfigView, ApiError> {
+    pub fn new(
+        id: MachineId,
+        path: PathBuf,
+        listen: Option<SocketAddr>,
+        loaded: &ServerConfig,
+    ) -> Self {
+        Self {
+            machine_id: id.to_string(),
+            path,
+            listen,
+            network: AtomicBool::new(listen.is_some() || loaded.network),
+            coordinator: AtomicBool::new(loaded.coordinator),
+            port_mapping: loaded.port_mapping,
+            advertise_address: loaded.advertise_address.clone(),
+            requested: RwLock::new(Some(listen.unwrap_or(loaded.listen))),
+            bound: RwLock::new(None),
+            relays: RwLock::new(loaded.relays.clone()),
+        }
+    }
+
+    pub fn network(&self) -> bool {
+        self.network.load(Ordering::Acquire)
+    }
+    pub fn coordinator(&self) -> bool {
+        self.coordinator.load(Ordering::Acquire)
+    }
+    pub fn bound(&self) -> Option<SocketAddr> {
+        *self.bound.read()
+    }
+
+    pub fn update_network(&self, requested: SocketAddr, bound: Option<SocketAddr>) {
+        *self.requested.write() = Some(requested);
+        *self.bound.write() = bound;
+        self.network.store(bound.is_some(), Ordering::Release);
+    }
+
+    pub fn addresses(&self, network: &Network, host: Option<String>) -> Vec<String> {
+        let mut addresses = Vec::new();
+        for address in host
+            .into_iter()
+            .chain(self.advertise_address.clone())
+            .chain(network.direct_addresses())
+        {
+            if !addresses.contains(&address) {
+                addresses.push(address);
+            }
+        }
+        addresses
+    }
+
+    pub fn own_relays(&self) -> anyhow::Result<Vec<SharedRelay>> {
+        self.relays.read().iter().map(shared).collect()
+    }
+
+    pub fn effective(&self, managed: Vec<SharedRelay>) -> anyhow::Result<Vec<SharedRelay>> {
+        let mut relays = self.own_relays()?;
+        let mut urls: HashSet<_> = relays
+            .iter()
+            .map(|r| r.url.parse::<iroh::RelayUrl>())
+            .collect::<Result<_, _>>()?;
+        for relay in managed {
+            if urls.insert(relay.url.parse()?) {
+                relays.push(relay);
+            }
+        }
+        Ok(relays)
+    }
+
+    pub async fn view(&self, context: &ServerContext) -> Result<ServerConfigView, ApiError> {
+        let home = context
+            .network
+            .current()
+            .await
+            .map(|n| n.home_relays())
+            .unwrap_or_default();
         let config = load(&self.path)?;
         let listen = self.listen.unwrap_or(config.listen);
+        let own = self.relays.read().len();
+        let relays = self
+            .effective(membership::relays(&context.dirs.data)?)?
+            .into_iter()
+            .enumerate()
+            .map(|(index, relay)| {
+                let status = home.iter().find(|(url, ..)| *url == relay.url);
+                RelayView {
+                    url: relay.url,
+                    pin: relay.pin,
+                    has_token: relay.token.is_some(),
+                    quic_port: relay.quic_port,
+                    managed: index >= own,
+                    home: status.is_some(),
+                    connected: status.is_some_and(|s| s.1),
+                    error: status.and_then(|s| s.2.clone()),
+                }
+            })
+            .collect();
         Ok(ServerConfigView {
             machine_id: self.machine_id.clone(),
             machine_name: machine_name(),
-            coordinator: self.coordinator,
-            listen: listen.to_string(),
-            network: !listen.ip().to_canonical().is_loopback(),
+            coordinator: self.coordinator(),
+            listen: self.bound().unwrap_or(listen).to_string(),
+            network: self.network(),
+            port_mapping: self.port_mapping,
             config_path: self.path.to_string_lossy().into_owned(),
             writable: writable(&self.path),
             listen_overridden: self.listen.is_some(),
-            restart_required: listen != self.bound || self.coordinator != config.coordinator,
+            restart_required: self.coordinator() != config.coordinator
+                || self.port_mapping != config.port_mapping
+                || (self.listen.is_none()
+                    && (self.network() != config.network
+                        || Some(listen) != *self.requested.read())),
+            relays,
         })
     }
 
-    pub fn set_network(&self, enabled: bool) -> Result<ServerConfigView, ApiError> {
-        if self.listen.is_some() {
-            return Err(ApiError::InvalidArgument(
-                "Listen address is set by --listen".into(),
-            ));
+    pub fn write_network(&self, enabled: bool) -> Result<(), ApiError> {
+        self.patch("network", enabled.then_some(Value::Bool(true)))
+    }
+
+    pub fn write_coordinator(&self, enabled: bool) -> Result<(), ApiError> {
+        self.patch("coordinator", enabled.then_some(Value::Bool(true)))?;
+        self.coordinator.store(enabled, Ordering::Release);
+        Ok(())
+    }
+
+    pub fn set_relay(&self, relay: RelayConfig) -> Result<(), ApiError> {
+        let mut relays = load(&self.path)?.relays;
+        if let Some(entry) = relays.iter_mut().find(|r| r.url == relay.url) {
+            *entry = relay;
+        } else {
+            relays.push(relay);
         }
-        let config = load(&self.path)?;
-        if !enabled && config.coordinator {
-            return Err(ApiError::InvalidArgument(
-                "Turn off the coordinator first".into(),
-            ));
+        self.write_relays(relays)
+    }
+
+    pub fn remove_relay(&self, url: String) -> Result<(), ApiError> {
+        let mut relays = load(&self.path)?.relays;
+        let index = relays
+            .iter()
+            .position(|r| r.url == url)
+            .ok_or_else(|| ApiError::InvalidArgument("No such relay".into()))?;
+        relays.remove(index);
+        self.write_relays(relays)
+    }
+
+    fn write_relays(&self, relays: Vec<RelayConfig>) -> Result<(), ApiError> {
+        validate_relays(&relays).map_err(|e| ApiError::InvalidArgument(e.to_string()))?;
+        for relay in &relays {
+            shared(relay)?;
         }
         self.patch(
-            "listen",
-            enabled.then(|| Value::String(format!("0.0.0.0:{}", config.listen.port()))),
-        )
+            "relays",
+            (!relays.is_empty()).then(|| serde_json::json!(relays)),
+        )?;
+        *self.relays.write() = relays;
+        Ok(())
     }
 
-    pub fn set_coordinator(&self, enabled: bool) -> Result<ServerConfigView, ApiError> {
-        if enabled && !self.view()?.network {
-            return Err(ApiError::InvalidArgument(
-                r#"Turn on "Allow other machines to connect" first"#.into(),
-            ));
-        }
-        self.patch("coordinator", enabled.then_some(Value::Bool(true)))
-    }
-
-    fn patch(&self, key: &str, value: Option<Value>) -> Result<ServerConfigView, ApiError> {
+    fn patch(&self, key: &str, value: Option<Value>) -> Result<(), ApiError> {
         if !writable(&self.path) {
             return Err(ApiError::InvalidArgument(format!(
                 "Read-only config file: {}",
@@ -110,7 +291,7 @@ impl RunningConfig {
             )));
         }
         patch_jsonc_key(&self.path, key, value)?;
-        self.view()
+        Ok(())
     }
 }
 
@@ -139,7 +320,7 @@ fn writable(path: &Path) -> bool {
     unsafe { libc::access(name.as_ptr(), libc::W_OK) == 0 }
 }
 
-/// The daemon's TLS identity: the provisioned `identityFile`, else one
+/// The service's key: the provisioned `identityFile`, else one
 /// generated in the config dir on first use.
 pub fn identity(config_dir: &Path, config: &ServerConfig) -> anyhow::Result<Identity> {
     Ok(match &config.identity_file {

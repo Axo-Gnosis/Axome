@@ -2,11 +2,11 @@ pub mod client;
 pub mod identity;
 pub mod local;
 mod ops;
-pub mod tls;
+pub mod transport;
 pub mod wire;
 
 pub use client::RemoteClient;
-pub use identity::{Fingerprint, Identity};
+pub use identity::{parse_id, Identity, MachineId};
 
 #[derive(Debug, thiserror::Error)]
 pub enum RemoteError {

@@ -52,8 +52,8 @@ pub(crate) fn to_wire(event: HostEvent) -> Option<HostEventWire> {
 pub(crate) async fn run(
     session: Arc<Mutex<Session>>,
     events: HostEvents,
-    connection: quinn::Connection,
-    mut send: quinn::SendStream,
+    connection: axome_client::transport::Connection,
+    mut send: axome_client::transport::SendStream,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let (generation, mut replaced, mut forwarded) = {
@@ -130,6 +130,7 @@ pub(crate) async fn claimed(session: &Mutex<Session>, frame: &EventFrame) -> boo
     };
     let folder = match event {
         HostEventWire::MachinesChanged(())
+        | HostEventWire::ServiceConfigChanged(())
         | HostEventWire::ProjectsChanged { .. }
         | HostEventWire::ActiveWorkChanged(())
         | HostEventWire::SessionsChanged(_)

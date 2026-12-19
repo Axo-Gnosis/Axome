@@ -13,7 +13,7 @@ function build_dev_service
     cargo build -p axome-server
 end
 
-function prepare_dev_root --argument-names root listen
+function prepare_dev_root --argument-names root
     set -gx XDG_CONFIG_HOME $root/config
     set -gx XDG_DATA_HOME $root/data
     set -gx XDG_CACHE_HOME $root/cache
@@ -21,7 +21,7 @@ function prepare_dev_root --argument-names root listen
 
     set -l config $XDG_CONFIG_HOME/axome/server.jsonc
     if not test -e $config
-        printf '{ "listen": "%s" }\n' $listen >$config; or return 1
+        echo '{}' >$config; or return 1
     end
 end
 

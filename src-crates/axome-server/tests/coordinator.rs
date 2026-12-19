@@ -14,17 +14,15 @@ use std::{fs, os::unix::fs::MetadataExt, time::Duration};
 use tokio::time::timeout;
 
 async fn start(coordinator: bool) -> Result<Daemon> {
-    // Bind like the real network switch, but dial only via loopback.
-    Daemon::start_at(
-        Some(serde_json::json!({"coordinator": coordinator, "tray": false})),
-        "0.0.0.0:0",
-    )
+    Daemon::start(Some(
+        serde_json::json!({"coordinator": coordinator, "tray": false}),
+    ))
     .await
 }
 
 async fn link(c: &RemoteClient, join: bool) -> Result<String> {
     let link = c.pairing_create(Some("127.0.0.1".into()), join).await?;
-    assert_eq!(link.ends_with("?join"), join);
+    assert_eq!(link.contains("?join"), join);
     Ok(link)
 }
 
@@ -46,9 +44,9 @@ async fn joined() -> Result<(Daemon, Daemon, Daemon)> {
         let machines = one.machines_list().await?;
         if machines.len() == 2 {
             assert_eq!(machines[0].source, MachineSource::Direct);
-            assert_eq!(machines[0].id, c.handle.fingerprint.id());
+            assert_eq!(machines[0].id, c.handle.id.to_string());
             assert_eq!(machines[1].source, MachineSource::Coordinator);
-            assert_eq!(machines[1].id, m2.handle.fingerprint.id());
+            assert_eq!(machines[1].id, m2.handle.id.to_string());
             break;
         }
     }
@@ -64,8 +62,9 @@ async fn joined() -> Result<(Daemon, Daemon, Daemon)> {
 
 async fn as_peer(from: &Daemon, to: &Daemon) -> Result<RemoteClient> {
     let identity = Identity::load(&from.config.path().join("server.pem"))?;
-    let address = ([127, 0, 0, 1], to.handle.local_addr.port()).into();
-    Ok(RemoteClient::connect(&from.endpoint, address, &identity, to.handle.fingerprint).await?)
+    Ok(to
+        .connect(&identity, to.handle.network_addr.unwrap())
+        .await?)
 }
 
 async fn remove(c: &Daemon, m1: &Daemon, m2: &Daemon) -> Result<()> {
@@ -76,13 +75,13 @@ async fn remove(c: &Daemon, m1: &Daemon, m2: &Daemon) -> Result<()> {
     peer.folder_home().await?;
     local_client(c)
         .await?
-        .member_remove(m2.handle.fingerprint.id())
+        .member_remove(m2.handle.id.to_string())
         .await?;
     loop {
         machines_changed(&mut events).await?;
         let machines = one.machines_list().await?;
         if machines.len() == 1 {
-            assert_eq!(machines[0].id, c.handle.fingerprint.id());
+            assert_eq!(machines[0].id, c.handle.id.to_string());
             break;
         }
     }
@@ -101,7 +100,7 @@ async fn members_route_directly_and_removal_propagates_by_event() -> Result<()> 
     let (c, m1, m2) = joined().await?;
     local_client(&m1)
         .await?
-        .call(Some(&m2.handle.fingerprint.id()), &Request::FolderHome {})
+        .call(Some(&m2.handle.id.to_string()), &Request::FolderHome {})
         .await?;
     remove(&c, &m1, &m2).await?;
     c.handle.shutdown().await;
@@ -114,12 +113,12 @@ async fn members_route_directly_and_removal_propagates_by_event() -> Result<()> 
 async fn cached_members_still_connect_and_reconnect_picks_up_removal() -> Result<()> {
     let (mut c, m1, m2) = joined().await?;
     let mut options = serve_dirs(c.config.path(), c.data.path());
-    options.listen = Some(c.handle.local_addr);
+    options.listen = c.handle.network_addr;
     c.handle.shutdown().await;
     for (from, to) in [(&m1, &m2), (&m2, &m1)] {
         local_client(from)
             .await?
-            .call(Some(&to.handle.fingerprint.id()), &Request::FolderHome {})
+            .call(Some(&to.handle.id.to_string()), &Request::FolderHome {})
             .await?;
     }
     c.handle = serve(options).await?;

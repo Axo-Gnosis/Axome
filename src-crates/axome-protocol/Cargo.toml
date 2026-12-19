@@ -18,3 +18,5 @@ serde_json.workspace = true
 schemars.workspace = true
 indexmap.workspace = true
 uuid.workspace = true
+base64.workspace = true
+percent-encoding = "2"

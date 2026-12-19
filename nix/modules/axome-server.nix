@@ -9,29 +9,25 @@ let
   cfg = config.services.axome-server;
   home = config.users.users.${cfg.user}.home;
   portOf = address: lib.toInt (lib.last (lib.splitString ":" address));
-  authorizedKeysFile = pkgs.writeText "axome-authorized-keys" (
-    lib.concatMapStrings (key: "${key}\n") cfg.authorizedKeys
-  );
+  service = import ./service-options.nix { inherit lib pkgs; };
   # Holds only public configuration and file paths, never a private key.
   serverConfig = (pkgs.formats.json { }).generate "axome-server.jsonc" (
     {
+      network = true;
       inherit (cfg) listen supervision;
       tray = false;
     }
-    // lib.optionalAttrs (cfg.identityFile != null) { identityFile = cfg.identityFile; }
-    // lib.optionalAttrs (cfg.authorizedKeys != [ ]) {
-      authorizedKeysFile = "${authorizedKeysFile}";
-    }
+    // service.toConfig cfg
+    // lib.optionalAttrs (cfg.identityFile != null) { inherit (cfg) identityFile; }
     // lib.optionalAttrs cfg.web.enable { web.listen = cfg.web.listen; }
   );
-  # The service and shell commands (`pair`, `fingerprint`) must agree on the
-  # identity and port, so both run through this.
+  # Use the same configuration for the service and shell commands (`pair`, `id`).
   cli = pkgs.writeShellScriptBin "axome-server" ''
     exec ${cfg.package}/bin/axome-server --config ${serverConfig} "$@"
   '';
 in
 {
-  options.services.axome-server = {
+  options.services.axome-server = service.options // {
     enable = lib.mkEnableOption "Axome remote workspace server";
 
     package = lib.mkOption {
@@ -44,12 +40,6 @@ in
     user = lib.mkOption {
       type = lib.types.strMatching "[a-z_][a-z0-9_-]*[$]?";
       description = "Existing user account that owns the server identity and data.";
-    };
-
-    listen = lib.mkOption {
-      type = lib.types.str;
-      default = "0.0.0.0:7420";
-      description = "UDP address and port on which the Axome server listens.";
     };
 
     supervision = lib.mkOption {
@@ -66,21 +56,9 @@ in
       default = null;
       example = "/run/secrets/axome-server-identity";
       description = ''
-        Provisioned server identity (from `axome-server keygen`), like openssh's host keys: keeps
-        the fingerprint desktops pin stable across reinstalls. Must be owned by `user` with mode
-        0600 or stricter and live outside the Nix store (e.g. sops-nix/agenix). Unset means one
-        is generated in the user's config directory on first start.
-      '';
-    };
-
-    authorizedKeys = lib.mkOption {
-      type = lib.types.listOf (lib.types.strMatching "SHA256:[0-9a-fA-F]{64}( .*)?");
-      default = [ ];
-      example = [ "SHA256:0123…cdef laptop" ];
-      description = ''
-        Client fingerprints admitted without pairing, as `SHA256:<hex> [name]`. Fingerprints are
-        public, so this file lives in the Nix store. An unpaired client's fingerprint is logged
-        when it connects.
+        Private key PEM from `axome-server keygen`. Must be owned by `user` with mode 0600 or
+        stricter and live outside the Nix store (e.g. sops-nix/agenix). Unset means one is
+        generated in the user's config directory on first start.
       '';
     };
 

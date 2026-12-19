@@ -1,5 +1,5 @@
-use crate::{events::HostEvents, folders::FolderRegistry, relay::Upstream};
-use axome_client::Fingerprint;
+use crate::{events::HostEvents, folders::FolderRegistry, route::Upstream};
+use axome_client::MachineId;
 use axome_core::Host;
 use axome_protocol::rpc::WireError;
 use std::{
@@ -10,9 +10,7 @@ use std::{
 use tokio::sync::{watch, Mutex};
 
 pub(crate) struct Session {
-    pub fingerprint: Option<Fingerprint>,
-    pub peer: Option<std::net::IpAddr>,
-    pub local_ip: Option<std::net::IpAddr>,
+    pub id: Option<MachineId>,
     pub authorized: bool,
     pub local: bool,
     /// Only local QUIC clients and this service's web page can route.
@@ -27,11 +25,9 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    pub(crate) fn new(fingerprint: Option<Fingerprint>, authorized: bool, local: bool) -> Self {
+    pub(crate) fn new(id: Option<MachineId>, authorized: bool, local: bool) -> Self {
         Self {
-            fingerprint,
-            peer: None,
-            local_ip: None,
+            id,
             authorized,
             local,
             can_route: local,
@@ -107,7 +103,7 @@ pub(crate) async fn cleanup_session(
 
 #[cfg(test)]
 pub(crate) fn paired_session(id: &str) -> Mutex<Session> {
-    let mut session = Session::new(Some(Fingerprint([0; 32])), true, false);
+    let mut session = Session::new(Some(iroh::SecretKey::generate().public()), true, false);
     session.subscriber_id = id.into();
     Mutex::new(session)
 }

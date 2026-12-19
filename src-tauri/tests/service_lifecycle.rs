@@ -64,7 +64,7 @@ async fn reconnects_after_restart() -> anyhow::Result<()> {
     let next = service.connect().await?;
     assert_eq!(
         next.server_config_get().await?.machine_id,
-        restarted.fingerprint.id()
+        restarted.id.to_string()
     );
     assert!(matches!(
         service.status(),

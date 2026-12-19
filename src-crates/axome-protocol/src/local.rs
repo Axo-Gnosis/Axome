@@ -25,8 +25,8 @@ pub struct ServiceEndpoint {
     pub protocol: String,
     /// Loopback address clients dial: `127.0.0.1:<bound port>`.
     pub address: String,
-    /// `SHA256:<hex>` of the service certificate.
-    pub fingerprint: String,
+    /// The service's machine id.
+    pub id: String,
     /// True when this process is a systemd unit's main process (`SYSTEMD_EXEC_PID`).
     pub managed: bool,
 }

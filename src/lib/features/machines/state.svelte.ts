@@ -15,7 +15,7 @@ let revision = 0
 const views = $derived(
   (inventory ?? []).map((machine): MachineView => ({
     ...machine,
-    ...(statuses[machine.id] ?? { state: 'idle', lastError: null })
+    ...(statuses[machine.id] ?? { state: 'idle', lastError: null, route: null })
   }))
 )
 

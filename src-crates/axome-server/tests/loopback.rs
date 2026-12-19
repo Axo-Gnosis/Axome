@@ -1,8 +1,9 @@
 use crate::support;
 use anyhow::{bail, Context, Result};
 use axome_client::{
+    transport::{RecvStream, SendStream},
     wire::{read_frame, read_tagged_frame, write_frame, write_raw_frame, Frame},
-    Fingerprint, Identity, RemoteClient, RemoteError,
+    Identity, RemoteClient, RemoteError,
 };
 use axome_protocol::{
     files::DirEntry,
@@ -77,7 +78,7 @@ async fn wait_for_src(client: &RemoteClient, project_path: &str, present: bool) 
 }
 
 async fn files_changed_within(
-    recv: &mut quinn::RecvStream,
+    recv: &mut RecvStream,
     folder_path: &str,
     deadline: Duration,
 ) -> Result<bool> {
@@ -101,7 +102,7 @@ async fn files_changed_within(
     }
 }
 
-async fn wait_for_files_changed(recv: &mut quinn::RecvStream, folder_path: &str) -> Result<()> {
+async fn wait_for_files_changed(recv: &mut RecvStream, folder_path: &str) -> Result<()> {
     assert!(
         files_changed_within(recv, folder_path, SHORT_TIMEOUT).await?,
         "no files-changed event for {folder_path}"
@@ -109,7 +110,7 @@ async fn wait_for_files_changed(recv: &mut quinn::RecvStream, folder_path: &str)
     Ok(())
 }
 
-async fn assert_no_files_changed(recv: &mut quinn::RecvStream, folder_path: &str) -> Result<()> {
+async fn assert_no_files_changed(recv: &mut RecvStream, folder_path: &str) -> Result<()> {
     assert!(
         !files_changed_within(recv, folder_path, Duration::from_millis(750)).await?,
         "released subscriber received files-changed for {folder_path}"
@@ -118,7 +119,7 @@ async fn assert_no_files_changed(recv: &mut quinn::RecvStream, folder_path: &str
 }
 
 async fn wait_for_created_file(
-    recv: &mut quinn::RecvStream,
+    recv: &mut RecvStream,
     folder_path: &str,
     path: &Path,
 ) -> Result<()> {
@@ -225,7 +226,7 @@ enum ObservedPty {
     Event(PtyEvent),
 }
 
-async fn next_pty(recv: &mut quinn::RecvStream, cursor: &mut PtyCursor) -> Result<ObservedPty> {
+async fn next_pty(recv: &mut RecvStream, cursor: &mut PtyCursor) -> Result<ObservedPty> {
     match read_tagged_frame::<PtyDown>(recv).await? {
         Frame::Raw(body) => {
             if body.len() < 8 {
@@ -268,7 +269,7 @@ fn occurrences(haystack: &[u8], needle: &[u8]) -> usize {
 }
 
 async fn read_until_occurrences(
-    recv: &mut quinn::RecvStream,
+    recv: &mut RecvStream,
     cursor: &mut PtyCursor,
     needle: &[u8],
     count: usize,
@@ -296,7 +297,7 @@ async fn read_until_occurrences(
     .context("PTY marker timed out")?
 }
 
-async fn wait_synced(recv: &mut quinn::RecvStream, cursor: &mut PtyCursor) -> Result<()> {
+async fn wait_synced(recv: &mut RecvStream, cursor: &mut PtyCursor) -> Result<()> {
     timeout(SHORT_TIMEOUT, async {
         loop {
             if matches!(
@@ -316,7 +317,7 @@ async fn open_shell(
     run_id: &str,
     folder_path: &str,
     mut cursor: PtyCursor,
-) -> Result<(quinn::SendStream, quinn::RecvStream, PtyCursor)> {
+) -> Result<(SendStream, RecvStream, PtyCursor)> {
     let (mut send, mut recv) = client
         .open_stream(
             None,
@@ -340,7 +341,7 @@ async fn open_shell(
 }
 
 async fn wait_for_exit(
-    recv: &mut quinn::RecvStream,
+    recv: &mut RecvStream,
     cursor: &mut PtyCursor,
     run_id: &str,
 ) -> Result<Option<i32>> {
@@ -467,7 +468,7 @@ async fn pairing_persists_and_dispatches_host_operations() -> Result<()> {
     pairing_client.pair(&token, "test\nlaptop", false).await?;
     assert_eq!(
         fs::read_to_string(fixture.config.path().join("authorized_keys"))?,
-        format!("{} test-laptop\n", fixture.identity.fingerprint())
+        format!("{} test-laptop\n", fixture.identity.id())
     );
     assert_eq!(
         fs::metadata(fixture.config.path().join("authorized_keys"))?
@@ -594,16 +595,18 @@ async fn pairing_persists_and_dispatches_host_operations() -> Result<()> {
         Err(RemoteError::Wire(error)) if !matches!(error, WireError::Unauthorized { .. })
     ));
 
-    let bad_pin = RemoteClient::connect(
-        &fixture.endpoint,
-        fixture.handle.local_addr,
-        &fixture.identity,
-        Fingerprint([0; 32]),
-    )
-    .await;
+    let mut link = fixture
+        .pair_link(false)
+        .await?
+        .parse::<axome_protocol::pairing::PairLink>()
+        .map_err(anyhow::Error::msg)?;
+    link.id = fixture.identity.id().to_string();
+    let local = crate::service::local_client(&fixture).await?;
     assert!(matches!(
-        bad_pin,
-        Err(RemoteError::Transport(message)) if message.contains("fingerprint mismatch")
+        local
+            .machine_pair(link.to_string(), "wrong".into(), false)
+            .await,
+        Err(RemoteError::Wire(WireError::HostUnavailable { .. }))
     ));
 
     client.close();
@@ -768,15 +771,15 @@ async fn one_use_token_has_one_winner_across_connections() -> Result<()> {
 }
 
 /// The fully declarative (sops/agenix) path: both keys provisioned up front, so
-/// each side's fingerprint is known before the daemon ever starts.
+/// each side's id is known before the daemon ever starts.
 #[tokio::test(flavor = "multi_thread")]
 async fn provisioned_keys_admit_without_pairing() -> Result<()> {
     let keys = tempfile::tempdir()?;
     let server_key = keys.path().join("server.pem");
-    let server_fingerprint = Identity::create(&server_key)?.fingerprint();
+    let server_id = Identity::create(&server_key)?.id();
     let desktop = Identity::create(&keys.path().join("desktop.pem"))?;
     let declared = keys.path().join("authorized");
-    fs::write(&declared, format!("{} desktop\n", desktop.fingerprint()))?;
+    fs::write(&declared, format!("{} desktop\n", desktop.id()))?;
     let fixture = Daemon::start(Some(serde_json::json!({
         "identityFile": server_key,
         "authorizedKeysFile": declared,
@@ -784,15 +787,11 @@ async fn provisioned_keys_admit_without_pairing() -> Result<()> {
     .await?;
     let repo = tempfile::tempdir()?;
     init_repo(repo.path())?;
-    assert_eq!(fixture.handle.fingerprint, server_fingerprint);
+    assert_eq!(fixture.handle.id, server_id);
 
-    let client = RemoteClient::connect(
-        &fixture.endpoint,
-        fixture.handle.local_addr,
-        &desktop,
-        server_fingerprint,
-    )
-    .await?;
+    let client = fixture
+        .connect(&desktop, fixture.handle.network_addr.unwrap())
+        .await?;
     let entries = root_entries(&client, &repo.path().to_string_lossy()).await?;
     assert!(entries.iter().any(|entry| entry.name == "src"));
     assert!(!fixture.config.path().join("authorized_keys").exists());
@@ -2215,7 +2214,7 @@ async fn open_fake_lsp(
     client: &RemoteClient,
     repo: &Path,
     session_id: &str,
-) -> Result<(quinn::SendStream, quinn::RecvStream, u32)> {
+) -> Result<(SendStream, RecvStream, u32)> {
     let (send, mut recv) = client
         .open_stream(
             None,
@@ -2251,7 +2250,7 @@ async fn open_fake_lsp(
     Ok((send, recv, pid))
 }
 
-async fn next_lsp_event(recv: &mut quinn::RecvStream) -> Result<LspEvent> {
+async fn next_lsp_event(recv: &mut RecvStream) -> Result<LspEvent> {
     match timeout(SHORT_TIMEOUT, read_frame::<LspDown>(recv))
         .await
         .context("LSP stream went quiet")??
@@ -2262,7 +2261,7 @@ async fn next_lsp_event(recv: &mut quinn::RecvStream) -> Result<LspEvent> {
 }
 
 /// Servers interleave chatter, so scan a bounded number of frames.
-async fn wait_for_lsp_message(recv: &mut quinn::RecvStream, needle: &str) -> Result<()> {
+async fn wait_for_lsp_message(recv: &mut RecvStream, needle: &str) -> Result<()> {
     for _ in 0..16 {
         match next_lsp_event(recv).await? {
             LspEvent::Message { payload_json, .. } if payload_json.contains(needle) => {
@@ -2417,10 +2416,7 @@ async fn connection_drop_kills_lsp_and_keeps_pty_alive() -> Result<()> {
 
 /// Round-trip a request through the stream: the reply proves this stream still
 /// reaches a live server's stdin.
-async fn assert_lsp_answers(
-    send: &mut quinn::SendStream,
-    recv: &mut quinn::RecvStream,
-) -> Result<()> {
+async fn assert_lsp_answers(send: &mut SendStream, recv: &mut RecvStream) -> Result<()> {
     write_frame(
         send,
         &LspUp::Message {

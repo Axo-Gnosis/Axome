@@ -50,10 +50,10 @@ pub struct LspServerConfigRecord {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct RemoteSettings {
-    /// `host:port` the daemon listens on.
-    pub address: String,
-    /// Pinned server certificate fingerprint, `SHA256:<64 lowercase hex>`.
-    pub fingerprint: String,
+    /// Machine id: 64 lowercase hex.
+    pub id: String,
+    /// `host:port` hints tried directly. May be empty when a relay is shared.
+    pub addresses: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]

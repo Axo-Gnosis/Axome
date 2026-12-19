@@ -3,20 +3,21 @@ import { getHostConnection } from '$lib/api/hostConnection.svelte'
 import type { ServerConfigView } from '$lib/types/backend'
 import { getErrorMessage } from '$lib/utils/client-error'
 
-// The service reports its running role, not the pending edit. Keep it across page visits.
-let requestedCoordinator = $state<boolean>()
-
 /** One settings page shares the network switch with the join confirmation. */
 export class LocalService {
   config = $state.raw<ServerConfigView>()
   link = $state('')
   error = $state('')
   busy = $state(false)
-  coordinator = $derived(requestedCoordinator ?? this.config?.coordinator ?? false)
+  coordinator = $derived(this.config?.coordinator ?? false)
   networkDisabled = $derived(this.busy || !this.config?.writable || this.config.listenOverridden || this.coordinator)
   private revision = 0
 
   constructor() {
+    $effect(() => {
+      const listener = backend.serverConfig.onChanged(() => void this.refresh()).catch(() => undefined)
+      return () => void listener.then((stop) => stop?.())
+    })
     $effect(() => {
       if (getHostConnection() === 'connected') void this.load()
     })
@@ -42,24 +43,26 @@ export class LocalService {
     }
   }
 
-  load() {
+  async refresh() {
+    const current = this.revision
+    const next = await backend.serverConfig.get().catch(() => undefined)
+    if (next && !this.busy && current === this.revision) this.config = next
+  }
+
+  update(request: Promise<ServerConfigView>) {
     this.link = ''
-    return this.perform(backend.serverConfig.get(), (next) => {
-      this.config = next
-      if (!next.restartRequired || requestedCoordinator === next.coordinator) requestedCoordinator = undefined
-    })
+    return this.perform(request, (next) => (this.config = next))
+  }
+
+  load() {
+    return this.update(backend.serverConfig.get())
   }
 
   setNetwork(enabled: boolean) {
-    this.link = ''
-    return this.perform(backend.serverConfig.setNetwork(enabled), (next) => (this.config = next))
+    return this.update(backend.serverConfig.setNetwork(enabled))
   }
 
   setCoordinator(enabled: boolean) {
-    this.link = ''
-    return this.perform(backend.serverConfig.setCoordinator(enabled), (next) => {
-      this.config = next
-      requestedCoordinator = enabled === next.coordinator ? undefined : enabled
-    })
+    return this.update(backend.serverConfig.setCoordinator(enabled))
   }
 }

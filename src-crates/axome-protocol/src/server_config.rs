@@ -19,18 +19,21 @@ pub enum Supervision {
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct ServerConfig {
-    /// UDP `host:port` for clients. Defaults to loopback (`127.0.0.1:7420`).
+    /// Accept connections from other machines. Default false.
+    pub network: bool,
+    /// UDP address for other machines, used when `network` is on. Default 0.0.0.0:7420.
     pub listen: SocketAddr,
-    /// Manage a shared machine list. Requires a non-loopback listener.
+    /// Relays this machine uses to reach and be reached by machines on other networks.
+    pub relays: Vec<RelayConfig>,
+    /// Ask the router to forward the listen port (UPnP, PCP, NAT-PMP). Default false.
+    pub port_mapping: bool,
+    /// Manage a shared machine list. Requires `network`.
     pub coordinator: bool,
-    /// Reachable host:port to share instead of the observed IP and listen port.
+    /// Extra `host:port` to share alongside direct addresses.
     pub advertise_address: Option<String>,
-    /// Absolute path to a provisioned identity (certificate + private key PEM,
-    /// see `axome-server keygen`), like sshd's `HostKey`. Unset means
-    /// `<config-dir>/server.pem`, generated on first start.
+    /// Absolute path to a provisioned private key PEM, see `axome-server keygen`.
     pub identity_file: Option<PathBuf>,
-    /// Absolute path to a read-only list of trusted client fingerprints, one
-    /// `SHA256:<hex> [name]` per line, checked alongside paired clients.
+    /// Absolute path to a read-only list of trusted machines, one `<64 hex id> [name]` per line.
     pub authorized_keys_file: Option<PathBuf>,
     /// Show the Axome icon when a desktop tray is available.
     pub tray: bool,
@@ -46,19 +49,74 @@ pub struct ServerConfig {
 pub struct ServerConfigView {
     pub machine_id: String,
     pub machine_name: String,
-    pub listen: String,
     pub network: bool,
+    pub listen: String,
+    pub listen_overridden: bool,
     pub coordinator: bool,
+    pub port_mapping: bool,
     pub config_path: String,
     pub writable: bool,
-    pub listen_overridden: bool,
     pub restart_required: bool,
+    pub relays: Vec<RelayView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RelayConfig {
+    /// `https://host[:port]` or `http://host[:port]`.
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    /// Absolute path to a file holding the token. Mutually exclusive with `token`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_file: Option<PathBuf>,
+    /// SHA-256 of the relay's certificate (DER), 64 hex. Needed for a self-signed relay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<String>,
+    /// QUIC address-discovery port. Default 7842. Ignored for http URLs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quic_port: Option<u16>,
+}
+
+/// A relay as handed to another machine or shown to a client: token resolved, no file path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedRelay {
+    pub url: String,
+    pub token: Option<String>,
+    pub pin: Option<String>,
+    pub quic_port: Option<u16>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayView {
+    pub url: String,
+    pub pin: Option<String>,
+    pub has_token: bool,
+    pub quic_port: Option<u16>,
+    /// Came from the coordinator; not editable here.
+    pub managed: bool,
+    pub home: bool,
+    pub connected: bool,
+    pub error: Option<String>,
+}
+
+/// What a relay's TLS endpoint presents. No pin for http URLs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayProbe {
+    pub trusted: bool,
+    pub pin: Option<String>,
 }
 
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
-            listen: SocketAddr::from(([127, 0, 0, 1], DEFAULT_SERVER_PORT)),
+            network: false,
+            listen: SocketAddr::from(([0, 0, 0, 0], DEFAULT_SERVER_PORT)),
+            relays: Vec::new(),
+            port_mapping: false,
             coordinator: false,
             advertise_address: None,
             identity_file: None,

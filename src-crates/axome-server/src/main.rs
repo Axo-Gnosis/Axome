@@ -1,7 +1,7 @@
 use anyhow::Context;
-use axome_client::Identity;
+use axome_client::{local, Identity};
 use axome_core::{run_supervisor, HostDirs, SUPERVISOR_ROUTE};
-use axome_server::{pairing, serve, AlreadyRunning, ServeOptions};
+use axome_server::{serve, AlreadyRunning, ServeOptions};
 use clap::{Parser, Subcommand};
 use std::{ffi::OsStr, net::SocketAddr, path::PathBuf, process::ExitCode};
 use tracing_subscriber::EnvFilter;
@@ -31,7 +31,8 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     Serve {
-        #[arg(long)]
+        /// Accept other machines on ADDR (overrides `network` and `listen`).
+        #[arg(long, value_name = "ADDR")]
         listen: Option<SocketAddr>,
         /// Desktop executable for the tray. Defaults to `axome` on PATH.
         #[arg(long, value_name = "PATH")]
@@ -43,12 +44,10 @@ enum Command {
         /// Invite a member to this coordinator’s machine list.
         #[arg(long)]
         join: bool,
-        #[arg(long)]
-        listen: Option<SocketAddr>,
     },
-    /// Print the server's fingerprint, or that of an identity file (like `ssh-keygen -lf`).
-    Fingerprint { file: Option<PathBuf> },
-    /// Write a new identity to FILE and print its fingerprint (like `ssh-keygen -f`).
+    /// Print this machine's id, or that of an identity file.
+    Id { file: Option<PathBuf> },
+    /// Write a new identity to FILE and print its id.
     Keygen { file: PathBuf },
 }
 
@@ -66,6 +65,13 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
+            if matches!(
+                error.downcast_ref::<local::LocalServiceError>(),
+                Some(local::LocalServiceError::NotRunning)
+            ) {
+                eprintln!("{error}");
+                return ExitCode::from(2);
+            }
             eprintln!("Error: {error:?}");
             if error.is::<AlreadyRunning>() {
                 ExitCode::from(3)
@@ -109,7 +115,10 @@ async fn run() -> anyhow::Result<()> {
                 web_heartbeat: Default::default(),
             })
             .await?;
-            tracing::info!("listening on {}", handle.local_addr);
+            tracing::info!(id = %handle.id, local = %handle.local_addr, "service listening");
+            if let Some(addr) = handle.network_addr {
+                tracing::info!(%addr, "accepting other machines");
+            }
             if let Some(addr) = handle.web_addr {
                 tracing::warn!(%addr, "web has no authentication and grants the server OS user's filesystem and process authority");
                 if !addr.ip().is_loopback() {
@@ -117,7 +126,6 @@ async fn run() -> anyhow::Result<()> {
                 }
                 tracing::info!("web listening on http://{addr}");
             }
-            tracing::info!("fingerprint {}", handle.fingerprint);
             let signal_result = tokio::select! {
                 result = wait_for_shutdown() => result,
                 _ = handle.quit_requested() => Ok(()),
@@ -126,14 +134,11 @@ async fn run() -> anyhow::Result<()> {
             handle.shutdown().await;
             signal_result?;
         }
-        Command::Pair { host, listen, join } => {
-            let pairing = pairing::create_link(&dirs.config, &config_file, host, listen, join)?;
-            println!("Pairing token: {}", pairing.token);
-            println!("Valid for 10 minutes");
-            println!("Server fingerprint: {}", pairing.fingerprint);
-            println!("Pairing link: {}", pairing.link);
+        Command::Pair { host, join } => {
+            let client = local::connect(&dirs, &local::discover(&dirs)?).await?;
+            println!("{}", client.pairing_create(host, join).await?);
         }
-        Command::Fingerprint { file } => {
+        Command::Id { file } => {
             let identity = match file {
                 Some(file) => Identity::load(&file)?,
                 None => axome_server::config::identity(
@@ -141,9 +146,9 @@ async fn run() -> anyhow::Result<()> {
                     &axome_server::config::load(&config_file)?,
                 )?,
             };
-            println!("{}", identity.fingerprint());
+            println!("{}", identity.id());
         }
-        Command::Keygen { file } => println!("{}", Identity::create(&file)?.fingerprint()),
+        Command::Keygen { file } => println!("{}", Identity::create(&file)?.id()),
     }
     Ok(())
 }

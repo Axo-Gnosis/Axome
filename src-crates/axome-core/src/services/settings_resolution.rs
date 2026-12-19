@@ -791,8 +791,8 @@ mod tests {
                     "typography": { "codeFontSize": 15 },
                     "remotes": {
                         "home": {
-                            "address": "global.example:7420",
-                            "fingerprint": "SHA256:00"
+                            "id": "00".repeat(32),
+                            "addresses": ["global.example:7420"]
                         }
                     }
                 }),
@@ -834,8 +834,8 @@ mod tests {
                     "typography": { "codeFontSize": 20 },
                     "remotes": {
                         "home": {
-                            "address": "folder.example:7420",
-                            "fingerprint": "SHA256:11"
+                            "id": "11".repeat(32),
+                            "addresses": ["folder.example:7420"]
                         }
                     }
                 }),
@@ -859,8 +859,8 @@ mod tests {
         assert_eq!(resolved.settings.typography.code_font_size, 15);
         assert!(resolved.settings.predict.enabled);
         let remote = &resolved.settings.remotes["home"];
-        assert_eq!(remote.address, "global.example:7420");
-        assert_eq!(remote.fingerprint, "SHA256:00");
+        assert_eq!(remote.addresses, ["global.example:7420"]);
+        assert_eq!(remote.id, "00".repeat(32));
         assert!(!resolved.settings.axo.bash.ci);
         assert_eq!(resolved.settings.axo, allowed.settings.axo);
         assert_eq!(

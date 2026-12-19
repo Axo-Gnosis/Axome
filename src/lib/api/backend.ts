@@ -46,6 +46,8 @@ import type {
   AxoLoginStatus,
   AxoKeywordInfo,
   AppRuntimeInfo,
+  RelayConfig,
+  RelayProbe,
   ServerConfigView,
   BranchSummary,
   ChatAnswer,
@@ -219,8 +221,8 @@ export const backend = {
     list(): Promise<PairedDevice[]> {
       return call('devices_list')
     },
-    remove(fingerprint: string): Promise<void> {
-      return call('device_remove', { fingerprint })
+    remove(id: string): Promise<void> {
+      return call('device_remove', { id })
     }
   },
 
@@ -239,6 +241,18 @@ export const backend = {
     },
     setCoordinator(enabled: boolean): Promise<ServerConfigView> {
       return call('server_config_set_coordinator', { enabled })
+    },
+    setRelay(relay: RelayConfig): Promise<ServerConfigView> {
+      return call('server_config_set_relay', { relay })
+    },
+    removeRelay(url: string): Promise<ServerConfigView> {
+      return call('server_config_remove_relay', { url })
+    },
+    probeRelay(url: string): Promise<RelayProbe> {
+      return call('server_config_probe_relay', { url })
+    },
+    onChanged(handler: () => void): Promise<Unsubscribe> {
+      return getHostTransport().subscribe('service-config-changed', handler)
     }
   },
 
