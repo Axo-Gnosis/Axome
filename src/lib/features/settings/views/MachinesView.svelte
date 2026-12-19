@@ -25,7 +25,8 @@
   import SettingRow from '../dialog/SettingRow.svelte'
   import SettingsSection from '../dialog/SettingsSection.svelte'
 
-  const service = new LocalService()
+  // Web sessions can list machines but cannot request local service or membership details.
+  const service = platform.native ? new LocalService() : null
   const machines = $derived(getMachines())
   let membership = $state.raw<Membership | null>(null)
   let members = $state.raw<Member[]>([])
@@ -42,17 +43,20 @@
   // The coordinator itself is saved as a direct pairing and stays paired after leaving.
   const coordinator = $derived(machines.find((machine) => machine.id === membership?.coordinatorId))
   const shared = $derived(machines.filter((machine) => machine === coordinator || machine.source === 'coordinator'))
-  const direct = $derived(machines.filter((machine) => machine !== coordinator && machine.source === 'direct'))
+  const listed = $derived(
+    service ? machines.filter((machine) => machine !== coordinator && machine.source === 'direct') : machines
+  )
   const visible = $derived(shared.filter((machine) => !hidden.includes(machine.id)))
   const joinBlocked = $derived(
     membership
       ? `Already managed by ${membership.coordinatorName}. Leave it first.`
-      : service.coordinator || service.config?.coordinator
+      : service?.coordinator || service?.config?.coordinator
         ? 'A coordinator cannot join another list.'
         : undefined
   )
 
   async function loadDetails() {
+    if (!service) return
     const current = ++revision
     loading = true
     try {
@@ -86,6 +90,7 @@
   }
 
   onMount(() => {
+    if (!service) return
     void readHidden()
       .then((ids) => (hidden = ids))
       .catch((cause) => notify.error('Could not load hidden machines', getErrorMessage(cause)))
@@ -133,7 +138,9 @@
   {#if machine.lastError}<span class="text-danger">{machine.lastError}</span>{/if}
 {/snippet}
 
-<LocalServiceSection {service} managed={!!membership} />
+{#if service}
+  <LocalServiceSection {service} managed={!!membership} />
+{/if}
 
 {#if error}
   <p class="text-sm text-danger" role="alert">{error}</p>
@@ -173,7 +180,7 @@
   </SettingsSection>
 {/if}
 
-{#if service.config?.coordinator}
+{#if service?.config?.coordinator}
   <SettingsSection title="List members">
     {#snippet actions()}
       <Button size="xs" disabled={loading || busy} onclick={loadDetails}>Refresh</Button>
@@ -203,13 +210,18 @@
   </SettingsSection>
 {/if}
 
-<SettingsSection title={membership ? 'Paired directly' : 'Machines'} description="Computers this machine connects to.">
+<SettingsSection
+  title={membership ? 'Paired directly' : 'Machines'}
+  description={service
+    ? 'Computers this machine connects to.'
+    : 'Manage machines, devices and pairing in the desktop app.'}
+>
   {#if machineLoadError()}
     <p class="text-sm text-danger" role="alert">{machineLoadError()}</p>
     <Button class="self-start" size="sm" onclick={refreshMachines}>Retry</Button>
   {:else if !machineInventory()}
     <Spinner label="Loading machines" />
-  {:else if platform.native}
+  {:else if service}
     <PairForm
       network={service.config?.network}
       turnOn={service.networkDisabled ? undefined : () => service.setNetwork(true)}
@@ -217,7 +229,7 @@
     />
   {/if}
   <div class="divide-y divide-edge">
-    {#each direct as machine (machine.id)}
+    {#each listed as machine (machine.id)}
       <SettingRow as="div" label={machine.name} class="py-3">
         {#snippet description()}{@render details(machine)}{/snippet}
         {#if platform.native}
@@ -262,31 +274,33 @@
   </div>
 </SettingsSection>
 
-<SettingsSection title="Paired devices" description="Devices allowed to connect to this computer.">
-  {#snippet actions()}
-    <Button size="xs" disabled={loading || busy} onclick={loadDetails}>Refresh</Button>
-  {/snippet}
-  <div class="divide-y divide-edge">
-    {#each devices as device (device.fingerprint)}
-      <SettingRow as="div" label={device.name || 'Unnamed device'} class="py-3">
-        {#snippet description()}
-          <span class="font-mono break-all select-text">{device.fingerprint}</span>
-        {/snippet}
-        {#if device.declared}
-          <span class="text-sm text-muted">Managed by configuration</span>
-        {:else if members.some((member) => member.id === fingerprintKey(device.fingerprint))}
-          <span class="text-sm text-muted">List member</span>
-        {:else if platform.native}
-          <Button
-            size="xs"
-            variant="destructive"
-            disabled={busy}
-            onclick={() => perform(() => backend.devices.remove(device.fingerprint))}>Remove</Button
-          >
-        {/if}
-      </SettingRow>
-    {:else}
-      {#if !loading && !error}<p class="text-sm text-muted">No paired devices.</p>{/if}
-    {/each}
-  </div>
-</SettingsSection>
+{#if service}
+  <SettingsSection title="Paired devices" description="Devices allowed to connect to this computer.">
+    {#snippet actions()}
+      <Button size="xs" disabled={loading || busy} onclick={loadDetails}>Refresh</Button>
+    {/snippet}
+    <div class="divide-y divide-edge">
+      {#each devices as device (device.fingerprint)}
+        <SettingRow as="div" label={device.name || 'Unnamed device'} class="py-3">
+          {#snippet description()}
+            <span class="font-mono break-all select-text">{device.fingerprint}</span>
+          {/snippet}
+          {#if device.declared}
+            <span class="text-sm text-muted">Managed by configuration</span>
+          {:else if members.some((member) => member.id === fingerprintKey(device.fingerprint))}
+            <span class="text-sm text-muted">List member</span>
+          {:else}
+            <Button
+              size="xs"
+              variant="destructive"
+              disabled={busy}
+              onclick={() => perform(() => backend.devices.remove(device.fingerprint))}>Remove</Button
+            >
+          {/if}
+        </SettingRow>
+      {:else}
+        {#if !loading && !error}<p class="text-sm text-muted">No paired devices.</p>{/if}
+      {/each}
+    </div>
+  </SettingsSection>
+{/if}
