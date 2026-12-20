@@ -15,7 +15,7 @@ const FILE: &str = "cli.json";
 pub(super) struct CliPrefs {
     pub theme: ThemeMode,
     pub show_images: bool,
-    pub project_colors: bool,
+    pub folder_colors: bool,
 }
 
 impl Default for CliPrefs {
@@ -23,7 +23,7 @@ impl Default for CliPrefs {
         Self {
             theme: ThemeMode::default(),
             show_images: true,
-            project_colors: true,
+            folder_colors: true,
         }
     }
 }

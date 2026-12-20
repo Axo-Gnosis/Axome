@@ -30,7 +30,8 @@ impl AxoService {
         save_as: String,
         then: ChatPlanThen,
     ) -> Result<String, ApiError> {
-        let held = self.live(folder, id).await?;
+        // Admitted, so Done is refused from here until the work turn (if any) is submitted.
+        let held = self.admitted(folder, id).await?;
         let review = held
             .review(&call_id)
             .ok_or_else(|| ApiError::NotFound("No pending review".into()))?;
@@ -118,17 +119,21 @@ impl AxoService {
     }
 
     /// Starts the turn that implements the saved plan, after compacting when asked. The task
-    /// holds its own pin, so the session stays loaded until the prompt is submitted.
+    /// holds its own pin and admission, so the session stays loaded and cannot be marked Done
+    /// until the prompt is submitted.
     fn work_on_plan(&self, held: &Held<'_>, call_id: String, path: String, compact: bool) {
         let Some(service) = self.this.upgrade() else {
             return;
         };
         let live = held.live.clone();
         live.pin();
+        // `held` is admitted, so raising this outside the registry lock cannot race `finish`.
+        live.admit();
         held.live.track(async move {
             let held = Held {
                 service: &service,
                 live,
+                admitted: true,
             };
             let failure = async {
                 let mut retries = 0;

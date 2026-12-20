@@ -121,12 +121,11 @@ impl App<'_> {
             LocalCommand::Help => self.overlay = Some(Overlay::Help),
             LocalCommand::Resume => {
                 if arg.is_empty() {
-                    self.open_sessions_overlay().await;
+                    self.open_sessions_overlay();
                 } else {
                     let target = self
                         .state
-                        .sessions
-                        .iter()
+                        .folder_chats()
                         .find(|row| row.session_id.starts_with(arg))
                         .map(|row| row.session_id.clone())
                         .unwrap_or_else(|| arg.to_owned());
@@ -154,7 +153,7 @@ impl App<'_> {
             }
             LocalCommand::Tree => self.open_tree_overlay().await,
             LocalCommand::Settings => self.open_settings_overlay().await,
-            LocalCommand::Sessions => self.open_sessions_overlay().await,
+            LocalCommand::Sessions => self.open_sessions_overlay(),
             LocalCommand::New => self.start_new_session().await,
             LocalCommand::Roles => self.open_models_overlay(0),
             LocalCommand::Models => self.open_models_overlay(1),
@@ -274,7 +273,7 @@ impl App<'_> {
             PaletteAction::OpenTree => self.open_tree_overlay().await,
             PaletteAction::OpenSettings => self.open_settings_overlay().await,
             PaletteAction::NewSession => self.start_new_session().await,
-            PaletteAction::OpenSessions => self.open_sessions_overlay().await,
+            PaletteAction::OpenSessions => self.open_sessions_overlay(),
             PaletteAction::OpenRoles => self.open_models_overlay(0),
             PaletteAction::OpenModels => self.open_models_overlay(1),
             PaletteAction::OpenProviders => self.open_providers_overlay().await,
@@ -292,8 +291,8 @@ impl App<'_> {
                 let next = self.palette.mode.toggle();
                 self.set_theme_mode(next);
             }
-            PaletteAction::ToggleProjectColors => {
-                self.set_project_colors(!self.state.project_colors);
+            PaletteAction::ToggleFolderColors => {
+                self.set_folder_colors(!self.state.folder_colors);
             }
             PaletteAction::ToggleShowImages => {
                 self.set_show_images(!self.state.show_images);
@@ -559,7 +558,7 @@ impl App<'_> {
         CliPrefs {
             theme: self.palette.mode,
             show_images: self.state.show_images,
-            project_colors: self.state.project_colors,
+            folder_colors: self.state.folder_colors,
         }
         .save(self.backend.config_dir());
     }
@@ -572,10 +571,10 @@ impl App<'_> {
             .set_toast(format!("Theme: {}", mode.label()), false);
     }
 
-    pub(super) fn set_project_colors(&mut self, enabled: bool) {
-        self.state.project_colors = enabled;
+    pub(super) fn set_folder_colors(&mut self, enabled: bool) {
+        self.state.folder_colors = enabled;
         self.palette
-            .set_project(enabled.then_some(self.state.folder.as_str()));
+            .set_folder_tone(enabled.then_some(self.state.folder.as_str()));
         self.persist_cli_prefs();
         self.term.invalidate();
         self.state.set_toast(

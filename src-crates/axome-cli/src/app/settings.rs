@@ -167,8 +167,8 @@ impl App<'_> {
                 let next = self.palette.mode.toggle();
                 self.set_theme_mode(next);
             }
-            SettingAction::Pref(CliToggle::ProjectColors) => {
-                self.set_project_colors(!self.state.project_colors);
+            SettingAction::Pref(CliToggle::FolderColors) => {
+                self.set_folder_colors(!self.state.folder_colors);
             }
             SettingAction::Pref(CliToggle::ShowImages) => {
                 self.set_show_images(!self.state.show_images);

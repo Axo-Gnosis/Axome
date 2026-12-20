@@ -232,7 +232,7 @@ impl MarkdownRenderer {
                 color_depth: crate::theme::ColorDepth::None,
             },
             mode: crate::theme::ThemeMode::Terminal,
-            project: None,
+            folder_tone: None,
         })
     }
 
@@ -957,7 +957,7 @@ mod tests {
                 color_depth: ColorDepth::TrueColor,
             },
             mode: ThemeMode::Axome,
-            project: None,
+            folder_tone: None,
         };
         let md = MarkdownRenderer::new(p);
         let src = "# Title\n\n- one\n- two\n\n```rust\nfn main() { let x = 42; }\n```\n\n| A | B |\n|---|---|\n| 1 | 2 |\n";
@@ -983,7 +983,7 @@ mod tests {
                 color_depth: ColorDepth::TrueColor,
             },
             mode: ThemeMode::Axome,
-            project: None,
+            folder_tone: None,
         };
         let md = MarkdownRenderer::new(p);
 
@@ -1045,7 +1045,7 @@ mod tests {
                 color_depth: ColorDepth::TrueColor,
             },
             mode: ThemeMode::Terminal,
-            project: None,
+            folder_tone: None,
         };
         let term_lines = MarkdownRenderer::new(term_p).render(flow, 80);
         for line in term_lines {

@@ -1,10 +1,48 @@
+use std::time::Duration;
+
 use anyhow::{anyhow, Result};
 use axome_protocol::{
     chat::{ChatModelCatalog, ChatPart, ChatServiceTier, ChatThinking},
+    errors::ApiError,
     session::ChatRow,
 };
+use tokio::{sync::mpsc, time::Instant};
 
-use crate::backend::Backend;
+use crate::backend::{Backend, HostNotice};
+
+/// How long `-c` waits for an index refresh before deciding with the rows it has.
+const INDEX_SETTLE: Duration = Duration::from_secs(3);
+/// Re-read even without a notice, so a refresh that ended before the event
+/// subscription was registered cannot stall the wait.
+const INDEX_POLL: Duration = Duration::from_millis(250);
+
+/// Reads the machine-wide chat list once the index has stopped refreshing, or
+/// after [`INDEX_SETTLE`] with whatever rows exist. `notices` must be subscribed
+/// before the call so the refresh's closing `ChatsChanged` is not missed; other
+/// notices received meanwhile are dropped (callers load their state afterwards).
+pub(crate) async fn settled_chats(
+    backend: &Backend,
+    notices: &mut mpsc::Receiver<HostNotice>,
+) -> Result<Vec<ChatRow>, ApiError> {
+    let deadline = Instant::now() + INDEX_SETTLE;
+    loop {
+        let list = backend.call(async |c| c.chats_list().await).await?;
+        if !list.refreshing || Instant::now() >= deadline {
+            return Ok(list.chats);
+        }
+        let poll = deadline.min(Instant::now() + INDEX_POLL);
+        loop {
+            match tokio::time::timeout_at(poll, notices.recv()).await {
+                Ok(Some(HostNotice::ChatsChanged)) | Err(_) => break,
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    tokio::time::sleep_until(poll).await;
+                    break;
+                }
+            }
+        }
+    }
+}
 use crate::state::{thinking_label, tier_label};
 
 #[derive(Default)]
@@ -18,21 +56,31 @@ pub(crate) struct LaunchOptions {
     pub(crate) persona: Option<String>,
 }
 
-pub(crate) fn folder_chats(mut chats: Vec<ChatRow>, folder: &str) -> Vec<ChatRow> {
-    chats.retain(|row| row.folder_path == folder);
-    chats
+/// The chats in `folder`, in the service's order (newest first). The one
+/// folder scope behind the welcome list, `/resume` completion and `-c`.
+pub(crate) fn folder_chats<'a>(
+    chats: &'a [ChatRow],
+    folder: &'a str,
+) -> impl Iterator<Item = &'a ChatRow> {
+    chats.iter().filter(move |row| row.folder_path == folder)
 }
 
 impl LaunchOptions {
-    pub(crate) fn target(&self, chats: &[ChatRow]) -> Option<String> {
+    /// Whether [`Self::target`] depends on the chat list (`-c` without `-r`).
+    pub(crate) fn reads_list(&self) -> bool {
+        self.continue_latest && self.resume.is_none()
+    }
+
+    /// The chat to open: `-r` always; `-c` the newest chat in `folder` that is
+    /// not Done (never reopening one); otherwise none, so a new chat is created.
+    pub(crate) fn target(&self, chats: &[ChatRow], folder: &str) -> Option<String> {
         if let Some(id) = &self.resume {
             return Some(id.clone());
         }
         if !self.continue_latest {
             return None;
         }
-        chats
-            .iter()
+        folder_chats(chats, folder)
             .find(|session| !session.done)
             .map(|session| session.session_id.clone())
     }
@@ -167,16 +215,15 @@ mod tests {
             indexed("here", "latest", false, false),
             indexed("here", "older-pinned", false, true),
         ];
-        let chats = folder_chats(all.clone(), "here");
         let mut launch = LaunchOptions {
             resume: Some("requested".into()),
             continue_latest: true,
             ..Default::default()
         };
-        assert_eq!(launch.target(&chats).as_deref(), Some("requested"));
+        assert_eq!(launch.target(&all, "here").as_deref(), Some("requested"));
         launch.resume = None;
-        assert_eq!(launch.target(&chats).as_deref(), Some("latest"));
-        assert_eq!(launch.target(&[]), None);
+        assert_eq!(launch.target(&all, "here").as_deref(), Some("latest"));
+        assert_eq!(launch.target(&all, "nowhere"), None);
         // The picker deliberately orders pins ahead of the launch target.
         let rows = crate::overlays::filter_sessions(&all, Some("here"), "");
         assert_eq!(rows[0].session_id, "older-pinned");

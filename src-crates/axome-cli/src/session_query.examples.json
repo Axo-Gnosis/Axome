@@ -1,0 +1,65 @@
+{
+  "$comment": "Chat search examples run by both the CLI (session_query.rs) and the desktop (features/sessions/query.test.ts). Only grammar both share belongs here. `now` is 2026-11-27 18:00 local; each row was updated at 12:00 local `daysAgo` days earlier.",
+  "rows": [
+    {
+      "id": "one",
+      "title": "Fix /shake command",
+      "lastMessage": "tested elide mode",
+      "model": "anthropic/claude-opus-4-20250514",
+      "folder": "/repo/rust/Axome",
+      "daysAgo": 0,
+      "pinned": true,
+      "done": false
+    },
+    {
+      "id": "two",
+      "title": "Setup home audio",
+      "lastMessage": "check keys everywhere",
+      "model": "zebes/qwen4-35b",
+      "folder": "/repo/rust/Axome",
+      "daysAgo": 10,
+      "pinned": false,
+      "done": false
+    },
+    {
+      "id": "three",
+      "title": "Old shake attempt",
+      "lastMessage": "done experiment",
+      "model": "anthropic/claude-opus-4-20250514",
+      "folder": "/src/demo",
+      "daysAgo": 2,
+      "pinned": false,
+      "done": true
+    },
+    {
+      "id": "four",
+      "title": "Keymap",
+      "lastMessage": null,
+      "model": null,
+      "folder": "/src/demo",
+      "daysAgo": 40,
+      "pinned": false,
+      "done": false
+    }
+  ],
+  "queries": [
+    { "query": "shake", "ids": ["one", "three"] },
+    { "query": "SHAKE keys", "ids": [] },
+    { "query": "is:done shake", "ids": ["three"] },
+    { "query": "is:pinned is:done", "ids": ["one", "three"] },
+    { "query": "is:pinned", "ids": ["one"] },
+    { "query": "model:claude-opus-4", "ids": ["one", "three"] },
+    { "query": "model:claude", "ids": [] },
+    { "query": "model:qwen4-35b model:claude-opus-4", "ids": ["one", "two", "three"] },
+    { "query": "model:claude-opus-4 path:axome when:today", "ids": ["one"] },
+    { "query": "path:demo", "ids": ["three", "four"] },
+    { "query": "path:Demo keymap", "ids": ["four"] },
+    { "query": "when:week", "ids": ["one", "three"] },
+    { "query": "when:month", "ids": ["one", "two", "three"] },
+    { "query": "when:week when:month", "ids": ["one", "two", "three"] },
+    { "query": "when:year", "ids": [] },
+    { "query": "is:open", "ids": [] },
+    { "query": "three demo", "ids": ["three"] },
+    { "query": "opus-4-2025", "ids": ["one", "three"] }
+  ]
+}

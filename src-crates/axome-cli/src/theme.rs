@@ -137,10 +137,10 @@ pub(crate) const AX_SELECTION: Color = Color::Rgb(124, 45, 21); // --color-selec
 pub(crate) const AX_WARM: Color = Color::Rgb(118, 55, 36); // --color-warm #763724
 pub(crate) const AX_STRIPE: Color = Color::Rgb(255, 150, 117); // beetle center stripe #ff9675
 
-/// Balanced per-project color ramp derived from desktop Axome's deterministic
+/// Balanced per-folder color ramp derived from desktop Axome's deterministic
 /// OKLCH `getPathColor(folder)` (`src/lib/utils/pathColor.ts`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ProjectTone {
+pub struct FolderTone {
     /// Exact desktop `getPathColor(folder)` sRGB color.
     pub accent: Color,
     /// Secondary accent & shaded shell tone along the same OKLCH hue.
@@ -149,9 +149,9 @@ pub struct ProjectTone {
     pub stripe: Color,
     /// Deep moody base for the tidal stipple (same luminance role as `--color-warm`).
     pub warm: Color,
-    /// Whisper-tinted dark header/idle-composer fill (~6% project hue over charcoal).
+    /// Whisper-tinted dark header/idle-composer fill (~6% folder hue over charcoal).
     pub surface: Color,
-    /// Whisper-tinted focused composer fill (~6% project hue over raised charcoal).
+    /// Whisper-tinted focused composer fill (~6% folder hue over raised charcoal).
     pub raised: Color,
 }
 
@@ -275,14 +275,14 @@ fn tint_dark_surface(base: (u8, u8, u8), accent: Color, weight: f32) -> Color {
     Color::Rgb(mix(base.0, ar), mix(base.1, ag), mix(base.2, ab))
 }
 
-impl ProjectTone {
+impl FolderTone {
     pub fn for_path(path: &str) -> Self {
         let (l, c, h) = path_oklch(path);
         let accent = oklch_to_rgb(l, c, h);
         let accent_dim = oklch_to_rgb((l - 0.10).clamp(0.50, 0.72), (c * 0.90).max(0.08), h);
         let stripe = oklch_to_rgb((l - 0.06).clamp(0.54, 0.75), (c * 1.15).min(0.22), h);
         let warm = oklch_to_rgb(0.41, (c * 0.70).clamp(0.06, 0.11), h);
-        // Mix into neutral dark charcoal so cool project hues get clean slate-tinted
+        // Mix into neutral dark charcoal so cool folder hues get clean slate-tinted
         // surfaces rather than muddying against warm brown.
         let surface = tint_dark_surface((26, 25, 25), accent, 0.06);
         let raised = tint_dark_surface((40, 38, 38), accent, 0.07);
@@ -298,13 +298,13 @@ impl ProjectTone {
 }
 
 /// Styling helper supporting both `ThemeMode::Axome` (warm Axome truecolor
-/// tokens on transparent background, optionally tinted to the active project)
+/// tokens on transparent background, optionally tinted to the active folder)
 /// and `ThemeMode::Terminal` (ANSI-16).
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
     pub caps: TerminalCaps,
     pub mode: ThemeMode,
-    pub project: Option<ProjectTone>,
+    pub folder_tone: Option<FolderTone>,
 }
 
 impl Palette {
@@ -312,7 +312,7 @@ impl Palette {
         Self {
             caps: TerminalCaps::detect(),
             mode,
-            project: None,
+            folder_tone: None,
         }
     }
 
@@ -320,32 +320,32 @@ impl Palette {
         self.mode = mode;
     }
 
-    pub fn set_project(&mut self, folder: Option<&str>) {
-        self.project = folder.map(ProjectTone::for_path);
+    pub fn set_folder_tone(&mut self, folder: Option<&str>) {
+        self.folder_tone = folder.map(FolderTone::for_path);
     }
 
     pub(crate) fn accent_rgb(&self) -> Color {
-        self.project.map_or(AX_ACCENT, |p| p.accent)
+        self.folder_tone.map_or(AX_ACCENT, |p| p.accent)
     }
 
     pub(crate) fn accent_dim_rgb(&self) -> Color {
-        self.project.map_or(AX_ACCENT_DIM, |p| p.accent_dim)
+        self.folder_tone.map_or(AX_ACCENT_DIM, |p| p.accent_dim)
     }
 
     pub(crate) fn accent_stripe_rgb(&self) -> Color {
-        self.project.map_or(AX_STRIPE, |p| p.stripe)
+        self.folder_tone.map_or(AX_STRIPE, |p| p.stripe)
     }
 
     pub(crate) fn warm_rgb(&self) -> Color {
-        self.project.map_or(AX_WARM, |p| p.warm)
+        self.folder_tone.map_or(AX_WARM, |p| p.warm)
     }
 
     pub(crate) fn surface_rgb(&self) -> Color {
-        self.project.map_or(AX_SURFACE, |p| p.surface)
+        self.folder_tone.map_or(AX_SURFACE, |p| p.surface)
     }
 
     pub(crate) fn raised_rgb(&self) -> Color {
-        self.project.map_or(AX_RAISED, |p| p.raised)
+        self.folder_tone.map_or(AX_RAISED, |p| p.raised)
     }
 
     pub fn plain(&self) -> bool {
@@ -1094,7 +1094,7 @@ mod tests {
                 color_depth: ColorDepth::TrueColor,
             },
             mode: ThemeMode::Axome,
-            project: None,
+            folder_tone: None,
         };
 
         let (hdr, _) = p.header_bar(Line::from(" left "), Line::from(" right "), 40);
@@ -1142,7 +1142,7 @@ mod tests {
                 color_depth: ColorDepth::TrueColor,
             },
             mode: ThemeMode::Terminal,
-            project: Some(ProjectTone::for_path("/repo/rust/Axome")),
+            folder_tone: Some(FolderTone::for_path("/repo/rust/Axome")),
         };
 
         let samples = [
@@ -1181,7 +1181,7 @@ mod tests {
     }
 
     #[test]
-    fn project_color_matches_desktop_path_color_oklch_and_tints_balanced_axome_theme() {
+    fn folder_color_matches_desktop_path_color_oklch_and_tints_balanced_axome_theme() {
         let (l, c, h) = path_oklch("/repo/rust/Axome");
         assert!((l - 0.6569).abs() < 0.0005, "l={l}");
         assert!((c - 0.1468).abs() < 0.0005, "c={c}");
@@ -1197,8 +1197,8 @@ mod tests {
             path_oklch("/repo/worktrees/cli-ergonomics/axome")
         );
         assert_ne!(
-            ProjectTone::for_path("/repo/rust/Axome").accent,
-            ProjectTone::for_path("/repo/rust/axo").accent
+            FolderTone::for_path("/repo/rust/Axome").accent,
+            FolderTone::for_path("/repo/rust/axo").accent
         );
 
         let mut p = Palette {
@@ -1208,13 +1208,13 @@ mod tests {
                 color_depth: ColorDepth::TrueColor,
             },
             mode: ThemeMode::Axome,
-            project: None,
+            folder_tone: None,
         };
         assert_eq!(p.accent_rgb(), AX_ACCENT);
         assert_eq!(p.surface_rgb(), AX_SURFACE);
 
-        p.set_project(Some("/repo/rust/Axome"));
-        let tone = p.project.unwrap();
+        p.set_folder_tone(Some("/repo/rust/Axome"));
+        let tone = p.folder_tone.unwrap();
         assert_eq!(p.accent("◆").style.fg, Some(tone.accent));
         assert_ne!(tone.accent, AX_ACCENT);
         assert_ne!(tone.surface, AX_SURFACE);

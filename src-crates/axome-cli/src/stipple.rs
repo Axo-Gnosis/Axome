@@ -279,7 +279,7 @@ mod tests {
                 color_depth: depth,
             },
             mode,
-            project: None,
+            folder_tone: None,
         }
     }
 

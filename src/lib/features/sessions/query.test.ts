@@ -5,6 +5,7 @@ import { chatHostKey } from '$lib/features/chat/identity'
 import type { ActiveChatItem, ChatRow } from '$lib/types/backend'
 import { buildSessionItems, chatActions, groupInbox, sectionOf, sortSessionItems, type SessionItem } from './items'
 import { highlightSegments, matchesSessionItem, parseSessionQuery } from './query'
+import examples from '../../../../src-crates/axome-cli/src/session_query.examples.json'
 
 const folderPath = '/repo/axome'
 const remote = `axome://remote${folderPath}`
@@ -138,6 +139,25 @@ test('offline rows keep their last known section', () => {
       ['done', ['three']]
     ]
   )
+})
+
+test('matches the examples shared with the CLI', () => {
+  const rows = examples.rows.map((ex) =>
+    row(ex.id, {
+      folderPath: ex.folder,
+      title: ex.title,
+      lastMessage: ex.lastMessage === null ? null : { role: 'user', text: ex.lastMessage },
+      model: ex.model,
+      updatedAt: daysAgo(ex.daysAgo),
+      pinned: ex.pinned,
+      done: ex.done
+    })
+  )
+  const items = buildSessionItems(rows, [], view)
+  for (const { query, ids: expected } of examples.queries) {
+    const parsed = parseSessionQuery(query)
+    assert.deepEqual(ids(items.filter((item) => matchesSessionItem(item, parsed, now))), expected, query)
+  }
 })
 
 test('sorts by newest, oldest and most messages', () => {

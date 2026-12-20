@@ -220,6 +220,9 @@ pub(crate) struct LiveSession {
     tasks: tokio_util::task::TaskTracker,
     maintenance_starts: watch::Sender<u64>,
     pins: AtomicUsize,
+    /// Input being handed to axo (prompt, steer, follow-up, resume, plan work). Raised under the
+    /// registry lock and dropped once axo holds the input, so `finish` never evicts it unseen.
+    admitting: AtomicUsize,
     /// Woken whenever the relay may have gone idle, and on retirement.
     idle: Notify,
     /// Set when the relay stops; no idle notification follows.
@@ -1296,6 +1299,7 @@ impl LiveSession {
             tasks: tokio_util::task::TaskTracker::new(),
             maintenance_starts: watch::channel(0).0,
             pins: AtomicUsize::new(0),
+            admitting: AtomicUsize::new(0),
             idle: Notify::new(),
             retired: AtomicBool::new(false),
             conversed: AtomicBool::new(false),
@@ -1822,6 +1826,7 @@ impl LiveSession {
             let held = super::Held {
                 service: &service,
                 live,
+                admitted: false,
             };
             let result = if auto && !super::config::generate_titles(&service.dirs, &held.folder) {
                 Ok(())
@@ -1854,6 +1859,14 @@ impl LiveSession {
 
     pub(super) fn unpin(&self) {
         self.pins.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    pub(super) fn admit(&self) {
+        self.admitting.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(super) fn unadmit(&self) {
+        self.admitting.fetch_sub(1, Ordering::AcqRel);
     }
 
     pub(super) fn conversed(&self) -> bool {
@@ -1893,6 +1906,12 @@ impl LiveSession {
             let state = self.state.lock();
             state.subscribers.is_empty() && !state.busy()
         }
+    }
+
+    /// No input is being admitted and neither the mirrored state nor axo's own flag shows
+    /// work. Pins do not count: title generation pins without running anything.
+    pub(super) fn idle_and_unadmitted(&self) -> bool {
+        self.admitting.load(Ordering::Acquire) == 0 && !self.busy() && !self.session.is_running()
     }
 
     /// Resolves `true` once neither a run nor maintenance is active, `false` once the

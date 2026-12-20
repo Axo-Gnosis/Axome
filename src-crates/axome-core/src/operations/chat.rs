@@ -86,9 +86,7 @@ impl Host {
 
     pub fn chat_resume(&self, folder_path: String, session_id: String) -> Result<(), ApiError> {
         let folder = resolve_folder(&folder_path)?;
-        let root = self.axo.block_on(self.axo.resume(&folder, &session_id))??;
-        self.session_index
-            .set_mark(&root, crate::services::session_index::Mark::Done, false)
+        self.axo.block_on(self.axo.resume(&folder, &session_id))?
     }
 
     pub fn chat_answer(

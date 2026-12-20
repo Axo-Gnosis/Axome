@@ -229,7 +229,7 @@ pub enum TranscriptAction {
 
 /// Human-readable display path for a [`ChatFileChange`], matching desktop Axome:
 /// prefers `file.url` (e.g. `local://...`) when `session_id` itself wrote the latest
-/// state, otherwise strips `folder` to a project-relative path.
+/// state, otherwise strips `folder` to a folder-relative path.
 pub fn change_display_path<'a>(
     file: &'a ChatFileChange,
     folder: &str,
@@ -504,6 +504,19 @@ impl ReviewDraft {
 pub(crate) struct PlanTarget<S> {
     pub(crate) review_call: Option<S>,
     pub(crate) relative: Option<S>,
+}
+
+/// The label a chat row shows: its title, else the first line of its last
+/// message, else "Untitled Chat".
+pub(crate) fn chat_title(row: &ChatRow) -> &str {
+    fn first_line(text: &str) -> Option<&str> {
+        text.lines().map(str::trim).find(|line| !line.is_empty())
+    }
+    row.title
+        .as_deref()
+        .and_then(first_line)
+        .or_else(|| row.last_message.as_ref().and_then(|m| first_line(&m.text)))
+        .unwrap_or("Untitled Chat")
 }
 
 pub(crate) fn review_target(review: &ChatReview) -> Option<PlanTarget<&str>> {
@@ -830,7 +843,8 @@ pub struct AppState {
     pub chat: Option<ChatState>,
     pub catalog: Option<ChatModelCatalog>,
     pub settings: Option<EffectiveSettingsPayload>,
-    pub sessions: Vec<ChatRow>,
+    /// Every chat on this machine, as the service lists them; see [`Self::folder_chats`].
+    pub chats: Vec<ChatRow>,
     pub usage: BTreeMap<String, AxoAccountUsage>,
     pub providers: Option<AxoProvidersPayload>,
     pub extensions: Option<AxoExtensions>,
@@ -872,7 +886,7 @@ pub struct AppState {
     pub toast: Option<Toast>,
     pub show_images: bool,
     pub images_supported: bool,
-    pub project_colors: bool,
+    pub folder_colors: bool,
 }
 
 impl AppState {
@@ -882,7 +896,7 @@ impl AppState {
             chat: None,
             catalog: None,
             settings: None,
-            sessions: Vec::new(),
+            chats: Vec::new(),
             usage: BTreeMap::new(),
             providers: None,
             extensions: None,
@@ -921,7 +935,7 @@ impl AppState {
             toast: None,
             show_images: true,
             images_supported: false,
-            project_colors: true,
+            folder_colors: true,
         }
     }
 
@@ -1000,6 +1014,11 @@ impl AppState {
     pub(crate) fn install_chat(&mut self, state: Box<ChatState>) {
         self.reset_job_watch();
         self.apply_chat_event(ChatEvent::Snapshot { state });
+    }
+
+    /// The chats in the current folder, newest first.
+    pub(crate) fn folder_chats(&self) -> impl Iterator<Item = &ChatRow> {
+        crate::launch::folder_chats(&self.chats, &self.folder)
     }
 
     pub(crate) fn close_chat(&mut self) {
@@ -2027,7 +2046,7 @@ mod tests {
     }
 
     #[test]
-    fn change_display_path_strips_project_root_and_scopes_urls() {
+    fn change_display_path_strips_folder_root_and_scopes_urls() {
         use axome_protocol::{chat::ChatBlob, file_diff::GitStatus};
 
         let make = |path: &str, url: Option<&str>, blob_sid: Option<&str>| ChatFileChange {

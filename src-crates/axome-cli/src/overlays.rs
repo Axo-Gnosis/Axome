@@ -50,7 +50,6 @@ pub enum Overlay {
         query: String,
         selected: usize,
         all_chats: bool,
-        chats: Vec<ChatRow>,
     },
     Models {
         /// 0 = Roles, 1 = Models, 2 = Personas, 3 = Tiers
@@ -225,7 +224,7 @@ pub enum PaletteAction {
     PasteImage,
     CycleFold,
     ToggleTheme,
-    ToggleProjectColors,
+    ToggleFolderColors,
     ToggleShowImages,
     CycleEffort,
     Compact,
@@ -405,7 +404,7 @@ pub const PALETTE_ENTRIES: &[(&str, &str, &str, PaletteAction)] = &[
         "View",
         "Toggle Folder Colors",
         "",
-        PaletteAction::ToggleProjectColors,
+        PaletteAction::ToggleFolderColors,
     ),
     (
         "View",
@@ -902,7 +901,6 @@ fn render_overlay_content(
             query,
             selected,
             all_chats,
-            chats,
         } => {
             let scope = if *all_chats {
                 "All Chats"
@@ -917,8 +915,11 @@ fn render_overlay_content(
             ]));
             out.push(palette.divider(w));
 
-            let filtered =
-                filter_sessions(chats, (!*all_chats).then_some(state.folder.as_str()), query);
+            let filtered = filter_sessions(
+                &state.chats,
+                (!*all_chats).then_some(state.folder.as_str()),
+                query,
+            );
             let selected = (*selected).min(filtered.len().saturating_sub(1));
             if filtered.is_empty() {
                 out.push(Line::from(
@@ -934,11 +935,7 @@ fn render_overlay_content(
                     } else {
                         "  "
                     };
-                    let title = s
-                        .title
-                        .as_deref()
-                        .or_else(|| s.last_message.as_ref().map(|m| m.text.as_str()))
-                        .unwrap_or("(empty chat)");
+                    let title = crate::state::chat_title(s);
                     let folder_tag = if *all_chats {
                         let folder = &s.folder_path;
                         let name = std::path::Path::new(folder)
@@ -1594,7 +1591,7 @@ mod model_picker_tests {
         let palette = Palette {
             mode: ThemeMode::Terminal,
             caps,
-            project: None,
+            folder_tone: None,
         };
         if let Some((top, sheet)) = render_overlay_sheet(overlay, state, &palette, 80, height) {
             let bottom = usize::from(height).saturating_sub(1);
@@ -1877,7 +1874,7 @@ mod model_picker_tests {
             &Palette {
                 mode: ThemeMode::Terminal,
                 caps: plain_caps(),
-                project: None,
+                folder_tone: None,
             },
             80,
             6
@@ -1925,7 +1922,7 @@ mod model_picker_tests {
         let palette = Palette {
             mode: ThemeMode::Terminal,
             caps: plain_caps(),
-            project: None,
+            folder_tone: None,
         };
         let (_, sheet) = render_overlay_sheet(&overlay, &state, &palette, 200, 20).unwrap();
         let plain: Vec<String> = sheet.iter().map(line_plain_text).collect();

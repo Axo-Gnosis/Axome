@@ -150,7 +150,7 @@ pub enum SettingAction {
 
 pub enum CliToggle {
     Theme,
-    ProjectColors,
+    FolderColors,
     ShowImages,
 }
 
@@ -254,10 +254,10 @@ pub fn rows_for_tab(state: &AppState, tab: usize, theme: ThemeMode) -> Vec<Setti
             },
             SettingRow {
                 label: "Folder colors".into(),
-                value: yes_no(state.project_colors).into(),
+                value: yes_no(state.folder_colors).into(),
                 description: "Tint Axome theme accents, logo, stipple & header to active folder"
                     .into(),
-                action: SettingAction::Pref(CliToggle::ProjectColors),
+                action: SettingAction::Pref(CliToggle::FolderColors),
             },
             SettingRow {
                 label: "Inline images".into(),

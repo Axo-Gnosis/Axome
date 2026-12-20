@@ -776,7 +776,7 @@ fn render_welcome(
 
     let mut info_rows: Vec<(Vec<Span<'static>>, Option<TranscriptAction>)> = Vec::new();
 
-    // 1. Project identity: basename + full checkout path (useful across worktrees).
+    // 1. Folder identity: basename + full checkout path (useful across worktrees).
     let folder_name = Path::new(&state.folder)
         .file_name()
         .and_then(|n| n.to_str())
@@ -927,8 +927,7 @@ fn render_welcome(
 
     // Recent chats in this folder.
     let mut recent: Vec<_> = state
-        .sessions
-        .iter()
+        .folder_chats()
         .filter(|s| {
             !s.done
                 && s.session_id != chat.session_id
@@ -966,20 +965,7 @@ fn render_welcome(
 
         for session in recent.into_iter().take(3) {
             let row_idx = out.len();
-            let raw_title = session
-                .title
-                .as_deref()
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
-                .map(ToOwned::to_owned)
-                .or_else(|| {
-                    session
-                        .last_message
-                        .as_ref()
-                        .map(|m| first_line_preview(&m.text, col_w))
-                        .filter(|t| !t.is_empty())
-                })
-                .unwrap_or_else(|| "Untitled session".to_owned());
+            let raw_title = crate::state::chat_title(session);
             let age = session
                 .updated_at
                 .as_deref()
@@ -992,7 +978,7 @@ fn render_welcome(
             };
             // Inner row width: 2 spaces extra indent + 2-col marker + age + min 2-col gap.
             let title_budget = col_w.saturating_sub(4 + age.len() + 2).max(12);
-            let title = truncate_str(&raw_title, title_budget, Some("…"));
+            let title = truncate_str(raw_title, title_budget, Some("…"));
             let title_w = unicode_width::UnicodeWidthStr::width(title.as_str());
             let pad = col_w.saturating_sub(4 + title_w + age.len()).max(2);
             let mut spans = vec![Span::raw("    "), marker, Span::raw(title)];
@@ -2983,7 +2969,7 @@ mod tests {
                 color_depth: crate::theme::ColorDepth::TrueColor,
             },
             mode: crate::theme::ThemeMode::Axome,
-            project: None,
+            folder_tone: None,
         };
         let rich = MarkdownRenderer::new(palette);
         let mut state = AppState::new("/repo/worktrees/cli-ergonomics/axome".into());
@@ -3021,7 +3007,7 @@ mod tests {
         });
         state.memory_bank = Some("remembered context".into());
         let now = chrono::Utc::now();
-        state.sessions = vec![
+        state.chats = vec![
             ChatRow {
                 folder_path: state.folder.clone(),
                 unseen: false,

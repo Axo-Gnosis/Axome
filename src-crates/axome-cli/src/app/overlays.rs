@@ -217,16 +217,15 @@ impl App<'_> {
                 query,
                 selected,
                 all_chats,
-                chats,
             } => {
-                let rows = |selected: &mut usize| {
+                let (len, picked) = {
                     let rows = filter_sessions(
-                        chats,
+                        &self.state.chats,
                         (!*all_chats).then_some(self.state.folder.as_str()),
                         query,
                     );
                     *selected = (*selected).min(rows.len().saturating_sub(1));
-                    rows
+                    (rows.len(), rows.get(*selected).map(|row| (*row).clone()))
                 };
                 match (ctrl, alt, key.code) {
                     (false, false, KeyCode::Esc) => keep = false,
@@ -239,17 +238,15 @@ impl App<'_> {
                         *selected = 0;
                     }
                     (false, false, KeyCode::Up) => {
-                        rows(selected);
                         *selected = selected.saturating_sub(1);
                     }
                     (false, false, KeyCode::Down) => {
-                        let len = rows(selected).len();
                         *selected = (*selected + 1).min(len.saturating_sub(1));
                     }
                     (false, true, KeyCode::Char(key @ ('a' | 'p'))) => {
-                        if let Some(row) = rows(selected).get(*selected) {
-                            let folder = row.folder_path.clone();
-                            let sid = row.session_id.clone();
+                        if let Some(row) = picked {
+                            let (folder, sid) = (row.folder_path, row.session_id);
+                            let attached = self.state.session_id() == Some(sid.as_str());
                             let result = if key == 'p' {
                                 let pinned = !row.pinned;
                                 self.backend
@@ -260,16 +257,18 @@ impl App<'_> {
                                     .call(async |c| c.chat_done(folder, sid).await)
                                     .await
                             };
-                            if let Err(error) = result {
-                                self.state
-                                    .set_toast(format!("Chat update failed: {error}"), true);
+                            match result {
+                                Err(error) => self
+                                    .state
+                                    .set_toast(format!("Chat update failed: {error}"), true),
+                                Ok(()) if key == 'a' && attached => self.leave_done_chat().await,
+                                Ok(()) => {}
                             }
                         }
                     }
                     (false, true, KeyCode::Char('x')) => {
-                        if let Some(row) = rows(selected).get(*selected) {
-                            let folder = row.folder_path.clone();
-                            let sid = row.session_id.clone();
+                        if let Some(row) = picked {
+                            let (folder, sid) = (row.folder_path, row.session_id);
                             if let Err(err) = self
                                 .backend
                                 .call(async |c| c.chat_close(folder, sid).await)
@@ -282,14 +281,10 @@ impl App<'_> {
                         }
                     }
                     (false, false, KeyCode::Enter) => {
-                        if let Some(row) = rows(selected).get(*selected) {
+                        if let Some(row) = picked {
                             keep = false;
                             if let Err(err) = self
-                                .open_session(
-                                    row.folder_path.clone(),
-                                    row.session_id.clone(),
-                                    row.done,
-                                )
+                                .open_session(row.folder_path, row.session_id, row.done)
                                 .await
                             {
                                 self.state.set_toast(format!("Open failed: {err}"), true);
@@ -892,20 +887,11 @@ impl App<'_> {
         self.overlay = Some(Overlay::Settings(Box::default()));
     }
 
-    pub(super) async fn open_sessions_overlay(&mut self) {
-        let chats = match self.backend.chats().await {
-            Ok(chats) => chats,
-            Err(err) => {
-                self.state
-                    .set_toast(format!("Could not list chats: {err}"), true);
-                return;
-            }
-        };
+    pub(super) fn open_sessions_overlay(&mut self) {
         self.overlay = Some(Overlay::Sessions {
             query: String::new(),
             selected: 0,
             all_chats: false,
-            chats,
         });
     }
 

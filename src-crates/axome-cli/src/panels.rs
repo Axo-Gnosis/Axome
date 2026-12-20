@@ -1159,7 +1159,7 @@ mod tests {
                 color_depth: ColorDepth::None,
             },
             mode: ThemeMode::Axome,
-            project: None,
+            folder_tone: None,
         };
         let rich = MarkdownRenderer::plain();
         let wide = render_drawer(&state, &palette, &rich, 60, 20);
@@ -1197,7 +1197,7 @@ mod tests {
                 color_depth: ColorDepth::TrueColor,
             },
             mode: ThemeMode::Axome,
-            project: None,
+            folder_tone: None,
         };
         let rich = MarkdownRenderer::plain();
         let axome = render_drawer(&state, &palette, &rich, 60, 16);

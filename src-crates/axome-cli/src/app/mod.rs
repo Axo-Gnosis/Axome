@@ -20,13 +20,12 @@ use anyhow::{Context, Result};
 use axome_protocol::{
     axo::AxoLoginStatus,
     chat::{ChatEvent, ChatModelCatalog, ChatPart},
-    session::ChatRow,
 };
 use crossterm::event::EventStream;
 use futures_util::StreamExt;
 
 use crate::backend::{Backend, ChatSubscription, HostNotice};
-use crate::composer::{scan_project_files, CompletionContext, Composer};
+use crate::composer::{scan_folder_files, CompletionContext, Composer};
 use crate::images::{
     prepare_image_base64, prepare_image_file, ImageSource, ImageStore, PreparedImage,
 };
@@ -48,7 +47,6 @@ struct FolderData {
     folder: String,
     catalog: Option<ChatModelCatalog>,
     settings: Option<axome_protocol::settings::EffectiveSettingsPayload>,
-    sessions: Vec<ChatRow>,
     nix: Option<axome_protocol::nix_env::NixDetection>,
     git_brief: Option<axome_protocol::git::GitBrief>,
     bank: Option<String>,
@@ -59,20 +57,18 @@ struct FolderData {
 impl FolderData {
     async fn load(backend: &Backend, folder: String) -> Self {
         let scan = folder.clone();
-        let (catalog, settings, sessions, nix, git_brief, bank, notes, files) = tokio::join!(
+        let (catalog, settings, nix, git_brief, bank, notes, files) = tokio::join!(
             backend.in_folder(&folder, async |c, folder| c.chat_models(folder).await),
             backend.in_folder(&folder, async |c, folder| c
                 .settings_get_effective(Some(folder))
                 .await),
-            backend.chats(),
             backend.in_folder(&folder, async |c, folder| c.nix_detect(folder).await),
             backend.in_folder(&folder, async |c, folder| c.git_get_brief(folder).await),
             backend.in_folder(&folder, async |c, folder| c.memory_folder(folder).await),
             backend.in_folder(&folder, async |c, folder| c.notes_list(folder).await),
-            tokio::task::spawn_blocking(move || scan_project_files(Path::new(&scan), 4000)),
+            tokio::task::spawn_blocking(move || scan_folder_files(Path::new(&scan), 4000)),
         );
         Self {
-            sessions: crate::launch::folder_chats(sessions.unwrap_or_default(), &folder),
             folder,
             catalog: catalog.ok(),
             settings: settings.ok(),
@@ -107,6 +103,9 @@ struct App<'a> {
     overlay: Option<Overlay>,
     chat_sub: Option<ChatSubscription>,
     child_sub: Option<ChatSubscription>,
+    /// The attached chat whose stream closed under us, until the list shows
+    /// whether it was marked Done (normal) or something else ended it.
+    closed_chat: Option<String>,
     active_shell: Option<shell::ActiveShell>,
     should_quit: bool,
     last_predict_rev: u64,
@@ -123,15 +122,15 @@ pub async fn run_interactive(backend: &Backend, opts: InteractiveOptions) -> Res
     let term = FullscreenTerminal::enter()?;
     let prefs = CliPrefs::load(backend.config_dir());
     let mut palette = Palette::with_mode(prefs.theme);
-    if prefs.project_colors {
-        palette.set_project(Some(&opts.folder));
+    if prefs.folder_colors {
+        palette.set_folder_tone(Some(&opts.folder));
     }
     let images = ImageStore::new(palette.caps.color_depth, prefs.show_images);
     let (image_tx, image_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut state = AppState::new(opts.folder);
     state.show_images = prefs.show_images;
     state.images_supported = images.supported();
-    state.project_colors = prefs.project_colors;
+    state.folder_colors = prefs.folder_colors;
     let mut app = App {
         backend,
         term,
@@ -144,6 +143,7 @@ pub async fn run_interactive(backend: &Backend, opts: InteractiveOptions) -> Res
         overlay: None,
         chat_sub: None,
         child_sub: None,
+        closed_chat: None,
         active_shell: None,
         should_quit: false,
         last_predict_rev: u64::MAX,
@@ -157,7 +157,8 @@ pub async fn run_interactive(backend: &Backend, opts: InteractiveOptions) -> Res
     };
 
     let mut host_events = backend.subscribe_host_events().await?;
-    app.bootstrap(opts.launch, opts.initial_prompt).await?;
+    app.bootstrap(opts.launch, opts.initial_prompt, &mut host_events)
+        .await?;
     app.paint();
 
     let mut term_events = EventStream::new();
@@ -184,12 +185,12 @@ pub async fn run_interactive(backend: &Backend, opts: InteractiveOptions) -> Res
                 match maybe_chat {
                     Ok(ev) => app.handle_chat_event(ev).await,
                     Err(message) => {
-                        app.chat_sub = None;
-                        app.child_sub = None;
-                        app.state.close_chat();
-                        app.refresh_tree();
-                        app.invalidate_completions();
+                        app.closed_chat = app.state.session_id().map(str::to_owned);
+                        app.drop_chat();
                         app.state.set_toast(format!("Session closed: {message}"), true);
+                        // Done from another client closes the stream before the mark lands;
+                        // the list (now or on its next ChatsChanged) tells which it was.
+                        app.refresh_chats().await;
                     }
                 }
                 true
@@ -249,10 +250,20 @@ async fn recv_opt(sub: &mut Option<ChatSubscription>) -> Result<ChatEvent, Strin
 }
 
 impl App<'_> {
-    async fn bootstrap(&mut self, launch: LaunchOptions, prompt: Option<String>) -> Result<()> {
+    async fn bootstrap(
+        &mut self,
+        launch: LaunchOptions,
+        prompt: Option<String>,
+        notices: &mut tokio::sync::mpsc::Receiver<HostNotice>,
+    ) -> Result<()> {
         let backend = self.backend;
         let folder = self.state.folder.clone();
         backend.set_folder(&folder, None).await?;
+        self.state.chats = if launch.reads_list() {
+            crate::launch::settled_chats(backend, notices).await?
+        } else {
+            backend.chats().await.unwrap_or_default()
+        };
         let (data, usage, status) = tokio::join!(
             FolderData::load(backend, folder),
             backend.call(async |c| c.axo_usage().await),
@@ -262,7 +273,7 @@ impl App<'_> {
         self.state.usage = usage.unwrap_or_default();
         self.state.memory_status = status.ok();
 
-        let id = match launch.target(&self.state.sessions) {
+        let id = match launch.target(&self.state.chats, &self.state.folder) {
             Some(id) => id,
             None => {
                 let Some(catalog) = self
@@ -317,19 +328,18 @@ impl App<'_> {
 
     fn install_folder(&mut self, data: FolderData) {
         self.state.folder = data.folder;
-        self.palette.set_project(
+        self.palette.set_folder_tone(
             self.state
-                .project_colors
+                .folder_colors
                 .then_some(self.state.folder.as_str()),
         );
         self.state.catalog = data.catalog;
         self.state.settings = data.settings;
-        self.state.sessions = data.sessions;
         self.state.nix = data.nix;
         self.state.git_brief = data.git_brief;
         self.state.memory_bank = data.bank;
         self.state.notes = data.notes;
-        self.composer.project_files = data.files;
+        self.composer.folder_files = data.files;
         self.state.providers = None;
         self.state.extensions = None;
         self.state.worktrees = None;
@@ -390,6 +400,29 @@ impl App<'_> {
             .await
     }
 
+    /// Detaches from the open chat and clears its view.
+    fn drop_chat(&mut self) {
+        self.chat_sub = None;
+        self.child_sub = None;
+        self.state.close_chat();
+        self.refresh_tree();
+        self.invalidate_completions();
+    }
+
+    /// The open chat was marked Done, here or elsewhere: leave it and start fresh.
+    pub(super) async fn leave_done_chat(&mut self) {
+        self.closed_chat = None;
+        self.drop_chat();
+        match self.new_chat(Vec::new()).await {
+            Ok(()) => self
+                .state
+                .set_toast("Chat marked Done. Started a new chat.", false),
+            Err(err) => self
+                .state
+                .set_toast(format!("Chat marked Done. New chat failed: {err}"), true),
+        }
+    }
+
     async fn open_session(&mut self, folder: String, id: String, resume: bool) -> Result<()> {
         if resume {
             self.backend.resume(&folder, &id).await?;
@@ -418,6 +451,7 @@ impl App<'_> {
         snapshot: Box<axome_protocol::chat::ChatState>,
         sub: ChatSubscription,
     ) {
+        self.closed_chat = None;
         if self.state.session_id() != Some(&snapshot.session_id) {
             self.child_sub = None;
             self.images.clear_resident();
@@ -501,20 +535,7 @@ impl App<'_> {
                 });
                 self.state.extensions = extensions.await.ok();
             }
-            HostNotice::ChatsChanged => {
-                if let Ok(chats) = backend.chats().await {
-                    if let Some(Overlay::Sessions { chats: rows, .. }) = &mut self.overlay {
-                        self.state.sessions = chats
-                            .iter()
-                            .filter(|row| row.folder_path == folder)
-                            .cloned()
-                            .collect();
-                        *rows = chats;
-                    } else {
-                        self.state.sessions = crate::launch::folder_chats(chats, folder);
-                    }
-                }
-            }
+            HostNotice::ChatsChanged => self.refresh_chats().await,
             HostNotice::NotesChanged => {
                 let notes = backend.in_folder(folder, async |c, folder| c.notes_list(folder).await);
                 if let Ok(notes) = notes.await {
@@ -535,6 +556,38 @@ impl App<'_> {
             HostNotice::SettingsChanged => {
                 self.reload_settings().await;
             }
+        }
+    }
+
+    /// Re-reads the chat list, then applies the desktop's rules to the open chat:
+    /// an unseen row on screen counts as seen, and a chat whose stream closed
+    /// because it was marked Done is left normally.
+    async fn refresh_chats(&mut self) {
+        let backend = self.backend;
+        let Ok(chats) = backend.chats().await else {
+            return;
+        };
+        let row = |id: &str| chats.iter().find(|row| row.session_id == id);
+        let seen = self
+            .state
+            .session_id()
+            .and_then(row)
+            .filter(|row| row.unseen)
+            .map(|row| (row.folder_path.clone(), row.session_id.clone()));
+        let done = self
+            .closed_chat
+            .as_deref()
+            .and_then(row)
+            .is_some_and(|row| row.done);
+        self.state.chats = chats;
+        if let Some((folder, id)) = seen {
+            if let Err(err) = backend.call(async |c| c.chat_seen(folder, id).await).await {
+                self.state
+                    .set_toast(format!("Could not mark chat seen: {err}"), true);
+            }
+        }
+        if done {
+            self.leave_done_chat().await;
         }
     }
 
@@ -693,7 +746,7 @@ impl App<'_> {
             catalog: self.state.catalog.as_ref(),
             settings: &self.state.effective_settings().axo,
             toolbox,
-            sessions: &self.state.sessions,
+            folder_chats: self.state.folder_chats().collect(),
             notes: &self.state.notes,
             current_model,
             running: self.state.is_running(),

@@ -1,4 +1,4 @@
-//! Inline `!cmd` / `!!cmd` local shell runner inside the project's resolved
+//! Inline `!cmd` / `!!cmd` local shell runner inside the folder's resolved
 //! login + Nix environment, streaming output live into `AppState::shell_runs`.
 
 use std::collections::HashMap;

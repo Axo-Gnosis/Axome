@@ -34,7 +34,7 @@ pub struct CompletionContext<'a> {
     pub catalog: Option<&'a ChatModelCatalog>,
     pub settings: &'a AxoSettings,
     pub toolbox: Option<&'a ChatToolbox>,
-    pub sessions: &'a [ChatRow],
+    pub folder_chats: Vec<&'a ChatRow>,
     pub notes: &'a [Note],
     pub current_model: Option<&'a str>,
     pub running: bool,
@@ -144,7 +144,7 @@ pub enum PopupEnter {
     Submit,
 }
 
-pub fn scan_project_files(folder: &Path, limit: usize) -> Vec<String> {
+pub fn scan_folder_files(folder: &Path, limit: usize) -> Vec<String> {
     let mut out = Vec::new();
     let walker = ignore::WalkBuilder::new(folder)
         .hidden(false)
@@ -412,16 +412,12 @@ pub(super) fn build_arg_completions(
         "resume" => {
             let parsed = crate::session_query::SessionQuery::parse(arg_raw);
             let items: Vec<ArgItem> = ctx
-                .sessions
+                .folder_chats
                 .iter()
                 .filter(|s| parsed.matches(s))
                 .take(10)
                 .map(|s| {
-                    let title = s
-                        .title
-                        .as_deref()
-                        .or_else(|| s.last_message.as_ref().map(|m| m.text.as_str()))
-                        .unwrap_or("(untitled)");
+                    let title = crate::state::chat_title(s);
                     let short_id = &s.session_id[..s.session_id.len().min(8)];
                     ArgItem {
                         label: short_id.to_owned(),

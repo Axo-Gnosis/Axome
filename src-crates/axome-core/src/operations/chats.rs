@@ -52,11 +52,7 @@ impl Host {
     }
 
     pub fn chat_done(&self, _folder_path: String, session_id: String) -> Result<(), ApiError> {
-        if !self.session_index.contains(&session_id)? {
-            return Err(ApiError::NotFound(format!("chat {session_id}")));
-        }
-        self.axo.block_on(self.axo.finish(&session_id))??;
-        self.session_index.set_mark(&session_id, Mark::Done, true)
+        self.axo.block_on(self.axo.finish(&session_id))?
     }
 
     pub fn chats_home(&self) -> Result<String, ApiError> {

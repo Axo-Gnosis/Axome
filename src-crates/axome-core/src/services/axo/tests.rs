@@ -431,20 +431,35 @@ impl Drop for Fixture {
 fn isolated_reopen_test(name: &str) -> bool {
     let test = format!("services::axo::tests::{name}");
     const MARKER: &str = "AXOME_ISOLATED_TEST";
+    const MATCHED: &str = "AXOME_ISOLATED_MATCHED";
     if std::env::var(MARKER).as_deref() == Ok(test.as_str()) {
+        std::fs::write(
+            std::env::var_os(MATCHED).expect("isolated marker missing"),
+            "",
+        )
+        .expect("write isolated marker");
         return false;
     }
+    // libtest exits 0 when `--exact` matches nothing, so the child writes a marker file
+    // and a missing one fails here: a renamed test cannot pass vacuously.
+    let scratch = tempfile::tempdir().expect("isolated marker dir");
+    let matched = scratch.path().join("matched");
     // The pinned axo writer releases flock by closing its file. Unrelated PTY tests
     // can fork with that descriptor, keeping the lock alive until their child execs.
     // Isolate reopen assertions from inherited descriptors, not from retirement tasks.
     let status = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", &test, "--nocapture"])
         .env(MARKER, &test)
+        .env(MATCHED, &matched)
         .status()
         .expect("launch isolated axo reopen test");
     assert!(
         status.success(),
         "isolated axo reopen test failed: {status}"
+    );
+    assert!(
+        matched.exists(),
+        "isolated axo reopen test {test} matched no test"
     );
     true
 }
@@ -2316,12 +2331,8 @@ fn keyword_matches_count_utf16_units_after_multibyte_text() {
     assert_eq!(matches, [expected(4, 15), expected(18, 29)]);
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn done_root_is_read_only_until_resumed() {
-    if isolated_reopen_test("done_root_is_read_only_until_resumed") {
-        return;
-    }
-    let fixture = Fixture::new(vec![ScriptedTurn::Reply(reply_text("done"))]).await;
+/// A host whose engine is the fixture's service, with a bound inbox index.
+fn indexed_host(fixture: &Fixture) -> crate::Host {
     let mut host = crate::Host::new(
         crate::HostOptions::new(fixture.service.dirs.clone(), "inbox.db"),
         Arc::new(|_| Ok(())),
@@ -2335,6 +2346,125 @@ async fn done_root_is_read_only_until_resumed() {
         host.admission.clone(),
     );
     host.axo.bind_index(&host.session_index);
+    host
+}
+
+/// Creates a chat, runs one turn and waits until the inbox lists it.
+async fn indexed_chat(fixture: &Fixture, host: &crate::Host) -> (String, Events) {
+    let id = fixture.create().await;
+    let events = fixture.attach(&id, "a").await;
+    fixture.prompt(&id, "hello", &events, 1).await;
+    wait_until(|| {
+        host.chats_list()
+            .unwrap()
+            .chats
+            .iter()
+            .any(|chat| chat.session_id == id)
+    })
+    .await;
+    (id, events)
+}
+
+fn closed(events: &Events) -> bool {
+    events
+        .lock()
+        .iter()
+        .any(|event| matches!(event, ChatEvent::Closed { .. }))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn done_refuses_an_admitted_prompt_and_then_turns_prompts_away() {
+    if isolated_reopen_test("done_refuses_an_admitted_prompt_and_then_turns_prompts_away") {
+        return;
+    }
+    let fixture = Fixture::new(vec![ScriptedTurn::Reply(reply_text("done"))]).await;
+    let host = indexed_host(&fixture);
+    let (id, events) = indexed_chat(&fixture, &host).await;
+    // A prompt is admitted from load until axo accepts it.
+    let admitted = fixture
+        .service
+        .held(&fixture.folder, &id)
+        .unwrap()
+        .unwrap()
+        .admit()
+        .unwrap();
+    let error = fixture.service.finish(&id).await.unwrap_err();
+    assert!(matches!(error, crate::errors::ApiError::InvalidArgument(_)));
+    assert!(!host.axo.is_done(&id));
+    assert!(!closed(&events));
+    drop(admitted);
+    // A pin alone (title generation) does not hold Done off, and an eviction refuses admission.
+    let pinned = fixture.service.held(&fixture.folder, &id).unwrap().unwrap();
+    fixture.service.finish(&id).await.unwrap();
+    assert!(pinned.admit().is_none());
+    assert!(host.axo.is_done(&id));
+    assert!(closed(&events));
+    let error = fixture
+        .service
+        .prompt(&fixture.folder, &id, "late".into(), text_parts("late"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, crate::errors::ApiError::InvalidArgument(message) if message == "Session is read-only until resumed")
+    );
+    assert_eq!(fixture.service.loaded(), 0);
+    host.session_index.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_done_mark_leaves_the_chat_open() {
+    let fixture = Fixture::new(vec![ScriptedTurn::Reply(reply_text("done"))]).await;
+    let host = indexed_host(&fixture);
+    let (id, events) = indexed_chat(&fixture, &host).await;
+    // A shut-down index refuses every flag write.
+    host.session_index.shutdown();
+    assert!(fixture.service.finish(&id).await.is_err());
+    assert!(!host.axo.is_done(&id));
+    assert!(!closed(&events));
+    assert_eq!(fixture.service.loaded(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_resumes_and_done_leave_one_consistent_state() {
+    if isolated_reopen_test("concurrent_resumes_and_done_leave_one_consistent_state") {
+        return;
+    }
+    let fixture = Fixture::new(vec![ScriptedTurn::Reply(reply_text("done"))]).await;
+    let host = indexed_host(&fixture);
+    let (id, _events) = indexed_chat(&fixture, &host).await;
+    let service = &fixture.service;
+    service.finish(&id).await.unwrap();
+    let (first, second) = tokio::join!(
+        service.resume(&fixture.folder, &id),
+        service.resume(&fixture.folder, &id)
+    );
+    first.unwrap();
+    second.unwrap();
+    assert!(!host.axo.is_done(&id));
+    for _ in 0..5 {
+        let (done, resumed) =
+            tokio::join!(service.finish(&id), service.resume(&fixture.folder, &id));
+        resumed.unwrap();
+        // Done is refused while the resume holds the chat, or ran wholly before or after it.
+        match done {
+            Ok(()) if host.axo.is_done(&id) => assert_eq!(service.loaded(), 0),
+            Ok(()) => {}
+            Err(error) => {
+                assert!(matches!(error, crate::errors::ApiError::InvalidArgument(_)));
+                assert!(!host.axo.is_done(&id));
+            }
+        }
+    }
+    host.session_index.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn done_root_is_read_only_until_resumed() {
+    if isolated_reopen_test("done_root_is_read_only_until_resumed") {
+        return;
+    }
+    let fixture = Fixture::new(vec![ScriptedTurn::Reply(reply_text("done"))]).await;
+    let host = indexed_host(&fixture);
     let id = fixture.create().await;
     let events = fixture.attach(&id, "a").await;
     fixture.prompt(&id, "hello", &events, 1).await;
@@ -2388,19 +2518,7 @@ async fn run_in_lag_gap_marks_unseen(abort: bool) -> bool {
         ScriptedTurn::Reply(reply)
     };
     let fixture = Fixture::new(vec![turn]).await;
-    let mut host = crate::Host::new(
-        crate::HostOptions::new(fixture.service.dirs.clone(), "inbox.db"),
-        Arc::new(|_| Ok(())),
-    )
-    .unwrap();
-    host.axo = fixture.service.clone();
-    host.session_index = crate::services::session_index::SessionIndexService::new(
-        host.db.clone(),
-        host.events.clone(),
-        host.axo.clone(),
-        host.admission.clone(),
-    );
-    host.axo.bind_index(&host.session_index);
+    let host = indexed_host(&fixture);
     let id = fixture.create().await;
 
     // The relay delivers to subscribers under its state lock: a closed gate stalls it.

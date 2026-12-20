@@ -1,5 +1,9 @@
-//! Session search DSL mirroring desktop Axome's `query.ts`, shared by the
-//! Sessions picker and `/resume` completion.
+//! The CLI's chat search, shared by the Sessions picker and `/resume`
+//! completion. It is a subset of the desktop navigator's grammar
+//! (`src/lib/features/sessions/query.ts`): no `host:` (the CLI only lists this
+//! machine) and no `is:needs` / `is:working` (it does not track active work).
+//! One addition: double quotes keep spaces inside a token (`path:"my repo"`).
+//! `session_query.examples.json` holds examples both test suites run.
 
 use axome_protocol::session::ChatRow;
 use chrono::{DateTime, Duration, Local, NaiveDate, TimeZone};
@@ -9,11 +13,12 @@ use chrono::{DateTime, Duration, Local, NaiveDate, TimeZone};
 /// Operators:
 /// - `is:pinned`, `is:done`
 /// - `path:NAME` (substring of the folder path, which includes its basename)
-/// - `model:NAME` (substring/exact match against normalized model name)
+/// - `model:NAME` (exact match against the model's display name, as the
+///   desktop shows it, lowercased and without whitespace)
 /// - `when:today|week|month` (local calendar boundaries: today, -6d, -29d)
 ///
 /// Same-kind operators OR together; cross-kind filters AND together.
-/// Done sessions stay hidden unless `is:done` is explicitly present.
+/// An empty query hides Done chats; any typed query searches them too.
 /// Free text uses case-insensitive substring matching across title, last
 /// message, session ID, model, and folder.
 #[derive(Debug, Default)]
@@ -65,8 +70,7 @@ impl SessionQuery {
     }
 
     pub fn matches(&self, session: &ChatRow) -> bool {
-        let include_done = self.statuses.contains(&SessionStatusFilter::Done);
-        if session.done && !include_done {
+        if session.done && self.is_empty() {
             return false;
         }
         if !self.statuses.is_empty()
@@ -88,7 +92,7 @@ impl SessionQuery {
                 return false;
             };
             let key = normalize_model_key(model);
-            if !self.models.iter().any(|needle| key.contains(needle)) {
+            if !self.models.contains(&key) {
                 return false;
             }
         }
@@ -119,6 +123,14 @@ impl SessionQuery {
         )
         .to_lowercase();
         self.texts.iter().all(|needle| hay.contains(needle))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.statuses.is_empty()
+            && self.paths.is_empty()
+            && self.models.is_empty()
+            && self.since_ms.is_none()
+            && self.texts.is_empty()
     }
 }
 
@@ -172,88 +184,96 @@ mod tests {
     use super::*;
     use axome_protocol::session::{LastMessage, MessageRole};
 
-    #[test]
-    fn session_search_uses_substring_matching_hides_done_and_supports_desktop_operators() {
-        let now = Local::now();
-        let make = |id: &str,
-                    title: &str,
-                    last: &str,
-                    model: Option<&str>,
-                    done: bool,
-                    pinned: bool,
-                    days_ago: i64| ChatRow {
-            folder_path: "/repo/rust/Axome".into(),
+    fn row(id: &str, folder: &str, done: bool, updated_at: Option<String>) -> ChatRow {
+        ChatRow {
+            folder_path: folder.into(),
             unseen: false,
             session_id: id.into(),
-            title: Some(title.into()),
+            title: None,
             icon: None,
-            last_message: Some(LastMessage {
-                role: MessageRole::User,
-                text: last.into(),
-            }),
-            message_count: Some(4),
-            updated_at: Some((now - Duration::days(days_ago)).to_rfc3339()),
-            model: model.map(Into::into),
+            last_message: None,
+            message_count: None,
+            updated_at,
+            model: None,
             done,
-            pinned,
+            pinned: false,
+        }
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Example {
+        id: String,
+        title: String,
+        last_message: Option<String>,
+        model: Option<String>,
+        folder: String,
+        days_ago: i64,
+        pinned: bool,
+        done: bool,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Case {
+        query: String,
+        ids: Vec<String>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Examples {
+        rows: Vec<Example>,
+        queries: Vec<Case>,
+    }
+
+    #[test]
+    fn matches_the_examples_shared_with_the_desktop() {
+        let examples: Examples =
+            serde_json::from_str(include_str!("session_query.examples.json")).unwrap();
+        let local = |date: NaiveDate, hour| {
+            Local
+                .from_local_datetime(&date.and_hms_opt(hour, 0, 0).unwrap())
+                .earliest()
+                .unwrap()
         };
+        let now = local(NaiveDate::from_ymd_opt(2026, 11, 27).unwrap(), 18);
+        let rows: Vec<ChatRow> = examples
+            .rows
+            .into_iter()
+            .map(|ex| ChatRow {
+                title: Some(ex.title),
+                last_message: ex.last_message.map(|text| LastMessage {
+                    role: MessageRole::User,
+                    text,
+                }),
+                model: ex.model,
+                pinned: ex.pinned,
+                ..row(
+                    &ex.id,
+                    &ex.folder,
+                    ex.done,
+                    Some(local(now.date_naive() - Duration::days(ex.days_ago), 12).to_rfc3339()),
+                )
+            })
+            .collect();
+        for case in examples.queries {
+            let query = SessionQuery::parse_at(&case.query, now);
+            let ids: Vec<_> = rows
+                .iter()
+                .filter(|row| query.matches(row))
+                .map(|row| row.session_id.as_str())
+                .collect();
+            assert_eq!(ids, case.ids, "query {:?}", case.query);
+        }
+    }
 
-        let mut s_exact = make(
-            "s-shake",
-            "Fix /shake command",
-            "tested elide mode",
-            Some("anthropic/claude-opus-4-20250514"),
-            false,
-            true,
-            0,
-        );
-        // Scattered letters s-h-a-k-e appear across text, but "shake" is NOT a substring.
-        let s_scattered = make(
-            "s-noise",
-            "Setup home audio",
-            "check keys everywhere",
-            Some("zebes/qwen4-35b"),
-            false,
-            false,
-            10,
-        );
-        let s_done = make(
-            "s-done",
-            "Old shake attempt",
-            "done experiment",
-            Some("anthropic/claude-opus-4-20250514"),
-            true,
-            false,
-            2,
-        );
-        let parse = |raw: &str| SessionQuery::parse_at(raw, now);
-
-        let q = parse("shake");
-        assert!(q.matches(&s_exact));
-        assert!(!q.matches(&s_scattered));
-        // Done stays hidden unless `is:done` is explicit.
-        assert!(!q.matches(&s_done));
-
-        let q_done = parse("is:done shake");
-        assert!(q_done.matches(&s_done));
-        assert!(!q_done.matches(&s_exact));
-
-        let q_ops = parse("model:claude-opus-4 path:axome when:today");
-        assert!(q_ops.matches(&s_exact));
-        assert!(!q_ops.matches(&s_scattered));
-        s_exact.folder_path = "/repo/other".into();
-        assert!(!q_ops.matches(&s_exact));
-
-        assert!(parse("when:month").matches(&s_scattered));
-        assert!(!parse("when:week").matches(&s_scattered));
-        // OR-ed dates admit the widest window, in either order.
-        assert!(parse("when:week when:month").matches(&s_scattered));
-        assert!(parse("when:month when:today").matches(&s_scattered));
-        // Quoted paths keep spaces; unknown operators are free text.
-        s_exact.folder_path = "/home/my repo".into();
-        assert!(parse("path:\"my repo\"").matches(&s_exact));
-        assert!(!parse("when:year").matches(&s_exact));
-        assert!(parse("is:pinned is:done").matches(&s_done));
+    #[test]
+    fn empty_query_hides_done_and_quotes_keep_spaces() {
+        let done = row("done", "/home/my repo", true, None);
+        let open = row("open", "/home/my repo", false, None);
+        let empty = SessionQuery::parse("");
+        assert!(!empty.matches(&done) && empty.matches(&open));
+        let quoted = SessionQuery::parse("path:\"my repo\"");
+        assert!(quoted.matches(&done) && quoted.matches(&open));
     }
 
     #[test]
@@ -262,19 +282,7 @@ mod tests {
             .with_ymd_and_hms(2026, 3, 20, 15, 0, 0)
             .earliest()
             .unwrap();
-        let session = |updated_at| ChatRow {
-            folder_path: "/repo/rust/Axome".into(),
-            unseen: false,
-            session_id: "s".into(),
-            title: None,
-            icon: None,
-            last_message: None,
-            message_count: None,
-            updated_at,
-            model: None,
-            done: false,
-            pinned: false,
-        };
+        let session = |updated_at| row("s", "/repo/rust/Axome", false, updated_at);
         let at = |y, m, d, h, min| {
             let local = Local
                 .with_ymd_and_hms(y, m, d, h, min, 0)

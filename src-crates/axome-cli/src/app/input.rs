@@ -210,7 +210,7 @@ impl App<'_> {
 
     async fn dispatch_header_action(&mut self, action: HeaderAction) {
         match action {
-            HeaderAction::Sessions => self.open_sessions_overlay().await,
+            HeaderAction::Sessions => self.open_sessions_overlay(),
             HeaderAction::Models => self.open_models_overlay(1),
             HeaderAction::Personas => self.open_models_overlay(2),
             HeaderAction::Tiers => self.open_models_overlay(3),
@@ -316,7 +316,7 @@ impl App<'_> {
             TranscriptAction::OpenChangesDrawer => self.open_drawer(DrawerKind::Changes).await,
             TranscriptAction::OpenPlanDrawer => self.open_drawer(DrawerKind::Plan).await,
             TranscriptAction::OpenToolboxDrawer => self.open_drawer(DrawerKind::Toolbox).await,
-            TranscriptAction::OpenSessions => self.open_sessions_overlay().await,
+            TranscriptAction::OpenSessions => self.open_sessions_overlay(),
             TranscriptAction::OpenModels => self.open_models_overlay(1),
             TranscriptAction::ResumeSession(id) => {
                 if let Err(err) = self.attach_session(id).await {
@@ -366,7 +366,7 @@ impl App<'_> {
                 return;
             }
             (true, false, KeyCode::Char('s')) => {
-                self.open_sessions_overlay().await;
+                self.open_sessions_overlay();
                 return;
             }
             (true, false, KeyCode::Char('n')) => {

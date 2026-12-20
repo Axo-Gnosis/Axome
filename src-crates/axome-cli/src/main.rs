@@ -239,7 +239,7 @@ mod tests {
                     .unwrap()
                     .take_launch_options(is_print);
             assert_eq!(launch.continue_latest, is_print);
-            assert_eq!(launch.target(&[]).as_deref(), Some("requested"));
+            assert_eq!(launch.target(&[], "folder").as_deref(), Some("requested"));
         }
         assert!(
             Cli::try_parse_from(["axome-cli", "--continue"])

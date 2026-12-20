@@ -50,7 +50,11 @@ use tokio::runtime::Handle;
 use crate::{
     errors::ApiError,
     events::{deliver, EventSink, HostEvent},
-    services::{db::DatabaseService, notes::NotesService, session_index::SessionIndexService},
+    services::{
+        db::DatabaseService,
+        notes::NotesService,
+        session_index::{Mark, SessionIndexService},
+    },
 };
 use live::LiveSession;
 
@@ -711,6 +715,7 @@ impl AxoService {
         Ok(Some(Held {
             service: self,
             live,
+            admitted: false,
         }))
     }
 
@@ -720,6 +725,16 @@ impl AxoService {
             Loaded::RootClosed { .. } => Err(ApiError::InvalidArgument(
                 "Session is read-only until resumed".into(),
             )),
+        }
+    }
+
+    /// `live` for input that starts or joins a run, admitted so `finish` refuses until it lands.
+    async fn admitted(&self, folder: &Path, id: &str) -> Result<Held<'_>, ApiError> {
+        // Evicted between load and admission: load again, which refuses a chat now Done.
+        loop {
+            if let Some(held) = self.live(folder, id).await?.admit() {
+                return Ok(held);
+            }
         }
     }
 
@@ -858,6 +873,7 @@ impl AxoService {
         Ok(Held {
             service: self,
             live,
+            admitted: false,
         })
     }
 
@@ -885,15 +901,16 @@ impl AxoService {
         items
     }
 
+    fn index(&self) -> Option<Arc<SessionIndexService>> {
+        self.index.get().and_then(Weak::upgrade)
+    }
+
     fn is_done(&self, id: &str) -> bool {
-        self.index
-            .get()
-            .and_then(Weak::upgrade)
-            .is_some_and(|index| index.is_done(id))
+        self.index().is_some_and(|index| index.is_done(id))
     }
 
     fn run_ended(&self, id: &str) {
-        if let Some(index) = self.index.get().and_then(Weak::upgrade) {
+        if let Some(index) = self.index() {
             if let Err(error) = index.set_unseen(id, true) {
                 tracing::warn!(%error, id, "could not mark chat unseen");
             }
@@ -901,7 +918,7 @@ impl AxoService {
     }
 
     fn schedule_refresh(&self, folder: &Path) {
-        if let Some(index) = self.index.get().and_then(Weak::upgrade) {
+        if let Some(index) = self.index() {
             index.schedule(folder);
         }
     }
@@ -1049,7 +1066,16 @@ impl AxoService {
     /// Removes `id` (and, for a root, its children) from the registry, tells their
     /// subscribers, and retires them under the registry lock. Returns them, target last.
     fn evict(&self, id: &str, message: &str, capture: bool) -> Vec<Arc<LiveSession>> {
-        let mut sessions = self.sessions.lock();
+        self.evict_locked(&mut self.sessions.lock(), id, message, capture)
+    }
+
+    fn evict_locked(
+        &self,
+        sessions: &mut HashMap<String, Arc<LiveSession>>,
+        id: &str,
+        message: &str,
+        capture: bool,
+    ) -> Vec<Arc<LiveSession>> {
         let Some(target) = sessions.remove(id) else {
             return Vec::new();
         };
@@ -1518,13 +1544,23 @@ impl AxoService {
         }
     }
 
-    pub(crate) async fn resume(&self, folder: &Path, id: &str) -> Result<String, ApiError> {
+    pub(crate) async fn resume(&self, folder: &Path, id: &str) -> Result<(), ApiError> {
         self.ensure_open()?;
-        let Loaded::Live(held) = self.load(folder, id, true).await? else {
-            return Err(ApiError::NotFound(
-                "Parent root session no longer exists".into(),
-            ));
+        // Admitted, so `finish` cannot mark the chat Done again before the mark is cleared.
+        let held = loop {
+            let Loaded::Live(held) = self.load(folder, id, true).await? else {
+                return Err(ApiError::NotFound(
+                    "Parent root session no longer exists".into(),
+                ));
+            };
+            if let Some(held) = held.admit() {
+                break held;
+            }
         };
+        let root = held.root_id.clone().unwrap_or_else(|| held.id.clone());
+        if let Some(index) = self.index() {
+            index.set_mark(&root, Mark::Done, false)?;
+        }
         let subs = self
             .readonly_subscribers
             .lock()
@@ -1533,7 +1569,7 @@ impl AxoService {
         for (attach_id, sink) in subs {
             let _ = held.subscribe(attach_id, sink);
         }
-        Ok(held.root_id.clone().unwrap_or_else(|| held.id.clone()))
+        Ok(())
     }
 
     /// Detaches only while `sink` is still the registered one, so a stale
@@ -1568,9 +1604,48 @@ impl AxoService {
         Ok(())
     }
 
+    /// Marks an idle root chat Done, then unloads it. `opening` keeps a load from registering
+    /// it and the registry lock keeps input from being admitted between the idle check and
+    /// the eviction, so subscribers hear `Closed` only once the mark is durable and any
+    /// reattach sees a read-only chat. If the mark cannot be written, the chat stays open.
+    /// Background work that admitted nothing (title generation) is cancelled with the unload.
     pub(crate) async fn finish(&self, id: &str) -> Result<(), ApiError> {
-        self.require_idle_root(id, "Stop the chat before marking it done")?;
-        self.close(id).await
+        let opening = self.opening.lock().await;
+        let (index, evicted, changed) = {
+            let mut sessions = self.sessions.lock();
+            if let Some(live) = sessions.get(id) {
+                if live.root_id.is_some() {
+                    return Err(ApiError::NotFound(format!("chat {id}")));
+                }
+                let idle = live.idle_and_unadmitted()
+                    && children_of(&sessions, id)
+                        .all(|child| sessions[child].idle_and_unadmitted());
+                if !idle {
+                    return Err(ApiError::InvalidArgument(
+                        "Stop the chat before marking it done".into(),
+                    ));
+                }
+            }
+            let index = self
+                .index()
+                .ok_or_else(|| ApiError::Internal("session index unavailable".into()))?;
+            // An unknown or unloaded child id must not become a durable flag.
+            if !index.contains(id)? {
+                return Err(ApiError::NotFound(format!("chat {id}")));
+            }
+            // The index takes only its own locks, so using it under the registry lock is
+            // safe; its change event waits until the lock is released.
+            let changed = index.write_mark(id, Mark::Done, true)?;
+            let evicted = self.evict_locked(&mut sessions, id, "Session closed", true);
+            (index, evicted, changed)
+        };
+        drop(opening);
+        if changed {
+            index.emit();
+        }
+        self.close_readonly(id);
+        self.settle_evicted(evicted).await;
+        Ok(())
     }
 
     pub(crate) async fn pack(
@@ -1617,6 +1692,13 @@ impl AxoService {
     }
 
     pub(crate) async fn close(&self, id: &str) -> Result<(), ApiError> {
+        self.close_readonly(id);
+        let evicted = self.evict(id, "Session closed", true);
+        self.settle_evicted(evicted).await;
+        Ok(())
+    }
+
+    fn close_readonly(&self, id: &str) {
         let readonly_subs = self
             .readonly_subscribers
             .lock()
@@ -1628,7 +1710,10 @@ impl AxoService {
                 missing: false,
             });
         }
-        let evicted = self.evict(id, "Session closed", true);
+    }
+
+    /// Announces evicted sessions and waits for their retirement.
+    async fn settle_evicted(&self, evicted: Vec<Arc<LiveSession>>) {
         if let Some(target) = evicted.last() {
             self.emit_session_membership_change(target);
         }
@@ -1638,7 +1723,6 @@ impl AxoService {
         if let Some(root_id) = evicted.last().and_then(|live| live.root_id.as_deref()) {
             self.maybe_unload(root_id);
         }
-        Ok(())
     }
 
     pub(crate) async fn prompt(
@@ -1648,7 +1732,7 @@ impl AxoService {
         request_id: String,
         parts: Vec<ChatPart>,
     ) -> Result<(), ApiError> {
-        let held = self.live(folder, id).await?;
+        let held = self.admitted(folder, id).await?;
         held.live.prompt(request_id, parts).await
     }
     pub(crate) async fn steer(
@@ -1657,7 +1741,7 @@ impl AxoService {
         id: &str,
         parts: Vec<ChatPart>,
     ) -> Result<(), ApiError> {
-        self.live(folder, id)
+        self.admitted(folder, id)
             .await?
             .session
             .steer(convert::parts_from_wire(parts)?)
@@ -1670,7 +1754,7 @@ impl AxoService {
         id: &str,
         parts: Vec<ChatPart>,
     ) -> Result<(), ApiError> {
-        self.live(folder, id)
+        self.admitted(folder, id)
             .await?
             .session
             .follow_up(convert::parts_from_wire(parts)?)
@@ -2617,6 +2701,28 @@ async fn build_readonly_state(
 struct Held<'a> {
     service: &'a AxoService,
     live: Arc<LiveSession>,
+    /// Also counted in the session's admissions; see `admit`.
+    admitted: bool,
+}
+
+impl Held<'_> {
+    /// Admits input to the session if it is still registered. Checked under the registry
+    /// lock `finish` holds from its idle check to the eviction, so Done either sees this
+    /// admission and refuses, or already evicted the session and this returns `None`.
+    fn admit(mut self) -> Option<Self> {
+        let registered = {
+            let sessions = self.service.sessions.lock();
+            let registered = sessions
+                .get(&self.live.id)
+                .is_some_and(|live| Arc::ptr_eq(live, &self.live));
+            if registered {
+                self.live.admit();
+            }
+            registered
+        };
+        self.admitted = registered;
+        registered.then_some(self)
+    }
 }
 
 impl Deref for Held<'_> {
@@ -2629,6 +2735,9 @@ impl Deref for Held<'_> {
 
 impl Drop for Held<'_> {
     fn drop(&mut self) {
+        if self.admitted {
+            self.live.unadmit();
+        }
         self.live.unpin();
         self.service.maybe_unload(&self.live.id);
     }

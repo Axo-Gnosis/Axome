@@ -184,7 +184,7 @@ impl SessionIndexService {
 
     // ponytail: payload-less ChatsChanged makes every client refetch the whole list per
     // change; send changed rows or a folder scope if lists get large.
-    fn emit(&self) {
+    pub(crate) fn emit(&self) {
         if !self.jobs.lock().closed {
             deliver(&self.events, HostEvent::ChatsChanged);
         }
@@ -370,28 +370,31 @@ impl SessionIndexService {
         id: &str,
         write: impl FnOnce(&Connection) -> rusqlite::Result<usize>,
     ) -> Result<bool, ApiError> {
-        let changed = {
-            let db = self.db.write();
-            let jobs = self.jobs.lock();
-            if jobs.closed {
-                return Err(ApiError::Internal("session index is shut down".into()));
-            }
-            let tx = db.conn().unchecked_transaction()?;
-            let changed = write(&tx)? != 0;
-            tx.execute(
-                "DELETE FROM chat_flags WHERE session_id = ?1 AND mark IS NULL AND unseen = 0",
-                [id],
-            )?;
-            tx.commit()?;
-            changed
-        };
-        if changed {
-            self.emit();
+        let db = self.db.write();
+        let jobs = self.jobs.lock();
+        if jobs.closed {
+            return Err(ApiError::Internal("session index is shut down".into()));
         }
+        let tx = db.conn().unchecked_transaction()?;
+        let changed = write(&tx)? != 0;
+        tx.execute(
+            "DELETE FROM chat_flags WHERE session_id = ?1 AND mark IS NULL AND unseen = 0",
+            [id],
+        )?;
+        tx.commit()?;
         Ok(changed)
     }
 
     pub(crate) fn set_mark(&self, id: &str, mark: Mark, on: bool) -> Result<(), ApiError> {
+        if self.write_mark(id, mark, on)? {
+            self.emit();
+        }
+        Ok(())
+    }
+
+    /// `set_mark` without the change event, for a caller holding a lock no event may be
+    /// delivered under; it calls `emit` once that lock is released if this returns `true`.
+    pub(crate) fn write_mark(&self, id: &str, mark: Mark, on: bool) -> Result<bool, ApiError> {
         self.write_flags(id, |conn| if on {
             conn.execute(
                 "INSERT INTO chat_flags (session_id, mark, marked_at) VALUES (?1, ?2, ?3)
@@ -404,8 +407,7 @@ impl SessionIndexService {
                 "UPDATE chat_flags SET mark = NULL, marked_at = NULL WHERE session_id = ?1 AND mark = ?2",
                 params![id, mark.as_str()],
             )
-        })?;
-        Ok(())
+        })
     }
 
     pub(crate) fn set_unseen(&self, id: &str, on: bool) -> Result<bool, ApiError> {
@@ -415,7 +417,11 @@ impl SessionIndexService {
         } else {
             "UPDATE chat_flags SET unseen = 0 WHERE session_id = ?1 AND unseen = 1"
         };
-        self.write_flags(id, |conn| conn.execute(sql, [id]))
+        let changed = self.write_flags(id, |conn| conn.execute(sql, [id]))?;
+        if changed {
+            self.emit();
+        }
+        Ok(changed)
     }
 }
 

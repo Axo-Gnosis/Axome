@@ -5,7 +5,7 @@
 //! - Compact `/` command popup with a right-aligned icon/color legend.
 //! - Live argument autocomplete for `/model`, `/thinking`, `/tier`, `/persona`,
 //!   `/mode`, `/resume`, `/theme`, and JSON-Schema built-in parameters.
-//! - `@` project file fuzzy mentions, paste folding, `axo-predict` ghost text,
+//! - `@` folder file fuzzy mentions, paste folding, `axo-predict` ghost text,
 //!   and full keyboard editing (`Ctrl+Backspace`, `Ctrl+Delete`, word nav, undo/redo).
 
 mod completion;
@@ -28,7 +28,7 @@ use self::completion::{
     parse_builtin_args, split_cmd_and_arg,
 };
 pub use self::completion::{
-    fuzzy_score, scan_project_files, CompletionContext, ComposerPopup, PopupContents, PopupEnter,
+    fuzzy_score, scan_folder_files, CompletionContext, ComposerPopup, PopupContents, PopupEnter,
     SlashKind,
 };
 
@@ -172,7 +172,7 @@ pub struct Composer {
     pub dismissed_at_rev: Option<u64>,
     pub ghost: Option<String>,
     pub keywords: Vec<ChatKeywordMatch>,
-    pub project_files: Vec<String>,
+    pub folder_files: Vec<String>,
 }
 
 impl Default for Composer {
@@ -194,7 +194,7 @@ impl Composer {
             dismissed_at_rev: None,
             ghost: None,
             keywords: Vec::new(),
-            project_files: Vec::new(),
+            folder_files: Vec::new(),
         }
     }
 
@@ -413,14 +413,14 @@ impl Composer {
 
         // 3. `@path` file mention popup.
         if let Some((start, query)) = active_token(before, '@') {
-            let items = fuzzy_match_files(&self.project_files, query, 10);
+            let items = fuzzy_match_files(&self.folder_files, query, 10);
             return (!items.is_empty()).then_some(PopupContents::Mention {
                 token_range: start..cursor,
                 items,
             });
         }
 
-        // 4. `#note` project note mention popup.
+        // 4. `#note` folder note mention popup.
         let (start, query) = active_token(before, '#')?;
         let items = fuzzy_match_notes(ctx.notes, query, 8);
         (!items.is_empty()).then_some(PopupContents::NoteMention {
@@ -1404,7 +1404,7 @@ mod tests {
     #[test]
     fn mention_after_multibyte_whitespace_uses_char_boundary() {
         let mut c = Composer::new();
-        c.project_files = vec!["src/main.rs".into()];
+        c.folder_files = vec!["src/main.rs".into()];
         c.editor.set_text("see\u{3000}@mai");
         c.editor.move_to_end();
         c.refresh_popup(&empty_ctx());
@@ -1625,7 +1625,7 @@ mod tests {
             catalog: None,
             settings: &AxoSettings::default(),
             toolbox: None,
-            sessions: &[],
+            folder_chats: Vec::new(),
             notes: &[],
             current_model: None,
             running: false,
@@ -1662,7 +1662,7 @@ mod tests {
             catalog: None,
             settings: &SETTINGS,
             toolbox: None,
-            sessions: &[],
+            folder_chats: Vec::new(),
             notes: &[],
             current_model: None,
             running: false,
@@ -1705,7 +1705,7 @@ mod tests {
     #[test]
     fn mention_accept_after_home_uses_stored_range_and_dismisses() {
         let mut c = Composer::new();
-        c.project_files = vec!["src/main.rs".into()];
+        c.folder_files = vec!["src/main.rs".into()];
         c.editor.set_text("see @mai");
         c.editor.move_to_end();
         c.refresh_popup(&empty_ctx());
@@ -1763,7 +1763,7 @@ mod tests {
             catalog: None,
             settings: &AxoSettings::default(),
             toolbox: None,
-            sessions: &[],
+            folder_chats: Vec::new(),
             notes: &notes,
             current_model: None,
             running: false,
@@ -1964,7 +1964,7 @@ mod tests {
             catalog: None,
             settings: &AxoSettings::default(),
             toolbox: None,
-            sessions: &[],
+            folder_chats: Vec::new(),
             notes: &[],
             current_model: None,
             running: false,
