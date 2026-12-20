@@ -222,6 +222,10 @@ impl Pipes {
                 let mut frame = Vec::with_capacity(1 + body.len());
                 frame.push(tag);
                 frame.extend_from_slice(&body);
+                // ponytail: Tauri's channel is unbounded, so a stalled webview
+                // reader buffers without limit here and the service's per-stream
+                // bound never engages for the desktop. Unmeasured; measure native
+                // and webview memory with a stalled reader before adding a credit window.
                 if frames(frame).is_err() {
                     break;
                 }

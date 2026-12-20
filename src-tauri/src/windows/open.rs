@@ -1,4 +1,4 @@
-use super::WindowCoordinatorService;
+use super::Windows;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tauri::{Emitter, Manager};
@@ -6,6 +6,10 @@ use tauri::{Emitter, Manager};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum OpenTarget {
+    /// A raw `axome://<machine>/<path>` link; the frontend parses it.
+    Link {
+        url: String,
+    },
     Folder {
         folder_path: String,
     },
@@ -18,10 +22,10 @@ pub enum OpenTarget {
 
 impl OpenTarget {
     fn from_path(path: &str) -> Result<Self, String> {
+        // ponytail: a link to a file on another machine opens as a folder; telling
+        // files from folders there needs the service to resolve the path.
         if path.starts_with("axome://") {
-            return Ok(Self::Folder {
-                folder_path: path.into(),
-            });
+            return Ok(Self::Link { url: path.into() });
         }
         let canonical = Path::new(path)
             .canonicalize()
@@ -46,7 +50,7 @@ impl OpenTarget {
     }
 }
 
-impl WindowCoordinatorService {
+impl Windows {
     pub fn route_open_path(&self, app: &tauri::AppHandle, path: &str) -> Result<(), String> {
         let target = OpenTarget::from_path(path)?;
         let label = self.show_workbench(app)?;
@@ -67,7 +71,7 @@ impl WindowCoordinatorService {
         self.records
             .lock()
             .most_recent()
-            .map(|record| record.label.clone())
+            .map(|record| record.entry.label.clone())
     }
 
     pub(crate) fn show_workbench(&self, app: &tauri::AppHandle) -> Result<String, String> {

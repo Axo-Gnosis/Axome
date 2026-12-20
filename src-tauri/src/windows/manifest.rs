@@ -1,12 +1,10 @@
-use super::{LiveWindowRecord, WindowCoordinatorService};
+use super::Windows;
 use serde::{Deserialize, Serialize};
-use std::{fs, io, path::Path};
+use std::{fs, io};
 use tauri::{
     AppHandle, PhysicalPosition, PhysicalSize, WebviewWindow, WebviewWindowBuilder, WindowEvent,
     Wry,
 };
-
-const MANIFEST_VERSION: u32 = 1;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WindowBounds {
@@ -24,41 +22,15 @@ pub struct WindowManifestEntry {
     pub focus_order: usize,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct WindowManifest {
-    #[serde(default = "default_manifest_version")]
-    pub version: u32,
     #[serde(default)]
     pub windows: Vec<WindowManifestEntry>,
 }
 
-const fn default_manifest_version() -> u32 {
-    MANIFEST_VERSION
-}
-
-impl Default for WindowManifest {
-    fn default() -> Self {
-        Self {
-            version: MANIFEST_VERSION,
-            windows: Vec::new(),
-        }
-    }
-}
-
-impl LiveWindowRecord {
-    pub(super) fn manifest_entry(&self) -> WindowManifestEntry {
-        WindowManifestEntry {
-            label: self.label.clone(),
-            bounds: self.bounds.clone(),
-            maximized: self.maximized,
-            focus_order: self.focus_order,
-        }
-    }
-}
-
-impl WindowCoordinatorService {
-    pub fn load_manifest(path: &Path) -> io::Result<WindowManifest> {
-        match fs::read(path) {
+impl Windows {
+    pub fn load_manifest(&self) -> io::Result<WindowManifest> {
+        match fs::read(&self.manifest_path) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -70,10 +42,11 @@ impl WindowCoordinatorService {
         }
     }
 
-    pub fn save_manifest(&self, path: &Path) -> io::Result<()> {
-        // Serialize the snapshot with its write: native close callbacks run concurrently.
+    pub fn save_manifest(&self) -> io::Result<()> {
+        // Serialize the snapshot with its write: commands and native events can both save.
         let _writer = self.manifest_write.lock();
         let bytes = serde_json::to_vec(&self.current_manifest())?;
+        let path = &self.manifest_path;
         fs::create_dir_all(path.parent().expect("manifest has a desktop directory"))?;
         let temp = path.with_extension("tmp");
         fs::write(&temp, bytes)?;
@@ -85,24 +58,25 @@ impl WindowCoordinatorService {
         let mut windows: Vec<_> = records
             .windows
             .values()
-            .map(LiveWindowRecord::manifest_entry)
+            .map(|record| record.entry.clone())
             .collect();
         // Tauri requests automatic exit after the final window is destroyed.
         if windows.is_empty() {
             windows.extend(records.final_window.clone());
         }
         windows.sort_by_key(|entry| entry.focus_order);
-        WindowManifest {
-            version: MANIFEST_VERSION,
-            windows,
-        }
+        WindowManifest { windows }
     }
 
     pub(super) fn record_bounds(&self, label: &str, window: &WebviewWindow, event: &WindowEvent) {
         let minimized = window.is_minimized().unwrap_or(false);
         let maximized = window.is_maximized().unwrap_or(false);
         let mut records = self.records.lock();
-        let Some(record) = records.windows.get_mut(label) else {
+        let Some(record) = records
+            .windows
+            .get_mut(label)
+            .map(|record| &mut record.entry)
+        else {
             return;
         };
         record.maximized = maximized;
@@ -208,14 +182,14 @@ mod tests {
     fn missing_manifest_defaults_but_invalid_data_and_io_errors_propagate() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("windows.json");
-        let manifest = WindowCoordinatorService::load_manifest(&path).unwrap();
+        let windows = |path: &std::path::Path| Windows::at(path.into(), dir.path().join("webview"));
+        let manifest = windows(&path).load_manifest().unwrap();
         assert!(manifest.windows.is_empty());
-        assert_eq!(manifest.version, MANIFEST_VERSION);
 
         fs::write(&path, "invalid JSON").unwrap();
-        let error = WindowCoordinatorService::load_manifest(&path).unwrap_err();
+        let error = windows(&path).load_manifest().unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        assert!(WindowCoordinatorService::load_manifest(dir.path()).is_err());
+        assert!(windows(dir.path()).load_manifest().is_err());
     }
 
     #[test]

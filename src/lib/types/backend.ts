@@ -23,6 +23,8 @@ export interface FileDeletedPayload {
 }
 
 export type OpenTarget =
+  /** A raw `axome://<machine>/<path>` link, parsed by `parseWorkspaceLink`. */
+  | { type: 'link'; url: string }
   | { type: 'folder'; folder_path: string }
   /** `path` is absolute; `folder_path` is the suggested owning pane. */
   | { type: 'file'; folder_path: string; path: string }

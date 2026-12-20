@@ -21,11 +21,16 @@
 
   async function openTarget(target: OpenTarget): Promise<void> {
     try {
-      if (target.type === 'folder') {
-        const path = target.folder_path
-        await openDraftAt(path.startsWith('axome://') ? await resolveWorkspaceLink(path) : path)
-      } else {
-        await openDraftAt(target.folder_path, [{ type: 'file', path: target.path }])
+      switch (target.type) {
+        case 'link':
+          await openDraftAt(await resolveWorkspaceLink(target.url))
+          break
+        case 'folder':
+          await openDraftAt(target.folder_path)
+          break
+        case 'file':
+          await openDraftAt(target.folder_path, [{ type: 'file', path: target.path }])
+          break
       }
     } catch (error) {
       notify.error('Failed to open path', describeClientError(error))

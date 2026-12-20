@@ -1,4 +1,3 @@
-mod app_state;
 pub mod commands;
 pub mod deep_links;
 mod gdk_env;
@@ -7,11 +6,10 @@ pub mod service;
 mod windows;
 
 use crate::deep_links::{deep_link_arg, launch_path_args};
-use app_state::AppState;
 use std::path::Path;
 use std::sync::Arc;
 use tauri::{Emitter, Manager};
-use windows::WindowCoordinatorService;
+use windows::Windows;
 
 pub type EventSink<T> = Arc<dyn Fn(T) -> Result<(), String> + Send + Sync>;
 
@@ -36,7 +34,7 @@ pub fn run(invoke_handler: impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + '
         // Keep this first: it forwards URL launches to the deep-link plugin,
         // which routes them before this callback runs.
         .plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
-            let state = app.state::<AppState>();
+            let windows = app.state::<Windows>();
             // The plugin already opened workspace links. Pairing links are
             // queued separately and need a visible workbench to claim them.
             let link = deep_link_arg(&argv);
@@ -45,7 +43,7 @@ pub fn run(invoke_handler: impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + '
                     .as_ref()
                     .is_some_and(|url| url.scheme() == "axome-pair")
             {
-                if let Err(error) = state.windows.show_workbench(app) {
+                if let Err(error) = windows.show_workbench(app) {
                     tracing::error!(%error, "Failed to show workbench");
                 }
                 return;
@@ -55,12 +53,12 @@ pub fn run(invoke_handler: impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + '
             }
             let paths = launch_path_args(&argv, Some(Path::new(&cwd)));
             if paths.is_empty() {
-                if let Err(error) = state.windows.create_workbench_window(app, None) {
+                if let Err(error) = windows.create_workbench_window(app, None) {
                     tracing::error!("Failed to create window for second launch: {error}");
                 }
             } else {
                 for path in paths {
-                    if let Err(error) = state.windows.route_open_path(app, &path) {
+                    if let Err(error) = windows.route_open_path(app, &path) {
                         tracing::error!(%path, %error, "External open request refused");
                     }
                 }
@@ -75,10 +73,7 @@ pub fn run(invoke_handler: impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + '
         .on_page_load(|webview, payload| {
             if payload.event() == tauri::webview::PageLoadEvent::Started {
                 webview.state::<Arc<pipe::Pipes>>().revoke(webview.label());
-                webview
-                    .state::<AppState>()
-                    .windows
-                    .mark_loading(webview.label());
+                webview.state::<Windows>().mark_loading(webview.label());
             }
         })
         .on_window_event(|window, event| {
@@ -89,7 +84,7 @@ pub fn run(invoke_handler: impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + '
         .setup(|app| {
             let handle = app.handle().clone();
             let dirs = axome_protocol::local::HostDirs::from_env()?;
-            let state = AppState::new(app.handle(), &dirs);
+            let windows = Windows::new(app.handle(), &dirs);
             app.manage(Arc::new(service::LocalService::new(
                 dirs,
                 Arc::new(move |status| {
@@ -98,10 +93,9 @@ pub fn run(invoke_handler: impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + '
                         .map_err(|e| e.to_string())
                 }),
             )));
-            let manifest = WindowCoordinatorService::load_manifest(&state.manifest_path)?;
-            app.manage(state);
-            let state = app.state::<AppState>();
-            let windows = &state.windows;
+            let manifest = windows.load_manifest()?;
+            app.manage(windows);
+            let windows = app.state::<Windows>();
 
             for entry in manifest.windows {
                 windows
@@ -132,7 +126,7 @@ pub fn run(invoke_handler: impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + '
                     .map_err(std::io::Error::other)?;
             }
 
-            tracing::info!("AppState initialized");
+            tracing::info!("Desktop initialized");
 
             Ok(())
         })
@@ -142,16 +136,11 @@ pub fn run(invoke_handler: impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + '
 
     app.run(|app_handle, event| match event {
         tauri::RunEvent::ExitRequested { .. } => {
-            let state = app_handle.state::<AppState>();
-            state.windows.request_exit();
-            state.windows.wait_for_cleanup();
-            if let Err(error) = state.windows.save_manifest(&state.manifest_path) {
+            let windows = app_handle.state::<Windows>();
+            windows.request_exit();
+            if let Err(error) = windows.save_manifest() {
                 tracing::error!("Failed to save window manifest on exit: {error}");
             }
-        }
-        tauri::RunEvent::Exit => {
-            let state = app_handle.state::<AppState>();
-            state.windows.wait_for_cleanup();
         }
         _ => {}
     });

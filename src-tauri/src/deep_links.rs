@@ -1,6 +1,5 @@
-use crate::app_state::AppState;
+use crate::windows::Windows;
 use parking_lot::Mutex;
-use percent_encoding::percent_decode_str;
 use std::path::{Path, PathBuf};
 use tauri::{Emitter, Manager, WebviewWindow};
 use tauri_plugin_deep_link::DeepLinkExt;
@@ -15,14 +14,14 @@ pub(crate) fn deep_link_arg(argv: &[String]) -> Option<tauri::Url> {
 }
 
 /// Resolve existing launch paths lexically, preserving symlink path forms.
-/// Leave workspace links encoded for the frontend.
+/// Workspace links pass through raw; the frontend parses them.
 pub(crate) fn launch_path_args(argv: &[String], cwd: Option<&Path>) -> Vec<String> {
     argv.iter()
         .skip(1)
         .filter(|arg| !arg.starts_with('-'))
         .filter_map(|arg| {
             if arg.starts_with("axome://") {
-                return parse_workspace_link(arg);
+                return Some(arg.clone());
             }
             let path = match tauri::Url::parse(arg) {
                 Ok(url) if url.scheme() == "file" => {
@@ -42,40 +41,6 @@ pub(crate) fn launch_path_args(argv: &[String], cwd: Option<&Path>) -> Vec<Strin
             (path.is_file() || path.is_dir()).then(|| path.to_string_lossy().into_owned())
         })
         .collect()
-}
-
-/// Validate without rewriting the link; the frontend decodes it exactly once.
-pub(crate) fn parse_workspace_link(link: &str) -> Option<String> {
-    let rest = link.strip_prefix("axome://")?;
-    let machine = &rest[..rest.find('/').unwrap_or(rest.len())];
-    // Only a bare machine id: userinfo, ports, queries, and fragments would make
-    // the target ambiguous.
-    if machine.is_empty()
-        || !machine
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-        || rest
-            .bytes()
-            .any(|b| b <= b' ' || matches!(b, 0x7f | b'?' | b'#'))
-    {
-        return None;
-    }
-    let url = tauri::Url::parse(link).ok()?;
-    let encoded = if url.path().is_empty() {
-        "/"
-    } else {
-        url.path()
-    };
-    // percent_decode_str passes malformed escapes through; reject them instead.
-    if encoded.split('%').skip(1).any(|escape| {
-        !escape
-            .get(..2)
-            .is_some_and(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
-    }) {
-        return None;
-    }
-    let path = percent_decode_str(encoded).decode_utf8().ok()?;
-    (!path.contains('\0')).then(|| link.to_owned())
 }
 
 #[derive(Default)]
@@ -112,15 +77,11 @@ fn open(app: &tauri::AppHandle, urls: Vec<tauri::Url>) {
     let mut pairing: Vec<String> = Vec::new();
     for url in urls {
         match url.scheme() {
-            "axome" => match parse_workspace_link(url.as_str()) {
-                Some(path) => {
-                    if let Err(error) = app.state::<AppState>().windows.route_open_path(app, &path)
-                    {
-                        tracing::error!(%path, %error, "Workspace open request refused");
-                    }
+            "axome" => {
+                if let Err(error) = app.state::<Windows>().route_open_path(app, url.as_str()) {
+                    tracing::error!(%url, %error, "Workspace open request refused");
                 }
-                None => tracing::warn!("Ignoring malformed workspace link: {url}"),
-            },
+            }
             "axome-pair" => pairing.push(url.into()),
             _ => {}
         }
@@ -132,7 +93,7 @@ fn open(app: &tauri::AppHandle, urls: Vec<tauri::Url>) {
         let links = app.state::<DeepLinks>();
         let mut pending = links.0.lock();
         pending.urls.extend(pairing);
-        pending.window = app.state::<AppState>().windows.get_focused_window_label();
+        pending.window = app.state::<Windows>().get_focused_window_label();
     }
     notify(app);
 }
@@ -163,7 +124,7 @@ pub fn notify(app: &tauri::AppHandle) {
             .and_then(|label| app.get_webview_window(label))
             .is_none()
         {
-            pending.window = app.state::<AppState>().windows.get_focused_window_label();
+            pending.window = app.state::<Windows>().get_focused_window_label();
         }
         pending.window.clone()
     };
@@ -186,7 +147,7 @@ pub fn deep_link_take(window: WebviewWindow) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{launch_path_args, parse_workspace_link, PendingLinks};
+    use super::{launch_path_args, PendingLinks};
 
     #[test]
     fn only_target_window_can_claim_each_delivery_once() {
@@ -221,49 +182,6 @@ mod tests {
     fn launch_path_args_returns_empty_for_missing_path() {
         let argv = vec!["axome".into(), "/nonexistent/path/xyz".into()];
         assert!(launch_path_args(&argv, None).is_empty());
-    }
-
-    /// A lone URL argument belongs to the deep-link plugin; several arguments
-    /// reach argv routing, which must preserve the same raw workspace links.
-    #[test]
-    fn launch_path_args_preserves_remote_workspace_uris() {
-        let argv = vec![
-            "axome".into(),
-            "axome://homelab/home/me/my%20project".into(),
-            "axome://homelab/home/me/%ZZ".into(),
-        ];
-        assert_eq!(
-            launch_path_args(&argv, None),
-            vec!["axome://homelab/home/me/my%20project".to_owned()]
-        );
-    }
-
-    #[test]
-    fn workspace_links_preserve_escapes_and_reject_ambiguous_forms() {
-        for link in [
-            "axome://BuildBox/my%20repo/%E6%96%87%E4%BB%B6",
-            "axome://BuildBox/literal%2520name",
-            "axome://BuildBox/a%23b%3Fc",
-            "axome://BuildBox",
-        ] {
-            assert_eq!(parse_workspace_link(link).as_deref(), Some(link));
-        }
-        for link in [
-            "axome://user@host/repo",
-            "axome://host:7420/repo",
-            "axome:///repo",
-            "axome://host/repo?query",
-            "axome://host/repo#fragment",
-            "axome://host/repo?",
-            "axome://host/repo#",
-            "axome://host/%ZZ",
-            "axome://host/%C0%AF",
-            "axome://host/%00",
-            "axome://host/repo\n",
-            "axome://host/my repo",
-        ] {
-            assert_eq!(parse_workspace_link(link), None, "{link:?}");
-        }
     }
 
     #[test]
