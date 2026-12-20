@@ -2738,7 +2738,7 @@ async fn check_unseen_after_lag(abort: bool) {
                     session.abort();
                 }
                 axo::SessionEvent::Entry(seq) => {
-                    if let axo::store::Entry::RunEnd { run_id, .. } = &seq.entry {
+                    if let axo::store::Entry::RunEnd { run_id, .. } = &*seq.entry {
                         break run_id.clone();
                     }
                 }

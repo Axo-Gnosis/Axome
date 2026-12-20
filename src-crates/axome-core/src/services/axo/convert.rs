@@ -306,7 +306,7 @@ impl<'a> TranscriptIndex<'a> {
                     name,
                     is_error,
                     ..
-                } = &seq.entry
+                } = &*seq.entry
                 {
                     let (calls, failed, counts) = map.entry(root_call_id.as_str()).or_default();
                     *calls += 1;
@@ -331,7 +331,7 @@ impl<'a> TranscriptIndex<'a> {
                 starts: HashMap::new(),
             };
             for (at, seq) in self.entries.iter().enumerate() {
-                match &seq.entry {
+                match &*seq.entry {
                     Entry::JobEnd { job_id, .. } => {
                         index.ends.insert(job_id.as_str(), at);
                     }
@@ -356,8 +356,8 @@ impl<'a> TranscriptIndex<'a> {
         let submissions = self.submissions.get_or_init(|| {
             let mut map = HashMap::new();
             for seq in self.entries {
-                if let Entry::Submission { submission_id, .. } = &seq.entry {
-                    map.entry(submission_id.as_str()).or_insert(&seq.entry);
+                if let Entry::Submission { submission_id, .. } = &*seq.entry {
+                    map.entry(submission_id.as_str()).or_insert(&*seq.entry);
                 }
             }
             map
@@ -371,13 +371,13 @@ impl<'a> TranscriptIndex<'a> {
             let mut notices = HashSet::new();
             for seq in self.entries {
                 if let Some(id) = seq.entry.id() {
-                    by_id.insert(id, &seq.entry);
+                    by_id.insert(id, &*seq.entry);
                 }
                 if let Entry::Submission {
                     submission_id,
                     kind: SubmissionKind::Quiet | SubmissionKind::Mail,
                     ..
-                } = &seq.entry
+                } = &*seq.entry
                 {
                     notices.insert(submission_id.as_str());
                 }
@@ -388,7 +388,7 @@ impl<'a> TranscriptIndex<'a> {
                     message: AgentMessage::Llm(Message::User(_)),
                     submission_id,
                     ..
-                } = &seq.entry
+                } = &*seq.entry
                 {
                     if !submission_id
                         .as_deref()
@@ -428,11 +428,11 @@ impl<'a> TranscriptIndex<'a> {
             exit,
             value,
             ..
-        } = &self.entries[*index.ends.get(msg_ref)?].entry
+        } = &*self.entries[*index.ends.get(msg_ref)?].entry
         else {
             unreachable!()
         };
-        match &self.entries[*index.starts.get(job_id)?].entry {
+        match &*self.entries[*index.starts.get(job_id)?].entry {
             Entry::JobStart {
                 command,
                 call_id,
@@ -592,7 +592,7 @@ fn moved_blocks(entries: &[SeqEntry], at: usize) -> u32 {
         target_id,
         replacement: Some(replacement),
         ..
-    } = &entries[at].entry
+    } = &*entries[at].entry
     else {
         return 0;
     };
@@ -606,14 +606,14 @@ fn moved_blocks(entries: &[SeqEntry], at: usize) -> u32 {
             target_id: previous_target,
             replacement: Some(previous),
             ..
-        } = &seq.entry
+        } = &*seq.entry
         {
             if previous_target != target_id {
                 continue;
             }
             std::borrow::Cow::Borrowed(&previous.content)
         } else if seq.entry.id() == Some(target_id.as_str()) {
-            let content = match &seq.entry {
+            let content = match &*seq.entry {
                 Entry::Message { message, .. } => match message {
                     AgentMessage::Llm(Message::User(value)) => serde_json::to_value(&value.content),
                     AgentMessage::Llm(Message::Assistant(value)) => {
@@ -718,7 +718,7 @@ pub(super) fn path_entries(entries: &[SeqEntry], path: &[usize]) -> Vec<ChatEntr
 }
 
 fn entry_with(entries: &[SeqEntry], at: usize, index: &TranscriptIndex<'_>) -> Option<ChatEntry> {
-    let value = &entries.get(at)?.entry;
+    let value = &*entries.get(at)?.entry;
     let base = value.base()?;
     let body = match value {
         Entry::Message {
@@ -984,7 +984,7 @@ pub(super) fn branch(entries: &[SeqEntry]) -> Vec<usize> {
 }
 
 pub(super) fn title(entries: &[SeqEntry]) -> Option<String> {
-    title_of(entries.iter().map(|seq| &seq.entry))
+    title_of(entries.iter().map(|seq| &*seq.entry))
 }
 
 pub(super) fn title_of<'a>(entries: impl IntoIterator<Item = &'a Entry>) -> Option<String> {
@@ -1026,7 +1026,7 @@ pub(super) fn selection(
     let mut thinking = ThinkingLevel::Off;
     let mut tier = ServiceTier::Standard;
     for &at in path {
-        match &entries[at].entry {
+        match &*entries[at].entry {
             Entry::ModelChange {
                 provider, model_id, ..
             } => model = Some((provider, model_id)),
@@ -1075,7 +1075,7 @@ pub(super) fn stats(
             if let Entry::Message {
                 message: AgentMessage::Llm(Message::Assistant(value)),
                 ..
-            } = &entries[at].entry
+            } = &*entries[at].entry
             {
                 Some(value.usage.total_tokens)
             } else {
@@ -1281,7 +1281,7 @@ pub(super) fn nested_calls(
     root_call_id: &str,
 ) -> Vec<ChatNestedToolCall> {
     path.iter()
-        .filter_map(|&index| match &entries[index].entry {
+        .filter_map(|&index| match &*entries[index].entry {
             Entry::NestedToolCall {
                 base,
                 root_call_id: root,
@@ -1442,6 +1442,7 @@ mod tests {
     use super::*;
     use axo::store::{EntryBase, EntryId};
     use axo_ai::{AssistantMessage, SystemMessage, UserMessage};
+    use std::sync::Arc;
 
     fn base(id: &str, parent: Option<&str>) -> EntryBase {
         EntryBase {
@@ -1457,7 +1458,7 @@ mod tests {
             .enumerate()
             .map(|(seq, entry)| SeqEntry {
                 seq: seq as u64,
-                entry,
+                entry: Arc::new(entry),
             })
             .collect()
     }
@@ -2495,7 +2496,7 @@ mod tests {
         let entries = vec![
             SeqEntry {
                 seq: 1,
-                entry: Entry::JobStart {
+                entry: Arc::new(Entry::JobStart {
                     base: base("e1", None),
                     job_id: "bg_1".into(),
                     command: "codemode".into(),
@@ -2507,11 +2508,11 @@ mod tests {
                     script: true,
                     session_id: "s1".into(),
                     started_at: 100,
-                },
+                }),
             },
             SeqEntry {
                 seq: 2,
-                entry: Entry::NestedToolCall {
+                entry: Arc::new(Entry::NestedToolCall {
                     base: base("e2", Some("e1")),
                     root_call_id: "root_1".into(),
                     call_id: "n1".into(),
@@ -2523,11 +2524,11 @@ mod tests {
                     duration_ms: Some(10),
                     admitted_jobs: vec![],
                     delivered_jobs: vec![],
-                },
+                }),
             },
             SeqEntry {
                 seq: 3,
-                entry: Entry::NestedToolCall {
+                entry: Arc::new(Entry::NestedToolCall {
                     base: base("e3", Some("e2")),
                     root_call_id: "root_1".into(),
                     call_id: "n2".into(),
@@ -2539,11 +2540,11 @@ mod tests {
                     duration_ms: Some(20),
                     admitted_jobs: vec![],
                     delivered_jobs: vec![],
-                },
+                }),
             },
             SeqEntry {
                 seq: 4,
-                entry: Entry::JobEnd {
+                entry: Arc::new(Entry::JobEnd {
                     base: base("e4", Some("e3")),
                     job_id: "bg_1".into(),
                     text: "done".into(),
@@ -2555,7 +2556,7 @@ mod tests {
                     files: vec![],
                     run_id: None,
                     usage: None,
-                },
+                }),
             },
         ];
         let index = TranscriptIndex::new(&entries);

@@ -5,6 +5,10 @@ Surveys of axo as Axome sees it. Each was made by a read-only subagent against a
 - **Labels:** claims marked [INFERENCE] were not verified directly.
 - **Axome side:** reports cite Axome at its HEAD of the day where they mention it. Axome had not changed between the `6cdaeb4` and `843cd73` surveys; later surveys follow Axome's own adoption work.
 
+## axo `d73638a` (2026-12-20): pin-bump notes from `1d35b49`
+
+[Shared journal entries](axo-d73638a/entries.md): `SeqEntry::entry` became `Arc<Entry>`.
+
 ## axo `1d35b49` (2026-12-20): pin-bump notes from `5448bd7`
 
 [Model catalog memory](axo-1d35b49/catalog.md): borrowed JSON slices and row-by-row mapping.

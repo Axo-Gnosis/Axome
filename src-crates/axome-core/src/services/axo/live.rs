@@ -328,7 +328,7 @@ impl RelayState {
         let context = snapshot.context;
         let has_children = entries
             .iter()
-            .any(|s| matches!(s.entry, Entry::ChildStart { .. }))
+            .any(|s| matches!(*s.entry, Entry::ChildStart { .. }))
             || snapshot
                 .jobs
                 .iter()
@@ -363,7 +363,7 @@ impl RelayState {
                 name,
                 is_error,
                 ..
-            } = &entries[idx].entry
+            } = &*entries[idx].entry
             {
                 if active_roots.contains(root_call_id.as_str()) {
                     nested_runs
@@ -426,7 +426,7 @@ impl RelayState {
         };
         let submitted = entries
             .iter()
-            .any(|seq| matches!(seq.entry, Entry::Submission { .. }));
+            .any(|seq| matches!(*seq.entry, Entry::Submission { .. }));
         let mut tool_arg_buffers = HashMap::new();
         let streaming = snapshot.streaming.as_ref().map(|m| {
             let mut blocks: Vec<ChatBlock> = m.content.iter().map(convert::block).collect();
@@ -577,7 +577,7 @@ impl RelayState {
         };
         let mut skip_end = review.is_some();
         for &at in self.path.iter().rev() {
-            match &self.entries[at].entry {
+            match &*self.entries[at].entry {
                 Entry::RunEnd { .. } if skip_end => skip_end = false,
                 Entry::RunStart { .. } | Entry::RunResumed { .. } | Entry::RunEnd { .. } => break,
                 Entry::Message {
@@ -923,7 +923,7 @@ impl RelayState {
                 let linear = seq.entry.parent_id()
                     == self.path.last().and_then(|at| self.entries[*at].entry.id())
                     && !matches!(
-                        seq.entry,
+                        *seq.entry,
                         Entry::Leaf { .. } | Entry::ContextEdit { .. } | Entry::Compaction { .. }
                     );
                 let at = self.entries.len();
@@ -933,7 +933,7 @@ impl RelayState {
                 } else {
                     self.path = convert::branch(&self.entries);
                 }
-                let entry = &self.entries[at].entry;
+                let entry = &*self.entries[at].entry;
                 match entry {
                     Entry::Submission { request_id, .. } => {
                         if let Some(request_id) = request_id {
@@ -1337,7 +1337,7 @@ impl LiveSession {
         let toolbox = convert::toolbox(&session, &folder);
         let replied = attach.missed.iter().any(|seq| {
             matches!(
-                seq.entry,
+                *seq.entry,
                 Entry::Message {
                     message: AgentMessage::Llm(Message::Assistant(_)),
                     ..
@@ -1408,7 +1408,7 @@ impl LiveSession {
                         let event = event.as_ref();
                         let refresh_queue = match event {
                             SessionEvent::QueueChanged => true,
-                            SessionEvent::Entry(seq) => match &seq.entry {
+                            SessionEvent::Entry(seq) => match &*seq.entry {
                                 // Pinned axo publishes durable entries, not QueueChanged,
                                 // for delivery and successful withdrawals. Invalidate only:
                                 // axo's current queue still owns the order and provenance.
@@ -1476,7 +1476,7 @@ impl LiveSession {
                             if let Entry::Message {
                                 message: AgentMessage::Llm(Message::Assistant(reply)),
                                 ..
-                            } = &seq.entry
+                            } = &*seq.entry
                             {
                                 if !matches!(
                                     reply.stop_reason,
@@ -1536,7 +1536,7 @@ impl LiveSession {
                                 if let Entry::Submission {
                                     request_id: Some(request_id),
                                     ..
-                                } = &seq.entry
+                                } = &*seq.entry
                                 {
                                     if let Some(waiter) = rebuilt.waiters.remove(request_id) {
                                         let _ = waiter.send(());
@@ -1955,7 +1955,7 @@ impl LiveSession {
     ) -> Option<Option<String>> {
         let exchange = |seq: &SeqEntry| {
             matches!(
-                seq.entry,
+                *seq.entry,
                 Entry::Message {
                     message: AgentMessage::Llm(Message::User(_) | Message::Assistant(_)),
                     ..
@@ -1967,7 +1967,7 @@ impl LiveSession {
         }
         entries
             .rev()
-            .find(|seq| matches!(seq.entry, Entry::Compaction { .. }))
+            .find(|seq| matches!(*seq.entry, Entry::Compaction { .. }))
             .map(|seq| seq.entry.id().map(str::to_owned))
     }
 
@@ -2161,7 +2161,7 @@ impl LiveSession {
             {
                 if let Some(id) = seq.entry.id() {
                     descendants.insert(id.to_owned());
-                    if !matches!(seq.entry, Entry::Leaf { .. })
+                    if !matches!(*seq.entry, Entry::Leaf { .. })
                         && target.as_ref().is_none_or(|(last, _)| *last < seq.seq)
                     {
                         target = Some((seq.seq, id.to_owned()));

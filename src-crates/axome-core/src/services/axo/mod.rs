@@ -2851,7 +2851,7 @@ fn children_usage<'a>(
     permits: &'a tokio::sync::Semaphore,
 ) -> std::pin::Pin<Box<dyn Future<Output = axo_ai::Usage> + Send + 'a>> {
     Box::pin(async move {
-        let children = entries.iter().filter_map(|seq| match &seq.entry {
+        let children = entries.iter().filter_map(|seq| match &*seq.entry {
             Entry::ChildStart {
                 session_id: owner_id,
                 child_session_id,
@@ -2908,7 +2908,7 @@ async fn build_readonly_state(
         &children_usage(&engine.axo, &header.id, &entries, infos_by_id, 0, &permits).await;
     let has_children = entries
         .iter()
-        .any(|s| matches!(s.entry, Entry::ChildStart { .. }));
+        .any(|s| matches!(*s.entry, Entry::ChildStart { .. }));
     let stats = convert::stats(
         &entries,
         &path,
