@@ -35,6 +35,11 @@ function selectChatItem(item: OpenChatItem): ChatItemId {
     onInfo: (title, icon) => updateChatItem(id, { title, icon }),
     onChild: () => updateChatItem(id, { isChild: true }),
     onMissing: () => {
+      // The service retires an unsent draft's session; start a new one in place so its text and folder survive.
+      if (getDraft()?.key === id) {
+        void chats.getController(id)?.recreateSession()
+        return
+      }
       if (!removeOpenItems((entry) => entry.key === id)) return
       saveLastChat(null)
       notify.info('Chat not found', 'The previous axo session no longer exists.')

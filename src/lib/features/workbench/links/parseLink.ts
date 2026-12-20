@@ -1,18 +1,6 @@
 import type { TextRevealTarget } from '$lib/features/workbench/surfaces/text/service.svelte'
 import { schemeOfUrl } from '$lib/utils/urls'
 
-/** Decode external workspace URLs once, before creating an opaque location key. */
-export function parseWorkspaceLink(link: string): { host: string; path: string } | null {
-  if (!/^axome:\/\/[A-Za-z0-9_-]+(?:\/[^?#\x00-\x20\x7f]*)?$/.test(link)) return null
-  try {
-    const url = new URL(link)
-    const path = decodeURIComponent(url.pathname || '/')
-    return path.includes('\0') ? null : { host: url.hostname, path }
-  } catch {
-    return null
-  }
-}
-
 export interface ParsedLinkTarget {
   raw: string
   kind: 'web' | 'uri' | 'file' | 'anchor'

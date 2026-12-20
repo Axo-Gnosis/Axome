@@ -29,15 +29,19 @@ export class LocalService {
   }
 
   // A reconnect replaces the service, invalidating any pending response or link.
-  async perform<T>(request: Promise<T>, apply?: (result: T) => void) {
+  /** Resolves true only when the result was applied: not failed and not superseded. */
+  async perform<T>(request: Promise<T>, apply?: (result: T) => void): Promise<boolean> {
     const current = ++this.revision
     this.busy = true
     this.error = ''
     try {
       const next = await request
-      if (current === this.revision) apply?.(next)
+      if (current !== this.revision) return false
+      apply?.(next)
+      return true
     } catch (cause) {
       if (current === this.revision) this.error = getErrorMessage(cause)
+      return false
     } finally {
       if (current === this.revision) this.busy = false
     }
@@ -58,8 +62,10 @@ export class LocalService {
     return this.update(backend.serverConfig.get())
   }
 
-  setNetwork(enabled: boolean) {
-    return this.update(backend.serverConfig.setNetwork(enabled))
+  /** Resolves true only when the service's own config now reports the requested state. */
+  async setNetwork(enabled: boolean): Promise<boolean> {
+    const applied = await this.update(backend.serverConfig.setNetwork(enabled))
+    return applied && this.config?.network === enabled
   }
 
   setCoordinator(enabled: boolean) {

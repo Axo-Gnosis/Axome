@@ -1,8 +1,7 @@
 import { backend } from '$lib/api/backend'
 import type { Machine, MachineStatus } from '$lib/types/backend'
-import { parseWorkspaceLink } from '$lib/features/workbench/links/parseLink'
 import { getErrorMessage, logClientError } from '$lib/utils/client-error'
-import { locationKey, splitLocation, type HostId } from '$lib/utils/location'
+import { locationKey, parseWorkspaceLink, splitLocation, type HostId } from '$lib/utils/location'
 
 export type MachineView = Machine & MachineStatus
 

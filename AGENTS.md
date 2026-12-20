@@ -80,6 +80,8 @@ Plans and the user-facing reference live in dedicated files. Do not duplicate th
 Run Rust checks inside `nix develop` (so `mold`, `sccache` for dependencies, incremental compilation for workspace crates, and `cargo-nextest` are active). Use the narrowest relevant checks that exist today:
 
 - `bun run check`
+- `bun run check:layering` (lower layers must not import Workbench; see `scripts/check-layering.fish`)
+- `bun test` (the `node:test` files under `src/`)
 - `bun run build`
 - `cargo check --workspace --all-targets`
 - `cargo nextest run -p axome-core` or `cargo nextest run -p axome-server` for backend changes (avoids linking `src-tauri`, which `default-members` selects for bare `cargo test`; pass `--no-pager` to `cargo nextest list` in non-interactive shells)

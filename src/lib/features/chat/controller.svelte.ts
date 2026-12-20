@@ -188,6 +188,11 @@ export class ChatController {
     if (!sent) this.draft = prependQueuedParts(parts, this.draft)
   }
 
+  /** Composer text, an in-progress edit or a pending seed: work held only here, lost if this controller is released. */
+  get hasUnsentWork(): boolean {
+    return hasContent(this.draft) || this.editing !== null || this.#seed !== null
+  }
+
   get busy(): boolean {
     return !!this.state && (this.state.live.running || this.state.live.maintenance !== null)
   }
@@ -283,6 +288,13 @@ export class ChatController {
       this.error = getErrorMessage(error)
       throw error
     }
+  }
+
+  /** Replaces a session the service no longer has with a new one, keeping the composer and folder. */
+  recreateSession(): Promise<void> {
+    this.#sessionId = null
+    // attach stores the failure for the closed-connection status line.
+    return this.attach().catch(() => {})
   }
 
   apply(event: ChatEvent): void {

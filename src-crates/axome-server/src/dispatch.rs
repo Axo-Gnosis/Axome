@@ -1418,7 +1418,8 @@ mod tests {
 
     #[test]
     fn only_explicit_claims_block_removal_after_passive_discovery() {
-        if !isolated("dispatch::tests::only_explicit_claims_block_removal_after_passive_discovery")
+        if isolated("dispatch::tests::only_explicit_claims_block_removal_after_passive_discovery")
+            .is_none()
         {
             return;
         }
@@ -1593,9 +1594,11 @@ mod tests {
 
     #[test]
     fn admitted_blocking_work_outlives_response_and_does_not_reenter_reader() {
-        if !isolated(
+        if isolated(
             "dispatch::tests::admitted_blocking_work_outlives_response_and_does_not_reenter_reader",
-        ) {
+        )
+        .is_none()
+        {
             return;
         }
         tokio::runtime::Builder::new_multi_thread()
@@ -1664,9 +1667,11 @@ mod tests {
 
     #[test]
     fn descendant_owners_refuse_before_drain_and_disconnect_retains_tasks() {
-        if !isolated(
+        if isolated(
             "dispatch::tests::descendant_owners_refuse_before_drain_and_disconnect_retains_tasks",
-        ) {
+        )
+        .is_none()
+        {
             return;
         }
         tokio::runtime::Builder::new_multi_thread()
@@ -1778,7 +1783,7 @@ mod tests {
 
     #[test]
     fn destructive_writer_outlives_response_and_fences_claim_start_and_file_read() {
-        if !isolated("dispatch::tests::destructive_writer_outlives_response_and_fences_claim_start_and_file_read") {
+        if isolated("dispatch::tests::destructive_writer_outlives_response_and_fences_claim_start_and_file_read").is_none() {
             return;
         }
         use std::os::unix::fs::PermissionsExt;

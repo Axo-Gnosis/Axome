@@ -1,12 +1,8 @@
 import { SvelteMap } from 'svelte/reactivity'
 import { backend } from '$lib/api/backend'
-import type { Unsubscribe } from '$lib/api/transport'
 import { chatHostKey } from '$lib/features/chat/identity'
 import { notify } from '$lib/features/notifications/state.svelte'
 import { openSettingsPageFor } from '$lib/features/settings/dialog/actions'
-import { closeSettings } from '$lib/features/settings/dialog/state.svelte'
-import { openChat, openDraftAt } from '$lib/features/workbench/actions.svelte'
-import { openFileLocation } from '$lib/features/workbench/links/openLink'
 import type { MemoryCaptureQuery, MemoryCaptureRun, MemoryCapturedFact } from '$lib/types/backend'
 import { getErrorMessage } from '$lib/utils/client-error'
 import { hostOf, locationKey } from '$lib/utils/location'
@@ -19,10 +15,9 @@ const runs = new SvelteMap<string, CaptureRun>()
 
 /** Set by Review; the chat holding the run claims it (see `revealsIn`), opens its band, and clears it. */
 export const reveal = $state<{ current: { hostKey: string; captureId: number } | null }>({ current: null })
-let reviewRevision = 0
 
 /** The UI path of the folder a run belongs to. */
-function uiFolder(run: CaptureRun): string {
+export function runFolder(run: CaptureRun): string {
   return locationKey(run.server, run.folderPath)
 }
 
@@ -32,7 +27,7 @@ export function revealsIn(folderPath: string, sessionId: string | null): number 
   return target && sessionId !== null && target.hostKey === chatHostKey(folderPath, sessionId) ? target.captureId : null
 }
 
-function upsert(server: string | null, run: MemoryCaptureRun): CaptureRun {
+export function upsertCapture(server: string | null, run: MemoryCaptureRun): CaptureRun {
   const tagged = { ...run, server }
   runs.set(`${server ?? ''}:${run.id}`, tagged)
   return tagged
@@ -86,7 +81,7 @@ export function revertLabel(fact: MemoryCapturedFact): 'Forget' | 'Undo' | null 
 /** Oldest first. */
 export function sessionCaptures(folderPath: string, sessionId: string | null): CaptureRun[] {
   if (!sessionId) return []
-  return sorted((run) => run.sessionId === sessionId && uiFolder(run) === folderPath)
+  return sorted((run) => run.sessionId === sessionId && runFolder(run) === folderPath)
 }
 
 /** Newest first; every folder on the host of `hostFolder`. */
@@ -98,7 +93,7 @@ export function recentCaptures(hostFolder: string | null, bank: string | null): 
 export async function loadCaptures(hostFolder: string | null, query: MemoryCaptureQuery): Promise<void> {
   try {
     const loaded = await backend.memory.captures(query, hostFolder)
-    for (const run of loaded) upsert(hostOf(hostFolder), run)
+    for (const run of loaded) upsertCapture(hostOf(hostFolder), run)
   } catch (error) {
     notify.error('Load memory captures failed', getErrorMessage(error))
   }
@@ -106,72 +101,13 @@ export async function loadCaptures(hostFolder: string | null, query: MemoryCaptu
 
 export async function revertFact(hostFolder: string | null, factId: number): Promise<void> {
   try {
-    upsert(hostOf(hostFolder), await backend.memory.revertFact(factId, hostFolder))
+    upsertCapture(hostOf(hostFolder), await backend.memory.revertFact(factId, hostFolder))
   } catch (error) {
     notify.error('Memory change failed', getErrorMessage(error))
   }
 }
 
-export async function openNote(hostFolder: string | null, fact: MemoryCapturedFact): Promise<void> {
-  await openFileLocation(fact.path, null, hostFolder)
-}
-
-export async function openBank(hostFolder: string | null, bank: string): Promise<void> {
-  try {
-    const directory = await backend.memory.ensureBank(bank, hostFolder)
-    await openDraftAt(locationKey(hostOf(hostFolder), directory))
-  } catch (error) {
-    notify.error('Open memory bank failed', getErrorMessage(error))
-  }
-}
-
 /** Roles on the host the run belongs to, wherever settings are open. */
 export function openRoles(run: CaptureRun): void {
-  openSettingsPageFor('roles', uiFolder(run))
-}
-
-/** Reopen the run's chat, opening its folder if needed; the chat then opens the run's band. */
-export async function reviewCapture(run: CaptureRun): Promise<void> {
-  const revision = ++reviewRevision
-  const folderPath = uiFolder(run)
-  // A failed or superseded navigation must not leave a reveal for a later visit.
-  reveal.current = null
-  try {
-    const itemId = await openChat({
-      folderPath,
-      sessionId: run.sessionId,
-      title: run.title ?? 'Chat'
-    })
-    if (!itemId || revision !== reviewRevision) return
-    reveal.current = { hostKey: chatHostKey(folderPath, run.sessionId), captureId: run.id }
-    closeSettings()
-  } catch (error) {
-    notify.error('Open chat failed', getErrorMessage(error))
-  }
-}
-
-function toast(run: CaptureRun): void {
-  const title = runTitle(run)
-  if (run.error) {
-    notify.error(
-      `Memory couldn’t save from “${title}”`,
-      `${run.error} ${run.facts.length ? 'It' : 'Nothing was saved; it'} will try again next time this chat closes or compacts.`,
-      { actions: run.noModel ? [{ label: 'Open Roles', run: () => openRoles(run) }] : [] }
-    )
-    return
-  }
-  const { added, updated, known } = factCounts(run)
-  const n = added + updated
-  const changed = [added && `${added} new`, updated && `${updated} updated`].filter(Boolean).join(', ')
-  const knownText = known === 0 ? '' : known === 1 ? ' One was already known.' : ` ${known} were already known.`
-  notify.success(`Memory saved ${n} ${n === 1 ? 'fact' : 'facts'} from “${title}”`, `${changed}.${knownText}`, {
-    actions: [{ label: 'Review', run: () => reviewCapture(run) }]
-  })
-}
-
-export function startMemoryCaptures(): Promise<Unsubscribe> {
-  return backend.memory.onCaptureChanged(({ server, capture, notify }) => {
-    const run = upsert(server, capture)
-    if (notify) toast(run)
-  })
+  openSettingsPageFor('roles', runFolder(run))
 }

@@ -10,17 +10,15 @@
   import {
     isShown,
     loadCaptures,
-    openBank,
     openRoles,
-    openNote,
     recentCaptures,
     revertFact,
     revertLabel,
-    reviewCapture,
     runTitle,
     sessionCaptures,
     type CaptureRun
   } from '$lib/features/memory/captures.svelte'
+  import { openBank, openNote, reviewCapture } from '$lib/features/memory/actions'
   import { formatClock } from '$lib/features/chat/format'
   import { openOwnedPath } from '$lib/features/workbench/links/openLink'
   import Icon from '$lib/icons/Icon.svelte'

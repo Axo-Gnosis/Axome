@@ -12,7 +12,7 @@ use std::{fs, time::Duration};
 
 #[test]
 fn transfer_copies_a_chat_between_machines() -> Result<()> {
-    if !isolated("chats::transfer_copies_a_chat_between_machines") {
+    if isolated("chats::transfer_copies_a_chat_between_machines").is_none() {
         return Ok(());
     }
     tokio::runtime::Builder::new_multi_thread()

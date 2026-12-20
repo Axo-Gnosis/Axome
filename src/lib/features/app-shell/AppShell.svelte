@@ -44,7 +44,7 @@
   import type { Snippet } from 'svelte'
   import { initDeepLinks } from '$lib/features/machines/deepLink.svelte'
   import { initMachines } from '$lib/features/machines/state.svelte'
-  import { startMemoryCaptures } from '$lib/features/memory/captures.svelte'
+  import { startMemoryCaptures } from '$lib/features/memory/actions'
 
   let { children }: { children: Snippet } = $props()
 

@@ -8,14 +8,8 @@
   import { notify } from '$lib/features/notifications/state.svelte'
   import { getSettings, getSettingsHost, loadSettings, saveMemorySettings } from '../state/settings.svelte'
   import { setSettingsPage } from '../dialog/state.svelte'
-  import {
-    loadCaptures,
-    openBank,
-    recentCaptures,
-    reviewCapture,
-    runSummary,
-    runTitle
-  } from '$lib/features/memory/captures.svelte'
+  import { openBank, reviewCapture } from '$lib/features/memory/actions'
+  import { loadCaptures, recentCaptures, runSummary, runTitle } from '$lib/features/memory/captures.svelte'
   import type { MemorySettings, MemoryStatus } from '$lib/types/backend'
   import { getErrorMessage } from '$lib/utils/client-error'
   import { timeAgo } from '$lib/utils/date'

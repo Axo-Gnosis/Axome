@@ -15,7 +15,7 @@ fn constructs_without_a_runtime() -> anyhow::Result<()> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn stop_holds_autostart_until_retry() -> anyhow::Result<()> {
-    let Some(home) = common::isolated_home("service_lifecycle::stop_holds_autostart_until_retry")
+    let Some(home) = common::isolated("service_lifecycle::stop_holds_autostart_until_retry")
     else {
         return Ok(());
     };
@@ -50,7 +50,7 @@ async fn stop_holds_autostart_until_retry() -> anyhow::Result<()> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn reconnects_after_restart() -> anyhow::Result<()> {
-    let Some(home) = common::isolated_home("service_lifecycle::reconnects_after_restart") else {
+    let Some(home) = common::isolated("service_lifecycle::reconnects_after_restart") else {
         return Ok(());
     };
     let dirs = HostDirs::under(&home);

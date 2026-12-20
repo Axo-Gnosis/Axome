@@ -1234,12 +1234,11 @@ async fn multi_client_pty_and_chat_fanout(f: &Fixture) -> Result<()> {
 
 #[test]
 fn browser_closes_attached_chat_after_worktree_removal() -> Result<()> {
-    if !support::test_support::isolated(
+    let Some(home) = support::test_support::isolated(
         "web_transport::browser_closes_attached_chat_after_worktree_removal",
-    ) {
+    ) else {
         return Ok(());
-    }
-    let home = PathBuf::from(std::env::var_os("HOME").context("isolated HOME missing")?);
+    };
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
@@ -1506,10 +1505,10 @@ async fn run(home: &Path) -> Result<()> {
 
 #[test]
 fn web_transport_contract() -> Result<()> {
-    if !support::test_support::isolated("web_transport::web_transport_contract") {
+    let Some(home) = support::test_support::isolated("web_transport::web_transport_contract")
+    else {
         return Ok(());
-    }
-    let home = PathBuf::from(std::env::var_os("HOME").context("isolated HOME missing")?);
+    };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;

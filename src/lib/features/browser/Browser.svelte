@@ -16,7 +16,6 @@
   import { getErrorMessage } from '$lib/utils/client-error'
   import { machineTone } from '$lib/features/machines/machineTone'
   import { getMachines, machineName, resolveMachine } from '$lib/features/machines/state.svelte'
-  import { parseWorkspaceLink } from '$lib/features/workbench/links/parseLink'
   import { StatusDot } from '$lib/components/ui/status-dot'
   import { openMachines } from '$lib/features/machines/actions'
   import { getActiveFolderPath } from '$lib/features/workbench/state.svelte'
@@ -37,7 +36,7 @@
   import type { FolderEntry, MachineState } from '$lib/types/backend'
   import { cn } from '$lib/utils/cn'
   import { logicalKey } from '$lib/utils/keyboardEvent'
-  import { hostOf, locationKey, splitLocation } from '$lib/utils/location'
+  import { hostOf, locationKey, parseWorkspaceLink, splitLocation, workspaceLink } from '$lib/utils/location'
   import { basename, folderName, normalizeAbsolutePath, parentFolder } from '$lib/utils/paths'
   import { createTrackedAsyncLoad } from '$lib/utils/trackedAsyncLoad.svelte'
   import PathBar from './PathBar.svelte'
@@ -328,7 +327,7 @@
   function editablePath(key: string): string {
     const { host, path } = splitLocation(key)
     if (!host) return path
-    return locationKey(machineName(host), path.split('/').map(encodeURIComponent).join('/'))
+    return workspaceLink(machineName(host), path)
   }
 
   function parseLocation(value: string): { servers: boolean; dir: string | null; leaf: string } | null {

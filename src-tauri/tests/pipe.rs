@@ -14,7 +14,7 @@ fn channel<T: Send + 'static>() -> (EventSink<T>, mpsc::UnboundedReceiver<T>) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn call_event_and_pty() -> anyhow::Result<()> {
-    let Some(home) = common::isolated_home("pipe::call_event_and_pty") else {
+    let Some(home) = common::isolated("pipe::call_event_and_pty") else {
         return Ok(());
     };
     let dirs = HostDirs::under(&home);

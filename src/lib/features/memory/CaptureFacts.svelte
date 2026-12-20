@@ -2,7 +2,8 @@
   import { Button } from '$lib/components/ui/button'
   import type { MemoryCapturedFact } from '$lib/types/backend'
   import { cn } from '$lib/utils/cn'
-  import { openNote, revertFact, revertLabel, type CaptureRun } from './captures.svelte'
+  import { openNote } from './actions'
+  import { revertFact, revertLabel, type CaptureRun } from './captures.svelte'
 
   let { run, hostFolder }: { run: CaptureRun; hostFolder: string | null } = $props()
 

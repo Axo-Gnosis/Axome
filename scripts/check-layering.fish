@@ -1,10 +1,16 @@
 #!/usr/bin/env fish
 
-# Stores, registries, managers and row builders may not depend on Workbench.
+# Lower layers may not depend on Workbench: the api, state and utils directories, the
+# non-component modules of the inbox and machine features, and the stores, registries,
+# managers and row builders elsewhere. Components (*.svelte) may import Workbench actions.
 rg --line-number --multiline \
+    -g 'src/lib/api/**' \
+    -g 'src/lib/state/**' \
+    -g 'src/lib/utils/**' \
+    -g 'src/lib/features/{locations,active-work,machines,sessions}/**/*.ts' \
     -g '**/state.svelte.ts' \
     -g '**/features/settings/state/*.svelte.ts' \
-    -g '**/features/sessions/items.ts' \
+    -g '**/features/memory/captures.svelte.ts' \
     -g '**/features/chat/registry.ts' \
     -g '**/features/chat/elements/tool/{readOutput,searchOutput}.ts' \
     -g '**/features/terminal/*.ts' \

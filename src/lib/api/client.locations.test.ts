@@ -160,5 +160,7 @@ test('host events retain relative fields and filter remote machine changes', () 
   for (const source of [host, null]) {
     dispatchHostEvent(source, { kind: 'machines_changed', payload: null }, emit)
   }
-  assert.deepEqual(received, [['machines-changed', null]])
+  assert.deepEqual(received.splice(0), [['machines-changed', null]])
+  dispatchHostEvent(host, { kind: 'from_a_newer_peer', payload: null }, emit)
+  assert.deepEqual(received, [])
 })

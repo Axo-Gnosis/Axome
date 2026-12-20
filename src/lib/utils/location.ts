@@ -24,3 +24,20 @@ export function hostRootKey(key: string | null | undefined): string | null {
   const host = hostOf(key)
   return host === null ? null : locationKey(host, '/')
 }
+
+/** Decode an external `axome://<host>/<path>` link once, before creating an opaque location key. */
+export function parseWorkspaceLink(link: string): { host: string; path: string } | null {
+  if (!/^axome:\/\/[A-Za-z0-9_-]+(?:\/[^?#\x00-\x20\x7f]*)?$/.test(link)) return null
+  try {
+    const url = new URL(link)
+    const path = decodeURIComponent(url.pathname || '/')
+    return path.includes('\0') ? null : { host: url.hostname, path }
+  } catch {
+    return null
+  }
+}
+
+/** The external link for an absolute path on `host`; `parseWorkspaceLink` reverses it. */
+export function workspaceLink(host: string, path: string): string {
+  return locationKey(host, path.split('/').map(encodeURIComponent).join('/'))
+}

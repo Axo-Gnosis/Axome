@@ -338,10 +338,10 @@ async fn folder_root(client: &RemoteClient, home: &Path) -> Result<()> {
 
 #[test]
 fn host_operations_over_paired_quic() -> Result<()> {
-    if !support::test_support::isolated("host_ops::host_operations_over_paired_quic") {
+    let Some(home) = support::test_support::isolated("host_ops::host_operations_over_paired_quic")
+    else {
         return Ok(());
-    }
-    let home = std::path::PathBuf::from(std::env::var_os("HOME").context("missing HOME")?);
+    };
     let working_directory = home.join("host-working-directory");
     fs::create_dir(&working_directory)?;
     std::env::set_current_dir(&working_directory)?;
@@ -378,7 +378,8 @@ fn host_operations_over_paired_quic() -> Result<()> {
 
 #[test]
 fn daemon_persists_presentation_sections() -> Result<()> {
-    if !support::test_support::isolated("host_ops::daemon_persists_presentation_sections") {
+    if support::test_support::isolated("host_ops::daemon_persists_presentation_sections").is_none()
+    {
         return Ok(());
     }
     tokio::runtime::Builder::new_multi_thread()

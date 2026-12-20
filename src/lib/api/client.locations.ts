@@ -226,7 +226,9 @@ export function dispatchHostEvent(
       payload = { ...data, server: host }
       break
     default:
-      throw new Error(`Unknown host event: ${kind}`)
+      // A newer peer may send kinds this build does not know; tearing down control over it would loop reconnects.
+      console.warn(`Dropping unknown host event: ${kind}`)
+      return
   }
   emit(kind.replaceAll('_', '-'), payload)
 }

@@ -273,7 +273,7 @@ mod tests {
     // other concurrently running unit tests.
     #[test]
     fn folder_ownership_and_concurrent_rearm() {
-        if !isolated("folders::tests::folder_ownership_and_concurrent_rearm") {
+        if isolated("folders::tests::folder_ownership_and_concurrent_rearm").is_none() {
             return;
         }
         let scratch = tempfile::tempdir().unwrap();

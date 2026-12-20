@@ -15,7 +15,7 @@
     joinBlocked
   }: {
     network?: boolean
-    turnOn?: () => Promise<void>
+    turnOn?: () => Promise<boolean>
     joinBlocked?: string
   } = $props()
 
@@ -74,7 +74,12 @@
     const submittedName = name
     const replacing = !!existing
     try {
-      if (join && openThis && network === false) await turnOn?.()
+      // The link is single-use: never spend it unless the promised incoming access is really on.
+      if (join && openThis && network === false && !(await turnOn?.())) {
+        error =
+          'Could not turn on incoming access, so the list was not joined. Check the service settings and try again.'
+        return
+      }
       const machine = await backend.machines.pair(submitted, submittedName, replacing)
       notify.success(
         join ? `Joined ${machine.name}'s machines` : replacing ? `Re-paired ${machine.name}` : `Paired ${machine.name}`

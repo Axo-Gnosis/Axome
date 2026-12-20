@@ -60,9 +60,13 @@ export function selectOpenItem(key: ChatItemId): void {
   if (!current) return
   if (items[0] !== current) items = [current, ...items.filter((item) => item !== current)]
   commitSelection(key)
-  if (items.length > MAX_VIEWS) {
-    const draft = getDraft()
-    const oldest = items.findLast((item) => item !== current && item !== draft)
+  // Releasing a view drops its unsent work, so the cache stays past the cap rather than evict one that has any.
+  const draft = getDraft()
+  while (items.length > MAX_VIEWS) {
+    const oldest = items.findLast(
+      (item) => item !== current && item !== draft && !chats.getController(item.key)?.hasUnsentWork
+    )
+    if (!oldest) break
     removeOpenItems((item) => item === oldest)
   }
 }
