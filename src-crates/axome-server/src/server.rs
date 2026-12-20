@@ -3,7 +3,7 @@ use crate::{
     instance::{private_dir, Instance},
     open::{serve_open, OpenOutcome},
     route::{self, Destination},
-    session::{cleanup_session, Session},
+    session::{cleanup_session, Client, Session},
     stream::{StreamReader, StreamWriter},
     web::{self, WebHeartbeat},
 };
@@ -335,7 +335,8 @@ pub(crate) async fn run_server(
                 let Some(incoming) = incoming else {
                     break;
                 };
-                let Ok(permit) = Arc::clone(&context.permits).try_acquire_owned() else {
+                let budget = if local { &context.local_connections } else { &context.remote_connections };
+                let Ok(permit) = Arc::clone(budget).try_acquire_owned() else {
                     incoming.refuse();
                     continue;
                 };
@@ -396,22 +397,26 @@ async fn run_connection(
     let mut revoked = context.revoked.subscribe();
     let dirs = host.dirs.clone();
     let static_keys = context.authorized_keys_file.clone();
-    let authorized = local
-        || match tokio::task::spawn_blocking(move || {
+    let client = if local {
+        Client::Local
+    } else {
+        let paired = match tokio::task::spawn_blocking(move || {
             crate::auth::is_authorized(&dirs.config, &dirs.data, id, static_keys.as_deref())
         })
         .await
         {
-            Ok(authorized) => authorized,
+            Ok(paired) => paired,
             Err(error) => {
                 tracing::warn!(%error, "authorized key lookup task failed");
                 false
             }
         };
-    if !authorized {
-        tracing::info!(%id, "unpaired client connected; pair it or add this id to authorized keys");
-    }
-    let session = Arc::new(Mutex::new(Session::new(Some(id), authorized, local)));
+        if !paired {
+            tracing::info!(%id, "unpaired client connected; pair it or add this id to authorized keys");
+        }
+        Client::Machine { id, paired }
+    };
+    let session = Arc::new(Mutex::new(Session::new(client)));
     let mut streams = JoinSet::new();
 
     loop {
@@ -480,7 +485,7 @@ async fn process_stream(
     // text), so the budget is chosen from this connection's auth state before
     // any body is read: a stranger still cannot make the daemon allocate more
     // than the intake cap.
-    let limit = if session.lock().await.authorized {
+    let limit = if session.lock().await.require_paired().is_ok() {
         MAX_FRAME_BYTES
     } else {
         MAX_REQUEST_FRAME_BYTES

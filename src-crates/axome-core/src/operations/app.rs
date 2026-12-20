@@ -11,13 +11,11 @@ impl Host {
     }
 
     pub fn app_state_put(&self, key: String, value_json: String) -> Result<(), ApiError> {
-        require_writable_app_state_key(&key)?;
         let db = self.db.write();
         AppStateKvService::put(db.conn(), &key, &value_json).map_err(ApiError::Database)
     }
 
     pub fn app_state_delete(&self, key: String) -> Result<(), ApiError> {
-        require_writable_app_state_key(&key)?;
         let db = self.db.write();
         AppStateKvService::delete(db.conn(), &key).map_err(ApiError::Database)
     }
@@ -29,11 +27,4 @@ impl Host {
     ) -> Result<AppRuntimeInfo, ApiError> {
         Ok(read_runtime_info(name, version))
     }
-}
-
-fn require_writable_app_state_key(key: &str) -> Result<(), ApiError> {
-    if key == "inbox_cutover" {
-        return Err(ApiError::InvalidArgument(format!("{key} is reserved")));
-    }
-    Ok(())
 }

@@ -98,6 +98,15 @@ impl Fixture {
     fn origin(&self) -> String {
         format!("http://{}", self.addr())
     }
+    async fn local_client(&self) -> Result<axome_client::RemoteClient> {
+        let dirs = serve_dirs(
+            &self.home.join("server-config"),
+            &self.home.join("server-data"),
+        )
+        .dirs;
+        let service = axome_client::local::discover(&dirs)?;
+        Ok(axome_client::local::connect(&dirs, &service).await?)
+    }
     async fn control(&self) -> Result<(Socket, String)> {
         let mut ws = connect(self.addr(), "/ws", Some(&self.origin())).await?;
         ws.send(Message::Text(json!({"hello":{}}).to_string().into()))
@@ -506,6 +515,22 @@ async fn startup_and_policy(f: &Fixture) -> Result<()> {
         None | Some(Ok(Message::Close(_)) | Err(_)) => {}
         other => bail!("retired control dispatched a stream open: {other:?}"),
     }
+    Ok(())
+}
+
+/// The web page is never a client on this computer, whatever origin it has.
+async fn local_only_rows_refuse_the_web(f: &Fixture) -> Result<()> {
+    let (mut ws, _) = f.control().await?;
+    for (id, request) in (1..).zip(support::local_only_requests()) {
+        let response = rpc(&mut ws, id, request.clone()).await?;
+        assert!(
+            matches!(&response, Err(WireError::Unauthorized { message }) if message == "only available to clients on this computer"),
+            "{request:?}: {response:?}"
+        );
+    }
+    // The same socket still serves the rows the page may call.
+    put_state(&mut ws, 100, STATE_KEY, STATE_VALUE).await?;
+    ws.close(None).await?;
     Ok(())
 }
 
@@ -1252,6 +1277,95 @@ fn browser_closes_attached_chat_after_worktree_removal() -> Result<()> {
         })
 }
 
+#[test]
+fn web_control_reaches_another_machine() -> Result<()> {
+    let Some(home) =
+        support::test_support::isolated("web_transport::web_control_reaches_another_machine")
+    else {
+        return Ok(());
+    };
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let hub = Fixture::start(&home.join("hub")).await?;
+            let machine = Fixture::start(&home.join("machine")).await?;
+            let result = routed_control_scenario(&hub, &machine).await;
+            hub.handle.shutdown().await;
+            machine.handle.shutdown().await;
+            result
+        })
+}
+
+async fn routed_control_scenario(hub: &Fixture, machine: &Fixture) -> Result<()> {
+    let link = machine
+        .local_client()
+        .await?
+        .pairing_create(Some("127.0.0.1".into()), false)
+        .await?;
+    let id = hub
+        .local_client()
+        .await?
+        .machine_pair(link, "B".into(), false)
+        .await?
+        .id;
+    // A value only B holds proves B answered.
+    let (mut direct, _) = machine.control().await?;
+    put_state(&mut direct, 1, STATE_KEY, "held-by-b").await?;
+    let (mut ws, _) = hub.control().await?;
+    let routed = |request_id: u64, request: Request| {
+        Message::Text(
+            json!({"id": request_id, "host": id, "request": request})
+                .to_string()
+                .into(),
+        )
+    };
+    ws.send(routed(
+        1,
+        Request::AppStateGet {
+            key: STATE_KEY.into(),
+        },
+    ))
+    .await?;
+    let reply = timeout(WAIT, next_reply(&mut ws)).await??;
+    assert_eq!(reply["id"], 1);
+    let value = serde_json::from_value::<Response>(reply["response"].clone())?
+        .checked()?
+        .app_state_get()
+        .checked()?;
+    assert_eq!(value.as_deref(), Some("held-by-b"));
+    // B's folder events arrive on the hub's control socket tagged with B.
+    let folder = machine.folder();
+    ws.send(routed(
+        2,
+        Request::FilesWatchDirs {
+            project_path: folder.clone(),
+            dirs: vec![String::new()],
+        },
+    ))
+    .await?;
+    let reply = timeout(WAIT, next_reply(&mut ws)).await??;
+    assert_eq!(reply["id"], 2);
+    serde_json::from_value::<Response>(reply["response"].clone())?
+        .checked()?
+        .files_watch_dirs()
+        .checked()?;
+    fs::write(machine.repo.join("routed-watch.txt"), "changed")?;
+    timeout(WAIT, async {
+        loop {
+            let frame = next_text(&mut ws).await?;
+            if frame["event"]["event"]["kind"] == "files_changed" {
+                assert_eq!(frame["event"]["host"], id.as_str());
+                assert_eq!(frame["event"]["event"]["payload"]["folder_path"], folder);
+                return Ok::<_, anyhow::Error>(());
+            }
+        }
+    })
+    .await
+    .context("forwarded event absent")??;
+    Ok(())
+}
+
 async fn browser_chat_worktree_scenario(host: &Fixture, other: &Fixture) -> Result<()> {
     async fn attach(f: &Fixture, connection: &str, folder_path: &str) -> Result<Socket> {
         let mut chat = f
@@ -1481,6 +1595,9 @@ async fn run(home: &Path) -> Result<()> {
     startup_and_policy(&f)
         .await
         .context("scenario startup_and_policy")?;
+    local_only_rows_refuse_the_web(&f)
+        .await
+        .context("scenario local_only_rows_refuse_the_web")?;
     events_and_correlation(&f)
         .await
         .context("scenario events_and_correlation")?;

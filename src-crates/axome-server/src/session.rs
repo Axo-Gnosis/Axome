@@ -9,12 +9,20 @@ use std::{
 };
 use tokio::sync::{watch, Mutex};
 
+/// Who is on the other end of a session.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Client {
+    /// A client on this computer, over the loopback listener.
+    Local,
+    /// This service's web page.
+    Web,
+    /// Another machine over the network listener.
+    Machine { id: MachineId, paired: bool },
+}
+
 pub(crate) struct Session {
-    pub id: Option<MachineId>,
-    pub authorized: bool,
-    pub local: bool,
-    /// Only local QUIC clients and this service's web page can route.
-    pub can_route: bool,
+    /// Private so that only a successful `Pair` can change it.
+    client: Client,
     pub upstreams: HashMap<String, Arc<Upstream>>,
     pub forwarded: HostEvents,
     pub subscriber_id: String,
@@ -25,12 +33,9 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    pub(crate) fn new(id: Option<MachineId>, authorized: bool, local: bool) -> Self {
+    pub(crate) fn new(client: Client) -> Self {
         Self {
-            id,
-            authorized,
-            local,
-            can_route: local,
+            client,
             upstreams: HashMap::new(),
             forwarded: tokio::sync::broadcast::channel(1024).0,
             subscriber_id: uuid::Uuid::new_v4().to_string(),
@@ -41,11 +46,36 @@ impl Session {
         }
     }
 
+    pub(crate) fn is_local(&self) -> bool {
+        matches!(self.client, Client::Local)
+    }
+
+    /// Only clients on this computer and this service's web page route.
+    pub(crate) fn can_route(&self) -> bool {
+        matches!(self.client, Client::Local | Client::Web)
+    }
+
     pub(crate) fn require_paired(&self) -> Result<(), WireError> {
-        if self.authorized {
-            Ok(())
-        } else {
-            Err(unauthorized("client is not paired with this server"))
+        match self.client {
+            Client::Machine { paired: false, .. } => {
+                Err(unauthorized("client is not paired with this server"))
+            }
+            Client::Local | Client::Web | Client::Machine { paired: true, .. } => Ok(()),
+        }
+    }
+
+    /// The peer's key: only a machine has one that means anything off this computer.
+    pub(crate) fn machine_id(&self) -> Option<MachineId> {
+        match self.client {
+            Client::Machine { id, .. } => Some(id),
+            Client::Local | Client::Web => None,
+        }
+    }
+
+    /// Record a successful `Pair`.
+    pub(crate) fn set_paired(&mut self) {
+        if let Client::Machine { paired, .. } = &mut self.client {
+            *paired = true;
         }
     }
 }
@@ -103,7 +133,10 @@ pub(crate) async fn cleanup_session(
 
 #[cfg(test)]
 pub(crate) fn paired_session(id: &str) -> Mutex<Session> {
-    let mut session = Session::new(Some(iroh::SecretKey::generate().public()), true, false);
+    let mut session = Session::new(Client::Machine {
+        id: iroh::SecretKey::generate().public(),
+        paired: true,
+    });
     session.subscriber_id = id.into();
     Mutex::new(session)
 }

@@ -26,29 +26,16 @@ use crate::{
     },
 };
 
-fn commit_listing(
+/// Adds a folder's listed rows; the caller has already deleted the rows they replace.
+fn insert_rows(
     tx: &Transaction<'_>,
     folder: &str,
-    refreshed_at: &str,
     sessions: &[HistoryRow],
     skipped: usize,
 ) -> rusqlite::Result<()> {
-    let warning = match skipped {
-        0 => None,
-        1 => Some("1 history entry couldn't be read".into()),
-        count => Some(format!("{count} history entries couldn't be read")),
-    };
-    tx.execute(
-        "INSERT INTO session_index_folders (folder_path, refreshed_at, warning)
-         VALUES (?1, ?2, ?3)
-         ON CONFLICT (folder_path) DO UPDATE SET
-           refreshed_at = excluded.refreshed_at, warning = excluded.warning, error = NULL",
-        params![folder, refreshed_at, warning],
-    )?;
-    tx.execute(
-        "DELETE FROM indexed_sessions WHERE folder_path = ?1",
-        [folder],
-    )?;
+    if skipped != 0 {
+        tracing::warn!(folder, skipped, "some chat journals could not be read");
+    }
     {
         let mut insert = tx.prepare(
             "INSERT INTO indexed_sessions
@@ -73,15 +60,6 @@ fn commit_listing(
             ])?;
         }
     }
-    Ok(())
-}
-
-fn record_failure(conn: &Connection, folder: &str, error: &str) -> rusqlite::Result<()> {
-    conn.execute(
-        "INSERT INTO session_index_folders (folder_path, error)
-         VALUES (?1, ?2) ON CONFLICT (folder_path) DO UPDATE SET error = excluded.error",
-        params![folder, error],
-    )?;
     Ok(())
 }
 
@@ -328,14 +306,15 @@ impl SessionIndexService {
                             .conn()
                             .unchecked_transaction()
                             .map_err(|e| e.to_string())?;
-                        commit_listing(&tx, &folder, &now(), &rows, skipped)
-                            .and_then(|_| tx.commit())
-                            .map_err(|e| e.to_string())
+                        tx.execute(
+                            "DELETE FROM indexed_sessions WHERE folder_path = ?1",
+                            [&*folder],
+                        )
+                        .and_then(|_| insert_rows(&tx, &folder, &rows, skipped))
+                        .and_then(|_| tx.commit())
+                        .map_err(|e| e.to_string())
                     });
-                    if let Err(error) = result {
-                        record_failure(db.conn(), &folder, &error)?;
-                        return Err(ApiError::Internal(error));
-                    }
+                    result.map_err(ApiError::Internal)?;
                 }
                 Ok(())
             }
@@ -349,30 +328,9 @@ impl SessionIndexService {
             return Ok(());
         }
         let tx = db.conn().unchecked_transaction()?;
-        let stamp = now();
-        let mut folders = Vec::new();
+        tx.execute("DELETE FROM indexed_sessions", [])?;
         for (folder, rows, skipped) in listing {
-            let folder = folder.to_string_lossy();
-            commit_listing(&tx, &folder, &stamp, &rows, skipped)?;
-            folders.push(folder.into_owned());
-        }
-        tx.execute(
-            "DELETE FROM session_index_folders WHERE folder_path NOT IN (SELECT value FROM json_each(?1))",
-            [serde_json::json!(folders).to_string()],
-        )?;
-        // One-off for installs that predate the inbox; delete with the inbox_cutover key once they have all started this version.
-        if tx.execute(
-            "INSERT INTO app_state (key, value_json, updated_at) VALUES ('inbox_cutover', 'true', ?1)
-             ON CONFLICT (key) DO NOTHING", [&stamp],
-        )? != 0 {
-            let loaded: Vec<_> = self.axo.active_chats().into_iter().map(|item| item.session_id).collect();
-            tx.execute(
-                "INSERT INTO chat_flags (session_id, mark, marked_at)
-                 SELECT session_id, 'done', ?1 FROM indexed_sessions
-                 WHERE session_id NOT IN (SELECT value FROM json_each(?2))
-                 ON CONFLICT (session_id) DO NOTHING",
-                params![stamp, serde_json::json!(loaded).to_string()],
-            )?;
+            insert_rows(&tx, &folder.to_string_lossy(), &rows, skipped)?;
         }
         tx.commit()?;
         Ok(())
@@ -472,7 +430,16 @@ mod tests {
         Arc<SessionIndexService>,
         tokio::sync::mpsc::UnboundedReceiver<()>,
     ) {
-        let dir = tempfile::tempdir().unwrap();
+        fixture_in(tempfile::tempdir().unwrap())
+    }
+
+    fn fixture_in(
+        dir: tempfile::TempDir,
+    ) -> (
+        tempfile::TempDir,
+        Arc<SessionIndexService>,
+        tokio::sync::mpsc::UnboundedReceiver<()>,
+    ) {
         let db = Arc::new(DatabaseService::new(dir.path().join("test.db")).unwrap());
         let (send, receive) = tokio::sync::mpsc::unbounded_channel();
         let events: EventSink<HostEvent> = Arc::new(move |event| {
@@ -537,24 +504,84 @@ mod tests {
         assert!(chat.done && !chat.pinned && !chat.unseen);
     }
 
+    /// V5 must carry a V4 inbox over intact (the next sweep may fail and is only logged),
+    /// and the removed cutover must not mark anything Done on that sweep.
     #[test]
-    fn cutover_marks_unflagged_chats_done_once() {
-        let (_dir, index, _) = fixture();
-        index.set_mark("pinned", Mark::Pinned, true).unwrap();
-        let first = listing("/a", "one", "t1");
-        index
-            .save_sweep(vec![first.clone(), listing("/b", "pinned", "t1")])
+    fn v4_inbox_survives_v5_and_the_first_sweep() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let mut conn = Connection::open(dir.path().join("test.db")).unwrap();
+            crate::services::db::migrations::runner()
+                .set_target(refinery::Target::Version(4))
+                .run(&mut conn)
+                .unwrap();
+            conn.execute_batch(
+                "INSERT INTO session_index_folders (folder_path, refreshed_at, warning)
+                   VALUES ('/a', 't0', 'stale'), ('/b', 't0', NULL);
+                 INSERT INTO indexed_sessions (folder_path, session_id, title, updated_at, message_count, icon)
+                   VALUES ('/a', 'pinned', 'Pinned', 't4', 2, 'star'), ('/a', 'done', NULL, 't3', 1, NULL),
+                          ('/b', 'unseen', NULL, 't2', 1, NULL), ('/b', 'plain', NULL, 't1', 1, NULL);
+                 INSERT INTO chat_flags (session_id, mark, marked_at, unseen)
+                   VALUES ('pinned', 'pinned', 't', 0), ('done', 'done', 't', 0), ('unseen', NULL, NULL, 1);
+                 INSERT INTO app_state (key, value_json, updated_at)
+                   VALUES ('inbox_cutover', 'true', 't'), ('layout', '{}', 't');",
+            )
             .unwrap();
-        assert!(index.is_done("one"));
-        assert!(!index.is_done("pinned"));
-        index.set_mark("one", Mark::Done, false).unwrap();
-        index
-            .save_sweep(vec![first, listing("/c", "new", "t2")])
+        }
+        let (dir, index, _) = fixture_in(dir);
+        let flags = |chats: &[ChatRow]| -> Vec<_> {
+            chats
+                .iter()
+                .map(|chat| (chat.session_id.clone(), chat.pinned, chat.done, chat.unseen))
+                .collect()
+        };
+        let before = index.list().unwrap().chats;
+        assert_eq!(
+            flags(&before),
+            [
+                ("pinned".into(), true, false, false),
+                ("done".into(), false, true, false),
+                ("unseen".into(), false, false, true),
+                ("plain".into(), false, false, false),
+            ]
+        );
+        assert_eq!(before[0].title.as_deref(), Some("Pinned"));
+        assert_eq!(before[0].icon.as_deref(), Some("star"));
+        let conn = Connection::open(dir.path().join("test.db")).unwrap();
+        let state: Vec<String> = conn
+            .prepare("SELECT key FROM app_state ORDER BY key")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
             .unwrap();
-        assert!(!index.contains("pinned").unwrap());
-        assert!(index.contains("new").unwrap());
-        assert!(!index.is_done("new"));
-        assert!(!index.is_done("one"));
+        assert_eq!(state, ["layout"]);
+
+        // `/a` is gone from disk; `/b` gained a chat.
+        index
+            .save_sweep(vec![(
+                "/b".into(),
+                ["unseen", "plain", "new"]
+                    .map(|id| HistoryRow {
+                        id: id.into(),
+                        updated_at: Some("t5".into()),
+                        ..Default::default()
+                    })
+                    .into(),
+                0,
+            )])
+            .unwrap();
+        let after = index.list().unwrap().chats;
+        let mut after = flags(&after);
+        after.sort();
+        assert_eq!(
+            after,
+            [
+                ("new".into(), false, false, false),
+                ("plain".into(), false, false, false),
+                ("unseen".into(), false, false, true),
+            ]
+        );
     }
 
     #[test]

@@ -78,111 +78,113 @@ fn deserialize_exit<'de, D: serde::Deserializer<'de>>(
 /// Invoke a callback macro with every RPC operation.
 ///
 /// Callback rows have this grammar:
-/// `#[route(key)] Variant => method(arg: Type, ...) -> ReturnType;`.
+/// `#[route(key)] [#[authority(level)]] Variant => method(arg: Type, ...) -> ReturnType;`.
 ///
-/// The envelope selects the destination. Route keys describe how the service
-/// dispatches the operation there:
-/// - `project_path`, `path`, `folder_path`: that argument is a workspace path.
-/// - `folder_read`: filesystem read admitted without a claim on `folder_path`.
-/// - `document`: document I/O under `project_path` without a folder claim.
-/// - `opt_folder_path`: an optional `folder_path`; `None` means host-wide.
-/// - `server`: host-wide, with no path argument.
-/// - `run`: keyed by a registered run id.
-/// - `lsp`: keyed by a registered LSP session id.
-/// - `connection`: handled by the daemon connection rather than routed to a host.
-/// - `none`: host-global, without a workspace argument.
-/// - `local`: host-global; the service accepts only clients on this computer.
+/// The optional authority names who may call the row; without it, any paired
+/// client may. `local`: only clients on the destination's computer.
+/// `unpaired`: also a machine that has not paired yet.
+///
+/// The envelope selects the destination. The route key says which handler
+/// the destination's dispatch generates; it supports exactly these:
+/// - `host`: runs on the host as is, claiming nothing.
+/// - `folder_path`, `project_path`, `path`: claims the folder that argument
+///   names for the call, then runs on the host.
+/// - `opt_folder_path`: claims `folder_path` when present; `None` means host-wide.
+/// - `document`: document I/O under `project_path`, admitted without a claim.
+/// - `read`: an unclaimed read of the absolute path in the first argument
+///   (browsing, picker candidates, Home probes are not ownership).
+/// - `manual`: the handler is written by hand.
 #[macro_export]
 macro_rules! axome_rpc_ops {
     ($callback:ident) => {
         $callback! {
-            #[route(none)]
+            #[route(host)]
             AppStateGet => app_state_get(key: String) -> Option<String>;
-            #[route(none)]
+            #[route(host)]
             AppStatePut => app_state_put(key: String, value_json: String) -> ();
-            #[route(none)]
+            #[route(host)]
             AppStateDelete => app_state_delete(key: String) -> ();
-            #[route(none)]
+            #[route(manual)]
             AppRuntimeInfo => app_runtime_info() -> $crate::app::AppRuntimeInfo;
-            #[route(folder_read)]
+            #[route(read)]
             ProjectMenuConfig => project_menu_config(folder_path: String) -> $crate::folder::ProjectMenuConfig;
-            #[route(none)]
+            #[route(host)]
             ActiveWorkList => active_work_list() -> $crate::active_work::ActiveWorkSnapshot;
-            #[route(folder_path)]
+            #[route(manual)]
             FolderClaim => folder_claim(folder_path: String) -> ();
-            #[route(folder_path)]
+            #[route(manual)]
             FolderRelease => folder_release(folder_path: String) -> ();
-            #[route(folder_read)]
+            #[route(read)]
             FolderEnv => folder_env(folder_path: String) -> std::collections::HashMap<String, String>;
-            #[route(path)]
+            #[route(read)]
             FolderPathRoot => folder_path_root(path: String) -> $crate::folder::PathRoot;
-            #[route(server)]
+            #[route(host)]
             FolderHome => folder_home() -> String;
-            #[route(server)]
+            #[route(host)]
             FolderWorkingDirectory => folder_working_directory() -> String;
-            #[route(none)]
+            #[route(host)]
             ShellList => shell_list() -> $crate::shell::ShellListing;
-            #[route(server)]
+            #[route(host)]
             IntegrationsGetCatalog => integrations_get_catalog() -> $crate::integrations::IntegrationCatalog;
-            #[route(server)]
+            #[route(host)]
             IntegrationsGetGrammars => integrations_get_grammars() -> Vec<$crate::integrations::IntegrationGrammar>;
-            #[route(server)]
+            #[route(host)]
             IntegrationsReload => integrations_reload() -> ();
-            #[route(server)]
+            #[route(host)]
             EnvironmentReload => environment_reload() -> ();
-            #[route(local)]
+            #[route(host)] #[authority(local)]
             EnvironmentAdopt => environment_adopt(vars: std::collections::HashMap<String, String>) -> ();
-            #[route(none)]
+            #[route(manual)]
             MachinesList => machines_list() -> Vec<$crate::machines::Machine>;
-            #[route(local)]
+            #[route(manual)] #[authority(local)]
             MachinePair => machine_pair(link: String, name: String, replace: bool) -> $crate::machines::Machine;
-            #[route(local)]
+            #[route(manual)] #[authority(local)]
             MachineRename => machine_rename(id: String, name: String) -> ();
-            #[route(local)]
+            #[route(manual)] #[authority(local)]
             MachineRemove => machine_remove(id: String) -> ();
-            #[route(local)]
+            #[route(manual)] #[authority(local)]
             DevicesList => devices_list() -> Vec<$crate::machines::PairedDevice>;
-            #[route(local)]
+            #[route(manual)] #[authority(local)]
             DeviceRemove => device_remove(id: String) -> ();
-            #[route(local)]
+            #[route(manual)] #[authority(local)]
             ServiceQuit => service_quit() -> ();
-            #[route(local)]
+            #[route(manual)] #[authority(local)]
             ServerConfigGet => server_config_get() -> $crate::server_config::ServerConfigView;
-            #[route(local)]
+            #[route(manual)] #[authority(local)]
             ServerConfigSetNetwork => server_config_set_network(enabled: bool) -> $crate::server_config::ServerConfigView;
-            #[route(local)]
+            #[route(manual)] #[authority(local)]
             ServerConfigSetCoordinator => server_config_set_coordinator(enabled: bool) -> $crate::server_config::ServerConfigView;
-            #[route(local)]
+            #[route(manual)] #[authority(local)]
             ServerConfigSetRelay => server_config_set_relay(relay: $crate::server_config::RelayConfig) -> $crate::server_config::ServerConfigView;
-            #[route(local)]
+            #[route(manual)] #[authority(local)]
             ServerConfigRemoveRelay => server_config_remove_relay(url: String) -> $crate::server_config::ServerConfigView;
-            #[route(local)]
+            #[route(manual)] #[authority(local)]
             ServerConfigProbeRelay => server_config_probe_relay(url: String) -> $crate::server_config::RelayProbe;
-            #[route(local)]
+            #[route(manual)] #[authority(local)]
             PairingCreate => pairing_create(host: Option<String>, join: bool) -> String;
-            #[route(local)]
+            #[route(manual)] #[authority(local)]
             MembershipGet => membership_get() -> Option<$crate::machines::Membership>;
-            #[route(local)]
+            #[route(manual)] #[authority(local)]
             MembershipLeave => membership_leave() -> ();
-            #[route(local)]
+            #[route(manual)] #[authority(local)]
             MembersList => members_list() -> Vec<$crate::machines::Member>;
-            #[route(local)]
+            #[route(manual)] #[authority(local)]
             MemberRemove => member_remove(id: String) -> ();
-            #[route(none)]
+            #[route(host)]
             SettingsCreateGlobalFile => settings_create_global_file() -> $crate::settings::SettingsFileResult;
-            #[route(none)]
+            #[route(host)]
             AxoCreateModelsFile => axo_create_models_file() -> $crate::settings::SettingsFileResult;
-            #[route(none)]
+            #[route(host)]
             ShortcutsCreateGlobalFile => shortcuts_create_global_file() -> $crate::settings::SettingsFileResult;
-            #[route(server)]
+            #[route(host)]
             ConfigSchemasList => config_schemas_list() -> Vec<$crate::config_schemas::ConfigSchemaEntry>;
-            #[route(none)]
+            #[route(host)]
             SettingsSetWindow => settings_set_window(settings: $crate::settings::WindowSettings) -> $crate::settings::WindowSettings;
-            #[route(none)]
+            #[route(host)]
             SettingsSetTypography => settings_set_typography(settings: $crate::settings::TypographySettings) -> $crate::settings::TypographySettings;
-            #[route(none)]
+            #[route(host)]
             ShortcutsGetGlobal => shortcuts_get_global() -> $crate::settings::ShortcutsFilePayload;
-            #[route(none)]
+            #[route(host)]
             ShortcutsSetGlobal => shortcuts_set_global(value: serde_json::Value) -> $crate::settings::ShortcutsFilePayload;
             #[route(project_path)]
             FilesReadDir => files_read_dir(
@@ -200,7 +202,7 @@ macro_rules! axome_rpc_ops {
                 project_path: String,
                 file_path: String,
             ) -> $crate::files::FileStat;
-            #[route(document)]
+            #[route(manual)]
             FileWrite => file_write(
                 project_path: String,
                 file_path: String,
@@ -249,25 +251,25 @@ macro_rules! axome_rpc_ops {
             GitGetSummary => git_get_summary(
                 path: String,
             ) -> $crate::git::GitSummary;
-            #[route(path)]
+            #[route(read)]
             GitGetBrief => git_get_brief(
                 path: String,
             ) -> $crate::git::GitBrief;
-            #[route(path)]
+            #[route(read)]
             FolderResolve => folder_resolve(
                 path: String,
             ) -> $crate::folder::FolderInfo;
-            #[route(path)]
+            #[route(read)]
             FolderListEntries => folder_list_entries(
                 path: String,
                 show_hidden: bool,
             ) -> Vec<$crate::folder::FolderEntry>;
-            #[route(project_path)]
+            #[route(manual)]
             FilesWatchDirs => files_watch_dirs(
                 project_path: String,
                 dirs: Vec<String>,
             ) -> ();
-            #[route(project_path)]
+            #[route(manual)]
             GitWatch => git_watch(
                 project_path: String,
             ) -> ();
@@ -383,17 +385,17 @@ macro_rules! axome_rpc_ops {
             GitListRemotes => git_list_remotes(
                 path: String,
             ) -> Vec<$crate::git::GitRemote>;
-            #[route(path)]
+            #[route(manual)]
             GitWorktreeList => git_worktree_list(
                 path: String,
             ) -> $crate::git::GitWorktreeList;
-            #[route(path)]
+            #[route(manual)]
             GitWorktreeDefaultPath => git_worktree_default_path(
                 path: String,
                 checkout: $crate::git::GitWorktreeCheckout,
                 root: Option<String>,
             ) -> String;
-            #[route(path)]
+            #[route(manual)]
             GitWorktree => git_worktree(
                 path: String,
                 op: $crate::git::GitWorktreeOp,
@@ -483,130 +485,130 @@ macro_rules! axome_rpc_ops {
             SettingsGetEffective => settings_get_effective(
                 folder_path: Option<String>,
             ) -> $crate::settings::EffectiveSettingsPayload;
-            #[route(server)]
+            #[route(host)]
             SettingsGet => settings_get() -> $crate::settings::SettingsPayload;
-            #[route(server)]
+            #[route(host)]
             AxoProviders => axo_providers(scope_folder: Option<String>) -> $crate::axo::AxoProvidersPayload;
-            #[route(server)]
+            #[route(host)]
             AxoModelPolicySet => axo_model_policy_set(target: String, enabled: bool) -> ();
-            #[route(server)]
+            #[route(host)]
             AxoModelPolicyEdit => axo_model_policy_edit(
                 provider: Option<String>,
                 side: $crate::axo::AxoModelRuleSide,
                 op: $crate::axo::AxoModelRuleOp,
                 pattern: String,
             ) -> ();
-            #[route(server)]
+            #[route(host)]
             AxoModelPolicyPreview => axo_model_policy_preview(
                 provider: Option<String>,
                 providers: Vec<String>,
                 patterns: Vec<String>,
             ) -> $crate::axo::AxoModelRulePreview;
-            #[route(server)]
+            #[route(host)]
             AxoProviderModels => axo_provider_models(providers: Vec<String>) -> std::collections::BTreeMap<String, Vec<$crate::axo::AxoProviderModel>>;
-            #[route(server)]
+            #[route(host)]
             AxoProviderRelist => axo_provider_relist(provider: String) -> ();
-            #[route(server)]
+            #[route(host)]
             AxoModels => axo_models() -> Vec<$crate::chat::ChatModel>;
-            #[route(server)]
+            #[route(host)]
             AxoProviderSetKey => axo_provider_set_key(provider: String, key: String, scope_folder: Option<String>) -> ();
-            #[route(server)]
+            #[route(host)]
             AxoProviderRemove => axo_provider_remove(provider: String, scope_folder: Option<String>) -> ();
-            #[route(server)]
+            #[route(host)]
             AxoModelsRefresh => axo_models_refresh() -> ();
-            #[route(server)]
+            #[route(host)]
             AxoUsage => axo_usage() -> std::collections::BTreeMap<String, $crate::axo::AxoAccountUsage>;
-            #[route(server)]
+            #[route(host)]
             AxoUsageRefresh => axo_usage_refresh(providers: Option<Vec<String>>) -> std::collections::BTreeMap<String, String>;
-            #[route(server)]
+            #[route(host)]
             AxoLoginStart => axo_login_start(provider: String, scope_folder: Option<String>) -> $crate::axo::AxoLoginStarted;
-            #[route(server)]
+            #[route(host)]
             AxoPiSignInOptions => axo_pi_sign_in_options() -> Vec<$crate::axo::AxoPiSignInOption>;
-            #[route(server)]
+            #[route(host)]
             AxoPiSignInStart => axo_pi_sign_in_start(provider: String, method: $crate::axo::AxoPiMethod) -> $crate::axo::AxoLoginStarted;
-            #[route(server)]
+            #[route(host)]
             AxoLoginSubmit => axo_login_submit(login_id: String, question_id: u32, answer: String) -> ();
-            #[route(server)]
+            #[route(host)]
             AxoLoginStatus => axo_login_status(login_id: String) -> $crate::axo::AxoLoginStatus;
-            #[route(server)]
+            #[route(host)]
             AxoLoginCancel => axo_login_cancel(login_id: String) -> ();
-            #[route(server)]
+            #[route(host)]
             AxoExtensionsGet => axo_extensions_get(scope_folder: Option<String>) -> $crate::axo::AxoExtensions;
-            #[route(server)]
+            #[route(host)]
             AxoExtensionsSetEnabled => axo_extensions_set_enabled(enabled: Vec<$crate::axo::AxoEnabledExtension>) -> ();
-            #[route(server)]
+            #[route(host)]
             AxoProjectExtensionsSetEnabled => axo_project_extensions_set_enabled(scope_folder: String, enabled: Vec<$crate::axo::AxoEnabledExtension>) -> ();
-            #[route(server)]
+            #[route(host)]
             AxoExtensionRetry => axo_extension_retry(id: String, scope_folder: Option<String>) -> ();
-            #[route(server)]
+            #[route(host)]
             AxoExtensionReload => axo_extension_reload(id: String, scope_folder: Option<String>) -> ();
-            #[route(server)]
+            #[route(host)]
             AxoExtensionInstallDependencies => axo_extension_install_dependencies(id: String, scope_folder: Option<String>) -> ();
-            #[route(server)]
+            #[route(host)]
             AxoExtensionInspect => axo_extension_inspect(source: $crate::axo::AxoExtensionSource) -> $crate::axo::AxoExtensionStage;
-            #[route(server)]
+            #[route(host)]
             AxoExtensionStageDiscard => axo_extension_stage_discard(stage_id: String) -> ();
-            #[route(server)]
+            #[route(host)]
             AxoExtensionInstall => axo_extension_install(stage_id: String, replace_origin: bool) -> $crate::axo::AxoInstallOutcome;
-            #[route(server)]
+            #[route(host)]
             AxoExtensionRollback => axo_extension_rollback(id: String) -> ();
-            #[route(server)]
+            #[route(host)]
             AxoExtensionUninstall => axo_extension_uninstall(id: String, delete_data: bool) -> ();
-            #[route(server)]
+            #[route(host)]
             AxoExtensionsMemory => axo_extensions_memory(scope_folder: Option<String>) -> Vec<$crate::axo::AxoRunnerMemory>;
-            #[route(server)]
+            #[route(host)]
             AxoExtensionsCheckBun => axo_extensions_check_bun() -> ();
-            #[route(server)]
+            #[route(host)]
             AxoKeywords => axo_keywords() -> Vec<$crate::axo::AxoKeywordInfo>;
-            #[route(server)]
+            #[route(host)]
             AxoWebToolsStatus => axo_web_tools_status() -> $crate::axo::AxoWebToolsStatusPayload;
-            #[route(server)]
+            #[route(host)]
             MemoryStatus => memory_status() -> $crate::memory::MemoryStatus;
-            #[route(server)]
+            #[route(host)]
             MemoryCaptures => memory_captures(query: $crate::memory::MemoryCaptureQuery) -> Vec<$crate::memory::MemoryCaptureRun>;
-            #[route(server)]
+            #[route(host)]
             MemoryCaptureRevert => memory_capture_revert(fact_id: i64) -> $crate::memory::MemoryCaptureRun;
-            #[route(server)]
+            #[route(host)]
             MemoryFolder => memory_folder(scope_folder: String) -> Option<String>;
-            #[route(server)]
+            #[route(host)]
             MemoryRetryDownload => memory_retry_download() -> ();
-            #[route(server)]
+            #[route(host)]
             MemoryEnsureBank => memory_ensure_bank(name: String) -> String;
-            #[route(none)]
+            #[route(host)]
             PredictComplete => predict_complete(before: String, after: String) -> Option<$crate::predict::PredictSuggestion>;
-            #[route(none)]
+            #[route(host)]
             PredictStatus => predict_status() -> $crate::predict::PredictStatus;
-            #[route(none)]
+            #[route(host)]
             PredictReset => predict_reset() -> ();
-            #[route(none)]
+            #[route(host)]
             PredictSeed => predict_seed() -> u64;
-            #[route(none)]
+            #[route(host)]
             SettingsSetPredict => settings_set_predict(
                 settings: $crate::settings::PredictSettings,
             ) -> $crate::settings::PredictSettings;
-            #[route(server)]
+            #[route(host)]
             AxoSearchKeySet => axo_search_key_set(provider: String, key: String) -> ();
-            #[route(server)]
+            #[route(host)]
             AxoSearchKeyRemove => axo_search_key_remove(provider: String) -> ();
-            #[route(server)]
+            #[route(host)]
             AxoDocsRefresh => axo_docs_refresh(source: Option<String>) -> ();
-            #[route(server)]
+            #[route(host)]
             AxoDocsRemove => axo_docs_remove(source: Option<String>) -> ();
-            #[route(server)]
+            #[route(host)]
             SettingsSetAxo => settings_set_axo(patch: serde_json::Value) -> $crate::axo_settings::AxoSettings;
-            #[route(server)]
+            #[route(host)]
             SettingsSetNix => settings_set_nix(
                 settings: $crate::settings::NixSettings,
             ) -> $crate::settings::NixSettings;
-            #[route(server)]
+            #[route(host)]
             SettingsSetMemory => settings_set_memory(
                 settings: $crate::settings::MemorySettings,
             ) -> $crate::settings::MemorySettings;
-            #[route(server)]
+            #[route(host)]
             SettingsSetFormatting => settings_set_formatting(
                 formatting: $crate::settings::FormattingSettings,
             ) -> $crate::settings::FormattingSettings;
-            #[route(server)]
+            #[route(host)]
             SettingsSetShellConfig => settings_set_shell_config(
                 config: $crate::settings::ShellConfigRecord,
             ) -> $crate::settings::ShellConfigRecord;
@@ -618,18 +620,18 @@ macro_rules! axome_rpc_ops {
             LspListServers => lsp_list_servers(
                 folder_path: Option<String>,
             ) -> Vec<$crate::lsp::LspServerSettingsEntry>;
-            #[route(server)]
+            #[route(host)]
             LspSetServerConfig => lsp_set_server_config(
                 config: $crate::settings::LspServerConfigRecord,
             ) -> $crate::settings::LspServerConfigRecord;
-            #[route(folder_path)]
+            #[route(manual)]
             LspStart => lsp_start(
                 session_id: String,
                 folder_path: String,
                 server_definition_id: String,
                 root_path: String,
             ) -> ();
-            #[route(lsp)]
+            #[route(manual)]
             LspStop => lsp_stop(
                 session_id: String,
             ) -> ();
@@ -637,19 +639,19 @@ macro_rules! axome_rpc_ops {
             TasksList => tasks_list(
                 folder_path: String,
             ) -> Vec<$crate::task::TaskDefinition>;
-            #[route(none)]
+            #[route(host)]
             ChatsList => chats_list() -> $crate::session::ChatList;
-            #[route(none)]
+            #[route(host)]
             ChatsHome => chats_home() -> String;
-            #[route(none)]
+            #[route(host)]
             ChatSetPinned => chat_set_pinned(folder_path: String, session_id: String, pinned: bool) -> ();
-            #[route(none)]
+            #[route(host)]
             ChatDone => chat_done(folder_path: String, session_id: String) -> ();
-            #[route(none)]
+            #[route(host)]
             ChatSeen => chat_seen(folder_path: String, session_id: String) -> ();
-            #[route(none)]
+            #[route(host)]
             ChatCopy => chat_copy(folder_path: String, session_id: String, target_folder: String) -> $crate::session::ChatCopied;
-            #[route(none)]
+            #[route(manual)]
             ChatTransfer => chat_transfer(source_host: Option<String>, folder_path: String, session_id: String,
                                               target_host: Option<String>, target_folder: String) -> $crate::session::ChatCopied;
             #[route(folder_path)]
@@ -675,7 +677,7 @@ macro_rules! axome_rpc_ops {
             ChatAbort => chat_abort(folder_path: String, session_id: String) -> ();
             #[route(folder_path)]
             ChatTree => chat_tree(folder_path: String, session_id: String) -> Option<$crate::chat::ChatTreeJournal>;
-            #[route(folder_path)]
+            #[route(manual)]
             ChatClose => chat_close(folder_path: String, session_id: String) -> ();
             #[route(folder_path)]
             ChatResume => chat_resume(folder_path: String, session_id: String) -> ();
@@ -731,7 +733,7 @@ macro_rules! axome_rpc_ops {
                 session_id: String,
                 root_call_id: String,
             ) -> Vec<$crate::chat::ChatNestedToolCall>;
-            #[route(folder_path)]
+            #[route(manual)]
             ShellStart => shell_start(
                 run_id: String,
                 folder_path: String,
@@ -739,7 +741,7 @@ macro_rules! axome_rpc_ops {
                 cols: u16,
                 rows: u16,
             ) -> ();
-            #[route(folder_path)]
+            #[route(manual)]
             TasksStart => tasks_start(
                 run_id: String,
                 folder_path: String,
@@ -748,24 +750,24 @@ macro_rules! axome_rpc_ops {
                 cols: u16,
                 rows: u16,
             ) -> ();
-            #[route(none)]
+            #[route(host)]
             ListCompletedTerminals => list_completed_terminals() -> Vec<$crate::pty::CompletedTerminalItem>;
-            #[route(folder_read)]
+            #[route(manual)]
             TerminalAction => terminal_action(
                 folder_path: String,
                 run_id: String,
                 terminal: $crate::pty::PtyKind,
                 action: $crate::pty::TerminalAction,
             ) -> ();
-            #[route(run)]
+            #[route(manual)]
             RunStatus => run_status(
                 run_id: String,
             ) -> $crate::rpc::RunStatus;
-            #[route(connection)]
+            #[route(manual)] #[authority(unpaired)]
             Pair => pair(token: String, name: String, join: bool) -> ();
-            #[route(connection)]
+            #[route(manual)]
             MachinesSync => machines_sync(addresses: Option<Vec<String>>) -> $crate::machines::MemberList;
-            #[route(connection)]
+            #[route(manual)]
             MachinesLeave => machines_leave() -> ();
         }
     };
@@ -774,7 +776,7 @@ macro_rules! axome_rpc_ops {
 macro_rules! define_rpc {
     (
         $(
-            #[route($route:ident)]
+            #[route($route:ident)] $(#[authority($authority:ident)])?
             $variant:ident => $method:ident(
                 $($argument:ident: $argument_type:ty),* $(,)?
             ) -> $return_type:ty;
@@ -1141,7 +1143,7 @@ mod tests {
         macro_rules! collect_methods {
             (
                 $(
-                    #[route($route:ident)]
+                    #[route($route:ident)] $(#[authority($authority:ident)])?
                     $variant:ident => $method:ident(
                         $($argument:ident: $argument_type:ty),* $(,)?
                     ) -> $return_type:ty;

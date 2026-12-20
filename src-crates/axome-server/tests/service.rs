@@ -1,6 +1,6 @@
 use crate::{
     host_ops::settings_barrier,
-    support::{next_host_event, serve_dirs, Daemon},
+    support::{self, next_host_event, serve_dirs, Daemon},
 };
 use anyhow::Result;
 use axome_client::{local, wire::read_frame, Identity, RemoteClient, RemoteError};
@@ -183,59 +183,113 @@ async fn network_and_coordinator_switches_apply_live() -> Result<()> {
 #[tokio::test]
 async fn network_clients_are_never_local() -> Result<()> {
     let daemon = Daemon::start(None).await?;
-    let client = daemon.paired_client().await?;
-    assert!(
-        matches!(client.server_config_get().await, Err(RemoteError::Wire(WireError::Unauthorized { message })) if message == "only available to clients on this computer")
-    );
+    daemon.paired_client().await?.close();
+    let network = daemon.handle.network_addr.unwrap();
     let dirs = serve_dirs(daemon.config.path(), daemon.data.path()).dirs;
-    let local = Identity::load(&dirs.local_client_identity_path())?;
-    for request in [
-        Request::ServerConfigSetNetwork { enabled: false },
-        Request::PairingCreate {
-            host: None,
-            join: false,
-        },
-        Request::ServerConfigSetRelay {
-            relay: axome_protocol::server_config::RelayConfig {
-                url: "https://test".into(),
-                pin: None,
-                token: None,
-                token_file: None,
-                quic_port: None,
-            },
-        },
-        Request::MachinePair {
-            link: String::new(),
-            name: String::new(),
-            replace: false,
-        },
-        Request::MachineRename {
-            id: String::new(),
-            name: String::new(),
-        },
-        Request::MachineRemove { id: String::new() },
-        Request::DevicesList {},
-        Request::DeviceRemove { id: String::new() },
-        Request::ServiceQuit {},
-    ] {
-        let other = daemon
-            .connect(&local, daemon.handle.network_addr.unwrap())
-            .await?;
-        assert!(matches!(
-            other.call(None, &request).await,
-            Err(RemoteError::Wire(WireError::Unauthorized { .. }))
-        ));
-        // Unauthorized replies close the connection.
-        let client = daemon.client().await?;
-        assert!(client.machines_list().await?.is_empty());
-        assert!(
-            matches!(
-                client.call(None, &request).await,
-                Err(RemoteError::Wire(WireError::Unauthorized { .. }))
-            ),
-            "{request:?}"
-        );
+    let local_key = Identity::load(&dirs.local_client_identity_path())?;
+    let stranger_dir = tempfile::tempdir()?;
+    let stranger = Identity::load_or_generate(stranger_dir.path(), "stranger")?;
+    fn denied<T>(response: Result<T, RemoteError>, expected: &str) -> bool {
+        matches!(response, Err(RemoteError::Wire(WireError::Unauthorized { message })) if message == expected)
     }
+    // The local-client key means "this computer" only on the loopback
+    // listener; over the network it is just another unpaired machine.
+    let local_key_client = daemon.connect(&local_key, network).await?;
+    assert!(denied(
+        local_key_client.folder_home().await,
+        "client is not paired with this server"
+    ));
+    for request in support::local_only_requests() {
+        // A denial closes the connection, so each call gets its own.
+        for (who, identity, expected) in [
+            (
+                "unpaired",
+                &stranger,
+                "client is not paired with this server",
+            ),
+            (
+                "local-client key",
+                &local_key,
+                "client is not paired with this server",
+            ),
+            (
+                "paired",
+                &daemon.identity,
+                "only available to clients on this computer",
+            ),
+        ] {
+            let client = daemon.connect(identity, network).await?;
+            assert!(
+                denied(client.call(None, &request).await, expected),
+                "{who}: {request:?}"
+            );
+        }
+    }
+    // The paired machine still reaches the rows it may call.
+    assert!(daemon.client().await?.machines_list().await?.is_empty());
+    daemon.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn strangers_cannot_exhaust_local_connections() -> Result<()> {
+    use axome_client::transport::{EndpointAddr, Network, NetworkOptions};
+    let daemon = Daemon::start(None).await?;
+    let dir = tempfile::tempdir()?;
+    let stranger = Identity::load_or_generate(dir.path(), "stranger")?;
+    let network = Network::bind(
+        &stranger,
+        NetworkOptions {
+            listen: None,
+            accept: false,
+            port_mapping: false,
+        },
+    )
+    .await?;
+    let target = EndpointAddr::from_parts(
+        daemon.handle.id,
+        [iroh::TransportAddr::Ip(daemon.handle.network_addr.unwrap())],
+    );
+    // Hold the whole network budget (128) with connections that never pair.
+    let mut held = Vec::new();
+    for _ in 0..128 {
+        held.push(RemoteClient::connect(network.endpoint(), target.clone()).await?);
+    }
+    assert!(
+        RemoteClient::connect(network.endpoint(), target.clone())
+            .await
+            .is_err(),
+        "the network budget was not full"
+    );
+    let client = timeout(Duration::from_secs(10), local_client(&daemon)).await??;
+    timeout(Duration::from_secs(10), client.folder_home()).await??;
+    client.close();
+    drop(held);
+    daemon.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_clients_do_not_pair() -> Result<()> {
+    let daemon = Daemon::start(None).await?;
+    let token = axome_server::auth::write_pairing_token(daemon.config.path(), false)?;
+    let client = local_client(&daemon).await?;
+    assert!(matches!(
+        client.pair(&token, "local", false).await,
+        Err(RemoteError::Wire(WireError::InvalidArgument { message })) if message == "clients on this computer do not pair"
+    ));
+    let keys = daemon.config.path().join("authorized_keys");
+    assert!(!keys.exists());
+    // The token was not consumed: a machine can still pair with it.
+    daemon.client().await?.pair(&token, "peer", false).await?;
+    let local_key = Identity::load(
+        &serve_dirs(daemon.config.path(), daemon.data.path())
+            .dirs
+            .local_client_identity_path(),
+    )?;
+    let authorized = fs::read_to_string(&keys)?;
+    assert!(authorized.contains(&daemon.identity.id().to_string()));
+    assert!(!authorized.contains(&local_key.id().to_string()));
     daemon.handle.shutdown().await;
     Ok(())
 }

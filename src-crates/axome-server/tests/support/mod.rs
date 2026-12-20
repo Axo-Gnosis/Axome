@@ -4,7 +4,7 @@ use axome_client::{
     wire::read_frame,
     Identity, RemoteClient, RemoteError,
 };
-use axome_protocol::rpc::{EventFrame, HostEventWire};
+use axome_protocol::rpc::{EventFrame, HostEventWire, Request};
 use axome_protocol::server_config::SharedRelay;
 use axome_server::{auth, serve, ServeOptions, ServerHandle};
 use std::net::{Ipv4Addr, SocketAddr};
@@ -138,6 +138,56 @@ impl Daemon {
         self.handle = serve(serve_dirs(self.config.path(), self.data.path())).await?;
         Ok(self)
     }
+}
+
+/// Every row only clients on the service's computer may call, written out by
+/// hand: deriving it from the table's `#[authority(local)]` tags could not
+/// catch a dropped tag.
+pub fn local_only_requests() -> Vec<Request> {
+    vec![
+        Request::EnvironmentAdopt {
+            vars: Default::default(),
+        },
+        Request::MachinePair {
+            link: String::new(),
+            name: String::new(),
+            replace: false,
+        },
+        Request::MachineRename {
+            id: String::new(),
+            name: String::new(),
+        },
+        Request::MachineRemove { id: String::new() },
+        Request::DevicesList {},
+        Request::DeviceRemove { id: String::new() },
+        Request::ServiceQuit {},
+        Request::ServerConfigGet {},
+        Request::ServerConfigSetNetwork { enabled: false },
+        Request::ServerConfigSetCoordinator { enabled: true },
+        Request::ServerConfigSetRelay {
+            relay: axome_protocol::server_config::RelayConfig {
+                url: "https://test".into(),
+                pin: None,
+                token: None,
+                token_file: None,
+                quic_port: None,
+            },
+        },
+        Request::ServerConfigRemoveRelay {
+            url: "https://test".into(),
+        },
+        Request::ServerConfigProbeRelay {
+            url: "https://test".into(),
+        },
+        Request::PairingCreate {
+            host: None,
+            join: false,
+        },
+        Request::MembershipGet {},
+        Request::MembershipLeave {},
+        Request::MembersList {},
+        Request::MemberRemove { id: String::new() },
+    ]
 }
 
 pub async fn relay() -> Result<(SharedRelay, iroh_relay::server::Server)> {

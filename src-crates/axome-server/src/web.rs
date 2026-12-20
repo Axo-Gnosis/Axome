@@ -2,7 +2,7 @@ use crate::{
     dispatch, events,
     open::serve_open,
     route::{self, Destination},
-    session::{cleanup_session, unauthorized, Session},
+    session::{cleanup_session, unauthorized, Client, Session},
     stream::{StreamReader, StreamWriter},
 };
 use axome_core::Host;
@@ -94,10 +94,8 @@ struct Control {
 
 impl Control {
     fn new() -> Arc<Self> {
-        let mut session = Session::new(None, true, false);
-        session.can_route = true;
         Arc::new(Self {
-            session: Arc::new(Mutex::new(session)),
+            session: Arc::new(Mutex::new(Session::new(Client::Web))),
             budget: Arc::new(Semaphore::new(MAX_STREAMS_PER_CONNECTION as usize)),
             live_ids: StdMutex::new(HashSet::new()),
             close_code: AtomicU16::new(close_code::NORMAL),
@@ -375,7 +373,7 @@ async fn control_upgrade(
         if *state.closing.borrow() {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
-        let Ok(permit) = Arc::clone(&state.context.permits).try_acquire_owned() else {
+        let Ok(permit) = Arc::clone(&state.context.remote_connections).try_acquire_owned() else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
         (permit, state.upgrades.token())

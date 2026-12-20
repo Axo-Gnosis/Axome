@@ -27,7 +27,11 @@ use axome_protocol::{
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::{Mutex, Semaphore};
 
-const MAX_CONNECTIONS: usize = 128;
+/// Network and web connections share one budget; loopback has its own, so
+/// strangers on the network listener cannot hold the slots the desktop and
+/// CLI need.
+const MAX_REMOTE_CONNECTIONS: usize = 128;
+const MAX_LOCAL_CONNECTIONS: usize = 32;
 const MAX_ACTIVE_REQUESTS: usize = 64;
 const PAIR_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -38,7 +42,8 @@ pub(crate) struct ServerContext {
     pub identity: Arc<axome_client::Identity>,
     pub network: NetworkSlot,
     pub config_edit: Mutex<()>,
-    pub permits: Arc<Semaphore>,
+    pub remote_connections: Arc<Semaphore>,
+    pub local_connections: Arc<Semaphore>,
     pub request_permits: Arc<Semaphore>,
     pub dirs: axome_core::HostDirs,
     pub routing_sessions: parking_lot::Mutex<Vec<std::sync::Weak<Mutex<Session>>>>,
@@ -111,7 +116,8 @@ impl ServerContext {
             identity: Arc::new(identity),
             network: NetworkSlot::default(),
             config_edit: Mutex::new(()),
-            permits: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+            remote_connections: Arc::new(Semaphore::new(MAX_REMOTE_CONNECTIONS)),
+            local_connections: Arc::new(Semaphore::new(MAX_LOCAL_CONNECTIONS)),
             request_permits: Arc::new(Semaphore::new(MAX_ACTIVE_REQUESTS)),
             dirs,
             routing_sessions: Default::default(),
@@ -134,72 +140,42 @@ struct DispatchRuntime<'a> {
     session: &'a Arc<Mutex<Session>>,
 }
 
-/// One daemon-side method per operation.
-///
-/// The route distinguishes workspace claims from admitted reads and host
-/// selection. Handwritten exceptions handle browsing, explicit ownership,
-/// process metadata, streams, and pairing.
+/// One daemon-side method per operation, generated from its route key (see
+/// `axome_rpc_ops!`). `manual` rows are written by hand below: explicit
+/// ownership, streams, runs, machines, configuration and pairing.
 macro_rules! dispatch_operation {
-    (#[route(none)] ChatTransfer => $($rest:tt)*) => {};
-    (#[route(none)] MachinesList => $($rest:tt)*) => {};
-    (#[route(local)] MachinePair => $($rest:tt)*) => {};
-    (#[route(local)] MachineRename => $($rest:tt)*) => {};
-    (#[route(local)] MachineRemove => $($rest:tt)*) => {};
-    (#[route(local)] DevicesList => $($rest:tt)*) => {};
-    (#[route(local)] DeviceRemove => $($rest:tt)*) => {};
-    (#[route(local)] ServiceQuit => $($rest:tt)*) => {};
-    (#[route(document)] FileWrite => $($rest:tt)*) => {};
-    (#[route(document)] $variant:ident => $method:ident(
-        $project_path:ident: $project_type:ty, $file_path:ident: $file_type:ty
-    ) -> $return_type:ty;) => {
-        async fn $method(&self, $project_path: $project_type, $file_path: $file_type) -> Result<$return_type, WireError> {
-            self.document_io($project_path, move |host, root| host.$method(root, $file_path)).await
-        }
-    };
-    (#[route(folder_path)] ChatClose => $($rest:tt)*) => {};
-    (#[route($route:ident)] FolderClaim => $($rest:tt)*) => {};
-    (#[route($route:ident)] FolderRelease => $($rest:tt)*) => {};
-    (#[route($route:ident)] FolderResolve => $($rest:tt)*) => {};
-    (#[route($route:ident)] FolderPathRoot => $($rest:tt)*) => {};
-    (#[route($route:ident)] AppRuntimeInfo => $($rest:tt)*) => {};
-    (#[route($route:ident)] FolderListEntries => $($rest:tt)*) => {};
-    (#[route($route:ident)] FilesWatchDirs => $($rest:tt)*) => {};
-    (#[route($route:ident)] GitWatch => $($rest:tt)*) => {};
-    (#[route($route:ident)] GitGetBrief => $($rest:tt)*) => {};
-    (#[route($route:ident)] GitWorktreeList => $($rest:tt)*) => {};
-    (#[route($route:ident)] GitWorktreeDefaultPath => $($rest:tt)*) => {};
-    (#[route($route:ident)] GitWorktree => $($rest:tt)*) => {};
-    (#[route($route:ident)] ShellStart => $($rest:tt)*) => {};
-    (#[route($route:ident)] TasksStart => $($rest:tt)*) => {};
-    (#[route(folder_read)] TerminalAction => $($rest:tt)*) => {};
-    (#[route($route:ident)] LspStart => $($rest:tt)*) => {};
-    (#[route(local)] ServerConfigGet => $($rest:tt)*) => {};
-    (#[route(local)] ServerConfigSetNetwork => $($rest:tt)*) => {};
-    (#[route(local)] ServerConfigSetRelay => $($rest:tt)*) => {};
-    (#[route(local)] ServerConfigRemoveRelay => $($rest:tt)*) => {};
-    (#[route(local)] ServerConfigProbeRelay => $($rest:tt)*) => {};
-    (#[route(local)] PairingCreate => $($rest:tt)*) => {};
-    (#[route(local)] MembershipGet => $($rest:tt)*) => {};
-    (#[route(local)] MembershipLeave => $($rest:tt)*) => {};
-    (#[route(local)] MembersList => $($rest:tt)*) => {};
-    (#[route(local)] MemberRemove => $($rest:tt)*) => {};
-    (#[route(local)] ServerConfigSetCoordinator => $($rest:tt)*) => {};
-    (#[route(connection)] $($rest:tt)*) => {};
-    (#[route(run)] $($rest:tt)*) => {};
+    (#[route(manual)] $($row:tt)*) => {};
     (
-        #[route(server)]
+        #[route(host)]
         $variant:ident => $method:ident(
             $($argument:ident: $argument_type:ty),* $(,)?
         ) -> $return_type:ty;
     ) => {
-        /// Host-global operations run on the daemon, without claiming a folder.
         async fn $method(&self, $($argument: $argument_type),*) -> Result<$return_type, WireError> {
             self.on_host(move |host| host.$method($($argument),*)).await
         }
     };
-    // Session-keyed ops answer only to the connection holding that session's
-    // stream lease, which the generated shape cannot check.
-    (#[route(lsp)] $($rest:tt)*) => {};
+    (
+        #[route(read)]
+        $variant:ident => $method:ident(
+            $path:ident: $path_type:ty $(, $argument:ident: $argument_type:ty)* $(,)?
+        ) -> $return_type:ty;
+    ) => {
+        async fn $method(&self, $path: $path_type $(, $argument: $argument_type)*) -> Result<$return_type, WireError> {
+            require_absolute(&$path, stringify!($path))?;
+            self.on_host(move |host| host.$method($path $(, $argument)*)).await
+        }
+    };
+    (
+        #[route(document)]
+        $variant:ident => $method:ident(
+            $project_path:ident: $project_type:ty, $file_path:ident: $file_type:ty $(,)?
+        ) -> $return_type:ty;
+    ) => {
+        async fn $method(&self, $project_path: $project_type, $file_path: $file_type) -> Result<$return_type, WireError> {
+            self.document_io($project_path, move |host, root| host.$method(root, $file_path)).await
+        }
+    };
     (
         #[route(opt_folder_path)]
         $variant:ident => $method:ident(
@@ -218,58 +194,67 @@ macro_rules! dispatch_operation {
         }
     };
     (
-        #[route(none)]
-        $variant:ident => $method:ident(
-            $($argument:ident: $argument_type:ty),* $(,)?
-        ) -> $return_type:ty;
-    ) => {
-        async fn $method(&self, $($argument: $argument_type),*) -> Result<$return_type, WireError> {
-            self.on_host(move |host| host.$method($($argument),*)).await
-        }
-    };
-    (
-        #[route(folder_read)]
-        $variant:ident => $method:ident(
-            $folder_path:ident: $folder_path_type:ty $(,)?
-        ) -> $return_type:ty;
-    ) => {
-        async fn $method(&self, $folder_path: $folder_path_type) -> Result<$return_type, WireError> {
-            require_absolute(&$folder_path, stringify!($folder_path))?;
-            self.on_host(move |host| host.$method($folder_path)).await
-        }
-    };
-    (
-        #[route(local)]
-        $variant:ident => $method:ident(
-            $($argument:ident: $argument_type:ty),* $(,)?
-        ) -> $return_type:ty;
-    ) => {
-        async fn $method(&self, $($argument: $argument_type),*) -> Result<$return_type, WireError> {
-            self.on_local(move |host, _| host.$method($($argument),*)).await
-        }
-    };
-    (
         #[route($route:ident)]
         $variant:ident => $method:ident(
             $($argument:ident: $argument_type:ty),* $(,)?
         ) -> $return_type:ty;
     ) => {
         async fn $method(&self, $($argument: $argument_type),*) -> Result<$return_type, WireError> {
+            claim_key!($route);
             let folder = self.claim(&$route, stringify!($route)).await?;
             self.on_host_admitted(folder, move |host| host.$method($($argument),*)).await
         }
     };
 }
 
+/// The claim keys: the row claims the folder its argument of that name names.
+/// Any other key is a table error.
+macro_rules! claim_key {
+    (folder_path) => {};
+    (project_path) => {};
+    (path) => {};
+    ($other:ident) => {
+        compile_error!(concat!("unsupported route key `", stringify!($other), "`"))
+    };
+}
+
+/// Who may call a row: any paired client unless the table says otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Authority {
+    /// Only clients on this computer.
+    Local,
+    Paired,
+    /// Also a machine that has not paired yet.
+    Unpaired,
+}
+
+macro_rules! row_authority {
+    () => {
+        Authority::Paired
+    };
+    (local) => {
+        Authority::Local
+    };
+    (unpaired) => {
+        Authority::Unpaired
+    };
+}
+
 macro_rules! define_dispatch {
     (
         $(
-            #[route($route:ident)]
+            #[route($route:ident)] $(#[authority($authority:ident)])?
             $variant:ident => $method:ident(
                 $($argument:ident: $argument_type:ty),* $(,)?
             ) -> $return_type:ty;
         )*
     ) => {
+        fn authority(request: &Request) -> Authority {
+            match request {
+                $(Request::$variant { .. } => row_authority!($($authority)?),)*
+            }
+        }
+
         impl DispatchRuntime<'_> {
             async fn dispatch(&self, request: Request) -> Response {
                 match request {
@@ -302,8 +287,13 @@ pub(crate) async fn handle(
     session: &Arc<Mutex<Session>>,
     request: Request,
 ) -> Response {
-    if !matches!(&request, Request::Pair { .. }) {
-        session.lock().await.require_paired()?;
+    let authority = authority(&request);
+    if authority != Authority::Unpaired {
+        let session = session.lock().await;
+        session.require_paired()?;
+        if authority == Authority::Local && !session.is_local() {
+            return Err(unauthorized("only available to clients on this computer"));
+        }
     }
     DispatchRuntime {
         host,
@@ -342,18 +332,10 @@ fn validate_machine_name(name: &str) -> Result<(), ApiError> {
 }
 
 impl DispatchRuntime<'_> {
-    async fn require_local(&self) -> Result<(), WireError> {
-        if !self.session.lock().await.local {
-            return Err(unauthorized("only available to clients on this computer"));
-        }
-        Ok(())
-    }
-
-    async fn on_local<T: Send + 'static>(
+    async fn with_config<T: Send + 'static>(
         &self,
         op: impl FnOnce(&Host, &RunningConfig) -> Result<T, ApiError> + Send + 'static,
     ) -> Result<T, WireError> {
-        self.require_local().await?;
         let context = Arc::clone(self.context);
         self.on_host(move |host| op(host, &context.config)).await
     }
@@ -399,7 +381,6 @@ impl DispatchRuntime<'_> {
         name: String,
         replace: bool,
     ) -> Result<Machine, WireError> {
-        self.require_local().await?;
         validate_machine_name(&name)?;
         let link = link
             .parse::<PairLink>()
@@ -564,7 +545,6 @@ impl DispatchRuntime<'_> {
     }
 
     async fn change_machine(&self, id: &str, name: Option<String>) -> Result<(), WireError> {
-        self.require_local().await?;
         parse_id(id).map_err(|error| ApiError::InvalidArgument(error.to_string()))?;
         let expected = self.remotes().await?;
         let (current, entry) = expected
@@ -585,7 +565,7 @@ impl DispatchRuntime<'_> {
     }
 
     async fn membership_get(&self) -> Result<Option<Membership>, WireError> {
-        self.on_local(|host, _| {
+        self.with_config(|host, _| {
             Ok(membership::get(
                 &host.dirs.data,
                 &host.settings_get_effective(None)?.settings.remotes,
@@ -595,17 +575,15 @@ impl DispatchRuntime<'_> {
     }
 
     async fn membership_leave(&self) -> Result<(), WireError> {
-        self.require_local().await?;
         Ok(membership::leave(self.context).await?)
     }
 
     async fn members_list(&self) -> Result<Vec<Member>, WireError> {
-        self.on_local(|host, _| Ok(coordinator::list(&host.dirs.data)?))
+        self.with_config(|host, _| Ok(coordinator::list(&host.dirs.data)?))
             .await
     }
 
     async fn member_remove(&self, id: String) -> Result<(), WireError> {
-        self.require_local().await?;
         let key = parse_id(&id).map_err(|e| ApiError::InvalidArgument(e.to_string()))?;
         self.remove_peer(key, true).await
     }
@@ -627,7 +605,7 @@ impl DispatchRuntime<'_> {
     async fn member_peer(&self) -> Result<MachineId, WireError> {
         match (
             self.context.config.coordinator(),
-            self.session.lock().await.id,
+            self.session.lock().await.machine_id(),
         ) {
             (true, Some(key)) => Ok(key),
             _ => Err(unauthorized("not a member")),
@@ -642,12 +620,11 @@ impl DispatchRuntime<'_> {
 
     async fn devices_list(&self) -> Result<Vec<PairedDevice>, WireError> {
         let extra = self.context.authorized_keys_file.clone();
-        self.on_local(move |host, _| Ok(auth::list(&host.dirs.config, extra.as_deref())))
+        self.with_config(move |host, _| Ok(auth::list(&host.dirs.config, extra.as_deref())))
             .await
     }
 
     async fn device_remove(&self, id: String) -> Result<(), WireError> {
-        self.require_local().await?;
         let key = parse_id(&id).map_err(|e| ApiError::InvalidArgument(e.to_string()))?;
         self.remove_peer(key, false).await
     }
@@ -684,13 +661,11 @@ impl DispatchRuntime<'_> {
     }
 
     async fn service_quit(&self) -> Result<(), WireError> {
-        self.require_local().await?;
         self.context.request_quit();
         Ok(())
     }
 
     async fn server_config_get(&self) -> Result<ServerConfigView, WireError> {
-        self.require_local().await?;
         let _edit = self.context.config_edit.lock().await;
         self.config_view().await
     }
@@ -703,7 +678,6 @@ impl DispatchRuntime<'_> {
         &self,
         enabled: bool,
     ) -> Result<ServerConfigView, WireError> {
-        self.require_local().await?;
         let _edit = self.context.config_edit.lock().await;
         self.apply_network(enabled).await?;
         self.config_view().await
@@ -720,7 +694,7 @@ impl DispatchRuntime<'_> {
             return Err(ApiError::InvalidArgument("Turn off the coordinator first".into()).into());
         }
         let previous = self
-            .on_local(move |_, config| {
+            .with_config(move |_, config| {
                 let previous = crate::config::load(&config.path)?;
                 config.write_network(enabled)?;
                 Ok(previous)
@@ -752,7 +726,6 @@ impl DispatchRuntime<'_> {
         &self,
         enabled: bool,
     ) -> Result<ServerConfigView, WireError> {
-        self.require_local().await?;
         let _edit = self.context.config_edit.lock().await;
         let _joining = self.context.membership.lock().await;
         if enabled && self.membership_get().await?.is_some() {
@@ -763,7 +736,7 @@ impl DispatchRuntime<'_> {
         if enabled && !self.context.config.network() {
             self.apply_network(true).await?;
         }
-        self.on_local(move |_, config| config.write_coordinator(enabled))
+        self.with_config(move |_, config| config.write_coordinator(enabled))
             .await?;
         self.context.config_changed();
         self.context.machines_changed();
@@ -787,9 +760,8 @@ impl DispatchRuntime<'_> {
         &self,
         edit: impl FnOnce(&RunningConfig) -> Result<(), ApiError> + Send + 'static,
     ) -> Result<ServerConfigView, WireError> {
-        self.require_local().await?;
         let _edit = self.context.config_edit.lock().await;
-        self.on_local(move |_, config| edit(config)).await?;
+        self.with_config(move |_, config| edit(config)).await?;
         self.context
             .network
             .refresh_relays(self.context)
@@ -803,14 +775,12 @@ impl DispatchRuntime<'_> {
     }
 
     async fn server_config_probe_relay(&self, url: String) -> Result<RelayProbe, WireError> {
-        self.require_local().await?;
         Ok(axome_client::transport::probe_relay(&url)
             .await
             .map_err(|e| ApiError::InvalidArgument(e.to_string()))?)
     }
 
     async fn pairing_create(&self, host: Option<String>, join: bool) -> Result<String, WireError> {
-        self.require_local().await?;
         let _edit = self.context.config_edit.lock().await;
         let _pairing = self.context.pairing.lock().await;
         let key = self.context.identity.id();
@@ -835,7 +805,7 @@ impl DispatchRuntime<'_> {
             .await
             .ok_or_else(|| ApiError::InvalidArgument("Network not running".into()))?;
         let addresses = config.addresses(&network, host);
-        self.on_local(move |engine, config| {
+        self.with_config(move |engine, config| {
             let relays = if join {
                 config.own_relays()?
             } else {
@@ -926,23 +896,6 @@ impl DispatchRuntime<'_> {
             .await
     }
 
-    async fn folder_path_root(
-        &self,
-        path: String,
-    ) -> Result<axome_protocol::folder::PathRoot, WireError> {
-        require_absolute(&path, "path")?;
-        self.on_host(move |host| host.folder_path_root(path)).await
-    }
-
-    /// Resolving a browser/picker candidate is not an opened-folder claim.
-    async fn folder_resolve(
-        &self,
-        path: String,
-    ) -> Result<axome_protocol::folder::FolderInfo, WireError> {
-        require_absolute(&path, "path")?;
-        self.on_host(move |host| host.folder_resolve(path)).await
-    }
-
     async fn app_runtime_info(&self) -> Result<axome_protocol::app::AppRuntimeInfo, WireError> {
         self.on_host(move |host| {
             host.app_runtime_info(
@@ -990,18 +943,6 @@ impl DispatchRuntime<'_> {
         .await
     }
 
-    /// Browsing is not ownership: the browser walks directories the
-    /// desktop never opens, so this claims nothing.
-    async fn folder_list_entries(
-        &self,
-        path: String,
-        show_hidden: bool,
-    ) -> Result<Vec<axome_protocol::folder::FolderEntry>, WireError> {
-        require_absolute(&path, "path")?;
-        self.on_host(move |host| host.folder_list_entries(path, show_hidden))
-            .await
-    }
-
     async fn files_watch_dirs(
         &self,
         project_path: String,
@@ -1020,15 +961,6 @@ impl DispatchRuntime<'_> {
         // The shared folder guard fences publication against release.
         self.on_host_admitted(folder, move |host| host.git_watch(project_path, |_| true))
             .await
-    }
-
-    /// Home probes recent/discovered repositories without opening their tabs.
-    async fn git_get_brief(
-        &self,
-        path: String,
-    ) -> Result<axome_protocol::git::GitBrief, WireError> {
-        require_absolute(&path, "path")?;
-        self.on_host(move |host| host.git_get_brief(path)).await
     }
 
     async fn git_worktree_list(&self, path: String) -> Result<GitWorktreeList, WireError> {
@@ -1279,14 +1211,23 @@ impl DispatchRuntime<'_> {
     }
 
     async fn pair(&self, token: String, name: String, join: bool) -> Result<(), WireError> {
+        // Rejected before the token is consumed: a local client's key means
+        // "this computer" and must never become a network grant.
         let session = self.session.lock().await;
-        let id = session.id.ok_or_else(|| WireError::InvalidArgument {
-            message: "pairing is unavailable over web".to_owned(),
-        })?;
+        let id = session
+            .machine_id()
+            .ok_or_else(|| WireError::InvalidArgument {
+                message: if session.is_local() {
+                    "clients on this computer do not pair"
+                } else {
+                    "pairing is unavailable over web"
+                }
+                .to_owned(),
+            })?;
+        drop(session);
         if join && !self.context.config.coordinator() {
             return Err(ApiError::InvalidArgument("Not a coordinator".into()).into());
         }
-        drop(session);
         let _pairing = self.context.pairing.lock().await;
         let extra = self.context.authorized_keys_file.clone();
         let dirs = self.host.dirs.clone();
@@ -1325,7 +1266,7 @@ impl DispatchRuntime<'_> {
         if !persisted {
             return Err(unauthorized("invalid or expired pairing token"));
         }
-        self.session.lock().await.authorized = true;
+        self.session.lock().await.set_paired();
         self.context.machines_changed();
         Ok(())
     }

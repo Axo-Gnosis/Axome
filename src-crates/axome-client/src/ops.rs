@@ -2,7 +2,8 @@ use crate::{RemoteClient, RemoteError};
 use axome_protocol::rpc::{Reply, Request};
 
 macro_rules! define_client_op {
-    (#[route(connection)] Pair => $($row:tt)*) => {};
+    // Hand-written in client.rs, over borrowed strings.
+    (#[route($route:ident)] Pair => $($row:tt)*) => {};
     (#[route($route:ident)] $variant:ident => $method:ident(
         $($arg:ident: $ty:ty),*
     ) -> $ret:ty;) => {
@@ -14,7 +15,8 @@ macro_rules! define_client_op {
 
 macro_rules! define_client_ops {
     ($(
-        #[route($route:ident)] $variant:ident => $method:ident(
+        #[route($route:ident)] $(#[authority($authority:ident)])?
+        $variant:ident => $method:ident(
             $($arg:ident: $ty:ty),* $(,)?
         ) -> $ret:ty;
     )*) => {

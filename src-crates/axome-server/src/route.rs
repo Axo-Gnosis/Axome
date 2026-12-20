@@ -37,7 +37,7 @@ pub(crate) async fn destination(
         return Ok(Destination::Here);
     };
     let mut owner = session.lock().await;
-    if !owner.can_route {
+    if !owner.can_route() {
         return Err(unauthorized("this client cannot reach other machines"));
     }
     if let Some(upstream) = owner.upstreams.get(id) {

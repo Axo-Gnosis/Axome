@@ -177,7 +177,9 @@ Run `iroh-relay --config-path relay.toml` there and allow TCP 8443 and UDP 7842 
 
 **Update every machine together**, including desktops, CLIs and services. Old and new versions both say `axome/2` but cannot connect to each other. Finish running work, close clients and stop the services first.
 
-**Upgrading to the chat inbox:** remove `window.homeFolder` from `settings.jsonc` before starting the service. It is now rejected as an unknown setting. To choose where chats run by default, set `axo.homeFolder` instead. The first startup scan keeps pins and marks existing unpinned chats **Done**, including archived and interrupted chats, except those already loaded. This happens once per machine. Chat history stays intact, but the saved project list is deleted and windows no longer restore lists of open chats. Recent folders come from chat history.
+**Upgrading to the chat inbox:** remove `window.homeFolder` from `settings.jsonc` before starting the service. It is now rejected as an unknown setting. To choose where chats run by default, set `axo.homeFolder` instead. Chat history stays intact, but the saved project list is deleted and windows no longer restore lists of open chats. Recent folders come from chat history.
+
+**No going back after this version:** its first start upgrades `server.db` in the data directory (`~/.local/share/axome/`). Don’t start an older build against that directory afterwards: it can’t read the upgraded database, moves it aside and starts fresh, without pins, Done marks or other saved state.
 
 **Upgrading from certificate-based pairing:** Machine IDs are now public keys, not certificate fingerprints. **Keep your existing `server.pem`**: Axome reads the private key from it. Pairings aren’t migrated. On each machine, back up the following files before changing them:
 
