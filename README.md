@@ -514,6 +514,9 @@ The NixOS module exposes `services.axome-server.supervision`, defaulting to
 to disable delegation. Supported cgroup deployments are the NixOS module and
 direct binaries with delegated cgroups.
 
+The NixOS module turns the browser interface on with `services.axome-server.web.enable`.
+Behind a reverse proxy, list its public origin in `services.axome-server.web.allowedOrigins`.
+
 #### Declaring machines with Nix
 
 You can grant access in both directions without pairing links or a coordinator. Run `axome-server keygen server.pem` once per machine, in separate private directories. Record each printed ID. Deploy each machine’s own key as a secret outside the Nix store, owned by the service user with mode `0600` or stricter. Never put the key or a relay token in a Nix expression.

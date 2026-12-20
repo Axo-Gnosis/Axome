@@ -19,7 +19,12 @@ let
     }
     // service.toConfig cfg
     // lib.optionalAttrs (cfg.identityFile != null) { inherit (cfg) identityFile; }
-    // lib.optionalAttrs cfg.web.enable { web.listen = cfg.web.listen; }
+    // lib.optionalAttrs cfg.web.enable {
+      web = {
+        inherit (cfg.web) listen;
+      }
+      // lib.optionalAttrs (cfg.web.allowedOrigins != [ ]) { inherit (cfg.web) allowedOrigins; };
+    }
   );
   # Use the same configuration for the service and shell commands (`pair`, `id`).
   cli = pkgs.writeShellScriptBin "axome-server" ''
@@ -103,6 +108,16 @@ in
         type = lib.types.str;
         default = "127.0.0.1:7421";
         description = "TCP address and port for the web frontend.";
+      };
+
+      allowedOrigins = lib.mkOption {
+        type = lib.types.listOf (lib.types.strMatching "https?://[^/]+");
+        default = [ ];
+        example = [ "https://axome.example.org" ];
+        description = ''
+          Public origins (`http(s)://host[:port]`) the web frontend answers to besides localhost,
+          for example the address of a reverse proxy. This is not authentication.
+        '';
       };
 
       openFirewall = lib.mkOption {
