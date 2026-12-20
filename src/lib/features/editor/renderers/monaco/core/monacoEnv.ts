@@ -19,9 +19,25 @@ import { AXOME_THEME_NAME, registerAxomeTheme } from '$lib/features/editor/rende
 import { attachMonaco } from '$lib/features/editor/schemas/registry'
 import type { Monaco } from './monaco'
 
+// Monaco stops its CSS, JSON and HTML workers after two idle minutes but keeps each TypeScript
+// engine (one for TS, one for JS) until the page reloads. Apply the same rule to those.
+const TS_WORKER_IDLE_MS = 2 * 60_000
+const tsWorkerLastUse = new Map<TsWorkerLabel, number>()
+type TsWorkerLabel = 'typescript' | 'javascript'
+
+function trackTsWorker(worker: Worker, label: TsWorkerLabel): Worker {
+  const post = worker.postMessage.bind(worker) as (...args: unknown[]) => void
+  tsWorkerLastUse.set(label, Date.now())
+  worker.postMessage = ((...args: unknown[]) => {
+    tsWorkerLastUse.set(label, Date.now())
+    post(...args)
+  }) as Worker['postMessage']
+  return worker
+}
+
 self.MonacoEnvironment = {
   getWorker(_workerId: string, label: string): Worker {
-    if (label === 'typescript' || label === 'javascript') return new TsWorker()
+    if (label === 'typescript' || label === 'javascript') return trackTsWorker(new TsWorker(), label)
     if (label === 'json') return new JsonWorker()
     if (label === 'css' || label === 'less' || label === 'scss') return new CssWorker()
     if (label === 'html' || label === 'handlebars' || label === 'razor') return new HtmlWorker()
@@ -33,13 +49,20 @@ interface TsLanguageDefaults {
   modeConfiguration: {
     documentRangeFormattingEdits?: boolean
     onTypeFormattingEdits?: boolean
+    diagnostics?: boolean
   }
+  getCompilerOptions(): object
+  setCompilerOptions(options: object): void
   setDiagnosticsOptions(options: {
     noSemanticValidation: boolean
     noSyntaxValidation: boolean
     noSuggestionDiagnostics: boolean
   }): void
-  setModeConfiguration(options: { documentRangeFormattingEdits?: boolean; onTypeFormattingEdits?: boolean }): void
+  setModeConfiguration(options: {
+    documentRangeFormattingEdits?: boolean
+    onTypeFormattingEdits?: boolean
+    diagnostics?: boolean
+  }): void
 }
 
 interface CssLanguageDefaults {
@@ -67,6 +90,22 @@ function getTsLanguageService(monaco: Monaco): {
   return monaco.languages.typescript as unknown as {
     javascriptDefaults: TsLanguageDefaults
     typescriptDefaults: TsLanguageDefaults
+  }
+}
+
+function releaseIdleTsWorkers(monaco: Monaco): void {
+  const ts = getTsLanguageService(monaco)
+  for (const [label, defaults] of [
+    ['typescript', ts.typescriptDefaults],
+    ['javascript', ts.javascriptDefaults]
+  ] as const) {
+    const used = tsWorkerLastUse.get(label)
+    if (used === undefined || Date.now() - used < TS_WORKER_IDLE_MS) continue
+    if (monaco.editor.getModels().some((model) => model.getLanguageId() === label && model.isAttachedToEditor()))
+      continue
+    tsWorkerLastUse.delete(label)
+    // Any defaults change makes Monaco dispose this language's worker; the next request starts a fresh one.
+    defaults.setCompilerOptions(defaults.getCompilerOptions())
   }
 }
 
@@ -102,16 +141,21 @@ export async function setupMonaco(): Promise<Monaco> {
   const tsLanguageService = getTsLanguageService(monaco)
   tsLanguageService.javascriptDefaults.setDiagnosticsOptions(DISABLED_TS_DIAGNOSTICS)
   tsLanguageService.typescriptDefaults.setDiagnosticsOptions(DISABLED_TS_DIAGNOSTICS)
+  // With every check off, Monaco's diagnostics adapter would still start the engine for each
+  // TS/JS model (hidden and preloaded ones included) just to clear empty markers.
   tsLanguageService.javascriptDefaults.setModeConfiguration({
     ...tsLanguageService.javascriptDefaults.modeConfiguration,
     documentRangeFormattingEdits: false,
-    onTypeFormattingEdits: false
+    onTypeFormattingEdits: false,
+    diagnostics: false
   })
   tsLanguageService.typescriptDefaults.setModeConfiguration({
     ...tsLanguageService.typescriptDefaults.modeConfiguration,
     documentRangeFormattingEdits: false,
-    onTypeFormattingEdits: false
+    onTypeFormattingEdits: false,
+    diagnostics: false
   })
+  window.setInterval(() => releaseIdleTsWorkers(monaco), 30_000)
 
   const jsonLanguageService = getJsonLanguageService(monaco)
   jsonLanguageService.setModeConfiguration({
