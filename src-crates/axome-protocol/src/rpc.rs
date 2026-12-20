@@ -648,7 +648,7 @@ macro_rules! axome_rpc_ops {
             #[route(host)]
             ChatDone => chat_done(session_id: String) -> ();
             #[route(host)]
-            ChatSeen => chat_seen(session_id: String) -> ();
+            ChatSeen => chat_seen(session_id: String, run_id: String) -> ();
             // A hub operation with two machine operands, exempt from envelope routing: the service
             // that receives it moves the chat from `source_host` to `target_host` (None: itself).
             #[route(manual)]

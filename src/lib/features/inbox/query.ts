@@ -49,7 +49,7 @@ export function modelKey(model: string): string {
 
 function matchesStatus(item: InboxItem, status: InboxStatusFilter): boolean {
   if (status === 'needs') return needsAttention(item)
-  if (status === 'working') return item.tone === 'working'
+  if (status === 'working') return item.summary.tone === 'working'
   return item[status]
 }
 

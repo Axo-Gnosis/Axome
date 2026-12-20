@@ -13,6 +13,23 @@ pub struct LastMessage {
     pub text: String,
 }
 
+/// How a run a chat reports ended. Aborted runs and fork endings are never reported.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum SettledOutcome {
+    Done,
+    Failed,
+    Interrupted,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatRunSummary {
+    pub run_id: String,
+    pub outcome: SettledOutcome,
+    pub detail: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatRow {
@@ -27,8 +44,10 @@ pub struct ChatRow {
     pub model: Option<String>,
     pub pinned: bool,
     pub done: bool,
-    /// A run ended since the chat was last on screen.
-    pub unseen: bool,
+    /// The completion the user has not seen yet. May precede the index refresh for that run.
+    pub unseen_run_id: Option<String>,
+    /// Latest settled run, independent of whether the chat has been read.
+    pub last_run: Option<ChatRunSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

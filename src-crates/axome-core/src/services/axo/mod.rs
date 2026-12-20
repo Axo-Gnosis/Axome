@@ -838,19 +838,23 @@ impl AxoService {
             .open_session(path, options)
             .await
             .map_err(axo_error)?;
-        self.register(
-            folder.to_owned(),
-            Arc::new(session),
-            if done {
-                Registration::ResumingRoot
-            } else {
-                Registration::Root
-            },
-            engine.clone(),
-            (recorded, models),
-            Some(owner),
-        )
-        .await
+        let held = self
+            .register(
+                folder.to_owned(),
+                Arc::new(session),
+                if done {
+                    Registration::ResumingRoot
+                } else {
+                    Registration::Root
+                },
+                engine.clone(),
+                (recorded, models),
+                Some(owner),
+            )
+            .await?;
+        // Recovery can journal an interruption inside open_session, before relay attachment.
+        self.schedule_refresh(folder);
+        Ok(held)
     }
 
     async fn register(
@@ -950,9 +954,9 @@ impl AxoService {
         self.index().is_some_and(|index| index.is_done(id))
     }
 
-    fn run_ended(&self, id: &str) {
+    fn run_ended(&self, id: &str, run_id: &str) {
         if let Some(index) = self.index() {
-            if let Err(error) = index.set_unseen(id, true) {
+            if let Err(error) = index.mark_unseen(id, run_id) {
                 tracing::warn!(%error, id, "could not mark chat unseen");
             }
         }

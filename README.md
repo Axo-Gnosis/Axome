@@ -213,13 +213,15 @@ If the machine is offline or forgotten, use **New Chat** to move the draft to lo
 
 ### Find and finish chats
 
-The left sidebar shows each chat once, with its location and status. If a machine disconnects, its last known rows stay visible but dimmed until it reconnects. When a machine is no longer a destination, its rows disappear but your open views remain. Empty sections disappear.
+The left sidebar shows each chat once, with its location and status. The folder name and the selected row’s edge and background share a color based on the full path, independent of the machine. If a machine disconnects, its last known rows stay visible but dimmed until it reconnects. When a machine is no longer a destination, its rows disappear but your open views remain. Empty sections disappear.
 
-- **Pinned** keeps pinned chats at the top even while they’re working or need attention.
+- **Pinned** keeps pinned chats at the top. Their status and previews change just like other chats, without moving them to another section.
 - **Needs You** puts questions and reviews first, then runs that finished, failed or were interrupted while you were away. Viewing the chat counts as seen. Stopping a run yourself doesn’t flag it.
 - **Chats** holds the other idle conversations.
-- **Working** shows ongoing runs.
+- **Working** shows ongoing runs, with subagent or command counts when available.
 - **Done** shows five compact rows at first. Choose **Show more** to see more history.
+
+Questions and reviews show the latest agent text from the current turn when available. Open the chat to answer or review. **New reply** previews the agent’s response; **Updated** means a run finished but there’s no matching reply to preview yet. Bold titles mean unread, not necessarily waiting for input. Viewing a chat clears unread emphasis, but questions and reviews stay visible until resolved. **Failed** and **Interrupted** remain on the shorter row until the next run starts.
 
 One sort controls all sections: newest, oldest or most messages. Search includes Done and matches title, last message, session ID, model, folder and machine. Filter with `is:pinned`, `is:needs`, `is:working`, `is:done`, `host:`, `path:`, `model:` and `when:today`, `when:week` or `when:month`. Filters on the same field are alternatives; different fields must all match. For example, `host:studio path:api is:needs is:working` finds chats needing attention or working in matching folders on studio.
 

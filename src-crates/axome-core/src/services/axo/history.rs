@@ -8,8 +8,10 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::SystemTime;
 
-use axo::store::Entry;
-use axome_protocol::session::{LastMessage, MessageRole};
+use axo::store::{Entry, RunOutcome};
+use axo_agent::AgentMessage;
+use axo_ai::{AssistantBlock, AssistantMessage, Message, UserBlock};
+use axome_protocol::session::{ChatRunSummary, LastMessage, MessageRole, SettledOutcome};
 use chrono::{DateTime, SecondsFormat, Utc};
 use parking_lot::Mutex;
 
@@ -22,6 +24,7 @@ pub(crate) struct HistoryRow {
     pub title: Option<String>,
     pub icon: Option<String>,
     pub last_message: Option<LastMessage>,
+    pub last_run: Option<ChatRunSummary>,
     pub message_count: Option<u32>,
     pub updated_at: Option<String>,
     pub model: Option<String>,
@@ -32,11 +35,11 @@ impl HistoryRow {
     /// message, reusing the preview's buffer. Blank and marker blocks drop out; a record
     /// with nothing left (tool-only, meta, markers) leaves the row untouched. Rows that
     /// read a whole conversation start at `message_count: Some(0)`.
-    fn push_message<'a>(&mut self, role: MessageRole, texts: impl IntoIterator<Item = &'a str>) {
-        let words = texts
-            .into_iter()
-            .filter(|text| !is_marker(text))
-            .flat_map(str::split_whitespace);
+    fn push_message<'a>(
+        &mut self,
+        role: MessageRole,
+        texts: impl IntoIterator<Item = &'a str>,
+    ) -> bool {
         let fresh = self.last_message.is_none();
         let message = self.last_message.get_or_insert_with(|| LastMessage {
             role,
@@ -45,15 +48,16 @@ impl HistoryRow {
         // Append after the old preview and drain it only once new text arrived, so an
         // empty record keeps the previous preview.
         let start = message.text.len();
-        if !push_words(&mut message.text, words) {
+        if !push_preview(&mut message.text, texts) {
             if fresh {
                 self.last_message = None;
             }
-            return;
+            return false;
         }
         message.text.drain(..start);
         message.role = role;
         self.message_count = Some(self.message_count.unwrap_or_default().saturating_add(1));
+        true
     }
 }
 
@@ -207,28 +211,61 @@ pub(super) fn summarize(infos: Vec<axo::SessionInfo>, folder: &Path) -> (Vec<His
     (seen.into_values().map(|(_, row)| row).collect(), skipped)
 }
 
-fn message_text(message: &axo_ai::Message) -> impl Iterator<Item = &str> {
-    let (user, assistant) = match message {
-        axo_ai::Message::User(user) => (Some(user), None),
-        axo_ai::Message::Assistant(assistant) => (None, Some(assistant)),
-        axo_ai::Message::System(_) | axo_ai::Message::ToolResult(_) => (None, None),
+fn push_preview<'a>(out: &mut String, texts: impl IntoIterator<Item = &'a str>) -> bool {
+    push_words(
+        out,
+        texts
+            .into_iter()
+            .filter(|text| !is_marker(text))
+            .flat_map(str::split_whitespace),
+    )
+}
+
+fn assistant_text(assistant: &AssistantMessage) -> impl Iterator<Item = &str> {
+    assistant.content.iter().filter_map(|block| match block {
+        AssistantBlock::Text { text, .. } => Some(text.as_str()),
+        AssistantBlock::Thinking { .. } | AssistantBlock::ToolCall(_) => None,
+    })
+}
+
+pub(super) fn assistant_preview(assistant: &AssistantMessage) -> Option<String> {
+    let mut text = String::new();
+    push_preview(&mut text, assistant_text(assistant)).then_some(text)
+}
+
+/// The run endings a chat reports: not a user abort, not the end a fork writes.
+pub(super) fn settled(outcome: RunOutcome, reason: Option<&str>) -> Option<SettledOutcome> {
+    match outcome {
+        _ if reason == Some("fork") => None,
+        RunOutcome::Aborted => None,
+        RunOutcome::Done => Some(SettledOutcome::Done),
+        RunOutcome::Failed => Some(SettledOutcome::Failed),
+        RunOutcome::Interrupted => Some(SettledOutcome::Interrupted),
+    }
+}
+
+fn run_summary(
+    run_id: String,
+    outcome: RunOutcome,
+    reason: Option<&str>,
+    reply: Option<&LastMessage>,
+) -> Option<ChatRunSummary> {
+    let outcome = settled(outcome, reason)?;
+    let detail = match outcome {
+        SettledOutcome::Done => reply.map(|message| message.text.clone()),
+        SettledOutcome::Failed => reason.and_then(normalize_title),
+        SettledOutcome::Interrupted => Some(match reason {
+            Some("restart_limit") => "Restart limit reached".to_owned(),
+            _ => reason
+                .and_then(normalize_title)
+                .unwrap_or_else(|| "Run interrupted".to_owned()),
+        }),
     };
-    user.into_iter()
-        .flat_map(|user| &user.content)
-        .filter_map(|block| match block {
-            axo_ai::UserBlock::Text { text } => Some(text.as_str()),
-            axo_ai::UserBlock::Image { .. } => None,
-        })
-        .chain(
-            assistant
-                .into_iter()
-                .flat_map(|assistant| &assistant.content)
-                .filter_map(|block| match block {
-                    axo_ai::AssistantBlock::Text { text, .. } => Some(text.as_str()),
-                    axo_ai::AssistantBlock::Thinking { .. }
-                    | axo_ai::AssistantBlock::ToolCall(_) => None,
-                }),
-        )
+    Some(ChatRunSummary {
+        run_id,
+        outcome,
+        detail,
+    })
 }
 
 fn parse_row(path: &Path) -> std::io::Result<HistoryRow> {
@@ -240,12 +277,18 @@ fn parse_row(path: &Path) -> std::io::Result<HistoryRow> {
             ..HistoryRow::default()
         };
         let mut header = true;
+        let mut current_run = None;
+        // Only reuse the indexed preview if this turn supplied it, not a prior run or the user.
+        let mut has_reply = false;
         each_line(File::open(path)?, |line| {
             if std::mem::take(&mut header)
                 || ![
                     "\"type\":\"submission\"",
                     "\"type\":\"message\"",
                     "\"type\":\"session_info\"",
+                    "\"type\":\"run_start\"",
+                    "\"type\":\"run_resumed\"",
+                    "\"type\":\"run_end\"",
                 ]
                 .iter()
                 .any(|kind| line.contains(kind))
@@ -265,24 +308,46 @@ fn parse_row(path: &Path) -> std::io::Result<HistoryRow> {
                 } => {
                     notices.insert(submission_id);
                 }
-                Entry::Message {
-                    message: axo_agent::AgentMessage::Llm(message @ axo_ai::Message::User(_)),
-                    submission_id,
-                    ..
-                } if !submission_id
-                    .as_ref()
-                    .is_some_and(|id| notices.contains(id)) =>
-                {
-                    row.push_message(MessageRole::User, message_text(&message))
+                Entry::RunStart { run_id, .. } | Entry::RunResumed { run_id, .. } => {
+                    row.last_run = None;
+                    current_run = Some(run_id);
+                    has_reply = false;
                 }
-                Entry::Message {
-                    message: axo_agent::AgentMessage::Llm(message @ axo_ai::Message::Assistant(_)),
+                Entry::RunEnd {
+                    run_id,
+                    outcome,
+                    reason,
                     ..
                 } => {
-                    if let axo_ai::Message::Assistant(assistant) = &message {
-                        row.model = Some(format!("{}/{}", assistant.provider, assistant.model));
+                    let matches = current_run.take().as_ref() == Some(&run_id);
+                    let reply = row.last_message.as_ref().filter(|_| matches && has_reply);
+                    row.last_run = run_summary(run_id, outcome, reason.as_deref(), reply);
+                }
+                Entry::Message {
+                    message: AgentMessage::Llm(Message::User(user)),
+                    submission_id,
+                    ..
+                } => {
+                    has_reply = false;
+                    if !submission_id
+                        .as_ref()
+                        .is_some_and(|id| notices.contains(id))
+                    {
+                        row.push_message(
+                            MessageRole::User,
+                            user.content.iter().filter_map(|block| match block {
+                                UserBlock::Text { text } => Some(text.as_str()),
+                                UserBlock::Image { .. } => None,
+                            }),
+                        );
                     }
-                    row.push_message(MessageRole::Agent, message_text(&message));
+                }
+                Entry::Message {
+                    message: AgentMessage::Llm(Message::Assistant(assistant)),
+                    ..
+                } => {
+                    row.model = Some(format!("{}/{}", assistant.provider, assistant.model));
+                    has_reply |= row.push_message(MessageRole::Agent, assistant_text(&assistant));
                 }
                 entry @ (Entry::Submission { .. } | Entry::SessionInfo { .. }) => {
                     entries.push(entry)
@@ -308,9 +373,6 @@ fn parse_row(path: &Path) -> std::io::Result<HistoryRow> {
                 | Entry::ContextEdit { .. }
                 | Entry::Label { .. }
                 | Entry::Leaf { .. }
-                | Entry::RunStart { .. }
-                | Entry::RunEnd { .. }
-                | Entry::RunResumed { .. }
                 | Entry::SubmissionWithdrawn { .. }
                 | Entry::Unknown(_) => {}
             }
@@ -365,6 +427,71 @@ mod tests {
                 text: "<svg></svg> make it blue".into(),
             })
         );
+    }
+
+    #[test]
+    fn indexed_outcome_is_scoped_to_the_run_and_last_delivered_turn() {
+        use axo_ai::testing::{reply_text, reply_tool_calls};
+        use serde_json::json;
+
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(file, "{{}}").unwrap();
+        let mut append = |mut entry: serde_json::Value| {
+            entry["id"] = json!("entry");
+            entry["timestamp"] = json!("2026-11-30T10:00:00Z");
+            writeln!(file, "{entry}").unwrap();
+            parse_row(file.path()).unwrap()
+        };
+        let message = |msg| json!({"type":"message", "message": AgentMessage::Llm(msg)});
+        let start = |id: &str| json!({"type":"run_start", "runId":id});
+        let end =
+            |id: &str, outcome: &str| json!({"type":"run_end", "runId":id, "outcome":outcome});
+        let reply = || message(Message::Assistant(reply_text("Ready\n  for review")));
+        append(start("a"));
+        append(reply());
+        append(message(Message::Assistant(reply_tool_calls(&[(
+            "call",
+            "ask",
+            json!({}),
+        )]))));
+        let row = append(end("a", "done"));
+        assert_eq!(row.message_count, Some(1));
+        assert_eq!(
+            row.last_run.unwrap().detail.as_deref(),
+            Some("Ready for review")
+        );
+        assert!(append(start("b")).last_run.is_none());
+        assert!(append(end("b", "done")).last_run.unwrap().detail.is_none());
+        append(start("c"));
+        append(reply());
+        append(message(Message::User(axo_ai::UserMessage {
+            content: vec![UserBlock::Text {
+                text: "Another request".into(),
+            }],
+            timestamp: 0,
+        })));
+        let row = append(end("c", "done"));
+        assert!(row.last_run.unwrap().detail.is_none());
+        assert_eq!(row.last_message.unwrap().role, MessageRole::User);
+
+        let mut failed = end("d", "failed");
+        failed["reason"] = json!(" Network\n timeout ");
+        let failure = append(failed).last_run.unwrap();
+        assert_eq!(failure.outcome, SettledOutcome::Failed);
+        assert_eq!(failure.detail.as_deref(), Some("Network timeout"));
+        assert!(
+            append(json!({"type":"run_resumed", "runId":"e", "attempt":1}))
+                .last_run
+                .is_none()
+        );
+        let mut interrupted = end("e", "interrupted");
+        interrupted["reason"] = json!("restart_limit");
+        let recovery = append(interrupted.clone()).last_run.unwrap();
+        assert_eq!(recovery.outcome, SettledOutcome::Interrupted);
+        assert_eq!(recovery.detail.as_deref(), Some("Restart limit reached"));
+        interrupted["reason"] = json!("fork");
+        assert!(append(interrupted).last_run.is_none());
+        assert!(append(end("f", "aborted")).last_run.is_none());
     }
 
     #[test]

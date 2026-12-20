@@ -67,7 +67,7 @@
   const rootSessionId = $derived(getSelectedItem()?.rootSessionId)
   const rootId = $derived(rootSessionId ?? sessionId)
   const row = $derived(rootId ? getChatRow(folderPath, rootId) : undefined)
-  const unseen = $derived(row?.unseen)
+  const unseenRunId = $derived(row?.unseenRunId ?? null)
   const done = $derived(row?.done)
   const draftKey = $derived(getDraft()?.key)
   const selectedKey = $derived(getSelectedItem()?.key)
@@ -79,9 +79,9 @@
   })
 
   $effect(() => {
-    if (rootId && unseen) {
+    if (rootId && unseenRunId) {
       void backend.chats
-        .seen(hostOf(folderPath), rootId)
+        .seen(hostOf(folderPath), rootId, unseenRunId)
         .catch((error) => notify.error('Could not mark chat seen', getErrorMessage(error)))
     }
   })

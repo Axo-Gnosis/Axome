@@ -1,4 +1,4 @@
-import type { ActiveChat } from '$lib/features/active-work/projection'
+import { IDLE_CHAT_SUMMARY, type ActiveChat, type ActiveChatSummary } from '$lib/features/active-work/projection'
 import { formatClock } from '$lib/features/chat/format'
 import { chatHostKey, meaningfulChatTitle } from '$lib/features/chat/identity'
 import type { ChatRow } from '$lib/types/backend'
@@ -7,10 +7,11 @@ import { hostOf } from '$lib/utils/location'
 export interface InboxItem extends ChatRow {
   key: string
   title: string
-  location: string
+  folder: string
+  remote: boolean
+  summary: ActiveChatSummary
   machine: string
   updatedMs: number
-  tone: ActiveChat['summary']['tone']
   offline: boolean
   selected: boolean
 }
@@ -19,7 +20,7 @@ export function buildInboxItems(
   rows: readonly ChatRow[],
   active: readonly ActiveChat[],
   view: {
-    locationLabel(folderPath: string): string
+    folderLabel(folderPath: string): string
     machineName(host: string | null): string
     isMachineConnected(host: string | null): boolean
     isChatSelected(folderPath: string, sessionId: string): boolean
@@ -38,11 +39,12 @@ export function buildInboxItems(
       key,
       title: meaningfulChatTitle(chat?.title) ?? (row.title?.trim() || 'Untitled Chat'),
       icon: chat ? chat.icon : row.icon,
-      location: view.locationLabel(folderPath),
+      folder: view.folderLabel(folderPath),
+      remote: host !== null,
+      summary: chat?.summary ?? IDLE_CHAT_SUMMARY,
       machine: view.machineName(host),
       updatedAt,
       updatedMs: parseTimestamp(updatedAt),
-      tone: chat?.summary.tone ?? 'idle',
       offline: !view.isMachineConnected(host),
       selected: view.isChatSelected(folderPath, sessionId)
     }
@@ -58,15 +60,19 @@ export const sections = {
 } as const
 export type Section = keyof typeof sections
 
+export function isUnread(item: InboxItem): boolean {
+  return item.unseenRunId !== null && !item.selected
+}
+
 export function needsAttention(item: InboxItem): boolean {
-  return item.tone === 'waiting' || (item.unseen && !item.selected)
+  return item.summary.tone === 'waiting' || isUnread(item)
 }
 
 export function sectionOf(item: InboxItem): Section {
   if (item.done) return 'done'
   if (item.pinned) return 'pinned'
   if (needsAttention(item)) return 'needs'
-  return item.tone === 'working' ? 'working' : 'chats'
+  return item.summary.tone === 'working' ? 'working' : 'chats'
 }
 
 export type InboxSort = 'updated:desc' | 'updated:asc' | 'messages:desc'
@@ -95,13 +101,23 @@ export function groupInbox(items: readonly InboxItem[], sort: InboxSort): { sect
     if (!group) return []
     const rows = sortInboxItems(group, sort)
     // Questions and reviews come before chats that are only unseen.
-    if (section === 'needs') rows.sort((a, b) => Number(b.tone === 'waiting') - Number(a.tone === 'waiting'))
+    if (section === 'needs') {
+      rows.sort((a, b) => Number(b.summary.tone === 'waiting') - Number(a.summary.tone === 'waiting'))
+    }
     return [{ section, rows }]
   })
 }
 
 /** What a chat can do right now; the inbox row and the command palette share it. */
-export function chatActions({ done, tone, offline }: Pick<InboxItem, 'done' | 'tone' | 'offline'>) {
+export function chatActions({
+  done,
+  tone,
+  offline
+}: {
+  done: boolean
+  tone: ActiveChatSummary['tone']
+  offline: boolean
+}) {
   const busy = tone !== 'idle'
   return {
     canFinish: !offline && !done && !busy,
@@ -137,27 +153,28 @@ export function calendarBoundaries(nowMs: number): CalendarBoundaries {
   }
 }
 
-/** Compact right-edge timestamp for a session row (clock time today, day/date otherwise). */
-export function formatRowTime(iso: string | null, nowMs = Date.now()): string | null {
-  return formatTimestamp(iso, nowMs, false)
-}
-
-/** Compact date+time string for search results and hover peek footers. */
-export function formatSessionTimestamp(iso: string | null, nowMs = Date.now()): string | null {
-  return formatTimestamp(iso, nowMs, true)
-}
-
-function formatTimestamp(iso: string | null, nowMs: number, includeTime: boolean): string | null {
+/** Row timestamps: a relative age, a clock or date, the same with weekday times for results, or the full tooltip form. */
+export function formatRowTime(
+  iso: string | null,
+  nowMs: number,
+  mode: 'age' | 'clock' | 'result' | 'tooltip'
+): string | null {
   const ms = parseTimestamp(iso)
   if (!iso || ms <= 0) return null
   const { startOfToday, startOfYesterday, startOfWeek } = calendarBoundaries(nowMs)
-  if (ms >= startOfToday) return includeTime ? `Today ${formatClock(iso)}` : formatClock(iso)
-  if (ms >= startOfYesterday) return includeTime ? `Yesterday ${formatClock(iso)}` : 'Yesterday'
+  if (ms >= startOfToday) {
+    if (mode === 'age') {
+      const minutes = Math.floor((nowMs - ms) / 60_000)
+      return minutes < 1 ? 'now' : minutes < 60 ? `${minutes}m` : `${Math.floor(minutes / 60)}h`
+    }
+    return mode === 'tooltip' ? `Today ${formatClock(iso)}` : formatClock(iso)
+  }
+  if (mode === 'tooltip' && ms >= startOfYesterday) return `Yesterday ${formatClock(iso)}`
 
   const date = new Date(ms)
   if (ms >= startOfWeek) {
     const weekday = date.toLocaleDateString('en-US', { weekday: 'short' })
-    return includeTime ? `${weekday} ${formatClock(iso)}` : weekday
+    return mode === 'result' || mode === 'tooltip' ? `${weekday} ${formatClock(iso)}` : weekday
   }
   return date.getFullYear() === new Date(nowMs).getFullYear()
     ? date.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })

@@ -1,5 +1,6 @@
 export {
   default as SidebarRow,
+  type SidebarRowActionPlacement,
   type SidebarRowBehavior,
   type SidebarRowDensity,
   type SidebarRowTone,

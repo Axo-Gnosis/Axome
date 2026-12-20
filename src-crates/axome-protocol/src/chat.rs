@@ -717,8 +717,11 @@ pub struct ChatJobOutput {
 #[serde(rename_all = "camelCase")]
 pub struct ChatLiveSummary {
     pub running: bool,
-    pub pending_questions: u32,
+    /// Total fields across pending ask documents. None means no pending ask.
+    pub pending_questions: Option<u32>,
     pub pending_reviews: u32,
+    /// Committed assistant prose for the pending ask or review, if available.
+    pub waiting_agent_text: Option<String>,
     pub active_commands: u32,
     pub active_children: u32,
 }

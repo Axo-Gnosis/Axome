@@ -3010,7 +3010,8 @@ mod tests {
         state.chats = vec![
             ChatRow {
                 folder_path: state.folder.clone(),
-                unseen: false,
+                unseen_run_id: None,
+                last_run: None,
                 session_id: chat.session_id.clone(),
                 title: Some("Current Empty".into()),
                 icon: None,
@@ -3023,7 +3024,8 @@ mod tests {
             },
             ChatRow {
                 folder_path: state.folder.clone(),
-                unseen: false,
+                unseen_run_id: None,
+                last_run: None,
                 session_id: "sess-old".into(),
                 title: Some("Done thread".into()),
                 icon: None,
@@ -3036,7 +3038,8 @@ mod tests {
             },
             ChatRow {
                 folder_path: state.folder.clone(),
-                unseen: false,
+                unseen_run_id: None,
+                last_run: None,
                 session_id: "sess-recent".into(),
                 title: Some("Polish CLI welcome".into()),
                 icon: None,
@@ -3049,7 +3052,8 @@ mod tests {
             },
             ChatRow {
                 folder_path: state.folder.clone(),
-                unseen: false,
+                unseen_run_id: None,
+                last_run: None,
                 session_id: "sess-pinned".into(),
                 title: Some("Main architecture".into()),
                 icon: None,

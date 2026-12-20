@@ -4,8 +4,9 @@ use crate::support::{
     test_support::isolated,
     Daemon,
 };
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use axome_client::{
+    transport::RecvStream,
     wire::{read_frame, read_stream_frame},
     Client, ClientError,
 };
@@ -157,32 +158,7 @@ async fn transfer() -> Result<()> {
         )
         .await?;
     let _ = read_frame::<ChatDown>(&mut chat).await?;
-    client
-        .chat_prompt(
-            folder_path.clone(),
-            session_id.clone(),
-            "prompt".into(),
-            vec![ChatPart::Text {
-                text: "hello".into(),
-            }],
-        )
-        .await?;
-    let mut replied = false;
-    loop {
-        match read_frame::<ChatDown>(&mut chat).await? {
-            ChatDown::Closed { error } => bail!("{error:?}"),
-            ChatDown::Event { event } => match *event {
-                ChatEvent::Entry { entry }
-                    if matches!(entry.body, ChatEntryBody::Assistant { .. }) =>
-                {
-                    replied = true
-                }
-                ChatEvent::Live { live } if replied && !live.running => break,
-                ChatEvent::Error { message } => bail!("{message}"),
-                _ => {}
-            },
-        }
-    }
+    prompt_and_wait(&client, &mut chat, &folder_path, &session_id, "hello").await?;
     let mut changes = crate::support::open_events(&target).await?;
     let copy = client
         .chat_transfer(
@@ -228,6 +204,19 @@ async fn transfer() -> Result<()> {
     assert!(state.entries.iter().any(|entry| matches!(&entry.body, ChatEntryBody::User { parts, .. } if matches!(parts.as_slice(), [ChatPart::Text { text }] if text == "hello"))));
     assert!(state.entries.iter().any(|entry| matches!(&entry.body, ChatEntryBody::Assistant { blocks, .. } if matches!(blocks.as_slice(), [ChatBlock::Text { text }] if text == "hello back"))), "{:?}", state.entries);
     assert!(state.entries.iter().any(|entry| matches!(&entry.body, ChatEntryBody::Notice { notice: ChatNotice::Host { text } } if text.contains("copied from") && text.contains(&folder_path) && text.contains(&target_folder))));
+    // Imported history isn't unread. Complete a new run on the target to exercise routed Seen.
+    assert!(chat_row(&target, &copy.session_id)
+        .await?
+        .unseen_run_id
+        .is_none());
+    prompt_and_wait(
+        &target,
+        &mut chat,
+        &target_folder,
+        &copy.session_id,
+        "again",
+    )
+    .await?;
     // Reverse direction exercises the export stream and local import.
     let back = client
         .chat_transfer(
@@ -346,12 +335,19 @@ async fn transfer() -> Result<()> {
         pinned: true,
     };
     client.call(remote, &pin).await?;
-    assert!(chat_row(&target, &copy.session_id).await?.pinned);
-    let seen = Request::ChatSeen {
+    let row = chat_row(&target, &copy.session_id).await?;
+    assert!(row.pinned);
+    let run_id = row.unseen_run_id.context("the new run is unread")?;
+    let seen = |run_id: &str| Request::ChatSeen {
         session_id: copy.session_id.clone(),
+        run_id: run_id.into(),
     };
-    client.call(remote, &seen).await?;
-    assert!(!chat_row(&target, &copy.session_id).await?.unseen);
+    client.call(remote, &seen("older-run")).await?;
+    let unread = chat_row(&target, &copy.session_id).await?.unseen_run_id;
+    assert_eq!(unread.as_deref(), Some(run_id.as_str()));
+    client.call(remote, &seen(&run_id)).await?;
+    let row = chat_row(&target, &copy.session_id).await?;
+    assert!(row.pinned && row.unseen_run_id.is_none());
     let done = Request::ChatDone {
         session_id: copy.session_id.clone(),
     };
@@ -368,6 +364,39 @@ async fn transfer() -> Result<()> {
     b.handle.shutdown().await;
     model.abort();
     Ok(())
+}
+
+async fn prompt_and_wait(
+    client: &Client,
+    chat: &mut RecvStream,
+    folder_path: &str,
+    session_id: &str,
+    text: &str,
+) -> Result<()> {
+    client
+        .chat_prompt(
+            folder_path.into(),
+            session_id.into(),
+            format!("prompt-{session_id}"),
+            vec![ChatPart::Text { text: text.into() }],
+        )
+        .await?;
+    let mut replied = false;
+    loop {
+        match read_frame::<ChatDown>(chat).await? {
+            ChatDown::Closed { error } => bail!("{error:?}"),
+            ChatDown::Event { event } => match *event {
+                ChatEvent::Entry { entry }
+                    if matches!(entry.body, ChatEntryBody::Assistant { .. }) =>
+                {
+                    replied = true
+                }
+                ChatEvent::Live { live } if replied && !live.running => return Ok(()),
+                ChatEvent::Error { message } => bail!("{message}"),
+                _ => {}
+            },
+        }
+    }
 }
 
 async fn chat_row(client: &Client, session_id: &str) -> Result<ChatRow> {

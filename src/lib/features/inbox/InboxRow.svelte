@@ -1,18 +1,12 @@
-<script lang="ts" module>
-  export const rowHeight = { active: 43, compact: 24 }
-</script>
-
 <script lang="ts">
   import { onDestroy } from 'svelte'
   import { IconButton } from '$lib/components/ui/button'
   import * as ContextMenu from '$lib/components/ui/context-menu'
   import { SidebarRow } from '$lib/components/ui/sidebar-row'
-  import { StatusDot } from '$lib/components/ui/status-dot'
   import * as Tooltip from '$lib/components/ui/tooltip'
   import {
     CheckIcon,
     CopyIcon,
-    MessagesSquareIcon,
     PinIcon,
     PinOffIcon,
     StopIcon,
@@ -21,19 +15,21 @@
     GitBranchIcon
   } from '@hugeicons/core-free-icons'
   import Icon from '$lib/icons/Icon.svelte'
-  import NamedIcon from '$lib/icons/NamedIcon.svelte'
   import { modelName } from '$lib/features/chat/format'
   import { displayLocation } from '$lib/features/machines/state.svelte'
   import { markChatDone, pinChat, reopenChat, stopChat } from '$lib/features/workbench/actions.svelte'
   import { openChat } from '$lib/features/workbench/state.svelte'
   import { copyToClipboard } from '$lib/utils/clipboard'
   import { cn } from '$lib/utils/cn'
+  import { getPathColor } from '$lib/utils/pathColor'
   import { showCopyChatDialog } from './copy.svelte'
-  import { chatActions, formatRowTime, formatSessionTimestamp, needsAttention, type InboxItem } from './items'
-  import { highlightSegments } from './query'
+  import InboxRowContent from './InboxRowContent.svelte'
+  import { chatActions, formatRowTime, type InboxItem } from './items'
+  import { describeRow, rowHeight, statusText, type RowVariant } from './presentation'
 
   let {
     item,
+    nowMs,
     variant,
     needles = [],
     kbdFocused = false,
@@ -41,22 +37,21 @@
     onContextMenuOpenChange
   }: {
     item: InboxItem
-    variant: 'active' | 'compact' | 'search'
+    variant: RowVariant
+    nowMs: number
     needles?: readonly string[]
     kbdFocused?: boolean
     onRemove: (menuOpen: boolean) => void
     onContextMenuOpenChange: (open: boolean) => void
   } = $props()
 
-  const busy = $derived(item.tone !== 'idle')
-  const can = $derived(chatActions(item))
-  const compact = $derived(variant === 'compact')
-  const timestamp = $derived(formatSessionTimestamp(item.updatedAt))
-  const time = $derived(variant === 'search' ? timestamp : formatRowTime(item.updatedAt))
-  const tone = $derived(needsAttention(item) ? 'waiting' : item.tone)
-  const status = $derived(
-    item.offline ? 'Offline' : item.done ? 'Done' : tone === 'waiting' ? 'Needs You' : busy ? 'Working' : 'Idle'
-  )
+  const busy = $derived(item.summary.tone !== 'idle')
+  const can = $derived(chatActions({ done: item.done, tone: item.summary.tone, offline: item.offline }))
+  const timestamp = $derived(formatRowTime(item.updatedAt, nowMs, 'tooltip'))
+  const reason = $derived(describeRow(item))
+  const status = $derived(statusText(item, reason))
+  const location = $derived(displayLocation(item.folderPath))
+  const pathColor = $derived(getPathColor(item.folderPath))
   const pin = $derived(item.pinned ? { label: 'Unpin', icon: PinOffIcon } : { label: 'Pin', icon: PinIcon })
   const action = $derived(busy ? { label: 'Stop', icon: StopIcon } : { label: 'Done', icon: CheckIcon })
 
@@ -82,15 +77,13 @@
   })
 </script>
 
-{#snippet highlighted(text: string)}
-  {#each highlightSegments(text, needles) as seg, i (i)}
-    {#if seg.match}<mark class="bg-accent/25 text-bright">{seg.text}</mark>{:else}{seg.text}{/if}
-  {/each}
-{/snippet}
-
 {#snippet actions()}
-  <IconButton tooltip={action.label} onclick={finish}><Icon icon={action.icon} size={12} /></IconButton>
-  <IconButton tooltip={pin.label} onclick={togglePin}><Icon icon={pin.icon} size={12} /></IconButton>
+  <IconButton class="hover:bg-overlay" tooltip={action.label} onclick={finish}
+    ><Icon icon={action.icon} size={12} /></IconButton
+  >
+  <IconButton class="hover:bg-overlay" tooltip={pin.label} onclick={togglePin}
+    ><Icon icon={pin.icon} size={12} /></IconButton
+  >
 {/snippet}
 
 <ContextMenu.Root onOpenChange={trackMenu}>
@@ -102,50 +95,37 @@
             {...props}
             on="surface"
             divider={false}
-            density={compact ? 'compact' : 'normal'}
+            actionPlacement="top-end"
             class={cn(
-              variant === 'search' && 'h-auto py-1.5',
-              item.offline && 'opacity-50',
-              item.selected && 'bg-accent-bg hover:bg-accent-bg',
+              'group/inbox',
+              item.selected && 'inbox-current hover:bg-transparent',
+              variant === 'attention' && 'h-auto py-2',
               kbdFocused && 'shadow-focus-ring'
             )}
-            style={variant === 'search' ? undefined : `height: ${rowHeight[variant]}px`}
+            style={`${variant === 'attention' ? '' : `height: ${rowHeight[variant]}px; `}--path-color: ${pathColor}`}
+            aria-label={`${item.title} · ${location} · ${status}`}
             data-inbox-key={item.key}
             disabled={item.offline}
             aria-current={item.selected}
             actions={can.canStop || can.canFinish ? actions : undefined}
           >
-            <NamedIcon name={item.icon} fallback={MessagesSquareIcon} size={13} class="shrink-0 text-muted" />
-            <span class="flex min-w-0 flex-1 flex-col gap-0.5">
-              <span class="flex items-center gap-1.5">
-                <span class={cn('min-w-0 truncate', item.selected ? 'text-bright' : 'text-fg')}
-                  >{@render highlighted(item.title)}</span
-                >
-                <StatusDot tone={item.offline ? 'idle' : tone} size="sm" label={status} />
-                {#if variant === 'search' && (item.done || item.pinned)}
-                  <span class="text-xs text-muted">{item.done ? 'Done' : 'Pinned'}</span>
-                {/if}
-              </span>
-              {#if variant === 'search' && item.lastMessage}
-                <span class="truncate text-xs text-muted">{@render highlighted(item.lastMessage.text)}</span>
-              {/if}
-              {#if !compact}<span class="truncate font-mono text-xs text-muted">{item.location}</span>{/if}
-            </span>
-            {#if compact}<span class="max-w-1/3 truncate font-mono text-xs text-muted">{item.location}</span>{/if}
-            <span class="shrink-0 font-mono text-xs text-subtle">{time ?? ''}</span>
+            <InboxRowContent {item} {variant} {reason} {needles} {nowMs} />
           </SidebarRow>
         {/snippet}
       </Tooltip.Trigger>
       <Tooltip.Content side="right" sideOffset={6} class="flex w-72 flex-col gap-1.5 px-3 py-2.5">
         <p class="font-semibold text-bright">{item.title}</p>
-        <p class="font-mono text-xs break-all text-muted">{displayLocation(item.folderPath)}</p>
+        <p class="font-mono text-xs break-all text-muted">{location}</p>
         <p class="text-xs text-muted">
           {status}{#if item.model}
             · {modelName(item.model)}{/if}
           {#if item.messageCount !== null}
             · {item.messageCount} {item.messageCount === 1 ? 'message' : 'messages'}{/if}
         </p>
-        {#if item.lastMessage}
+        {#if reason.detail}
+          <p class="text-xs wrap-anywhere text-fg">{reason.kind === 'reply' ? 'Agent: ' : ''}{reason.detail}</p>
+        {/if}
+        {#if item.lastMessage && item.lastMessage.text !== reason.detail}
           <p class="line-clamp-3 text-xs leading-relaxed text-fg">
             {item.lastMessage.role === 'user' ? 'You' : 'Agent'}: {item.lastMessage.text}
           </p>
@@ -191,3 +171,31 @@
     </ContextMenu.Item>
   </ContextMenu.Content>
 </ContextMenu.Root>
+
+<style>
+  :global(.inbox-current) {
+    position: relative;
+    background-image: linear-gradient(
+      270deg,
+      color-mix(in srgb, var(--path-color) var(--far, 18%), transparent) 0%,
+      color-mix(in srgb, var(--path-color) var(--middle, 8%), transparent) 46%,
+      color-mix(in srgb, var(--path-color) var(--near, 1.5%), transparent) 100%
+    );
+  }
+
+  :global(.inbox-current:hover) {
+    --far: 22%;
+    --middle: 10%;
+    --near: 3%;
+  }
+
+  :global(.inbox-current::before) {
+    content: '';
+    pointer-events: none;
+    position: absolute;
+    inset: 0 auto 0 0;
+    width: 3px;
+    background: var(--path-color);
+    box-shadow: 0 0 10px var(--path-color);
+  }
+</style>

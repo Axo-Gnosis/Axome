@@ -320,8 +320,8 @@ export const backend = {
     done(host: string | null, sessionId: string): Promise<void> {
       return callOnMachine('chat_done', host, { sessionId })
     },
-    seen(host: string | null, sessionId: string): Promise<void> {
-      return callOnMachine('chat_seen', host, { sessionId })
+    seen(host: string | null, sessionId: string, runId: string): Promise<void> {
+      return callOnMachine('chat_seen', host, { sessionId, runId })
     },
     async copyTo(source: string, sessionId: string, target: string): Promise<ChatCopied> {
       const { host: sourceHost, path: folderPath } = splitLocation(source)

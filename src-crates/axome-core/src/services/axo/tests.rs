@@ -762,6 +762,7 @@ async fn memory_capture_is_cursor_bound_and_never_recursive() {
 #[tokio::test(flavor = "multi_thread")]
 async fn ask_round_trip() {
     let fixture = Fixture::new(vec![
+        ScriptedTurn::Reply(reply_text("An earlier reply.")),
         ScriptedTurn::Reply(reply_tool_calls(&[(
             "ask-1",
             "ask",
@@ -773,6 +774,10 @@ async fn ask_round_trip() {
                         {"value": "first", "label": "first"},
                         {"value": "second", "label": "second"}
                     ]
+                }, {
+                    "type": "markdown", "text": "Optional details"
+                }, {
+                    "type": "text", "id": "details", "question": "Why?", "optional": true
                 }]
             }),
         )])),
@@ -781,6 +786,7 @@ async fn ask_round_trip() {
     .await;
     let id = fixture.create().await;
     let events = fixture.attach(&id, "a").await;
+    fixture.prompt(&id, "hello", &events, 1).await;
     fixture
         .service
         .prompt(
@@ -810,7 +816,10 @@ async fn ask_round_trip() {
             _ => None,
         })
         .unwrap();
-    assert_eq!(pending.blocks.len(), 1);
+    assert_eq!(pending.blocks.len(), 3);
+    let summary = fixture.service.active_chats().pop().unwrap().summary;
+    assert_eq!(summary.pending_questions, Some(2));
+    assert_eq!(summary.waiting_agent_text, None, "tool-only ask");
     let ChatAskBlock::Choice {
         id: question_id,
         options,
@@ -836,7 +845,10 @@ async fn ask_round_trip() {
         )
         .await
         .unwrap();
-    wait_until(|| settled(&events.lock(), 1)).await;
+    wait_settled(&events, 2).await;
+    let summary = fixture.service.active_chats().pop().unwrap().summary;
+    assert_eq!(summary.pending_questions, None);
+    assert_eq!(summary.waiting_agent_text, None);
     let events = events.lock();
     let live = events
         .iter()
@@ -850,6 +862,48 @@ async fn ask_round_trip() {
     assert!(entries(&events).iter().any(|entry| matches!(&entry.body,
         ChatEntryBody::ToolResult { call_id, is_error: false, .. } if call_id == "ask-1"
     )));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn waiting_preview_survives_run_end_until_review_is_accepted() {
+    let mut reply = reply_tool_calls(&[(
+        "review-1",
+        "yield",
+        json!({"title": "Draft", "file": "local://draft.md", "saveAs": "draft.md"}),
+    )]);
+    reply.content.insert(
+        0,
+        axo_ai::AssistantBlock::Text {
+            text: "  Ready\nfor review.  ".into(),
+            text_signature: None,
+        },
+    );
+    let fixture = Fixture::with_settings(
+        vec![ScriptedTurn::Reply(reply)],
+        json!({"modelRoles": {"reason": "test/m"}}),
+    )
+    .await;
+    let id = fixture.create().await;
+    let events = fixture.attach(&id, "a").await;
+    fixture
+        .service
+        .set_mode(&fixture.folder, &id, Some("plan".into()), vec![])
+        .await
+        .unwrap();
+    fixture.prompt(&id, "plan", &events, 1).await;
+    let summary = || fixture.service.active_chats().pop().unwrap().summary;
+    assert_eq!(summary().pending_reviews, 1);
+    assert_eq!(
+        summary().waiting_agent_text.as_deref(),
+        Some("Ready for review.")
+    );
+    fixture
+        .service
+        .accept_result(&fixture.folder, &id, "review-1".into())
+        .await
+        .unwrap();
+    wait_until(|| summary().pending_reviews == 0).await;
+    assert_eq!(summary().waiting_agent_text, None);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2559,13 +2613,15 @@ async fn done_root_is_read_only_until_resumed() {
     let events = fixture.attach(&id, "a").await;
     fixture.prompt(&id, "hello", &events, 1).await;
     wait_until(|| {
-        host.chats_list()
-            .unwrap()
-            .chats
-            .iter()
-            .any(|chat| chat.session_id == id && chat.unseen)
+        host.chats_list().unwrap().chats.iter().any(|chat| {
+            chat.session_id == id && chat.unseen_run_id.is_some() && chat.last_run.is_some()
+        })
     })
     .await;
+    let chat = host.chats_list().unwrap().chats.pop().unwrap();
+    let run = chat.last_run.unwrap();
+    assert_eq!(run.detail.as_deref(), Some("done"));
+    assert_eq!(chat.unseen_run_id.as_ref(), Some(&run.run_id));
     tokio::task::block_in_place(|| host.chat_done(id.clone())).unwrap();
     assert!(host.axo.is_done(&id));
     let events = fixture.attach(&id, "b").await;
@@ -2585,6 +2641,9 @@ async fn done_root_is_read_only_until_resumed() {
     tokio::task::block_in_place(|| host.chat_resume(folder, id.clone())).unwrap();
     assert!(!host.axo.is_done(&id));
     assert_eq!(host.axo.loaded(), 1);
+    let chat = host.chats_list().unwrap().chats.pop().unwrap();
+    assert_eq!(chat.unseen_run_id, None);
+    assert_eq!(chat.last_run, Some(run));
     assert!(
         matches!(events.lock().last(), Some(ChatEvent::Snapshot { state }) if !state.read_only)
     );
@@ -2592,8 +2651,8 @@ async fn done_root_is_read_only_until_resumed() {
 }
 
 /// Runs one turn while the relay is stuck in a subscriber, so the run ends inside a lag
-/// gap of the session's event buffer; returns whether the chat became unseen.
-async fn run_in_lag_gap_marks_unseen(abort: bool) -> bool {
+/// gap of the session's event buffer. Only a completion in the gap can raise unread.
+async fn check_unseen_after_lag(abort: bool) {
     const BLOCKS: usize = 600; // ~2400 stream events against a 1024-event buffer.
     let mut reply = reply_text("");
     reply.content = (0..BLOCKS)
@@ -2607,9 +2666,18 @@ async fn run_in_lag_gap_marks_unseen(abort: bool) -> bool {
     } else {
         ScriptedTurn::Reply(reply)
     };
-    let fixture = Fixture::new(vec![turn]).await;
+    let fixture = Fixture::new(vec![ScriptedTurn::Reply(reply_text("earlier")), turn]).await;
     let host = indexed_host(&fixture);
-    let id = fixture.create().await;
+    let (id, _) = indexed_chat(&fixture, &host).await;
+    let earlier = host
+        .chats_list()
+        .unwrap()
+        .chats
+        .pop()
+        .unwrap()
+        .unseen_run_id
+        .unwrap();
+    host.chat_seen(id.clone(), earlier).unwrap();
 
     // The relay delivers to subscribers under its state lock: a closed gate stalls it.
     let gate = Arc::new(std::sync::Mutex::new(()));
@@ -2624,6 +2692,7 @@ async fn run_in_lag_gap_marks_unseen(abort: bool) -> bool {
         .attach(&fixture.folder, &id, "a".into(), sink)
         .await
         .unwrap();
+    events.lock().clear(); // Drop the initial snapshot; the next one is the lag rebuild.
     let session = fixture.service.sessions.lock()[&id].session.clone();
     let mut observed = session.subscribe();
     let closed = gate.lock().unwrap();
@@ -2634,7 +2703,7 @@ async fn run_in_lag_gap_marks_unseen(abort: bool) -> bool {
             .prompt(&folder, &chat, "request-lag".into(), text_parts("lag"))
             .await;
     });
-    tokio::time::timeout(Duration::from_secs(20), async {
+    let run_id = tokio::time::timeout(Duration::from_secs(20), async {
         let mut aborted = false;
         loop {
             let event = match observed.recv().await {
@@ -2656,10 +2725,10 @@ async fn run_in_lag_gap_marks_unseen(abort: bool) -> bool {
                     aborted = true;
                     session.abort();
                 }
-                axo::SessionEvent::Entry(seq)
-                    if matches!(seq.entry, axo::store::Entry::RunEnd { .. }) =>
-                {
-                    break;
+                axo::SessionEvent::Entry(seq) => {
+                    if let axo::store::Entry::RunEnd { run_id, .. } = &seq.entry {
+                        break run_id.clone();
+                    }
                 }
                 _ => {}
             }
@@ -2670,39 +2739,33 @@ async fn run_in_lag_gap_marks_unseen(abort: bool) -> bool {
     drop(closed);
 
     wait_until(|| {
-        events.lock().iter().rev().find_map(|event| match event {
-            ChatEvent::Live { live } => Some(idle(live)),
-            ChatEvent::Snapshot { state } => Some(idle(&state.live)),
-            _ => None,
-        }) == Some(true)
+        events
+            .lock()
+            .iter()
+            .any(|event| matches!(event, ChatEvent::Snapshot { .. }))
     })
     .await;
-    let unseen = || {
-        host.chats_list()
-            .unwrap()
-            .chats
-            .iter()
-            .any(|chat| chat.session_id == id && chat.unseen)
-    };
-    let marked = tokio::time::timeout(Duration::from_secs(1), async {
-        while !unseen() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .is_ok();
+    // The snapshot is sent before notify. Wait for a later relay step so even the
+    // negative assertion observes the flag after the lag followup has run.
+    fixture
+        .service
+        .set_title(&fixture.folder, &id, Some("After lag".into()))
+        .await
+        .unwrap();
+    wait_until(|| fixture.service.active_chats()[0].title == "After lag").await;
+    let chat = host.chats_list().unwrap().chats.pop().unwrap();
+    assert_eq!(chat.unseen_run_id, (!abort).then_some(run_id));
     host.session_index.shutdown();
-    marked
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_completed_inside_a_lag_gap_marks_the_chat_unseen() {
-    assert!(run_in_lag_gap_marks_unseen(false).await);
+    check_unseen_after_lag(false).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_aborted_inside_a_lag_gap_leaves_the_chat_seen() {
-    assert!(!run_in_lag_gap_marks_unseen(true).await);
+    check_unseen_after_lag(true).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

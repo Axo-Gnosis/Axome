@@ -209,8 +209,9 @@ mod tests {
             updated_at: 0,
             summary: ChatLiveSummary {
                 running,
-                pending_questions: 0,
+                pending_questions: None,
                 pending_reviews: 0,
+                waiting_agent_text: None,
                 active_commands,
                 active_children,
             },

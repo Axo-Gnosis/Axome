@@ -62,8 +62,8 @@ impl Host {
             .set_mark(&session_id, Mark::Pinned, pinned)
     }
 
-    pub fn chat_seen(&self, session_id: String) -> Result<(), ApiError> {
-        self.session_index.set_unseen(&session_id, false)?;
+    pub fn chat_seen(&self, session_id: String, run_id: String) -> Result<(), ApiError> {
+        self.session_index.mark_seen(&session_id, &run_id)?;
         Ok(())
     }
 

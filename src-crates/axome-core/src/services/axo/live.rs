@@ -18,7 +18,7 @@ use parking_lot::Mutex;
 use tokio::sync::{broadcast, oneshot, watch, Notify};
 
 use super::extensions::SessionExtensions;
-use super::{axo_error, convert, AxoService};
+use super::{axo_error, convert, history, AxoService};
 use crate::{errors::ApiError, events::EventSink};
 
 pub(super) const MAX_JOB_SCROLLBACK_BYTES: u64 = 128 * 1024;
@@ -566,9 +566,52 @@ impl RelayState {
             || self.live.jobs.iter().any(|job| job.status.is_active())
     }
 
+    fn waiting_agent_text(&self) -> Option<String> {
+        // A review can outlive its run, even while a revision is in progress. Only
+        // preview that run if we find the reviewed call on this branch. Asks lead.
+        let mut review = if self.live.questions.is_empty() {
+            Some(self.live.reviews.first()?)
+        } else {
+            None
+        };
+        let mut skip_end = review.is_some();
+        for &at in self.path.iter().rev() {
+            match &self.entries[at].entry {
+                Entry::RunEnd { .. } if skip_end => skip_end = false,
+                Entry::RunStart { .. } | Entry::RunResumed { .. } | Entry::RunEnd { .. } => break,
+                Entry::Message {
+                    message: AgentMessage::Llm(message),
+                    ..
+                } => match message {
+                    Message::User(_) => break,
+                    Message::ToolResult(result)
+                        if review.is_some_and(|r| r.call_id == result.tool_call_id) =>
+                    {
+                        review = None;
+                    }
+                    Message::Assistant(assistant) if review.is_none() => {
+                        if let Some(text) = history::assistant_preview(assistant) {
+                            return Some(text);
+                        }
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        None
+    }
+
     fn summary(&self) -> ChatLiveSummary {
         let running = self.live.running || self.live.maintenance.is_some();
-        let pending_questions = self.live.questions.len() as u32;
+        let pending_questions = (!self.live.questions.is_empty()).then(|| {
+            self.live
+                .questions
+                .iter()
+                .flat_map(|ask| &ask.blocks)
+                .filter(|block| !matches!(block, ChatAskBlock::Markdown { .. }))
+                .count() as u32
+        });
         let pending_reviews = self.live.reviews.len() as u32;
         let mut active_commands = 0;
         let mut active_children = 0;
@@ -582,6 +625,7 @@ impl RelayState {
             running,
             pending_questions,
             pending_reviews,
+            waiting_agent_text: self.waiting_agent_text(),
             active_commands,
             active_children,
         }
@@ -909,8 +953,11 @@ impl RelayState {
                         AgentMessage::Llm(Message::User(_) | Message::System(_))
                         | AgentMessage::Custom(_) => {}
                     },
+                    Entry::RunStart { .. } | Entry::RunResumed { .. } => {
+                        followup.refresh = !self.is_child;
+                    }
                     Entry::RunEnd { .. } => {
-                        followup.run_ended = completes_run(entry);
+                        followup.unseen_run_id = completed_run_id(entry).map(str::to_owned);
                         self.live.tools.clear();
                         self.prune_nested_runs();
                         self.streaming = None;
@@ -945,8 +992,6 @@ impl RelayState {
                     | Entry::Label { .. }
                     | Entry::Leaf { .. }
                     | Entry::JobStart { .. }
-                    | Entry::RunStart { .. }
-                    | Entry::RunResumed { .. }
                     | Entry::NestedToolCall { .. }
                     | Entry::ScriptStore { .. }
                     | Entry::JobEnd { .. }
@@ -1242,18 +1287,26 @@ struct Applied {
 }
 
 /// Service work that follows a relay step; see `LiveSession::notify`.
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 struct Followup {
     /// The chat's index row may have changed.
     refresh: bool,
     /// The session may have become idle and unloadable.
     unload: bool,
-    /// A run ended other than by abort: the chat becomes unseen.
-    run_ended: bool,
+    /// The latest completion observed by the relay, excluding aborts and synthetic fork ends.
+    unseen_run_id: Option<String>,
 }
 
-fn completes_run(entry: &Entry) -> bool {
-    matches!(entry, Entry::RunEnd { outcome, .. } if *outcome != axo::store::RunOutcome::Aborted)
+fn completed_run_id(entry: &Entry) -> Option<&str> {
+    match entry {
+        Entry::RunEnd {
+            run_id,
+            outcome,
+            reason,
+            ..
+        } if history::settled(*outcome, reason.as_deref()).is_some() => Some(run_id),
+        _ => None,
+    }
 }
 
 impl LiveSession {
@@ -1433,8 +1486,13 @@ impl LiveSession {
                         let last_seq = live.state.lock().entries.last().map(|seq| seq.seq);
                         let attach = session.attach(last_seq).await;
                         let compaction = live.landed(attach.missed.iter());
-                        // A run that ended inside the gap still marks the chat unseen.
-                        let run_ended = attach.missed.iter().any(|seq| completes_run(&seq.entry));
+                        // Only the newest completion inside the gap can raise unread.
+                        let unseen_run_id = attach
+                            .missed
+                            .iter()
+                            .rev()
+                            .find_map(|seq| completed_run_id(&seq.entry))
+                            .map(str::to_owned);
                         let (maintaining, projection_change) = {
                             let mut state = live.state.lock();
                             state.entries.extend(attach.missed);
@@ -1497,7 +1555,7 @@ impl LiveSession {
                             Followup {
                                 refresh: true,
                                 unload: true,
-                                run_ended,
+                                unseen_run_id,
                             },
                         );
                     }
@@ -1513,15 +1571,15 @@ impl LiveSession {
         let Followup {
             refresh,
             unload,
-            run_ended,
+            unseen_run_id,
         } = followup;
         // `unload` covers every transition to idle (Activity) and every rebuild (Lagged).
         if unload {
             self.idle.notify_waiters();
         }
         if let Some(service) = self.service.upgrade() {
-            if run_ended && self.root_id.is_none() {
-                service.run_ended(&self.id);
+            if let (None, Some(run_id)) = (&self.root_id, unseen_run_id) {
+                service.run_ended(&self.id, &run_id);
             }
             if projection_changed {
                 let registered = service

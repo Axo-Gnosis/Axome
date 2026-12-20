@@ -461,11 +461,10 @@ impl App<'_> {
             self.images.clear_resident();
             self.invalidate_completions();
         }
-        let id = snapshot.session_id.clone();
         self.state.install_chat(snapshot);
         self.refresh_tree();
         self.chat_sub = Some(sub);
-        self.mark_seen(id).await;
+        self.mark_open_chat_seen().await;
         self.sync_title();
         self.state.show_pending_plan();
         self.read_inspector(InspectorReads::attach(self.state.drawer.visible()))
@@ -579,8 +578,25 @@ impl App<'_> {
         }
     }
 
-    async fn mark_seen(&mut self, id: String) {
-        if let Err(err) = self.backend.call(async |c| c.chat_seen(id).await).await {
+    async fn mark_open_chat_seen(&mut self) {
+        let Some(id) = self.state.session_id() else {
+            return;
+        };
+        let run_id = self
+            .state
+            .chats
+            .iter()
+            .find(|row| row.session_id == id)
+            .and_then(|row| row.unseen_run_id.clone());
+        let Some(run_id) = run_id else {
+            return;
+        };
+        let id = id.to_owned();
+        if let Err(err) = self
+            .backend
+            .call(async |c| c.chat_seen(id, run_id).await)
+            .await
+        {
             self.state
                 .set_toast(format!("Could not mark chat seen: {err}"), true);
         }
@@ -593,22 +609,12 @@ impl App<'_> {
         let Ok(chats) = self.backend.chats().await else {
             return;
         };
-        let row = |id: &str| chats.iter().find(|row| row.session_id == id);
-        let seen = self
-            .state
-            .session_id()
-            .and_then(row)
-            .filter(|row| row.unseen)
-            .map(|row| row.session_id.clone());
         let done = self
             .closed_chat
             .as_deref()
-            .and_then(row)
-            .is_some_and(|row| row.done);
+            .is_some_and(|id| chats.iter().any(|row| row.session_id == id && row.done));
         self.state.chats = chats;
-        if let Some(id) = seen {
-            self.mark_seen(id).await;
-        }
+        self.mark_open_chat_seen().await;
         if done {
             self.leave_done_chat().await;
         }

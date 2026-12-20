@@ -109,7 +109,7 @@ One warm peach. The brand color. Used for activity, focus, the active-view indic
 <div class="border border-danger-border bg-danger-bg text-danger-bright">…</div>
 ```
 
-Session state lives on **status dots**, not on badges or alert banners.
+Session state lives on **status dots**, not on badges or alert banners. Inbox rows use a reason glyph and text instead (§11.21).
 
 ### 2.7 Extended decorative
 
@@ -225,7 +225,7 @@ Values are Tailwind v4's: `rounded-sm` and bare `rounded` are both 4px (v3's 2px
 
 ## 6 · Shadows
 
-Elevation shadow is reserved for **floating surfaces only**. Cards, buttons, inputs, sidebars, panel headers — no shadow. They use surface steps + borders to establish hierarchy.
+Elevation shadow is reserved for **floating surfaces only**. Cards, buttons, inputs, sidebars, panel headers — no shadow. They use surface steps + borders to establish hierarchy. The inbox selection edge glow (§11.21) signals path identity, not elevation.
 
 | Token               | Value                              | Use                                                                        |
 | ------------------- | ---------------------------------- | -------------------------------------------------------------------------- |
@@ -479,7 +479,7 @@ Pill, `rounded-full`. `inline-flex items-center px-2 py-0.5 text-xs uppercase tr
 | danger  | `bg-danger/15 text-danger`   |
 | accent  | `bg-accent-bg text-accent`   |
 
-Badges carry **information**, not state. Session state lives on status dots.
+Badges carry **information**, not state. For session state see §11.7 and the inbox exception in §11.21.
 
 ### 11.7 Status dot
 
@@ -609,6 +609,12 @@ Every model choice uses `ModelPicker` (`features/chat/elements/model-picker`), n
 
 Markdown files open in **Writing**, a CodeMirror view (`renderers/codemirror/markdown/`) over the file's Monaco model; **Source** is Monaco itself. Writing's colours live in its CodeMirror themes as `var(--color-*)`, never hex. The canvas is `ground`; prose is `font-sans` at `text-base` with a 1.6 line height, and Markdown syntax is hidden away from the selection. `.mdx` opens in Source by default; the view and width are remembered per machine. The tab header carries Writing's widths as a `Tabs` group (Narrow `88ch`, Wide `120ch` default, Full), then a Writing | Source `Tabs` group, last before Save so it never moves when the widths hide. Code fences and frontmatter sit on `surface`. Alerts use the preview's semantic colours (note `accent`, tip `success`, important `pink`, warning `warning`, caution `danger`) as a 0.25em left border and title colour. Find and Go to Line are `raised` floating panels with `shadow-popover`, anchored top right, square on top and 8px on the bottom corners; their controls are `Input` and `IconButton`.
 
+### 11.21 Inbox rows
+
+Only in the chat inbox, use a short reason with a Hugeicons glyph or the shared Spinner **instead of** a status dot. Waiting questions, reviews and interruptions use warning, failures danger, work accent, replies bright. Unread titles are semibold. Pinning changes the section, not the row treatment. Attention rows size to their content (`py-2`, up to two preview lines) and render in normal flow with Pinned; virtualized lists use 46px for regular chats and 26px for Done; search rows are a fixed 64px in normal flow. Use SidebarRow’s top-end actions; only the title yields space. Keep the reason readable before the time or path.
+
+Use `getPathColor` for folder text only (remote machine stays muted). Only the selected chat repeats that color on a 3px left edge with a 10px glow and a 270° wash (18/8/1.5% at 0/46/100%, 22/10/3% on hover). Keep the peach focus ring independent of selection and hover instant. No other sidebar gets this treatment.
+
 ---
 
 ## 12 · Do / Don't
@@ -620,7 +626,7 @@ Markdown files open in **Writing**, a CodeMirror view (`renderers/codemirror/mar
 - Use `tailwind-variants` for every primitive with >1 state.
 - Pass `className` through `cn()` with user class **last**.
 - Use mono for data (IDs, paths, timestamps, kbd chips).
-- Use status dots for session/process state.
+- Use status dots for session/process state except in inbox rows (§11.21).
 - Use surface _steps_ to imply hierarchy; skip shadows.
 - Pulse accent only on things that are actively working.
 
@@ -632,7 +638,7 @@ Markdown files open in **Writing**, a CodeMirror view (`renderers/codemirror/mar
 - Don't nest same-level surfaces.
 - Don't use `ring-*`. Use `shadow-focus-ring` or border-swap.
 - Don't use `shadow-sm` / `shadow-md` / other Tailwind default shadows.
-- Don't gradient-fill backgrounds. Exceptions: MagicCard, and the chat composer's `ground → transparent` scroll fade (a scrim over scrolling content, not decoration).
+- Don't gradient-fill backgrounds. Exceptions: MagicCard, inbox selection (§11.21), and the chat composer's `ground → transparent` scroll fade (a scrim over scrolling content, not decoration).
 - Don't write `<slot>`. Children are `Snippet` props rendered with `{@render children()}`.
 - Don't emoji. Don't unicode-icon. Don't exclamation-mark in chrome.
 - Don't reach for `bits-ui` in feature code. Use `ui/*` wrappers.

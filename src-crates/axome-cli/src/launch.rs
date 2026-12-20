@@ -199,7 +199,8 @@ mod tests {
         ChatRow {
             session_id: id.into(),
             folder_path: folder.into(),
-            unseen: false,
+            unseen_run_id: None,
+            last_run: None,
             title: None,
             icon: None,
             last_message: None,

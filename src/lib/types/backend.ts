@@ -140,7 +140,15 @@ export interface ChatRow {
   model: string | null
   pinned: boolean
   done: boolean
-  unseen: boolean
+  /** The completion the user has not seen yet. */
+  unseenRunId: string | null
+  lastRun: ChatRunSummary | null
+}
+
+export interface ChatRunSummary {
+  runId: string
+  outcome: 'done' | 'failed' | 'interrupted'
+  detail: string | null
 }
 
 export interface ChatList {
@@ -685,7 +693,9 @@ export interface ChatJobOutput {
 
 export interface ChatLiveSummary {
   running: boolean
-  pendingQuestions: number
+  /** Number of answer fields, or null if no ask is pending. */
+  pendingQuestions: number | null
+  waitingAgentText: string | null
   pendingReviews: number
   activeCommands: number
   activeChildren: number

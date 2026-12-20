@@ -160,7 +160,6 @@
     <!-- Header -->
     <div class="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-edge px-2">
       <div class="flex min-w-0 items-center gap-1">
-        <AppInfo bind:open={appInfoOpen} />
         <Button
           type="button"
           variant="text"
@@ -209,16 +208,19 @@
         <MachinesApplet bind:open={serverOpen} side="top" anchor={footerEl} />
         <SubscriptionsApplet bind:open={subsOpen} folderPath={activeFolderPath} side="top" anchor={footerEl} />
       </div>
-      <RailButton
-        tooltipSide="top"
-        suppressTooltip={isSettingsOpen()}
-        label="Settings"
-        status={getSettingsIssueStatus()}
-        active={isSettingsOpen()}
-        onclick={openSettings}
-      >
-        <Icon icon={Settings01Icon} size={15} />
-      </RailButton>
+      <div class="flex items-center gap-0.5">
+        <RailButton
+          tooltipSide="top"
+          suppressTooltip={isSettingsOpen()}
+          label="Settings"
+          status={getSettingsIssueStatus()}
+          active={isSettingsOpen()}
+          onclick={openSettings}
+        >
+          <Icon icon={Settings01Icon} size={15} />
+        </RailButton>
+        <AppInfo bind:open={appInfoOpen} side="top" anchor={footerEl} />
+      </div>
     </div>
     <ResizeDivider
       direction="col"

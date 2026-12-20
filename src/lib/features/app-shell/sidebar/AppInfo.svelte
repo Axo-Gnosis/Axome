@@ -1,11 +1,11 @@
 <!--
   @component
-  AppInfo — the Axome mark in the title bar's corner; opens a fastfetch-style runtime summary.
+  AppInfo — the Axome applet at the end of the sidebar footer; a fastfetch-style runtime summary.
 -->
 
 <script lang="ts">
-  import * as Popover from '$lib/components/ui/popover'
-  import { IconButton, iconButtonVariants } from '$lib/components/ui/button'
+  import { Button } from '$lib/components/ui/button'
+  import type { ToneStatus } from '$lib/components/ui/status-dot'
   import { backend } from '$lib/api/backend'
   import githubIconUrl from '$lib/assets/github.svg?url'
   import appIconUrl from '$lib/assets/axome.svg?url'
@@ -15,10 +15,16 @@
   import type { AppRuntimeInfo } from '$lib/types/backend'
   import { platform } from '$lib/platform'
   import MaskIcon from '$lib/icons/MaskIcon.svelte'
+  import RailApplet, { type AppletSide } from './applets/RailApplet.svelte'
 
   const REPOSITORY_URL = 'https://github.com/tophc7/axome'
+  const status: ToneStatus = { tone: 'idle', text: 'Agentic Development Environment' }
 
-  let { open = $bindable(false) }: { open?: boolean } = $props()
+  let {
+    open = $bindable(false),
+    side,
+    anchor = null
+  }: { open?: boolean; side: AppletSide; anchor?: HTMLElement | null } = $props()
   type Sample = { info?: AppRuntimeInfo; cpuPercent?: number; error?: string }
   let app = $state<Sample>({})
 
@@ -107,47 +113,38 @@
   {/if}
 {/snippet}
 
-<Popover.Root bind:open>
-  <Popover.Trigger aria-label="App information" class={iconButtonVariants({ size: 'md', active: open })}>
+<RailApplet label={app.info?.name ?? 'Axome'} {status} {side} {anchor} bind:open>
+  {#snippet icon()}
     <img src={appIconUrl} alt="" class="size-4.5" />
-  </Popover.Trigger>
+  {/snippet}
 
-  <Popover.Content class="w-80 overflow-hidden p-0" align="start" sideOffset={8}>
-    <div class="flex items-center gap-3 border-b border-edge bg-surface/60 p-3">
-      <div class="flex size-10 shrink-0 items-center justify-center rounded-xl border border-edge bg-ground">
-        <img src={appIconUrl} alt="" class="size-8" />
-      </div>
-      <div class="min-w-0 flex-1">
-        <div class="flex items-baseline gap-2">
-          <span class="truncate text-md font-semibold text-bright">{app.info?.name ?? 'Axome'}</span>
-          <span class="font-mono text-xs text-subtle">v{app.info?.version ?? '…'}</span>
-        </div>
-        <div class="text-xs text-muted">Agentic Development Environment</div>
-      </div>
-      <IconButton ariaLabel="Open Axome on GitHub" size="md" class="shrink-0" onclick={() => void openRepository()}>
-        <MaskIcon src={githubIconUrl} width={20} />
-      </IconButton>
+  <div class="p-1 font-mono text-xs">
+    <div class="mb-2 text-2xs tracking-widest text-subtle uppercase">App stats</div>
+    <dl class="grid grid-cols-[5.5rem_1fr] gap-x-3 gap-y-1">
+      <dt class="text-accent">Version</dt>
+      <dd class="text-fg">v{app.info?.version ?? '…'}</dd>
+      <dt class="text-accent">Chats</dt>
+      <dd class="text-fg">{liveChatCount} live</dd>
+      <dt class="text-accent">Terminals</dt>
+      <dd class="text-fg">{liveTerminalCount} running</dd>
+    </dl>
+
+    {@render resources(app)}
+
+    <div class="mt-3 flex h-1.5 overflow-hidden rounded-full" aria-hidden="true">
+      <span class="flex-1 bg-danger"></span>
+      <span class="flex-1 bg-warning"></span>
+      <span class="flex-1 bg-success"></span>
+      <span class="flex-1 bg-accent"></span>
+      <span class="flex-1 bg-pink"></span>
+      <span class="flex-1 bg-peach"></span>
     </div>
+  </div>
 
-    <div class="p-3 font-mono text-xs">
-      <div class="mb-2 text-2xs tracking-widest text-subtle uppercase">App stats</div>
-      <dl class="grid grid-cols-[5.5rem_1fr] gap-x-3 gap-y-1">
-        <dt class="text-accent">Chats</dt>
-        <dd class="text-fg">{liveChatCount} live</dd>
-        <dt class="text-accent">Terminals</dt>
-        <dd class="text-fg">{liveTerminalCount} running</dd>
-      </dl>
-
-      {@render resources(app)}
-
-      <div class="mt-3 flex h-1.5 overflow-hidden rounded-full" aria-hidden="true">
-        <span class="flex-1 bg-danger"></span>
-        <span class="flex-1 bg-warning"></span>
-        <span class="flex-1 bg-success"></span>
-        <span class="flex-1 bg-accent"></span>
-        <span class="flex-1 bg-pink"></span>
-        <span class="flex-1 bg-peach"></span>
-      </div>
-    </div>
-  </Popover.Content>
-</Popover.Root>
+  {#snippet actions()}
+    <Button variant="ghost" size="xs" onclick={() => void openRepository()}>
+      <MaskIcon src={githubIconUrl} width={14} />
+      GitHub
+    </Button>
+  {/snippet}
+</RailApplet>

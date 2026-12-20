@@ -55,6 +55,27 @@
     }
   })
 
+  // During Tab handoff neither button is focus-visible. display:none would drop the focus target.
+  const rowActions = tv({
+    slots: {
+      wrapper: 'group/sidebar-row relative',
+      controls:
+        'pointer-events-none absolute flex shrink-0 items-center gap-0.5 opacity-0 group-hover/sidebar-row:pointer-events-auto group-hover/sidebar-row:opacity-100 group-has-[:focus-visible]/sidebar-row:pointer-events-auto group-has-[:focus-visible]/sidebar-row:opacity-100'
+    },
+    variants: {
+      placement: {
+        inline: {
+          wrapper: 'pr-1',
+          controls: 'end-1 group-hover/sidebar-row:static group-has-[:focus-visible]/sidebar-row:static'
+        },
+        'top-end': { controls: 'top-1 end-1.5' }
+      }
+    },
+    defaultVariants: { placement: 'inline' }
+  })
+
+  export type SidebarRowActionPlacement = NonNullable<VariantProps<typeof rowActions>['placement']>
+
   /** The disclosure motion, shared so a row that grows with its region moves as one. */
   export function sidebarSlide(node: Element): TransitionConfig {
     const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches
@@ -88,6 +109,7 @@
     class: className,
     children,
     actions,
+    actionPlacement,
     content,
     ...rest
   }: HTMLAttributes<HTMLElement> &
@@ -102,6 +124,7 @@
       depth?: number
       children?: Snippet
       actions?: Snippet
+      actionPlacement?: SidebarRowActionPlacement
       content?: Snippet
     } = $props()
 
@@ -116,13 +139,10 @@
 {/snippet}
 
 {#if actions}
+  {@const placement = rowActions({ placement: actionPlacement })}
   <div
     data-slot="sidebar-row"
-    class={cn(
-      sidebarRowVariants({ behavior, density, tone, on, pressed, divider }),
-      'group/sidebar-row pr-1',
-      className
-    )}
+    class={cn(sidebarRowVariants({ behavior, density, tone, on, pressed, divider }), placement.wrapper(), className)}
     {style}
   >
     {#if interactive}
@@ -141,9 +161,7 @@
         {@render rowBody()}
       </div>
     {/if}
-    <div
-      class="hidden shrink-0 items-center gap-0.5 group-hover/sidebar-row:flex group-has-[:focus-visible]/sidebar-row:flex"
-    >
+    <div class={placement.controls()}>
       {@render actions()}
     </div>
   </div>

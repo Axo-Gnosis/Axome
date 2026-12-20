@@ -24,10 +24,13 @@ export function isHostListed(host: Host): boolean {
   return lists.has(host)
 }
 
-/** Compact row and picker label: the machine, then `Home` or the folder name. */
+export function folderLabel(folderPath: string): string {
+  return chatsHomeLabel(hostOf(folderPath)) === folderPath ? 'Home' : folderName(folderPath)
+}
+
 export function locationLabel(folderPath: string): string {
   const host = hostOf(folderPath)
-  const label = chatsHomeLabel(host) === folderPath ? 'Home' : folderName(folderPath)
+  const label = folderLabel(folderPath)
   return host ? `${machineName(host)} · ${label}` : label
 }
 
