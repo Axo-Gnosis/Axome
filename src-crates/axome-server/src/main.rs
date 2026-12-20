@@ -51,7 +51,23 @@ enum Command {
     Keygen { file: PathBuf },
 }
 
+/// glibc gives every thread its own arena, up to eight per core, and memory freed after a chat
+/// loads stays scattered across them instead of being reused or returned. Two arenas measured
+/// ~30% less resident memory with several chats open and no change in switch latency.
+/// Must run before the runtime starts any thread.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn limit_malloc_arenas() {
+    // SAFETY: mallopt only changes allocator tuning, and no other thread exists yet.
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 2);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn limit_malloc_arenas() {}
+
 fn main() -> ExitCode {
+    limit_malloc_arenas();
     let mut args = std::env::args_os();
     if args.nth(1).as_deref() == Some(OsStr::new(SUPERVISOR_ROUTE)) {
         return run_supervisor(args);
