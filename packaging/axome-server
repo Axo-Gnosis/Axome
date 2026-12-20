@@ -1,5 +1,8 @@
 #!/bin/sh
 # Launcher for packaged and tarball installs; resolves through the /usr/bin symlink
-# so both share one layout: bin/ (this), libexec/ (binary), lib/axome/bun, share/axome/web.
+# so both share one layout: bin/ (this), libexec/ (binary), lib/axome/{bun,playwright},
+# share/axome/web.
 base="$(dirname "$(dirname "$(readlink -f "$0")")")"
+# The browser tool's Playwright driver; an existing override wins.
+export PLAYWRIGHT_DRIVER_PATH="${PLAYWRIGHT_DRIVER_PATH:-$base/lib/axome/playwright}"
 exec "$base/libexec/axome-server" --web-assets-dir "$base/share/axome/web" "$@"

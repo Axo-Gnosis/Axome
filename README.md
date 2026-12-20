@@ -22,13 +22,19 @@ nix run github:tophc7/Axome
 Configure a model provider or sign in to a subscription account under **Settings → Providers** to start chatting with Axo; you can also open plain terminals using your login shell or run folder tasks.
 
 <details>
-<summary>Install on Debian, Fedora, or Arch</summary>
+<summary>Install on Debian, Fedora, Arch, or any Linux</summary>
 
-The desktop needs the matching `axome-server` package. Download both from the same release; the Arch package bundles both. Packages use your distribution’s GTK, WebKitGTK, and graphics drivers.
+Every release has three packages; install only the ones you want, all from the same release:
+
+- **`axome-server`** (required): the service that runs chats, terminals and tasks. Install it alone for a machine you only reach from other computers or the browser.
+- **`axome`**: the desktop app. Needs `axome-server`.
+- **`axome-cli`**: the [terminal client](#terminal-client). Needs `axome-server`.
+
+The service needs no setup: each package installs a systemd user unit, and the first desktop or CLI client starts it. To keep it running without a client, see [The Axome service](#the-axome-service). The desktop uses your distribution’s GTK, WebKitGTK, and graphics drivers.
 
 ### Debian
 
-Download both `.deb` files for your architecture from [GitHub Releases](https://github.com/TophC7/Axome/releases/latest), then install:
+Download the `.deb` files you want for your architecture from [GitHub Releases](https://github.com/TophC7/Axome/releases/latest) into one directory, then install them together, for example the desktop:
 
 ```sh
 sudo apt install ./axome_*_$(dpkg --print-architecture).deb ./axome-server_*_$(dpkg --print-architecture).deb
@@ -38,7 +44,7 @@ Available for Debian 13+ and Ubuntu 24.04+ on `amd64` and `arm64`. To update, in
 
 ### Fedora
 
-Download both `.rpm` files for your architecture from [GitHub Releases](https://github.com/TophC7/Axome/releases/latest), then install:
+Download the `.rpm` files you want for your architecture from [GitHub Releases](https://github.com/TophC7/Axome/releases/latest), then install them together, for example the desktop:
 
 ```sh
 sudo dnf install ./axome-[0-9]*-1.$(uname -m).rpm ./axome-server-*-1.$(uname -m).rpm
@@ -48,24 +54,20 @@ Supports Fedora 40+ on `x86_64` and `aarch64`. To update, install a newer releas
 
 ### Arch
 
-Download `axome-bin-<commit>.tar.gz` from [GitHub Releases](https://github.com/TophC7/Axome/releases/latest) into an empty directory, then unpack and install:
-
-Using `yay`:
-
-```sh
-tar -xf axome-bin-*.tar.gz
-yay -Bi .
-```
-
-Using `makepkg`:
+Download `axome-bin-<commit>.tar.gz` from [GitHub Releases](https://github.com/TophC7/Axome/releases/latest) into an empty directory. It builds `axome-server-bin`, `axome-bin` (desktop) and `axome-cli-bin`; install the ones you want:
 
 ```sh
 sudo pacman -S --needed base-devel
 tar -xf axome-bin-*.tar.gz
-makepkg -si
+makepkg -s
+sudo pacman -U axome-server-bin-*.pkg.tar.zst axome-bin-*.pkg.tar.zst
 ```
 
 Supports `x86_64` and `aarch64`.
+
+### Other distributions
+
+`axome-server` and `axome-cli` also come as portable `.tar.gz` bundles for `x86_64` and `aarch64` (glibc 2.39 or newer; install `git`, `ca-certificates` and `libatomic`). Unpack one and run `./install.sh`: as root it installs under `/usr/local` for every user, otherwise set `PREFIX=$HOME/.local` to install for yourself. Rerun it from a newer bundle to update.
 
 </details>
 
@@ -77,7 +79,7 @@ Supports `x86_64` and `aarch64`.
 nix run github:tophc7/Axome#axome-cli
 ```
 
-For Linux `.deb`, `.rpm`, and portable `.tar.gz` builds (`x86_64` and `aarch64`), install `axome-cli` and `axome-server` from the same release.
+Release packages: install `axome-cli` with `axome-server` from the same release, with or without the desktop (see the install section above).
 
 `Ctrl+S` or `/resume` lists chats in the current folder (`-C` to choose another). Press `Tab` for **All Chats** on this machine. Filter by `path:`, pin with `Alt+P` or mark Done with `Alt+A`. Done chats are hidden unless you search `is:done`; `Enter` reopens one before you can pin it. Opening a chat in the TUI marks it seen; print mode doesn’t. `--continue` picks the newest chat in the folder that isn’t Done.
 
@@ -95,6 +97,15 @@ systemctl --user restart axome-server.service
 systemctl --user stop axome-server.service
 journalctl --user -u axome-server
 ```
+
+On a server-only machine nothing starts the service on demand, and a user service stops when you log out. As the user who should own the service, keep it running without a login session:
+
+```sh
+sudo loginctl enable-linger "$USER"
+systemctl --user enable --now axome-server.service
+```
+
+Then set up [network access](#network-access) or the [browser interface](#work-on-other-machines-or-in-the-browser). With no desktop panel, the tray stays off on its own.
 
 The service shows a tray icon where the desktop panel supports it, even after you close the last window. **Open Axome** (`axome --show`) raises the most recently focused window or opens one if needed. Some panels do this on click; others show the menu. **New Window** opens another window. To hide the icon, set `"tray": false` in `~/.config/axome/server.jsonc` and restart the service. The NixOS system service always runs without a tray.
 

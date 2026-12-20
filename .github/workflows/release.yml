@@ -44,6 +44,8 @@ jobs:
       APP_VERSION: ${{ needs.version.outputs.package }}
       PKG_ARCH: ${{ matrix.arch }}
       NFPM_VERSION: 2.49.2
+      # playwright-rs assembles its driver (Node plus playwright-core) here; the server ships it.
+      PLAYWRIGHT_DRIVER_CACHE_DIR: ${{ runner.temp }}/playwright
     steps:
       - uses: actions/checkout@v4
       - name: Install build dependencies
@@ -89,6 +91,10 @@ jobs:
           install -Dm755 packaging/axome-server stage/axome-server/bin/axome-server
           install -Dm755 target/release/axome-server stage/axome-server/libexec/axome-server
           install -Dm755 "$bun_bin" stage/axome-server/lib/axome/bun
+          # A failed driver download only warns at build time; never ship without it.
+          driver=("$PLAYWRIGHT_DRIVER_CACHE_DIR"/*/)
+          test "${#driver[@]}" -eq 1 && test -f "${driver[0]}package/cli.js"
+          cp -r "${driver[0]}" stage/axome-server/lib/axome/playwright
           mkdir -p stage/axome-server/share/axome/web
           cp -r build-web/. stage/axome-server/share/axome/web/
           install -Dm755 target/release/axome-cli stage/axome-cli/bin/axome-cli
@@ -141,34 +147,12 @@ jobs:
             -e "s|@AMD64_SHA256@|$(sha axome amd64)|g" -e "s|@ARM64_SHA256@|$(sha axome arm64)|g" \
             -e "s|@SERVER_AMD64_SHA256@|$(sha axome-server amd64)|g" \
             -e "s|@SERVER_ARM64_SHA256@|$(sha axome-server arm64)|g" \
+            -e "s|@CLI_AMD64_SHA256@|$(sha axome-cli amd64)|g" \
+            -e "s|@CLI_ARM64_SHA256@|$(sha axome-cli arm64)|g" \
             packaging/aur/PKGBUILD.in > aur/PKGBUILD
-          # .SRCINFO mirrors the PKGBUILD's fields, as `makepkg --printsrcinfo` would.
-          (
-            cd aur
-            source ./PKGBUILD
-            field() { local key="$1"; shift; for value in "$@"; do printf '\t%s = %s\n' "$key" "$value"; done; }
-            {
-              echo "pkgbase = $pkgname"
-              field pkgdesc "$pkgdesc"
-              field pkgver "$pkgver"
-              field pkgrel "$pkgrel"
-              field url "$url"
-              field arch "${arch[@]}"
-              field license "${license[@]}"
-              field makedepends "${makedepends[@]}"
-              field depends "${depends[@]}"
-              field provides "${provides[@]}"
-              field conflicts "${conflicts[@]}"
-              field noextract "${noextract[@]}"
-              field options "${options[@]}"
-              field source_x86_64 "${source_x86_64[@]}"
-              field sha256sums_x86_64 "${sha256sums_x86_64[@]}"
-              field source_aarch64 "${source_aarch64[@]}"
-              field sha256sums_aarch64 "${sha256sums_aarch64[@]}"
-              echo
-              echo "pkgname = $pkgname"
-            } > .SRCINFO
-          )
+          # makepkg itself writes .SRCINFO; it refuses to run as root.
+          docker run --rm -v "$PWD/aur:/aur" archlinux:base-devel bash -c \
+            'useradd -m b && chown b /aur && cd /aur && su b -c "makepkg --printsrcinfo > .SRCINFO"'
           tar -czf "dist/axome-bin-$COMMIT_HASH.tar.gz" -C aur PKGBUILD .SRCINFO
 
       - name: Compute checksums

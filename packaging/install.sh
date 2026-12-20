@@ -15,8 +15,13 @@ echo "Installed $prefix/bin/$name"
 
 unit="$src/$name.service"
 if [ -f "$unit" ]; then
-  if [ "$(id -u)" -eq 0 ] && [ "$prefix" = "/usr" ]; then
-    unit_dir="/usr/lib/systemd/user"
+  # A root install serves every user: systemd searches /usr and /usr/local for
+  # user units, and /etc/systemd/user for any other prefix.
+  if [ "$(id -u)" -eq 0 ]; then
+    case "$prefix" in
+      /usr | /usr/local) unit_dir="$prefix/lib/systemd/user" ;;
+      *) unit_dir="/etc/systemd/user" ;;
+    esac
   else
     unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
   fi

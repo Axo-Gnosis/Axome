@@ -13,8 +13,19 @@ license: AGPL-3.0-or-later
 description: |-
   Axome service for local and remote workspaces
   Runs coding-agent chats and terminals for Axome clients.
-depends:
-  - git
+# ca-certificates: the service's HTTPS clients refuse to start without system roots.
+# libatomic: the bundled Node of the browser tool's Playwright driver links it.
+overrides:
+  deb:
+    depends:
+      - git
+      - ca-certificates
+      - libatomic1
+  rpm:
+    depends:
+      - git
+      - ca-certificates
+      - libatomic
 contents:
   - src: stage/axome-server
     dst: /usr/lib/axome-server

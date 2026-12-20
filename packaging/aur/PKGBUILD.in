@@ -1,49 +1,63 @@
-pkgname=axome-bin
+# One recipe, three packages: install the service alone, or with the desktop
+# and/or the CLI (both need the service).
+pkgbase=axome-bin
+pkgname=('axome-server-bin' 'axome-bin' 'axome-cli-bin')
 pkgver=@VERSION@
 pkgrel=1
 pkgdesc='Linux-first desktop workspace for coding agents'
 arch=('x86_64' 'aarch64')
 url='https://github.com/TophC7/Axome'
 license=('AGPL-3.0-or-later')
-depends=(
-  'gcc-libs'
-  'git'
-  'glib2'
-  'glibc'
-  'gtk3'
-  'webkit2gtk-4.1'
-)
 makedepends=('libarchive')
-provides=("axome=$pkgver" "axome-server=$pkgver")
-conflicts=('axome' 'axome-server')
-options=('!strip')
+options=('!strip' '!debug')
 _release="$url/releases/download/@COMMIT@"
 source_x86_64=(
-  "$_release/axome_${pkgver}_amd64.deb"
   "$_release/axome-server_${pkgver}_amd64.deb"
+  "$_release/axome_${pkgver}_amd64.deb"
+  "$_release/axome-cli_${pkgver}_amd64.deb"
 )
-sha256sums_x86_64=('@AMD64_SHA256@' '@SERVER_AMD64_SHA256@')
+sha256sums_x86_64=('@SERVER_AMD64_SHA256@' '@AMD64_SHA256@' '@CLI_AMD64_SHA256@')
 source_aarch64=(
-  "$_release/axome_${pkgver}_arm64.deb"
   "$_release/axome-server_${pkgver}_arm64.deb"
+  "$_release/axome_${pkgver}_arm64.deb"
+  "$_release/axome-cli_${pkgver}_arm64.deb"
 )
-sha256sums_aarch64=('@ARM64_SHA256@' '@SERVER_ARM64_SHA256@')
+sha256sums_aarch64=('@SERVER_ARM64_SHA256@' '@ARM64_SHA256@' '@CLI_ARM64_SHA256@')
 noextract=("${source_x86_64[@]##*/}" "${source_aarch64[@]##*/}")
 
-package() {
-  local deb_arch name
+# Unpack one deb into $pkgdir and move its license where Arch expects it.
+_unpack() {
+  local deb_arch
   case "$CARCH" in
     x86_64) deb_arch=amd64 ;;
     aarch64) deb_arch=arm64 ;;
   esac
-
-  for name in axome axome-server; do
-    bsdtar -xOf "$srcdir/${name}_${pkgver}_${deb_arch}.deb" 'data.tar.*' |
-      bsdtar -xf - -C "$pkgdir"
-  done
-
-  install -Dm644 "$pkgdir/usr/share/doc/axome/LICENSE" \
+  bsdtar -xOf "$srcdir/${1}_${pkgver}_${deb_arch}.deb" 'data.tar.*' |
+    bsdtar -xf - -C "$pkgdir"
+  install -Dm644 "$pkgdir/usr/share/doc/$1/LICENSE" \
     "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
-  rm -f "$pkgdir/usr/share/doc/"{axome,axome-server}/LICENSE
-  rmdir --ignore-fail-on-non-empty "$pkgdir/usr/share/doc/"{axome,axome-server} "$pkgdir/usr/share/doc"
+  rm -r "$pkgdir/usr/share/doc"
+}
+
+package_axome-server-bin() {
+  pkgdesc='Axome service for local and remote workspaces'
+  depends=('ca-certificates' 'gcc-libs' 'git' 'glibc')
+  provides=("axome-server=$pkgver")
+  conflicts=('axome-server')
+  _unpack axome-server
+}
+
+package_axome-bin() {
+  depends=("axome-server=$pkgver" 'gcc-libs' 'git' 'glib2' 'glibc' 'gtk3' 'webkit2gtk-4.1')
+  provides=("axome=$pkgver")
+  conflicts=('axome')
+  _unpack axome
+}
+
+package_axome-cli-bin() {
+  pkgdesc='Terminal client and one-shot CLI for Axome'
+  depends=("axome-server=$pkgver" 'gcc-libs' 'git' 'glibc')
+  provides=("axome-cli=$pkgver")
+  conflicts=('axome-cli')
+  _unpack axome-cli
 }
