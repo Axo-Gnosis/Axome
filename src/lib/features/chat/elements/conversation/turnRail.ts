@@ -53,11 +53,13 @@ function finalAgentText(turn: Turn): string | null {
   return null
 }
 
+const TURN_TIME = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' })
+
 function formatTurnTime(iso: string | null): string | null {
   if (!iso) return null
   const date = new Date(iso)
   if (!Number.isFinite(date.getTime())) return null
-  return date.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+  return TURN_TIME.format(date)
 }
 
 export function turnPreview(turn: Turn): TurnRailPreview {

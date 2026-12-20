@@ -154,6 +154,11 @@ export function calendarBoundaries(nowMs: number): CalendarBoundaries {
   }
 }
 
+// Shared: `toLocaleDateString` builds a new formatter per call, and every row reformats on each refresh.
+const WEEKDAY = new Intl.DateTimeFormat('en-US', { weekday: 'short' })
+const MONTH_DAY = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric' })
+const MONTH_YEAR = new Intl.DateTimeFormat('en-US', { month: 'short', year: 'numeric' })
+
 /** Row timestamps: a relative age, a clock or date, the same with weekday times for results, or the full tooltip form. */
 export function formatRowTime(
   iso: string | null,
@@ -174,10 +179,8 @@ export function formatRowTime(
 
   const date = new Date(ms)
   if (ms >= startOfWeek) {
-    const weekday = date.toLocaleDateString('en-US', { weekday: 'short' })
+    const weekday = WEEKDAY.format(date)
     return mode === 'result' || mode === 'tooltip' ? `${weekday} ${formatClock(iso)}` : weekday
   }
-  return date.getFullYear() === new Date(nowMs).getFullYear()
-    ? date.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
-    : date.toLocaleDateString('en-US', { month: 'short', year: 'numeric' })
+  return date.getFullYear() === new Date(nowMs).getFullYear() ? MONTH_DAY.format(date) : MONTH_YEAR.format(date)
 }

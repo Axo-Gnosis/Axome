@@ -16,22 +16,25 @@ export function formatCost(usd: number | null): string {
   return usd === null ? 'unknown' : `$${usd.toFixed(2)}`
 }
 
+// Shared formatters: `toLocaleTimeString` builds a new formatter on every call, and transcript rows
+// reformat their timestamps whenever the turn list rebuilds while a reply streams.
+const TIME = new Intl.DateTimeFormat(undefined, {
+  hour12: false,
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit'
+})
+const CLOCK = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', hour12: false })
+
 export function formatTime(timestamp: string | null): string | null {
   if (timestamp === null) return null
   const date = new Date(timestamp)
-  return Number.isFinite(date.getTime())
-    ? date.toLocaleTimeString([], {
-        hour12: false,
-        hour: '2-digit',
-        minute: '2-digit',
-        second: '2-digit'
-      })
-    : null
+  return Number.isFinite(date.getTime()) ? TIME.format(date) : null
 }
 
 /** `HH:MM`, 24-hour. */
 export function formatClock(timestamp: string): string {
-  return new Date(timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false })
+  return CLOCK.format(new Date(timestamp))
 }
 
 export function formatDuration(ms: number): string {
