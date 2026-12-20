@@ -2,6 +2,7 @@
 //! embedding loop and capture triggers. The memory itself is `axo_memory`.
 
 pub(crate) mod capture;
+mod embedder;
 
 use std::{
     path::{Path, PathBuf},
@@ -11,7 +12,7 @@ use std::{
 use anyhow::{ensure, Context, Result};
 use axo::{HostTool, SessionTools};
 use axo_agent::Tool;
-use axo_memory::{Bank, Banks, BgeSmall, MemoryScheme, SearchTool, BGE_SMALL};
+use axo_memory::{Bank, Banks, MemoryScheme, SearchTool, BGE_SMALL};
 use axo_models::ModelState;
 use axome_protocol::{
     memory::{
@@ -273,13 +274,14 @@ impl MemoryService {
     fn load_embedder(self: &Arc<Self>, runtime: &Handle, generation: u64) {
         let service = Arc::clone(self);
         runtime.spawn_blocking(move || {
-            let result = BgeSmall::load(&BGE_SMALL.path(&service.dirs.local_models_dir()));
+            let result =
+                embedder::IdleEmbedder::load(BGE_SMALL.path(&service.dirs.local_models_dir()));
             let mut lifecycle = service.lifecycle.lock();
             if lifecycle.generation != generation {
                 return;
             }
             match result {
-                Ok(embedder) => service.store.set_embedder(Some(Arc::new(embedder))),
+                Ok(embedder) => service.store.set_embedder(Some(embedder)),
                 Err(error) => {
                     lifecycle.failure = Some(error.to_string());
                     lifecycle.model = ModelState::Failed(error.to_string());

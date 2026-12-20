@@ -44,6 +44,9 @@ interface AcquireTextModelOptions {
 }
 
 const entries = new Map<string, TextModelEntry>()
+// A definition preview has no tab, saved disk baseline or view state until an editor adopts it.
+const previews = new Map<MonacoModel, { folderPath: string | null; version: number }>()
+const definitionTargets = new Map<MonacoModel, Set<string>>()
 const MAX_RETAINED_TEXT_MODELS = 64
 const MAX_RETAINED_TEXT_MODEL_BYTES = 50 * 1024 * 1024
 let monacoRef: Monaco | null = null
@@ -96,25 +99,83 @@ function touchEntry(entry: TextModelEntry): void {
   entry.lastAccess = Date.now()
 }
 
-function modelSizeBytes(entry: TextModelEntry): number {
-  return entry.model.getValueLength() * 2
+function modelSizeBytes(model: MonacoModel): number {
+  return model.getValueLength() * 2
 }
 
 function isDirty(entry: TextModelEntry): boolean {
   return !entry.model.isDisposed() && entry.model.getValue() !== entry.savedValue
 }
 
-function trimRetainedModels(): void {
-  const candidates = [...entries.values()]
-    .filter((entry) => entry.refs === 0 && !entry.discardOnRelease && !isDirty(entry))
-    .sort((a, b) => a.lastAccess - b.lastAccess)
+// Standalone Monaco resolves hover and peek by URI *after* the provider returns. Keep the
+// current result available while the source is mounted, including multi-file definitions.
+export function setDefinitionTargets(source: MonacoModel, locations: { uri: Uri }[] | null): void {
+  if (locations?.length) definitionTargets.set(source, new Set(locations.map(({ uri }) => uri.toString())))
+  else if (!definitionTargets.delete(source)) return
+  trimRetainedModels()
+}
 
-  let retainedBytes = [...entries.values()].reduce((sum, entry) => sum + modelSizeBytes(entry), 0)
-  for (const entry of candidates) {
-    if (entries.size <= MAX_RETAINED_TEXT_MODELS && retainedBytes <= MAX_RETAINED_TEXT_MODEL_BYTES) return
-    retainedBytes -= modelSizeBytes(entry)
-    disposeEntry(entry)
+function inUse(model: MonacoModel): boolean {
+  if (model.isAttachedToEditor()) return true
+  for (const targets of definitionTargets.values()) {
+    if (targets.has(model.uri.toString())) return true
   }
+  return false
+}
+
+export function preloadTextModel(monaco: Monaco, folderPath: string, uri: Uri, value: string, language: string): void {
+  // A tab or another folder may have loaded this URI while the disk read was in flight.
+  if (monaco.editor.getModel(uri)) return
+  const model = monaco.editor.createModel(value, language, uri)
+  previews.set(model, { folderPath, version: model.getAlternativeVersionId() })
+  model.onWillDispose(() => previews.delete(model))
+  model.onDidChangeAttached(() => {
+    // Monaco fires this before it finishes detaching a Peek editor.
+    if (previews.has(model) && !model.isAttachedToEditor()) queueMicrotask(trimRetainedModels)
+  })
+  trimRetainedModels()
+}
+
+export function releaseTextModelPreviews(folderPath: string): void {
+  for (const preview of previews.values()) {
+    if (preview.folderPath === folderPath) preview.folderPath = null
+  }
+  trimRetainedModels()
+}
+
+function trimRetainedModels(): void {
+  let bytes = 0
+  for (const { model } of entries.values()) bytes += modelSizeBytes(model)
+  for (const model of previews.keys()) bytes += modelSizeBytes(model)
+  const fits = () => entries.size + previews.size <= MAX_RETAINED_TEXT_MODELS && bytes <= MAX_RETAINED_TEXT_MODEL_BYTES
+
+  // Reclaim speculative models before evicting a tab's undo history or view state.
+  for (const [model, preview] of previews) {
+    if (preview.folderPath !== null && fits()) continue
+    if (model.getAlternativeVersionId() !== preview.version || inUse(model)) continue
+    bytes -= modelSizeBytes(model)
+    model.dispose()
+  }
+  if (fits()) return
+
+  const candidates = [...entries.values()]
+    .filter((entry) => entry.refs === 0 && !entry.discardOnRelease)
+    .sort((a, b) => a.lastAccess - b.lastAccess)
+  for (const entry of candidates) {
+    if (isDirty(entry) || inUse(entry.model)) continue
+    bytes -= modelSizeBytes(entry.model)
+    disposeEntry(entry)
+    if (fits()) return
+  }
+}
+
+function diskModel(monaco: Monaco, uri: Uri, value: string, language: string): MonacoModel {
+  const model = monaco.editor.getModel(uri)
+  if (!model) return monaco.editor.createModel(value, language, uri)
+  // Adoption transfers ownership. As before, the tab's disk read or renamed buffer is authoritative.
+  previews.delete(model)
+  if (model.getValue() !== value) model.setValue(value)
+  return model
 }
 
 function makeHandle<View>(entry: TextModelEntry, tabId: string, viewKind?: string): TextModelHandle<View> {
@@ -174,13 +235,7 @@ export function acquireTextModel<View = MonacoViewState>(
   if (existing) entries.delete(key)
 
   const uri = diskPath != null ? textModelUri(monaco, diskPath) : null
-  const existingModel = uri ? monaco.editor.getModel(uri) : null
-  if (existingModel && existingModel.getValue() !== value) {
-    existingModel.setValue(value)
-  }
-  const model =
-    existingModel ??
-    (uri ? monaco.editor.createModel(value, language, uri) : monaco.editor.createModel(value, language))
+  const model = uri ? diskModel(monaco, uri, value, language) : monaco.editor.createModel(value, language)
 
   const entry: TextModelEntry = {
     key,
@@ -266,13 +321,7 @@ function createRenamedModel(entry: TextModelEntry, newPath: string): MonacoModel
   const value = entry.model.getValue()
   const language = entry.model.getLanguageId()
   const uri = textModelUri(monacoRef, newPath)
-  const existing = monacoRef.editor.getModel(uri)
-  if (existing) {
-    if (existing.getValue() !== value) existing.setValue(value)
-    return existing
-  }
-
-  return monacoRef.editor.createModel(value, language, uri)
+  return diskModel(monacoRef, uri, value, language)
 }
 
 export function discardTextModelBuffer(diskPath: string | null, tabId: string): void {

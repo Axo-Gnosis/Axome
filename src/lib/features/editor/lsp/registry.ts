@@ -1,7 +1,13 @@
 import { backend } from '$lib/api/backend'
 import type { StreamHandle } from '$lib/api/client.streams'
 import { filePathToLanguage, isBinaryFile } from '$lib/features/editor/languageMap'
-import { modelWorkspacePath, REMOTE_MODEL_SCHEME } from '$lib/features/editor/renderers/monaco/text/modelCache'
+import {
+  modelWorkspacePath,
+  preloadTextModel,
+  releaseTextModelPreviews,
+  REMOTE_MODEL_SCHEME,
+  setDefinitionTargets
+} from '$lib/features/editor/renderers/monaco/text/modelCache'
 import type { LspDocumentSelector, LspEvent, LspServerSettingsEntry } from '$lib/types/backend'
 import { splitLocation } from '$lib/utils/location'
 import { basename, toProjectRelativePath } from '$lib/utils/paths'
@@ -99,7 +105,8 @@ class LspRegistry {
   private documents = new Map<string, ManagedDocument>()
   private serverInstances = new Map<string, ServerInstance>()
   private serverEntriesByFolder = new Map<string, Promise<LspServerSettingsEntry[]>>()
-  private knownFolders = new Set<string>()
+  /** Each folder lifetime has its own in-flight definition reads, even across a quick release and reopen. */
+  private knownFolders = new Map<string, Map<string, Promise<boolean>>>()
   /** Teardown in flight per instance key, awaited by the next start for that key. */
   private stopsByKey = new Map<string, Promise<void>>()
   /** Includes removed instances until their host acknowledges process exit. */
@@ -116,7 +123,7 @@ class LspRegistry {
 
     const uri = model.uri.toString()
     this.detachModel(model)
-    this.knownFolders.add(context.folderPath)
+    if (!this.knownFolders.has(context.folderPath)) this.knownFolders.set(context.folderPath, new Map())
 
     const document: ManagedDocument = {
       model,
@@ -155,6 +162,7 @@ class LspRegistry {
     }
 
     this.documents.delete(uri)
+    setDefinitionTargets(document.model, null)
     this.clearMarkers(document.model)
   }
 
@@ -192,7 +200,7 @@ class LspRegistry {
 
   async refreshAllFolders(): Promise<void> {
     const folderPaths = new Set([
-      ...this.knownFolders,
+      ...this.knownFolders.keys(),
       ...[...this.serverInstances.values()].map((instance) => instance.folderPath)
     ])
     await Promise.all([...folderPaths].map((folderPath) => this.refreshFolder(folderPath)))
@@ -201,6 +209,10 @@ class LspRegistry {
   /** Forget the folder and stop its servers; called when the workbench releases the folder. */
   async releaseFolder(folderPath: string): Promise<void> {
     this.knownFolders.delete(folderPath)
+    for (const document of this.documents.values()) {
+      if (document.context.folderPath === folderPath) setDefinitionTargets(document.model, null)
+    }
+    releaseTextModelPreviews(folderPath)
     this.serverEntriesByFolder.delete(folderPath)
     const instances = new Set(
       [...this.serverInstances.values(), ...this.stoppingInstances].filter(
@@ -266,9 +278,12 @@ class LspRegistry {
     const primary = await this.requestPrimary(document, 'textDocument/definition', params, (instance) =>
       Boolean((instance.capabilities ?? {}).definitionProvider)
     )
-    if (!primary) return null
-
-    return this.materializeLocations(document, toMonacoLocations(primary.result, primary.instance))
+    if (this.documents.get(model.uri.toString()) !== document || !this.knownFolders.has(document.context.folderPath)) {
+      return null
+    }
+    const locations = primary ? toMonacoLocations(primary.result, primary.instance) : null
+    setDefinitionTargets(model, locations)
+    return this.materializeLocations(document, locations)
   }
 
   async provideDocumentFormattingEdits(model: MonacoModel): Promise<MonacoTextEdit[]> {
@@ -360,8 +375,11 @@ class LspRegistry {
         const openText = openLspText
         if (!relativePath || !openText) return false
 
+        const folder = this.knownFolders.get(context.folderPath)
         const modelReady = await this.ensureFileModel(resource, context)
-        if (!modelReady || openText !== openLspText) return false
+        if (!modelReady || openText !== openLspText || folder !== this.knownFolders.get(context.folderPath)) {
+          return false
+        }
 
         await openText(
           context.folderPath,
@@ -623,7 +641,7 @@ class LspRegistry {
       return sourceContext
     }
 
-    const candidates = [...this.knownFolders]
+    const candidates = [...this.knownFolders.keys()]
       .map((folderPath) => ({ folderPath }))
       .filter((context) => toProjectRelativePath(context.folderPath, targetPath) !== null)
       .sort((a, b) => b.folderPath.length - a.folderPath.length)
@@ -632,8 +650,10 @@ class LspRegistry {
   }
 
   private async ensureFileModel(resource: import('monaco-editor').Uri, context: DocumentContext): Promise<boolean> {
-    if (!monacoRef) return false
-    if (monacoRef.editor.getModel(resource)) return true
+    const monaco = monacoRef
+    const reads = this.knownFolders.get(context.folderPath)
+    if (!monaco || !reads) return false
+    if (monaco.editor.getModel(resource)) return true
 
     const targetPath = modelWorkspacePath(resource)
     if (!targetPath || isBinaryFile(targetPath)) return false
@@ -641,14 +661,24 @@ class LspRegistry {
     const relativePath = toProjectRelativePath(context.folderPath, targetPath) || null
     if (!relativePath) return false
 
-    try {
-      const { content } = await backend.files.read(context.folderPath, relativePath)
-      monacoRef.editor.createModel(content, filePathToLanguage(context.folderPath, targetPath), resource)
-      return true
-    } catch (error) {
-      console.warn(`Failed to preload LSP target model ${targetPath}`, error)
-      return false
-    }
+    const key = resource.toString()
+    const pending = reads.get(key)
+    if (pending) return pending
+    const read = backend.files
+      .read(context.folderPath, relativePath)
+      .then(({ content }) => {
+        if (this.knownFolders.get(context.folderPath) !== reads) return false
+        const language = filePathToLanguage(context.folderPath, targetPath)
+        preloadTextModel(monaco, context.folderPath, resource, content, language)
+        return true
+      })
+      .catch((error) => {
+        console.warn(`Failed to preload LSP target model ${targetPath}`, error)
+        return false
+      })
+      .finally(() => reads.delete(key))
+    reads.set(key, read)
+    return read
   }
 
   private scheduleIdleStop(instance: ServerInstance) {

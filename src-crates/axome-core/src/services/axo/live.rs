@@ -650,11 +650,22 @@ impl RelayState {
 
     fn broadcast(&mut self, event: ChatEvent) {
         self.updated_at = chrono::Utc::now().timestamp_millis();
-        self.subscribers
-            .retain(|(_, sink)| sink(event.clone()).is_ok());
+        // Most sessions have one viewer. Move even a full branch snapshot straight into its queue.
+        if let [(_, sink)] = self.subscribers.as_slice() {
+            if sink(event).is_err() {
+                self.subscribers.clear();
+            }
+        } else {
+            self.subscribers
+                .retain(|(_, sink)| sink(event.clone()).is_ok());
+        }
     }
 
     fn broadcast_snapshot(&mut self, id: &str) {
+        if self.subscribers.is_empty() {
+            self.updated_at = chrono::Utc::now().timestamp_millis();
+            return;
+        }
         let state = Box::new(self.snapshot(id));
         self.broadcast(ChatEvent::Snapshot { state });
     }

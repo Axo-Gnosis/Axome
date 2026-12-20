@@ -37,6 +37,9 @@ const pollInterval = Number(process.env.CHOKIDAR_INTERVAL || 150)
 export default defineConfig({
   plugins: [tailwindcss(), sveltekit()],
 
+  // Keep lazy highlighters and grammars split instead of inlining every language into each diff worker.
+  worker: { format: 'es' },
+
   // Prevent vite from obscuring Rust errors
   clearScreen: false,
 

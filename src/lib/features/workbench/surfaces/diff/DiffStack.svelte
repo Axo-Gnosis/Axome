@@ -6,7 +6,7 @@
 -->
 
 <script lang="ts">
-  import { getAllContexts, mount, unmount, untrack } from 'svelte'
+  import { getAbortSignal, getAllContexts, mount, unmount, untrack } from 'svelte'
   import { SvelteMap } from 'svelte/reactivity'
   import {
     CodeView,
@@ -32,7 +32,7 @@
   import DiffStackHeader, {
     type DiffStackHeaderView
   } from '$lib/features/workbench/surfaces/diff/DiffStackHeader.svelte'
-  import { ensureDiffHighlighter } from '$lib/features/workbench/surfaces/diff/diffHighlight'
+  import { acquireDiffHighlighter } from '$lib/features/workbench/surfaces/diff/diffHighlight'
   import { contentsBody, type DiffBody, type DiffStackSource } from '$lib/features/workbench/surfaces/diff/diffSource'
   import type { FileDiff } from '$lib/types/backend'
   import { getErrorMessage } from '$lib/utils/client-error'
@@ -399,11 +399,14 @@
   $effect(() => {
     const element = root
     if (!element) return
-    let disposed = false
+    const signal = getAbortSignal()
     let created: CodeView | null = null
     const actions = untrack(() => workingStaged !== null)
-    void ensureDiffHighlighter(untrack(() => folderPath)).then((pool) => {
-      if (disposed) return
+    void acquireDiffHighlighter(
+      signal,
+      untrack(() => folderPath)
+    ).then((pool) => {
+      if (!pool || signal.aborted) return
       created = new CodeView(
         {
           theme: AXOME_THEME_NAME,
@@ -438,7 +441,6 @@
       viewer = created
     })
     return () => {
-      disposed = true
       created?.cleanUp()
       viewer = null
       for (const row of rows.values()) destroyRow(row)

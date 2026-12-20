@@ -1,5 +1,9 @@
 import { registerCustomLanguage, registerCustomTheme } from '@pierre/diffs'
-import { getOrCreateWorkerPoolSingleton, type WorkerPoolManager } from '@pierre/diffs/worker'
+import {
+  getOrCreateWorkerPoolSingleton,
+  terminateWorkerPoolSingleton,
+  type WorkerPoolManager
+} from '@pierre/diffs/worker'
 import DiffsWorker from '@pierre/diffs/worker/worker.js?worker'
 import { bundledLanguages, bundledLanguagesAlias, type LanguageRegistration } from 'shiki'
 import { backend } from '$lib/api/backend'
@@ -36,8 +40,15 @@ async function registerHostGrammars(folderPath: string | null): Promise<void> {
   }
 }
 
-/** The shared highlighter pool, themed like the editor; resolves once `folderPath`'s host grammars are registered. */
-export async function ensureDiffHighlighter(folderPath?: string | null): Promise<WorkerPoolManager> {
+// Keep the workers warm across quick tab switches, but don't retain their grammars forever.
+const IDLE_MS = 60_000
+let viewers = 0
+let idleTimer: ReturnType<typeof setTimeout> | undefined
+
+export async function acquireDiffHighlighter(
+  signal: AbortSignal,
+  folderPath?: string | null
+): Promise<WorkerPoolManager | null> {
   const key = integrationHostKey(folderPath)
   let load = hostGrammars.get(key)
   if (!load) {
@@ -48,8 +59,20 @@ export async function ensureDiffHighlighter(folderPath?: string | null): Promise
     hostGrammars.set(key, load)
   }
   await load
-  return getOrCreateWorkerPoolSingleton({
+  if (signal.aborted) return null
+  const pool = getOrCreateWorkerPoolSingleton({
     poolOptions: { workerFactory: () => new DiffsWorker() },
     highlighterOptions: { theme: AXOME_THEME_NAME }
   })
+  clearTimeout(idleTimer)
+  viewers++
+  signal.addEventListener(
+    'abort',
+    () => {
+      viewers--
+      if (!viewers) idleTimer = setTimeout(terminateWorkerPoolSingleton, IDLE_MS)
+    },
+    { once: true }
+  )
+  return pool
 }
