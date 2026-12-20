@@ -7,7 +7,7 @@
   import { notify } from '$lib/features/notifications/state.svelte'
   import type { TerminalDescriptor } from '$lib/features/terminal/identity'
   import { closeTerminal } from '$lib/features/workbench/actions.svelte'
-  import { attachTerminal } from '$lib/features/workbench/state.svelte'
+  import { attachTerminal } from '$lib/features/workbench/surfaces/terminal/manager'
   import Icon from '$lib/icons/Icon.svelte'
   import type { CompletedTerminalItem } from '$lib/types/backend'
   import { getErrorMessage } from '$lib/utils/client-error'

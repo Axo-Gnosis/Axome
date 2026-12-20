@@ -10,7 +10,7 @@
   import { migrateWorktreeChanges, pruneWorktrees, removeWorktree } from '$lib/features/git/actions.svelte'
   import { openGitDialog } from './dialogs/host.svelte'
   import * as worktrees from '$lib/features/git/worktrees.svelte'
-  import { openDraftAt } from '$lib/features/workbench/actions.svelte'
+  import { openDraftAt } from '$lib/features/workbench/state.svelte'
   import {
     TriangleAlertIcon,
     FolderOpenIcon,

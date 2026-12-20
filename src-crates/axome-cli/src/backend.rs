@@ -341,7 +341,11 @@ async fn forward_chat(
         let event = match frame {
             Ok(ChatDown::Event { event }) => *event,
             Ok(ChatDown::Closed { error }) => ChatEvent::Closed {
-                missing: matches!(error, axome_protocol::rpc::WireError::NotFound { .. }),
+                missing: matches!(
+                    error,
+                    axome_protocol::rpc::WireError::NotFound { .. }
+                        | axome_protocol::rpc::WireError::FolderMissing { .. }
+                ),
                 message: ApiError::from(error).to_string(),
             },
             Err(error) => ChatEvent::Closed {

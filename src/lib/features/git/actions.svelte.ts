@@ -29,9 +29,10 @@ import { runNotifiedTask, type RunNotifiedTaskOptions } from '$lib/features/noti
 import { notify } from '$lib/features/notifications/state.svelte'
 import { forgetWorktree, refreshWorktreeRepository } from '$lib/features/git/worktrees.svelte'
 import { openTaskRun } from '$lib/features/tasks/service.svelte'
-import { openDraftAt, runWithWorktreeClose } from '$lib/features/workbench/actions.svelte'
+import { runWithWorktreeClose } from '$lib/features/workbench/actions.svelte'
 import { getActiveTextFilePath } from '$lib/features/workbench/rightPane.svelte'
-import { getActiveFolderPath } from '$lib/features/workbench/state.svelte'
+import { openDraftAt } from '$lib/features/workbench/state.svelte'
+import { getActiveFolderPath } from '$lib/features/workbench/focus.svelte'
 import type {
   GitConflict,
   GitConflictSide,
@@ -1102,7 +1103,7 @@ export async function removeWorktree(folderPath: string, worktreePath: string): 
         if (!opened) {
           notify.error(
             'Open primary checkout failed',
-            `The worktree was removed. The primary checkout remains at ${inventory.mainPath}.`
+            `The worktree was removed. The primary checkout remains at ${displayLocation(inventory.mainPath)}.`
           )
         }
       }
@@ -1212,7 +1213,7 @@ async function handleOccupiedWorktreeError(folderPath: string, error: unknown): 
   const occupiedPath = occupied?.path ?? (hostOf(error.path) ? error.path : locationKey(hostOf(folderPath), error.path))
   const proceed = await confirmAsync({
     title: 'Open Worktree?',
-    message: `The branch "${error.branch}" is checked out in ${occupiedPath}.\n\nOpen that worktree? Any recovery stash already created is retained.`,
+    message: `The branch "${error.branch}" is checked out in ${displayLocation(occupiedPath)}.\n\nOpen that worktree? Any recovery stash already created is retained.`,
     confirmLabel: 'Open Worktree'
   })
   if (proceed) await openDraftAt(occupiedPath)

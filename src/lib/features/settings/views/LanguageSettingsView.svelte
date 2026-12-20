@@ -16,7 +16,7 @@
     saveFormattingSettings,
     saveLspServerConfig
   } from '$lib/features/settings/state/settings.svelte'
-  import { getActiveFolderPath } from '$lib/features/workbench/state.svelte'
+  import { getActiveFolderPath } from '$lib/features/workbench/focus.svelte'
   import type {
     SettingsPage,
     LanguageFormatterPolicy,

@@ -8,7 +8,7 @@
   import { getActiveChats } from '$lib/features/active-work/state.svelte'
   import { locationLabel } from '$lib/features/locations'
   import { getMachines, machineName } from '$lib/features/machines/state.svelte'
-  import { openChat } from '$lib/features/workbench/actions.svelte'
+  import { openChat } from '$lib/features/workbench/state.svelte'
   import { isChatSelected } from '$lib/features/workbench/openItems.svelte'
   import { logicalKey } from '$lib/utils/keyboardEvent'
   import {

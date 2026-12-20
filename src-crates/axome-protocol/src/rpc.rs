@@ -1048,6 +1048,10 @@ pub enum WireError {
     NotFound {
         message: String,
     },
+    /// The folder path does not exist (not unreadable, not on an unreachable machine).
+    FolderMissing {
+        path: String,
+    },
     InvalidArgument {
         message: String,
     },

@@ -1,9 +1,9 @@
 use crate::errors::ApiError;
 use std::path::{Component, Path, PathBuf};
 
-/// Parse a routed folder path without normalizing its authority or path.
-/// An ordinary filesystem path has no remote route.
-pub fn split_remote_path(path: &str) -> Result<Option<(&str, &str)>, ApiError> {
+/// Split an `axome://<machine>/<path>` path into the machine and its path,
+/// without normalizing either. An ordinary filesystem path names no machine.
+pub fn split_machine_path(path: &str) -> Result<Option<(&str, &str)>, ApiError> {
     let Some(remote) = path.strip_prefix("axome://") else {
         return Ok(None);
     };
@@ -11,14 +11,21 @@ pub fn split_remote_path(path: &str) -> Result<Option<(&str, &str)>, ApiError> {
         return Ok(Some((&remote[..separator], &remote[separator..])));
     }
     Err(ApiError::InvalidArgument(format!(
-        "Invalid remote path: {path}"
+        "Invalid machine path: {path}"
     )))
 }
 
 /// Canonicalize a user-supplied folder path and require it to be a directory.
+/// Only a path that does not exist is `FolderMissing`; a folder that cannot be
+/// read (permissions, a file in the path) is a different failure.
 pub fn resolve_folder(path: &str) -> Result<PathBuf, ApiError> {
-    let canonical = std::fs::canonicalize(path)
-        .map_err(|_| ApiError::NotFound(format!("Folder not found: {path}")))?;
+    let canonical = std::fs::canonicalize(path).map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => ApiError::FolderMissing { path: path.into() },
+        std::io::ErrorKind::NotADirectory => {
+            ApiError::InvalidArgument(format!("Not a directory: {path}"))
+        }
+        _ => ApiError::Io(format!("Cannot open folder {path}: {error}")),
+    })?;
     if !canonical.is_dir() {
         return Err(ApiError::InvalidArgument(format!(
             "Not a directory: {path}"

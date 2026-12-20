@@ -22,7 +22,7 @@ export function getOpenItems(): readonly OpenChatItem[] {
   return items
 }
 
-export function getOpenItem(key: string): OpenChatItem | undefined {
+function getOpenItem(key: string): OpenChatItem | undefined {
   return items.find((item) => item.key === key)
 }
 
@@ -134,10 +134,10 @@ export function bindChatSession(itemId: ChatItemId, sessionId: string): void {
 }
 
 /** Host snapshots can rename and re-icon retained chats, but never add one that another client started. */
-export function reconcile(server: string | null, snapshot: ActiveWorkSnapshot): void {
+export function reconcile(host: string | null, snapshot: ActiveWorkSnapshot): void {
   const active = projectActiveChats(snapshot.chats)
   for (const item of items) {
-    if (hostOf(item.folderPath) !== server || !item.sessionId) continue
+    if (hostOf(item.folderPath) !== host || !item.sessionId) continue
     const chat = active.get(chatHostKey(item.folderPath, item.sessionId))
     if (chat) updateChatItem(item.key, chat)
   }

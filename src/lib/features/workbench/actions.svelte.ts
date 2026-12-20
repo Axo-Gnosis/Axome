@@ -16,15 +16,14 @@ import * as terminals from '$lib/features/terminal/registry'
 import { getErrorMessage } from '$lib/utils/client-error'
 import { isPathWithin } from '$lib/utils/paths'
 import { clearFolderFocus, getActiveFolderPath, focusFolder } from './focus.svelte'
-import type { OpenChatItem, RightTab, TabId, TextTab } from './model'
+import type { RightTab, TabId, TextTab } from './model'
+import type { OpenChatItem } from '$lib/features/chat/identity'
 import { getOpenChatForSession, getOpenItems, getSelectionRevision, removeOpenItems } from './openItems.svelte'
 import { forgetLastChat } from './persistence'
 import { closeRightTab, closeRightTabs, getActiveRightTab, getAllRightTabs, getRightTab } from './rightPane.svelte'
 import { closeChatViews, openChat } from './state.svelte'
 import { getDirtyTextSurfaceCount, isLastTextReference, isTextSurfaceDirty } from './surfaces/text/buffers.svelte'
 import { textTargetName } from './document'
-
-export { openChat, newChat, openDraftAt, openSeededChat } from './state.svelte'
 
 /** Fork the source and put the editable message into the opened destination, without sending it. */
 export async function forkAndOpenChat(controller: ChatController, entryId: string): Promise<void> {

@@ -1,5 +1,5 @@
 use axome_protocol::folder::{PathRoot, PathRootKind};
-pub use axome_protocol::paths::{normalize_absolute_path, resolve_folder, split_remote_path};
+pub use axome_protocol::paths::{normalize_absolute_path, resolve_folder};
 use std::path::{Path, PathBuf};
 
 /// Basename of a folder, falling back to the full path for roots like `/`.

@@ -240,6 +240,8 @@ impl SessionIndexService {
                 return;
             };
             // Keep admission with the blocking scan even if the waiting task is cancelled.
+            // Teardown waits for exclusive admission, so a background holder of this shared
+            // hold must stay bounded file I/O: never build the engine or wait on it here.
             let admission = Arc::clone(&self.admission).read_owned().await;
             let this = Arc::clone(&self);
             let scan = target.clone();

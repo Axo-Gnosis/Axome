@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axo::store::JsonlStore;
 use axo::{Axo, Command, ConfigLayer, ConfigSource, PromptRequest, SessionOptions, UserConfig};
 use axo_ai::testing::{reply_text, reply_tool_calls};
 use axo_ai::{FileCredentialStore, Models, ModelsConfig, ModelsOptions, ScriptedApi, ScriptedTurn};
@@ -119,22 +118,27 @@ impl Fixture {
         super::engine::register_providers(&models).unwrap();
         let api = Arc::new(ScriptedApi::new(turns));
         axo_ai::testing::serve_scripted(&models, api.clone());
-        let axo = Axo::builder(
-            models.clone(),
-            Arc::new(JsonlStore::new(dir.join("sessions"))),
-        )
-        .config(Arc::new(FixtureConfig(settings)))
-        .build();
         let db = Arc::new(DatabaseService::new(dir.join("test.db")).unwrap());
+        let notes = NotesService::new(Arc::clone(&events));
+        let service = AxoService::new(
+            db,
+            dirs.clone(),
+            axome_protocol::server_config::Supervision::ProcessGroup,
+            None,
+            events,
+            notes,
+        );
+        // The service's own store, so history listing and the engine see the same sessions.
+        let axo = Axo::builder(models.clone(), service.store.clone())
+            .config(Arc::new(FixtureConfig(settings)))
+            .build();
         let axo = Arc::new(axo);
         let extensions = super::extensions::ExtensionService::new(axo.clone(), &dirs, None)
             .await
             .unwrap();
         let policy = super::engine::EnginePolicy::new(&models);
-        let service = AxoService::with_engine_and_events(
-            db,
-            dirs,
-            Engine {
+        service
+            .install_engine(Engine {
                 axo,
                 models,
                 extensions,
@@ -143,10 +147,8 @@ impl Fixture {
                     enabled: false,
                     ..Default::default()
                 }),
-            },
-            events,
-        )
-        .await;
+            })
+            .await;
         Self {
             service,
             folder,

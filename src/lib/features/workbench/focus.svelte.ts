@@ -41,6 +41,8 @@ export function focusFolder<T>(
     when?: () => boolean
     prepare?: (folderPath: string) => boolean | Promise<boolean>
     errorTitle?: string
+    /** Report a failed resolve or claim instead of the generic toast; return false to fall back to it. */
+    onError?: (error: unknown) => boolean
   }
 ): Promise<T | null> {
   return queueFocus(async () => {
@@ -61,6 +63,7 @@ export function focusFolder<T>(
         }
       }
     } catch (error) {
+      if (options?.onError?.(error)) return null
       notify.error(options?.errorTitle ?? 'Could not open folder', getErrorMessage(error))
       return null
     }

@@ -25,7 +25,7 @@ interface ExtensionCatalog {
 }
 
 interface ExtensionEntry extends ExtensionCatalog {
-  server: string | null
+  host: string | null
   refs: number
   invalidate(): Promise<void>
   dispose(): void
@@ -44,7 +44,7 @@ export interface ExtensionsState extends ExtensionCatalog {
   release(): void
 }
 
-function createEntry(host: string | null, folderPath: string | null, server: string | null): ExtensionEntry {
+function createEntry(owner: string | null, folderPath: string | null, host: string | null): ExtensionEntry {
   let payload = $state.raw<AxoExtensions | null>(null)
   let providers = $state.raw<AxoProvidersPayload | null>(null)
   let loading = $state(true)
@@ -59,7 +59,7 @@ function createEntry(host: string | null, folderPath: string | null, server: str
 
   async function subscribe() {
     const changed = (event: { server: string | null }) => {
-      if (event.server === server && !disposed) void fetchLatest()
+      if (event.server === host && !disposed) void fetchLatest()
     }
     const results = await Promise.allSettled([
       backend.axo.onExtensionsChanged(changed),
@@ -85,8 +85,8 @@ function createEntry(host: string | null, folderPath: string | null, server: str
           dirty = false
           loading = true
           const [next, nextProviders] = await Promise.allSettled([
-            backend.axo.extensions(folderPath, host),
-            backend.axo.providers(folderPath, host)
+            backend.axo.extensions(folderPath, owner),
+            backend.axo.providers(folderPath, owner)
           ])
           if (disposed) return
           if (next.status === 'fulfilled') {
@@ -109,7 +109,7 @@ function createEntry(host: string | null, folderPath: string | null, server: str
 
   void fetchLatest()
   return {
-    server,
+    host,
     refs: 0,
     get payload() {
       return payload
@@ -164,12 +164,12 @@ function createEntry(host: string | null, folderPath: string | null, server: str
 
 const entries = new Map<string, ExtensionEntry>()
 
-export function createExtensionsState(host: string | null, folderPath: string | null): ExtensionsState {
-  const owner = hostRootKey(host)
-  const server = hostOf(owner)
+export function createExtensionsState(location: string | null, folderPath: string | null): ExtensionsState {
+  const owner = hostRootKey(location)
+  const host = hostOf(owner)
   // The folder stays a location key: it is the cache identity, and the client strips its host for the RPC.
-  const key = JSON.stringify([server, folderPath])
-  const entry = entries.get(key) ?? createEntry(owner, folderPath, server)
+  const key = JSON.stringify([host, folderPath])
+  const entry = entries.get(key) ?? createEntry(owner, folderPath, host)
   entries.set(key, entry)
   entry.refs++
   let released = false
@@ -272,8 +272,8 @@ export function createExtensionsState(host: string | null, folderPath: string | 
   }
 }
 
-export async function refreshExtensionsForServer(server: string | null): Promise<void> {
-  await Promise.all([...entries.values()].filter((entry) => entry.server === server).map((entry) => entry.invalidate()))
+export async function refreshExtensionsForHost(host: string | null): Promise<void> {
+  await Promise.all([...entries.values()].filter((entry) => entry.host === host).map((entry) => entry.invalidate()))
 }
 
 export function extensionMissing(item: AxoExtension): boolean {

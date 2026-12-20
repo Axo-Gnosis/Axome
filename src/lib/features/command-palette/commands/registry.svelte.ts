@@ -57,7 +57,8 @@ import { getActiveChat } from '$lib/features/active-work/state.svelte'
 import { showCopyChatDialog } from '$lib/features/sessions/copy.svelte'
 import { chatActions } from '$lib/features/sessions/items'
 import { getChatRow, isConnected } from '$lib/features/sessions/state.svelte'
-import { closeActiveRightTab, newChat, markChatDone } from '$lib/features/workbench/actions.svelte'
+import { closeActiveRightTab, markChatDone } from '$lib/features/workbench/actions.svelte'
+import { newChat } from '$lib/features/workbench/state.svelte'
 import { getSelectedFolder, getSelectedItem } from '$lib/features/workbench/openItems.svelte'
 import { getActiveRightTab, isSplitOpen, toggleSplit, toggleWorkMode } from '$lib/features/workbench/rightPane.svelte'
 import {
@@ -228,14 +229,14 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
     })
   )
 
-  const serverCommands = getMachines().map(({ id, name }) =>
+  const machineCommands = getMachines().map(({ id, name }) =>
     appCommand({
       id: `browse-machine-${id}`,
       label: `Browse ${name}`,
       group: 'Places',
       icon: ServerIcon,
       keywords: ['browse', 'remote', 'server', name],
-      run: () => openBrowser({ server: id })
+      run: () => openBrowser({ host: id })
     })
   )
 
@@ -295,9 +296,9 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
       group: 'Places',
       icon: CompassIcon,
       keywords: ['browse', 'local', 'folder', machineName(null)],
-      run: () => openBrowser({ server: null })
+      run: () => openBrowser({ host: null })
     }),
-    ...serverCommands,
+    ...machineCommands,
     appCommand({
       id: 'machines',
       label: 'Machines…',

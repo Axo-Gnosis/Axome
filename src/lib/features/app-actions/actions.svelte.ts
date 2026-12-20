@@ -13,12 +13,13 @@ import { openSettings as openSettingsDialog } from '$lib/features/settings/dialo
 import { getLastTaskId, rerunLastTask } from '$lib/features/tasks/service.svelte'
 import { openCommandPaletteWithSearch } from '$lib/features/command-palette/state.svelte'
 import { startNewNote } from '$lib/features/notes/navigation.svelte'
-import { confirmDiscardDirtyText, openDraftAt } from '$lib/features/workbench/actions.svelte'
+import { confirmDiscardDirtyText } from '$lib/features/workbench/actions.svelte'
 import { openTextFile } from '$lib/features/workbench/surfaces/text/service.svelte'
 import { flushWorkbench } from '$lib/features/workbench/persistence'
 import { getSelectedFolder } from '$lib/features/workbench/openItems.svelte'
 import { createUntitledTextTab } from '$lib/features/workbench/rightPane.svelte'
-import { getActiveFolderPath } from '$lib/features/workbench/state.svelte'
+import { openDraftAt } from '$lib/features/workbench/state.svelte'
+import { getActiveFolderPath } from '$lib/features/workbench/focus.svelte'
 import { hostOf } from '$lib/utils/location'
 
 /** Managed reload: confirm unsaved, flush persistence, then reload. */

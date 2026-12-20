@@ -110,7 +110,7 @@
           id: 'window',
           view: WindowView,
           label: 'Window',
-          description: 'Default folder for browsing and system title bar.',
+          description: 'System title bar and window controls.',
           icon: icon(AppWindowIcon),
           native: true
         },
@@ -216,10 +216,10 @@
   ]
 
   const loadFolder = $derived(getSettingsLoadFolder(getActiveFolderPath()))
-  const server = $derived(hostOf(loadFolder))
-  const host = $derived(hostRootKey(loadFolder))
-  const hostLabel = $derived(server ? machineName(server) : machineName(null).toLowerCase())
-  let languagePages = $derived(getSettingsPages(host))
+  const host = $derived(hostOf(loadFolder))
+  const hostRoot = $derived(hostRootKey(loadFolder))
+  const hostLabel = $derived(host ? machineName(host) : machineName(null).toLowerCase())
+  let languagePages = $derived(getSettingsPages(hostRoot))
   let groups = $derived<NavGroup[]>([
     ...STATIC_GROUPS.map((group) => ({
       ...group,
@@ -242,7 +242,7 @@
 
   let activeItem = $derived(items.find((item) => item.id === getSettingsPage()) ?? items[0])
 
-  const hostSectionServer = $derived(activeItem.host ? server : null)
+  const remoteSettingsHost = $derived(activeItem.host ? host : null)
   const extensionDetail = $derived(activeItem.id === 'extensions' ? getExtensionDetail() : null)
   const providerDetail = $derived(activeItem.id === 'providers' ? getProviderDetail() : null)
   // The open page's detail view; the page label leads its breadcrumb and Back returns to the page.
@@ -338,7 +338,7 @@
   let attempt = $state(0)
   $effect(() => {
     if (!open) return
-    const folder = host
+    const folder = hostRoot
     void attempt
     void getSettingsOpenRevision()
     let active = true
@@ -476,14 +476,14 @@
 
     <ScrollArea class="min-h-0 flex-1" bind:viewportRef={viewport}>
       <div bind:this={content} class="mx-auto flex w-full max-w-4xl flex-col px-10 py-10">
-        {#if !detailBreadcrumb || hostSectionServer}
+        {#if !detailBreadcrumb || remoteSettingsHost}
           <div class="mb-8 flex flex-col gap-1.5 border-b border-edge pb-6">
             {#if !detailBreadcrumb}
               <p class="text-base text-muted">{activeItem.description.replace('{host}', hostLabel)}</p>
             {/if}
-            {#if hostSectionServer}
+            {#if remoteSettingsHost}
               <p class="text-xs text-subtle">
-                These settings live on <span class="font-mono text-fg">{machineName(hostSectionServer)}</span>
+                These settings live on <span class="font-mono text-fg">{machineName(remoteSettingsHost)}</span>
               </p>
             {/if}
           </div>
@@ -492,17 +492,17 @@
         <!-- Own container so the view's first section is a first child (no top hairline). -->
         <div class="flex flex-col">
           {#if open}
-            {#if activeItem.host && (load === null || load.folder !== host)}
+            {#if activeItem.host && (load === null || load.folder !== hostRoot)}
               <p class="flex items-center gap-2 text-sm text-muted"><Spinner /> Loading settings…</p>
             {:else if activeItem.host && load?.error}
               <p role="alert" class="mb-2 text-sm text-danger-bright">{load.error}</p>
               <Button class="self-start" size="sm" onclick={() => attempt++}>Try Again</Button>
             {:else if activeItem.id === 'extensions'}
-              {#key JSON.stringify([server, extensionFolder])}
-                <ExtensionsView {host} folderPath={extensionFolder} {hostLabel} />
+              {#key JSON.stringify([host, extensionFolder])}
+                <ExtensionsView host={hostRoot} folderPath={extensionFolder} {hostLabel} />
               {/key}
             {:else}
-              {#key activeItem.host ? `${host ?? 'local'}/${activeItem.id}` : activeItem.id}
+              {#key activeItem.host ? `${hostRoot ?? 'local'}/${activeItem.id}` : activeItem.id}
                 <activeItem.view {...activeItem.props} />
               {/key}
             {/if}

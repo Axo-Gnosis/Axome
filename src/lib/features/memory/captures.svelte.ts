@@ -8,7 +8,7 @@ import { getErrorMessage } from '$lib/utils/client-error'
 import { hostOf, locationKey } from '$lib/utils/location'
 
 /** A capture run tagged with the host it ran on (`null`: this desktop). */
-export type CaptureRun = MemoryCaptureRun & { server: string | null }
+export type CaptureRun = MemoryCaptureRun & { host: string | null }
 
 // The one store of capture runs in the UI; loaders and host events upsert into it.
 const runs = new SvelteMap<string, CaptureRun>()
@@ -18,7 +18,7 @@ export const reveal = $state<{ current: { hostKey: string; captureId: number } |
 
 /** The UI path of the folder a run belongs to. */
 export function runFolder(run: CaptureRun): string {
-  return locationKey(run.server, run.folderPath)
+  return locationKey(run.host, run.folderPath)
 }
 
 /** The capture id a pending Review asks this chat to reveal; `null` when it targets another chat. */
@@ -27,9 +27,9 @@ export function revealsIn(folderPath: string, sessionId: string | null): number 
   return target && sessionId !== null && target.hostKey === chatHostKey(folderPath, sessionId) ? target.captureId : null
 }
 
-export function upsertCapture(server: string | null, run: MemoryCaptureRun): CaptureRun {
-  const tagged = { ...run, server }
-  runs.set(`${server ?? ''}:${run.id}`, tagged)
+export function upsertCapture(host: string | null, run: MemoryCaptureRun): CaptureRun {
+  const tagged = { ...run, host }
+  runs.set(`${host ?? ''}:${run.id}`, tagged)
   return tagged
 }
 
@@ -86,8 +86,8 @@ export function sessionCaptures(folderPath: string, sessionId: string | null): C
 
 /** Newest first; every folder on the host of `hostFolder`. */
 export function recentCaptures(hostFolder: string | null, bank: string | null): CaptureRun[] {
-  const server = hostOf(hostFolder)
-  return sorted((run) => run.server === server && (bank === null || run.bank === bank)).reverse()
+  const host = hostOf(hostFolder)
+  return sorted((run) => run.host === host && (bank === null || run.bank === bank)).reverse()
 }
 
 export async function loadCaptures(hostFolder: string | null, query: MemoryCaptureQuery): Promise<void> {

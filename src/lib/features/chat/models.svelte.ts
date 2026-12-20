@@ -102,10 +102,10 @@ export function releaseChatModels(gone: (folderPath: string) => boolean): void {
   for (const folderPath of [...entries.keys()]) if (gone(folderPath)) entries.delete(folderPath)
 }
 
-/** The registry or extensions of `server` changed. */
-export function reloadChatModels(server: string | null): void {
+/** The registry or extensions of `host` changed. */
+export function reloadChatModels(host: string | null): void {
   for (const [folderPath, entry] of entries) {
-    if (hostOf(folderPath) === server) invalidate(folderPath, entry)
+    if (hostOf(folderPath) === host) invalidate(folderPath, entry)
   }
 }
 

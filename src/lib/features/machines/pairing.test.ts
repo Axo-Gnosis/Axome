@@ -8,7 +8,7 @@ const { parsePairLink } = await loadRuneModule<typeof Pairing>(import.meta, './p
 test('pairing previews preserve address order and show relay URLs only on join links', () => {
   const id = 'ab'.repeat(32)
   const link = `axome-pair://${id}/one_time-token`
-  const plain = { id, join: false, addresses: [], relays: [], name: 'remote' }
+  const plain = { id, join: false, addresses: [], relays: [], name: 'machine' }
   assert.deepEqual(parsePairLink(link), plain)
   const addresses = ['rune.local:7420', '[2001:db8::1]:1234']
   assert.deepEqual(parsePairLink(`${link}?a=${addresses.map(encodeURIComponent).join('&a=')}`), {

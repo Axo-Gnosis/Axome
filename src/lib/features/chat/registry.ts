@@ -16,7 +16,7 @@ export function ensureEntry(item: OpenChatItem, callbacks: ChatCallbacks): ChatR
     const controller = new ChatController(
       item.isChild && sessionId !== null
         ? { kind: 'observe-existing', folderPath, sessionId }
-        : { kind: 'create-or-recover', folderPath, sessionId },
+        : { kind: 'attach-or-create', folderPath, sessionId },
       callbacks
     )
     entry = { controller, view: new ChatViewState() }

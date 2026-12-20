@@ -24,12 +24,13 @@ import { getChatModels, loadChatModels, MODELS_HINT } from './models.svelte'
 import { CONTENT_LIMIT, CONTENT_LIMIT_MESSAGE, contentBytes, hasContent, prependQueuedParts } from './parts/parts'
 
 type ChatTarget =
-  | { kind: 'create-or-recover'; folderPath: string; sessionId: string | null }
+  | { kind: 'attach-or-create'; folderPath: string; sessionId: string | null }
   | { kind: 'observe-existing'; folderPath: string; sessionId: string }
 
 export interface ChatCallbacks {
   onSessionId: (sessionId: string) => void
   onMissing: () => void
+  onFolderMissing: () => void
   onInfo: (title: string | null, icon: string | null) => void
   onChild: () => void
 }
@@ -405,6 +406,7 @@ export class ChatController {
         this.connection = 'closed'
         this.error = event.message || (event.missing ? 'The axo session no longer exists.' : null)
         if (event.missing) this.#callbacks?.onMissing()
+        else if (event.folderMissing) this.#callbacks?.onFolderMissing()
         break
       case 'reconnecting':
         this.connection = 'reconnecting'

@@ -3,10 +3,10 @@ use crate::{
     support::{init_repo, next_host_event, test_support::isolated, Daemon},
 };
 use anyhow::{bail, Result};
-use axome_client::wire::read_frame;
+use axome_client::{wire::read_frame, RemoteClient};
 use axome_protocol::{
     chat::{ChatBlock, ChatEntryBody, ChatEvent, ChatNotice, ChatPart, ChatThinking},
-    rpc::{ChatDown, HostEventWire, Open, Reply, Request},
+    rpc::{ChatDown, HostEventWire, Open, Reply, Request, WireError},
 };
 use std::{fs, time::Duration};
 
@@ -166,9 +166,9 @@ async fn transfer() -> Result<()> {
         .call_as(
             None,
             &Request::ChatTransfer {
-                source_host: Some(machine.id),
-                folder_path: target_folder,
-                session_id: copy.session_id,
+                source_host: Some(machine.id.clone()),
+                folder_path: target_folder.clone(),
+                session_id: copy.session_id.clone(),
                 target_host: None,
                 target_folder: folder_path.clone(),
             },
@@ -177,10 +177,105 @@ async fn transfer() -> Result<()> {
         .await?;
     assert_eq!(back.folder_path, folder_path);
     assert_ne!(back.session_id, session_id);
+
+    // A chat whose folder was deleted cannot be attached, but can be continued elsewhere.
+    fs::remove_dir_all(source.path())?;
+    let (_send, mut gone) = client
+        .open_stream(
+            None,
+            Open::Chat {
+                folder_path: folder_path.clone(),
+                session_id: session_id.clone(),
+                attach_id: "gone".into(),
+            },
+        )
+        .await?;
+    match read_frame::<ChatDown>(&mut gone).await? {
+        ChatDown::Closed {
+            error: WireError::FolderMissing { path },
+        } => assert_eq!(path, folder_path),
+        frame => bail!("expected FolderMissing, got {frame:?}"),
+    }
+    let elsewhere = tempfile::tempdir()?;
+    init_repo(elsewhere.path())?;
+    let elsewhere_folder = elsewhere.path().to_string_lossy().into_owned();
+    let local = client
+        .call_as(
+            None,
+            &Request::ChatTransfer {
+                source_host: None,
+                folder_path: folder_path.clone(),
+                session_id: session_id.clone(),
+                target_host: None,
+                target_folder: elsewhere_folder.clone(),
+            },
+            Reply::chat_transfer,
+        )
+        .await?;
+    assert_eq!(local.folder_path, elsewhere_folder);
+    assert_has_prompt(&client, &elsewhere_folder, &local.session_id).await?;
+    // Continue marks the source Done; its folder is not needed for that.
+    client
+        .call(
+            None,
+            &Request::ChatDone {
+                folder_path: folder_path.clone(),
+                session_id: session_id.clone(),
+            },
+        )
+        .await?;
+    let list = client
+        .call_as(None, &Request::ChatsList {}, Reply::chats_list)
+        .await?;
+    assert!(list
+        .chats
+        .iter()
+        .any(|row| row.session_id == session_id && row.folder_path == folder_path && row.done));
+    // Routed: the export stream on the other machine packs from a deleted folder too.
+    fs::remove_dir_all(dest.path())?;
+    let routed = client
+        .call_as(
+            None,
+            &Request::ChatTransfer {
+                source_host: Some(machine.id),
+                folder_path: target_folder,
+                session_id: copy.session_id,
+                target_host: None,
+                target_folder: elsewhere_folder.clone(),
+            },
+            Reply::chat_transfer,
+        )
+        .await?;
+    assert_has_prompt(&client, &elsewhere_folder, &routed.session_id).await?;
     client.close();
     target.close();
     a.handle.shutdown().await;
     b.handle.shutdown().await;
     model.abort();
+    Ok(())
+}
+
+async fn assert_has_prompt(
+    client: &RemoteClient,
+    folder_path: &str,
+    session_id: &str,
+) -> Result<()> {
+    let (_send, mut chat) = client
+        .open_stream(
+            None,
+            Open::Chat {
+                folder_path: folder_path.into(),
+                session_id: session_id.into(),
+                attach_id: format!("check-{session_id}"),
+            },
+        )
+        .await?;
+    let ChatDown::Event { event } = read_frame(&mut chat).await? else {
+        bail!("copy closed")
+    };
+    let ChatEvent::Snapshot { state } = *event else {
+        bail!("missing snapshot")
+    };
+    assert!(state.entries.iter().any(|entry| matches!(&entry.body, ChatEntryBody::User { parts, .. } if matches!(parts.as_slice(), [ChatPart::Text { text }] if text == "hello"))));
     Ok(())
 }

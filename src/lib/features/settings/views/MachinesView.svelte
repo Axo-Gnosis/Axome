@@ -9,7 +9,7 @@
   import { StatusDot } from '$lib/components/ui/status-dot'
   import PairForm from '$lib/features/machines/PairForm.svelte'
   import { pairForm } from '$lib/features/machines/pairing.svelte'
-  import { machineTone } from '$lib/features/machines/machineTone'
+  import { machineStatus } from '$lib/features/machines/machineStatus'
   import {
     getMachines,
     machineInventory,
@@ -36,6 +36,7 @@
   let name = $state('')
   let busy = $state(false)
   let error = $state('')
+  let pairFormView = $state<PairForm>()
   let loading = $state(true)
   let hidden = $state.raw<string[]>([])
   let showHidden = $state(false)
@@ -134,16 +135,14 @@
     pairForm.input = ''
     pairForm.name = machineName
     await tick()
-    const field = document.getElementById('remote-pair-input')
-    field?.scrollIntoView({ block: 'nearest' })
-    field?.focus()
+    pairFormView?.focus()
   }
 </script>
 
 {#snippet details(machine: MachineView)}
   <span class="block font-mono break-all">{machine.addresses[0] ?? 'Through a relay'}</span>
   <span class="flex items-center gap-1.5">
-    <StatusDot tone={machineTone(machine.state)} />{machine.state}
+    <StatusDot tone={machineStatus(machine.state).tone} />{machineStatus(machine.state).text}
     {#if machine.state === 'connected'}
       {#if machine.route === 'direct'}
         <Badge>Direct</Badge>
@@ -237,6 +236,7 @@
     <Spinner label="Loading machines" />
   {:else if service}
     <PairForm
+      bind:this={pairFormView}
       network={service.config?.network}
       turnOn={service.networkDisabled ? undefined : () => service.setNetwork(true)}
       {joinBlocked}

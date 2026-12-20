@@ -41,7 +41,7 @@
     refreshSettingsDiagnostics
   } from '$lib/features/settings/state/diagnostics.svelte'
   import type { Snippet } from 'svelte'
-  import { initDeepLinks } from '$lib/features/machines/deepLink.svelte'
+  import { initDeepLinks } from '$lib/features/machines/deepLink'
   import { initMachines } from '$lib/features/machines/state.svelte'
   import { startMemoryCaptures } from '$lib/features/memory/actions'
 

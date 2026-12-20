@@ -32,7 +32,7 @@ use std::{
 };
 
 use crate::{HostDirs, SUPERVISOR_ROUTE};
-use axo::store::{Entry, EntryId};
+use axo::store::{Entry, EntryId, JsonlStore, SessionStore};
 use axo::{Axo, NavigateOptions, ProjectAccess, RecoveryPolicy, SessionOptions};
 use axo_ai::{FileCredentialStore, ServiceTier, ThinkingLevel};
 use axome_protocol::axo::AxoKeywordInfo;
@@ -112,6 +112,9 @@ pub(crate) struct AxoService {
     bun: Option<PathBuf>,
     supervision: Supervision,
     events: EventSink<HostEvent>,
+    /// The session store the engine writes through. History listing reads it directly, so
+    /// listing never builds the engine; one store keeps one scan cache.
+    store: Arc<JsonlStore>,
     /// The engine, once built; never replaced.
     built: OnceLock<Arc<Engine>>,
     /// Registry bookkeeping, locked only for short synchronous steps.
@@ -315,6 +318,7 @@ impl AxoService {
                 this: this.clone(),
                 db,
                 runtime: OnceLock::new(),
+                store: Arc::new(JsonlStore::new(engine::sessions_root(&dirs))),
                 credentials,
                 web,
                 browser,
@@ -339,31 +343,23 @@ impl AxoService {
         })
     }
 
+    /// Installs `engine`, built by a test over `self.store`, as `build_engine` would.
     #[cfg(test)]
-    pub(crate) async fn with_engine_and_events(
-        db: Arc<DatabaseService>,
-        dirs: HostDirs,
-        engine: Engine,
-        events: EventSink<HostEvent>,
-    ) -> Arc<Self> {
-        let notes = NotesService::new(Arc::clone(&events));
-        let service = Self::new(db, dirs, Supervision::ProcessGroup, None, events, notes);
-        service.bind_runtime();
+    pub(crate) async fn install_engine(&self, engine: Engine) {
+        self.bind_runtime();
         let engine = Arc::new(engine);
-        let settings = HostSettings::load(&service.dirs).unwrap();
+        let settings = HostSettings::load(&self.dirs).unwrap();
         engine
             .extensions
-            .initialize(&service, Arc::downgrade(&engine), &settings.layer)
+            .initialize(self, Arc::downgrade(&engine), &settings.layer)
             .await
             .unwrap();
         {
-            let mut slot = service.slot.lock();
-            slot.models_watch = Some(service.watch_models(&engine.models));
-            slot.reloaded =
-                Some(ReloadStamp::read(&service.dirs, settings.extended_context).unwrap());
+            let mut slot = self.slot.lock();
+            slot.models_watch = Some(self.watch_models(&engine.models));
+            slot.reloaded = Some(ReloadStamp::read(&self.dirs, settings.extended_context).unwrap());
         }
-        let _ = service.built.set(engine);
-        service
+        let _ = self.built.set(engine);
     }
 
     fn runtime(&self) -> Option<&Handle> {
@@ -435,6 +431,7 @@ impl AxoService {
         };
         let (engine, models_error) = Engine::build(
             &self.dirs,
+            self.store.clone(),
             &self.db,
             self.credentials.clone(),
             supervision,
@@ -2429,15 +2426,15 @@ impl AxoService {
     }
 
     fn history_infos(&self, folder: Option<PathBuf>) -> Result<Vec<axo::SessionInfo>, String> {
+        self.ensure_open().map_err(|e| e.to_string())?;
         let runtime = self.runtime().ok_or("axo has no runtime")?;
-        let service = self.this.upgrade().ok_or("axo service dropped")?;
+        let store = self.store.clone();
         // Index workers can outlive runtime shutdown. Keep timer/IO futures owned
         // by the runtime so shutdown cancels them; only block on their join here.
         let listing = runtime.spawn(async move {
-            let axo = service.axo().await?;
             match folder {
-                Some(folder) => axo.list_sessions(&folder).await,
-                None => axo.list_all_sessions().await,
+                Some(folder) => store.list(&folder).await,
+                None => store.list_all().await,
             }
             .map_err(axo_error)
         });

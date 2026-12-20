@@ -1,5 +1,5 @@
 use axome_protocol::errors::ApiError;
-use axome_protocol::paths::split_remote_path;
+use axome_protocol::paths::split_machine_path;
 use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use serde::Serialize;
 use tauri_plugin_opener::OpenerExt;
@@ -66,12 +66,12 @@ fn clipboard_uri_to_path(uri: &str) -> Option<String> {
     }
     let remote = uri.strip_prefix("axome://")?;
     let separator = remote.find('/')?;
-    let (server, path) = remote.split_at(separator);
-    if server.is_empty() {
+    let (machine, path) = remote.split_at(separator);
+    if machine.is_empty() {
         return None;
     }
     let path = percent_decode_str(path).decode_utf8_lossy();
-    Some(format!("axome://{server}{path}"))
+    Some(format!("axome://{machine}{path}"))
 }
 
 /// Copy file paths to the system clipboard in file-manager format.
@@ -92,9 +92,9 @@ pub async fn clipboard_copy_files(paths: Vec<String>, op: String) -> Result<(), 
 
     let uris = paths
         .iter()
-        .map(|path| match split_remote_path(path)? {
+        .map(|path| match split_machine_path(path)? {
             None => Ok(format!("file://{}", encode_path(path))),
-            Some((server, path)) => Ok(format!("axome://{server}{}", encode_path(path))),
+            Some((machine, path)) => Ok(format!("axome://{machine}{}", encode_path(path))),
         })
         .collect::<Result<Vec<String>, ApiError>>()?;
     // Format: "op\nuri1\nuri2"; NO trailing newline.

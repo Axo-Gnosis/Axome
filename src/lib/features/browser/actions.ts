@@ -1,4 +1,4 @@
-import { openDraftAt } from '$lib/features/workbench/actions.svelte'
+import { openDraftAt } from '$lib/features/workbench/state.svelte'
 import { closeBrowser, getBrowserRequest } from './state.svelte'
 
 /** Open the chosen folder without dismissing a browser request that replaced this one. */

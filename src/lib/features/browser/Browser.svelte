@@ -13,12 +13,12 @@
   } from '$lib/components/ui/command'
   import { openFolderPicker } from '$lib/features/app-actions/actions.svelte'
   import { recentFolders } from '$lib/features/sessions/state.svelte'
-  import { getErrorMessage } from '$lib/utils/client-error'
-  import { machineTone } from '$lib/features/machines/machineTone'
+  import { getErrorMessage, isFolderMissing } from '$lib/utils/client-error'
+  import { machineStatus } from '$lib/features/machines/machineStatus'
   import { getMachines, machineName, resolveMachine } from '$lib/features/machines/state.svelte'
   import { StatusDot } from '$lib/components/ui/status-dot'
   import { openMachines } from '$lib/features/machines/actions'
-  import { getActiveFolderPath } from '$lib/features/workbench/state.svelte'
+  import { getActiveFolderPath } from '$lib/features/workbench/focus.svelte'
   import FileIcon from '$lib/icons/FileIcon.svelte'
   import {
     ArrowLeft02Icon,
@@ -46,7 +46,7 @@
   type Location = { key: string; label: string; detail: string; section: string } & (
     | { kind: 'folder'; path: string }
     | { kind: 'file'; path: string }
-    | { kind: 'server'; server: string | null; state: MachineState }
+    | { kind: 'machine'; host: string | null; state: MachineState }
     | { kind: 'manage' }
   )
   type EditOrigin = { path: string | null; selectedKey: string | null; search: string }
@@ -77,7 +77,7 @@
   let preview = $state<FolderEntry[]>([])
   let previewPath = $state<string | null>(null)
   let previewError = $state<string | null>(null)
-  let enteringServer = $state<string | null>(null)
+  let enteringMachine = $state<string | null>(null)
   let choosingFolder = $state(false)
   let systemPickerOpen = $state(false)
   let navigation = 0
@@ -85,14 +85,14 @@
 
   let currentFolder = $derived(getActiveFolderPath())
   const missingRecentPaths = new SvelteSet<string>()
-  const servers = $derived(getMachines())
+  const machines = $derived(getMachines())
   const recents = $derived(
-    [null, ...servers.map(({ id }) => id)]
+    [null, ...machines.map(({ id }) => id)]
       .flatMap((host) => recentFolders(host))
       .filter((folder) => folder !== currentFolder)
   )
-  let currentServer = $derived(
-    selection ? selection.server : hostOf((editOrigin ? editOrigin.path : path) ?? currentFolder)
+  let currentHost = $derived(
+    selection ? selection.host : hostOf((editOrigin ? editOrigin.path : path) ?? currentFolder)
   )
   let editing = $derived(editOrigin !== null)
   let parsed = $derived(editing ? parseLocation(search) : null)
@@ -121,21 +121,21 @@
             .slice(0, term ? undefined : 8)
             .map((path) => folderLocation(path, 'Recent')),
           {
-            key: 'server:',
-            kind: 'server',
+            key: 'machine:',
+            kind: 'machine',
             section: 'Machines',
             label: machineName(null),
             detail: 'Working directory',
-            server: null,
+            host: null,
             state: 'connected'
           },
-          ...servers.map(({ id, name, state, lastError }): Location => ({
-            key: `server:${id}`,
-            kind: 'server',
+          ...machines.map(({ id, name, state, lastError }): Location => ({
+            key: `machine:${id}`,
+            kind: 'machine',
             section: 'Machines',
             label: name,
-            detail: lastError ?? state.charAt(0).toUpperCase() + state.slice(1),
-            server: id,
+            detail: lastError ?? machineStatus(state).text,
+            host: id,
             state
           })),
           ...(platform.native
@@ -173,7 +173,7 @@
           ]
     return source.filter((row) => {
       if (row.kind === 'folder' && !isPinnedHost(row.path)) return false
-      if (editing && parsed?.servers && row.kind !== 'server') return false
+      if (editing && parsed?.machines && row.kind !== 'machine') return false
       return !term || (path === null ? `${row.label} ${row.detail}` : row.label).toLowerCase().includes(term)
     })
   })
@@ -189,31 +189,31 @@
     void tick().then(() => list?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' }))
   }
 
-  function showLocations(servers = false): void {
+  function showLocations(listMachines = false): void {
     if (selection) return
-    const server = currentServer
+    const host = currentHost
     navigation++
-    enteringServer = null
+    enteringMachine = null
     path = null
     search = ''
     editOrigin = null
     pathError = null
-    selectedKey = servers ? `server:${server ?? ''}` : null
+    selectedKey = listMachines ? `machine:${host ?? ''}` : null
     focusSearch()
     scrollSelection()
   }
 
   function isPinnedHost(folderPath: string): boolean {
-    return !selection || hostOf(folderPath) === selection.server
+    return !selection || hostOf(folderPath) === selection.host
   }
 
   function browse(folderPath: string, selectedFolderKey: string | null = null): void {
     if (!isPinnedHost(folderPath)) {
-      pathError = 'Select a folder on the initiating host.'
+      pathError = 'Select a folder on the same machine.'
       return
     }
     navigation++
-    enteringServer = null
+    enteringMachine = null
     path = folderPath
     selectedKey = selectedFolderKey
     search = ''
@@ -241,7 +241,7 @@
   async function pickFolder(): Promise<void> {
     const opening = request
     const native = platform.native
-    if (!opening || !native || currentServer !== null || choosingFolder || systemPickerOpen) return
+    if (!opening || !native || currentHost !== null || choosingFolder || systemPickerOpen) return
     if (!isSelection(opening)) {
       closeBrowser()
       await openFolderPicker()
@@ -268,19 +268,19 @@
     if (parent !== path) browse(parent, `folder:${path}`)
   }
 
-  async function enterServer(server: string | null): Promise<void> {
+  async function enterHost(host: string | null): Promise<void> {
     if (selection) return
     const generation = ++navigation
     const opening = request
-    enteringServer = machineName(server)
+    enteringMachine = machineName(host)
     pathError = null
     try {
-      const workingPath = await backend.folders.workingDirectory(server)
+      const workingPath = await backend.folders.workingDirectory(host)
       if (generation === navigation && opening === request) browse(workingPath)
     } catch (error) {
       if (generation === navigation && opening === request) pathError = getErrorMessage(error)
     } finally {
-      if (generation === navigation) enteringServer = null
+      if (generation === navigation) enteringMachine = null
     }
   }
 
@@ -294,8 +294,8 @@
       case 'file':
         if (!drill) void complete(row.path, false)
         break
-      case 'server':
-        void enterServer(row.server)
+      case 'machine':
+        void enterHost(row.host)
         break
       case 'manage':
         if (!drill) {
@@ -306,14 +306,14 @@
     }
   }
 
-  function homeOf(server: string | null): Promise<string> {
-    const key = server ?? ''
+  function homeOf(host: string | null): Promise<string> {
+    const key = host ?? ''
     const cached = homes.get(key)
     if (cached) return Promise.resolve(cached)
     let lookup = homeLookups.get(key)
     if (!lookup) {
       lookup = backend.folders
-        .home(server)
+        .home(host)
         .then((home) => {
           homes.set(key, home)
           return home
@@ -330,11 +330,11 @@
     return workspaceLink(machineName(host), path)
   }
 
-  function parseLocation(value: string): { servers: boolean; dir: string | null; leaf: string } | null {
+  function parseLocation(value: string): { machines: boolean; dir: string | null; leaf: string } | null {
     const hostDraft = /^axome:\/\/([^/]*)$/.exec(value)
-    if (hostDraft) return selection ? null : { servers: true, dir: null, leaf: hostDraft[1] }
+    if (hostDraft) return selection ? null : { machines: true, dir: null, leaf: hostDraft[1] }
     if (value === '~' || value.startsWith('~/')) {
-      const home = homes.get(currentServer ?? '')
+      const home = homes.get(currentHost ?? '')
       if (!home) return null
       value = `${home.replace(/\/$/, '')}/${value.slice(2)}`
     } else if (value.startsWith('axome://')) {
@@ -348,22 +348,22 @@
     const local = remote.path
     if (!local.startsWith('/')) return null
     const slash = local.lastIndexOf('/')
-    const server = remote.host ?? currentServer
-    if (selection && server !== selection.server) return null
+    const host = remote.host ?? currentHost
+    if (selection && host !== selection.host) return null
     return {
-      servers: false,
-      dir: normalizeAbsolutePath(locationKey(server, local.slice(0, slash) || '/')),
+      machines: false,
+      dir: normalizeAbsolutePath(locationKey(host, local.slice(0, slash) || '/')),
       leaf: local.slice(slash + 1)
     }
   }
 
   async function applyLocation(): Promise<void> {
     const generation = ++navigation
-    enteringServer = null
+    enteringMachine = null
     pathError = null
     if (search === '~' || search.startsWith('~/')) {
       try {
-        await homeOf(currentServer)
+        await homeOf(currentHost)
       } catch (error) {
         if (generation === navigation) pathError = getErrorMessage(error)
         return
@@ -373,13 +373,13 @@
     const location = parseLocation(search)
     if (!location) return
     if (location.leaf.startsWith('.')) showHidden = true
-    path = location.servers ? null : location.dir
+    path = location.machines ? null : location.dir
     selectedKey = null
   }
 
   function handleInput(): void {
     navigation++
-    enteringServer = null
+    enteringMachine = null
     pathError = null
     selectedKey = null
     if (!editing && pathLike.test(search)) editOrigin = { path, selectedKey: null, search: '' }
@@ -393,7 +393,7 @@
       const generation = ++navigation
       const opening = request
       try {
-        const workingPath = await backend.folders.workingDirectory(currentServer)
+        const workingPath = await backend.folders.workingDirectory(currentHost)
         if (generation !== navigation || opening !== request || !editing) return
         search = editablePath(workingPath)
       } catch (error) {
@@ -423,9 +423,9 @@
   function submitLocation(): void {
     if (!parsed) {
       pathError = selection
-        ? 'Enter an absolute path or ~ on the initiating host.'
+        ? 'Enter an absolute path or ~ on the same machine.'
         : 'Enter an absolute path, ~, or axome://machine/path.'
-    } else if (!parsed.servers && !parsed.leaf && path) {
+    } else if (!parsed.machines && !parsed.leaf && path) {
       if (pickingFiles) return
       if (entriesPath === path) void complete(path)
       else pathError = folderError ?? 'Still loading this folder.'
@@ -502,7 +502,7 @@
       if (isSelection(opening)) browse(opening.path)
       else {
         showLocations()
-        if (opening.server !== undefined) void enterServer(opening.server)
+        if (opening.host !== undefined) void enterHost(opening.host)
         else if (opening.path) browse(opening.path)
       }
     })
@@ -514,7 +514,7 @@
     if (connection !== null && connection !== 'connected') return
 
     const candidates = new Set(recents)
-    const offline = new Set(servers.filter(({ state }) => state !== 'connected').map(({ id }) => id))
+    const offline = new Set(machines.filter(({ state }) => state !== 'connected').map(({ id }) => id))
     untrack(() => {
       for (const missing of missingRecentPaths) {
         if (!candidates.has(missing)) missingRecentPaths.delete(missing)
@@ -523,8 +523,8 @@
 
     let cancelled = false
     for (const candidate of candidates) {
-      const server = hostOf(candidate)
-      if (server && offline.has(server)) continue
+      const host = hostOf(candidate)
+      if (host && offline.has(host)) continue
       void backend.folders.resolve(candidate).then(
         () => {
           if (!cancelled) missingRecentPaths.delete(candidate)
@@ -532,11 +532,7 @@
         (error: unknown) => {
           if (cancelled) return
           // Only a filesystem response can hide a Recent row. Retry on reconnect.
-          const message = getErrorMessage(error)
-          if (
-            message.startsWith('Not found: Folder not found: ') ||
-            message.startsWith('Invalid argument: Not a directory: ')
-          ) {
+          if (isFolderMissing(error) || getErrorMessage(error).startsWith('Invalid argument: Not a directory: ')) {
             missingRecentPaths.add(candidate)
           }
         }
@@ -559,7 +555,7 @@
       try {
         const resolved = await backend.folders.resolve(target)
         if (!isCurrent()) return
-        if (!isPinnedHost(resolved.path)) throw new Error('Select a folder on the initiating host.')
+        if (!isPinnedHost(resolved.path)) throw new Error('Select a folder on the same machine.')
         if (resolved.path !== target) {
           path = resolved.path
           return
@@ -600,8 +596,8 @@
   {#if row.kind === 'folder'}
     <FileIcon filename={row.label} folder expanded={selected?.key === row.key} size={16} />
   {:else if row.kind === 'file'}<FileIcon filename={row.label} size={16} />
-  {:else if row.kind === 'server'}
-    {#if row.server}<Icon icon={ServerIcon} />{:else}<Icon icon={MonitorIcon} />{/if}
+  {:else if row.kind === 'machine'}
+    {#if row.host}<Icon icon={ServerIcon} />{:else}<Icon icon={MonitorIcon} />{/if}
   {:else}<Icon icon={Settings01Icon} />{/if}
 {/snippet}
 
@@ -697,7 +693,7 @@
           >{selection ? 'Select Folder' : 'Open Folder'}</Button
         >
       {/if}
-      {#if platform.native && currentServer === null && !pickingFiles}
+      {#if platform.native && currentHost === null && !pickingFiles}
         <IconButton
           size="md"
           tooltip={selection ? 'Select with System Dialog' : 'Open with System Dialog'}
@@ -709,9 +705,9 @@
       {/if}
     </div>
 
-    {#if pathError || enteringServer}
+    {#if pathError || enteringMachine}
       <div class="px-3 py-2 text-sm {pathError ? 'text-danger' : 'text-muted'}" role="status">
-        {pathError ?? `Opening ${enteringServer}…`}
+        {pathError ?? `Opening ${enteringMachine}…`}
       </div>
     {/if}
     <div class={cn('grid min-h-0', path && 'grid-cols-2')}>
@@ -720,7 +716,7 @@
         id={`${id}-locations`}
         role="listbox"
         aria-label={path ? 'Folders' : 'Locations'}
-        aria-busy={folderLoad.loading || enteringServer !== null || choosingFolder || systemPickerOpen}
+        aria-busy={folderLoad.loading || enteringMachine !== null || choosingFolder || systemPickerOpen}
         class="max-h-[50vh] min-h-0 [scroll-padding-block:0.5rem] overflow-y-auto p-1"
       >
         {#each rows as row, index (row.key)}
@@ -748,13 +744,13 @@
           >
             {@render locationIcon(row)}
             <span class="min-w-0 truncate">{row.label}</span>
-            {#if row.kind === 'server' && row.server}
-              <StatusDot tone={machineTone(row.state)} label={row.state} />
+            {#if row.kind === 'machine' && row.host}
+              <StatusDot tone={machineStatus(row.state).tone} label={machineStatus(row.state).text} />
             {/if}
             {#if !path && row.detail}<span class="ml-auto min-w-0 truncate text-xs text-subtle" title={row.detail}
                 >{row.detail}</span
               >{/if}
-            {#if row.kind === 'folder' || row.kind === 'server'}<Icon
+            {#if row.kind === 'folder' || row.kind === 'machine'}<Icon
                 icon={ChevronRightIcon}
                 class={path ? 'ml-auto' : ''}
               />{/if}
@@ -817,7 +813,7 @@
               ? 'browse'
               : selection
                 ? 'select'
-                : selected?.kind === 'server'
+                : selected?.kind === 'machine'
                   ? 'browse'
                   : 'open'
         },

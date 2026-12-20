@@ -32,7 +32,7 @@ export function parsePairLink(link: string) {
   const addresses: string[] = []
   const relays: { url: string }[] = []
   let join = false
-  let name = 'remote'
+  let name = 'machine'
   try {
     for (const parameter of query?.split('&') ?? []) {
       if (parameter === 'join' && !join) {
@@ -56,8 +56,8 @@ export function parsePairLink(link: string) {
   return { join, id, addresses, relays, name }
 }
 
-export function pairCommand(address: string, join = false): string | null {
+export function pairCommand(address: string): string | null {
   const host = addressHost(address) ?? addressHost(`${address}:7420`)
   if (!host || host.startsWith('-')) return null
-  return `ssh ${host} axome-server pair --host ${host}${join ? ' --join' : ''}`
+  return `ssh ${host} axome-server pair --host ${host}`
 }

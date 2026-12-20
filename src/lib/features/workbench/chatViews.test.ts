@@ -94,9 +94,35 @@ test('a background draft whose session the service retired keeps its view, text 
   assert.deepEqual(getNotifications(), [])
 })
 
+test('a chat stream refused because the folder is gone keeps its view and offers Continue / Fork elsewhere', async (t) => {
+  workbench(t)
+  t.mock.method(backend.chat, 'models', async () => catalog)
+  const streams: ChatSinks[] = []
+  t.mock.method(backend.chat, 'attach', (_params: unknown, sinks: ChatSinks) => {
+    streams.push(sinks)
+    return { ready: Promise.resolve(), dispose() {} }
+  })
+
+  const id = await openChat({ folderPath, sessionId: 'stored' })
+  assert.ok(id)
+  const controller = chats.getController(id)!
+  await controller.attach()
+  streams[0].onEvent({ type: 'closed', message: 'Folder not found: /project', missing: false, folderMissing: true })
+  await new Promise((resolve) => setTimeout(resolve, 0))
+
+  assert.equal(controller.connection, 'closed')
+  assert.deepEqual(
+    getOpenItems().map((item) => [item.key, item.sessionId]),
+    [[id, 'stored']]
+  )
+  assert.deepEqual(
+    getNotifications().map((n) => [n.tone, n.title, n.actions?.map((action) => action.label)]),
+    [['warning', 'Chat folder is gone', ['Continue elsewhere', 'Fork elsewhere']]]
+  )
+})
 test('eviction takes the least recent view without unsent work, and never one with it', (t) => {
   workbench(t)
-  const callbacks = { onSessionId() {}, onMissing() {}, onInfo() {}, onChild() {} }
+  const callbacks = { onSessionId() {}, onMissing() {}, onFolderMissing() {}, onInfo() {}, onChild() {} }
   const open = (sessionId: string) => {
     const item = retainChat(folderPath, sessionId)
     chats.ensureEntry(item, callbacks)

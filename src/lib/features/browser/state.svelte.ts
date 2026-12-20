@@ -9,8 +9,8 @@ export interface NavigateBrowserRequest {
   kind?: 'navigate'
   /** Start browsing inside this folder. */
   path?: string
-  /** Start inside this host's working directory; `null` is this host. Wins over `path`. */
-  server?: string | null
+  /** Start inside this machine's working directory; `null` is the local one. Wins over `path`. */
+  host?: string | null
 }
 
 export interface SelectBrowserRequest {
@@ -18,7 +18,7 @@ export interface SelectBrowserRequest {
   kind: 'select-folder' | 'select-file'
   /** Start browsing here and keep selection on this path's host. */
   path: string
-  server: string | null
+  host: string | null
 }
 
 export type BrowserRequest = NavigateBrowserRequest | SelectBrowserRequest
@@ -52,7 +52,7 @@ function select(kind: SelectBrowserRequest['kind'], path: string): Promise<Brows
   selectionFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
   const { promise, resolve } = Promise.withResolvers<BrowserSelection | null>()
   resolveSelection = resolve
-  request = { kind, path, server: hostOf(path) }
+  request = { kind, path, host: hostOf(path) }
   return promise
 }
 
@@ -88,15 +88,15 @@ export function closeBrowser(): void {
 /** All selection gestures canonicalize here; a replaced or cancelled request stays settled. */
 export async function completeSelection(path: string, folder: boolean, opening: SelectBrowserRequest): Promise<void> {
   if (request !== opening) return
-  if (hostOf(path) !== opening.server) {
-    throw new Error('Select a folder on the initiating host.')
+  if (hostOf(path) !== opening.host) {
+    throw new Error('Select a folder on the same machine.')
   }
   // Files come from listing an already resolved folder.
   if (!folder) return finishSelection({ path, folder })
   const resolved = await backend.folders.resolve(path)
   if (request !== opening) return
-  if (hostOf(resolved.path) !== opening.server) {
-    throw new Error('Select a folder on the initiating host.')
+  if (hostOf(resolved.path) !== opening.host) {
+    throw new Error('Select a folder on the same machine.')
   }
   finishSelection({ path: resolved.path, folder })
 }

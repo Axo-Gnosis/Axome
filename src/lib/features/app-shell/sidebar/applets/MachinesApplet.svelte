@@ -6,14 +6,13 @@
   import { StatusDot, statusToneText, type ToneStatus } from '$lib/components/ui/status-dot'
   import { selectFolder } from '$lib/features/browser/state.svelte'
   import { openMachines } from '$lib/features/machines/actions'
-  import { machineTone } from '$lib/features/machines/machineTone'
+  import { machineStatus } from '$lib/features/machines/machineStatus'
   import { getMachines, machineName } from '$lib/features/machines/state.svelte'
   import { notify } from '$lib/features/notifications/state.svelte'
   import { isConnected } from '$lib/features/sessions/state.svelte'
-  import { openDraftAt } from '$lib/features/workbench/actions.svelte'
+  import { openDraftAt } from '$lib/features/workbench/state.svelte'
   import Icon from '$lib/icons/Icon.svelte'
   import { platform } from '$lib/platform'
-  import type { MachineState } from '$lib/types/backend'
   import { getErrorMessage } from '$lib/utils/client-error'
   import RailApplet, { appletRowClass, type AppletSide } from './RailApplet.svelte'
   import MachineTerminals from './MachineTerminals.svelte'
@@ -28,11 +27,6 @@
     open?: boolean
   } = $props()
 
-  const STATE_LABEL: Record<MachineState, string> = {
-    connected: 'Connected',
-    unreachable: 'Unreachable',
-    idle: 'Idle'
-  }
   const CONNECTION: Record<NonNullable<ReturnType<typeof getHostConnection>>, ToneStatus> = {
     connecting: { tone: 'waiting', text: 'Connecting…' },
     connected: { tone: 'success', text: 'Connected' },
@@ -45,7 +39,7 @@
       id,
       name,
       lastError,
-      status: { tone: machineTone(state), text: STATE_LABEL[state] }
+      status: machineStatus(state)
     }))
   ])
   const count = $derived(machines.filter(({ id }) => isConnected(id)).length)

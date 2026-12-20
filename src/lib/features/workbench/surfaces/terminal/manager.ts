@@ -2,7 +2,7 @@ import { refreshActiveWork } from '$lib/features/active-work/state.svelte'
 import type { TerminalDescriptor } from '$lib/features/terminal/identity'
 import { terminalAction } from '$lib/features/terminal/lifecycle'
 import * as terminals from '$lib/features/terminal/registry'
-import type { TerminalTab } from '$lib/features/workbench/model'
+import type { TabId, TerminalTab } from '$lib/features/workbench/model'
 import { openLink } from '$lib/features/workbench/links/openLink'
 import { getRightTab, openTerminalTab, updateTerminalTab } from '$lib/features/workbench/rightPane.svelte'
 import { openInFolder } from '$lib/features/workbench/state.svelte'
@@ -53,4 +53,9 @@ export function launchTerminal(
       }
     }
   )
+}
+
+/** Open or reveal the split tab for an existing run. Never launches; mounting attaches. */
+export function attachTerminal(descriptor: TerminalDescriptor): Promise<TabId | null> {
+  return openInFolder(descriptor.folderPath, (folderPath) => openTerminalTab({ ...descriptor, folderPath }, 'unknown'))
 }

@@ -25,8 +25,6 @@ import { terminalItemKey, type TerminalDescriptor } from '$lib/features/terminal
 import { isAbsoluteDocumentPath, textProjectFile, textTargetName, type DiskTarget, type TextTarget } from './document'
 import { commitActivation } from './activation.svelte'
 
-export { getActivationSeq } from './activation.svelte'
-
 const EMPTY_PANE: RightPane = {
   tabs: [],
   activeTabId: null,
@@ -102,7 +100,7 @@ export function restoreRightPanes(): void {
   commitPanes(saved)
 }
 
-export function getRightPane(folderPath?: string | null): RightPane {
+function getRightPane(folderPath?: string | null): RightPane {
   return readPane(resolvePaneKey(folderPath))
 }
 

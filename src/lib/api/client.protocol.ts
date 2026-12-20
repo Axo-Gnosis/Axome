@@ -95,6 +95,10 @@ export function normalizeWireError(value: unknown, host: string | null = null): 
       return { kind: 'conflict', currentVersion: field(value, 'current_version') }
     case 'deleted':
       return { kind: 'deleted', path: field(value, 'path') }
+    case 'folder_missing': {
+      const path = locationKey(host, field(value, 'path'))
+      return { kind: 'folderMissing', path, message: `Folder not found: ${path}` }
+    }
     case 'lsp_already_active':
       return { kind: 'lspAlreadyActive', sessionId: field(value, 'session_id') }
     case 'too_large': {

@@ -14,9 +14,9 @@ import { loadShells, loadShellsForFolder } from '$lib/features/shells/state.svel
 import { detectNix, getNixDetection } from '$lib/features/settings/state/nix.svelte'
 import { getSettingsLoadFolder } from '$lib/features/settings/dialog/state.svelte'
 import { loadSettings } from '$lib/features/settings/state/settings.svelte'
-import { refreshExtensionsForServer } from '$lib/features/settings/state/extensions.svelte'
+import { refreshExtensionsForHost } from '$lib/features/settings/state/extensions.svelte'
 import { refreshTasks } from '$lib/features/tasks/state.svelte'
-import { getActiveFolderPath } from '$lib/features/workbench/state.svelte'
+import { getActiveFolderPath } from '$lib/features/workbench/focus.svelte'
 import { getErrorMessage, logClientError } from '$lib/utils/client-error'
 
 export function createHostRecovery(): HostClientOptions & { dispose(): void } {
@@ -89,7 +89,7 @@ export function createHostRecovery(): HostClientOptions & { dispose(): void } {
 
     const jobs: { label: string; run: () => Promise<unknown> | void }[] = [
       { label: 'settings', run: () => loadSettings(getSettingsLoadFolder(folder)) },
-      { label: 'extensions', run: () => refreshExtensionsForServer(null) },
+      { label: 'extensions', run: () => refreshExtensionsForHost(null) },
       { label: 'chats', run: () => refreshChatLists() },
       { label: 'machines', run: refreshMachines },
       { label: 'active work', run: () => refreshActiveWork() }

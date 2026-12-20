@@ -45,11 +45,11 @@
   import type { TabId } from '$lib/features/workbench/model'
   import { openTextFile } from '$lib/features/workbench/surfaces/text/service.svelte'
   import {
-    getActivationSeq,
     getActiveRightTab,
     getActiveTextFilePath,
     promoteRightTabWhenReady
   } from '$lib/features/workbench/rightPane.svelte'
+  import { getActivationSeq } from '$lib/features/workbench/activation.svelte'
   import { notify } from '$lib/features/notifications/state.svelte'
   import { getErrorMessage } from '$lib/utils/client-error'
   import type { DragPayload } from '$lib/features/dnd/payload'

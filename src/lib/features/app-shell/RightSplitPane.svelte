@@ -13,7 +13,8 @@
     setActiveRightTab
   } from '$lib/features/workbench/rightPane.svelte'
   import { closeRightTabWithChecks } from '$lib/features/workbench/actions.svelte'
-  import { textTargetName, type RightTab } from '$lib/features/workbench/model'
+  import type { RightTab } from '$lib/features/workbench/model'
+  import { textTargetName } from '$lib/features/workbench/document'
   import TextSurface from '$lib/features/workbench/surfaces/text/TextSurface.svelte'
   import DiffSurface from '$lib/features/workbench/surfaces/diff/DiffSurface.svelte'
   import TerminalSurface from '$lib/features/workbench/surfaces/terminal/TerminalSurface.svelte'

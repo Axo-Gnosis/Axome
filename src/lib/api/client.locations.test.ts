@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { isFolderMissing } from '$lib/utils/client-error'
 import { locationKey } from '$lib/utils/location'
 import { dispatchHostEvent, qualifyReply, routeRequest } from './client.locations'
 import { normalizeWireError } from './client.protocol'
@@ -124,6 +125,13 @@ test('remote results qualify only documented locations, including structured err
     message: 'dirty'
   })
   assert.deepEqual(normalizeWireError({ kind: 'deleted', path }, host), { kind: 'deleted', path })
+  // Only a folder that does not exist may offer Continue / Fork elsewhere.
+  const missing = normalizeWireError({ kind: 'folder_missing', path }, host)
+  assert.deepEqual(missing, { kind: 'folderMissing', path: key, message: `Folder not found: ${key}` })
+  assert.ok(isFolderMissing(missing))
+  for (const kind of ['not_found', 'io', 'invalid_argument'])
+    assert.ok(!isFolderMissing(normalizeWireError({ kind, message: 'x' }, host)), kind)
+  assert.ok(!isFolderMissing(normalizeWireError({ kind: 'host_unavailable', host, message: 'x' }, host)))
 })
 
 test('host events retain relative fields and filter remote machine changes', () => {

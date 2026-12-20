@@ -917,7 +917,8 @@ export type ChatEvent =
   | { type: 'delta'; delta: ChatDelta }
   | { type: 'jobOutput'; jobId: string; reset: boolean; output: ChatJobOutput }
   | { type: 'error'; message: string }
-  | { type: 'closed'; message: string; missing: boolean }
+  // `folderMissing` is set by the client when the chat stream is refused because the folder is gone.
+  | { type: 'closed'; message: string; missing: boolean; folderMissing?: boolean }
   | { type: 'reconnecting' }
 
 export interface ChatForkInfo {

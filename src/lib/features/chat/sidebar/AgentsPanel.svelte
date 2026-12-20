@@ -19,7 +19,7 @@
   import { TranscriptNav } from '$lib/features/chat/keymap/nav.svelte'
   import type { BlockView } from '$lib/features/chat/view'
   import { modelName } from '$lib/features/chat/format'
-  import { openChat } from '$lib/features/workbench/actions.svelte'
+  import { openChat } from '$lib/features/workbench/state.svelte'
   import { getSelectedItem } from '$lib/features/workbench/openItems.svelte'
   import { notify } from '$lib/features/notifications/state.svelte'
   import type { ChatJob, ChatJobKind } from '$lib/types/backend'

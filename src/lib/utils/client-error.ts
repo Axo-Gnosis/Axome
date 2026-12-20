@@ -8,6 +8,11 @@ export function getErrorMessage(error: unknown): string {
   return String(error)
 }
 
+/** The folder does not exist; an unreadable folder or an unreachable machine is a different error. */
+export function isFolderMissing(error: unknown): error is { kind: 'folderMissing'; path: string; message: string } {
+  return (error as { kind?: unknown } | null)?.kind === 'folderMissing'
+}
+
 export function describeClientError(error: unknown): string {
   if (error instanceof Error) {
     return error.stack ? `${error.name}: ${error.message}\n${error.stack}` : `${error.name}: ${error.message}`

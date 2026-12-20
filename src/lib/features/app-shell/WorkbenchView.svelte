@@ -11,7 +11,6 @@
   import { platform } from '$lib/platform'
   import { activateSidebar } from '$lib/features/folders/sidebar'
   import { Button } from '$lib/components/ui/button'
-  import { newChat } from '$lib/features/workbench/actions.svelte'
   import ChatSurface from '$lib/features/workbench/surfaces/chat/ChatSurface.svelte'
   import LeftSidebar from '$lib/features/app-shell/sidebar/LeftSidebar.svelte'
   import UnifiedRightRail from '$lib/features/app-shell/sidebar/UnifiedRightRail.svelte'
@@ -32,7 +31,7 @@
   import { toChatPanelView } from '$lib/features/app-shell/sidebar/panelViews'
   import { cn } from '$lib/utils/cn'
   import { getSelectedItem } from '$lib/features/workbench/openItems.svelte'
-  import { getSelectedChatEntry } from '$lib/features/workbench/state.svelte'
+  import { getSelectedChatEntry, newChat } from '$lib/features/workbench/state.svelte'
   import { getActiveFolderPath } from '$lib/features/workbench/focus.svelte'
   import { getRightTabs, isSplitOpen, isWorkMode } from '$lib/features/workbench/rightPane.svelte'
 

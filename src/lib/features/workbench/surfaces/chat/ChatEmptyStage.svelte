@@ -5,7 +5,7 @@
   import { DEFAULT_PERSONA_DESCRIPTION } from '$lib/features/chat/format'
   import LocationPicker from '$lib/features/locations/LocationPicker.svelte'
   import { openSettingsPage } from '$lib/features/settings/dialog/actions'
-  import { openDraftAt } from '$lib/features/workbench/actions.svelte'
+  import { openDraftAt } from '$lib/features/workbench/state.svelte'
   import Icon from '$lib/icons/Icon.svelte'
   import type { ChatAgentInfo } from '$lib/types/backend'
   import { cn } from '$lib/utils/cn'

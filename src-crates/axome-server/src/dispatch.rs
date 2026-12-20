@@ -903,7 +903,7 @@ impl DispatchRuntime<'_> {
         match folder {
             Ok(folder) => self.on_host_admitted(folder, close).await,
             // The host still owns the session after its worktree is removed.
-            Err(WireError::NotFound { .. }) => self.on_host(close).await,
+            Err(WireError::FolderMissing { .. }) => self.on_host(close).await,
             Err(error) => Err(error),
         }
     }
@@ -1877,9 +1877,9 @@ mod tests {
                     .unwrap();
                 assert!(!Path::new(&fixture.linked).exists());
                 drop(exclusive);
-                assert!(matches!(claimed, Err(WireError::NotFound { .. })));
-                assert!(matches!(started, Err(WireError::NotFound { .. })));
-                assert!(matches!(read, Err(WireError::NotFound { .. })));
+                assert!(matches!(claimed, Err(WireError::FolderMissing { .. })));
+                assert!(matches!(started, Err(WireError::FolderMissing { .. })));
+                assert!(matches!(read, Err(WireError::FolderMissing { .. })));
                 assert!(session.lock().await.folders.is_empty());
                 assert!(fixture.context.folders.is_empty());
             });

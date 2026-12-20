@@ -23,6 +23,7 @@
   let busy = $state(false)
   let openThis = $state(false)
   let error = $state('')
+  let field = $state<HTMLInputElement | null>(null)
 
   const input = $derived(pairForm.input.trim())
   const link = $derived(parsePairLink(input))
@@ -49,6 +50,12 @@
     if (!input) return existing?.addresses[0] ? pairCommand(existing.addresses[0]) : null
     return typingLink || input.includes('://') ? null : pairCommand(input)
   })
+
+  /** Bring the input into view and focus it, e.g. to start a re-pair. */
+  export function focus(): void {
+    field?.scrollIntoView({ block: 'nearest' })
+    field?.focus()
+  }
 
   function reset(): void {
     pairForm.input = ''
@@ -115,7 +122,7 @@
 >
   <!-- Masked once it is a link: the token in it is a secret. -->
   <Input
-    id="remote-pair-input"
+    bind:ref={field}
     type={typingLink ? 'password' : 'text'}
     bind:value={pairForm.input}
     placeholder="homelab.local  or  axome-pair://…"

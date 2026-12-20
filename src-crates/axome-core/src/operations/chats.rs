@@ -17,12 +17,29 @@ use crate::{
     Host,
 };
 
-fn copy_folder(path: &str) -> Result<PathBuf, ApiError> {
-    if !Path::new(path).is_absolute() {
-        return Err(ApiError::InvalidArgument(
-            "Chat folders must be absolute".into(),
-        ));
+fn require_absolute(path: &str) -> Result<(), ApiError> {
+    if Path::new(path).is_absolute() {
+        return Ok(());
     }
+    Err(ApiError::InvalidArgument(
+        "Chat folders must be absolute".into(),
+    ))
+}
+
+/// The folder a chat is copied from. Its journal lives in axo's store, so a
+/// folder that no longer exists still names the chat: use the recorded path.
+/// Any other failure (unreadable, not a directory) still refuses.
+fn source_folder(path: &str) -> Result<PathBuf, ApiError> {
+    require_absolute(path)?;
+    match resolve_folder(path) {
+        Err(ApiError::FolderMissing { .. }) => Ok(PathBuf::from(path)),
+        resolved => resolved,
+    }
+}
+
+/// The folder a chat is copied into must exist.
+fn destination_folder(path: &str) -> Result<PathBuf, ApiError> {
+    require_absolute(path)?;
     resolve_folder(path)
 }
 
@@ -77,7 +94,7 @@ impl Host {
         folder_path: String,
         session_id: String,
     ) -> Result<TempPath, ApiError> {
-        let folder = copy_folder(&folder_path)?;
+        let folder = source_folder(&folder_path)?;
         let transfer = self.dirs.cache.join("transfer");
         DirBuilder::new()
             .recursive(true)
@@ -95,7 +112,7 @@ impl Host {
         archive: &Path,
         target_folder: String,
     ) -> Result<ChatCopied, ApiError> {
-        let folder = copy_folder(&target_folder)?;
+        let folder = destination_folder(&target_folder)?;
         self.axo.block_on(self.axo.unpack(archive, &folder))?
     }
 
@@ -107,5 +124,49 @@ impl Host {
     ) -> Result<ChatCopied, ApiError> {
         let archive = self.chat_export(folder_path, session_id)?;
         self.chat_import(&archive, target_folder)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn only_a_missing_source_falls_back_to_the_recorded_path() {
+        let root = tempfile::tempdir().unwrap();
+        let path = |name: &str| root.path().join(name).to_string_lossy().into_owned();
+
+        let gone = path("gone");
+        assert_eq!(source_folder(&gone).unwrap(), PathBuf::from(&gone));
+        assert!(matches!(
+            destination_folder(&gone),
+            Err(ApiError::FolderMissing { .. })
+        ));
+        assert!(matches!(
+            source_folder("relative/gone"),
+            Err(ApiError::InvalidArgument(_))
+        ));
+
+        fs::write(root.path().join("file"), "").unwrap();
+        assert!(matches!(
+            source_folder(&path("file")),
+            Err(ApiError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            source_folder(&path("file/below")),
+            Err(ApiError::InvalidArgument(_))
+        ));
+
+        // An unreadable folder exists: it must not be mistaken for a deleted one.
+        let locked = root.path().join("locked");
+        fs::create_dir_all(locked.join("chat")).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let result = source_folder(&path("locked/chat"));
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        // Root ignores permissions; the check only means something for other users.
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(matches!(result, Err(ApiError::Io(_))), "{result:?}");
+        }
     }
 }

@@ -67,9 +67,8 @@ const native: NativePlatform = {
   osDrop: {
     onEvent: (handler) => getCurrentWebview().onDragDropEvent(({ payload }) => handler(payload as OsDropEvent)),
     saveDroppedBytes: (bytes, suggestedName) =>
-      invoke<string>('dnd_save_dropped_bytes', {
-        bytes: Array.from(bytes),
-        suggestedName
+      invoke<string>('dnd_save_dropped_bytes', bytes, {
+        headers: { 'x-axome-name': encodeURIComponent(suggestedName) }
       })
   },
   zoom: { setZoom: (level) => getCurrentWebview().setZoom(level) }

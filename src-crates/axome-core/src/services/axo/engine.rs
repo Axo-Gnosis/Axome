@@ -56,6 +56,7 @@ impl Engine {
     /// rejected and built-in models were loaded instead.
     pub(super) async fn build(
         dirs: &HostDirs,
+        store: Arc<JsonlStore>,
         db: &Arc<DatabaseService>,
         credentials: Arc<FileCredentialStore>,
         supervision: axo::Supervision,
@@ -117,14 +118,11 @@ impl Engine {
         register_providers(&models)?;
         let models = Arc::new(models);
         let axo = Arc::new(
-            Axo::builder(
-                models.clone(),
-                Arc::new(JsonlStore::new(sessions_root(dirs))),
-            )
-            .config(Arc::new(config))
-            .cache_dir(cache)
-            .supervision(supervision)
-            .build(),
+            Axo::builder(models.clone(), store)
+                .config(Arc::new(config))
+                .cache_dir(cache)
+                .supervision(supervision)
+                .build(),
         );
         // Before the extensions, so their layers resolve above pi's.
         let pi = PiBridge::new(AxoPiSettings {

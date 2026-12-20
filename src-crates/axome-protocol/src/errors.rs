@@ -23,6 +23,11 @@ pub enum ApiError {
     #[error("Not found: {0}")]
     NotFound(String),
 
+    /// A folder path does not exist. Typed so a deleted folder is never
+    /// confused with one that exists but cannot be read.
+    #[error("Folder not found: {path}")]
+    FolderMissing { path: String },
+
     #[error("Invalid argument: {0}")]
     InvalidArgument(String),
 
@@ -106,6 +111,7 @@ impl From<ApiError> for WireError {
             ApiError::RunLaunchRejected(message) => WireError::RunLaunchRejected { message },
             ApiError::Io(message) => WireError::Io { message },
             ApiError::NotFound(message) => WireError::NotFound { message },
+            ApiError::FolderMissing { path } => WireError::FolderMissing { path },
             ApiError::InvalidArgument(message) => WireError::InvalidArgument { message },
             ApiError::Internal(message) => WireError::Internal { message },
             ApiError::Remote(message) => WireError::Internal { message },
@@ -143,6 +149,7 @@ impl From<WireError> for ApiError {
             WireError::RunLaunchRejected { message } => ApiError::RunLaunchRejected(message),
             WireError::Io { message } => ApiError::Io(message),
             WireError::NotFound { message } => ApiError::NotFound(message),
+            WireError::FolderMissing { path } => ApiError::FolderMissing { path },
             WireError::InvalidArgument { message } => ApiError::InvalidArgument(message),
             WireError::Internal { message } => ApiError::Internal(message),
             WireError::BranchUnmerged { branch, message } => {

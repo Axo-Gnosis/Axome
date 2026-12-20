@@ -1,6 +1,5 @@
 import { NOTE_SCHEME } from '$lib/features/chat/parts/parts'
-import { openDraftAt } from '$lib/features/workbench/actions.svelte'
-import { getSelectedChatEntry } from '$lib/features/workbench/state.svelte'
+import { getSelectedChatEntry, openDraftAt } from '$lib/features/workbench/state.svelte'
 import type { ChatPart } from '$lib/types/backend'
 import { normalizeAbsolutePath } from '$lib/utils/paths'
 

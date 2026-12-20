@@ -1,3 +1,4 @@
+import { isFolderMissing } from '$lib/utils/client-error'
 import { hostOf, splitLocation } from '$lib/utils/location'
 import type { Carrier, StreamLink } from './carrier'
 import type { ChatEvent, FileContent, LspEvent, PtyEvent, TerminalIdentity } from '$lib/types/backend'
@@ -539,6 +540,7 @@ export function createStreams(options: StreamsOptions): Streams {
           owner.sinks.onEvent({
             type: 'closed',
             message: error instanceof Error ? error.message : String(error.message ?? error.kind),
+            folderMissing: isFolderMissing(error),
             missing:
               typeof frame.error === 'object' &&
               frame.error !== null &&

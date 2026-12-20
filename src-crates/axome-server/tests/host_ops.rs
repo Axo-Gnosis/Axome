@@ -35,6 +35,10 @@ fn assert_wire_error<T: std::fmt::Debug>(result: Result<T, RemoteError>, expecte
                     "invalid_argument"
                 )
                 | (RemoteError::Wire(WireError::NotFound { .. }), "not_found")
+                | (
+                    RemoteError::Wire(WireError::FolderMissing { .. }),
+                    "folder_missing"
+                )
         ),
         "unexpected {expected} error: {error:?}"
     );
@@ -300,7 +304,7 @@ async fn folder_root(client: &RemoteClient, home: &Path) -> Result<()> {
                 Reply::folder_path_root,
             )
             .await,
-        "not_found",
+        "folder_missing",
     );
     Ok(())
 }

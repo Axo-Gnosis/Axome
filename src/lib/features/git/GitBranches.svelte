@@ -22,7 +22,7 @@
   import { SearchInput } from '$lib/components/ui/input'
   import * as branches from '$lib/features/git/branches.svelte'
   import AheadBehindBadge from '$lib/features/git/AheadBehindBadge.svelte'
-  import { openDraftAt } from '$lib/features/workbench/actions.svelte'
+  import { openDraftAt } from '$lib/features/workbench/state.svelte'
   import { openRangeDiff } from '$lib/features/workbench/surfaces/diff/service.svelte'
   import {
     addRemote,

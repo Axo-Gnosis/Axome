@@ -2,11 +2,12 @@
 import { backend } from '$lib/api/backend'
 import * as chats from '$lib/features/chat/registry'
 import { notify } from '$lib/features/notifications/state.svelte'
-import type { TerminalDescriptor } from '$lib/features/terminal/identity'
 import type { ChatPart } from '$lib/types/backend'
-import { getErrorMessage } from '$lib/utils/client-error'
+import { showCopyChatDialog } from '$lib/features/sessions/copy.svelte'
+import { getErrorMessage, isFolderMissing } from '$lib/utils/client-error'
+import { splitLocation } from '$lib/utils/location'
 import { focusFolder } from './focus.svelte'
-import type { ChatItemId, OpenChatItem, TabId } from './model'
+import type { ChatItemId, OpenChatItem } from '$lib/features/chat/identity'
 import {
   bindChatSession,
   getDraft,
@@ -19,9 +20,7 @@ import {
   updateChatItem
 } from './openItems.svelte'
 import { forgetLastChat, loadLastChat } from './persistence'
-import { openTerminalTab, restoreRightPanes } from './rightPane.svelte'
-
-export { getActiveFolderPath } from './focus.svelte'
+import { restoreRightPanes } from './rightPane.svelte'
 
 export function getSelectedChatEntry(): chats.ChatRegistryEntry | null {
   const item = getSelectedItem()
@@ -34,6 +33,12 @@ function selectChatItem(item: OpenChatItem): ChatItemId {
     onSessionId: (sessionId) => bindChatSession(id, sessionId),
     onInfo: (title, icon) => updateChatItem(id, { title, icon }),
     onChild: () => updateChatItem(id, { isChild: true }),
+    // Unlike onMissing the view stays: the chat still exists, only its folder is gone.
+    onFolderMissing: () => {
+      const controller = chats.getController(id)
+      if (controller?.sessionId)
+        offerChatElsewhere({ folderPath: controller.folderPath, sessionId: controller.sessionId })
+    },
     onMissing: () => {
       // The service retires an unsent draft's session; start a new one in place so its text and folder survive.
       if (getDraft()?.key === id) {
@@ -57,12 +62,29 @@ function selectChatItem(item: OpenChatItem): ChatItemId {
   return id
 }
 
+/** The chat's journal outlives its folder: offer to copy it somewhere that exists. */
+export function offerChatElsewhere(source: { folderPath: string; sessionId: string }): void {
+  const { folderPath, sessionId } = source
+  forgetLastChat((chat) => chat.folderPath === folderPath && chat.sessionId === sessionId)
+  notify.warning('Chat folder is gone', `${splitLocation(folderPath).path} no longer exists.`, {
+    actions: [
+      { label: 'Continue elsewhere', run: () => showCopyChatDialog(source, 'continue') },
+      { label: 'Fork elsewhere', run: () => showCopyChatDialog(source, 'fork') }
+    ]
+  })
+}
+
 export function openChat(
   target: { folderPath: string; sessionId: string; title?: string; isChild?: true; rootSessionId?: string },
   errorTitle?: string
 ): Promise<ChatItemId | null> {
   return focusFolder(target.folderPath, (path) => selectChatItem(retainChat(path, target.sessionId, target)), {
-    errorTitle
+    errorTitle,
+    onError: (error) => {
+      if (!isFolderMissing(error)) return false
+      offerChatElsewhere(target)
+      return true
+    }
   })
 }
 
@@ -153,9 +175,4 @@ export async function restoreWorkbench(): Promise<void> {
   restoreRightPanes()
   const saved = loadLastChat()
   if (!saved || !(await openChat({ ...saved, isChild: saved.rootSessionId ? true : undefined }))) await newChat()
-}
-
-/** Open or reveal the split tab for an existing run. Never launches; mounting attaches. */
-export function attachTerminal(descriptor: TerminalDescriptor): Promise<TabId | null> {
-  return openInFolder(descriptor.folderPath, (folderPath) => openTerminalTab({ ...descriptor, folderPath }, 'unknown'))
 }

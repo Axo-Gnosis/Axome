@@ -27,7 +27,7 @@
   import InboxNavigator from '$lib/features/sessions/InboxNavigator.svelte'
   import CopyChatDialog from '$lib/features/sessions/CopyChatDialog.svelte'
   import { getCopyRequest } from '$lib/features/sessions/copy.svelte'
-  import { newChat } from '$lib/features/workbench/actions.svelte'
+  import { newChat } from '$lib/features/workbench/state.svelte'
   import { getSelectedFolder } from '$lib/features/workbench/openItems.svelte'
   import Icon from '$lib/icons/Icon.svelte'
   import { cn } from '$lib/utils/cn'

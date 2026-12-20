@@ -5,8 +5,7 @@ import { getErrorMessage } from '$lib/utils/client-error'
 import { hostOf, locationKey } from '$lib/utils/location'
 import { isPathWithin, toProjectRelativePath } from '$lib/utils/paths'
 import { revealPath } from '$lib/features/files/explorer.svelte'
-import { openInFolder } from '$lib/features/workbench/state.svelte'
-import { openDraftAt } from '$lib/features/workbench/actions.svelte'
+import { openInFolder, openDraftAt } from '$lib/features/workbench/state.svelte'
 import { openDiskFile, openTextFile, type TextRevealTarget } from '$lib/features/workbench/surfaces/text/service.svelte'
 import { platform } from '$lib/platform'
 import { parseFilePathAndLocation, parseLinkTarget, type ParsedLinkTarget } from './parseLink'
@@ -240,12 +239,12 @@ async function handleIssueOrPrScheme(
 /** Resolve a literal filesystem path on the active folder's host, without URL or location parsing. */
 export async function resolveFileLocationPath(filePath: string, folderPath?: string | null): Promise<string> {
   if (hostOf(filePath) !== null) return resolveLaunchPath(filePath)
-  const server = hostOf(folderPath)
+  const host = hostOf(folderPath)
   if (filePath === '~' || filePath.startsWith('~/')) {
-    const home = await backend.folders.home(server)
+    const home = await backend.folders.home(host)
     return `${home}${filePath.slice(1)}`
   }
-  if (filePath.startsWith('/')) return locationKey(server, filePath)
+  if (filePath.startsWith('/')) return locationKey(host, filePath)
   if (!folderPath) throw new Error(`No active folder to resolve relative path "${filePath}"`)
   // Leave .. and symlinks to the filesystem; lexical normalization changes their meaning.
   return `${folderPath.replace(/\/+$/, '')}/${filePath}`

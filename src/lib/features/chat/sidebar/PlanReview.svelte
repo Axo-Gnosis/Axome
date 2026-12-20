@@ -4,7 +4,7 @@
   import SidebarDivision from '$lib/components/layout/SidebarDivision.svelte'
   import type { ChatController } from '$lib/features/chat/controller.svelte'
   import { record } from '$lib/utils/record'
-  import { openSeededChat } from '$lib/features/workbench/actions.svelte'
+  import { openSeededChat } from '$lib/features/workbench/state.svelte'
   import { ReviewAction } from '$lib/features/chat/reviewAction.svelte'
   import type { ChatPlanThen, ChatReview } from '$lib/types/backend'
 

@@ -9,16 +9,6 @@ import type { TerminalDescriptor } from '$lib/features/terminal/identity'
 import type { ChatBlob, ChatFileChange } from '$lib/types/backend'
 import type { DiskTarget, SnapshotTarget, TextTarget } from './document'
 
-export { textTargetName } from './document'
-
-export {
-  chatHostKey,
-  meaningfulChatTitle,
-  newChatItemId,
-  type ChatItemId,
-  type OpenChatItem
-} from '$lib/features/chat/identity'
-
 export type TabId = string
 
 export function generateTabId(): TabId {
