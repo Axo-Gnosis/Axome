@@ -13,7 +13,27 @@ use tokio::{
 
 #[derive(Default)]
 pub(crate) struct NetworkSlot {
-    state: Mutex<Option<Running>>,
+    state: Mutex<Slot>,
+}
+
+#[derive(Default)]
+struct Slot {
+    running: Option<Running>,
+    /// Set by `stop` and never cleared: once the service shuts down nothing
+    /// binds again. Turning network access off live leaves it unset, so
+    /// outbound calls still redial.
+    closed: bool,
+}
+
+impl Slot {
+    fn open(&self) -> Result<(), RemoteError> {
+        if self.closed {
+            return Err(RemoteError::Transport(
+                "The service is shutting down".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 struct Running {
@@ -40,6 +60,7 @@ async fn bind(
     context: &ServerContext,
     listen: Option<SocketAddr>,
 ) -> Result<Arc<Network>, RemoteError> {
+    let relays = effective(context)?;
     let until = Instant::now() + Duration::from_secs(2);
     let network = loop {
         let options = NetworkOptions {
@@ -60,7 +81,10 @@ async fn bind(
             Err(e) => return Err(e),
         }
     };
-    network.set_relays(&effective(context)?).await?;
+    if let Err(error) = network.set_relays(&relays).await {
+        network.endpoint().close().await;
+        return Err(error);
+    }
     Ok(Arc::new(network))
 }
 
@@ -69,13 +93,14 @@ impl NetworkSlot {
         self.state
             .lock()
             .await
+            .running
             .as_ref()
             .map(|running| running.network.clone())
     }
 
     pub async fn refresh_relays(&self, context: &ServerContext) -> Result<(), RemoteError> {
         let state = self.state.lock().await;
-        if let Some(running) = state.as_ref() {
+        if let Some(running) = state.running.as_ref() {
             running.network.set_relays(&effective(context)?).await?;
         }
         Ok(())
@@ -84,11 +109,12 @@ impl NetworkSlot {
     /// Without network access the first outbound call opens ephemeral sockets.
     pub async fn get(&self, context: &ServerContext) -> Result<Arc<Network>, RemoteError> {
         let mut state = self.state.lock().await;
-        if let Some(running) = state.as_ref() {
+        if let Some(running) = state.running.as_ref() {
             return Ok(running.network.clone());
         }
+        state.open()?;
         let network = bind(context, None).await?;
-        *state = Some(Running {
+        state.running = Some(Running {
             network: network.clone(),
             accepting: None,
         });
@@ -102,22 +128,26 @@ impl NetworkSlot {
         listen: Option<SocketAddr>,
     ) -> Result<Option<SocketAddr>, RemoteError> {
         let mut state = self.state.lock().await;
+        state.open()?;
         let (next, bound) = if let Some(listen) = listen {
             let network = bind(context, Some(listen)).await?;
             let sockets = network.endpoint().bound_sockets();
-            let bound = sockets
+            let Some(bound) = sockets
                 .iter()
                 .find(|addr| addr.is_ipv4())
                 .or(sockets.first())
                 .copied()
-                .ok_or_else(|| RemoteError::Transport("No bound network socket".into()))?;
+            else {
+                network.endpoint().close().await;
+                return Err(RemoteError::Transport("No bound network socket".into()));
+            };
             let accepting = Some(Accepting::start(host, context, network.clone()));
             (Some(Running { network, accepting }), Some(bound))
         } else {
             (None, None)
         };
         // A draining connection may itself be waiting for the slot (e.g. sync).
-        let previous = std::mem::replace(&mut *state, next);
+        let previous = std::mem::replace(&mut state.running, next);
         drop(state);
         if let Some(previous) = previous {
             previous.retire().await;
@@ -125,8 +155,13 @@ impl NetworkSlot {
         Ok(bound)
     }
 
+    /// Shutdown only: closes the slot for good, see `Slot::closed`.
     pub async fn stop(&self) {
-        let previous = self.state.lock().await.take();
+        let previous = {
+            let mut state = self.state.lock().await;
+            state.closed = true;
+            state.running.take()
+        };
         if let Some(previous) = previous {
             previous.retire().await;
         }

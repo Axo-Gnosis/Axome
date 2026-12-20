@@ -1,4 +1,4 @@
-//! Per-host run identity, reattachment, and optional completed-transcript policy.
+//! Per-host run identity, reattachment, and the completed-transcript archive.
 
 use crate::errors::ApiError;
 use crate::services::completed_runs::{CompletedRun, CompletedRunStore, RunIdentity};
@@ -26,14 +26,14 @@ struct RunState {
     records: HashMap<String, RunRecord>,
     gates: HashMap<String, Weak<Mutex<()>>>,
     next_incarnation: u64,
-    completed: Option<Arc<CompletedRunStore>>,
     closed: bool,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct RunCoordinator {
     state: Arc<Mutex<RunState>>,
     lifecycle: Arc<RwLock<()>>,
+    completed: Arc<CompletedRunStore>,
 }
 
 pub(crate) struct RunGuard<'a> {
@@ -42,6 +42,14 @@ pub(crate) struct RunGuard<'a> {
 }
 
 impl RunCoordinator {
+    pub(crate) fn new(completed: Arc<CompletedRunStore>) -> Self {
+        Self {
+            state: Arc::default(),
+            lifecycle: Arc::default(),
+            completed,
+        }
+    }
+
     pub(crate) fn with_run<T>(
         &self,
         run_id: &str,
@@ -124,66 +132,30 @@ impl RunCoordinator {
         items
     }
 
-    /// Finished runs, newest first: the daemon's archive, else this
-    /// host's retained in-memory runs.
-    pub(crate) fn completed(
-        &self,
-        pty: &PtyService,
-    ) -> Result<Vec<CompletedTerminalItem>, ApiError> {
-        let state = self.state.lock();
-        if let Some(store) = state.completed.clone() {
-            drop(state);
-            return store.list().map_err(ApiError::Internal);
-        }
-        let mut items: Vec<_> = state
-            .records
-            .iter()
-            .filter_map(|(id, record)| {
-                let (finished_at, exit_code) = pty.finished(id)?;
-                Some(CompletedTerminalItem {
-                    run_id: id.clone(),
-                    folder_path: record.folder.to_string_lossy().into_owned(),
-                    kind: record.kind.clone(),
-                    finished_at,
-                    exit_code,
-                    output_available: true,
-                })
-            })
-            .collect();
-        items.sort_by(|a, b| b.finished_at.cmp(&a.finished_at));
-        Ok(items)
+    /// Archived finished runs, newest first.
+    pub(crate) fn completed(&self) -> Result<Vec<CompletedTerminalItem>, ApiError> {
+        self.completed.list().map_err(ApiError::Internal)
     }
 
     /// Includes archived runs even if the coordinator no longer has a record.
     pub(crate) fn ids_in_roots(&self, roots: &[PathBuf]) -> Result<HashSet<String>, ApiError> {
-        let (mut ids, store) = {
-            let state = self.state.lock();
-            let ids = state
-                .records
-                .iter()
-                .filter(|(_, run)| roots.iter().any(|root| run.folder.starts_with(root)))
-                .map(|(id, _)| id.clone())
-                .collect::<HashSet<_>>();
-            (ids, state.completed.clone())
-        };
-        if let Some(store) = store {
-            ids.extend(store.ids_in_roots(roots).map_err(ApiError::Internal)?);
-        }
+        let mut ids = self
+            .state
+            .lock()
+            .records
+            .iter()
+            .filter(|(_, run)| roots.iter().any(|root| run.folder.starts_with(root)))
+            .map(|(id, _)| id.clone())
+            .collect::<HashSet<_>>();
+        ids.extend(
+            self.completed
+                .ids_in_roots(roots)
+                .map_err(ApiError::Internal)?,
+        );
         Ok(ids)
     }
 
-    /// Configure transcript retention once, before the service starts any runs.
-    pub(crate) fn configure_completed_runs(&self, store: Arc<CompletedRunStore>) {
-        let mut state = self.state.lock();
-        assert!(
-            state.records.is_empty() && state.completed.is_none(),
-            "completed-run policy must be configured before starts"
-        );
-        state.completed = Some(store);
-    }
-
     pub(crate) fn status(&self, run_id: &str, pty: &PtyService) -> Result<RunStatus, ApiError> {
-        let store = self.state.lock().completed.clone();
         self.with_run(run_id, |_| {
             let exited = match pty.run_state(run_id) {
                 Some(PtyRunState::Live) => {
@@ -193,9 +165,10 @@ impl RunCoordinator {
                     })
                 }
                 Some(PtyRunState::Completed(code)) => Some(code),
-                None => store.as_ref().map_or(Ok(None), |store| {
-                    store.exit_status(run_id).map_err(ApiError::Internal)
-                })?,
+                None => self
+                    .completed
+                    .exit_status(run_id)
+                    .map_err(ApiError::Internal)?,
             };
             Ok(RunStatus {
                 live: false,
@@ -212,8 +185,8 @@ impl RunGuard<'_> {
         state.gates.retain(|_, gate| gate.strong_count() > 0);
     }
 
-    fn store(&self) -> Option<Arc<CompletedRunStore>> {
-        self.coordinator.state.lock().completed.clone()
+    fn store(&self) -> &CompletedRunStore {
+        &self.coordinator.completed
     }
 
     fn identity(&self, run_id: &str, pty: &PtyService) -> Result<Option<RunIdentity>, ApiError> {
@@ -233,21 +206,19 @@ impl RunGuard<'_> {
         if pty.run_state(run_id).is_some() {
             return Err(conflict(run_id));
         }
-        if let Some(store) = self.store() {
-            let identity = store.identity(run_id).map_err(ApiError::Internal)?;
-            if identity.is_none()
-                && store
-                    .exit_status(run_id)
-                    .map_err(ApiError::Internal)?
-                    .is_some()
-            {
-                return Err(ApiError::NotFound(format!(
-                    "Run {run_id} has no verifiable identity"
-                )));
-            }
-            return Ok(identity);
+        let store = self.store();
+        let identity = store.identity(run_id).map_err(ApiError::Internal)?;
+        if identity.is_none()
+            && store
+                .exit_status(run_id)
+                .map_err(ApiError::Internal)?
+                .is_some()
+        {
+            return Err(ApiError::NotFound(format!(
+                "Run {run_id} has no verifiable identity"
+            )));
         }
-        Ok(None)
+        Ok(identity)
     }
 
     fn existing(
@@ -273,12 +244,11 @@ impl RunGuard<'_> {
             return Ok(false);
         }
         if pty.run_state(run_id).is_some()
-            || self.store().map_or(Ok(false), |store| {
-                store
-                    .exit_status(run_id)
-                    .map(|status| status.is_some())
-                    .map_err(ApiError::Internal)
-            })?
+            || self
+                .store()
+                .exit_status(run_id)
+                .map_err(ApiError::Internal)?
+                .is_some()
         {
             Ok(true)
         } else {
@@ -291,19 +261,16 @@ impl RunGuard<'_> {
         run_id: &str,
         expected: &RunIdentity,
     ) -> Result<CompletedRun, ApiError> {
-        let archived = self.store().map_or(Ok(None), |store| {
-            store.get(run_id).map_err(ApiError::Internal)
-        })?;
+        let archived = self.store().get(run_id).map_err(ApiError::Internal)?;
         match archived {
             Some(run) if run.identity.as_ref() == Some(expected) => Ok(run),
             Some(run) if run.identity.is_some() => Err(conflict(run_id)),
             Some(_) => Err(unavailable(run_id)),
             // Pruning keeps the run and its exit but not its output.
-            None if self.store().is_some_and(|store| {
-                store
-                    .exit_status(run_id)
-                    .is_ok_and(|status| status.is_some())
-            }) =>
+            None if self
+                .store()
+                .exit_status(run_id)
+                .is_ok_and(|status| status.is_some()) =>
             {
                 Err(ApiError::NotFound("Terminal output expired".into()))
             }
@@ -330,7 +297,7 @@ impl RunGuard<'_> {
         run_id: &str,
         folder: PathBuf,
         kind: RunKind,
-    ) -> Option<CompletedRunSink> {
+    ) -> CompletedRunSink {
         let identity = RunIdentity {
             folder: folder.clone(),
             kind: kind.clone(),
@@ -354,46 +321,44 @@ impl RunGuard<'_> {
             },
         );
         let coordinator = self.coordinator.clone();
-        state.completed.clone().map(|store| {
-            Arc::new(move |mut run: CompletedRun| {
-                run.identity = Some(identity.clone());
-                let pruned = coordinator.with_run(&run.run_id, |_| {
-                    if coordinator
+        Arc::new(move |mut run: CompletedRun| {
+            run.identity = Some(identity.clone());
+            let pruned = coordinator.with_run(&run.run_id, |_| {
+                if coordinator
+                    .state
+                    .lock()
+                    .records
+                    .get(&run.run_id)
+                    .is_none_or(|record| record.incarnation != incarnation)
+                {
+                    return Vec::new();
+                }
+                let mut pruned = Vec::new();
+                if let Err(error) = coordinator.completed.put(&run, |removed| {
+                    coordinator
                         .state
                         .lock()
                         .records
-                        .get(&run.run_id)
-                        .is_none_or(|record| record.incarnation != incarnation)
-                    {
-                        return Vec::new();
-                    }
-                    let mut pruned = Vec::new();
-                    if let Err(error) = store.put(&run, |removed| {
-                        coordinator
-                            .state
-                            .lock()
-                            .records
-                            .get_mut(&run.run_id)
-                            .expect("incarnation checked under run guard")
-                            .archived = true;
-                        pruned.extend_from_slice(removed);
-                    }) {
-                        warn!("Failed to archive completed run {}: {error}", run.run_id);
-                    }
-                    pruned
-                });
-                // Pruning another ID's metadata must take that ID's gate, but
-                // never while holding this run's gate or the archive write lock.
-                // An archived identity stays readable from the store.
-                for id in pruned {
-                    coordinator.with_run(&id, |_| {
-                        let mut state = coordinator.state.lock();
-                        if state.records.get(&id).is_some_and(|record| record.archived) {
-                            state.records.remove(&id);
-                        }
-                    });
+                        .get_mut(&run.run_id)
+                        .expect("incarnation checked under run guard")
+                        .archived = true;
+                    pruned.extend_from_slice(removed);
+                }) {
+                    warn!("Failed to archive completed run {}: {error}", run.run_id);
                 }
-            }) as CompletedRunSink
+                pruned
+            });
+            // Pruning another ID's metadata must take that ID's gate, but
+            // never while holding this run's gate or the archive write lock.
+            // An archived identity stays readable from the store.
+            for id in pruned {
+                coordinator.with_run(&id, |_| {
+                    let mut state = coordinator.state.lock();
+                    if state.records.get(&id).is_some_and(|record| record.archived) {
+                        state.records.remove(&id);
+                    }
+                });
+            }
         })
     }
 
@@ -438,12 +403,9 @@ impl RunGuard<'_> {
     pub(crate) fn release(&mut self, run_id: &str) -> Result<bool, ApiError> {
         // Archive publication takes the same run gate; don't hold the metadata
         // lock during database I/O or drop identity on a failed delete.
-        let archive_removed = match self.store() {
-            Some(store) => store.delete(run_id).map_err(|error| {
-                ApiError::Database(format!("delete completed run {run_id}: {error}"))
-            })?,
-            None => false,
-        };
+        let archive_removed = self.store().delete(run_id).map_err(|error| {
+            ApiError::Database(format!("delete completed run {run_id}: {error}"))
+        })?;
         let record_removed = self
             .coordinator
             .state
@@ -487,6 +449,21 @@ mod tests {
         }
 
         fn with_events(command: &str, events: crate::events::EventSink<HostEvent>) -> Self {
+            Self::build(command, events, |_| {})
+        }
+
+        /// Keeps at most `keep` archived transcripts, so a test can drive pruning.
+        fn with_retention(command: &str, keep: usize) -> Self {
+            Self::build(command, Arc::new(|_| Ok(())), |options| {
+                options.completed_runs_kept = keep
+            })
+        }
+
+        fn build(
+            command: &str,
+            events: crate::events::EventSink<HostEvent>,
+            configure: impl FnOnce(&mut crate::HostOptions),
+        ) -> Self {
             let folder =
                 std::env::temp_dir().join(format!("axome-run-test-{}", uuid::Uuid::new_v4()));
             fs::create_dir_all(folder.join(".axome")).unwrap();
@@ -494,13 +471,9 @@ mod tests {
                 "version": 1,
                 "tasks": [{ "id": "once", "label": "Once", "command": command, "singleton": true }]
             }).to_string()).unwrap();
-            let host = Arc::new(
-                Host::new(
-                    crate::HostOptions::new(crate::HostDirs::under(&folder), "test.db"),
-                    events,
-                )
-                .unwrap(),
-            );
+            let mut options = crate::HostOptions::new(crate::HostDirs::under(&folder), "test.db");
+            configure(&mut options);
+            let host = Arc::new(Host::new(options, events).unwrap());
             Self { host, folder }
         }
 
@@ -689,7 +662,7 @@ mod tests {
                         exiting.send(()).unwrap();
                         let _ = continue_exit.recv_timeout(Duration::from_secs(5));
                     })),
-                    completed,
+                    Some(completed),
                 )
             })
             .unwrap();
@@ -854,14 +827,7 @@ mod tests {
 
     #[test]
     fn worktree_drain_retires_archive_only_runs_after_successful_os_wait() {
-        let fixture = Fixture::new("printf archived");
-        fixture
-            .host
-            .configure_completed_runs(Arc::new(CompletedRunStore::new(
-                Arc::clone(&fixture.host.db),
-                2,
-                chrono::Duration::days(7),
-            )));
+        let fixture = Fixture::with_retention("printf archived", 2);
         fixture
             .host
             .tasks_start(
@@ -879,7 +845,7 @@ mod tests {
         });
         // Also cover a transcript from a previous daemon: it has no record
         // in this coordinator and can only be discovered through its archive.
-        let store = fixture.host.runs.state.lock().completed.clone().unwrap();
+        let store = Arc::clone(&fixture.host.runs.completed);
         let mut stored = store.get("archived").unwrap().unwrap();
         stored.run_id = "persisted".into();
         store.put(&stored, |_| {}).unwrap();
@@ -964,36 +930,32 @@ mod tests {
     }
 
     #[test]
-    fn completed_local_task_replays_exit_without_respawn() {
+    fn completed_local_task_replays_from_its_archive_without_respawn() {
         let fixture = Fixture::new("printf x >> count; printf retained-tail");
         let folder = fixture.path();
         fixture
             .host
             .tasks_start("run".into(), folder.clone(), "once".into(), None, 80, 24)
             .unwrap();
-        wait_until(|| fixture.host.run_status("run").unwrap().exited.is_some());
-        let output = Arc::new(Mutex::new(Vec::new()));
-        let seen_output = Arc::clone(&output);
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let seen_events = Arc::clone(&events);
-        let subscriber = Arc::new(move |frame| {
-            match frame {
-                PtyReplay::Output { bytes, .. } => seen_output.lock().extend(bytes),
-                PtyReplay::Event { event, .. } => seen_events.lock().push(event),
-                _ => {}
-            }
-            Ok(())
+        wait_until(|| {
+            fixture.host.pty.run_state("run").is_none()
+                && archived(&fixture.host, "run", &folder, task()).is_ok()
         });
-        attach(&fixture.host, "run", &folder, task(), subscriber).unwrap();
-        assert!(String::from_utf8_lossy(&output.lock()).contains("retained-tail"));
-        assert!(events
-            .lock()
+        let run = archived(&fixture.host, "run", &folder, task()).unwrap();
+        assert!(String::from_utf8_lossy(&run.output).contains("retained-tail"));
+        assert!(run
+            .events
             .iter()
-            .any(|event| matches!(event, PtyEvent::Exit { .. })));
+            .any(|(_, event)| matches!(event, PtyEvent::Exit { .. })));
+        fixture
+            .host
+            .tasks_start("run".into(), folder.clone(), "once".into(), None, 80, 24)
+            .unwrap();
         assert_eq!(fs::read(fixture.folder.join("count")).unwrap(), b"x");
         close(&fixture.host, "run", fixture.path(), task()).unwrap();
         assert!(fixture.host.run_status("run").unwrap().exited.is_none());
     }
+
     #[test]
     fn concurrent_task_starts_share_one_process() {
         let fixture = Fixture::new("printf x >> count; sleep 30");
@@ -1285,14 +1247,7 @@ mod tests {
 
     #[test]
     fn archive_pruning_retires_metadata_without_losing_retained_identity() {
-        let fixture = Fixture::new("printf unexpected >> count");
-        fixture
-            .host
-            .configure_completed_runs(Arc::new(CompletedRunStore::new(
-                Arc::clone(&fixture.host.db),
-                2,
-                chrono::Duration::days(7),
-            )));
+        let fixture = Fixture::with_retention("printf unexpected >> count", 2);
         for id in ["old", "middle", "new"] {
             let completion = fixture.host.runs.with_run(id, |runs| {
                 runs.reserve(
@@ -1302,7 +1257,6 @@ mod tests {
                         task_id: "once".into(),
                     },
                 )
-                .unwrap()
             });
             completion(CompletedRun {
                 identity: None,
@@ -1351,13 +1305,7 @@ mod tests {
 
     #[test]
     fn pruning_waits_for_the_evicted_runs_gate() {
-        let fixture = Fixture::new("true");
-        let store = Arc::new(CompletedRunStore::new(
-            Arc::clone(&fixture.host.db),
-            1,
-            chrono::Duration::days(7),
-        ));
-        fixture.host.configure_completed_runs(Arc::clone(&store));
+        let fixture = Fixture::with_retention("true", 1);
         let old = fixture.host.runs.with_run("old", |runs| {
             runs.reserve(
                 "old",
@@ -1366,7 +1314,6 @@ mod tests {
                     task_id: "once".into(),
                 },
             )
-            .unwrap()
         });
         old(CompletedRun {
             identity: None,
@@ -1386,7 +1333,6 @@ mod tests {
                     task_id: "once".into(),
                 },
             )
-            .unwrap()
         });
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -1413,7 +1359,7 @@ mod tests {
             let deadline = Instant::now() + Duration::from_secs(4);
             let mut pruned = false;
             while Instant::now() < deadline {
-                if store.get("old").unwrap().is_none() {
+                if host.runs.completed.get("old").unwrap().is_none() {
                     pruned = true;
                     break;
                 }
@@ -1431,14 +1377,7 @@ mod tests {
 
     #[test]
     fn archive_io_does_not_hold_coordinator_metadata_lock() {
-        let fixture = Fixture::new("true");
-        fixture
-            .host
-            .configure_completed_runs(Arc::new(CompletedRunStore::new(
-                Arc::clone(&fixture.host.db),
-                2,
-                chrono::Duration::days(7),
-            )));
+        let fixture = Fixture::with_retention("true", 2);
         let completion = fixture.host.runs.with_run("archive", |runs| {
             runs.reserve(
                 "archive",
@@ -1447,7 +1386,6 @@ mod tests {
                     task_id: "once".into(),
                 },
             )
-            .unwrap()
         });
         let gate = fixture.host.runs.state.lock().records["archive"]
             ._gate
@@ -1480,14 +1418,7 @@ mod tests {
 
     #[test]
     fn failed_archive_delete_preserves_identity_and_can_be_retried() {
-        let fixture = Fixture::new("printf archived");
-        fixture
-            .host
-            .configure_completed_runs(Arc::new(CompletedRunStore::new(
-                Arc::clone(&fixture.host.db),
-                2,
-                chrono::Duration::days(7),
-            )));
+        let fixture = Fixture::with_retention("printf archived", 2);
         let host = &fixture.host;
         let folder = fixture.path();
         host.tasks_start("run".into(), folder.clone(), "once".into(), None, 80, 24)
@@ -1533,13 +1464,6 @@ mod tests {
     #[test]
     fn explicit_stop_fences_late_archive_publication() {
         let fixture = Fixture::new("true");
-        fixture
-            .host
-            .configure_completed_runs(Arc::new(CompletedRunStore::new(
-                Arc::clone(&fixture.host.db),
-                200,
-                chrono::Duration::days(7),
-            )));
         let completion = fixture.host.runs.with_run("closed", |runs| {
             let completion = runs.reserve(
                 "closed",
@@ -1548,7 +1472,7 @@ mod tests {
                     task_id: "once".into(),
                 },
             );
-            completion.unwrap()
+            completion
         });
         close(&fixture.host, "closed", fixture.path(), task()).unwrap();
         fixture.host.runs.with_run("closed", |runs| {

@@ -358,6 +358,8 @@ const GLOBAL_ONLY_POINTERS: &[&str] = &[
     "/remotes",
     "/axo/project",
     "/axo/homeAgentsDir",
+    // The engine reads it from the global layer only (`config::home_folder`).
+    "/axo/homeFolder",
     // `@default` resolves to it and roles are user-only in axo.
     "/axo/defaultModel",
     "/axo/modelRoles",
@@ -544,6 +546,9 @@ mod tests {
         assert!(schema
             .pointer("/definitions/AxoSubagentSettings/properties/serviceTier")
             .is_some());
+        assert!(schema
+            .pointer("/definitions/AxoSettings/properties/homeFolder")
+            .is_some());
     }
 
     #[test]
@@ -559,6 +564,9 @@ mod tests {
             .is_none());
         assert!(schema
             .pointer("/definitions/AxoSettings/properties/subagents")
+            .is_none());
+        assert!(schema
+            .pointer("/definitions/AxoSettings/properties/homeFolder")
             .is_none());
     }
 
@@ -807,6 +815,7 @@ mod tests {
                     "axo": {
                         "project": { "access": "trust" },
                         "homeAgentsDir": true,
+                        "homeFolder": "~/scratch",
                         "defaultModel": "provider/model",
                         "modelRoles": { "work": "provider/model" },
                         "serviceTier": { "onModelChange": "keep" },

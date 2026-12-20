@@ -16,7 +16,7 @@ impl Host {
     }
 
     pub fn list_completed_terminals(&self) -> Result<Vec<CompletedTerminalItem>, ApiError> {
-        self.runs.completed(&self.pty)
+        self.runs.completed()
     }
 
     /// Stop keeps the finished run; Close discards it and is idempotent.

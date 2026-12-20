@@ -6,6 +6,7 @@ use axome_protocol::{
 use iroh::{EndpointAddr, TransportAddr};
 use std::{
     fs::{self, File, TryLockError},
+    future::Future,
     io::{self, ErrorKind},
     process::{Command, Output},
     time::Duration,
@@ -111,6 +112,22 @@ pub async fn connect(
     let mut client = RemoteClient::connect(&endpoint, addr).await?;
     client.owned = Some(endpoint);
     Ok(client)
+}
+
+const LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Bound a lifecycle request (the connection check, quit). A healthy service
+/// answers at once; a wedged one must not hang the caller's start or stop.
+pub async fn lifecycle<T>(
+    what: &str,
+    request: impl Future<Output = Result<T, RemoteError>>,
+) -> Result<T, RemoteError> {
+    timeout(LIFECYCLE_TIMEOUT, request).await.map_err(|_| {
+        RemoteError::Timeout(format!(
+            "The Axome service did not answer {what} within {} seconds",
+            LIFECYCLE_TIMEOUT.as_secs()
+        ))
+    })?
 }
 
 fn systemctl(action: &str) -> Command {

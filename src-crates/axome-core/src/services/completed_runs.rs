@@ -412,7 +412,6 @@ mod tests {
         store.put(&old, |_| {}).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(2));
         store.put(&run("new"), |_| {}).unwrap();
-        host.configure_completed_runs(Arc::clone(&store));
 
         let listed = host.list_completed_terminals().unwrap();
         assert_eq!(listed.len(), 2);

@@ -132,20 +132,24 @@ impl AxoService {
             };
             let failure = async {
                 let mut retries = 0;
-                while compact {
-                    if !held.wait_idle().await {
-                        return None;
-                    }
-                    match held.session.compact(None).await {
-                        Ok(()) => break,
-                        Err(axo::Error::Busy) if retries < COMPACT_RETRIES => retries += 1,
-                        // The plan is saved and the review consumed: a compaction axo cannot produce
-                        // (a short chat has nothing to compact) must not cancel the work turn.
-                        Err(axo::Error::Compaction(reason)) => {
-                            tracing::warn!(%reason, "compaction skipped before plan work");
-                            break;
+                if compact {
+                    // Each pass breaks, returns or takes one of the bounded Busy retries.
+                    loop {
+                        if !held.wait_idle().await {
+                            return None;
                         }
-                        Err(error) => return Some(error.to_string()),
+                        match held.session.compact(None).await {
+                            Ok(()) => break,
+                            Err(axo::Error::Busy) if retries < COMPACT_RETRIES => retries += 1,
+                            // The plan is saved and the review consumed: a compaction axo cannot
+                            // produce (a short chat has nothing to compact) must not cancel the
+                            // work turn.
+                            Err(axo::Error::Compaction(reason)) => {
+                                tracing::warn!(%reason, "compaction skipped before plan work");
+                                break;
+                            }
+                            Err(error) => return Some(error.to_string()),
+                        }
                     }
                 }
                 if !held.wait_idle().await {

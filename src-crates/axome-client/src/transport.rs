@@ -6,7 +6,7 @@ use axome_protocol::{
 use futures_util::future::join_all;
 pub use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::{
-    endpoint::{presets, Builder, PortmapperConfig, QuicTransportConfig},
+    endpoint::{presets, Builder, IdleTimeout, PortmapperConfig, QuicTransportConfig},
     RelayConfig, RelayMap, RelayMode, RelayUrl, TransportAddr, Watcher,
 };
 pub use iroh::{Endpoint, EndpointAddr};
@@ -35,10 +35,21 @@ use tokio::{
     time::timeout,
 };
 
+/// Requests carry no deadline of their own: a call ends when its reply arrives
+/// or the connection closes. Keep-alives hold a live connection open, and a
+/// peer that stops answering is dropped after this long, failing its calls.
+/// iroh 1.7's defaults; pinned because that guarantee is ours.
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const KEEP_ALIVE: Duration = Duration::from_secs(5);
+
 fn builder(identity: &Identity, accept: bool) -> Builder {
     let transport = QuicTransportConfig::builder()
         .max_concurrent_bidi_streams(MAX_STREAMS_PER_CONNECTION.into())
         .max_concurrent_uni_streams(0u32.into())
+        .keep_alive_interval(KEEP_ALIVE)
+        .max_idle_timeout(Some(
+            IdleTimeout::try_from(IDLE_TIMEOUT).expect("idle timeout fits a QUIC varint"),
+        ))
         .build();
     let builder = Endpoint::builder(presets::Minimal)
         .secret_key(identity.secret())

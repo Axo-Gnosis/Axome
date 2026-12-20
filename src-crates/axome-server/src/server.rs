@@ -13,7 +13,7 @@ use axome_client::{
     wire::{read_frame_with_limit, write_frame},
     Identity, MachineId,
 };
-use axome_core::{services::completed_runs::CompletedRunStore, Host, HostDirs, HostOptions};
+use axome_core::{Host, HostDirs, HostOptions};
 use axome_protocol::local::LOCAL_CLIENT_STEM;
 use axome_protocol::rpc::{
     EventFrame, Open, Response, Routed, WireError, MAX_FRAME_BYTES, MAX_REQUEST_FRAME_BYTES,
@@ -32,10 +32,6 @@ const STREAM_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const UNAUTHORIZED_ACK_TIMEOUT: Duration = Duration::from_secs(2);
 const HOST_EVENT_CAPACITY: usize = 1024;
-/// Transcripts of finished runs are bounded by both age and count: a daemon
-/// that ran hundreds of tasks today must not fill its disk either way.
-const COMPLETED_RUNS_KEPT: usize = 200;
-const COMPLETED_RUN_DAYS: i64 = 7;
 
 pub struct ServeOptions {
     pub dirs: HostDirs,
@@ -135,8 +131,16 @@ pub async fn serve(options: ServeOptions) -> anyhow::Result<ServerHandle> {
     } else {
         None
     };
+    let web_addr = web
+        .as_ref()
+        .map(|(listener, ..)| listener.local_addr())
+        .transpose()?;
     let identity = config::identity(&options.dirs.config, &loaded)?;
     let id = identity.id();
+    let local_client = Identity::load_or_generate(&options.dirs.data, LOCAL_CLIENT_STEM)?.id();
+    let coordinator = crate::membership::resumable(&options.dirs.data, loaded.coordinator)?;
+
+    // Every failure from here on must go through `teardown`.
     let (host_events, _) = broadcast::channel(HOST_EVENT_CAPACITY);
     let event_sender = host_events.clone();
     let mut host_options = HostOptions::new(options.dirs, DB_FILE);
@@ -151,20 +155,8 @@ pub async fn serve(options: ServeOptions) -> anyhow::Result<ServerHandle> {
             Ok(())
         }),
     )?);
-    let completed = Arc::new(CompletedRunStore::new(
-        Arc::clone(&host.db),
-        COMPLETED_RUNS_KEPT,
-        chrono::Duration::days(COMPLETED_RUN_DAYS),
-    ));
-    host.configure_completed_runs(Arc::clone(&completed));
     host.chats_sweep();
 
-    let endpoint = loopback_endpoint(&identity, true).await?;
-    let local_addr = *endpoint
-        .bound_sockets()
-        .first()
-        .context("no local socket")?;
-    let local_client = Identity::load_or_generate(&host.dirs.data, LOCAL_CLIENT_STEM)?.id();
     let config = config::RunningConfig::new(id, config_path, options.listen, &loaded);
     let context = Arc::new(dispatch::ServerContext::new(
         loaded.authorized_keys_file,
@@ -174,30 +166,47 @@ pub async fn serve(options: ServeOptions) -> anyhow::Result<ServerHandle> {
         config,
         host_events,
     ));
-    let web_addr = web
-        .as_ref()
-        .map(|(listener, ..)| listener.local_addr())
-        .transpose()?;
-    let (shutdown, shutdown_rx) = watch::channel(false);
-    let network_addr = if network {
-        context
-            .network
-            .apply(&host, &context, Some(listen))
-            .await
-            .with_context(|| format!("bind for other machines on {listen}"))?
-    } else {
-        None
+    let started = async {
+        let network_addr = if network {
+            context
+                .network
+                .apply(&host, &context, Some(listen))
+                .await
+                .with_context(|| format!("bind for other machines on {listen}"))?
+        } else {
+            None
+        };
+        context.config.update_network(listen, network_addr);
+        let endpoint = loopback_endpoint(&context.identity, true).await?;
+        let published = endpoint
+            .bound_sockets()
+            .first()
+            .copied()
+            .context("no local socket")
+            .and_then(|local_addr| {
+                instance.publish(local_addr, id)?;
+                Ok(local_addr)
+            });
+        match published {
+            Ok(local_addr) => Ok((endpoint, local_addr, network_addr)),
+            Err(error) => {
+                endpoint.close().await;
+                Err(error)
+            }
+        }
+    }
+    .await;
+    let (endpoint, local_addr, network_addr) = match started {
+        Ok(started) => started,
+        Err(error) => {
+            teardown(host, &context).await;
+            return Err(error);
+        }
     };
-    context.config.update_network(listen, network_addr);
-    if let Err(error) = async {
-        instance.publish(local_addr, id)?;
-        crate::membership::resume(&context).await
+    if let Some(coordinator) = coordinator {
+        crate::membership::resume(&context, coordinator).await;
     }
-    .await
-    {
-        context.network.stop().await;
-        return Err(error);
-    }
+    let (shutdown, shutdown_rx) = watch::channel(false);
     let quit = Arc::clone(&context.quit);
     let tray = loaded.tray.then(|| {
         tokio::spawn(crate::tray::run(
@@ -287,8 +296,14 @@ async fn supervise(
             tracing::error!(%error, "tray task failed");
         }
     }
+    teardown(host, &context).await;
+}
+
+/// The membership worker dials through the network, so it stops first; the
+/// network is then fenced so nothing binds again, and the engine goes last.
+async fn teardown(host: Arc<Host>, context: &dispatch::ServerContext) {
+    crate::membership::stop(context).await;
     context.network.stop().await;
-    crate::membership::stop(&context).await;
     let admission = Arc::clone(&host.admission).write_owned().await;
     if let Err(error) = tokio::task::spawn_blocking(move || {
         let _admission = admission;
@@ -593,4 +608,102 @@ async fn close_unauthorized(connection: &Connection, send: &mut SendStream) {
     // Let the peer read the stream error before CONNECTION_CLOSE invalidates in-flight data.
     let _ = timeout(UNAUTHORIZED_ACK_TIMEOUT, send.stopped()).await;
     connection.close(1u32.into(), b"unauthorized");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::UdpSocket;
+
+    fn service(scratch: &std::path::Path) -> (Arc<Host>, Arc<dispatch::ServerContext>) {
+        let host = Arc::new(
+            Host::new(
+                HostOptions::new(axome_core::HostDirs::under(scratch), "test.db"),
+                Arc::new(|_| Ok(())),
+            )
+            .unwrap(),
+        );
+        let context = Arc::new(dispatch::ServerContext::for_test(
+            &host,
+            broadcast::channel(4).0,
+        ));
+        (host, context)
+    }
+
+    fn free_port() -> SocketAddr {
+        UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_membership_dial_does_not_rebind() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (host, context) = service(scratch.path());
+        let coordinator = Identity::load_or_generate(scratch.path(), "coordinator")
+            .unwrap()
+            .id();
+        // Nothing answers there, so the worker stays dialing or backing off.
+        fs::write(
+            context.dirs.data.join("membership.json"),
+            serde_json::json!({
+                "coordinator_id": coordinator.to_string(),
+                "synced_at": "2026-01-01T00:00:00Z",
+                "machines": [{
+                    "id": coordinator.to_string(),
+                    "name": "coordinator",
+                    "addresses": [free_port().to_string()],
+                }],
+                "relays": [],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        crate::membership::resume(&context, coordinator).await;
+        timeout(Duration::from_secs(5), async {
+            while context.network.current().await.is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the worker binds an outbound endpoint to dial");
+
+        teardown(host, &context).await;
+        assert!(context.network.current().await.is_none());
+        assert!(context.network.get(&context).await.is_err());
+        assert!(context.network.current().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn network_on_racing_shutdown_leaves_no_listener() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (host, context) = service(scratch.path());
+        let listen = free_port();
+
+        // Turning network access off live is not shutdown: outbound calls still redial.
+        context
+            .network
+            .apply(&host, &context, Some(listen))
+            .await
+            .unwrap();
+        context.network.apply(&host, &context, None).await.unwrap();
+        context.network.get(&context).await.unwrap();
+
+        // Either may win the slot; neither order may leave a listener.
+        let _ = tokio::join!(
+            context.network.apply(&host, &context, Some(listen)),
+            teardown(Arc::clone(&host), &context),
+        );
+        assert!(context.network.current().await.is_none());
+        UdpSocket::bind(listen).expect("listener closed");
+
+        assert!(context
+            .network
+            .apply(&host, &context, Some(listen))
+            .await
+            .is_err());
+        assert!(context.network.current().await.is_none());
+        UdpSocket::bind(listen).expect("nothing bound after shutdown");
+    }
 }

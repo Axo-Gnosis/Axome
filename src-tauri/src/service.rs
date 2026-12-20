@@ -121,7 +121,7 @@ impl LocalService {
         let remote = |e: LocalServiceError| ApiError::Remote(e.to_string());
         let service = local::discover(&self.dirs).map_err(remote)?;
         let client = local::connect(&self.dirs, &service).await.map_err(remote)?;
-        let result = client.service_quit().await;
+        let result = local::lifecycle("the quit request", client.service_quit()).await;
         client.close();
         result.map_err(|e| ApiError::Remote(e.to_string()))
     }
@@ -174,7 +174,7 @@ impl LocalService {
                 .map(|value| (name.to_owned(), value))
         })
         .collect();
-        client.environment_adopt(vars).await?;
+        local::lifecycle("the connection check", client.environment_adopt(vars)).await?;
         Ok((client, service.version))
     }
 }

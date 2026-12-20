@@ -24,11 +24,12 @@ use axome_protocol::{
     server_config::{RelayConfig, RelayProbe, ServerConfigView},
     settings::RemoteSettings,
 };
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::{Mutex, Semaphore};
 
 const MAX_CONNECTIONS: usize = 128;
 const MAX_ACTIVE_REQUESTS: usize = 64;
+const PAIR_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) struct ServerContext {
     pub authorized_keys_file: Option<PathBuf>,
@@ -531,9 +532,15 @@ impl DispatchRuntime<'_> {
         } else {
             name.to_owned()
         };
-        client
-            .pair(&link.token, &label, link.join)
+        // The other machine answers at once; a stuck one must not hold this RPC.
+        tokio::time::timeout(PAIR_TIMEOUT, client.pair(&link.token, &label, link.join))
             .await
+            .unwrap_or_else(|_| {
+                Err(RemoteError::Timeout(format!(
+                    "The other machine did not answer the pairing request within {} seconds",
+                    PAIR_TIMEOUT.as_secs()
+                )))
+            })
             .map_err(|error| match error {
                 RemoteError::Wire(WireError::Unauthorized { message }) => {
                     WireError::InvalidArgument { message }
@@ -1332,7 +1339,7 @@ mod tests {
         test_future::pending,
         test_support::isolated,
     };
-    use std::{fs, path::Path, process::Command, time::Duration};
+    use std::{fs, path::Path, process::Command};
 
     struct WorktreeFixture {
         scratch: tempfile::TempDir,

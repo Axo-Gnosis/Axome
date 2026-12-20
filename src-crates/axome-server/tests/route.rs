@@ -4,6 +4,7 @@ use crate::{
 };
 use anyhow::{bail, Result};
 use axome_client::{
+    transport::IDLE_TIMEOUT,
     wire::{read_frame, read_tagged_frame, write_raw_frame, Frame},
     RemoteClient, RemoteError,
 };
@@ -13,7 +14,7 @@ use axome_protocol::{
     rpc::{EventFrame, HostEventWire, Open, PtyDown, Reply, Request, Response, WireError},
 };
 use axome_server::serve;
-use std::{fs, time::Duration};
+use std::{fs, sync::mpsc, time::Duration};
 use tokio::time::timeout;
 
 const WAIT: Duration = Duration::from_secs(15);
@@ -191,5 +192,55 @@ async fn loss_fails_requests_and_reconnects_without_another_open() -> Result<()>
     client.close();
     a.handle.shutdown().await;
     restarted.shutdown().await;
+    Ok(())
+}
+
+/// A daemon on its own single-threaded runtime. Sending on the returned channel
+/// stops polling that runtime without dropping it: the machine then answers
+/// nothing, not even keep-alives, like one that lost power.
+fn freezable_daemon() -> Result<(Daemon, mpsc::Sender<()>)> {
+    let (started, daemon) = mpsc::channel();
+    let (freeze, frozen) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let _ = started.send(Daemon::start(None).await);
+            // Keep serving until told to freeze.
+            let _ = tokio::task::spawn_blocking(move || frozen.recv()).await;
+        });
+        // Holding the runtime keeps every socket open but unread.
+        loop {
+            std::thread::park();
+        }
+    });
+    Ok((daemon.recv()??, freeze))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dead_peer_fails_a_routed_call_within_the_idle_timeout() -> Result<()> {
+    let a = Daemon::start(None).await?;
+    let (b, freeze) = freezable_daemon()?;
+    let client = local_client(&a).await?;
+    let id = client
+        .machine_pair(b.pair_link(false).await?, "B".into(), false)
+        .await?
+        .id;
+    let request = Request::FolderHome {};
+    client.call(Some(&id), &request).await?;
+    freeze.send(())?;
+    let started = std::time::Instant::now();
+    let result = timeout(IDLE_TIMEOUT + WAIT, client.call(Some(&id), &request)).await?;
+    assert!(
+        matches!(&result, Err(RemoteError::Wire(WireError::HostUnavailable { host, .. })) if *host == id),
+        "{result:?}"
+    );
+    assert!(started.elapsed() >= IDLE_TIMEOUT - Duration::from_secs(5));
+    client.close();
+    a.handle.shutdown().await;
+    // B stays frozen; dropping it only removes its temp dirs, its thread goes with the process.
+    drop(b);
     Ok(())
 }

@@ -16,6 +16,9 @@ use std::{collections::BTreeMap, io, path::Path, sync::Arc, time::Duration};
 use tokio::{sync::oneshot, task::JoinHandle};
 
 const FILE: &str = "membership.json";
+/// A live coordinator that stops answering must not stall the mirror or a join
+/// waiting for its first sync; the worker retries after its backoff.
+const SYNC_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Serialize, Deserialize)]
 struct Mirror {
@@ -92,16 +95,20 @@ pub(crate) struct Worker {
     task: JoinHandle<Option<RemoteClient>>,
 }
 
-pub(crate) async fn resume(context: &Arc<ServerContext>) -> anyhow::Result<()> {
-    if let Some(mirror) = read(&context.dirs.data)? {
-        anyhow::ensure!(
-            !context.config.coordinator(),
-            "Leave the managed machine list before enabling the coordinator"
-        );
-        let key = parse_id(&mirror.coordinator_id)?;
-        *context.membership.lock().await = Some(start(context.clone(), key, None, None));
-    }
-    Ok(())
+/// The coordinator a stored list follows. Checked before the engine starts.
+pub(crate) fn resumable(data: &Path, coordinator: bool) -> anyhow::Result<Option<MachineId>> {
+    let Some(mirror) = read(data)? else {
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        !coordinator,
+        "Leave the managed machine list before enabling the coordinator"
+    );
+    Ok(Some(parse_id(&mirror.coordinator_id)?))
+}
+
+pub(crate) async fn resume(context: &Arc<ServerContext>, key: MachineId) {
+    *context.membership.lock().await = Some(start(context.clone(), key, None, None));
 }
 
 async fn stop_worker(slot: &mut Option<Worker>) -> Option<RemoteClient> {
@@ -252,7 +259,9 @@ async fn follow(
     let network = context.network.get(context).await?;
     let events = tokio::select! {
         _ = &mut *stopped => return Ok(()),
-        events = client.events() => events?,
+        events = tokio::time::timeout(SYNC_TIMEOUT, client.events()) => events.map_err(|_| {
+            anyhow::anyhow!("coordinator did not open its events stream within {} seconds", SYNC_TIMEOUT.as_secs())
+        })??,
     };
     let events = events.filter(|frame| {
         std::future::ready(matches!(
@@ -269,7 +278,9 @@ async fn follow(
         let addresses = config.network().then(|| config.addresses(&network, None));
         let machines = tokio::select! {
             _ = &mut *stopped => return Ok(()),
-            result = client.machines_sync(addresses.clone()) => result?,
+            result = tokio::time::timeout(SYNC_TIMEOUT, client.machines_sync(addresses.clone())) => result.map_err(|_| {
+                anyhow::anyhow!("coordinator did not answer the machine list sync within {} seconds", SYNC_TIMEOUT.as_secs())
+            })??,
         };
         let dirs = context.dirs.clone();
         let (removed, changed) =

@@ -2371,6 +2371,132 @@ async fn done_root_is_read_only_until_resumed() {
     host.session_index.shutdown();
 }
 
+/// Runs one turn while the relay is stuck in a subscriber, so the run ends inside a lag
+/// gap of the session's event buffer; returns whether the chat became unseen.
+async fn run_in_lag_gap_marks_unseen(abort: bool) -> bool {
+    const BLOCKS: usize = 600; // ~2400 stream events against a 1024-event buffer.
+    let mut reply = reply_text("");
+    reply.content = (0..BLOCKS)
+        .map(|i| axo_ai::AssistantBlock::Text {
+            text: format!("block {i}"),
+            text_signature: None,
+        })
+        .collect();
+    let turn = if abort {
+        ScriptedTurn::HangAfter(reply)
+    } else {
+        ScriptedTurn::Reply(reply)
+    };
+    let fixture = Fixture::new(vec![turn]).await;
+    let mut host = crate::Host::new(
+        crate::HostOptions::new(fixture.service.dirs.clone(), "inbox.db"),
+        Arc::new(|_| Ok(())),
+    )
+    .unwrap();
+    host.axo = fixture.service.clone();
+    host.session_index = crate::services::session_index::SessionIndexService::new(
+        host.db.clone(),
+        host.events.clone(),
+        host.axo.clone(),
+        host.admission.clone(),
+    );
+    host.axo.bind_index(&host.session_index);
+    let id = fixture.create().await;
+
+    // The relay delivers to subscribers under its state lock: a closed gate stalls it.
+    let gate = Arc::new(std::sync::Mutex::new(()));
+    let (events, collect) = collector();
+    let held = Arc::clone(&gate);
+    let sink: EventSink<ChatEvent> = Arc::new(move |event| {
+        let _open = held.lock().unwrap();
+        collect(event)
+    });
+    fixture
+        .service
+        .attach(&fixture.folder, &id, "a".into(), sink)
+        .await
+        .unwrap();
+    let session = fixture.service.sessions.lock()[&id].session.clone();
+    let mut observed = session.subscribe();
+    let closed = gate.lock().unwrap();
+    let service = fixture.service.clone();
+    let (folder, chat) = (fixture.folder.clone(), id.clone());
+    tokio::spawn(async move {
+        let _ = service
+            .prompt(&folder, &chat, "request-lag".into(), text_parts("lag"))
+            .await;
+    });
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let mut aborted = false;
+        loop {
+            let event = match observed.recv().await {
+                Ok(event) => event,
+                // This receiver kept up better than the stalled relay, so the relay lagged too.
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    if abort && !aborted {
+                        aborted = true;
+                        session.abort();
+                    }
+                    continue;
+                }
+                Err(error) => panic!("session events closed: {error}"),
+            };
+            match &*event {
+                axo::SessionEvent::Agent(axo_agent::AgentEvent::MessageUpdate {
+                    event: axo_ai::AssistantEvent::TextEnd { content_index, .. },
+                }) if abort && !aborted && *content_index == BLOCKS - 1 => {
+                    aborted = true;
+                    session.abort();
+                }
+                axo::SessionEvent::Entry(seq)
+                    if matches!(seq.entry, axo::store::Entry::RunEnd { .. }) =>
+                {
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the run ends while the relay is stalled");
+    drop(closed);
+
+    wait_until(|| {
+        events.lock().iter().rev().find_map(|event| match event {
+            ChatEvent::Live { live } => Some(idle(live)),
+            ChatEvent::Snapshot { state } => Some(idle(&state.live)),
+            _ => None,
+        }) == Some(true)
+    })
+    .await;
+    let unseen = || {
+        host.chats_list()
+            .unwrap()
+            .chats
+            .iter()
+            .any(|chat| chat.session_id == id && chat.unseen)
+    };
+    let marked = tokio::time::timeout(Duration::from_secs(1), async {
+        while !unseen() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .is_ok();
+    host.session_index.shutdown();
+    marked
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_completed_inside_a_lag_gap_marks_the_chat_unseen() {
+    assert!(run_in_lag_gap_marks_unseen(false).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_aborted_inside_a_lag_gap_leaves_the_chat_seen() {
+    assert!(!run_in_lag_gap_marks_unseen(true).await);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn working_chat_keeps_its_extension_scope_after_release() {
     let fixture = Fixture::new(vec![ScriptedTurn::HangUntilCancel]).await;

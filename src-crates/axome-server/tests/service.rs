@@ -51,6 +51,53 @@ async fn contention_precedes_database_open() -> Result<()> {
 }
 
 #[tokio::test]
+async fn failed_start_leaves_no_engine_or_endpoint() -> Result<()> {
+    let config = tempfile::tempdir()?;
+    let data = tempfile::tempdir()?;
+    let listen = std::net::UdpSocket::bind("127.0.0.1:0")?.local_addr()?;
+    let coordinator = Identity::load_or_generate(config.path(), "coordinator")?.id();
+    // The relay pin is only checked once the network endpoint is bound, after the engine starts.
+    let mirror = data.path().join("membership.json");
+    fs::write(
+        &mirror,
+        serde_json::json!({
+            "coordinator_id": coordinator.to_string(),
+            "synced_at": "2026-01-01T00:00:00Z",
+            "machines": [],
+            "relays": [{ "url": "https://relay.invalid", "pin": "not-a-pin" }],
+        })
+        .to_string(),
+    )?;
+    let options = || {
+        let mut options = serve_dirs(config.path(), data.path());
+        options.listen = Some(listen);
+        options
+    };
+    let dirs = options().dirs;
+    let error = serve(options()).await.err().expect("bad relay pin");
+    assert!(
+        format!("{error:#}").contains("certificate pin"),
+        "{error:#}"
+    );
+    std::net::UdpSocket::bind(listen).expect("network endpoint closed");
+    assert!(dirs.data.join("server.db").exists());
+    // SQLite removes the WAL when the last connection closes, i.e. once the engine is gone.
+    timeout(Duration::from_secs(5), async {
+        while dirs.data.join("server.db-wal").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("engine dropped its database");
+
+    fs::remove_file(&mirror)?;
+    let handle = serve(options()).await?;
+    assert_eq!(handle.network_addr, Some(listen));
+    handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn local_identity_connects_without_pairing() -> Result<()> {
     let daemon = Daemon::start(None).await?;
     let dirs = serve_dirs(daemon.config.path(), daemon.data.path()).dirs;

@@ -8,8 +8,9 @@
     "core:window:allow-destroy",
     "core:window:allow-set-decorations",
     "core:webview:allow-set-webview-zoom",
-    "dialog:default",
-    "opener:default",
+    "dialog:allow-save",
+    "opener:allow-open-url",
+    "opener:allow-default-urls",
     "clipboard-manager:allow-write-text",
     "clipboard-manager:allow-read-text"
   ]

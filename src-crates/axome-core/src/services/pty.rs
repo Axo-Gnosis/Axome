@@ -281,8 +281,6 @@ struct PtyStreamState {
     overflow_warned: bool,
     output_offset: u64,
     event_sequence: u64,
-    /// Epoch milliseconds, set with `exit_code`.
-    finished_at: Option<i64>,
     exit_code: Option<Option<i32>>,
 }
 
@@ -362,7 +360,6 @@ impl PtyStream {
                 overflow_warned: false,
                 output_offset: 0,
                 event_sequence: 0,
-                finished_at: None,
                 exit_code: None,
             }),
         }
@@ -415,7 +412,6 @@ impl PtyStream {
 
     fn complete(&self, code: Option<i32>) {
         let mut state = self.state.lock();
-        state.finished_at = Some(chrono::Utc::now().timestamp_millis());
         state.exit_code = Some(code);
         self.emit_payload_locked(
             &mut state,
@@ -1212,13 +1208,6 @@ impl PtyService {
                 .exit_code()
                 .map_or(PtyRunState::Live, PtyRunState::Completed),
         )
-    }
-
-    /// Finish time and exit code of a retained local run that already exited.
-    pub(crate) fn finished(&self, run_id: &str) -> Option<(i64, Option<i32>)> {
-        let local = self.local(run_id).ok()?;
-        let state = local.stream.state.lock();
-        Some((state.finished_at?, state.exit_code?))
     }
 
     /// End a live local process without retiring its run: the reader then

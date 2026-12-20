@@ -81,7 +81,7 @@ impl Host {
         active_file_path: Option<String>,
         cols: u16,
         rows: u16,
-        completed: Option<CompletedRunSink>,
+        completed: CompletedRunSink,
     ) -> Result<(), ApiError> {
         let task = self
             .tasks
@@ -160,7 +160,7 @@ impl Host {
             cols,
             rows,
             on_exit,
-            completed,
+            Some(completed),
         );
         if matches!(
             &result,

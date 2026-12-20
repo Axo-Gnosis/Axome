@@ -1,6 +1,6 @@
 use crate::errors::ApiError;
 use crate::events::{deliver, EventSink, HostEvent};
-use crate::services::completed_runs::{CompletedRun, RunIdentity};
+use crate::services::completed_runs::{CompletedRun, CompletedRunStore, RunIdentity};
 use crate::services::folders::resolve_folder;
 use crate::services::integrations::IntegrationService;
 use crate::services::{
@@ -31,6 +31,10 @@ pub struct HostOptions {
     pub db_file: &'static str,
     pub supervision: Supervision,
     pub bun: Option<PathBuf>,
+    /// Transcripts of finished runs are bounded by both count and age: a host
+    /// that ran hundreds of tasks today must not fill its disk either way.
+    pub completed_runs_kept: usize,
+    pub completed_run_age: chrono::Duration,
 }
 
 impl HostOptions {
@@ -40,6 +44,8 @@ impl HostOptions {
             db_file,
             supervision: Supervision::default(),
             bun: None,
+            completed_runs_kept: 200,
+            completed_run_age: chrono::Duration::days(7),
         }
     }
 }
@@ -120,6 +126,11 @@ impl Host {
                 }
             })
         };
+        let runs = RunCoordinator::new(Arc::new(CompletedRunStore::new(
+            Arc::clone(&db),
+            options.completed_runs_kept,
+            options.completed_run_age,
+        )));
         Ok(Self {
             admission,
             db,
@@ -127,7 +138,7 @@ impl Host {
                 let events = Arc::clone(&events);
                 move || deliver(&events, HostEvent::ActiveWorkChanged)
             }),
-            runs: RunCoordinator::default(),
+            runs,
             git: Arc::clone(&git),
             files: FileService::default(),
             lsp: LspService::new(),
@@ -256,13 +267,6 @@ impl Host {
         });
         let lsp_cleaned = self.lsp.kill_all();
         (pty_cleaned, lsp_cleaned)
-    }
-
-    pub fn configure_completed_runs(
-        &self,
-        store: Arc<crate::services::completed_runs::CompletedRunStore>,
-    ) {
-        self.runs.configure_completed_runs(store);
     }
 
     pub fn run_status(

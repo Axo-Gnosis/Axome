@@ -3,7 +3,6 @@ use crate::{
     wire::{read_frame, write_frame_with_limit},
     MachineId, RemoteError,
 };
-use axome_protocol::chat::ChatPart;
 use axome_protocol::machines::MachineRoute;
 use axome_protocol::rpc::{
     EventFrame, Open, Reply, Request, Response, Routed, WireError, ALPN, MAX_FRAME_BYTES,
@@ -15,7 +14,6 @@ use std::time::Duration;
 use tokio::time::timeout;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// One authenticated connection to an Axome server.
 pub struct RemoteClient {
@@ -60,8 +58,9 @@ impl RemoteClient {
         self.connection.path_events().next().await;
     }
 
-    /// Run one request/response exchange. Normal RPCs have a deadline;
-    /// messages carrying Content attachments take as long as the upload needs.
+    /// Run one request/response exchange. It ends when the reply arrives or the
+    /// connection closes (see `transport::IDLE_TIMEOUT`); a caller that must
+    /// not wait on a live but stuck peer sets its own bound.
     ///
     /// An RPC may carry a file body, so its open frame is bounded by the
     /// whole-frame ceiling rather than the small intake cap. The daemon only
@@ -77,26 +76,7 @@ impl RemoteClient {
             host: host.map(str::to_owned),
             open: BorrowedOpen::Rpc(request),
         };
-        let unbounded = match request {
-            // Attachments upload up to MAX_CONTENT_BYTES; that takes as long as the link needs.
-            Request::ChatPrompt { parts, .. }
-            | Request::ChatSteer { parts, .. }
-            | Request::ChatFollowUp { parts, .. } => parts
-                .iter()
-                .any(|part| matches!(part, ChatPart::Content { .. })),
-            _ => false,
-        };
-        if unbounded {
-            return self.exchange(&open).await;
-        }
-        timeout(REQUEST_TIMEOUT, self.exchange(&open))
-            .await
-            .map_err(|_| {
-                RemoteError::Timeout(format!(
-                    "remote request timed out after {} seconds",
-                    REQUEST_TIMEOUT.as_secs()
-                ))
-            })?
+        self.exchange(&open).await
     }
 
     pub async fn call_as<T>(

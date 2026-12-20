@@ -53,7 +53,7 @@ impl Host {
                     cols,
                     rows,
                     None,
-                    completed,
+                    Some(completed),
                 )?;
                 Ok(launch.startup)
             })();
