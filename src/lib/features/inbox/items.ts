@@ -4,7 +4,7 @@ import { chatHostKey, meaningfulChatTitle } from '$lib/features/chat/identity'
 import type { ChatRow } from '$lib/types/backend'
 import { hostOf } from '$lib/utils/location'
 
-export interface SessionItem extends ChatRow {
+export interface InboxItem extends ChatRow {
   key: string
   title: string
   location: string
@@ -15,16 +15,16 @@ export interface SessionItem extends ChatRow {
   selected: boolean
 }
 
-export function buildSessionItems(
+export function buildInboxItems(
   rows: readonly ChatRow[],
   active: readonly ActiveChat[],
   view: {
     locationLabel(folderPath: string): string
     machineName(host: string | null): string
-    isConnected(host: string | null): boolean
+    isMachineConnected(host: string | null): boolean
     isChatSelected(folderPath: string, sessionId: string): boolean
   }
-): SessionItem[] {
+): InboxItem[] {
   const live = new Map(active.map((chat) => [chatHostKey(chat.folderPath, chat.sessionId), chat]))
   // Only journals make rows: live sessions can also be unwritten drafts.
   return rows.map((row) => {
@@ -43,7 +43,7 @@ export function buildSessionItems(
       updatedAt,
       updatedMs: parseTimestamp(updatedAt),
       tone: chat?.summary.tone ?? 'idle',
-      offline: !view.isConnected(host),
+      offline: !view.isMachineConnected(host),
       selected: view.isChatSelected(folderPath, sessionId)
     }
   })
@@ -58,21 +58,21 @@ export const sections = {
 } as const
 export type Section = keyof typeof sections
 
-export function needsAttention(item: SessionItem): boolean {
+export function needsAttention(item: InboxItem): boolean {
   return item.tone === 'waiting' || (item.unseen && !item.selected)
 }
 
-export function sectionOf(item: SessionItem): Section {
+export function sectionOf(item: InboxItem): Section {
   if (item.done) return 'done'
   if (item.pinned) return 'pinned'
   if (needsAttention(item)) return 'needs'
   return item.tone === 'working' ? 'working' : 'chats'
 }
 
-export type SessionSort = 'updated:desc' | 'updated:asc' | 'messages:desc'
-export const DEFAULT_SESSION_SORT: SessionSort = 'updated:desc'
+export type InboxSort = 'updated:desc' | 'updated:asc' | 'messages:desc'
+export const DEFAULT_INBOX_SORT: InboxSort = 'updated:desc'
 
-export function sortSessionItems(items: readonly SessionItem[], sort: SessionSort): SessionItem[] {
+export function sortInboxItems(items: readonly InboxItem[], sort: InboxSort): InboxItem[] {
   const list = [...items]
   if (sort === 'updated:desc') return list.sort((a, b) => b.updatedMs - a.updatedMs)
   if (sort === 'updated:asc') {
@@ -88,15 +88,12 @@ export function sortSessionItems(items: readonly SessionItem[], sort: SessionSor
 }
 
 /** The non-empty inbox sections in display order, each sorted. Offline rows keep their section. */
-export function groupInbox(
-  items: readonly SessionItem[],
-  sort: SessionSort
-): { section: Section; rows: SessionItem[] }[] {
+export function groupInbox(items: readonly InboxItem[], sort: InboxSort): { section: Section; rows: InboxItem[] }[] {
   const grouped = Map.groupBy(items, sectionOf)
   return (Object.keys(sections) as Section[]).flatMap((section) => {
     const group = grouped.get(section)
     if (!group) return []
-    const rows = sortSessionItems(group, sort)
+    const rows = sortInboxItems(group, sort)
     // Questions and reviews come before chats that are only unseen.
     if (section === 'needs') rows.sort((a, b) => Number(b.tone === 'waiting') - Number(a.tone === 'waiting'))
     return [{ section, rows }]
@@ -104,7 +101,7 @@ export function groupInbox(
 }
 
 /** What a chat can do right now; the inbox row and the command palette share it. */
-export function chatActions({ done, tone, offline }: Pick<SessionItem, 'done' | 'tone' | 'offline'>) {
+export function chatActions({ done, tone, offline }: Pick<InboxItem, 'done' | 'tone' | 'offline'>) {
   const busy = tone !== 'idle'
   return {
     canFinish: !offline && !done && !busy,

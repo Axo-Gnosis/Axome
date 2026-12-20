@@ -9,11 +9,22 @@ use axome_protocol::rpc::{
     MAX_REQUEST_FRAME_BYTES,
 };
 use futures_util::{stream, Stream, StreamExt};
+use iroh::endpoint::ConnectionError;
 use serde::Serialize;
 use std::time::Duration;
 use tokio::time::timeout;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Application close code of a loopback connection the service ended because a
+/// quit was requested. Every other close (SIGTERM, restart, crash) leaves a
+/// client free to reconnect.
+pub const QUIT_CLOSE_CODE: u32 = 2;
+
+/// Whether the service ended this connection on a requested quit.
+pub fn is_quit(error: &ConnectionError) -> bool {
+    matches!(error, ConnectionError::ApplicationClosed(close) if close.error_code == QUIT_CLOSE_CODE.into())
+}
 
 /// One authenticated connection to an Axome server.
 pub struct RemoteClient {
@@ -159,14 +170,25 @@ impl RemoteClient {
     }
 
     /// Resolve when QUIC closes locally or remotely.
-    pub fn closed(
-        &self,
-    ) -> impl std::future::Future<Output = iroh::endpoint::ConnectionError> + '_ {
+    pub fn closed(&self) -> impl std::future::Future<Output = ConnectionError> + '_ {
         self.connection.closed()
     }
 
+    /// The service closed this connection on a requested quit. A shutting-down
+    /// service closes the connection before it ends any stream, so this is
+    /// settled by the time a stream on it ends.
+    pub fn closed_by_quit(&self) -> bool {
+        self.connection
+            .close_reason()
+            .is_some_and(|error| is_quit(&error))
+    }
+
+    /// A connection the service already closed keeps that close as its reason:
+    /// a later local close would replace it in `closed()`.
     pub fn close(&self) {
-        self.connection.close(0u32.into(), b"bye");
+        if self.connection.close_reason().is_none() {
+            self.connection.close(0u32.into(), b"bye");
+        }
     }
 }
 

@@ -594,7 +594,7 @@ mod tests {
                                 &context,
                                 &b,
                                 Request::GitWatch {
-                                    project_path: path.clone()
+                                    folder_path: path.clone()
                                 }
                             ),
                             release(&b, &path)

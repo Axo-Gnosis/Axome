@@ -50,13 +50,13 @@ bun -e '
   const text = fs.existsSync(path) ? fs.readFileSync(path, "utf-8") : "{}";
   const settings = Bun.JSONC.parse(text);
   const dev = { id, addresses: ["127.0.0.1:" + port] };
-  const current = settings.remotes?.dev;
+  const current = settings.machines?.dev;
   if (current?.id === id && current.addresses?.length === 1 && current.addresses[0] === dev.addresses[0]) process.exit(0);
   try { JSON.parse(text); } catch {
-    console.error(`dev-remote: set remotes.dev to ${JSON.stringify(dev)} in ${path}; it has comments a rewrite would drop`);
+    console.error(`dev-remote: set machines.dev to ${JSON.stringify(dev)} in ${path}; it has comments a rewrite would drop`);
     process.exit(1);
   }
-  settings.remotes = { ...settings.remotes, dev };
+  settings.machines = { ...settings.machines, dev };
   fs.writeFileSync(path, JSON.stringify(settings, null, 2) + "\n");
 ' $hub_settings $AXOME_DEV_PORT $remote_id; or exit 1
 

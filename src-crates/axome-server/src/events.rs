@@ -6,6 +6,7 @@ use axome_protocol::{
     settings::{SettingsChangedEvent, SettingsLayerKind},
 };
 use std::{
+    collections::VecDeque,
     path::Path,
     sync::{Arc, Weak},
 };
@@ -37,7 +38,7 @@ pub(crate) fn host_sink(events: HostEvents) -> (EventSink<HostEvent>, GlobalSett
     (sink, changes)
 }
 
-/// Diffs the remotes after each global settings change. Ends when the host
+/// Diffs the machines after each global settings change. Ends when the host
 /// drops its sink or the context is gone.
 pub(crate) async fn announce_machines(
     context: Weak<ServerContext>,
@@ -49,7 +50,7 @@ pub(crate) async fn announce_machines(
         let Some(context) = context.upgrade() else {
             return;
         };
-        if tokio::task::spawn_blocking(move || context.remotes_changed())
+        if tokio::task::spawn_blocking(move || context.global_settings_changed())
             .await
             .is_err()
         {
@@ -98,6 +99,70 @@ fn to_wire(event: HostEvent) -> Option<HostEventWire> {
     }
 }
 
+/// One session's view of events: the service-wide channel and the session's
+/// forwarded one (other machines' events and statuses), through the claim
+/// filter. A lag on either side becomes a `Resync`; every `Resync`, lagged
+/// or forwarded, is followed by the current status of each machine the
+/// session reaches, because a lost status is not something a client can refetch.
+pub(crate) struct Subscription {
+    session: Arc<Mutex<Session>>,
+    service: broadcast::Receiver<Arc<EventFrame>>,
+    forwarded: broadcast::Receiver<Arc<EventFrame>>,
+    /// Received but not yet delivered, so `next` is cancel-safe.
+    pending: VecDeque<Arc<EventFrame>>,
+}
+
+impl Subscription {
+    pub(crate) async fn new(session: Arc<Mutex<Session>>, events: &HostEvents) -> Self {
+        let forwarded = session.lock().await.forwarded.subscribe();
+        Self {
+            session,
+            service: events.subscribe(),
+            forwarded,
+            pending: VecDeque::new(),
+        }
+    }
+
+    /// The next frame this session may see; `None` once the service's channel closes.
+    pub(crate) async fn next(&mut self) -> Option<Arc<EventFrame>> {
+        loop {
+            if self.pending.is_empty() {
+                let received = tokio::select! {
+                    event = self.service.recv() => event,
+                    event = self.forwarded.recv() => event,
+                };
+                let frame = match received {
+                    Ok(frame) => frame,
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!(skipped, "host events stream lagged");
+                        Arc::new(EventFrame::Resync)
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return None,
+                };
+                self.pending.push_back(frame);
+            }
+            let frame = Arc::clone(&self.pending[0]);
+            let statuses = if matches!(frame.as_ref(), EventFrame::Resync) {
+                let session = self.session.lock().await;
+                session
+                    .upstreams
+                    .values()
+                    .filter_map(|upstream| upstream.status())
+                    .map(Arc::new)
+                    .collect()
+            } else if claimed(&self.session, &frame).await {
+                Vec::new()
+            } else {
+                self.pending.pop_front();
+                continue;
+            };
+            self.pending.pop_front();
+            self.pending.extend(statuses);
+            return Some(frame);
+        }
+    }
+}
+
 pub(crate) async fn run(
     session: Arc<Mutex<Session>>,
     events: HostEvents,
@@ -105,7 +170,7 @@ pub(crate) async fn run(
     mut send: axome_client::transport::SendStream,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let (generation, mut replaced, mut forwarded) = {
+    let (generation, mut replaced) = {
         let mut session = session.lock().await;
         if let Some((_, stop)) = session.events.take() {
             let _ = stop.send(true);
@@ -117,12 +182,12 @@ pub(crate) async fn run(
         let generation = session.next_events;
         let (stop, replaced) = watch::channel(false);
         session.events = Some((generation, stop));
-        (generation, replaced, session.forwarded.subscribe())
+        (generation, replaced)
     };
-    let mut receiver = events.subscribe();
+    let mut subscription = Subscription::new(Arc::clone(&session), &events).await;
 
     loop {
-        let received = tokio::select! {
+        let event = tokio::select! {
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
                     break;
@@ -137,23 +202,11 @@ pub(crate) async fn run(
             }
             _ = send.stopped() => break,
             _ = connection.closed() => break,
-            event = receiver.recv() => event,
-            event = forwarded.recv() => event,
+            event = subscription.next() => event,
         };
-        let event = match received {
-            Ok(event) => event,
-            Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                tracing::warn!(skipped, "host events stream lagged");
-                Arc::new(EventFrame::Host {
-                    host: None,
-                    event: HostEventWire::ExtensionsChanged(()),
-                })
-            }
-            Err(broadcast::error::RecvError::Closed) => break,
+        let Some(event) = event else {
+            break;
         };
-        if !claimed(&session, event.as_ref()).await {
-            continue;
-        }
         // Serialize the wire event through its Arc borrow to avoid a clone.
         if let Err(error) = write_frame(&mut send, event.as_ref()).await {
             tracing::debug!(%error, "host events stream closed");
@@ -172,7 +225,7 @@ pub(crate) async fn run(
     let _ = send.finish();
 }
 
-pub(crate) async fn claimed(session: &Mutex<Session>, frame: &EventFrame) -> bool {
+async fn claimed(session: &Mutex<Session>, frame: &EventFrame) -> bool {
     // Remote events were already filtered by the upstream session's claims.
     let EventFrame::Host { host: None, event } = frame else {
         return true;
@@ -214,7 +267,7 @@ pub(crate) async fn claimed(session: &Mutex<Session>, frame: &EventFrame) -> boo
 mod tests {
     use super::*;
     use axome_core::{Host, HostDirs, HostOptions};
-    use axome_protocol::settings::{RemoteSettings, WindowSettings};
+    use axome_protocol::settings::{MachineSettings, WindowSettings};
     use std::collections::BTreeMap;
 
     /// Hands every queued global change to the diff, as `announce_machines`
@@ -226,7 +279,7 @@ mod tests {
     ) -> usize {
         changes.recv().await.expect("global settings change");
         while changes.try_recv().is_ok() {}
-        context.remotes_changed();
+        context.global_settings_changed();
         let mut count = 0;
         while let Ok(frame) = frames.try_recv() {
             if matches!(
@@ -243,7 +296,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn global_settings_change_announces_machines_only_when_remotes_differ() {
+    async fn global_settings_change_announces_machines_only_when_machines_differ() {
         let scratch = tempfile::tempdir().unwrap();
         let (events, mut frames) = broadcast::channel(64);
         let (sink, mut changes) = host_sink(events.clone());
@@ -254,14 +307,14 @@ mod tests {
         .unwrap();
         let context = ServerContext::for_test(&host, events);
 
-        let remotes = BTreeMap::from([(
+        let machines = BTreeMap::from([(
             "home".to_string(),
-            RemoteSettings {
+            MachineSettings {
                 id: "a".repeat(64),
                 addresses: Vec::new(),
             },
         )]);
-        host.settings_replace_remotes(BTreeMap::new(), remotes)
+        host.settings_replace_machines(BTreeMap::new(), machines)
             .unwrap();
         assert_eq!(announced(&context, &mut changes, &mut frames).await, 1);
 
@@ -271,5 +324,85 @@ mod tests {
         })
         .unwrap();
         assert_eq!(announced(&context, &mut changes, &mut frames).await, 0);
+    }
+}
+
+#[cfg(test)]
+mod subscription_tests {
+    use super::*;
+    use crate::{route::Upstream, session::paired_session};
+    use axome_protocol::machines::{MachineState, MachineStatus};
+
+    fn chats() -> Arc<EventFrame> {
+        Arc::new(EventFrame::Host {
+            host: None,
+            event: HostEventWire::ChatsChanged(()),
+        })
+    }
+
+    fn unreachable() -> MachineStatus {
+        MachineStatus {
+            state: MachineState::Unreachable,
+            last_error: Some("gone".into()),
+            route: None,
+        }
+    }
+
+    /// A session reaching machine `b`, whose only `Unreachable` frame was lost,
+    /// with both of its channels holding two frames.
+    async fn subscribed() -> (HostEvents, HostEvents, Subscription) {
+        let session = Arc::new(paired_session("subscriber"));
+        let (service, _) = broadcast::channel(2);
+        let forwarded = {
+            let mut session = session.lock().await;
+            session.forwarded = broadcast::channel(2).0;
+            session
+                .upstreams
+                .insert("b".into(), Upstream::reported("b", Some(unreachable())));
+            session.forwarded.clone()
+        };
+        let subscription = Subscription::new(session, &service).await;
+        (service, forwarded, subscription)
+    }
+
+    async fn expect_resync_then_status(subscription: &mut Subscription) {
+        assert!(matches!(
+            subscription.next().await.as_deref(),
+            Some(EventFrame::Resync)
+        ));
+        assert!(matches!(
+            subscription.next().await.as_deref(),
+            Some(EventFrame::HostStatus { host, status }) if host == "b" && *status == unreachable()
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_lag_on_the_service_channel_resyncs_with_current_statuses() {
+        let (service, _forwarded, mut subscription) = subscribed().await;
+        for _ in 0..3 {
+            service.send(chats()).unwrap();
+        }
+        expect_resync_then_status(&mut subscription).await;
+        // The stream goes on: the frames still buffered follow.
+        assert!(matches!(
+            subscription.next().await.as_deref(),
+            Some(EventFrame::Host { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_lag_on_the_forwarded_channel_resyncs_with_current_statuses() {
+        let (_service, forwarded, mut subscription) = subscribed().await;
+        for _ in 0..3 {
+            forwarded.send(chats()).unwrap();
+        }
+        expect_resync_then_status(&mut subscription).await;
+    }
+
+    #[tokio::test]
+    async fn a_forwarded_resync_is_followed_by_current_statuses() {
+        let (_service, forwarded, mut subscription) = subscribed().await;
+        forwarded.send(Arc::new(EventFrame::Resync)).unwrap();
+        expect_resync_then_status(&mut subscription).await;
     }
 }

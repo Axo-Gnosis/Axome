@@ -1,10 +1,20 @@
 use crate::common;
 use anyhow::Context;
-use axome_client::wire::RAW_TAG;
-use axome_lib::{pipe::Pipes, service::LocalService, EventSink};
+use axome_client::{client::is_quit, local, wire::RAW_TAG};
+use axome_lib::{
+    pipe::Pipes,
+    service::{LocalService, LocalServiceStatus},
+    EventSink,
+};
 use axome_protocol::local::HostDirs;
 use serde_json::{json, Value};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 use tokio::{sync::mpsc, time::timeout};
 
 fn channel<T: Send + 'static>() -> (EventSink<T>, mpsc::UnboundedReceiver<T>) {
@@ -136,5 +146,93 @@ async fn call_event_and_pty() -> anyhow::Result<()> {
     .await?;
     pipes.revoke("work");
     server.shutdown().await;
+    Ok(())
+}
+
+/// Open window `label`'s pipe; the receiver gets its messages, the flag its quit.
+async fn open_pipe(
+    pipes: &Arc<Pipes>,
+    service: &Arc<LocalService>,
+    label: &str,
+) -> anyhow::Result<(mpsc::UnboundedReceiver<String>, Arc<AtomicBool>)> {
+    let (messages, incoming) = channel();
+    let quit = Arc::new(AtomicBool::new(false));
+    let flag = quit.clone();
+    pipes
+        .open(label.into(), service.clone(), false, messages, move || {
+            flag.store(true, Ordering::SeqCst)
+        })
+        .await?;
+    Ok((incoming, quit))
+}
+
+async fn closed_message(incoming: &mut mpsc::UnboundedReceiver<String>) -> anyhow::Result<Value> {
+    let closed = timeout(Duration::from_secs(5), async {
+        loop {
+            let message: Value = serde_json::from_str(&incoming.recv().await.expect("no close"))?;
+            if message.get("closed").is_some() {
+                return anyhow::Ok(message);
+            }
+        }
+    })
+    .await??;
+    Ok(closed)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_requested_quit_closes_every_local_connection_as_quit() -> anyhow::Result<()> {
+    let Some(home) =
+        common::isolated("pipe::a_requested_quit_closes_every_local_connection_as_quit")
+    else {
+        return Ok(());
+    };
+    let dirs = HostDirs::under(&home);
+    let server = common::start_service(&dirs).await?;
+    let service = Arc::new(LocalService::new(dirs.clone(), Arc::new(|_| Ok(()))));
+    let pipes = Arc::new(Pipes::default());
+    let (mut incoming, quit) = open_pipe(&pipes, &service, "work").await?;
+    let other = local::connect(&dirs, &local::discover(&dirs)?).await?;
+    // A connection still in its handshake when shutdown starts gets an ordinary close.
+    other.server_config_get().await?;
+    pipes.send(
+        "work",
+        &json!({"id":1,"request":{"method":"service_quit","params":{}}}).to_string(),
+    )?;
+    // As the service's main loop does: shut down as soon as the quit is requested.
+    timeout(Duration::from_secs(5), server.quit_requested()).await?;
+    server.shutdown().await;
+    assert_eq!(
+        closed_message(&mut incoming).await?,
+        json!({"closed":{"reason":"quit"}})
+    );
+    assert!(quit.load(Ordering::SeqCst));
+    let error = timeout(Duration::from_secs(5), other.closed()).await?;
+    assert!(is_quit(&error), "{error:?}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ordinary_stop_is_a_plain_close() -> anyhow::Result<()> {
+    let Some(home) = common::isolated("pipe::an_ordinary_stop_is_a_plain_close") else {
+        return Ok(());
+    };
+    let dirs = HostDirs::under(&home);
+    let server = common::start_service(&dirs).await?;
+    let service = Arc::new(LocalService::new(dirs, Arc::new(|_| Ok(()))));
+    let pipes = Arc::new(Pipes::default());
+    let (mut incoming, quit) = open_pipe(&pipes, &service, "work").await?;
+    // As for SIGTERM: shutdown without a requested quit.
+    server.shutdown().await;
+    assert_eq!(closed_message(&mut incoming).await?, json!({"closed":{}}));
+    assert!(!quit.load(Ordering::SeqCst));
+    // The reconnect timer only discovers, so the gate offers a start.
+    assert!(open_pipe(&pipes, &service, "work").await.is_err());
+    assert_eq!(
+        service.status(),
+        LocalServiceStatus::Unavailable {
+            message: "Axome service is not running. Retry starts it.".into(),
+            can_start: true,
+        }
+    );
     Ok(())
 }

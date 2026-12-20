@@ -3,6 +3,7 @@ use crate::{
     EventSink,
 };
 use axome_client::{
+    client::is_quit,
     transport::SendStream,
     wire::{read_tagged_bytes, write_tagged_bytes},
     RemoteClient, RemoteError,
@@ -36,6 +37,14 @@ struct Call {
 enum Message {
     Reply { id: u64, response: Response },
     Event { event: EventFrame },
+    Closed { closed: Closed },
+}
+
+#[derive(Serialize)]
+struct Closed {
+    /// `"quit"` when the service closed on a requested quit; absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
 }
 
 #[derive(Default)]
@@ -72,15 +81,15 @@ struct Stream {
 }
 
 fn closed() -> ApiError {
-    ApiError::Remote("Desktop pipe is closed".into())
+    ApiError::Service("Desktop pipe is closed".into())
 }
 
 fn invalid(error: serde_json::Error) -> ApiError {
     ApiError::InvalidArgument(error.to_string())
 }
 
-fn remote(error: RemoteError) -> ApiError {
-    ApiError::Remote(error.to_string())
+fn service_error(error: RemoteError) -> ApiError {
+    ApiError::Service(error.to_string())
 }
 
 impl Pipe {
@@ -125,7 +134,7 @@ impl Pipes {
             },
         );
         let (client, live) = service.connect(start).await?;
-        let events = client.events().await.map_err(remote)?;
+        let events = client.events().await.map_err(service_error)?;
         let pipe = Arc::new(Pipe {
             client,
             _live: live,
@@ -140,17 +149,22 @@ impl Pipes {
             };
             doc.pipe = Some(pipe.clone());
         }
-        let pipes = Arc::downgrade(self);
+        // The pump can end while the connection lives on (the webview stopped
+        // reading, the event stream ended), so it closes the connection; the
+        // watcher owns cleanup and reports why the connection ended.
+        let pump = pipe.clone();
         tokio::spawn(async move {
             tokio::pin!(events);
             while let Some(Ok(event)) = events.next().await {
-                if matches!(event, EventFrame::ServiceStopping { quit: true }) {
-                    quit();
-                }
-                if !pipe.push(Message::Event { event }) {
+                if !pump.push(Message::Event { event }) {
                     break;
                 }
             }
+            pump.client.close();
+        });
+        let pipes = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let quit_observed = is_quit(&pipe.client.closed().await);
             if let Some(pipes) = pipes.upgrade() {
                 let mut docs = pipes.documents.lock();
                 if docs
@@ -161,8 +175,19 @@ impl Pipes {
                     docs.remove(&label);
                 }
             }
-            if let Some(sink) = pipe.messages.lock().take() {
-                let _ = sink(r#"{"closed":{}}"#.into());
+            // Each window's pipe is the one owner of "the service quit".
+            if quit_observed {
+                quit();
+            }
+            let closed = Message::Closed {
+                closed: Closed {
+                    reason: quit_observed.then_some("quit"),
+                },
+            };
+            if let (Some(sink), Ok(text)) =
+                (pipe.messages.lock().take(), serde_json::to_string(&closed))
+            {
+                let _ = sink(text);
             }
         });
         Ok(id)
@@ -202,7 +227,7 @@ impl Pipes {
             .client
             .open_stream(host.as_deref(), open)
             .await
-            .map_err(remote)?;
+            .map_err(service_error)?;
         let id = self.next_stream.fetch_add(1, Ordering::Relaxed);
         let (close, mut closed) = oneshot::channel();
         pipe.streams.lock().insert(
@@ -259,7 +284,7 @@ impl Pipes {
         let mut send = writer.lock().await;
         write_tagged_bytes(&mut *send, tag, body, MAX_FRAME_BYTES)
             .await
-            .map_err(remote)
+            .map_err(service_error)
     }
 
     pub fn stream_close(&self, label: &str, stream: u32) {

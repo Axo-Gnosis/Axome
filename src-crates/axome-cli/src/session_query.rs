@@ -1,6 +1,6 @@
 //! The CLI's chat search, shared by the Sessions picker and `/resume`
 //! completion. It is a subset of the desktop navigator's grammar
-//! (`src/lib/features/sessions/query.ts`): no `host:` (the CLI only lists this
+//! (`src/lib/features/inbox/query.ts`): no `host:` (the CLI only lists this
 //! machine) and no `is:needs` / `is:working` (it does not track active work).
 //! One addition: double quotes keep spaces inside a token (`path:"my repo"`).
 //! `session_query.examples.json` holds examples both test suites run.

@@ -9,7 +9,7 @@ import { retryCommitPrefs } from '$lib/features/git/commit.svelte'
 import { ensureGitWatch } from '$lib/features/git/state.svelte'
 import { refreshNotesForFolder } from '$lib/features/notes/state.svelte'
 import { notify } from '$lib/features/notifications/state.svelte'
-import { refreshChatLists } from '$lib/features/sessions/state.svelte'
+import { refreshChatLists } from '$lib/features/inbox/state.svelte'
 import { loadShells, loadShellsForFolder } from '$lib/features/shells/state.svelte'
 import { detectNix, getNixDetection } from '$lib/features/settings/state/nix.svelte'
 import { getSettingsLoadFolder } from '$lib/features/settings/dialog/state.svelte'
@@ -18,6 +18,7 @@ import { refreshExtensionsForHost } from '$lib/features/settings/state/extension
 import { refreshTasks } from '$lib/features/tasks/state.svelte'
 import { getActiveFolderPath } from '$lib/features/workbench/focus.svelte'
 import { getErrorMessage, logClientError } from '$lib/utils/client-error'
+import { coalesced } from '$lib/utils/coalesce'
 
 export function createHostRecovery(): HostClientOptions & { dispose(): void } {
   const lostLspFolders = new Map<string, number>()
@@ -79,12 +80,14 @@ export function createHostRecovery(): HostClientOptions & { dispose(): void } {
     }
   }
 
-  async function onReconnected(): Promise<void> {
-    if (disposed) return
-    connected = true
-    scheduleLspRecovery()
-    const current = ++generation
-    const active = () => !disposed && current === generation
+  // One pass at a time; a reconnect or `Resync` during a pass gets one trailing pass.
+  const recover = coalesced(recoverOnce)
+
+  // Re-read every snapshot this window mirrors. A disconnect fences off the rest of the pass.
+  async function recoverOnce(): Promise<void> {
+    if (disposed || !connected) return
+    const current = generation
+    const active = () => !disposed && connected && current === generation
     const folder = getActiveFolderPath()
 
     const jobs: { label: string; run: () => Promise<unknown> | void }[] = [
@@ -142,6 +145,12 @@ export function createHostRecovery(): HostClientOptions & { dispose(): void } {
     }
   }
 
+  function report(error: unknown): void {
+    if (disposed) return
+    logClientError('Host recovery failed', { error })
+    notify.error('Could not restore connection', getErrorMessage(error))
+  }
+
   function dispose(): void {
     disposed = true
     generation++
@@ -156,11 +165,14 @@ export function createHostRecovery(): HostClientOptions & { dispose(): void } {
       setHostConnection(state)
     },
     onReconnected() {
-      void onReconnected().catch((error: unknown) => {
-        if (disposed) return
-        logClientError('Host recovery failed', { error })
-        notify.error('Could not restore connection', getErrorMessage(error))
-      })
+      if (disposed) return
+      connected = true
+      scheduleLspRecovery()
+      void recover().catch(report)
+    },
+    onResync() {
+      // Before reconnect recovery has run, that pass covers what was lost.
+      if (!disposed && connected) void recover().catch(report)
     },
     onLspDisconnected,
     dispose

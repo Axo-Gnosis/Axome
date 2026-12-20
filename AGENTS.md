@@ -53,7 +53,7 @@ Axophyte ("Axo") may also be the persona you are running as. Its instructions go
 - Match the existing module split:
   - Svelte routes/components/stores in `src/`; shared desktop and web client in `src/lib/api/`
   - native shell in `src-tauri/src/` (windows, OS integration, service lifecycle and a frame pipe); native commands in `src-tauri/src/commands/`
-  - QUIC client, identity and local service discovery in `src-crates/axome-client`; terminal client in `src-crates/axome-cli`
+  - QUIC/iroh client, identity and local service discovery in `src-crates/axome-client`; terminal client in `src-crates/axome-cli`
   - service and routing between machines in `src-crates/axome-server`; only it runs the engine in `src-crates/axome-core`
   - serialized models in `src-crates/axome-protocol`
 - Frontend rules (Svelte 5, SvelteKit, UI component wrappers, Tailwind styling) live in `src/AGENTS.md`; read it before writing or editing anything under `src/`.

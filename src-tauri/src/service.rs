@@ -90,28 +90,19 @@ impl LocalService {
         let dirs = self.dirs.clone();
         tokio::task::spawn_blocking(move || {
             let service = local::discover_running(&dirs)
-                .map_err(|error| ApiError::Remote(error.to_string()))?;
+                .map_err(|error| ApiError::Service(error.to_string()))?;
             if !service.managed {
                 return Err(ApiError::InvalidArgument(
                     "This service is not a user systemd unit; restart it where it was started"
                         .into(),
                 ));
             }
-            local::restart_unit().map_err(|error| ApiError::Remote(error.to_string()))
+            local::restart_unit().map_err(|error| ApiError::Service(error.to_string()))
         })
         .await
         .map_err(|error| ApiError::Internal(error.to_string()))??;
         self.set(LocalServiceStatus::Starting);
         Ok(())
-    }
-
-    pub async fn stop(&self) -> Result<(), ApiError> {
-        let remote = |e: LocalServiceError| ApiError::Remote(e.to_string());
-        let service = local::discover(&self.dirs).map_err(remote)?;
-        let client = local::connect(&self.dirs, &service).await.map_err(remote)?;
-        let result = local::lifecycle("the quit request", client.service_quit()).await;
-        client.close();
-        result.map_err(|e| ApiError::Remote(e.to_string()))
     }
 
     /// Connect to the running service. Only `start` (the user asked for a
@@ -145,7 +136,7 @@ impl LocalService {
                     },
                 };
                 self.set(status);
-                Err(ApiError::Remote(error.to_string()))
+                Err(ApiError::Service(error.to_string()))
             }
         }
     }

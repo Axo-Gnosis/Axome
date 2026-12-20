@@ -851,7 +851,7 @@ fn recovery_error(mut error: ApiError, source: &Path, main: &Path, detail: &str)
         | ApiError::Database(message)
         | ApiError::Pty(message)
         | ApiError::NotFound(message)
-        | ApiError::Remote(message)
+        | ApiError::Service(message)
         | ApiError::DirtyWorktree { message }
         | ApiError::MergeConflicts { message }
         | ApiError::WorktreeHasChanges { message, .. }

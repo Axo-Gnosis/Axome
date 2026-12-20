@@ -1,4 +1,6 @@
+import { SvelteMap } from 'svelte/reactivity'
 import { backend } from '$lib/api/backend'
+import { getHostConnection } from '$lib/api/hostConnection.svelte'
 import type { Machine, MachineStatus } from '$lib/types/backend'
 import { getErrorMessage, logClientError } from '$lib/utils/client-error'
 import { locationKey, parseWorkspaceLink, splitLocation, type HostId } from '$lib/utils/location'
@@ -10,6 +12,10 @@ let statuses = $state<Record<HostId, MachineStatus>>({})
 let loadError = $state('')
 let loading: Promise<void> | undefined
 let revision = 0
+// Labels only: navigation awaits `backend.chats.home`, which validates and creates the folder.
+const homes = new SvelteMap<HostId | null, string>()
+const homeReads = new Map<HostId | null, number>()
+let homeRevision = 0
 
 const views = $derived(
   (inventory ?? []).map((machine): MachineView => ({
@@ -28,6 +34,29 @@ export function machineInventory() {
 
 export function machineLoadError() {
   return loadError
+}
+
+/** The local service is connected and, for a machine, its route is up. */
+export function isMachineConnected(host: HostId | null): boolean {
+  return (
+    (getHostConnection() ?? 'connected') === 'connected' &&
+    (host === null || views.some(({ id, state }) => id === host && state === 'connected'))
+  )
+}
+
+export function chatsHomeLabel(host: HostId | null): string | null {
+  return homes.get(host) ?? null
+}
+
+function refreshHome(host: HostId | null) {
+  const current = ++homeRevision
+  homeReads.set(host, current)
+  backend.chats
+    .home(host)
+    .then((path) => {
+      if (homeReads.get(host) === current) homes.set(host, path)
+    })
+    .catch((error) => logClientError('Failed to read the chats home', { host, error }))
 }
 
 export function machineName(host: HostId | null): string {
@@ -82,12 +111,24 @@ export function refreshMachines(): Promise<void> {
 /** One inventory and status feed per app shell, even with the sidebar closed. */
 export function initMachines(): () => void {
   let disposed = false
+  let online = new Set<HostId | null>()
+  // Refresh a host's Home label each time it (re)connects.
+  const stopHomes = $effect.root(() => {
+    $effect(() => {
+      const next = new Set([null, ...views.map(({ id }) => id)].filter(isMachineConnected))
+      for (const host of next) if (!online.has(host)) refreshHome(host)
+      online = next
+    })
+  })
   const listeners = [
     backend.machines.onChanged(() => {
       if (!disposed) void refreshMachines()
     }),
     backend.machines.onStatus(({ host, status }) => {
       if (!disposed) statuses[host] = status
+    }),
+    backend.settings.onChanged(({ layer }) => {
+      if (!disposed && layer === 'global' && isMachineConnected(null)) refreshHome(null)
     })
   ]
   void Promise.allSettled(listeners).then(() => {
@@ -99,6 +140,9 @@ export function initMachines(): () => void {
     disposed = true
     revision++
     loading = undefined
+    stopHomes()
+    homeReads.clear()
+    homes.clear()
     for (const listener of listeners) void listener.then((stop) => stop()).catch(() => {})
   }
 }

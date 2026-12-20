@@ -44,7 +44,7 @@ async fn routed_call(relay: SharedRelay) -> Result<Result<(), RemoteError>> {
     let id = b.handle.id.to_string();
     std::fs::write(
         a.config.path().join("settings.jsonc"),
-        serde_json::json!({"remotes":{"B":{"id":id,"addresses":[]}}}).to_string(),
+        serde_json::json!({"machines":{"B":{"id":id,"addresses":[]}}}).to_string(),
     )?;
     let result = client
         .call(Some(&id), &Request::FolderHome {})

@@ -169,7 +169,7 @@ mod tests {
             "formatting",
             "shell",
             "lsp",
-            "remotes",
+            "machines",
             "axo",
         ] {
             assert!(rendered.contains(section), "schema includes {section}");

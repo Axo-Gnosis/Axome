@@ -3,7 +3,7 @@
   import { BlurFade } from '$lib/components/ui/blur-fade'
   import { Button } from '$lib/components/ui/button'
   import { DEFAULT_PERSONA_DESCRIPTION } from '$lib/features/chat/format'
-  import LocationPicker from '$lib/features/locations/LocationPicker.svelte'
+  import LocationPicker from '$lib/features/inbox/LocationPicker.svelte'
   import { openSettingsPage } from '$lib/features/settings/dialog/actions'
   import { openDraftAt } from '$lib/features/workbench/state.svelte'
   import Icon from '$lib/icons/Icon.svelte'

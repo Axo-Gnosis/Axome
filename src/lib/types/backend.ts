@@ -1426,7 +1426,7 @@ interface EffectiveSettings {
   formatting: FormattingSettings
   shell: ShellSettings
   lsp: { servers: Record<string, EffectiveLspServerSettings> }
-  remotes: Record<string, { id: string; addresses: string[] }>
+  machines: Record<string, { id: string; addresses: string[] }>
 }
 
 type SettingsLayerKind = 'global' | 'folder'

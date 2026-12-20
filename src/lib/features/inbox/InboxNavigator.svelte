@@ -6,30 +6,22 @@
   import * as Tooltip from '$lib/components/ui/tooltip'
   import SidebarDivision from '$lib/components/layout/SidebarDivision.svelte'
   import { getActiveChats } from '$lib/features/active-work/state.svelte'
-  import { locationLabel } from '$lib/features/locations'
-  import { getMachines, machineName } from '$lib/features/machines/state.svelte'
+  import { getMachines, isMachineConnected, machineName } from '$lib/features/machines/state.svelte'
   import { openChat } from '$lib/features/workbench/state.svelte'
   import { isChatSelected } from '$lib/features/workbench/openItems.svelte'
   import { logicalKey } from '$lib/utils/keyboardEvent'
-  import {
-    buildSessionItems,
-    DEFAULT_SESSION_SORT,
-    groupInbox,
-    sections,
-    sortSessionItems,
-    type SessionSort
-  } from './items'
-  import { matchesSessionItem, parseSessionQuery } from './query'
-  import SessionFilterMenu from './SessionFilterMenu.svelte'
-  import SessionRow from './SessionRow.svelte'
-  import { getChatRows, isHostListed, isConnected } from './state.svelte'
+  import { buildInboxItems, DEFAULT_INBOX_SORT, groupInbox, sections, sortInboxItems, type InboxSort } from './items'
+  import { matchesInboxItem, parseInboxQuery } from './query'
+  import InboxFilterMenu from './InboxFilterMenu.svelte'
+  import InboxRow from './InboxRow.svelte'
+  import { getChatRows, isHostListed, locationLabel } from './state.svelte'
 
   const SEARCH_PAGE = 100
   const KBD_HINT_CLASS = 'h-4 min-w-4 px-1 text-2xs'
   let { onContextMenuOpen }: { onContextMenuOpen: () => void } = $props()
   let doneLimit = $state(5)
   let query = $state('')
-  let sort = $state<SessionSort>(DEFAULT_SESSION_SORT)
+  let sort = $state<InboxSort>(DEFAULT_INBOX_SORT)
   let searchLimit = $state(SEARCH_PAGE)
   let searchInput = $state<HTMLInputElement | null>(null)
   let searchFocused = $state(false)
@@ -49,15 +41,15 @@
 
   const loaded = $derived(isHostListed(null) || getMachines().some(({ id }) => isHostListed(id)))
   const items = $derived(
-    buildSessionItems(getChatRows(), getActiveChats(), { locationLabel, machineName, isConnected, isChatSelected })
+    buildInboxItems(getChatRows(), getActiveChats(), { locationLabel, machineName, isMachineConnected, isChatSelected })
   )
-  const parsed = $derived(parseSessionQuery(query))
+  const parsed = $derived(parseInboxQuery(query))
   const searching = $derived(query.trim() !== '')
   const matches = $derived.by(() => {
     if (!searching) return []
     const now = Date.now()
-    return sortSessionItems(
-      items.filter((item) => matchesSessionItem(item, parsed, now)),
+    return sortInboxItems(
+      items.filter((item) => matchesInboxItem(item, parsed, now)),
       sort
     )
   })
@@ -82,14 +74,14 @@
     resetSearchPosition()
   }
 
-  function setSort(next: SessionSort) {
+  function setSort(next: InboxSort) {
     sort = next
     resetSearchPosition()
   }
 
   async function scrollFocusedRowIntoView(index: number) {
     await tick()
-    listEl?.querySelector<HTMLElement>(`[data-session-row-idx="${index}"]`)?.scrollIntoView({ block: 'nearest' })
+    listEl?.querySelector<HTMLElement>(`[data-inbox-row-idx="${index}"]`)?.scrollIntoView({ block: 'nearest' })
   }
 
   function searchKeydown(event: KeyboardEvent) {
@@ -133,12 +125,12 @@
     onblur={() => (searchFocused = false)}
     onkeydown={searchKeydown}
   >
-    <SessionFilterMenu
+    <InboxFilterMenu
       bind:open={filterMenuOpen}
       {query}
       {parsed}
       {sort}
-      active={searching || sort !== DEFAULT_SESSION_SORT}
+      active={searching || sort !== DEFAULT_INBOX_SORT}
       {items}
       onQueryChange={setQuery}
       onSortChange={setSort}
@@ -160,7 +152,7 @@
             <span class="font-mono text-xs text-subtle tabular-nums">{rows.length}</span>
           {/snippet}
           {#each rows.slice(0, limit) as item, idx (item.key)}
-            <SessionRow
+            <InboxRow
               {item}
               variant={searching ? 'search' : item.done ? 'compact' : 'active'}
               needles={parsed.texts}

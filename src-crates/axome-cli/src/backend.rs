@@ -2,7 +2,10 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 use anyhow::{anyhow, Result};
 use axome_client::{
@@ -20,7 +23,7 @@ use axome_protocol::{
     rpc::{ChatDown, EventFrame, HostEventWire, Open},
     session::ChatRow,
 };
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
 use tokio::{runtime::Runtime, sync::mpsc};
 
 /// Lightweight, cloneable host notifications for the CLI event loop.
@@ -38,6 +41,56 @@ pub enum HostNotice {
         id: String,
         problem: AxoExtensionProblem,
     },
+    /// Events were lost: re-read everything a change notice would.
+    Resync,
+}
+
+/// The service's notices for this CLI. Queued `Resync`s collapse into one:
+/// a burst of them asks for one re-read, not one per frame.
+pub(crate) struct HostNotices {
+    notices: mpsc::Receiver<HostNotice>,
+    resync_queued: Arc<AtomicBool>,
+}
+
+impl HostNotices {
+    fn forward<E: Send>(
+        events: impl Stream<Item = Result<EventFrame, E>> + Send + 'static,
+    ) -> Self {
+        let (tx, notices) = mpsc::channel(128);
+        let resync_queued = Arc::new(AtomicBool::new(false));
+        let queued = Arc::clone(&resync_queued);
+        tokio::spawn(async move {
+            tokio::pin!(events);
+            while let Some(Ok(frame)) = events.next().await {
+                let notice = match frame {
+                    // The CLI is local-only: events relayed from other machines are not ours.
+                    EventFrame::Host { host: None, event } => map_host_event(event),
+                    EventFrame::Resync if !queued.swap(true, Ordering::AcqRel) => {
+                        Some(HostNotice::Resync)
+                    }
+                    _ => None,
+                };
+                if let Some(notice) = notice {
+                    if tx.send(notice).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        Self {
+            notices,
+            resync_queued,
+        }
+    }
+
+    pub(crate) async fn recv(&mut self) -> Option<HostNotice> {
+        let notice = self.notices.recv().await;
+        if matches!(notice, Some(HostNotice::Resync)) {
+            // Cleared before the re-read runs, so a later loss gets its own.
+            self.resync_queued.store(false, Ordering::Release);
+        }
+        notice
+    }
 }
 
 /// Active subscription to a chat session's event stream.
@@ -70,6 +123,40 @@ impl ChatSubscription {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_burst_of_resyncs_queues_one_reread_and_a_later_one_another() {
+        // One thread: the forwarder drains every queued frame before the first `recv` returns.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let chats = || EventFrame::Host {
+                host: None,
+                event: HostEventWire::ChatsChanged(()),
+            };
+            let (tx, mut rx) = mpsc::unbounded_channel::<Result<EventFrame, ()>>();
+            let mut notices =
+                HostNotices::forward(futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx)));
+            for frame in [
+                EventFrame::Resync,
+                EventFrame::Resync,
+                chats(),
+                EventFrame::Resync,
+            ] {
+                tx.send(Ok(frame)).unwrap();
+            }
+            assert!(matches!(notices.recv().await, Some(HostNotice::Resync)));
+            assert!(matches!(
+                notices.recv().await,
+                Some(HostNotice::ChatsChanged)
+            ));
+            tx.send(Ok(EventFrame::Resync)).unwrap();
+            drop(tx);
+            assert!(matches!(notices.recv().await, Some(HostNotice::Resync)));
+            assert!(notices.recv().await.is_none());
+        });
+    }
 
     #[test]
     fn reconnect_to_service_can_reattach_after_cli_shutdown() -> Result<()> {
@@ -204,10 +291,22 @@ fn map_host_event(event: HostEventWire) -> Option<HostNotice> {
     }
 }
 
+/// The service ended the connection on a requested quit.
+#[derive(Debug)]
+pub struct ServiceQuit;
+
+impl std::fmt::Display for ServiceQuit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The Axome service quit.")
+    }
+}
+
+impl std::error::Error for ServiceQuit {}
+
 fn api_error(error: RemoteError) -> ApiError {
     match error {
         RemoteError::Wire(error) => error.into(),
-        error => ApiError::Remote(error.to_string()),
+        error => ApiError::Service(error.to_string()),
     }
 }
 
@@ -275,23 +374,8 @@ impl Backend {
         Ok(())
     }
 
-    pub(crate) async fn subscribe_host_events(&self) -> Result<mpsc::Receiver<HostNotice>> {
-        let events = self.client.events().await?;
-        let (tx, rx) = mpsc::channel(128);
-        tokio::spawn(async move {
-            tokio::pin!(events);
-            while let Some(Ok(frame)) = events.next().await {
-                let EventFrame::Host { event, .. } = frame else {
-                    continue;
-                };
-                if let Some(notice) = map_host_event(event) {
-                    if tx.send(notice).await.is_err() {
-                        break;
-                    }
-                }
-            }
-        });
-        Ok(rx)
+    pub(crate) async fn subscribe_host_events(&self) -> Result<HostNotices> {
+        Ok(HostNotices::forward(self.client.events().await?))
     }
 
     pub(crate) async fn chat_attach(
@@ -324,6 +408,16 @@ impl Backend {
 
     pub(crate) fn shutdown(&self) {
         self.client.close();
+    }
+
+    /// `error` as the connection's close reason when the service quit, so the
+    /// answer does not depend on which stream noticed the close first.
+    pub(crate) fn close_reason(&self, error: anyhow::Error) -> anyhow::Error {
+        if self.client.closed_by_quit() {
+            ServiceQuit.into()
+        } else {
+            error
+        }
     }
 }
 

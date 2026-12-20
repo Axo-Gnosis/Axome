@@ -34,8 +34,10 @@ pub enum ApiError {
     #[error("Internal error: {0}")]
     Internal(String),
 
-    #[error("Remote error: {0}")]
-    Remote(String),
+    /// Reaching or managing the Axome service failed: the local service
+    /// lifecycle, the desktop pipe, or a client call that never got a reply.
+    #[error("Service error: {0}")]
+    Service(String),
 
     #[error("Host {host} unavailable: {message}")]
     HostUnavailable { host: String, message: String },
@@ -114,7 +116,7 @@ impl From<ApiError> for WireError {
             ApiError::FolderMissing { path } => WireError::FolderMissing { path },
             ApiError::InvalidArgument(message) => WireError::InvalidArgument { message },
             ApiError::Internal(message) => WireError::Internal { message },
-            ApiError::Remote(message) => WireError::Internal { message },
+            ApiError::Service(message) => WireError::Internal { message },
             ApiError::BranchUnmerged { branch, message } => {
                 WireError::BranchUnmerged { branch, message }
             }
@@ -171,7 +173,7 @@ impl From<WireError> for ApiError {
             WireError::Deleted { path } => ApiError::Deleted { path },
             WireError::LspAlreadyActive { session_id } => ApiError::LspAlreadyActive { session_id },
             WireError::TooLarge { size, limit } => ApiError::TooLarge { size, limit },
-            WireError::Unauthorized { message } => ApiError::Remote(message),
+            WireError::Unauthorized { message } => ApiError::Service(message),
         }
     }
 }

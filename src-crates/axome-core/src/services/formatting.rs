@@ -49,11 +49,11 @@ impl FormattingService {
     }
 }
 
-pub(crate) fn relative_stdin_file_path(project_path: &str, file_path: &str) -> String {
-    let project = Path::new(project_path);
+pub(crate) fn relative_stdin_file_path(folder_path: &str, file_path: &str) -> String {
+    let folder = Path::new(folder_path);
     let path = Path::new(file_path);
 
-    path.strip_prefix(project)
+    path.strip_prefix(folder)
         .map(|value| value.to_string_lossy().to_string())
         .unwrap_or_else(|_| path.to_string_lossy().to_string())
 }

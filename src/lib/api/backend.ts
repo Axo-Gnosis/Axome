@@ -248,6 +248,13 @@ export const backend = {
     }
   },
 
+  service: {
+    /** Ask this computer's service to quit. Its reply can be cut off by the quit itself. */
+    quit(): Promise<void> {
+      return call('service_quit')
+    }
+  },
+
   pairing: {
     create(host: string | null, join: boolean): Promise<string> {
       return call('pairing_create', { host, join })
@@ -506,8 +513,8 @@ export const backend = {
       return call<GitSummary>('git_get_summary', { path })
     },
     /** Arm or repair the folder's git watcher; idempotent and silent on non-repos. */
-    watch(projectPath: string): Promise<void> {
-      return call<void>('git_watch', { projectPath })
+    watch(folderPath: string): Promise<void> {
+      return call<void>('git_watch', { folderPath })
     },
     onChanged(handler: (event: GitChangedEvent) => void): Promise<Unsubscribe> {
       return getHostClient().subscribe('git-changed', handler)
@@ -522,8 +529,8 @@ export const backend = {
       })
     },
     /** Return file content at a git revision (ref and path validated server-side). */
-    showFile(projectPath: string, gitRef: string, filePath: string): Promise<string> {
-      return call<string>('git_show_file', { projectPath, gitRef, filePath })
+    showFile(folderPath: string, gitRef: string, filePath: string): Promise<string> {
+      return call<string>('git_show_file', { folderPath, gitRef, filePath })
     },
     /**
      * Load one file's contents for a working-tree, commit or stash diff.
@@ -556,15 +563,15 @@ export const backend = {
         staged
       })
     },
-    getQuickDiffData(projectPath: string, filePath: string): Promise<GitQuickDiffData> {
+    getQuickDiffData(folderPath: string, filePath: string): Promise<GitQuickDiffData> {
       return call<GitQuickDiffData>('git_get_quick_diff_data', {
-        projectPath,
+        folderPath,
         filePath
       })
     },
-    stageFileContent(projectPath: string, filePath: string, content: string | null): Promise<void> {
+    stageFileContent(folderPath: string, filePath: string, content: string | null): Promise<void> {
       return call<void>('git_stage_file_content', {
-        projectPath,
+        folderPath,
         filePath,
         content
       })
@@ -641,7 +648,7 @@ export const backend = {
 
   files: {
     stat(folderPath: string, filePath: string): Promise<FileStat> {
-      return call<FileStat>('file_stat', { projectPath: folderPath, filePath })
+      return call<FileStat>('file_stat', { folderPath, filePath })
     },
     /** `version` and `size` are the approved stat; the open re-checks that identity once. */
     readStream(
@@ -651,7 +658,7 @@ export const backend = {
       version: string,
       size: number
     ): Promise<FileContent> {
-      return getHostClient().readFile({ requestId, projectPath: folderPath, filePath, version, size })
+      return getHostClient().readFile({ requestId, folderPath, filePath, version, size })
     },
     /** Binary-safe `readStream`, sharing its queue, slots and cancellation. */
     readStreamBytes(
@@ -661,7 +668,7 @@ export const backend = {
       version: string,
       size: number
     ): Promise<FileBytes> {
-      return getHostClient().readFileBytes({ requestId, projectPath: folderPath, filePath, version, size })
+      return getHostClient().readFileBytes({ requestId, folderPath, filePath, version, size })
     },
     cancelReadStream(requestId: string): void {
       getHostClient().cancelFileRead(requestId)
@@ -669,18 +676,18 @@ export const backend = {
     onReadProgress(handler: (event: FileReadProgress) => void): Promise<Unsubscribe> {
       return getHostClient().subscribe('file-read-progress', handler)
     },
-    /** One directory as the explorer renders it. `dirPath` '' is the project root. */
-    readDir(projectPath: string, dirPath: string, showHidden: boolean): Promise<ExplorerDirEntry[]> {
-      return call<ExplorerDirEntry[]>('files_read_dir', { projectPath, dirPath, showHidden })
+    /** One directory as the explorer renders it. `dirPath` '' is the folder root. */
+    readDir(folderPath: string, dirPath: string, showHidden: boolean): Promise<ExplorerDirEntry[]> {
+      return call<ExplorerDirEntry[]>('files_read_dir', { folderPath, dirPath, showHidden })
     },
     /** Flat searchable path list for Quick Open and the sidebar filter. */
-    listPaths(projectPath: string, showHidden: boolean): Promise<ExplorerPathList> {
-      return call<ExplorerPathList>('files_list_paths', { projectPath, showHidden })
+    listPaths(folderPath: string, showHidden: boolean): Promise<ExplorerPathList> {
+      return call<ExplorerPathList>('files_list_paths', { folderPath, showHidden })
     },
     /** This stream watches one entry without claiming, focusing, or saving its parent. */
-    async watch(projectPath: string, filePath: string, signal: AbortSignal, onChanged: () => void): Promise<void> {
+    async watch(folderPath: string, filePath: string, signal: AbortSignal, onChanged: () => void): Promise<void> {
       signal.throwIfAborted()
-      const watch = getHostClient().watchFile({ projectPath, filePath }, { onChanged })
+      const watch = getHostClient().watchFile({ folderPath, filePath }, { onChanged })
       const stop = () => watch.dispose()
       signal.addEventListener('abort', stop, { once: true })
       try {
@@ -692,8 +699,8 @@ export const backend = {
       }
     },
     /** Watch exactly the directories currently rendered. */
-    watchDirs(projectPath: string, dirs: string[]): Promise<void> {
-      return getHostClient().watchDirs(projectPath, dirs)
+    watchDirs(folderPath: string, dirs: string[]): Promise<void> {
+      return getHostClient().watchDirs(folderPath, dirs)
     },
     onChanged(handler: (event: FilesChangedEvent) => void): Promise<Unsubscribe> {
       return getHostClient().subscribe('files-changed', handler)
@@ -708,8 +715,8 @@ export const backend = {
      * File text plus the version of the bytes read, for conflict-checked writes.
      * Files over 16 MiB reject with `{ kind: 'tooLarge', size, limit }`; those stream.
      */
-    read(projectPath: string, filePath: string): Promise<FileContent> {
-      return call<FileContent>('file_read', { projectPath, filePath })
+    read(folderPath: string, filePath: string): Promise<FileContent> {
+      return call<FileContent>('file_read', { folderPath, filePath })
     },
     /**
      * `expectedVersion` is the version the caller last read; a mismatch rejects
@@ -717,24 +724,24 @@ export const backend = {
      * overwrites whatever is there. Resolves with the written content's version.
      */
     write(
-      projectPath: string,
+      folderPath: string,
       filePath: string,
       content: string,
       expectedVersion: string | null = null
     ): Promise<string> {
-      return call<string>('file_write', { projectPath, filePath, content, expectedVersion })
+      return call<string>('file_write', { folderPath, filePath, content, expectedVersion })
     },
-    createDir(projectPath: string, dirPath: string): Promise<void> {
-      return call<void>('file_create_dir', { projectPath, dirPath })
+    createDir(folderPath: string, dirPath: string): Promise<void> {
+      return call<void>('file_create_dir', { folderPath, dirPath })
     },
-    rename(projectPath: string, oldPath: string, newPath: string): Promise<void> {
-      return call<void>('file_rename', { projectPath, oldPath, newPath })
+    rename(folderPath: string, oldPath: string, newPath: string): Promise<void> {
+      return call<void>('file_rename', { folderPath, oldPath, newPath })
     },
-    delete(projectPath: string, filePath: string, permanent = false): Promise<void> {
-      return call<void>('file_delete', { projectPath, filePath, permanent })
+    delete(folderPath: string, filePath: string, permanent = false): Promise<void> {
+      return call<void>('file_delete', { folderPath, filePath, permanent })
     },
     paste(
-      projectPath: string,
+      folderPath: string,
       targetDir: string,
       op: 'copy' | 'cut',
       sources: string[],
@@ -743,7 +750,7 @@ export const backend = {
       permanent = false
     ): Promise<FilePasteMapping[]> {
       return call<FilePasteMapping[]>('file_paste', {
-        projectPath,
+        folderPath,
         targetDir,
         op,
         sources,
@@ -752,9 +759,9 @@ export const backend = {
         permanent
       })
     },
-    pasteCollisions(projectPath: string, targetDir: string, sources: string[]): Promise<FilePasteCollision[]> {
+    pasteCollisions(folderPath: string, targetDir: string, sources: string[]): Promise<FilePasteCollision[]> {
       return call<FilePasteCollision[]>('file_paste_collisions', {
-        projectPath,
+        folderPath,
         targetDir,
         sources
       })

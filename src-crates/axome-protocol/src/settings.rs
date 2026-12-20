@@ -49,7 +49,7 @@ pub struct LspServerConfigRecord {
 /// One directly paired machine, keyed by its display name.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
-pub struct RemoteSettings {
+pub struct MachineSettings {
     /// Machine id: 64 lowercase hex.
     pub id: String,
     /// `host:port` hints tried directly. May be empty when a relay is shared.
@@ -320,7 +320,7 @@ pub struct EffectiveSettings {
     pub formatting: FormattingSettings,
     pub shell: ShellSettings,
     pub lsp: LspSettings,
-    pub remotes: BTreeMap<String, RemoteSettings>,
+    pub machines: BTreeMap<String, MachineSettings>,
 }
 
 impl EffectiveSettings {

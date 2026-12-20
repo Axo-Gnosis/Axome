@@ -1,5 +1,5 @@
 {
-  "$comment": "Chat search examples run by both the CLI (session_query.rs) and the desktop (features/sessions/query.test.ts). Only grammar both share belongs here. `now` is 2026-11-27 18:00 local; each row was updated at 12:00 local `daysAgo` days earlier.",
+  "$comment": "Chat search examples run by both the CLI (session_query.rs) and the desktop (features/inbox/inbox.test.ts). Only grammar both share belongs here. `now` is 2026-11-27 18:00 local; each row was updated at 12:00 local `daysAgo` days earlier.",
   "rows": [
     {
       "id": "one",

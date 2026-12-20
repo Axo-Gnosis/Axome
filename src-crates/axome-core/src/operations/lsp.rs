@@ -19,7 +19,7 @@ impl Host {
         &self,
         folder_path: Option<String>,
     ) -> Result<Vec<LspServerSettingsEntry>, ApiError> {
-        let (project_path, env) = if let Some(folder_path) = folder_path.as_deref() {
+        let (folder, env) = if let Some(folder_path) = folder_path.as_deref() {
             let folder = resolve_folder(folder_path)?;
             let env = self.folder_env_for_path(&folder);
             (Some(folder), env)
@@ -27,8 +27,7 @@ impl Host {
             (None, EnvironmentService::current().with_nix(None))
         };
 
-        let effective =
-            resolve_effective_settings_for_folder_path(&self.dirs, project_path.as_deref());
+        let effective = resolve_effective_settings_for_folder_path(&self.dirs, folder.as_deref());
 
         let integrations = IntegrationService::current();
         let mut entries = Vec::new();
@@ -127,17 +126,17 @@ impl Host {
     }
 }
 
-fn normalize_root_path(project_path: &str, root_path: &str) -> Result<String, ApiError> {
+fn normalize_root_path(folder_path: &str, root_path: &str) -> Result<String, ApiError> {
     let candidate = if root_path.trim().is_empty() {
-        PathBuf::from(project_path)
+        PathBuf::from(folder_path)
     } else {
         PathBuf::from(root_path)
     };
 
-    let project = Path::new(project_path);
-    if !candidate.starts_with(project) {
+    let folder = Path::new(folder_path);
+    if !candidate.starts_with(folder) {
         return Err(ApiError::InvalidArgument(format!(
-            "LSP root must stay inside project {project_path}"
+            "LSP root must stay inside folder {folder_path}"
         )));
     }
 

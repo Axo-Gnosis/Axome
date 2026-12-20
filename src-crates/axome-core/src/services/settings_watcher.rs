@@ -1,6 +1,6 @@
 use crate::events::{deliver, EventSink, HostEvent};
 use crate::services::settings_resolution::resolve_effective_settings_for_folder_path;
-use axome_protocol::settings::{SettingsChangedEvent, SettingsLayerKind};
+use axome_protocol::settings::{SettingsChangedEvent, SettingsDiagnostic, SettingsLayerKind};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -112,6 +112,10 @@ impl SettingsWatcherService {
             .watch(&watch_path, RecursiveMode::Recursive)
             .map_err(|error| format!("Failed to watch {}: {error}", watch_path.display()))?;
         *slot = Some(watcher);
+        // The first watch is the service startup read of the global file.
+        warn_global_diagnostics(
+            &resolve_effective_settings_for_folder_path(&self.dirs, None).diagnostics,
+        );
         Ok(())
     }
 
@@ -222,6 +226,22 @@ fn is_settings_event_path(path: &Path, settings_file: &Path) -> bool {
     path == settings_file || Some(path) == settings_file.parent()
 }
 
+/// Global settings apply with no window open, so their problems (an unknown
+/// key such as a stale `remotes`, a parse error) must reach the service log.
+fn warn_global_diagnostics(diagnostics: &[SettingsDiagnostic]) {
+    for diagnostic in diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.layer == SettingsLayerKind::Global)
+    {
+        tracing::warn!(
+            path = %diagnostic.path,
+            pointer = %diagnostic.pointer,
+            "global settings: {}",
+            diagnostic.message
+        );
+    }
+}
+
 fn emit_settings_changed(
     dirs: &crate::HostDirs,
     events: &EventSink<HostEvent>,
@@ -231,6 +251,9 @@ fn emit_settings_changed(
 ) {
     let generation = generation.fetch_add(1, Ordering::AcqRel) + 1;
     let diagnostics = resolve_effective_settings_for_folder_path(dirs, folder_path).diagnostics;
+    if matches!(layer, SettingsLayerKind::Global) {
+        warn_global_diagnostics(&diagnostics);
+    }
     deliver(
         events,
         HostEvent::SettingsChanged(SettingsChangedEvent {

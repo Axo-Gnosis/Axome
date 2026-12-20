@@ -16,7 +16,7 @@ Register new features, views, and actions as commands so they are discoverable i
 - [ ] Support keeping work running after logout (systemd user lingering).
 - [ ] Split device preferences from host settings and group Settings by which machine they affect.
 - [ ] Protect machine keys from agent shells.
-- [ ] Connect `axome-cli` directly to a remote service.
+- [ ] Let `axome-cli` choose another machine through the local service.
 - [ ] Check tray activation across desktops: click-to-open depends on the panel. **Open Axome** in the menu should always work.
 
 ### UI
@@ -100,7 +100,5 @@ Register new features, views, and actions as commands so they are discoverable i
 
 ### Performance
 
-- [ ] Send desktop PTY output as raw bytes across the Tauri bridge.
-  Shells, tasks and view attachments use `Channel<PtyReplay>`; output bytes still cross as JSON number arrays and `transport.desktop.ts` converts them to `Uint8Array`. Keep replay offsets and control frames intact.
 - [ ] Revisit git reconcile polling
   `git_watcher` now pushes `GitChanged` events and invalidates the 300 ms summary cache, yet the active folder still polls every 2 s (`RECONCILE_INTERVAL_MS`). Decide whether the poll can be slowed or dropped.

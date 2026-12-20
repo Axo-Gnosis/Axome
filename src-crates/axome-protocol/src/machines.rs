@@ -80,3 +80,12 @@ pub struct MemberList {
     pub machines: Vec<MemberMachine>,
     pub relays: Vec<SharedRelay>,
 }
+
+/// A coordinator's answer to a sync. `NotMember` means the caller is not on
+/// its roster and should drop its copy of the list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemberSync {
+    Members(MemberList),
+    NotMember,
+}

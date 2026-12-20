@@ -22,7 +22,7 @@ import { isChatRightPanelView } from '$lib/features/app-shell/sidebar/panelViews
 import { isAnyModalOpen } from '$lib/utils/modalRegistry.svelte'
 import { zoomIn, zoomOut, zoomReset } from '$lib/features/app-shell/zoom/state.svelte'
 import { openBrowser } from '$lib/features/browser/state.svelte'
-import { getMachines, machineName } from '$lib/features/machines/state.svelte'
+import { getMachines, isMachineConnected, machineName } from '$lib/features/machines/state.svelte'
 import { openMachines } from '$lib/features/machines/actions'
 import { toggleCommandPalette } from '$lib/features/command-palette/state.svelte'
 import {
@@ -54,9 +54,9 @@ import {
 import { getTasksReactive } from '$lib/features/tasks/state.svelte'
 import { getLastTaskId } from '$lib/features/tasks/service.svelte'
 import { getActiveChat } from '$lib/features/active-work/state.svelte'
-import { showCopyChatDialog } from '$lib/features/sessions/copy.svelte'
-import { chatActions } from '$lib/features/sessions/items'
-import { getChatRow, isConnected } from '$lib/features/sessions/state.svelte'
+import { showCopyChatDialog } from '$lib/features/inbox/copy.svelte'
+import { chatActions } from '$lib/features/inbox/items'
+import { getChatRow } from '$lib/features/inbox/state.svelte'
 import { closeActiveRightTab, markChatDone } from '$lib/features/workbench/actions.svelte'
 import { newChat } from '$lib/features/workbench/state.svelte'
 import { getSelectedFolder, getSelectedItem } from '$lib/features/workbench/openItems.svelte'
@@ -191,7 +191,7 @@ function chatCommand(
     const can = chatActions({
       done: row.done,
       tone: getActiveChat(folderPath, sessionId)?.summary.tone ?? 'idle',
-      offline: !isConnected(hostOf(folderPath))
+      offline: !isMachineConnected(hostOf(folderPath))
     })
     return (mode === 'done' ? can.canFinish : can.canCopy) ? row : null
   }

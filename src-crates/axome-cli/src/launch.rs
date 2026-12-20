@@ -6,9 +6,9 @@ use axome_protocol::{
     errors::ApiError,
     session::ChatRow,
 };
-use tokio::{sync::mpsc, time::Instant};
+use tokio::time::Instant;
 
-use crate::backend::{Backend, HostNotice};
+use crate::backend::{Backend, HostNotice, HostNotices};
 
 /// How long `-c` waits for an index refresh before deciding with the rows it has.
 const INDEX_SETTLE: Duration = Duration::from_secs(3);
@@ -22,7 +22,7 @@ const INDEX_POLL: Duration = Duration::from_millis(250);
 /// notices received meanwhile are dropped (callers load their state afterwards).
 pub(crate) async fn settled_chats(
     backend: &Backend,
-    notices: &mut mpsc::Receiver<HostNotice>,
+    notices: &mut HostNotices,
 ) -> Result<Vec<ChatRow>, ApiError> {
     let deadline = Instant::now() + INDEX_SETTLE;
     loop {
@@ -33,7 +33,7 @@ pub(crate) async fn settled_chats(
         let poll = deadline.min(Instant::now() + INDEX_POLL);
         loop {
             match tokio::time::timeout_at(poll, notices.recv()).await {
-                Ok(Some(HostNotice::ChatsChanged)) | Err(_) => break,
+                Ok(Some(HostNotice::ChatsChanged | HostNotice::Resync)) | Err(_) => break,
                 Ok(Some(_)) => {}
                 Ok(None) => {
                     tokio::time::sleep_until(poll).await;

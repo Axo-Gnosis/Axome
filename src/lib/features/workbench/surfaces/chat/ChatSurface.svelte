@@ -5,7 +5,7 @@
   import { TidalStipple, type StippleParams } from '$lib/components/ui/tidal-stipple'
   import ChatEmptyStage from './ChatEmptyStage.svelte'
   import type { ChatRegistryEntry } from '$lib/features/chat/registry'
-  import { getChatRow } from '$lib/features/sessions/state.svelte'
+  import { getChatRow } from '$lib/features/inbox/state.svelte'
   import { forkAndOpenChat, reopenChat } from '$lib/features/workbench/actions.svelte'
   import { getSelectedItem, getDraft } from '$lib/features/workbench/openItems.svelte'
   import { saveLastChat } from '$lib/features/workbench/persistence'

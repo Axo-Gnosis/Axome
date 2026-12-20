@@ -132,11 +132,11 @@ impl FileReadStream {
 impl FileService {
     pub fn stat(
         &self,
-        project_path: &Path,
+        folder_path: &Path,
         file_path: &str,
     ) -> Result<axome_protocol::files::FileStat, ApiError> {
         validate_path(file_path)?;
-        let metadata = std::fs::metadata(project_path.join(file_path))
+        let metadata = std::fs::metadata(folder_path.join(file_path))
             .map_err(|error| ApiError::Io(format!("Failed to stat {file_path}: {error}")))?;
         Ok(axome_protocol::files::FileStat {
             size: metadata.len(),
@@ -150,13 +150,13 @@ impl FileService {
     /// identity for every later chunk.
     pub fn open_read_stream(
         &self,
-        project_path: &Path,
+        folder_path: &Path,
         file_path: &str,
         version: &str,
     ) -> Result<FileReadStream, ApiError> {
         use axome_protocol::rpc::MAX_STREAM_FILE_BYTES;
         validate_path(file_path)?;
-        let path = project_path.join(file_path);
+        let path = folder_path.join(file_path);
         let (file, metadata) = Self::open_regular(&path, file_path)?;
         if metadata.len() > MAX_STREAM_FILE_BYTES as u64 {
             return Err(ApiError::TooLarge {
@@ -178,14 +178,14 @@ impl FileService {
         })
     }
 
-    /// Read a whole file inside a project, with the version of the bytes it
+    /// Read a whole file inside a folder, with the version of the bytes it
     /// was read from. Files over `MAX_WHOLE_FILE_BYTES` are refused with
     /// `TooLarge` before their contents are allocated; those stream instead.
-    pub fn read(&self, project_path: &Path, file_path: &str) -> Result<FileContent, ApiError> {
+    pub fn read(&self, folder_path: &Path, file_path: &str) -> Result<FileContent, ApiError> {
         use axome_protocol::rpc::MAX_WHOLE_FILE_BYTES;
         let limit = MAX_WHOLE_FILE_BYTES as u64;
         validate_path(file_path)?;
-        let abs = project_path.join(file_path);
+        let abs = folder_path.join(file_path);
         let (file, metadata) = Self::open_regular(&abs, file_path)?;
         if metadata.len() > limit {
             return Err(ApiError::TooLarge {
@@ -267,7 +267,7 @@ impl FileService {
         Ok(Some(crate::encode_hex(&hasher.finalize())))
     }
 
-    /// Write content to a file inside a project, returning the version of the
+    /// Write content to a file inside a folder, returning the version of the
     /// bytes just written so the caller's next write can check against it.
     /// The file must already exist or its parent directory must exist.
     ///
@@ -279,13 +279,13 @@ impl FileService {
     /// `None` overwrites, or creates, unconditionally.
     pub fn write(
         &self,
-        project_path: &Path,
+        folder_path: &Path,
         file_path: &str,
         content: &str,
         expected_version: Option<&str>,
     ) -> Result<String, ApiError> {
         validate_path(file_path)?;
-        let abs = project_path.join(file_path);
+        let abs = folder_path.join(file_path);
         if let Some(expected) = expected_version {
             match Self::current_version(&abs, file_path)? {
                 Some(current) if current == expected => {}
@@ -306,10 +306,10 @@ impl FileService {
         Ok(version_of(content.as_bytes()))
     }
 
-    /// Create a directory (and any missing parents) within a project.
-    pub fn create_dir(&self, project_path: &Path, dir_path: &str) -> Result<(), ApiError> {
+    /// Create a directory (and any missing parents) within a folder.
+    pub fn create_dir(&self, folder_path: &Path, dir_path: &str) -> Result<(), ApiError> {
         validate_path(dir_path)?;
-        let abs = project_path.join(dir_path);
+        let abs = folder_path.join(dir_path);
         if abs.exists() {
             return Err(ApiError::InvalidArgument(format!(
                 "Path already exists: {}",
@@ -320,17 +320,17 @@ impl FileService {
             .map_err(|e| ApiError::Io(format!("Failed to create directory {}: {}", dir_path, e)))
     }
 
-    /// Rename (move) a file within a project.
+    /// Rename (move) a file within a folder.
     pub fn rename(
         &self,
-        project_path: &Path,
+        folder_path: &Path,
         old_path: &str,
         new_path: &str,
     ) -> Result<(), ApiError> {
         validate_path(old_path)?;
         validate_path(new_path)?;
-        let abs_old = project_path.join(old_path);
-        let abs_new = project_path.join(new_path);
+        let abs_old = folder_path.join(old_path);
+        let abs_new = folder_path.join(new_path);
         if !abs_old.exists() {
             return Err(ApiError::NotFound(format!("File not found: {}", old_path)));
         }
@@ -353,12 +353,12 @@ impl FileService {
         })
     }
 
-    /// Paste files/directories into a target directory inside the project.
+    /// Paste files/directories into a target directory inside the folder.
     /// `op` is "copy" or "cut". Sources are absolute paths (from clipboard).
-    /// Returns created project-relative paths and their source mappings.
+    /// Returns created folder-relative paths and their source mappings.
     pub fn paste(
         &self,
-        project_path: &Path,
+        folder_path: &Path,
         target: &str,
         op: &str,
         sources: &[String],
@@ -384,7 +384,7 @@ impl FileService {
                 )))
             }
         };
-        let abs_target_dir = target_dir(project_path, target)?;
+        let abs_target_dir = target_dir(folder_path, target)?;
 
         let mut transfers: Vec<(&Path, &String, PathBuf)> = Vec::new();
         let mut replaced = Vec::new();
@@ -462,8 +462,8 @@ impl FileService {
                 copy_recursive_bounded(src_path, &dest_path, 0)?;
             }
 
-            // Compute project-relative path for the created item
-            if let Ok(rel) = dest_path.strip_prefix(project_path) {
+            // Compute folder-relative path for the created item
+            if let Ok(rel) = dest_path.strip_prefix(folder_path) {
                 let destination = rel.to_string_lossy().into_owned();
                 mappings.push(FilePasteMapping {
                     source: source.clone(),
@@ -478,11 +478,11 @@ impl FileService {
     /// Return collisions for a paste/drop operation before transfer.
     pub fn paste_collisions(
         &self,
-        project_path: &Path,
+        folder_path: &Path,
         target: &str,
         sources: &[String],
     ) -> Result<Vec<FilePasteCollision>, ApiError> {
-        let abs_target_dir = target_dir(project_path, target)?;
+        let abs_target_dir = target_dir(folder_path, target)?;
 
         let mut collisions = Vec::new();
         for source in sources {
@@ -495,7 +495,7 @@ impl FileService {
                 continue;
             }
 
-            let destination = match dest_path.strip_prefix(project_path) {
+            let destination = match dest_path.strip_prefix(folder_path) {
                 Ok(rel) => rel.to_string_lossy().into_owned(),
                 Err(_) => dest_path.to_string_lossy().into_owned(),
             };
@@ -508,15 +508,15 @@ impl FileService {
         Ok(collisions)
     }
 
-    /// Delete a file within a project.
+    /// Delete a file within a folder.
     pub fn delete(
         &self,
-        project_path: &Path,
+        folder_path: &Path,
         file_path: &str,
         permanent: bool,
     ) -> Result<(), ApiError> {
         validate_path(file_path)?;
-        let abs = project_path.join(file_path);
+        let abs = folder_path.join(file_path);
         if !abs.exists() {
             return Err(ApiError::NotFound(format!("File not found: {}", file_path)));
         }
@@ -530,18 +530,18 @@ impl FileService {
     /// sibling can be silently dropped. Empty directories are listed like any
     /// other entry.
     ///
-    /// `dir_path` is project-relative; "" is the project root.
+    /// `dir_path` is folder-relative; "" is the folder root.
     pub fn read_dir(
         &self,
-        project_path: &Path,
+        folder_path: &Path,
         dir_path: &str,
         show_hidden: bool,
         dirs: &crate::HostDirs,
         generation: u64,
     ) -> Result<Vec<DirEntry>, ApiError> {
         validate_path(dir_path)?;
-        let filter = self.filter(project_path, dirs, generation)?;
-        read_dir_with_filter(project_path, dir_path, show_hidden, &filter)
+        let filter = self.filter(folder_path, dirs, generation)?;
+        read_dir_with_filter(folder_path, dir_path, show_hidden, &filter)
     }
 
     /// Flat list of every searchable file path, for Quick Open and the sidebar
@@ -549,14 +549,14 @@ impl FileService {
     /// default) independently of the explorer's dim-vs-hide setting.
     pub fn list_paths(
         &self,
-        project_path: &Path,
+        folder_path: &Path,
         show_hidden: bool,
         dirs: &crate::HostDirs,
         generation: u64,
     ) -> Result<PathList, ApiError> {
-        let filter = self.filter(project_path, dirs, generation)?;
+        let filter = self.filter(folder_path, dirs, generation)?;
         Ok(list_paths_with_filter(
-            project_path,
+            folder_path,
             show_hidden,
             &filter,
             MAX_SEARCH_PATHS,
@@ -565,32 +565,29 @@ impl FileService {
 
     /// Drop a closed project's compiled filter, whose per-directory gitignore
     /// cache would otherwise live for the rest of the process.
-    pub fn evict(&self, project_path: &Path) {
-        self.filters.lock().remove(project_path);
+    pub fn evict(&self, folder_path: &Path) {
+        self.filters.lock().remove(folder_path);
     }
 
     fn filter(
         &self,
-        project_path: &Path,
+        folder_path: &Path,
         dirs: &crate::HostDirs,
         generation: u64,
     ) -> Result<Arc<ExplorerFilter>, ApiError> {
         let mut filters = self.filters.lock();
-        if let Some((cached_generation, filter)) = filters.get(project_path) {
+        if let Some((cached_generation, filter)) = filters.get(folder_path) {
             if *cached_generation == generation {
                 return Ok(Arc::clone(filter));
             }
         }
 
-        let resolved = resolve_effective_settings_for_folder_path(dirs, Some(project_path));
+        let resolved = resolve_effective_settings_for_folder_path(dirs, Some(folder_path));
         let filter = Arc::new(ExplorerFilter::build(
-            project_path,
+            folder_path,
             &resolved.settings.explorer,
         )?);
-        filters.insert(
-            project_path.to_path_buf(),
-            (generation, Arc::clone(&filter)),
-        );
+        filters.insert(folder_path.to_path_buf(), (generation, Arc::clone(&filter)));
         Ok(filter)
     }
 }
@@ -622,7 +619,7 @@ struct RawEntry {
 }
 
 fn read_dir_with_filter(
-    project_path: &Path,
+    folder_path: &Path,
     dir_path: &str,
     show_hidden: bool,
     filter: &ExplorerFilter,
@@ -635,7 +632,7 @@ fn read_dir_with_filter(
     // extends it one directory at a time.
     let chain = filter.ignore_chain(dir_path);
     let mut entries = read_entries(
-        project_path,
+        folder_path,
         dir_path,
         show_hidden,
         parent_ignored,
@@ -652,7 +649,7 @@ fn read_dir_with_filter(
         .into_iter()
         .map(|entry| {
             if entry.is_dir && filter.compact_folders {
-                compact(project_path, entry, show_hidden, filter, &chain)
+                compact(folder_path, entry, show_hidden, filter, &chain)
             } else {
                 DirEntry {
                     name: entry.name,
@@ -671,7 +668,7 @@ fn read_dir_with_filter(
 /// them. Compaction only ever asks "exactly one child?", so it stops at two
 /// rather than enumerating a `node_modules`-sized directory to find out.
 fn read_entries(
-    project_path: &Path,
+    folder_path: &Path,
     dir_path: &str,
     show_hidden: bool,
     parent_ignored: bool,
@@ -679,7 +676,7 @@ fn read_entries(
     chain: &IgnoreChain<'_>,
     limit: usize,
 ) -> Result<Vec<RawEntry>, ApiError> {
-    let abs = project_path.join(dir_path);
+    let abs = folder_path.join(dir_path);
     let mut out = Vec::new();
     for entry in std::fs::read_dir(&abs)
         .map_err(|e| ApiError::Io(format!("Cannot read {}: {}", abs.display(), e)))?
@@ -748,7 +745,7 @@ fn survivor(
 /// Code's `explorer.compactFolders`. A directory that can't be listed stops the
 /// descent and is reported uncompacted.
 fn compact(
-    project_path: &Path,
+    folder_path: &Path,
     entry: RawEntry,
     show_hidden: bool,
     filter: &ExplorerFilter,
@@ -766,7 +763,7 @@ fn compact(
 
     for _ in 0..MAX_COMPACT_HOPS {
         let Ok(mut children) = read_entries(
-            project_path,
+            folder_path,
             &row.path,
             show_hidden,
             row.ignored,
@@ -791,15 +788,15 @@ fn compact(
 }
 
 fn list_paths_with_filter(
-    project_path: &Path,
+    folder_path: &Path,
     show_hidden: bool,
     filter: &Arc<ExplorerFilter>,
     limit: usize,
 ) -> PathList {
-    let root = project_path.to_path_buf();
+    let root = folder_path.to_path_buf();
     let prune_root = root.clone();
     let prune_filter = Arc::clone(filter);
-    let mut walker = ignore::WalkBuilder::new(project_path);
+    let mut walker = ignore::WalkBuilder::new(folder_path);
     walker
         // Dotfiles are legitimate project files; `.git` is pruned below.
         .hidden(false)
@@ -857,7 +854,7 @@ fn list_paths_with_filter(
 
 // ── Paste helpers ─────────────────────────────────────────────────
 
-/// Reject lexical paths that can escape the project root.
+/// Reject lexical paths that can escape the folder root.
 pub(crate) fn validate_path(file_path: &str) -> Result<(), ApiError> {
     if Path::new(file_path).components().any(|component| {
         matches!(

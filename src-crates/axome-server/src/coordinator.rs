@@ -4,7 +4,7 @@ use crate::{auth, config, dispatch::ServerContext, session::unauthorized};
 use axome_client::MachineId;
 use axome_core::errors::ApiError;
 use axome_protocol::{
-    machines::{Member, MemberList, MemberMachine},
+    machines::{Member, MemberList, MemberMachine, MemberSync},
     rpc::WireError,
 };
 use chrono::Utc;
@@ -67,7 +67,7 @@ pub(crate) async fn sync(
     context: &Arc<ServerContext>,
     key: MachineId,
     mut addresses: Option<Vec<String>>,
-) -> Result<MemberList, WireError> {
+) -> Result<MemberSync, WireError> {
     let network = context
         .network
         .current()
@@ -78,10 +78,10 @@ pub(crate) async fn sync(
         let data = &context.dirs.data;
         let mut members = list(data).map_err(ApiError::from)?;
         let id = key.to_string();
-        let member = members
-            .iter_mut()
-            .find(|m| m.id == id)
-            .ok_or_else(|| unauthorized("not a member"))?;
+        // A non-member learns only that; its addresses are not recorded.
+        let Some(member) = members.iter_mut().find(|m| m.id == id) else {
+            return Ok(MemberSync::NotMember);
+        };
         if let Some(addresses) = &mut addresses {
             addresses.sort();
         }
@@ -119,7 +119,7 @@ pub(crate) async fn sync(
             addresses: context.config.addresses(&network, None),
         });
         let relays = context.config.own_relays().map_err(ApiError::from)?;
-        Ok(MemberList { machines, relays })
+        Ok(MemberSync::Members(MemberList { machines, relays }))
     })
     .await
     .map_err(ApiError::from)?

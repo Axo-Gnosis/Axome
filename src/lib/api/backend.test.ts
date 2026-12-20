@@ -29,7 +29,7 @@ test('the machine travels in the envelope, never in daemon arguments, except cha
         throw new Error('Unexpected stream')
       }
     },
-    { onConnectionState() {}, onLspDisconnected() {}, onReconnected() {} }
+    { onConnectionState() {}, onLspDisconnected() {}, onReconnected() {}, onResync() {} }
   )
   registerHostClient(client)
   try {

@@ -27,7 +27,7 @@ function sameHost(host: Host, key: string): string {
 export function routeRequest(method: string, values: object, explicitHost?: Host) {
   const params = toWireParams(values)
   let routed = explicitHost
-  for (const key of ['path', 'folder_path', 'project_path', 'scope_folder']) {
+  for (const key of ['path', 'folder_path', 'scope_folder']) {
     const value = params[key]
     if (typeof value !== 'string') continue
     const location = splitLocation(value)
@@ -137,8 +137,8 @@ export function qualifyReply(method: string, host: string, value: unknown): unkn
 }
 
 export function overlaySettings(remote: EffectiveSettingsPayload, local: EffectiveSettingsPayload) {
-  const { window, typography, remotes } = local.settings
-  Object.assign(remote.settings, { window, typography, remotes })
+  const { window, typography, machines } = local.settings
+  Object.assign(remote.settings, { window, typography, machines })
   remote.diagnostics.push(...local.diagnostics)
   return remote
 }

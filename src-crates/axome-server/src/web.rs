@@ -37,7 +37,7 @@ use std::{
 };
 use tokio::{
     net::TcpListener,
-    sync::{broadcast, mpsc, watch, Mutex, OwnedSemaphorePermit, Semaphore},
+    sync::{mpsc, watch, Mutex, OwnedSemaphorePermit, Semaphore},
     time::{interval_at, timeout, Instant, MissedTickBehavior},
 };
 use tokio_util::task::TaskTracker;
@@ -486,7 +486,8 @@ async fn control_socket(socket: WebSocket, state: WebState) {
             controls.insert(id.clone(), Arc::clone(&control));
         }
     }
-    let events = state.context.host_events.subscribe();
+    let events =
+        events::Subscription::new(Arc::clone(&control.session), &state.context.host_events).await;
     let ready = serde_json::to_string(&Ready {
         ready: ReadyId { connection_id: &id },
     })
@@ -574,7 +575,7 @@ async fn write_control(
     let _ = timeout(IO_TIMEOUT, sink.send(close(code, "closing"))).await;
 }
 
-/// Wait for the shared execution permit, then re-check authority: a request
+/// Wait for the destination's permit, then re-check authority: a request
 /// retired while queued never enters dispatch. A dispatched request runs to
 /// completion so its owned effects are never abandoned mid-flight.
 async fn execute(
@@ -591,12 +592,11 @@ async fn execute(
 
 async fn read_control(
     mut stream: futures_util::stream::SplitStream<WebSocket>,
-    mut events: broadcast::Receiver<Arc<EventFrame>>,
+    mut events: events::Subscription,
     tx: mpsc::Sender<Outgoing>,
     state: &WebState,
     control: &Arc<Control>,
 ) -> u16 {
-    let mut forwarded = control.session.lock().await.forwarded.subscribe();
     let mut stop = control.stop.subscribe();
     if *stop.borrow() {
         return close_code::NORMAL;
@@ -626,18 +626,11 @@ async fn read_control(
                     expiry.as_mut().reset(Instant::now() + pong_deadline);
                 }
             },
-            event = async { tokio::select! {
-                event = events.recv() => event,
-                event = forwarded.recv() => event,
-            }} => match event {
-                Ok(event) => {
-                    if events::claimed(&control.session, &event).await {
-                        let Ok(text) = serde_json::to_string(&EventEnvelope { event: &event }) else { break close_code::ERROR; };
-                        if text.len() > MAX_FRAME_BYTES { break close_code::SIZE; }
-                        if tx.send(Outgoing { message: Message::Text(text.into()), id: None, _admission: None }).await.is_err() { break close_code::NORMAL; }
-                    }
-                }
-                Err(broadcast::error::RecvError::Lagged(_)) | Err(broadcast::error::RecvError::Closed) => break close_code::ERROR,
+            event = events.next() => {
+                let Some(event) = event else { break close_code::ERROR; };
+                let Ok(text) = serde_json::to_string(&EventEnvelope { event: &event }) else { break close_code::ERROR; };
+                if text.len() > MAX_FRAME_BYTES { break close_code::SIZE; }
+                if tx.send(Outgoing { message: Message::Text(text.into()), id: None, _admission: None }).await.is_err() { break close_code::NORMAL; }
             },
             incoming = stream.next() => {
                 let message = match incoming { Some(Ok(message)) => message, Some(Err(_)) => break close_code::SIZE, None => break close_code::NORMAL };
@@ -665,23 +658,28 @@ async fn read_control(
                 let host = Arc::clone(&state.host);
                 let context = Arc::clone(&state.context);
                 let session = Arc::clone(&control.session);
-                let requests = Arc::clone(&state.context.request_permits);
                 let tx = tx.clone();
                 let reply_control = Arc::clone(control);
                 let admitted = control.admit(|tasks| tasks.spawn(async move {
-                    let dispatched = async {
-                        match route::destination(&context, &session, destination.as_deref()).await? {
-                            Destination::Here => dispatch::handle(&host, &context, &session, request).await,
-                            Destination::Machine(upstream) => {
-                                let mut stop = reply_control.stop.subscribe();
-                                tokio::select! {
-                                    _ = stop.wait_for(|closed| *closed) => Err(unauthorized("Connection was retired")),
-                                    response = upstream.call(&request) => response,
+                    let response = match route::destination(&context, &session, destination.as_deref()).await {
+                        Err(error) => Some(Err(error)),
+                        Ok(destination) => {
+                            let requests = Arc::clone(context.permits_for(&destination));
+                            execute(&reply_control, requests, async {
+                                match destination {
+                                    Destination::Here => dispatch::handle(&host, &context, &session, request).await,
+                                    Destination::Machine(upstream) => {
+                                        let mut stop = reply_control.stop.subscribe();
+                                        tokio::select! {
+                                            _ = stop.wait_for(|closed| *closed) => Err(unauthorized("Connection was retired")),
+                                            response = upstream.call(&request) => response,
+                                        }
+                                    }
                                 }
-                            }
+                            }).await
                         }
                     };
-                    let Some(response) = execute(&reply_control, requests, dispatched).await else { return; };
+                    let Some(response) = response else { return; };
                     match serde_json::to_string(&ReplyEnvelope { id, response: &response }) {
                         Ok(text) if text.len() <= MAX_FRAME_BYTES => {
                             let _ = tx.send(Outgoing { message: Message::Text(text.into()), id: Some(id), _admission: Some(admission) }).await;

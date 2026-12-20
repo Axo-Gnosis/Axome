@@ -10,11 +10,11 @@ use axome_client::{
 };
 use axome_protocol::{
     machines::MachineState,
-    pty::{PtyEvent, PtyKind},
+    pty::{PtyEvent, PtyKind, TerminalAction},
     rpc::{EventFrame, HostEventWire, Open, PtyDown, Reply, Request, Response, WireError},
 };
 use axome_server::serve;
-use std::{fs, sync::mpsc, time::Duration};
+use std::{fs, path::Path, sync::mpsc, time::Duration};
 use tokio::{sync::oneshot, time::timeout};
 
 const WAIT: Duration = Duration::from_secs(15);
@@ -35,9 +35,9 @@ async fn only_local_clients_route_and_remote_events_follow_remote_claims() -> Re
     let (a, b, client, id) = paired_hub().await?;
     let repo = tempfile::tempdir()?;
     init_repo(repo.path())?;
-    let project_path = repo.path().to_string_lossy().into_owned();
+    let folder_path = repo.path().to_string_lossy().into_owned();
     let request = Request::FileStat {
-        project_path: project_path.clone(),
+        folder_path: folder_path.clone(),
         file_path: "hello.txt".into(),
     };
     let paired = a.paired_client().await?;
@@ -58,7 +58,7 @@ async fn only_local_clients_route_and_remote_events_follow_remote_claims() -> Re
         .call(
             Some(&id),
             &Request::FilesWatchDirs {
-                project_path: project_path.clone(),
+                folder_path: folder_path.clone(),
                 dirs: vec![String::new()],
             },
         )
@@ -72,7 +72,7 @@ async fn only_local_clients_route_and_remote_events_follow_remote_claims() -> Re
             } = read_frame(&mut events).await?
             {
                 assert_eq!(host.as_ref(), Some(&id));
-                assert_eq!(event.folder_path, project_path);
+                assert_eq!(event.folder_path, folder_path);
                 return Ok::<_, RemoteError>(());
             }
         }
@@ -249,5 +249,338 @@ async fn a_dead_peer_fails_a_routed_call_within_the_idle_timeout() -> Result<()>
     a.handle.shutdown().await;
     // B stays frozen; dropping it only removes its temp dirs, its thread goes with the process.
     drop(b);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn calls_parked_on_a_frozen_peer_leave_local_execution_free() -> Result<()> {
+    let a = Daemon::start(None).await?;
+    let (b, freeze) = freezable_daemon()?;
+    let client = local_client(&a).await?;
+    let id = client
+        .machine_pair(b.pair_link(false).await?, "B".into(), false)
+        .await?
+        .id;
+    let request = Request::FolderHome {};
+    client.call(Some(&id), &request).await?;
+    let (frozen, is_frozen) = oneshot::channel();
+    freeze.send(frozen)?;
+    is_frozen.await?;
+    // As many calls as there are execution permits, each waiting out B's idle timeout.
+    let parked = futures_util::future::join_all((0..64).map(|_| client.call(Some(&id), &request)));
+    let local = async {
+        // Let the parked calls reach A first.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        client.call(None, &request).await
+    };
+    tokio::select! {
+        _ = parked => bail!("routed calls ended before the frozen peer timed out"),
+        local = timeout(WAIT, local) => { local??; }
+    }
+    client.close();
+    a.handle.shutdown().await;
+    drop(b);
+    Ok(())
+}
+
+async fn shell_start(
+    client: &RemoteClient,
+    host: Option<&str>,
+    run_id: &str,
+    folder: &str,
+) -> Result<()> {
+    client
+        .call_as(
+            host,
+            &Request::ShellStart {
+                run_id: run_id.into(),
+                folder_path: folder.into(),
+                preset: None,
+                cols: 80,
+                rows: 24,
+            },
+            Reply::shell_start,
+        )
+        .await?;
+    Ok(())
+}
+
+async fn close_run(
+    client: &RemoteClient,
+    host: Option<&str>,
+    run_id: &str,
+    folder: &str,
+    terminal: PtyKind,
+) -> Result<(), RemoteError> {
+    client
+        .call_as(
+            host,
+            &Request::TerminalAction {
+                folder_path: folder.into(),
+                run_id: run_id.into(),
+                terminal,
+                action: TerminalAction::Close,
+            },
+            Reply::terminal_action,
+        )
+        .await
+}
+
+async fn terminals(
+    client: &RemoteClient,
+    host: Option<&str>,
+) -> Result<Vec<(String, String)>, RemoteError> {
+    let work = client
+        .call_as(host, &Request::ActiveWorkList {}, Reply::active_work_list)
+        .await?;
+    Ok(work
+        .terminals
+        .into_iter()
+        .map(|row| (row.run_id, row.folder_path))
+        .collect())
+}
+
+fn repo() -> Result<(tempfile::TempDir, String)> {
+    let dir = tempfile::tempdir()?;
+    init_repo(dir.path())?;
+    let folder = fs::canonicalize(dir.path())?.to_string_lossy().into_owned();
+    Ok((dir, folder))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_machines_active_work_failure_leaves_the_others_listing() -> Result<()> {
+    let (a, b, client, b_id) = paired_hub().await?;
+    let c = Daemon::start(None).await?;
+    let c_id = client
+        .machine_pair(c.pair_link(false).await?, "C".into(), false)
+        .await?
+        .id;
+    let (_send, mut events) = client.open_stream(None, Open::Events).await?;
+    let (_local_repo, local) = repo()?;
+    let (_remote_repo, remote) = repo()?;
+    shell_start(&client, None, "local-shell", &local).await?;
+    shell_start(&client, Some(&b_id), "remote-shell", &remote).await?;
+    terminals(&client, Some(&c_id)).await?;
+    // C goes away and its address stops answering, so the retry fails at once.
+    let c_address = c.handle.network_addr.unwrap().to_string();
+    c.handle.shutdown().await;
+    timeout(WAIT, async {
+        loop {
+            if let EventFrame::HostStatus { host, status } = read_frame(&mut events).await? {
+                if host == c_id && status.state == MachineState::Unreachable {
+                    return Ok::<_, RemoteError>(());
+                }
+            }
+        }
+    })
+    .await??;
+    let path = a.config.path().join("settings.jsonc");
+    fs::write(
+        &path,
+        fs::read_to_string(&path)?.replace(&c_address, "missing-port"),
+    )?;
+    machines_changed(&mut events).await?;
+    let failed = terminals(&client, Some(&c_id)).await;
+    assert!(
+        matches!(&failed, Err(RemoteError::Wire(WireError::HostUnavailable { host, .. })) if *host == c_id),
+        "{failed:?}"
+    );
+    assert_eq!(
+        terminals(&client, None).await?,
+        [("local-shell".into(), local.clone())]
+    );
+    assert_eq!(
+        terminals(&client, Some(&b_id)).await?,
+        [("remote-shell".into(), remote.clone())]
+    );
+    close_run(
+        &client,
+        None,
+        "local-shell",
+        &local,
+        PtyKind::Shell { preset: None },
+    )
+    .await?;
+    close_run(
+        &client,
+        Some(&b_id),
+        "remote-shell",
+        &remote,
+        PtyKind::Shell { preset: None },
+    )
+    .await?;
+    client.close();
+    a.handle.shutdown().await;
+    b.handle.shutdown().await;
+    Ok(())
+}
+
+async fn attach_shell(
+    client: &RemoteClient,
+    host: Option<&str>,
+    run_id: &str,
+    folder: &str,
+) -> Result<(), RemoteError> {
+    let (_send, mut recv) = client
+        .open_stream(
+            host,
+            Open::Pty {
+                run_id: run_id.into(),
+                folder_path: folder.into(),
+                terminal: PtyKind::Shell { preset: None },
+                cursor: Default::default(),
+            },
+        )
+        .await?;
+    loop {
+        match read_tagged_frame::<PtyDown>(&mut recv).await? {
+            Frame::Json(PtyDown::Event {
+                event: PtyEvent::Synced { .. },
+                ..
+            }) => return Ok(()),
+            Frame::Json(PtyDown::Closed { error }) => return Err(RemoteError::Wire(error)),
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unattached_stop_reaches_only_the_named_machine() -> Result<()> {
+    let (a, b, client, id) = paired_hub().await?;
+    let (_local_repo, local) = repo()?;
+    let (_remote_repo, remote) = repo()?;
+    let (_wrong_repo, wrong) = repo()?;
+    let run = "same-run-id";
+    let shell = || PtyKind::Shell { preset: None };
+    let remote_lists_run = || async {
+        Ok::<_, RemoteError>(
+            terminals(&client, Some(&id))
+                .await?
+                .iter()
+                .any(|(run_id, _)| run_id == run),
+        )
+    };
+    // Closing a run the machine does not know is not an error.
+    close_run(&client, Some(&id), run, &remote, shell()).await?;
+    shell_start(&client, Some(&id), run, &remote).await?;
+    shell_start(&client, None, run, &local).await?;
+    for (folder, terminal) in [
+        (&wrong, shell()),
+        (
+            &remote,
+            PtyKind::Task {
+                task_id: "wrong".into(),
+            },
+        ),
+    ] {
+        let refused = close_run(&client, Some(&id), run, folder, terminal).await;
+        assert!(
+            matches!(
+                refused,
+                Err(RemoteError::Wire(WireError::InvalidArgument { .. }))
+            ),
+            "{refused:?}"
+        );
+        assert!(
+            remote_lists_run().await?,
+            "a mismatched stop left the run live"
+        );
+    }
+    close_run(&client, Some(&id), run, &remote, shell()).await?;
+    // Listing, not RunStatus: that would wait on the run's gate and hide an early reply.
+    assert!(
+        !remote_lists_run().await?,
+        "the stop replied before the run was removed"
+    );
+    let local_status = client
+        .call_as(
+            None,
+            &Request::RunStatus { run_id: run.into() },
+            Reply::run_status,
+        )
+        .await?;
+    assert!(
+        local_status.live,
+        "the stop reached this machine's run with the same id"
+    );
+    let reattach = attach_shell(&client, Some(&id), run, &remote).await;
+    assert!(
+        matches!(reattach, Err(RemoteError::Wire(WireError::NotFound { .. }))),
+        "{reattach:?}"
+    );
+    attach_shell(&client, None, run, &local).await?;
+    close_run(&client, None, run, &local, shell()).await?;
+    client.close();
+    a.handle.shutdown().await;
+    b.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rename_on_another_machine_arrives_once_and_in_order() -> Result<()> {
+    let (a, b, client, id) = paired_hub().await?;
+    let (_repo, folder) = repo()?;
+    let (_send, mut events) = client.open_stream(None, Open::Events).await?;
+    client
+        .call(
+            Some(&id),
+            &Request::FileRename {
+                folder_path: folder.clone(),
+                old_path: "hello.txt".into(),
+                new_path: "renamed.txt".into(),
+            },
+        )
+        .await?;
+    assert!(Path::new(&folder).join("renamed.txt").exists());
+    client
+        .call(
+            Some(&id),
+            &Request::FileDelete {
+                folder_path: folder.clone(),
+                file_path: "renamed.txt".into(),
+                permanent: true,
+            },
+        )
+        .await?;
+    // FileDeleted follows FileMoved on the same stream: count every move, from
+    // any machine, up to that marker.
+    timeout(WAIT, async {
+        let mut moved = 0;
+        loop {
+            match read_frame::<EventFrame>(&mut events).await? {
+                EventFrame::Host {
+                    host,
+                    event:
+                        HostEventWire::FileMoved {
+                            folder_path,
+                            old_path,
+                            new_path,
+                            replace_destination,
+                        },
+                } => {
+                    assert_eq!(host.as_ref(), Some(&id));
+                    assert_eq!(folder_path, folder);
+                    assert_eq!(old_path, format!("{folder}/hello.txt"));
+                    assert_eq!(new_path, format!("{folder}/renamed.txt"));
+                    assert!(!replace_destination);
+                    moved += 1;
+                }
+                EventFrame::Host {
+                    host,
+                    event: HostEventWire::FileDeleted(path),
+                } => {
+                    assert_eq!(host.as_ref(), Some(&id));
+                    assert_eq!(path, format!("{folder}/renamed.txt"));
+                    assert_eq!(moved, 1, "expected exactly one move");
+                    return Ok::<_, RemoteError>(());
+                }
+                _ => {}
+            }
+        }
+    })
+    .await??;
+    client.close();
+    a.handle.shutdown().await;
+    b.handle.shutdown().await;
     Ok(())
 }

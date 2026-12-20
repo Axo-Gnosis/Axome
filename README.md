@@ -87,7 +87,7 @@ In the CLI, `Ctrl+L` opens **Providers & Accounts**: up to ten providers fill th
 
 `axome-server` runs chats, background jobs, shells, tasks and language servers, and manages files, settings, credentials and the database. Only one instance can run per data directory. Closing every client leaves work running **while the service is running**. Logging out may stop a user service.
 
-If the service isn’t running, the first desktop or CLI client runs `systemctl --user start axome-server.service`. Without a user unit, run `axome-server serve` yourself. The desktop shows a reconnect screen if it loses the connection; use **Retry** after fixing the problem.
+If the service isn’t running, the first desktop or CLI client runs `systemctl --user start axome-server.service`. Without a user unit, run `axome-server serve` yourself. The desktop shows a reconnect screen if it loses the connection; use **Retry** after fixing the problem. Open windows don't restart a service that stopped; **Retry** starts it again.
 
 ```sh
 systemctl --user enable axome-server.service   # start at login instead of on first use
@@ -98,7 +98,7 @@ journalctl --user -u axome-server
 
 The service shows a tray icon where the desktop panel supports it, even after you close the last window. **Open Axome** (`axome --show`) raises the most recently focused window or opens one if needed. Some panels do this on click; others show the menu. **New Window** opens another window. To hide the icon, set `"tray": false` in `~/.config/axome/server.jsonc` and restart the service. The NixOS system service always runs without a tray.
 
-**Stopping or restarting interrupts work for all clients of this service.** The tray’s **Quit Axome** stops the service and closes its desktop windows. If chats are busy, terminals are running or the count is unknown, confirm with **Stop work and quit**. The desktop command palette’s **Stop Axome Service** also works for a manually started service. For a systemd user service, use **Restart Service** in the tray or **Restart Axome Service** in the palette.
+**Stopping or restarting interrupts work for all clients of this service.** The tray’s **Quit Axome** stops the service and exits the desktop. If chats are busy, terminals are running or the count is unknown, confirm with **Stop work and quit**. The desktop command palette’s **Stop Axome Service** also works for a manually started service and exits the desktop the same way. For a systemd user service, use **Restart Service** in the tray or **Restart Axome Service** in the palette.
 
 With the flake’s `homeManagerModules.axome`, `programs.axome.service.enable` defaults to true with the desktop or CLI unless NixOS already runs the service for that user. Set `programs.axome.service.startAtLogin = true` for login startup (default false); `programs.axome.service.package` selects the server package (default: the flake’s `axome-server`). Restart when ready to use an updated service. With standalone Home Manager, disable the user unit yourself if a system unit already serves that account.
 
@@ -179,11 +179,13 @@ Run `iroh-relay --config-path relay.toml` there and allow TCP 8443 and UDP 7842 
 
 **Upgrading to the chat inbox:** remove `window.homeFolder` from `settings.jsonc` before starting the service. It is now rejected as an unknown setting. To choose where chats run by default, set `axo.homeFolder` instead. Chat history stays intact, but the saved project list is deleted and windows no longer restore lists of open chats. Recent folders come from chat history.
 
+**Upgrading to the `machines` settings key:** paired machines in `settings.jsonc` now live under `machines` instead of `remotes`. An old `remotes` key is rejected as an unknown setting (the service log warns about it) and the machines in it are not dialed until you rename it. Run `.axome/scripts/migrate-remotes-key.fish [path to settings.jsonc]` on each machine; it renames only that key and keeps comments. Home Manager users rename `settings.remotes.*` to `settings.machines.*` in their configuration instead, since the generated file is replaced on activation.
+
 **No going back after this version:** its first start upgrades `server.db` in the data directory (`~/.local/share/axome/`). Don’t start an older build against that directory afterwards: it can’t read the upgraded database, moves it aside and starts fresh, without pins, Done marks or other saved state.
 
 **Upgrading from certificate-based pairing:** Machine IDs are now public keys, not certificate fingerprints. **Keep your existing `server.pem`**: Axome reads the private key from it. Pairings aren’t migrated. On each machine, back up the following files before changing them:
 
-1. In `~/.config/axome/`, remove the `remotes` section from `settings.jsonc` and delete Axome’s `authorized_keys` if present. In `~/.local/share/axome/`, delete `members.json` and `membership.json` if present. Axome ignores old single-address membership copies but doesn’t clean them up for you.
+1. In `~/.config/axome/`, remove the paired machines from `settings.jsonc` (the `machines` section; older versions called it `remotes`) and delete Axome’s `authorized_keys` if present. In `~/.local/share/axome/`, delete `members.json` and `membership.json` if present. A machine that still holds a pre-iroh `membership.json` must delete it before starting: the service refuses to start with a membership file it cannot read.
 2. In `server.jsonc`, set `"network": true` on machines that accept connections, including coordinators. Remove any old loopback-only `listen` value to use the new default. For Nix-managed machines, [update the declarations](#declaring-machines-with-nix) with the new IDs instead of editing generated files.
 3. Start the updated services and [pair again](#allow-other-machines-to-connect) or rejoin your list. Saved locations on other machines (`axome://<old id>/…`) no longer resolve. Reopen those folders and files under the new IDs.
 
@@ -220,6 +222,8 @@ One sort controls all sections: newest, oldest or most messages. Search includes
 ### Continue or fork at another location
 
 Right-click an idle chat, including a Done chat, and choose **Continue in…** to copy it to an existing folder on this or another connected machine and mark the original Done. **Fork to…** opens the same kind of copy but leaves the original alone. To branch from a particular message in the same folder, use **Fork** on that message instead.
+
+A chat whose folder no longer exists, such as one from a deleted worktree, stays in the inbox. Opening it offers **Continue elsewhere** and **Fork elsewhere**, which work the same way.
 
 The copy includes the full conversation, subagent histories, artifacts, scratch files and snapshots, **not the working tree**. Only root chats with a conversation can be copied, up to 1 GiB compressed. File records under the old folder point into the new one. Earlier messages stay unchanged; a notice explains a changed working directory. Opening a copy can resume a run interrupted by a crash.
 
@@ -326,13 +330,6 @@ A plan mode's `result.then` is ignored: the action you pick decides what follows
 
 **Write scope and read-only `bash`.** Modes and agents can limit `write` and `edit` with a `writes:` frontmatter list of `local://` and directories (relative to the chat's folder, or absolute); `[]` allows no writes and an absent list leaves them unrestricted. The plan modes allow only `local://`; `/research` adds `.axome/research/`. axo enforces the scope, and subagents (including nested ones) inherit it as a ceiling they can only narrow. `bash: readOnly`, which all four modes set, runs `bash` in a kernel sandbox (Linux Landlock, kernel 6.2+) that blocks writes everywhere except scratch space: `/tmp`, an absolute `TMPDIR` that exists, the session's `local://` folder and `/dev/null`. A folder that itself lives under one of those paths is therefore **not** protected from `bash` writes in these modes; the `write`/`edit` scope still applies there. Keep your working folder outside those paths if that matters.
 
-<details>
-<summary>📷 See the workspace</summary>
-
-![Axome workspace](docs/readme/home.png)
-
-</details>
-
 ### Give agents a long-term memory
 
 Memory is off by default. **Settings → Memory → Enable Memory** (global settings only, `"memory": { "enabled": true }`) gives Axo chats a notebook of plain Markdown files that outlives any one session: decisions and their reasons, facts about a project, and your preferences. The files are the source of truth; edit them in the editor like any other file (**Banks → Open** opens a bank's folder). A derived search index lives in `~/.local/share/axome/memory/index.db` and is rebuilt from the files whenever it is missing or out of date, including after hand edits. Capture history and each chat's capture position live in `~/.local/share/axome/memory/captures.db`.
@@ -340,7 +337,7 @@ Memory is off by default. **Settings → Memory → Enable Memory** (global sett
 - **Notes:** each note is a Markdown file with optional YAML frontmatter (`title`, `type`, `permalink`, `tags`). A list item `- [category] text` is a fact (an observation), optionally with `#tags`, a trailing `(context)`, and a validity range right after the category: `@2026-11-21`, `@[2026-01-01,2026-07-01)` or `@valid:2026-11`. `- relation_type [[Other Note]]` is a typed link; any other `[[Other Note]]` counts as `links_to`. A link may point into another bank as `[[bank::Other Note]]`. The format follows [Basic Memory](https://github.com/basicmachines-co/basic-memory)'s.
 - **What the agent gets:** one tool and one URL scheme. `memory_search` ranks notes by keyword and meaning together, with filters for row type, category, tags, path, date and `valid_at`; each result gives the note's `memory://` path, and the first result from a note also lists up to ten notes it links to and from. `memory://<bank>/<path>` (`memory://main/projA/Tooling.md`) makes a bank an ordinary folder for `read`, `write`, `edit`, `grep`, `find` and `bash`, so memory edits appear in the turn's changed-files card and follow the session's write scope: `/plan` and `/research` cannot change memory. The bundled `scout` subagent gets `memory_search`.
 - **Semantic search:** on by default once memory is enabled (`"semantic"`, also global only). Axome downloads `BAAI/bge-small-en-v1.5` (133 MB) once into `~/.local/share/axome/models/` (beside the predictive-text model) and runs it on the host's CPU; until it is ready, search is keyword-only. **Settings → Memory → Search** shows the download and retries a failed one.
-- **Banks:** a bank is a folder of notes. Every folder uses the global bank `main` (`~/.local/share/axome/memory/banks/main/`) unless its settings say otherwise. `"banks": { "<name>": { "path": "…" } }` defines more (an absolute path, `~/…`, or a path relative to the folder; no path means `~/.local/share/axome/memory/banks/<name>/`), and `"bank"` picks the one a folder writes to. A folder's `.axome/settings.jsonc` may set `"bank"`, `"banks"` and `"exclude": true` (no memory in that folder); a bank inside the repository travels with it through git. Memory belongs to the host that runs the chat; remote hosts keep their own banks.
+- **Banks:** a bank is a folder of notes. Every folder uses the global bank `main` (`~/.local/share/axome/memory/banks/main/`) unless its settings say otherwise. `"banks": { "<name>": { "path": "…" } }` defines more (an absolute path, `~/…`, or a path relative to the folder; no path means `~/.local/share/axome/memory/banks/<name>/`), and `"bank"` picks the one a folder writes to. A folder's `.axome/settings.jsonc` may set `"bank"`, `"banks"` and `"exclude": true` (no memory in that folder); a bank inside the repository travels with it through git. Memory belongs to the host that runs the chat; other machines keep their own banks.
 - **Automatic capture:** after a chat compacts and after you close a chat (`"capture": { "compaction": true, "close": true }`), a background writer reads the new part of the conversation and records durable facts as observations, under `<project>/<Topic>` or `me/<Topic>` pages. The writer's own session is deleted after each capture. The model decides what to keep and whether a fact is new, already known, or replaces an older one; a replaced fact is closed with an end date rather than deleted. It runs on the `@memory` role (**Settings → Roles**); unset, `@memory` follows `@default` and spends that model's tokens, so a local model is a good fit. The writer only adds and closes facts; it never reorganizes notes. **Settings → Memory** shows the last capture and any error.
 
 Memory has no Workspace Trust gate yet: any folder you open can point memory at another bank or path through its `.axome/settings.jsonc`.
@@ -371,7 +368,7 @@ Browse files, edit code, and review changes before committing:
 
 </details>
 
-Use `Ctrl+Shift+P` for workbench commands, `Ctrl+P` to find files, or `Ctrl+O` to open a folder or remote host. The command palette also has modes for editor commands (`>`), runnable tasks (`!`), and files (`/`), and exposes the full set of `Git` actions.
+Use `Ctrl+Shift+P` for workbench commands, `Ctrl+P` to find files, or `Ctrl+O` to open a folder on any machine. The command palette also has modes for editor commands (`>`), runnable tasks (`!`), and files (`/`), and exposes the full set of `Git` actions.
 
 `Ctrl+Alt+B` runs `toggle-sidebar` to pin or unpin the left sidebar; `toggle-right-panel` is a separate command with no default shortcut. On desktop, `Ctrl+W` runs **Close Tab**, which closes only the active split tab, never the main chat. Closing a terminal tab stops and releases its run on the host. On web, use **Close Tab** from the command palette; the browser keeps `Ctrl+W`. Shortcuts are customizable. Desktop windows use system decorations by default; turning them off in **Settings → Window** leaves the window without a title bar.
 
@@ -448,14 +445,14 @@ A task in `.axome/tasks.jsonc` can run inside a preset with `"shell": "dev"`: th
 
 The **Notes** view in the right rail holds small things you jot down for a folder: a bug you noticed, a release checklist, a question for later. A note is written like a chat message: text plus chips for files (`@`), pasted images and attachments. It can carry footer tags, a colour, and a pin.
 
-- **Capture:** click **Jot a note…** at the top of the Notes view, or press **New Note** (`Ctrl+Alt+N`) from anywhere in the app, including a focused terminal: Enter saves, Esc discards, clicking away saves. Click a card to edit it in place: there Enter is a new line, and Esc, ✓ or clicking away saves. Emptying a note deletes it. The `?` in the header sums up what notes are for. If a save or delete cannot be confirmed (an error, or a lost connection to a remote host), the editor stays open with your draft and the Notes list reloads; the change may or may not have been made, so check the list before saving again. A card being saved cannot be edited again until the list shows the result. A change that went through but left stray attachment files behind is reported as a warning.
+- **Capture:** click **Jot a note…** at the top of the Notes view, or press **New Note** (`Ctrl+Alt+N`) from anywhere in the app, including a focused terminal: Enter saves, Esc discards, clicking away saves. Click a card to edit it in place: there Enter is a new line, and Esc, ✓ or clicking away saves. Emptying a note deletes it. The `?` in the header sums up what notes are for. If a save or delete cannot be confirmed (an error, or a lost connection to another machine), the editor stays open with your draft and the Notes list reloads; the change may or may not have been made, so check the list before saving again. A card being saved cannot be edited again until the list shows the result. A change that went through but left stray attachment files behind is reported as a warning.
 - **Checklists:** the checklist button or `Alt+L` (**Toggle Checklist Item**) turns the current line into a checkbox; Enter continues the list and an empty item ends it. Tick boxes straight on a resting card; its footer shows `done/total`. In the text view (`Alt+G`) items read as `- [ ]` / `- [x]`.
 - **Tags** live only in the footer (`#` inside note text means nothing). The chips above the list filter by tag and show each tag's open-note count; right-click one to show only it, rename it everywhere, or remove it from every note. Search matches note text and titles; `#tag` terms match tags exactly.
 - **Hand a note to Axo:** right-click → **Add to chat** puts a `note://<id>` chip into the active chat's unsent message (or a new chat), or type `#` in a chat composer to pick a note. Axo reads the note through the `note://` scheme; images stored in a note reach it as references, not pixels. Axo cannot create, list, search or edit notes. Its one tool, `note`, leaves a comment on a note and can close it, which archives it as "closed by axo". The card shows the latest comment, with older ones under **History**, and the chat shows "Commented on …" or "Closed …" where it happened. Notes are for Axo chats only; plain terminals do not see them.
 - **Archive:** archived notes sit in an **Archived** pane under the list, folded to its header by default. Click the header to open it, and drag the divider to resize it; dragging it most of the way down folds it again. Its count follows the search, and a `note://` link to an archived note opens it.
 - **Storage:** per folder, in `.axome/notes.db` (SQLite) with pasted files under `.axome/notes/<id>/`. The old issue tracker is gone and its `.axome/issues.db` is no longer read; the file is left on disk.
 
-### Work on remote hosts or in the browser
+### Work on other machines or in the browser
 
 Press `Ctrl+O` in the desktop or browser to start a draft in a folder on any machine known to the service you’re using. That service connects to the other machines by public key using iroh. Files and running work live on the machine you open. Disconnecting leaves chats, shells and tasks running there. A paired device can use this computer, but can’t connect through it to a third machine.
 
@@ -485,7 +482,7 @@ Outgoing machines live in the global `settings.jsonc`, keyed by name. Use `"addr
 
 ```json
 {
-  "remotes": {
+  "machines": {
     "workstation": { "id": "<64 lowercase hex digits>", "addresses": ["workstation.lan:7420"] }
   }
 }
@@ -500,7 +497,7 @@ Choose one computer as the **coordinator**. Turn on **Keep my machine list on th
 - Choose **Add a machine to my list** (`axome-server pair --join`) for a **join link**. Paste it on the joining computer and review the relays it adds. Tick **Let my other machines open this computer** to enable incoming access as you join (off by default). **Pair a device** still grants access only to the coordinator, not its list.
 - **Keep join links private even after use.** They include the coordinator’s relay settings, including the actual tokens even when read from `tokenFile`. Encoding doesn’t hide them, and link expiry doesn’t revoke a relay token. Members keep their own relays plus the coordinator’s, updated on sync. Local settings win for the same URL. Edit shared relays on the coordinator.
 - Join only a coordinator you trust: it decides which machines can connect to yours. Only machines accepting connections are advertised. Members connect to one another without sending traffic through the coordinator. They keep the last synced list while it’s offline.
-- **Hide** only hides a row. Remove a member under **List members** on the coordinator; others receive changes on sync. A machine can belong to only one list, and a coordinator can’t join another. **Leave list** drops the shared relays but keeps direct pairings, including the coordinator.
+- **Hide** only hides a row. Remove a member under **List members** on the coordinator; others receive changes on sync. A machine can belong to only one list, and a coordinator can’t join another. **Leave list** drops the shared relays but keeps direct pairings, including the coordinator. A machine removed from the list drops its copy the next time it reaches the coordinator; one that is offline at removal does so when it reconnects. Switching the coordinator off keeps every member’s list. A coordinator whose `members.json` is wiped answers every former member that it is no longer listed, and their lists dissolve.
 
 #### Service configuration
 
@@ -556,7 +553,7 @@ let inherit (import ./machines.nix) ids relays; in {
   home-manager.users.alice.programs.axome = {
     package = null;
     service.enable = false;
-    settings.remotes.laptop = { id = ids.laptop; addresses = []; };
+    settings.machines.laptop = { id = ids.laptop; addresses = []; };
   };
 }
 ```
@@ -573,7 +570,7 @@ let inherit (import ./machines.nix) ids relays; in {
       authorizedKeys = [ "${ids.studio} studio" ];
       inherit relays;
     };
-    settings.remotes.studio = { id = ids.studio; addresses = []; };
+    settings.machines.studio = { id = ids.studio; addresses = []; };
   };
 }
 ```
@@ -596,7 +593,7 @@ A remote chat uses its host’s providers, roles, definitions, tools, memory and
 - **Sessions in the same folder share its working tree.** Multiple chats or terminals in one folder do not create isolated worktrees; create a separate worktree for independent edits.
 - **Where Axome keeps things.** Config lives in `~/.config/axome`, data in `~/.local/share/axome`, cache in `~/.cache/axome` (override with `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`). The service stores `server.db`, `service.lock`, `service.json` and its private local client identity `local-client.pem` in the data directory. Local clients must see that same directory. The desktop keeps `desktop/windows.json` and `webview/` there (`desktop/windows-dev.json` and `webview-dev/` for debug builds). The server accepts `--config-dir`, `--data-dir` and `--cache-dir`; the NixOS module sets the XDG variables via `xdgConfigHome`, `xdgDataHome` and `xdgCacheHome`. Config files use `camelCase`; old `snake_case` keys are reported as unknown settings.
 - **Integrations.** Language support and formatters are bundled as integrations. Additional packages use `<data dir>/integrations/<id>/integration.json`; the old package directory is not read. Run **Reload Integrations** from the command palette to reload the active host's catalog.
-- **Coming from Sworm?** Global settings, app-owned state (the cached session index, Nix env cache) and server state start fresh under the Axome names; nothing in `~/.config/sworm`, `~/.local/share/dev.sworm` or `~/.cache/sworm` is read or migrated. Only repository settings and data carry over: rename each repo's `.sworm/` to `.axome/` (its old `issues.db` is no longer read), then update `.sworm/` paths and `dev.sworm.*` integration IDs in its settings and tasks. Remote desktop and `axome-server` must both be Axome builds; the wire protocol is `axome/2`.
+- **Coming from Sworm?** Global settings, app-owned state (the cached session index, Nix env cache) and server state start fresh under the Axome names; nothing in `~/.config/sworm`, `~/.local/share/dev.sworm` or `~/.cache/sworm` is read or migrated. Only repository settings and data carry over: rename each repo's `.sworm/` to `.axome/` (its old `issues.db` is no longer read), then update `.sworm/` paths and `dev.sworm.*` integration IDs in its settings and tasks. Every machine must run an Axome build; the wire protocol is `axome/2`.
 
 ## Development
 

@@ -4,7 +4,7 @@
   import { platform } from '$lib/platform'
   import { loadIntegrationCatalog } from '$lib/features/integrations/catalog.svelte'
   import WorkbenchView from '$lib/features/app-shell/WorkbenchView.svelte'
-  import { initChatLists } from '$lib/features/sessions/state.svelte'
+  import { initChatLists } from '$lib/features/inbox/state.svelte'
   import { loadShells } from '$lib/features/shells/state.svelte'
   import { reconcile } from '$lib/features/workbench/openItems.svelte'
   import { restoreWorkbench, openDraftAt } from '$lib/features/workbench/state.svelte'

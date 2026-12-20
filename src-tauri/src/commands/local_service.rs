@@ -12,8 +12,3 @@ pub fn local_service_status(service: State<'_, Arc<LocalService>>) -> LocalServi
 pub async fn local_service_restart(service: State<'_, Arc<LocalService>>) -> Result<(), ApiError> {
     service.restart().await
 }
-
-#[tauri::command]
-pub async fn local_service_stop(service: State<'_, Arc<LocalService>>) -> Result<(), ApiError> {
-    service.stop().await
-}

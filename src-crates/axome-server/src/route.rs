@@ -62,16 +62,19 @@ pub(crate) async fn destination(
                 message,
             })?;
     let (tx, state) = watch::channel(None);
+    let (reported, status) = watch::channel(None);
     let task = tokio::spawn(maintain(
         context.clone(),
         key,
         hints,
         owner.forwarded.clone(),
         tx,
+        reported,
     ));
     let upstream = Arc::new(Upstream {
         id: id.to_owned(),
         state,
+        status,
         task,
     });
     owner.upstreams.insert(id.to_owned(), upstream.clone());
@@ -96,7 +99,7 @@ pub(crate) async fn machine_hints(
     tokio::task::spawn_blocking(move || {
         resolve_effective_settings_for_folder_path(&dirs, None)
             .settings
-            .remotes
+            .machines
             .into_values()
             .find(|remote| remote.id == id)
             .map(|remote| remote.addresses)
@@ -135,12 +138,23 @@ type State = Option<Result<Arc<RemoteClient>, (String, Arc<Notify>)>>;
 pub(crate) struct Upstream {
     id: String,
     state: watch::Receiver<State>,
+    /// The last `HostStatus` sent for this machine; none before the first dial ends.
+    status: watch::Receiver<Option<MachineStatus>>,
     task: JoinHandle<()>,
 }
 
 impl Upstream {
     pub(crate) fn id(&self) -> &str {
         &self.id
+    }
+
+    /// The status last reported on the events stream, as a frame to send again.
+    pub(crate) fn status(&self) -> Option<EventFrame> {
+        let status = self.status.borrow().clone()?;
+        Some(EventFrame::HostStatus {
+            host: self.id.clone(),
+            status,
+        })
     }
 
     pub(crate) fn close(&self) {
@@ -283,16 +297,20 @@ async fn maintain(
     hints: Vec<String>,
     events: HostEvents,
     state: watch::Sender<State>,
+    reported: watch::Sender<Option<MachineStatus>>,
 ) {
     let id = key.to_string();
+    // Record before sending, so a `Resync` never repeats an older status.
     let status = |state, last_error, route| {
+        let status = MachineStatus {
+            state,
+            last_error,
+            route,
+        };
+        reported.send_replace(Some(status.clone()));
         let _ = events.send(Arc::new(EventFrame::HostStatus {
             host: id.clone(),
-            status: MachineStatus {
-                state,
-                last_error,
-                route,
-            },
+            status,
         }));
     };
     let mut hints = Ok(hints);
@@ -327,13 +345,11 @@ async fn maintain(
                                 }
                             };
                             match event {
-                                Some(Ok(EventFrame::Host { host: None, event })) => {
-                                    let _ = events.send(Arc::new(EventFrame::Host {
-                                        host: Some(id.clone()),
-                                        event,
-                                    }));
+                                Some(Ok(frame)) => {
+                                    if let Some(frame) = relayed(&id, frame) {
+                                        let _ = events.send(Arc::new(frame));
+                                    }
                                 }
-                                Some(Ok(_)) => continue,
                                 Some(Err(error)) => break error.to_string(),
                                 None => break "Events stream closed".to_owned(),
                             }
@@ -355,5 +371,52 @@ async fn maintain(
         }
         state.send_replace(None);
         hints = machine_hints(&context, key).await;
+    }
+}
+
+/// What this session sees of a frame from another machine's events stream:
+/// its own events, attributed to it, and its `Resync`, since a loss there is
+/// a loss here. Its statuses and shutdown notice describe its own upstreams
+/// and clients, not this session.
+fn relayed(id: &str, frame: EventFrame) -> Option<EventFrame> {
+    match frame {
+        EventFrame::Host { host: None, event } => Some(EventFrame::Host {
+            host: Some(id.to_owned()),
+            event,
+        }),
+        EventFrame::Resync => Some(EventFrame::Resync),
+        EventFrame::Host { host: Some(_), .. }
+        | EventFrame::HostStatus { .. } => None,
+    }
+}
+
+#[cfg(test)]
+impl Upstream {
+    /// An upstream whose task never runs, holding `status` as last reported.
+    pub(crate) fn reported(id: &str, status: Option<MachineStatus>) -> Arc<Self> {
+        Arc::new(Self {
+            id: id.to_owned(),
+            state: watch::channel(None).1,
+            status: watch::channel(status).1,
+            task: tokio::spawn(std::future::pending()),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axome_protocol::rpc::HostEventWire;
+
+    #[test]
+    fn an_upstream_resync_reaches_this_session() {
+        assert!(matches!(
+            relayed("b", EventFrame::Resync),
+            Some(EventFrame::Resync)
+        ));
+        assert!(matches!(
+            relayed("b", EventFrame::Host { host: None, event: HostEventWire::ChatsChanged(()) }),
+            Some(EventFrame::Host { host: Some(host), .. }) if host == "b"
+        ));
     }
 }

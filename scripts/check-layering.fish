@@ -7,7 +7,7 @@ rg --line-number --multiline \
     -g 'src/lib/api/**' \
     -g 'src/lib/state/**' \
     -g 'src/lib/utils/**' \
-    -g 'src/lib/features/{locations,active-work,machines,sessions}/**/*.ts' \
+    -g 'src/lib/features/{active-work,inbox,machines}/**/*.ts' \
     -g '**/state.svelte.ts' \
     -g '**/features/settings/state/*.svelte.ts' \
     -g '**/features/memory/captures.svelte.ts' \

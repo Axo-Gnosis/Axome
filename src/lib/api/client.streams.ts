@@ -61,7 +61,7 @@ export type LspSinks = { onEvent: (event: LspEvent) => void }
 export type ChatAttachParams = { attachId: string; folderPath: string; sessionId: string }
 export type ChatSinks = { onEvent: (event: ChatEvent) => void }
 
-export type FileWatchParams = { projectPath: string; filePath: string }
+export type FileWatchParams = { folderPath: string; filePath: string }
 export type FileWatchSinks = { onChanged: () => void }
 
 const MAX_OPEN_BYTES = 64 * 1024
@@ -273,7 +273,7 @@ type LspOwner = {
 
 type FileOwner = {
   requestId: string
-  projectPath: string
+  folderPath: string
   filePath: string
   version: string
   size: number
@@ -287,7 +287,7 @@ type FileOwner = {
 }
 
 type WatchOwner = {
-  projectPath: string
+  folderPath: string
   filePath: string
   socket: LiveSocket | null
   sinks: FileWatchSinks
@@ -859,18 +859,18 @@ export function createStreams(options: StreamsOptions): Streams {
       if (owner.cancelled || owner.done) return
       options.emitLocal('file-read-progress', {
         requestId: owner.requestId,
-        folderPath: owner.projectPath,
+        folderPath: owner.folderPath,
         filePath: owner.filePath,
         bytes: 0,
         total: owner.size
       })
-      const { host, path } = splitLocation(owner.projectPath)
+      const { host, path } = splitLocation(owner.folderPath)
       const socket = await connect(
         options,
         host,
         {
           kind: 'file_read',
-          project_path: path,
+          folder_path: path,
           file_path: owner.filePath,
           version: owner.version
         },
@@ -883,7 +883,7 @@ export function createStreams(options: StreamsOptions): Streams {
             assembly.append(received.body)
             options.emitLocal('file-read-progress', {
               requestId: owner.requestId,
-              folderPath: owner.projectPath,
+              folderPath: owner.folderPath,
               filePath: owner.filePath,
               bytes: assembly.bytesReceived,
               total: owner.size
@@ -892,7 +892,7 @@ export function createStreams(options: StreamsOptions): Streams {
           }
           const message = received.message as { kind: string; version?: string; error?: unknown }
           if (message.kind === 'error') {
-            rejectFile(owner, normalizeWireError(message.error, hostOf(owner.projectPath)))
+            rejectFile(owner, normalizeWireError(message.error, hostOf(owner.folderPath)))
             return
           }
           if (message.kind !== 'complete' || typeof message.version !== 'string')
@@ -936,7 +936,7 @@ export function createStreams(options: StreamsOptions): Streams {
     }
   }
 
-  function readFileBytes({ requestId, projectPath, filePath, version, size }: FileReadRequest): Promise<FileBytes> {
+  function readFileBytes({ requestId, folderPath, filePath, version, size }: FileReadRequest): Promise<FileBytes> {
     if (
       typeof requestId !== 'string' ||
       encoder.encode(requestId).length === 0 ||
@@ -949,13 +949,13 @@ export function createStreams(options: StreamsOptions): Streams {
     if (!Number.isSafeInteger(size) || (size as number) < 0 || (size as number) > MAX_FILE_BYTES) {
       return Promise.reject(new Error('Invalid argument: Invalid approved file size'))
     }
-    if (typeof projectPath !== 'string' || typeof filePath !== 'string' || typeof version !== 'string') {
+    if (typeof folderPath !== 'string' || typeof filePath !== 'string' || typeof version !== 'string') {
       return Promise.reject(new Error('Invalid argument: Invalid file read arguments'))
     }
     const result = Promise.withResolvers<FileBytes>()
     const owner: FileOwner = {
       requestId,
-      projectPath,
+      folderPath,
       filePath,
       version,
       size: size as number,
@@ -1002,13 +1002,13 @@ export function createStreams(options: StreamsOptions): Streams {
   }
 
   function connectWatch(owner: WatchOwner) {
-    const { projectPath, filePath, ready, sinks } = owner
-    const { host, path } = splitLocation(projectPath)
+    const { folderPath, filePath, ready, sinks } = owner
+    const { host, path } = splitLocation(folderPath)
     let created: LiveSocket | null = null
     void connect(
       options,
       host,
-      { kind: 'file_watch', project_path: path, file_path: filePath },
+      { kind: 'file_watch', folder_path: path, file_path: filePath },
       currentGeneration,
       (received) => {
         if (received.tag !== 0) throw new Error('Invalid document watch frame')
@@ -1021,7 +1021,7 @@ export function createStreams(options: StreamsOptions): Streams {
         } else if (frame.kind === 'changed') sinks.onChanged()
         else if (frame.kind === 'error') {
           owner.terminal = true
-          ready.reject(normalizeWireError(frame.error, hostOf(projectPath)))
+          ready.reject(normalizeWireError(frame.error, hostOf(folderPath)))
           owner.socket?.close()
         } else throw new Error('Invalid document watch frame')
       },
@@ -1054,7 +1054,7 @@ export function createStreams(options: StreamsOptions): Streams {
       ready,
       registered: false,
       terminal: false,
-      reopen: trackReopen(params.projectPath, {
+      reopen: trackReopen(params.folderPath, {
         idle: () => owner.registered && !owner.terminal && !owner.socket,
         open: () => connectWatch(owner),
         close: () => owner.socket?.close()
@@ -1103,7 +1103,7 @@ export function createStreams(options: StreamsOptions): Streams {
       }
       for (const owner of affected) owner.socket?.close()
       for (const owner of files.values()) {
-        if (!host || hostOf(owner.projectPath) === host) rejectFile(owner, disconnected())
+        if (!host || hostOf(owner.folderPath) === host) rejectFile(owner, disconnected())
       }
     },
     controlReady(generation, host) {

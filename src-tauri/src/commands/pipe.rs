@@ -5,7 +5,8 @@
 //!   without it the pipe only connects to a service that is already running.
 //!   `messages` is a `Channel<string>` of JSON: `{"event":EventFrame}`,
 //!   `{"id":number,"response":{"Ok":Reply}}` or `{"id":number,"response":{"Err":WireError}}`,
-//!   then `{"closed":{}}` once. No hello or heartbeat.
+//!   then `{"closed":{}}` once, or `{"closed":{"reason":"quit"}}` when the service
+//!   quit on request (the app then exits). No hello or heartbeat.
 //!   Opening again, reloading or destroying the window revokes the old connection
 //!   and all its streams. Reject outstanding calls on close.
 //! - `invoke('pipe_send', { text })` queues `JSON.stringify({id, host?, request})`.

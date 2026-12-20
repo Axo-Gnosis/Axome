@@ -24,7 +24,7 @@ async fn a_stopped_service_starts_only_on_request() -> anyhow::Result<()> {
     let server = common::start_service(&dirs).await?;
     let service = Arc::new(LocalService::new(dirs.clone(), Arc::new(|_| Ok(()))));
     let (client, live) = service.connect(false).await?;
-    service.stop().await?;
+    client.service_quit().await?;
     timeout(Duration::from_secs(5), server.quit_requested()).await?;
     server.shutdown().await;
     timeout(Duration::from_secs(5), client.closed()).await?;

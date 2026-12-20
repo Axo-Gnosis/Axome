@@ -7,9 +7,8 @@
   import { selectFolder } from '$lib/features/browser/state.svelte'
   import { openMachines } from '$lib/features/machines/actions'
   import { machineStatus } from '$lib/features/machines/machineStatus'
-  import { getMachines, machineName } from '$lib/features/machines/state.svelte'
+  import { getMachines, isMachineConnected, machineName } from '$lib/features/machines/state.svelte'
   import { notify } from '$lib/features/notifications/state.svelte'
-  import { isConnected } from '$lib/features/sessions/state.svelte'
   import { openDraftAt } from '$lib/features/workbench/state.svelte'
   import Icon from '$lib/icons/Icon.svelte'
   import { platform } from '$lib/platform'
@@ -42,7 +41,7 @@
       status: machineStatus(state)
     }))
   ])
-  const count = $derived(machines.filter(({ id }) => isConnected(id)).length)
+  const count = $derived(machines.filter(({ id }) => isMachineConnected(id)).length)
   const status = $derived<ToneStatus>(
     platform.native ? { tone: 'idle', text: `${count} of ${machines.length} connected` } : local
   )
@@ -66,7 +65,7 @@
   {/snippet}
   <div class="flex max-h-96 flex-col gap-2 overflow-y-auto">
     {#each machines as machine (machine.id)}
-      {@const connected = isConnected(machine.id)}
+      {@const connected = isMachineConnected(machine.id)}
       <section aria-label={machine.name}>
         <div class="flex h-6 items-center gap-2 px-2" title={machine.lastError ?? undefined}>
           <StatusDot tone={machine.status.tone} size="sm" />

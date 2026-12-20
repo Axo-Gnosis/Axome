@@ -6,8 +6,8 @@ use crate::{
     Host,
 };
 use axome_protocol::settings::{
-    EffectiveSettingsPayload, FormattingSettings, MemorySettings, NixSettings, PredictSettings,
-    RemoteSettings, SettingsFileResult, SettingsLayerKind, SettingsPayload, ShellConfigRecord,
+    EffectiveSettingsPayload, FormattingSettings, MachineSettings, MemorySettings, NixSettings,
+    PredictSettings, SettingsFileResult, SettingsLayerKind, SettingsPayload, ShellConfigRecord,
     TypographySettings, WindowSettings,
 };
 use serde_json::{json, Value};
@@ -62,20 +62,22 @@ impl Host {
         Ok(())
     }
 
-    pub fn settings_replace_remotes(
+    pub fn settings_replace_machines(
         &self,
-        expected: BTreeMap<String, RemoteSettings>,
-        remotes: BTreeMap<String, RemoteSettings>,
+        expected: BTreeMap<String, MachineSettings>,
+        machines: BTreeMap<String, MachineSettings>,
     ) -> Result<(), ApiError> {
-        self.settings_update_global_section("remotes", |section| {
-            let current: Option<BTreeMap<String, RemoteSettings>> = serde_json::from_value(section)
-                .map_err(|error| ApiError::InvalidArgument(format!("Invalid remotes: {error}")))?;
+        self.settings_update_global_section("machines", |section| {
+            let current: Option<BTreeMap<String, MachineSettings>> =
+                serde_json::from_value(section).map_err(|error| {
+                    ApiError::InvalidArgument(format!("Invalid machines: {error}"))
+                })?;
             if current.unwrap_or_default() != expected {
                 return Err(ApiError::InvalidArgument(
                     "Remote settings changed; retry".into(),
                 ));
             }
-            serde_json::to_value(remotes).map_err(|error| ApiError::Internal(error.to_string()))
+            serde_json::to_value(machines).map_err(|error| ApiError::Internal(error.to_string()))
         })
     }
 

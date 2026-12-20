@@ -80,7 +80,7 @@ pub(crate) fn validated_git_rev(rev: &str) -> Result<(), ApiError> {
     )))
 }
 
-/// Validate that `file_path` stays within `project_path` after canonicalization.
+/// Validate that `file_path` stays within `folder_path` after canonicalization.
 ///
 /// Returns `Ok(())` on success; callers pass the original paths to the
 /// service layer (git CLI resolves them relative to its `current_dir`).
@@ -90,10 +90,10 @@ pub(crate) fn validated_git_rev(rev: &str) -> Result<(), ApiError> {
 /// Walks up the candidate path until an ancestor canonicalizes
 /// successfully, then re-attaches the missing suffix. This anchors path
 /// resolution even when several leading segments are gone.
-fn validated_project_file(project_path: &str, file_path: &str) -> Result<(), ApiError> {
-    let root = PathBuf::from(project_path)
+fn validated_folder_file(folder_path: &str, file_path: &str) -> Result<(), ApiError> {
+    let root = PathBuf::from(folder_path)
         .canonicalize()
-        .map_err(|e| ApiError::InvalidArgument(format!("Invalid project path: {}", e)))?;
+        .map_err(|e| ApiError::InvalidArgument(format!("Invalid folder path: {}", e)))?;
 
     let invalid = || ApiError::InvalidArgument("Invalid file path".to_string());
     let mut cursor = root.join(file_path);
@@ -115,7 +115,7 @@ fn validated_project_file(project_path: &str, file_path: &str) -> Result<(), Api
 
     if !normalized.starts_with(&root) {
         return Err(ApiError::InvalidArgument(
-            "File path must stay within the project root".to_string(),
+            "File path must stay within the folder root".to_string(),
         ));
     }
 
@@ -144,10 +144,10 @@ impl Host {
     /// folder released while setup is in flight never keeps a watcher.
     pub fn git_watch(
         &self,
-        project_path: String,
+        folder_path: String,
         owned: impl FnOnce(&Path) -> bool + Send + 'static,
     ) -> Result<(), ApiError> {
-        let folder = Path::new(&project_path);
+        let folder = Path::new(&folder_path);
         self.git_watchers
             .watch(std::sync::Arc::clone(&self.events), folder, || {
                 owned(folder)
@@ -180,9 +180,9 @@ impl Host {
         status: GitStatus,
     ) -> Result<DiffFileContent, ApiError> {
         validate_diff_source(&source)?;
-        validated_project_file(&path, &file_path)?;
+        validated_folder_file(&path, &file_path)?;
         if let Some(old) = &old_path {
-            validated_project_file(&path, old)?;
+            validated_folder_file(&path, old)?;
         }
         let (old_content, new_content, binary) = self.git.get_diff_file_content(
             Path::new(&path),
@@ -207,7 +207,7 @@ impl Host {
     ) -> Result<Vec<DiffFilePatch>, ApiError> {
         validate_diff_source(&source)?;
         for pathspec in &pathspecs {
-            validated_project_file(&path, pathspec)?;
+            validated_folder_file(&path, pathspec)?;
         }
         let pathspecs: Vec<&str> = pathspecs.iter().map(String::as_str).collect();
         self.git
@@ -251,7 +251,7 @@ impl Host {
             }
             GitPathsOp::Ignore { files } => {
                 for file in &files {
-                    validated_project_file(&path, file)?;
+                    validated_folder_file(&path, file)?;
                 }
                 self.git.ignore(repo, &files)
             }
@@ -276,14 +276,14 @@ impl Host {
     /// Return Git bases used by the live editor dirty-diff gutter.
     pub fn git_get_quick_diff_data(
         &self,
-        project_path: String,
+        folder_path: String,
         file_path: String,
     ) -> Result<GitQuickDiffData, ApiError> {
-        validated_project_file(&project_path, &file_path)?;
+        validated_folder_file(&folder_path, &file_path)?;
 
         Ok(self
             .git
-            .quick_diff_data(Path::new(&project_path), &file_path))
+            .quick_diff_data(Path::new(&folder_path), &file_path))
     }
 
     /// Replace a single path's index blob with caller-supplied text content.
@@ -296,13 +296,13 @@ impl Host {
     /// chained immediately after, hiding the stage from the UI.
     pub fn git_stage_file_content(
         &self,
-        project_path: String,
+        folder_path: String,
         file_path: String,
         content: Option<String>,
     ) -> Result<(), ApiError> {
-        validated_project_file(&project_path, &file_path)?;
+        validated_folder_file(&folder_path, &file_path)?;
         self.git
-            .stage_file_content(Path::new(&project_path), &file_path, content.as_deref())
+            .stage_file_content(Path::new(&folder_path), &file_path, content.as_deref())
     }
 
     /// Create or amend a commit with the given message and options.
@@ -397,15 +397,15 @@ impl Host {
     /// Uses the raw blob (no textconv), subject to the service content cap.
     pub fn git_show_file(
         &self,
-        project_path: String,
+        folder_path: String,
         git_ref: String,
         file_path: String,
     ) -> Result<String, ApiError> {
         validated_git_rev(&git_ref)?;
-        validated_project_file(&project_path, &file_path)?;
+        validated_folder_file(&folder_path, &file_path)?;
 
         self.git
-            .show_file(Path::new(&project_path), &git_ref, &file_path)
+            .show_file(Path::new(&folder_path), &git_ref, &file_path)
             .ok_or_else(|| {
                 ApiError::NotFound(format!("Could not resolve {}:{}", git_ref, file_path))
             })
@@ -728,20 +728,20 @@ mod tests {
     }
 
     #[test]
-    fn validated_project_file_rejects_traversal() {
-        use super::validated_project_file;
+    fn validated_folder_file_rejects_traversal() {
+        use super::validated_folder_file;
         // /tmp is canonicalizable on every supported host. /etc/passwd
         // is unrelated to /tmp so the traversal escape is detected.
         let project = "/tmp";
-        assert!(validated_project_file(project, "ok.txt").is_ok());
-        assert!(validated_project_file(project, "../etc/passwd").is_err());
-        assert!(validated_project_file(project, "../../../../etc/passwd").is_err());
+        assert!(validated_folder_file(project, "ok.txt").is_ok());
+        assert!(validated_folder_file(project, "../etc/passwd").is_err());
+        assert!(validated_folder_file(project, "../../../../etc/passwd").is_err());
     }
 
     #[cfg(unix)]
     #[test]
-    fn validated_project_file_accepts_deleted_paths() {
-        use super::validated_project_file;
+    fn validated_folder_file_accepts_deleted_paths() {
+        use super::validated_folder_file;
         use std::fs;
 
         let project = std::env::temp_dir().join(format!(
@@ -753,13 +753,13 @@ mod tests {
         let project_str = project.to_string_lossy().into_owned();
 
         // File deleted, parent intact.
-        assert!(validated_project_file(&project_str, "missing.txt").is_ok());
+        assert!(validated_folder_file(&project_str, "missing.txt").is_ok());
 
         // File and parent directory both missing; walk-up anchors to the project root.
-        assert!(validated_project_file(&project_str, "vanished/dir/file.txt").is_ok());
+        assert!(validated_folder_file(&project_str, "vanished/dir/file.txt").is_ok());
 
         // Traversal still rejected even when the candidate doesn't exist.
-        assert!(validated_project_file(&project_str, "../etc/passwd").is_err());
+        assert!(validated_folder_file(&project_str, "../etc/passwd").is_err());
 
         fs::remove_dir_all(&project).expect("remove temp project");
     }

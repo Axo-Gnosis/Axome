@@ -152,7 +152,7 @@ impl SettingsService {
                 | "formatting"
                 | "shell"
                 | "lsp"
-                | "remotes"
+                | "machines"
                 | "axo"
                 | "memory"
                 | "predict"
@@ -438,9 +438,9 @@ mod tests {
                 });
                 scope.spawn(move || {
                     barrier.wait();
-                    SettingsService::update_section(path, "remotes", |remotes| {
-                        let mut root = json!({ "remotes": remotes });
-                        let entries = SettingsService::object_property(&mut root, "remotes")?;
+                    SettingsService::update_section(path, "machines", |machines| {
+                        let mut root = json!({ "machines": machines });
+                        let entries = SettingsService::object_property(&mut root, "machines")?;
                         entries.insert(
                             index.to_string(),
                             json!({ "address": format!("host-{index}:7420") }),
@@ -458,7 +458,7 @@ mod tests {
                 json!(index)
             );
             assert_eq!(
-                layer.value["remotes"][index.to_string()]["address"],
+                layer.value["machines"][index.to_string()]["address"],
                 format!("host-{index}:7420")
             );
         }
@@ -470,9 +470,9 @@ mod tests {
         let root = temp_root("rejected");
         fs::create_dir_all(&root).unwrap();
         let path = root.join("settings.jsonc");
-        let original = "{ /* keep */ \"remotes\": { \"existing\": {} } }\n";
+        let original = "{ /* keep */ \"machines\": { \"existing\": {} } }\n";
         fs::write(&path, original).unwrap();
-        let result = SettingsService::update_section(&path, "remotes", |_| {
+        let result = SettingsService::update_section(&path, "machines", |_| {
             Err(ApiError::InvalidArgument("duplicate remote".to_string()))
         });
         assert!(result.is_err());
@@ -513,30 +513,30 @@ mod tests {
 
     #[test]
     fn object_property_update_preserves_sibling_entries() {
-        let root = temp_root("patch-remotes");
+        let root = temp_root("patch-machines");
         fs::create_dir_all(&root).expect("temp dir created");
         let path = root.join("settings.jsonc");
         fs::write(
             &path,
-            "{\n  \"remotes\": {\n    \"box-a\": { \"address\": \"10.0.0.1:4242\" }\n  }\n}\n",
+            "{\n  \"machines\": {\n    \"box-a\": { \"address\": \"10.0.0.1:4242\" }\n  }\n}\n",
         )
         .expect("settings file written");
-        SettingsService::update_section(&path, "remotes", |remotes| {
-            let mut root = json!({ "remotes": remotes });
-            let entries = SettingsService::object_property(&mut root, "remotes")?;
+        SettingsService::update_section(&path, "machines", |machines| {
+            let mut root = json!({ "machines": machines });
+            let entries = SettingsService::object_property(&mut root, "machines")?;
             entries.insert("box-b".to_string(), json!({ "address": "10.0.0.2:4242" }));
             Ok(Value::Object(std::mem::take(entries)))
         })
-        .expect("remotes patched");
+        .expect("machines patched");
         let patched = fs::read_to_string(&path).expect("patched file read");
         let parsed = jsonc_parser::parse_to_serde_value::<Value>(&patched, &Default::default())
             .expect("patched parses");
         assert_eq!(
-            parsed["remotes"]["box-a"]["address"],
+            parsed["machines"]["box-a"]["address"],
             json!("10.0.0.1:4242")
         );
         assert_eq!(
-            parsed["remotes"]["box-b"]["address"],
+            parsed["machines"]["box-b"]["address"],
             json!("10.0.0.2:4242")
         );
         fs::remove_dir_all(root).expect("temp dir removed");

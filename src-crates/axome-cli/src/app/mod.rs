@@ -24,7 +24,7 @@ use axome_protocol::{
 use crossterm::event::EventStream;
 use futures_util::StreamExt;
 
-use crate::backend::{Backend, ChatSubscription, HostNotice};
+use crate::backend::{Backend, ChatSubscription, HostNotice, HostNotices};
 use crate::composer::{scan_folder_files, CompletionContext, Composer};
 use crate::images::{
     prepare_image_base64, prepare_image_file, ImageSource, ImageStore, PreparedImage,
@@ -185,6 +185,10 @@ pub async fn run_interactive(backend: &Backend, opts: InteractiveOptions) -> Res
                 match maybe_chat {
                     Ok(ev) => app.handle_chat_event(ev).await,
                     Err(message) => {
+                        // The attached chat can notice a quit before the event stream does.
+                        if backend.client.closed_by_quit() {
+                            return Err(crate::backend::ServiceQuit.into());
+                        }
                         app.closed_chat = app.state.session_id().map(str::to_owned);
                         app.drop_chat();
                         app.state.set_toast(format!("Session closed: {message}"), true);
@@ -254,7 +258,7 @@ impl App<'_> {
         &mut self,
         launch: LaunchOptions,
         prompt: Option<String>,
-        notices: &mut tokio::sync::mpsc::Receiver<HostNotice>,
+        notices: &mut HostNotices,
     ) -> Result<()> {
         let backend = self.backend;
         let folder = self.state.folder.clone();
@@ -555,6 +559,20 @@ impl App<'_> {
             }
             HostNotice::SettingsChanged => {
                 self.reload_settings().await;
+            }
+            HostNotice::Resync => {
+                use HostNotice::*;
+                for notice in [
+                    ChatsChanged,
+                    SettingsChanged,
+                    ModelsChanged,
+                    UsageChanged,
+                    ExtensionsChanged,
+                    NotesChanged,
+                    NixChanged,
+                ] {
+                    Box::pin(self.handle_host_notice(notice)).await;
+                }
             }
         }
     }

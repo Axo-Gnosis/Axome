@@ -4,14 +4,13 @@
   import * as DropdownMenu from '$lib/components/ui/dropdown-menu'
   import { Select } from '$lib/components/ui/select'
   import { selectFolder } from '$lib/features/browser/state.svelte'
-  import { getMachines, machineName } from '$lib/features/machines/state.svelte'
+  import { getMachines, isMachineConnected, machineName } from '$lib/features/machines/state.svelte'
   import { notify } from '$lib/features/notifications/state.svelte'
-  import { recentFolders } from '$lib/features/sessions/state.svelte'
   import Icon from '$lib/icons/Icon.svelte'
   import { getErrorMessage } from '$lib/utils/client-error'
   import { hostOf, splitLocation } from '$lib/utils/location'
   import { ArrowDown01Icon, Folder01Icon } from '@hugeicons/core-free-icons'
-  import { locationLabel } from './index'
+  import { locationLabel, recentFolders } from './state.svelte'
 
   let {
     value,
@@ -27,7 +26,7 @@
   const machines = $derived([
     { value: 'local', label: machineName(null) },
     ...getMachines()
-      .filter(({ state }) => state === 'connected')
+      .filter(({ id }) => isMachineConnected(id))
       .map(({ id, name }) => ({ value: id, label: name }))
   ])
   const recent = $derived(recentFolders(host))

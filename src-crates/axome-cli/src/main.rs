@@ -31,7 +31,7 @@ use axome_protocol::chat::{ChatServiceTier, ChatThinking};
 use axome_protocol::local::HostDirs;
 use clap::{Parser, ValueEnum};
 
-use crate::backend::Backend;
+use crate::backend::{Backend, ServiceQuit};
 use crate::launch::LaunchOptions;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -199,7 +199,7 @@ fn run() -> Result<ExitCode> {
         Err(error) => return Err(error),
     };
     let outcome = backend.runtime.block_on(async {
-        if is_print {
+        let outcome = if is_print {
             print::run_print(
                 &backend,
                 print::PrintOptions {
@@ -220,11 +220,25 @@ fn run() -> Result<ExitCode> {
                 },
             )
             .await
+        };
+        match outcome {
+            Err(error) => Err(backend.close_reason(error)),
+            ok => ok,
         }
     });
     backend.shutdown();
-    outcome?;
-    Ok(ExitCode::SUCCESS)
+    match outcome {
+        // A quit cut a print run short: never report a truncated result as success.
+        Err(error) if error.is::<ServiceQuit>() && is_print => {
+            eprintln!("{error}");
+            Ok(ExitCode::FAILURE)
+        }
+        Err(error) if error.is::<ServiceQuit>() => {
+            println!("{error}");
+            Ok(ExitCode::SUCCESS)
+        }
+        outcome => outcome.map(|()| ExitCode::SUCCESS),
+    }
 }
 
 #[cfg(test)]

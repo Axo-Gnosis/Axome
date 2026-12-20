@@ -47,13 +47,13 @@ async fn wait_closed(client: &RemoteClient) {
 
 async fn root_entries(
     client: &RemoteClient,
-    project_path: &str,
+    folder_path: &str,
 ) -> Result<Vec<DirEntry>, RemoteError> {
     client
         .call_as(
             None,
             &Request::FilesReadDir {
-                project_path: project_path.to_owned(),
+                folder_path: folder_path.to_owned(),
                 dir_path: String::new(),
                 show_hidden: false,
             },
@@ -62,10 +62,10 @@ async fn root_entries(
         .await
 }
 
-async fn wait_for_src(client: &RemoteClient, project_path: &str, present: bool) -> Result<()> {
+async fn wait_for_src(client: &RemoteClient, folder_path: &str, present: bool) -> Result<()> {
     timeout(SHORT_TIMEOUT, async {
         loop {
-            let entries = root_entries(client, project_path).await?;
+            let entries = root_entries(client, folder_path).await?;
             if entries.iter().any(|entry| entry.name == "src") == present {
                 return Ok::<(), RemoteError>(());
             }
@@ -372,7 +372,7 @@ async fn pairing_persists_and_dispatches_host_operations() -> Result<()> {
     let fixture = Daemon::start(None).await?;
     let repo = tempfile::tempdir()?;
     init_repo(repo.path())?;
-    let project_path = repo.path().to_string_lossy().into_owned();
+    let folder_path = repo.path().to_string_lossy().into_owned();
 
     // An unpaired peer's oversized request dies at the server's 64KiB
     // unauthenticated intake, not at a client-side limit: the reset stream
@@ -382,7 +382,7 @@ async fn pairing_persists_and_dispatches_host_operations() -> Result<()> {
         .call_as(
             None,
             &Request::FileRead {
-                project_path: format!("/{}", "x".repeat(MAX_REQUEST_FRAME_BYTES)),
+                folder_path: format!("/{}", "x".repeat(MAX_REQUEST_FRAME_BYTES)),
                 file_path: "ignored".to_string(),
             },
             Reply::file_read,
@@ -396,7 +396,7 @@ async fn pairing_persists_and_dispatches_host_operations() -> Result<()> {
             .call_as(
                 None,
                 &Request::FilesReadDir {
-                    project_path: project_path.clone(),
+                    folder_path: folder_path.clone(),
                     dir_path: String::new(),
                     show_hidden: false,
                 },
@@ -411,7 +411,7 @@ async fn pairing_persists_and_dispatches_host_operations() -> Result<()> {
         .open_stream(
             None,
             Open::FileRead {
-                project_path: "relative-path".into(),
+                folder_path: "relative-path".into(),
                 file_path: "unused".into(),
                 version: String::new(),
             },
@@ -482,7 +482,7 @@ async fn pairing_persists_and_dispatches_host_operations() -> Result<()> {
         .call_as(
             None,
             &Request::FilesReadDir {
-                project_path: project_path.clone(),
+                folder_path: folder_path.clone(),
                 dir_path: String::new(),
                 show_hidden: false,
             },
@@ -500,7 +500,7 @@ async fn pairing_persists_and_dispatches_host_operations() -> Result<()> {
         .call_as(
             None,
             &Request::FileRead {
-                project_path: project_path.clone(),
+                folder_path: folder_path.clone(),
                 file_path: "hello.txt".to_string(),
             },
             Reply::file_read,
@@ -515,7 +515,7 @@ async fn pairing_persists_and_dispatches_host_operations() -> Result<()> {
         .call_as(
             None,
             &Request::FileRead {
-                project_path: project_path.clone(),
+                folder_path: folder_path.clone(),
                 file_path: "oversized.txt".to_string(),
             },
             Reply::file_read,
@@ -532,7 +532,7 @@ async fn pairing_persists_and_dispatches_host_operations() -> Result<()> {
         .call_as(
             None,
             &Request::GitGetSummary {
-                path: project_path.clone(),
+                path: folder_path.clone(),
             },
             Reply::git_get_summary,
         )
@@ -544,7 +544,7 @@ async fn pairing_persists_and_dispatches_host_operations() -> Result<()> {
         .call_as(
             None,
             &Request::FileRead {
-                project_path: project_path.clone(),
+                folder_path: folder_path.clone(),
                 file_path: "../outside".to_string(),
             },
             Reply::file_read,
@@ -560,7 +560,7 @@ async fn pairing_persists_and_dispatches_host_operations() -> Result<()> {
         .call_as(
             None,
             &Request::FileRead {
-                project_path: "relative/project".to_string(),
+                folder_path: "relative/project".to_string(),
                 file_path: "hello.txt".to_string(),
             },
             Reply::file_read,
@@ -576,7 +576,7 @@ async fn pairing_persists_and_dispatches_host_operations() -> Result<()> {
         .call_as(
             None,
             &Request::FilesReadDir {
-                project_path: fixture
+                folder_path: fixture
                     .config
                     .path()
                     .join("missing-project")
@@ -631,7 +631,7 @@ async fn file_read_stream_assembles_and_caps() -> Result<()> {
         .call_as(
             None,
             &Request::FileStat {
-                project_path: repo.path().to_string_lossy().into_owned(),
+                folder_path: repo.path().to_string_lossy().into_owned(),
                 file_path: "large.txt".to_owned(),
             },
             Reply::file_stat,
@@ -643,7 +643,7 @@ async fn file_read_stream_assembles_and_caps() -> Result<()> {
         .open_stream(
             None,
             Open::FileRead {
-                project_path: repo.path().to_string_lossy().into_owned(),
+                folder_path: repo.path().to_string_lossy().into_owned(),
                 file_path: "large.txt".to_owned(),
                 version: stat.version,
             },
@@ -672,7 +672,7 @@ async fn file_read_stream_assembles_and_caps() -> Result<()> {
         .call_as(
             None,
             &Request::FileStat {
-                project_path: repo.path().to_string_lossy().into_owned(),
+                folder_path: repo.path().to_string_lossy().into_owned(),
                 file_path: "large.txt".to_owned(),
             },
             Reply::file_stat,
@@ -683,7 +683,7 @@ async fn file_read_stream_assembles_and_caps() -> Result<()> {
         .open_stream(
             None,
             Open::FileRead {
-                project_path: repo.path().to_string_lossy().into_owned(),
+                folder_path: repo.path().to_string_lossy().into_owned(),
                 file_path: "large.txt".to_owned(),
                 version: stat.version,
             },
@@ -704,7 +704,7 @@ async fn file_read_stream_assembles_and_caps() -> Result<()> {
         .call_as(
             None,
             &Request::FileStat {
-                project_path: repo.path().to_string_lossy().into_owned(),
+                folder_path: repo.path().to_string_lossy().into_owned(),
                 file_path: "large.txt".to_owned(),
             },
             Reply::file_stat,
@@ -714,7 +714,7 @@ async fn file_read_stream_assembles_and_caps() -> Result<()> {
         .open_stream(
             None,
             Open::FileRead {
-                project_path: repo.path().to_string_lossy().into_owned(),
+                folder_path: repo.path().to_string_lossy().into_owned(),
                 file_path: "large.txt".to_owned(),
                 version: stat.version,
             },
@@ -816,7 +816,7 @@ async fn fifo_read_is_rejected_and_shutdown_stays_prompt() -> Result<()> {
         client.call_as(
             None,
             &Request::FileRead {
-                project_path: repo.path().to_string_lossy().into_owned(),
+                folder_path: repo.path().to_string_lossy().into_owned(),
                 file_path: "pipe".to_string(),
             },
             Reply::file_read,
@@ -853,13 +853,13 @@ async fn paired_client_writes_a_large_file_and_still_loses_a_stale_write() -> Re
     let repo = tempfile::tempdir()?;
     init_repo(repo.path())?;
     let client = fixture.paired_client().await?;
-    let project_path = repo.path().to_string_lossy().into_owned();
+    let folder_path = repo.path().to_string_lossy().into_owned();
 
     let seed = client
         .call_as(
             None,
             &Request::FileWrite {
-                project_path: project_path.to_owned(),
+                folder_path: folder_path.to_owned(),
                 file_path: ("big.txt").to_owned(),
                 content: ("seed\n").to_owned(),
                 expected_version: None,
@@ -875,7 +875,7 @@ async fn paired_client_writes_a_large_file_and_still_loses_a_stale_write() -> Re
         client.call_as(
             None,
             &Request::FileWrite {
-                project_path: project_path.to_owned(),
+                folder_path: folder_path.to_owned(),
                 file_path: ("big.txt").to_owned(),
                 content: content.to_owned(),
                 expected_version: Some(seed.clone()),
@@ -892,7 +892,7 @@ async fn paired_client_writes_a_large_file_and_still_loses_a_stale_write() -> Re
         client.call_as(
             None,
             &Request::FileRead {
-                project_path: project_path.to_owned(),
+                folder_path: folder_path.to_owned(),
                 file_path: ("big.txt").to_owned(),
             },
             Reply::file_read,
@@ -909,7 +909,7 @@ async fn paired_client_writes_a_large_file_and_still_loses_a_stale_write() -> Re
         client.call_as(
             None,
             &Request::FileWrite {
-                project_path: project_path.to_owned(),
+                folder_path: folder_path.to_owned(),
                 file_path: ("big.txt").to_owned(),
                 content: "a".repeat(MAX_WHOLE_FILE_BYTES + 1),
                 expected_version: Some(version.clone()),
@@ -928,7 +928,7 @@ async fn paired_client_writes_a_large_file_and_still_loses_a_stale_write() -> Re
         .call_as(
             None,
             &Request::FileWrite {
-                project_path: project_path.to_owned(),
+                folder_path: folder_path.to_owned(),
                 file_path: ("big.txt").to_owned(),
                 content: ("clobbered\n").to_owned(),
                 expected_version: Some(seed),
@@ -947,7 +947,7 @@ async fn paired_client_writes_a_large_file_and_still_loses_a_stale_write() -> Re
         client.call_as(
             None,
             &Request::FileRead {
-                project_path: project_path.to_owned(),
+                folder_path: folder_path.to_owned(),
                 file_path: ("big.txt").to_owned(),
             },
             Reply::file_read,
@@ -1011,30 +1011,30 @@ async fn folder_settings_changes_refresh_directory_listing() -> Result<()> {
     let fixture = Daemon::start(None).await?;
     let repo = tempfile::tempdir()?;
     init_repo(repo.path())?;
-    let project_path = repo.path().to_string_lossy().into_owned();
+    let folder_path = repo.path().to_string_lossy().into_owned();
     let axome_dir = repo.path().join(".axome");
     fs::create_dir_all(&axome_dir)?;
 
     let first = fixture.paired_client().await?;
-    assert!(root_entries(&first, &project_path)
+    assert!(root_entries(&first, &folder_path)
         .await?
         .iter()
         .any(|entry| entry.name == "src"));
     let second = fixture.client().await?;
-    assert!(root_entries(&second, &project_path)
+    assert!(root_entries(&second, &folder_path)
         .await?
         .iter()
         .any(|entry| entry.name == "src"));
 
     let settings_path = axome_dir.join("settings.jsonc");
     fs::write(&settings_path, r#"{"explorer":{"exclude":{"src":true}}}"#)?;
-    wait_for_src(&first, &project_path, false).await?;
-    wait_for_src(&second, &project_path, false).await?;
+    wait_for_src(&first, &folder_path, false).await?;
+    wait_for_src(&second, &folder_path, false).await?;
 
     first.close();
     sleep(Duration::from_millis(100)).await;
     fs::write(&settings_path, r#"{"explorer":{"exclude":{}}}"#)?;
-    wait_for_src(&second, &project_path, true).await?;
+    wait_for_src(&second, &folder_path, true).await?;
 
     second.close();
     fixture.handle.shutdown().await;
@@ -1051,7 +1051,7 @@ async fn idle_streams_do_not_starve_paired_requests() -> Result<()> {
     let body = serde_json::to_vec(&Routed {
         host: None,
         open: Open::Rpc(Request::FileRead {
-            project_path: repo.path().to_string_lossy().into_owned(),
+            folder_path: repo.path().to_string_lossy().into_owned(),
             file_path: "hello.txt".to_owned(),
         }),
     })?;
@@ -1088,7 +1088,7 @@ async fn events_stream_delivers_only_claimed_folder_changes() -> Result<()> {
     let first = fixture.paired_client().await?;
     let second = fixture.client().await?;
     let other = tempfile::tempdir()?;
-    let project_path = repo.path().to_string_lossy().into_owned();
+    let folder_path = repo.path().to_string_lossy().into_owned();
     let other_path = other.path().to_string_lossy().into_owned();
     let (_first_send, mut first_events) = first.open_stream(None, Open::Events).await?;
     let (_second_send, mut second_events) = second.open_stream(None, Open::Events).await?;
@@ -1097,7 +1097,7 @@ async fn events_stream_delivers_only_claimed_folder_changes() -> Result<()> {
         .call_as(
             None,
             &Request::FilesWatchDirs {
-                project_path: project_path.to_owned(),
+                folder_path: folder_path.to_owned(),
                 dirs: vec![String::new()],
             },
             Reply::files_watch_dirs,
@@ -1107,7 +1107,7 @@ async fn events_stream_delivers_only_claimed_folder_changes() -> Result<()> {
         .call_as(
             None,
             &Request::FilesWatchDirs {
-                project_path: other_path.to_owned(),
+                folder_path: other_path.to_owned(),
                 dirs: vec![String::new()],
             },
             Reply::files_watch_dirs,
@@ -1117,14 +1117,9 @@ async fn events_stream_delivers_only_claimed_folder_changes() -> Result<()> {
     wait_for_files_changed(&mut second_events, &other_path).await?;
 
     fs::write(repo.path().join("claimed-change"), "changed\n")?;
-    wait_for_files_changed(&mut first_events, &project_path).await?;
+    wait_for_files_changed(&mut first_events, &folder_path).await?;
     assert!(
-        !files_changed_within(
-            &mut second_events,
-            &project_path,
-            Duration::from_millis(750)
-        )
-        .await?,
+        !files_changed_within(&mut second_events, &folder_path, Duration::from_millis(750)).await?,
         "unclaimed folder event crossed connections"
     );
 
@@ -1177,7 +1172,7 @@ async fn explicit_folder_claims_keep_each_clients_watch_and_release_independent(
         .call_as(
             None,
             &Request::FilesWatchDirs {
-                project_path: folder_path.to_owned(),
+                folder_path: folder_path.to_owned(),
                 dirs: vec![String::new()],
             },
             Reply::files_watch_dirs,
@@ -1187,7 +1182,7 @@ async fn explicit_folder_claims_keep_each_clients_watch_and_release_independent(
         .call_as(
             None,
             &Request::FilesWatchDirs {
-                project_path: folder_path.to_owned(),
+                folder_path: folder_path.to_owned(),
                 dirs: vec![String::new()],
             },
             Reply::files_watch_dirs,
@@ -1248,7 +1243,7 @@ async fn explicit_folder_claims_keep_each_clients_watch_and_release_independent(
         .call_as(
             None,
             &Request::FilesWatchDirs {
-                project_path: folder_path.to_owned(),
+                folder_path: folder_path.to_owned(),
                 dirs: vec![String::new()],
             },
             Reply::files_watch_dirs,
@@ -1290,7 +1285,7 @@ async fn shell_start_status_and_stop_are_idempotent() -> Result<()> {
         .to_string(),
     )?;
     let client = fixture.paired_client().await?;
-    let project_path = repo.path().to_string_lossy().into_owned();
+    let folder_path = repo.path().to_string_lossy().into_owned();
     let run_id = "loopback-idempotent-session";
 
     assert_eq!(
@@ -1300,9 +1295,9 @@ async fn shell_start_status_and_stop_are_idempotent() -> Result<()> {
             exited: None,
         }
     );
-    start_terminal(&client, run_id, &project_path).await?;
+    start_terminal(&client, run_id, &folder_path).await?;
     let (mut original_send, mut original_recv, mut original_cursor) =
-        open_shell(&client, run_id, &project_path, PtyCursor::default()).await?;
+        open_shell(&client, run_id, &folder_path, PtyCursor::default()).await?;
     assert_eq!(
         run_status(&client, run_id).await?,
         RunStatus {
@@ -1310,7 +1305,7 @@ async fn shell_start_status_and_stop_are_idempotent() -> Result<()> {
             exited: None,
         }
     );
-    start_terminal(&client, run_id, &project_path).await?;
+    start_terminal(&client, run_id, &folder_path).await?;
     write_raw_frame(&mut original_send, b"printf '%s\\n' 'REUSED-SHELL-9b21'\n").await?;
     read_until_occurrences(
         &mut original_recv,
@@ -1323,14 +1318,14 @@ async fn shell_start_status_and_stop_are_idempotent() -> Result<()> {
 
     let concurrent_id = "loopback-concurrent-session";
     let (first, second) = tokio::join!(
-        start_terminal(&client, concurrent_id, &project_path),
-        start_terminal(&client, concurrent_id, &project_path),
+        start_terminal(&client, concurrent_id, &folder_path),
+        start_terminal(&client, concurrent_id, &folder_path),
     );
     first?;
     second?;
     assert!(run_status(&client, concurrent_id).await?.live);
     let (_concurrent_send, _concurrent_recv, _) =
-        open_shell(&client, concurrent_id, &project_path, PtyCursor::default()).await?;
+        open_shell(&client, concurrent_id, &folder_path, PtyCursor::default()).await?;
     assert_eq!(
         fs::read(repo.path().join("shell-starts"))?,
         b"xx",
@@ -1343,7 +1338,7 @@ async fn shell_start_status_and_stop_are_idempotent() -> Result<()> {
                 terminal: PtyKind::Shell { preset: None },
                 action: TerminalAction::Close,
                 run_id: (concurrent_id).to_owned(),
-                folder_path: project_path.clone(),
+                folder_path: folder_path.clone(),
             },
             Reply::terminal_action,
         )
@@ -1373,7 +1368,7 @@ async fn shell_start_status_and_stop_are_idempotent() -> Result<()> {
             None,
             &Request::TasksStart {
                 run_id: run_id.to_owned(),
-                folder_path: project_path.clone(),
+                folder_path: folder_path.clone(),
                 task_id: "unconfigured-task".to_owned(),
                 active_file_path: None,
                 cols: 80,
@@ -1388,7 +1383,7 @@ async fn shell_start_status_and_stop_are_idempotent() -> Result<()> {
     ));
     assert!(run_status(&client, run_id).await?.live);
     let (mut send, mut recv, mut cursor) =
-        open_shell(&client, run_id, &project_path, PtyCursor::default()).await?;
+        open_shell(&client, run_id, &folder_path, PtyCursor::default()).await?;
     write_raw_frame(&mut send, b"exit 7\n").await?;
     assert_eq!(
         wait_for_exit(&mut recv, &mut cursor, run_id).await?,
@@ -1409,7 +1404,7 @@ async fn shell_start_status_and_stop_are_idempotent() -> Result<()> {
                 terminal: PtyKind::Shell { preset: None },
                 action: TerminalAction::Close,
                 run_id: (run_id).to_owned(),
-                folder_path: project_path.clone(),
+                folder_path: folder_path.clone(),
             },
             Reply::terminal_action,
         )
@@ -1421,7 +1416,7 @@ async fn shell_start_status_and_stop_are_idempotent() -> Result<()> {
                 terminal: PtyKind::Shell { preset: None },
                 action: TerminalAction::Close,
                 run_id: (run_id).to_owned(),
-                folder_path: project_path.clone(),
+                folder_path: folder_path.clone(),
             },
             Reply::terminal_action,
         )
@@ -1435,9 +1430,9 @@ async fn shell_start_status_and_stop_are_idempotent() -> Result<()> {
     );
 
     // A canceled lease cannot operate on a new incarnation with the same ID.
-    start_terminal(&client, run_id, &project_path).await?;
+    start_terminal(&client, run_id, &folder_path).await?;
     let (mut fresh_send, mut fresh_recv, mut fresh_cursor) =
-        open_shell(&client, run_id, &project_path, PtyCursor::default()).await?;
+        open_shell(&client, run_id, &folder_path, PtyCursor::default()).await?;
     let _ = write_raw_frame(&mut send, b"touch stale-incarnation-command\n").await;
     write_raw_frame(
         &mut fresh_send,
@@ -1459,7 +1454,7 @@ async fn shell_start_status_and_stop_are_idempotent() -> Result<()> {
                 terminal: PtyKind::Shell { preset: None },
                 action: TerminalAction::Close,
                 run_id: (run_id).to_owned(),
-                folder_path: project_path.clone(),
+                folder_path: folder_path.clone(),
             },
             Reply::terminal_action,
         )
@@ -2115,22 +2110,22 @@ async fn slow_client_recovers_twenty_mebibytes_with_contiguous_offsets() -> Resu
     init_repo(repo.path())?;
     let client = fixture.paired_client().await?;
     let run_id = "loopback-slow-reader";
-    let project_path = repo.path().to_string_lossy().into_owned();
+    let folder_path = repo.path().to_string_lossy().into_owned();
     let (_events_send, mut events_recv) = client.open_stream(None, Open::Events).await?;
     client
         .call_as(
             None,
             &Request::FilesWatchDirs {
-                project_path: project_path.to_owned(),
+                folder_path: folder_path.to_owned(),
                 dirs: vec![String::new()],
             },
             Reply::files_watch_dirs,
         )
         .await?;
-    start_terminal(&client, run_id, &project_path).await?;
+    start_terminal(&client, run_id, &folder_path).await?;
 
     let (mut send, mut recv, mut cursor) =
-        open_shell(&client, run_id, &project_path, PtyCursor::default()).await?;
+        open_shell(&client, run_id, &folder_path, PtyCursor::default()).await?;
     let output_start = cursor.output_offset;
     write_raw_frame(
         &mut send,
@@ -2140,7 +2135,7 @@ async fn slow_client_recovers_twenty_mebibytes_with_contiguous_offsets() -> Resu
 
     wait_for_created_file(
         &mut events_recv,
-        &project_path,
+        &folder_path,
         &repo.path().join("slow-produced"),
     )
     .await?;
@@ -2199,7 +2194,7 @@ async fn slow_client_recovers_twenty_mebibytes_with_contiguous_offsets() -> Resu
                 terminal: PtyKind::Shell { preset: None },
                 action: TerminalAction::Close,
                 run_id: (run_id).to_owned(),
-                folder_path: project_path.clone(),
+                folder_path: folder_path.clone(),
             },
             Reply::terminal_action,
         )

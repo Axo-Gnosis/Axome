@@ -6,7 +6,7 @@ use tokio::{sync::watch, task::JoinSet};
 
 pub(crate) async fn run(
     host: Arc<Host>,
-    project_path: String,
+    folder_path: String,
     file_path: String,
     version: String,
     mut send: StreamWriter,
@@ -24,16 +24,16 @@ pub(crate) async fn run(
             }
         });
     }
-    produce(host, project_path, file_path, version, &mut send, shutdown).await;
+    produce(host, folder_path, file_path, version, &mut send, shutdown).await;
     readers.abort_all();
     while readers.join_next().await.is_some() {}
 }
 
-/// The data stream owns the exact watch, not the session's project claims.
+/// The data stream owns the exact watch, not the session's folder claims.
 /// Admission protects installation only: an idle watcher must not fence removal.
 pub(crate) async fn watch(
     host: Arc<Host>,
-    project_path: String,
+    folder_path: String,
     file_path: String,
     mut send: StreamWriter,
     mut recv: StreamReader,
@@ -44,14 +44,14 @@ pub(crate) async fn watch(
         biased;
         _ = shutdown.changed() => return,
         _ = recv.observe_close(), if web => {},
-        _ = watch_updates(host, project_path, file_path, &mut send) => {},
+        _ = watch_updates(host, folder_path, file_path, &mut send) => {},
     }
     let _ = send.finish().await;
 }
 
 async fn watch_updates(
     host: Arc<Host>,
-    project_path: String,
+    folder_path: String,
     file_path: String,
     send: &mut StreamWriter,
 ) {
@@ -62,7 +62,7 @@ async fn watch_updates(
             let admission = Arc::clone(&host.admission).read_owned().await;
             tokio::task::spawn_blocking(move || {
                 let _admission = admission;
-                host.file_watch(project_path, file_path)
+                host.file_watch(folder_path, file_path)
             }).await.map_err(ApiError::from)?
         } => result,
     };
@@ -94,7 +94,7 @@ async fn watch_updates(
 
 async fn produce(
     host: Arc<Host>,
-    project_path: String,
+    folder_path: String,
     file_path: String,
     version: String,
     send: &mut StreamWriter,
@@ -107,8 +107,8 @@ async fn produce(
         result = async move {
             let admission = Arc::clone(&host.admission).read_owned().await;
             tokio::task::spawn_blocking(move || {
-                resolve_folder(&project_path)?;
-                host.file_open_read_stream(project_path, file_path, version)
+                resolve_folder(&folder_path)?;
+                host.file_open_read_stream(folder_path, file_path, version)
                     .map(|reader| (reader, admission))
             })
             .await

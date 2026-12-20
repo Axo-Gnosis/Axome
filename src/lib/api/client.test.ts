@@ -6,13 +6,13 @@ import { EMPTY_PTY_CURSOR } from './client.streams'
 
 const host = 'a'.repeat(64)
 const other = 'b'.repeat(64)
-const local = { settings: { window: 1, typography: 2, remotes: {}, shell: 0 }, diagnostics: [{ path: '/local' }] }
+const local = { settings: { window: 1, typography: 2, machines: {}, shell: 0 }, diagnostics: [{ path: '/local' }] }
 const remote = {
-  settings: { window: 3, typography: 4, remotes: { b: 1 }, shell: 9 },
+  settings: { window: 3, typography: 4, machines: { b: 1 }, shell: 9 },
   diagnostics: [{ path: '/remote' }]
 }
 
-function session() {
+function session(onResync = () => {}) {
   const calls: unknown[] = []
   const streams: unknown[] = []
   let push!: (message: string) => void
@@ -36,7 +36,7 @@ function session() {
       },
       async openStream(_, text, on) {
         const { host, open } = JSON.parse(text)
-        streams.push([host, open.kind, open.folder_path ?? open.project_path])
+        streams.push([host, open.kind, open.folder_path])
         const frame =
           open.kind === 'pty'
             ? { kind: 'event', sequence: 1, event: { type: 'synced', run_id: open.run_id } }
@@ -45,7 +45,7 @@ function session() {
         return { send: async () => {}, close: on.close }
       }
     },
-    { onConnectionState() {}, onLspDisconnected() {}, onReconnected() {} }
+    { onConnectionState() {}, onLspDisconnected() {}, onReconnected() {}, onResync }
   )
   function status(state: string) {
     push(JSON.stringify({ event: { type: 'host_status', host, status: { state, lastError: null, route: null } } }))
@@ -86,6 +86,40 @@ test('remote effective settings overlay uses local global sections and appends l
   }
 })
 
+test('a lost unreachable status is restored by the statuses that follow a resync', async () => {
+  let resyncs = 0
+  const { client, status, push } = session(() => resyncs++)
+  const runs: boolean[] = []
+  try {
+    await client.ready
+    await client.attachPty(
+      {
+        folderPath: locationKey(host, '/p'),
+        runId: 'run',
+        viewId: 'view',
+        cols: 80,
+        rows: 24,
+        terminal: { type: 'shell' },
+        cursor: EMPTY_PTY_CURSOR
+      },
+      { onReplay: () => true, onReconnecting: (reconnecting) => runs.push(reconnecting) }
+    ).ready
+    status('connected')
+    // The service's only `unreachable` frame for this machine was lost; it resends the status after `Resync`.
+    push(JSON.stringify({ event: { type: 'resync' } }))
+    status('unreachable')
+    assert.equal(resyncs, 1)
+    assert.deepEqual(client.statuses(), { [host]: { state: 'unreachable', lastError: null, route: null } })
+    // Stream recovery is armed again: the PTY waits and reattaches once the machine is back.
+    assert.deepEqual(runs, [true])
+    status('connected')
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    assert.deepEqual(runs, [true, false])
+  } finally {
+    client.dispose()
+  }
+})
+
 test('host recovery reclaims, rewatches and reattaches only that host; control recovery restores all', async () => {
   const { client, calls, streams, status, disconnect } = session()
   const runs: unknown[] = []
@@ -96,7 +130,7 @@ test('host recovery reclaims, rewatches and reattaches only that host; control r
       const folderPath = locationKey(machine, '/p')
       await client.claimFolder(folderPath)
       await client.watchDirs(folderPath, ['src'])
-      await client.watchFile({ projectPath: folderPath, filePath: 'file' }, { onChanged() {} }).ready
+      await client.watchFile({ folderPath, filePath: 'file' }, { onChanged() {} }).ready
       await client.attachPty(
         {
           folderPath,
@@ -119,7 +153,7 @@ test('host recovery reclaims, rewatches and reattaches only that host; control r
     assert.deepEqual(client.statuses(), { [host]: { state: 'connected', lastError: null, route: null } })
     assert.deepEqual(calls, [
       [host, 'folder_claim', { folder_path: '/p' }],
-      [host, 'files_watch_dirs', { project_path: '/p', dirs: ['src'] }]
+      [host, 'files_watch_dirs', { folder_path: '/p', dirs: ['src'] }]
     ])
     assert.deepEqual(streams, [
       [host, 'file_watch', '/p'],

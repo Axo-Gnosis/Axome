@@ -351,7 +351,7 @@ fn json_pointer(parts: &[&str]) -> String {
 const GLOBAL_ONLY_POINTERS: &[&str] = &[
     "/window",
     "/typography",
-    "/remotes",
+    "/machines",
     "/axo/project",
     "/axo/homeAgentsDir",
     // The engine reads it from the global layer only (`config::home_folder`).
@@ -535,7 +535,7 @@ mod tests {
         let schema =
             settings_layer_schema(SettingsLayerKind::Global, &SettingsCatalogIds::default());
         assert!(schema.pointer("/properties/window").is_some());
-        assert!(schema.pointer("/properties/remotes").is_some());
+        assert!(schema.pointer("/properties/machines").is_some());
         assert!(schema
             .pointer("/definitions/AxoSettings/properties/serviceTier")
             .is_some());
@@ -553,7 +553,7 @@ mod tests {
             settings_layer_schema(SettingsLayerKind::Folder, &SettingsCatalogIds::default());
         assert!(schema.pointer("/properties/window").is_none());
         assert!(schema.pointer("/properties/typography").is_none());
-        assert!(schema.pointer("/properties/remotes").is_none());
+        assert!(schema.pointer("/properties/machines").is_none());
         assert!(schema.pointer("/properties/nix").is_some());
         assert!(schema
             .pointer("/definitions/AxoSettings/properties/serviceTier")
@@ -793,7 +793,7 @@ mod tests {
                 json!({
                     "window": { "showSubscriptionsApplet": false },
                     "typography": { "codeFontSize": 15 },
-                    "remotes": {
+                    "machines": {
                         "home": {
                             "id": "00".repeat(32),
                             "addresses": ["global.example:7420"]
@@ -837,7 +837,7 @@ mod tests {
                     "predict": { "enabled": false },
                     "window": { "showSubscriptionsApplet": true },
                     "typography": { "codeFontSize": 20 },
-                    "remotes": {
+                    "machines": {
                         "home": {
                             "id": "11".repeat(32),
                             "addresses": ["folder.example:7420"]
@@ -863,7 +863,7 @@ mod tests {
         assert!(!resolved.settings.window.show_subscriptions_applet);
         assert_eq!(resolved.settings.typography.code_font_size, 15);
         assert!(resolved.settings.predict.enabled);
-        let remote = &resolved.settings.remotes["home"];
+        let remote = &resolved.settings.machines["home"];
         assert_eq!(remote.addresses, ["global.example:7420"]);
         assert_eq!(remote.id, "00".repeat(32));
         assert!(!resolved.settings.axo.bash.ci);

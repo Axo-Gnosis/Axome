@@ -44,7 +44,7 @@ test('views share a catalog, refresh it while held and keep it across project sw
         throw new Error('Unexpected stream')
       }
     },
-    { onConnectionState() {}, onLspDisconnected() {}, onReconnected() {} }
+    { onConnectionState() {}, onLspDisconnected() {}, onReconnected() {}, onResync() {} }
   )
   registerHostClient(client)
   await client.ready

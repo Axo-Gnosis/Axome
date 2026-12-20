@@ -3,7 +3,7 @@
   import * as Alert from '$lib/components/ui/alert'
   import { Button } from '$lib/components/ui/button'
   import * as Dialog from '$lib/components/ui/dialog'
-  import LocationPicker from '$lib/features/locations/LocationPicker.svelte'
+  import LocationPicker from '$lib/features/inbox/LocationPicker.svelte'
   import { copyChat } from '$lib/features/workbench/actions.svelte'
   import { getErrorMessage } from '$lib/utils/client-error'
   import { closeCopyChatDialog, type CopyMode } from './copy.svelte'

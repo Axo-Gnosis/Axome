@@ -1,6 +1,6 @@
 export interface FileReadRequest {
   requestId: string
-  projectPath: string
+  folderPath: string
   filePath: string
   version: string
   size: number

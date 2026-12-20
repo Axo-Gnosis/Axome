@@ -13,15 +13,15 @@ const other = locationKey('b'.repeat(64), path)
 test('only location arguments determine the destination, and nested schemas keep their casing', () => {
   const cases: [string, object, object][] = [
     ['folder_resolve', { path: key }, { path }],
-    ['file_write', { projectPath: key, content: other }, { project_path: path, content: other }],
+    ['file_write', { folderPath: key, content: other }, { folder_path: path, content: other }],
     ['chat_prompt', { folderPath: key, parts: [{ path: other }] }, { folder_path: path, parts: [{ path: other }] }],
     ['axo_extensions_get', { scopeFolder: key }, { scope_folder: path }],
     [
       'file_paste',
-      { projectPath: key, sources: [key], renameMap: { [key]: 'new' } },
-      { project_path: path, sources: [path], rename_map: { [path]: 'new' } }
+      { folderPath: key, sources: [key], renameMap: { [key]: 'new' } },
+      { folder_path: path, sources: [path], rename_map: { [path]: 'new' } }
     ],
-    ['file_paste_collisions', { projectPath: key, sources: [key] }, { project_path: path, sources: [path] }],
+    ['file_paste_collisions', { folderPath: key, sources: [key] }, { folder_path: path, sources: [path] }],
     ['git_worktree_default_path', { path: key, root: key }, { path, root: path }],
     [
       'git_worktree',
@@ -65,9 +65,9 @@ test('an explicit host owns unqualified paths and refuses locations on another m
 test('paste and worktree operations reject mixed machines, including unqualified paths', () => {
   for (const foreign of [path, other]) {
     const cases: [string, object][] = [
-      ['file_paste', { projectPath: key, sources: [key], renameMap: { [foreign]: 'new' } }],
-      ['file_paste_collisions', { projectPath: key, sources: [foreign] }],
-      ['file_paste', { projectPath: foreign, sources: [key] }],
+      ['file_paste', { folderPath: key, sources: [key], renameMap: { [foreign]: 'new' } }],
+      ['file_paste_collisions', { folderPath: key, sources: [foreign] }],
+      ['file_paste', { folderPath: foreign, sources: [key] }],
       ['git_worktree_default_path', { path: key, root: foreign }],
       ['git_worktree', { path: key, op: { kind: 'add', destination: foreign } }],
       ['git_worktree', { path: key, op: { kind: 'migrate', worktreePath: foreign } }]

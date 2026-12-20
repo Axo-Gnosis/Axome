@@ -1,5 +1,5 @@
 import { Channel, invoke } from '@tauri-apps/api/core'
-import type { Carrier } from './carrier'
+import type { Carrier, CloseReason } from './carrier'
 import { DISCONNECTED, MAX_FRAME_BYTES, utf8ByteLength } from './client.protocol'
 
 /** A pipe belongs to this document. A subsequent pipe_open revokes the previous one. */
@@ -8,27 +8,27 @@ export const desktopCarrier: Carrier = {
     const messages = new Channel<string>()
     let closed = false
     let buffered = 0
-    function close() {
+    function close(reason?: CloseReason) {
       if (closed) return
       closed = true
       messages.onmessage = () => {}
-      on.close()
+      on.close(reason)
     }
     messages.onmessage = (message) => {
-      if (/^\s*\{\s*"closed"\s*:/.test(message)) close()
-      else on.text(message)
+      if (!/^\s*\{\s*"closed"\s*:/.test(message)) return on.text(message)
+      close(JSON.parse(message).closed?.reason === 'quit' ? 'quit' : undefined)
     }
     const connectionId = await invoke<string>('pipe_open', { messages, start })
     return {
       connectionId,
-      close,
+      close: () => close(),
       bufferedAmount: () => buffered,
       send(text) {
         if (closed) throw new Error(DISCONNECTED)
         const length = utf8ByteLength(text)
         buffered += length
         void invoke('pipe_send', { text })
-          .catch(close)
+          .catch(() => close())
           .finally(() => {
             buffered -= length
           })

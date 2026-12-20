@@ -18,7 +18,6 @@ export interface NativePlatform {
     status(): Promise<LocalServiceStatus>
     onStatus(handler: (status: LocalServiceStatus) => void): Promise<Unsubscribe>
     restart(): Promise<void>
-    stop(): Promise<void>
   }
   window: {
     create(): Promise<string>

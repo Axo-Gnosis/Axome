@@ -5,6 +5,8 @@ import { locationKey } from '$lib/utils/location'
 export const MAX_FRAME_BYTES = 64 * 1024 * 1024
 export const DISCONNECTED = 'Disconnected from server'
 export const OUTCOME_UNKNOWN = 'Disconnected from server; operation outcome may be unknown'
+/** A pending request's connection closed because the local service quit on request. */
+export const SERVICE_QUIT = 'The Axome service quit'
 
 export function utf8ByteLength(value: string): number {
   let bytes = value.length
@@ -48,7 +50,7 @@ function field(value: Record<string, unknown>, key: string): string {
 
 /** Preserve WireError's structured variants for frontend conflict/limit decisions. */
 export function normalizeWireError(value: unknown, host: string | null = null): Error | Record<string, unknown> {
-  if (!record(value) || typeof value.kind !== 'string') return new Error('Remote error: malformed wire error')
+  if (!record(value) || typeof value.kind !== 'string') return new Error('Service error: malformed wire error')
   switch (value.kind) {
     case 'host_unavailable':
       return { kind: 'hostUnavailable', host: field(value, 'host'), message: field(value, 'message') }
@@ -116,9 +118,9 @@ export function normalizeWireError(value: unknown, host: string | null = null): 
         not_found: 'Not found',
         invalid_argument: 'Invalid argument',
         internal: 'Internal error',
-        unauthorized: 'Remote error'
+        unauthorized: 'Service error'
       }
-      return new Error(`${prefixes[value.kind] ?? 'Remote error'}: ${field(value, 'message')}`)
+      return new Error(`${prefixes[value.kind] ?? 'Service error'}: ${field(value, 'message')}`)
     }
   }
 }
@@ -126,7 +128,7 @@ export function normalizeWireError(value: unknown, host: string | null = null): 
 export type EventFrame =
   | { type: 'host'; host?: string; event: { kind: string; payload: unknown } }
   | { type: 'host_status'; host: string; status: MachineStatus }
-  | { type: 'service_stopping'; quit: boolean }
+  | { type: 'resync' }
 
 type ControlMessage =
   { id: number; response: { Ok: { method: string; params: unknown } } | { Err: unknown } } | { event: EventFrame }
@@ -164,7 +166,7 @@ export function decodeControlMessage(raw: string): ControlMessage {
   }
   if (Object.keys(value).length === 1 && record(value.event)) {
     const frame = value.event
-    if (frame.type === 'service_stopping' && typeof frame.quit === 'boolean') return value as ControlMessage
+    if (frame.type === 'resync' && Object.keys(frame).length === 1) return value as ControlMessage
     if (
       frame.type === 'host_status' &&
       typeof frame.host === 'string' &&

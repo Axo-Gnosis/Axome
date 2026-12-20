@@ -3,9 +3,9 @@ use crate::{
     support::{self, next_host_event, serve_dirs, Daemon},
 };
 use anyhow::Result;
-use axome_client::{local, wire::read_frame, Identity, RemoteClient, RemoteError};
+use axome_client::{client::is_quit, local, wire::read_frame, Identity, RemoteClient, RemoteError};
 use axome_protocol::{
-    machines::MachineSource,
+    machines::{MachineSource, MemberSync},
     rpc::{EventFrame, HostEventWire, Open, Request, WireError},
 };
 use axome_server::{serve, AlreadyRunning};
@@ -220,7 +220,11 @@ async fn failed_network_switch_rolls_back_the_file() -> Result<()> {
 
 #[tokio::test]
 async fn network_clients_are_never_local() -> Result<()> {
-    let daemon = Daemon::start(None).await?;
+    // A coordinator, so `MachinesSync` reaches its roster check.
+    let daemon = Daemon::start(Some(
+        serde_json::json!({"coordinator": true, "tray": false}),
+    ))
+    .await?;
     daemon.paired_client().await?.close();
     let network = daemon.handle.network_addr.unwrap();
     let dirs = serve_dirs(daemon.config.path(), daemon.data.path()).dirs;
@@ -263,6 +267,20 @@ async fn network_clients_are_never_local() -> Result<()> {
             );
         }
     }
+    // `MachinesSync` is the one row an unpaired machine besides `Pair` may
+    // call: it learns it is not a member, and its addresses are not recorded.
+    let unpaired = daemon.connect(&stranger, network).await?;
+    assert_eq!(
+        unpaired
+            .machines_sync(Some(vec!["127.0.0.1:1".into()]))
+            .await?,
+        MemberSync::NotMember
+    );
+    assert!(!daemon.data.path().join("members.json").exists());
+    assert!(denied(
+        unpaired.machines_leave().await,
+        "client is not paired with this server"
+    ));
     // The paired machine still reaches the rows it may call.
     assert!(daemon.client().await?.machines_list().await?.is_empty());
     daemon.handle.shutdown().await;
@@ -460,27 +478,20 @@ async fn machines_follow_pair_rename_remove_and_hand_edits() -> Result<()> {
 }
 
 #[tokio::test]
-async fn local_quit_announces_and_stops_service() -> Result<()> {
+async fn a_local_quit_is_the_close_reason_of_local_connections() -> Result<()> {
     let daemon = Daemon::start(None).await?;
-    let client = local_client(&daemon).await?;
-    let observer = daemon.paired_client().await?;
-    let (_send, mut events) = observer.open_stream(None, Open::Events).await?;
-    settings_barrier(&observer, &mut events, None).await?;
-    client.service_quit().await?;
-    timeout(Duration::from_secs(5), async {
-        daemon.handle.quit_requested().await;
-        loop {
-            if matches!(
-                read_frame(&mut events).await?,
-                EventFrame::ServiceStopping { quit: true }
-            ) {
-                return Ok::<_, RemoteError>(());
-            }
-        }
-    })
-    .await??;
+    let requester = local_client(&daemon).await?;
+    let other = local_client(&daemon).await?;
+    let machine = daemon.paired_client().await?;
+    requester.service_quit().await?;
+    // No wait for delivery: the close itself carries the reason.
     daemon.handle.shutdown().await;
-    timeout(Duration::from_secs(5), client.closed()).await?;
+    for client in [&requester, &other] {
+        let error = timeout(Duration::from_secs(5), client.closed()).await?;
+        assert!(is_quit(&error), "{error:?}");
+    }
+    let error = timeout(Duration::from_secs(5), machine.closed()).await?;
+    assert!(!is_quit(&error), "{error:?}");
     Ok(())
 }
 

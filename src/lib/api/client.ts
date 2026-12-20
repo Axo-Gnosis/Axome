@@ -1,6 +1,6 @@
 import type { EffectiveSettingsPayload, MachineStatus } from '$lib/types/backend'
 import { hostOf } from '$lib/utils/location'
-import type { Carrier, ControlLink } from './carrier'
+import type { Carrier, CloseReason, ControlLink } from './carrier'
 import { dispatchHostEvent, overlaySettings, qualifyReply, routeRequest } from './client.locations'
 import {
   decodeControlMessage,
@@ -8,6 +8,7 @@ import {
   MAX_FRAME_BYTES,
   normalizeWireError,
   OUTCOME_UNKNOWN,
+  SERVICE_QUIT,
   utf8ByteLength,
   type EventFrame
 } from './client.protocol'
@@ -19,6 +20,8 @@ export type Unsubscribe = () => void
 export interface HostClientOptions {
   onConnectionState(state: HostConnectionState): void
   onReconnected(): void
+  /** Events may have been lost: re-read everything mirrored. Machine statuses follow on their own. */
+  onResync(): void
   onLspDisconnected(folderPath: string): void
 }
 
@@ -36,7 +39,7 @@ export interface HostClient extends HostStreams {
   /** Drop this client's host resources scoped to a folder. */
   releaseFolder(folderPath: string): Promise<void>
   /** Watch exactly these directories of a folder; restored after every reconnect. */
-  watchDirs(projectPath: string, dirs: string[]): Promise<void>
+  watchDirs(folderPath: string, dirs: string[]): Promise<void>
   dispose(): void
 }
 
@@ -166,7 +169,7 @@ export function createHostClient(carrier: Carrier, options: HostClientOptions): 
           (intent.registeredGeneration !== targetGeneration || intent.watchedRevision !== revision)
         ) {
           const dirs = intent.dirs
-          await rawRpc('files_watch_dirs', { projectPath: path, dirs }, targetGeneration)
+          await rawRpc('files_watch_dirs', { folderPath: path, dirs }, targetGeneration)
           intent.registeredGeneration = targetGeneration
           if (!intent.claimed && intent.revision === revision && active?.generation === targetGeneration) {
             intent.watchedRevision = revision
@@ -192,7 +195,7 @@ export function createHostClient(carrier: Carrier, options: HostClientOptions): 
       if (claimOnly) return
       if (intent.dirs && intent.watchedRevision !== intent.revision) {
         const dirs = intent.dirs
-        await rawRpc('files_watch_dirs', { projectPath: path, dirs }, targetGeneration)
+        await rawRpc('files_watch_dirs', { folderPath: path, dirs }, targetGeneration)
         if (intent.claimed && intent.revision === revision && active?.generation === targetGeneration) {
           intent.watchedRevision = revision
           emitLocal('files-changed', { folder_path: path, dirs })
@@ -287,7 +290,7 @@ export function createHostClient(carrier: Carrier, options: HostClientOptions): 
   }
 
   function event(frame: EventFrame, token: number) {
-    if (frame.type === 'service_stopping') return
+    if (frame.type === 'resync') return options.onResync()
     if (frame.type === 'host') {
       dispatchHostEvent(frame.host ?? null, frame.event, emitLocal)
       return
@@ -332,14 +335,14 @@ export function createHostClient(carrier: Carrier, options: HostClientOptions): 
     }
   }
 
-  function lose(token: number): void {
+  function lose(token: number, reason?: CloseReason): void {
     if (disposed || generation !== token || (!connecting && !active)) return
     const previous = active
     active = null
     connecting = false
     if (previous) streams.controlLost(token)
     resetHosts()
-    rejectPending()
+    rejectPending(reason)
     previous?.link.close()
     options.onConnectionState('reconnecting')
     if (disposed || connecting) return
@@ -365,7 +368,7 @@ export function createHostClient(carrier: Carrier, options: HostClientOptions): 
             if (connecting) early.push(message)
             else receive(message, token)
           },
-          close: () => lose(token)
+          close: (reason) => lose(token, reason)
         },
         start
       )
@@ -390,8 +393,8 @@ export function createHostClient(carrier: Carrier, options: HostClientOptions): 
     readyResolve()
   }
 
-  function rejectPending(): void {
-    const reason = new Error(OUTCOME_UNKNOWN)
+  function rejectPending(closed?: CloseReason): void {
+    const reason = new Error(closed === 'quit' ? SERVICE_QUIT : OUTCOME_UNKNOWN)
     for (const operation of pending.values()) operation.reject(reason)
     pending.clear()
   }
@@ -461,7 +464,7 @@ export function createHostClient(carrier: Carrier, options: HostClientOptions): 
     subscribe,
     claimFolder: (folderPath) => declare(folderPath, 'claim'),
     releaseFolder: (folderPath) => declare(folderPath, 'release'),
-    watchDirs: (projectPath, dirs) => declare(projectPath, 'watch', dirs),
+    watchDirs: (folderPath, dirs) => declare(folderPath, 'watch', dirs),
     readFile: streams.readFile,
     readFileBytes: streams.readFileBytes,
     cancelFileRead: streams.cancelFileRead,

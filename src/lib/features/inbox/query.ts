@@ -1,25 +1,25 @@
 import { modelName } from '$lib/features/chat/format'
 import { splitLocation } from '$lib/utils/location'
 import { splitTokens } from '$lib/utils/queryTokens'
-import { calendarBoundaries, needsAttention, type Section, type SessionItem } from './items'
+import { calendarBoundaries, needsAttention, type Section, type InboxItem } from './items'
 
 /** The `is:` facets. Each matches on its own, independent of the exclusive sections. */
 export const STATUS_FILTERS = ['pinned', 'needs', 'working', 'done'] as const satisfies readonly Section[]
-export type SessionStatusFilter = (typeof STATUS_FILTERS)[number]
-export type SessionWhenFilter = 'today' | 'week' | 'month'
+export type InboxStatusFilter = (typeof STATUS_FILTERS)[number]
+export type InboxWhenFilter = 'today' | 'week' | 'month'
 
 /** Same-field values OR together, fields AND. */
-export interface SessionQuery {
-  statuses: SessionStatusFilter[]
+export interface InboxQuery {
+  statuses: InboxStatusFilter[]
   hosts: string[]
   paths: string[]
   models: string[]
-  whens: SessionWhenFilter[]
+  whens: InboxWhenFilter[]
   texts: string[]
 }
 
-export function parseSessionQuery(raw: string): SessionQuery {
-  const query: SessionQuery = { statuses: [], hosts: [], paths: [], models: [], whens: [], texts: [] }
+export function parseInboxQuery(raw: string): InboxQuery {
+  const query: InboxQuery = { statuses: [], hosts: [], paths: [], models: [], whens: [], texts: [] }
   for (const token of splitTokens(raw.toLowerCase())) {
     const colon = token.indexOf(':')
     const field = colon < 0 ? '' : token.slice(0, colon)
@@ -34,7 +34,7 @@ export function parseSessionQuery(raw: string): SessionQuery {
   return query
 }
 
-function isStatusFilter(value: string): value is SessionStatusFilter {
+function isStatusFilter(value: string): value is InboxStatusFilter {
   return (STATUS_FILTERS as readonly string[]).includes(value)
 }
 
@@ -47,13 +47,13 @@ export function modelKey(model: string): string {
   return modelName(model).toLowerCase().replace(/\s+/g, '')
 }
 
-function matchesStatus(item: SessionItem, status: SessionStatusFilter): boolean {
+function matchesStatus(item: InboxItem, status: InboxStatusFilter): boolean {
   if (status === 'needs') return needsAttention(item)
   if (status === 'working') return item.tone === 'working'
   return item[status]
 }
 
-export function matchesSessionItem(item: SessionItem, query: SessionQuery, nowMs = Date.now()): boolean {
+export function matchesInboxItem(item: InboxItem, query: InboxQuery, nowMs = Date.now()): boolean {
   const { statuses, hosts, paths, models, whens, texts } = query
   if (statuses.length && !statuses.some((status) => matchesStatus(item, status))) return false
   if (hosts.length && !hosts.some((host) => machineKey(item.machine).includes(host))) return false

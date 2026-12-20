@@ -3,8 +3,8 @@ import assert from 'node:assert/strict'
 import { projectActiveChats } from '$lib/features/active-work/projection'
 import { chatHostKey } from '$lib/features/chat/identity'
 import type { ActiveChatItem, ChatRow } from '$lib/types/backend'
-import { buildSessionItems, chatActions, groupInbox, sectionOf, sortSessionItems, type SessionItem } from './items'
-import { highlightSegments, matchesSessionItem, parseSessionQuery } from './query'
+import { buildInboxItems, chatActions, groupInbox, sectionOf, sortInboxItems, type InboxItem } from './items'
+import { highlightSegments, matchesInboxItem, parseInboxQuery } from './query'
 import examples from '../../../../src-crates/axome-cli/src/session_query.examples.json'
 
 const folderPath = '/repo/axome'
@@ -14,7 +14,7 @@ const daysAgo = (days: number) => new Date(2026, 10, 27 - days, 12).toISOString(
 const view = {
   machineName: (host: string | null) => host ?? 'This Machine',
   locationLabel: (path: string) => path,
-  isConnected: (host: string | null) => host !== 'other',
+  isMachineConnected: (host: string | null) => host !== 'other',
   isChatSelected: (path: string, id: string) => path === remote && id === 'same'
 }
 
@@ -52,7 +52,7 @@ test('host-qualified keys join only the corresponding live chats, not active dra
       activeCommands: 0
     }
   }))
-  const items = buildSessionItems(rows, [...projectActiveChats(active).values()], view)
+  const items = buildInboxItems(rows, [...projectActiveChats(active).values()], view)
   assert.deepEqual(
     items.map(({ key, tone, selected, offline }) => [key, tone, selected, offline]),
     [
@@ -63,7 +63,7 @@ test('host-qualified keys join only the corresponding live chats, not active dra
   )
 })
 
-const sample = buildSessionItems(
+const sample = buildInboxItems(
   [
     row('one', { title: 'Keymap', messageCount: 10, pinned: true }),
     row('two', { folderPath: remote, unseen: true, updatedAt: daysAgo(2), messageCount: 40 }),
@@ -77,7 +77,7 @@ const sample = buildSessionItems(
   [],
   view
 )
-const ids = (items: SessionItem[]) => items.map(({ sessionId }) => sessionId)
+const ids = (items: InboxItem[]) => items.map(({ sessionId }) => sessionId)
 
 test('each row occupies just one section; selected suppresses unseen, never waiting', () => {
   const item = sample[1]
@@ -91,7 +91,7 @@ test('each row occupies just one section; selected suppresses unseen, never wait
 })
 
 test('same field OR, across fields AND; free text searches Done too', () => {
-  const search = (raw: string) => ids(sample.filter((item) => matchesSessionItem(item, parseSessionQuery(raw), now)))
+  const search = (raw: string) => ids(sample.filter((item) => matchesInboxItem(item, parseInboxQuery(raw), now)))
   assert.deepEqual(search('keymap'), ['one', 'three'])
   assert.deepEqual(search('is:done keymap when:month'), ['three'])
   assert.deepEqual(search('is:pinned is:needs when:week'), ['one', 'two'])
@@ -100,17 +100,17 @@ test('same field OR, across fields AND; free text searches Done too', () => {
   assert.deepEqual(search('host:remote path:remote'), [])
   assert.deepEqual(search('three anthropic demo machine'), ['three'])
   const working = { ...sample[0], tone: 'working' } as const
-  assert.equal(matchesSessionItem(working, parseSessionQuery('is:working')), true)
-  assert.deepEqual(parseSessionQuery('kind:chat project:demo is:open').texts, ['kind:chat', 'project:demo', 'is:open'])
+  assert.equal(matchesInboxItem(working, parseInboxQuery('is:working')), true)
+  assert.deepEqual(parseInboxQuery('kind:chat project:demo is:open').texts, ['kind:chat', 'project:demo', 'is:open'])
   // Sections are exclusive, facets are not: a pinned waiting chat is in Pinned and matches is:needs.
   const pinnedWaiting = { ...sample[0], tone: 'waiting' } as const
   assert.equal(sectionOf(pinnedWaiting), 'pinned')
-  assert.equal(matchesSessionItem(pinnedWaiting, parseSessionQuery('is:needs')), true)
-  assert.deepEqual(parseSessionQuery('is:chats'), { ...parseSessionQuery(''), texts: ['is:chats'] })
+  assert.equal(matchesInboxItem(pinnedWaiting, parseInboxQuery('is:needs')), true)
+  assert.deepEqual(parseInboxQuery('is:chats'), { ...parseInboxQuery(''), texts: ['is:chats'] })
 })
 
 test('groups sections in order; questions and reviews lead Needs You, then the chosen sort', () => {
-  const needs = (sessionId: string, updatedAt: string, tone: SessionItem['tone']) => ({
+  const needs = (sessionId: string, updatedAt: string, tone: InboxItem['tone']) => ({
     ...sample[1],
     sessionId,
     updatedAt,
@@ -153,17 +153,17 @@ test('matches the examples shared with the CLI', () => {
       done: ex.done
     })
   )
-  const items = buildSessionItems(rows, [], view)
+  const items = buildInboxItems(rows, [], view)
   for (const { query, ids: expected } of examples.queries) {
-    const parsed = parseSessionQuery(query)
-    assert.deepEqual(ids(items.filter((item) => matchesSessionItem(item, parsed, now))), expected, query)
+    const parsed = parseInboxQuery(query)
+    assert.deepEqual(ids(items.filter((item) => matchesInboxItem(item, parsed, now))), expected, query)
   }
 })
 
 test('sorts by newest, oldest and most messages', () => {
-  assert.deepEqual(ids(sortSessionItems(sample, 'updated:desc')), ['one', 'two', 'three'])
-  assert.deepEqual(ids(sortSessionItems(sample, 'updated:asc')), ['three', 'two', 'one'])
-  assert.deepEqual(ids(sortSessionItems(sample, 'messages:desc')), ['two', 'one', 'three'])
+  assert.deepEqual(ids(sortInboxItems(sample, 'updated:desc')), ['one', 'two', 'three'])
+  assert.deepEqual(ids(sortInboxItems(sample, 'updated:asc')), ['three', 'two', 'one'])
+  assert.deepEqual(ids(sortInboxItems(sample, 'messages:desc')), ['two', 'one', 'three'])
 })
 
 test('highlights merge overlapping case-insensitive matches', () => {
@@ -175,7 +175,7 @@ test('highlights merge overlapping case-insensitive matches', () => {
 })
 
 test('a chat can be stopped while busy, finished or copied only when idle, and nothing offline', () => {
-  const can = (done: boolean, tone: SessionItem['tone'], offline = false) =>
+  const can = (done: boolean, tone: InboxItem['tone'], offline = false) =>
     Object.entries(chatActions({ done, tone, offline }))
       .filter(([, allowed]) => allowed)
       .map(([name]) => name)

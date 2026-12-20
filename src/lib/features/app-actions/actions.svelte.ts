@@ -2,6 +2,7 @@
 // and folder browser also reuse the settings and folder-picker actions.
 
 import { backend } from '$lib/api/backend'
+import { SERVICE_QUIT } from '$lib/api/client.protocol'
 import { platform, requireNative } from '$lib/platform'
 import { getLocalWorkingChatCount } from '$lib/features/active-work/state.svelte'
 import { confirmAsync } from '$lib/features/confirm/service.svelte'
@@ -70,10 +71,19 @@ export async function confirmServiceAction(action: 'restart' | 'stop'): Promise<
       title: `${verb} Axome Service`,
       message: `${warning}\nRunning terminals on this computer will stop.`,
       confirmLabel: `${verb} service`,
-      run: requireNative().service[action]
+      run: action === 'restart' ? requireNative().service.restart : stopService
     })
   } catch (error) {
     notify.error(`${verb} service failed`, getErrorMessage(error))
+  }
+}
+
+/** The quit can close the connection before its reply arrives; that close is the success. */
+async function stopService(): Promise<void> {
+  try {
+    await backend.service.quit()
+  } catch (error) {
+    if (!(error instanceof Error && error.message === SERVICE_QUIT)) throw error
   }
 }
 

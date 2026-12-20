@@ -25,7 +25,7 @@
   import { copyToClipboard } from '$lib/utils/clipboard'
   import { cn } from '$lib/utils/cn'
   import { showCopyChatDialog } from './copy.svelte'
-  import { chatActions, formatRowTime, formatSessionTimestamp, needsAttention, type SessionItem } from './items'
+  import { chatActions, formatRowTime, formatSessionTimestamp, needsAttention, type InboxItem } from './items'
   import { highlightSegments } from './query'
 
   let {
@@ -36,7 +36,7 @@
     rowIndex,
     onContextMenuOpenChange
   }: {
-    item: SessionItem
+    item: InboxItem
     variant: 'active' | 'compact' | 'search'
     needles: readonly string[]
     kbdFocused: boolean
@@ -102,7 +102,7 @@
               item.selected && 'bg-accent-bg hover:bg-accent-bg',
               kbdFocused && 'shadow-focus-ring'
             )}
-            data-session-row-idx={rowIndex}
+            data-inbox-row-idx={rowIndex}
             disabled={item.offline}
             aria-current={item.selected}
             actions={can.canStop || can.canFinish ? actions : undefined}

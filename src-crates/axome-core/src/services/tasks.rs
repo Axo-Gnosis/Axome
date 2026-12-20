@@ -94,11 +94,11 @@ impl TaskService {
     }
 
     /// Parse `.axome/tasks.jsonc` (or fallback `.axome/tasks.json`) from
-    /// the given project path. Returns an empty list when the file is absent
+    /// the given folder path. Returns an empty list when the file is absent
     /// so callers don't need to distinguish "no config" from "empty config".
-    pub fn load(&self, project_path: &Path) -> Result<Vec<TaskDefinition>, String> {
-        let path_jsonc = project_path.join(TASKS_FILE_REL);
-        let path_json = project_path.join(TASKS_FILE_REL_LEGACY);
+    pub fn load(&self, folder_path: &Path) -> Result<Vec<TaskDefinition>, String> {
+        let path_jsonc = folder_path.join(TASKS_FILE_REL);
+        let path_json = folder_path.join(TASKS_FILE_REL_LEGACY);
         let path = if path_jsonc.exists() {
             path_jsonc
         } else if path_json.exists() {
@@ -130,11 +130,11 @@ impl TaskService {
     /// Find one task by id.
     pub fn find(
         &self,
-        project_path: &Path,
+        folder_path: &Path,
         task_id: &str,
     ) -> Result<Option<TaskDefinition>, String> {
         Ok(self
-            .load(project_path)?
+            .load(folder_path)?
             .into_iter()
             .find(|t| t.id == task_id))
     }
@@ -148,23 +148,23 @@ impl TaskService {
     pub fn resolve(
         &self,
         task: &TaskDefinition,
-        project_path: &Path,
+        folder_path: &Path,
         active_file: Option<&str>,
         base_env: &HashMap<String, String>,
     ) -> ResolvedTask {
-        let command = substitute_vars(&task.command, project_path, active_file, base_env);
+        let command = substitute_vars(&task.command, folder_path, active_file, base_env);
 
         let cwd = match &task.cwd {
             Some(rel) => {
-                let expanded = substitute_vars(rel, project_path, active_file, base_env);
+                let expanded = substitute_vars(rel, folder_path, active_file, base_env);
                 let p = Path::new(&expanded);
                 if p.is_absolute() {
                     p.to_path_buf()
                 } else {
-                    project_path.join(expanded)
+                    folder_path.join(expanded)
                 }
             }
-            None => project_path.to_path_buf(),
+            None => folder_path.to_path_buf(),
         };
 
         let mut env: HashMap<String, String> = base_env.clone();
@@ -172,7 +172,7 @@ impl TaskService {
             for (k, v) in extras {
                 env.insert(
                     k.clone(),
-                    substitute_vars(v, project_path, active_file, base_env),
+                    substitute_vars(v, folder_path, active_file, base_env),
                 );
             }
         }
@@ -252,7 +252,7 @@ fn is_tasks_event_path(path: &Path, axome_dir: &Path, tasks_file: &Path) -> bool
 
 fn substitute_vars(
     input: &str,
-    project_path: &Path,
+    folder_path: &Path,
     active_file: Option<&str>,
     base_env: &HashMap<String, String>,
 ) -> String {
@@ -267,7 +267,7 @@ fn substitute_vars(
                 let key_start = cursor + 2;
                 let key_end = cursor + 2 + end_rel;
                 let key = &input[key_start..key_end];
-                match resolve_var(key, project_path, active_file, base_env) {
+                match resolve_var(key, folder_path, active_file, base_env) {
                     Some(value) => out.push_str(&value),
                     None => {
                         // Unknown variable: leave the literal in place so
@@ -291,12 +291,12 @@ fn substitute_vars(
 
 fn resolve_var(
     key: &str,
-    project_path: &Path,
+    folder_path: &Path,
     active_file: Option<&str>,
     base_env: &HashMap<String, String>,
 ) -> Option<String> {
     match key {
-        "workspaceFolder" => Some(project_path.to_string_lossy().into_owned()),
+        "workspaceFolder" => Some(folder_path.to_string_lossy().into_owned()),
         "file" => Some(active_file.unwrap_or("").to_string()),
         _ => {
             if let Some(name) = key.strip_prefix("env:") {

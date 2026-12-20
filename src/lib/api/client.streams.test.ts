@@ -44,7 +44,7 @@ test('a refusal ends the stream with the structured error, even before the open 
   })
   try {
     await assert.rejects(
-      streams.readFileBytes({ requestId: 'r', projectPath: folder, filePath: 'f', version: 'v', size: 1 }),
+      streams.readFileBytes({ requestId: 'r', folderPath: folder, filePath: 'f', version: 'v', size: 1 }),
       { kind: 'hostUnavailable', host, message: 'unreachable' }
     )
     const events: ChatEvent[] = []
@@ -99,7 +99,7 @@ test('a file watch reopens after its stream closes on its own', async () => {
     queueMicrotask(() => on.frame(json({ kind: 'ready' })))
   })
   try {
-    await streams.watchFile({ projectPath: folder, filePath: 'f' }, { onChanged: () => changes++ }).ready
+    await streams.watchFile({ folderPath: folder, filePath: 'f' }, { onChanged: () => changes++ }).ready
     links[0].close()
     await afterRetry()
     assert.deepEqual(opens, ['file_watch', 'file_watch'])

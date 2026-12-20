@@ -672,7 +672,7 @@ async fn events_and_correlation(f: &Fixture) -> Result<()> {
         &mut first,
         15,
         Request::FilesWatchDirs {
-            project_path: folder.clone(),
+            folder_path: folder.clone(),
             dirs: vec![String::new()],
         },
     )
@@ -683,7 +683,7 @@ async fn events_and_correlation(f: &Fixture) -> Result<()> {
         &mut second,
         16,
         Request::FilesWatchDirs {
-            project_path: other.to_string_lossy().into_owned(),
+            folder_path: other.to_string_lossy().into_owned(),
             dirs: vec![String::new()],
         },
     )
@@ -981,11 +981,11 @@ async fn file_read_and_shutdown(f: Fixture) -> Result<()> {
     let bytes = [0, 1, 128, 255];
     fs::write(&file, bytes)?;
     let stat = Request::FileStat {
-        project_path: f.folder(),
+        folder_path: f.folder(),
         file_path: "stream.bin".into(),
     };
     let open = |version| Open::FileRead {
-        project_path: f.folder(),
+        folder_path: f.folder(),
         file_path: "stream.bin".into(),
         version,
     };
@@ -1011,7 +1011,7 @@ async fn file_read_and_shutdown(f: Fixture) -> Result<()> {
         .stream(
             &id,
             Open::FileRead {
-                project_path: f.folder(),
+                folder_path: f.folder(),
                 file_path: "../outside.bin".into(),
                 version,
             },
@@ -1339,7 +1339,7 @@ async fn routed_control_scenario(hub: &Fixture, machine: &Fixture) -> Result<()>
     ws.send(routed(
         2,
         Request::FilesWatchDirs {
-            project_path: folder.clone(),
+            folder_path: folder.clone(),
             dirs: vec![String::new()],
         },
     ))

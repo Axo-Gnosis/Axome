@@ -1,16 +1,22 @@
 import { SvelteMap } from 'svelte/reactivity'
 import { backend } from '$lib/api/backend'
-import { getHostConnection } from '$lib/api/hostConnection.svelte'
 import { chatHostKey } from '$lib/features/chat/identity'
-import { getMachines, machineInventory } from '$lib/features/machines/state.svelte'
+import {
+  chatsHomeLabel,
+  getMachines,
+  isMachineConnected,
+  machineInventory,
+  machineName
+} from '$lib/features/machines/state.svelte'
 import type { ChatRow } from '$lib/types/backend'
 import { logClientError } from '$lib/utils/client-error'
+import { hostOf } from '$lib/utils/location'
+import { folderName } from '$lib/utils/paths'
 
 type Host = string | null
 type Read = { revision: number; queued: boolean; pending?: Promise<void> }
 
 const lists = new SvelteMap<Host, ChatRow[]>()
-const homes = new SvelteMap<Host, string>()
 const rows = $derived([...lists.values()].flat())
 const byKey = $derived(new Map(rows.map((row) => [chatHostKey(row.folderPath, row.sessionId), row])))
 let feed: { refresh(host?: Host): Promise<void>; dispose(): void } | null = null
@@ -23,23 +29,19 @@ export function getChatRow(folderPath: string, sessionId: string): ChatRow | und
   return byKey.get(chatHostKey(folderPath, sessionId))
 }
 
-export function isConnected(host: Host): boolean {
-  return (
-    (getHostConnection() ?? 'connected') === 'connected' &&
-    (host === null || getMachines().some(({ id, state }) => id === host && state === 'connected'))
-  )
-}
-
 export function isHostListed(host: Host): boolean {
   return lists.has(host)
 }
 
-export function getChatsHome(host: Host): string | null {
-  return homes.get(host) ?? null
+/** Compact row and picker label: the machine, then `Home` or the folder name. */
+export function locationLabel(folderPath: string): string {
+  const host = hostOf(folderPath)
+  const label = chatsHomeLabel(host) === folderPath ? 'Home' : folderName(folderPath)
+  return host ? `${machineName(host)} · ${label}` : label
 }
 
 export function recentFolders(host: Host, limit = 8): string[] {
-  const home = getChatsHome(host)
+  const home = chatsHomeLabel(host)
   const recent = new Set<string>()
   // The service already lists chats newest first.
   for (const { folderPath } of lists.get(host) ?? []) {
@@ -69,7 +71,6 @@ export function initChatLists(): { dispose(): void } {
     stopWatching?.()
     reads.clear()
     lists.clear()
-    homes.clear()
   }
 
   async function refresh(host?: Host): Promise<void> {
@@ -97,10 +98,6 @@ export function initChatLists(): { dispose(): void } {
           const { chats } = await backend.chats.list(host)
           if (!valid()) continue
           lists.set(host, chats)
-          if (!homes.has(host)) {
-            const home = await backend.chats.home(host)
-            if (valid()) homes.set(host, home)
-          }
         } catch (error) {
           if (valid()) logClientError('Chat list refresh failed', { host, error })
         }
@@ -113,16 +110,11 @@ export function initChatLists(): { dispose(): void } {
   function syncMachines() {
     const machines = getMachines()
     const known = new Set<Host>([null, ...machines.map(({ id }) => id)])
-    const online = new Set<Host>()
-    if ((getHostConnection() ?? 'connected') === 'connected') {
-      online.add(null)
-      for (const machine of machines) if (machine.state === 'connected') online.add(machine.id)
-    }
+    const online = new Set([...known].filter(isMachineConnected))
     for (const [host, read] of reads) {
       if (!known.has(host)) {
         reads.delete(host)
         lists.delete(host)
-        homes.delete(host)
       } else if (connected.has(host) && !online.has(host)) {
         // An offline host keeps its last good list, but not replies from the previous connection.
         read.revision++

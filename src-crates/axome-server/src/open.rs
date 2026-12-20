@@ -94,16 +94,16 @@ pub(crate) async fn serve_open(
             lsp_stream::run(host, context, session_id, owner, writer, reader, shutdown).await;
         }
         Open::FileRead {
-            project_path,
+            folder_path,
             file_path,
             version,
         } => {
-            if let Err(error) = require_absolute(&project_path, "project_path") {
+            if let Err(error) = require_absolute(&folder_path, "folder_path") {
                 return writer.refuse(error).await;
             }
             file_stream::run(
                 host,
-                project_path,
+                folder_path,
                 file_path,
                 version,
                 writer,
@@ -113,13 +113,13 @@ pub(crate) async fn serve_open(
             .await;
         }
         Open::FileWatch {
-            project_path,
+            folder_path,
             file_path,
         } => {
-            if let Err(error) = require_absolute(&project_path, "project_path") {
+            if let Err(error) = require_absolute(&folder_path, "folder_path") {
                 return writer.refuse(error).await;
             }
-            file_stream::watch(host, project_path, file_path, writer, reader, shutdown).await;
+            file_stream::watch(host, folder_path, file_path, writer, reader, shutdown).await;
         }
         Open::Rpc(_) | Open::Events => unreachable!("not a data stream"),
     }

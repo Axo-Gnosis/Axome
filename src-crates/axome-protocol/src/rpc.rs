@@ -87,10 +87,10 @@ fn deserialize_exit<'de, D: serde::Deserializer<'de>>(
 /// The envelope selects the destination. The route key says which handler
 /// the destination's dispatch generates; it supports exactly these:
 /// - `host`: runs on the host as is, claiming nothing.
-/// - `folder_path`, `project_path`, `path`: claims the folder that argument
-///   names for the call, then runs on the host.
+/// - `folder_path`, `path`: claims the folder that argument names for the
+///   call, then runs on the host.
 /// - `opt_folder_path`: claims `folder_path` when present; `None` means host-wide.
-/// - `document`: document I/O under `project_path`, admitted without a claim.
+/// - `document`: document I/O under `folder_path`, admitted without a claim.
 /// - `read`: an unclaimed read of the absolute path in the first argument
 ///   (browsing, picker candidates, Home probes are not ownership).
 /// - `manual`: the handler is written by hand.
@@ -184,43 +184,43 @@ macro_rules! axome_rpc_ops {
             ShortcutsGetGlobal => shortcuts_get_global() -> $crate::settings::ShortcutsFilePayload;
             #[route(host)]
             ShortcutsSetGlobal => shortcuts_set_global(value: serde_json::Value) -> $crate::settings::ShortcutsFilePayload;
-            #[route(project_path)]
+            #[route(folder_path)]
             FilesReadDir => files_read_dir(
-                project_path: String,
+                folder_path: String,
                 dir_path: String,
                 show_hidden: bool,
             ) -> Vec<$crate::files::DirEntry>;
             #[route(document)]
             FileRead => file_read(
-                project_path: String,
+                folder_path: String,
                 file_path: String,
             ) -> $crate::files::FileContent;
             #[route(document)]
             FileStat => file_stat(
-                project_path: String,
+                folder_path: String,
                 file_path: String,
             ) -> $crate::files::FileStat;
             #[route(manual)]
             FileWrite => file_write(
-                project_path: String,
+                folder_path: String,
                 file_path: String,
                 content: String,
                 expected_version: Option<String>,
             ) -> String;
-            #[route(project_path)]
+            #[route(folder_path)]
             FileCreateDir => file_create_dir(
-                project_path: String,
+                folder_path: String,
                 dir_path: String,
             ) -> ();
-            #[route(project_path)]
+            #[route(folder_path)]
             FileRename => file_rename(
-                project_path: String,
+                folder_path: String,
                 old_path: String,
                 new_path: String,
             ) -> ();
-            #[route(project_path)]
+            #[route(folder_path)]
             FilePaste => file_paste(
-                project_path: String,
+                folder_path: String,
                 target_dir: String,
                 op: String,
                 sources: Vec<String>,
@@ -228,21 +228,21 @@ macro_rules! axome_rpc_ops {
                 rename_map: Option<std::collections::HashMap<String, String>>,
                 permanent: bool,
             ) -> Vec<$crate::files::FilePasteMapping>;
-            #[route(project_path)]
+            #[route(folder_path)]
             FilePasteCollisions => file_paste_collisions(
-                project_path: String,
+                folder_path: String,
                 target_dir: String,
                 sources: Vec<String>,
             ) -> Vec<$crate::files::FilePasteCollision>;
-            #[route(project_path)]
+            #[route(folder_path)]
             FileDelete => file_delete(
-                project_path: String,
+                folder_path: String,
                 file_path: String,
                 permanent: bool,
             ) -> ();
-            #[route(project_path)]
+            #[route(folder_path)]
             FilesListPaths => files_list_paths(
-                project_path: String,
+                folder_path: String,
                 show_hidden: bool,
             ) -> $crate::files::PathList;
             #[route(path)]
@@ -264,12 +264,12 @@ macro_rules! axome_rpc_ops {
             ) -> Vec<$crate::folder::FolderEntry>;
             #[route(manual)]
             FilesWatchDirs => files_watch_dirs(
-                project_path: String,
+                folder_path: String,
                 dirs: Vec<String>,
             ) -> ();
             #[route(manual)]
             GitWatch => git_watch(
-                project_path: String,
+                folder_path: String,
             ) -> ();
             #[route(path)]
             GitGetCommitDetail => git_get_commit_detail(
@@ -316,14 +316,14 @@ macro_rules! axome_rpc_ops {
                 files: Vec<String>,
                 staged: Option<bool>,
             ) -> Option<String>;
-            #[route(project_path)]
+            #[route(folder_path)]
             GitGetQuickDiffData => git_get_quick_diff_data(
-                project_path: String,
+                folder_path: String,
                 file_path: String,
             ) -> $crate::git::GitQuickDiffData;
-            #[route(project_path)]
+            #[route(folder_path)]
             GitStageFileContent => git_stage_file_content(
-                project_path: String,
+                folder_path: String,
                 file_path: String,
                 content: Option<String>,
             ) -> ();
@@ -360,9 +360,9 @@ macro_rules! axome_rpc_ops {
                 path: String,
                 index: usize,
             ) -> Vec<$crate::file_diff::FileDiff>;
-            #[route(project_path)]
+            #[route(folder_path)]
             GitShowFile => git_show_file(
-                project_path: String,
+                folder_path: String,
                 git_ref: String,
                 file_path: String,
             ) -> String;
@@ -763,8 +763,8 @@ macro_rules! axome_rpc_ops {
             ) -> $crate::rpc::RunStatus;
             #[route(manual)] #[authority(unpaired)]
             Pair => pair(token: String, name: String, join: bool) -> ();
-            #[route(manual)]
-            MachinesSync => machines_sync(addresses: Option<Vec<String>>) -> $crate::machines::MemberList;
+            #[route(manual)] #[authority(unpaired)]
+            MachinesSync => machines_sync(addresses: Option<Vec<String>>) -> $crate::machines::MemberSync;
             #[route(manual)]
             MachinesLeave => machines_leave() -> ();
         }
@@ -865,12 +865,12 @@ pub enum Open {
         folder_path: String,
     },
     FileRead {
-        project_path: String,
+        folder_path: String,
         file_path: String,
         version: String,
     },
     FileWatch {
-        project_path: String,
+        folder_path: String,
         file_path: String,
     },
 }
@@ -985,8 +985,11 @@ pub enum EventFrame {
         host: String,
         status: crate::machines::MachineStatus,
     },
-    /// The service is going down. `quit`: deliberate; clients on this computer close.
-    ServiceStopping { quit: bool },
+    /// Events may have been lost: re-read everything mirrored, as if every
+    /// payload-less change notice had fired once. The current `HostStatus` of
+    /// each machine this session reaches follows. Chat and PTY streams are not
+    /// affected; they replay on their own.
+    Resync,
 }
 
 /// Wire-safe mirror of `axome_core::events::HostEvent`.
@@ -1223,12 +1226,12 @@ mod tests {
         use serde_json::{from_value, json, to_value};
         for host in [Some("ab".repeat(32)), None] {
             let open = Open::Rpc(Request::FileStat {
-                project_path: "/repo".into(),
+                folder_path: "/repo".into(),
                 file_path: "src/main.rs".into(),
             });
             let mut expected = json!({"open": {
                 "kind": "rpc", "method": "file_stat",
-                "params": {"project_path": "/repo", "file_path": "src/main.rs"}
+                "params": {"folder_path": "/repo", "file_path": "src/main.rs"}
             }});
             if let Some(id) = &host {
                 expected["host"] = json!(id);

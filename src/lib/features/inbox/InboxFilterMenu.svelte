@@ -10,8 +10,8 @@
   import { logicalKey } from '$lib/utils/keyboardEvent'
   import { hasToken, toggleToken } from '$lib/utils/queryTokens'
   import { FilterIcon } from '@hugeicons/core-free-icons'
-  import { sections, type SessionItem, type SessionSort } from './items'
-  import { machineKey, modelKey, STATUS_FILTERS, type SessionQuery } from './query'
+  import { sections, type InboxItem, type InboxSort } from './items'
+  import { machineKey, modelKey, STATUS_FILTERS, type InboxQuery } from './query'
 
   const STATUS_TOKENS = STATUS_FILTERS.map((status) => [`is:${status}`, sections[status]] as const)
   const WHEN_CHIPS: ReadonlyArray<readonly [string, string]> = [
@@ -19,12 +19,12 @@
     ['when:week', 'Week'],
     ['when:month', 'Month']
   ]
-  const SORT_LABEL: Record<SessionSort, string> = {
+  const SORT_LABEL: Record<InboxSort, string> = {
     'updated:desc': 'Updated — newest first',
     'updated:asc': 'Updated — oldest first',
     'messages:desc': 'Messages — most first'
   }
-  const SORT_MODES = Object.keys(SORT_LABEL) as SessionSort[]
+  const SORT_MODES = Object.keys(SORT_LABEL) as InboxSort[]
 
   let {
     open = $bindable(false),
@@ -38,12 +38,12 @@
   }: {
     open?: boolean
     query: string
-    parsed: SessionQuery
-    sort: SessionSort
+    parsed: InboxQuery
+    sort: InboxSort
     active: boolean
-    items: readonly SessionItem[]
+    items: readonly InboxItem[]
     onQueryChange: (query: string) => void
-    onSortChange: (sort: SessionSort) => void
+    onSortChange: (sort: InboxSort) => void
   } = $props()
 
   let modelSearch = $state('')
@@ -186,7 +186,7 @@
     {/if}
 
     <DropdownMenu.Separator />
-    <DropdownMenu.RadioGroup value={sort} onValueChange={(value) => onSortChange(value as SessionSort)}>
+    <DropdownMenu.RadioGroup value={sort} onValueChange={(value) => onSortChange(value as InboxSort)}>
       <DropdownMenu.GroupHeading>Sort</DropdownMenu.GroupHeading>
       {#each SORT_MODES as mode (mode)}
         <DropdownMenu.RadioItem value={mode} closeOnSelect={false}>{SORT_LABEL[mode]}</DropdownMenu.RadioItem>

@@ -12,7 +12,7 @@
     commandGroupHeadingVariants
   } from '$lib/components/ui/command'
   import { openFolderPicker } from '$lib/features/app-actions/actions.svelte'
-  import { recentFolders } from '$lib/features/sessions/state.svelte'
+  import { recentFolders } from '$lib/features/inbox/state.svelte'
   import { getErrorMessage, isFolderMissing } from '$lib/utils/client-error'
   import { machineStatus } from '$lib/features/machines/machineStatus'
   import { getMachines, machineName, resolveMachine } from '$lib/features/machines/state.svelte'

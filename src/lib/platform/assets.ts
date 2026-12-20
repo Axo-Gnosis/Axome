@@ -4,12 +4,12 @@ import { mediaMimeType } from '$lib/utils/media'
 import type { AssetHandle } from './index'
 
 export async function loadStreamedAsset(
-  projectPath: string,
+  folderPath: string,
   filePath: string,
   signal: AbortSignal
 ): Promise<AssetHandle> {
   signal.throwIfAborted()
-  const stat = await backend.files.stat(projectPath, filePath)
+  const stat = await backend.files.stat(folderPath, filePath)
   signal.throwIfAborted()
   if (!stat.regular) throw new Error('Not a regular file')
   if (stat.size > MAX_FILE_BYTES) throw new Error(`File exceeds the ${MAX_FILE_BYTES / (1024 * 1024)} MiB media limit`)
@@ -18,7 +18,7 @@ export async function loadStreamedAsset(
   const cancel = () => backend.files.cancelReadStream(requestId)
   signal.addEventListener('abort', cancel, { once: true })
   try {
-    const { bytes } = await backend.files.readStreamBytes(requestId, projectPath, filePath, stat.version, stat.size)
+    const { bytes } = await backend.files.readStreamBytes(requestId, folderPath, filePath, stat.version, stat.size)
     signal.throwIfAborted()
     const url = URL.createObjectURL(new Blob([bytes], { type: mediaMimeType(filePath) }))
     return { url, dispose: () => URL.revokeObjectURL(url) }

@@ -9,6 +9,7 @@ use crate::{
 };
 use anyhow::Context;
 use axome_client::{
+    client::QUIT_CLOSE_CODE,
     transport::{loopback_endpoint, Connection, Endpoint, RecvStream, SendStream},
     wire::{read_frame_with_limit, write_frame},
     Identity, MachineId,
@@ -19,7 +20,12 @@ use axome_protocol::rpc::{
     Open, Response, Routed, WireError, MAX_FRAME_BYTES, MAX_REQUEST_FRAME_BYTES,
 };
 use std::{
-    fs, io, net::SocketAddr, os::unix::fs::PermissionsExt, path::PathBuf, sync::Arc, time::Duration,
+    fs, io,
+    net::SocketAddr,
+    os::unix::fs::PermissionsExt,
+    path::PathBuf,
+    sync::{atomic::Ordering, Arc},
+    time::Duration,
 };
 use tokio::{
     sync::{broadcast, watch, Mutex},
@@ -147,6 +153,8 @@ pub async fn serve(options: ServeOptions) -> anyhow::Result<ServerHandle> {
     host_options.bun = options.bun;
     host_options.supervision = loaded.supervision;
     let host = Arc::new(Host::new(host_options, sink)?);
+    // Picks up global settings edits with no window open and logs their diagnostics.
+    host.watch_settings_paths(None);
     host.chats_sweep();
 
     let config = config::RunningConfig::new(id, config_path, options.listen, &loaded);
@@ -408,12 +416,21 @@ async fn run_connection(
     };
     let session = Arc::new(Mutex::new(Session::new(client)));
     let mut streams = JoinSet::new();
+    // Streams stop only after this connection is closed, so a client observes
+    // the close reason (quit or shutdown) before any of its streams end.
+    let (stop_streams, streams_shutdown) = watch::channel(false);
 
     loop {
         tokio::select! {
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
-                    connection.close(0u32.into(), b"shutdown");
+                    // Machines and web pages see an ordinary disconnect and retry.
+                    if local && context.quitting.load(Ordering::Acquire) {
+                        connection.close(QUIT_CLOSE_CODE.into(), b"quit");
+                    } else {
+                        connection.close(0u32.into(), b"shutdown");
+                    }
+                    let _ = stop_streams.send(true);
                     break;
                 }
             }
@@ -430,7 +447,7 @@ async fn run_connection(
                     let host = Arc::clone(&host);
                     let context = Arc::clone(&context);
                     let session = Arc::clone(&session);
-                    let stream_shutdown = shutdown.clone();
+                    let stream_shutdown = streams_shutdown.clone();
                     streams.spawn(process_stream(
                         connection,
                         host,
@@ -524,9 +541,10 @@ async fn process_stream(
     let response = match open {
         Open::Rpc(request) => {
             // Bound RPC execution only. Stream intake and response backpressure hold no permit.
+            let permits = context.permits_for(&destination);
             let permit = tokio::select! {
                 _ = connection.closed() => return,
-                permit = context.request_permits.acquire() => permit,
+                permit = permits.acquire() => permit,
             };
             let Ok(_permit) = permit else {
                 return;
