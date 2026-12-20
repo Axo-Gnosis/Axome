@@ -1,8 +1,8 @@
 pub mod commands;
 pub mod deep_links;
-mod gdk_env;
 pub mod pipe;
 pub mod service;
+mod toolkit_env;
 mod windows;
 
 use crate::deep_links::{deep_link_arg, launch_path_args};
@@ -14,7 +14,7 @@ use windows::Windows;
 pub type EventSink<T> = Arc<dyn Fn(T) -> Result<(), String> + Send + Sync>;
 
 pub fn run(invoke_handler: impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static) {
-    let nvidia_gl_quirk = gdk_env::configure();
+    let nvidia_gl_quirk = toolkit_env::configure();
 
     tracing_subscriber::fmt()
         .with_env_filter(

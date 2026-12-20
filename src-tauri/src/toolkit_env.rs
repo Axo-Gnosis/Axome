@@ -1,10 +1,11 @@
-//! GDK environment defaults, applied before GTK initializes.
+//! GDK and WebKit environment defaults, applied before GTK initializes.
 
 #[cfg(target_os = "linux")]
 use std::path::Path;
 
-/// Prefer native Wayland and apply the NVIDIA GL quirk, preserving explicit
-/// user overrides. Returns whether the NVIDIA quirk was applied.
+/// Prefer native Wayland, tighten JavaScriptCore heap growth and apply the
+/// NVIDIA GL quirk, preserving explicit user overrides. Returns whether the
+/// NVIDIA quirk was applied.
 ///
 /// Called before the Tauri runtime (and its threads) starts.
 /// `std::env::set_var` is safe here because no other threads exist yet;
@@ -12,6 +13,21 @@ use std::path::Path;
 #[cfg(target_os = "linux")]
 pub(crate) fn configure() -> bool {
     let unset = |name: &str| std::env::var_os(name).is_none_or(|value| value.is_empty());
+
+    // The web process inherits these. JavaScriptCore grows a heap it considers small 2x
+    // (medium 1.5x) between collections, so streaming replies leave a plateau of garbage that
+    // only a later collection returns. Grow by 10% instead: ~60-80 MiB less after streaming,
+    // no measured CPU or frame cost. Undocumented JSC options; a WebKit that drops them
+    // ignores them.
+    for (name, value) in [
+        ("JSC_smallHeapRAMFraction", "0"),
+        ("JSC_mediumHeapRAMFraction", "0"),
+        ("JSC_largeHeapGrowthFactor", "1.1"),
+    ] {
+        if unset(name) {
+            std::env::set_var(name, value);
+        }
+    }
 
     if unset("GDK_BACKEND") {
         std::env::set_var("GDK_BACKEND", "wayland,x11");
