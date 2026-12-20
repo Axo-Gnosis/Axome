@@ -93,25 +93,63 @@ export function normalizeNestedMarkdownFences(source: string): string {
 }
 
 export function splitMessageBlocks(source: string): MessageBlock[] {
-  if (!source) return []
-  const normalized = normalizeNestedMarkdownFences(source)
+  return splitMessageBlocksFrom(source, null).blocks
+}
 
-  const { children } = unified().use(remarkParse).use(remarkGfm).parse(normalized)
-  if (children.some((child) => child.type === 'definition' || child.type === 'footnoteDefinition')) {
-    return [{ kind: 'markdown', source: normalized }]
+/** A split that a longer version of the same message can resume from. */
+export type MessageSplit = {
+  normalized: string
+  blocks: MessageBlock[]
+  /** Offset in `normalized` where each block starts; null when the whole message is one block. */
+  starts: number[] | null
+}
+
+/**
+ * `splitMessageBlocks` for a message that grows by appending, as a streamed reply does. Blocks
+ * before the last two cannot change once text follows them, so only the tail from there is
+ * parsed again instead of the whole message on every update.
+ */
+export function splitMessageBlocksFrom(source: string, previous: MessageSplit | null): MessageSplit {
+  if (!source) return { normalized: '', blocks: [], starts: null }
+  const normalized = normalizeNestedMarkdownFences(source)
+  const keep = previous?.starts ? previous.starts.length - 2 : 0
+  if (previous?.starts && keep > 0) {
+    const cut = previous.starts[keep]
+    if (normalized.startsWith(previous.normalized.slice(0, cut))) {
+      const tail = parseBlocks(normalized, cut)
+      if (tail?.starts?.[0] === cut)
+        return {
+          normalized,
+          blocks: [...previous.blocks.slice(0, keep), ...tail.blocks],
+          starts: [...previous.starts.slice(0, keep), ...tail.starts]
+        }
+    }
   }
+  return parseBlocks(normalized, 0) ?? { normalized, blocks: [{ kind: 'markdown', source: normalized }], starts: null }
+}
+
+/** Splits `normalized` from offset `from`, a block start; null when nothing there forms a block. */
+function parseBlocks(normalized: string, from: number): MessageSplit | null {
+  const whole: MessageSplit = { normalized, blocks: [{ kind: 'markdown', source: normalized }], starts: null }
+  const { children } = unified().use(remarkParse).use(remarkGfm).parse(normalized.slice(from))
+  if (children.some((child) => child.type === 'definition' || child.type === 'footnoteDefinition')) return whole
+  if (!children.length) return null
 
   const blocks: MessageBlock[] = []
+  const starts: number[] = []
   for (let index = 0; index < children.length; index++) {
     const child = children[index]
-    const start = index === 0 ? 0 : child.position?.start.offset
-    const end = index + 1 < children.length ? children[index + 1].position?.start.offset : normalized.length
-    if (start === undefined || end === undefined) return [{ kind: 'markdown', source: normalized }]
+    const offset = child.position?.start.offset
+    const next = index + 1 < children.length ? children[index + 1].position?.start.offset : normalized.length - from
+    if (offset === undefined || next === undefined) return whole
+    const start = from + (index === 0 && from === 0 ? 0 : offset)
+    const end = from + next
+    starts.push(start)
     if (child.type === 'code') {
       blocks.push({ kind: 'code', lang: child.lang ?? '', code: child.value })
     } else {
       blocks.push({ kind: 'markdown', source: normalized.slice(start, end) })
     }
   }
-  return blocks.length ? blocks : [{ kind: 'markdown', source: normalized }]
+  return { normalized, blocks, starts }
 }

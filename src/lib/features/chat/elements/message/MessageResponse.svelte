@@ -3,7 +3,7 @@
   import type { HTMLAttributes } from 'svelte/elements'
   import CodeBlock from '$lib/components/markdown/CodeBlock.svelte'
   import MarkdownRenderer from '$lib/components/markdown/MarkdownRenderer.svelte'
-  import { splitMessageBlocks } from '$lib/components/markdown/markdownBlocks'
+  import { splitMessageBlocksFrom, type MessageSplit } from '$lib/components/markdown/markdownBlocks'
   import { getTranscriptRowMemory } from '../transcript/rowMemory.svelte'
   import { cn } from '$lib/utils/cn'
 
@@ -27,7 +27,13 @@
   let sampled = $state(untrack(() => text))
   let timer: ReturnType<typeof setTimeout> | undefined
   const shown = $derived(streaming ? sampled : text)
-  const blocks = $derived(splitMessageBlocks(shown))
+  // Each sample resumes from the previous split: a streamed reply only appends, so the settled
+  // blocks are reused and only the tail is parsed again.
+  let split: MessageSplit | null = null
+  const blocks = $derived.by(() => {
+    split = splitMessageBlocksFrom(shown, split)
+    return split.blocks
+  })
 
   $effect(() => {
     const next = text
