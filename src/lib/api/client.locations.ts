@@ -13,7 +13,7 @@ import { hostOf, locationKey, splitLocation } from '$lib/utils/location'
 import { toWireParams } from './client.protocol'
 
 type Host = string | null
-export type Owners = { runHosts: Map<string, Host>; lspHosts: Map<string, Host> }
+export type Owners = { lspHosts: Map<string, Host> }
 
 function sameHost(host: Host, key: string): string {
   const location = splitLocation(key)
@@ -40,12 +40,10 @@ export function routeRequest(method: string, values: object, owners: Owners, hos
       return { host: typeof params.server === 'string' ? params.server : hostOf(hostFolder), params: {} }
     case 'lsp_stop':
       return { host: owner(owners.lspHosts, params.session_id), params }
-    case 'run_status':
-      return { host: owner(owners.runHosts, params.run_id), params }
   }
 
   let host: Host = null
-  for (const key of ['path', 'folder_path', 'project_path']) {
+  for (const key of ['path', 'folder_path', 'project_path', 'scope_folder']) {
     const value = params[key]
     if (typeof value !== 'string') continue
     const location = splitLocation(value)
@@ -142,6 +140,10 @@ export function qualifyReply(method: string, host: string, value: unknown): unkn
       for (const tree of list.worktrees) tree.path = key(tree.path)
       break
     }
+    case 'folder_home':
+    case 'folder_working_directory':
+    case 'chats_home':
+    case 'memory_ensure_bank':
     case 'git_worktree_default_path':
       return key(value as string)
     case 'git_list_branches':

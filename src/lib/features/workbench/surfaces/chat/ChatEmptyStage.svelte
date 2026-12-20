@@ -20,8 +20,7 @@
     selectedAgent,
     personaDisabled,
     onSelectPersona,
-    catalogMessage,
-    catalogError
+    catalogMessage
   }: {
     folderPath: string
     personas: ChatAgentInfo[]
@@ -29,7 +28,6 @@
     personaDisabled: boolean
     onSelectPersona: (agent: string | null) => void
     catalogMessage: string | null
-    catalogError: boolean
   } = $props()
 
   const displayPath = $derived(splitLocation(folderPath).path)
@@ -99,11 +97,9 @@
 
   {#if catalogMessage}
     <BlurFade delay={0.22} duration={0.4} offset={8}>
-      <Alert.Root variant={catalogError ? 'danger' : 'info'} class="flex items-center justify-between gap-3">
+      <Alert.Root variant="danger" class="flex items-center justify-between gap-3">
         <Alert.Description>{catalogMessage}</Alert.Description>
-        {#if catalogError}
-          <Button size="sm" onclick={() => openSettingsPage('providers')}>Sign In</Button>
-        {/if}
+        <Button size="sm" onclick={() => openSettingsPage('providers')}>Sign In</Button>
       </Alert.Root>
     </BlurFade>
   {/if}

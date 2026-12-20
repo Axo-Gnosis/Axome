@@ -1,7 +1,7 @@
 import { backend } from '$lib/api/backend'
 import { MAX_FILE_BYTES } from '$lib/api/client.files'
 import { getHostTransport } from '$lib/api/transport'
-import { mediaMimeType } from '$lib/features/editor/languageMap'
+import { mediaMimeType } from '$lib/utils/media'
 import type { AssetHandle } from './index'
 
 export async function loadStreamedAsset(

@@ -24,7 +24,7 @@
   import { copyToClipboard } from '$lib/utils/clipboard'
   import { cn } from '$lib/utils/cn'
   import { showCopyChatDialog } from './copy.svelte'
-  import { formatRowTime, formatSessionTimestamp, needsAttention, type SessionItem } from './items'
+  import { chatActions, formatRowTime, formatSessionTimestamp, needsAttention, type SessionItem } from './items'
   import { highlightSegments } from './query'
 
   let {
@@ -44,6 +44,7 @@
   } = $props()
 
   const busy = $derived(item.tone !== 'idle')
+  const can = $derived(chatActions(item))
   const compact = $derived(variant === 'compact')
   const timestamp = $derived(formatSessionTimestamp(item.updatedAt))
   const time = $derived(variant === 'search' ? timestamp : formatRowTime(item.updatedAt))
@@ -59,8 +60,8 @@
   }
 
   function finish() {
-    if (busy) void stopChat(item.folderPath, item.sessionId)
-    else void markChatDone(item.folderPath, item.sessionId)
+    if (can.canStop) void stopChat(item.folderPath, item.sessionId)
+    else if (can.canFinish) void markChatDone(item.folderPath, item.sessionId)
   }
 
   let menuOpen = false
@@ -103,7 +104,7 @@
             data-session-row-idx={rowIndex}
             disabled={item.offline}
             aria-current={item.selected}
-            actions={!item.offline && !item.done ? actions : undefined}
+            actions={can.canStop || can.canFinish ? actions : undefined}
           >
             <NamedIcon name={item.icon} fallback={MessagesSquareIcon} size={13} class="shrink-0 text-muted" />
             <span class="flex min-w-0 flex-1 flex-col gap-0.5">
@@ -146,27 +147,27 @@
   </ContextMenu.Trigger>
   <ContextMenu.Content>
     {#if item.done}
-      <ContextMenu.Item disabled={item.offline} onSelect={() => void reopenChat(item.folderPath, item.sessionId)}>
+      <ContextMenu.Item disabled={!can.canReopen} onSelect={() => void reopenChat(item.folderPath, item.sessionId)}>
         <Icon icon={UndoIcon} size={14} /> Reopen
       </ContextMenu.Item>
     {:else}
       <ContextMenu.Item disabled={item.offline} onSelect={togglePin}
         ><Icon icon={pin.icon} size={14} /> {pin.label}</ContextMenu.Item
       >
-      <ContextMenu.Item disabled={item.offline} onSelect={finish}
+      <ContextMenu.Item disabled={!can.canStop && !can.canFinish} onSelect={finish}
         ><Icon icon={action.icon} size={14} /> {action.label}</ContextMenu.Item
       >
     {/if}
     <ContextMenu.Separator />
     <ContextMenu.Item
-      disabled={item.offline || busy}
+      disabled={!can.canCopy}
       title={busy ? 'Stop the chat first' : undefined}
       onSelect={() => showCopyChatDialog(item, 'continue')}
     >
       <Icon icon={FolderOpenIcon} size={14} /> Continue in…
     </ContextMenu.Item>
     <ContextMenu.Item
-      disabled={item.offline || busy}
+      disabled={!can.canCopy}
       title={busy ? 'Stop the chat first' : undefined}
       onSelect={() => showCopyChatDialog(item, 'fork')}
     >

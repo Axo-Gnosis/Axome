@@ -18,9 +18,9 @@ import { isPathWithin } from '$lib/utils/paths'
 import { clearFolderFocus, getActiveFolderPath, focusFolder } from './focus.svelte'
 import type { OpenChatItem, RightTab, TabId, TextTab } from './model'
 import { getOpenChatForSession, getOpenItems, getSelectionRevision, removeOpenItems } from './openItems.svelte'
-import { saveLastChat } from './persistence'
+import { forgetLastChat } from './persistence'
 import { closeRightTab, closeRightTabs, getActiveRightTab, getAllRightTabs, getRightTab } from './rightPane.svelte'
-import { openChat, newChat } from './state.svelte'
+import { closeChatViews, openChat } from './state.svelte'
 import { getDirtyTextSurfaceCount, isLastTextReference, isTextSurfaceDirty } from './surfaces/text/buffers.svelte'
 import { textTargetName } from './document'
 
@@ -177,13 +177,9 @@ export async function stopChat(folderPath: string, sessionId: string): Promise<b
 export async function markChatDone(folderPath: string, sessionId: string): Promise<boolean> {
   try {
     await backend.chats.done(folderPath, sessionId)
-    const selected = removeOpenItems(
+    await closeChatViews(
       (item) => item.folderPath === folderPath && (item.sessionId === sessionId || item.rootSessionId === sessionId)
     )
-    if (selected) {
-      saveLastChat(null)
-      await newChat()
-    }
     return true
   } catch (error) {
     notify.error('Could not mark chat done', getErrorMessage(error))
@@ -292,7 +288,10 @@ export async function runWithWorktreeClose<T>(
       }
       succeeded = true
       forgetSidebars(within)
-      if (options?.removing) releaseChatModels(within)
+      if (options?.removing) {
+        releaseChatModels(within)
+        forgetLastChat((chat) => within(chat.folderPath))
+      }
       const closing = new Set([...checked.tabs].filter((tab) => getRightTab(tab.id) === tab).map((tab) => tab.id))
       await closeRightTabs((tab) => checked.tabs.has(tab) && canDiscard(tab, consent, closing))
       // The host drains PTYs and LSP; do not send Stop a second time from the client.

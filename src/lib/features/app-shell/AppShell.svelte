@@ -7,7 +7,6 @@
   import { refreshChatModels, reloadChatModels } from '$lib/features/chat/models.svelte'
   import { refreshNotesForFolder } from '$lib/features/notes/state.svelte'
   import { refreshNixForFolder } from '$lib/features/settings/state/nix.svelte'
-  import { refreshChatLists } from '$lib/features/sessions/state.svelte'
   import { refreshShellListings } from '$lib/features/shells/state.svelte'
   import CommandCenter from '$lib/features/command-palette/CommandCenter.svelte'
   import ConfirmHost from '$lib/features/confirm/ConfirmHost.svelte'
@@ -29,7 +28,7 @@
   import { initWindowDecorations } from './windowDecorations.svelte'
   import { openExtensionSettings } from '$lib/features/settings/dialog/actions'
   import { closeSettings, getSettingsLoadFolder, isSettingsOpen } from '$lib/features/settings/dialog/state.svelte'
-  import { hostOf, locationKey, splitLocation } from '$lib/utils/location'
+  import { locationKey } from '$lib/utils/location'
   import { setupGlobalShortcuts } from '$lib/features/command-palette/shortcuts/keybindings.svelte'
   import { confirmDiscardDirtyText } from '$lib/features/workbench/actions.svelte'
   import { flushWorkbench, stopWorkbenchPersistence } from '$lib/features/workbench/persistence'
@@ -89,14 +88,12 @@
         if (event.layer === 'global') void reloadSettings()
         refreshChatModels(event)
         refreshShellListings(event)
-        if (event.layer === 'global') void refreshChatLists()
       }),
       backend.axo.onModelsChanged(({ server }) => reloadChatModels(server)),
       backend.axo.onExtensionsChanged(({ server }) => reloadChatModels(server)),
       backend.axo.onExtensionStopped(({ server, id, folder, problem }) => {
         if (disposed) return
         const hostFolder = server ? (folder ?? locationKey(server, '/')) : null
-        const scopeFolder = folder && splitLocation(folder).path
         const viewDetails = {
           label: 'View Details',
           run: () => openExtensionSettings({ hostFolder, projectFolder: folder, id })
@@ -107,7 +104,7 @@
             {
               label: 'Retry',
               async run() {
-                await backend.axo.retryExtension(id, scopeFolder, hostFolder)
+                await backend.axo.retryExtension(id, folder, hostFolder)
                 notify.update(notification, { actions: [viewDetails] })
               }
             }
@@ -116,10 +113,7 @@
       }),
       startMemoryCaptures(),
       backend.notes.onChanged(({ folderPath }) => void refreshNotesForFolder(folderPath)),
-      backend.nix.onChanged(({ folderPath }) => {
-        refreshNixForFolder(folderPath)
-        void refreshChatLists(hostOf(folderPath))
-      })
+      backend.nix.onChanged(({ folderPath }) => refreshNixForFolder(folderPath))
     ]
 
     void reloadSettings()

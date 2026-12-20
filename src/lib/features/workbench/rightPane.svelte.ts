@@ -6,7 +6,7 @@ import {
   type DiffSource,
   type DiffTab,
   type OpenDiffSource,
-  type ProjectRightPane,
+  type RightPane,
   type RightTab,
   type TabId,
   type TerminalTab,
@@ -27,14 +27,14 @@ import { commitActivation } from './activation.svelte'
 
 export { getActivationSeq } from './activation.svelte'
 
-const EMPTY_PANE: ProjectRightPane = {
+const EMPTY_PANE: RightPane = {
   tabs: [],
   activeTabId: null,
   splitOpen: false,
   workMode: false
 }
 
-let rightPanes = $state<Record<string, ProjectRightPane>>({})
+let rightPanes = $state<Record<string, RightPane>>({})
 let untitledCounter = 0
 let nextRevealNonce = 0
 
@@ -42,7 +42,7 @@ function resolvePaneKey(folderPath?: string | null): string | null {
   return folderPath ?? getActiveFolderPath()
 }
 
-function readPane(key: string | null): ProjectRightPane {
+function readPane(key: string | null): RightPane {
   if (!key) return EMPTY_PANE
   return rightPanes[key] ?? EMPTY_PANE
 }
@@ -51,21 +51,21 @@ function persistPanes(): void {
   saveRightPanes(() => rightPanes)
 }
 
-function commitPanes(next: Record<string, ProjectRightPane>, reactivatedFolder?: string): void {
+function commitPanes(next: Record<string, RightPane>, reactivatedFolder?: string): void {
   const previous = getActiveRightTab()
   rightPanes = next
   // Preview replacement and rename can change the target while keeping the tab ID.
   commitActivation(previous, getActiveRightTab(), reactivatedFolder === getActiveFolderPath())
 }
 
-function writePane(key: string, next: ProjectRightPane, reactivate = false): void {
+function writePane(key: string, next: RightPane, reactivate = false): void {
   commitPanes({ ...rightPanes, [key]: next }, reactivate ? key : undefined)
   persistPanes()
 }
 
 interface TabLocation {
   key: string
-  pane: ProjectRightPane
+  pane: RightPane
   tab: RightTab
   index: number
 }
@@ -102,7 +102,7 @@ export function restoreRightPanes(): void {
   commitPanes(saved)
 }
 
-export function getRightPane(folderPath?: string | null): ProjectRightPane {
+export function getRightPane(folderPath?: string | null): RightPane {
   return readPane(resolvePaneKey(folderPath))
 }
 
@@ -147,7 +147,7 @@ export function toggleWorkMode(folderPath?: string | null): void {
   writePane(key, { ...pane, workMode: !pane.workMode })
 }
 
-function activateTab(key: string, pane: ProjectRightPane, tabId: TabId, promoted = false): void {
+function activateTab(key: string, pane: RightPane, tabId: TabId, promoted = false): void {
   if (pane.activeTabId !== tabId || !pane.splitOpen) {
     writePane(key, { ...pane, activeTabId: tabId, splitOpen: true }, true)
   } else {
@@ -181,7 +181,7 @@ export function promoteRightTabWhenReady(open: Promise<TabId | null> | null): vo
 type TabSlot<T extends RightTab> =
   { kind: 'reuse'; occupant: T } | { kind: 'replace'; occupant: RightTab } | { kind: 'append'; occupant?: undefined }
 
-type TabPlan<T extends RightTab> = TabSlot<T> & { key: string; pane: ProjectRightPane; index: number }
+type TabPlan<T extends RightTab> = TabSlot<T> & { key: string; pane: RightPane; index: number }
 
 function planTab<T extends RightTab>(
   key: string,
@@ -396,7 +396,7 @@ export async function closeRightTab(tab: RightTab, beforeClose: () => boolean): 
   return tab.kind === 'text' ? queueFileMutation(close) : close()
 }
 
-function removeTabs(key: string, pane: ProjectRightPane, matches: (tab: RightTab) => boolean): void {
+function removeTabs(key: string, pane: RightPane, matches: (tab: RightTab) => boolean): void {
   const tabs: RightTab[] = []
   let activeIndex: number | undefined
   for (const tab of pane.tabs) {

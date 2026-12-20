@@ -255,13 +255,12 @@ export const backend = {
   },
 
   activeWork: {
-    list(server: string | null): Promise<ActiveWorkSnapshot | null> {
-      return call<ActiveWorkSnapshot | null>('active_work_list', server === null ? {} : { server })
+    list(server: string | null): Promise<ActiveWorkSnapshot> {
+      return call<ActiveWorkSnapshot>('active_work_list', server === null ? {} : { server })
     },
-    onChanged(handler: (server: string | null, connected?: boolean) => void): Promise<Unsubscribe> {
-      return getHostTransport().subscribe<{ server: string; connected?: boolean } | null>(
-        'active-work-changed',
-        (change) => handler(change?.server ?? null, change?.connected)
+    onChanged(handler: (server: string | null) => void): Promise<Unsubscribe> {
+      return getHostTransport().subscribe<{ server: string | null }>('active-work-changed', ({ server }) =>
+        handler(server)
       )
     }
   },
@@ -288,14 +287,12 @@ export const backend = {
       return call<PathRoot>('folder_path_root', { path })
     },
     /** Canonical home folder of `server`, or of this host when omitted. */
-    async home(server?: string | null): Promise<string> {
-      const home = await callOnHost<string>('folder_home', server ? locationKey(server, '/') : null)
-      return locationKey(server ?? null, home)
+    home(server?: string | null): Promise<string> {
+      return callOnHost('folder_home', server ? locationKey(server, '/') : null)
     },
     /** Canonical process working folder of `server`, or of this host when omitted. */
-    async workingDirectory(server?: string | null): Promise<string> {
-      const path = await callOnHost<string>('folder_working_directory', server ? locationKey(server, '/') : null)
-      return locationKey(server ?? null, path)
+    workingDirectory(server?: string | null): Promise<string> {
+      return callOnHost('folder_working_directory', server ? locationKey(server, '/') : null)
     },
     /** Drop this client's host resources scoped to a folder. */
     release(folderPath: string): Promise<void> {
@@ -307,9 +304,8 @@ export const backend = {
     list(server: string | null): Promise<ChatList> {
       return call('chats_list', server === null ? {} : { server })
     },
-    async home(server?: string | null): Promise<string> {
-      const home = await callOnHost<string>('chats_home', server ? locationKey(server, '/') : null)
-      return locationKey(server ?? null, home)
+    home(server?: string | null): Promise<string> {
+      return callOnHost('chats_home', server ? locationKey(server, '/') : null)
     },
     setPinned(folderPath: string, sessionId: string, pinned: boolean): Promise<void> {
       return call('chat_set_pinned', { folderPath, sessionId, pinned })
@@ -962,8 +958,7 @@ export const backend = {
     },
     /** The active bank name for a folder; `null` when memory is off for it. */
     folder(folderPath: string): Promise<string | null> {
-      const scopeFolder = splitLocation(folderPath).path
-      return callOnHost('memory_folder', folderPath, { scopeFolder })
+      return call('memory_folder', { scopeFolder: folderPath })
     },
     onCaptureChanged(
       handler: (event: { server: string | null; capture: MemoryCaptureRun; notify: boolean }) => void

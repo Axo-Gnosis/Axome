@@ -8,7 +8,7 @@ const host = 'a'.repeat(64)
 const path = '/p#?%'
 const key = locationKey(host, path)
 const other = locationKey('b'.repeat(64), path)
-const owners = { runHosts: new Map([['run', host]]), lspHosts: new Map([['session', host]]) }
+const owners = { lspHosts: new Map([['session', host]]) }
 
 test('only location arguments determine the destination, and nested schemas keep their casing', () => {
   const cases: [string, object, object][] = [
@@ -19,6 +19,7 @@ test('only location arguments determine the destination, and nested schemas keep
     ['chats_list', { server: host }, {}],
     ['list_completed_terminals', { server: host }, {}],
     ['chat_done', { folderPath: key, sessionId: 's' }, { folder_path: path, session_id: 's' }],
+    ['axo_extensions_get', { scopeFolder: key }, { scope_folder: path }],
     [
       'file_paste',
       { projectPath: key, sources: [key], renameMap: { [key]: 'new' } },
@@ -33,8 +34,7 @@ test('only location arguments determine the destination, and nested schemas keep
     ],
     ['lsp_start', { folderPath: key, rootPath: key }, { folder_path: path, root_path: path }],
     ['lsp_start', { folderPath: key, rootPath: other }, { folder_path: path, root_path: other }],
-    ['lsp_stop', { sessionId: 'session' }, { session_id: 'session' }],
-    ['run_status', { runId: 'run' }, { run_id: 'run' }]
+    ['lsp_stop', { sessionId: 'session' }, { session_id: 'session' }]
   ]
   for (const kind of ['remove', 'migrate']) {
     cases.push([
@@ -77,6 +77,10 @@ test('paste and worktree operations reject mixed machines, including unqualified
 test('remote results qualify only documented locations, including structured errors', () => {
   const cases: [string, unknown, unknown][] = [
     ['folder_resolve', { path }, { path: key }],
+    ['folder_home', path, key],
+    ['folder_working_directory', path, key],
+    ['chats_home', path, key],
+    ['memory_ensure_bank', path, key],
     ['folder_path_root', { path }, { path: key }],
     ['folder_list_entries', [{ path }], [{ path: key }]],
     ['chat_resolve_link', { kind: 'file', path }, { kind: 'file', path: key }],

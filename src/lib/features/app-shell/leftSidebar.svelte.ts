@@ -40,14 +40,9 @@ export function isLeftSidebarPinned(): boolean {
   return pinned
 }
 
-export function setLeftSidebarPinned(next: boolean): void {
-  if (next === pinned) return
-  pinned = next
-  save()
-}
-
 export function toggleLeftSidebarPinned(): void {
-  setLeftSidebarPinned(!pinned)
+  pinned = !pinned
+  save()
 }
 
 export function getLeftSidebarWidth(): number {

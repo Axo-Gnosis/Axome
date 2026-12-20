@@ -46,7 +46,7 @@ const MAX_PENDING = 256
 const reconnectDelays = [1000, 2000, 4000, 8000, 16000, 30000]
 
 export function createHostClient(carrier: Carrier, options: HostClientOptions): HostClient {
-  const owners: Owners = { runHosts: new Map(), lspHosts: new Map() }
+  const owners: Owners = { lspHosts: new Map() }
   const statuses = new Map<string, MachineStatus>()
   const unreachable = new Set<string>()
   const restores = new Map<string | null, { timer?: ReturnType<typeof setTimeout> }>()

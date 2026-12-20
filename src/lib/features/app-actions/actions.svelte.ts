@@ -7,7 +7,6 @@ import { getLocalWorkingChatCount } from '$lib/features/active-work/state.svelte
 import { confirmAsync } from '$lib/features/confirm/service.svelte'
 import { notify } from '$lib/features/notifications/state.svelte'
 import { getErrorMessage } from '$lib/utils/client-error'
-import { refreshChatLists } from '$lib/features/sessions/state.svelte'
 import { startDefaultShell, startShell } from '$lib/features/shells/service.svelte'
 import { reloadShellListings } from '$lib/features/shells/state.svelte'
 import { openSettings as openSettingsDialog } from '$lib/features/settings/dialog/state.svelte'
@@ -45,13 +44,12 @@ export async function reloadIntegrations(): Promise<void> {
   await reloadView()
 }
 
-/** Re-probe the active folder's host environment, then refresh launch listings and that host's session history. */
+/** Re-probe the active folder's host environment, then refresh launch listings. */
 export async function reloadEnvironment(): Promise<void> {
   const active = getActiveFolderPath()
   try {
     await backend.environment.reload(active)
     await reloadShellListings()
-    await refreshChatLists(hostOf(active))
   } catch (error) {
     notify.error('Reload environment failed', getErrorMessage(error))
   }

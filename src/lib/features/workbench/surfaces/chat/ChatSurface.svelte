@@ -385,7 +385,6 @@
             personaDisabled={controller.connection !== 'live' || controller.readOnly}
             onSelectPersona={(agent) => report(controller.setAgent(agent))}
             {catalogMessage}
-            catalogError={Boolean(catalogMessage)}
           />
         {/if}
         {#snippet row(turn, turnIndex)}

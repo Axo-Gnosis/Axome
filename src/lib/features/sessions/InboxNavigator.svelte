@@ -11,14 +11,15 @@
   import { openChat } from '$lib/features/workbench/actions.svelte'
   import { isChatSelected } from '$lib/features/workbench/openItems.svelte'
   import { logicalKey } from '$lib/utils/keyboardEvent'
-  import { buildSessionItems, sections, sectionOf, type Section } from './items'
   import {
+    buildSessionItems,
     DEFAULT_SESSION_SORT,
-    matchesSessionItem,
-    parseSessionQuery,
+    groupInbox,
+    sections,
     sortSessionItems,
     type SessionSort
-  } from './query'
+  } from './items'
+  import { matchesSessionItem, parseSessionQuery } from './query'
   import SessionFilterMenu from './SessionFilterMenu.svelte'
   import SessionRow from './SessionRow.svelte'
   import { getChatRows, isHostListed, isConnected } from './state.svelte'
@@ -62,14 +63,11 @@
   })
   const groups = $derived.by(() => {
     if (searching) return [{ title: 'Results', rows: matches, limit: searchLimit }]
-    const grouped = Map.groupBy(items, sectionOf)
-    return (Object.keys(sections) as Section[]).flatMap((key) => {
-      const group = grouped.get(key)
-      if (!group) return []
-      const rows = sortSessionItems(group, sort)
-      if (key === 'needs') rows.sort((a, b) => Number(b.tone === 'waiting') - Number(a.tone === 'waiting'))
-      return [{ title: sections[key], rows, limit: key === 'done' ? doneLimit : rows.length }]
-    })
+    return groupInbox(items, sort).map(({ section, rows }) => ({
+      title: sections[section],
+      rows,
+      limit: section === 'done' ? doneLimit : rows.length
+    }))
   })
   let visibleMatches = $derived(matches.slice(0, searchLimit))
   let activeIndex = $derived(visibleMatches.length > 0 ? Math.min(focusedIndex, visibleMatches.length - 1) : 0)

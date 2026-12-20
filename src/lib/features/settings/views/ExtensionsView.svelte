@@ -7,7 +7,6 @@
   import { StatusDot } from '$lib/components/ui/status-dot'
   import { Switch } from '$lib/components/ui/switch'
   import type { AxoExtension, AxoProjectAccess } from '$lib/types/backend'
-  import { splitLocation } from '$lib/utils/location'
   import {
     clearExtensionProjectScroll,
     closeExtensionDetail,
@@ -50,7 +49,6 @@
   // SettingsDialog keys this view on both the owner and its project.
   const controls = untrack(() => createExtensionsState(host, folderPath))
   onDestroy(controls.release)
-  const scopeFolder = $derived(folderPath ? splitLocation(folderPath).path : null)
   const detailTarget = $derived(getExtensionDetail())
   const projectDetail = $derived(detailTarget?.project ?? false)
   const detail = $derived(
@@ -292,7 +290,7 @@
               {/if}
               <ProviderCredentials
                 {host}
-                {scopeFolder}
+                scopeFolder={folderPath}
                 disabled={disabled || controls.providerError !== null || controls.loading}
                 onChanged={() => void controls.refresh()}
               >
@@ -332,7 +330,7 @@
   <p class="flex items-center gap-2 text-sm text-muted"><Spinner /> Loading extensions…</p>
 {/if}
 
-<ExtensionRunnerMemory {host} {scopeFolder} catalog={controls.payload} active={!detailTarget} />
+<ExtensionRunnerMemory {host} scopeFolder={folderPath} catalog={controls.payload} active={!detailTarget} />
 
 {#if install}
   <ExtensionInstallDialog {host} {hostLabel} state={controls} update={null} onClose={() => (install = false)} />

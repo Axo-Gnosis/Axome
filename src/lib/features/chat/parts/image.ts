@@ -1,5 +1,5 @@
 import type { ChatPart } from '$lib/types/backend'
-import { mediaMimeType } from '$lib/features/editor/languageMap'
+import { mediaMimeType } from '$lib/utils/media'
 
 export function imageMime(part: ChatPart): string | null {
   const name = part.type === 'content' ? part.name : part.type === 'saved' ? part.url : ''

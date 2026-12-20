@@ -179,7 +179,7 @@ export type PersistedRightTab = { folderPath: string } & (
     }
 )
 
-export interface ProjectRightPane {
+export interface RightPane {
   tabs: RightTab[]
   activeTabId: TabId | null
   splitOpen: boolean

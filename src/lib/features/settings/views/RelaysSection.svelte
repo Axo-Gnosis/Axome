@@ -4,7 +4,6 @@
   import { Button } from '$lib/components/ui/button'
   import { Input } from '$lib/components/ui/input'
   import { Spinner } from '$lib/components/ui/progress'
-  import { platform } from '$lib/platform'
   import type { RelayConfig, ServerConfigView } from '$lib/types/backend'
   import { getErrorMessage } from '$lib/utils/client-error'
   import type { LocalService } from './localService.svelte'
@@ -17,7 +16,7 @@
     coordinatorName
   }: { service: LocalService; config: ServerConfigView; coordinatorName?: string } = $props()
 
-  const editable = $derived(platform.native && config.writable)
+  const editable = $derived(config.writable)
   let url = $state('')
   let token = $state('')
   let port = $state<number | ''>('')

@@ -4,6 +4,7 @@ import { installPlatform, type Platform } from '$lib/platform'
 import type { DiffSource, RightTab } from './model'
 import {
   flushWorkbench,
+  forgetLastChat,
   loadLastChat,
   loadRightPanes,
   saveLastChat,
@@ -90,7 +91,7 @@ test('desktop windows restore independently after either window flushes', () => 
   useClient('window-a', null)
   assertLayout('a')
   writeLayout('a-updated')
-  saveLastChat(null)
+  forgetLastChat(() => true)
   useClient('window-b', null)
   assertLayout('b')
   useClient('window-a', null)
@@ -108,7 +109,7 @@ test('web tabs diverge and a fresh tab receives the last writer’s whole snapsh
   writeLayout('b')
 
   useClient('document-a', tabA)
-  saveLastChat(null)
+  forgetLastChat(() => true)
   useClient('document-b', tabB)
   saveLastChat(chat('b-updated'))
 
@@ -282,7 +283,7 @@ test('restores pane order, selection and disk authority without persisting termi
   )
 })
 
-test('migrates relative text and rejects malformed or cross-pane records without losing their neighbors', () => {
+test('rejects malformed or cross-pane records without losing their neighbors', () => {
   useClient('window', null)
   const folderPath = '/repo'
   const diff = (source: unknown) => ({ kind: 'diff', folderPath, source, initialFile: null, temporary: false })
@@ -300,8 +301,7 @@ test('migrates relative text and rejects malformed or cross-pane records without
           diff({ kind: 'commit', commitHash: 'hash', message: 'Missing short hash' }),
           diff({ kind: 'stash', stashIndex: -1, message: 'Invalid index' }),
           { kind: 'text', folderPath, filePath: 'file.txt', temporary: false },
-          { kind: 'text', folderPath, filePath: '../invalid', temporary: false },
-          { kind: 'text', folderPath, filePath: 'snapshot.txt', gitRef: 'rev', temporary: false },
+          { kind: 'text', folderPath, target: { kind: 'snapshot', filePath: '../invalid', gitRef: 'rev' } },
           { kind: 'text', folderPath, target: { kind: 'disk', path: 'axome:///ambiguous' } },
           { kind: 'text', folderPath: '/other', target: { kind: 'disk', path: '/valid' } },
           diff({ kind: 'range', base: 'base', baseLabel: 'Base', target: [], targetLabel: 'Head' }),
@@ -313,6 +313,7 @@ test('migrates relative text and rejects malformed or cross-pane records without
           diff(null)
         ]
       },
+      'local:/repo': { workMode: true, tabs: [] },
       '/other': { workMode: true, tabs: [] }
     })
   )
@@ -320,58 +321,28 @@ test('migrates relative text and rejects malformed or cross-pane records without
   const panes = loadRightPanes()
   const pane = panes[folderPath]
   assert.deepEqual(
-    pane.tabs.map((tab) => (tab.kind === 'text' ? tab.target : tab.kind === 'diff' ? tab.source : tab)),
-    [
-      { kind: 'working', staged: false, scopePath: null, revealNonce: 0 },
-      { kind: 'disk', path: '/repo/file.txt' },
-      { kind: 'snapshot', filePath: 'snapshot.txt', gitRef: 'rev', refLabel: undefined },
-      compare
-    ]
+    pane.tabs.map((tab) => (tab.kind === 'diff' ? tab.source : tab)),
+    [{ kind: 'working', staged: false, scopePath: null, revealNonce: 0 }, compare]
   )
   assert.equal(pane.activeTabId, pane.tabs.at(-1)?.id)
   assert.equal(pane.splitOpen, true)
+  assert.deepEqual(Object.keys(panes), [folderPath, '/other'])
   assert.equal(panes['/other'].workMode, true)
 })
 
-test('reads the previous shape from scoped storage only', () => {
+test('rejects incomplete last chat identities', () => {
   useClient('window', null)
-  const key = 'axome:workbench:desktop:v1:window:'
-  localStorage.setItem(`${key}activeProject`, JSON.stringify({ target: 'host', folderPath: 'axome://host/repo/' }))
-  localStorage.setItem(
-    `${key}rightPanes`,
-    JSON.stringify({
-      'local:/repo': { tabs: [{ kind: 'text', folderPath: '/repo', filePath: 'legacy.txt' }], workMode: true },
-      'host:/repo': {
-        tabs: [{ kind: 'text', folderPath: 'axome://host/repo', filePath: 'legacy.txt' }],
-        workMode: true
-      }
-    })
-  )
+  localStorage.setItem('axome:workbench:desktop:v1:window:lastChat', JSON.stringify({ folderPath: '/repo' }))
   assert.equal(loadLastChat(), null)
-  assert.equal(localStorage.getItem(key + 'activeProject'), null)
-  assert.deepEqual(Object.keys(loadRightPanes()), ['/repo', 'axome://host/repo'])
 })
 
-test('drops obsolete chat metadata and rejects incomplete last chat identities', () => {
+test('forgets the last chat only when it matches', () => {
   useClient('window', null)
-  const key = 'axome:workbench:desktop:v1:window:'
-  localStorage.setItem(key + 'openItems', '[]')
-  localStorage.setItem(key + 'lastChat', JSON.stringify({ folderPath: '/repo' }))
+  saveLastChat(chat('repo'))
+  forgetLastChat((saved) => saved.folderPath === '/other')
+  assert.deepEqual(loadLastChat(), chat('repo'))
+  forgetLastChat((saved) => saved.sessionId === 'host-repo')
   assert.equal(loadLastChat(), null)
-  assert.equal(localStorage.getItem(key + 'openItems'), null)
-
-  const tab = storage()
-  useClient('document', tab)
-  const old = JSON.stringify({ activeProject: '/repo', openItems: [], lastChat: chat('saved') })
-  tab.setItem('axome:workbench:web:session:v1', old)
-  localStorage.setItem('axome:workbench:web:seed:v1', old)
-  assert.deepEqual(loadLastChat(), chat('saved'))
-  for (const raw of [
-    tab.getItem('axome:workbench:web:session:v1'),
-    localStorage.getItem('axome:workbench:web:seed:v1')
-  ]) {
-    assert.deepEqual(JSON.parse(raw!), { rightPanes: {}, lastChat: chat('saved') })
-  }
 })
 
 test('retries a failed debounced write on close', () => {

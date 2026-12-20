@@ -18,7 +18,7 @@ import {
   selectOpenItem,
   updateChatItem
 } from './openItems.svelte'
-import { loadLastChat, saveLastChat } from './persistence'
+import { forgetLastChat, loadLastChat } from './persistence'
 import { openTerminalTab, restoreRightPanes } from './rightPane.svelte'
 
 export { getActiveFolderPath } from './focus.svelte'
@@ -40,10 +40,17 @@ function selectChatItem(item: OpenChatItem): ChatItemId {
         void chats.getController(id)?.recreateSession()
         return
       }
-      if (!removeOpenItems((entry) => entry.key === id)) return
-      saveLastChat(null)
-      notify.info('Chat not found', 'The previous axo session no longer exists.')
-      void newChat()
+      const controller = chats.getController(id)
+      const folderPath = controller?.folderPath
+      const sessionId = controller?.sessionId
+      if (sessionId) {
+        forgetLastChat(
+          (chat) => chat.folderPath === folderPath && (chat.sessionId === sessionId || chat.rootSessionId === sessionId)
+        )
+      }
+      void closeChatViews((entry) => entry.key === id).then((selected) => {
+        if (selected) notify.info('Chat not found', 'The previous axo session no longer exists.')
+      })
     }
   })
   selectOpenItem(id)
@@ -65,6 +72,13 @@ export function openSeededChat(folderPath: string, parts: ChatPart[]): Promise<C
     chats.getController(id)!.offerSeed(parts)
     return id
   })
+}
+
+/** Close the matching chat views; when the selected one closes, fall back to a new chat. Resolves whether it did. */
+export async function closeChatViews(matches: (item: OpenChatItem) => boolean): Promise<boolean> {
+  if (!removeOpenItems(matches)) return false
+  await newChat()
+  return true
 }
 
 export async function newChat(): Promise<ChatItemId | null> {

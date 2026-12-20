@@ -3,8 +3,8 @@ import assert from 'node:assert/strict'
 import { projectActiveChats } from '$lib/features/active-work/projection'
 import { chatHostKey } from '$lib/features/chat/identity'
 import type { ActiveChatItem, ChatRow } from '$lib/types/backend'
-import { buildSessionItems, sectionOf, type SessionItem } from './items'
-import { highlightSegments, matchesSessionItem, parseSessionQuery, sortSessionItems } from './query'
+import { buildSessionItems, chatActions, groupInbox, sectionOf, sortSessionItems, type SessionItem } from './items'
+import { highlightSegments, matchesSessionItem, parseSessionQuery } from './query'
 
 const folderPath = '/repo/axome'
 const remote = `axome://remote${folderPath}`
@@ -101,6 +101,43 @@ test('same field OR, across fields AND; free text searches Done too', () => {
   const working = { ...sample[0], tone: 'working' } as const
   assert.equal(matchesSessionItem(working, parseSessionQuery('is:working')), true)
   assert.deepEqual(parseSessionQuery('kind:chat project:demo is:open').texts, ['kind:chat', 'project:demo', 'is:open'])
+  // Sections are exclusive, facets are not: a pinned waiting chat is in Pinned and matches is:needs.
+  const pinnedWaiting = { ...sample[0], tone: 'waiting' } as const
+  assert.equal(sectionOf(pinnedWaiting), 'pinned')
+  assert.equal(matchesSessionItem(pinnedWaiting, parseSessionQuery('is:needs')), true)
+  assert.deepEqual(parseSessionQuery('is:chats'), { ...parseSessionQuery(''), texts: ['is:chats'] })
+})
+
+test('groups sections in order; questions and reviews lead Needs You, then the chosen sort', () => {
+  const needs = (sessionId: string, updatedAt: string, tone: SessionItem['tone']) => ({
+    ...sample[1],
+    sessionId,
+    updatedAt,
+    updatedMs: Date.parse(updatedAt),
+    tone
+  })
+  const items = [...sample, needs('older', daysAgo(5), 'waiting'), needs('newer', daysAgo(1), 'idle')]
+  const groups = groupInbox(items, 'updated:desc')
+  assert.deepEqual(
+    groups.map(({ section, rows }) => [section, ids(rows)]),
+    [
+      ['pinned', ['one']],
+      ['needs', ['older', 'newer', 'two']],
+      ['done', ['three']]
+    ]
+  )
+})
+
+test('offline rows keep their last known section', () => {
+  const offline = sample.map((item) => ({ ...item, offline: true }))
+  assert.deepEqual(
+    groupInbox(offline, 'updated:desc').map(({ section, rows }) => [section, ids(rows)]),
+    [
+      ['pinned', ['one']],
+      ['needs', ['two']],
+      ['done', ['three']]
+    ]
+  )
 })
 
 test('sorts by newest, oldest and most messages', () => {
@@ -115,4 +152,15 @@ test('highlights merge overlapping case-insensitive matches', () => {
     { text: 'Keymap', match: true },
     { text: ' router', match: false }
   ])
+})
+
+test('a chat can be stopped while busy, finished or copied only when idle, and nothing offline', () => {
+  const can = (done: boolean, tone: SessionItem['tone'], offline = false) =>
+    Object.entries(chatActions({ done, tone, offline }))
+      .filter(([, allowed]) => allowed)
+      .map(([name]) => name)
+  assert.deepEqual(can(false, 'idle'), ['canFinish', 'canCopy'])
+  assert.deepEqual(can(false, 'waiting'), ['canStop'])
+  assert.deepEqual(can(true, 'idle'), ['canCopy', 'canReopen'])
+  assert.deepEqual(can(false, 'idle', true), [])
 })

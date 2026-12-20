@@ -27,10 +27,6 @@ export function canObserveActiveWork(folderPath: string): boolean {
   return (connection === null || connection === 'connected') && available.has(hostOf(folderPath))
 }
 
-export function getActiveWork() {
-  return activeWork
-}
-
 export function getActiveChat(folderPath: string, sessionId: string): ActiveChat | undefined {
   return activeWork.chatsByHostKey.get(chatHostKey(folderPath, sessionId))
 }
@@ -104,7 +100,7 @@ export function initActiveWorkState(onSnapshot: (server: Host, snapshot: ActiveW
       while (isCurrent() && read.queued) {
         read.queued = false
         const revision = read.revision
-        let snapshot: ActiveWorkSnapshot | null
+        let snapshot: ActiveWorkSnapshot
         try {
           snapshot = await backend.activeWork.list(server)
         } catch (error) {
@@ -115,10 +111,6 @@ export function initActiveWorkState(onSnapshot: (server: Host, snapshot: ActiveW
           continue
         }
         if (!isCurrent() || revision !== read.revision) continue
-        if (snapshot === null) {
-          available.delete(server)
-          continue
-        }
         snapshots.set(server, snapshot)
         available.add(server)
         try {
@@ -155,69 +147,32 @@ export function initActiveWorkState(onSnapshot: (server: Host, snapshot: ActiveW
     for (const id of ids) request(id)
   }
 
-  function watch(
-    label: string,
-    subscribe: () => Promise<Unsubscribe>,
-    resync: (initial: boolean) => void
-  ): Promise<void> {
-    let delay = 1_000
-    let retry: ReturnType<typeof setTimeout> | undefined
-    let unsubscribe: Unsubscribe | undefined
-    cleanups.push(() => {
-      clearTimeout(retry)
-      unsubscribe?.()
+  // Subscribe before taking the first snapshot so a change between them cannot be missed.
+  void Promise.all([
+    backend.activeWork.onChanged((server) => {
+      if (isCurrent()) request(server)
+    }),
+    backend.machines.onStatus(({ host, status }) => {
+      if (!isCurrent()) return
+      if (status.state === 'connected') request(host)
+      else invalidate(host)
     })
-    async function connect(initial: boolean): Promise<void> {
-      try {
-        const stop = await subscribe()
-        if (!isCurrent()) {
-          stop()
-          return
-        }
-        unsubscribe = stop
-      } catch (error) {
-        if (!isCurrent()) return
-        logClientError(`active work ${label} listener failed`, { error })
-        retry = setTimeout(() => void connect(false), delay)
-        delay = Math.min(delay * 2, 30_000)
+  ])
+    .then((stops) => {
+      if (!isCurrent()) {
+        for (const stop of stops) stop()
+        return
       }
-      if (isCurrent()) resync(initial)
-    }
-    return connect(true)
-  }
-
-  const changes = watch(
-    'change',
-    () =>
-      backend.activeWork.onChanged((server, connected) => {
-        if (!isCurrent()) return
-        if (connected === false) invalidate(server)
-        else request(server)
-      }),
-    (initial) => {
+      cleanups.push(...stops)
       request(null)
-      if (!initial) syncMachines()
-    }
-  )
-  const statuses = watch(
-    'machine status',
-    () =>
-      backend.machines.onStatus(({ host, status }) => {
-        if (!isCurrent()) return
-        if (status.state === 'connected') request(host)
-        else invalidate(host)
-      }),
-    (initial) => {
-      if (!initial) syncMachines()
-    }
-  )
-  void Promise.all([changes, statuses]).then(() => {
-    if (isCurrent())
       cleanups.push(
         $effect.root(() => {
           $effect(syncMachines)
         })
       )
-  })
+    })
+    .catch((error) => {
+      if (isCurrent()) logClientError('active work listener failed', { error })
+    })
   return current
 }

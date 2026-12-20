@@ -1,6 +1,7 @@
 <script lang="ts">
-  import { onMount, tick } from 'svelte'
+  import { onMount, tick, untrack } from 'svelte'
   import { backend } from '$lib/api/backend'
+  import { getHostConnection } from '$lib/api/hostConnection.svelte'
   import { Badge } from '$lib/components/ui/badge'
   import { Button } from '$lib/components/ui/button'
   import { Input } from '$lib/components/ui/input'
@@ -60,11 +61,13 @@
     const current = ++revision
     loading = true
     try {
-      const [list, peers, paired] = await Promise.all([
+      // Read the coordinator flag here: the page's config copy can lag a service-config-changed event.
+      const [list, config, paired] = await Promise.all([
         backend.machines.membership(),
-        service.config?.coordinator ? backend.members.list() : [],
+        backend.serverConfig.get(),
         backend.devices.list()
       ])
+      const peers = config.coordinator ? await backend.members.list() : []
       if (current !== revision) return
       membership = list
       members = peers
@@ -77,9 +80,9 @@
     }
   }
 
-  // The store replaces its inventory on machines-changed, including membership-only changes.
+  // A reconnect may follow a service restart, so everything is read again.
   $effect(() => {
-    if (machineInventory()) void loadDetails()
+    if (service && getHostConnection() === 'connected') untrack(loadDetails)
   })
 
   const hiddenKey = 'machines.hidden'
@@ -94,6 +97,14 @@
     void readHidden()
       .then((ids) => (hidden = ids))
       .catch((cause) => notify.error('Could not load hidden machines', getErrorMessage(cause)))
+    // machines-changed also covers membership-only changes; a config change can switch coordinator mode.
+    const listeners = [
+      backend.machines.onChanged(() => void loadDetails()),
+      backend.serverConfig.onChanged(() => void loadDetails())
+    ]
+    return () => {
+      for (const listener of listeners) void listener.then((stop) => stop()).catch(() => {})
+    }
   })
 
   async function toggleHidden(id: string) {
@@ -166,21 +177,17 @@
         <Button size="xs" onclick={() => (showHidden = !showHidden)}>{showHidden ? 'Hide again' : 'Show hidden'}</Button
         >
       {/if}
-      {#if platform.native}
-        <Button size="xs" variant="destructive" disabled={busy} onclick={() => perform(backend.machines.leave)}
-          >Leave list</Button
-        >
-      {/if}
+      <Button size="xs" variant="destructive" disabled={busy} onclick={() => perform(backend.machines.leave)}
+        >Leave list</Button
+      >
     {/snippet}
     <div class="divide-y divide-edge">
       {#each showHidden ? shared : visible as machine (machine.id)}
         <SettingRow as="div" label={machine.name} class="py-3">
           {#snippet description()}{@render details(machine)}{/snippet}
-          {#if platform.native}
-            <Button size="xs" disabled={busy} onclick={() => perform(() => toggleHidden(machine.id))}>
-              {hidden.includes(machine.id) ? 'Show' : 'Hide'}
-            </Button>
-          {/if}
+          <Button size="xs" disabled={busy} onclick={() => perform(() => toggleHidden(machine.id))}>
+            {hidden.includes(machine.id) ? 'Show' : 'Hide'}
+          </Button>
         </SettingRow>
       {/each}
     </div>
@@ -203,14 +210,12 @@
               ? new Date(member.lastSeen).toLocaleString()
               : 'never'}
           {/snippet}
-          {#if platform.native}
-            <Button
-              size="xs"
-              variant="destructive"
-              disabled={busy}
-              onclick={() => perform(() => backend.members.remove(member.id))}>Remove</Button
-            >
-          {/if}
+          <Button
+            size="xs"
+            variant="destructive"
+            disabled={busy}
+            onclick={() => perform(() => backend.members.remove(member.id))}>Remove</Button
+          >
         </SettingRow>
       {:else}
         {#if !loading && !error}<p class="text-sm text-muted">No list members.</p>{/if}
@@ -241,7 +246,7 @@
     {#each listed as machine (machine.id)}
       <SettingRow as="div" label={machine.name} class="py-3">
         {#snippet description()}{@render details(machine)}{/snippet}
-        {#if platform.native}
+        {#if service}
           {#if editing === machine.id}
             <form
               class="flex gap-2"

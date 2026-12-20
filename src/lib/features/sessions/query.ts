@@ -1,9 +1,11 @@
 import { modelName } from '$lib/features/chat/format'
 import { splitLocation } from '$lib/utils/location'
 import { splitTokens } from '$lib/utils/queryTokens'
-import { calendarBoundaries, needsAttention, type SessionItem } from './items'
+import { calendarBoundaries, needsAttention, type Section, type SessionItem } from './items'
 
-export type SessionStatusFilter = 'pinned' | 'needs' | 'working' | 'done'
+/** The `is:` facets. Each matches on its own, independent of the exclusive sections. */
+export const STATUS_FILTERS = ['pinned', 'needs', 'working', 'done'] as const satisfies readonly Section[]
+export type SessionStatusFilter = (typeof STATUS_FILTERS)[number]
 export type SessionWhenFilter = 'today' | 'week' | 'month'
 
 /** Same-field values OR together, fields AND. */
@@ -16,17 +18,13 @@ export interface SessionQuery {
   texts: string[]
 }
 
-export type SessionSort = 'updated:desc' | 'updated:asc' | 'messages:desc'
-export const DEFAULT_SESSION_SORT: SessionSort = 'updated:desc'
-
 export function parseSessionQuery(raw: string): SessionQuery {
   const query: SessionQuery = { statuses: [], hosts: [], paths: [], models: [], whens: [], texts: [] }
   for (const token of splitTokens(raw.toLowerCase())) {
     const colon = token.indexOf(':')
     const field = colon < 0 ? '' : token.slice(0, colon)
     const value = token.slice(colon + 1)
-    if (field === 'is' && (value === 'pinned' || value === 'needs' || value === 'working' || value === 'done'))
-      query.statuses.push(value)
+    if (field === 'is' && isStatusFilter(value)) query.statuses.push(value)
     else if (field === 'when' && (value === 'today' || value === 'week' || value === 'month')) query.whens.push(value)
     else if (field === 'host' && value) query.hosts.push(value)
     else if (field === 'path' && value) query.paths.push(value)
@@ -34,6 +32,10 @@ export function parseSessionQuery(raw: string): SessionQuery {
     else query.texts.push(token)
   }
   return query
+}
+
+function isStatusFilter(value: string): value is SessionStatusFilter {
+  return (STATUS_FILTERS as readonly string[]).includes(value)
 }
 
 export function machineKey(name: string): string {
@@ -67,21 +69,6 @@ export function matchesSessionItem(item: SessionItem, query: SessionQuery, nowMs
     .join('\n')
     .toLowerCase()
   return texts.every((needle) => hay.includes(needle))
-}
-
-export function sortSessionItems(items: readonly SessionItem[], sort: SessionSort): SessionItem[] {
-  const list = [...items]
-  if (sort === 'updated:desc') return list.sort((a, b) => b.updatedMs - a.updatedMs)
-  if (sort === 'updated:asc') {
-    return list.sort((a, b) => {
-      if (a.updatedMs <= 0 && b.updatedMs <= 0) return 0
-      if (a.updatedMs <= 0) return 1
-      if (b.updatedMs <= 0) return -1
-      return a.updatedMs - b.updatedMs
-    })
-  }
-  // Stable sort keeps newest first among equal message counts; unknown counts sink.
-  return list.sort((a, b) => (b.messageCount ?? -1) - (a.messageCount ?? -1) || b.updatedMs - a.updatedMs)
 }
 
 export interface HighlightSegment {

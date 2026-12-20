@@ -87,10 +87,3 @@ export function dirname(key: string): string {
 export function parentFolder(key: string): string {
   return dirname(key) || '/'
 }
-
-/** Shorten an absolute path's parent directory, replacing the home prefix with ~. */
-export function parentPath(key: string): string {
-  const { host, path } = splitLocation(key)
-  const parent = directory(path).replace(/^\/(?:home\/[^/]+|root)(?=\/|$)/, '~')
-  return locationKey(host, parent)
-}

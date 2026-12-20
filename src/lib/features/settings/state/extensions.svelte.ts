@@ -9,7 +9,7 @@ import type {
   AxoProvidersPayload
 } from '$lib/types/backend'
 import { getErrorMessage } from '$lib/utils/client-error'
-import { hostOf, hostRootKey, splitLocation } from '$lib/utils/location'
+import { hostOf, hostRootKey } from '$lib/utils/location'
 
 interface ExtensionCatalog {
   readonly payload: AxoExtensions | null
@@ -44,7 +44,7 @@ export interface ExtensionsState extends ExtensionCatalog {
   release(): void
 }
 
-function createEntry(host: string | null, scopeFolder: string | null, server: string | null): ExtensionEntry {
+function createEntry(host: string | null, folderPath: string | null, server: string | null): ExtensionEntry {
   let payload = $state.raw<AxoExtensions | null>(null)
   let providers = $state.raw<AxoProvidersPayload | null>(null)
   let loading = $state(true)
@@ -85,8 +85,8 @@ function createEntry(host: string | null, scopeFolder: string | null, server: st
           dirty = false
           loading = true
           const [next, nextProviders] = await Promise.allSettled([
-            backend.axo.extensions(scopeFolder, host),
-            backend.axo.providers(scopeFolder, host)
+            backend.axo.extensions(folderPath, host),
+            backend.axo.providers(folderPath, host)
           ])
           if (disposed) return
           if (next.status === 'fulfilled') {
@@ -167,28 +167,28 @@ const entries = new Map<string, ExtensionEntry>()
 export function createExtensionsState(host: string | null, folderPath: string | null): ExtensionsState {
   const owner = hostRootKey(host)
   const server = hostOf(owner)
-  const scopeFolder = folderPath ? splitLocation(folderPath).path : null
-  const key = JSON.stringify([server, scopeFolder])
-  const entry = entries.get(key) ?? createEntry(owner, scopeFolder, server)
+  // The folder stays a location key: it is the cache identity, and the client strips its host for the RPC.
+  const key = JSON.stringify([server, folderPath])
+  const entry = entries.get(key) ?? createEntry(owner, folderPath, server)
   entries.set(key, entry)
   entry.refs++
   let released = false
   function replace(project: boolean, change: (enabled: AxoEnabledExtension[]) => boolean): Promise<boolean> {
     const payload = entry.payload
     const items = project ? payload?.project?.items : payload?.host
-    if (released || !items || (project && !scopeFolder)) return Promise.resolve(false)
+    if (released || !items || (project && !folderPath)) return Promise.resolve(false)
     const enabled = items.filter((item) => item.enabled).map(({ id, group }) => ({ id, group }))
     if (!change(enabled)) return Promise.resolve(false)
     return entry.run(() =>
-      project && scopeFolder
-        ? backend.axo.setProjectExtensionsEnabled(scopeFolder, enabled, owner)
+      project && folderPath
+        ? backend.axo.setProjectExtensionsEnabled(folderPath, enabled, owner)
         : backend.axo.setExtensionsEnabled(enabled, owner)
     )
   }
 
   function scopeAction(project: boolean, action: (scope: string | null) => Promise<void>): Promise<boolean> {
-    if (released || (project && !scopeFolder)) return Promise.resolve(false)
-    return entry.run(() => action(project ? scopeFolder : null))
+    if (released || (project && !folderPath)) return Promise.resolve(false)
+    return entry.run(() => action(project ? folderPath : null))
   }
 
   return {

@@ -10,16 +10,15 @@ import {
   type CompareFileSide,
   type DiffSource,
   type PersistedRightTab,
-  type ProjectRightPane,
+  type RightPane,
   type RightTab
 } from '$lib/features/workbench/model'
 import { platform } from '$lib/platform'
 import { getErrorMessage } from '$lib/utils/client-error'
-import { locationKey, splitLocation } from '$lib/utils/location'
+import { splitLocation } from '$lib/utils/location'
 import {
   isAbsoluteDocumentPath,
   isRelativeDocumentPath,
-  projectDiskTarget,
   textTargetName,
   type DiskTarget,
   type SnapshotTarget
@@ -30,7 +29,7 @@ const WEB_SEED_KEY = 'axome:workbench:web:seed:v1'
 const SAVE_DEBOUNCE_MS = 200
 let stopped = false
 
-interface PersistedProjectRightPane {
+interface PersistedRightPane {
   tabs: PersistedRightTab[]
   activeIndex: number | null
   splitOpen: boolean
@@ -44,7 +43,7 @@ interface LastChat {
 }
 
 interface PersistedWorkbench {
-  rightPanes: Record<string, PersistedProjectRightPane>
+  rightPanes: Record<string, PersistedRightPane>
   lastChat: LastChat | null
 }
 
@@ -57,7 +56,7 @@ function requireStorage(name: 'localStorage' | 'sessionStorage'): Storage {
   return storage
 }
 
-function desktopKey(field: RestoreField | 'openItems' | 'activeProject'): string {
+function desktopKey(field: RestoreField): string {
   return `axome:workbench:desktop:v1:${platform.clientId}:${field}`
 }
 
@@ -239,22 +238,14 @@ function decodeDiffSource(value: unknown): DiffSource | null {
   }
 }
 
-function decodeTextTarget(value: Record<string, unknown>, folderPath: string): DiskTarget | SnapshotTarget | null {
-  if ('target' in value) {
-    const { target } = value
-    if (!isRecord(target)) return null
-    if (target.kind === 'disk') {
-      return isAbsoluteDocumentPath(target.path) && textTargetName({ kind: 'disk', path: target.path })
-        ? { kind: 'disk', path: target.path }
-        : null
-    }
-    if (target.kind !== 'snapshot') return null
-    return decodeSnapshot(target)
+function decodeTextTarget(target: unknown): DiskTarget | SnapshotTarget | null {
+  if (!isRecord(target)) return null
+  if (target.kind === 'disk') {
+    return isAbsoluteDocumentPath(target.path) && textTargetName({ kind: 'disk', path: target.path })
+      ? { kind: 'disk', path: target.path }
+      : null
   }
-  // Previous layouts stored a path always relative to the pane, optionally at a revision.
-  if (!isRelativeDocumentPath(value.filePath)) return null
-  if (value.gitRef !== undefined) return decodeSnapshot(value)
-  return value.refLabel === undefined ? projectDiskTarget(folderPath, value.filePath) : null
+  return target.kind === 'snapshot' ? decodeSnapshot(target) : null
 }
 
 function decodeSnapshot(value: Record<string, unknown>): SnapshotTarget | null {
@@ -276,7 +267,7 @@ function decodeRightTab(value: unknown): RightTab | null {
   const temporary = value.temporary === true
   switch (value.kind) {
     case 'text': {
-      const target = decodeTextTarget(value, folderPath)
+      const target = decodeTextTarget(value.target)
       return target ? { kind: 'text', id: generateTabId(), folderPath, target, temporary } : null
     }
     case 'terminal': {
@@ -311,7 +302,7 @@ function decodeRightTab(value: unknown): RightTab | null {
   }
 }
 
-function serializeRightPane(pane: ProjectRightPane): PersistedProjectRightPane {
+function serializeRightPane(pane: RightPane): PersistedRightPane {
   const tabs: PersistedRightTab[] = []
   let activeIndex: number | null = null
   for (const tab of pane.tabs) {
@@ -334,25 +325,16 @@ function persistedFolderPath(value: unknown): string | null {
   return isAbsoluteDocumentPath(path) ? path : null
 }
 
-export function loadRightPanes(): Record<string, ProjectRightPane> {
+export function loadRightPanes(): Record<string, RightPane> {
   try {
     const parsed = readRestoreField('rightPanes')
     if (!isRecord(parsed)) return {}
-    const result: Record<string, ProjectRightPane> = {}
+    const result: Record<string, RightPane> = {}
     for (const [key, value] of Object.entries(parsed)) {
       if (!isRecord(value) || !Array.isArray(value.tabs)) continue
-      const storedTabs: unknown[] = value.tabs
-      const firstTab = storedTabs[0]
-      // Old scoped snapshots used `host:/path`; the tab path also disambiguates a remote named `local`.
-      const legacy = /^([^:]+):(\/.*)$/s.exec(key)
-      const path =
-        persistedFolderPath(key) ??
-        (legacy
-          ? ((isRecord(firstTab) ? persistedFolderPath(firstTab.folderPath) : null) ??
-            persistedFolderPath(locationKey(legacy[1] === 'local' ? null : legacy[1], legacy[2])))
-          : null)
+      const path = persistedFolderPath(key)
       if (!path) continue
-      const decoded = storedTabs.map((entry) => {
+      const decoded = (value.tabs as unknown[]).map((entry) => {
         const tab = decodeRightTab(entry)
         return tab?.folderPath === path ? tab : null
       })
@@ -412,8 +394,8 @@ function debouncedWriter<T>(label: string, writeNow: (value: T) => void) {
   return { save, flush, discard }
 }
 
-function writeRightPanesNow(panes: Record<string, ProjectRightPane>): void {
-  const serialized: Record<string, PersistedProjectRightPane> = {}
+function writeRightPanesNow(panes: Record<string, RightPane>): void {
+  const serialized: Record<string, PersistedRightPane> = {}
   for (const [key, pane] of Object.entries(panes)) {
     const entry = serializeRightPane(pane)
     if (entry.tabs.length > 0 || entry.workMode) {
@@ -433,26 +415,8 @@ export function stopWorkbenchPersistence(): void {
   rightPanesWriter.discard()
 }
 
-function removeObsoleteFields(): void {
-  if (platform.native) {
-    for (const field of ['openItems', 'activeProject'] as const) globalThis.localStorage?.removeItem(desktopKey(field))
-    return
-  }
-  for (const [name, key] of [
-    ['sessionStorage', WEB_SESSION_KEY],
-    ['localStorage', WEB_SEED_KEY]
-  ] as const) {
-    const storage = globalThis[name]
-    const raw = storage?.getItem(key)
-    if (raw && (raw.includes('"openItems"') || raw.includes('"activeProject"'))) {
-      storage.setItem(key, JSON.stringify(parseWebSnapshot(raw)))
-    }
-  }
-}
-
 export function loadLastChat(): LastChat | null {
   try {
-    if (!stopped) removeObsoleteFields()
     const saved = readRestoreField('lastChat')
     if (!isRecord(saved) || typeof saved.sessionId !== 'string' || !saved.sessionId) return null
     const folderPath = persistedFolderPath(saved.folderPath)
@@ -465,7 +429,17 @@ export function loadLastChat(): LastChat | null {
   }
 }
 
-export function saveLastChat(chat: LastChat | null): void {
+export function saveLastChat(chat: LastChat): void {
+  writeLastChat(chat)
+}
+
+/** Stop restoring the last chat once it is gone; a Done chat stays restorable as a transcript. */
+export function forgetLastChat(gone: (chat: LastChat) => boolean): void {
+  const chat = loadLastChat()
+  if (chat && gone(chat)) writeLastChat(null)
+}
+
+function writeLastChat(chat: LastChat | null): void {
   if (stopped) return
   try {
     writeRestoreField('lastChat', chat)

@@ -10,15 +10,10 @@
   import { logicalKey } from '$lib/utils/keyboardEvent'
   import { hasToken, toggleToken } from '$lib/utils/queryTokens'
   import { FilterIcon } from '@hugeicons/core-free-icons'
-  import type { SessionItem } from './items'
-  import { machineKey, modelKey, type SessionQuery, type SessionSort } from './query'
+  import { sections, type SessionItem, type SessionSort } from './items'
+  import { machineKey, modelKey, STATUS_FILTERS, type SessionQuery } from './query'
 
-  const STATUS_TOKENS: ReadonlyArray<readonly [string, string]> = [
-    ['is:pinned', 'Pinned'],
-    ['is:needs', 'Needs You'],
-    ['is:working', 'Working'],
-    ['is:done', 'Done']
-  ]
+  const STATUS_TOKENS = STATUS_FILTERS.map((status) => [`is:${status}`, sections[status]] as const)
   const WHEN_CHIPS: ReadonlyArray<readonly [string, string]> = [
     ['when:today', 'Today'],
     ['when:week', 'Week'],
@@ -127,28 +122,26 @@
       </div>
     </DropdownMenu.Group>
 
-    {#if machineOptions.length > 0}
-      <DropdownMenu.Separator />
-      <DropdownMenu.Sub>
-        <DropdownMenu.SubTrigger>
-          <span>Machine</span>
-          {#if selectedMachines > 0}<DropdownMenu.Shortcut>{selectedMachines}</DropdownMenu.Shortcut>{/if}
-        </DropdownMenu.SubTrigger>
-        <DropdownMenu.SubContent class="w-56">
-          <div class="max-h-64 overflow-y-auto">
-            {#each machineOptions as option, index (index)}
-              <DropdownMenu.CheckboxItem
-                checked={hasToken(query, option.token)}
-                onCheckedChange={() => flipToken(option.token)}
-                closeOnSelect={false}
-              >
-                <span class="truncate">{option.label}</span>
-              </DropdownMenu.CheckboxItem>
-            {/each}
-          </div>
-        </DropdownMenu.SubContent>
-      </DropdownMenu.Sub>
-    {/if}
+    <DropdownMenu.Separator />
+    <DropdownMenu.Sub>
+      <DropdownMenu.SubTrigger>
+        <span>Machine</span>
+        {#if selectedMachines > 0}<DropdownMenu.Shortcut>{selectedMachines}</DropdownMenu.Shortcut>{/if}
+      </DropdownMenu.SubTrigger>
+      <DropdownMenu.SubContent class="w-56">
+        <div class="max-h-64 overflow-y-auto">
+          {#each machineOptions as option, index (index)}
+            <DropdownMenu.CheckboxItem
+              checked={hasToken(query, option.token)}
+              onCheckedChange={() => flipToken(option.token)}
+              closeOnSelect={false}
+            >
+              <span class="truncate">{option.label}</span>
+            </DropdownMenu.CheckboxItem>
+          {/each}
+        </div>
+      </DropdownMenu.SubContent>
+    </DropdownMenu.Sub>
 
     {#if modelOptions.length > 0}
       <DropdownMenu.Separator />

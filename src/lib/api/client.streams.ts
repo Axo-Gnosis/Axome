@@ -229,7 +229,7 @@ interface Streams {
 }
 
 export function createStreams(options: StreamsOptions): Streams {
-  const { runHosts, lspHosts } = options.owners
+  const { lspHosts } = options.owners
   const offline = new Set<string>()
   const ptys = new Set<PtyOwner>()
   const chats = new Map<string, ChatOwner>()
@@ -395,7 +395,6 @@ export function createStreams(options: StreamsOptions): Streams {
     sinks: PtySinks,
     started = Promise.resolve()
   ): PtyStreamHandle {
-    runHosts.set(runId, hostOf(folderPath))
     const owner: PtyOwner = {
       runId,
       folderPath,
@@ -457,7 +456,6 @@ export function createStreams(options: StreamsOptions): Streams {
     clearTimeout(owner.retry)
     owner.socket?.close()
     ptys.delete(owner)
-    if (![...ptys].some((other) => other.runId === owner.runId)) runHosts.delete(owner.runId)
   }
 
   function attachChat(owner: ChatOwner): Promise<void> {
@@ -1027,7 +1025,6 @@ export function createStreams(options: StreamsOptions): Streams {
         rejectFile(owner, cancelled())
       }
       for (const watch of watches) watch.socket?.close()
-      runHosts.clear()
       lspHosts.clear()
       watches.clear()
       chats.clear()

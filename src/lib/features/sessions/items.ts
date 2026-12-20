@@ -69,6 +69,51 @@ export function sectionOf(item: SessionItem): Section {
   return item.tone === 'working' ? 'working' : 'chats'
 }
 
+export type SessionSort = 'updated:desc' | 'updated:asc' | 'messages:desc'
+export const DEFAULT_SESSION_SORT: SessionSort = 'updated:desc'
+
+export function sortSessionItems(items: readonly SessionItem[], sort: SessionSort): SessionItem[] {
+  const list = [...items]
+  if (sort === 'updated:desc') return list.sort((a, b) => b.updatedMs - a.updatedMs)
+  if (sort === 'updated:asc') {
+    return list.sort((a, b) => {
+      if (a.updatedMs <= 0 && b.updatedMs <= 0) return 0
+      if (a.updatedMs <= 0) return 1
+      if (b.updatedMs <= 0) return -1
+      return a.updatedMs - b.updatedMs
+    })
+  }
+  // Stable sort keeps newest first among equal message counts; unknown counts sink.
+  return list.sort((a, b) => (b.messageCount ?? -1) - (a.messageCount ?? -1) || b.updatedMs - a.updatedMs)
+}
+
+/** The non-empty inbox sections in display order, each sorted. Offline rows keep their section. */
+export function groupInbox(
+  items: readonly SessionItem[],
+  sort: SessionSort
+): { section: Section; rows: SessionItem[] }[] {
+  const grouped = Map.groupBy(items, sectionOf)
+  return (Object.keys(sections) as Section[]).flatMap((section) => {
+    const group = grouped.get(section)
+    if (!group) return []
+    const rows = sortSessionItems(group, sort)
+    // Questions and reviews come before chats that are only unseen.
+    if (section === 'needs') rows.sort((a, b) => Number(b.tone === 'waiting') - Number(a.tone === 'waiting'))
+    return [{ section, rows }]
+  })
+}
+
+/** What a chat can do right now; the inbox row and the command palette share it. */
+export function chatActions({ done, tone, offline }: Pick<SessionItem, 'done' | 'tone' | 'offline'>) {
+  const busy = tone !== 'idle'
+  return {
+    canFinish: !offline && !done && !busy,
+    canStop: !offline && !done && busy,
+    canCopy: !offline && !busy,
+    canReopen: !offline && done
+  }
+}
+
 interface CalendarBoundaries {
   startOfToday: number
   startOfYesterday: number
@@ -93,15 +138,6 @@ export function calendarBoundaries(nowMs: number): CalendarBoundaries {
     startOfWeek: new Date(y, m, day - 6).getTime(),
     startOfMonth: new Date(y, m, day - 29).getTime()
   }
-}
-
-/** "<1m", "3m", "2h14m", "3d": run age at the navigator's minute resolution. */
-export function formatElapsed(ms: number): string {
-  const minutes = Math.floor(Math.max(0, ms) / 60_000)
-  if (minutes < 1) return '<1m'
-  if (minutes < 60) return `${minutes}m`
-  if (minutes < 24 * 60) return `${Math.floor(minutes / 60)}h${String(minutes % 60).padStart(2, '0')}m`
-  return `${Math.floor(minutes / 1440)}d`
 }
 
 /** Compact right-edge timestamp for a session row (clock time today, day/date otherwise). */

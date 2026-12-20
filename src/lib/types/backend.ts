@@ -1114,7 +1114,7 @@ export interface PairedDevice {
 
 export interface RunStatusEvent {
   runId: string
-  state: 'reconnecting' | 'connected' | 'disconnected'
+  state: 'reconnecting' | 'connected'
 }
 
 export interface FileStat {

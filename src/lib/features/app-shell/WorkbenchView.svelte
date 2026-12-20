@@ -1,7 +1,7 @@
 <!--
   @component
   WorkbenchView — Chat-first layout shell:
-  [LeftSidebar] | [MainSurface] | [RightSplitPane] | [ResizeDivider] | [UnifiedRightRail] | [Active Right Panel]
+  [LeftSidebar] | [ChatSurface] | [RightSplitPane] | [ResizeDivider] | [UnifiedRightRail] | [Active Right Panel]
 -->
 
 <script lang="ts">
@@ -10,7 +10,9 @@
   import { disposeOsDrop, initOsDrop } from '$lib/features/dnd/os-drop'
   import { platform } from '$lib/platform'
   import { activateSidebar } from '$lib/features/folders/sidebar'
-  import MainSurface from './MainSurface.svelte'
+  import { Button } from '$lib/components/ui/button'
+  import { newChat } from '$lib/features/workbench/actions.svelte'
+  import ChatSurface from '$lib/features/workbench/surfaces/chat/ChatSurface.svelte'
   import LeftSidebar from '$lib/features/app-shell/sidebar/LeftSidebar.svelte'
   import UnifiedRightRail from '$lib/features/app-shell/sidebar/UnifiedRightRail.svelte'
   import RightSplitPane from '$lib/features/app-shell/RightSplitPane.svelte'
@@ -96,14 +98,23 @@
 <div class="flex min-h-0 flex-1 overflow-hidden bg-ground">
   <LeftSidebar />
 
-  <!-- Main workspace (MainSurface + optional RightSplitPane) -->
+  <!-- Main workspace (selected chat + optional RightSplitPane) -->
   <div bind:this={workspaceEl} class="flex min-h-0 min-w-0 flex-1 overflow-hidden">
     <div
       class="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
       role="region"
       aria-label="Workbench surface"
     >
-      <MainSurface {chatEntry} now={chatNow()} />
+      {#if chatEntry}
+        {#key chatEntry}
+          <ChatSurface entry={chatEntry} now={chatNow()} />
+        {/key}
+      {:else}
+        <div class="flex flex-1 flex-col items-center justify-center gap-3 text-muted">
+          <p>No chat selected.</p>
+          <Button onclick={() => void newChat()}>New chat</Button>
+        </div>
+      {/if}
     </div>
 
     {#if showSplitPane}

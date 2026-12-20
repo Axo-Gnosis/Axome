@@ -7,7 +7,6 @@ import { openChat, openDraftAt } from '$lib/features/workbench/actions.svelte'
 import { openFileLocation } from '$lib/features/workbench/links/openLink'
 import type { MemoryCapturedFact } from '$lib/types/backend'
 import { getErrorMessage } from '$lib/utils/client-error'
-import { hostOf, locationKey } from '$lib/utils/location'
 import { factCounts, openRoles, reveal, runFolder, runTitle, upsertCapture, type CaptureRun } from './captures.svelte'
 
 let reviewRevision = 0
@@ -19,7 +18,7 @@ export async function openNote(hostFolder: string | null, fact: MemoryCapturedFa
 export async function openBank(hostFolder: string | null, bank: string): Promise<void> {
   try {
     const directory = await backend.memory.ensureBank(bank, hostFolder)
-    await openDraftAt(locationKey(hostOf(hostFolder), directory))
+    await openDraftAt(directory)
   } catch (error) {
     notify.error('Open memory bank failed', getErrorMessage(error))
   }
