@@ -230,10 +230,7 @@ impl Upstream {
                 Ok((send, recv)) => {
                     tokio::join!(copy(reader, send), copy(recv, writer));
                 }
-                Err(error) => {
-                    let _ = writer.write_json(&Response::Err(error)).await;
-                    let _ = writer.finish().await;
-                }
+                Err(error) => writer.refuse(error).await,
             }
         };
         tokio::select! {

@@ -1,4 +1,4 @@
-use crate::{dispatch::ServerContext, membership, server::run_server};
+use crate::{config::Listening, dispatch::ServerContext, membership, server::run_server};
 use axome_client::{
     transport::{Network, NetworkOptions},
     RemoteError,
@@ -120,16 +120,20 @@ impl NetworkSlot {
         Ok(network)
     }
 
-    pub async fn apply(
+    /// The one way to start or stop accepting other machines, at startup and
+    /// live. The outcome is recorded in the running config under the slot
+    /// lock, so the two never disagree and a closed slot records nothing.
+    pub async fn listen(
         &self,
         host: &Arc<Host>,
         context: &Arc<ServerContext>,
-        listen: Option<SocketAddr>,
+        requested: SocketAddr,
+        enabled: bool,
     ) -> Result<Option<SocketAddr>, RemoteError> {
         let mut state = self.state.lock().await;
         state.open()?;
-        let (next, bound) = if let Some(listen) = listen {
-            let network = bind(context, Some(listen)).await?;
+        let (next, bound) = if enabled {
+            let network = bind(context, Some(requested)).await?;
             let sockets = network.endpoint().bound_sockets();
             let Some(bound) = sockets
                 .iter()
@@ -145,6 +149,7 @@ impl NetworkSlot {
         } else {
             (None, None)
         };
+        context.config.set_listening(Listening { requested, bound });
         // A draining connection may itself be waiting for the slot (e.g. sync).
         let previous = std::mem::replace(&mut state.running, next);
         drop(state);

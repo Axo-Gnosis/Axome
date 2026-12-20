@@ -52,22 +52,17 @@ impl Host {
         self.session_index.list()
     }
 
-    pub fn chat_set_pinned(
-        &self,
-        _folder_path: String,
-        session_id: String,
-        pinned: bool,
-    ) -> Result<(), ApiError> {
+    pub fn chat_set_pinned(&self, session_id: String, pinned: bool) -> Result<(), ApiError> {
         self.session_index
             .set_mark(&session_id, Mark::Pinned, pinned)
     }
 
-    pub fn chat_seen(&self, _folder_path: String, session_id: String) -> Result<(), ApiError> {
+    pub fn chat_seen(&self, session_id: String) -> Result<(), ApiError> {
         self.session_index.set_unseen(&session_id, false)?;
         Ok(())
     }
 
-    pub fn chat_done(&self, _folder_path: String, session_id: String) -> Result<(), ApiError> {
+    pub fn chat_done(&self, session_id: String) -> Result<(), ApiError> {
         self.axo.block_on(self.axo.finish(&session_id))?
     }
 
@@ -95,7 +90,7 @@ impl Host {
         session_id: String,
     ) -> Result<TempPath, ApiError> {
         let folder = source_folder(&folder_path)?;
-        let transfer = self.dirs.cache.join("transfer");
+        let transfer = self.dirs.transfer();
         DirBuilder::new()
             .recursive(true)
             .mode(0o700)

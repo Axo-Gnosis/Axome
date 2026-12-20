@@ -156,8 +156,8 @@ function callOnHost<T>(method: string, hostFolder: string | null | undefined, pa
 }
 
 // Machine-wide calls name the machine by id; null is this one.
-function callOnMachine<T>(method: string, host: string | null | undefined): Promise<T> {
-  return getHostClient().rpc<T>(method, {}, host ?? null)
+function callOnMachine<T>(method: string, host: string | null | undefined, params: object = {}): Promise<T> {
+  return getHostClient().rpc<T>(method, params, host ?? null)
 }
 
 export const backend = {
@@ -304,14 +304,14 @@ export const backend = {
     home(server?: string | null): Promise<string> {
       return callOnMachine('chats_home', server)
     },
-    setPinned(folderPath: string, sessionId: string, pinned: boolean): Promise<void> {
-      return call('chat_set_pinned', { folderPath, sessionId, pinned })
+    setPinned(host: string | null, sessionId: string, pinned: boolean): Promise<void> {
+      return callOnMachine('chat_set_pinned', host, { sessionId, pinned })
     },
-    done(folderPath: string, sessionId: string): Promise<void> {
-      return call('chat_done', { folderPath, sessionId })
+    done(host: string | null, sessionId: string): Promise<void> {
+      return callOnMachine('chat_done', host, { sessionId })
     },
-    seen(folderPath: string, sessionId: string): Promise<void> {
-      return call('chat_seen', { folderPath, sessionId })
+    seen(host: string | null, sessionId: string): Promise<void> {
+      return callOnMachine('chat_seen', host, { sessionId })
     },
     async copyTo(source: string, sessionId: string, target: string): Promise<ChatCopied> {
       const { host: sourceHost, path: folderPath } = splitLocation(source)

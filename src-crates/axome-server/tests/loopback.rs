@@ -418,10 +418,8 @@ async fn pairing_persists_and_dispatches_host_operations() -> Result<()> {
         )
         .await?;
     assert!(matches!(
-        timeout(SHORT_TIMEOUT, read_frame(&mut recv)).await??,
-        axome_protocol::rpc::FileReadDown::Error {
-            error: WireError::Unauthorized { .. }
-        }
+        timeout(SHORT_TIMEOUT, read_frame::<Response>(&mut recv)).await??,
+        Err(WireError::Unauthorized { .. })
     ));
     wait_closed(&unpaired).await;
 

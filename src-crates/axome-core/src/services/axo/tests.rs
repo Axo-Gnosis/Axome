@@ -2478,8 +2478,7 @@ async fn done_root_is_read_only_until_resumed() {
             .any(|chat| chat.session_id == id && chat.unseen)
     })
     .await;
-    let folder = fixture.folder.to_string_lossy().into_owned();
-    tokio::task::block_in_place(|| host.chat_done(folder.clone(), id.clone())).unwrap();
+    tokio::task::block_in_place(|| host.chat_done(id.clone())).unwrap();
     assert!(host.axo.is_done(&id));
     let events = fixture.attach(&id, "b").await;
     assert!(
@@ -2494,6 +2493,7 @@ async fn done_root_is_read_only_until_resumed() {
     assert!(
         matches!(error, crate::errors::ApiError::InvalidArgument(message) if message == "Session is read-only until resumed")
     );
+    let folder = fixture.folder.to_string_lossy().into_owned();
     tokio::task::block_in_place(|| host.chat_resume(folder, id.clone())).unwrap();
     assert!(!host.axo.is_done(&id));
     assert_eq!(host.axo.loaded(), 1);

@@ -1665,7 +1665,7 @@ impl AxoService {
             .bytes;
         if size > axome_protocol::rpc::MAX_CHAT_ARCHIVE_BYTES {
             let _ = tokio::fs::remove_file(archive).await;
-            return Err(ApiError::InvalidArgument(format!("This chat's files are too large to copy ({size}). Remove large files from its scratch folder first.")));
+            return Err(crate::errors::chat_too_large_to_copy(size));
         }
         Ok(())
     }

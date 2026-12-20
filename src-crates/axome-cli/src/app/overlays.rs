@@ -245,17 +245,15 @@ impl App<'_> {
                     }
                     (false, true, KeyCode::Char(key @ ('a' | 'p'))) => {
                         if let Some(row) = picked {
-                            let (folder, sid) = (row.folder_path, row.session_id);
+                            let sid = row.session_id;
                             let attached = self.state.session_id() == Some(sid.as_str());
                             let result = if key == 'p' {
                                 let pinned = !row.pinned;
                                 self.backend
-                                    .call(async |c| c.chat_set_pinned(folder, sid, pinned).await)
+                                    .call(async |c| c.chat_set_pinned(sid, pinned).await)
                                     .await
                             } else {
-                                self.backend
-                                    .call(async |c| c.chat_done(folder, sid).await)
-                                    .await
+                                self.backend.call(async |c| c.chat_done(sid).await).await
                             };
                             match result {
                                 Err(error) => self

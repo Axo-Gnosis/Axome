@@ -1,7 +1,7 @@
 use crate::RemoteError;
-use axome_protocol::rpc::MAX_FRAME_BYTES;
+use axome_protocol::rpc::{WireError, MAX_FRAME_BYTES};
 use bytes::Bytes;
-use serde::{de::DeserializeOwned, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::{self, Write};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -177,6 +177,37 @@ pub async fn read_frame_with_limit<T: DeserializeOwned>(
     match read_tagged_frame_with_limit(recv, limit).await? {
         Frame::Json(value) => Ok(value),
         Frame::Raw(_) => Err(RemoteError::Transport(
+            "expected JSON frame, received raw frame".to_owned(),
+        )),
+    }
+}
+
+/// The `Response::Err` frame a service sends instead of serving a stream.
+#[derive(Deserialize)]
+struct Refusal {
+    #[serde(rename = "Err")]
+    error: WireError,
+}
+
+/// Decode a data stream's JSON frame. A stream the service will not serve is
+/// refused with one `Response::Err` frame instead, which decodes as `Err`.
+pub fn decode_stream_frame<T: DeserializeOwned>(
+    body: &[u8],
+) -> Result<Result<T, WireError>, RemoteError> {
+    serde_json::from_slice(body).map(Ok).or_else(|error| {
+        serde_json::from_slice::<Refusal>(body)
+            .map(|refusal| Err(refusal.error))
+            .map_err(|_| RemoteError::transport("decode frame", error))
+    })
+}
+
+/// Read a data stream's next JSON frame, or the refusal that replaces it.
+pub async fn read_stream_frame<T: DeserializeOwned>(
+    recv: &mut (impl AsyncRead + Unpin),
+) -> Result<Result<T, WireError>, RemoteError> {
+    match read_tagged_bytes(recv, MAX_FRAME_BYTES).await? {
+        (JSON_TAG, body) => decode_stream_frame(&body),
+        _ => Err(RemoteError::Transport(
             "expected JSON frame, received raw frame".to_owned(),
         )),
     }

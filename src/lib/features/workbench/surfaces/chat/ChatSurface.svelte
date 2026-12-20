@@ -54,6 +54,7 @@
   import { PaperclipIcon } from '@hugeicons/core-free-icons'
   import Icon from '$lib/icons/Icon.svelte'
   import { getErrorMessage } from '$lib/utils/client-error'
+  import { hostOf } from '$lib/utils/location'
 
   let { entry, now }: { entry: ChatRegistryEntry; now: number } = $props()
 
@@ -72,7 +73,7 @@
   $effect(() => {
     if (rootId && unseen) {
       void backend.chats
-        .seen(folderPath, rootId)
+        .seen(hostOf(folderPath), rootId)
         .catch((error) => notify.error('Could not mark chat seen', getErrorMessage(error)))
     }
   })

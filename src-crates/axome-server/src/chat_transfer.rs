@@ -4,11 +4,14 @@ use crate::{
     session::Session,
     stream::{StreamReader, StreamWriter},
 };
-use axome_client::wire::JSON_TAG;
-use axome_core::{errors::ApiError, Host};
+use axome_client::wire::{decode_stream_frame, JSON_TAG};
+use axome_core::{
+    errors::{self, ApiError},
+    Host,
+};
 use axome_protocol::{
     rpc::{
-        ChatExportDown, ChatImportDown, ChatImportUp, Open, Request, Response, WireError,
+        ChatExportDown, ChatImportDown, ChatImportUp, Open, Request, WireError,
         MAX_FILE_CHUNK_BYTES,
     },
     session::ChatCopied,
@@ -33,11 +36,9 @@ fn internal(message: impl ToString) -> WireError {
     }
 }
 
+/// A refused transfer stream keeps the other machine's structured error.
 fn reply<T: DeserializeOwned>(body: &[u8]) -> Result<T, WireError> {
-    serde_json::from_slice(body).map_err(|_| match serde_json::from_slice::<Response>(body) {
-        Ok(Err(error)) => error,
-        _ => internal("unexpected reply"),
-    })
+    decode_stream_frame(body).unwrap_or_else(|_| Err(internal("unexpected reply")))
 }
 
 async fn send_file(writer: &mut StreamWriter, archive: &Path) -> Result<(), WireError> {
@@ -62,7 +63,7 @@ async fn receive_file(
     reader: &mut StreamReader,
     terminal: impl FnOnce(&[u8]) -> Result<(), WireError>,
 ) -> Result<TempPath, WireError> {
-    let dir = host.dirs.cache.join("transfer");
+    let dir = host.dirs.transfer();
     let (file, archive) = tokio::task::spawn_blocking(move || NamedTempFile::new_in(dir))
         .await
         .map_err(ApiError::from)?
@@ -78,9 +79,7 @@ async fn receive_file(
         }
         size += bytes.len() as u64;
         if size > MAX_CHAT_ARCHIVE_BYTES {
-            return Err(WireError::InvalidArgument {
-                message: format!("This chat's files are too large to copy ({size}). Remove large files from its scratch folder first."),
-            });
+            return Err(errors::chat_too_large_to_copy(size).into());
         }
         file.write_all(&bytes).await.map_err(ApiError::from)?;
     }
@@ -177,13 +176,15 @@ pub(crate) async fn run(
         }
         (Destination::Machine(a), Destination::Machine(b)) if a.id() == b.id() => {
             return a
-                .call(&Request::ChatCopy {
+                .call(&Request::ChatTransfer {
+                    source_host: None,
                     folder_path,
                     session_id,
+                    target_host: None,
                     target_folder,
                 })
                 .await?
-                .chat_copy();
+                .chat_transfer();
         }
         _ => {}
     }
@@ -260,7 +261,7 @@ async fn import_refuses_an_oversized_archive() -> anyhow::Result<()> {
     };
     let root = tempfile::tempdir()?;
     let dirs = axome_core::HostDirs::under(root.path());
-    let transfer = dirs.cache.join("transfer");
+    let transfer = dirs.transfer();
     std::fs::create_dir_all(&transfer)?;
     std::fs::write(transfer.join("stale"), b"leftover")?;
     let server = crate::serve(crate::ServeOptions {

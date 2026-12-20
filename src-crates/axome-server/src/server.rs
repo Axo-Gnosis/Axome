@@ -1,7 +1,7 @@
 use crate::{
     config, dispatch, events,
     instance::{private_dir, Instance},
-    open::{serve_open, OpenOutcome},
+    open::serve_open,
     route::{self, Destination},
     session::{cleanup_session, Client, Session},
     stream::{StreamReader, StreamWriter},
@@ -95,7 +95,7 @@ pub async fn serve(options: ServeOptions) -> anyhow::Result<ServerHandle> {
     );
     let instance = Arc::new(Instance::acquire(&options.dirs)?);
     private_dir(&options.dirs.config)?;
-    let transfer = options.dirs.cache.join("transfer");
+    let transfer = options.dirs.transfer();
     match fs::remove_dir_all(&transfer) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         result => result?,
@@ -151,7 +151,6 @@ pub async fn serve(options: ServeOptions) -> anyhow::Result<ServerHandle> {
 
     let config = config::RunningConfig::new(id, config_path, options.listen, &loaded);
     let context = Arc::new(dispatch::ServerContext::new(
-        loaded.authorized_keys_file,
         local_client,
         identity,
         host.dirs.clone(),
@@ -163,16 +162,11 @@ pub async fn serve(options: ServeOptions) -> anyhow::Result<ServerHandle> {
         global_settings,
     ));
     let started = async {
-        let network_addr = if network {
-            context
-                .network
-                .apply(&host, &context, Some(listen))
-                .await
-                .with_context(|| format!("bind for other machines on {listen}"))?
-        } else {
-            None
-        };
-        context.config.update_network(listen, network_addr);
+        let network_addr = context
+            .network
+            .listen(&host, &context, listen, network)
+            .await
+            .with_context(|| format!("bind for other machines on {listen}"))?;
         let endpoint = loopback_endpoint(&context.identity, true).await?;
         let published = endpoint
             .bound_sockets()
@@ -392,7 +386,7 @@ async fn run_connection(
     }
     let mut revoked = context.revoked.subscribe();
     let dirs = host.dirs.clone();
-    let static_keys = context.authorized_keys_file.clone();
+    let static_keys = context.config.authorized_keys_file.clone();
     let client = if local {
         Client::Local
     } else {
@@ -505,6 +499,16 @@ async fn process_stream(
             return;
         }
     };
+    // One pairing gate for every stream; an RPC is checked per request by dispatch.
+    if !matches!(open, Open::Rpc(_)) {
+        let paired = session.lock().await.require_paired();
+        if let Err(error) = paired {
+            if write_response(&mut send, &Err(error)).await {
+                close_unauthorized(&connection, &mut send).await;
+            }
+            return;
+        }
+    }
     if destination.is_some() && matches!(open, Open::Events) {
         write_response(&mut send, &Err(route::routed_events_error())).await;
         return;
@@ -516,15 +520,6 @@ async fn process_stream(
             return;
         }
     };
-    if matches!(open, Open::Pty { .. } | Open::Lsp { .. } | Open::Events) {
-        let paired = session.lock().await.require_paired();
-        if let Err(error) = paired {
-            if write_response(&mut send, &Err(error)).await {
-                close_unauthorized(&connection, &mut send).await;
-            }
-            return;
-        }
-    }
 
     let response = match open {
         Open::Rpc(request) => {
@@ -560,7 +555,7 @@ async fn process_stream(
             return;
         }
         open => {
-            let outcome = serve_open(
+            serve_open(
                 destination,
                 open,
                 host,
@@ -571,9 +566,6 @@ async fn process_stream(
                 shutdown,
             )
             .await;
-            if let OpenOutcome::Unauthorized = outcome {
-                connection.close(1u32.into(), b"unauthorized");
-            }
             return;
         }
     };
@@ -685,15 +677,19 @@ mod tests {
         // Turning network access off live is not shutdown: outbound calls still redial.
         context
             .network
-            .apply(&host, &context, Some(listen))
+            .listen(&host, &context, listen, true)
             .await
             .unwrap();
-        context.network.apply(&host, &context, None).await.unwrap();
+        context
+            .network
+            .listen(&host, &context, listen, false)
+            .await
+            .unwrap();
         context.network.get(&context).await.unwrap();
 
         // Either may win the slot; neither order may leave a listener.
         let _ = tokio::join!(
-            context.network.apply(&host, &context, Some(listen)),
+            context.network.listen(&host, &context, listen, true),
             teardown(Arc::clone(&host), &context),
         );
         assert!(context.network.current().await.is_none());
@@ -701,7 +697,7 @@ mod tests {
 
         assert!(context
             .network
-            .apply(&host, &context, Some(listen))
+            .listen(&host, &context, listen, true)
             .await
             .is_err());
         assert!(context.network.current().await.is_none());

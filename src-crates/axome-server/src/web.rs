@@ -762,11 +762,7 @@ async fn stream_socket(mut socket: WebSocket, state: WebState, control: Arc<Cont
     };
     let destination = match destination {
         Ok(destination) => destination,
-        Err(error) => {
-            let _ = writer.write_json(&RpcResponse::Err(error)).await;
-            let _ = writer.finish().await;
-            return;
-        }
+        Err(error) => return writer.refuse(error).await,
     };
     serve_open(
         destination,

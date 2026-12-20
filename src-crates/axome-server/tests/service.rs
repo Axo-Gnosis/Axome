@@ -181,6 +181,44 @@ async fn network_and_coordinator_switches_apply_live() -> Result<()> {
 }
 
 #[tokio::test]
+async fn unchanged_network_switch_keeps_the_listener_after_a_hand_edit() -> Result<()> {
+    let daemon = Daemon::start_private().await?;
+    let client = local_client(&daemon).await?;
+    let bound = client.server_config_set_network(true).await?.listen;
+    let moved = std::net::UdpSocket::bind("127.0.0.1:0")?.local_addr()?;
+    fs::write(
+        daemon.config.path().join("server.jsonc"),
+        serde_json::json!({ "listen": moved.to_string(), "network": true }).to_string(),
+    )?;
+    let view = client.server_config_set_network(true).await?;
+    assert!(view.network && view.restart_required);
+    assert_eq!(view.listen, bound);
+    daemon.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_network_switch_rolls_back_the_file() -> Result<()> {
+    let daemon = Daemon::start_private().await?;
+    let client = local_client(&daemon).await?;
+    let taken = std::net::UdpSocket::bind("127.0.0.1:0")?;
+    let path = daemon.config.path().join("server.jsonc");
+    fs::write(
+        &path,
+        serde_json::json!({ "listen": taken.local_addr()?.to_string() }).to_string(),
+    )?;
+    assert!(matches!(
+        client.server_config_set_network(true).await,
+        Err(RemoteError::Wire(WireError::InvalidArgument { message })) if message.starts_with("Cannot listen on")
+    ));
+    let written: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path)?)?;
+    assert!(written.get("network").is_none());
+    assert!(!client.server_config_get().await?.network);
+    daemon.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn network_clients_are_never_local() -> Result<()> {
     let daemon = Daemon::start(None).await?;
     daemon.paired_client().await?.close();

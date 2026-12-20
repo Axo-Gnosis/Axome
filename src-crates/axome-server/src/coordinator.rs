@@ -88,7 +88,7 @@ pub(crate) async fn sync(
         // Sync carries no label. Pick up operator edits to the paired device name.
         let name = auth::list(
             &context.dirs.config,
-            context.authorized_keys_file.as_deref(),
+            context.config.authorized_keys_file.as_deref(),
         )
         .into_iter()
         .find(|device| device.id == id)

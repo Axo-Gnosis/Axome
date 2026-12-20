@@ -122,8 +122,8 @@ test('host recovery reclaims, rewatches and reattaches only that host; control r
       [host, 'files_watch_dirs', { project_path: '/p', dirs: ['src'] }]
     ])
     assert.deepEqual(streams, [
-      [host, 'pty', '/p'],
-      [host, 'file_watch', '/p']
+      [host, 'file_watch', '/p'],
+      [host, 'pty', '/p']
     ])
     assert.deepEqual(runs, [
       [host, true],

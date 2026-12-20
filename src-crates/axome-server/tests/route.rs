@@ -15,7 +15,7 @@ use axome_protocol::{
 };
 use axome_server::serve;
 use std::{fs, sync::mpsc, time::Duration};
-use tokio::time::timeout;
+use tokio::{sync::oneshot, time::timeout};
 
 const WAIT: Duration = Duration::from_secs(15);
 
@@ -197,20 +197,25 @@ async fn loss_fails_requests_and_reconnects_without_another_open() -> Result<()>
 
 /// A daemon on its own single-threaded runtime. Sending on the returned channel
 /// stops polling that runtime without dropping it: the machine then answers
-/// nothing, not even keep-alives, like one that lost power.
-fn freezable_daemon() -> Result<(Daemon, mpsc::Sender<()>)> {
+/// nothing, not even keep-alives, like one that lost power. The sent oneshot
+/// fires once the runtime is no longer driven.
+fn freezable_daemon() -> Result<(Daemon, mpsc::Sender<oneshot::Sender<()>>)> {
     let (started, daemon) = mpsc::channel();
-    let (freeze, frozen) = mpsc::channel::<()>();
+    let (freeze, frozen) = mpsc::channel::<oneshot::Sender<()>>();
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        runtime.block_on(async {
+        let acknowledge = runtime.block_on(async {
             let _ = started.send(Daemon::start(None).await);
             // Keep serving until told to freeze.
-            let _ = tokio::task::spawn_blocking(move || frozen.recv()).await;
+            tokio::task::spawn_blocking(move || frozen.recv()).await
         });
+        // `block_on` returned, so nothing polls B's tasks from here on.
+        if let Ok(Ok(acknowledge)) = acknowledge {
+            let _ = acknowledge.send(());
+        }
         // Holding the runtime keeps every socket open but unread.
         loop {
             std::thread::park();
@@ -230,7 +235,9 @@ async fn a_dead_peer_fails_a_routed_call_within_the_idle_timeout() -> Result<()>
         .id;
     let request = Request::FolderHome {};
     client.call(Some(&id), &request).await?;
-    freeze.send(())?;
+    let (frozen, is_frozen) = oneshot::channel();
+    freeze.send(frozen)?;
+    is_frozen.await?;
     let started = std::time::Instant::now();
     let result = timeout(IDLE_TIMEOUT + WAIT, client.call(Some(&id), &request)).await?;
     assert!(

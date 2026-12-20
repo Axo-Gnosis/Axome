@@ -573,15 +573,15 @@ impl App<'_> {
             .session_id()
             .and_then(row)
             .filter(|row| row.unseen)
-            .map(|row| (row.folder_path.clone(), row.session_id.clone()));
+            .map(|row| row.session_id.clone());
         let done = self
             .closed_chat
             .as_deref()
             .and_then(row)
             .is_some_and(|row| row.done);
         self.state.chats = chats;
-        if let Some((folder, id)) = seen {
-            if let Err(err) = backend.call(async |c| c.chat_seen(folder, id).await).await {
+        if let Some(id) = seen {
+            if let Err(err) = backend.call(async |c| c.chat_seen(id).await).await {
                 self.state
                     .set_toast(format!("Could not mark chat seen: {err}"), true);
             }

@@ -3,10 +3,14 @@ use crate::{
     support::{init_repo, next_host_event, test_support::isolated, Daemon},
 };
 use anyhow::{bail, Result};
-use axome_client::{wire::read_frame, RemoteClient};
+use axome_client::{
+    wire::{read_frame, read_stream_frame},
+    RemoteClient, RemoteError,
+};
 use axome_protocol::{
     chat::{ChatBlock, ChatEntryBody, ChatEvent, ChatNotice, ChatPart, ChatThinking},
     rpc::{ChatDown, HostEventWire, Open, Reply, Request, WireError},
+    session::ChatRow,
 };
 use std::{fs, time::Duration};
 
@@ -177,6 +181,61 @@ async fn transfer() -> Result<()> {
         .await?;
     assert_eq!(back.folder_path, folder_path);
     assert_ne!(back.session_id, session_id);
+    // Both ends on one other machine: the hub forwards the transfer, and the copy stays there.
+    let beside = tempfile::tempdir()?;
+    init_repo(beside.path())?;
+    let beside_folder = beside.path().to_string_lossy().into_owned();
+    let same = client
+        .call_as(
+            None,
+            &Request::ChatTransfer {
+                source_host: Some(machine.id.clone()),
+                folder_path: target_folder.clone(),
+                session_id: copy.session_id.clone(),
+                target_host: Some(machine.id.clone()),
+                target_folder: beside_folder.clone(),
+            },
+            Reply::chat_transfer,
+        )
+        .await?;
+    assert_eq!(same.folder_path, beside_folder);
+    assert_has_prompt(&target, &beside_folder, &same.session_id).await?;
+    // The other machine refuses an export or an import stream before serving it;
+    // the copy reports that machine's own error.
+    for (source_host, source_folder, target_host, target_folder) in [
+        (
+            Some(machine.id.clone()),
+            "relative",
+            None,
+            folder_path.as_str(),
+        ),
+        (
+            None,
+            folder_path.as_str(),
+            Some(machine.id.clone()),
+            "relative",
+        ),
+    ] {
+        let refused = client
+            .call_as(
+                None,
+                &Request::ChatTransfer {
+                    source_host,
+                    folder_path: source_folder.into(),
+                    session_id: session_id.clone(),
+                    target_host,
+                    target_folder: target_folder.into(),
+                },
+                Reply::chat_transfer,
+            )
+            .await;
+        match refused {
+            Err(RemoteError::Wire(WireError::InvalidArgument { message })) => {
+                assert_eq!(message, "remote folder_path must be absolute: relative")
+            }
+            other => bail!("expected the other machine's refusal, got {other:?}"),
+        }
+    }
 
     // A chat whose folder was deleted cannot be attached, but can be continued elsewhere.
     fs::remove_dir_all(source.path())?;
@@ -190,11 +249,10 @@ async fn transfer() -> Result<()> {
             },
         )
         .await?;
-    match read_frame::<ChatDown>(&mut gone).await? {
-        ChatDown::Closed {
-            error: WireError::FolderMissing { path },
-        } => assert_eq!(path, folder_path),
-        frame => bail!("expected FolderMissing, got {frame:?}"),
+    // The attach is refused before it serves, so the refusal is the one shape every stream uses.
+    match read_stream_frame::<ChatDown>(&mut gone).await? {
+        Err(WireError::FolderMissing { path }) => assert_eq!(path, folder_path),
+        frame => bail!("expected a FolderMissing refusal, got {frame:?}"),
     }
     let elsewhere = tempfile::tempdir()?;
     init_repo(elsewhere.path())?;
@@ -219,7 +277,6 @@ async fn transfer() -> Result<()> {
         .call(
             None,
             &Request::ChatDone {
-                folder_path: folder_path.clone(),
                 session_id: session_id.clone(),
             },
         )
@@ -237,9 +294,9 @@ async fn transfer() -> Result<()> {
         .call_as(
             None,
             &Request::ChatTransfer {
-                source_host: Some(machine.id),
+                source_host: Some(machine.id.clone()),
                 folder_path: target_folder,
-                session_id: copy.session_id,
+                session_id: copy.session_id.clone(),
                 target_host: None,
                 target_folder: elsewhere_folder.clone(),
             },
@@ -247,12 +304,48 @@ async fn transfer() -> Result<()> {
         )
         .await?;
     assert_has_prompt(&client, &elsewhere_folder, &routed.session_id).await?;
+    // Marks are routed by the envelope: they change the other machine's index, not this one's.
+    // Pinned and Done are one mark, so each is checked before the next replaces it.
+    let remote = Some(machine.id.as_str());
+    let pin = Request::ChatSetPinned {
+        session_id: copy.session_id.clone(),
+        pinned: true,
+    };
+    client.call(remote, &pin).await?;
+    assert!(chat_row(&target, &copy.session_id).await?.pinned);
+    let seen = Request::ChatSeen {
+        session_id: copy.session_id.clone(),
+    };
+    client.call(remote, &seen).await?;
+    assert!(!chat_row(&target, &copy.session_id).await?.unseen);
+    let done = Request::ChatDone {
+        session_id: copy.session_id.clone(),
+    };
+    client.call(remote, &done).await?;
+    assert!(chat_row(&target, &copy.session_id).await?.done);
+    let local = client
+        .call_as(None, &Request::ChatsList {}, Reply::chats_list)
+        .await?;
+    assert!(!local
+        .chats
+        .iter()
+        .any(|row| row.session_id == copy.session_id));
     client.close();
     target.close();
     a.handle.shutdown().await;
     b.handle.shutdown().await;
     model.abort();
     Ok(())
+}
+
+async fn chat_row(client: &RemoteClient, session_id: &str) -> Result<ChatRow> {
+    let list = client
+        .call_as(None, &Request::ChatsList {}, Reply::chats_list)
+        .await?;
+    list.chats
+        .into_iter()
+        .find(|row| row.session_id == session_id)
+        .ok_or_else(|| anyhow::anyhow!("chat {session_id} is not listed"))
 }
 
 async fn assert_has_prompt(

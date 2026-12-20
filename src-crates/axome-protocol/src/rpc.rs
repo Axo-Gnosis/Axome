@@ -642,13 +642,13 @@ macro_rules! axome_rpc_ops {
             #[route(host)]
             ChatsHome => chats_home() -> String;
             #[route(host)]
-            ChatSetPinned => chat_set_pinned(folder_path: String, session_id: String, pinned: bool) -> ();
+            ChatSetPinned => chat_set_pinned(session_id: String, pinned: bool) -> ();
             #[route(host)]
-            ChatDone => chat_done(folder_path: String, session_id: String) -> ();
+            ChatDone => chat_done(session_id: String) -> ();
             #[route(host)]
-            ChatSeen => chat_seen(folder_path: String, session_id: String) -> ();
-            #[route(host)]
-            ChatCopy => chat_copy(folder_path: String, session_id: String, target_folder: String) -> $crate::session::ChatCopied;
+            ChatSeen => chat_seen(session_id: String) -> ();
+            // A hub operation with two machine operands, exempt from envelope routing: the service
+            // that receives it moves the chat from `source_host` to `target_host` (None: itself).
             #[route(manual)]
             ChatTransfer => chat_transfer(source_host: Option<String>, folder_path: String, session_id: String,
                                               target_host: Option<String>, target_folder: String) -> $crate::session::ChatCopied;

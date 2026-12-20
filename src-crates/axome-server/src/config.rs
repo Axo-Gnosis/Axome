@@ -104,17 +104,25 @@ pub(crate) fn shared(relay: &RelayConfig) -> anyhow::Result<SharedRelay> {
     })
 }
 
+/// Where the service was asked to accept other machines and where it did.
+/// Only `NetworkSlot::listen` records it, so it always matches the slot.
+#[derive(Clone, Copy)]
+pub(crate) struct Listening {
+    pub requested: SocketAddr,
+    pub bound: Option<SocketAddr>,
+}
+
 pub(crate) struct RunningConfig {
     pub machine_id: String,
     pub path: PathBuf,
-    network: AtomicBool,
     coordinator: AtomicBool,
     pub port_mapping: bool,
-    requested: RwLock<Option<SocketAddr>>,
-    bound: RwLock<Option<SocketAddr>>,
+    listening: RwLock<Listening>,
     relays: RwLock<Vec<RelayConfig>>,
     pub advertise_address: Option<String>,
-    pub listen: Option<SocketAddr>,
+    /// `--listen`: network access is on at this address and cannot be switched.
+    pub listen_override: Option<SocketAddr>,
+    pub authorized_keys_file: Option<PathBuf>,
 }
 
 pub(crate) fn machine_name() -> String {
@@ -128,37 +136,38 @@ impl RunningConfig {
     pub fn new(
         id: MachineId,
         path: PathBuf,
-        listen: Option<SocketAddr>,
+        listen_override: Option<SocketAddr>,
         loaded: &ServerConfig,
     ) -> Self {
         Self {
             machine_id: id.to_string(),
             path,
-            listen,
-            network: AtomicBool::new(listen.is_some() || loaded.network),
+            listen_override,
             coordinator: AtomicBool::new(loaded.coordinator),
             port_mapping: loaded.port_mapping,
             advertise_address: loaded.advertise_address.clone(),
-            requested: RwLock::new(Some(listen.unwrap_or(loaded.listen))),
-            bound: RwLock::new(None),
+            listening: RwLock::new(Listening {
+                requested: listen_override.unwrap_or(loaded.listen),
+                bound: None,
+            }),
             relays: RwLock::new(loaded.relays.clone()),
+            authorized_keys_file: loaded.authorized_keys_file.clone(),
         }
     }
 
+    /// Network access is on exactly when the service is bound for other machines.
     pub fn network(&self) -> bool {
-        self.network.load(Ordering::Acquire)
+        self.bound().is_some()
     }
     pub fn coordinator(&self) -> bool {
         self.coordinator.load(Ordering::Acquire)
     }
     pub fn bound(&self) -> Option<SocketAddr> {
-        *self.bound.read()
+        self.listening.read().bound
     }
 
-    pub fn update_network(&self, requested: SocketAddr, bound: Option<SocketAddr>) {
-        *self.requested.write() = Some(requested);
-        *self.bound.write() = bound;
-        self.network.store(bound.is_some(), Ordering::Release);
+    pub(crate) fn set_listening(&self, listening: Listening) {
+        *self.listening.write() = listening;
     }
 
     pub fn addresses(&self, network: &Network, host: Option<String>) -> Vec<String> {
@@ -201,7 +210,8 @@ impl RunningConfig {
             .map(|n| n.home_relays())
             .unwrap_or_default();
         let config = load(&self.path)?;
-        let listen = self.listen.unwrap_or(config.listen);
+        let listen = self.listen_override.unwrap_or(config.listen);
+        let listening = *self.listening.read();
         let own = self.relays.read().len();
         let relays = self
             .effective(membership::relays(&context.dirs.data)?)?
@@ -225,16 +235,16 @@ impl RunningConfig {
             machine_id: self.machine_id.clone(),
             machine_name: machine_name(),
             coordinator: self.coordinator(),
-            listen: self.bound().unwrap_or(listen).to_string(),
-            network: self.network(),
+            listen: listening.bound.unwrap_or(listen).to_string(),
+            network: listening.bound.is_some(),
             config_path: self.path.to_string_lossy().into_owned(),
             writable: writable(&self.path),
-            listen_overridden: self.listen.is_some(),
+            listen_overridden: self.listen_override.is_some(),
             restart_required: self.coordinator() != config.coordinator
                 || self.port_mapping != config.port_mapping
-                || (self.listen.is_none()
-                    && (self.network() != config.network
-                        || Some(listen) != *self.requested.read())),
+                || (self.listen_override.is_none()
+                    && (listening.bound.is_some() != config.network
+                        || listen != listening.requested)),
             relays,
         })
     }

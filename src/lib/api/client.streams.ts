@@ -1,4 +1,4 @@
-import { isFolderMissing } from '$lib/utils/client-error'
+import { getErrorMessage, isFolderMissing } from '$lib/utils/client-error'
 import { hostOf, splitLocation } from '$lib/utils/location'
 import type { Carrier, StreamLink } from './carrier'
 import type { ChatEvent, FileContent, LspEvent, PtyEvent, TerminalIdentity } from '$lib/types/backend'
@@ -79,7 +79,12 @@ type LiveSocket = {
   close(): void
   closed: Promise<void>
 }
-type Frame = { tag: 0 | 1; body: Uint8Array }
+/** A JSON frame arrives decoded; a raw frame keeps its bytes. */
+type Frame = { tag: 0; message: unknown } | { tag: 1; body: Uint8Array }
+/** Why a stream ended: its transport went away, or the service refused it
+ * before serving (one `{ Err }` first frame, whatever the stream kind). */
+type StreamEnd =
+  { refused: false; error: Error } | { refused: true; kind: unknown; error: Error | Record<string, unknown> }
 type Rpc = <T>(method: string, params: object, generation?: number, host?: string | null) => Promise<T>
 
 type StreamsOptions = {
@@ -122,7 +127,7 @@ async function connect(
   open: Open,
   generation: number | undefined,
   onFrame: (frame: Frame) => void,
-  onClose: (error: Error) => void,
+  onClose: (end: StreamEnd) => void,
   onCreated: (socket: LiveSocket) => void
 ): Promise<LiveSocket> {
   if (generation === undefined) throw disconnected()
@@ -133,17 +138,20 @@ async function connect(
   const timeout = setTimeout(() => fail(new Error('Stream open timed out')), 30_000)
   let link: StreamLink | undefined
   let active = true
+  let first = true
   function close() {
     fail(new Error('Stream socket closed'))
   }
   function fail(error: unknown) {
+    end({ refused: false, error: error instanceof Error ? error : new Error(String(error)) })
+  }
+  function end(reason: StreamEnd) {
     if (!active) return
     active = false
     clearTimeout(timeout)
     link?.close()
     closed.resolve()
-    const reason = error instanceof Error ? error : new Error(String(error))
-    opened.reject(reason)
+    opened.reject(reason.error)
     onClose(reason)
   }
   const live: LiveSocket = {
@@ -167,7 +175,15 @@ async function connect(
       if (bytes.length < 1 || bytes.length - 1 > MAX_FRAME_BYTES || (bytes[0] !== 0 && bytes[0] !== 1)) {
         throw new Error('Invalid stream frame')
       }
-      onFrame({ tag: bytes[0], body: bytes.subarray(1) })
+      const opening = first
+      first = false
+      if (bytes[0] === 1) return onFrame({ tag: 1, body: bytes.subarray(1) })
+      const message: unknown = JSON.parse(decoder.decode(bytes.subarray(1)))
+      if (opening && isRefusal(message)) {
+        const kind = (message.Err as { kind?: unknown } | null)?.kind
+        return end({ refused: true, kind, error: normalizeWireError(message.Err, host) })
+      }
+      onFrame({ tag: 0, message })
     } catch (error) {
       fail(error)
     }
@@ -187,6 +203,28 @@ async function connect(
   return opened.promise
 }
 
+function isRefusal(message: unknown): message is { Err: unknown } {
+  return typeof message === 'object' && message !== null && Object.keys(message).length === 1 && 'Err' in message
+}
+
+/** An unreachable machine is retried like a lost transport; every other refusal is final. */
+function retryable(end: StreamEnd): boolean {
+  return !end.refused || end.kind === 'host_unavailable'
+}
+
+/** One owner's reopen schedule after its stream ends on its own. It is live
+ * while registered with the streams, and disposal unregisters it. */
+type Reopen = {
+  /** Host-qualified folder: the schedule waits while its machine is offline. */
+  location: string
+  timer: ReturnType<typeof setTimeout> | undefined
+  attempts: number
+  /** The owner wants a stream and has none. */
+  idle(): boolean
+  open(): void
+  close(): void
+}
+
 type PtyOwner = {
   runId: string
   folderPath: string
@@ -200,8 +238,7 @@ type PtyOwner = {
   synced: boolean
   reconnecting: boolean
   terminal: boolean
-  retry: ReturnType<typeof setTimeout> | undefined
-  attempts: number
+  reopen: Reopen
   sinks: PtySinks
   pendingReplay: PromiseWithResolvers<void> | null
 }
@@ -214,8 +251,7 @@ type ChatOwner = {
   socket: LiveSocket | null
   generation: number | undefined
   terminal: boolean
-  retry: ReturnType<typeof setTimeout> | undefined
-  attempts: number
+  reopen: Reopen
   sinks: ChatSinks
   pendingStartup: PromiseWithResolvers<void>
 }
@@ -232,7 +268,7 @@ type LspOwner = {
   stopPromise: Promise<void> | null
   readyFrame: PromiseWithResolvers<void>
   sinks: LspSinks
-  rejectStartup: (error: Error) => void
+  rejectStartup: (error: unknown) => void
 }
 
 type FileOwner = {
@@ -257,6 +293,9 @@ type WatchOwner = {
   sinks: FileWatchSinks
   ready: PromiseWithResolvers<void>
   registered: boolean
+  /** The service ended the watch for good; it does not reopen. */
+  terminal: boolean
+  reopen: Reopen
 }
 
 export interface HostStreams {
@@ -290,10 +329,40 @@ export function createStreams(options: StreamsOptions): Streams {
   const files = new Map<string, FileOwner>()
   const queue: FileOwner[] = []
   const watches = new Set<WatchOwner>()
+  const reopens = new Set<Reopen>()
   let slots = 0
   let currentGeneration: number | undefined
   let notifyingLoss = false
   let disposed = false
+
+  function trackReopen(location: string, hooks: Pick<Reopen, 'idle' | 'open' | 'close'>): Reopen {
+    const reopen: Reopen = { location, timer: undefined, attempts: 0, ...hooks }
+    reopens.add(reopen)
+    return reopen
+  }
+
+  function forgetReopen(reopen: Reopen): void {
+    reopens.delete(reopen)
+    clearTimeout(reopen.timer)
+    reopen.timer = undefined
+  }
+
+  /** Reopen with backoff, unless the owner is gone, satisfied, or its machine is offline. */
+  function reopenLater(reopen: Reopen): void {
+    if (
+      reopen.timer ||
+      !reopens.has(reopen) ||
+      !reopen.idle() ||
+      offline.has(hostOf(reopen.location) ?? '') ||
+      currentGeneration === undefined
+    )
+      return
+    const seconds = Math.min(2 ** reopen.attempts++, 30)
+    reopen.timer = setTimeout(() => {
+      reopen.timer = undefined
+      if (reopens.has(reopen) && reopen.idle() && currentGeneration !== undefined) reopen.open()
+    }, seconds * 1000)
+  }
 
   async function sendPtyDimensions(owner: PtyOwner): Promise<void> {
     const { socket, pendingSize } = owner
@@ -316,8 +385,15 @@ export function createStreams(options: StreamsOptions): Streams {
     owner.sinks.onReconnecting(true)
   }
 
+  function closePty(owner: PtyOwner, error: unknown): void {
+    owner.terminal = true
+    owner.pendingReplay?.reject(error)
+    owner.socket?.close()
+    owner.sinks.onReplay({ kind: 'closed', message: getErrorMessage(error) })
+  }
+
   function connectPty(owner: PtyOwner): void {
-    if (!owner.canConnect || owner.disposed || owner.terminal || owner.socket || currentGeneration === undefined) return
+    if (!owner.reopen.idle() || currentGeneration === undefined) return
     let created: LiveSocket | null = null
     const { host, path } = splitLocation(owner.folderPath)
     // Every connection opens only an attachment, never repeats the start RPC.
@@ -332,10 +408,11 @@ export function createStreams(options: StreamsOptions): Streams {
         cursor: owner.cursor
       },
       currentGeneration,
-      ({ tag, body }) => {
+      (received) => {
         if (owner.disposed || owner.terminal || owner.socket !== created || owner.generation !== currentGeneration)
           return
-        if (tag === 1) {
+        if (received.tag === 1) {
+          const { body } = received
           const full = new Uint8Array(body.buffer, body.byteOffset - 1, body.byteLength + 1)
           const start_offset = owner.cursor.output_offset
           if (!owner.cursor.incarnation) throw new Error('PTY output arrived before replay reset')
@@ -345,7 +422,7 @@ export function createStreams(options: StreamsOptions): Streams {
           }
           return
         }
-        const frame = JSON.parse(decoder.decode(body)) as {
+        const frame = received.message as {
           kind: string
           sequence?: number
           event?: PtyEvent
@@ -353,17 +430,7 @@ export function createStreams(options: StreamsOptions): Streams {
           lost_bytes?: number
           error?: unknown
         }
-        if (frame.kind === 'closed') {
-          owner.terminal = true
-          const error = normalizeWireError(frame.error, hostOf(owner.folderPath))
-          owner.pendingReplay?.reject(error)
-          owner.socket?.close()
-          owner.sinks.onReplay({
-            kind: 'closed',
-            message: error instanceof Error ? error.message : String(error.message ?? error.kind)
-          })
-          return
-        }
+        if (frame.kind === 'closed') return closePty(owner, normalizeWireError(frame.error, hostOf(owner.folderPath)))
         if (frame.kind === 'reset') {
           const cursor = frame.cursor
           if (!cursor || typeof cursor.incarnation !== 'string' || !cursor.incarnation || cursor.event_sequence !== 0) {
@@ -385,7 +452,7 @@ export function createStreams(options: StreamsOptions): Streams {
             owner.reconnecting = false
             owner.sinks.onReconnecting(false)
           }
-          owner.attempts = 0
+          owner.reopen.attempts = 0
           owner.pendingReplay?.resolve()
           if (exited) {
             owner.terminal = true
@@ -402,37 +469,22 @@ export function createStreams(options: StreamsOptions): Streams {
           }
         }
       },
-      () => {
+      (end) => {
         if (owner.socket !== created) return
         owner.socket = null
         owner.synced = false
+        if (!retryable(end)) return closePty(owner, end.error)
+        // A retried end leaves the first replay pending: the manager releases the
+        // terminal when `ready` rejects, which would cancel this retry.
         reconnecting(owner)
-        schedulePty(owner)
+        reopenLater(owner.reopen)
       },
       (socket) => {
         created = socket
         owner.socket = socket
         owner.generation = socket.generation
       }
-    ).catch(() => schedulePty(owner))
-  }
-
-  function schedulePty(owner: PtyOwner): void {
-    if (
-      owner.retry ||
-      !owner.canConnect ||
-      owner.disposed ||
-      owner.terminal ||
-      owner.socket ||
-      offline.has(hostOf(owner.folderPath) ?? '') ||
-      currentGeneration === undefined
-    )
-      return
-    const seconds = Math.min(2 ** owner.attempts++, 30)
-    owner.retry = setTimeout(() => {
-      owner.retry = undefined
-      connectPty(owner)
-    }, seconds * 1000)
+    ).catch(() => reopenLater(owner.reopen))
   }
 
   function startPty(
@@ -466,8 +518,11 @@ export function createStreams(options: StreamsOptions): Streams {
       synced: false,
       reconnecting: false,
       terminal: false,
-      retry: undefined,
-      attempts: 0,
+      reopen: trackReopen(folderPath, {
+        idle: () => owner.canConnect && !owner.disposed && !owner.terminal && !owner.socket,
+        open: () => connectPty(owner),
+        close: () => owner.socket?.close()
+      }),
       sinks,
       pendingReplay: null
     }
@@ -511,9 +566,21 @@ export function createStreams(options: StreamsOptions): Streams {
     if (owner.disposed) return
     owner.disposed = true
     owner.pendingReplay?.reject(ptyDetached())
-    clearTimeout(owner.retry)
+    forgetReopen(owner.reopen)
     owner.socket?.close()
     ptys.delete(owner)
+  }
+
+  function closeChat(owner: ChatOwner, kind: unknown, error: unknown): void {
+    owner.terminal = true
+    owner.pendingStartup.resolve()
+    owner.sinks.onEvent({
+      type: 'closed',
+      message: getErrorMessage(error),
+      folderMissing: isFolderMissing(error),
+      missing: kind === 'not_found'
+    })
+    owner.socket?.close()
   }
 
   function connectChat(owner: ChatOwner): Promise<void> {
@@ -524,35 +591,21 @@ export function createStreams(options: StreamsOptions): Streams {
       host,
       { kind: 'chat', attach_id: owner.attachId, folder_path: path, session_id: owner.sessionId },
       currentGeneration,
-      ({ tag, body }) => {
+      (received) => {
         if (owner.disposed || owner.terminal || owner.socket !== created || owner.generation !== currentGeneration)
           return
-        if (tag !== 0) throw new Error('Invalid chat stream frame')
-        const frame = JSON.parse(decoder.decode(body)) as {
+        if (received.tag !== 0) throw new Error('Invalid chat stream frame')
+        const frame = received.message as {
           kind: string
           event?: ChatEvent
-          error?: unknown
+          error?: { kind?: unknown } | null
         }
         if (frame.kind === 'closed') {
-          owner.terminal = true
-          const error = normalizeWireError(frame.error, hostOf(owner.folderPath))
-          owner.pendingStartup.resolve()
-          owner.sinks.onEvent({
-            type: 'closed',
-            message: error instanceof Error ? error.message : String(error.message ?? error.kind),
-            folderMissing: isFolderMissing(error),
-            missing:
-              typeof frame.error === 'object' &&
-              frame.error !== null &&
-              'kind' in frame.error &&
-              frame.error.kind === 'not_found'
-          })
-          owner.socket?.close()
-          return
+          return closeChat(owner, frame.error?.kind, normalizeWireError(frame.error, hostOf(owner.folderPath)))
         }
         if (frame.kind !== 'event' || !frame.event) throw new Error('Invalid chat event')
         if (frame.event.type === 'snapshot') {
-          owner.attempts = 0
+          owner.reopen.attempts = 0
           owner.pendingStartup.resolve()
         } else if (frame.event.type === 'closed') {
           owner.terminal = true
@@ -561,14 +614,18 @@ export function createStreams(options: StreamsOptions): Streams {
         owner.sinks.onEvent(frame.event)
         if (owner.terminal) owner.socket?.close()
       },
-      () => {
+      (end) => {
         if (owner.socket !== created) return
         owner.socket = null
-        if (owner.disposed || disposed) owner.pendingStartup.resolve()
-        else if (!owner.terminal) {
-          owner.sinks.onEvent({ type: 'reconnecting' })
-          scheduleChat(owner)
+        if (owner.disposed || disposed) return owner.pendingStartup.resolve()
+        if (owner.terminal) return
+        if (end.refused) {
+          if (!retryable(end)) return closeChat(owner, end.kind, end.error)
+          // The attempt is over even though the chat is retried.
+          owner.pendingStartup.resolve()
         }
+        owner.sinks.onEvent({ type: 'reconnecting' })
+        reopenLater(owner.reopen)
       },
       (socket) => {
         created = socket
@@ -581,15 +638,8 @@ export function createStreams(options: StreamsOptions): Streams {
     })
   }
 
-  function scheduleChat(owner: ChatOwner): void {
-    if (owner.socket || offline.has(hostOf(owner.folderPath) ?? '')) return
-    if (owner.retry || owner.disposed || owner.terminal || currentGeneration === undefined) return
-    const seconds = Math.min(2 ** owner.attempts++, 30)
-    owner.retry = setTimeout(() => {
-      owner.retry = undefined
-      if (!owner.disposed && !owner.terminal && currentGeneration !== undefined)
-        void connectChat(owner).catch(() => scheduleChat(owner))
-    }, seconds * 1000)
+  function openChat(owner: ChatOwner): void {
+    void connectChat(owner).catch(() => reopenLater(owner.reopen))
   }
 
   function attachChat(params: ChatAttachParams, sinks: ChatSinks): StreamHandle<void> {
@@ -600,8 +650,11 @@ export function createStreams(options: StreamsOptions): Streams {
       socket: null,
       generation: undefined,
       terminal: false,
-      retry: undefined,
-      attempts: 0,
+      reopen: trackReopen(params.folderPath, {
+        idle: () => !owner.disposed && !owner.terminal && !owner.socket,
+        open: () => openChat(owner),
+        close: () => owner.socket?.close()
+      }),
       sinks,
       pendingStartup: Promise.withResolvers<void>()
     }
@@ -609,11 +662,11 @@ export function createStreams(options: StreamsOptions): Streams {
     if (replaced) {
       replaced.disposed = true
       replaced.pendingStartup.resolve()
-      clearTimeout(replaced.retry)
+      forgetReopen(replaced.reopen)
       replaced.socket?.close()
     }
     chats.set(owner.attachId, owner)
-    if (currentGeneration !== undefined) void connectChat(owner).catch(() => scheduleChat(owner))
+    if (currentGeneration !== undefined) openChat(owner)
     else sinks.onEvent({ type: 'reconnecting' })
     return {
       ready: owner.pendingStartup.promise,
@@ -621,14 +674,14 @@ export function createStreams(options: StreamsOptions): Streams {
         if (owner.disposed) return
         owner.disposed = true
         owner.pendingStartup.resolve()
-        clearTimeout(owner.retry)
+        forgetReopen(owner.reopen)
         owner.socket?.close()
         if (chats.get(owner.attachId) === owner) chats.delete(owner.attachId)
       }
     }
   }
 
-  function lostLsp(owner: LspOwner, error: Error, closeSocket = true): void {
+  function lostLsp(owner: LspOwner, error: unknown, closeSocket = true): void {
     if (owner.disposed || owner.exited || disposed) return
     owner.exited = true
     owner.readyFrame.reject(error)
@@ -730,9 +783,9 @@ export function createStreams(options: StreamsOptions): Streams {
       hostOf(folderPath),
       { kind: 'lsp', session_id: sessionId },
       currentGeneration,
-      ({ tag, body }) => {
-        if (tag !== 0) throw new Error('Invalid LSP stream frame')
-        const message = JSON.parse(decoder.decode(body)) as { kind: string; event?: LspEvent }
+      (received) => {
+        if (received.tag !== 0) throw new Error('Invalid LSP stream frame')
+        const message = received.message as { kind: string; event?: LspEvent }
         if (message.kind === 'ready') {
           frame.resolve()
           return
@@ -745,11 +798,12 @@ export function createStreams(options: StreamsOptions): Streams {
           owner.socket?.close()
         } else if (!owner.disposed && !owner.exited) sinks.onEvent(message.event)
       },
-      (error) => {
-        if (owner.disposed) {
-          frame.reject(error)
-          started.reject(error)
-        } else lostLsp(owner, error)
+      (end) => {
+        // A final refusal is not a loss: the open's rejection below relinquishes the lease.
+        if (owner.disposed || !retryable(end)) {
+          frame.reject(end.error)
+          started.reject(end.error)
+        } else lostLsp(owner, end.error)
       },
       (socket) => {
         owner.socket = socket
@@ -821,12 +875,12 @@ export function createStreams(options: StreamsOptions): Streams {
           version: owner.version
         },
         currentGeneration,
-        ({ tag, body }) => {
+        (received) => {
           if (owner.cancelled || owner.done) return
           if (owner.assembly?.isComplete) throw new Error('Unexpected file frame after completion')
-          if (tag === 1) {
+          if (received.tag === 1) {
             const assembly = (owner.assembly ??= new FileAssembly(owner.size))
-            assembly.append(body)
+            assembly.append(received.body)
             options.emitLocal('file-read-progress', {
               requestId: owner.requestId,
               folderPath: owner.projectPath,
@@ -836,7 +890,7 @@ export function createStreams(options: StreamsOptions): Streams {
             })
             return
           }
-          const message = JSON.parse(decoder.decode(body)) as { kind: string; version?: string; error?: unknown }
+          const message = received.message as { kind: string; version?: string; error?: unknown }
           if (message.kind === 'error') {
             rejectFile(owner, normalizeWireError(message.error, hostOf(owner.projectPath)))
             return
@@ -854,8 +908,10 @@ export function createStreams(options: StreamsOptions): Streams {
               owner.done = true
             })
         },
-        (error) => {
-          if (!owner.assembly?.isComplete)
+        (end) => {
+          const { error } = end
+          if (end.refused) rejectFile(owner, error)
+          else if (!owner.assembly?.isComplete)
             rejectFile(
               owner,
               error.message === 'Stream socket closed' ? new Error('File read closed before completion') : error
@@ -948,45 +1004,69 @@ export function createStreams(options: StreamsOptions): Streams {
   function connectWatch(owner: WatchOwner) {
     const { projectPath, filePath, ready, sinks } = owner
     const { host, path } = splitLocation(projectPath)
+    let created: LiveSocket | null = null
     void connect(
       options,
       host,
       { kind: 'file_watch', project_path: path, file_path: filePath },
       currentGeneration,
-      ({ tag, body }) => {
-        if (tag !== 0) throw new Error('Invalid document watch frame')
-        const frame = JSON.parse(decoder.decode(body)) as { kind: string; error?: unknown }
+      (received) => {
+        if (received.tag !== 0) throw new Error('Invalid document watch frame')
+        const frame = received.message as { kind: string; error?: unknown }
         if (frame.kind === 'ready') {
           if (owner.registered) sinks.onChanged() // Catch up on edits missed during the gap.
           owner.registered = true
+          owner.reopen.attempts = 0
           ready.resolve()
         } else if (frame.kind === 'changed') sinks.onChanged()
         else if (frame.kind === 'error') {
+          owner.terminal = true
           ready.reject(normalizeWireError(frame.error, hostOf(projectPath)))
           owner.socket?.close()
         } else throw new Error('Invalid document watch frame')
       },
-      (error) => {
+      (end) => {
+        if (owner.socket !== created) return
         owner.socket = null
-        if (!owner.registered) ready.reject(error)
+        if (!retryable(end)) owner.terminal = true
+        // Only a watch that once registered reopens; a first attempt settles `ready`.
+        if (!owner.registered) ready.reject(end.error)
+        else reopenLater(owner.reopen)
       },
       (socket) => {
+        created = socket
         owner.socket = socket
       }
-    ).catch(ready.reject)
+    ).catch((error) => {
+      ready.reject(error)
+      reopenLater(owner.reopen)
+    })
   }
 
   function watchFile(params: FileWatchParams, sinks: FileWatchSinks): StreamHandle<void> {
     if (disposed) throw new Error(DISCONNECTED)
     if (currentGeneration === undefined) throw disconnected()
     const ready = Promise.withResolvers<void>()
-    const owner: WatchOwner = { ...params, sinks, socket: null, ready, registered: false }
+    const owner: WatchOwner = {
+      ...params,
+      sinks,
+      socket: null,
+      ready,
+      registered: false,
+      terminal: false,
+      reopen: trackReopen(params.projectPath, {
+        idle: () => owner.registered && !owner.terminal && !owner.socket,
+        open: () => connectWatch(owner),
+        close: () => owner.socket?.close()
+      })
+    }
     watches.add(owner)
     connectWatch(owner)
     return {
       ready: ready.promise,
       dispose() {
         watches.delete(owner)
+        forgetReopen(owner.reopen)
         ready.reject(new DOMException('File watch cancelled', 'AbortError'))
         owner.socket?.close()
       }
@@ -1015,24 +1095,15 @@ export function createStreams(options: StreamsOptions): Streams {
       notifyingLoss = true
       for (const owner of affected) lostLsp(owner, disconnected(), false)
       notifyingLoss = false
-      for (const owner of ptys) {
-        if (host && hostOf(owner.folderPath) !== host) continue
-        owner.socket?.close()
-        clearTimeout(owner.retry)
-        owner.retry = undefined
-      }
-      for (const owner of chats.values()) {
-        if (host && hostOf(owner.folderPath) !== host) continue
-        owner.socket?.close()
-        clearTimeout(owner.retry)
-        owner.retry = undefined
+      for (const reopen of reopens) {
+        if (host && hostOf(reopen.location) !== host) continue
+        clearTimeout(reopen.timer)
+        reopen.timer = undefined
+        reopen.close()
       }
       for (const owner of affected) owner.socket?.close()
       for (const owner of files.values()) {
         if (!host || hostOf(owner.projectPath) === host) rejectFile(owner, disconnected())
-      }
-      for (const watch of watches) {
-        if (!host || hostOf(watch.projectPath) === host) watch.socket?.close()
       }
     },
     controlReady(generation, host) {
@@ -1040,17 +1111,8 @@ export function createStreams(options: StreamsOptions): Streams {
       currentGeneration = generation
       if (host) offline.delete(host)
       else offline.clear()
-      for (const owner of ptys) {
-        if (!host || hostOf(owner.folderPath) === host) connectPty(owner)
-      }
-      for (const owner of chats.values()) {
-        if (host && hostOf(owner.folderPath) !== host) continue
-        if (!owner.socket && !owner.disposed && !owner.terminal)
-          void connectChat(owner).catch(() => scheduleChat(owner))
-      }
-      for (const watch of watches) {
-        if (host && hostOf(watch.projectPath) !== host) continue
-        if (watch.registered && !watch.socket) connectWatch(watch)
+      for (const reopen of reopens) {
+        if ((!host || hostOf(reopen.location) === host) && reopen.idle()) reopen.open()
       }
     },
     dispose() {
@@ -1061,9 +1123,9 @@ export function createStreams(options: StreamsOptions): Streams {
       for (const owner of chats.values()) {
         owner.pendingStartup.resolve()
         owner.disposed = true
-        clearTimeout(owner.retry)
         owner.socket?.close()
       }
+      for (const reopen of reopens) forgetReopen(reopen)
       for (const owner of lsps.values()) {
         owner.disposed = true
         owner.readyFrame.reject(disconnected())

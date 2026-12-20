@@ -8,7 +8,7 @@ use anyhow::{anyhow, Result};
 use axome_client::{
     local,
     transport::{RecvStream, SendStream},
-    wire::read_frame,
+    wire::read_stream_frame,
     RemoteClient, RemoteError,
 };
 use axome_protocol::{
@@ -336,11 +336,12 @@ async fn forward_chat(
     loop {
         let frame = tokio::select! {
             _ = tx.closed() => break,
-            frame = read_frame::<ChatDown>(&mut recv) => frame,
+            frame = read_stream_frame::<ChatDown>(&mut recv) => frame,
         };
         let event = match frame {
-            Ok(ChatDown::Event { event }) => *event,
-            Ok(ChatDown::Closed { error }) => ChatEvent::Closed {
+            Ok(Ok(ChatDown::Event { event })) => *event,
+            // A refused attach (folder gone, cannot route) ends the chat like a close.
+            Ok(Ok(ChatDown::Closed { error }) | Err(error)) => ChatEvent::Closed {
                 missing: matches!(
                     error,
                     axome_protocol::rpc::WireError::NotFound { .. }

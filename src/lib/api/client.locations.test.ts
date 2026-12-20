@@ -15,7 +15,6 @@ test('only location arguments determine the destination, and nested schemas keep
     ['folder_resolve', { path: key }, { path }],
     ['file_write', { projectPath: key, content: other }, { project_path: path, content: other }],
     ['chat_prompt', { folderPath: key, parts: [{ path: other }] }, { folder_path: path, parts: [{ path: other }] }],
-    ['chat_done', { folderPath: key, sessionId: 's' }, { folder_path: path, session_id: 's' }],
     ['axo_extensions_get', { scopeFolder: key }, { scope_folder: path }],
     [
       'file_paste',

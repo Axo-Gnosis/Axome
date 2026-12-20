@@ -69,6 +69,11 @@ impl HostDirs {
         }
     }
 
+    /// Scratch space for chat archives in flight. The service empties it at start.
+    pub fn transfer(&self) -> PathBuf {
+        self.cache.join("transfer")
+    }
+
     pub fn settings_path(&self) -> PathBuf {
         self.config.join(SETTINGS_FILE)
     }

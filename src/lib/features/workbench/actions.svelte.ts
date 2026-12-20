@@ -14,6 +14,7 @@ import { terminalItemKey, type TerminalDescriptor } from '$lib/features/terminal
 import { terminalAction } from '$lib/features/terminal/lifecycle'
 import * as terminals from '$lib/features/terminal/registry'
 import { getErrorMessage } from '$lib/utils/client-error'
+import { hostOf } from '$lib/utils/location'
 import { isPathWithin } from '$lib/utils/paths'
 import { clearFolderFocus, getActiveFolderPath, focusFolder } from './focus.svelte'
 import type { RightTab, TabId, TextTab } from './model'
@@ -175,7 +176,7 @@ export async function stopChat(folderPath: string, sessionId: string): Promise<b
 
 export async function markChatDone(folderPath: string, sessionId: string): Promise<boolean> {
   try {
-    await backend.chats.done(folderPath, sessionId)
+    await backend.chats.done(hostOf(folderPath), sessionId)
     await closeChatViews(
       (item) => item.folderPath === folderPath && (item.sessionId === sessionId || item.rootSessionId === sessionId)
     )
@@ -196,7 +197,7 @@ export async function reopenChat(folderPath: string, sessionId: string): Promise
 
 export async function pinChat(folderPath: string, sessionId: string, pinned: boolean): Promise<void> {
   try {
-    await backend.chats.setPinned(folderPath, sessionId, pinned)
+    await backend.chats.setPinned(hostOf(folderPath), sessionId, pinned)
   } catch (error) {
     notify.error(pinned ? 'Pin chat failed' : 'Unpin chat failed', getErrorMessage(error))
   }

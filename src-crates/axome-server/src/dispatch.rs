@@ -27,7 +27,7 @@ use axome_protocol::{
     server_config::{RelayConfig, RelayProbe, ServerConfigView},
     settings::RemoteSettings,
 };
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::sync::{Mutex, Semaphore};
 
 /// Network and web connections share one budget; loopback has its own, so
@@ -39,7 +39,6 @@ const MAX_ACTIVE_REQUESTS: usize = 64;
 const PAIR_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) struct ServerContext {
-    pub authorized_keys_file: Option<PathBuf>,
     pub local_client: MachineId,
     pub config: RunningConfig,
     pub identity: Arc<axome_client::Identity>,
@@ -111,18 +110,10 @@ impl ServerContext {
             None,
             &Default::default(),
         );
-        Self::new(
-            None,
-            local.id(),
-            identity,
-            host.dirs.clone(),
-            config,
-            events,
-        )
+        Self::new(local.id(), identity, host.dirs.clone(), config, events)
     }
 
     pub(crate) fn new(
-        authorized_keys_file: Option<PathBuf>,
         local_client: MachineId,
         identity: axome_client::Identity,
         dirs: axome_core::HostDirs,
@@ -133,7 +124,6 @@ impl ServerContext {
             .settings
             .remotes;
         Self {
-            authorized_keys_file,
             local_client,
             identity: Arc::new(identity),
             network: NetworkSlot::default(),
@@ -642,7 +632,7 @@ impl DispatchRuntime<'_> {
     }
 
     async fn devices_list(&self) -> Result<Vec<PairedDevice>, WireError> {
-        let extra = self.context.authorized_keys_file.clone();
+        let extra = self.context.config.authorized_keys_file.clone();
         self.with_config(move |host, _| Ok(auth::list(&host.dirs.config, extra.as_deref())))
             .await
     }
@@ -653,7 +643,7 @@ impl DispatchRuntime<'_> {
     }
 
     async fn remove_peer(&self, key: MachineId, member: bool) -> Result<(), WireError> {
-        let extra = self.context.authorized_keys_file.clone();
+        let extra = self.context.config.authorized_keys_file.clone();
         let _pairing = self.context.pairing.lock().await;
         self.on_host(move |host| {
             if extra.is_some_and(|path| auth::file_contains_id(&path, key)) {
@@ -708,7 +698,7 @@ impl DispatchRuntime<'_> {
 
     async fn apply_network(&self, enabled: bool) -> Result<(), WireError> {
         let config = &self.context.config;
-        if config.listen.is_some() {
+        if config.listen_override.is_some() {
             return Err(
                 ApiError::InvalidArgument("Network access is set by --listen".into()).into(),
             );
@@ -724,21 +714,19 @@ impl DispatchRuntime<'_> {
             })
             .await?;
         let listen = previous.listen;
+        // Unchanged state is a no-op: a hand-edited address waits for a restart.
         if config.network() != enabled {
-            match self
+            if let Err(error) = self
                 .context
                 .network
-                .apply(self.host, self.context, enabled.then_some(listen))
+                .listen(self.host, self.context, listen, enabled)
                 .await
             {
-                Ok(bound) => config.update_network(listen, bound),
-                Err(error) => {
-                    config.write_network(previous.network)?;
-                    return Err(ApiError::InvalidArgument(format!(
-                        "Cannot listen on {listen}: {error}"
-                    ))
-                    .into());
-                }
+                config.write_network(previous.network)?;
+                return Err(ApiError::InvalidArgument(format!(
+                    "Cannot listen on {listen}: {error}"
+                ))
+                .into());
             }
         }
         self.context.config_changed();
@@ -1252,7 +1240,7 @@ impl DispatchRuntime<'_> {
             return Err(ApiError::InvalidArgument("Not a coordinator".into()).into());
         }
         let _pairing = self.context.pairing.lock().await;
-        let extra = self.context.authorized_keys_file.clone();
+        let extra = self.context.config.authorized_keys_file.clone();
         let dirs = self.host.dirs.clone();
         let persisted = tokio::task::spawn_blocking(move || -> Result<bool, WireError> {
             // A shared key can become a direct pairing; only a direct grant
@@ -1303,7 +1291,11 @@ mod tests {
         test_future::pending,
         test_support::isolated,
     };
-    use std::{fs, path::Path, process::Command};
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        process::Command,
+    };
 
     struct WorktreeFixture {
         scratch: tempfile::TempDir,

@@ -1,6 +1,6 @@
 use axome_client::transport::{Connection, RecvStream, SendStream};
 use axome_client::wire::{self, JSON_TAG, RAW_TAG};
-use axome_protocol::rpc::MAX_FRAME_BYTES;
+use axome_protocol::rpc::{Response, WireError, MAX_FRAME_BYTES};
 use axum::{
     body::Bytes,
     extract::ws::{CloseFrame, Message, WebSocket},
@@ -73,6 +73,14 @@ impl StreamWriter {
                     .map_err(|_| "stream write timed out".to_owned())?
                     .map_err(|error| format!("write stream frame: {error}"))
             }
+        }
+    }
+
+    /// Turn a stream away before it serves: every stream kind's refusal is one
+    /// `Response::Err` frame, then the end of the stream.
+    pub(crate) async fn refuse(&mut self, error: WireError) {
+        if self.write_json(&Response::Err(error)).await.is_ok() {
+            let _ = self.finish().await;
         }
     }
 

@@ -340,7 +340,7 @@ async fn invalidate(context: &ServerContext, removed: Vec<String>) {
             continue;
         };
         let dirs = context.dirs.clone();
-        let extra = context.authorized_keys_file.clone();
+        let extra = context.config.authorized_keys_file.clone();
         if !tokio::task::spawn_blocking(move || {
             auth::is_authorized(&dirs.config, &dirs.data, key, extra.as_deref())
         })

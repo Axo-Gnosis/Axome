@@ -1,5 +1,5 @@
 import { backend } from '$lib/api/backend'
-import { EMPTY_PTY_CURSOR, type PtySinks } from '$lib/api/client.streams'
+import { createStreams, EMPTY_PTY_CURSOR, type PtySinks } from '$lib/api/client.streams'
 import { Terminal } from '@xterm/xterm'
 import assert from 'node:assert/strict'
 import { test, type TestContext } from 'node:test'
@@ -204,6 +204,47 @@ test('delta and idle remounts retain split UTF-8/OSC state without accepting sta
   assert.deepEqual(xtermTitles, ['λ'])
   assert.deepEqual(events, ['started', 'exit'])
   assert.equal(manager.getLastError(), null)
+})
+
+test('a launch refused by an unreachable machine stays attached through the retry', async (t) => {
+  const { manager, mount, renderers } = harness(t)
+  const json = (value: unknown) => new TextEncoder().encode('\0' + JSON.stringify(value))
+  const opens: number[] = []
+  const streams = createStreams({
+    rpc: async () => undefined as never,
+    carrier: {
+      openControl: () => Promise.reject(new Error('no control in this test')),
+      async openStream(_, _open, on) {
+        if (opens.push(opens.length) === 1) {
+          on.frame(json({ Err: { kind: 'host_unavailable', host: 'a'.repeat(64), message: 'unreachable' } }))
+        } else {
+          on.frame(json({ kind: 'reset', cursor: cursor(0, 0, 'live'), lost_bytes: 0 }))
+          on.frame(Uint8Array.of(1, 0, 0, 0, 0, 0, 0, 0, 0, ...encode('prompt')))
+          on.frame(json({ kind: 'event', sequence: 0, event: { type: 'synced', run_id } }))
+        }
+        return { send: async () => {}, close: on.close }
+      }
+    },
+    connectionId: () => 'connection',
+    onLspDisconnected() {},
+    emitLocal() {}
+  })
+  streams.controlReady(1)
+  t.after(() => streams.dispose())
+  const reconnecting: boolean[] = []
+  manager.registerReconnectListener((value) => reconnecting.push(value))
+  const surface = mount()
+  await surface.ready
+
+  // The first replay waits out the refusal and the one-second reopen.
+  await manager.launch((params, sinks) =>
+    streams.attachPty({ ...params, terminal: { type: 'shell' }, cursor: EMPTY_PTY_CURSOR }, sinks)
+  )
+
+  assert.deepEqual(opens, [0, 1])
+  assert.deepEqual(reconnecting, [false, true, false], 'registration reports the idle state first')
+  assert.equal(manager.getLastError(), null)
+  assert.deepEqual(await lines(renderers[0]), ['prompt'])
 })
 
 test('a new incarnation under the same shell ID replaces the renderer and drops incomplete parser state', async (t) => {
