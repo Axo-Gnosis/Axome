@@ -4,7 +4,7 @@
   import * as Dialog from '$lib/components/ui/dialog'
   import { Spinner } from '$lib/components/ui/progress'
   import { getHostConnection } from '$lib/api/hostConnection.svelte'
-  import { getHostTransport } from '$lib/api/transport'
+  import { getHostClient } from '$lib/api/client'
   import { suspendKeybindings } from '$lib/features/command-palette/shortcuts/keybindings.svelte'
   import { requireNative, type LocalServiceStatus } from '$lib/platform'
   import { getErrorMessage } from '$lib/utils/client-error'
@@ -24,6 +24,8 @@
     revision++
     status = next
     error = ''
+    // Another window started or reached the service: follow it without waiting for the backoff.
+    if (next.state === 'connected' && !connected) getHostClient().reconnect(false)
   }
 
   async function connect(action?: 'restart' | 'retry') {
@@ -33,10 +35,9 @@
     try {
       unsubscribe ??= await native.service.onStatus(update)
       if (disposed) return unsubscribe()
-      if (action) {
-        await native.service[action]()
-        getHostTransport().reconnect()
-      }
+      if (action === 'restart') await native.service.restart()
+      // The user asked: this connect may start a stopped service.
+      if (action) getHostClient().reconnect(true)
       // A status event during the read supersedes the snapshot.
       const current = revision
       const snapshot = await native.service.status()
@@ -71,7 +72,7 @@
 {#snippet state()}
   <div class="flex flex-col items-center gap-4 text-center" aria-live="polite">
     {#if status.state === 'incompatible'}
-      <p>The running Axome service is version {status.serviceVersion} and can't talk to this app.</p>
+      <p>The running Axome service speaks {status.serviceProtocol} and can't talk to this app.</p>
     {:else if status.state === 'unavailable'}
       <p class="break-words whitespace-pre-line">{status.message}</p>
       {#if !status.canStart}<code class="font-mono text-muted select-text">axome-server serve</code>{/if}

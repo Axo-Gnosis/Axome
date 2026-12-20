@@ -1,23 +1,19 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { locationKey } from '$lib/utils/location'
-import { dispatchHostEvent, qualifyReply, routeOpen, routeRequest } from './client.locations'
+import { dispatchHostEvent, qualifyReply, routeRequest } from './client.locations'
 import { normalizeWireError } from './client.protocol'
 
 const host = 'a'.repeat(64)
 const path = '/p#?%'
 const key = locationKey(host, path)
 const other = locationKey('b'.repeat(64), path)
-const owners = { lspHosts: new Map([['session', host]]) }
 
 test('only location arguments determine the destination, and nested schemas keep their casing', () => {
   const cases: [string, object, object][] = [
     ['folder_resolve', { path: key }, { path }],
     ['file_write', { projectPath: key, content: other }, { project_path: path, content: other }],
     ['chat_prompt', { folderPath: key, parts: [{ path: other }] }, { folder_path: path, parts: [{ path: other }] }],
-    ['active_work_list', { server: host }, {}],
-    ['chats_list', { server: host }, {}],
-    ['list_completed_terminals', { server: host }, {}],
     ['chat_done', { folderPath: key, sessionId: 's' }, { folder_path: path, session_id: 's' }],
     ['axo_extensions_get', { scopeFolder: key }, { scope_folder: path }],
     [
@@ -33,8 +29,7 @@ test('only location arguments determine the destination, and nested schemas keep
       { path, op: { kind: 'add', destination: path } }
     ],
     ['lsp_start', { folderPath: key, rootPath: key }, { folder_path: path, root_path: path }],
-    ['lsp_start', { folderPath: key, rootPath: other }, { folder_path: path, root_path: other }],
-    ['lsp_stop', { sessionId: 'session' }, { session_id: 'session' }]
+    ['lsp_start', { folderPath: key, rootPath: other }, { folder_path: path, root_path: other }]
   ]
   for (const kind of ['remove', 'migrate']) {
     cases.push([
@@ -43,20 +38,28 @@ test('only location arguments determine the destination, and nested schemas keep
       { path, op: { kind, worktreePath: path } }
     ])
   }
-  for (const [method, values, params] of cases)
-    assert.deepEqual(routeRequest(method, values, owners), { host, params }, method)
+  for (const [method, values, params] of cases) assert.deepEqual(routeRequest(method, values), { host, params }, method)
   const transfer = { sourceHost: host, folderPath: path, sessionId: 's', targetHost: null, targetFolder: '/to' }
-  assert.deepEqual(routeRequest('chat_transfer', transfer, owners, key), {
+  assert.deepEqual(routeRequest('chat_transfer', transfer), {
     host: null,
     params: { source_host: host, folder_path: path, session_id: 's', target_host: null, target_folder: '/to' }
   })
-  assert.deepEqual(routeRequest('folder_home', {}, owners, key), { host, params: {} })
-  const open = { kind: 'lsp', session_id: 'session' }
-  assert.deepEqual(routeOpen(open, owners), { host, open })
-  assert.deepEqual(routeOpen({ kind: 'file_read', project_path: key, file_path: 'a' }, owners), {
+  for (const method of ['folder_home', 'chats_list', 'active_work_list', 'list_completed_terminals'])
+    assert.deepEqual(routeRequest(method, {}, host), { host, params: {} }, method)
+  assert.deepEqual(routeRequest('lsp_stop', { sessionId: 's' }, host), { host, params: { session_id: 's' } })
+})
+
+test('an explicit host owns unqualified paths and refuses locations on another machine', () => {
+  assert.deepEqual(routeRequest('axo_extensions_get', { scopeFolder: key }, host), {
     host,
-    open: { kind: 'file_read', project_path: path, file_path: 'a' }
+    params: { scope_folder: path }
   })
+  assert.deepEqual(routeRequest('axo_extensions_get', { scopeFolder: path }, host), {
+    host,
+    params: { scope_folder: path }
+  })
+  for (const explicit of [null, 'b'.repeat(64)])
+    assert.throws(() => routeRequest('axo_extensions_get', { scopeFolder: key }, explicit), /Invalid argument/)
 })
 
 test('paste and worktree operations reject mixed machines, including unqualified paths', () => {
@@ -69,8 +72,7 @@ test('paste and worktree operations reject mixed machines, including unqualified
       ['git_worktree', { path: key, op: { kind: 'add', destination: foreign } }],
       ['git_worktree', { path: key, op: { kind: 'migrate', worktreePath: foreign } }]
     ]
-    for (const [method, values] of cases)
-      assert.throws(() => routeRequest(method, values, owners), /Invalid argument/, method)
+    for (const [method, values] of cases) assert.throws(() => routeRequest(method, values), /Invalid argument/, method)
   }
 })
 
@@ -132,9 +134,9 @@ test('host events retain relative fields and filter remote machine changes', () 
     [
       'settings_changed',
       { folder_path: path, diagnostics: [{ path }] },
-      { folder_path: key, diagnostics: [{ path: key, origin: 'host' }] }
+      { folder_path: key, diagnostics: [{ path: key }] }
     ],
-    ['settings_changed', { diagnostics: [{ path }] }, { diagnostics: [{ path: key, origin: 'host' }] }],
+    ['settings_changed', { diagnostics: [{ path }] }, { diagnostics: [{ path: key }] }],
     ['tasks_changed', path, key],
     ['nix_changed', path, { folderPath: key }],
     ['chats_changed', null, { server: host }],

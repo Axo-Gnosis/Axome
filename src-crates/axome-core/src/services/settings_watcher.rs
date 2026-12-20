@@ -1,9 +1,9 @@
 use crate::events::{deliver, EventSink, HostEvent};
 use crate::services::settings_resolution::resolve_effective_settings_for_folder_path;
-use axome_protocol::settings::{RemoteSettings, SettingsChangedEvent, SettingsLayerKind};
+use axome_protocol::settings::{SettingsChangedEvent, SettingsLayerKind};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use parking_lot::Mutex;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -17,15 +17,10 @@ struct FolderSettingsWatcher {
     registered_generation: u64,
 }
 
-struct SettingsChanges {
-    generation: AtomicU64,
-    remotes: Mutex<BTreeMap<String, RemoteSettings>>,
-}
-
 pub struct SettingsWatcherService {
     dirs: crate::HostDirs,
     events: EventSink<HostEvent>,
-    changes: Arc<SettingsChanges>,
+    generation: Arc<AtomicU64>,
     on_models_file: Arc<dyn Fn() + Send + Sync>,
     on_global_settings: Arc<dyn Fn() + Send + Sync>,
     global_watcher: Mutex<Option<RecommendedWatcher>>,
@@ -39,16 +34,10 @@ impl SettingsWatcherService {
         on_models_file: Arc<dyn Fn() + Send + Sync>,
         on_global_settings: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
-        let remotes = resolve_effective_settings_for_folder_path(&dirs, None)
-            .settings
-            .remotes;
         Self {
             events,
             dirs,
-            changes: Arc::new(SettingsChanges {
-                generation: AtomicU64::new(0),
-                remotes: Mutex::new(remotes),
-            }),
+            generation: Arc::new(AtomicU64::new(0)),
             on_models_file,
             on_global_settings,
             global_watcher: Mutex::new(None),
@@ -57,14 +46,14 @@ impl SettingsWatcherService {
     }
 
     pub fn generation(&self) -> u64 {
-        self.changes.generation.load(Ordering::Acquire)
+        self.generation.load(Ordering::Acquire)
     }
 
     pub fn notify(&self, layer: SettingsLayerKind, folder: Option<&Path>) {
         if matches!(layer, SettingsLayerKind::Global) {
             (self.on_global_settings)();
         }
-        emit_settings_changed(&self.dirs, &self.events, &self.changes, layer, folder);
+        emit_settings_changed(&self.dirs, &self.events, &self.generation, layer, folder);
     }
 
     pub fn is_watching(&self, folder: &Path) -> bool {
@@ -95,7 +84,7 @@ impl SettingsWatcherService {
         let watch_path = existing_watch_parent(&settings_file)
             .ok_or_else(|| format!("No existing parent for {}", settings_file.display()))?;
         let events = Arc::clone(&self.events);
-        let changes = Arc::clone(&self.changes);
+        let generation = Arc::clone(&self.generation);
         let settings_file_for_events = settings_file.clone();
         let dirs = self.dirs.clone();
         let models_file = self.dirs.models_path();
@@ -115,7 +104,7 @@ impl SettingsWatcherService {
                 return;
             }
             on_global_settings();
-            emit_settings_changed(&dirs, &events, &changes, SettingsLayerKind::Global, None);
+            emit_settings_changed(&dirs, &events, &generation, SettingsLayerKind::Global, None);
         })
         .map_err(|error| format!("Failed to create global settings watcher: {error}"))?;
 
@@ -152,7 +141,7 @@ impl SettingsWatcherService {
 
         let settings_file = crate::dirs::folder_settings_path(&folder_path);
         let events = Arc::clone(&self.events);
-        let changes = Arc::clone(&self.changes);
+        let generation = Arc::clone(&self.generation);
         let settings_file_for_events = settings_file.clone();
         let folder_path_for_events = folder_path.clone();
         let directory_generation = Arc::new(AtomicU64::new(0));
@@ -177,7 +166,7 @@ impl SettingsWatcherService {
             emit_settings_changed(
                 &dirs,
                 &events,
-                &changes,
+                &generation,
                 SettingsLayerKind::Folder,
                 Some(folder_path_for_events.as_path()),
             );
@@ -236,21 +225,12 @@ fn is_settings_event_path(path: &Path, settings_file: &Path) -> bool {
 fn emit_settings_changed(
     dirs: &crate::HostDirs,
     events: &EventSink<HostEvent>,
-    changes: &SettingsChanges,
+    generation: &AtomicU64,
     layer: SettingsLayerKind,
     folder_path: Option<&Path>,
 ) {
-    let generation = changes.generation.fetch_add(1, Ordering::AcqRel) + 1;
-    // Explicit writes and filesystem notifications can observe the same edit.
-    let previous = matches!(layer, SettingsLayerKind::Global).then(|| changes.remotes.lock());
-    let resolved = resolve_effective_settings_for_folder_path(dirs, folder_path);
-    if let Some(mut previous) = previous {
-        if *previous != resolved.settings.remotes {
-            *previous = resolved.settings.remotes;
-            deliver(events, HostEvent::MachinesChanged);
-        }
-    }
-    let diagnostics = resolved.diagnostics;
+    let generation = generation.fetch_add(1, Ordering::AcqRel) + 1;
+    let diagnostics = resolve_effective_settings_for_folder_path(dirs, folder_path).diagnostics;
     deliver(
         events,
         HostEvent::SettingsChanged(SettingsChangedEvent {

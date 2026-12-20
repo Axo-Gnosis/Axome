@@ -28,7 +28,6 @@ fn copy_folder(path: &str) -> Result<PathBuf, ApiError> {
 
 impl Host {
     pub fn chats_sweep(&self) {
-        self.session_index.bind_runtime();
         self.session_index.sweep();
     }
 

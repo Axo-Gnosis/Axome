@@ -1,18 +1,19 @@
 // Typed host API shared by the desktop and web transports.
 
-import {
-  getHostTransport,
-  type ChatSinks,
-  type ChatStreamRequest,
-  type PtyAttachRequest,
-  type PtySinks,
-  type PtyStreamHandle,
-  type ShellStreamRequest,
-  type StreamHandle,
-  type TaskStreamRequest,
-  type Unsubscribe
-} from './transport'
-import { locationKey, splitLocation } from '$lib/utils/location'
+import { getHostClient, type Unsubscribe } from './client'
+import type { FileBytes } from './client.files'
+import type {
+  ChatAttachParams,
+  ChatSinks,
+  LspSinks,
+  PtyAttachParams,
+  PtySinks,
+  PtyStreamHandle,
+  ShellStartParams,
+  StreamHandle,
+  TaskStartParams
+} from './client.streams'
+import { hostOf, locationKey, splitLocation } from '$lib/utils/location'
 import type {
   ActiveWorkSnapshot,
   Machine,
@@ -21,9 +22,7 @@ import type {
   Member,
   Membership,
   PairedDevice,
-  RunStatusEvent,
   CompletedTerminalItem,
-  ProjectMenuConfig,
   AxoSettings,
   AxoExtensions,
   AxoEnabledExtension,
@@ -145,13 +144,20 @@ import type {
 } from '$lib/types/backend'
 
 // Keep the command names and argument shapes at the host facade boundary.
+// Location arguments select the machine.
 function call<T>(method: string, params: object = {}): Promise<T> {
-  return getHostTransport().call<T>(method, params)
+  return getHostClient().rpc<T>(method, params)
 }
 
-// Host selection belongs to the transport, not to the daemon RPC payload.
+// Host selection belongs to the client, not to the daemon RPC payload: `hostFolder` is any
+// location on the machine (none means this one), and location arguments must agree with it.
 function callOnHost<T>(method: string, hostFolder: string | null | undefined, params: object = {}): Promise<T> {
-  return getHostTransport().call<T>(method, params, hostFolder ?? null)
+  return getHostClient().rpc<T>(method, params, hostOf(hostFolder))
+}
+
+// Machine-wide calls name the machine by id; null is this one.
+function callOnMachine<T>(method: string, host: string | null | undefined): Promise<T> {
+  return getHostClient().rpc<T>(method, {}, host ?? null)
 }
 
 export const backend = {
@@ -187,16 +193,16 @@ export const backend = {
       return call('membership_leave')
     },
     onChanged(handler: () => void): Promise<Unsubscribe> {
-      return getHostTransport().subscribe('machines-changed', handler)
+      return getHostClient().subscribe('machines-changed', handler)
     },
     statuses(): Record<string, MachineStatus> {
-      return getHostTransport().statuses()
+      return getHostClient().statuses()
     },
     onStatus(handler: (event: MachineStatusEvent) => void): Promise<Unsubscribe> {
-      return getHostTransport().subscribe('machine-status', handler)
+      return getHostClient().subscribe('machine-status', handler)
     },
     async reconnect(host: string): Promise<void> {
-      await callOnHost('app_runtime_info', locationKey(host, '/'))
+      await callOnMachine('app_runtime_info', host)
     }
   },
 
@@ -215,12 +221,6 @@ export const backend = {
     },
     remove(id: string): Promise<void> {
       return call('device_remove', { id })
-    }
-  },
-
-  runs: {
-    onStatus(handler: (event: RunStatusEvent) => void): Promise<Unsubscribe> {
-      return getHostTransport().subscribe('run-status', handler)
     }
   },
 
@@ -244,7 +244,7 @@ export const backend = {
       return call('server_config_probe_relay', { url })
     },
     onChanged(handler: () => void): Promise<Unsubscribe> {
-      return getHostTransport().subscribe('service-config-changed', handler)
+      return getHostClient().subscribe('service-config-changed', handler)
     }
   },
 
@@ -256,24 +256,21 @@ export const backend = {
 
   activeWork: {
     list(server: string | null): Promise<ActiveWorkSnapshot> {
-      return call<ActiveWorkSnapshot>('active_work_list', server === null ? {} : { server })
+      return callOnMachine<ActiveWorkSnapshot>('active_work_list', server)
     },
     onChanged(handler: (server: string | null) => void): Promise<Unsubscribe> {
-      return getHostTransport().subscribe<{ server: string | null }>('active-work-changed', ({ server }) =>
+      return getHostClient().subscribe<{ server: string | null }>('active-work-changed', ({ server }) =>
         handler(server)
       )
     }
   },
 
   folders: {
-    menuConfig(folderPath: string): Promise<ProjectMenuConfig> {
-      return call<ProjectMenuConfig>('project_menu_config', { folderPath })
-    },
     env(folderPath: string): Promise<Record<string, string>> {
       return call('folder_env', { folderPath })
     },
     claim(folderPath: string): Promise<void> {
-      return call<void>('folder_claim', { folderPath })
+      return getHostClient().claimFolder(folderPath)
     },
     /** Canonicalize a folder path; rejects missing paths and non-directories. */
     resolve(path: string): Promise<FolderInfo> {
@@ -288,24 +285,24 @@ export const backend = {
     },
     /** Canonical home folder of `server`, or of this host when omitted. */
     home(server?: string | null): Promise<string> {
-      return callOnHost('folder_home', server ? locationKey(server, '/') : null)
+      return callOnMachine('folder_home', server)
     },
     /** Canonical process working folder of `server`, or of this host when omitted. */
     workingDirectory(server?: string | null): Promise<string> {
-      return callOnHost('folder_working_directory', server ? locationKey(server, '/') : null)
+      return callOnMachine('folder_working_directory', server)
     },
     /** Drop this client's host resources scoped to a folder. */
     release(folderPath: string): Promise<void> {
-      return call<void>('folder_release', { folderPath })
+      return getHostClient().releaseFolder(folderPath)
     }
   },
 
   chats: {
     list(server: string | null): Promise<ChatList> {
-      return call('chats_list', server === null ? {} : { server })
+      return callOnMachine('chats_list', server)
     },
     home(server?: string | null): Promise<string> {
-      return callOnHost('chats_home', server ? locationKey(server, '/') : null)
+      return callOnMachine('chats_home', server)
     },
     setPinned(folderPath: string, sessionId: string, pinned: boolean): Promise<void> {
       return call('chat_set_pinned', { folderPath, sessionId, pinned })
@@ -329,7 +326,7 @@ export const backend = {
       return { folderPath: locationKey(targetHost, result.folderPath), sessionId: result.sessionId }
     },
     onChanged(handler: (server: string | null) => void): Promise<Unsubscribe> {
-      return getHostTransport().subscribe<{ server: string | null }>('chats-changed', ({ server }) => handler(server))
+      return getHostClient().subscribe<{ server: string | null }>('chats-changed', ({ server }) => handler(server))
     }
   },
 
@@ -455,8 +452,8 @@ export const backend = {
     ): Promise<string> {
       return call<string>('chat_accept_plan', { folderPath, sessionId, callId, saveAs, then })
     },
-    attach(params: ChatStreamRequest['params'], sinks: ChatSinks): StreamHandle<void> {
-      return getHostTransport().openStream({ method: 'chat_attach', params }, sinks)
+    attach(params: ChatAttachParams, sinks: ChatSinks): StreamHandle<void> {
+      return getHostClient().attachChat(params, sinks)
     }
   },
 
@@ -467,15 +464,19 @@ export const backend = {
     listForFolder(folderPath: string): Promise<ShellListing> {
       return call<ShellListing>('shell_list_for_folder', { folderPath })
     },
-    start(params: ShellStreamRequest['params'], sinks: PtySinks): PtyStreamHandle {
-      return getHostTransport().openStream({ method: 'shell_start', params }, sinks)
+    /** The folder's presets, read without claiming it. */
+    preview(folderPath: string): Promise<ShellListing> {
+      return call<ShellListing>('shell_list_preview', { folderPath })
+    },
+    start(params: ShellStartParams, sinks: PtySinks): PtyStreamHandle {
+      return getHostClient().startShell(params, sinks)
     }
   },
 
   pty: {
     /** Subscribe to an existing terminal without launching a process. */
-    attach(params: PtyAttachRequest['params'], sinks: PtySinks): PtyStreamHandle {
-      return getHostTransport().openStream({ method: 'pty_attach_view', params }, sinks)
+    attach(params: PtyAttachParams, sinks: PtySinks): PtyStreamHandle {
+      return getHostClient().attachPty(params, sinks)
     },
     /** End the process; the run stays listed as finished with its exit code and output tail. */
     stop(folderPath: string, runId: string, identity: TerminalIdentity): Promise<void> {
@@ -487,7 +488,7 @@ export const backend = {
     },
     /** Finished runs on one machine, newest first. */
     listCompleted(server: string | null): Promise<CompletedTerminalItem[]> {
-      return call('list_completed_terminals', server === null ? {} : { server })
+      return callOnMachine('list_completed_terminals', server)
     }
   },
 
@@ -509,7 +510,7 @@ export const backend = {
       return call<void>('git_watch', { projectPath })
     },
     onChanged(handler: (event: GitChangedEvent) => void): Promise<Unsubscribe> {
-      return getHostTransport().subscribe('git-changed', handler)
+      return getHostClient().subscribe('git-changed', handler)
     },
     getGraph(path: string, limit = 100): Promise<GraphCommit[]> {
       return call<GraphCommit[]>('git_get_graph', { path, limit })
@@ -650,13 +651,23 @@ export const backend = {
       version: string,
       size: number
     ): Promise<FileContent> {
-      return call<FileContent>('file_read_stream', { requestId, projectPath: folderPath, filePath, version, size })
+      return getHostClient().readFile({ requestId, projectPath: folderPath, filePath, version, size })
     },
-    cancelReadStream(requestId: string): Promise<void> {
-      return call<void>('file_read_stream_cancel', { requestId })
+    /** Binary-safe `readStream`, sharing its queue, slots and cancellation. */
+    readStreamBytes(
+      requestId: string,
+      folderPath: string,
+      filePath: string,
+      version: string,
+      size: number
+    ): Promise<FileBytes> {
+      return getHostClient().readFileBytes({ requestId, projectPath: folderPath, filePath, version, size })
+    },
+    cancelReadStream(requestId: string): void {
+      getHostClient().cancelFileRead(requestId)
     },
     onReadProgress(handler: (event: FileReadProgress) => void): Promise<Unsubscribe> {
-      return getHostTransport().subscribe('file-read-progress', handler)
+      return getHostClient().subscribe('file-read-progress', handler)
     },
     /** One directory as the explorer renders it. `dirPath` '' is the project root. */
     readDir(projectPath: string, dirPath: string, showHidden: boolean): Promise<ExplorerDirEntry[]> {
@@ -669,10 +680,7 @@ export const backend = {
     /** This stream watches one entry without claiming, focusing, or saving its parent. */
     async watch(projectPath: string, filePath: string, signal: AbortSignal, onChanged: () => void): Promise<void> {
       signal.throwIfAborted()
-      const watch = getHostTransport().openStream(
-        { method: 'file_watch', params: { projectPath, filePath } },
-        { onChanged }
-      )
+      const watch = getHostClient().watchFile({ projectPath, filePath }, { onChanged })
       const stop = () => watch.dispose()
       signal.addEventListener('abort', stop, { once: true })
       try {
@@ -685,16 +693,16 @@ export const backend = {
     },
     /** Watch exactly the directories currently rendered. */
     watchDirs(projectPath: string, dirs: string[]): Promise<void> {
-      return call<void>('files_watch_dirs', { projectPath, dirs })
+      return getHostClient().watchDirs(projectPath, dirs)
     },
     onChanged(handler: (event: FilesChangedEvent) => void): Promise<Unsubscribe> {
-      return getHostTransport().subscribe('files-changed', handler)
+      return getHostClient().subscribe('files-changed', handler)
     },
     onPathChanged(handler: (event: FilePathChangedPayload) => void): Promise<Unsubscribe> {
-      return getHostTransport().subscribe('file-path-changed', handler)
+      return getHostClient().subscribe('file-path-changed', handler)
     },
     onDeleted(handler: (event: FileDeletedPayload) => void): Promise<Unsubscribe> {
-      return getHostTransport().subscribe('file-deleted', handler)
+      return getHostClient().subscribe('file-deleted', handler)
     },
     /**
      * File text plus the version of the bytes read, for conflict-checked writes.
@@ -755,7 +763,7 @@ export const backend = {
 
   nix: {
     onChanged(handler: (event: { folderPath: string }) => void): Promise<Unsubscribe> {
-      return getHostTransport().subscribe('nix-changed', handler)
+      return getHostClient().subscribe('nix-changed', handler)
     },
     detect(folderPath: string): Promise<NixDetection> {
       return call<NixDetection>('nix_detect', { folderPath })
@@ -837,10 +845,10 @@ export const backend = {
       return callOnHost('axo_usage_refresh', folderPath, { providers })
     },
     onModelsChanged(handler: (event: { server: string | null }) => void): Promise<Unsubscribe> {
-      return getHostTransport().subscribe('models-changed', handler)
+      return getHostClient().subscribe('models-changed', handler)
     },
     onUsageChanged(handler: (event: { server: string | null }) => void): Promise<Unsubscribe> {
-      return getHostTransport().subscribe('usage-changed', handler)
+      return getHostClient().subscribe('usage-changed', handler)
     },
     extensions(scopeFolder: string | null, folderPath?: string | null): Promise<AxoExtensions> {
       return callOnHost('axo_extensions_get', folderPath, { scopeFolder })
@@ -886,7 +894,7 @@ export const backend = {
       return callOnHost('axo_extensions_check_bun', folderPath)
     },
     onExtensionsChanged(handler: (event: { server: string | null }) => void): Promise<Unsubscribe> {
-      return getHostTransport().subscribe('extensions-changed', handler)
+      return getHostClient().subscribe('extensions-changed', handler)
     },
     onExtensionStopped(
       handler: (event: {
@@ -896,7 +904,7 @@ export const backend = {
         problem: AxoExtensionProblem
       }) => void
     ): Promise<Unsubscribe> {
-      return getHostTransport().subscribe('extension-stopped', handler)
+      return getHostClient().subscribe('extension-stopped', handler)
     },
     loginStart(
       provider: string,
@@ -963,7 +971,7 @@ export const backend = {
     onCaptureChanged(
       handler: (event: { server: string | null; capture: MemoryCaptureRun; notify: boolean }) => void
     ): Promise<Unsubscribe> {
-      return getHostTransport().subscribe('memory-capture-changed', handler)
+      return getHostClient().subscribe('memory-capture-changed', handler)
     }
   },
 
@@ -1013,7 +1021,7 @@ export const backend = {
       return call<SettingsFileResult>('settings_open_folder_file', { folderPath })
     },
     onChanged(handler: (event: SettingsChangedEvent) => void): Promise<Unsubscribe> {
-      return getHostTransport().subscribe('settings-changed', handler)
+      return getHostClient().subscribe('settings-changed', handler)
     },
     setWindow(settings: WindowSettings): Promise<WindowSettings> {
       return call<WindowSettings>('settings_set_window', { settings })
@@ -1070,7 +1078,7 @@ export const backend = {
 
   notes: {
     onChanged(handler: (event: { folderPath: string }) => void): Promise<Unsubscribe> {
-      return getHostTransport().subscribe('notes-changed', handler)
+      return getHostClient().subscribe('notes-changed', handler)
     },
     list(folderPath: string): Promise<Note[]> {
       return call<Note[]>('notes_list', { folderPath })
@@ -1095,14 +1103,14 @@ export const backend = {
 
   tasks: {
     onChanged(handler: (folderPath: string) => void): Promise<Unsubscribe> {
-      return getHostTransport().subscribe('tasks-changed', handler)
+      return getHostClient().subscribe('tasks-changed', handler)
     },
     /** Return the parsed task list for a folder. Empty array when no `.axome/tasks.jsonc` exists. */
     list(folderPath: string): Promise<TaskDefinition[]> {
       return call<TaskDefinition[]>('tasks_list', { folderPath })
     },
-    start(params: TaskStreamRequest['params'], sinks: PtySinks): PtyStreamHandle {
-      return getHostTransport().openStream({ method: 'tasks_start', params }, sinks)
+    start(params: TaskStartParams, sinks: PtySinks): PtyStreamHandle {
+      return getHostClient().startTask(params, sinks)
     }
   },
 
@@ -1129,21 +1137,15 @@ export const backend = {
       folderPath: string,
       serverDefinitionId: string,
       rootPath: string,
-      sinks: { onEvent: (event: LspEvent) => void }
+      sinks: LspSinks
     ): StreamHandle<void> {
-      return getHostTransport().openStream(
-        {
-          method: 'lsp_start',
-          params: { sessionId, folderPath, serverDefinitionId, rootPath }
-        },
-        sinks
-      )
+      return getHostClient().startLsp({ sessionId, folderPath, serverDefinitionId, rootPath }, sinks)
     },
     send(sessionId: string, messageJson: string): Promise<void> {
-      return call<void>('lsp_send', { sessionId, messageJson })
+      return getHostClient().sendLsp(sessionId, messageJson)
     },
     stop(sessionId: string): Promise<void> {
-      return call<void>('lsp_stop', { sessionId })
+      return getHostClient().stopLsp(sessionId)
     }
   }
 }

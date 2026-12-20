@@ -227,7 +227,6 @@ impl RunningConfig {
             coordinator: self.coordinator(),
             listen: self.bound().unwrap_or(listen).to_string(),
             network: self.network(),
-            port_mapping: self.port_mapping,
             config_path: self.path.to_string_lossy().into_owned(),
             writable: writable(&self.path),
             listen_overridden: self.listen.is_some(),

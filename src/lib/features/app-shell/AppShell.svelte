@@ -83,7 +83,6 @@
     let disposed = false
 
     const listeners = [
-      backend.runs.onStatus(terminals.updateRunStatus),
       backend.settings.onChanged((event) => {
         if (event.layer === 'global') void reloadSettings()
         refreshChatModels(event)

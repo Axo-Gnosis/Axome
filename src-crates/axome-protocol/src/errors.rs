@@ -1,9 +1,10 @@
 use crate::rpc::WireError;
-use serde::{ser::SerializeStruct, Serialize};
+use serde::Serialize;
 
 /// Unified error type returned by host operations and application commands.
 ///
-/// Implements `Serialize` so errors can cross IPC/RPC boundaries as structured JSON.
+/// Serializes as its message, the shape native commands return; typed errors
+/// cross the RPC boundary as [`WireError`].
 #[derive(Debug, thiserror::Error)]
 pub enum ApiError {
     #[error("Database error: {0}")]
@@ -89,127 +90,8 @@ pub enum ApiError {
 }
 
 impl Serialize for ApiError {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        if let ApiError::HostUnavailable { host, message } = self {
-            let mut state = serializer.serialize_struct("ApiError", 3)?;
-            state.serialize_field("kind", "hostUnavailable")?;
-            state.serialize_field("host", host)?;
-            state.serialize_field("message", message)?;
-            return state.end();
-        }
-
-        if let ApiError::BranchUnmerged { branch, message } = self {
-            let mut state = serializer.serialize_struct("ApiError", 3)?;
-            state.serialize_field("kind", "branchUnmerged")?;
-            state.serialize_field("branch", branch)?;
-            state.serialize_field("message", message)?;
-            return state.end();
-        }
-
-        if let ApiError::DirtyWorktree { message } = self {
-            let mut state = serializer.serialize_struct("ApiError", 2)?;
-            state.serialize_field("kind", "dirtyWorktree")?;
-            state.serialize_field("message", message)?;
-            return state.end();
-        }
-
-        if let ApiError::TrashUnavailable { message } = self {
-            let mut state = serializer.serialize_struct("ApiError", 2)?;
-            state.serialize_field("kind", "trashUnavailable")?;
-            state.serialize_field("message", message)?;
-            return state.end();
-        }
-
-        if let ApiError::NoUpstream { branch } = self {
-            let mut state = serializer.serialize_struct("ApiError", 3)?;
-            state.serialize_field("kind", "noUpstream")?;
-            state.serialize_field("branch", branch)?;
-            state.serialize_field("message", &self.to_string())?;
-            return state.end();
-        }
-
-        if let ApiError::PushRejected { .. } = self {
-            let mut state = serializer.serialize_struct("ApiError", 2)?;
-            state.serialize_field("kind", "pushRejected")?;
-            state.serialize_field("message", &self.to_string())?;
-            return state.end();
-        }
-
-        if let ApiError::MergeConflicts { .. } = self {
-            let mut state = serializer.serialize_struct("ApiError", 2)?;
-            state.serialize_field("kind", "mergeConflicts")?;
-            state.serialize_field("message", &self.to_string())?;
-            return state.end();
-        }
-
-        if let ApiError::BranchInWorktree { branch, path } = self {
-            let mut state = serializer.serialize_struct("ApiError", 4)?;
-            state.serialize_field("kind", "branchInWorktree")?;
-            state.serialize_field("branch", branch)?;
-            state.serialize_field("path", path)?;
-            state.serialize_field("message", &self.to_string())?;
-            return state.end();
-        }
-
-        if let ApiError::WorktreeHasChanges { path, .. } = self {
-            let mut state = serializer.serialize_struct("ApiError", 3)?;
-            state.serialize_field("kind", "worktreeHasChanges")?;
-            state.serialize_field("path", path)?;
-            state.serialize_field("message", &self.to_string())?;
-            return state.end();
-        }
-
-        if let ApiError::ConflictMarkers { paths } = self {
-            let mut state = serializer.serialize_struct("ApiError", 3)?;
-            state.serialize_field("kind", "conflictMarkers")?;
-            state.serialize_field("paths", paths)?;
-            state.serialize_field("message", &self.to_string())?;
-            return state.end();
-        }
-
-        if let ApiError::Conflict { current_version } = self {
-            let mut state = serializer.serialize_struct("ApiError", 2)?;
-            state.serialize_field("kind", "conflict")?;
-            state.serialize_field("currentVersion", current_version)?;
-            return state.end();
-        }
-
-        if let ApiError::Deleted { path } = self {
-            let mut state = serializer.serialize_struct("ApiError", 2)?;
-            state.serialize_field("kind", "deleted")?;
-            state.serialize_field("path", path)?;
-            return state.end();
-        }
-
-        if let ApiError::RunLaunchRejected(message) = self {
-            let mut state = serializer.serialize_struct("ApiError", 2)?;
-            state.serialize_field("kind", "runLaunchRejected")?;
-            state.serialize_field("message", message)?;
-            return state.end();
-        }
-
-        if let ApiError::LspAlreadyActive { session_id } = self {
-            let mut state = serializer.serialize_struct("ApiError", 2)?;
-            state.serialize_field("kind", "lspAlreadyActive")?;
-            state.serialize_field("sessionId", session_id)?;
-            return state.end();
-        }
-
-        if let ApiError::TooLarge { size, limit } = self {
-            let mut state = serializer.serialize_struct("ApiError", 4)?;
-            state.serialize_field("kind", "tooLarge")?;
-            state.serialize_field("size", size)?;
-            state.serialize_field("limit", limit)?;
-            state.serialize_field("message", &self.to_string())?;
-            return state.end();
-        }
-
-        // Keep legacy command errors as readable strings. Only typed
-        // branches that frontend code matches directly serialize as objects.
-        serializer.serialize_str(&self.to_string())
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
     }
 }
 
@@ -359,143 +241,10 @@ mod tests {
     }
 
     #[test]
-    fn legacy_errors_still_serialize_as_strings() {
+    fn errors_serialize_as_their_message() {
         assert_eq!(
             serde_json::to_value(ApiError::Io("disk full".to_string())).unwrap(),
             json!("IO error: disk full")
-        );
-    }
-
-    #[test]
-    fn structured_errors_keep_frontend_shape() {
-        assert_eq!(
-            serde_json::to_value(ApiError::BranchUnmerged {
-                branch: "feature".to_string(),
-                message: "merge it first".to_string(),
-            })
-            .unwrap(),
-            json!({
-                "kind": "branchUnmerged",
-                "branch": "feature",
-                "message": "merge it first",
-            })
-        );
-        assert_eq!(
-            serde_json::to_value(ApiError::DirtyWorktree {
-                message: "commit first".to_string(),
-            })
-            .unwrap(),
-            json!({
-                "kind": "dirtyWorktree",
-                "message": "commit first",
-            })
-        );
-        assert_eq!(
-            serde_json::to_value(ApiError::TrashUnavailable {
-                message: "no trash".into(),
-            })
-            .unwrap(),
-            json!({
-                "kind": "trashUnavailable",
-                "message": "no trash",
-            })
-        );
-        assert_eq!(
-            serde_json::to_value(ApiError::NoUpstream {
-                branch: "feature".to_string(),
-            })
-            .unwrap(),
-            json!({
-                "kind": "noUpstream",
-                "branch": "feature",
-                "message": "Branch 'feature' has no upstream branch",
-            })
-        );
-        assert_eq!(
-            serde_json::to_value(ApiError::PushRejected {
-                message: "failed to push some refs".to_string(),
-            })
-            .unwrap(),
-            json!({
-                "kind": "pushRejected",
-                "message": "failed to push some refs",
-            })
-        );
-        assert_eq!(
-            serde_json::to_value(ApiError::MergeConflicts {
-                message: "CONFLICT (content): Merge conflict in a.txt".to_string(),
-            })
-            .unwrap(),
-            json!({
-                "kind": "mergeConflicts",
-                "message": "CONFLICT (content): Merge conflict in a.txt",
-            })
-        );
-        assert_eq!(
-            serde_json::to_value(ApiError::BranchInWorktree {
-                branch: "feature".to_string(),
-                path: "/tmp/worktree".to_string(),
-            })
-            .unwrap(),
-            json!({
-                "kind": "branchInWorktree",
-                "branch": "feature",
-                "path": "/tmp/worktree",
-                "message": "Branch 'feature' is checked out in the worktree at /tmp/worktree",
-            })
-        );
-        assert_eq!(
-            serde_json::to_value(ApiError::WorktreeHasChanges {
-                path: "/tmp/worktree".to_string(),
-                message: "worktree contains modified or untracked files".to_string(),
-            })
-            .unwrap(),
-            json!({
-                "kind": "worktreeHasChanges",
-                "path": "/tmp/worktree",
-                "message": "worktree contains modified or untracked files",
-            })
-        );
-        assert_eq!(
-            serde_json::to_value(ApiError::ConflictMarkers {
-                paths: vec!["a.txt".to_string(), "b.txt".to_string()],
-            })
-            .unwrap(),
-            json!({
-                "kind": "conflictMarkers",
-                "paths": ["a.txt", "b.txt"],
-                "message": "Files still contain conflict markers: a.txt, b.txt",
-            })
-        );
-        assert_eq!(
-            serde_json::to_value(ApiError::Conflict {
-                current_version: "abc123".to_string(),
-            })
-            .unwrap(),
-            json!({
-                "kind": "conflict",
-                "currentVersion": "abc123",
-            })
-        );
-        assert_eq!(
-            serde_json::to_value(ApiError::Deleted {
-                path: "src/main.rs".to_string(),
-            })
-            .unwrap(),
-            json!({
-                "kind": "deleted",
-                "path": "src/main.rs",
-            })
-        );
-        assert_eq!(
-            serde_json::to_value(ApiError::LspAlreadyActive {
-                session_id: "nil:/w@main".to_string(),
-            })
-            .unwrap(),
-            json!({
-                "kind": "lspAlreadyActive",
-                "sessionId": "nil:/w@main",
-            })
         );
         assert_eq!(
             serde_json::to_value(ApiError::TooLarge {
@@ -503,12 +252,7 @@ mod tests {
                 limit: 16
             })
             .unwrap(),
-            json!({
-                "kind": "tooLarge",
-                "size": 20,
-                "limit": 16,
-                "message": "File is 20 bytes; the read limit is 16 bytes",
-            })
+            json!("File is 20 bytes; the read limit is 16 bytes")
         );
     }
 }

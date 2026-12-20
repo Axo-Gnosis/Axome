@@ -102,12 +102,10 @@ macro_rules! axome_rpc_ops {
             AppStateGet => app_state_get(key: String) -> Option<String>;
             #[route(host)]
             AppStatePut => app_state_put(key: String, value_json: String) -> ();
-            #[route(host)]
-            AppStateDelete => app_state_delete(key: String) -> ();
             #[route(manual)]
             AppRuntimeInfo => app_runtime_info() -> $crate::app::AppRuntimeInfo;
             #[route(read)]
-            ProjectMenuConfig => project_menu_config(folder_path: String) -> $crate::folder::ProjectMenuConfig;
+            ShellListPreview => shell_list_preview(folder_path: String) -> $crate::shell::ShellListing;
             #[route(host)]
             ActiveWorkList => active_work_list() -> $crate::active_work::ActiveWorkSnapshot;
             #[route(manual)]

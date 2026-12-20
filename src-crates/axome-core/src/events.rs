@@ -21,7 +21,6 @@ pub enum HostEvent {
     GitChanged(GitChangedEvent),
     SettingsChanged(SettingsChangedEvent),
     ActiveWorkChanged,
-    MachinesChanged,
     TasksChanged(String),
     NixChanged(String),
     ChatsChanged,

@@ -1,5 +1,5 @@
 import { backend } from '$lib/api/backend'
-import type { ChatSinks } from '$lib/api/transport'
+import type { ChatSinks } from '$lib/api/client.streams'
 import type { ChatModelCatalog } from '$lib/types/backend'
 import { useScratchStorage } from './testStorage'
 import assert from 'node:assert/strict'

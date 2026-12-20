@@ -132,7 +132,7 @@
     const requestId = activeStream
     activeStream = null
     progress = null
-    if (requestId) void backend.files.cancelReadStream(requestId).catch(() => {})
+    if (requestId) backend.files.cancelReadStream(requestId)
   }
 
   function formatSize(size: number) {

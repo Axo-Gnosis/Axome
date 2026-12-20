@@ -4,7 +4,7 @@ import { DISCONNECTED, MAX_FRAME_BYTES, utf8ByteLength } from './client.protocol
 
 /** A pipe belongs to this document. A subsequent pipe_open revokes the previous one. */
 export const desktopCarrier: Carrier = {
-  async openControl(on) {
+  async openControl(on, start) {
     const messages = new Channel<string>()
     let closed = false
     let buffered = 0
@@ -18,7 +18,7 @@ export const desktopCarrier: Carrier = {
       if (/^\s*\{\s*"closed"\s*:/.test(message)) close()
       else on.text(message)
     }
-    const connectionId = await invoke<string>('pipe_open', { messages })
+    const connectionId = await invoke<string>('pipe_open', { messages, start })
     return {
       connectionId,
       close,

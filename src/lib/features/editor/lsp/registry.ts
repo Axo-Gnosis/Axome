@@ -1,5 +1,5 @@
 import { backend } from '$lib/api/backend'
-import type { StreamHandle } from '$lib/api/transport'
+import type { StreamHandle } from '$lib/api/client.streams'
 import { filePathToLanguage, isBinaryFile } from '$lib/features/editor/languageMap'
 import { modelWorkspacePath, REMOTE_MODEL_SCHEME } from '$lib/features/editor/renderers/monaco/text/modelCache'
 import type { LspDocumentSelector, LspEvent, LspServerSettingsEntry } from '$lib/types/backend'

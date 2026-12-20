@@ -1,20 +1,70 @@
-use crate::session::Session;
+use crate::{dispatch::ServerContext, session::Session};
 use axome_client::wire::write_frame;
-use axome_core::events::HostEvent;
-use axome_protocol::rpc::{EventFrame, HostEventWire};
-use std::{path::Path, sync::Arc};
-use tokio::sync::{broadcast, watch, Mutex};
+use axome_core::events::{EventSink, HostEvent};
+use axome_protocol::{
+    rpc::{EventFrame, HostEventWire},
+    settings::{SettingsChangedEvent, SettingsLayerKind},
+};
+use std::{
+    path::Path,
+    sync::{Arc, Weak},
+};
+use tokio::sync::{broadcast, mpsc, watch, Mutex};
 
 pub(crate) type HostEvents = broadcast::Sender<Arc<EventFrame>>;
 
-pub(crate) fn to_wire(event: HostEvent) -> Option<HostEventWire> {
+/// A global settings change, handed from the host sink to `announce_machines`.
+pub(crate) type GlobalSettingsChanges = mpsc::UnboundedReceiver<()>;
+
+/// The host's event sink. It exists before `ServerContext`, so global settings
+/// changes go through a channel instead of a handle to the context, and
+/// sending never blocks the host's notifier.
+pub(crate) fn host_sink(events: HostEvents) -> (EventSink<HostEvent>, GlobalSettingsChanges) {
+    let (global, changes) = mpsc::unbounded_channel();
+    let sink: EventSink<HostEvent> = Arc::new(move |event| {
+        if let HostEvent::SettingsChanged(SettingsChangedEvent {
+            layer: SettingsLayerKind::Global,
+            ..
+        }) = &event
+        {
+            let _ = global.send(());
+        }
+        if let Some(event) = to_wire(event) {
+            let _ = events.send(Arc::new(EventFrame::Host { host: None, event }));
+        }
+        Ok(())
+    });
+    (sink, changes)
+}
+
+/// Diffs the remotes after each global settings change. Ends when the host
+/// drops its sink or the context is gone.
+pub(crate) async fn announce_machines(
+    context: Weak<ServerContext>,
+    mut changes: GlobalSettingsChanges,
+) {
+    while changes.recv().await.is_some() {
+        // The diff reads the current file, so one pass covers every queued change.
+        while changes.try_recv().is_ok() {}
+        let Some(context) = context.upgrade() else {
+            return;
+        };
+        if tokio::task::spawn_blocking(move || context.remotes_changed())
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
+}
+
+fn to_wire(event: HostEvent) -> Option<HostEventWire> {
     match event {
         HostEvent::FilesChanged(event) => Some(HostEventWire::FilesChanged(event)),
         HostEvent::GitChanged(event) => Some(HostEventWire::GitChanged(event)),
         HostEvent::SettingsChanged(event) => Some(HostEventWire::SettingsChanged(event)),
         HostEvent::ChatsChanged => Some(HostEventWire::ChatsChanged(())),
         HostEvent::ActiveWorkChanged => Some(HostEventWire::ActiveWorkChanged(())),
-        HostEvent::MachinesChanged => Some(HostEventWire::MachinesChanged(())),
         HostEvent::TasksChanged(folder) => Some(HostEventWire::TasksChanged(folder)),
         HostEvent::NixChanged(folder) => Some(HostEventWire::NixChanged(folder)),
         HostEvent::NotesChanged(folder) => Some(HostEventWire::NotesChanged(folder)),
@@ -158,4 +208,68 @@ pub(crate) async fn claimed(session: &Mutex<Session>, frame: &EventFrame) -> boo
     };
     let session = session.lock().await;
     folder.is_some_and(|folder| session.folders.contains(Path::new(folder)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axome_core::{Host, HostDirs, HostOptions};
+    use axome_protocol::settings::{RemoteSettings, WindowSettings};
+    use std::collections::BTreeMap;
+
+    /// Hands every queued global change to the diff, as `announce_machines`
+    /// does, and counts the `MachinesChanged` frames it broadcast.
+    async fn announced(
+        context: &ServerContext,
+        changes: &mut GlobalSettingsChanges,
+        frames: &mut broadcast::Receiver<Arc<EventFrame>>,
+    ) -> usize {
+        changes.recv().await.expect("global settings change");
+        while changes.try_recv().is_ok() {}
+        context.remotes_changed();
+        let mut count = 0;
+        while let Ok(frame) = frames.try_recv() {
+            if matches!(
+                frame.as_ref(),
+                EventFrame::Host {
+                    host: None,
+                    event: HostEventWire::MachinesChanged(())
+                }
+            ) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    #[tokio::test]
+    async fn global_settings_change_announces_machines_only_when_remotes_differ() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (events, mut frames) = broadcast::channel(64);
+        let (sink, mut changes) = host_sink(events.clone());
+        let host = Host::new(
+            HostOptions::new(HostDirs::under(scratch.path()), "test.db"),
+            sink,
+        )
+        .unwrap();
+        let context = ServerContext::for_test(&host, events);
+
+        let remotes = BTreeMap::from([(
+            "home".to_string(),
+            RemoteSettings {
+                id: "a".repeat(64),
+                addresses: Vec::new(),
+            },
+        )]);
+        host.settings_replace_remotes(BTreeMap::new(), remotes)
+            .unwrap();
+        assert_eq!(announced(&context, &mut changes, &mut frames).await, 1);
+
+        host.settings_set_window(WindowSettings {
+            show_subscriptions_applet: false,
+            ..WindowSettings::default()
+        })
+        .unwrap();
+        assert_eq!(announced(&context, &mut changes, &mut frames).await, 0);
+    }
 }

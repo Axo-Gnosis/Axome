@@ -1,5 +1,5 @@
 import { backend } from '$lib/api/backend'
-import type { Unsubscribe } from '$lib/api/transport'
+import type { Unsubscribe } from '$lib/api/client'
 import { chatHostKey } from '$lib/features/chat/identity'
 import { notify } from '$lib/features/notifications/state.svelte'
 import { closeSettings } from '$lib/features/settings/dialog/state.svelte'

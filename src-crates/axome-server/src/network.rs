@@ -65,7 +65,6 @@ async fn bind(
     let network = loop {
         let options = NetworkOptions {
             listen,
-            accept: listen.is_some(),
             port_mapping: context.config.port_mapping,
         };
         match Network::bind(&context.identity, options).await {

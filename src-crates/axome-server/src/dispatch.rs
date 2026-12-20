@@ -11,7 +11,10 @@ use crate::{
     session::{unauthorized, Session},
 };
 use axome_client::{parse_id, MachineId, RemoteClient, RemoteError};
-use axome_core::{errors::ApiError, Host};
+use axome_core::{
+    errors::ApiError, services::settings_resolution::resolve_effective_settings_for_folder_path,
+    Host,
+};
 use axome_protocol::{
     git::{GitWorktreeCheckout, GitWorktreeList, GitWorktreeOp, GitWorktreeResult},
     machines::{Machine, MachineSource, Member, MemberList, Membership, PairedDevice},
@@ -53,6 +56,8 @@ pub(crate) struct ServerContext {
     pub membership: Mutex<Option<membership::Worker>>,
     pub folders: Arc<FolderRegistry>,
     pub host_events: HostEvents,
+    /// The remotes last announced as `MachinesChanged`; see `remotes_changed`.
+    remotes: parking_lot::Mutex<BTreeMap<String, RemoteSettings>>,
     pub runs: RunRegistry,
     /// Per-connection LSP streams, keyed by session id. A session's stream
     /// owns its server: closing it kills the process.
@@ -65,6 +70,20 @@ impl ServerContext {
             host: None,
             event: HostEventWire::MachinesChanged(()),
         }));
+    }
+
+    /// Announces the global settings change if it altered the remotes. Explicit
+    /// writes and filesystem notifications can report the same edit, and every
+    /// announcement can start a coordinator sync, so only a real change counts.
+    pub(crate) fn remotes_changed(&self) {
+        let remotes = resolve_effective_settings_for_folder_path(&self.dirs, None)
+            .settings
+            .remotes;
+        let mut announced = self.remotes.lock();
+        if *announced != remotes {
+            *announced = remotes;
+            self.machines_changed();
+        }
     }
 
     pub(crate) fn config_changed(&self) {
@@ -110,6 +129,9 @@ impl ServerContext {
         config: RunningConfig,
         host_events: HostEvents,
     ) -> Self {
+        let remotes = resolve_effective_settings_for_folder_path(&dirs, None)
+            .settings
+            .remotes;
         Self {
             authorized_keys_file,
             local_client,
@@ -128,6 +150,7 @@ impl ServerContext {
             membership: Mutex::new(None),
             folders: Arc::new(FolderRegistry::default()),
             host_events,
+            remotes: parking_lot::Mutex::new(remotes),
             lsp: crate::lsp_stream::LspStreams::new(),
             runs: RunRegistry::default(),
         }

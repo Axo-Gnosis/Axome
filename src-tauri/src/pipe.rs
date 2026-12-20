@@ -1,4 +1,7 @@
-use crate::{service::LocalService, EventSink};
+use crate::{
+    service::{Live, LocalService},
+    EventSink,
+};
 use axome_client::{
     transport::SendStream,
     wire::{read_tagged_bytes, write_tagged_bytes},
@@ -57,6 +60,7 @@ impl Drop for Document {
 
 struct Pipe {
     client: RemoteClient,
+    _live: Live,
     messages: Mutex<Option<EventSink<String>>>,
     streams: Mutex<HashMap<u32, Stream>>,
 }
@@ -108,6 +112,7 @@ impl Pipes {
         self: &Arc<Self>,
         label: String,
         service: Arc<LocalService>,
+        start: bool,
         messages: EventSink<String>,
         quit: impl Fn() + Send + 'static,
     ) -> Result<String, ApiError> {
@@ -119,10 +124,11 @@ impl Pipes {
                 pipe: None,
             },
         );
-        let client = service.connect().await?;
+        let (client, live) = service.connect(start).await?;
         let events = client.events().await.map_err(remote)?;
         let pipe = Arc::new(Pipe {
             client,
+            _live: live,
             messages: Mutex::new(Some(messages)),
             streams: Mutex::default(),
         });
@@ -139,7 +145,6 @@ impl Pipes {
             tokio::pin!(events);
             while let Some(Ok(event)) = events.next().await {
                 if matches!(event, EventFrame::ServiceStopping { quit: true }) {
-                    service.hold_autostart();
                     quit();
                 }
                 if !pipe.push(Message::Event { event }) {
@@ -154,8 +159,6 @@ impl Pipes {
                     .is_some_and(|current| Arc::ptr_eq(current, &pipe))
                 {
                     docs.remove(&label);
-                    drop(docs);
-                    service.disconnected();
                 }
             }
             if let Some(sink) = pipe.messages.lock().take() {

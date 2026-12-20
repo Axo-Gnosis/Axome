@@ -7,8 +7,6 @@ export function machineTone(state: MachineState): StatusTone {
       return 'success'
     case 'unreachable':
       return 'danger'
-    case 'connecting':
-      return 'waiting'
     default:
       return 'idle'
   }

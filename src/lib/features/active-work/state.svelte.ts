@@ -1,7 +1,7 @@
 import { SvelteMap, SvelteSet } from 'svelte/reactivity'
 import { backend } from '$lib/api/backend'
 import { getHostConnection } from '$lib/api/hostConnection.svelte'
-import type { Unsubscribe } from '$lib/api/transport'
+import type { Unsubscribe } from '$lib/api/client'
 import { chatHostKey } from '$lib/features/chat/identity'
 import { machineInventory } from '$lib/features/machines/state.svelte'
 import type { ActiveTerminalItem, ActiveWorkSnapshot } from '$lib/types/backend'

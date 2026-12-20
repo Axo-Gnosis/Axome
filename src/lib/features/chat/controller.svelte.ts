@@ -1,5 +1,5 @@
 import { backend } from '$lib/api/backend'
-import type { StreamHandle } from '$lib/api/transport'
+import type { StreamHandle } from '$lib/api/client.streams'
 import { notify } from '$lib/features/notifications/state.svelte'
 import { createExtensionsState, type ExtensionsState } from '$lib/features/settings/state/extensions.svelte'
 import type {

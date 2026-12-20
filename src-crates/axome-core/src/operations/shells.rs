@@ -86,6 +86,19 @@ impl Host {
         ))
     }
 
+    /// The folder's shell presets, read without claiming the folder, watching files or
+    /// evaluating its environment (the host PATH stands in for the folder's).
+    pub fn shell_list_preview(&self, folder_path: String) -> Result<ShellListing, ApiError> {
+        let folder = resolve_folder(&folder_path)?;
+        let effective = resolve_effective_settings_for_folder_path(&self.dirs, Some(&folder));
+        let environment = EnvironmentService::current();
+        Ok(shells::listing(
+            &effective.settings.shell,
+            environment.path(),
+            &environment.detected_shell,
+        ))
+    }
+
     pub fn shell_list_for_folder(&self, folder_path: String) -> Result<ShellListing, ApiError> {
         let folder = resolve_folder(&folder_path)?;
         let env = self.folder_env_for_path(&folder);

@@ -99,7 +99,6 @@ impl Daemon {
             identity,
             NetworkOptions {
                 listen: None,
-                accept: false,
                 port_mapping: false,
             },
         )

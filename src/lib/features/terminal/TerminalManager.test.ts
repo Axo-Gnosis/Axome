@@ -1,5 +1,5 @@
 import { backend } from '$lib/api/backend'
-import { EMPTY_PTY_CURSOR, type PtySinks } from '$lib/api/transport'
+import { EMPTY_PTY_CURSOR, type PtySinks } from '$lib/api/client.streams'
 import { Terminal } from '@xterm/xterm'
 import assert from 'node:assert/strict'
 import { test, type TestContext } from 'node:test'

@@ -30,7 +30,6 @@ const native: NativePlatform = {
   service: {
     status: () => invoke('local_service_status'),
     onStatus: (handler) => onEvent('local-service-status', handler),
-    retry: () => invoke('local_service_retry'),
     restart: () => invoke('local_service_restart'),
     stop: () => invoke('local_service_stop')
   },

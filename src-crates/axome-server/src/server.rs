@@ -16,7 +16,7 @@ use axome_client::{
 use axome_core::{Host, HostDirs, HostOptions};
 use axome_protocol::local::LOCAL_CLIENT_STEM;
 use axome_protocol::rpc::{
-    EventFrame, Open, Response, Routed, WireError, MAX_FRAME_BYTES, MAX_REQUEST_FRAME_BYTES,
+    Open, Response, Routed, WireError, MAX_FRAME_BYTES, MAX_REQUEST_FRAME_BYTES,
 };
 use std::{
     fs, io, net::SocketAddr, os::unix::fs::PermissionsExt, path::PathBuf, sync::Arc, time::Duration,
@@ -142,19 +142,11 @@ pub async fn serve(options: ServeOptions) -> anyhow::Result<ServerHandle> {
 
     // Every failure from here on must go through `teardown`.
     let (host_events, _) = broadcast::channel(HOST_EVENT_CAPACITY);
-    let event_sender = host_events.clone();
+    let (sink, global_settings) = events::host_sink(host_events.clone());
     let mut host_options = HostOptions::new(options.dirs, DB_FILE);
     host_options.bun = options.bun;
     host_options.supervision = loaded.supervision;
-    let host = Arc::new(Host::new(
-        host_options,
-        Arc::new(move |event| {
-            if let Some(event) = events::to_wire(event) {
-                let _ = event_sender.send(Arc::new(EventFrame::Host { host: None, event }));
-            }
-            Ok(())
-        }),
-    )?);
+    let host = Arc::new(Host::new(host_options, sink)?);
     host.chats_sweep();
 
     let config = config::RunningConfig::new(id, config_path, options.listen, &loaded);
@@ -165,6 +157,10 @@ pub async fn serve(options: ServeOptions) -> anyhow::Result<ServerHandle> {
         host.dirs.clone(),
         config,
         host_events,
+    ));
+    tokio::spawn(events::announce_machines(
+        Arc::downgrade(&context),
+        global_settings,
     ));
     let started = async {
         let network_addr = if network {

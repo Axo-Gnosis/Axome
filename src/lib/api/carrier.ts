@@ -12,9 +12,10 @@ export interface StreamLink {
 
 /** Handlers are installed before opening: even the first frame can precede resolution.
  * Each link reports close once. The opening JSON is untagged; subsequent frames
- * are [tag][body], tag 0 for JSON and 1 for raw bytes. */
+ * are [tag][body], tag 0 for JSON and 1 for raw bytes. `start` permits starting a
+ * stopped local service (desktop only); without it the carrier only finds a running one. */
 export interface Carrier {
-  openControl(on: { text(message: string): void; close(): void }): Promise<ControlLink>
+  openControl(on: { text(message: string): void; close(): void }, start: boolean): Promise<ControlLink>
   openStream(
     connectionId: string,
     open: string,

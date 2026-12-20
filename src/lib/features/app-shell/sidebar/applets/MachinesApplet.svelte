@@ -30,7 +30,6 @@
 
   const STATE_LABEL: Record<MachineState, string> = {
     connected: 'Connected',
-    connecting: 'Connecting…',
     unreachable: 'Unreachable',
     idle: 'Idle'
   }

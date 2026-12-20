@@ -1,4 +1,4 @@
-import type { Unsubscribe } from '$lib/api/transport'
+import type { Unsubscribe } from '$lib/api/client'
 import type { OpenTarget, SettingsFileResult } from '$lib/types/backend'
 
 export type OsDropEvent =
@@ -8,16 +8,15 @@ export type OsDropEvent =
 
 export type LocalServiceStatus =
   | { state: 'starting' }
-  | { state: 'connected'; version: string }
+  | { state: 'connected' }
   | { state: 'reconnecting' }
   | { state: 'unavailable'; message: string; canStart: boolean }
-  | { state: 'incompatible'; serviceVersion: string }
+  | { state: 'incompatible'; serviceProtocol: string }
 
 export interface NativePlatform {
   service: {
     status(): Promise<LocalServiceStatus>
     onStatus(handler: (status: LocalServiceStatus) => void): Promise<Unsubscribe>
-    retry(): Promise<void>
     restart(): Promise<void>
     stop(): Promise<void>
   }

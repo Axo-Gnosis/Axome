@@ -1,48 +1,63 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { backend } from './backend'
-import { registerHostTransport } from './transport'
+import { createHostClient, registerHostClient } from './client'
 
-test('host routing is separate from daemon arguments except for explicit chat transfer endpoints', async () => {
-  const calls: [string, object, (string | null)?][] = []
-  registerHostTransport({
-    async call<T>(...args: [string, object, (string | null)?]): Promise<T> {
-      calls.push(args)
-      if (args[0] === 'chat_transfer') return { folderPath: '/canonical', sessionId: 'new' } as T
-      return null as T
-    },
-    statuses: () => ({}),
-    reconnect() {},
-    readFileBytes() {
-      throw new Error('Unexpected file read')
-    },
-    subscribe() {
-      throw new Error('Unexpected subscription')
-    },
-    openStream() {
-      throw new Error('Unexpected stream')
-    }
-  })
+const replies: Record<string, unknown> = {
+  chat_transfer: { folderPath: '/canonical', sessionId: 'new' },
+  chats_home: '/home'
+}
 
-  await Promise.all([
-    backend.integrations.getCatalog(),
-    backend.settings.get('axome://peer/project'),
-    backend.settings.getEffective('/project')
-  ])
-
-  await backend.chats.home('peer')
-  assert.deepEqual(await backend.chats.copyTo('axome://peer/from', 's', 'axome://other/to'), {
-    folderPath: 'axome://other/canonical',
-    sessionId: 'new'
-  })
-  assert.deepEqual(calls, [
-    ['integrations_get_catalog', {}, null],
-    ['settings_get', {}, 'axome://peer/project'],
-    ['settings_get_effective', { folderPath: '/project' }],
-    ['chats_home', {}, 'axome://peer/'],
-    [
-      'chat_transfer',
-      { sourceHost: 'peer', folderPath: '/from', sessionId: 's', targetHost: 'other', targetFolder: '/to' }
-    ]
-  ])
+test('the machine travels in the envelope, never in daemon arguments, except chat transfer endpoints', async () => {
+  const calls: unknown[] = []
+  const client = createHostClient(
+    {
+      async openControl(on) {
+        return {
+          connectionId: 'session',
+          bufferedAmount: () => 0,
+          close: on.close,
+          send(message) {
+            const { id, host, request } = JSON.parse(message)
+            calls.push([host, request.method, request.params])
+            const params = replies[request.method] ?? null
+            on.text(JSON.stringify({ id, response: { Ok: { method: request.method, params } } }))
+          }
+        }
+      },
+      openStream() {
+        throw new Error('Unexpected stream')
+      }
+    },
+    { onConnectionState() {}, onLspDisconnected() {}, onReconnected() {} }
+  )
+  registerHostClient(client)
+  try {
+    await client.ready
+    await Promise.all([
+      backend.integrations.getCatalog(),
+      backend.settings.get('axome://peer/project'),
+      backend.settings.getEffective('/project')
+    ])
+    assert.equal(await backend.chats.home('peer'), 'axome://peer/home')
+    assert.deepEqual(await backend.chats.copyTo('axome://peer/from', 's', 'axome://other/to'), {
+      folderPath: 'axome://other/canonical',
+      sessionId: 'new'
+    })
+    // A scope folder on one machine and a host folder on another is a caller bug, not a silent pick.
+    await assert.rejects(backend.axo.extensions('axome://peer/project', 'axome://other/'), /Invalid argument/)
+    assert.deepEqual(calls, [
+      [undefined, 'integrations_get_catalog', {}],
+      ['peer', 'settings_get', {}],
+      [undefined, 'settings_get_effective', { folder_path: '/project' }],
+      ['peer', 'chats_home', {}],
+      [
+        undefined,
+        'chat_transfer',
+        { source_host: 'peer', folder_path: '/from', session_id: 's', target_host: 'other', target_folder: '/to' }
+      ]
+    ])
+  } finally {
+    client.dispose()
+  }
 })

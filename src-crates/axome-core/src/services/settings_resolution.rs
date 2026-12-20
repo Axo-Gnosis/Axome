@@ -6,7 +6,7 @@ use axome_protocol::axo_settings::MODEL_POLICY_BLOCK_PATTERN;
 use axome_protocol::integrations::{FORMATTER_DISABLED, FORMATTER_LSP};
 use axome_protocol::settings::{
     EffectiveSettings, LspServerConfigRecord, LspServerSettings, SettingsDiagnostic,
-    SettingsDiagnosticCode, SettingsDiagnosticSeverity, SettingsLayerKind, SettingsOrigin,
+    SettingsDiagnosticCode, SettingsDiagnosticSeverity, SettingsLayerKind,
     MEMORY_BANK_NAME_PATTERN,
 };
 use jsonschema::{error::ValidationErrorKind, Validator};
@@ -83,9 +83,6 @@ fn parse_error_diagnostic(
 ) -> SettingsDiagnostic {
     SettingsDiagnostic {
         layer,
-        // Resolved by this process; a remote workspace's payload is retagged
-        // `Host` when the desktop merges it.
-        origin: SettingsOrigin::Desktop,
         path: path.to_string_lossy().into_owned(),
         pointer: String::new(),
         code: SettingsDiagnosticCode::ParseError,
@@ -285,7 +282,6 @@ fn validate_layer(
         remove_at(&mut value, &pointer);
         diagnostics.push(SettingsDiagnostic {
             layer: kind,
-            origin: SettingsOrigin::Desktop,
             path: path.clone(),
             severity: if pointer.is_empty() {
                 SettingsDiagnosticSeverity::Error

@@ -36,7 +36,7 @@ async fn call_event_and_pty() -> anyhow::Result<()> {
     )?;
     let (messages, mut incoming) = channel();
     let id = pipes
-        .open("work".into(), service.clone(), messages, || {})
+        .open("work".into(), service.clone(), true, messages, || {})
         .await?;
     let mut active = false;
     for (id, method, params) in [
@@ -126,7 +126,7 @@ async fn call_event_and_pty() -> anyhow::Result<()> {
     assert_ne!(
         id,
         pipes
-            .open("work".into(), service, replacement, || {})
+            .open("work".into(), service, false, replacement, || {})
             .await?
     );
     timeout(Duration::from_secs(5), async {

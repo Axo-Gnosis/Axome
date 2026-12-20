@@ -379,22 +379,9 @@ pub enum SettingsDiagnosticSeverity {
     Error,
 }
 
-/// Which machine resolved the layer a diagnostic came from. A remote workspace
-/// shows both at once: the remote machine's layers plus the local service's.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum SettingsOrigin {
-    /// Resolved by the process that produced the payload. For a remote
-    /// workspace the frontend retags the remote service's diagnostics as `Host`.
-    Desktop,
-    /// Resolved on the paired daemon that hosts the folder.
-    Host,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SettingsDiagnostic {
     pub layer: SettingsLayerKind,
-    pub origin: SettingsOrigin,
     pub path: String,
     pub pointer: String,
     pub code: SettingsDiagnosticCode,

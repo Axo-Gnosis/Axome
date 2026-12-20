@@ -6,7 +6,7 @@ import {
   type PtySinks,
   type PtyStreamHandle,
   type PtyViewParams
-} from '$lib/api/transport'
+} from '$lib/api/client.streams'
 import { resolveTerminalKey } from './terminalKeymap'
 import type { TerminalBehavior, TerminalViewBindings } from './behaviors'
 import { TerminalTitleParser } from './terminalTitle'
@@ -81,10 +81,6 @@ export class TerminalManager {
     readonly behavior: TerminalBehavior,
     private readonly view: TerminalViewBindings
   ) {}
-
-  updateRunStatus(reconnecting: boolean): void {
-    if (!this.disposed && this.runState !== 'idle') this.setReconnecting(reconnecting)
-  }
 
   private isPtyActive(): boolean {
     return this.runState === 'running'
@@ -265,6 +261,9 @@ export class TerminalManager {
             // renderer needs a separate replay from empty even if it mounts in the meantime.
             if (!canRender && (frame.kind === 'reset' || frame.kind === 'output')) return true
             return this.acceptReplay(frame)
+          },
+          onReconnecting: (reconnecting) => {
+            if (isCurrent()) this.setReconnecting(reconnecting)
           }
         }
       )

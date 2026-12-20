@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { registerHostTransport, type HostTransport } from '$lib/api/transport'
+import { createHostClient, registerHostClient } from '$lib/api/client'
 import type { ChatModelCatalog } from '$lib/types/backend'
 import { loadRuneModule } from '$lib/utils/runeModule'
 import type * as ModelState from './models.svelte'
@@ -17,16 +17,37 @@ const catalog: ChatModelCatalog = {
   defaultServiceTier: 'standard'
 }
 
+type Request = { resolve(catalog: ChatModelCatalog): void; reject(error: Error): void }
+
 test('views share a catalog, refresh it while held and keep it across project switches', async () => {
-  const requests: PromiseWithResolvers<ChatModelCatalog>[] = []
-  registerHostTransport({
-    call<T>(_method: string, { folderPath }: { folderPath: string }): Promise<T> {
-      assert.equal(folderPath, '/a')
-      const reply = Promise.withResolvers<ChatModelCatalog>()
-      requests.push(reply)
-      return reply.promise as Promise<T>
-    }
-  } as HostTransport)
+  const requests: Request[] = []
+  const client = createHostClient(
+    {
+      async openControl(on) {
+        return {
+          connectionId: 'session',
+          bufferedAmount: () => 0,
+          close: on.close,
+          send(message) {
+            const { id, request } = JSON.parse(message)
+            assert.equal(request.method, 'chat_models')
+            assert.deepEqual(request.params, { folder_path: '/a' })
+            const reply = (response: unknown) => on.text(JSON.stringify({ id, response }))
+            requests.push({
+              resolve: (params) => reply({ Ok: { method: request.method, params } }),
+              reject: (error) => reply({ Err: { kind: 'host_unavailable', host: 'peer', message: error.message } })
+            })
+          }
+        }
+      },
+      openStream() {
+        throw new Error('Unexpected stream')
+      }
+    },
+    { onConnectionState() {}, onLspDisconnected() {}, onReconnected() {} }
+  )
+  registerHostClient(client)
+  await client.ready
 
   const first = holdChatModels('/a')
   const second = holdChatModels('/a')
@@ -73,4 +94,5 @@ test('views share a catalog, refresh it while held and keep it across project sw
   release()
   releaseChatModels((path) => path === '/a')
   assert.equal(getChatModels('/a').catalog, null)
+  client.dispose()
 })

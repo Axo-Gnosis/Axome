@@ -798,7 +798,7 @@ mod tests {
         let effect = Arc::clone(&entered);
         let mut queued = Box::pin(execute(&control, Arc::clone(&requests), async move {
             effect.store(true, Ordering::SeqCst);
-            Ok(Reply::AppStateDelete(()))
+            Ok(Reply::AppStatePut(()))
         }));
         assert!(pending(&mut queued).await, "request was not queued");
 
@@ -810,7 +810,7 @@ mod tests {
         let dispatched = execute(&other, Arc::new(Semaphore::new(1)), async move {
             resume.await.unwrap();
             effect.store(true, Ordering::SeqCst);
-            Ok(Reply::AppStateDelete(()))
+            Ok(Reply::AppStatePut(()))
         });
         let mut running = Box::pin(other.admit(|tasks| tasks.track_future(dispatched)).unwrap());
         assert!(

@@ -150,37 +150,6 @@ async fn kv(daemon: Daemon) -> Result<Daemon> {
     );
     other_client.close();
     other.handle.shutdown().await;
-    client
-        .call_as(
-            None,
-            &Request::AppStateDelete {
-                key: (KEY).to_owned(),
-            },
-            Reply::app_state_delete,
-        )
-        .await?;
-    client
-        .call_as(
-            None,
-            &Request::AppStateDelete {
-                key: (KEY).to_owned(),
-            },
-            Reply::app_state_delete,
-        )
-        .await?;
-    assert_eq!(
-        client
-            .call_as(
-                None,
-                &Request::AppStateGet {
-                    key: KEY.to_owned()
-                },
-                Reply::app_state_get
-            )
-            .await?,
-        None
-    );
-
     client.close();
     Ok(daemon)
 }

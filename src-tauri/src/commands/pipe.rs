@@ -1,6 +1,8 @@
 //! Desktop carrier contract (all commands are scoped to the invoking window):
 //!
-//! - `invoke('pipe_open', { messages })` returns an opaque connection ID string.
+//! - `invoke('pipe_open', { messages, start })` returns an opaque connection ID string.
+//!   `start` permits starting a stopped service (the user asked for a connection);
+//!   without it the pipe only connects to a service that is already running.
 //!   `messages` is a `Channel<string>` of JSON: `{"event":EventFrame}`,
 //!   `{"id":number,"response":{"Ok":Reply}}` or `{"id":number,"response":{"Err":WireError}}`,
 //!   then `{"closed":{}}` once. No hello or heartbeat.
@@ -31,6 +33,7 @@ pub async fn pipe_open(
     window: Window,
     state: State<'_, Arc<Pipes>>,
     messages: Channel<String>,
+    start: bool,
 ) -> Result<String, ApiError> {
     let app = window.app_handle().clone();
     let service = app.state::<Arc<LocalService>>().inner().clone();
@@ -38,6 +41,7 @@ pub async fn pipe_open(
         .open(
             window.label().to_owned(),
             service,
+            start,
             Arc::new(move |text| messages.send(text).map_err(|error| error.to_string())),
             move || app.exit(0),
         )

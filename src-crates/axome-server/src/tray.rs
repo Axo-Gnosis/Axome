@@ -1,15 +1,17 @@
-use crate::{dispatch::ServerContext, instance::started_by_systemd};
+use crate::{dispatch::ServerContext, instance::started_by_user_manager};
+use axome_client::local::systemctl;
 use axome_core::{services::env::EnvironmentService, Host};
 use axome_protocol::{
     active_work::ActiveWorkSnapshot,
     rpc::{EventFrame, HostEventWire},
 };
 use ksni::{menu::StandardItem, menu::SubMenu, MenuItem, TrayMethods};
-use std::{path::PathBuf, process::Stdio, sync::Arc};
-use tokio::{
-    process::Command,
-    sync::{broadcast::error::RecvError, watch},
+use std::{
+    path::PathBuf,
+    process::{Command, Stdio},
+    sync::Arc,
 };
+use tokio::sync::{broadcast::error::RecvError, watch};
 
 pub(crate) async fn run(
     desktop: PathBuf,
@@ -21,7 +23,7 @@ pub(crate) async fn run(
     let tray = Tray {
         desktop,
         context,
-        managed: started_by_systemd(),
+        managed: started_by_user_manager(),
         working: current_count(&host),
     };
     let handle = tokio::select! {
@@ -92,7 +94,13 @@ struct Tray {
 
 impl Tray {
     fn open(&mut self) {
-        launch(self.desktop.clone(), &["--show"]);
+        self.launch_desktop(&["--show"]);
+    }
+
+    fn launch_desktop(&self, args: &[&str]) {
+        let mut command = Command::new(&self.desktop);
+        command.args(args);
+        launch(command);
     }
 
     fn quit(&mut self) {
@@ -130,15 +138,12 @@ impl ksni::Tray for Tray {
         };
         let mut menu = vec![
             item("Open Axome", Self::open),
-            item("New Window", |tray| launch(tray.desktop.clone(), &[])),
+            item("New Window", |tray| tray.launch_desktop(&[])),
             MenuItem::Separator,
         ];
         if self.managed {
             menu.push(item("Restart Service", |_| {
-                launch(
-                    "systemctl".into(),
-                    &["--user", "restart", "--no-block", "axome-server.service"],
-                );
+                launch(systemctl("restart", &["--no-block"]))
             }));
         }
         menu.push(match self.working {
@@ -154,12 +159,21 @@ impl ksni::Tray for Tray {
     }
 }
 
-fn launch(program: PathBuf, args: &'static [&'static str]) {
+/// Run `command` detached, in the login environment rather than the service's,
+/// keeping any variables the caller set explicitly.
+fn launch(command: Command) {
+    let mut command = tokio::process::Command::from(command);
+    let program = command.as_std().get_program().to_owned();
+    let explicit: Vec<_> = command
+        .as_std()
+        .get_envs()
+        .filter_map(|(key, value)| Some((key.to_owned(), value?.to_owned())))
+        .collect();
     tokio::spawn(async move {
-        let result = Command::new(&program)
-            .args(args)
+        let result = command
             .env_clear()
             .envs(&EnvironmentService::current().base)
+            .envs(explicit)
             .process_group(0)
             .stdin(Stdio::null())
             .stdout(Stdio::null())

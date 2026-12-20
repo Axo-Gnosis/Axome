@@ -17,11 +17,8 @@ use tokio::time::{sleep, timeout};
 pub enum LocalServiceError {
     #[error("Axome service is not running.")]
     NotRunning,
-    #[error("Axome service {service_version} uses an incompatible protocol ({service_protocol}).")]
-    Incompatible {
-        service_version: String,
-        service_protocol: String,
-    },
+    #[error("Axome service uses an incompatible protocol ({service_protocol}).")]
+    Incompatible { service_protocol: String },
     #[error("Axome service is not running. Start it with: axome-server serve")]
     NoUnit { detail: String },
     #[error("Timed out waiting for the Axome service to start.")]
@@ -35,7 +32,6 @@ pub enum LocalServiceError {
 fn check_protocol(service: &ServiceEndpoint) -> Result<(), LocalServiceError> {
     if service.protocol.as_bytes() != ALPN {
         return Err(LocalServiceError::Incompatible {
-            service_version: service.version.clone(),
             service_protocol: service.protocol.clone(),
         });
     }
@@ -76,12 +72,19 @@ pub fn discover_running(dirs: &HostDirs) -> Result<ServiceEndpoint, LocalService
 
 pub async fn ensure_running(dirs: &HostDirs) -> Result<ServiceEndpoint, LocalServiceError> {
     match discover(dirs) {
-        Err(LocalServiceError::NotRunning)
-            if std::env::var("AXOME_NO_AUTOSTART").as_deref() != Ok("1") => {}
-        result => return result,
+        Err(LocalServiceError::NotRunning) => start(dirs).await,
+        result => result,
+    }
+}
+
+/// Start the service unit and wait for it to publish its endpoint.
+/// `AXOME_NO_AUTOSTART=1` (development, tests) reports `NotRunning` instead.
+pub async fn start(dirs: &HostDirs) -> Result<ServiceEndpoint, LocalServiceError> {
+    if std::env::var("AXOME_NO_AUTOSTART").as_deref() == Ok("1") {
+        return Err(LocalServiceError::NotRunning);
     }
     timeout(Duration::from_secs(15), async {
-        let output = tokio::process::Command::from(systemctl("start"))
+        let output = tokio::process::Command::from(systemctl("start", &[]))
             .kill_on_drop(true)
             .output()
             .await;
@@ -130,11 +133,15 @@ pub async fn lifecycle<T>(
     })?
 }
 
-fn systemctl(action: &str) -> Command {
+/// `systemctl --user <action> [extra...] axome-server.service`, with C locale
+/// so `check_unit` can read its errors.
+pub fn systemctl(action: &str, extra: &[&str]) -> Command {
     let mut command = Command::new("systemctl");
     command
         .env("LC_ALL", "C")
-        .args(["--user", action, SERVICE_UNIT]);
+        .args(["--user", action])
+        .args(extra)
+        .arg(SERVICE_UNIT);
     command
 }
 
@@ -159,7 +166,7 @@ fn check_unit(output: io::Result<Output>) -> Result<(), LocalServiceError> {
 }
 
 pub fn restart_unit() -> Result<(), LocalServiceError> {
-    check_unit(systemctl("restart").output())
+    check_unit(systemctl("restart", &[]).output())
 }
 
 #[cfg(test)]
@@ -178,7 +185,6 @@ mod tests {
         ));
         let mut service = ServiceEndpoint {
             pid: std::process::id(),
-            version: "1.0".into(),
             protocol: "axome/1".into(),
             address: "127.0.0.1:7420".into(),
             id: "ab".repeat(32),
@@ -198,7 +204,7 @@ mod tests {
         ));
         lock.try_lock().unwrap();
         assert!(
-            matches!(discover(&dirs), Err(LocalServiceError::Incompatible { service_version, service_protocol }) if service_version == service.version && service_protocol == service.protocol)
+            matches!(discover(&dirs), Err(LocalServiceError::Incompatible { service_protocol }) if service_protocol == service.protocol)
         );
         service.protocol = std::str::from_utf8(ALPN).unwrap().into();
         publish(&service);

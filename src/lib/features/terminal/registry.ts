@@ -1,15 +1,8 @@
-import type { RunStatusEvent } from '$lib/types/backend'
 import { TerminalManager } from './TerminalManager'
 import { behaviorFor, type TerminalSessionInit, type TerminalViewBindings } from './behaviors'
 import { terminalItemKey } from './identity'
 
 const terminals = new Map<string, TerminalManager>()
-
-export function updateRunStatus({ runId, state }: RunStatusEvent): void {
-  for (const terminal of terminals.values()) {
-    if (terminal.id === runId) terminal.updateRunStatus(state === 'reconnecting')
-  }
-}
 
 export function getOrCreate(init: TerminalSessionInit, view: TerminalViewBindings): TerminalManager {
   const key = terminalItemKey(init.folderPath, init.runId)

@@ -9,11 +9,6 @@ pub fn local_service_status(service: State<'_, Arc<LocalService>>) -> LocalServi
 }
 
 #[tauri::command]
-pub fn local_service_retry(service: State<'_, Arc<LocalService>>) {
-    service.retry();
-}
-
-#[tauri::command]
 pub async fn local_service_restart(service: State<'_, Arc<LocalService>>) -> Result<(), ApiError> {
     service.restart().await
 }

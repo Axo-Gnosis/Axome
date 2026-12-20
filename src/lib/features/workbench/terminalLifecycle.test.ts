@@ -1,5 +1,5 @@
 import { backend } from '$lib/api/backend'
-import type { PtyStreamHandle } from '$lib/api/transport'
+import type { PtyStreamHandle } from '$lib/api/client.streams'
 import type { TerminalDescriptor } from '$lib/features/terminal/identity'
 import type { TerminalTab } from '$lib/features/workbench/model'
 import { installPlatform, type Platform } from '$lib/platform'

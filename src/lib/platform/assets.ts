@@ -1,6 +1,5 @@
 import { backend } from '$lib/api/backend'
 import { MAX_FILE_BYTES } from '$lib/api/client.files'
-import { getHostTransport } from '$lib/api/transport'
 import { mediaMimeType } from '$lib/utils/media'
 import type { AssetHandle } from './index'
 
@@ -16,16 +15,10 @@ export async function loadStreamedAsset(
   if (stat.size > MAX_FILE_BYTES) throw new Error(`File exceeds the ${MAX_FILE_BYTES / (1024 * 1024)} MiB media limit`)
 
   const requestId = crypto.randomUUID()
-  const cancel = () => void backend.files.cancelReadStream(requestId).catch(() => {})
+  const cancel = () => backend.files.cancelReadStream(requestId)
   signal.addEventListener('abort', cancel, { once: true })
   try {
-    const { bytes } = await getHostTransport().readFileBytes({
-      requestId,
-      projectPath,
-      filePath,
-      version: stat.version,
-      size: stat.size
-    })
+    const { bytes } = await backend.files.readStreamBytes(requestId, projectPath, filePath, stat.version, stat.size)
     signal.throwIfAborted()
     const url = URL.createObjectURL(new Blob([bytes], { type: mediaMimeType(filePath) }))
     return { url, dispose: () => URL.revokeObjectURL(url) }

@@ -1,5 +1,5 @@
 import { backend } from '$lib/api/backend'
-import type { Unsubscribe } from '$lib/api/transport'
+import type { Unsubscribe } from '$lib/api/client'
 import type {
   AxoEnabledExtension,
   AxoExtension,

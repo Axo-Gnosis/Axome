@@ -1,5 +1,5 @@
 import { platform, type NativePlatform } from '$lib/platform'
-import type { Unsubscribe } from '$lib/api/transport'
+import type { Unsubscribe } from '$lib/api/client'
 import type { DragPayload } from '$lib/features/dnd/payload'
 import { LocalTransfer } from '$lib/features/dnd/transfer.svelte'
 import { DropRegistry } from '$lib/features/dnd/registry.svelte'

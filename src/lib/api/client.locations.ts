@@ -13,7 +13,6 @@ import { hostOf, locationKey, splitLocation } from '$lib/utils/location'
 import { toWireParams } from './client.protocol'
 
 type Host = string | null
-export type Owners = { lspHosts: Map<string, Host> }
 
 function sameHost(host: Host, key: string): string {
   const location = splitLocation(key)
@@ -21,38 +20,22 @@ function sameHost(host: Host, key: string): string {
   return location.path
 }
 
-function owner(hosts: Map<string, Host>, id: unknown): Host {
-  const host = hosts.get(id as string)
-  if (host === undefined) throw new Error('Invalid argument: unknown stream owner')
-  return host
-}
-
-/** Only route arguments are locations. Content, URLs, refs and project-relative paths
+/** A call names its machine one way: a host-qualified route argument, or an explicit `host`
+ * for its unqualified paths. A qualified argument on another machine than `host` is an error.
+ * Only route arguments are locations. Content, URLs, refs and project-relative paths
  * are domain data, even if their text happens to look like a location key. */
-export function routeRequest(method: string, values: object, owners: Owners, hostFolder?: string | null) {
+export function routeRequest(method: string, values: object, explicitHost?: Host) {
   const params = toWireParams(values)
-  switch (method) {
-    case 'chat_transfer':
-      return { host: null, params }
-    case 'chats_list':
-    case 'list_completed_terminals':
-    case 'active_work_list':
-      return { host: typeof params.server === 'string' ? params.server : hostOf(hostFolder), params: {} }
-    case 'lsp_stop':
-      return { host: owner(owners.lspHosts, params.session_id), params }
-  }
-
-  let host: Host = null
+  let routed = explicitHost
   for (const key of ['path', 'folder_path', 'project_path', 'scope_folder']) {
     const value = params[key]
     if (typeof value !== 'string') continue
     const location = splitLocation(value)
-    if (location.host !== null) {
-      host ??= location.host
-      params[key] = sameHost(host, value)
-    }
+    if (location.host === null) continue
+    if (routed === undefined) routed = location.host
+    params[key] = sameHost(routed, value)
   }
-  host ??= hostOf(hostFolder)
+  const host = routed ?? null
   switch (method) {
     case 'file_paste':
     case 'file_paste_collisions':
@@ -82,16 +65,8 @@ export function routeRequest(method: string, values: object, owners: Owners, hos
   return { host, params }
 }
 
-export function routeOpen(open: Record<string, unknown>, owners: Owners) {
-  if (open.kind === 'lsp') return { host: owner(owners.lspHosts, open.session_id) ?? undefined, open }
-  const key = 'project_path' in open ? 'project_path' : 'folder_path'
-  const { host, path } = splitLocation(open[key] as string)
-  return { host: host ?? undefined, open: { ...open, [key]: path } }
-}
-
 function qualifyDiagnostics(host: string, diagnostics: SettingsDiagnostic[]) {
   for (const diagnostic of diagnostics) {
-    diagnostic.origin = 'host'
     diagnostic.path = locationKey(host, diagnostic.path)
   }
 }

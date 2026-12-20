@@ -14,30 +14,34 @@ fn constructs_without_a_runtime() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn stop_holds_autostart_until_retry() -> anyhow::Result<()> {
-    let Some(home) = common::isolated("service_lifecycle::stop_holds_autostart_until_retry")
+async fn a_stopped_service_starts_only_on_request() -> anyhow::Result<()> {
+    let Some(home) =
+        common::isolated("service_lifecycle::a_stopped_service_starts_only_on_request")
     else {
         return Ok(());
     };
     let dirs = HostDirs::under(&home);
     let server = common::start_service(&dirs).await?;
-    let service = LocalService::new(dirs.clone(), Arc::new(|_| Ok(())));
+    let service = Arc::new(LocalService::new(dirs.clone(), Arc::new(|_| Ok(()))));
+    let (client, live) = service.connect(false).await?;
     service.stop().await?;
     timeout(Duration::from_secs(5), server.quit_requested()).await?;
     server.shutdown().await;
+    timeout(Duration::from_secs(5), client.closed()).await?;
+    drop((client, live));
+    assert_eq!(service.status(), LocalServiceStatus::Reconnecting);
     assert!(!dirs.service_endpoint_path().exists());
-    assert!(service.connect().await.is_err());
+    // The reconnect timer only discovers: the gate offers a start.
+    assert!(service.connect(false).await.is_err());
     assert_eq!(
         service.status(),
         LocalServiceStatus::Unavailable {
-            message: "Axome service is stopped.".into(),
+            message: "Axome service is not running. Retry starts it.".into(),
             can_start: true,
         }
     );
-    // Isolated HOME disables systemd. Normal discovery now reports NotRunning.
-    service.retry();
-    assert_eq!(service.status(), LocalServiceStatus::Starting);
-    assert!(service.connect().await.is_err());
+    // Retry takes the start path, which isolation disables (AXOME_NO_AUTOSTART).
+    assert!(service.connect(true).await.is_err());
     assert!(matches!(
         service.status(),
         LocalServiceStatus::Unavailable {
@@ -49,28 +53,30 @@ async fn stop_holds_autostart_until_retry() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn reconnects_after_restart() -> anyhow::Result<()> {
-    let Some(home) = common::isolated("service_lifecycle::reconnects_after_restart") else {
+async fn a_stale_connection_does_not_undo_a_reconnect() -> anyhow::Result<()> {
+    let Some(home) =
+        common::isolated("service_lifecycle::a_stale_connection_does_not_undo_a_reconnect")
+    else {
         return Ok(());
     };
     let dirs = HostDirs::under(&home);
     let server = common::start_service(&dirs).await?;
-    let service = LocalService::new(dirs.clone(), Arc::new(|_| Ok(())));
-    let first = service.connect().await?;
+    let service = Arc::new(LocalService::new(dirs.clone(), Arc::new(|_| Ok(()))));
+    let (first, stale) = service.connect(true).await?;
     server.shutdown().await;
     timeout(Duration::from_secs(5), first.closed()).await?;
     let restarted = common::start_service(&dirs).await?;
-    service.retry();
-    let next = service.connect().await?;
+    let (next, live) = service.connect(true).await?;
     assert_eq!(
         next.server_config_get().await?.machine_id,
         restarted.id.to_string()
     );
-    assert!(matches!(
-        service.status(),
-        LocalServiceStatus::Connected { .. }
-    ));
+    // The old pipe notices its drop only now; the newer connection stands.
+    drop((first, stale));
+    assert!(matches!(service.status(), LocalServiceStatus::Connected));
     next.close();
+    drop(live);
+    assert_eq!(service.status(), LocalServiceStatus::Reconnecting);
     restarted.shutdown().await;
     Ok(())
 }

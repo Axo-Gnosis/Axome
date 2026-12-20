@@ -15,11 +15,6 @@ impl Host {
         AppStateKvService::put(db.conn(), &key, &value_json).map_err(ApiError::Database)
     }
 
-    pub fn app_state_delete(&self, key: String) -> Result<(), ApiError> {
-        let db = self.db.write();
-        AppStateKvService::delete(db.conn(), &key).map_err(ApiError::Database)
-    }
-
     pub fn app_runtime_info(
         &self,
         name: String,

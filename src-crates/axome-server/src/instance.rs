@@ -75,11 +75,10 @@ impl Instance {
     pub fn publish(&self, local: SocketAddr, id: MachineId) -> anyhow::Result<()> {
         let service = ServiceEndpoint {
             pid: std::process::id(),
-            version: env!("CARGO_PKG_VERSION").into(),
             protocol: std::str::from_utf8(ALPN)?.into(),
             address: local.to_string(),
             id: id.to_string(),
-            managed: started_by_systemd(),
+            managed: started_by_user_manager(),
         };
         // NamedTempFile creates a private (0600) file next to the destination.
         let mut file = tempfile::NamedTempFile::new_in(self.endpoint.parent().unwrap())?;
@@ -96,14 +95,26 @@ impl Instance {
     }
 }
 
-/// systemd sets `SYSTEMD_EXEC_PID` to the unit's main process. Children of
-/// another unit (a shell in an Axome terminal) inherit it with a different pid,
-/// which `INVOCATION_ID` alone cannot tell apart.
-pub(crate) fn started_by_systemd() -> bool {
-    std::env::var("SYSTEMD_EXEC_PID")
-        .ok()
-        .and_then(|pid| pid.parse::<u32>().ok())
-        == Some(std::process::id())
+/// True when this process is the main process of a unit of the per-user
+/// systemd manager, the only scope `systemctl --user restart` can reach.
+pub(crate) fn started_by_user_manager() -> bool {
+    let var = |name| std::env::var(name).ok();
+    is_user_unit_main(
+        var("SYSTEMD_EXEC_PID").as_deref(),
+        var("MANAGERPID").as_deref(),
+        std::process::id(),
+    )
+}
+
+/// Per systemd.exec(5): `SYSTEMD_EXEC_PID` is the pid systemd executed
+/// directly; children of another unit (a shell in an Axome terminal) inherit
+/// it with a different pid, which `INVOCATION_ID` alone cannot tell apart.
+/// `MANAGERPID` is set only for processes spawned by a per-user manager, so it
+/// tells a user unit from a system unit (e.g. the NixOS module's), which the
+/// desktop's `systemctl --user` cannot restart.
+fn is_user_unit_main(exec_pid: Option<&str>, manager_pid: Option<&str>, own: u32) -> bool {
+    let pid = |value: Option<&str>| value.and_then(|value| value.parse::<u32>().ok());
+    pid(exec_pid) == Some(own) && pid(manager_pid).is_some_and(|pid| pid != 0)
 }
 
 impl Drop for Instance {
@@ -112,5 +123,24 @@ impl Drop for Instance {
         if let Err(error) = self.remove_endpoint() {
             tracing::error!(%error, path = %self.endpoint.display(), "failed to remove service endpoint");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_user_unit_main;
+
+    #[test]
+    fn managed_only_as_main_process_of_a_user_unit() {
+        let own = 4242;
+        // Main process of a user unit.
+        assert!(is_user_unit_main(Some("4242"), Some("1000"), own));
+        // System unit: no per-user manager.
+        assert!(!is_user_unit_main(Some("4242"), None, own));
+        assert!(!is_user_unit_main(Some("4242"), Some("0"), own));
+        assert!(!is_user_unit_main(Some("4242"), Some("x"), own));
+        // Inherited from another unit, or started by hand.
+        assert!(!is_user_unit_main(Some("17"), Some("1000"), own));
+        assert!(!is_user_unit_main(None, Some("1000"), own));
     }
 }

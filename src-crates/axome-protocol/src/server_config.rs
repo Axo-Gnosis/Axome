@@ -53,7 +53,6 @@ pub struct ServerConfigView {
     pub listen: String,
     pub listen_overridden: bool,
     pub coordinator: bool,
-    pub port_mapping: bool,
     pub config_path: String,
     pub writable: bool,
     pub restart_required: bool,

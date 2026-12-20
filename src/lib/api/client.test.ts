@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { locationKey } from '$lib/utils/location'
 import { createHostClient } from './client'
-import { EMPTY_PTY_CURSOR } from './transport'
+import { EMPTY_PTY_CURSOR } from './client.streams'
 
 const host = 'a'.repeat(64)
 const other = 'b'.repeat(64)
@@ -72,14 +72,14 @@ test('remote effective settings overlay uses local global sections and appends l
   const { client, calls } = session()
   try {
     await client.ready
-    const result = await client.call('settings_get_effective', { folderPath: locationKey(host, '/p') })
+    const result = await client.rpc('settings_get_effective', { folderPath: locationKey(host, '/p') })
     assert.deepEqual(calls, [
       [host, 'settings_get_effective', { folder_path: '/p' }],
       [undefined, 'settings_get_effective', { folder_path: null }]
     ])
     assert.deepEqual(result, {
       settings: { ...local.settings, shell: 9 },
-      diagnostics: [{ path: locationKey(host, '/remote'), origin: 'host' }, ...local.diagnostics]
+      diagnostics: [{ path: locationKey(host, '/remote') }, ...local.diagnostics]
     })
   } finally {
     client.dispose()
@@ -92,35 +92,27 @@ test('host recovery reclaims, rewatches and reattaches only that host; control r
   const flush = () => new Promise<void>((resolve) => setImmediate(resolve))
   try {
     await client.ready
-    await client.subscribe('run-status', (event) => runs.push(event))
     for (const machine of [null, host, other]) {
       const folderPath = locationKey(machine, '/p')
-      await client.call('folder_claim', { folderPath })
-      await client.call('files_watch_dirs', { projectPath: folderPath, dirs: ['src'] })
-      await client.openStream(
-        { method: 'file_watch', params: { projectPath: folderPath, filePath: 'file' } },
-        { onChanged() {} }
-      ).ready
-      await client.openStream(
+      await client.claimFolder(folderPath)
+      await client.watchDirs(folderPath, ['src'])
+      await client.watchFile({ projectPath: folderPath, filePath: 'file' }, { onChanged() {} }).ready
+      await client.attachPty(
         {
-          method: 'pty_attach_view',
-          params: {
-            folderPath,
-            runId: machine ?? 'local',
-            viewId: 'view',
-            cols: 80,
-            rows: 24,
-            terminal: { type: 'shell' },
-            cursor: EMPTY_PTY_CURSOR
-          }
+          folderPath,
+          runId: 'run',
+          viewId: 'view',
+          cols: 80,
+          rows: 24,
+          terminal: { type: 'shell' },
+          cursor: EMPTY_PTY_CURSOR
         },
-        { onReplay: () => true }
+        { onReplay: () => true, onReconnecting: (reconnecting) => runs.push([machine, reconnecting]) }
       ).ready
     }
     calls.length = streams.length = 0
     status('connected')
     status('unreachable')
-    status('connecting')
     status('connected')
     status('connected')
     await flush()
@@ -134,12 +126,12 @@ test('host recovery reclaims, rewatches and reattaches only that host; control r
       [host, 'file_watch', '/p']
     ])
     assert.deepEqual(runs, [
-      { runId: host, state: 'reconnecting' },
-      { runId: host, state: 'connected' }
+      [host, true],
+      [host, false]
     ])
     calls.length = streams.length = 0
     disconnect()
-    client.reconnect()
+    client.reconnect(true)
     await flush()
     assert.equal(calls.length, 6)
     assert.equal(streams.length, 6)

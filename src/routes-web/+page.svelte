@@ -1,7 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte'
-  import { registerHostTransport } from '$lib/api/transport'
-  import { createHostClient } from '$lib/api/client'
+  import { createHostClient, registerHostClient } from '$lib/api/client'
   import { createWebCarrier } from '$lib/api/carrier.web'
   import AppShell from '$lib/features/app-shell/AppShell.svelte'
   import WorkbenchPage from '$lib/features/app-shell/WorkbenchPage.svelte'
@@ -22,12 +21,12 @@
     const origin = import.meta.env.DEV
       ? ((import.meta.env.VITE_AXOME_ORIGIN as string | undefined) ?? 'http://127.0.0.1:7431')
       : window.location.href
-    const transport = createHostClient(createWebCarrier(origin), recovery)
+    const client = createHostClient(createWebCarrier(origin), recovery)
 
     installPlatform(createWebPlatform())
-    registerHostTransport(transport)
+    registerHostClient(client)
 
-    void transport.ready.then(
+    void client.ready.then(
       () => {
         if (phase === 'starting') phase = 'ready'
       },
@@ -62,7 +61,7 @@
       terminals.releaseAll()
       releaseAllEntries()
       recovery.dispose()
-      transport.dispose()
+      client.dispose()
     }
 
     document.addEventListener('visibilitychange', onVisibilityChange)

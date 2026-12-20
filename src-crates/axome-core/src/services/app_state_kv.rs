@@ -3,30 +3,10 @@
 
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension};
-use serde::{de::DeserializeOwned, Serialize};
 
 pub struct AppStateKvService;
 
 impl AppStateKvService {
-    pub fn get_json<T: DeserializeOwned>(
-        conn: &Connection,
-        key: &str,
-    ) -> Result<Option<T>, String> {
-        Self::get(conn, key)?
-            .map(|json| serde_json::from_str(&json).map_err(|e| format!("invalid {key} data: {e}")))
-            .transpose()
-    }
-
-    pub fn put_json<T: Serialize + ?Sized>(
-        conn: &Connection,
-        key: &str,
-        value: &T,
-    ) -> Result<(), String> {
-        let json =
-            serde_json::to_string(value).map_err(|e| format!("cannot serialize {key}: {e}"))?;
-        Self::put(conn, key, &json)
-    }
-
     pub fn get(conn: &Connection, key: &str) -> Result<Option<String>, String> {
         conn.query_row(
             "SELECT value_json FROM app_state WHERE key = ?1",

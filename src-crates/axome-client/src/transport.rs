@@ -76,7 +76,6 @@ pub async fn loopback_endpoint(identity: &Identity, accept: bool) -> Result<Endp
 
 pub struct NetworkOptions {
     pub listen: Option<SocketAddr>,
-    pub accept: bool,
     pub port_mapping: bool,
 }
 
@@ -100,7 +99,7 @@ impl Network {
                 policy: Trust::PinnedOrPublic(trusted.clone()),
             }))
         }));
-        let mut builder = builder(identity, options.accept)
+        let mut builder = builder(identity, options.listen.is_some())
             .relay_mode(RelayMode::Custom(RelayMap::empty()))
             .portmapper_config(if options.port_mapping {
                 PortmapperConfig::default()

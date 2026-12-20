@@ -19,15 +19,14 @@ pub const SERVICE_UNIT: &str = "axome-server.service";
 #[serde(rename_all = "camelCase")]
 pub struct ServiceEndpoint {
     pub pid: u32,
-    /// CARGO_PKG_VERSION of the service binary.
-    pub version: String,
     /// The ALPN string the service speaks, e.g. "axome/2".
     pub protocol: String,
     /// Loopback address clients dial: `127.0.0.1:<bound port>`.
     pub address: String,
     /// The service's machine id.
     pub id: String,
-    /// True when this process is a systemd unit's main process (`SYSTEMD_EXEC_PID`).
+    /// True when this process is the main process of a per-user systemd unit,
+    /// so `systemctl --user` can restart it.
     pub managed: bool,
 }
 

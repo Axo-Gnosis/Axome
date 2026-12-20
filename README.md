@@ -175,7 +175,7 @@ Run `iroh-relay --config-path relay.toml` there and allow TCP 8443 and UDP 7842 
 
 ### Upgrade note
 
-**Update every machine together**, including desktops, CLIs and services. Old and new versions both say `axome/2` but cannot connect to each other. Finish running work, close clients and stop the services first.
+**Update every machine together**, including desktops, CLIs and services. Old and new versions both say `axome/2` but cannot connect to each other. A mismatched client and service fail without a clear message; after upgrading, restart the service. Finish running work, close clients and stop the services first.
 
 **Upgrading to the chat inbox:** remove `window.homeFolder` from `settings.jsonc` before starting the service. It is now rejected as an unknown setting. To choose where chats run by default, set `axo.homeFolder` instead. Chat history stays intact, but the saved project list is deleted and windows no longer restore lists of open chats. Recent folders come from chat history.
 

@@ -1,8 +1,7 @@
 import type { EffectiveSettingsPayload, MachineStatus } from '$lib/types/backend'
 import { hostOf } from '$lib/utils/location'
 import type { Carrier, ControlLink } from './carrier'
-import type { HostTransport } from './transport'
-import { dispatchHostEvent, overlaySettings, qualifyReply, routeRequest, type Owners } from './client.locations'
+import { dispatchHostEvent, overlaySettings, qualifyReply, routeRequest } from './client.locations'
 import {
   decodeControlMessage,
   DISCONNECTED,
@@ -12,9 +11,10 @@ import {
   utf8ByteLength,
   type EventFrame
 } from './client.protocol'
-import { createStreams } from './client.streams'
+import { createStreams, type HostStreams } from './client.streams'
 
 export type HostConnectionState = 'connecting' | 'connected' | 'reconnecting'
+export type Unsubscribe = () => void
 
 export interface HostClientOptions {
   onConnectionState(state: HostConnectionState): void
@@ -22,9 +22,33 @@ export interface HostClientOptions {
   onLspDisconnected(folderPath: string): void
 }
 
-interface HostClient extends HostTransport {
-  ready: Promise<void>
+export interface HostClient extends HostStreams {
+  readonly ready: Promise<void>
+  statuses(): Record<string, MachineStatus>
+  /** Retry the existing connection without adding any user actions to replay.
+   * `start` (the user asked) lets the desktop start a stopped local service. */
+  reconnect(start: boolean): void
+  /** Location arguments route by their machine; `host` names the machine of a call with none.
+   * A location on another machine than `host` is an error. */
+  rpc<T>(method: string, params?: object, host?: string | null): Promise<T>
+  subscribe<T>(event: string, handler: (payload: T) => void): Promise<Unsubscribe>
+  claimFolder(folderPath: string): Promise<void>
+  /** Drop this client's host resources scoped to a folder. */
+  releaseFolder(folderPath: string): Promise<void>
+  /** Watch exactly these directories of a folder; restored after every reconnect. */
+  watchDirs(projectPath: string, dirs: string[]): Promise<void>
   dispose(): void
+}
+
+let registered: HostClient | undefined
+
+export function registerHostClient(client: HostClient): void {
+  registered = client
+}
+
+export function getHostClient(): HostClient {
+  if (!registered) throw new Error('Host client is not registered')
+  return registered
 }
 
 type Pending = {
@@ -46,7 +70,6 @@ const MAX_PENDING = 256
 const reconnectDelays = [1000, 2000, 4000, 8000, 16000, 30000]
 
 export function createHostClient(carrier: Carrier, options: HostClientOptions): HostClient {
-  const owners: Owners = { lspHosts: new Map() }
   const statuses = new Map<string, MachineStatus>()
   const unreachable = new Set<string>()
   const restores = new Map<string | null, { timer?: ReturnType<typeof setTimeout> }>()
@@ -78,7 +101,7 @@ export function createHostClient(carrier: Carrier, options: HostClientOptions): 
     method: string,
     values: object,
     expectedGeneration?: number,
-    hostFolder?: string | null
+    explicitHost?: string | null
   ): Promise<T> {
     const connection = active
     if (!connection || (expectedGeneration !== undefined && connection.generation !== expectedGeneration)) {
@@ -87,7 +110,7 @@ export function createHostClient(carrier: Carrier, options: HostClientOptions): 
     if (!Number.isSafeInteger(nextId)) throw new Error('RPC request ID exhausted')
     if (pending.size >= MAX_PENDING) throw new Error('Too many pending host requests')
     const id = nextId++
-    const { host, params } = routeRequest(method, values, owners, hostFolder)
+    const { host, params } = routeRequest(method, values, explicitHost)
     const body = JSON.stringify({ id, host: host ?? undefined, request: { method, params } })
     const byteLength = utf8ByteLength(body)
     if (byteLength > MAX_FRAME_BYTES) throw new Error('RPC request exceeds frame limit')
@@ -111,7 +134,6 @@ export function createHostClient(carrier: Carrier, options: HostClientOptions): 
   }
 
   const streams = createStreams({
-    owners,
     carrier,
     rpc: rawRpc,
     connectionId: (token) => (active?.generation === token ? active.link.connectionId : null),
@@ -324,25 +346,29 @@ export function createHostClient(carrier: Carrier, options: HostClientOptions): 
     const delay = reconnectDelays[Math.min(retries++, reconnectDelays.length - 1)]
     timer = setTimeout(() => {
       timer = undefined
-      void connect()
+      void connect(false)
     }, delay)
   }
 
-  async function connect(): Promise<void> {
+  /** `start` lets the desktop start a stopped local service: only when the user asked. */
+  async function connect(start: boolean): Promise<void> {
     if (disposed || active || connecting) return
     connecting = true
     const token = ++generation
     const early: string[] = []
     let link: ControlLink
     try {
-      link = await carrier.openControl({
-        text(message) {
-          if (generation !== token || disposed) return
-          if (connecting) early.push(message)
-          else receive(message, token)
+      link = await carrier.openControl(
+        {
+          text(message) {
+            if (generation !== token || disposed) return
+            if (connecting) early.push(message)
+            else receive(message, token)
+          },
+          close: () => lose(token)
         },
-        close: () => lose(token)
-      })
+        start
+      )
     } catch {
       lose(token)
       return
@@ -403,46 +429,50 @@ export function createHostClient(carrier: Carrier, options: HostClientOptions): 
     })
   }
 
-  async function call<T>(method: string, params: object, hostFolder?: string | null): Promise<T> {
-    const streamCall = streams.call<T>(method, params)
-    if (streamCall !== undefined) return streamCall
-    if (method === 'folder_claim' || method === 'folder_release' || method === 'files_watch_dirs') {
-      const values = params as { folderPath?: string; projectPath?: string; dirs?: string[] }
-      const path = method === 'files_watch_dirs' ? values.projectPath : values.folderPath
-      if (typeof path !== 'string') throw new Error('Invalid folder path')
-      const intent = folder(path)
-      intent.revision++
-      if (method === 'folder_claim') intent.claimed = true
-      if (method === 'folder_release') {
-        intent.claimed = false
-        intent.dirs = undefined
-      }
-      if (method === 'files_watch_dirs') intent.dirs = values.dirs?.slice()
-      const token = active?.generation
-      if (token === undefined) {
-        if (!intent.claimed && !intent.dirs && folders.get(path) === intent) folders.delete(path)
-        throw new Error(DISCONNECTED)
-      }
-      await enqueue(path, intent, token, method === 'files_watch_dirs', false, method === 'folder_release')
-      return undefined as T
+  /** Record the folder intent first: reconnects restore intents, not individual requests. */
+  async function declare(path: string, change: 'claim' | 'release' | 'watch', dirs?: string[]): Promise<void> {
+    const intent = folder(path)
+    intent.revision++
+    if (change === 'claim') intent.claimed = true
+    if (change === 'release') {
+      intent.claimed = false
+      intent.dirs = undefined
     }
-    return rawRpc<T>(method, params, undefined, hostFolder)
+    if (change === 'watch') intent.dirs = dirs?.slice()
+    const token = active?.generation
+    if (token === undefined) {
+      if (!intent.claimed && !intent.dirs && folders.get(path) === intent) folders.delete(path)
+      throw new Error(DISCONNECTED)
+    }
+    await enqueue(path, intent, token, change === 'watch', false, change === 'release')
   }
 
   options.onConnectionState('connecting')
-  void connect()
+  void connect(true)
   return {
     ready,
     statuses: () => Object.fromEntries(statuses),
-    reconnect() {
+    reconnect(start) {
       clearTimeout(timer)
       timer = undefined
-      void connect()
+      void connect(start)
     },
-    call,
+    rpc: (method, params = {}, host) => rawRpc(method, params, undefined, host),
     subscribe,
-    openStream: streams.openStream,
+    claimFolder: (folderPath) => declare(folderPath, 'claim'),
+    releaseFolder: (folderPath) => declare(folderPath, 'release'),
+    watchDirs: (projectPath, dirs) => declare(projectPath, 'watch', dirs),
+    readFile: streams.readFile,
     readFileBytes: streams.readFileBytes,
+    cancelFileRead: streams.cancelFileRead,
+    startShell: streams.startShell,
+    startTask: streams.startTask,
+    attachPty: streams.attachPty,
+    attachChat: streams.attachChat,
+    watchFile: streams.watchFile,
+    startLsp: streams.startLsp,
+    sendLsp: streams.sendLsp,
+    stopLsp: streams.stopLsp,
     dispose
   }
 }

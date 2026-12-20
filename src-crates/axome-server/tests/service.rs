@@ -241,7 +241,6 @@ async fn strangers_cannot_exhaust_local_connections() -> Result<()> {
         &stranger,
         NetworkOptions {
             listen: None,
-            accept: false,
             port_mapping: false,
         },
     )

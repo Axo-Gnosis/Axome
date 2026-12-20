@@ -79,7 +79,6 @@ export interface ServerConfigView {
   configPath: string
   writable: boolean
   listenOverridden: boolean
-  portMapping: boolean
   restartRequired: boolean
   relays: RelayView[]
 }
@@ -92,13 +91,6 @@ export interface AppRuntimeInfo {
   system_cpu_time_ticks: number | null
   thread_count: number | null
   file_descriptor_count: number | null
-}
-
-/** Launch options for a folder menu, read without claiming the folder. */
-export interface ProjectMenuConfig {
-  shells: ShellListing
-  tasks: TaskDefinition[]
-  tasksError: string | null
 }
 
 export interface ActiveChatItem {
@@ -1081,7 +1073,8 @@ export interface Machine {
   source: MachineSource
 }
 
-export type MachineState = 'idle' | 'connecting' | 'connected' | 'unreachable'
+/** The wire sends `connected` and `unreachable`; `idle` is the client's own "no status yet". */
+export type MachineState = 'idle' | 'connected' | 'unreachable'
 type MachineRoute = 'direct' | 'relay'
 export interface MachineStatus {
   state: MachineState
@@ -1112,11 +1105,6 @@ export interface PairedDevice {
   id: string
   name: string
   declared: boolean
-}
-
-export interface RunStatusEvent {
-  runId: string
-  state: 'reconnecting' | 'connected'
 }
 
 export interface FileStat {
@@ -1443,12 +1431,8 @@ interface EffectiveSettings {
 type SettingsLayerKind = 'global' | 'folder'
 type SettingsDiagnosticCode = 'parse_error' | 'invalid_value' | 'unknown_key'
 type SettingsDiagnosticSeverity = 'warning' | 'error'
-/** Service that resolved the layer: the local hub or the machine hosting a remote folder. */
-type SettingsOrigin = 'desktop' | 'host'
-
 export interface SettingsDiagnostic {
   layer: SettingsLayerKind
-  origin: SettingsOrigin
   path: string
   pointer: string
   code: SettingsDiagnosticCode

@@ -30,7 +30,6 @@ macro_rules! invoke_handler {
             pipe::pipe_stream_send,
             pipe::pipe_stream_close,
             local_service::local_service_status,
-            local_service::local_service_retry,
             local_service::local_service_restart,
             local_service::local_service_stop,
             window::window_create,

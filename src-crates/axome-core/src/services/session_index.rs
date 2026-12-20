@@ -178,10 +178,6 @@ impl SessionIndexService {
         })
     }
 
-    pub(crate) fn bind_runtime(&self) {
-        let _ = self.runtime();
-    }
-
     // ponytail: payload-less ChatsChanged makes every client refetch the whole list per
     // change; send changed rows or a folder scope if lists get large.
     pub(crate) fn emit(&self) {

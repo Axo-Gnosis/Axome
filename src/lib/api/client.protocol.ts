@@ -46,7 +46,7 @@ function field(value: Record<string, unknown>, key: string): string {
   return result
 }
 
-/** Preserve ApiError's structured variants for frontend conflict/limit decisions. */
+/** Preserve WireError's structured variants for frontend conflict/limit decisions. */
 export function normalizeWireError(value: unknown, host: string | null = null): Error | Record<string, unknown> {
   if (!record(value) || typeof value.kind !== 'string') return new Error('Remote error: malformed wire error')
   switch (value.kind) {
@@ -166,7 +166,7 @@ export function decodeControlMessage(raw: string): ControlMessage {
       typeof frame.host === 'string' &&
       record(frame.status) &&
       typeof frame.status.state === 'string' &&
-      ['idle', 'connecting', 'connected', 'unreachable'].includes(frame.status.state) &&
+      ['connected', 'unreachable'].includes(frame.status.state) &&
       (frame.status.lastError === null || typeof frame.status.lastError === 'string')
     )
       return value as ControlMessage
