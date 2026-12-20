@@ -15,16 +15,11 @@ let
     {
       network = true;
       inherit (cfg) listen supervision;
+      # A system service has no desktop session to show a tray in.
       tray = false;
     }
     // service.toConfig cfg
     // lib.optionalAttrs (cfg.identityFile != null) { inherit (cfg) identityFile; }
-    // lib.optionalAttrs cfg.web.enable {
-      web = {
-        inherit (cfg.web) listen;
-      }
-      // lib.optionalAttrs (cfg.web.allowedOrigins != [ ]) { inherit (cfg.web) allowedOrigins; };
-    }
   );
   # Use the same configuration for the service and shell commands (`pair`, `id`).
   cli = pkgs.writeShellScriptBin "axome-server" ''
@@ -33,6 +28,8 @@ let
 in
 {
   options.services.axome-server = service.options // {
+    inherit (service) identityFile;
+
     enable = lib.mkEnableOption "Axome remote workspace server";
 
     package = lib.mkOption {
@@ -54,17 +51,6 @@ in
       ];
       default = "cgroup";
       description = "Command process supervision; cgroup enables systemd delegation.";
-    };
-
-    identityFile = lib.mkOption {
-      type = lib.types.nullOr (lib.types.strMatching "/.+");
-      default = null;
-      example = "/run/secrets/axome-server-identity";
-      description = ''
-        Private key PEM from `axome-server keygen`. Must be owned by `user` with mode 0600 or
-        stricter and live outside the Nix store (e.g. sops-nix/agenix). Unset means one is
-        generated in the user's config directory on first start.
-      '';
     };
 
     xdgConfigHome = lib.mkOption {
@@ -97,29 +83,7 @@ in
       description = "Whether to open the configured UDP port in the firewall.";
     };
 
-    web = {
-      enable = lib.mkEnableOption ''
-        the Axome web frontend. It has no authentication and grants the service user's full
-        filesystem and process authority to anyone who can reach it; keep it on loopback or
-        behind an authenticating proxy/VPN
-      '';
-
-      listen = lib.mkOption {
-        type = lib.types.str;
-        default = "127.0.0.1:7421";
-        description = "TCP address and port for the web frontend.";
-      };
-
-      allowedOrigins = lib.mkOption {
-        type = lib.types.listOf (lib.types.strMatching "https?://[^/]+");
-        default = [ ];
-        example = [ "https://axome.example.org" ];
-        description = ''
-          Public origins (`http(s)://host[:port]`) the web frontend answers to besides localhost,
-          for example the address of a reverse proxy. This is not authentication.
-        '';
-      };
-
+    web = service.options.web // {
       openFirewall = lib.mkOption {
         type = lib.types.bool;
         default = false;
@@ -133,10 +97,6 @@ in
       {
         assertion = builtins.hasAttr cfg.user config.users.users;
         message = "services.axome-server.user must name a configured NixOS user.";
-      }
-      {
-        assertion = cfg.identityFile == null || !lib.hasPrefix builtins.storeDir cfg.identityFile;
-        message = "services.axome-server.identityFile must not be a Nix store path; the store is world-readable.";
       }
     ];
     environment.systemPackages = [ cli ];

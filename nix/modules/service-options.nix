@@ -1,6 +1,12 @@
 { lib, pkgs }:
 let
   inherit (lib) mkOption optionalAttrs types;
+  # The store is world-readable, so a secret must never be a store path.
+  secretPath =
+    types.addCheck (types.strMatching "/.+") (path: !lib.hasPrefix builtins.storeDir path)
+    // {
+      description = "absolute path outside the Nix store";
+    };
   relay = types.submodule {
     options = {
       url = mkOption {
@@ -9,9 +15,9 @@ let
         description = "HTTP or HTTPS URL of the iroh relay.";
       };
       tokenFile = mkOption {
-        type = types.nullOr (types.strMatching "/.+");
+        type = types.nullOr secretPath;
         default = null;
-        description = "Absolute path to the relay token file. Keep it outside the Nix store.";
+        description = "Absolute path to the relay token file, outside the Nix store.";
       };
       pin = mkOption {
         type = types.nullOr (types.strMatching "[0-9a-fA-F:]{64,95}");
@@ -27,6 +33,19 @@ let
   };
 in
 {
+  # Home Manager links this file to `server.pem` instead of writing it to `server.jsonc`, so
+  # identity-only users keep an app-writable config. Hence not part of `options`.
+  identityFile = mkOption {
+    type = types.nullOr secretPath;
+    default = null;
+    example = "/run/secrets/axome-identity";
+    description = ''
+      This machine's private key PEM (from `axome-server keygen`). Must be owned by the service
+      user with mode 0600 or stricter and live outside the Nix store (e.g. sops-nix/agenix).
+      Unset means one is generated in the config directory on first start.
+    '';
+  };
+
   options = {
     listen = mkOption {
       type = types.str;
@@ -58,6 +77,32 @@ in
       default = [ ];
       description = "Machine IDs (`axome-server id`) admitted without pairing, as `<id> [name]`.";
     };
+    web = {
+      enable = lib.mkEnableOption ''
+        the Axome web frontend. It has no authentication and grants the service user's full
+        filesystem and process authority to anyone who can reach it; keep it on loopback or
+        behind an authenticating proxy/VPN
+      '';
+      listen = mkOption {
+        type = types.str;
+        default = "127.0.0.1:7421";
+        description = "TCP address and port for the web frontend.";
+      };
+      allowedOrigins = mkOption {
+        type = types.listOf (types.strMatching "https?://[^/]+");
+        default = [ ];
+        example = [ "https://axome.example.org" ];
+        description = ''
+          Public origins (`http(s)://host[:port]`) the web frontend answers to besides localhost,
+          for example the address of a reverse proxy. This is not authentication.
+        '';
+      };
+      assetsDir = mkOption {
+        type = types.nullOr types.path;
+        default = null;
+        description = "Built web frontend to serve instead of the one bundled with the service package.";
+      };
+    };
   };
 
   toConfig =
@@ -72,5 +117,12 @@ in
       authorizedKeysFile = toString (
         pkgs.writeText "axome-authorized-keys" (lib.concatMapStrings (key: "${key}\n") cfg.authorizedKeys)
       );
+    }
+    // optionalAttrs cfg.web.enable {
+      web = {
+        inherit (cfg.web) listen;
+      }
+      // optionalAttrs (cfg.web.allowedOrigins != [ ]) { inherit (cfg.web) allowedOrigins; }
+      // optionalAttrs (cfg.web.assetsDir != null) { assetsDir = "${cfg.web.assetsDir}"; };
     };
 }

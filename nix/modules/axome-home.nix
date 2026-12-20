@@ -80,15 +80,9 @@ in
       description = "Global Axome settings. Stored in the Nix store; do not put secrets here.";
     };
 
-    identityFile = lib.mkOption {
-      type = lib.types.nullOr (lib.types.strMatching "/.+");
-      default = null;
+    # Linked to `~/.config/axome/server.pem`, not written to `server.jsonc`.
+    identityFile = service.identityFile // {
       example = lib.literalExpression "config.sops.secrets.axome-identity.path";
-      description = ''
-        This machine's private key (from `axome-server keygen`), linked to
-        `~/.config/axome/server.pem`. Must be mode 0600 or stricter and live outside
-        the Nix store. Unset means Axome generates one on first use.
-      '';
     };
   };
 
@@ -123,10 +117,6 @@ in
       {
         assertion = !(systemManaged && cfg.service.enable);
         message = "Disable programs.axome.service.enable: NixOS already runs axome-server for this user.";
-      }
-      {
-        assertion = cfg.identityFile == null || !lib.hasPrefix builtins.storeDir cfg.identityFile;
-        message = "programs.axome.identityFile must not be a Nix store path; the store is world-readable.";
       }
     ];
 

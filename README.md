@@ -96,7 +96,7 @@ systemctl --user stop axome-server.service
 journalctl --user -u axome-server
 ```
 
-The service shows a tray icon where the desktop panel supports it, even after you close the last window. **Open Axome** (`axome --show`) raises the most recently focused window or opens one if needed. Some panels do this on click; others show the menu. **New Window** opens another window. To hide the icon, set `"tray": false` in `~/.config/axome/server.jsonc` and restart the service. The NixOS system service disables it by default.
+The service shows a tray icon where the desktop panel supports it, even after you close the last window. **Open Axome** (`axome --show`) raises the most recently focused window or opens one if needed. Some panels do this on click; others show the menu. **New Window** opens another window. To hide the icon, set `"tray": false` in `~/.config/axome/server.jsonc` and restart the service. The NixOS system service always runs without a tray.
 
 **Stopping or restarting interrupts work for all clients of this service.** The tray’s **Quit Axome** stops the service and closes its desktop windows. If chats are busy, terminals are running or the count is unknown, confirm with **Stop work and quit**. The desktop command palette’s **Stop Axome Service** also works for a manually started service. For a systemd user service, use **Restart Service** in the tray or **Restart Axome Service** in the palette.
 
@@ -459,7 +459,7 @@ The **Notes** view in the right rail holds small things you jot down for a folde
 
 Press `Ctrl+O` in the desktop or browser to start a draft in a folder on any machine known to the service you’re using. That service connects to the other machines by public key using iroh. Files and running work live on the machine you open. Disconnecting leaves chats, shells and tasks running there. A paired device can use this computer, but can’t connect through it to a third machine.
 
-The browser interface is off by default. With a packaged service, add `"web": {}` to `~/.config/axome/server.jsonc`, restart and open `http://127.0.0.1:7421`. Use the desktop to manage machines, devices, pairing and network access. **The web listener has no login. Anyone who can reach it can work as the service user, including on machines that service can reach.** Keep it on loopback.
+The browser interface is off by default. With a packaged service, add `"web": {}` to `~/.config/axome/server.jsonc`, restart and open `http://127.0.0.1:7421`. If Home Manager declares any `programs.axome.service` option, it generates that file read-only: set `programs.axome.service.web.enable` (and `web.allowedOrigins`) in the module instead. On NixOS, use `services.axome-server.web`. Use the desktop to manage machines, devices, pairing and network access. **The web listener has no login. Anyone who can reach it can work as the service user, including on machines that service can reach.** Keep it on loopback.
 
 Every web request, including static files and WebSocket connections, needs a `Host` of `localhost`, a loopback IP or a hostname listed in `web.allowedOrigins`. WebSockets also require the page’s own origin or an explicitly allowed origin. Behind a reverse proxy, list the full public origin in `server.jsonc`, for example `"web": { "allowedOrigins": ["https://axome.example.org"] }`. Include the port if nonstandard. Forward the public `Host` and original `Origin`, support WebSocket upgrades on `/ws` and `/ws/stream`, and enforce authentication and HTTPS at the proxy. **The allow-list is not authentication.**
 

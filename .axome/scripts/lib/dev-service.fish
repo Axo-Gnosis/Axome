@@ -21,7 +21,8 @@ function prepare_dev_root --argument-names root
 
     set -l config $XDG_CONFIG_HOME/axome/server.jsonc
     if not test -e $config
-        echo '{}' >$config; or return 1
+        # Sandbox services must not add a second tray icon next to the real one.
+        echo '{ "tray": false }' >$config; or return 1
     end
 end
 

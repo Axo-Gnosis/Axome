@@ -30,6 +30,7 @@ build_dev_service; or exit 1
 
 # The hub dials other machines with its own machine key (server.pem).
 printf '{
+  "tray": false,
   "web": {
     "listen": "127.0.0.1:%s",
     "assetsDir": "%s",
@@ -38,7 +39,7 @@ printf '{
 }\n' $AXOME_DEV_WEB_PORT $root/web >$hub_config/server.jsonc
 $dev_server --config-dir $hub_config id >$root/authorized_keys; or exit 1
 
-printf '{ "authorizedKeysFile": "%s" }\n' $root/authorized_keys >$remote_config/server.jsonc
+printf '{ "tray": false, "authorizedKeysFile": "%s" }\n' $root/authorized_keys >$remote_config/server.jsonc
 set -l remote_id ($dev_server --config-dir $remote_config id); or exit 1
 
 set -l hub_settings $hub_config/settings.jsonc

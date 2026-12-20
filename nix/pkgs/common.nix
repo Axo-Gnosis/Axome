@@ -10,10 +10,8 @@
       glib
       glib-networking
       gtk3
-      libayatana-appindicator
       librsvg
       libsoup_3
-      openssl
       pango
       webkitgtk_4_1
     ];

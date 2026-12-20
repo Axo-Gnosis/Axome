@@ -51,7 +51,6 @@ pkgs.mkShell {
     pkgs.mold
     pkgs.nixfmt
     pkgs.nil
-    pkgs.openssl
     pkgs.pyright
     pkgs.ripgrep
     pkgs.sccache

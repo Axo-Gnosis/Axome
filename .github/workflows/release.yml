@@ -51,7 +51,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends \
             build-essential cmake pkg-config \
-            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev
+            libwebkit2gtk-4.1-dev librsvg2-dev
           nfpm_arch="$(uname -m | sed 's/aarch64/arm64/')"
           curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v$NFPM_VERSION/nfpm_${NFPM_VERSION}_Linux_$nfpm_arch.tar.gz" \
             | sudo tar -xz -C /usr/local/bin nfpm

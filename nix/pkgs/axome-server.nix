@@ -16,30 +16,18 @@ let
       filter = workspaceSourceFilter craneLib;
     };
     strictDeps = true;
-    # axome-browser's playwright-rs pulls native-tls/openssl-sys; rquickjs-sys compiles QuickJS C sources.
+    # rquickjs-sys compiles QuickJS C sources.
     nativeBuildInputs = with pkgs; [
       clang
       pkg-config
     ];
-    buildInputs = [ pkgs.openssl ];
     doCheck = false;
-    nativeCheckInputs = [ pkgs.git ];
-    preCheck = ''
-      export HOME="$TMPDIR"
-      export XDG_DATA_HOME="$TMPDIR/.local/share"
-    '';
     cargoExtraArgs = "--locked -p axome-server";
-    cargoTestExtraArgs = "-p axome-server";
     PLAYWRIGHT_SKIP_DRIVER_DOWNLOAD = "1";
   };
 
   serverCargoArtifacts = craneLib.buildDepsOnly (
-    (builtins.removeAttrs serverArgs [
-      "version"
-      "nativeCheckInputs"
-      "preCheck"
-      "cargoTestExtraArgs"
-    ])
+    serverArgs
     // {
       version =
         (builtins.fromTOML (builtins.readFile (src + "/src-crates/axome-server/Cargo.toml")))

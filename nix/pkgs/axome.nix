@@ -30,20 +30,9 @@ let
 
     buildInputs = runtimeLibraries;
 
-    # cargo test spawns `git` from services::git tests; sandbox PATH
-    # is empty otherwise. Scoped to checkPhase to keep dep cache lean.
-    nativeCheckInputs = [ pkgs.git ];
-
-    # Tauri's mock windows still create their app-local data directory.
-    preCheck = ''
-      export HOME="$TMPDIR"
-      export XDG_DATA_HOME="$TMPDIR/.local/share"
-    '';
-
     # The tauri CLI injects this feature automatically; raw cargo does not.
     # Without it, cfg(dev) stays active and assets are not embedded.
     cargoExtraArgs = "--locked -p axome --features tauri/custom-protocol";
-    cargoTestExtraArgs = "-p axome-browser -p axome-cli -p axome-core -p axome-protocol -p axome-client -p axome-server -p axome --features tauri/custom-protocol";
 
     PLAYWRIGHT_SKIP_DRIVER_DOWNLOAD = "1";
     LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";

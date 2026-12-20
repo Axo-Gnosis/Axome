@@ -11,7 +11,7 @@
     },
     {
       "id": "dev-remote",
-      "label": "Tauri Dev + Daemon",
+      "label": "Tauri Dev + Service",
       "command": "fish .axome/scripts/dev-remote.fish",
       "singleton": true,
       "icon": "play",
@@ -19,7 +19,7 @@
     },
     {
       "id": "dev-web",
-      "label": "Web + Daemon",
+      "label": "Web + Service",
       "command": "fish .axome/scripts/dev-remote.fish --web-only",
       "singleton": true,
       "icon": "globe",
