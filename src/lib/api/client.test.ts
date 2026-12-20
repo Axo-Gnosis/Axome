@@ -1,7 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { locationKey } from '$lib/utils/location'
-import { createHostClient } from './client'
+import { createHostClient, type HostClientOptions } from './client'
+import type { CloseReason, ConnectMode } from './carrier'
+import { OUTCOME_UNKNOWN, SERVICE_QUIT } from './client.protocol'
 import { EMPTY_PTY_CURSOR } from './client.streams'
 
 const host = 'a'.repeat(64)
@@ -12,16 +14,23 @@ const remote = {
   diagnostics: [{ path: '/remote' }]
 }
 
-function session(onResync = () => {}) {
+const flush = () => new Promise<void>((resolve) => setImmediate(resolve))
+const resync = JSON.stringify({ event: { type: 'resync' } })
+
+function session(options: Partial<HostClientOptions> = {}, opening?: (push: (message: string) => void) => void) {
+  const intercept: ((reply: (fail?: boolean) => void) => void)[] = []
   const calls: unknown[] = []
   const streams: unknown[] = []
   let push!: (message: string) => void
-  let disconnect!: () => void
+  const modes: ConnectMode[] = []
+  let disconnect!: (reason?: CloseReason) => void
   const client = createHostClient(
     {
-      async openControl(on) {
+      async openControl(on, mode) {
+        modes.push(mode)
         push = on.text
         disconnect = on.close
+        opening?.(push)
         return {
           connectionId: 'session',
           bufferedAmount: () => 0,
@@ -30,7 +39,15 @@ function session(onResync = () => {}) {
             const { id, host, request } = JSON.parse(message)
             calls.push([host, request.method, request.params])
             const params = request.method === 'settings_get_effective' ? (host ? remote : local) : null
-            on.text(JSON.stringify({ id, response: { Ok: { method: request.method, params } } }))
+            const reply = (fail = false) => {
+              const response = fail
+                ? { Err: { kind: 'host_unavailable', host, message: 'try again' } }
+                : { Ok: { method: request.method, params } }
+              on.text(JSON.stringify({ id, response }))
+            }
+            const next = intercept.shift()
+            if (next) next(reply)
+            else reply()
           }
         }
       },
@@ -45,13 +62,52 @@ function session(onResync = () => {}) {
         return { send: async () => {}, close: on.close }
       }
     },
-    { onConnectionState() {}, onLspDisconnected() {}, onReconnected() {}, onResync }
+    {
+      onConnectionState() {},
+      onLspDisconnected() {},
+      onReconnected() {},
+      onResync() {},
+      onPeerDisconnected() {},
+      onPeerRecovered() {},
+      ...options
+    }
   )
-  function status(state: string) {
-    push(JSON.stringify({ event: { type: 'host_status', host, status: { state, lastError: null, route: null } } }))
+  function status(state: string, route: 'direct' | 'relay' | null = null) {
+    push(JSON.stringify({ event: { type: 'host_status', host, status: { state, lastError: null, route } } }))
   }
-  return { client, calls, streams, status, disconnect: () => disconnect(), push }
+  return {
+    client,
+    calls,
+    streams,
+    status,
+    modes,
+    disconnect: (reason?: CloseReason) => disconnect(reason),
+    push: (text: string) => push(text),
+    intercept,
+    holdReply() {
+      const pending = Promise.withResolvers<() => void>()
+      intercept.push((reply) => pending.resolve(reply))
+      return pending.promise
+    }
+  }
 }
+
+test('a requested shutdown settles Stop even when it beats the reply; only Retry may restart', async () => {
+  const { client, modes, disconnect, intercept } = session()
+  try {
+    await client.ready
+    intercept.push(() => disconnect('quit'))
+    await assert.rejects(client.rpc('service_quit'), { message: SERVICE_QUIT })
+    client.reconnect(false)
+    await flush()
+    disconnect()
+    client.reconnect(true)
+    await flush()
+    assert.deepEqual(modes, ['bootstrap', 'discover', 'retry'])
+  } finally {
+    client.dispose()
+  }
+})
 
 test('chat changes identify the machine even without a folder claim', async () => {
   const { client, push } = session()
@@ -59,9 +115,12 @@ test('chat changes identify the machine even without a folder claim', async () =
   try {
     await client.ready
     await client.subscribe('chats-changed', (change) => changes.push(change))
-    for (const server of [host, undefined]) {
+    const changed = (server?: string) =>
       push(JSON.stringify({ event: { type: 'host', host: server, event: { kind: 'chats_changed', payload: null } } }))
-    }
+    changed(host)
+    client.setInventory(new Set())
+    changed(host) // buffered before removal
+    changed()
     assert.deepEqual(changes, [{ server: host }, { server: null }])
   } finally {
     client.dispose()
@@ -88,7 +147,7 @@ test('remote effective settings overlay uses local global sections and appends l
 
 test('a lost unreachable status is restored by the statuses that follow a resync', async () => {
   let resyncs = 0
-  const { client, status, push } = session(() => resyncs++)
+  const { client, status, push } = session({ onResync: () => resyncs++ })
   const runs: boolean[] = []
   try {
     await client.ready
@@ -106,14 +165,14 @@ test('a lost unreachable status is restored by the statuses that follow a resync
     ).ready
     status('connected')
     // The service's only `unreachable` frame for this machine was lost; it resends the status after `Resync`.
-    push(JSON.stringify({ event: { type: 'resync' } }))
+    push(resync)
     status('unreachable')
     assert.equal(resyncs, 1)
     assert.deepEqual(client.statuses(), { [host]: { state: 'unreachable', lastError: null, route: null } })
     // Stream recovery is armed again: the PTY waits and reattaches once the machine is back.
     assert.deepEqual(runs, [true])
     status('connected')
-    await new Promise<void>((resolve) => setImmediate(resolve))
+    await flush()
     assert.deepEqual(runs, [true, false])
   } finally {
     client.dispose()
@@ -123,7 +182,6 @@ test('a lost unreachable status is restored by the statuses that follow a resync
 test('host recovery reclaims, rewatches and reattaches only that host; control recovery restores all', async () => {
   const { client, calls, streams, status, disconnect } = session()
   const runs: unknown[] = []
-  const flush = () => new Promise<void>((resolve) => setImmediate(resolve))
   try {
     await client.ready
     for (const machine of [null, host, other]) {
@@ -172,4 +230,136 @@ test('host recovery reclaims, rewatches and reattaches only that host; control r
   } finally {
     client.dispose()
   }
+})
+
+test('first Retry drains early Resync only after ready; subsequent opens recover once', async (t) => {
+  const events: string[] = []
+  let stopped = true
+  const { client, disconnect } = session(
+    {
+      onConnectionState: (state) => events.push(state),
+      onReconnected: () => events.push('full'),
+      onResync: () => events.push('resync')
+    },
+    (push) => {
+      if (stopped) throw new Error('service stopped')
+      push(resync)
+    }
+  )
+  t.after(client.dispose)
+  await flush()
+  stopped = false
+  client.reconnect(true)
+  await client.ready
+  assert.deepEqual(events, ['connecting', 'reconnecting', 'connected', 'resync'])
+  events.length = 0
+  disconnect()
+  client.reconnect(false)
+  await flush()
+  assert.deepEqual(events, ['reconnecting', 'connected', 'full'])
+})
+
+test('only the latest connection restores declarations, even if Connected beats the re-add', async (t) => {
+  const events: string[] = []
+  const { client, status, holdReply, calls } = session({
+    onPeerDisconnected: () => events.push('lost'),
+    onPeerRecovered: () => events.push('ready')
+  })
+  t.after(client.dispose)
+  await client.ready
+  const inventory = new Set([host])
+  client.setInventory(inventory)
+  const path = locationKey(host, '/p')
+  await client.claimFolder(path)
+  await client.watchDirs(path, ['src'])
+  status('connected', 'relay')
+  status('connected', 'direct')
+  assert.deepEqual(events, [])
+
+  calls.length = 0
+  const claim = holdReply()
+  const read = holdReply()
+  status('unreachable')
+  status('connected')
+  const lateClaim = await claim
+  const snapshot = client.rpc('shell_list', {}, host)
+  status('unreachable')
+  await assert.rejects(snapshot, { message: OUTCOME_UNKNOWN })
+  status('connected')
+  lateClaim()
+  const lateSnapshot = await read
+  lateSnapshot()
+  await flush()
+  assert.deepEqual(events, ['lost', 'lost', 'ready'])
+  assert.equal(calls.length, 4, 'only the latest claim arms its watch')
+  client.setInventory(new Set())
+  status('connected')
+  assert.deepEqual(client.statuses(), {})
+  client.setInventory(inventory)
+  await flush()
+  assert.equal(calls.length, 6)
+  status('idle') // A rapid remove/re-add never disappeared from the list.
+  client.setInventory(inventory)
+  status('connected')
+  await flush()
+  assert.equal(calls.length, 8)
+})
+
+test('changing folders during restore waits for the current claim and ignores stale replies', async (t) => {
+  const events: (string | null)[] = []
+  const { client, status, holdReply, disconnect } = session({ onPeerRecovered: (id) => events.push(id) })
+  t.after(client.dispose)
+  await client.ready
+  const path = locationKey(host, '/old')
+  await client.claimFolder(path)
+  const old = holdReply()
+  const current = holdReply()
+  status('unreachable')
+  status('connected')
+  const oldReply = await old
+  const release = client.releaseFolder(path)
+  const claim = client.claimFolder(locationKey(host, '/new'))
+  oldReply()
+  await release
+  const currentReply = await current
+  assert.deepEqual(events, [])
+  currentReply()
+  await claim
+  await flush()
+  assert.deepEqual(events, [host])
+
+  const stale = holdReply()
+  disconnect()
+  client.reconnect(false)
+  const lateReply = await stale
+  disconnect()
+  client.reconnect(false)
+  lateReply()
+  await flush()
+  assert.deepEqual(events, [host, host])
+})
+
+test('one failed claim cannot block another host or lose a pending Resync', async (t) => {
+  const events: unknown[] = []
+  const recovered = Promise.withResolvers<void>()
+  const { client, intercept, push, disconnect } = session({
+    onPeerRecovered(id) {
+      events.push(id)
+      if (id === host) recovered.resolve()
+    },
+    onReconnected: (peers) => events.push(['full', ...peers]),
+    onResync: (peers) => events.push(['resync', ...peers])
+  })
+  t.after(client.dispose)
+  await client.ready
+  await client.claimFolder(locationKey(host, '/p'))
+  await client.claimFolder('/local')
+  intercept.push((reply) => reply(true))
+  disconnect()
+  client.reconnect(true)
+  await flush()
+  push(resync)
+  assert.deepEqual(events, [['full', host, null], null, ['resync', host]])
+  await recovered.promise
+  assert.equal(events.at(-1), host)
 })

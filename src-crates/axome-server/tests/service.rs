@@ -1,9 +1,9 @@
-use crate::support::{events_ready, machines_changed, serve_dirs, Daemon};
+use crate::support::{machines_changed, open_events, serve_dirs, Daemon};
 use anyhow::Result;
 use axome_client::{client::is_quit, local, ClientError, Identity};
 use axome_protocol::{
     machines::MachineSource,
-    rpc::{Open, Request, WireError},
+    rpc::{Request, WireError},
 };
 use axome_server::{serve, AlreadyRunning};
 use std::{fs, os::unix::fs::MetadataExt, time::Duration};
@@ -177,8 +177,7 @@ async fn machines_follow_pair_rename_remove_and_hand_edits() -> Result<()> {
     let b = Daemon::start(None).await?;
     let client = a.local_client().await?;
     let observer = a.local_client().await?;
-    let (_send, mut events) = observer.open_stream(None, Open::Events).await?;
-    events_ready(&observer, &mut events).await?;
+    let mut events = open_events(&observer).await?;
     let link = b.pair_link(false).await?;
     assert!(matches!(
         client.machine_pair(link.clone(), "B".into(), true).await,
@@ -228,6 +227,56 @@ async fn machines_follow_pair_rename_remove_and_hand_edits() -> Result<()> {
     assert_eq!(observer.machines_list().await?, [machine]);
     a.handle.shutdown().await;
     b.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn duplicate_ids_never_choose_an_alias_or_spend_the_link() -> Result<()> {
+    let a = Daemon::start(None).await?;
+    let b = Daemon::start(None).await?;
+    let c = Daemon::start(None).await?;
+    let client = a.local_client().await?;
+    let original = client
+        .machine_pair(b.pair_link(false).await?, "B".into(), false)
+        .await?;
+    b.local_client()
+        .await?
+        .device_remove(a.handle.id.to_string())
+        .await?;
+    let link = b.pair_link(false).await?;
+    assert!(
+        matches!(client.machine_pair(link.clone(), "alias".into(), false).await,
+        Err(ClientError::Wire(WireError::InvalidArgument {message})) if message.contains("Rename"))
+    );
+    client.machine_pair(link, "B".into(), true).await?;
+    let replacement = client
+        .machine_pair(c.pair_link(false).await?, "B".into(), true)
+        .await?;
+    assert_eq!(client.machines_list().await?, [replacement.clone()]);
+    let mut events = open_events(&client).await?;
+    let path = a.config.path().join("settings.jsonc");
+    let direct = serde_json::json!({"id":original.id,"addresses":original.addresses});
+    let settings = serde_json::json!({"machines": {
+        "first":direct,"second":direct,
+        "B":{"id":replacement.id,"addresses":replacement.addresses}
+    }})
+    .to_string();
+    fs::write(&path, &settings)?;
+    machines_changed(&mut events).await?;
+    assert_eq!(client.machines_list().await?, [replacement.clone()]);
+    client
+        .call(Some(&replacement.id), &Request::FolderHome {})
+        .await?;
+    assert!(
+        matches!(client.call(Some(&original.id), &Request::FolderHome {}).await,
+        Err(ClientError::Wire(WireError::HostUnavailable {message,..})) if message.contains("first, second"))
+    );
+    assert!(matches!(client.machine_remove(original.id).await,
+        Err(ClientError::Wire(WireError::InvalidArgument {message})) if message.contains("first, second")));
+    assert_eq!(fs::read_to_string(path)?, settings);
+    a.handle.shutdown().await;
+    b.handle.shutdown().await;
+    c.handle.shutdown().await;
     Ok(())
 }
 

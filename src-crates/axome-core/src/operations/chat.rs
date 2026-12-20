@@ -80,6 +80,7 @@ impl Host {
         self.axo.block_on(self.axo.abort(&folder, &session_id))?
     }
 
+    /// Stop by session ID even if the recorded worktree no longer exists.
     pub fn chat_close(&self, _folder_path: String, session_id: String) -> Result<(), ApiError> {
         self.axo.block_on(self.axo.close(&session_id))?
     }

@@ -37,6 +37,12 @@ export function parseWorkspaceLink(link: string): { host: string; path: string }
   }
 }
 
+/** Edit the original host ID, never a display name that could resolve to a different machine. */
+export function editableLocation(key: string): string {
+  const { host, path } = splitLocation(key)
+  return host ? workspaceLink(host, path) : path
+}
+
 /** The external link for an absolute path on `host`; `parseWorkspaceLink` reverses it. */
 export function workspaceLink(host: string, path: string): string {
   return locationKey(host, path.split('/').map(encodeURIComponent).join('/'))

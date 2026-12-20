@@ -26,6 +26,13 @@ async function openSettingsFile(created: Promise<SettingsFileResult>): Promise<S
   return result
 }
 
+// Capture navigation identity before waiting for a service connection or listeners.
+const generation = invoke<string>('window_generation')
+
+async function windowCommand<T>(command: string, args: Record<string, unknown>): Promise<T> {
+  return invoke(command, { generation: await generation, ...args })
+}
+
 const native: NativePlatform = {
   service: {
     status: () => invoke('local_service_status'),
@@ -37,6 +44,10 @@ const native: NativePlatform = {
     ready: () => invoke<void>('window_ready'),
     openTargetFinished: (target) => invoke<void>('window_open_target_finished', { target }),
     onCloseRequested: (handler) => getCurrentWindow().onCloseRequested(handler),
+    closeState: (closing) => windowCommand('window_close_state', { closing }),
+    quitWait: (previous) => windowCommand('window_quit_wait', { previous }),
+    quitFocus: (attempt) => windowCommand('window_quit_focus', { attempt }),
+    quitVote: (request, approve) => windowCommand('window_quit_vote', { request, approve }),
     onOpenTarget: (handler) => onWindowEvent<OpenTarget>('open-target', handler),
     setDecorations: (enabled) => getCurrentWindow().setDecorations(enabled)
   },

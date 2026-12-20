@@ -1,5 +1,5 @@
 use crate::common;
-use axome_lib::service::{LocalService, LocalServiceStatus};
+use axome_lib::service::{ConnectMode, LocalService, LocalServiceStatus};
 use axome_protocol::local::HostDirs;
 use std::{sync::Arc, time::Duration};
 use tokio::time::timeout;
@@ -23,7 +23,7 @@ async fn a_stopped_service_starts_only_on_request() -> anyhow::Result<()> {
     let dirs = HostDirs::under(&home);
     let server = common::start_service(&dirs).await?;
     let service = Arc::new(LocalService::new(dirs.clone(), Arc::new(|_| Ok(()))));
-    let (client, live) = service.connect(false).await?;
+    let (client, live) = service.connect(ConnectMode::Discover).await?;
     client.service_quit().await?;
     timeout(Duration::from_secs(5), server.quit_requested()).await?;
     server.shutdown().await;
@@ -32,7 +32,7 @@ async fn a_stopped_service_starts_only_on_request() -> anyhow::Result<()> {
     assert_eq!(service.status(), LocalServiceStatus::Reconnecting);
     assert!(!dirs.service_endpoint_path().exists());
     // The reconnect timer only discovers: the gate offers a start.
-    assert!(service.connect(false).await.is_err());
+    assert!(service.connect(ConnectMode::Discover).await.is_err());
     assert_eq!(
         service.status(),
         LocalServiceStatus::Unavailable {
@@ -41,7 +41,7 @@ async fn a_stopped_service_starts_only_on_request() -> anyhow::Result<()> {
         }
     );
     // Retry takes the start path, which isolation disables (AXOME_NO_AUTOSTART).
-    assert!(service.connect(true).await.is_err());
+    assert!(service.connect(ConnectMode::Retry).await.is_err());
     assert!(matches!(
         service.status(),
         LocalServiceStatus::Unavailable {
@@ -62,11 +62,11 @@ async fn a_stale_connection_does_not_undo_a_reconnect() -> anyhow::Result<()> {
     let dirs = HostDirs::under(&home);
     let server = common::start_service(&dirs).await?;
     let service = Arc::new(LocalService::new(dirs.clone(), Arc::new(|_| Ok(()))));
-    let (first, stale) = service.connect(true).await?;
+    let (first, stale) = service.connect(ConnectMode::Bootstrap).await?;
     server.shutdown().await;
     timeout(Duration::from_secs(5), first.closed()).await?;
     let restarted = common::start_service(&dirs).await?;
-    let (next, live) = service.connect(true).await?;
+    let (next, live) = service.connect(ConnectMode::Discover).await?;
     assert_eq!(
         next.server_config_get().await?.machine_id,
         restarted.id.to_string()

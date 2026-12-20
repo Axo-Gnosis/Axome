@@ -1,5 +1,32 @@
+import type { Machine } from '$lib/types/backend'
+
 /** Shared with the deep-link handler. A null name lets the form suggest one from the link. */
 export const pairForm = $state<{ input: string; name: string | null }>({ input: '', name: null })
+
+export function machineNameError(
+  machines: Machine[],
+  id: string,
+  name: string,
+  action: 'pair' | 'rename'
+): string | null {
+  if (!/^[A-Za-z0-9_-]+$/.test(name)) return 'Use only letters, numbers, underscores and hyphens.'
+  if (action === 'pair') {
+    const paired = machines.find((machine) => machine.id === id && machine.source === 'direct')
+    if (paired && paired.name !== name) return `Already paired as “${paired.name}”. Use Rename instead.`
+  }
+  const conflicts = machines.filter((machine) => machine.name === name && machine.id !== id)
+  if (conflicts.some(({ source }) => source === 'coordinator'))
+    return 'Another machine on the shared list uses this name.'
+  if (action === 'rename' && conflicts.length) return 'Another paired machine uses this name.'
+  return null
+}
+
+/** Only the typed post-acceptance failure carries safe text. Authentication errors can contain the link. */
+export function pairingFailure(cause: unknown): string {
+  const failure = cause as { kind?: unknown; message?: unknown } | null
+  if (failure?.kind === 'joinAccepted' && typeof failure.message === 'string') return failure.message
+  return 'Pairing failed. The link may have expired or the machine is unreachable. Request a fresh link and try again.'
+}
 
 function addressHost(address: string): string | null {
   const match = /^([A-Za-z0-9_.-]+|\[[a-fA-F0-9:.]+\]):(\d+)$/.exec(address)

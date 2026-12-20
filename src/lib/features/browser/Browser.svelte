@@ -36,7 +36,7 @@
   import type { FolderEntry, MachineState } from '$lib/types/backend'
   import { cn } from '$lib/utils/cn'
   import { logicalKey } from '$lib/utils/keyboardEvent'
-  import { hostOf, locationKey, parseWorkspaceLink, splitLocation, workspaceLink } from '$lib/utils/location'
+  import { editableLocation, hostOf, locationKey, parseWorkspaceLink, splitLocation } from '$lib/utils/location'
   import { basename, folderName, normalizeAbsolutePath, parentFolder } from '$lib/utils/paths'
   import { createTrackedAsyncLoad } from '$lib/utils/trackedAsyncLoad.svelte'
   import PathBar from './PathBar.svelte'
@@ -151,7 +151,9 @@
             : [])
         ]
   )
+  const exactHost = $derived(parsed?.machines ? resolveMachine(parsed.leaf) : null)
   let rows = $derived.by<Location[]>(() => {
+    if (editing && !parsed) return []
     const listed = entriesPath === path ? entries : []
     const source =
       path === null
@@ -173,11 +175,16 @@
           ]
     return source.filter((row) => {
       if (row.kind === 'folder' && !isPinnedHost(row.path)) return false
-      if (editing && parsed?.machines && row.kind !== 'machine') return false
+      if (parsed?.machines) {
+        if (row.kind !== 'machine') return false
+        return exactHost ? row.host === exactHost : row.label.toLowerCase().includes(term)
+      }
       return !term || (path === null ? `${row.label} ${row.detail}` : row.label).toLowerCase().includes(term)
     })
   })
-  let selected = $derived(rows.find((row) => row.key === selectedKey) ?? rows[0] ?? null)
+  // Enter can complete a unique partial name. Multiple matches require an explicit choice.
+  const needsChoice = $derived(term && rows[0]?.kind === 'machine' && rows[1]?.kind === 'machine')
+  let selected = $derived(rows.find((row) => row.key === selectedKey) ?? (needsChoice ? null : (rows[0] ?? null)))
   let selectedPath = $derived(selected?.kind === 'folder' ? selected.path : null)
   let visiblePreview = $derived(previewPath === selectedPath ? preview : [])
 
@@ -324,12 +331,6 @@
     return lookup
   }
 
-  function editablePath(key: string): string {
-    const { host, path } = splitLocation(key)
-    if (!host) return path
-    return workspaceLink(machineName(host), path)
-  }
-
   function parseLocation(value: string): { machines: boolean; dir: string | null; leaf: string } | null {
     const hostDraft = /^axome:\/\/([^/]*)$/.exec(value)
     if (hostDraft) return selection ? null : { machines: true, dir: null, leaf: hostDraft[1] }
@@ -377,7 +378,8 @@
     selectedKey = null
   }
 
-  function handleInput(): void {
+  function handleInput(value: string): void {
+    search = value
     navigation++
     enteringMachine = null
     pathError = null
@@ -388,14 +390,14 @@
 
   async function editLocation(): Promise<void> {
     if (!editing) editOrigin = { path, selectedKey, search }
-    search = editablePath(path ?? currentFolder ?? '')
+    search = editableLocation(path ?? currentFolder ?? '')
     if (!search) {
       const generation = ++navigation
       const opening = request
       try {
         const workingPath = await backend.folders.workingDirectory(currentHost)
         if (generation !== navigation || opening !== request || !editing) return
-        search = editablePath(workingPath)
+        search = editableLocation(workingPath)
       } catch (error) {
         if (generation === navigation && opening === request) pathError = getErrorMessage(error)
       }
@@ -421,10 +423,16 @@
   }
 
   function submitLocation(): void {
-    if (!parsed) {
-      pathError = selection
-        ? 'Enter an absolute path or ~ on the same machine.'
-        : 'Enter an absolute path, ~, or axome://machine/path.'
+    if (parsed?.machines && parsed.leaf && !selected) {
+      if (exactHost) void enterHost(exactHost)
+      else pathError = 'Choose a machine from the list or use its full ID.'
+    } else if (!parsed) {
+      pathError =
+        search.startsWith('axome://') && !selection
+          ? 'Enter a unique machine name or full ID and an absolute path.'
+          : selection
+            ? 'Enter an absolute path or ~ on the same machine.'
+            : 'Enter an absolute path, ~, or axome://machine/path.'
     } else if (!parsed.machines && !parsed.leaf && path) {
       if (pickingFiles) return
       if (entriesPath === path) void complete(path)
@@ -451,7 +459,7 @@
     } else if (key === 'Enter') {
       event.preventDefault()
       event.stopPropagation()
-      if (event.ctrlKey && path) void complete(path)
+      if (event.ctrlKey && path && (!editing || parsed)) void complete(path)
       else if (editing) submitLocation()
       else if (selected) activate(selected)
       else if (selection?.kind === 'select-folder' && path) void complete(path)
@@ -461,7 +469,7 @@
       cancelEdit()
     } else if (key === 'Tab' && editing && !event.shiftKey && selected?.kind === 'folder') {
       event.preventDefault()
-      search = `${editablePath(selected.path).replace(/\/$/, '')}/`
+      search = `${editableLocation(selected.path).replace(/\/$/, '')}/`
       void applyLocation()
     } else if (!editing && (search === '' || event.altKey) && (key === 'ArrowRight' || key === 'ArrowLeft')) {
       event.preventDefault()
@@ -619,7 +627,7 @@
       {#snippet children(inputClass)}
         <input
           bind:this={input}
-          bind:value={search}
+          bind:value={() => search, handleInput}
           class={cn(inputClass, editing && 'font-mono')}
           role="combobox"
           aria-label={editing
@@ -639,7 +647,6 @@
               : 'Search locations or enter a path…'}
           spellcheck={false}
           autocomplete="off"
-          oninput={handleInput}
           onkeydown={handleSearchKey}
         />
       {/snippet}
@@ -687,7 +694,7 @@
         <Button
           variant={selection ? 'accent' : 'ghost'}
           size="xs"
-          disabled={choosingFolder || systemPickerOpen}
+          disabled={choosingFolder || systemPickerOpen || (editing && !parsed)}
           onclick={() => path && void complete(path)}
           title={selection ? 'Select this folder (Ctrl+Enter)' : 'Open this folder (Ctrl+Enter)'}
           >{selection ? 'Select Folder' : 'Open Folder'}</Button
@@ -743,7 +750,7 @@
             }}
           >
             {@render locationIcon(row)}
-            <span class="min-w-0 truncate">{row.label}</span>
+            <span class="min-w-0 truncate">{row.kind === 'machine' ? machineName(row.host) : row.label}</span>
             {#if row.kind === 'machine' && row.host}
               <StatusDot tone={machineStatus(row.state).tone} label={machineStatus(row.state).text} />
             {/if}

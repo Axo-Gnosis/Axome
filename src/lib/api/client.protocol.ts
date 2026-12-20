@@ -8,6 +8,11 @@ export const OUTCOME_UNKNOWN = 'Disconnected from server; operation outcome may 
 /** A pending request's connection closed because the local service quit on request. */
 export const SERVICE_QUIT = 'The Axome service quit'
 
+/** The connection closed after submission but before the service's reply. */
+export function outcomeUnknown(error: unknown): boolean {
+  return error instanceof Error && (error.message === OUTCOME_UNKNOWN || error.message === SERVICE_QUIT)
+}
+
 export function utf8ByteLength(value: string): number {
   let bytes = value.length
   for (let index = 0; index < value.length; index++) {
@@ -54,6 +59,8 @@ export function normalizeWireError(value: unknown, host: string | null = null): 
   switch (value.kind) {
     case 'host_unavailable':
       return { kind: 'hostUnavailable', host: field(value, 'host'), message: field(value, 'message') }
+    case 'join_accepted':
+      return { kind: 'joinAccepted', message: field(value, 'message') }
     case 'run_launch_rejected':
       return { kind: 'runLaunchRejected', message: field(value, 'message') }
     case 'branch_unmerged':
@@ -172,7 +179,7 @@ export function decodeControlMessage(raw: string): ControlMessage {
       typeof frame.host === 'string' &&
       record(frame.status) &&
       typeof frame.status.state === 'string' &&
-      ['connected', 'unreachable'].includes(frame.status.state) &&
+      ['connected', 'unreachable', 'idle'].includes(frame.status.state) &&
       (frame.status.lastError === null || typeof frame.status.lastError === 'string')
     )
       return value as ControlMessage

@@ -1,21 +1,29 @@
 // Chat selection and folder claims are serialized together. Switching views never stops live work.
 import { backend } from '$lib/api/backend'
+import { outcomeUnknown } from '$lib/api/client.protocol'
+import { relocateDraftParts } from '$lib/features/chat/elements/prompt-input/attachments'
 import * as chats from '$lib/features/chat/registry'
+import { confirmAsync } from '$lib/features/confirm/service.svelte'
+import { isMachineConnected, machineInventory, machineName } from '$lib/features/machines/state.svelte'
 import { notify } from '$lib/features/notifications/state.svelte'
 import type { ChatPart } from '$lib/types/backend'
 import { showCopyChatDialog } from '$lib/features/inbox/copy.svelte'
-import { getErrorMessage, isFolderMissing } from '$lib/utils/client-error'
-import { splitLocation } from '$lib/utils/location'
-import { focusFolder } from './focus.svelte'
+import { getErrorMessage, isFolderMissing, isHostUnavailable } from '$lib/utils/client-error'
+import { hostOf, splitLocation } from '$lib/utils/location'
+import { normalizeAbsolutePath } from '$lib/utils/paths'
+import { focusFolder, type FocusOptions } from './focus.svelte'
 import type { ChatItemId, OpenChatItem } from '$lib/features/chat/identity'
 import {
   bindChatSession,
   getDraft,
+  getRecoverableSeed,
   getSelectedFolder,
   getSelectedItem,
+  getSelectionRevision,
   removeOpenItems,
   retainChat,
   retainDraft,
+  retainSeed,
   selectOpenItem,
   updateChatItem
 } from './openItems.svelte'
@@ -27,9 +35,9 @@ export function getSelectedChatEntry(): chats.ChatRegistryEntry | null {
   return item ? (chats.getEntry(item.key) ?? null) : null
 }
 
-function selectChatItem(item: OpenChatItem): ChatItemId {
+function ensureChatItem(item: OpenChatItem): chats.ChatRegistryEntry {
   const id = item.key
-  chats.ensureEntry(item, {
+  return chats.ensureEntry(item, {
     onSessionId: (sessionId) => bindChatSession(id, sessionId),
     onInfo: (title, icon) => updateChatItem(id, { title, icon }),
     onChild: () => updateChatItem(id, { isChild: true }),
@@ -41,11 +49,12 @@ function selectChatItem(item: OpenChatItem): ChatItemId {
     },
     onMissing: () => {
       // The service retires an unsent draft's session; start a new one in place so its text and folder survive.
-      if (getDraft()?.key === id) {
-        void chats.getController(id)?.recreateSession()
+      const controller = chats.getController(id)
+      if (getDraft()?.key === id || getRecoverableSeed(id)) {
+        void controller?.recreateSession()
         return
       }
-      const controller = chats.getController(id)
+      if (controller?.hasUnsentWork) return
       const folderPath = controller?.folderPath
       const sessionId = controller?.sessionId
       if (sessionId) {
@@ -58,8 +67,12 @@ function selectChatItem(item: OpenChatItem): ChatItemId {
       })
     }
   })
-  selectOpenItem(id)
-  return id
+}
+
+function selectChatItem(item: OpenChatItem): ChatItemId {
+  ensureChatItem(item)
+  selectOpenItem(item.key)
+  return item.key
 }
 
 /** The chat's journal outlives its folder: offer to copy it somewhere that exists. */
@@ -88,87 +101,190 @@ export function openChat(
   })
 }
 
-export function openSeededChat(folderPath: string, parts: ChatPart[]): Promise<ChatItemId | null> {
-  return focusFolder(folderPath, (path) => {
-    const id = selectChatItem(retainChat(path, null))
-    chats.getController(id)!.offerSeed(parts)
-    return id
-  })
+export function openSeededChat(folderPath: string, parts: ChatPart[], label = 'Plan'): Promise<ChatItemId | null> {
+  // Accept before claiming the folder: even a refused claim must leave the saved plan recoverable.
+  const item = retainSeed(normalizeAbsolutePath(folderPath), label)
+  ensureChatItem(item).controller.offerSeed(parts)
+  return recoverSeed(item.key)
+}
+
+export function recoverSeed(id: ChatItemId): Promise<ChatItemId | null> {
+  const item = getRecoverableSeed(id)
+  if (!item) return Promise.resolve(null)
+  return focusFolder(
+    item.folderPath,
+    () => {
+      selectOpenItem(id)
+      const controller = chats.getController(id)!
+      // A new surface attaches on mount, but a previously failed attachment needs an explicit retry.
+      if (controller.connection === 'closed') void controller.attach().catch(() => {})
+      return id
+    },
+    { when: () => !!getRecoverableSeed(id) }
+  )
 }
 
 /** Close the matching chat views; when the selected one closes, fall back to a new chat. Resolves whether it did. */
-export async function closeChatViews(matches: (item: OpenChatItem) => boolean): Promise<boolean> {
+export async function closeChatViews(
+  matches: (item: OpenChatItem) => boolean,
+  options?: { fallback?: boolean }
+): Promise<boolean> {
   if (!removeOpenItems(matches)) return false
-  await newChat()
+  if (options?.fallback !== false) await newChat()
   return true
 }
 
+function unavailable(host: string | null): boolean {
+  // An inventory that has not loaded yet says nothing about reachability.
+  return host !== null && machineInventory() !== null && !isMachineConnected(host)
+}
+
+function lostRoute(error: unknown, host: string | null): boolean {
+  // Peer loss rejects pending RPCs before a hostUnavailable response can arrive. A refusal
+  // is still a refusal even if that peer also disconnected before we handled it.
+  return isHostUnavailable(error, host) || (outcomeUnknown(error) && unavailable(host))
+}
+
 export async function newChat(): Promise<ChatItemId | null> {
+  const draft = getDraft()
+  const host = hostOf(draft?.folderPath)
+  const revision = getSelectionRevision()
+  const when = () => getSelectionRevision() === revision && getDraft()?.key === draft?.key
   try {
-    return await openDraftAt(getDraft()?.folderPath ?? (await backend.chats.home(null)))
+    if (draft && !unavailable(host)) {
+      let offline = false
+      const id = await focusWithDraft(draft.folderPath, selectedId, {
+        resolve: true,
+        when,
+        onError: (error) => (offline = lostRoute(error, host))
+      })
+      if (!offline || !when()) return id
+    }
+    return await focusWithDraft(null, selectedId, { resolve: true, when })
   } catch (error) {
     notify.error('Could not start chat', getErrorMessage(error))
     return null
   }
 }
 
-/** Close only the unwritten session, after the destination has been claimed but before publishing focus. */
-async function prepareDraft(path: string): Promise<boolean> {
-  const draft = getDraft()
-  if (!draft || draft.folderPath === path) return true
-  try {
-    await chats.getController(draft.key)?.closeDraft()
-    return true
-  } catch (error) {
-    notify.error('Could not move draft', getErrorMessage(error))
-    return false
-  }
+function selectedId(): ChatItemId {
+  return getSelectedItem()!.key
 }
 
-function selectDraft(path: string, seed: ChatPart[] = []): ChatItemId {
-  const draft = getDraft()
-  const parts = draft && chats.getController(draft.key)?.draft
-  if (draft && draft.folderPath !== path) removeOpenItems((item) => item.key === draft.key)
-  const id = selectChatItem(retainDraft(path))
-  if (parts?.length || seed.length) chats.getController(id)!.draft = [...(parts ?? []), ...seed]
-  return id
+export function openDraftAt(
+  folderPath: string,
+  seed?: ChatPart[],
+  origin?: { key: ChatItemId; revision: number }
+): Promise<ChatItemId | null> {
+  return focusWithDraft(folderPath, selectedId, {
+    resolve: true,
+    seed,
+    when: () =>
+      !origin ||
+      (getSelectionRevision() === origin.revision &&
+        getSelectedItem()?.key === origin.key &&
+        getDraft()?.key === origin.key)
+  })
 }
 
-// Fence the old composer before queuing focus, including folder resolution and claim.
-async function focusWithDraft<T>(...args: Parameters<typeof focusFolder<T>>): Promise<T | null> {
-  const draft = getDraft()
-  const release = draft && draft.folderPath !== args[0] ? chats.getController(draft.key)?.holdDraftMove() : undefined
-  try {
-    return await focusFolder(...args)
-  } finally {
-    release?.()
-  }
-}
-
-export function openDraftAt(folderPath: string, seed?: ChatPart[]): Promise<ChatItemId | null> {
-  return focusWithDraft(folderPath, (path) => selectDraft(path, seed), { resolve: true, prepare: prepareDraft })
-}
+type SplitOptions = FocusOptions & { prepare?: (path: string) => Promise<boolean> }
 
 /** Keep the current chat when opening a split in its folder. */
 export function openInFolder<T>(
   folderPath: string,
   open: (folderPath: string) => T | Promise<T>,
-  options?: Parameters<typeof focusFolder<T>>[2]
+  options?: SplitOptions
 ): Promise<T | null> {
-  return focusWithDraft(
-    folderPath,
-    (path) => {
-      if (getSelectedFolder() !== path) selectDraft(path)
-      return open(path)
-    },
-    {
-      ...options,
-      prepare: async (path) => {
-        if (options?.prepare && !(await options.prepare(path))) return false
-        return getSelectedFolder() === path || prepareDraft(path)
-      }
+  return focusWithDraft(folderPath, open, { ...options, split: true })
+}
+
+function confirmMove(host: string | null, path: string, incompatible: string[], offlineHome: boolean) {
+  const reason = offlineHome ? `${machineName(host)} is unavailable. Move the draft to local Home?\n\n` : ''
+  const removal = incompatible.length
+    ? `Moving to ${machineName(hostOf(path))}:${splitLocation(path).path} removes these references:\n${incompatible.join('\n')}`
+    : ''
+  return confirmAsync({
+    title: 'Move Draft',
+    message: reason + removal,
+    confirmLabel: incompatible.length ? 'Remove and Move' : 'Move to Home'
+  })
+}
+
+/** Fence sends through Home lookup, queueing and claim. Only the queue commits a prepared move. */
+async function focusWithDraft<T>(
+  folderPath: string | null,
+  open: (folderPath: string) => T | Promise<T>,
+  options: SplitOptions & { split?: boolean; seed?: ChatPart[] }
+): Promise<T | null> {
+  const initial = getDraft()
+  const held = initial && chats.getController(initial.key)
+  let release = held?.holdDraftMove()
+
+  async function prepare(path: string) {
+    const revision = getSelectionRevision()
+    const current = () => revision === getSelectionRevision() && (options.when?.() ?? true)
+    const keep = options.split && getSelectedFolder() === path
+    const draft = getDraft()
+    const controller = draft && chats.getController(draft.key)
+    if (!keep && draft?.key === initial?.key && controller !== held) return null
+    const valid = () =>
+      current() && getDraft()?.key === draft?.key && (!draft || chats.getController(draft.key) === controller)
+    if (keep || !draft || draft.folderPath === path) {
+      if (options.prepare && !(await options.prepare(path))) return null
+      return keep ? current : () => valid() && selectDraft(path, [], options.seed)
     }
-  )
+    if (!controller) return null
+    if (controller !== held) {
+      // A preceding focus installed another draft while this request waited.
+      release?.()
+      release = controller.holdDraftMove()
+    }
+    const host = hostOf(draft.folderPath)
+    const offlineHome = folderPath === null
+    const preview = () => relocateDraftParts(controller.draft, draft.folderPath, path)
+    const { incompatible } = preview()
+    // Keep later text edits but never remove a reference that wasn't in the prompt.
+    const approved = (latest = preview().incompatible) =>
+      valid() && latest.length === incompatible.length && latest.every((name, i) => name === incompatible[i])
+    try {
+      controller.assertMovableDraft()
+      if (incompatible.length || offlineHome) {
+        if (!(await confirmMove(host, path, incompatible, offlineHome)) || !approved()) return null
+      }
+      if (options.prepare && (!(await options.prepare(path)) || !approved())) return null
+      if (!offlineHome && !unavailable(host)) {
+        try {
+          await controller.closeDraft(approved)
+        } catch (error) {
+          if (!lostRoute(error, host)) throw error
+        }
+      }
+      controller.assertMovableDraft()
+    } catch (error) {
+      notify.error('Could not move draft', getErrorMessage(error))
+      return null
+    }
+
+    return () => {
+      const { parts, incompatible } = preview()
+      if (!approved(incompatible)) return false
+      removeOpenItems((item) => item.key === draft.key)
+      return selectDraft(path, parts, options.seed)
+    }
+  }
+
+  try {
+    return await focusFolder(folderPath ?? (await backend.chats.home(null)), open, { ...options, prepare })
+  } finally {
+    release?.()
+  }
+}
+
+function selectDraft(path: string, parts: ChatPart[], seed: ChatPart[] = []): boolean {
+  const id = selectChatItem(retainDraft(path))
+  const controller = chats.getController(id)!
+  if (parts.length || seed.length) controller.draft = [...controller.draft, ...parts, ...seed]
+  return true
 }
 
 export async function restoreWorkbench(): Promise<void> {

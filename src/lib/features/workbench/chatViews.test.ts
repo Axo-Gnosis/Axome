@@ -1,27 +1,31 @@
 import { backend } from '$lib/api/backend'
+import { OUTCOME_UNKNOWN } from '$lib/api/client.protocol'
 import type { ChatSinks } from '$lib/api/client.streams'
-import type { ChatModelCatalog } from '$lib/types/backend'
-import { useScratchStorage } from './testStorage'
+import { createAskDraft, parseAskBlocks } from '$lib/features/chat/elements/ask/askDocument'
+import type { ChatModelCatalog, ChatPart } from '$lib/types/backend'
+import { useRunes, useScratchStorage } from './testStorage'
 import assert from 'node:assert/strict'
 import { test, type TestContext } from 'node:test'
+import { setImmediate } from 'node:timers/promises'
 
-// Bun loads these Svelte state modules without compiling runes.
-const value = <T>(initial: T) => initial
-const runes = {
-  $state: Object.assign(value, { raw: value }),
-  $derived: Object.assign(value, { by: <T>(read: () => T) => read() })
-}
-Object.assign(globalThis, runes)
-
+using runes = { [Symbol.dispose]: useRunes() }
 const chats = await import('$lib/features/chat/registry')
 const { clearAllNotifications, getNotifications } = await import('$lib/features/notifications/state.svelte')
-const { clearFolderFocus } = await import('./focus.svelte')
-const { getOpenItems, getSelectedItem, removeOpenItems, retainChat, selectOpenItem } =
-  await import('./openItems.svelte')
+const { getPendingRequest, resolvePendingConfirm } = await import('$lib/features/confirm/service.svelte')
+const { copyChat, markChatDone } = await import('./actions.svelte')
+const { clearFolderFocus, getActiveFolderPath } = await import('./focus.svelte')
+const {
+  getDraft,
+  getOpenItems,
+  getRecoverableSeeds,
+  getSelectedItem,
+  getSelectionRevision,
+  removeOpenItems,
+  retainChat,
+  selectOpenItem
+} = await import('./openItems.svelte')
 const { flushWorkbench } = await import('./persistence')
-const { openChat, openDraftAt } = await import('./state.svelte').finally(() => {
-  for (const name of Object.keys(runes)) Reflect.deleteProperty(globalThis, name)
-})
+const { newChat, openChat, openDraftAt, openInFolder, openSeededChat, recoverSeed } = await import('./state.svelte')
 
 const folderPath = '/project'
 const catalog: ChatModelCatalog = {
@@ -33,10 +37,18 @@ const catalog: ChatModelCatalog = {
 }
 
 function workbench(t: TestContext) {
-  Object.assign(globalThis, runes)
-  t.mock.method(backend.folders, 'resolve', async (path: string) => ({ path }))
-  t.mock.method(backend.folders, 'claim', async () => {})
-  t.mock.method(backend.folders, 'release', async () => {})
+  const restoreRunes = useRunes()
+  const resolve = t.mock.method(backend.folders, 'resolve', async (path: string) => ({ path }))
+  const claim = t.mock.method(backend.folders, 'claim', async () => {})
+  const release = t.mock.method(backend.folders, 'release', async () => {})
+  t.mock.method(backend.chat, 'models', async () => catalog)
+  let created = 0
+  const create = t.mock.method(backend.chat, 'create', async () => `session-${++created}`)
+  const attach = t.mock.method(backend.chat, 'attach', (_params: unknown, _sinks: ChatSinks) => ({
+    ready: Promise.resolve(),
+    dispose() {}
+  }))
+  const close = t.mock.method(backend.chat, 'close', async () => {})
   const restoreStorage = useScratchStorage()
   t.after(async () => {
     try {
@@ -50,21 +62,27 @@ function workbench(t: TestContext) {
       flushWorkbench()
     } finally {
       restoreStorage()
-      for (const name of Object.keys(runes)) Reflect.deleteProperty(globalThis, name)
+      restoreRunes()
     }
   })
+  return { resolve, claim, release, create, attach, close }
+}
+
+function text(text: string): ChatPart[] {
+  return [{ type: 'text', text }]
+}
+
+async function confirm(answer: boolean) {
+  // Let the focus queue reach the dialog, including any destination claim.
+  await setImmediate()
+  const request = getPendingRequest()
+  assert.equal(request?.kind, 'confirm')
+  await resolvePendingConfirm(request.id, answer)
+  return request.message
 }
 
 test('a background draft whose session the service retired keeps its view, text and folder', async (t) => {
-  workbench(t)
-  t.mock.method(backend.chat, 'models', async () => catalog)
-  let created = 0
-  t.mock.method(backend.chat, 'create', async () => `session-${++created}`)
-  const streams: ChatSinks[] = []
-  t.mock.method(backend.chat, 'attach', (_params: unknown, sinks: ChatSinks) => {
-    streams.push(sinks)
-    return { ready: Promise.resolve(), dispose() {} }
-  })
+  const { create, attach } = workbench(t)
 
   const id = await openDraftAt(folderPath)
   assert.ok(id)
@@ -74,15 +92,15 @@ test('a background draft whose session the service retired keeps its view, text 
   controller.draft = text
   const stored = await openChat({ folderPath: '/other', sessionId: 'stored' })
 
-  streams[0].onEvent({ type: 'closed', message: '', missing: true })
+  attach.mock.calls[0].arguments[1].onEvent({ type: 'closed', message: '', missing: true })
   // Let the replacement session finish creating and attaching.
-  await new Promise((resolve) => setTimeout(resolve, 0))
+  await setImmediate()
 
   assert.equal(chats.getController(id), controller)
   assert.equal(controller.draft, text)
   assert.equal(controller.folderPath, folderPath)
-  assert.equal(created, 2)
-  assert.equal(streams.length, 2)
+  assert.equal(create.mock.callCount(), 2)
+  assert.equal(attach.mock.callCount(), 2)
   assert.deepEqual(
     getOpenItems().map((item) => [item.key, item.folderPath, item.sessionId]),
     [
@@ -95,20 +113,19 @@ test('a background draft whose session the service retired keeps its view, text 
 })
 
 test('a chat stream refused because the folder is gone keeps its view and offers Continue / Fork elsewhere', async (t) => {
-  workbench(t)
-  t.mock.method(backend.chat, 'models', async () => catalog)
-  const streams: ChatSinks[] = []
-  t.mock.method(backend.chat, 'attach', (_params: unknown, sinks: ChatSinks) => {
-    streams.push(sinks)
-    return { ready: Promise.resolve(), dispose() {} }
-  })
+  const { attach } = workbench(t)
 
   const id = await openChat({ folderPath, sessionId: 'stored' })
   assert.ok(id)
   const controller = chats.getController(id)!
   await controller.attach()
-  streams[0].onEvent({ type: 'closed', message: 'Folder not found: /project', missing: false, folderMissing: true })
-  await new Promise((resolve) => setTimeout(resolve, 0))
+  attach.mock.calls[0].arguments[1].onEvent({
+    type: 'closed',
+    message: 'Folder not found: /project',
+    missing: false,
+    folderMissing: true
+  })
+  await setImmediate()
 
   assert.equal(controller.connection, 'closed')
   assert.deepEqual(
@@ -120,6 +137,7 @@ test('a chat stream refused because the folder is gone keeps its view and offers
     [['warning', 'Chat folder is gone', ['Continue elsewhere', 'Fork elsewhere']]]
   )
 })
+
 test('eviction takes the least recent view without unsent work, and never one with it', (t) => {
   workbench(t)
   const callbacks = { onSessionId() {}, onMissing() {}, onFolderMissing() {}, onInfo() {}, onChild() {} }
@@ -154,4 +172,211 @@ test('eviction takes the least recent view without unsent work, and never one wi
   open('idle-13')
   assert.equal(getOpenItems().length, 9)
   assert.ok(!sessions().includes('typed'))
+})
+
+const source = { folderPath, sessionId: 'root', title: 'Root Chat' }
+const copied = { folderPath: '/other', sessionId: 'copy' }
+
+test('Done and Continue preflight root and child work before mutation; Fork leaves both alone', async (t) => {
+  workbench(t)
+  const copy = t.mock.method(backend.chats, 'copyTo', async () => copied)
+  const done = t.mock.method(backend.chats, 'done', async () => {})
+  const root = (await openChat(source))!
+  const task = { folderPath, sessionId: 'child', rootSessionId: 'root', title: 'Task' }
+  const child = (await openChat({ ...task, isChild: true }))!
+  chats.getController(root)!.draft = text('unsent')
+  const ask = createAskDraft(parseAskBlocks({ blocks: [{ type: 'text', id: 'name', question: 'Name?' }] })!)
+  chats.getController(child)!.askDrafts.call = ask
+  ask.questions.$name.text = 'edited'
+
+  for (const action of [() => markChatDone(folderPath, 'root'), () => copyChat(source, '/other', 'continue')]) {
+    const result = action()
+    const message = await confirm(false)
+    for (const name of ['Root Chat', 'Task', 'draft', 'Ask answers']) assert.ok(message.includes(name), message)
+    assert.equal(await result, false)
+  }
+  const stale = copyChat(source, '/other', 'continue')
+  ask.questions.$name.text = 'changed during confirmation'
+  await confirm(true)
+  assert.equal(await stale, false)
+  assert.equal(copy.mock.callCount(), 0)
+  assert.equal(done.mock.callCount(), 0)
+  assert.equal(await copyChat(source, '/other', 'fork'), true)
+  assert.equal(copy.mock.callCount(), 1)
+  assert.equal(done.mock.callCount(), 0)
+  assert.deepEqual(chats.getController(root)?.draft, text('unsent'))
+  assert.equal(chats.getController(child)?.askDrafts.call, ask)
+})
+
+test('a successful copy is never retried or its source discarded after edits or a failed Done', async (t) => {
+  workbench(t)
+  const root = (await openChat(source))!
+  const controller = chats.getController(root)!
+  controller.draft = text('before')
+  const copy = t.mock.method(backend.chats, 'copyTo', async () => copied)
+  copy.mock.mockImplementationOnce(async () => {
+    controller.draft = text('after')
+    return copied
+  })
+  const done = t.mock.method(backend.chats, 'done', async () => {
+    throw new Error('busy')
+  })
+  for (const attempt of [1, 2]) {
+    const result = copyChat(source, '/other', 'continue')
+    await confirm(true)
+    assert.equal(await result, true)
+    assert.equal(copy.mock.callCount(), attempt)
+    assert.equal(done.mock.callCount(), attempt - 1)
+    assert.deepEqual(chats.getController(root)?.draft, text('after'))
+    assert.match(getNotifications()[0].title, /copy.*original/i)
+    clearAllNotifications()
+  }
+})
+
+test('Done cannot discard a replacement controller even with byte-identical input', async (t) => {
+  workbench(t)
+  const root = (await openChat(source))!
+  const original = chats.getController(root)!
+  original.draft = text('keep')
+  t.mock.method(backend.chats, 'done', async () => {
+    chats.releaseEntry(root)
+    await openChat(source)
+    chats.getController(root)!.draft = text('keep')
+  })
+  const result = markChatDone(folderPath, 'root')
+  await confirm(true)
+  await result
+  assert.notEqual(chats.getController(root), original)
+  assert.deepEqual(chats.getController(root)?.draft, text('keep'))
+})
+
+test('denied and cancelled moves keep selection, release claims and never append a destination seed', async (t) => {
+  const { claim, release, close } = workbench(t)
+  const parts: ChatPart[] = [...text('draft'), { type: 'file', path: 'note://old/file' }]
+  const key = (await openDraftAt(folderPath, parts))!
+  const controller = chats.getController(key)!
+  await controller.attach()
+  claim.mock.mockImplementationOnce(async () => {
+    throw new Error('denied')
+  })
+  assert.equal(await openDraftAt('/denied'), null)
+  const seed: ChatPart[] = [{ type: 'file', path: 'note://new' }]
+  const cancelled = openDraftAt('/other', seed)
+  assert.match(await confirm(false), /note:\/\/old\/file/)
+  assert.equal(await cancelled, null)
+  assert.deepEqual(
+    release.mock.calls.map((call) => call.arguments[0]),
+    ['/denied', '/other']
+  )
+  assert.equal(getActiveFolderPath(), folderPath)
+  assert.equal(getSelectedItem()?.key, key)
+  assert.equal(close.mock.callCount(), 0)
+  assert.equal(controller.relocating, false)
+  assert.deepEqual(controller.draft, parts)
+
+  const moved = openDraftAt('/other', seed)
+  await confirm(true)
+  assert.deepEqual(chats.getController((await moved)!)?.draft, [...text('draft'), ...seed])
+  assert.equal(close.mock.callCount(), 1)
+})
+
+test('a picker result queued behind another selection cannot close or move the old draft', async (t) => {
+  workbench(t)
+  const key = (await openDraftAt(folderPath, text('unsent')))!
+  const revision = getSelectionRevision()
+  const selected = openChat(copied)
+  assert.equal(await openDraftAt('/late', [], { key, revision }), null)
+  assert.equal(getSelectedItem()?.key, await selected)
+  assert.equal(getDraft()?.key, key)
+  assert.deepEqual(chats.getController(key)?.draft, text('unsent'))
+})
+
+test('an unavailable draft moves to local Home without waiting for or closing a late remote session', async (t) => {
+  const { resolve, create, attach, close } = workbench(t)
+  const key = (await openDraftAt('axome://remote/project', text('keep')))!
+  const creating = Promise.withResolvers<string>()
+  create.mock.mockImplementationOnce(() => creating.promise)
+  const pending = chats.getController(key)!.attach()
+  await setImmediate()
+  assert.equal(create.mock.callCount(), 1)
+  resolve.mock.mockImplementationOnce(async () => {
+    throw { kind: 'hostUnavailable', host: 'remote', message: 'offline' }
+  })
+  t.mock.method(backend.chats, 'home', async () => '/home')
+  const move = newChat()
+  await confirm(true)
+  const local = (await move)!
+  creating.resolve('late')
+  await pending
+  assert.equal(attach.mock.callCount(), 0)
+  assert.equal(close.mock.callCount(), 0)
+  assert.equal(getDraft()?.folderPath, '/home')
+  assert.deepEqual(chats.getController(local)?.draft, text('keep'))
+})
+
+for (const outcome of ['accepted', 'unknown', 'refused']) {
+  test(`a first send blocks relocation until journaled unless refused: ${outcome}`, async (t) => {
+    const { close } = workbench(t)
+    const key = (await openDraftAt(folderPath, text('sending')))!
+    const controller = chats.getController(key)!
+    const send = Promise.withResolvers<void>()
+    t.mock.method(backend.chat, 'prompt', () => send.promise)
+    await controller.attach()
+    const pending = controller.send()
+    assert.equal(await openInFolder('/other', () => 'opened'), null)
+    if (outcome === 'accepted') send.resolve()
+    else send.reject(new Error(outcome === 'unknown' ? OUTCOME_UNKNOWN : 'denied'))
+    await pending
+    if (outcome === 'refused') {
+      const moved = (await openDraftAt('/other'))!
+      assert.deepEqual(chats.getController(moved)?.draft, text('sending'))
+    } else {
+      assert.equal(await openDraftAt('/other'), null)
+      assert.equal(getDraft()?.key, key)
+      assert.equal(close.mock.callCount(), 0)
+    }
+  })
+}
+
+test('failed focus, attach and first delivery preserve distinct plans for manual retry', async (t) => {
+  const { claim, attach } = workbench(t)
+  const draft = (await openDraftAt(folderPath, text('ordinary')))!
+  claim.mock.mockImplementationOnce(async () => {
+    throw new Error('denied')
+  })
+  await openSeededChat('/other', text('first'), 'One')
+  const [first] = getRecoverableSeeds()
+  assert.equal(getSelectedItem()?.key, draft)
+  const second = (await openSeededChat(folderPath, text('second'), 'Two'))!
+  const controller = chats.getController(second)!
+  attach.mock.mockImplementationOnce(() => ({ ready: Promise.reject(new Error('offline')), dispose() {} }))
+  await assert.rejects(controller.attach(), /offline/)
+  assert.ok(controller.sessionId)
+  attach.mock.mockImplementation(() => {
+    controller.connection = 'live'
+    return { ready: Promise.resolve(), dispose() {} }
+  })
+  const delivery = Promise.withResolvers<void>()
+  const prompt = t.mock.method(backend.chat, 'prompt', async () => {})
+  prompt.mock.mockImplementationOnce(() => delivery.promise)
+  assert.equal(await recoverSeed(second), second)
+  await setImmediate()
+  assert.equal(prompt.mock.callCount(), 1)
+  assert.equal(controller.hasUnsentWork, true)
+  controller.draft = text('more')
+  delivery.reject(new Error('lost response'))
+  await setImmediate()
+  const labels = getRecoverableSeeds().map((item) => item.seedLabel)
+  assert.equal(new Set(labels).size, 2)
+  assert.equal(await recoverSeed(first.key), first.key)
+  assert.equal(getActiveFolderPath(), '/other')
+  assert.equal(await recoverSeed(second), second)
+  assert.deepEqual(controller.draft, text('second\nmore'))
+  await controller.send()
+  assert.deepEqual(
+    prompt.mock.calls.map((call) => call.arguments[3]),
+    [text('second'), text('second\nmore')]
+  )
+  assert.equal(getDraft()?.key, draft)
+  assert.deepEqual(chats.getController(draft)?.draft, text('ordinary'))
 })

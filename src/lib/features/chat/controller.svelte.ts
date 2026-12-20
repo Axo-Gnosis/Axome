@@ -1,4 +1,5 @@
 import { backend } from '$lib/api/backend'
+import { outcomeUnknown } from '$lib/api/client.protocol'
 import type { StreamHandle } from '$lib/api/client.streams'
 import { notify } from '$lib/features/notifications/state.svelte'
 import { createExtensionsState, type ExtensionsState } from '$lib/features/settings/state/extensions.svelte'
@@ -15,11 +16,11 @@ import type {
   ChatQueued,
   ChatState
 } from '$lib/types/backend'
-import { getErrorMessage } from '$lib/utils/client-error'
-import { hostRootKey } from '$lib/utils/location'
+import { getErrorMessage, isHostUnavailable } from '$lib/utils/client-error'
+import { hostOf, hostRootKey } from '$lib/utils/location'
 import { changeGroups } from './changes'
 import { transcriptTurns, type SetupChange, type FinishedTurns, type Turn } from './turns'
-import { askKey, createAskDraft, validAskBlocks, type AskDraft } from './elements/ask/askDocument'
+import { askEdits, askKey, createAskDraft, validAskBlocks, type AskDraft } from './elements/ask/askDocument'
 import { getChatModels, loadChatModels, MODELS_HINT } from './models.svelte'
 import { CONTENT_LIMIT, CONTENT_LIMIT_MESSAGE, contentBytes, hasContent, prependQueuedParts } from './parts/parts'
 
@@ -142,13 +143,18 @@ export class ChatController {
   readonly #extensionsFolder = $derived.by(() => (this.state && !this.readOnly ? this.folderPath : null))
   #dismissedDiagnostics = $state.raw<string[]>([])
   #askSessionId: string | null = null
-  #seed: ChatPart[] | null = null
+  #seed = $state.raw<{ parts: ChatPart[]; sending: boolean } | null>(null)
+  #seedOffered = false
   #ready = false
   #handle: StreamHandle<void> | null = null
   #generation = 0
   #closing = false
   #draftMoves = $state(0)
   #submitting = 0
+  // An ACK or lost reply can precede the first journal entry. Neither proves the session is empty.
+  #submitted = false
+  #sendSeq = 0
+  #pendingSends = $state.raw<number[]>([])
   #attachId = $state<string | null>(null)
   #watchSeq = 0
   #watchChain: Promise<void> = Promise.resolve()
@@ -172,26 +178,43 @@ export class ChatController {
     this.#callbacks?.onChild()
   }
 
-  /** Send once after attach; never overwrite a seed that is still pending. */
+  /** One delivery attempt per seeded item, including across reconnects and session replacement. */
   offerSeed(parts: ChatPart[]): void {
-    this.#seed ??= parts
+    if (this.#seedOffered) return
+    this.#seedOffered = true
+    this.#seed = { parts, sending: false }
     void this.#sendSeedIfReady()
   }
 
   async #sendSeedIfReady(): Promise<void> {
     // The transport can become ready before or after the snapshot arrives.
-    const parts = this.#seed
-    if (!parts || !this.#ready || this.connection !== 'live') return
-    this.#seed = null
+    if (!this.#seed || this.#seed.sending || !this.#ready || this.connection !== 'live') return
+    const { parts } = this.#seed
+    this.#seed = { parts, sending: true }
     // Sent directly: the draft may already hold what the user typed while the chat connected.
     const sent = await this.#withSession((folder, id) => this.#deliver(folder, id, parts))
     // A failed seed lands in the composer for a manual retry, ahead of anything typed.
     if (!sent) this.draft = prependQueuedParts(parts, this.draft)
+    this.#seed = null
   }
 
-  /** Composer text, an in-progress edit or a pending seed: work held only here, lost if this controller is released. */
+  /** Inputs still owned by this window. Only consent needs to serialize the values. */
+  get unsentWork(): Record<string, unknown> {
+    const work: Record<string, unknown> = {}
+    if (hasContent(this.draft)) work.draft = this.draft
+    if (this.editing) work['message edit'] = this.editing
+    if (this.#seed) work['plan message'] = this.#seed
+    if (this.#pendingSends.length) work['pending send'] = this.#pendingSends
+    const asks = Object.entries(this.askDrafts).flatMap(([key, draft]) => {
+      const edits = askEdits(draft)
+      return edits.length ? [{ key, edits }] : []
+    })
+    if (asks.length) work['Ask answers'] = asks
+    return work
+  }
+
   get hasUnsentWork(): boolean {
-    return hasContent(this.draft) || this.editing !== null || this.#seed !== null
+    return Object.keys(this.unsentWork).length > 0
   }
 
   get busy(): boolean {
@@ -238,6 +261,7 @@ export class ChatController {
   }
 
   async attach(): Promise<void> {
+    if (this.#closing) return
     this.release()
     const folderPath = this.folderPath
     if (!folderPath) return
@@ -250,20 +274,22 @@ export class ChatController {
     try {
       if (!sessionId) {
         await loadChatModels(folderPath)
-        if (generation !== this.#generation) return
+        if (generation !== this.#generation || this.#closing) return
         const { catalog, error } = getChatModels(folderPath)
         const model = catalog?.defaultModel ?? catalog?.models[0]?.selector
         if (!catalog || !model) throw new Error(error ?? `No axo models are available. ${MODELS_HINT}`)
         this.#creating ??= backend.chat
           .create(folderPath, model, catalog.defaultThinking, catalog.defaultServiceTier)
-          .then((id) => {
-            // Even a superseded attach binds the session to the controller that created it.
-            this.#sessionId = id
-            this.#callbacks?.onSessionId(id)
-            return id
+          .catch((error) => {
+            this.#creating = null
+            throw error
           })
-          .finally(() => (this.#creating = null))
+        // Concurrent attaches share creation, but only the current one may bind or open a stream.
         sessionId = await this.#creating
+        if (generation !== this.#generation) return
+        this.#creating = null
+        this.#sessionId = sessionId
+        this.#callbacks?.onSessionId(sessionId)
         if (generation !== this.#generation) return
       }
       const attachId = crypto.randomUUID()
@@ -293,6 +319,7 @@ export class ChatController {
 
   /** Replaces a session the service no longer has with a new one, keeping the composer and folder. */
   recreateSession(): Promise<void> {
+    this.#submitted = false
     this.#sessionId = null
     // attach stores the failure for the closed-connection status line.
     return this.attach().catch(() => {})
@@ -465,19 +492,38 @@ export class ChatController {
     return this.#draftMoves > 0
   }
 
-  holdDraftMove(): () => void {
-    this.#draftMoves++
-    return () => this.#draftMoves--
+  get hasJournal(): boolean {
+    return this.turns.length > 0
   }
 
-  async closeDraft(): Promise<void> {
-    const folderPath = this.folderPath
-    const sessionId = this.sessionId ?? (await this.#creating?.catch(() => null))
-    if (!folderPath || !sessionId || this.turns.length) return
-    if (this.#submitting) throw new Error('Wait for the message to finish sending.')
+  holdDraftMove(): () => void {
+    this.#draftMoves++
+    return () => {
+      this.#draftMoves--
+      // A committed move releases the old controller. If focus was cancelled after close,
+      // the retained composer needs a replacement session in its original folder.
+      if (!this.relocating && this.#closing) {
+        this.#closing = false
+        void this.recreateSession()
+      }
+    }
+  }
+
+  assertMovableDraft(): void {
+    if (this.hasJournal) throw new Error('The chat already has messages.')
+    if (this.#submitting || this.#seed || this.#submitted) throw new Error('Wait for the message to finish sending.')
+  }
+
+  async closeDraft(approved: () => boolean): Promise<void> {
+    this.assertMovableDraft()
+    const generation = this.#generation
+    const sessionId = this.sessionId ?? (this.#creating && (await this.#creating))
+    if (generation !== this.#generation || !approved()) throw new Error('The draft changed.')
+    this.assertMovableDraft()
     this.#closing = true
     try {
-      await backend.chat.close(folderPath, sessionId)
+      if (sessionId) await backend.chat.close(this.folderPath, sessionId)
+      this.assertMovableDraft()
     } catch (error) {
       this.#closing = false
       throw error
@@ -499,18 +545,27 @@ export class ChatController {
     const parts = this.draft
     if (!this.#validateParts(parts)) return
     const generation = this.#generation
-    const result = await this.#withSession(this.#composerAction((folder, id) => operation(folder, id, parts)))
+    const result = await this.#withSession(this.#composerAction((folder, id) => operation(folder, id, parts), parts))
     if (result && generation === this.#generation && this.draft === parts) this.draft = []
   }
 
-  #composerAction(operation: (folder: string, id: string) => Promise<unknown>) {
+  #composerAction(operation: (folder: string, id: string) => Promise<unknown>, parts?: ChatPart[]) {
     return async (folder: string, id: string) => {
       if (this.relocating || this.#closing) throw new Error('The draft is moving to another folder.')
       this.#submitting++
+      const sendId = parts?.length ? ++this.#sendSeq : null
+      if (sendId !== null) this.#pendingSends = [...this.#pendingSends, sendId]
       try {
         if (this.readOnly && !this.state?.isChild) await backend.chat.resume(folder, id)
         await operation(folder, id)
+        if (sendId !== null && this.sessionId === id) this.#submitted = true
+      } catch (error) {
+        // The relay also reports a lost reply as hostUnavailable.
+        const uncertain = outcomeUnknown(error) || isHostUnavailable(error, hostOf(folder))
+        if (sendId !== null && this.sessionId === id && uncertain) this.#submitted = true
+        throw error
       } finally {
+        if (sendId !== null) this.#pendingSends = this.#pendingSends.filter((id) => id !== sendId)
         this.#submitting--
       }
     }
@@ -537,7 +592,7 @@ export class ChatController {
 
   /** Enters a mode (null exits) and submits `parts` when non-empty. Resolves to the error message, or null. */
   setMode(mode: string | null, parts: ChatPart[] = []): Promise<string | null> {
-    return this.#attempt(this.#composerAction((folder, id) => backend.chat.setMode(folder, id, mode, parts)))
+    return this.#attempt(this.#composerAction((folder, id) => backend.chat.setMode(folder, id, mode, parts), parts))
   }
 
   /** Puts back what the running request uses, or what the last reply ran with, in `pendingSetup` order. Resolves to the first error message, or null. */
@@ -764,6 +819,7 @@ export class ChatController {
 
   release(): void {
     this.#generation++
+    this.#closing = false
     this.#ready = false
     this.#handle?.dispose()
     this.#handle = null

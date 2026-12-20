@@ -633,12 +633,16 @@ async function reconcileActiveFolder(folderPath: string, forceFinalPass = false)
 }
 
 /** Start or repair the folder watcher, then refresh requested state. */
-export async function ensureGitWatch(folderPath: string, scope: RefreshScope = 'summary'): Promise<void> {
+export async function ensureGitWatch(
+  folderPath: string,
+  scope: RefreshScope = 'summary',
+  current: () => boolean = () => true
+): Promise<void> {
   // A completed init/clone must not resurrect state after its last tab closed.
   const rt = runtimes.get(folderPath)
   if (!rt) return
   await armGitWatch(folderPath)
-  if (runtimes.get(folderPath) !== rt) return
+  if (!current() || runtimes.get(folderPath) !== rt) return
   await refreshRepo(folderPath, scope)
 }
 

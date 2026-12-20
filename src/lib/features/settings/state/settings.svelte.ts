@@ -38,7 +38,7 @@ export function getDesktopSettings() {
   return desktopSettings
 }
 
-async function loadDesktopSettings(): Promise<SettingsPayload> {
+export async function loadDesktopSettings(): Promise<SettingsPayload> {
   // The newest read wins, as with `loadGeneration`.
   const request = ++desktopGeneration
   const local = await backend.settings.get()
@@ -48,17 +48,14 @@ async function loadDesktopSettings(): Promise<SettingsPayload> {
   return local
 }
 
-async function fetchSettings(host: string | null): Promise<SettingsPayload> {
-  const local = loadDesktopSettings()
-  if (!host) return local
-
-  // Host sections come from the daemon's global layer, the one its setters
-  // write, so a folder override can't ride a save into the global file.
-  // Folder-effective settings stay for execution and diagnostics. Window and
-  // typography are read from `desktopSettings`; `local` lands there even when
-  // the paired service rejects.
-  const [remote] = await Promise.all([backend.settings.get(host), local])
-  return remote
+// Global settings use the paired host's root, never the folder-effective
+// layer. During recovery the shared pass already updates desktop settings.
+async function fetchSettings(host: string | null, hostOnly: boolean): Promise<SettingsPayload> {
+  if (!host) return loadDesktopSettings()
+  const remote = backend.settings.get(host)
+  if (hostOnly) return remote
+  const [settings] = await Promise.all([remote, loadDesktopSettings()])
+  return settings
 }
 
 export function invalidateSettingsLoad(): void {
@@ -66,7 +63,7 @@ export function invalidateSettingsLoad(): void {
   inFlightLoad = null
 }
 
-export async function loadSettings(folderPath: string | null): Promise<SettingsPayload> {
+export async function loadSettings(folderPath: string | null, hostOnly = false): Promise<SettingsPayload> {
   // Read the global layer that the setters write: the paired service for
   // a remote folder, the local service otherwise.
   const host = hostRootKey(folderPath)
@@ -75,7 +72,7 @@ export async function loadSettings(folderPath: string | null): Promise<SettingsP
   // The newest request owns the store: a slow response for a host the user
   // has since left must never replace the host they are editing now.
   const request = ++loadGeneration
-  const promise = fetchSettings(host)
+  const promise = fetchSettings(host, hostOnly)
   inFlightLoad = { host, promise }
   try {
     const next = await promise

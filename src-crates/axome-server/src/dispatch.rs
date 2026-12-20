@@ -40,7 +40,7 @@ macro_rules! dispatch_operation {
         }
     };
     (
-        #[route(read)]
+        #[route(unclaimed)]
         $variant:ident => $method:ident(
             $path:ident: $path_type:ty $(, $argument:ident: $argument_type:ty)* $(,)?
         ) -> $return_type:ty;
@@ -189,7 +189,7 @@ pub(crate) async fn handle(
 
 impl DispatchRuntime<'_> {
     async fn machines_list(&self) -> Result<Vec<Machine>, WireError> {
-        machines::list(self.host).await
+        Ok(machines::list(self.context))
     }
 
     async fn machine_pair(
@@ -202,7 +202,7 @@ impl DispatchRuntime<'_> {
     }
 
     async fn machine_rename(&self, id: String, name: String) -> Result<(), WireError> {
-        machines::rename(self.host, id, name).await
+        machines::rename(self.host, self.context, id, name).await
     }
 
     async fn machine_remove(&self, id: String) -> Result<(), WireError> {
@@ -210,7 +210,7 @@ impl DispatchRuntime<'_> {
     }
 
     async fn membership_get(&self) -> Result<Option<Membership>, WireError> {
-        machines::membership(self.host).await
+        machines::membership(self.host, self.context).await
     }
 
     async fn membership_leave(&self) -> Result<(), WireError> {
@@ -224,58 +224,44 @@ impl DispatchRuntime<'_> {
 
     async fn member_remove(&self, id: String) -> Result<(), WireError> {
         let key = parse_id(&id).map_err(|e| ApiError::InvalidArgument(e.to_string()))?;
-        machines::revoke(self.host, self.context, key, true).await
+        pairing::revoke(self.host, self.context, key, true).await
     }
 
     async fn machines_leave(&self) -> Result<(), WireError> {
         let key = self.member_peer().await?;
-        let _pairing = self.context.pairing.lock().await;
-        if !self
-            .on_host(move |host| Ok(coordinator::remove(&host.dirs.data, &key.to_string())?))
-            .await?
-        {
-            return Err(unauthorized("not a member"));
-        }
-        // Voluntary leave keeps the direct pairing.
-        self.context.machines_changed();
-        Ok(())
+        pairing::leave(self.host, self.context, key).await
     }
 
     async fn member_peer(&self) -> Result<MachineId, WireError> {
-        match (
-            self.context.config.coordinator(),
-            self.session.lock().await.machine_id(),
-        ) {
-            (true, Some(key)) => Ok(key),
-            _ => Err(unauthorized("not a member")),
-        }
+        self.session
+            .lock()
+            .await
+            .machine_id()
+            .ok_or_else(|| unauthorized("not a member"))
     }
 
     /// Open to unpaired machines: a removed member has lost its grant and must
     /// still hear `NotMember`. The roster, not the pairing, is the authority.
     async fn machines_sync(&self, addresses: Option<Vec<String>>) -> Result<MemberSync, WireError> {
-        let key = self
-            .session
-            .lock()
-            .await
-            .machine_id()
-            .ok_or_else(|| unauthorized("not a member"))?;
-        if !self.context.config.coordinator() {
-            return Err(unauthorized("not a coordinator"));
-        }
-        let _pairing = self.context.pairing.lock().await;
+        let key = self.member_peer().await?;
         coordinator::sync(self.context, key, addresses).await
     }
 
     async fn devices_list(&self) -> Result<Vec<PairedDevice>, WireError> {
         let extra = self.context.config.authorized_keys_file.clone();
-        self.on_host(move |host| Ok(auth::list(&host.dirs.config, extra.as_deref())))
-            .await
+        self.on_host(move |host| {
+            Ok(auth::list(
+                &host.dirs.config,
+                &host.dirs.data,
+                extra.as_deref(),
+            )?)
+        })
+        .await
     }
 
     async fn device_remove(&self, id: String) -> Result<(), WireError> {
         let key = parse_id(&id).map_err(|e| ApiError::InvalidArgument(e.to_string()))?;
-        machines::revoke(self.host, self.context, key, false).await
+        pairing::revoke(self.host, self.context, key, false).await
     }
 
     async fn service_quit(&self) -> Result<(), WireError> {
@@ -367,17 +353,6 @@ impl DispatchRuntime<'_> {
             .folders
             .claim(self.host, self.session, path, field)
             .await
-    }
-
-    async fn chat_close(&self, folder_path: String, session_id: String) -> Result<(), WireError> {
-        let folder = self.claim(&folder_path, "folder_path").await;
-        let close = move |host: &Arc<Host>| host.chat_close(folder_path, session_id);
-        match folder {
-            Ok(folder) => self.on_host_admitted(folder, close).await,
-            // The host still owns the session after its worktree is removed.
-            Err(WireError::FolderMissing { .. }) => self.on_host(close).await,
-            Err(error) => Err(error),
-        }
     }
 
     async fn folder_claim(&self, folder_path: String) -> Result<(), WireError> {
@@ -863,6 +838,19 @@ mod tests {
                 assert!(matches!(brief.unwrap(), Reply::GitGetBrief(_)));
                 assert!(matches!(resolve.unwrap(), Reply::FolderResolve(_)));
                 assert!(matches!(get_index.unwrap(), Reply::ChatsList(_)));
+                let runtime = fixture.runtime(&observer);
+                runtime
+                    .chats_folder_ready(fixture.linked.clone())
+                    .await
+                    .unwrap();
+                runtime
+                    .chat_close(fixture.linked.clone(), "idle".into())
+                    .await
+                    .unwrap();
+                assert!(runtime
+                    .chat_resume(fixture.linked.clone(), "unknown".into())
+                    .await
+                    .is_err());
                 assert!(!fixture
                     .host
                     .settings_paths_watched(Path::new(&fixture.linked)));
@@ -1262,6 +1250,9 @@ mod tests {
                     .is_err());
                 let runtime = fixture.runtime(&session);
                 let mut claim = Box::pin(runtime.folder_claim(fixture.linked.clone()));
+                let mut close = Box::pin(runtime.chat_close(fixture.linked.clone(), "idle".into()));
+                let mut reopen =
+                    Box::pin(runtime.chat_resume(fixture.linked.clone(), "idle".into()));
                 let mut start = Box::pin(runtime.tasks_start(
                     "late".into(),
                     fixture.linked.clone(),
@@ -1273,6 +1264,8 @@ mod tests {
                 let mut file =
                     Box::pin(runtime.file_read(fixture.linked.clone(), "tracked.txt".into()));
                 assert!(pending(&mut claim).await);
+                assert!(pending(&mut close).await);
+                assert!(pending(&mut reopen).await);
                 assert!(pending(&mut start).await);
                 assert!(pending(&mut file).await);
                 assert!(session.lock().await.folders.is_empty());
@@ -1284,12 +1277,14 @@ mod tests {
                 // Fair admission grants these queued readers before the next
                 // writer. Poll them too so they revalidate the removed root and
                 // release their permits instead of parking an unpolled grant.
-                let (claimed, started, read, exclusive) =
+                let (claimed, started, read, closed, reopened, exclusive) =
                     tokio::time::timeout(Duration::from_secs(5), async {
                         tokio::join!(
                             claim,
                             start,
                             file,
+                            close,
+                            reopen,
                             Arc::clone(&fixture.host.admission).write_owned(),
                         )
                     })
@@ -1297,6 +1292,8 @@ mod tests {
                     .unwrap();
                 assert!(!Path::new(&fixture.linked).exists());
                 drop(exclusive);
+                closed.unwrap();
+                assert!(matches!(reopened, Err(WireError::FolderMissing { .. })));
                 assert!(matches!(claimed, Err(WireError::FolderMissing { .. })));
                 assert!(matches!(started, Err(WireError::FolderMissing { .. })));
                 assert!(matches!(read, Err(WireError::FolderMissing { .. })));

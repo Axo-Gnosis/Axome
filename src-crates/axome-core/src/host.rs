@@ -1,7 +1,6 @@
 use crate::errors::ApiError;
 use crate::events::{deliver, EventSink, HostEvent};
-use crate::services::completed_runs::{CompletedRun, CompletedRunStore, RunIdentity};
-use crate::services::folders::resolve_folder;
+use crate::services::completed_runs::{CompletedRun, CompletedRunStore};
 use crate::services::integrations::IntegrationService;
 use crate::services::{
     axo::AxoService, db::DatabaseService, env::EnvironmentService,
@@ -230,11 +229,8 @@ impl Host {
         sink: EventSink<PtyReplay>,
         cursor: PtyCursor,
     ) -> Result<PtyStreamAttachment, ApiError> {
-        let expected = RunIdentity {
-            folder: resolve_folder(folder_path)?,
-            kind,
-        };
         self.runs.with_start(run_id, |runs| {
+            let expected = runs.replay_or_close_identity(run_id, folder_path, kind, &self.pty)?;
             runs.check_attach(run_id, &expected, &self.pty)?;
             if self.pty.run_state(run_id).is_some() {
                 match self.pty.attach_from(run_id, sink, cursor) {

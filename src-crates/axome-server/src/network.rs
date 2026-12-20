@@ -4,10 +4,15 @@ use crate::{
     endpoint::{Network, NetworkOptions},
     membership,
     peer::run_server,
+    route,
 };
 use axome_client::ClientError;
 use axome_core::Host;
-use std::{net::SocketAddr, sync::Arc};
+use axome_protocol::server_config::SharedRelay;
+use std::{
+    net::SocketAddr,
+    sync::{Arc, Weak},
+};
 use tokio::{
     sync::{watch, Mutex},
     task::JoinHandle,
@@ -21,6 +26,8 @@ pub(crate) struct NetworkSlot {
 #[derive(Default)]
 struct Slot {
     running: Option<Running>,
+    /// Pending until the endpoint accepts current settings or is replaced.
+    relay_retry: Option<JoinHandle<()>>,
     /// Set by `stop` and never cleared: once the service shuts down nothing
     /// binds again. Turning network access off live leaves it unset, so
     /// outbound calls still redial.
@@ -28,6 +35,12 @@ struct Slot {
 }
 
 impl Slot {
+    fn clear_retry(&mut self) {
+        if let Some(retry) = self.relay_retry.take() {
+            retry.abort();
+        }
+    }
+
     fn open(&self) -> Result<(), ClientError> {
         if self.closed {
             return Err(ClientError::Transport(
@@ -49,9 +62,7 @@ struct Accepting {
     status: JoinHandle<()>,
 }
 
-fn effective(
-    context: &ServerContext,
-) -> Result<Vec<axome_protocol::server_config::SharedRelay>, ClientError> {
+fn effective(context: &ServerContext) -> Result<Vec<SharedRelay>, ClientError> {
     membership::relays(&context.dirs.data)
         .map_err(anyhow::Error::from)
         .and_then(|managed| context.config.effective(managed))
@@ -85,12 +96,43 @@ impl NetworkSlot {
             .map(|running| running.network.clone())
     }
 
-    pub async fn refresh_relays(&self, context: &ServerContext) -> Result<(), ClientError> {
-        let state = self.state.lock().await;
-        if let Some(running) = state.running.as_ref() {
-            running.network.set_relays(&effective(context)?).await?;
-        }
+    /// The join holds the config and membership locks. A pending retry must not
+    /// undo the link's temporary pins while pairing. On failure the caller
+    /// refreshes from disk, just as it does after a committed mirror change.
+    pub async fn invitation_relays(
+        &self,
+        context: &ServerContext,
+        network: &Network,
+        relays: Vec<SharedRelay>,
+    ) -> Result<(), ClientError> {
+        let mut state = self.state.lock().await;
+        state.open()?;
+        let relays = context
+            .config
+            .effective(relays)
+            .map_err(|_| ClientError::Transport("Cannot load relay configuration".into()))?;
+        network.set_relays(&relays).await?;
+        state.clear_retry();
         Ok(())
+    }
+
+    pub async fn refresh_relays(&self, context: &Arc<ServerContext>) -> Result<(), ClientError> {
+        let mut state = self.state.lock().await;
+        let Some(running) = &state.running else {
+            // A new endpoint always binds from current settings.
+            return Ok(());
+        };
+        if running.apply_relays(context).await.is_ok() {
+            state.clear_retry();
+            return Ok(());
+        }
+        if state.relay_retry.is_none() {
+            tracing::warn!("Cannot apply relay configuration; retrying in the background");
+            state.relay_retry = Some(tokio::spawn(retry_relays(Arc::downgrade(context))));
+        }
+        Err(ClientError::Transport(
+            "Relay settings saved but not yet applied. Retrying automatically.".into(),
+        ))
     }
 
     /// Without network access the first outbound call opens ephemeral sockets.
@@ -139,6 +181,7 @@ impl NetworkSlot {
         };
         context.config.set_listening(Listening { requested, bound });
         // A draining connection may itself be waiting for the slot (e.g. sync).
+        state.clear_retry();
         let previous = std::mem::replace(&mut state.running, next);
         drop(state);
         if let Some(previous) = previous {
@@ -152,10 +195,35 @@ impl NetworkSlot {
         let previous = {
             let mut state = self.state.lock().await;
             state.closed = true;
+            state.clear_retry();
             state.running.take()
         };
         if let Some(previous) = previous {
             previous.retire().await;
+        }
+    }
+}
+
+/// One retry loop per pending change. Re-read under the slot lock instead
+/// of replaying a relay list that may have been superseded during backoff.
+async fn retry_relays(context: Weak<ServerContext>) {
+    let mut delay = 1;
+    loop {
+        route::backoff(&mut delay).await;
+        let Some(context) = context.upgrade() else {
+            return;
+        };
+        let mut state = context.network.state.lock().await;
+        let Some(running) = &state.running else {
+            return;
+        };
+        if state.relay_retry.is_none() {
+            return;
+        }
+        if running.apply_relays(&context).await.is_ok() {
+            state.relay_retry = None;
+            context.config_changed();
+            return;
         }
     }
 }
@@ -188,6 +256,10 @@ impl Accepting {
 }
 
 impl Running {
+    async fn apply_relays(&self, context: &ServerContext) -> Result<(), ClientError> {
+        self.network.set_relays(&effective(context)?).await
+    }
+
     async fn retire(self) {
         if let Some(accepting) = self.accepting {
             let _ = accepting.stop.send(true);

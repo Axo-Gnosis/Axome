@@ -1,5 +1,8 @@
 mod manifest;
 mod open;
+mod quit;
+
+pub(crate) use quit::{request_quit, QuitRequest};
 
 use self::manifest::WindowManifestEntry;
 pub use self::open::OpenTarget;
@@ -7,13 +10,15 @@ use axome_protocol::local::HostDirs;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 
 #[derive(Clone, Debug)]
 struct LiveWindowRecord {
     entry: WindowManifestEntry,
     ready: bool,
+    generation: String,
+    quit: Option<tokio::sync::watch::Sender<Option<QuitRequest>>>,
+    closing: bool,
     pending_open_targets: Vec<OpenTarget>,
 }
 
@@ -27,6 +32,10 @@ enum WindowClose {
 struct WindowRecords {
     windows: HashMap<String, LiveWindowRecord>,
     final_window: Option<WindowManifestEntry>,
+    creating: usize,
+    quitting_sequence: u64,
+    quit: Option<quit::Attempt>,
+    exiting: bool,
 }
 
 impl WindowRecords {
@@ -54,8 +63,6 @@ pub struct Windows {
     manifest_path: PathBuf,
     webview_dir: PathBuf,
     records: Mutex<WindowRecords>,
-    manifest_write: Mutex<()>,
-    exit_requested: AtomicBool,
 }
 
 impl Windows {
@@ -78,8 +85,6 @@ impl Windows {
             manifest_path,
             webview_dir,
             records: Mutex::default(),
-            manifest_write: Mutex::default(),
-            exit_requested: AtomicBool::new(false),
         }
     }
 
@@ -88,6 +93,14 @@ impl Windows {
         app: &tauri::AppHandle,
         entry: Option<WindowManifestEntry>,
     ) -> Result<WebviewWindow, String> {
+        {
+            let mut records = self.records.lock();
+            if records.exiting {
+                return Err("Desktop is exiting".into());
+            }
+            records.creating += 1;
+            records.abort();
+        }
         let restoring = entry.is_some();
         let mut entry = entry.unwrap_or_else(|| WindowManifestEntry {
             label: format!("workbench-{}", uuid::Uuid::new_v4()),
@@ -102,19 +115,26 @@ impl Windows {
             .maximized(entry.maximized)
             .min_inner_size(800.0, 500.0);
         let (builder, valid_bounds) = manifest::restore_bounds(app, builder, entry.bounds.as_ref());
-        let window = builder
-            .build()
-            .map_err(|error| format!("failed to create window {label}: {error}"))?;
-
-        entry.bounds = valid_bounds;
-        self.records.lock().windows.insert(
-            label.clone(),
-            LiveWindowRecord {
-                entry,
-                ready: false,
-                pending_open_targets: Vec::new(),
-            },
-        );
+        let built = builder.build();
+        let window = {
+            let mut records = self.records.lock();
+            records.creating -= 1;
+            let window =
+                built.map_err(|error| format!("failed to create window {label}: {error}"))?;
+            entry.bounds = valid_bounds;
+            records.windows.insert(
+                label.clone(),
+                LiveWindowRecord {
+                    entry,
+                    ready: false,
+                    generation: uuid::Uuid::new_v4().to_string(),
+                    quit: None,
+                    closing: false,
+                    pending_open_targets: Vec::new(),
+                },
+            );
+            window
+        };
 
         let event_app = app.clone();
         let event_label = label.clone();
@@ -129,6 +149,16 @@ impl Windows {
                 }
                 WindowEvent::Focused(true) => {
                     windows.record_focus(&event_label);
+                }
+                WindowEvent::CloseRequested { api, .. } => {
+                    // The first quit wait follows installation of the JS close listener.
+                    let mut records = windows.records.lock();
+                    let loading = records.windows.get(&event_label)
+                        .is_some_and(|window| window.quit.is_none());
+                    if records.quit.is_some() && loading {
+                        records.abort();
+                        api.prevent_close();
+                    }
                 }
                 WindowEvent::Destroyed => {
                     let Some(close) = windows.mark_destroyed(&event_label) else {
@@ -159,18 +189,11 @@ impl Windows {
         }
     }
 
-    pub fn request_exit(&self) {
-        self.exit_requested.store(true, Ordering::Release);
-    }
-
-    fn is_exit_requested(&self) -> bool {
-        self.exit_requested.load(Ordering::Acquire)
-    }
-
     fn mark_destroyed(&self, label: &str) -> Option<WindowClose> {
         let mut records = self.records.lock();
         let entry = records.windows.remove(label)?.entry;
-        if self.is_exit_requested() {
+        records.abort();
+        if records.exiting {
             return Some(WindowClose::Exit);
         }
         if records.windows.is_empty() {
@@ -185,8 +208,13 @@ impl Windows {
     }
 
     pub(crate) fn mark_loading(&self, label: &str) {
-        if let Some(record) = self.records.lock().windows.get_mut(label) {
+        let mut records = self.records.lock();
+        if let Some(record) = records.windows.get_mut(label) {
             record.ready = false;
+            record.generation = uuid::Uuid::new_v4().to_string();
+            record.quit = None;
+            record.closing = false;
+            records.abort();
         }
     }
 }
@@ -195,14 +223,14 @@ impl Windows {
 mod tests {
     use super::*;
 
-    fn windows_in(dir: &tempfile::TempDir) -> Windows {
+    pub(super) fn windows_in(dir: &tempfile::TempDir) -> Windows {
         Windows::at(
             dir.path().join("desktop/windows.json"),
             dir.path().join("webview"),
         )
     }
 
-    fn add_window(windows: &Windows, label: &str, focus_order: usize) {
+    pub(super) fn add_window(windows: &Windows, label: &str, focus_order: usize) {
         windows.records.lock().windows.insert(
             label.to_string(),
             LiveWindowRecord {
@@ -213,6 +241,9 @@ mod tests {
                     focus_order,
                 },
                 ready: false,
+                generation: "generation".into(),
+                quit: None,
+                closing: false,
                 pending_open_targets: Vec::new(),
             },
         );
@@ -230,7 +261,7 @@ mod tests {
             windows.mark_destroyed("sibling"),
             Some(WindowClose::Sibling)
         ));
-        let manifest = windows.current_manifest();
+        let manifest = windows.records.lock().manifest();
         assert_eq!(manifest.windows.len(), 1);
         assert_eq!(manifest.windows[0].label, "final");
         assert!(matches!(
@@ -250,8 +281,7 @@ mod tests {
         let windows = windows_in(&dir);
         add_window(&windows, "workbench-a", 1);
         add_window(&windows, "workbench-b", 2);
-        windows.request_exit();
-        windows.save_manifest().unwrap();
+        windows.request_exit().unwrap();
 
         assert!(matches!(
             windows.mark_destroyed("workbench-a"),

@@ -13,6 +13,12 @@ export function isFolderMissing(error: unknown): error is { kind: 'folderMissing
   return (error as { kind?: unknown } | null)?.kind === 'folderMissing'
 }
 
+/** Only a routing failure for this specific peer permits skipping remote cleanup. */
+export function isHostUnavailable(error: unknown, host: string | null): boolean {
+  const failure = error as { kind?: unknown; host?: unknown } | null
+  return host !== null && failure?.kind === 'hostUnavailable' && failure.host === host
+}
+
 export function describeClientError(error: unknown): string {
   if (error instanceof Error) {
     return error.stack ? `${error.name}: ${error.message}\n${error.stack}` : `${error.name}: ${error.message}`

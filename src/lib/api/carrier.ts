@@ -13,14 +13,16 @@ export interface StreamLink {
 /** Why a control link closed: `quit` when the local service quit on request. */
 export type CloseReason = 'quit' | undefined
 
+/** After a requested quit, only explicit Retry may start the local service again. */
+export type ConnectMode = 'bootstrap' | 'retry' | 'discover'
+
 /** Handlers are installed before opening: even the first frame can precede resolution.
  * Each link reports close once. The opening JSON is untagged; subsequent frames
- * are [tag][body], tag 0 for JSON and 1 for raw bytes. `start` permits starting a
- * stopped local service (desktop only); without it the carrier only finds a running one. */
+ * are [tag][body], tag 0 for JSON and 1 for raw bytes. Web never starts a service. */
 export interface Carrier {
   openControl(
     on: { text(message: string): void; close(reason?: CloseReason): void },
-    start: boolean
+    mode: ConnectMode
   ): Promise<ControlLink>
   openStream(
     connectionId: string,

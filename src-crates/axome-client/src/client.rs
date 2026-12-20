@@ -1,6 +1,6 @@
 use crate::{
     transport::{Connection, Endpoint, EndpointAddr, RecvStream, SendStream},
-    wire::{read_frame, write_frame_with_limit},
+    wire::{read_frame, read_frame_with_limit, write_frame_with_limit},
     ClientError,
 };
 use axome_protocol::machines::MachineRoute;
@@ -125,10 +125,19 @@ impl Client {
         .await
     }
 
+    /// Returns only once the service is buffering events for this session.
     pub async fn events(
         &self,
     ) -> Result<impl Stream<Item = Result<EventFrame, ClientError>>, ClientError> {
-        let streams = self.open_stream(None, Open::Events).await?;
+        let streams = timeout(CONNECT_TIMEOUT, async {
+            let (send, mut recv) = self.open_stream(None, Open::Events).await?;
+            read_frame_with_limit::<Result<(), WireError>>(&mut recv, MAX_REQUEST_FRAME_BYTES)
+                .await?
+                .map_err(ClientError::Wire)?;
+            Ok::<_, ClientError>((send, recv))
+        })
+        .await
+        .map_err(|_| ClientError::Timeout("event subscription timed out".into()))??;
         Ok(stream::try_unfold(streams, |(send, mut recv)| async move {
             let event = read_frame(&mut recv).await?;
             Ok(Some((event, (send, recv))))

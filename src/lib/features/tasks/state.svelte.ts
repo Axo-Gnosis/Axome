@@ -6,12 +6,13 @@
 // empty list so the palette and menus stay responsive when the file
 // is missing or malformed.
 
+import { SvelteMap } from 'svelte/reactivity'
 import { backend } from '$lib/api/backend'
 import { notify } from '$lib/features/notifications/state.svelte'
 import type { TaskDefinition } from '$lib/types/backend'
 
-let tasksByFolder = $state<Map<string, TaskDefinition[]>>(new Map())
-const loadedFolders = new Set<string>()
+const tasksByFolder = new SvelteMap<string, TaskDefinition[]>()
+const reads = new Map<string, symbol>()
 
 let listenerBooted = false
 
@@ -21,9 +22,7 @@ async function ensureListener(): Promise<void> {
   try {
     // Payload is the canonical folder path whose tasks file changed.
     await backend.tasks.onChanged((folderPath) => {
-      if (loadedFolders.has(folderPath)) {
-        void refreshTasks(folderPath)
-      }
+      if (tasksByFolder.has(folderPath) || reads.has(folderPath)) void refreshTasks(folderPath)
     })
   } catch (err) {
     listenerBooted = false
@@ -31,44 +30,31 @@ async function ensureListener(): Promise<void> {
   }
 }
 
-async function fetchTasks(folderPath: string): Promise<TaskDefinition[]> {
-  try {
-    return await backend.tasks.list(folderPath)
-  } catch (err) {
-    notify.error('Could not load tasks', String(err))
-    return []
-  }
-}
-
-function setFolderTasks(folderPath: string, list: TaskDefinition[]): void {
-  tasksByFolder = new Map(tasksByFolder).set(folderPath, list)
-}
-
-async function loadTasks(folderPath: string): Promise<TaskDefinition[]> {
+export async function refreshTasks(folderPath: string, current: () => boolean = () => true): Promise<TaskDefinition[]> {
   void ensureListener()
-  const list = await fetchTasks(folderPath)
-  setFolderTasks(folderPath, list)
-  loadedFolders.add(folderPath)
-  return list
-}
-
-export async function refreshTasks(folderPath: string): Promise<TaskDefinition[]> {
-  const list = await fetchTasks(folderPath)
-  setFolderTasks(folderPath, list)
-  return list
+  const ticket = Symbol()
+  reads.set(folderPath, ticket)
+  const active = () => reads.get(folderPath) === ticket && current()
+  try {
+    const list = await backend.tasks.list(folderPath)
+    if (active()) tasksByFolder.set(folderPath, list)
+    return list
+  } catch (err) {
+    if (active()) notify.error('Could not load tasks', String(err))
+    return []
+  } finally {
+    if (reads.get(folderPath) === ticket) reads.delete(folderPath)
+  }
 }
 
 /**
- * Reactive read: returns the cached list, kicking off a background
- * fetch on first access for this folder. Safe to call from `$derived`
- * contexts — the underlying Map is `$state`, so updates re-run
- * dependent derivations.
+ * Only a committed result counts as loaded. A superseded or abandoned
+ * initial read must not prevent a later visit from trying again.
  */
 export function getTasksReactive(folderPath: string): TaskDefinition[] {
-  if (!loadedFolders.has(folderPath)) {
-    void loadTasks(folderPath)
-  }
-  return tasksByFolder.get(folderPath) ?? []
+  const tasks = tasksByFolder.get(folderPath)
+  if (!tasks && !reads.has(folderPath)) void refreshTasks(folderPath)
+  return tasks ?? []
 }
 
 export function findTask(folderPath: string, taskId: string): TaskDefinition | null {

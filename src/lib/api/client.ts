@@ -1,6 +1,6 @@
 import type { EffectiveSettingsPayload, MachineStatus } from '$lib/types/backend'
 import { hostOf } from '$lib/utils/location'
-import type { Carrier, CloseReason, ControlLink } from './carrier'
+import type { Carrier, CloseReason, ConnectMode, ControlLink } from './carrier'
 import { dispatchHostEvent, overlaySettings, qualifyReply, routeRequest } from './client.locations'
 import {
   decodeControlMessage,
@@ -19,15 +19,18 @@ export type Unsubscribe = () => void
 
 export interface HostClientOptions {
   onConnectionState(state: HostConnectionState): void
-  onReconnected(): void
-  /** Events may have been lost: re-read everything mirrored. Machine statuses follow on their own. */
-  onResync(): void
+  /** Refresh all mirrors except hosts pending their own recovery (null is the local host). */
+  onReconnected(pending: ReadonlySet<string | null>): void
+  onResync(pending: ReadonlySet<string | null>): void
+  onPeerDisconnected(host: string | null): void
+  onPeerRecovered(host: string | null): void
   onLspDisconnected(folderPath: string): void
 }
 
 export interface HostClient extends HostStreams {
   readonly ready: Promise<void>
   statuses(): Record<string, MachineStatus>
+  setInventory(ids: ReadonlySet<string>): void
   /** Retry the existing connection without adding any user actions to replay.
    * `start` (the user asked) lets the desktop start a stopped local service. */
   reconnect(start: boolean): void
@@ -75,6 +78,9 @@ const reconnectDelays = [1000, 2000, 4000, 8000, 16000, 30000]
 export function createHostClient(carrier: Carrier, options: HostClientOptions): HostClient {
   const statuses = new Map<string, MachineStatus>()
   const unreachable = new Set<string>()
+  let inventory: ReadonlySet<string> | undefined
+  let earlyResync = false
+  let connected = false
   const restores = new Map<string | null, { timer?: ReturnType<typeof setTimeout> }>()
   const listeners = new Map<string, Set<(payload: unknown) => void>>()
   const folders = new Map<string, FolderIntent>()
@@ -153,71 +159,38 @@ export function createHostClient(carrier: Carrier, options: HostClientOptions): 
     return intent
   }
 
-  async function reconcile(
-    path: string,
-    intent: FolderIntent,
-    targetGeneration: number,
-    directWatch = false,
-    claimOnly = false
-  ): Promise<void> {
-    while (active?.generation === targetGeneration && !disposed) {
-      const revision = intent.revision
-      if (!intent.claimed) {
-        if (
-          directWatch &&
-          intent.dirs &&
-          (intent.registeredGeneration !== targetGeneration || intent.watchedRevision !== revision)
-        ) {
-          const dirs = intent.dirs
-          await rawRpc('files_watch_dirs', { folderPath: path, dirs }, targetGeneration)
-          intent.registeredGeneration = targetGeneration
-          if (!intent.claimed && intent.revision === revision && active?.generation === targetGeneration) {
-            intent.watchedRevision = revision
-            emitLocal('files-changed', { folder_path: path, dirs })
-            return
-          }
-          continue
-        }
-        if (intent.registeredGeneration === targetGeneration) {
-          await rawRpc('folder_release', { folderPath: path }, targetGeneration)
-          intent.registeredGeneration = 0
-          intent.watchedRevision = -1
-          continue
-        }
-        return
-      }
-      if (intent.registeredGeneration !== targetGeneration) {
-        await rawRpc('folder_claim', { folderPath: path }, targetGeneration)
-        intent.registeredGeneration = targetGeneration
+  // Each folder has one queue. Claims precede that folder's watch, including on reconnect.
+  async function reconcile(path: string, intent: FolderIntent, token: number): Promise<void> {
+    const current = () => active?.generation === token && folders.get(path) === intent
+    while (current()) {
+      const { claimed, dirs, revision } = intent
+      const registered = intent.registeredGeneration === token
+      if (claimed && !registered) {
+        await rawRpc('folder_claim', { folderPath: path }, token)
+        intent.registeredGeneration = token
         intent.watchedRevision = -1
-        if (!intent.claimed) continue // A release raced the admitted claim; undo it on this socket.
-      }
-      if (claimOnly) return
-      if (intent.dirs && intent.watchedRevision !== intent.revision) {
-        const dirs = intent.dirs
-        await rawRpc('files_watch_dirs', { folderPath: path, dirs }, targetGeneration)
-        if (intent.claimed && intent.revision === revision && active?.generation === targetGeneration) {
+      } else if (dirs && (!registered || intent.watchedRevision !== revision)) {
+        await rawRpc('files_watch_dirs', { folderPath: path, dirs }, token)
+        intent.registeredGeneration = token
+        if (current() && intent.revision === revision) {
           intent.watchedRevision = revision
           emitLocal('files-changed', { folder_path: path, dirs })
         }
-        continue
-      }
-      if (revision === intent.revision) return
+      } else if (!claimed && !dirs && registered) {
+        // A release raced a claim already admitted on this socket.
+        await rawRpc('folder_release', { folderPath: path }, token)
+        intent.registeredGeneration = 0
+        intent.watchedRevision = -1
+      } else return
     }
     throw new Error(DISCONNECTED)
   }
 
-  function enqueue(
-    path: string,
-    intent: FolderIntent,
-    targetGeneration: number,
-    directWatch = false,
-    claimOnly = false,
-    release = false
-  ): Promise<void> {
+  function enqueue(path: string, intent: FolderIntent, targetGeneration: number, release = false): Promise<void> {
     const operation = intent.queue
       .catch(() => {})
       .then(async () => {
+        if (folders.get(path) !== intent) throw new Error(DISCONNECTED)
         if (release) {
           // Path RPCs can acquire host ownership without declaring a watch/claim here.
           // An explicit release must always await the host, including repeats and failed-release retries.
@@ -225,7 +198,7 @@ export function createHostClient(carrier: Carrier, options: HostClientOptions): 
           intent.registeredGeneration = 0
           intent.watchedRevision = -1
         }
-        await reconcile(path, intent, targetGeneration, directWatch, claimOnly)
+        await reconcile(path, intent, targetGeneration)
       })
     const settled = operation.catch(() => {})
     intent.queue = settled
@@ -244,7 +217,7 @@ export function createHostClient(carrier: Carrier, options: HostClientOptions): 
   }
 
   // A slow or offline machine must not hold up another host's recovery.
-  function restoreDeclarations(host: string | null, token: number, reconnected = false): void {
+  function restoreDeclarations(host: string | null, token: number): void {
     clearTimeout(restores.get(host)?.timer)
     const restore: { timer?: ReturnType<typeof setTimeout> } = {}
     restores.set(host, restore)
@@ -252,20 +225,16 @@ export function createHostClient(carrier: Carrier, options: HostClientOptions): 
     const entries = () => [...folders].filter(([path]) => hostOf(path) === host)
     async function attempt(index: number) {
       if (!current()) return
-      const claims = await Promise.allSettled(
-        entries()
-          .filter(([, intent]) => intent.claimed)
-          .map(([path, intent]) => enqueue(path, intent, token, false, true))
-      )
+      const results = await Promise.allSettled(entries().map(([path, intent]) => enqueue(path, intent, token)))
       if (!current()) return
-      const watches = await Promise.allSettled(
-        entries()
-          .filter(([, intent]) => intent.dirs && (!intent.claimed || intent.registeredGeneration === token))
-          .map(([path, intent]) => enqueue(path, intent, token, true))
+      const failure = results.find((result) => result.status === 'rejected')
+      // A new folder may have been selected while the previous claims were in flight.
+      const incomplete = entries().some(
+        ([, intent]) =>
+          (intent.claimed && intent.registeredGeneration !== token) ||
+          (intent.dirs && intent.watchedRevision !== intent.revision)
       )
-      if (!current()) return
-      const failure = [...claims, ...watches].find((result) => result.status === 'rejected')
-      if (failure) {
+      if (incomplete && failure) {
         console.error('Failed to restore folder declarations', host, failure.reason)
         restore.timer = setTimeout(
           () => void attempt(index + 1),
@@ -273,13 +242,15 @@ export function createHostClient(carrier: Carrier, options: HostClientOptions): 
         )
         return
       }
+      if (incomplete) return void attempt(index)
       restores.delete(host)
-      if (reconnected) options.onReconnected()
+      options.onPeerRecovered(host)
     }
     void attempt(0)
   }
 
   function resetHosts() {
+    connected = false
     for (const restore of restores.values()) clearTimeout(restore.timer)
     restores.clear()
     unreachable.clear()
@@ -289,26 +260,68 @@ export function createHostClient(carrier: Carrier, options: HostClientOptions): 
       emitLocal('machine-status', { host, status: { state: 'idle', lastError: null, route: null } })
   }
 
+  function peerLost(host: string, token: number) {
+    if (unreachable.has(host)) return
+    unreachable.add(host)
+    clearTimeout(restores.get(host)?.timer)
+    restores.delete(host)
+    // Keep IDs reserved until the control reply arrives, but never publish a stale snapshot.
+    for (const operation of pending.values()) {
+      if (operation.host === host) operation.reject(new Error(OUTCOME_UNKNOWN))
+    }
+    // An admitted claim or watch may still resolve. Retain intent, not its old queue or registration.
+    for (const [path, intent] of folders) {
+      if (hostOf(path) !== host) continue
+      if (!intent.claimed && !intent.dirs) folders.delete(path)
+      else folders.set(path, { ...intent, registeredGeneration: 0, watchedRevision: -1, queue: Promise.resolve() })
+    }
+    options.onPeerDisconnected(host)
+    streams.controlLost(token, host)
+  }
+
+  function setInventory(ids: ReadonlySet<string>) {
+    const previous = inventory
+    inventory = ids
+    if (!active) return
+    for (const host of new Set([...statuses.keys(), ...restores.keys()])) {
+      if (host === null) continue
+      if (!ids.has(host)) {
+        statuses.delete(host)
+        peerLost(host, active.generation)
+      } else if (previous && !previous.has(host) && statuses.has(host)) {
+        reportStatus(host, statuses.get(host)!, active.generation)
+      }
+    }
+  }
+
+  function pendingHosts() {
+    return new Set([...unreachable, ...restores.keys()])
+  }
+
   function event(frame: EventFrame, token: number) {
-    if (frame.type === 'resync') return options.onResync()
-    if (frame.type === 'host') {
-      dispatchHostEvent(frame.host ?? null, frame.event, emitLocal)
+    if (frame.type === 'resync') {
+      if (connected) options.onResync(pendingHosts())
+      else earlyResync = true
       return
     }
+    if (frame.type === 'host') {
+      // Retiring a route cannot recall an already queued notice.
+      if (frame.host == null || !inventory || inventory.has(frame.host))
+        dispatchHostEvent(frame.host ?? null, frame.event, emitLocal)
+      return
+    }
+    // A retained view may redial before the inventory reply includes the host again.
     const { host, status } = frame
     statuses.set(host, status)
-    if (status.state === 'unreachable' && !unreachable.has(host)) {
-      unreachable.add(host)
-      streams.controlLost(token, host)
-    } else if (status.state === 'connected' && unreachable.delete(host)) {
-      for (const [path, intent] of folders) {
-        if (hostOf(path) !== host) continue
-        // Invalidate after any already-admitted work, before the next reconcile.
-        intent.queue = intent.queue.then(() => {
-          intent.registeredGeneration = 0
-          intent.watchedRevision = -1
-        })
-      }
+    if (!inventory || inventory.has(host)) reportStatus(host, status, token)
+  }
+
+  function reportStatus(host: string, status: MachineStatus, token: number) {
+    if (status.state !== 'connected') {
+      peerLost(host, token)
+      // A retired route won't retry. Confirm the ID is still listed before redialing.
+      if (status.state === 'idle') return emitLocal('machines-changed', null)
+    } else if (unreachable.delete(host)) {
       restoreDeclarations(host, token)
       streams.controlReady(token, host)
     }
@@ -349,12 +362,11 @@ export function createHostClient(carrier: Carrier, options: HostClientOptions): 
     const delay = reconnectDelays[Math.min(retries++, reconnectDelays.length - 1)]
     timer = setTimeout(() => {
       timer = undefined
-      void connect(false)
+      void connect('discover')
     }, delay)
   }
 
-  /** `start` lets the desktop start a stopped local service: only when the user asked. */
-  async function connect(start: boolean): Promise<void> {
+  async function connect(mode: ConnectMode): Promise<void> {
     if (disposed || active || connecting) return
     connecting = true
     const token = ++generation
@@ -370,7 +382,7 @@ export function createHostClient(carrier: Carrier, options: HostClientOptions): 
           },
           close: (reason) => lose(token, reason)
         },
-        start
+        mode
       )
     } catch {
       lose(token)
@@ -383,12 +395,20 @@ export function createHostClient(carrier: Carrier, options: HostClientOptions): 
     streams.controlReady(token)
     for (const message of early) receive(message, token)
     if (active?.generation !== token) return
-    options.onConnectionState('connected')
-    if (disposed) return
-    restoreDeclarations(null, token, everReady)
     for (const host of new Set([...folders.keys()].map(hostOf))) {
-      if (host !== null) restoreDeclarations(host, token)
+      if (restores.has(host) || (host !== null && unreachable.has(host))) continue
+      if (host !== null && inventory && !inventory.has(host)) peerLost(host, token)
+      else {
+        options.onPeerDisconnected(host)
+        restoreDeclarations(host, token)
+      }
     }
+    connected = true
+    options.onConnectionState('connected')
+    if (active?.generation !== token) return
+    if (everReady) options.onReconnected(pendingHosts())
+    else if (earlyResync) options.onResync(pendingHosts())
+    earlyResync = false
     everReady = true
     readyResolve()
   }
@@ -447,18 +467,19 @@ export function createHostClient(carrier: Carrier, options: HostClientOptions): 
       if (!intent.claimed && !intent.dirs && folders.get(path) === intent) folders.delete(path)
       throw new Error(DISCONNECTED)
     }
-    await enqueue(path, intent, token, change === 'watch', false, change === 'release')
+    await enqueue(path, intent, token, change === 'release')
   }
 
   options.onConnectionState('connecting')
-  void connect(true)
+  void connect('bootstrap')
   return {
     ready,
-    statuses: () => Object.fromEntries(statuses),
+    statuses: () => Object.fromEntries([...statuses].filter(([host]) => !inventory || inventory.has(host))),
+    setInventory,
     reconnect(start) {
       clearTimeout(timer)
       timer = undefined
-      void connect(start)
+      void connect(start ? 'retry' : 'discover')
     },
     rpc: (method, params = {}, host) => rawRpc(method, params, undefined, host),
     subscribe,

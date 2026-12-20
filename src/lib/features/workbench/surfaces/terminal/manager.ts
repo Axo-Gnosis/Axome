@@ -6,7 +6,9 @@ import type { TabId, TerminalTab } from '$lib/features/workbench/model'
 import { openLink } from '$lib/features/workbench/links/openLink'
 import { getRightTab, openTerminalTab, updateTerminalTab } from '$lib/features/workbench/rightPane.svelte'
 import { openInFolder } from '$lib/features/workbench/state.svelte'
+import { isFolderMissing } from '$lib/utils/client-error'
 import { isAnyModalOpen } from '$lib/utils/modalRegistry.svelte'
+import { showTerminalPreview } from './preview.svelte'
 
 export function getTerminalManager({ folderPath, runId, terminalKind, preset, taskId }: TerminalDescriptor) {
   return terminals.getOrCreate(
@@ -56,6 +58,18 @@ export function launchTerminal(
 }
 
 /** Open or reveal the split tab for an existing run. Never launches; mounting attaches. */
-export function attachTerminal(descriptor: TerminalDescriptor): Promise<TabId | null> {
-  return openInFolder(descriptor.folderPath, (folderPath) => openTerminalTab({ ...descriptor, folderPath }, 'unknown'))
+export function attachTerminal(descriptor: TerminalDescriptor, finished = false): Promise<TabId | null> {
+  return openInFolder(
+    descriptor.folderPath,
+    (folderPath) => openTerminalTab({ ...descriptor, folderPath }, 'unknown'),
+    {
+      // Even the already-focused folder (no new claim) may have been deleted externally.
+      resolve: finished,
+      onError(error) {
+        if (!finished || !isFolderMissing(error)) return false
+        showTerminalPreview(descriptor)
+        return true
+      }
+    }
+  )
 }

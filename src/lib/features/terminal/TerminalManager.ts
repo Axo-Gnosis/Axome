@@ -9,6 +9,7 @@ import {
 } from '$lib/api/client.streams'
 import { resolveTerminalKey } from './terminalKeymap'
 import type { TerminalBehavior, TerminalViewBindings } from './behaviors'
+import { terminalIdentity, type TerminalDescriptor } from './identity'
 import { TerminalTitleParser } from './terminalTitle'
 import { followTerminalFont, loadTerminalFont, terminalOptions } from './xterm'
 import { joinLigatures } from './ligatures'
@@ -79,8 +80,24 @@ export class TerminalManager {
     readonly id: string,
     readonly folderPath: string,
     readonly behavior: TerminalBehavior,
-    private readonly view: TerminalViewBindings
+    private readonly view: TerminalViewBindings | null
   ) {}
+
+  /** No tab bindings, registry entry or launch authority. Release with the preview DOM. */
+  static preview(descriptor: TerminalDescriptor): TerminalManager {
+    return new TerminalManager(
+      descriptor.runId,
+      descriptor.folderPath,
+      {
+        identity: terminalIdentity(descriptor),
+        onTitle: null,
+        onEvent() {},
+        renderErrors: false,
+        canInteract: () => false
+      },
+      null
+    )
+  }
 
   private isPtyActive(): boolean {
     return this.runState === 'running'
@@ -97,7 +114,7 @@ export class TerminalManager {
    */
   focus(): void {
     const container = this.mount?.container
-    if (container && this.hostEl?.parentElement === container && this.view.canFocus()) this.terminal?.focus()
+    if (container && this.hostEl?.parentElement === container && this.view?.canFocus()) this.terminal?.focus()
   }
 
   registerErrorListener(listener: ErrorListener): () => void {
@@ -211,6 +228,7 @@ export class TerminalManager {
   /** Launch authority comes from the current action, never from a retained manager or a view. */
   async launch(open: OpenPty): Promise<void> {
     if (this.disposed) return
+    if (!this.view) throw new Error('Cannot launch a terminal from a preview')
     if (this.startPromise) return this.startPromise
     this.launched = true
     const started = Promise.withResolvers<void>()
@@ -223,7 +241,7 @@ export class TerminalManager {
         }
         this.lastError = message
         this.emitError(message)
-        this.view.update({ status: this.rejected ? 'failed' : 'unknown' })
+        this.view?.update({ status: this.rejected ? 'failed' : 'unknown' })
       }
       throw error
     })
@@ -320,7 +338,7 @@ export class TerminalManager {
         if (event.run_id !== this.id) return false
         if (event.type === 'synced') {
           this.runState = event.exited ? 'idle' : 'running'
-          if (!event.exited) this.view.update({ status: 'running' })
+          if (!event.exited) this.view?.update({ status: 'running' })
           this.setReconnecting(false)
         } else {
           const cursor = this.replayCursor
@@ -333,7 +351,7 @@ export class TerminalManager {
         return true
       }
       case 'closed':
-        if (this.runState !== 'idle') this.view.update({ status: 'unknown' })
+        if (this.runState !== 'idle') this.view?.update({ status: 'unknown' })
         this.releaseStream()
         this.handlePtyEvent({ type: 'error', run_id: this.id, message: frame.message })
         return true
@@ -471,7 +489,7 @@ export class TerminalManager {
     const linkHandlers = {
       activate: (event: MouseEvent, text: string) => {
         if (!(event.ctrlKey || event.metaKey)) return
-        this.view.openLink(text)
+        this.view?.openLink(text)
       },
       hover: (_event: MouseEvent, text: string) => {
         if (this.hostEl) this.hostEl.title = `Ctrl+click to follow: ${text}`
@@ -482,7 +500,8 @@ export class TerminalManager {
     }
     this.terminal = new Terminal({
       ...terminalOptions(),
-      linkHandler: { ...linkHandlers, allowNonHttpProtocols: true }
+      disableStdin: !this.view,
+      linkHandler: this.view ? { ...linkHandlers, allowNonHttpProtocols: true } : { activate() {} }
     })
     this.fontDisposable = followTerminalFont(this.terminal, () => this.fitAndSyncSize())
     this.fitAddon = new FitAddon()
@@ -492,15 +511,21 @@ export class TerminalManager {
     this.imageAddon = new ImageAddon({ kittySupport: false })
     this.terminal.loadAddon(this.fitAddon)
     this.terminal.loadAddon(this.imageAddon)
-    this.linkProviderDisposable = this.terminal.registerLinkProvider(
-      new TerminalLinkProvider(this.terminal, linkHandlers)
-    )
+    if (this.view) {
+      this.linkProviderDisposable = this.terminal.registerLinkProvider(
+        new TerminalLinkProvider(this.terminal, linkHandlers)
+      )
+    } else {
+      // Do not let retained OSC 8 hyperlinks reach xterm's default browser opener.
+      this.oscDisposable = this.terminal.parser.registerOscHandler(8, () => true)
+    }
     this.terminal.open(this.hostEl)
     // xterm creates its joiner service in open(); registering earlier throws.
     this.terminal.registerCharacterJoiner(joinLigatures)
 
     this.terminal.attachCustomKeyEventHandler((ev) => {
       const action = resolveTerminalKey(ev)
+      if (!this.view && action.kind !== 'copy-or-sigint') return false
       switch (action.kind) {
         case 'pass':
           return true
@@ -545,6 +570,9 @@ export class TerminalManager {
         }
       }
     })
+
+    // A preview permits explicit copy, never clipboard escape writes or PTY input.
+    if (!this.view) return
 
     // Handle OSC 52 clipboard sequences from TUI apps (helix, neovim, …).
     // Format: \x1b]52;<target>;<base64-data>\x07

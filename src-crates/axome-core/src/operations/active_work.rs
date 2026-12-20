@@ -27,13 +27,18 @@ impl Host {
         terminal: PtyKind,
         action: TerminalAction,
     ) -> Result<(), ApiError> {
-        let expected = RunIdentity {
-            folder: resolve_folder(&folder_path)?,
-            kind: terminal,
-        };
         let closed_finished = self.runs.with_run(&run_id, |runs| match action {
-            TerminalAction::Stop => runs.finish(&run_id, &expected, &self.pty).map(|()| false),
+            TerminalAction::Stop => {
+                let expected = RunIdentity {
+                    folder: resolve_folder(&folder_path)?,
+                    kind: terminal,
+                };
+                runs.finish(&run_id, &expected, &self.pty)?;
+                Ok::<_, ApiError>(false)
+            }
             TerminalAction::Close => {
+                let expected =
+                    runs.replay_or_close_identity(&run_id, &folder_path, terminal, &self.pty)?;
                 let live = self.pty.run_state(&run_id) == Some(PtyRunState::Live);
                 let closed = runs.close(&run_id, &expected, &self.pty)?;
                 self.forget_run(&run_id);

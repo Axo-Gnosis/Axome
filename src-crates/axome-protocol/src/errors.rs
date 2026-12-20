@@ -173,7 +173,9 @@ impl From<WireError> for ApiError {
             WireError::Deleted { path } => ApiError::Deleted { path },
             WireError::LspAlreadyActive { session_id } => ApiError::LspAlreadyActive { session_id },
             WireError::TooLarge { size, limit } => ApiError::TooLarge { size, limit },
-            WireError::Unauthorized { message } => ApiError::Service(message),
+            WireError::Unauthorized { message } | WireError::JoinAccepted { message } => {
+                ApiError::Service(message)
+            }
         }
     }
 }

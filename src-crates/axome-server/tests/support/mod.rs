@@ -5,9 +5,9 @@ use axome_client::{
     wire::read_frame,
     Client, ClientError, Identity,
 };
-use axome_protocol::rpc::{EventFrame, HostEventWire, Request};
+use axome_protocol::rpc::{EventFrame, HostEventWire, Open, Request, WireError};
 use axome_protocol::server_config::SharedRelay;
-use axome_protocol::settings::{NixSettings, SettingsLayerKind};
+use axome_protocol::settings::SettingsLayerKind;
 use axome_server::{
     endpoint::{Network, NetworkOptions},
     pairing, serve, ServeOptions, ServerHandle,
@@ -94,22 +94,14 @@ pub async fn next_global_settings_event(recv: &mut RecvStream, after: u64) -> Re
     .context("no global settings event after update")?
 }
 
-/// Waits until `events` delivers: rewrites a global setting until its change
-/// event arrives. Returns that event's generation.
-pub async fn events_ready(client: &Client, events: &mut RecvStream) -> Result<u64> {
+/// Consume only the QUIC opening reply, leaving raw event framing to the test.
+pub async fn open_events(client: &Client) -> Result<RecvStream> {
     timeout(WAIT, async {
-        // One pinned read: never cancel a partial frame read between attempts.
-        let event = next_global_settings_event(events, 0);
-        tokio::pin!(event);
-        let mut attempts = tokio::time::interval(Duration::from_millis(100));
-        loop {
-            tokio::select! {
-                generation = &mut event => return generation,
-                _ = attempts.tick() => {
-                    client.settings_set_nix(NixSettings { eval_timeout_secs: 41 }).await?;
-                }
-            }
-        }
+        let (_send, mut recv) = client.open_stream(None, Open::Events).await?;
+        read_frame::<Result<(), WireError>>(&mut recv)
+            .await?
+            .map_err(ClientError::Wire)?;
+        Ok(recv)
     })
     .await
     .context("event stream did not become ready")?
@@ -215,9 +207,13 @@ impl Daemon {
     }
 
     pub async fn paired_client(&self) -> Result<Client> {
-        let token = pairing::write_token(self.config.path(), false)?;
+        self.pair_client("test client", false).await
+    }
+
+    pub async fn pair_client(&self, name: &str, join: bool) -> Result<Client> {
+        let token = pairing::write_token(self.config.path(), join)?;
         let client = self.client().await?;
-        client.pair(&token, "test client", false).await?;
+        client.pair(&token, name, join).await?;
         Ok(client)
     }
 

@@ -1,180 +1,206 @@
 import type { HostClientOptions } from '$lib/api/client'
 import { setHostConnection } from '$lib/api/hostConnection.svelte'
-import { refreshMachines } from '$lib/features/machines/state.svelte'
-import { markActiveWorkDisconnected, refreshActiveWork } from '$lib/features/active-work/state.svelte'
+import { markActiveWorkDisconnected, refreshActiveWorkForHost } from '$lib/features/active-work/state.svelte'
 import { invalidateLspServerEntries, refreshLspFolderEnvironment } from '$lib/features/editor/lsp/registry'
+import { refreshFolderTree } from '$lib/features/files/explorer.svelte'
 import { markProjectFilesStale } from '$lib/features/files/projectFiles.svelte'
 import { retryBranchPrefs } from '$lib/features/git/branches.svelte'
 import { retryCommitPrefs } from '$lib/features/git/commit.svelte'
 import { ensureGitWatch } from '$lib/features/git/state.svelte'
+import { markChatListsDisconnected, refreshChatLists } from '$lib/features/inbox/state.svelte'
+import type { Host, RefreshReason } from '$lib/features/machines/hostFeed.svelte'
+import { machineInventory, recoverMachines } from '$lib/features/machines/state.svelte'
 import { refreshNotesForFolder } from '$lib/features/notes/state.svelte'
 import { notify } from '$lib/features/notifications/state.svelte'
-import { refreshChatLists } from '$lib/features/inbox/state.svelte'
-import { loadShells, loadShellsForFolder } from '$lib/features/shells/state.svelte'
-import { detectNix, getNixDetection } from '$lib/features/settings/state/nix.svelte'
 import { getSettingsLoadFolder } from '$lib/features/settings/dialog/state.svelte'
-import { loadSettings } from '$lib/features/settings/state/settings.svelte'
-import { refreshExtensionsForHost } from '$lib/features/settings/state/extensions.svelte'
+import { catalogHosts, refreshCatalogs } from '$lib/features/settings/state/catalogs'
+import { refreshSettingsDiagnostics } from '$lib/features/settings/state/diagnostics.svelte'
+import { detectNix } from '$lib/features/settings/state/nix.svelte'
+import { loadDesktopSettings, loadSettings } from '$lib/features/settings/state/settings.svelte'
+import { loadShells, loadShellsForFolder } from '$lib/features/shells/state.svelte'
 import { refreshTasks } from '$lib/features/tasks/state.svelte'
 import { getActiveFolderPath } from '$lib/features/workbench/focus.svelte'
 import { getErrorMessage, logClientError } from '$lib/utils/client-error'
-import { coalesced } from '$lib/utils/coalesce'
+import { hostOf } from '$lib/utils/location'
 
 export function createHostRecovery(): HostClientOptions & { dispose(): void } {
-  const lostLspFolders = new Map<string, number>()
-  let generation = 0
-  let lossRevision = 0
-  let connected = true
-  let recoveringLsp = false
-  let retryDelay = 1000
-  let lspTimer: number | undefined
+  // Keep inventory and desktop settings independent even of a stuck local claim.
+  const shared = Symbol('shared')
+  type Scope = Host | typeof shared
+  type Pass = { next?: RefreshReason; waiting?: boolean }
+  const passes = new Map<Scope, Pass>()
+  const lostLsp = new Map<string, { timer?: number; delay: number }>()
+  let connected = false
   let disposed = false
 
-  function onDisconnected(): void {
-    generation++
-    connected = false
-    markActiveWorkDisconnected()
-    window.clearTimeout(lspTimer)
-    lspTimer = undefined
+  function resetLsp(host?: Host) {
+    for (const [folder, loss] of lostLsp) {
+      if (host !== undefined && hostOf(folder) !== host) continue
+      window.clearTimeout(loss.timer)
+      lostLsp.set(folder, { delay: 1000 })
+    }
   }
 
-  function onLspDisconnected(folderPath: string): void {
-    if (disposed) return
-    lostLspFolders.set(folderPath, ++lossRevision)
-    scheduleLspRecovery()
-  }
-
+  // The exit event must finish recording teardown before a replacement starts.
+  // Retry each folder independently and wait for its peer's declarations, too.
   function scheduleLspRecovery(): void {
-    if (disposed || !connected || recoveringLsp || lspTimer !== undefined || !lostLspFolders.size) return
-    // The exit event must finish recording registry teardown before a replacement starts.
-    lspTimer = window.setTimeout(() => {
-      lspTimer = undefined
-      void recoverLsp()
-    }, retryDelay)
-  }
-
-  async function recoverLsp(): Promise<void> {
-    if (disposed || !connected || recoveringLsp) return
-    recoveringLsp = true
-    const current = generation
-    const active = () => !disposed && connected && generation === current
-    try {
-      await Promise.all(
-        [...lostLspFolders].map(async ([folderPath, revision]) => {
-          if (!active()) return
-          try {
-            // A definition ID can be shared by unrelated machines. Rebuild only
-            // the disconnected folder, even when its configuration is unchanged.
-            invalidateLspServerEntries(folderPath)
-            await refreshLspFolderEnvironment(folderPath)
-            if (active() && lostLspFolders.get(folderPath) === revision) lostLspFolders.delete(folderPath)
-          } catch (error) {
-            if (active()) logClientError('LSP recovery failed', { folderPath, error })
+    if (!connected || disposed) return
+    for (const [folder, loss] of lostLsp) {
+      if (passes.get(hostOf(folder))?.waiting || loss.timer !== undefined) continue
+      loss.timer = window.setTimeout(async () => {
+        const current = () => lostLsp.get(folder) === loss && getActiveFolderPath() === folder
+        try {
+          if (current()) {
+            invalidateLspServerEntries(folder)
+            await refreshLspFolderEnvironment(folder, current)
           }
-        })
-      )
-    } finally {
-      recoveringLsp = false
-      retryDelay = lostLspFolders.size ? Math.min(retryDelay * 2, 30_000) : 1000
-      scheduleLspRecovery()
-    }
-  }
-
-  // One pass at a time; a reconnect or `Resync` during a pass gets one trailing pass.
-  const recover = coalesced(recoverOnce)
-
-  // Re-read every snapshot this window mirrors. A disconnect fences off the rest of the pass.
-  async function recoverOnce(): Promise<void> {
-    if (disposed || !connected) return
-    const current = generation
-    const active = () => !disposed && connected && current === generation
-    const folder = getActiveFolderPath()
-
-    const jobs: { label: string; run: () => Promise<unknown> | void }[] = [
-      { label: 'settings', run: () => loadSettings(getSettingsLoadFolder(folder)) },
-      { label: 'extensions', run: () => refreshExtensionsForHost(null) },
-      { label: 'chats', run: () => refreshChatLists() },
-      { label: 'machines', run: refreshMachines },
-      { label: 'active work', run: () => refreshActiveWork() }
-    ]
-
-    // Launch discovery is opportunistic and logs failures; the cache reset is synchronous.
-    void loadShells().catch(() => {})
-    invalidateLspServerEntries()
-
-    if (folder) {
-      const open = () => active() && getActiveFolderPath() === folder
-      jobs.push(
-        {
-          label: `Git for ${folder}`,
-          run: () => {
-            if (open()) {
-              return Promise.all([ensureGitWatch(folder, 'all'), retryCommitPrefs(folder), retryBranchPrefs(folder)])
-            }
-          }
-        },
-        {
-          label: `files for ${folder}`,
-          run: () => {
-            if (open()) markProjectFilesStale(folder)
-          }
-        },
-        { label: `tasks for ${folder}`, run: () => (open() ? refreshTasks(folder) : undefined) },
-        {
-          label: `environment and launchers for ${folder}`,
-          run: async () => {
-            if (!open()) return
-            if (getNixDetection(folder)) await detectNix(folder)
-            if (open()) await loadShellsForFolder(folder, open)
-          }
-        },
-        {
-          label: `notes for ${folder}`,
-          run: () => (open() ? refreshNotesForFolder(folder) : undefined)
+          if (lostLsp.get(folder) === loss) lostLsp.delete(folder)
+        } catch (error) {
+          if (current()) logClientError('LSP recovery failed', { folder, error })
+          loss.delay = Math.min(loss.delay * 2, 30_000)
+        } finally {
+          loss.timer = undefined
+          scheduleLspRecovery()
         }
-      )
-    }
-
-    const results = await Promise.allSettled(jobs.map(({ run }) => Promise.resolve().then(() => active() && run())))
-    if (!active()) return
-    for (let index = 0; index < results.length; index++) {
-      const result = results[index]
-      if (result.status !== 'rejected') continue
-      logClientError('Host recovery failed', { operation: jobs[index].label, error: result.reason })
-      notify.error(`Could not refresh ${jobs[index].label}`, getErrorMessage(result.reason))
+      }, loss.delay)
     }
   }
 
-  function report(error: unknown): void {
-    if (disposed) return
-    logClientError('Host recovery failed', { error })
-    notify.error('Could not restore connection', getErrorMessage(error))
+  // At most one trailing pass per host. A stalled peer cannot delay another host,
+  // and a second loss retires the whole queue, including its pending refresh.
+  function request(host: Scope, reason: RefreshReason): void {
+    if (!connected || disposed) return
+    const pending = passes.get(host)
+    if (pending) {
+      // Only a real Resync needs another read; a reconnect cannot downgrade it.
+      if (reason === 'resync') pending.next = reason
+      return
+    }
+    const pass: Pass = { next: reason }
+    passes.set(host, pass)
+    const active = () => passes.get(host) === pass
+    void Promise.resolve().then(async () => {
+      try {
+        while (active() && pass.next) {
+          const next = pass.next
+          pass.next = undefined
+          await recoverHost(host, next, active)
+        }
+      } finally {
+        if (active()) passes.delete(host)
+      }
+    })
   }
 
-  function dispose(): void {
-    disposed = true
-    generation++
-    window.clearTimeout(lspTimer)
-    lostLspFolders.clear()
+  async function recoverHost(host: Scope, reason: RefreshReason, active: () => boolean): Promise<void> {
+    const folder = getActiveFolderPath()
+    const settings = getSettingsLoadFolder(folder)
+    const open = () => active() && getActiveFolderPath() === folder
+    async function refresh(label: string, run: () => unknown, current = active) {
+      if (!current()) return
+      try {
+        await run()
+      } catch (error) {
+        if (!current()) return
+        logClientError('Host recovery failed', { operation: label, host, error })
+        notify.error(`Could not refresh ${label}`, getErrorMessage(error))
+      }
+    }
+
+    if (host === shared) {
+      await Promise.all([
+        refresh('machines', recoverMachines),
+        refresh('shells', loadShells),
+        refresh('desktop settings', () => (settings ? loadDesktopSettings() : loadSettings(null)))
+      ])
+      return
+    }
+
+    const jobs = [
+      refresh('catalogs', () => refreshCatalogs(host)),
+      refresh('chats', () => refreshChatLists(host, reason)),
+      refresh('active work', () => refreshActiveWorkForHost(host, reason))
+    ]
+    if (settings && hostOf(settings) === host) {
+      const editing = () => active() && getSettingsLoadFolder(getActiveFolderPath()) === settings
+      jobs.push(refresh('settings', () => loadSettings(settings, true), editing))
+    }
+    if (hostOf(folder) === host) {
+      const reload = (label: string, run: () => unknown) => jobs.push(refresh(label, run, open))
+      reload('settings diagnostics', () => refreshSettingsDiagnostics(getActiveFolderPath))
+      if (folder) {
+        reload(`Git for ${folder}`, () => ensureGitWatch(folder, 'all', open))
+        reload('commit preferences', () => retryCommitPrefs(folder))
+        reload('branch preferences', () => retryBranchPrefs(folder))
+        reload(`files for ${folder}`, () => {
+          markProjectFilesStale(folder)
+          // A restored directory watch already invalidates the watched listings.
+          if (reason === 'resync') return refreshFolderTree(folder)
+        })
+        reload(`notes for ${folder}`, () => refreshNotesForFolder(folder))
+        reload(`tasks for ${folder}`, () => refreshTasks(folder, open))
+        reload(`Nix for ${folder}`, () => detectNix(folder, open))
+        reload(`shells for ${folder}`, () => loadShellsForFolder(folder, open))
+        if (!lostLsp.has(folder)) reload(`LSP for ${folder}`, () => refreshLspFolderEnvironment(folder, open))
+      }
+    }
+    await Promise.all(jobs)
+  }
+
+  function recoverAll(excluded: ReadonlySet<Host>, reason: RefreshReason): void {
+    // A watch can already have listed its directories while other declarations
+    // are still pending. A later Resync must refresh them after the whole restore.
+    for (const host of excluded) passes.set(host, { waiting: true, next: reason })
+    request(shared, reason)
+    const folder = getActiveFolderPath()
+    const hosts = new Set([null, hostOf(folder), hostOf(getSettingsLoadFolder(folder)), ...catalogHosts()])
+    for (const { id } of machineInventory() ?? []) hosts.add(id)
+    for (const host of hosts) if (!excluded.has(host)) request(host, reason)
+  }
+
+  function reset(): void {
+    connected = false
+    passes.clear()
+    resetLsp()
   }
 
   return {
     onConnectionState(state) {
       if (disposed) return
-      if (state === 'reconnecting') onDisconnected()
+      if (state === 'reconnecting') {
+        reset()
+        markActiveWorkDisconnected()
+        markChatListsDisconnected()
+      } else if (state === 'connected') {
+        connected = true
+        scheduleLspRecovery()
+      }
       setHostConnection(state)
     },
-    onReconnected() {
-      if (disposed) return
-      connected = true
+    onReconnected: (excluded) => recoverAll(excluded, 'reconnect'),
+    onResync: (pending) => recoverAll(pending, 'resync'),
+    onPeerDisconnected(host) {
+      passes.set(host, { waiting: true })
+      markActiveWorkDisconnected(host)
+      markChatListsDisconnected(host)
+      resetLsp(host)
+    },
+    onPeerRecovered(host) {
+      const reason = passes.get(host)?.next ?? 'reconnect'
+      passes.delete(host)
       scheduleLspRecovery()
-      void recover().catch(report)
+      request(host, reason)
     },
-    onResync() {
-      // Before reconnect recovery has run, that pass covers what was lost.
-      if (!disposed && connected) void recover().catch(report)
+    onLspDisconnected(folder) {
+      if (disposed) return
+      window.clearTimeout(lostLsp.get(folder)?.timer)
+      lostLsp.set(folder, { delay: 1000 })
+      scheduleLspRecovery()
     },
-    onLspDisconnected,
-    dispose
+    dispose() {
+      disposed = true
+      reset()
+      lostLsp.clear()
+    }
   }
 }

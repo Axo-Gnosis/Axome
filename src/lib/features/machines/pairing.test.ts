@@ -3,7 +3,36 @@ import assert from 'node:assert/strict'
 import { loadRuneModule } from '$lib/utils/runeModule'
 import type * as Pairing from './pairing.svelte'
 
-const { parsePairLink } = await loadRuneModule<typeof Pairing>(import.meta, './pairing.svelte.ts')
+const { machineNameError, parsePairLink, pairingFailure } = await loadRuneModule<typeof Pairing>(
+  import.meta,
+  './pairing.svelte.ts'
+)
+
+test('pair cannot alias a direct ID or take a managed name, but can replace a direct name', () => {
+  const direct = { id: 'a'.repeat(64), name: 'desk', source: 'direct' as const, addresses: [] }
+  const managed = { id: 'b'.repeat(64), name: 'lab', source: 'coordinator' as const, addresses: [] }
+  const machines = [direct, managed]
+  const fresh = 'c'.repeat(64)
+  assert.match(machineNameError(machines, direct.id, 'alias', 'pair')!, /Rename/)
+  assert.equal(machineNameError(machines, direct.id, direct.name, 'pair'), null)
+  assert.equal(machineNameError(machines, fresh, direct.name, 'pair'), null)
+  assert.equal(machineNameError(machines, managed.id, managed.name, 'pair'), null)
+  assert.equal(machineNameError(machines, managed.id, 'direct-lab', 'pair'), null)
+  for (const action of ['pair', 'rename'] as const) {
+    assert.ok(machineNameError(machines, fresh, 'lab', action))
+    assert.ok(machineNameError(machines, fresh, 'not valid', action))
+    assert.equal(machineNameError(machines, fresh, direct.id, action), null)
+  }
+  assert.ok(machineNameError(machines, fresh, direct.name, 'rename'))
+})
+
+test('accepted join failures explain partial success without showing server secrets', () => {
+  const secret = 'axome-pair://secret'
+  const message = 'The coordinator accepted this invitation, but this computer could not save its membership.'
+  assert.equal(pairingFailure({ kind: 'joinAccepted', message }), message)
+  assert.doesNotMatch(pairingFailure(new Error(`${message} ${secret}`)), /secret|accepted/)
+  assert.doesNotMatch(pairingFailure({ kind: 'hostUnavailable', message: secret }), /secret/)
+})
 
 test('pairing previews preserve address order and show relay URLs only on join links', () => {
   const id = 'ab'.repeat(32)

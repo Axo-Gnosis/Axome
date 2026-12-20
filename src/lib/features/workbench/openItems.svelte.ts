@@ -14,6 +14,7 @@ import { commitActivation } from './activation.svelte'
 const MAX_VIEWS = 8
 // Most recently selected first. A seeded chat also starts without a session, but never owns the draft.
 let items = $state.raw<readonly OpenChatItem[]>([])
+let seedNumber = 0
 let draftKey = $state<ChatItemId | null>(null)
 let selection = $state<ChatItemId | null>(null)
 let selectionRevision = $state(0)
@@ -40,8 +41,24 @@ export function isChatSelected(folderPath: string, sessionId: string): boolean {
 }
 
 export function getDraft(): OpenChatItem | undefined {
-  if (!draftKey || chats.getController(draftKey)?.turns.length) return undefined
+  if (!draftKey || chats.getController(draftKey)?.hasJournal) return undefined
   return getOpenItem(draftKey)
+}
+
+// Session creation precedes delivery. Only a first turn makes the chat recoverable from history.
+type SeedItem = OpenChatItem & { seedLabel: string }
+
+function isRecoverableSeed(item: OpenChatItem): item is SeedItem {
+  return !!item.seedLabel && !chats.getController(item.key)?.hasJournal
+}
+
+export function getRecoverableSeeds(): SeedItem[] {
+  return items.filter(isRecoverableSeed)
+}
+
+export function getRecoverableSeed(key: ChatItemId): SeedItem | undefined {
+  const item = getOpenItem(key)
+  return item && isRecoverableSeed(item) ? item : undefined
 }
 
 export function getSelectionRevision(): number {
@@ -61,14 +78,17 @@ export function selectOpenItem(key: ChatItemId): void {
   if (items[0] !== current) items = [current, ...items.filter((item) => item !== current)]
   commitSelection(key)
   // Releasing a view drops its unsent work, so the cache stays past the cap rather than evict one that has any.
-  const draft = getDraft()
   while (items.length > MAX_VIEWS) {
-    const oldest = items.findLast(
-      (item) => item !== current && item !== draft && !chats.getController(item.key)?.hasUnsentWork
-    )
+    const oldest = items.findLast((item) => item !== current && canEvict(item))
     if (!oldest) break
     removeOpenItems((item) => item === oldest)
   }
+}
+
+function canEvict(item: OpenChatItem): boolean {
+  const controller = chats.getController(item.key)
+  if ((draftKey === item.key || item.seedLabel) && !controller?.hasJournal) return false
+  return !controller?.hasUnsentWork
 }
 
 export function getOpenChatForSession(folderPath: string, sessionId: string): OpenChatItem | undefined {
@@ -81,10 +101,14 @@ export function retainDraft(folderPath: string): OpenChatItem {
   return draft
 }
 
+export function retainSeed(folderPath: string, label: string): OpenChatItem {
+  return retainChat(folderPath, null, { seedLabel: `#${++seedNumber} ${label}` })
+}
+
 export function retainChat(
   folderPath: string,
   sessionId: string | null,
-  options: { title?: string; isChild?: true; rootSessionId?: string } = {}
+  options: { title?: string; isChild?: true; rootSessionId?: string; seedLabel?: string } = {}
 ): OpenChatItem {
   const previous = sessionId === null ? undefined : getOpenChatForSession(folderPath, sessionId)
   if (previous) {
@@ -97,6 +121,7 @@ export function retainChat(
     folderPath,
     sessionId,
     title: meaningfulChatTitle(options.title) ?? (sessionId === null ? 'New Chat' : 'Untitled Chat'),
+    seedLabel: options.seedLabel,
     isChild: options.isChild,
     rootSessionId: options.rootSessionId
   }
@@ -127,7 +152,7 @@ export function bindChatSession(itemId: ChatItemId, sessionId: string): void {
   const title = meaningfulChatTitle(item.title) ?? meaningfulChatTitle(duplicate?.title) ?? item.title
   const next = { ...item, sessionId, title, icon: item.icon ?? duplicate?.icon }
   items = items.map((entry) => (entry === item ? next : entry))
-  if (duplicate) {
+  if (duplicate && canEvict(duplicate)) {
     if (selection === duplicate.key) selectOpenItem(itemId)
     removeOpenItems((entry) => entry === duplicate)
   }
@@ -150,9 +175,7 @@ export function removeOpenItems(matches: (item: OpenChatItem) => boolean): boole
   const selectedRemoved = removed.some((item) => item.key === selection)
   items = items.filter((item) => !removed.includes(item))
   if (selectedRemoved) commitSelection(null)
-  for (const item of removed) {
-    if (item.key === draftKey) draftKey = null
-    chats.releaseEntry(item.key)
-  }
+  if (removed.some((item) => item.key === draftKey)) draftKey = null
+  for (const { key } of removed) chats.releaseEntry(key)
   return selectedRemoved
 }

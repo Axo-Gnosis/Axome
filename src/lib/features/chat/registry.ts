@@ -1,3 +1,4 @@
+import { SvelteMap } from 'svelte/reactivity'
 import { ChatController, type ChatCallbacks } from './controller.svelte'
 import type { ChatItemId, OpenChatItem } from './identity'
 import { ChatViewState } from './viewState.svelte'
@@ -7,7 +8,7 @@ export interface ChatRegistryEntry {
   view: ChatViewState
 }
 
-const entries = new Map<ChatItemId, ChatRegistryEntry>()
+const entries = new SvelteMap<ChatItemId, ChatRegistryEntry>()
 
 export function ensureEntry(item: OpenChatItem, callbacks: ChatCallbacks): ChatRegistryEntry {
   let entry = entries.get(item.key)
@@ -33,6 +34,24 @@ export function getEntry(id: ChatItemId): ChatRegistryEntry | undefined {
 
 export function getController(id: ChatItemId): ChatController | undefined {
   return getEntry(id)?.controller
+}
+
+export interface ChatWorkSnapshot {
+  controller: ChatController | undefined
+  kinds: string[]
+  state: string | undefined
+}
+
+/** Window-local consent only. Never persist this snapshot: it contains the full private input. */
+export function snapshotWork(id: ChatItemId): ChatWorkSnapshot {
+  const controller = getController(id)
+  const work = controller?.unsentWork
+  return { controller, kinds: Object.keys(work ?? {}), state: JSON.stringify(work) }
+}
+
+export function workUnchanged(id: ChatItemId, expected: ChatWorkSnapshot): boolean {
+  const controller = getController(id)
+  return controller === expected.controller && JSON.stringify(controller?.unsentWork) === expected.state
 }
 
 export function releaseEntry(id: ChatItemId): void {

@@ -132,7 +132,8 @@ pub(crate) struct AxoService {
     login: tokio::sync::Mutex<Option<login::Login>>,
     sessions: Mutex<HashMap<String, Arc<LiveSession>>>,
     scope_release_deferred: Mutex<HashSet<PathBuf>>,
-    // Attachments to read-only sessions, by session id: (attach id, sink).
+    // Lock after `sessions`, before the live relay. Attach, detach and resume hold both
+    // registries across a handoff; a pending snapshot only needs the second lock.
     readonly_subscribers: Mutex<HashMap<String, Vec<Subscriber>>>,
     // Reopening must wait for the retiring Session to release its file lock.
     retiring: Mutex<HashMap<String, RetiringSlot>>,
@@ -144,6 +145,23 @@ pub(crate) struct AxoService {
 
 type RetiringSlot = Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>;
 type Subscriber = (String, EventSink<ChatEvent>);
+
+enum Registration {
+    Root,
+    ResumingRoot,
+    Child(String),
+}
+
+fn writable(sessions: &HashMap<String, Arc<LiveSession>>, id: &str) -> bool {
+    let Some(live) = sessions.get(id) else {
+        return false;
+    };
+    let root = live
+        .root_id
+        .as_ref()
+        .map_or(Some(live), |root| sessions.get(root));
+    root.is_some_and(|root| !root.pending_resume.load(Ordering::Acquire))
+}
 
 enum Loaded<'a> {
     Live(Held<'a>),
@@ -697,9 +715,12 @@ impl AxoService {
         Ok(())
     }
 
-    fn held(&self, folder: &Path, id: &str) -> Result<Option<Held<'_>>, ApiError> {
+    fn held(&self, folder: &Path, id: &str, resuming: bool) -> Result<Option<Held<'_>>, ApiError> {
         let live = {
             let sessions = self.sessions.lock();
+            if !resuming && !writable(&sessions, id) {
+                return Ok(None);
+            }
             let Some(live) = sessions.get(id) else {
                 return Ok(None);
             };
@@ -737,29 +758,39 @@ impl AxoService {
 
     async fn load(&self, folder: &Path, id: &str, open_root: bool) -> Result<Loaded<'_>, ApiError> {
         self.ensure_open()?;
-        if let Some(held) = self.held(folder, id)? {
+        if let Some(held) = self.held(folder, id, open_root)? {
             return Ok(Loaded::Live(held));
         }
         let _opening = self.opening.lock().await;
         self.ensure_open()?;
-        if let Some(held) = self.held(folder, id)? {
+        if let Some(held) = self.held(folder, id, open_root)? {
             return Ok(Loaded::Live(held));
         }
+        // A pending resume may clear Done while we read metadata. Never reopen a
+        // registered session's locked journal, even if that resume has since retired it.
+        let provisional = self.sessions.lock().contains_key(id);
         self.wait_retiring(id).await;
         let engine = self.engine().await?;
         let infos = engine.axo.list_sessions(folder).await.map_err(axo_error)?;
+        if provisional {
+            return Ok(match self.held(folder, id, open_root)? {
+                Some(held) => Loaded::Live(held),
+                None => Loaded::RootClosed { engine, infos },
+            });
+        }
         let (info, root_info) = find_session_and_root(&infos, id)?;
         if info.spawn.is_none() {
-            if !open_root && self.is_done(&info.id) {
+            let done = self.is_done(&info.id);
+            if !open_root && done {
                 return Ok(Loaded::RootClosed { engine, infos });
             }
             return self
-                .reopen(folder, &info.path, &engine)
+                .reopen(folder, &info.path, &engine, done)
                 .await
                 .map(Loaded::Live);
         }
         let root_held = match root_info {
-            Some(root) => self.held(folder, &root.id)?,
+            Some(root) => self.held(folder, &root.id, open_root)?,
             None => None,
         };
         let root_held = if let Some(held) = root_held {
@@ -771,13 +802,14 @@ impl AxoService {
             let root = root_info
                 .ok_or_else(|| ApiError::NotFound("Parent root session no longer exists".into()))?;
             self.wait_retiring(&root.id).await;
-            self.reopen(folder, &root.path, &engine).await?
+            self.reopen(folder, &root.path, &engine, self.is_done(&root.id))
+                .await?
         };
         let child = engine.axo.session(id).await.map_err(axo_error)?;
         self.register(
             folder.to_owned(),
             child,
-            Some(root_held.id.clone()),
+            Registration::Child(root_held.id.clone()),
             engine,
             (root_held.extension_owner.clone(), root_held.models.clone()),
             None,
@@ -791,6 +823,7 @@ impl AxoService {
         folder: &Path,
         path: &Path,
         engine: &Arc<Engine>,
+        done: bool,
     ) -> Result<Held<'_>, ApiError> {
         let mut state = engine.extensions.mutation.lock().await;
         self.ensure_open()?;
@@ -808,7 +841,11 @@ impl AxoService {
         self.register(
             folder.to_owned(),
             Arc::new(session),
-            None,
+            if done {
+                Registration::ResumingRoot
+            } else {
+                Registration::Root
+            },
             engine.clone(),
             (recorded, models),
             Some(owner),
@@ -820,7 +857,7 @@ impl AxoService {
         &self,
         folder: PathBuf,
         session: Arc<axo::Session>,
-        root_id: Option<String>,
+        registration: Registration,
         engine: Arc<Engine>,
         selection: (SessionExtensions, Arc<axo_ai::Models>),
         owner: Option<ExtensionOwner<'_>>,
@@ -831,6 +868,10 @@ impl AxoService {
         let diagnostics = owner
             .as_ref()
             .map_or_else(Vec::new, |owner| owner.session_diagnostics(session.id()));
+        let root_id = match &registration {
+            Registration::Child(root) => Some(root.clone()),
+            _ => None,
+        };
         let live = LiveSession::start(
             self.this.clone(),
             folder.clone(),
@@ -842,6 +883,9 @@ impl AxoService {
         )
         .await;
         live.pin();
+        if matches!(registration, Registration::ResumingRoot) {
+            live.pending_resume.store(true, Ordering::Release);
+        }
         let failure = {
             let mut sessions = self.sessions.lock();
             if let Err(error) = self.ensure_open() {
@@ -1394,7 +1438,7 @@ impl AxoService {
             .register(
                 folder.to_owned(),
                 Arc::new(session),
-                None,
+                Registration::Root,
                 engine.clone(),
                 (recorded, models),
                 Some(owner),
@@ -1484,7 +1528,17 @@ impl AxoService {
                         sessions
                             .get(id)
                             .filter(|current| Arc::ptr_eq(current, &held.live))
-                            .map(|_| held.subscribe(attach_id.clone(), sink.clone()))
+                            .map(|_| {
+                                let mut readonly = self.readonly_subscribers.lock();
+                                held.subscribe(attach_id.clone(), sink.clone())?;
+                                if let Some(subs) = readonly.get_mut(id) {
+                                    subs.retain(|(existing, _)| existing != &attach_id);
+                                    if subs.is_empty() {
+                                        readonly.remove(id);
+                                    }
+                                }
+                                Ok(())
+                            })
                     };
                     if let Some(result) = subscribed {
                         return result;
@@ -1495,10 +1549,11 @@ impl AxoService {
                     let by_id: HashMap<&str, &axo::SessionInfo> =
                         infos.iter().map(|item| (item.id.as_str(), item)).collect();
                     {
+                        let sessions = self.sessions.lock();
                         let mut readonly = self.readonly_subscribers.lock();
                         self.ensure_open()?;
                         // A resume that finished since `load` has already drained this list.
-                        if self.sessions.lock().contains_key(id) {
+                        if writable(&sessions, id) || (info.spawn.is_none() && !self.is_done(id)) {
                             continue;
                         }
                         let subs = readonly.entry(id.to_owned()).or_default();
@@ -1554,17 +1609,39 @@ impl AxoService {
                 break held;
             }
         };
-        let root = held.root_id.clone().unwrap_or_else(|| held.id.clone());
-        if let Some(index) = self.index() {
-            index.set_mark(&root, Mark::Done, false)?;
-        }
-        let subs = self
-            .readonly_subscribers
-            .lock()
-            .remove(id)
-            .unwrap_or_default();
-        for (attach_id, sink) in subs {
-            let _ = held.subscribe(attach_id, sink);
+        let index = self.index();
+        let changed = {
+            let sessions = self.sessions.lock();
+            if !sessions
+                .get(id)
+                .is_some_and(|current| Arc::ptr_eq(current, &held.live))
+            {
+                return Err(ApiError::NotFound(format!("chat {id}")));
+            }
+            let root = match &held.root_id {
+                Some(root) => Some(
+                    sessions
+                        .get(root)
+                        .ok_or_else(|| ApiError::NotFound(format!("chat {root}")))?,
+                ),
+                None => None,
+            };
+            let target = root.unwrap_or(&held.live);
+            let changed = match &index {
+                Some(index) => index.write_mark(&target.id, Mark::Done, false)?,
+                None => false,
+            };
+            target.pending_resume.store(false, Ordering::Release);
+            let mut readonly = self.readonly_subscribers.lock();
+            for live in root.into_iter().chain([&held.live]) {
+                for (attach_id, sink) in readonly.remove(&live.id).unwrap_or_default() {
+                    let _ = live.subscribe(attach_id, sink);
+                }
+            }
+            changed
+        };
+        if let Some(index) = index.filter(|_| changed) {
+            index.emit();
         }
         Ok(())
     }
@@ -1572,11 +1649,12 @@ impl AxoService {
     /// Detaches only while `sink` is still the registered one, so a stale
     /// stream cannot remove the subscriber that replaced it under the same id.
     pub(crate) fn detach_sink(&self, id: &str, attach_id: &str, sink: &EventSink<ChatEvent>) {
-        if let Some(live) = self.sessions.lock().get(id) {
-            live.unsubscribe(attach_id, sink);
-        }
         {
+            let sessions = self.sessions.lock();
             let mut readonly = self.readonly_subscribers.lock();
+            if let Some(live) = sessions.get(id) {
+                live.unsubscribe(attach_id, sink);
+            }
             if let Some(subs) = readonly.get_mut(id) {
                 subs.retain(|(existing, held)| {
                     existing != attach_id || !live::same_sink(held, sink)
@@ -1859,7 +1937,11 @@ impl AxoService {
         mode: Option<String>,
         parts: Vec<ChatPart>,
     ) -> Result<(), ApiError> {
-        let held = self.live(folder, id).await?;
+        let held = if parts.is_empty() {
+            self.live(folder, id).await?
+        } else {
+            self.admitted(folder, id).await?
+        };
         held.session
             .set_mode(mode.as_deref())
             .await
@@ -2307,7 +2389,7 @@ impl AxoService {
     ) -> Result<Option<ChatTreeJournal>, ApiError> {
         self.ensure_open()?;
         let held = self
-            .held(folder, id)?
+            .held(folder, id, false)?
             .map(|held| held.session.path().to_owned());
         Ok(tree::read(
             held.as_deref(),
@@ -2378,7 +2460,7 @@ impl AxoService {
             .register(
                 folder.to_owned(),
                 Arc::new(fork.session),
-                None,
+                Registration::Root,
                 live.engine.clone(),
                 (live.extension_owner.clone(), live.models.clone()),
                 Some(owner),

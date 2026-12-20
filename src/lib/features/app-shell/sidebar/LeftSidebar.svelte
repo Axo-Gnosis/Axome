@@ -28,10 +28,11 @@
   import CopyChatDialog from '$lib/features/inbox/CopyChatDialog.svelte'
   import { getCopyRequest } from '$lib/features/inbox/copy.svelte'
   import { newChat } from '$lib/features/workbench/state.svelte'
-  import { getSelectedFolder } from '$lib/features/workbench/openItems.svelte'
+  import { getRecoverableSeeds, getSelectedFolder } from '$lib/features/workbench/openItems.svelte'
+  import { chooseSeedRecovery } from '$lib/features/workbench/seedRecovery'
   import Icon from '$lib/icons/Icon.svelte'
   import { cn } from '$lib/utils/cn'
-  import { Add01Icon, PanelLeftOpenIcon, Settings01Icon } from '@hugeicons/core-free-icons'
+  import { Add01Icon, HistoryIcon, PanelLeftOpenIcon, Settings01Icon } from '@hugeicons/core-free-icons'
 
   let pinned = $derived(isLeftSidebarPinned())
   const pinShortcut = $derived(formatShortcut(getCommandShortcut('toggle-sidebar')))
@@ -54,11 +55,6 @@
   )
   let floatingVisible = $derived(hoverOpen || keepFloatingOpen)
   let closeTimer: ReturnType<typeof setTimeout> | null = null
-
-  function handleContextMenuOpen() {
-    cancelHoverClose()
-    if (!pinned) hoverOpen = true
-  }
 
   function hasPortaledOverlayOpen(): boolean {
     if (typeof document === 'undefined') return false
@@ -178,6 +174,11 @@
       </div>
 
       <div class="flex items-center gap-0.5">
+        {#if getRecoverableSeeds().length}
+          <IconButton size="md" tooltip="Recover plan chat" onclick={() => void chooseSeedRecovery()}>
+            <Icon icon={HistoryIcon} size={15} />
+          </IconButton>
+        {/if}
         <IconButton
           size="md"
           tooltip="New chat"
@@ -199,7 +200,7 @@
       </div>
     </div>
 
-    <InboxNavigator bind:this={navigator} onContextMenuOpen={handleContextMenuOpen} />
+    <InboxNavigator bind:this={navigator} />
 
     <!-- Footer -->
     <div bind:this={footerEl} class="flex h-9 shrink-0 items-center justify-between border-t border-edge px-2">

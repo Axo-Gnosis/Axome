@@ -1,5 +1,5 @@
 import { backend } from '$lib/api/backend'
-import type { Unsubscribe } from '$lib/api/client'
+import { watchCatalog } from './catalogs'
 import type {
   AxoEnabledExtension,
   AxoExtension,
@@ -25,9 +25,7 @@ interface ExtensionCatalog {
 }
 
 interface ExtensionEntry extends ExtensionCatalog {
-  host: string | null
   refs: number
-  invalidate(): Promise<void>
   dispose(): void
 }
 
@@ -55,32 +53,11 @@ function createEntry(owner: string | null, folderPath: string | null, host: stri
   let disposed = false
   let dirty = false
   let fetching: Promise<void> | null = null
-  let listeners: [Unsubscribe, Unsubscribe] | null = null
-
-  async function subscribe() {
-    const changed = (event: { server: string | null }) => {
-      if (event.server === host && !disposed) void fetchLatest()
-    }
-    const results = await Promise.allSettled([
-      backend.axo.onExtensionsChanged(changed),
-      backend.axo.onModelsChanged(changed)
-    ])
-    const [extensions, models] = results
-    if (!disposed && extensions.status === 'fulfilled' && models.status === 'fulfilled') {
-      listeners = [extensions.value, models.value]
-      return null
-    }
-    for (const result of results) if (result.status === 'fulfilled') result.value()
-    const failed = results.find((result) => result.status === 'rejected')
-    return failed ? getErrorMessage(failed.reason) : null
-  }
-
   function fetchLatest(): Promise<void> {
     if (disposed) return Promise.resolve()
     dirty = true
     return (fetching ??= Promise.resolve()
       .then(async () => {
-        const subscriptionError = listeners ? null : await subscribe()
         while (dirty && !disposed) {
           dirty = false
           loading = true
@@ -91,11 +68,11 @@ function createEntry(owner: string | null, folderPath: string | null, host: stri
           if (disposed) return
           if (next.status === 'fulfilled') {
             payload = next.value
-            loadError = subscriptionError
+            loadError = null
           } else loadError = getErrorMessage(next.reason)
           if (nextProviders.status === 'fulfilled') {
             providers = nextProviders.value
-            providerError = subscriptionError
+            providerError = null
           } else providerError = getErrorMessage(nextProviders.reason)
         }
       })
@@ -107,9 +84,9 @@ function createEntry(owner: string | null, folderPath: string | null, host: stri
       }))
   }
 
+  const unwatch = watchCatalog(host, fetchLatest)
   void fetchLatest()
   return {
-    host,
     refs: 0,
     get payload() {
       return payload
@@ -139,7 +116,6 @@ function createEntry(owner: string | null, folderPath: string | null, host: stri
       mutationError = null
       await fetchLatest()
     },
-    invalidate: fetchLatest,
     async run(action: () => Promise<void>): Promise<boolean> {
       if (busy || disposed || !payload || loadError !== null) return false
       busy = true
@@ -157,7 +133,7 @@ function createEntry(owner: string | null, folderPath: string | null, host: stri
     },
     dispose() {
       disposed = true
-      listeners?.forEach((stop) => stop())
+      unwatch()
     }
   }
 }
@@ -270,10 +246,6 @@ export function createExtensionsState(location: string | null, folderPath: strin
       entries.delete(key)
     }
   }
-}
-
-export async function refreshExtensionsForHost(host: string | null): Promise<void> {
-  await Promise.all([...entries.values()].filter((entry) => entry.host === host).map((entry) => entry.invalidate()))
 }
 
 export function extensionMissing(item: AxoExtension): boolean {

@@ -210,6 +210,9 @@ pub(crate) struct LiveSession {
     pub id: String,
     pub folder: PathBuf,
     pub root_id: Option<String>,
+    /// A reopened root is registered before the requested child. Both stay read-only
+    /// until the root's Done mark has been cleared under the registry lock.
+    pub(super) pending_resume: AtomicBool,
     pub session: Arc<axo::Session>,
     pub engine: Arc<super::engine::Engine>,
     pub(super) extension_owner: SessionExtensions,
@@ -1289,6 +1292,7 @@ impl LiveSession {
             id,
             folder,
             root_id,
+            pending_resume: AtomicBool::new(false),
             session,
             service: service.clone(),
             state: Mutex::new(initial_state),

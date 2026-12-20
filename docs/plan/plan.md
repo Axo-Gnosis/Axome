@@ -6,6 +6,25 @@ This is the live planning document for adopting axo in Axome; the pinned revisio
 - **Evidence:** [`research/`](research/README.md) (axo surveys, file:line cited)
 - **Pinned axo:** the `rev` of the `axo*` dependencies in [`Cargo.toml`](../../Cargo.toml), one repository for core and Axo-Extras (`extras/`); the manifest is the source of truth. Current: `22c92d4` ([T21](#topics): machine-wide session list, chat pack and unpack). Earlier: `1754639` ([dependency changes](research/axo-1754639/build.md), no API changes), `216afb8` ([build settings](research/axo-216afb8/build.md)), `c8f9c69` ([T6](#t6-modes): review lifecycle), `5d562c9` (adopted in the [T20 follow-up](#t20-axo-f3c9bd5-model-and-provider-blocking): typed patterns and per-provider rules), `f3c9bd5` (adopted in [T20](#t20-axo-f3c9bd5-model-and-provider-blocking): model policy layers), `22fad44` (adopted in [T18](#t18-axo-81c906f-provider-sign-in-status-and-the-combined-workspace), slice 3: provider statuses from one credential read), `81c906f` (adopted in [T18](#t18-axo-81c906f-provider-sign-in-status-and-the-combined-workspace): provider sign-in methods and status, Antigravity removed), `1ff7741` with Axo-Extras `f3f7539` (adopted in [T17](#t17-axo-1ff7741-file-changes-across-the-session-tree): file changes across the session tree, including commands, subagents and deletions), `35dcb4d` (adopted in [T16](#t16-axo-35dcb4d-request-setup-side-requests-session-info): one request setup, side requests, session name and icon), `9dd6fa1` (adopted in [T13](#t13-axo-deda8e6-extensions-definitions-service-tiers): typed extension provenance, problems and package inspection on top of `118a716`), `5c3f418` ([T11](#t11-axo-614089b-providers-login-and-the-live-catalog), `614089b` plus `SessionOptions::keywords_enabled`), Phase 2 Live Work (`97513d6`), [host capabilities](research/axo-cd12162/host-capability-handoff.md) (`cd12162`), [Phase 3](research/axo-b961066/host-capability-handoff.md) (`b961066`), and [snapshots and steer/queue control](#t10-remaining-axo-gaps) (`4d6bc34`, `a0ec20d`).
 
+## After zero inbox and iroh
+
+Open Axome follow-ups after the service, machine transport and inbox cutovers:
+
+- **Settings ownership:** distinguish settings for this device from settings for the machine running the chat, and decide which host settings can be edited remotely. Document what can safely be shared over network paths (such as memory); synchronizing agent and harness configuration is deferred.
+- **Trust and permissions:** Workspace Trust remains Phase 4 (see [T13](#t13-axo-deda8e6-extensions-definitions-service-tiers)). Any broader machine permission changes are deferred. The browser UI continues to rely on the operator’s proxy for authentication.
+- **Terminals without a chat:** design a way to start a terminal on a selected machine without opening or creating a chat. Recovering existing terminals from the Machines applet is already supported.
+- **Inbox search and filters:** revisit the shipped behavior after real use, including how easy it is to find Done chats and narrow results by location.
+
+Manual verification still open: move a machine between real networks and check reconnection; copy a whole chat and its subagent histories between machines over a relay-only connection. These are test gaps, not unimplemented features.
+
+### Hub and inbox reliability
+
+- **Service and CLI:** coordinator joins commit one roster grant; the mirror separates access from reachability. Routes share an ID-indexed inventory and wait for an acknowledged event subscription. Done and resume operate on the root, inbox actions no longer claim folders, and CLI continuation waits on folder readiness.
+- **Rollout:** inspect each coordinator’s `members.json` against trusted devices before deployment, including old removals. Update all machines together under `axome/2` (D27); no mixed-version operation, new migration or automated grant repair.
+- **Desktop and web:** per-host recovery waits for the affected claims, the sidebar virtualizes full sections, and Done/Continue check local unsent work. New Chat moves only after securing the destination and confirming any lost references. Failed plan sends stay recoverable in the originating window.
+- **Desktop quit:** Stop Service and tray Quit stop the service first. Every workbench must approve its current edits and layout before the desktop saves the full window set and exits. A veto leaves the service stopped until explicit Retry; ordinary window close remains separate.
+- **Retained terminals:** finished runs with missing folders support read-only replay and explicit Close. Live runs still require their folder.
+
 ## How we work
 
 - **One topic at a time**, in the order of the table below. For each topic: re-read its facts, answer its questions, record each answer as a decision in [`design.md`](design.md), then mark the topic **Decided**.

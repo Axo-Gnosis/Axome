@@ -1,4 +1,4 @@
-use crate::support::{relay, Daemon};
+use crate::support::{machines_changed, open_events, relay, Daemon};
 use anyhow::Result;
 use axome_client::{Client, ClientError};
 use axome_protocol::{
@@ -48,10 +48,12 @@ async fn routed_call(relays: &[SharedRelay], connect: bool) -> Result<Result<(),
     // Provision the pairing without ever teaching iroh the peer's direct path.
     axome_server::auth::append_authorized(b.config.path(), a.handle.id, "A")?;
     let id = b.handle.id.to_string();
+    let mut events = open_events(&client).await?;
     std::fs::write(
         a.config.path().join("settings.jsonc"),
         serde_json::json!({"machines":{"B":{"id":id,"addresses":[]}}}).to_string(),
     )?;
+    machines_changed(&mut events).await?;
     let result = client
         .call(Some(&id), &Request::FolderHome {})
         .await

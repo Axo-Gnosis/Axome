@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, tick, untrack } from 'svelte'
+  import { onMount, tick } from 'svelte'
   import { backend } from '$lib/api/backend'
   import { getHostConnection } from '$lib/api/hostConnection.svelte'
   import { Badge } from '$lib/components/ui/badge'
@@ -8,12 +8,15 @@
   import { Spinner } from '$lib/components/ui/progress'
   import { StatusDot } from '$lib/components/ui/status-dot'
   import PairForm from '$lib/features/machines/PairForm.svelte'
-  import { pairForm } from '$lib/features/machines/pairing.svelte'
+  import { machineNameError, pairForm } from '$lib/features/machines/pairing.svelte'
+  import { machineLabels } from '$lib/features/machines/identity'
   import { machineStatus } from '$lib/features/machines/machineStatus'
   import {
     getMachines,
     machineInventory,
     machineLoadError,
+    machineName,
+    onMachineDetailsChanged,
     refreshMachines,
     type MachineView
   } from '$lib/features/machines/state.svelte'
@@ -21,6 +24,7 @@
   import { platform } from '$lib/platform'
   import type { Member, Membership, PairedDevice } from '$lib/types/backend'
   import { getErrorMessage } from '$lib/utils/client-error'
+  import { coalesced } from '$lib/utils/coalesce'
   import LocalServiceSection from './LocalServiceSection.svelte'
   import { LocalService } from './localService.svelte'
   import SettingRow from '../dialog/SettingRow.svelte'
@@ -41,9 +45,14 @@
   let hidden = $state.raw<string[]>([])
   let showHidden = $state(false)
   let revision = 0
+  let disposed = false
+  const memberLabels = $derived(machineLabels(members))
+  const deviceLabels = $derived(machineLabels(devices))
+  const renameError = $derived(editing && machineNameError(machines, editing, name, 'rename'))
 
   // The coordinator itself is saved as a direct pairing and stays paired after leaving.
   const coordinator = $derived(machines.find((machine) => machine.id === membership?.coordinatorId))
+  const coordinatorName = $derived(coordinator ? machineName(coordinator.id) : membership?.coordinatorName)
   const shared = $derived(machines.filter((machine) => machine === coordinator || machine.source === 'coordinator'))
   const listed = $derived(
     service ? machines.filter((machine) => machine !== coordinator && machine.source === 'direct') : machines
@@ -51,39 +60,32 @@
   const visible = $derived(shared.filter((machine) => !hidden.includes(machine.id)))
   const joinBlocked = $derived(
     membership
-      ? `Already managed by ${membership.coordinatorName}. Leave it first.`
+      ? `Already managed by ${coordinatorName}. Leave it first.`
       : service?.coordinator
         ? 'A coordinator cannot join another list.'
         : undefined
   )
 
-  async function loadDetails() {
-    if (!service) return
-    const current = ++revision
+  const loadDetails = coalesced(async () => {
+    if (!service || disposed || getHostConnection() !== 'connected') return
+    const current = revision
     loading = true
-    try {
-      // Read the coordinator flag here: the page's config copy can lag a service-config-changed event.
-      const [list, config, paired] = await Promise.all([
-        backend.machines.membership(),
-        backend.serverConfig.get(),
-        backend.devices.list()
-      ])
-      const peers = config.coordinator ? await backend.members.list() : []
-      if (current !== revision) return
-      membership = list
-      members = peers
-      devices = paired
-      error = ''
-    } catch (cause) {
-      if (current === revision) error = getErrorMessage(cause)
-    } finally {
-      if (current === revision) loading = false
-    }
-  }
+    const [list, peers, paired] = await Promise.allSettled([
+      backend.machines.membership(),
+      service.refresh().then((config) => (current === revision && config?.coordinator ? backend.members.list() : [])),
+      backend.devices.list()
+    ])
+    if (current !== revision) return
+    if (list.status === 'fulfilled') membership = list.value
+    if (peers.status === 'fulfilled') members = peers.value
+    if (paired.status === 'fulfilled') devices = paired.value
+    const failure = [list, peers, paired].find((result) => result.status === 'rejected')
+    error = failure ? getErrorMessage(failure.reason) : ''
+    loading = false
+  })
 
-  // A reconnect may follow a service restart, so everything is read again.
   $effect(() => {
-    if (service && getHostConnection() === 'connected') untrack(loadDetails)
+    if (getHostConnection() !== 'connected') revision++
   })
 
   const hiddenKey = 'machines.hidden'
@@ -98,13 +100,14 @@
     void readHidden()
       .then((ids) => (hidden = ids))
       .catch((cause) => notify.error('Could not load hidden machines', getErrorMessage(cause)))
-    // machines-changed also covers membership-only changes; a config change can switch coordinator mode.
-    const listeners = [
-      backend.machines.onChanged(() => void loadDetails()),
-      backend.serverConfig.onChanged(() => void loadDetails())
-    ]
+    const stopDetails = onMachineDetailsChanged(loadDetails)
+    const config = backend.serverConfig.onChanged(() => void loadDetails())
+    void loadDetails()
     return () => {
-      for (const listener of listeners) void listener.then((stop) => stop()).catch(() => {})
+      disposed = true
+      revision++
+      stopDetails()
+      void config.then((stop) => stop()).catch(() => {})
     }
   })
 
@@ -131,15 +134,16 @@
     }
   }
 
-  async function startRepair(machineName: string) {
+  async function startRepair(savedName: string) {
     pairForm.input = ''
-    pairForm.name = machineName
+    pairForm.name = savedName
     await tick()
     pairFormView?.focus()
   }
 </script>
 
 {#snippet details(machine: MachineView)}
+  <span class="block font-mono break-all select-text">{machine.id}</span>
   <span class="block font-mono break-all">{machine.addresses[0] ?? 'Through a relay'}</span>
   <span class="flex items-center gap-1.5">
     <StatusDot tone={machineStatus(machine.state).tone} />{machineStatus(machine.state).text}
@@ -156,7 +160,7 @@
 {/snippet}
 
 {#if service}
-  <LocalServiceSection {service} coordinatorName={membership?.coordinatorName} />
+  <LocalServiceSection {service} {coordinatorName} />
 {/if}
 
 {#if error}
@@ -166,7 +170,7 @@
 
 {#if membership}
   <SettingsSection
-    title={`My machines · managed by ${membership.coordinatorName}`}
+    title={`My machines · managed by ${coordinatorName}`}
     description={coordinator?.state === 'unreachable'
       ? `Last synced ${new Date(membership.syncedAt).toLocaleString()}`
       : undefined}
@@ -182,7 +186,7 @@
     {/snippet}
     <div class="divide-y divide-edge">
       {#each showHidden ? shared : visible as machine (machine.id)}
-        <SettingRow as="div" label={machine.name} class="py-3">
+        <SettingRow as="div" label={machineName(machine.id)} class="py-3">
           {#snippet description()}{@render details(machine)}{/snippet}
           <Button size="xs" disabled={busy} onclick={() => perform(() => toggleHidden(machine.id))}>
             {hidden.includes(machine.id) ? 'Show' : 'Hide'}
@@ -200,7 +204,7 @@
     {/snippet}
     <div class="divide-y divide-edge">
       {#each members as member (member.id)}
-        <SettingRow as="div" label={member.name} class="py-3">
+        <SettingRow as="div" label={memberLabels.get(member.id) ?? member.name} class="py-3">
           {#snippet description()}
             {#if member.addresses}
               <span class="block font-mono break-all">{member.addresses[0] ?? 'Through a relay'}</span>
@@ -244,7 +248,7 @@
   {/if}
   <div class="divide-y divide-edge">
     {#each listed as machine (machine.id)}
-      <SettingRow as="div" label={machine.name} class="py-3">
+      <SettingRow as="div" label={machineName(machine.id)} class="py-3">
         {#snippet description()}{@render details(machine)}{/snippet}
         {#if service}
           {#if editing === machine.id}
@@ -252,15 +256,14 @@
               class="flex gap-2"
               onsubmit={(event) => {
                 event.preventDefault()
-                void perform(() => backend.machines.rename(machine.id, name))
+                if (!renameError && name !== machine.name) void perform(() => backend.machines.rename(machine.id, name))
               }}
             >
-              <Input aria-label="New machine name" bind:value={name} disabled={busy} />
-              <Button
-                size="sm"
-                type="submit"
-                disabled={busy || !/^[A-Za-z0-9_-]+$/.test(name) || machines.some((m) => m.name === name)}>Save</Button
-              >
+              <div>
+                <Input aria-label="New machine name" aria-invalid={!!renameError} bind:value={name} disabled={busy} />
+                {#if renameError}<p class="text-sm text-danger" role="alert">{renameError}</p>{/if}
+              </div>
+              <Button size="sm" type="submit" disabled={busy || !!renameError || name === machine.name}>Save</Button>
               <Button size="sm" type="button" disabled={busy} onclick={() => (editing = null)}>Cancel</Button>
             </form>
           {:else}
@@ -295,7 +298,7 @@
     {/snippet}
     <div class="divide-y divide-edge">
       {#each devices as device (device.id)}
-        <SettingRow as="div" label={device.name || 'Unnamed device'} class="py-3">
+        <SettingRow as="div" label={deviceLabels.get(device.id) || 'Unnamed device'} class="py-3">
           {#snippet description()}
             <span class="font-mono break-all select-text">{device.id}</span>
           {/snippet}

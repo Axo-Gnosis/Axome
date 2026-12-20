@@ -1,5 +1,5 @@
 use crate::support::{
-    self, events_ready, init_repo, machines_changed, root_entries, serve_dirs, wait_closed, Daemon,
+    self, init_repo, machines_changed, open_events, root_entries, serve_dirs, wait_closed, Daemon,
     WAIT,
 };
 use anyhow::{Context, Result};
@@ -89,6 +89,71 @@ async fn a_pairing_that_cannot_persist_still_consumes_the_token() -> Result<()> 
     assert!(!fixture.config.path().join("pairing-token").exists());
     persistence_failure.close();
     fixture.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_join_never_grants_access_even_during_commit() -> Result<()> {
+    let daemon = Daemon::start(Some(serde_json::json!({"coordinator": true}))).await?;
+    let local = daemon.local_client().await?;
+    let client = daemon.client().await?;
+    assert_eq!(client.machines_sync(None).await?, MemberSync::NotMember);
+    let token = pairing::write_token(daemon.config.path(), true)?;
+    let roster = daemon.data.path().join("members.json");
+    // Block the roster read after token consumption. Fresh connections see a
+    // malformed roster instead of the FIFO, while the original read is pending.
+    let (mut fifo, reading) = support::StalledTask::new(roster.clone(), "unused")?;
+    let joining = client.pair(&token, "member", true);
+    tokio::pin!(joining);
+    tokio::select! {
+        result = &mut joining => panic!("join finished before reading roster: {result:?}"),
+        opened = timeout(WAIT, reading) => opened??,
+    }
+    fs::remove_file(&roster)?;
+    fs::write(&roster, "[")?;
+    assert_unauthorized(daemon.client().await?.folder_home().await);
+    fifo.unblock()?;
+    assert!(joining.await.is_err());
+    assert_unauthorized(client.folder_home().await);
+    assert!(local.devices_list().await.is_err());
+    fs::remove_file(&roster)?;
+    assert_unauthorized(daemon.client().await?.pair(&token, "retry", true).await);
+    assert_unauthorized(daemon.client().await?.folder_home().await);
+    daemon.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_join_preserves_existing_keys_and_declared_grants_win() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let declared = dir.path().join("keys");
+    let daemon = Daemon::start(Some(serde_json::json!({
+        "coordinator": true, "authorizedKeysFile": declared,
+    })))
+    .await?;
+    let client = daemon.paired_client().await?;
+    let id = daemon.identity.id().to_string();
+    let keys = daemon.config.path().join("authorized_keys");
+    let direct = fs::read(&keys)?;
+    fs::write(&declared, format!("{id} operator\n"))?;
+    let roster = daemon.data.path().join("members.json");
+    fs::create_dir(&roster)?;
+    let token = pairing::write_token(daemon.config.path(), true)?;
+    assert!(client.pair(&token, "join", true).await.is_err());
+    assert_eq!(fs::read(&keys)?, direct);
+    daemon.client().await?.folder_home().await?;
+    fs::remove_dir(&roster)?;
+    let token = pairing::write_token(daemon.config.path(), true)?;
+    client.pair(&token, "join", true).await?;
+    let local = daemon.local_client().await?;
+    let devices = local.devices_list().await?;
+    assert_eq!(devices.len(), 1);
+    assert!(devices[0].declared);
+    assert!(local.device_remove(id.clone()).await.is_err());
+    assert!(local.member_remove(id).await.is_err());
+    assert_eq!(local.members_list().await?.len(), 1);
+    client.folder_home().await?;
+    daemon.handle.shutdown().await;
     Ok(())
 }
 
@@ -465,6 +530,27 @@ async fn local_clients_do_not_pair() -> Result<()> {
 }
 
 #[tokio::test]
+async fn partial_revocation_announces_and_disconnects_after_a_committed_removal() -> Result<()> {
+    let daemon = Daemon::start(Some(serde_json::json!({"coordinator": true}))).await?;
+    let peer = daemon.pair_client("member", true).await?;
+    let local = daemon.local_client().await?;
+    let mut events = open_events(&local).await?;
+    // Checking/removing writable direct grants fails. Roster removal still
+    // commits and the device has no surviving authority.
+    fs::create_dir(daemon.config.path().join("authorized_keys"))?;
+    assert!(local
+        .member_remove(daemon.identity.id().to_string())
+        .await
+        .is_err());
+    machines_changed(&mut events).await?;
+    wait_closed(&peer).await;
+    assert!(local.members_list().await?.is_empty());
+    assert_unauthorized(daemon.client().await?.folder_home().await);
+    daemon.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn removed_device_is_disconnected_and_cannot_reconnect() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let extra = dir.path().join("declared");
@@ -472,8 +558,7 @@ async fn removed_device_is_disconnected_and_cannot_reconnect() -> Result<()> {
     fs::write(&extra, format!("{key} operator device\n"))?;
     let daemon = Daemon::start(Some(serde_json::json!({"authorizedKeysFile": extra}))).await?;
     let client = daemon.local_client().await?;
-    let (_send, mut events) = client.open_stream(None, Open::Events).await?;
-    events_ready(&client, &mut events).await?;
+    let mut events = open_events(&client).await?;
     let paired = daemon.paired_client().await?;
     machines_changed(&mut events).await?;
     let devices = client.devices_list().await?;
@@ -488,7 +573,7 @@ async fn removed_device_is_disconnected_and_cannot_reconnect() -> Result<()> {
     );
     client.device_remove(devices[0].id.clone()).await?;
     machines_changed(&mut events).await?;
-    timeout(Duration::from_secs(5), paired.closed()).await?;
+    wait_closed(&paired).await;
     assert_eq!(client.devices_list().await?, devices[1..]);
     assert_eq!(
         fs::metadata(daemon.config.path().join("authorized_keys"))?.mode() & 0o777,
@@ -498,11 +583,7 @@ async fn removed_device_is_disconnected_and_cannot_reconnect() -> Result<()> {
         client.device_remove(devices[0].id.clone()).await,
         Err(ClientError::Wire(WireError::NotFound { .. }))
     ));
-    let rejected = daemon.client().await?;
-    assert!(matches!(
-        rejected.machines_list().await,
-        Err(ClientError::Wire(WireError::Unauthorized { .. }))
-    ));
+    assert_unauthorized(daemon.client().await?.machines_list().await);
     daemon.handle.shutdown().await;
     Ok(())
 }

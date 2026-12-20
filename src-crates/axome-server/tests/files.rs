@@ -1,5 +1,5 @@
 use crate::support::{
-    events_ready, init_repo, mkfifo, next_host_event, root_entries, Daemon, OUTPUT_TIMEOUT, WAIT,
+    init_repo, mkfifo, next_host_event, open_events, root_entries, Daemon, OUTPUT_TIMEOUT, WAIT,
 };
 use anyhow::{bail, Context, Result};
 use axome_client::{transport::RecvStream, wire::Frame, Client, ClientError};
@@ -421,6 +421,26 @@ async fn folder_settings_changes_refresh_directory_listing() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn events_open_reports_refusal_and_replaces_an_idle_subscription() -> Result<()> {
+    let daemon = Daemon::start(None).await?;
+    let stranger = daemon.client().await?;
+    assert!(matches!(
+        timeout(WAIT, stranger.events()).await?,
+        Err(ClientError::Wire(WireError::Unauthorized { .. }))
+    ));
+
+    let client = daemon.local_client().await?;
+    let mut first = open_events(&client).await?;
+    let mut replacement = open_events(&client).await?;
+    // Trigger a notice immediately, before polling either subscription.
+    let _paired = daemon.paired_client().await?;
+    timeout(WAIT, first.read_to_end(1024 * 1024)).await??;
+    crate::support::machines_changed(&mut replacement).await?;
+    daemon.handle.shutdown().await;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn events_stream_delivers_only_claimed_folder_changes() -> Result<()> {
     let fixture = Daemon::start(None).await?;
@@ -431,8 +451,8 @@ async fn events_stream_delivers_only_claimed_folder_changes() -> Result<()> {
     let other = tempfile::tempdir()?;
     let folder_path = repo.path().to_string_lossy().into_owned();
     let other_path = other.path().to_string_lossy().into_owned();
-    let (_first_send, mut first_events) = first.open_stream(None, Open::Events).await?;
-    let (_second_send, mut second_events) = second.open_stream(None, Open::Events).await?;
+    let mut first_events = open_events(&first).await?;
+    let mut second_events = open_events(&second).await?;
 
     first
         .files_watch_dirs(folder_path.to_owned(), vec![String::new()])
@@ -465,8 +485,8 @@ async fn explicit_folder_claims_keep_each_clients_watch_and_release_independent(
     let folder_path = folder.to_string_lossy().into_owned();
     let first = fixture.paired_client().await?;
     let second = fixture.client().await?;
-    let (_first_send, mut first_events) = first.open_stream(None, Open::Events).await?;
-    let (_second_send, mut second_events) = second.open_stream(None, Open::Events).await?;
+    let mut first_events = open_events(&first).await?;
+    let mut second_events = open_events(&second).await?;
 
     first.folder_claim(folder_path.to_owned()).await?;
     first.folder_claim(folder_path.to_owned()).await?;
@@ -520,8 +540,7 @@ async fn rename_reaches_another_claimed_client() -> Result<()> {
     let path = folder.path().canonicalize()?.to_string_lossy().into_owned();
     fs::write(folder.path().join("old"), "hello")?;
     reader.folder_claim(path.clone()).await?;
-    let (_send, mut events) = reader.open_stream(None, Open::Events).await?;
-    events_ready(&reader, &mut events).await?;
+    let mut events = open_events(&reader).await?;
     writer
         .file_rename(path.clone(), "old".into(), "new".into())
         .await?;

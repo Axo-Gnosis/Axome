@@ -1,6 +1,5 @@
-//! The temporary pairing token: issuing it inside a link and consuming it when
-//! another machine pairs. Both run under the context's pairing lock; the
-//! durable grant it turns into belongs to `auth`.
+//! Pairing links and grant transitions. A join stores its grant only in the
+//! coordinator roster; a direct pairing uses authorized_keys.
 use crate::{
     auth,
     context::{on_host, ServerContext},
@@ -108,7 +107,7 @@ fn issue(
 }
 
 /// Accepts the machine behind `session` if it presents the pending token,
-/// recording a durable grant and, for a join, a coordinator list member.
+/// committing the grant before upgrading the session.
 pub(crate) async fn accept(
     context: &Arc<ServerContext>,
     session: &Arc<Mutex<Session>>,
@@ -130,17 +129,16 @@ pub(crate) async fn accept(
             .to_owned(),
         })?;
     drop(guard);
+    let _pairing = context.pairing.lock().await;
     if join && !context.config.coordinator() {
         return Err(ApiError::InvalidArgument("Not a coordinator".into()).into());
     }
-    let _pairing = context.pairing.lock().await;
     let extra = context.config.authorized_keys_file.clone();
     let dirs = context.dirs.clone();
     let persisted = tokio::task::spawn_blocking(move || -> Result<bool, WireError> {
         // A shared key can become a direct pairing; only a direct grant
         // survives leaving the list. A join always needs its own token.
-        let authorized = auth::directly_authorized(&dirs.config, id, extra.as_deref());
-        if authorized && !join {
+        if !join && auth::directly_authorized(&dirs.config, id, extra.as_deref()) {
             return Ok(true);
         }
         let valid = consume_token(&dirs.config, &token, join).map_err(|error| WireError::Io {
@@ -149,13 +147,12 @@ pub(crate) async fn accept(
         if !valid {
             return Ok(false);
         }
-        if !authorized {
+        if join {
+            coordinator::join(&dirs.data, id, name).map_err(ApiError::from)?;
+        } else {
             auth::append_authorized(&dirs.config, id, &name).map_err(|error| WireError::Io {
                 message: format!("persist authorized client: {error}"),
             })?;
-        }
-        if join {
-            coordinator::join(&dirs.data, id, name).map_err(ApiError::from)?;
         }
         Ok(true)
     })
@@ -169,6 +166,84 @@ pub(crate) async fn accept(
     session.lock().await.set_paired();
     context.machines_changed();
     Ok(())
+}
+
+/// Keep the grant on voluntary leave. If either write fails, the member
+/// remains on the list and can retry without losing access or duplicating keys.
+pub(crate) async fn leave(
+    host: &Arc<Host>,
+    context: &Arc<ServerContext>,
+    key: MachineId,
+) -> Result<(), WireError> {
+    let _pairing = context.pairing.lock().await;
+    if !context.config.coordinator() {
+        return Err(unauthorized("not a coordinator"));
+    }
+    let extra = context.config.authorized_keys_file.clone();
+    let left = on_host(host, move |host| {
+        let dirs = &host.dirs;
+        let members = coordinator::list(&dirs.data)?;
+        let id = key.to_string();
+        let Some(member) = members.iter().find(|m| m.id == id) else {
+            return Ok(false);
+        };
+        auth::retain_direct_grant(&dirs.config, key, &member.name, extra.as_deref())?;
+        Ok(coordinator::remove(&dirs.data, members, &id)?)
+    })
+    .await?;
+    if !left {
+        return Err(unauthorized("not a member"));
+    }
+    context.machines_changed();
+    Ok(())
+}
+
+/// Administrative removal attempts both writable grants. Reconcile live
+/// connections and publish any committed edit before reporting a partial failure.
+pub(crate) async fn revoke(
+    host: &Arc<Host>,
+    context: &Arc<ServerContext>,
+    key: MachineId,
+    member: bool,
+) -> Result<(), WireError> {
+    let _pairing = context.pairing.lock().await;
+    let context = Arc::clone(context);
+    on_host(host, move |host| {
+        let dirs = &host.dirs;
+        if context
+            .config
+            .authorized_keys_file
+            .as_deref()
+            .is_some_and(|path| auth::file_contains_id(path, key))
+        {
+            return Err(ApiError::InvalidArgument(
+                "declared in configuration".into(),
+            ));
+        }
+        let id = key.to_string();
+        let members = coordinator::list(&dirs.data);
+        let members = if member {
+            let members = members?;
+            if !members.iter().any(|m| m.id == id) {
+                return Err(ApiError::NotFound(format!("Unknown member {id}")));
+            }
+            Ok(members)
+        } else {
+            members
+        };
+        let direct = auth::remove(&dirs.config, key);
+        let roster = members.and_then(|members| coordinator::remove(&dirs.data, members, &id));
+        if matches!(direct, Ok(true)) || matches!(roster, Ok(true)) {
+            auth::disconnect_if_unpaired(&context, key);
+            context.machines_changed();
+        }
+        let (direct, roster) = (direct?, roster?);
+        if !direct && !roster {
+            return Err(ApiError::NotFound(format!("Unknown device {key}")));
+        }
+        Ok(())
+    })
+    .await
 }
 
 pub fn write_token(config_dir: &Path, join: bool) -> io::Result<String> {
@@ -211,5 +286,8 @@ fn consume_token(config_dir: &Path, presented: &str, join: bool) -> io::Result<b
         return Ok(false);
     }
     fs::remove_file(path)?;
+    // No grant has committed yet. Refuse to grant access if a power loss
+    // could restore the invitation after it has been used.
+    coordinator::sync_dir(config_dir)?;
     Ok(true)
 }

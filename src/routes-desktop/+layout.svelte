@@ -6,7 +6,6 @@
   import { desktopCarrier } from '$lib/api/carrier.desktop'
   import { createHostClient, registerHostClient } from '$lib/api/client'
   import { createHostRecovery } from '$lib/features/app-shell/recovery'
-  import AppShell from '$lib/features/app-shell/AppShell.svelte'
   import ServiceGate from '$lib/features/app-shell/ServiceGate.svelte'
   import type { Snippet } from 'svelte'
 
@@ -22,6 +21,4 @@
   let { children }: { children: Snippet } = $props()
 </script>
 
-<ServiceGate ready={client.ready}>
-  <AppShell>{@render children()}</AppShell>
-</ServiceGate>
+<ServiceGate ready={client.ready}>{@render children()}</ServiceGate>

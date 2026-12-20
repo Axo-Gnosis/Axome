@@ -3,11 +3,12 @@ import { backend } from '$lib/api/backend'
 import type { AxoSettings, ChatModel, ChatModelRole } from '$lib/types/backend'
 import { getErrorMessage } from '$lib/utils/client-error'
 import { hostOf } from '$lib/utils/location'
+import { watchCatalog } from './catalogs'
 import { saveHostSection } from './settings.svelte'
 
 /**
- * Models a host offers, kept current while the calling component is mounted: loaded once the
- * listeners are registered, reloaded on that host's models or extensions events. Earlier models
+ * Models a host offers, kept current while the calling component is mounted: reloaded on
+ * that host's models or extensions events. Earlier models
  * stay visible during a reload; the latest request wins.
  */
 export function axoModels(
@@ -38,19 +39,12 @@ export function axoModels(
       }
     }
 
-    const changed = (event: { server: string | null }) => {
-      if (event.server === server) void refresh()
-    }
-    const listeners = [backend.axo.onModelsChanged(changed), backend.axo.onExtensionsChanged(changed)]
-    void Promise.allSettled(listeners).then(refresh)
+    const unwatch = watchCatalog(server, refresh)
+    void refresh()
     return () => {
       disposed = true
       generation++
-      for (const listener of listeners)
-        void listener.then(
-          (stop) => stop(),
-          () => {}
-        )
+      unwatch()
     }
   })
   return state

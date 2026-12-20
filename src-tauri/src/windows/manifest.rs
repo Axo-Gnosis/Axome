@@ -1,4 +1,4 @@
-use super::Windows;
+use super::{WindowRecords, Windows};
 use serde::{Deserialize, Serialize};
 use std::{fs, io};
 use tauri::{
@@ -43,31 +43,52 @@ impl Windows {
     }
 
     pub fn save_manifest(&self) -> io::Result<()> {
-        // Serialize the snapshot with its write: commands and native events can both save.
-        let _writer = self.manifest_write.lock();
-        let bytes = serde_json::to_vec(&self.current_manifest())?;
+        self.write_manifest(&self.records.lock())
+    }
+
+    pub fn request_exit(&self) -> io::Result<()> {
+        self.commit_exit(&mut self.records.lock())
+    }
+
+    // Hold the live set through the atomic rename. A failed quit write must
+    // still permit cancellation; teardown must never overwrite a committed set.
+    pub(super) fn commit_exit(&self, records: &mut WindowRecords) -> io::Result<()> {
+        self.write_manifest(records)?;
+        records.exiting = true;
+        records.quit = None;
+        Ok(())
+    }
+
+    fn write_manifest(&self, records: &WindowRecords) -> io::Result<()> {
+        if records.exiting {
+            return Ok(());
+        }
+        let bytes = serde_json::to_vec(&records.manifest())?;
         let path = &self.manifest_path;
         fs::create_dir_all(path.parent().expect("manifest has a desktop directory"))?;
         let temp = path.with_extension("tmp");
         fs::write(&temp, bytes)?;
         fs::rename(temp, path)
     }
+}
 
-    pub(super) fn current_manifest(&self) -> WindowManifest {
-        let records = self.records.lock();
-        let mut windows: Vec<_> = records
+impl WindowRecords {
+    pub(super) fn manifest(&self) -> WindowManifest {
+        let mut windows: Vec<_> = self
             .windows
             .values()
             .map(|record| record.entry.clone())
             .collect();
         // Tauri requests automatic exit after the final window is destroyed.
         if windows.is_empty() {
-            windows.extend(records.final_window.clone());
+            windows.extend(self.final_window.clone());
         }
         windows.sort_by_key(|entry| entry.focus_order);
         WindowManifest { windows }
     }
+}
 
+impl Windows {
     pub(super) fn record_bounds(&self, label: &str, window: &WebviewWindow, event: &WindowEvent) {
         let minimized = window.is_minimized().unwrap_or(false);
         let maximized = window.is_maximized().unwrap_or(false);
@@ -84,15 +105,21 @@ impl Windows {
             return;
         }
         if record.bounds.is_none() {
+            drop(records);
             let (Ok(position), Ok(size)) = (window.outer_position(), window.inner_size()) else {
                 return;
             };
-            record.bounds = Some(WindowBounds {
+            let mut records = self.records.lock();
+            let Some(record) = records.windows.get_mut(label) else {
+                return;
+            };
+            record.entry.bounds.get_or_insert(WindowBounds {
                 x: position.x,
                 y: position.y,
                 width: size.width,
                 height: size.height,
             });
+            return;
         }
         if let Some(bounds) = record.bounds.as_mut() {
             match event {

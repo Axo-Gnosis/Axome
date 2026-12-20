@@ -1,8 +1,8 @@
 use crate::{context::ServerContext, session::Session};
-use axome_client::wire::write_frame;
+use axome_client::{transport::SendStream, wire::write_frame, ClientError};
 use axome_core::events::{EventSink, HostEvent};
 use axome_protocol::{
-    rpc::{EventFrame, HostEventWire},
+    rpc::{EventFrame, HostEventWire, WireError},
     settings::{SettingsChangedEvent, SettingsLayerKind},
 };
 use std::{
@@ -15,20 +15,21 @@ use tokio::sync::{broadcast, mpsc, watch, Mutex};
 pub(crate) type HostEvents = broadcast::Sender<Arc<EventFrame>>;
 
 /// A global settings change, handed from the host sink to `announce_machines`.
-pub(crate) type GlobalSettingsChanges = mpsc::UnboundedReceiver<()>;
+pub(crate) type GlobalSettingsChanges = mpsc::Receiver<()>;
 
 /// The host's event sink. It exists before `ServerContext`, so global settings
 /// changes go through a channel instead of a handle to the context, and
 /// sending never blocks the host's notifier.
 pub(crate) fn host_sink(events: HostEvents) -> (EventSink<HostEvent>, GlobalSettingsChanges) {
-    let (global, changes) = mpsc::unbounded_channel();
+    // One pending refresh covers all edits queued while the writer is busy.
+    let (global, changes) = mpsc::channel(1);
     let sink: EventSink<HostEvent> = Arc::new(move |event| {
         if let HostEvent::SettingsChanged(SettingsChangedEvent {
             layer: SettingsLayerKind::Global,
             ..
         }) = &event
         {
-            let _ = global.send(());
+            let _ = global.try_send(());
         }
         if let Some(event) = to_wire(event) {
             let _ = events.send(Arc::new(EventFrame::Host { host: None, event }));
@@ -45,16 +46,11 @@ pub(crate) async fn announce_machines(
     mut changes: GlobalSettingsChanges,
 ) {
     while changes.recv().await.is_some() {
-        // The diff reads the current file, so one pass covers every queued change.
-        while changes.try_recv().is_ok() {}
         let Some(context) = context.upgrade() else {
             return;
         };
-        if tokio::task::spawn_blocking(move || context.global_settings_changed())
-            .await
-            .is_err()
-        {
-            return;
+        if let Err(error) = context.refresh_machines().await {
+            tracing::warn!(%error, "retaining previous machine settings");
         }
     }
 }
@@ -167,7 +163,7 @@ pub(crate) async fn run(
     session: Arc<Mutex<Session>>,
     events: HostEvents,
     connection: axome_client::transport::Connection,
-    mut send: axome_client::transport::SendStream,
+    mut send: SendStream,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let (generation, mut replaced) = {
@@ -184,33 +180,18 @@ pub(crate) async fn run(
         session.events = Some((generation, stop));
         (generation, replaced)
     };
-    let mut subscription = Subscription::new(Arc::clone(&session), &events).await;
+    let subscription = Subscription::new(Arc::clone(&session), &events).await;
 
-    loop {
-        let event = tokio::select! {
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    break;
-                }
-                continue;
+    // Replacement must interrupt even a blocked write.
+    tokio::select! {
+        biased;
+        _ = shutdown.changed() => {}
+        _ = replaced.changed() => {}
+        _ = connection.closed() => {}
+        result = send_events(&mut send, subscription) => {
+            if let Err(error) = result {
+                tracing::debug!(%error, "host events stream closed");
             }
-            changed = replaced.changed() => {
-                if changed.is_err() || *replaced.borrow() {
-                    break;
-                }
-                continue;
-            }
-            _ = send.stopped() => break,
-            _ = connection.closed() => break,
-            event = subscription.next() => event,
-        };
-        let Some(event) = event else {
-            break;
-        };
-        // Serialize the wire event through its Arc borrow to avoid a clone.
-        if let Err(error) = write_frame(&mut send, event.as_ref()).await {
-            tracing::debug!(%error, "host events stream closed");
-            break;
         }
     }
 
@@ -223,6 +204,25 @@ pub(crate) async fn run(
         session.events = None;
     }
     let _ = send.finish();
+}
+
+async fn send_events(
+    send: &mut SendStream,
+    mut subscription: Subscription,
+) -> Result<(), ClientError> {
+    // Both receivers now buffer changes racing the client's initial snapshot.
+    let ready = Ok::<(), WireError>(());
+    tokio::time::timeout(crate::peer::HANDSHAKE_TIMEOUT, write_frame(send, &ready))
+        .await
+        .map_err(|_| ClientError::Timeout("events acknowledgement timed out".into()))??;
+    loop {
+        let event = tokio::select! {
+            _ = send.stopped() => return Ok(()),
+            event = subscription.next() => event,
+        };
+        let Some(event) = event else { return Ok(()) };
+        write_frame(send, event.as_ref()).await?;
+    }
 }
 
 async fn claimed(session: &Mutex<Session>, frame: &EventFrame) -> bool {
@@ -270,60 +270,47 @@ mod tests {
     use axome_protocol::settings::{MachineSettings, WindowSettings};
     use std::collections::BTreeMap;
 
-    /// Hands every queued global change to the diff, as `announce_machines`
-    /// does, and counts the `MachinesChanged` frames it broadcast.
-    async fn announced(
-        context: &ServerContext,
-        changes: &mut GlobalSettingsChanges,
-        frames: &mut broadcast::Receiver<Arc<EventFrame>>,
-    ) -> usize {
-        changes.recv().await.expect("global settings change");
-        while changes.try_recv().is_ok() {}
-        context.global_settings_changed();
-        let mut count = 0;
-        while let Ok(frame) = frames.try_recv() {
-            if matches!(
-                frame.as_ref(),
-                EventFrame::Host {
-                    host: None,
-                    event: HostEventWire::MachinesChanged(())
-                }
-            ) {
-                count += 1;
-            }
-        }
-        count
-    }
-
     #[tokio::test]
     async fn global_settings_change_announces_machines_only_when_machines_differ() {
         let scratch = tempfile::tempdir().unwrap();
-        let (events, mut frames) = broadcast::channel(64);
-        let (sink, mut changes) = host_sink(events.clone());
+        let (sink, mut changes) = host_sink(broadcast::channel(1).0);
         let host = Host::new(
             HostOptions::new(HostDirs::under(scratch.path()), "test.db"),
             sink,
         )
         .unwrap();
+        // Isolate inventory announcements from the host's own settings notices.
+        let (events, frames) = broadcast::channel(4);
         let context = ServerContext::for_test(&host, events);
-
         let machines = BTreeMap::from([(
             "home".to_string(),
             MachineSettings {
-                id: "a".repeat(64),
+                id: iroh::SecretKey::from_bytes(&[1; 32]).public().to_string(),
                 addresses: Vec::new(),
             },
         )]);
         host.settings_replace_machines(BTreeMap::new(), machines)
             .unwrap();
-        assert_eq!(announced(&context, &mut changes, &mut frames).await, 1);
+        changes.recv().await.unwrap();
+        let edited = context.refresh_machines().await.unwrap();
+        assert_eq!(frames.len(), 1);
 
         host.settings_set_window(WindowSettings {
             show_subscriptions_applet: false,
             ..WindowSettings::default()
         })
         .unwrap();
-        assert_eq!(announced(&context, &mut changes, &mut frames).await, 0);
+        changes.recv().await.unwrap();
+        context.refresh_machines().await.unwrap();
+        assert_eq!(frames.len(), 1);
+
+        let path = host.dirs.settings_path();
+        std::fs::write(&path, "{").unwrap();
+        assert!(context.refresh_machines().await.is_err());
+        assert_eq!(context.inventory.read().rows, edited.rows);
+        std::fs::remove_file(path).unwrap();
+        assert!(context.refresh_machines().await.unwrap().rows.is_empty());
+        assert_eq!(frames.len(), 2);
     }
 }
 
@@ -358,7 +345,7 @@ mod subscription_tests {
             session.forwarded = broadcast::channel(2).0;
             session
                 .upstreams
-                .insert("b".into(), Upstream::reported("b", Some(unreachable())));
+                .insert("b".into(), Upstream::failed("b", "gone"));
             session.forwarded.clone()
         };
         let subscription = Subscription::new(session, &service).await;

@@ -79,7 +79,7 @@ nix run github:tophc7/Axome#axome-cli
 
 For Linux `.deb`, `.rpm`, and portable `.tar.gz` builds (`x86_64` and `aarch64`), install `axome-cli` and `axome-server` from the same release.
 
-`Ctrl+S` or `/resume` lists chats in the current folder (`-C` to choose another). Press `Tab` for **All Chats** on this machine. Filter by `path:`, pin with `Alt+P` or mark Done with `Alt+A`. Done chats are hidden unless you search `is:done`; `Enter` reopens one. `--continue` picks the newest chat in the folder that isn’t Done.
+`Ctrl+S` or `/resume` lists chats in the current folder (`-C` to choose another). Press `Tab` for **All Chats** on this machine. Filter by `path:`, pin with `Alt+P` or mark Done with `Alt+A`. Done chats are hidden unless you search `is:done`; `Enter` reopens one before you can pin it. Opening a chat in the TUI marks it seen; print mode doesn’t. `--continue` picks the newest chat in the folder that isn’t Done.
 
 In the CLI, `Ctrl+L` opens **Providers & Accounts**: up to ten providers fill the space available, with cached subscription usage below them. `Enter` logs in (or enters a key when login is not offered), `k` enters a key on a provider that also logs in, and `d` removes or logs out; the sheet header shows only the selected row's allowed keys. Each row shows how many of its models are shown and whether it is blocked; blocking is changed in the desktop or web app's **Settings → Providers**. `r` refreshes usage for every provider on the host, whichever row is selected, and an error toast names any provider that failed. See [src-crates/axome-cli/README.md](src-crates/axome-cli/README.md) for flags, shortcuts, and Home Manager setup.
 
@@ -98,7 +98,9 @@ journalctl --user -u axome-server
 
 The service shows a tray icon where the desktop panel supports it, even after you close the last window. **Open Axome** (`axome --show`) raises the most recently focused window or opens one if needed. Some panels do this on click; others show the menu. **New Window** opens another window. To hide the icon, set `"tray": false` in `~/.config/axome/server.jsonc` and restart the service. The NixOS system service always runs without a tray.
 
-**Stopping or restarting interrupts work for all clients of this service.** The tray’s **Quit Axome** stops the service and exits the desktop. If chats are busy, terminals are running or the count is unknown, confirm with **Stop work and quit**. The desktop command palette’s **Stop Axome Service** also works for a manually started service and exits the desktop the same way. For a systemd user service, use **Restart Service** in the tray or **Restart Axome Service** in the palette.
+**Stopping or restarting interrupts work for all clients of this service.** The tray’s **Quit Axome** stops the service. If chats are busy, terminals are running or the count is unknown, confirm with **Stop work and quit**. The desktop command palette’s **Stop Axome Service** also works for a manually started service. For a systemd user service, use **Restart Service** in the tray or **Restart Axome Service** in the palette.
+
+After **Quit** or **Stop**, the desktop exits only if every window is ready. Check each window for prompts about unsaved files or unsent chat work. If you cancel, a window doesn’t respond or a layout can’t be saved, all windows and their buffers stay open. **The service is already stopped.** Choose **Retry** to reconnect; the desktop won’t restart it automatically.
 
 With the flake’s `homeManagerModules.axome`, `programs.axome.service.enable` defaults to true with the desktop or CLI unless NixOS already runs the service for that user. Set `programs.axome.service.startAtLogin = true` for login startup (default false); `programs.axome.service.package` selects the server package (default: the flake’s `axome-server`). Restart when ready to use an updated service. With standalone Home Manager, disable the user unit yourself if a system unit already serves that account.
 
@@ -177,7 +179,9 @@ Run `iroh-relay --config-path relay.toml` there and allow TCP 8443 and UDP 7842 
 
 **Update every machine together**, including desktops, CLIs and services. Old and new versions both say `axome/2` but cannot connect to each other. A mismatched client and service fail without a clear message; after upgrading, restart the service. Finish running work, close clients and stop the services first.
 
-**Upgrading to the chat inbox:** remove `window.homeFolder` from `settings.jsonc` before starting the service. It is now rejected as an unknown setting. To choose where chats run by default, set `axo.homeFolder` instead. Chat history stays intact, but the saved project list is deleted and windows no longer restore lists of open chats. Recent folders come from chat history.
+**Before starting an upgraded coordinator**, check every ID in `~/.local/share/axome/members.json` against devices you trust, especially after a failed removal. The roster itself now grants access, even with coordinator mode switched off. Back up the file and resolve stale entries before allowing connections. Axome won’t reconcile it against `authorized_keys` for you. Existing iroh members keep their `membership.json`; the next sync adds any outgoing-only members missing from the cache.
+
+**Upgrading to the chat inbox:** remove `window.homeFolder` from `settings.jsonc` before starting the service. It is now rejected as an unknown setting. To choose where chats run by default, set `axo.homeFolder` instead. Chat history stays intact, but the saved project list is deleted and windows no longer restore lists of open chats. Pins survive, archived chats become Done and other history isn’t automatically marked Done. Recent folders come from chat history.
 
 **Upgrading to the `machines` settings key:** paired machines in `settings.jsonc` now live under `machines` instead of `remotes`. An old `remotes` key is rejected as an unknown setting (the service log warns about it) and the machines in it are not dialed until you rename it. Run `.axome/scripts/migrate-remotes-key.fish [path to settings.jsonc]` on each machine; it renames only that key and keeps comments. Home Manager users rename `settings.remotes.*` to `settings.machines.*` in their configuration instead, since the generated file is replaced on activation.
 
@@ -201,13 +205,15 @@ Axome grew out of that: a workspace for the parts I actually use when working wi
 
 ### Start a chat
 
-Choose **New Chat** in the sidebar. A fresh draft starts at **Home** on this machine. Switch machines to start at another machine’s Home, or pick a recent folder or **Choose folder…**. The draft keeps its text when you switch chats and come back. Nothing is saved or listed until you send the first message. That fixes the location and hides the pickers.
+Choose **New Chat** in the sidebar. Each window has one movable draft. It starts at **Home** on this machine. Switch machines to start at another machine’s Home, or pick a recent folder or **Choose folder…**. The draft keeps its text when you switch chats and come back. Nothing is saved or listed until you send the first message. That fixes the location and hides the pickers.
+
+If the machine is offline or forgotten, use **New Chat** to move the draft to local Home, or choose another reachable folder. Text, pastes and inline attachments travel with it. Within a machine, file references still point to the original files. When changing folders, Axome lists references it can’t carry over, such as folder notes. On another machine that includes all files from the old machine: moving the draft doesn’t upload them. Remove the listed references to proceed, or cancel to keep the draft where it was. The same rules apply when opening a folder, file or split moves the draft.
 
 **Settings → Behavior → Home Folder** sets the default on each machine. In that machine’s global `settings.jsonc`, use `"axo": { "homeFolder": "~/Axome" }`. The path must be absolute or start with `~/`. The service creates the folder if needed. Leave it unset for `~/Axome`.
 
 ### Find and finish chats
 
-The left sidebar shows each chat once, with its location and status. If a machine disconnects, its last known rows stay visible but dimmed until it reconnects. Empty sections disappear.
+The left sidebar shows each chat once, with its location and status. If a machine disconnects, its last known rows stay visible but dimmed until it reconnects. When a machine is no longer a destination, its rows disappear but your open views remain. Empty sections disappear.
 
 - **Pinned** keeps pinned chats at the top even while they’re working or need attention.
 - **Needs You** puts questions and reviews first, then runs that finished, failed or were interrupted while you were away. Viewing the chat counts as seen. Stopping a run yourself doesn’t flag it.
@@ -217,11 +223,13 @@ The left sidebar shows each chat once, with its location and status. If a machin
 
 One sort controls all sections: newest, oldest or most messages. Search includes Done and matches title, last message, session ID, model, folder and machine. Filter with `is:pinned`, `is:needs`, `is:working`, `is:done`, `host:`, `path:`, `model:` and `when:today`, `when:week` or `when:month`. Filters on the same field are alternatives; different fields must all match. For example, `host:studio path:api is:needs is:working` finds chats needing attention or working in matching folders on studio.
 
-**Done** closes and unpins an idle chat without deleting it. Opening it shows the transcript read-only, even if a previous run was interrupted. Send a message or choose **Reopen** to resume. A busy chat offers **Stop** instead: the sidebar stops the whole chat, including jobs and subagents, while the composer stops just the current run.
+**Done** closes and unpins an idle chat without deleting it. Opening it shows the transcript read-only, even if a previous run was interrupted. Send a message or choose **Reopen** to resume. You can’t pin a Done chat until it’s reopened. A busy chat offers **Stop** instead: the sidebar stops the whole chat, including jobs and subagents, while the composer stops just the current run.
 
 ### Continue or fork at another location
 
 Right-click an idle chat, including a Done chat, and choose **Continue in…** to copy it to an existing folder on this or another connected machine and mark the original Done. **Fork to…** opens the same kind of copy but leaves the original alone. To branch from a particular message in the same folder, use **Fork** on that message instead.
+
+**Done** and **Continue in…** ask for permission to discard unsent work in the chat or its subagents in **this window**. That includes edited `ask` answers, not just composer drafts. Other windows’ private drafts aren’t checked. Cancel to leave the original alone without making a copy. Unsent work isn’t copied. If the copy succeeds but the original changes or can’t be finished, keep using the existing copy rather than copying again. Newer edits stay in this window, even if you need to reopen the original to recover them.
 
 A chat whose folder no longer exists, such as one from a deleted worktree, stays in the inbox. Opening it offers **Continue elsewhere** and **Fork elsewhere**, which work the same way.
 
@@ -321,7 +329,7 @@ Submitting a plan ends the agent's turn. A **Plan ready for review** marker in t
 - **Request Changes:** sends your feedback as a message; the agent revises the same draft and submits again.
 - **Work:** saves the plan, ends the mode, and starts a turn with the message `Implement the plan in <path>`.
 - **Compact & Work:** saves the plan, ends the mode, compacts the conversation, then starts a turn with the same message. A chat too short to compact skips compaction (the "Nothing to compact" notice still shows) and starts the turn anyway.
-- **Work in New Session:** saves the plan and opens a separate chat (leaving the New Chat draft alone) whose first message is the same `Implement the plan in <path>`.
+- **Work in New Session:** saves the plan and opens a separate chat (leaving the New Chat draft alone) whose first message is the same `Implement the plan in <path>`. If the chat can’t open or the first send fails, use the recovery control beside **New Chat** in this window to review and resend the message or discard it. Check for an existing turn before retrying: Axome won’t automatically resend a message whose delivery is uncertain. Only the plan file survives closing the window if the message hasn’t been recorded.
 - **Save Only:** saves the plan, ends the mode and leaves the chat idle.
 
 Saving copies the draft (with your edits) to the plans directory and deletes it from `local://`: plans as `<name>.md`, roadmaps as `<name>/roadmap.md`, and step plans beside their roadmap as `<name>/<NN>-<step>.md`. An existing file is never overwritten: the agent is refused a `saveAs` that is already taken when it submits, and picks another name before you see the review; if you rename **Save as** onto an existing file, the action fails, the review stays pending, and you can change it and try again. A name that doesn't fit the mode's pattern is refused the same way.
@@ -456,7 +464,7 @@ The **Notes** view in the right rail holds small things you jot down for a folde
 
 Press `Ctrl+O` in the desktop or browser to start a draft in a folder on any machine known to the service you’re using. That service connects to the other machines by public key using iroh. Files and running work live on the machine you open. Disconnecting leaves chats, shells and tasks running there. A paired device can use this computer, but can’t connect through it to a third machine.
 
-The browser interface is off by default. With a packaged service, add `"web": {}` to `~/.config/axome/server.jsonc`, restart and open `http://127.0.0.1:7421`. If Home Manager declares any `programs.axome.service` option, it generates that file read-only: set `programs.axome.service.web.enable` (and `web.allowedOrigins`) in the module instead. On NixOS, use `services.axome-server.web`. Use the desktop to manage machines, devices, pairing and network access. **The web listener has no login. Anyone who can reach it can work as the service user, including on machines that service can reach.** Keep it on loopback.
+The browser interface is off by default. With a packaged service, add `"web": {}` to `~/.config/axome/server.jsonc`, restart and open `http://127.0.0.1:7421`. With [Home Manager](#declaring-machines-with-nix) managing the user service, set `programs.axome.service.web.enable = true` (and `web.allowedOrigins` as needed) instead. That generates a read-only `server.jsonc`. On NixOS, use `services.axome-server.web`. Use the desktop to manage machines, devices, pairing and network access. **The web listener has no login. Anyone who can reach it can work as the service user, including on machines that service can reach.** Keep it on loopback.
 
 Every web request, including static files and WebSocket connections, needs a `Host` of `localhost`, a loopback IP or a hostname listed in `web.allowedOrigins`. WebSockets also require the page’s own origin or an explicitly allowed origin. Behind a reverse proxy, list the full public origin in `server.jsonc`, for example `"web": { "allowedOrigins": ["https://axome.example.org"] }`. Include the port if nonstandard. Forward the public `Host` and original `Origin`, support WebSocket upgrades on `/ws` and `/ws/stream`, and enforce authentication and HTTPS at the proxy. **The allow-list is not authentication.**
 
@@ -466,6 +474,8 @@ Closing a desktop window or browser tab, switching folders, or hiding the split 
 
 **Stop** ends execution for every attached client but keeps the finished run in its tab and in the **Machines** applet. **Close Tab** (including × and middle-click) stops a live run and releases it; dismissing a finished row with × does the same for a finished run. If the run's host is unreachable, Stop and Close fail and the tab stays; reconnect and try again. Each service, local or remote, keeps a rolling output tail for at most 200 finished runs for seven days. Exit records remain discoverable until dismissed even after the tail expires; opening one shows **Terminal output expired**.
 
+If a finished shell or task’s folder was moved or deleted, opening its row shows the retained output in a read-only viewer. You can select and copy text. Axome doesn’t change folders, recreate the old folder or start a process. Dismissing the viewer leaves the row; choose **Close** to remove it, even if the output expired. Permission and connection errors still need fixing.
+
 ### Allow other machines to connect
 
 A **machine ID** is the machine’s Ed25519 public key: 64 lowercase hex characters. Run `axome-server id` to print it, or `axome-server id FILE` to check a specific key file. The service creates `~/.config/axome/server.pem` on first use. To supply your own key, run `axome-server keygen FILE` (writes a new private key in PKCS#8 PEM format and prints the ID) and set `identityFile` in `server.jsonc` to its absolute path. Share the ID, never the private key.
@@ -474,11 +484,13 @@ A **machine ID** is the machine’s Ed25519 public key: 64 lowercase hex charact
 2. Choose **Pair a device** and send the link privately. For a headless install, set `"network": true`, start the service and run `axome-server pair` as the service user. Add `--host hostname` to include a hostname with the listening port. Pairing needs the running service; the command exits with status 2 if it’s stopped.
 3. Paste the link in **Settings → Machines** on the other computer, verify the machine ID and confirm the name. Links are single-use and expire after 10 minutes.
 
-This **direct link** grants access in one direction, regardless of whether traffic uses a relay. It never changes relay settings. Paste a workstation’s link on a laptop and the workstation appears under **Machines** on the laptop. The laptop becomes a **Paired device** on the workstation. Pair in reverse for access both ways. Renaming changes only the label. Removing a machine forgets the outgoing connection; to revoke access and disconnect a device, remove it under **Paired devices** on the computer it can open.
+This **direct link** grants access in one direction, regardless of whether traffic uses a relay. It never changes relay settings. Paste a workstation’s link on a laptop and the workstation appears under **Machines** on the laptop. The laptop becomes a **Paired device** on the workstation. Pair in reverse for access both ways. Renaming changes only the label. Removing a direct pairing forgets that outgoing connection (a shared list can still supply one); to revoke access and disconnect a device, remove it under **Paired devices** on the computer it can open.
+
+Use **Rename** for a different name, not another direct entry for the same ID. **Re-pair** can replace the machine under that name; check the new ID first. If you give the same ID two names in `settings.jsonc`, correct the conflict there. A direct pairing takes precedence over a shared entry for the same ID. Different machines can end up with the same name after sync. Pick by the displayed ID suffix or use the **full ID** in `axome://<id>/…`; ambiguous typed names are rejected.
 
 Links start with `axome-pair://<id>/<token>`. The optional query contains a bare `join` flag for shared lists, repeated `a=` hints (percent-encoded `host:port`, e.g. `a=workstation%3A7420`) and, for join links only, repeated `r=` entries (relay JSON encoded as unpadded base64url). Pairing fails immediately if there are no usable address hints and no relays.
 
-Outgoing machines live in the global `settings.jsonc`, keyed by name. Use `"addresses": []` if both machines share a relay and you have no direct hints:
+Direct outgoing connections live in the global `settings.jsonc`, keyed by name. Use `"addresses": []` if both machines share a relay and you have no direct hints:
 
 ```json
 {
@@ -488,7 +500,7 @@ Outgoing machines live in the global `settings.jsonc`, keyed by name. Use `"addr
 }
 ```
 
-Incoming access is separate. `~/.config/axome/authorized_keys` contains one `<id> [name]` per line. Set `authorizedKeysFile` in `server.jsonc` to an absolute path for an additional list in the same format. Its entries are read-only in the app.
+Incoming access is separate. Axome stores direct grants in `~/.config/axome/authorized_keys`, one `<id> [name]` per line. Pairing and removal replace this file atomically, so it must be a regular file, not a symlink. For operator-managed keys, set `authorizedKeysFile` in `server.jsonc` to an absolute path for an additional list in the same format. Its entries are read-only in the app. A shared list can also grant access. Removing one grant won’t disconnect a device that still has another.
 
 #### Share a machine list
 
@@ -496,8 +508,11 @@ Choose one computer as the **coordinator**. Turn on **Keep my machine list on th
 
 - Choose **Add a machine to my list** (`axome-server pair --join`) for a **join link**. Paste it on the joining computer and review the relays it adds. Tick **Let my other machines open this computer** to enable incoming access as you join (off by default). **Pair a device** still grants access only to the coordinator, not its list.
 - **Keep join links private even after use.** They include the coordinator’s relay settings, including the actual tokens even when read from `tokenFile`. Encoding doesn’t hide them, and link expiry doesn’t revoke a relay token. Members keep their own relays plus the coordinator’s, updated on sync. Local settings win for the same URL. Edit shared relays on the coordinator.
-- Join only a coordinator you trust: it decides which machines can connect to yours. Only machines accepting connections are advertised. Members connect to one another without sending traffic through the coordinator. They keep the last synced list while it’s offline.
-- **Hide** only hides a row. Remove a member under **List members** on the coordinator; others receive changes on sync. A machine can belong to only one list, and a coordinator can’t join another. **Leave list** drops the shared relays but keeps direct pairings, including the coordinator. A machine removed from the list drops its copy the next time it reaches the coordinator; one that is offline at removal does so when it reconnects. Switching the coordinator off keeps every member’s list. A coordinator whose `members.json` is wiped answers every former member that it is no longer listed, and their lists dissolve.
+- Join only a coordinator you trust: it decides which machines can connect to yours. All members can open listening peers directly, including members that don’t accept incoming connections themselves. Only listeners appear as shared destinations. Turning off incoming access doesn’t disable outgoing connections or erase direct settings. Members use the last synced list while the coordinator is offline.
+- Joining pairs you with the coordinator. If it can’t save the roster, you get no new access but the link may be spent; ask for a fresh one. If it accepted you but your computer couldn’t save its settings or list, access may already be granted. Check **List members** on the coordinator before trying again with a new link.
+- **Hide** only hides a row. **Leave list** drops the shared list and relays but keeps direct pairings, including the coordinator. If the coordinator was unreachable, check its roster: leaving locally can’t guarantee removal there. A machine can belong to only one list, and a coordinator can’t join another.
+- To revoke access, remove the member on the coordinator under **List members**. Unlike leaving, removal also revokes writable pairing grants there. Check **Paired devices** and the roster after any error and retry incomplete removals. Declared keys must be managed at their source. Other members apply removals on sync, even if refreshing relays fails. The removed member drops its cached list when it reaches the coordinator again.
+- Switching coordinator mode off pauses sync but keeps the pairings and cached lists. A running coordinator with an empty roster tells former members they’re no longer listed. Don’t delete `members.json` to troubleshoot a connection.
 
 #### Service configuration
 
@@ -577,7 +592,7 @@ let inherit (import ./machines.nix) ids relays; in {
 
 Home Manager defaults to `network = false`. Open the listening UDP port yourself for direct incoming connections; NixOS’s `openFirewall` does that on studio. Both modules support `listen`, `advertiseAddress`, `portMapping`, `coordinator`, `authorizedKeys` and `relays`. Home Manager requires `network = true` for a coordinator. To invite a machine not managed by Nix, enable a coordinator and issue a join link. Declared peers aren’t automatically list members.
 
-Nix-generated service configuration is read-only in the app. Home Manager leaves `server.jsonc` alone unless the user service is enabled and there’s configuration to write (for example, `network = true` or a relay list). Setting `listen` alone doesn’t enable incoming access or generate a file. Relays received from a coordinator still work because Axome saves them with membership data. Changes to `programs.axome.settings` replace `settings.jsonc`, so include any settings you want to keep.
+Nix-generated service configuration is read-only in the app. Home Manager leaves `server.jsonc` alone unless both `programs.axome.enable` and `programs.axome.service.enable` are true and there’s configuration to write (for example, `network = true`, `web.enable = true` or a nonempty relay list). Defaults, `startAtLogin` alone and `listen` without `network` don’t generate a file. Relays received from a coordinator still work because Axome saves them with membership data. Changes to `programs.axome.settings` replace `settings.jsonc`, so include any settings you want to keep.
 
 ### Sharing configuration across machines
 

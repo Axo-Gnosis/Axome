@@ -1,5 +1,6 @@
 import { untrack } from 'svelte'
 import { backend } from '$lib/api/backend'
+import { watchCatalog } from '$lib/features/settings/state/catalogs'
 import type { ChatModelCatalog, SettingsChangedEvent } from '$lib/types/backend'
 import { getErrorMessage } from '$lib/utils/client-error'
 import { hostOf } from '$lib/utils/location'
@@ -8,6 +9,7 @@ type ModelState = { catalog: ChatModelCatalog | null; error: string | null }
 
 interface Entry {
   state: ModelState
+  unwatch: () => void
   /** Views showing this folder's catalog; only a held entry refetches on a change. */
   holders: number
   /** The catalog was never loaded, failed to load, or changed on the host since it was read. */
@@ -27,7 +29,8 @@ function entryOf(folderPath: string): Entry {
   let entry = entries.get(folderPath)
   if (!entry) {
     const state = $state<ModelState>({ catalog: null, error: null })
-    entry = { state, holders: 0, stale: true, json: '', load: null, again: false }
+    const unwatch = watchCatalog(hostOf(folderPath), () => invalidate(folderPath, entry!))
+    entry = { state, unwatch, holders: 0, stale: true, json: '', load: null, again: false }
     entries.set(folderPath, entry)
   }
   return entry
@@ -66,10 +69,13 @@ function fetchModels(folderPath: string, entry: Entry): Promise<void> {
   return load
 }
 
-function invalidate(folderPath: string, entry: Entry): void {
-  if (entry.load) entry.again = true
-  else if (entry.holders > 0) void fetchModels(folderPath, entry)
-  else entry.stale = true
+function invalidate(folderPath: string, entry: Entry): Promise<void> | void {
+  if (entry.load) {
+    entry.again = true
+    return entry.load
+  }
+  if (entry.holders > 0) return fetchModels(folderPath, entry)
+  entry.stale = true
 }
 
 /** The folder's catalog as last read; `holdChatModels` or `loadChatModels` is what fetches it. */
@@ -99,13 +105,10 @@ export function holdChatModels(folderPath: string): () => void {
 
 /** Drops the catalogs of removed folders. */
 export function releaseChatModels(gone: (folderPath: string) => boolean): void {
-  for (const folderPath of [...entries.keys()]) if (gone(folderPath)) entries.delete(folderPath)
-}
-
-/** The registry or extensions of `host` changed. */
-export function reloadChatModels(host: string | null): void {
   for (const [folderPath, entry] of entries) {
-    if (hostOf(folderPath) === host) invalidate(folderPath, entry)
+    if (!gone(folderPath)) continue
+    entry.unwatch()
+    entries.delete(folderPath)
   }
 }
 

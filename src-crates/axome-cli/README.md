@@ -6,7 +6,7 @@ Fullscreen terminal client and one-shot CLI for [axo](https://git.ryot.foo/toph/
 
 Unlike the desktop and web app, the CLI can’t select another [machine](../../README.md#allow-other-machines-to-connect), even if it’s paired or on a shared list. `-C` takes a local directory. To work on another computer, SSH into it and run `axome-cli` there.
 
-Install the matching `axome-server` package too. The first client starts `axome-server.service` through your systemd user manager. Without a unit, run `axome-server serve` in another terminal first. Quitting the TUI detaches without stopping chats. A chat open in the TUI counts as seen, so a run you watched there stays out of the desktop's **Needs You**; print-mode runs stay unseen. Marking the open chat Done, here or from another client, starts a new chat. Inline `!` / `!!` commands run in the CLI itself, using the folder environment from the service. In print mode, Ctrl+C or a broken output pipe stops the submitted turn; an unavailable or incompatible service reports the error on stderr and exits with code 2. See [The Axome service](../../README.md#the-axome-service) and the [upgrade note](../../README.md#upgrade-note).
+Install the matching `axome-server` package too. The first client starts `axome-server.service` through your systemd user manager. Without a unit, run `axome-server serve` in another terminal first. Quitting the TUI detaches without stopping chats. Opening a chat as your main conversation immediately marks it seen, including a chat you resume after it finished. Completions while it stays open count as seen too. Inspecting a child or running in print mode doesn’t acknowledge it. Marking the open chat Done, here or from another client, starts a new chat. Inline `!` / `!!` commands run in the CLI itself, using the folder environment from the service. In print mode, Ctrl+C or a broken output pipe stops the submitted turn; an unavailable or incompatible service reports the error on stderr and exits with code 2. See [The Axome service](../../README.md#the-axome-service) and the [upgrade note](../../README.md#upgrade-note).
 
 ## Install
 
@@ -72,6 +72,8 @@ axome-cli [OPTIONS] [PROMPT]
 
 Running `axome-cli` in a terminal opens the fullscreen TUI in the current directory. Passing `-p` / `--print`, `--json`, or piping stdin/stdout runs in one-shot print mode instead. A print-mode turn that ends with a result awaiting review (for example in `--mode plan`) exits with an error, since nothing is saved until the review is accepted; open the session in the TUI or desktop app to accept it. Review actions in the TUI, like the desktop's, wait while a turn runs; **Dismiss** stays available.
 
+In either mode, `--resume` takes priority over `--continue`. The latter waits up to three seconds for a scan of this folder or the whole machine, then chooses the newest non-Done chat from the available index. A refresh of an unrelated folder doesn’t hold it up.
+
 ### Options
 
 | Flag | Description |
@@ -122,7 +124,7 @@ Press `F1` inside `axome-cli` for the built-in reference, or `Ctrl+P` for the Co
 | --- | --- |
 | `Esc Esc` / `Ctrl+T` | Open Session Tree |
 | `Ctrl+P` / `Alt+,` | Command Palette / Settings & Model Roles |
-| `/resume` / `Ctrl+S` | Switch chats (`Tab` for All Chats, `Alt+P` to pin, `Alt+A` for Done). Search `is:done` to reopen a chat with `Enter`, or `path:` to filter by folder. |
+| `/resume` / `Ctrl+S` | Switch chats (`Tab` for All Chats, `Alt+P` to pin, `Alt+A` for Done). Search `is:done` and reopen with `Enter` before pinning, or `path:` to filter by folder. |
 | `Ctrl+M` / `Ctrl+L` | Models & Roles / Providers & Accounts |
 | `Ctrl+D` / `Left` `Right` / `Tab` | Toggle inspector panel / switch top tabs / sub-tabs |
 | Drag seam / `<` `>` / `m` | Resize or expand inspector panel |

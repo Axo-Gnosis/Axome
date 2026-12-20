@@ -104,7 +104,7 @@ fn read_chats(conn: &Connection) -> rusqlite::Result<Vec<ChatRow>> {
     rows.filter_map(Result::transpose).collect()
 }
 
-/// A session carries at most one mark; setting one replaces the other.
+/// Done replaces a pin; only an explicit reopen can clear Done.
 #[derive(Clone, Copy)]
 pub(crate) enum Mark {
     Pinned,
@@ -334,6 +334,12 @@ impl SessionIndexService {
         Ok(())
     }
 
+    pub(crate) fn folder_ready(&self, folder: &Path) -> bool {
+        let jobs = self.jobs.lock();
+        !jobs.active.contains_key(&Target::Sweep)
+            && !jobs.active.contains_key(&Target::Folder(folder.to_owned()))
+    }
+
     pub(crate) fn list(&self) -> Result<ChatList, ApiError> {
         let refreshing = !self.jobs.lock().active.is_empty();
         let chats = read_chats(self.db.read().conn())?;
@@ -397,7 +403,8 @@ impl SessionIndexService {
             conn.execute(
                 "INSERT INTO chat_flags (session_id, mark, marked_at) VALUES (?1, ?2, ?3)
                  ON CONFLICT (session_id) DO UPDATE SET mark = excluded.mark, marked_at = excluded.marked_at,
-                 unseen = CASE WHEN excluded.mark = 'done' THEN 0 ELSE unseen END",
+                 unseen = CASE WHEN excluded.mark = 'done' THEN 0 ELSE unseen END
+                 WHERE mark IS NOT 'done' AND mark IS NOT excluded.mark",
                 params![id, mark.as_str(), now()],
             )
         } else {
@@ -498,14 +505,28 @@ mod tests {
 
     #[test]
     fn done_replaces_pinned_and_clears_unseen() {
-        let (_dir, index, _) = fixture();
-        index.set_mark("one", Mark::Pinned, true).unwrap();
+        let (_dir, index, changes) = fixture();
         index.save_sweep(vec![listing("/a", "one", "t1")]).unwrap();
         assert!(index.set_unseen("one", true).unwrap());
+        // The unseen-only row has a NULL mark, which must still accept a pin.
+        index.set_mark("one", Mark::Pinned, true).unwrap();
+        let chat = index.list().unwrap().chats.pop().unwrap();
+        assert!(chat.pinned && chat.unseen);
         index.set_mark("one", Mark::Done, true).unwrap();
         assert!(!index.set_unseen("one", true).unwrap());
         let chat = index.list().unwrap().chats.pop().unwrap();
         assert!(chat.done && !chat.pinned && !chat.unseen);
+        assert_eq!(changes.len(), 3);
+        index.set_mark("one", Mark::Pinned, true).unwrap();
+        index.set_mark("one", Mark::Pinned, false).unwrap();
+        index.set_mark("one", Mark::Done, true).unwrap();
+        assert!(index.is_done("one"));
+        assert_eq!(changes.len(), 3);
+        index.set_mark("one", Mark::Done, false).unwrap();
+        index.set_mark("one", Mark::Pinned, true).unwrap();
+        index.set_mark("one", Mark::Pinned, true).unwrap();
+        assert!(index.list().unwrap().chats[0].pinned);
+        assert_eq!(changes.len(), 5);
     }
 
     /// V5 must carry a V4 inbox over intact (the next sweep may fail and is only logged),
@@ -608,6 +629,8 @@ mod tests {
         service.schedule(dir.path());
         service.schedule(dir.path());
         assert!(service.list().unwrap().refreshing);
+        assert!(!service.folder_ready(dir.path()));
+        assert!(service.folder_ready(Path::new("/other")));
         assert!(receive.try_recv().is_err());
         drop(permits);
         for _ in 0..2 {
@@ -617,6 +640,11 @@ mod tests {
                 .unwrap();
         }
         assert!(!service.list().unwrap().refreshing);
+        assert!(service.folder_ready(dir.path()));
+        let _permits = service.permits.acquire_many(WORKERS).await.unwrap();
+        service.sweep();
+        assert!(!service.folder_ready(dir.path()));
+        assert!(!service.folder_ready(Path::new("/other")));
         service.shutdown();
         service
             .save_sweep(vec![listing("/a", "late", "t1")])

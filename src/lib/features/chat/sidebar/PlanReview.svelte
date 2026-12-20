@@ -41,15 +41,20 @@
   function accept(then: ChatPlanThen, newSession = false) {
     const path = saveAs.trim()
     if (!canAccept || !path) return
+    const { folderPath } = owner
     run(async () => {
       const outcome = await controller.acceptPlan(review.callId, path, then)
       if ('error' in outcome) return outcome.error
       if (newSession) {
         // The Rust twin is `plan_work_parts` in axome-protocol.
-        await openSeededChat(owner.folderPath, [
-          { type: 'text', text: 'Implement the plan in ' },
-          { type: 'file', path: outcome.path }
-        ])
+        await openSeededChat(
+          folderPath,
+          [
+            { type: 'text', text: 'Implement the plan in ' },
+            { type: 'file', path: outcome.path }
+          ],
+          outcome.path
+        )
       }
       return null
     })

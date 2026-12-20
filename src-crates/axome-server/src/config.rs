@@ -370,7 +370,7 @@ pub(crate) async fn set_coordinator(
 ) -> Result<ServerConfigView, WireError> {
     let _edit = context.config_edit.lock().await;
     let _joining = context.membership.lock().await;
-    if enabled && machines::membership(host).await?.is_some() {
+    if enabled && machines::membership(host, context).await?.is_some() {
         return Err(
             ApiError::InvalidArgument("Leave the managed machine list first.".into()).into(),
         );
@@ -378,10 +378,14 @@ pub(crate) async fn set_coordinator(
     if enabled && !context.config.network() {
         apply_network(host, context, true).await?;
     }
-    on_config(host, context, move |config| {
-        config.write_coordinator(enabled)
-    })
-    .await?;
+    // Serialize authority changes with invitations and roster commits.
+    {
+        let _pairing = context.pairing.lock().await;
+        on_config(host, context, move |config| {
+            config.write_coordinator(enabled)
+        })
+        .await?;
+    }
     context.config_changed();
     context.machines_changed();
     current(context).await
@@ -410,15 +414,15 @@ async fn edit_relays(
 ) -> Result<ServerConfigView, WireError> {
     let _edit = context.config_edit.lock().await;
     on_config(host, context, edit).await?;
+    context.config_changed();
+    if context.config.coordinator() {
+        context.machines_changed();
+    }
     context
         .network
         .refresh_relays(context)
         .await
         .map_err(|e| ApiError::InvalidArgument(e.to_string()))?;
-    context.config_changed();
-    if context.config.coordinator() {
-        context.machines_changed();
-    }
     current(context).await
 }
 

@@ -52,6 +52,11 @@ impl Host {
         self.session_index.list()
     }
 
+    pub fn chats_folder_ready(&self, folder_path: String) -> Result<bool, ApiError> {
+        let folder = resolve_folder(&folder_path)?;
+        Ok(self.session_index.folder_ready(&folder))
+    }
+
     pub fn chat_set_pinned(&self, session_id: String, pinned: bool) -> Result<(), ApiError> {
         self.session_index
             .set_mark(&session_id, Mark::Pinned, pinned)

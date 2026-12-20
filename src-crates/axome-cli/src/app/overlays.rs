@@ -244,7 +244,7 @@ impl App<'_> {
                         *selected = (*selected + 1).min(len.saturating_sub(1));
                     }
                     (false, true, KeyCode::Char(key @ ('a' | 'p'))) => {
-                        if let Some(row) = picked {
+                        if let Some(row) = picked.filter(|row| key != 'p' || !row.done) {
                             let sid = row.session_id;
                             let attached = self.state.session_id() == Some(sid.as_str());
                             let result = if key == 'p' {

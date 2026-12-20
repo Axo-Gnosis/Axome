@@ -180,6 +180,25 @@ export function createAskDraft(blocks: ChatAskBlock[]): AskDraft {
   return { blocks, questions, busy: false, errors: {}, error: null }
 }
 
+/** Raw edits, including incomplete answers. Opening a field or collapsing a row isn't an edit. */
+export function askEdits({ blocks, questions }: AskDraft) {
+  const defaults = createAskDraft(blocks).questions
+  return Object.entries(questions).flatMap(([key, { selected, text, other, note, skipped }]) => {
+    const initial = defaults[key]
+    const sameSelection =
+      selected.length === initial.selected.length && selected.every((value, i) => value === initial.selected[i])
+    if (
+      sameSelection &&
+      text === initial.text &&
+      other === initial.other &&
+      note === initial.note &&
+      skipped === initial.skipped
+    )
+      return []
+    return [{ key, selected, text, other, note, skipped }]
+  })
+}
+
 export function askSections(blocks: ChatAskBlock[]): AskSection[] {
   const sections: AskSection[] = []
   for (const block of blocks) {

@@ -35,7 +35,10 @@ pub enum MachineRoute {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MachineState {
+    /// The route was retired. A new request is needed to dial again.
+    Idle,
     Connected,
+    /// The route is still retrying automatically.
     Unreachable,
 }
 
@@ -71,7 +74,9 @@ pub struct Member {
 pub struct MemberMachine {
     pub id: String,
     pub name: String,
-    pub addresses: Vec<String>,
+    /// Membership grants incoming access regardless of addresses. `None` offers
+    /// no outgoing destination; `Some([])` is relay-only.
+    pub addresses: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

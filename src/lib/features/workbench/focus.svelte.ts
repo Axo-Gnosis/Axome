@@ -32,25 +32,32 @@ async function releaseClaim(folderPath: string): Promise<void> {
   await releaseFolder(folderPath).catch((error) => console.warn('Failed to release folder:', error))
 }
 
+export interface FocusOptions {
+  resolve?: boolean
+  /** Checked on the queue and after awaits, up to the synchronous focus commit. */
+  when?: () => boolean
+  errorTitle?: string
+  /** Report a failed resolve or claim instead of the generic toast; return false to fall back to it. */
+  onError?: (error: unknown) => boolean
+}
+
 /** Claim before publishing focus, and finish selection before another request can replace it. */
 export function focusFolder<T>(
   path: string,
   select: (folderPath: string, changed: boolean) => T | Promise<T>,
-  options?: {
-    resolve?: boolean
-    when?: () => boolean
-    prepare?: (folderPath: string) => boolean | Promise<boolean>
-    errorTitle?: string
-    /** Report a failed resolve or claim instead of the generic toast; return false to fall back to it. */
-    onError?: (error: unknown) => boolean
+  options?: FocusOptions & {
+    /** Return a synchronous commit (false cancels) or null to abandon the claim. */
+    prepare?: (folderPath: string) => Promise<(() => boolean) | null>
   }
 ): Promise<T | null> {
   return queueFocus(async () => {
-    if (options?.when && !options.when()) return null
+    const current = options?.when ?? (() => true)
+    if (!current()) return null
     let folderPath: string
     const previous = activeFolderPath
     try {
       folderPath = normalizeAbsolutePath(options?.resolve ? (await backend.folders.resolve(path)).path : path)
+      if (!current()) return null
       if (folderPath !== previous) {
         try {
           await backend.folders.claim(folderPath)
@@ -63,28 +70,25 @@ export function focusFolder<T>(
         }
       }
     } catch (error) {
-      if (options?.onError?.(error)) return null
+      if (!current() || options?.onError?.(error)) return null
       notify.error(options?.errorTitle ?? 'Could not open folder', getErrorMessage(error))
       return null
     }
 
     const changed = folderPath !== previous
-    if (options?.prepare) {
-      let ready = false
-      try {
-        const prepared = options.prepare(folderPath)
-        ready = typeof prepared === 'boolean' ? prepared : await prepared
-      } finally {
-        if (!ready && changed) await releaseClaim(folderPath)
-      }
-      if (!ready) return null
-    }
-
-    if (changed) publishFocus(folderPath)
+    let committed = false
     try {
+      if (!current()) return null
+      if (options?.prepare) {
+        const commit = await options.prepare(folderPath)
+        if (!commit || !current() || !commit()) return null
+      }
+      if (changed) publishFocus(folderPath)
+      committed = true
       return await select(folderPath, changed)
     } finally {
-      if (changed && previous !== null) {
+      if (changed && !committed) await releaseClaim(folderPath)
+      else if (changed && previous !== null) {
         rememberSidebar(previous)
         await releaseClaim(previous)
       }

@@ -3,11 +3,14 @@
   import { Button } from '$lib/components/ui/button'
   import * as Dialog from '$lib/components/ui/dialog'
   import { Spinner } from '$lib/components/ui/progress'
+  import { notify } from '$lib/features/notifications/state.svelte'
   import { getHostConnection } from '$lib/api/hostConnection.svelte'
   import { getHostClient } from '$lib/api/client'
   import { suspendKeybindings } from '$lib/features/command-palette/shortcuts/keybindings.svelte'
   import { requireNative, type LocalServiceStatus } from '$lib/platform'
   import { getErrorMessage } from '$lib/utils/client-error'
+  import AppShell from './AppShell.svelte'
+  import QuitWindow from './QuitWindow.svelte'
 
   let { children, ready }: { children: Snippet; ready: Promise<void> } = $props()
   const native = requireNative()
@@ -19,6 +22,12 @@
   let unsubscribe: (() => void) | undefined
   let disposed = false
   let revision = 0
+
+  function closeError(title: string, cause: unknown) {
+    const message = getErrorMessage(cause)
+    if (entered && connected) notify.error(title, message)
+    else error = `${title}: ${message}`
+  }
 
   function update(next: LocalServiceStatus) {
     revision++
@@ -93,18 +102,22 @@
   </div>
 {/snippet}
 
-{#if entered}
-  {@render children()}
-  {#if !connected}
-    <Dialog.Root open={true}>
-      <Dialog.Content escapeKeydownBehavior="ignore" interactOutsideBehavior="ignore">
-        <Dialog.Title class="sr-only">Axome Service</Dialog.Title>
-        {@render state()}
-      </Dialog.Content>
-    </Dialog.Root>
-  {/if}
-{:else}
-  <main class="flex h-screen items-center justify-center bg-ground p-5 text-fg">
-    <div class="max-w-lg">{@render state()}</div>
-  </main>
-{/if}
+<QuitWindow onError={closeError}>
+  {#snippet content(closing: boolean)}
+    {#if entered}
+      <AppShell {closing}>{@render children()}</AppShell>
+      {#if !connected && !closing}
+        <Dialog.Root open={true}>
+          <Dialog.Content escapeKeydownBehavior="ignore" interactOutsideBehavior="ignore">
+            <Dialog.Title class="sr-only">Axome Service</Dialog.Title>
+            {@render state()}
+          </Dialog.Content>
+        </Dialog.Root>
+      {/if}
+    {:else}
+      <main class="flex h-screen items-center justify-center bg-ground p-5 text-fg" inert={closing}>
+        <div class="max-w-lg">{@render state()}</div>
+      </main>
+    {/if}
+  {/snippet}
+</QuitWindow>

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { untrack } from 'svelte'
+  import { outcomeUnknown } from '$lib/api/client.protocol'
   import * as Alert from '$lib/components/ui/alert'
   import { Button } from '$lib/components/ui/button'
   import * as Dialog from '$lib/components/ui/dialog'
@@ -19,12 +20,16 @@
     copying = true
     error = ''
     try {
-      await copyChat(source, target, mode)
-      closeCopyChatDialog()
+      if (await copyChat(source, target, mode)) {
+        closeCopyChatDialog()
+        return
+      }
     } catch (cause) {
-      error = getErrorMessage(cause)
-      copying = false
+      error = outcomeUnknown(cause)
+        ? 'The copy may have succeeded. Check the destination before trying again.'
+        : getErrorMessage(cause)
     }
+    copying = false
   }
 </script>
 

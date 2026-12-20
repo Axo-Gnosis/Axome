@@ -12,6 +12,7 @@ mod events;
 mod file_stream;
 mod folders;
 mod instance;
+mod inventory;
 mod lsp_stream;
 mod machines;
 mod membership;

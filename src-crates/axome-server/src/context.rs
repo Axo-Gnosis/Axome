@@ -1,22 +1,16 @@
 use crate::{
-    config::RunningConfig, events::HostEvents, folders::FolderRegistry, membership,
-    network::NetworkSlot, route, runs::RunRegistry, session::Session,
+    config::RunningConfig, events::HostEvents, folders::FolderRegistry, inventory::Inventory,
+    membership, network::NetworkSlot, route, runs::RunRegistry, session::Session,
 };
 use axome_client::MachineId;
-use axome_core::{
-    errors::ApiError, services::settings_resolution::resolve_effective_settings_for_folder_path,
-    Host,
-};
+use axome_core::{errors::ApiError, Host};
 use axome_protocol::{
+    machines::Machine,
     rpc::{EventFrame, HostEventWire, WireError},
-    settings::MachineSettings,
 };
-use std::{
-    collections::BTreeMap,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
 };
 use tokio::sync::{Mutex, Semaphore};
 
@@ -50,8 +44,7 @@ pub(crate) struct ServerContext {
     pub membership: Mutex<Option<membership::Worker>>,
     pub folders: Arc<FolderRegistry>,
     pub host_events: HostEvents,
-    /// The machines last announced as `MachinesChanged`; see `global_settings_changed`.
-    machines: parking_lot::Mutex<BTreeMap<String, MachineSettings>>,
+    pub inventory: Inventory,
     pub runs: RunRegistry,
     /// Per-connection LSP streams, keyed by session id. A session's stream
     /// owns its server: closing it kills the process.
@@ -64,20 +57,6 @@ impl ServerContext {
             host: None,
             event: HostEventWire::MachinesChanged(()),
         }));
-    }
-
-    /// Announces the global settings change if it altered the machines. Explicit
-    /// writes and filesystem notifications can report the same edit, and every
-    /// announcement can start a coordinator sync, so only a real change counts.
-    pub(crate) fn global_settings_changed(&self) {
-        let machines = resolve_effective_settings_for_folder_path(&self.dirs, None)
-            .settings
-            .machines;
-        let mut announced = self.machines.lock();
-        if *announced != machines {
-            *announced = machines;
-            self.machines_changed();
-        }
     }
 
     /// The budget an RPC to `destination` runs under: local execution or forwarding.
@@ -111,7 +90,14 @@ impl ServerContext {
             None,
             &Default::default(),
         );
-        Self::new(local.id(), identity, host.dirs.clone(), config, events)
+        Self::new(
+            local.id(),
+            identity,
+            host.dirs.clone(),
+            config,
+            events,
+            Vec::new(),
+        )
     }
 
     pub(crate) fn new(
@@ -120,10 +106,9 @@ impl ServerContext {
         dirs: axome_core::HostDirs,
         config: RunningConfig,
         host_events: HostEvents,
+        managed: Vec<Machine>,
     ) -> Self {
-        let machines = resolve_effective_settings_for_folder_path(&dirs, None)
-            .settings
-            .machines;
+        let inventory = Inventory::new(&dirs, managed);
         Self {
             local_client,
             identity: Arc::new(identity),
@@ -143,7 +128,7 @@ impl ServerContext {
             membership: Mutex::new(None),
             folders: Arc::new(FolderRegistry::default()),
             host_events,
-            machines: parking_lot::Mutex::new(machines),
+            inventory,
             lsp: crate::lsp_stream::LspStreams::new(),
             runs: RunRegistry::default(),
         }

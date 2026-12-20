@@ -401,7 +401,7 @@ mod tests {
             1,
             Duration::days(7),
         ));
-        let folder = root.canonicalize().unwrap();
+        let folder = root.canonicalize().unwrap().join("deleted");
         let folder_path = folder.to_string_lossy().into_owned();
         let shell = PtyKind::Shell { preset: None };
         let mut old = run("old");
@@ -440,6 +440,21 @@ mod tests {
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].run_id, "new");
         assert_eq!(store.exit_status("old").unwrap(), None);
+        assert!(!folder.exists());
+
+        let mut unverifiable = run("unknown");
+        unverifiable.identity = None;
+        store.put(&unverifiable, |_| {}).unwrap();
+        assert!(matches!(
+            host.terminal_action(
+                folder_path,
+                "unknown".into(),
+                PtyKind::Shell { preset: None },
+                close
+            ),
+            Err(crate::errors::ApiError::NotFound(_))
+        ));
+        assert!(store.exit_status("unknown").unwrap().is_some());
         host.shutdown();
     }
 

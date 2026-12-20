@@ -252,7 +252,7 @@ export function setShowHidden(folderPath: string, showHidden: boolean): void {
  * collapsed directories, which `openDir` shows from cache and re-reads on expand; a
  * change to what a listing contains (hidden files, settings) re-reads all.
  */
-function refreshFolderTree(folderPath: string, expandedOnly = false): Promise<void> {
+export function refreshFolderTree(folderPath: string, expandedOnly = false): Promise<void> {
   const tree = folders.get(folderPath)
   if (!tree) return Promise.resolve()
   const dirs = expandedOnly

@@ -27,7 +27,7 @@ use tokio::{
     time::timeout,
 };
 
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const STREAM_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const UNAUTHORIZED_ACK_TIMEOUT: Duration = Duration::from_secs(2);

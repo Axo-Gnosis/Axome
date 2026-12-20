@@ -3,30 +3,23 @@ import type { PtyStreamHandle } from '$lib/api/client.streams'
 import type { TerminalDescriptor } from '$lib/features/terminal/identity'
 import type { TerminalTab } from '$lib/features/workbench/model'
 import { installPlatform, type Platform } from '$lib/platform'
-import { useScratchStorage } from './testStorage'
+import { useRunes, useScratchStorage } from './testStorage'
 import assert from 'node:assert/strict'
 import { test, type TestContext } from 'node:test'
 
-// Bun loads these Svelte state modules without compiling runes.
-const value = <T>(initial: T) => initial
-const runes = {
-  $state: Object.assign(value, { raw: value }),
-  $derived: Object.assign(value, { by: <T>(read: () => T) => read() })
-}
-Object.assign(globalThis, runes)
-
+using runes = { [Symbol.dispose]: useRunes() }
 const { releaseAllEntries } = await import('$lib/features/chat/registry')
 const { restartShell, startShell } = await import('$lib/features/shells/service.svelte')
 const { closeRightTabWithChecks } = await import('./actions.svelte')
-const { clearFolderFocus } = await import('./focus.svelte')
-const { getOpenItems, reconcile, removeOpenItems, retainChat } = await import('./openItems.svelte')
+const { clearFolderFocus, getActiveFolderPath } = await import('./focus.svelte')
+const { getOpenItems, getSelectedItem, reconcile, removeOpenItems, retainChat } = await import('./openItems.svelte')
 const { flushWorkbench } = await import('./persistence')
 const { closeRightTabs, getActiveRightTab, getRightTab, toggleSplit } = await import('./rightPane.svelte')
 const { attachTerminal, getTerminalManager } = await import('./surfaces/terminal/manager')
+const { getTerminalPreview, dismissTerminalPreview, closePreviewedRun } =
+  await import('./surfaces/terminal/preview.svelte')
 const { clearAllNotifications } = await import('$lib/features/notifications/state.svelte')
-const terminals = await import('$lib/features/terminal/registry').finally(() => {
-  for (const name of Object.keys(runes)) Reflect.deleteProperty(globalThis, name)
-})
+const terminals = await import('$lib/features/terminal/registry')
 
 const folderPath = '/project'
 const shell: TerminalDescriptor = {
@@ -45,11 +38,12 @@ function registration(): PtyStreamHandle {
 
 function workbench(t: TestContext) {
   // Opening a folder also initializes its chat controller and view.
-  Object.assign(globalThis, runes)
+  const restoreRunes = useRunes()
   installPlatform({ native: null } as Platform)
-  t.mock.method(backend.folders, 'claim', async () => {})
+  const claim = t.mock.method(backend.folders, 'claim', async () => {})
   t.mock.method(backend.folders, 'release', async () => {})
   const host = {
+    claim,
     start: t.mock.method(backend.shells, 'start', (_params: Parameters<typeof backend.shells.start>[0]) =>
       registration()
     ),
@@ -59,6 +53,8 @@ function workbench(t: TestContext) {
   const restoreStorage = useScratchStorage()
   t.after(async () => {
     try {
+      const preview = getTerminalPreview()
+      if (preview) dismissTerminalPreview(preview)
       terminals.releaseAll()
       await closeRightTabs(() => true)
       removeOpenItems(() => true)
@@ -72,7 +68,7 @@ function workbench(t: TestContext) {
       flushWorkbench()
     } finally {
       restoreStorage()
-      for (const name of Object.keys(runes)) Reflect.deleteProperty(globalThis, name)
+      restoreRunes()
     }
   })
   return host
@@ -106,6 +102,51 @@ test('attach reveals one tab and hiding or unmounting it never launches or stops
   assert.equal(host.start.mock.callCount(), 0)
   assert.equal(host.stop.mock.callCount(), 0)
   assert.equal(host.close.mock.callCount(), 0)
+})
+
+test('only a finished run with a missing folder previews, without changing focus or stealing its tab', async (t) => {
+  const host = workbench(t)
+  await attachTerminal(shell)
+  const tab = activeTerminal()
+  const manager = getTerminalManager(tab)
+  const selected = getSelectedItem()
+  const missing = { kind: 'folderMissing', path: folderPath, message: 'Folder not found' }
+  const resolve = t.mock.method(backend.folders, 'resolve', async (path: string) => {
+    throw { ...missing, path }
+  })
+  // The previously claimed directory disappeared while still focused.
+  assert.equal(await attachTerminal(shell, true), null)
+  assert.equal(getTerminalPreview(), shell)
+  dismissTerminalPreview(shell)
+  assert.equal(getTerminalPreview(), null)
+  assert.equal(host.close.mock.callCount(), 0)
+
+  const task = { ...shell, folderPath: 'axome://remote/gone', terminalKind: 'task', taskId: 'build' } as const
+  resolve.mock.mockImplementationOnce(async () => {
+    throw { kind: 'hostUnavailable', message: 'Folder not found' }
+  })
+  await attachTerminal(task, true)
+  assert.equal(getTerminalPreview(), null)
+  assert.equal(host.claim.mock.callCount(), 1, 'only the initial split claimed a folder')
+  host.claim.mock.mockImplementationOnce(async () => {
+    throw { ...missing, path: task.folderPath }
+  })
+  assert.equal(await attachTerminal(task, false), null)
+  assert.equal(getTerminalPreview(), null)
+  assert.equal(await attachTerminal(task, true), null)
+  assert.equal(getTerminalPreview(), task)
+  assert.equal(getActiveFolderPath(), folderPath)
+  assert.equal(getSelectedItem(), selected)
+  assert.equal(activeTerminal(), tab)
+  host.close.mock.mockImplementationOnce(async () => {
+    throw new Error('deletion failed')
+  })
+  await assert.rejects(closePreviewedRun(task), /deletion failed/)
+  assert.equal(getTerminalPreview(), task)
+  await closePreviewedRun(task)
+  assert.equal(getTerminalPreview(), null)
+  assert.deepEqual(host.close.mock.calls[1].arguments, [task.folderPath, task.runId, { type: 'task', taskId: 'build' }])
+  assert.equal(getTerminalManager(tab), manager, 'equal IDs on another host stay independent')
 })
 
 test('tab close removes the tab only after the host run closes', async (t) => {

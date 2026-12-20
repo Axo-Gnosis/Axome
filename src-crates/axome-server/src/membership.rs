@@ -3,17 +3,16 @@
 use crate::{auth, context::ServerContext, coordinator, route};
 use anyhow::Context;
 use axome_client::{parse_id, Client, ClientError, MachineId};
-use axome_core::{errors::ApiError, HostDirs};
+use axome_core::errors::ApiError;
 use axome_protocol::{
-    machines::{MemberList, MemberMachine, MemberSync, Membership},
-    rpc::{EventFrame, HostEventWire},
+    machines::{Machine, MachineSource, MemberList, MemberMachine, MemberSync, Membership},
+    rpc::{EventFrame, HostEventWire, WireError},
     server_config::SharedRelay,
-    settings::MachineSettings,
 };
 use chrono::Utc;
 use futures_util::{FutureExt, StreamExt};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, io, path::Path, sync::Arc, time::Duration};
+use std::{collections::HashSet, io, path::Path, sync::Arc, time::Duration};
 use tokio::{sync::oneshot, task::JoinHandle};
 
 const FILE: &str = "membership.json";
@@ -33,8 +32,35 @@ fn read(data: &Path) -> io::Result<Option<Mirror>> {
     coordinator::read(data, FILE)
 }
 
-pub(crate) fn machines(data: &Path) -> io::Result<Vec<MemberMachine>> {
-    Ok(read(data)?.map(|m| m.machines).unwrap_or_default())
+impl Mirror {
+    fn new(key: MachineId, list: MemberList) -> Self {
+        Self {
+            coordinator_id: key.to_string(),
+            synced_at: Utc::now().to_rfc3339(),
+            machines: list.machines,
+            relays: list.relays,
+        }
+    }
+
+    fn grants(&self) -> HashSet<&str> {
+        std::iter::once(self.coordinator_id.as_str())
+            .chain(self.machines.iter().map(|m| m.id.as_str()))
+            .collect()
+    }
+
+    fn destinations(self) -> Vec<Machine> {
+        self.machines
+            .into_iter()
+            .filter_map(|m| {
+                Some(Machine {
+                    id: m.id,
+                    name: m.name,
+                    addresses: m.addresses?,
+                    source: MachineSource::Coordinator,
+                })
+            })
+            .collect()
+    }
 }
 
 pub(crate) fn relays(data: &Path) -> io::Result<Vec<SharedRelay>> {
@@ -52,15 +78,12 @@ pub(crate) fn authorized(data: &Path, id: &str) -> bool {
     }
 }
 
-pub(crate) fn get(
-    data: &Path,
-    machines: &BTreeMap<String, MachineSettings>,
-) -> io::Result<Option<Membership>> {
+pub(crate) fn get(data: &Path, machines: &[Machine]) -> io::Result<Option<Membership>> {
     Ok(read(data)?.map(|m| {
         let coordinator_name = machines
             .iter()
-            .find(|(_, remote)| remote.id == m.coordinator_id)
-            .map(|(name, _)| name.clone())
+            .find(|remote| remote.id == m.coordinator_id)
+            .map(|remote| remote.name.clone())
             .or_else(|| {
                 m.machines
                     .iter()
@@ -82,17 +105,23 @@ pub(crate) struct Worker {
 }
 
 /// The coordinator a stored list follows. Checked before the engine starts.
-pub(crate) fn resumable(data: &Path, coordinator: bool) -> anyhow::Result<Option<MachineId>> {
+pub(crate) fn resumable(
+    data: &Path,
+    coordinator: bool,
+) -> anyhow::Result<(Option<MachineId>, Vec<Machine>)> {
     let Some(mirror) =
         read(data).with_context(|| format!("cannot read {}", data.join(FILE).display()))?
     else {
-        return Ok(None);
+        return Ok((None, Vec::new()));
     };
     anyhow::ensure!(
         !coordinator,
         "Leave the managed machine list before enabling the coordinator"
     );
-    Ok(Some(parse_id(&mirror.coordinator_id)?))
+    Ok((
+        Some(parse_id(&mirror.coordinator_id)?),
+        mirror.destinations(),
+    ))
 }
 
 pub(crate) async fn resume(context: &Arc<ServerContext>, key: MachineId) {
@@ -107,7 +136,13 @@ async fn stop_worker(slot: &mut Option<Worker>) -> Option<Client> {
 
 pub(crate) async fn stop(context: &ServerContext) {
     let mut slot = context.membership.lock().await;
-    if let Some(client) = stop_worker(&mut slot).await {
+    finish_removal(&mut slot).await;
+}
+
+/// A NotMember worker may still be publishing after unlinking its mirror.
+/// Wait for it before a new join installs temporary relay pins.
+pub(crate) async fn finish_removal(slot: &mut Option<Worker>) {
+    if let Some(client) = stop_worker(slot).await {
         client.close();
     }
 }
@@ -119,94 +154,57 @@ pub(crate) async fn join(
     client: Client,
     relays: Vec<SharedRelay>,
 ) -> Result<(), ApiError> {
-    let data = context.dirs.data.clone();
-    tokio::task::spawn_blocking(move || {
-        coordinator::write(
-            &data,
-            FILE,
-            &Mirror {
-                coordinator_id: key.to_string(),
-                synced_at: Utc::now().to_rfc3339(),
-                machines: Vec::new(),
-                relays,
-            },
-        )
-    })
-    .await??;
-    context.config_changed();
+    let list = MemberList {
+        machines: Vec::new(),
+        relays,
+    };
+    update(context, Some(Mirror::new(key, list))).await?;
     let (ready, first) = oneshot::channel();
     *slot = Some(start(context.clone(), key, Some(client), Some(ready)));
     // The join is durable even if the first sync fails; retries belong to the worker.
-    if first.await.is_err() {
-        context.machines_changed();
-    }
+    let _ = first.await;
     Ok(())
 }
 
 pub(crate) async fn leave(context: &Arc<ServerContext>) -> Result<(), ApiError> {
     let mut slot = context.membership.lock().await;
-    let client = stop_worker(&mut slot).await;
     let data = context.dirs.data.clone();
     let Some(mirror) = tokio::task::spawn_blocking(move || read(&data)).await?? else {
         return Ok(());
     };
     let key =
         parse_id(&mirror.coordinator_id).map_err(|e| ApiError::InvalidArgument(e.to_string()))?;
+    let client = stop_worker(&mut slot).await;
     // A disconnected worker may be backing off. Try once without delaying leave indefinitely.
-    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+    let response = tokio::time::timeout(Duration::from_secs(2), async {
         let client = match client {
             Some(client) => client,
-            None => connect(context, key).await?,
+            None => connect(context, key).await.ok()?,
         };
-        let _ = client.machines_leave().await;
+        let result = client.machines_leave().await;
         client.close();
-        Ok::<_, anyhow::Error>(())
+        Some(result)
     })
     .await;
-    match forget(context, mirror).await {
-        Ok(relays) => relays.map_err(|e| ApiError::InvalidArgument(e.to_string())),
-        Err(error) => {
+    // Offline notification is best effort. An explicit grant handoff failure
+    // is different: keep the mirror so the user can retry after repair.
+    if let Ok(Some(Err(ClientError::Wire(error)))) = response {
+        if !matches!(error, WireError::Unauthorized { .. }) {
             *slot = Some(start(context.clone(), key, None, None));
-            Err(error.into())
+            return Err(ApiError::InvalidArgument(
+                "The coordinator could not save your departure. You are still following its list. Try leaving again.".into(),
+            ));
         }
     }
-}
-
-/// Drop the list on this machine: the mirror, the access its machines had
-/// through it, and its relays. Direct pairings stay. Shared by leave and a
-/// worker told `NotMember`. `Err` means the mirror is still on disk; the inner
-/// result is the relay refresh, and config listeners hear about it either way.
-async fn forget(context: &ServerContext, mirror: Mirror) -> io::Result<Result<(), ClientError>> {
-    tokio::fs::remove_file(context.dirs.data.join(FILE)).await?;
-    let mut removed: Vec<_> = mirror.machines.into_iter().map(|m| m.id).collect();
-    if !removed.contains(&mirror.coordinator_id) {
-        removed.push(mirror.coordinator_id);
+    if let Err(error) = update(context, None).await {
+        *slot = Some(start(context.clone(), key, None, None));
+        return Err(error);
     }
-    invalidate(context, removed).await;
-    let relays = context.network.refresh_relays(context).await;
-    context.config_changed();
-    Ok(relays)
-}
-
-/// The coordinator no longer lists this machine. Runs inside the worker, so it
-/// must not take the membership lock that `join` and `stop` hold while they
-/// wait for the worker.
-async fn removed(context: &ServerContext) -> anyhow::Result<()> {
-    let data = context.dirs.data.clone();
-    let Some(mirror) = tokio::task::spawn_blocking(move || read(&data)).await?? else {
-        return Ok(());
-    };
-    if let Err(error) = forget(context, mirror).await? {
-        tracing::warn!(%error, "cannot refresh relays after leaving the machine list");
-    }
-    tracing::info!("the coordinator no longer lists this machine; dropped its machine list");
     Ok(())
 }
 
 async fn connect(context: &ServerContext, key: MachineId) -> anyhow::Result<Client> {
-    let address = route::machine_hints(context, key)
-        .await
-        .map_err(anyhow::Error::msg)?;
+    let address = route::machine_hints(context, key).map_err(anyhow::Error::msg)?;
     Ok(route::dial(context, key, &address).await?)
 }
 
@@ -243,9 +241,12 @@ fn start(
                         Ok(End::NotMember) => {
                             client.close();
                             // A failed cleanup keeps the worker: the next sync retries it.
-                            match removed(&context).await {
-                                Ok(()) => return None,
-                                Err(error) => error,
+                            match update(&context, None).await {
+                                Ok(()) => {
+                                    tracing::info!("the coordinator no longer lists this machine; dropped its machine list");
+                                    return None;
+                                }
+                                Err(error) => error.into(),
                             }
                         }
                         Err(error) => {
@@ -268,7 +269,7 @@ fn start(
 }
 
 async fn follow(
-    context: &ServerContext,
+    context: &Arc<ServerContext>,
     key: MachineId,
     client: &Client,
     stopped: &mut oneshot::Receiver<()>,
@@ -292,17 +293,7 @@ async fn follow(
         let MemberSync::Members(machines) = reply else {
             return Ok(End::NotMember);
         };
-        let dirs = context.dirs.clone();
-        let (removed, changed) =
-            tokio::task::spawn_blocking(move || replace(&dirs, key, machines)).await??;
-        if changed {
-            context.network.refresh_relays(context).await?;
-            context.config_changed();
-        }
-        invalidate(context, removed).await;
-        if let Some(ready) = first.take() {
-            let _ = ready.send(());
-        }
+        update(context, Some(Mirror::new(key, machines))).await?;
         let Some(events) = stream.as_mut() else {
             let events = tokio::select! {
                 _ = &mut *stopped => return Ok(End::Stopped),
@@ -324,6 +315,9 @@ async fn follow(
             })));
             continue;
         };
+        if let Some(ready) = first.take() {
+            let _ = ready.send(());
+        }
         *delay = 1;
         // The pinned stream buffers changes during the request and disk write.
         // Drain that burst into exactly one follow-up, never concurrent syncs.
@@ -346,43 +340,159 @@ async fn follow(
     }
 }
 
-fn replace(dirs: &HostDirs, key: MachineId, list: MemberList) -> io::Result<(Vec<String>, bool)> {
-    let previous = read(&dirs.data)?;
-    let changed = previous.as_ref().is_none_or(|m| m.relays != list.relays);
-    let mirror = Mirror {
-        coordinator_id: key.to_string(),
-        synced_at: Utc::now().to_rfc3339(),
-        machines: list.machines,
-        relays: list.relays,
-    };
-    coordinator::write(&dirs.data, FILE, &mirror)?;
-    let removed = previous
-        .into_iter()
-        .flat_map(|m| m.machines)
-        .filter(|m| !mirror.machines.iter().any(|new| new.id == m.id))
-        .map(|m| m.id)
-        .collect();
-    Ok((removed, changed))
-}
-
-async fn invalidate(context: &ServerContext, removed: Vec<String>) {
-    for id in removed {
-        let Ok(key) = parse_id(&id) else {
-            continue;
-        };
-        let dirs = context.dirs.clone();
-        let extra = context.config.authorized_keys_file.clone();
-        if !tokio::task::spawn_blocking(move || {
-            auth::is_authorized(&dirs.config, &dirs.data, key, extra.as_deref())
-        })
-        .await
-        .unwrap_or(false)
-        {
-            let _ = context.revoked.send(key);
-        }
-        if route::machine_hints(context, key).await.is_err() {
-            route::close_machine(context, &id).await;
+/// Under the pairing lock, so a concurrent direct grant or revocation cannot
+/// race the effective access check after replacing the mirror.
+fn commit(context: &ServerContext, next: Option<Mirror>) -> io::Result<(Vec<Machine>, bool)> {
+    let data = &context.dirs.data;
+    let previous = read(data)?;
+    if let Some(mirror) = &next {
+        coordinator::write(data, FILE, mirror)?;
+    } else if previous.is_some() {
+        std::fs::remove_file(data.join(FILE))?;
+        coordinator::sync_committed_dir(data);
+    }
+    let relays_changed = previous.as_ref().map(|m| &m.relays) != next.as_ref().map(|m| &m.relays);
+    if let Some(previous) = previous {
+        let retained = next.as_ref().map(Mirror::grants).unwrap_or_default();
+        let mut removed = previous.grants();
+        removed.retain(|id| !retained.contains(id));
+        if !removed.is_empty() {
+            // Check the remaining grants once, not the entire new mirror for
+            // each removed peer. A broken roster cannot negate direct grants.
+            let config = &context.dirs.config;
+            let extra = context.config.authorized_keys_file.as_deref();
+            let paired = auth::list(config, data, extra).unwrap_or_else(|error| {
+                tracing::warn!(%error, "cannot read coordinator roster");
+                auth::direct_devices(config, extra)
+            });
+            for device in paired {
+                removed.remove(device.id.as_str());
+            }
+            for key in removed.into_iter().filter_map(|id| parse_id(id).ok()) {
+                let _ = context.revoked.send(key);
+            }
         }
     }
-    context.machines_changed();
+    Ok((
+        next.map(Mirror::destinations).unwrap_or_default(),
+        relays_changed,
+    ))
+}
+
+/// NotMember runs inside the worker, so this must never acquire the
+/// membership lock held by join and stop.
+async fn update(context: &Arc<ServerContext>, next: Option<Mirror>) -> Result<(), ApiError> {
+    let (machines, relays_changed) = {
+        let _pairing = context.pairing.lock().await;
+        let context = context.clone();
+        tokio::task::spawn_blocking(move || commit(&context, next)).await??
+    };
+    context.mirror_changed(machines).await;
+    if relays_changed {
+        context.config_changed();
+        // The slot owns retries even after leave or NotMember stops this worker.
+        let _ = context.network.refresh_relays(context).await;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::RunningConfig;
+    use axome_client::Identity;
+    use axome_core::HostDirs;
+    use std::fs;
+
+    #[tokio::test]
+    async fn revocation_is_immediate_and_relay_retry_outlives_leave() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dirs = HostDirs::under(temp.path());
+        fs::create_dir_all(&dirs.data)?;
+        let token = temp.path().join("token");
+        fs::write(&token, "first")?;
+        let identity = Identity::load_or_generate(&dirs.config, "server")?;
+        let coordinator = Identity::load_or_generate(&dirs.data, "coordinator")?.id();
+        let peer = Identity::load_or_generate(&dirs.data, "peer")?.id();
+        let config = RunningConfig::new(
+            identity.id(),
+            dirs.config.join("server.jsonc"),
+            None,
+            &serde_json::from_value(serde_json::json!({
+                "relays": [{"url": "http://127.0.0.1:1", "tokenFile": token}]
+            }))?,
+        );
+        // Existing mirrors encoded addresses as arrays. Even an empty array
+        // is a destination, unlike a member who accepts no connections.
+        let path = dirs.data.join(FILE);
+        fs::write(&path, "{")?;
+        assert!(resumable(&dirs.data, false).is_err());
+        coordinator::write(
+            &dirs.data,
+            FILE,
+            &serde_json::json!({
+                "coordinator_id": coordinator.to_string(), "synced_at": "2026-01-01T00:00:00Z",
+                "machines": [{"id": peer.to_string(), "name": "peer", "addresses": []}],
+                "relays": [{"url": "http://127.0.0.1:2"}]
+            }),
+        )?;
+        let (key, managed) = resumable(&dirs.data, false)?;
+        assert_eq!(key, Some(coordinator));
+        assert_eq!(managed.len(), 1);
+        let context = Arc::new(ServerContext::new(
+            identity.id(),
+            identity,
+            dirs,
+            config,
+            tokio::sync::broadcast::channel(16).0,
+            managed,
+        ));
+        let network = context.network.get(&context).await?;
+        let mut revoked = context.revoked.subscribe();
+        let mut mirror = read(&context.dirs.data)?.unwrap();
+        mirror.machines[0].addresses = None;
+        update(&context, Some(mirror)).await?;
+        assert!(route::machine_hints(&context, peer).is_err());
+        assert!(authorized(&context.dirs.data, &peer.to_string()));
+        assert!(revoked.is_empty());
+
+        fs::remove_file(&token)?;
+        let mut mirror = read(&context.dirs.data)?.unwrap();
+        mirror.machines.clear();
+        mirror.relays[0].url = "http://127.0.0.1:3".into();
+        update(&context, Some(mirror)).await?;
+        assert_eq!(revoked.try_recv()?, peer);
+
+        // A second sync with unchanged relays must not clear the pending retry.
+        update(&context, read(&context.dirs.data)?).await?;
+        fs::write(&token, "repaired")?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !network
+                .address_of(peer, &[])
+                .await
+                .relay_urls()
+                .any(|url| url.port() == Some(3))
+            {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await?;
+
+        fs::remove_file(&token)?;
+        update(&context, None).await?;
+        assert_eq!(revoked.try_recv()?, coordinator);
+        assert!(!path.exists());
+        assert_eq!(network.address_of(peer, &[]).await.relay_urls().count(), 2);
+
+        // No worker, coordinator, new request or roster edit to drive repair.
+        fs::write(token, "repaired")?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while network.address_of(peer, &[]).await.relay_urls().count() != 1 {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await?;
+        context.network.stop().await;
+        Ok(())
+    }
 }

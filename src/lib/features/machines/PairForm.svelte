@@ -6,8 +6,8 @@
   import { Checkbox } from '$lib/components/ui/checkbox'
   import { Input } from '$lib/components/ui/input'
   import { notify } from '$lib/features/notifications/state.svelte'
-  import { getMachines } from './state.svelte'
-  import { pairCommand, pairForm, parsePairLink } from './pairing.svelte'
+  import { getMachines, machineName } from './state.svelte'
+  import { machineNameError, pairCommand, pairForm, pairingFailure, parsePairLink } from './pairing.svelte'
 
   let {
     network,
@@ -28,23 +28,24 @@
   const input = $derived(pairForm.input.trim())
   const link = $derived(parsePairLink(input))
   const typingLink = $derived(input.startsWith('axome-pair:'))
-  const match = $derived(link && machines.find((machine) => machine.id === link.id))
 
   // Never suggest replacing an unrelated machine with the same name.
   const suggestedName = $derived.by(() => {
-    if (match) return match.name
-    const base = link?.name ?? ''
+    if (!link) return ''
+    const match = machines.find((machine) => machine.id === link.id)
+    if (match?.source === 'direct') return match.name
+    const base = match?.name ?? link.name
+    const taken = new Set(machines.filter(({ id }) => id !== link.id).map(({ name }) => name))
     let candidate = base
-    let suffix = 2
-    while (machines.some((machine) => machine.name === candidate)) candidate = base + '-' + suffix++
+    for (let suffix = 2; taken.has(candidate); suffix++) candidate = `${base}-${suffix}`
     return candidate
   })
 
   const name = $derived(pairForm.name ?? suggestedName)
-  const validName = $derived(/^[A-Za-z0-9_-]+$/.test(name))
+  const nameError = $derived(link && machineNameError(machines, link.id, name, 'pair'))
   const existing = $derived(machines.find((machine) => machine.source === 'direct' && machine.name === name))
   const blocked = $derived(link?.join && joinBlocked)
-  const repairTarget = $derived(pairForm.name !== null && existing ? pairForm.name : null)
+  const repairTarget = $derived(pairForm.name !== null && existing ? machineName(existing.id) : null)
 
   const command = $derived.by(() => {
     if (!input) return existing?.addresses[0] ? pairCommand(existing.addresses[0]) : null
@@ -73,7 +74,7 @@
   }
 
   async function pair(): Promise<void> {
-    if (busy || !link || !validName || blocked) return
+    if (busy || !link || nameError || blocked) return
     busy = true
     error = ''
     const { join } = link
@@ -92,10 +93,8 @@
         join ? `Joined ${machine.name}'s machines` : replacing ? `Re-paired ${machine.name}` : `Paired ${machine.name}`
       )
       if (submitted === input) reset()
-    } catch {
-      // Never surface backend text here: authentication errors may contain the submitted secret.
-      error =
-        'Pairing failed. The link may have expired or the machine is unreachable. Request a fresh link and try again.'
+    } catch (cause) {
+      error = pairingFailure(cause)
     } finally {
       busy = false
     }
@@ -161,13 +160,13 @@
         <span class="w-24 shrink-0 text-sm text-muted">Name</span>
         <Input
           bind:value={() => name, (value) => (pairForm.name = value)}
-          aria-invalid={!validName || undefined}
+          aria-invalid={!!nameError || undefined}
           disabled={busy}
           class="text-sm"
         />
       </label>
-      {#if !validName}
-        <p class="text-sm text-danger" role="alert">Use only letters, numbers, underscores and hyphens.</p>
+      {#if nameError}
+        <p class="text-sm text-danger" role="alert">{nameError}</p>
       {:else if existing && existing.id !== link.id}
         <Alert.Root variant="warning">A different machine is saved as “{name}”. Re-pairing replaces it.</Alert.Root>
       {:else if existing}
@@ -197,7 +196,7 @@
         <p class="text-sm text-fg">Pair with {name}. You'll be able to open {name}.</p>
       {/if}
       <div class="flex justify-end">
-        <Button type="submit" size="sm" variant="accent" disabled={busy || !validName || !!blocked}>
+        <Button type="submit" size="sm" variant="accent" disabled={busy || !!nameError || !!blocked}>
           {busy ? 'Pairing…' : link.join ? 'Join list' : existing ? `Re-pair ${name}` : `Pair ${name}`}
         </Button>
       </div>

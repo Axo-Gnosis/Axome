@@ -1,17 +1,16 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import { platform } from '$lib/platform'
-  import * as terminals from '$lib/features/terminal/registry'
-  import { releaseAllEntries } from '$lib/features/chat/registry'
   import { backend } from '$lib/api/backend'
-  import { refreshChatModels, reloadChatModels } from '$lib/features/chat/models.svelte'
+  import { refreshChatModels } from '$lib/features/chat/models.svelte'
+  import { refreshCatalogs } from '$lib/features/settings/state/catalogs'
+  import { refreshAccountUsage } from '$lib/features/accounts/state.svelte'
   import { refreshNotesForFolder } from '$lib/features/notes/state.svelte'
   import { refreshNixForFolder } from '$lib/features/settings/state/nix.svelte'
   import { refreshShellListings } from '$lib/features/shells/state.svelte'
   import CommandCenter from '$lib/features/command-palette/CommandCenter.svelte'
   import ConfirmHost from '$lib/features/confirm/ConfirmHost.svelte'
   import GitDialogHost from '$lib/features/git/dialogs/GitDialogHost.svelte'
-  import { confirmAsync } from '$lib/features/confirm/service.svelte'
   import NotificationToasts from '$lib/features/notifications/NotificationToasts.svelte'
   import Browser from '$lib/features/browser/Browser.svelte'
   import { getErrorMessage } from '$lib/utils/client-error'
@@ -30,8 +29,6 @@
   import { closeSettings, getSettingsLoadFolder, isSettingsOpen } from '$lib/features/settings/dialog/state.svelte'
   import { locationKey } from '$lib/utils/location'
   import { setupGlobalShortcuts } from '$lib/features/command-palette/shortcuts/keybindings.svelte'
-  import { confirmDiscardDirtyText } from '$lib/features/workbench/actions.svelte'
-  import { flushWorkbench, stopWorkbenchPersistence } from '$lib/features/workbench/persistence'
   import { getActiveFolderPath } from '$lib/features/workbench/focus.svelte'
   import { openTextFile } from '$lib/features/workbench/surfaces/text/service.svelte'
   import { bindLspTextOpener } from '$lib/features/editor/lsp/registry'
@@ -45,7 +42,7 @@
   import { initMachines } from '$lib/features/machines/state.svelte'
   import { startMemoryCaptures } from '$lib/features/memory/actions'
 
-  let { children }: { children: Snippet } = $props()
+  let { children, closing = false }: { children: Snippet; closing?: boolean } = $props()
 
   // Typography settings override the bundled @theme font tokens.
   $effect(() => {
@@ -88,8 +85,9 @@
         refreshChatModels(event)
         refreshShellListings(event)
       }),
-      backend.axo.onModelsChanged(({ server }) => reloadChatModels(server)),
-      backend.axo.onExtensionsChanged(({ server }) => reloadChatModels(server)),
+      backend.axo.onModelsChanged(({ server }) => void refreshCatalogs(server)),
+      backend.axo.onExtensionsChanged(({ server }) => void refreshCatalogs(server)),
+      backend.axo.onUsageChanged(({ server }) => refreshAccountUsage(server)),
       backend.axo.onExtensionStopped(({ server, id, folder, problem }) => {
         if (disposed) return
         const hostFolder = server ? (folder ?? locationKey(server, '/')) : null
@@ -117,43 +115,6 @@
 
     void reloadSettings()
 
-    let closePending = false
-    const unlisten = native?.window.onCloseRequested(async (event) => {
-      if (closePending) {
-        event.preventDefault()
-        return
-      }
-      closePending = true
-
-      try {
-        if (!(await confirmDiscardDirtyText('Quit'))) {
-          event.preventDefault()
-          return
-        }
-
-        try {
-          flushWorkbench()
-        } catch (error) {
-          const proceed = await confirmAsync({
-            title: 'Could not save workbench layout',
-            message: `${getErrorMessage(error)}\n\nSome layout changes may not be restored.`,
-            confirmLabel: 'Quit Anyway',
-            cancelLabel: 'Keep Working'
-          })
-          if (!proceed) {
-            event.preventDefault()
-            return
-          }
-        }
-
-        stopWorkbenchPersistence()
-        terminals.releaseAll()
-        releaseAllEntries()
-      } finally {
-        closePending = false
-      }
-    })
-
     const cleanupShortcuts = setupGlobalShortcuts()
 
     return () => {
@@ -164,13 +125,12 @@
       unbindLspTextOpener()
       cleanupShortcuts()
       for (const listener of listeners) listener.then((cleanup) => cleanup()).catch(() => {})
-      unlisten?.then((cleanup) => cleanup()).catch(() => {})
     }
   })
 </script>
 
 <Tooltip.Provider delayDuration={300}>
-  <div class="flex h-screen flex-col overflow-clip">
+  <div class="flex h-screen flex-col overflow-clip" inert={closing}>
     <main class="flex min-h-0 flex-1 flex-col overflow-clip">
       {@render children()}
     </main>
@@ -184,5 +144,5 @@
   <NotificationToasts />
   <Browser />
   <GitDialogHost />
-  <ConfirmHost />
+  <ConfirmHost paused={closing} />
 </Tooltip.Provider>

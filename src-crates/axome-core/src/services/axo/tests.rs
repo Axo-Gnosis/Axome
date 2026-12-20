@@ -2385,10 +2385,8 @@ async fn done_refuses_an_admitted_prompt_and_then_turns_prompts_away() {
     // A prompt is admitted from load until axo accepts it.
     let admitted = fixture
         .service
-        .held(&fixture.folder, &id)
-        .unwrap()
-        .unwrap()
-        .admit()
+        .admitted(&fixture.folder, &id)
+        .await
         .unwrap();
     let error = fixture.service.finish(&id).await.unwrap_err();
     assert!(matches!(error, crate::errors::ApiError::InvalidArgument(_)));
@@ -2396,7 +2394,7 @@ async fn done_refuses_an_admitted_prompt_and_then_turns_prompts_away() {
     assert!(!closed(&events));
     drop(admitted);
     // A pin alone (title generation) does not hold Done off, and an eviction refuses admission.
-    let pinned = fixture.service.held(&fixture.folder, &id).unwrap().unwrap();
+    let pinned = fixture.service.live(&fixture.folder, &id).await.unwrap();
     fixture.service.finish(&id).await.unwrap();
     assert!(pinned.admit().is_none());
     assert!(host.axo.is_done(&id));
@@ -2413,6 +2411,60 @@ async fn done_refuses_an_admitted_prompt_and_then_turns_prompts_away() {
     host.session_index.shutdown();
 }
 
+// Fixture shutdown waits synchronously for runtime work, so keep a worker separate from the test driver.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn done_cannot_split_mode_selection_from_its_steer() {
+    let fixture = Fixture::with_settings(
+        vec![
+            ScriptedTurn::Reply(reply_text("initial")),
+            ScriptedTurn::Reply(reply_text("executed")),
+        ],
+        json!({"modelRoles": {"reason": "test/m"}}),
+    )
+    .await;
+    let host = indexed_host(&fixture);
+    let (id, events) = indexed_chat(&fixture, &host).await;
+    let path = session_path(&fixture, &id);
+    let service = fixture.service.clone();
+    let folder = fixture.folder.clone();
+    let chat = id.clone();
+    // Poll on the sole worker: axo's detached mode selection can't run until
+    // this task yields. Don't poll the caller on to the steer until after Done.
+    tokio::spawn(async move {
+        let submit = service.set_mode(
+            &folder,
+            &chat,
+            Some("research".into()),
+            text_parts("run this"),
+        );
+        tokio::pin!(submit);
+        assert!(futures_util::poll!(&mut submit).is_pending());
+        wait_until(|| service.sessions.lock()[&chat].session.mode().is_some()).await;
+        assert!(service.finish(&chat).await.is_err());
+        submit.await.unwrap();
+    })
+    .await
+    .unwrap();
+    wait_settled(&events, 2).await;
+    let journal = jsonl(&path);
+    assert!(journal
+        .iter()
+        .any(|row| row["type"] == "submission" && row.to_string().contains("run this")));
+    assert!(journal
+        .iter()
+        .any(|row| row["type"] == "message" && row.to_string().contains("executed")));
+
+    fixture.service.finish(&id).await.unwrap();
+    let finished = jsonl(&path);
+    assert!(fixture
+        .service
+        .set_mode(&fixture.folder, &id, None, text_parts("late"))
+        .await
+        .is_err());
+    assert_eq!(jsonl(&path), finished);
+    host.session_index.shutdown();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_done_mark_leaves_the_chat_open() {
     let fixture = Fixture::new(vec![ScriptedTurn::Reply(reply_text("done"))]).await;
@@ -2424,6 +2476,42 @@ async fn a_failed_done_mark_leaves_the_chat_open() {
     assert!(!host.axo.is_done(&id));
     assert!(!closed(&events));
     assert_eq!(fixture.service.loaded(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_resume_keeps_only_done_roots_read_only() {
+    if isolated_reopen_test("failed_resume_keeps_only_done_roots_read_only") {
+        return;
+    }
+    let fixture = Fixture::new(vec![
+        ScriptedTurn::Reply(reply_text("done")),
+        ScriptedTurn::Reply(reply_text("open")),
+    ])
+    .await;
+    let host = indexed_host(&fixture);
+    let (done, _) = indexed_chat(&fixture, &host).await;
+    let (open, _) = indexed_chat(&fixture, &host).await;
+    let service = &fixture.service;
+    service.finish(&done).await.unwrap();
+    service.close(&open).await.unwrap();
+    let view = fixture.attach(&done, "reader").await;
+    host.session_index.shutdown();
+    // Keep the provisional loads alive through a failed write, as another caller could.
+    for id in [&done, &open] {
+        let super::Loaded::Live(_held) = service.load(&fixture.folder, id, true).await.unwrap()
+        else {
+            panic!("resume must load the root");
+        };
+        assert!(service.resume(&fixture.folder, id).await.is_err());
+        let events = fixture.attach(id, "late").await;
+        assert!(
+            matches!(events.lock().first(), Some(ChatEvent::Snapshot { state }) if state.read_only == (id == &done))
+        );
+    }
+    assert!(service.is_done(&done));
+    assert_eq!(view.lock().len(), 1);
+    assert!(service.admitted(&fixture.folder, &done).await.is_err());
+    assert!(service.admitted(&fixture.folder, &open).await.is_ok());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2651,6 +2739,7 @@ async fn child_readonly_resume_pinning_and_close_lifecycle() {
         .api
         .lane("m2", vec![ScriptedTurn::Reply(reply_text("child done"))]);
 
+    let host = indexed_host(&fixture);
     let root_id = fixture.create().await;
     let (root_events, sink) = fixture.attach_with_sink(&root_id, "a").await;
     fixture.prompt(&root_id, "hello", &root_events, 1).await;
@@ -2682,20 +2771,35 @@ async fn child_readonly_resume_pinning_and_close_lifecycle() {
     fixture.service.detach_sink(&root_id, "a", &sink);
     wait_until(|| fixture.service.loaded() == 0).await;
     fixture.service.wait_retiring(&root_id).await;
+    wait_until(|| host.session_index.contains(&root_id).unwrap()).await;
+    fixture.service.finish(&root_id).await.unwrap();
+    let (root_view, root_sink) = fixture.attach_with_sink(&root_id, "root").await;
+    let (old, stale_sink) = fixture.attach_with_sink(&child_id, "b").await;
     let child_events = fixture.attach(&child_id, "b").await;
-    {
-        let events = child_events.lock();
-        let snapshot = events
-            .iter()
-            .find_map(|event| match event {
-                ChatEvent::Snapshot { state } => Some(state),
-                _ => None,
-            })
-            .expect("read-only child snapshot");
-        assert_eq!(snapshot.session_id, child_id);
-        assert!(snapshot.read_only);
-        assert!(snapshot.is_child);
-    }
+    let (detached, detached_sink) = fixture.attach_with_sink(&child_id, "detached").await;
+    fixture
+        .service
+        .detach_sink(&child_id, "detached", &detached_sink);
+    let check_snapshots = |read_only| {
+        for (view, id, child) in [
+            (&root_view, &root_id, false),
+            (&child_events, &child_id, true),
+        ] {
+            let events = view.lock();
+            let snapshot = events
+                .iter()
+                .rev()
+                .find_map(|event| match event {
+                    ChatEvent::Snapshot { state } => Some(state),
+                    _ => None,
+                })
+                .expect("attached session snapshot");
+            assert_eq!(&snapshot.session_id, id);
+            assert_eq!(snapshot.is_child, child);
+            assert_eq!(snapshot.read_only, read_only);
+        }
+    };
+    check_snapshots(true);
     assert_eq!(fixture.service.loaded(), 0);
     assert!(fixture
         .service
@@ -2714,19 +2818,30 @@ async fn child_readonly_resume_pinning_and_close_lifecycle() {
         .await
         .unwrap();
     assert_eq!(fixture.service.loaded(), 2);
-    {
-        let events = child_events.lock();
-        let live_snapshot = events
-            .iter()
-            .rev()
-            .find_map(|event| match event {
-                ChatEvent::Snapshot { state } => Some(state),
-                _ => None,
+    assert!(!host.axo.is_done(&root_id));
+    check_snapshots(false);
+    fixture.service.detach_sink(&child_id, "b", &stale_sink);
+    for (id, view, title) in [
+        (&root_id, &root_view, "parent"),
+        (&child_id, &child_events, "worker"),
+    ] {
+        fixture
+            .service
+            .set_title(&fixture.folder, id, Some(title.into()))
+            .await
+            .unwrap();
+        wait_until(|| {
+            view.lock().iter().any(|event| {
+                matches!(event,
+                    ChatEvent::Live { live } if live.title.as_deref() == Some(title)
+                )
             })
-            .expect("live child snapshot after resume");
-        assert!(!live_snapshot.read_only);
-        assert!(live_snapshot.is_child);
+        })
+        .await;
     }
+    assert_eq!(old.lock().len(), 1);
+    assert_eq!(detached.lock().len(), 1);
+    fixture.service.detach_sink(&root_id, "root", &root_sink);
     let active = fixture.service.active_chats();
     assert_eq!(active.len(), 1);
     assert_eq!(active[0].session_id, root_id);
@@ -2773,6 +2888,7 @@ async fn child_readonly_resume_pinning_and_close_lifecycle() {
         .iter()
         .any(|event| matches!(event, ChatEvent::Closed { .. })));
     assert_eq!(fixture.service.loaded(), 0);
+    host.session_index.shutdown();
 }
 
 #[tokio::test(flavor = "multi_thread")]

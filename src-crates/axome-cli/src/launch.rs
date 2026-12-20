@@ -9,29 +9,33 @@ use axome_protocol::{
 use tokio::time::Instant;
 
 use crate::backend::{Backend, HostNotice, HostNotices};
+use crate::state::{thinking_label, tier_label};
 
 /// How long `-c` waits for an index refresh before deciding with the rows it has.
 const INDEX_SETTLE: Duration = Duration::from_secs(3);
-/// Re-read even without a notice, so a refresh that ended before the event
-/// subscription was registered cannot stall the wait.
+/// Fall back to polling readiness if the completion notice is delayed or lost.
 const INDEX_POLL: Duration = Duration::from_millis(250);
 
-/// Reads the machine-wide chat list once the index has stopped refreshing, or
+/// Reads the machine-wide chat list once this folder is ready, or
 /// after [`INDEX_SETTLE`] with whatever rows exist. `notices` must be subscribed
 /// before the call so the refresh's closing `ChatsChanged` is not missed; other
 /// notices received meanwhile are dropped (callers load their state afterwards).
 pub(crate) async fn settled_chats(
     backend: &Backend,
+    folder: &str,
     notices: &mut HostNotices,
 ) -> Result<Vec<ChatRow>, ApiError> {
     let deadline = Instant::now() + INDEX_SETTLE;
-    loop {
-        let list = backend.call(async |c| c.chats_list().await).await?;
-        if !list.refreshing || Instant::now() >= deadline {
-            return Ok(list.chats);
+    while Instant::now() < deadline {
+        let ready = backend.in_folder(folder, async |c, path| c.chats_folder_ready(path).await);
+        let Ok(result) = tokio::time::timeout_at(deadline, ready).await else {
+            break;
+        };
+        if result? {
+            break;
         }
         let poll = deadline.min(Instant::now() + INDEX_POLL);
-        loop {
+        while Instant::now() < poll {
             match tokio::time::timeout_at(poll, notices.recv()).await {
                 Ok(Some(HostNotice::ChatsChanged | HostNotice::Resync)) | Err(_) => break,
                 Ok(Some(_)) => {}
@@ -42,8 +46,8 @@ pub(crate) async fn settled_chats(
             }
         }
     }
+    backend.chats().await
 }
-use crate::state::{thinking_label, tier_label};
 
 #[derive(Default)]
 pub(crate) struct LaunchOptions {

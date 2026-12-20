@@ -16,13 +16,20 @@ import * as terminals from '$lib/features/terminal/registry'
 import { getErrorMessage } from '$lib/utils/client-error'
 import { hostOf } from '$lib/utils/location'
 import { isPathWithin } from '$lib/utils/paths'
+import { snapshotChats } from './chatConsent'
 import { clearFolderFocus, getActiveFolderPath, focusFolder } from './focus.svelte'
 import type { RightTab, TabId, TextTab } from './model'
 import type { OpenChatItem } from '$lib/features/chat/identity'
-import { getOpenChatForSession, getOpenItems, getSelectionRevision, removeOpenItems } from './openItems.svelte'
+import {
+  getOpenChatForSession,
+  getOpenItems,
+  getSelectedItem,
+  getSelectionRevision,
+  removeOpenItems
+} from './openItems.svelte'
 import { forgetLastChat } from './persistence'
 import { closeRightTab, closeRightTabs, getActiveRightTab, getAllRightTabs, getRightTab } from './rightPane.svelte'
-import { closeChatViews, openChat } from './state.svelte'
+import { closeChatViews, newChat, openChat } from './state.svelte'
 import { getDirtyTextSurfaceCount, isLastTextReference, isTextSurfaceDirty } from './surfaces/text/buffers.svelte'
 import { textTargetName } from './document'
 
@@ -174,17 +181,45 @@ export async function stopChat(folderPath: string, sessionId: string): Promise<b
   }
 }
 
-export async function markChatDone(folderPath: string, sessionId: string): Promise<boolean> {
+function snapshotChatFamily(folderPath: string, sessionId: string) {
+  const host = hostOf(folderPath)
+  return snapshotChats(
+    (item) => hostOf(item.folderPath) === host && (item.sessionId === sessionId || item.rootSessionId === sessionId)
+  )
+}
+
+async function finishChat(
+  folderPath: string,
+  sessionId: string,
+  checked: ReturnType<typeof snapshotChats>,
+  copied: boolean
+): Promise<{ selectedRemoved: boolean } | null> {
+  const failure = copied ? 'Copy created, original not closed locally' : 'Could not mark chat done'
   try {
+    if (!checked.unchanged()) {
+      notify.warning(failure, 'The original chat changed. Review it before marking it Done.')
+      return null
+    }
     await backend.chats.done(hostOf(folderPath), sessionId)
-    await closeChatViews(
-      (item) => item.folderPath === folderPath && (item.sessionId === sessionId || item.rootSessionId === sessionId)
-    )
-    return true
+    if (!checked.unchanged()) {
+      notify.warning(
+        copied ? 'Copy created, original kept open locally' : 'Chat marked Done and kept open locally',
+        'The chat changed while being marked Done. Reopen it to continue editing.'
+      )
+      return { selectedRemoved: false }
+    }
+    const selectedRemoved = await closeChatViews(checked.matches, { fallback: !copied })
+    return { selectedRemoved }
   } catch (error) {
-    notify.error('Could not mark chat done', getErrorMessage(error))
-    return false
+    notify.error(failure, getErrorMessage(error))
+    return null
   }
+}
+
+export async function markChatDone(folderPath: string, sessionId: string): Promise<boolean> {
+  const checked = snapshotChatFamily(folderPath, sessionId)
+  if (!(await checked.confirm('Discard and Mark Done'))) return false
+  return (await finishChat(folderPath, sessionId, checked, false)) !== null
 }
 
 export async function reopenChat(folderPath: string, sessionId: string): Promise<void> {
@@ -207,16 +242,27 @@ export async function copyChat(
   source: { folderPath: string; sessionId: string },
   target: string,
   mode: 'continue' | 'fork'
-): Promise<void> {
-  const copied = await backend.chats.copyTo(source.folderPath, source.sessionId, target)
-  // Only a failed copy is safe to retry from the dialog.
+): Promise<boolean> {
+  const { folderPath, sessionId } = source
+  const checked = mode === 'continue' ? snapshotChatFamily(folderPath, sessionId) : null
+  if (checked) {
+    if (!(await checked.confirm('Discard and Continue'))) return false
+    if (!checked.unchanged()) {
+      notify.warning('Chat not copied', 'The original chat changed. Review it before continuing.')
+      return false
+    }
+  }
+  const copied = await backend.chats.copyTo(folderPath, sessionId, target)
+  // Finish before opening so cache eviction cannot invalidate consent.
+  const finished = checked && (await finishChat(folderPath, sessionId, checked, true))
   const errorTitle = "Copied, but couldn't open the copy"
   try {
     await openChat(copied, errorTitle)
   } catch (error) {
     notify.error(errorTitle, getErrorMessage(error))
   }
-  if (mode === 'continue') await markChatDone(source.folderPath, source.sessionId)
+  if (finished?.selectedRemoved && !getSelectedItem()) await newChat()
+  return true
 }
 
 /** Gather consent and release blockers before the RPC; only dismiss the checked snapshot on success. */

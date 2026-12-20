@@ -7,7 +7,8 @@
   import type { ChatRegistryEntry } from '$lib/features/chat/registry'
   import { getChatRow } from '$lib/features/inbox/state.svelte'
   import { forkAndOpenChat, reopenChat } from '$lib/features/workbench/actions.svelte'
-  import { getSelectedItem, getDraft } from '$lib/features/workbench/openItems.svelte'
+  import { getDraft, getSelectedItem, getSelectionRevision } from '$lib/features/workbench/openItems.svelte'
+  import { openDraftAt } from '$lib/features/workbench/state.svelte'
   import { saveLastChat } from '$lib/features/workbench/persistence'
   import { getChatModels, holdChatModels, loadChatModels, MODELS_HINT } from '$lib/features/chat/models.svelte'
   import { chatShortcut } from '$lib/features/chat/keymap/bindings.svelte'
@@ -68,7 +69,14 @@
   const row = $derived(rootId ? getChatRow(folderPath, rootId) : undefined)
   const unseen = $derived(row?.unseen)
   const done = $derived(row?.done)
-  const hasTurns = $derived(controller.turns.length > 0)
+  const draftKey = $derived(getDraft()?.key)
+  const selectedKey = $derived(getSelectedItem()?.key)
+  const moveDraft = $derived.by(() => {
+    const key = draftKey
+    if (!key || key !== selectedKey) return null
+    const revision = getSelectionRevision()
+    return (location: string) => void openDraftAt(location, undefined, { key, revision })
+  })
 
   $effect(() => {
     if (rootId && unseen) {
@@ -79,7 +87,7 @@
   })
 
   $effect(() => {
-    if (sessionId && hasTurns) saveLastChat({ folderPath, sessionId, rootSessionId })
+    if (sessionId && controller.hasJournal) saveLastChat({ folderPath, sessionId, rootSessionId })
   })
 
   // Reattach once per Done transition, even if the close arrives after the list update.
@@ -378,8 +386,9 @@
         scrollState={view.scroll}
         rowMemory={view.rows}
       >
-        {#if !turns.length && getDraft()?.key === getSelectedItem()?.key}
+        {#if moveDraft}
           <ChatEmptyStage
+            {moveDraft}
             {folderPath}
             {personas}
             selectedAgent={chat?.live.selected.agent ?? null}

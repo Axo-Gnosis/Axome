@@ -43,10 +43,10 @@ export function getNixStatus(folderPath: string): ToneStatus | null {
   }
 }
 
-export async function detectNix(folderPath: string): Promise<NixDetection> {
+export async function detectNix(folderPath: string, current: () => boolean = () => true): Promise<NixDetection> {
   const generation = detections.generation(folderPath)
   const detection = await backend.nix.detect(folderPath)
-  if (detections.generation(folderPath) === generation) detections.set(folderPath, detection)
+  if (current() && detections.generation(folderPath) === generation) detections.set(folderPath, detection)
   return detection
 }
 

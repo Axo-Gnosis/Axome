@@ -48,7 +48,7 @@ fn compose_prompt(arg_prompt: Option<String>, stdin_text: String) -> Result<Stri
 pub async fn run_print(backend: &Backend, opts: PrintOptions) -> Result<()> {
     let chats = if opts.launch.reads_list() {
         let mut notices = backend.subscribe_host_events().await?;
-        crate::launch::settled_chats(backend, &mut notices).await?
+        crate::launch::settled_chats(backend, &opts.folder, &mut notices).await?
     } else {
         Vec::new()
     };

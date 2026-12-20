@@ -67,7 +67,7 @@ export function markProjectFilesStale(folderPath: string): void {
   for (const showHidden of [false, true]) {
     const key = cacheKey(folderPath, showHidden)
     const entry = entries.get(key)
-    if (entry) entries.set(key, { ...entry, loaded: false })
+    if (entry) entries.set(key, { ...entry, loaded: false, error: null })
   }
 }
 
@@ -86,19 +86,22 @@ export async function ensureProjectFiles(folderPath: string, showHidden = false,
   if (existing && !force) return existing
   if (!existing && !force && entry.loaded) return
 
-  entries.set(key, { ...entry, loading: true, error: null })
+  const loading = { ...entry, loading: true, error: null }
+  entries.set(key, loading)
 
   const fetchOnce = async () => {
     try {
       const listed = await backend.files.listPaths(folderPath, showHidden)
+      if (inflight.get(key) !== task) return
       entries.set(key, {
         paths: listed.paths,
         truncated: listed.truncated,
         loading: false,
         error: null,
-        loaded: true
+        loaded: entries.get(key) === loading
       })
     } catch (e) {
+      if (inflight.get(key) !== task) return
       const prev = entries.get(key) ?? entry
       entries.set(key, {
         paths: prev.paths,
@@ -119,5 +122,9 @@ export async function ensureProjectFiles(folderPath: string, showHidden = false,
 }
 
 export function releaseProjectFiles(folderPath: string): void {
-  for (const showHidden of [false, true]) entries.delete(cacheKey(folderPath, showHidden))
+  for (const showHidden of [false, true]) {
+    const key = cacheKey(folderPath, showHidden)
+    inflight.delete(key)
+    entries.delete(key)
+  }
 }

@@ -192,8 +192,8 @@ pub async fn run_interactive(backend: &Backend, opts: InteractiveOptions) -> Res
                         app.closed_chat = app.state.session_id().map(str::to_owned);
                         app.drop_chat();
                         app.state.set_toast(format!("Session closed: {message}"), true);
-                        // Done from another client closes the stream before the mark lands;
-                        // the list (now or on its next ChatsChanged) tells which it was.
+                        // Done persists before eviction, but ChatsChanged may arrive
+                        // after the stream closes. Check the list now.
                         app.refresh_chats().await;
                     }
                 }
@@ -264,7 +264,7 @@ impl App<'_> {
         let folder = self.state.folder.clone();
         backend.set_folder(&folder, None).await?;
         self.state.chats = if launch.reads_list() {
-            crate::launch::settled_chats(backend, notices).await?
+            crate::launch::settled_chats(backend, &folder, notices).await?
         } else {
             backend.chats().await.unwrap_or_default()
         };
@@ -461,9 +461,11 @@ impl App<'_> {
             self.images.clear_resident();
             self.invalidate_completions();
         }
+        let id = snapshot.session_id.clone();
         self.state.install_chat(snapshot);
         self.refresh_tree();
         self.chat_sub = Some(sub);
+        self.mark_seen(id).await;
         self.sync_title();
         self.state.show_pending_plan();
         self.read_inspector(InspectorReads::attach(self.state.drawer.visible()))
@@ -577,12 +579,18 @@ impl App<'_> {
         }
     }
 
+    async fn mark_seen(&mut self, id: String) {
+        if let Err(err) = self.backend.call(async |c| c.chat_seen(id).await).await {
+            self.state
+                .set_toast(format!("Could not mark chat seen: {err}"), true);
+        }
+    }
+
     /// Re-reads the chat list, then applies the desktop's rules to the open chat:
     /// an unseen row on screen counts as seen, and a chat whose stream closed
     /// because it was marked Done is left normally.
     async fn refresh_chats(&mut self) {
-        let backend = self.backend;
-        let Ok(chats) = backend.chats().await else {
+        let Ok(chats) = self.backend.chats().await else {
             return;
         };
         let row = |id: &str| chats.iter().find(|row| row.session_id == id);
@@ -599,10 +607,7 @@ impl App<'_> {
             .is_some_and(|row| row.done);
         self.state.chats = chats;
         if let Some(id) = seen {
-            if let Err(err) = backend.call(async |c| c.chat_seen(id).await).await {
-                self.state
-                    .set_toast(format!("Could not mark chat seen: {err}"), true);
-            }
+            self.mark_seen(id).await;
         }
         if done {
             self.leave_done_chat().await;

@@ -166,10 +166,12 @@ class LspRegistry {
     this.serverEntriesByFolder.clear()
   }
 
-  async refreshFolder(folderPath: string): Promise<void> {
+  async refreshFolder(folderPath: string, current: () => boolean = () => true): Promise<void> {
     const oldEntries = await this.serverEntriesByFolder.get(folderPath)?.catch(() => [])
+    if (!current()) return
     this.invalidateServerEntries(folderPath)
     const newEntries = await this.getFolderServerEntries(folderPath)
+    if (!current()) return
     const changedServerIds = changedLspServerIds(oldEntries ?? [], newEntries)
     if (changedServerIds.size === 0) return
 
@@ -178,6 +180,7 @@ class LspRegistry {
         instance.folderPath === folderPath && changedServerIds.has(instance.entry.server.server_definition_id)
     )
     await Promise.all(instances.map((instance) => this.stopInstance(instance)))
+    if (!current()) return
 
     const documents = [...this.documents.values()].filter((document) => document.context.folderPath === folderPath)
     await Promise.all(
@@ -377,7 +380,7 @@ class LspRegistry {
     if (cached) return cached
 
     const promise = backend.lsp.listServers(folderPath).catch((error) => {
-      this.serverEntriesByFolder.delete(folderPath)
+      if (this.serverEntriesByFolder.get(folderPath) === promise) this.serverEntriesByFolder.delete(folderPath)
       throw error
     })
     this.serverEntriesByFolder.set(folderPath, promise)
@@ -964,8 +967,8 @@ export function restartLspServerDefinition(serverDefinitionId: string, isActive:
   return registry.restartServerDefinition(serverDefinitionId, isActive)
 }
 
-export function refreshLspFolderEnvironment(folderPath: string) {
-  return registry.refreshFolder(folderPath)
+export function refreshLspFolderEnvironment(folderPath: string, current?: () => boolean) {
+  return registry.refreshFolder(folderPath, current)
 }
 
 export function refreshAllLspFolderEnvironments() {

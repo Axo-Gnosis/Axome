@@ -8,18 +8,18 @@ export class LocalService {
   config = $state.raw<ServerConfigView>()
   link = $state('')
   error = $state('')
-  busy = $state(false)
+  private pending = $state.raw<Promise<unknown>>()
+  busy = $derived(!!this.pending)
   coordinator = $derived(this.config?.coordinator ?? false)
   networkDisabled = $derived(this.busy || !this.config?.writable || this.config.listenOverridden || this.coordinator)
   private revision = 0
 
   constructor() {
     $effect(() => {
-      const listener = backend.serverConfig.onChanged(() => void this.refresh()).catch(() => undefined)
-      return () => void listener.then((stop) => stop?.())
-    })
-    $effect(() => {
-      if (getHostConnection() === 'connected') void this.load()
+      if (getHostConnection() === 'connected') return
+      this.revision++
+      this.pending = undefined
+      this.link = ''
     })
     $effect(() => {
       if (!this.link) return
@@ -32,7 +32,7 @@ export class LocalService {
   /** Resolves true only when the result was applied: not failed and not superseded. */
   async perform<T>(request: Promise<T>, apply?: (result: T) => void): Promise<boolean> {
     const current = ++this.revision
-    this.busy = true
+    this.pending = request
     this.error = ''
     try {
       const next = await request
@@ -43,14 +43,23 @@ export class LocalService {
       if (current === this.revision) this.error = getErrorMessage(cause)
       return false
     } finally {
-      if (current === this.revision) this.busy = false
+      if (current === this.revision) this.pending = undefined
     }
   }
 
-  async refresh() {
+  /** Use this same snapshot to decide whether the page should list coordinator members. */
+  async refresh(): Promise<ServerConfigView | undefined> {
+    // An overlapping config notice or Resync must not be dropped behind a local write.
+    if (this.pending) await this.pending.catch(() => {})
+    if (getHostConnection() !== 'connected') return
+    if (!this.config) {
+      await this.load()
+      return this.config
+    }
     const current = this.revision
-    const next = await backend.serverConfig.get().catch(() => undefined)
-    if (next && !this.busy && current === this.revision) this.config = next
+    const next = await backend.serverConfig.get()
+    if (!this.busy && current === this.revision) this.config = next
+    return this.config
   }
 
   update(request: Promise<ServerConfigView>) {

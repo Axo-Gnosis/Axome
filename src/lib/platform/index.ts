@@ -13,6 +13,11 @@ export type LocalServiceStatus =
   | { state: 'unavailable'; message: string; canStart: boolean }
   | { state: 'incompatible'; serviceProtocol: string }
 
+export interface QuitRequest {
+  attempt: number
+  round: 'prepare' | 'validate'
+}
+
 export interface NativePlatform {
   service: {
     status(): Promise<LocalServiceStatus>
@@ -23,7 +28,11 @@ export interface NativePlatform {
     create(): Promise<string>
     ready(): Promise<void>
     openTargetFinished(target: OpenTarget): Promise<void>
-    onCloseRequested(handler: (event: { preventDefault(): void }) => void): Promise<Unsubscribe>
+    onCloseRequested(handler: (event: { preventDefault(): void }) => Promise<void>): Promise<Unsubscribe>
+    closeState(closing: boolean): Promise<boolean>
+    quitWait(previous: QuitRequest | null): Promise<QuitRequest | null>
+    quitFocus(attempt: number): Promise<void>
+    quitVote(request: QuitRequest, approve: boolean): Promise<void>
     onOpenTarget(handler: (target: OpenTarget) => void): Promise<Unsubscribe>
     setDecorations(enabled: boolean): Promise<void>
   }

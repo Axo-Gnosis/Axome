@@ -74,19 +74,29 @@
   let viewportTop = $state(0)
   let viewportHeight = $state(0)
 
+  function measure() {
+    if (!anchorEl || !scrollParent) return
+    viewportTop =
+      scrollParent.getBoundingClientRect().top + scrollParent.clientTop - anchorEl.getBoundingClientRect().top
+    viewportHeight = scrollParent.clientHeight
+  }
+
+  // A regroup can shift later lists without resizing them or their ancestors.
+  $effect(() => {
+    items
+    measure()
+  })
+
   /** Scroll the nearest scroll parent so row `index` is visible, centring it when it was off-screen. */
   export function scrollToIndex(index: number): void {
     const parent = scrollParent
-    const anchor = anchorEl
-    if (!parent || !anchor) return
-    const top =
-      anchor.getBoundingClientRect().top -
-      parent.getBoundingClientRect().top -
-      parent.clientTop +
-      parent.scrollTop +
-      index * rowHeight
-    if (top < parent.scrollTop || top + rowHeight > parent.scrollTop + parent.clientHeight) {
-      parent.scrollTop = top - (parent.clientHeight - rowHeight) / 2
+    if (!parent || !anchorEl) return
+    measure()
+    const top = index * rowHeight
+    if (top < viewportTop || top + rowHeight > viewportTop + viewportHeight) {
+      parent.scrollTop += top - viewportTop - (viewportHeight - rowHeight) / 2
+      // Mount by the next tick, before the browser's async scroll event.
+      measure()
     }
   }
 
@@ -97,12 +107,6 @@
     scrollParent = parent
     if (!parent) return
 
-    // Live rects pick up sibling shifts that do not resize the list itself.
-    const measure = () => {
-      viewportTop = parent.getBoundingClientRect().top + parent.clientTop - anchor.getBoundingClientRect().top
-      viewportHeight = parent.clientHeight
-    }
-    measure()
     parent.addEventListener('scroll', measure, { passive: true })
     const ro = new ResizeObserver(measure)
     ro.observe(parent)

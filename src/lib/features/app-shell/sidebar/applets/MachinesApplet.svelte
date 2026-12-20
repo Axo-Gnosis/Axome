@@ -34,9 +34,9 @@
   const local = $derived(CONNECTION[getHostConnection() ?? 'connected'])
   const machines = $derived([
     { id: null, name: machineName(null), status: local, lastError: null },
-    ...getMachines().map(({ id, name, state, lastError }) => ({
+    ...getMachines().map(({ id, state, lastError }) => ({
       id,
-      name,
+      name: machineName(id),
       lastError,
       status: machineStatus(state)
     }))

@@ -3,7 +3,9 @@ import { backend } from '$lib/api/backend'
 import { getHostConnection } from '$lib/api/hostConnection.svelte'
 import type { Machine, MachineStatus } from '$lib/types/backend'
 import { getErrorMessage, logClientError } from '$lib/utils/client-error'
+import { coalesced } from '$lib/utils/coalesce'
 import { locationKey, parseWorkspaceLink, splitLocation, type HostId } from '$lib/utils/location'
+import { machineLabels, resolveHost } from './identity'
 
 export type MachineView = Machine & MachineStatus
 
@@ -11,7 +13,9 @@ let inventory = $state.raw<Machine[] | null>(null)
 let statuses = $state<Record<HostId, MachineStatus>>({})
 let loadError = $state('')
 let loading: Promise<void> | undefined
-let revision = 0
+let inventoryRequest: symbol | undefined
+const labels = $derived(machineLabels(inventory ?? []))
+const detailReaders = new Set<() => Promise<void>>()
 // Labels only: navigation awaits `backend.chats.home`, which validates and creates the folder.
 const homes = new SvelteMap<HostId | null, string>()
 const homeReads = new Map<HostId | null, number>()
@@ -61,7 +65,7 @@ function refreshHome(host: HostId | null) {
 
 export function machineName(host: HostId | null): string {
   if (host === null) return 'This Machine'
-  return inventory?.find(({ id }) => id === host)?.name ?? 'Unknown Machine'
+  return labels.get(host) ?? 'Unknown Machine'
 }
 
 /** Display only: never route by a formatted label. */
@@ -71,8 +75,7 @@ export function displayLocation(key: string): string {
 }
 
 export function resolveMachine(nameOrId: string): HostId | null {
-  if (/^[a-f0-9]{64}$/i.test(nameOrId)) return nameOrId.toLowerCase()
-  return inventory?.find(({ name }) => name === nameOrId)?.id ?? null
+  return resolveHost(inventory ?? [], nameOrId)
 }
 
 export async function resolveWorkspaceLink(raw: string): Promise<string> {
@@ -87,25 +90,48 @@ export async function resolveLaunchPath(key: string): Promise<string> {
   if (!host) return path
   if (!inventory) await (loading ?? refreshMachines())
   const id = resolveMachine(host)
-  if (!id) throw new Error('Unknown machine. Check the name in Settings → Machines.')
+  if (!id) throw new Error('Unknown or ambiguous machine name. Use the full machine ID from Settings → Machines.')
   return locationKey(id, path)
 }
 
+const readInventory = coalesced(async () => {
+  const current = inventoryRequest
+  if (!current) return
+  try {
+    const machines = await backend.machines.list()
+    if (inventoryRequest !== current) return
+    const ids = new Set(machines.map(({ id }) => id))
+    backend.machines.setInventory(ids)
+    statuses = backend.machines.statuses()
+    for (const host of homeReads.keys()) {
+      if (host !== null && !ids.has(host)) {
+        homeReads.delete(host)
+        homes.delete(host)
+      }
+    }
+    inventory = machines
+    loadError = ''
+  } catch (error) {
+    if (inventoryRequest !== current) return
+    loadError = getErrorMessage(error)
+    logClientError('Failed to list machines', { error })
+  }
+})
+
 export function refreshMachines(): Promise<void> {
-  const current = ++revision
-  loading = backend.machines
-    .list()
-    .then((machines) => {
-      if (revision !== current) return
-      inventory = machines
-      loadError = ''
-    })
-    .catch((error) => {
-      if (revision !== current) return
-      loadError = getErrorMessage(error)
-      logClientError('Failed to list machines', { error })
-    })
+  inventoryRequest = Symbol()
+  loading = readInventory()
   return loading
+}
+
+/** Only a mounted native settings page needs membership, devices and service details. */
+export function onMachineDetailsChanged(refresh: () => Promise<void>): () => void {
+  detailReaders.add(refresh)
+  return () => detailReaders.delete(refresh)
+}
+
+export async function recoverMachines(): Promise<void> {
+  await Promise.all([refreshMachines(), ...Array.from(detailReaders, (refresh) => refresh())])
 }
 
 /** One inventory and status feed per app shell, even with the sidebar closed. */
@@ -122,10 +148,10 @@ export function initMachines(): () => void {
   })
   const listeners = [
     backend.machines.onChanged(() => {
-      if (!disposed) void refreshMachines()
+      if (!disposed) void recoverMachines()
     }),
     backend.machines.onStatus(({ host, status }) => {
-      if (!disposed) statuses[host] = status
+      if (!disposed && labels.has(host)) statuses[host] = status
     }),
     backend.settings.onChanged(({ layer }) => {
       if (!disposed && layer === 'global' && isMachineConnected(null)) refreshHome(null)
@@ -133,12 +159,11 @@ export function initMachines(): () => void {
   ]
   void Promise.allSettled(listeners).then(() => {
     if (disposed) return
-    statuses = { ...backend.machines.statuses() }
     void refreshMachines()
   })
   return () => {
     disposed = true
-    revision++
+    inventoryRequest = undefined
     loading = undefined
     stopHomes()
     homeReads.clear()

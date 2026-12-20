@@ -1,4 +1,5 @@
 import { backend } from '$lib/api/backend'
+import { watchCatalog } from '$lib/features/settings/state/catalogs'
 import type { AxoAccountUsage, AxoModelPolicyRules, AxoModelsFile, AxoPiStatus, AxoProvider } from '$lib/types/backend'
 import { getErrorMessage } from '$lib/utils/client-error'
 import { hostOf } from '$lib/utils/location'
@@ -33,6 +34,8 @@ interface Entry {
   host: string | null
   server: string | null
   state: HostAccountsState
+  watchers: number
+  unwatch?: () => void
   // Latest-wins tickets, one per read, so a slow reply never replaces a newer one. A
   // provider ticket is taken when its reload is scheduled, not when it starts reading.
   providersRead: number
@@ -48,11 +51,7 @@ interface Entry {
   active: ReadonlySet<string>
 }
 
-// ponytail: entries for hosts no longer watched still reload on events while any watcher
-// exists; the set is bounded by hosts visited.
 const entries = new Map<string | null, Entry>()
-let watchers = 0
-let listening: { ready: Promise<unknown>; stop: () => void } | null = null
 
 function entryFor(host: string | null): Entry {
   let entry = entries.get(host)
@@ -74,6 +73,7 @@ function entryFor(host: string | null): Entry {
       host,
       server,
       state,
+      watchers: 0,
       providersRead: 0,
       usageRead: 0,
       eligible: null,
@@ -108,12 +108,12 @@ function scheduleReload(entry: Entry): number {
 }
 
 /**
- * Reads providers and usage for `ticket` once the event listeners are attached, then
+ * Reads providers and usage for `ticket`, then
  * asks for usage of the healthy accounts nobody has asked about yet (or of all of them,
  * when a refresh waited for this read). axo throttles repeats per credential.
  */
 async function runReload(entry: Entry, ticket: number): Promise<void> {
-  await listening?.ready
+  await Promise.resolve()
   if (ticket !== entry.providersRead) return
   const [read] = await Promise.all([
     backend.axo.providers(null, entry.host).catch((cause: unknown) => ({ cause })),
@@ -214,27 +214,9 @@ async function drain(entry: Entry): Promise<void> {
   }
 }
 
-function listen(): { ready: Promise<unknown>; stop: () => void } {
-  const onServer =
-    (run: (entry: Entry) => void) =>
-    ({ server }: { server: string | null }) => {
-      for (const entry of entries.values()) if (entry.server === server) run(entry)
-    }
-  const reload = onServer((entry) => void reloadHostAccounts(entry.host))
-  const pending = [
-    backend.axo.onModelsChanged(reload),
-    backend.axo.onExtensionsChanged(reload),
-    backend.axo.onUsageChanged(onServer((entry) => void loadUsage(entry)))
-  ]
-  return {
-    ready: Promise.allSettled(pending),
-    stop: () => {
-      for (const listener of pending)
-        void listener.then(
-          (stop) => stop(),
-          () => {}
-        )
-    }
+export function refreshAccountUsage(server: string | null): void {
+  for (const entry of entries.values()) {
+    if (entry.watchers && entry.server === server) void loadUsage(entry)
   }
 }
 
@@ -244,14 +226,13 @@ export function getHostAccountsState(host: string | null): HostAccountsState {
 
 /** Loads `host`'s accounts and keeps them current until the returned function runs. */
 export function watchHostAccounts(host: string | null): () => void {
-  watchers++
-  listening ??= listen()
-  // Schedule now so a refresh asked for right after waits for this read; it reads once
-  // the listeners are attached, so no change slips between the two.
-  void reloadHostAccounts(host)
+  const entry = entryFor(host)
+  if (entry.watchers++ === 0) {
+    const reload = () => reloadHostAccounts(host)
+    entry.unwatch = watchCatalog(entry.server, reload)
+    void reload()
+  }
   return () => {
-    if (--watchers > 0) return
-    listening?.stop()
-    listening = null
+    if (--entry.watchers === 0) entry.unwatch?.()
   }
 }

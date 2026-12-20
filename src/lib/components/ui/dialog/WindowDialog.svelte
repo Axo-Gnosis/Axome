@@ -22,8 +22,9 @@
     onOpenChange,
     label,
     onModalClose,
-    children
-  }: {
+    children,
+    ...rest
+  }: Pick<DialogPrimitive.ContentProps, 'escapeKeydownBehavior' | 'interactOutsideBehavior' | 'aria-busy'> & {
     open: boolean
     onOpenChange: (open: boolean) => void
     label: string
@@ -43,6 +44,7 @@
     <DialogPrimitive.Content
       data-slot="window-dialog"
       aria-label={label}
+      {...rest}
       class="fixed inset-x-[4vw] inset-y-[4dvh] z-50 mx-auto flex max-w-7xl overflow-hidden rounded-xl border border-edge bg-ground shadow-popover outline-none"
       {@attach registerPresence}
     >

@@ -67,12 +67,14 @@ export async function confirmServiceAction(action: 'restart' | 'stop'): Promise<
         ? '0 chats are working.'
         : `${count} ${count === 1 ? 'chat is' : 'chats are'} working and will be interrupted.`
   try {
-    await confirmAsync({
+    const confirmed = await confirmAsync({
       title: `${verb} Axome Service`,
       message: `${warning}\nRunning terminals on this computer will stop.`,
       confirmLabel: `${verb} service`,
-      run: action === 'restart' ? requireNative().service.restart : stopService
+      run: action === 'restart' ? requireNative().service.restart : undefined
     })
+    // Release the confirmation before shutdown can ask this window to quit.
+    if (confirmed && action === 'stop') await stopService()
   } catch (error) {
     notify.error(`${verb} service failed`, getErrorMessage(error))
   }

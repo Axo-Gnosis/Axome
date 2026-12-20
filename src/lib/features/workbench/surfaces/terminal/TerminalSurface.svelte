@@ -7,16 +7,18 @@
   import { restartShell } from '$lib/features/shells/service.svelte'
   import { restartTaskRun } from '$lib/features/tasks/service.svelte'
   import { describeTerminalStatus } from '$lib/features/terminal/behaviors'
-  import { terminalItemKey } from '$lib/features/terminal/identity'
+  import { terminalItemKey, type TerminalDescriptor } from '$lib/features/terminal/identity'
+  import { TerminalManager } from '$lib/features/terminal/TerminalManager'
   import { forgetTerminalTab, stopTerminal } from '$lib/features/workbench/actions.svelte'
   import type { TerminalTab } from '$lib/features/workbench/model'
   import { getErrorMessage } from '$lib/utils/client-error'
   import { getTerminalManager } from './manager'
 
-  let { tab }: { tab: TerminalTab } = $props()
-  const key = $derived(terminalItemKey(tab.folderPath, tab.runId))
-  const live = $derived(tab.status === 'running')
-  const terminalStatus = $derived(describeTerminalStatus(tab))
+  let props: { tab: TerminalTab } | { preview: TerminalDescriptor } = $props()
+  const tab = $derived('tab' in props ? props.tab : null)
+  const terminal = $derived('tab' in props ? props.tab : props.preview)
+  const key = $derived(terminalItemKey(terminal.folderPath, terminal.runId))
+  const live = $derived(tab?.status === 'running')
 
   let error = $state<string | null>(null)
   let reconnecting = $state(false)
@@ -34,13 +36,13 @@
 
   // Mount attaches and unmount detaches; neither stops the run.
   function attachTerminal(container: HTMLDivElement) {
-    const manager = getTerminalManager(tab)
+    const manager = tab ? getTerminalManager(tab) : TerminalManager.preview(terminal)
     let cancelled = false
     const onError = (cause: unknown) => {
       if (cancelled) return
       const message = getErrorMessage(cause)
       // Another client closed this run. A run started here keeps its diagnostics instead.
-      if (message.includes('No attachable terminal run') && !manager.launched) void forgetTerminalTab(tab)
+      if (tab && message.includes('No attachable terminal run') && !manager.launched) void forgetTerminalTab(tab)
       else error = message
     }
     error = manager.getLastError()
@@ -51,14 +53,16 @@
       reconnecting = value
     })
     const mount = manager.attach(container)
-    const offDrop = terminalDropObserver({
-      runKey: key,
-      folderPath: tab.folderPath,
-      canAcceptDrop: () => live,
-      onInsertText: (text) => {
-        if (!cancelled) manager.sendText(text)
-      }
-    })(container)
+    const disposeView = tab
+      ? terminalDropObserver({
+          runKey: key,
+          folderPath: tab.folderPath,
+          canAcceptDrop: () => live,
+          onInsertText: (text) => {
+            if (!cancelled) manager.sendText(text)
+          }
+        })(container)
+      : () => manager.release()
 
     void mount.ready
       .then((ready) => {
@@ -72,10 +76,10 @@
 
     return () => {
       cancelled = true
-      offDrop()
       offError()
       offReconnect()
       mount.dispose()
+      disposeView()
     }
   }
 
@@ -100,7 +104,11 @@
     </div>
   {/if}
   {#if error}
-    <div class="border-b border-danger-border bg-danger-bg px-2.5 py-1.5 text-base text-danger">{error}</div>
+    <div role="alert" class="border-b border-danger-border bg-danger-bg px-2.5 py-1.5 text-base text-danger">
+      {!tab && error.includes('Terminal output expired')
+        ? 'Terminal output has expired. Close still removes the finished run.'
+        : error}
+    </div>
   {/if}
   <div class="relative min-h-0 flex-1" data-terminal-focus-scope {@attach attachTerminal}>
     {#if dropActive}
@@ -115,35 +123,37 @@
     {/if}
   </div>
 
-  <!-- Bottom status bar -->
-  <div class="flex h-8 shrink-0 items-center justify-between border-t border-edge bg-surface px-3 text-xs">
-    <div class="flex min-w-0 items-center gap-2">
-      <StatusDot tone={terminalStatus.tone} size="sm" />
-      <span class={statusToneText[terminalStatus.tone]}>{terminalStatus.label}</span>
-      <span class="truncate font-mono text-fg">{tab.label}</span>
-      <span class="text-subtle">·</span>
-      <span class="shrink-0 font-mono text-muted">{folderName(tab.folderPath)}</span>
-    </div>
+  {#if tab}
+    {@const terminalStatus = describeTerminalStatus(tab)}
+    <div class="flex h-8 shrink-0 items-center justify-between border-t border-edge bg-surface px-3 text-xs">
+      <div class="flex min-w-0 items-center gap-2">
+        <StatusDot tone={terminalStatus.tone} size="sm" />
+        <span class={statusToneText[terminalStatus.tone]}>{terminalStatus.label}</span>
+        <span class="truncate font-mono text-fg">{tab.label}</span>
+        <span class="text-subtle">·</span>
+        <span class="shrink-0 font-mono text-muted">{folderName(tab.folderPath)}</span>
+      </div>
 
-    <div class="flex shrink-0 items-center gap-2">
-      {#if live}
-        <Button
-          variant="ghost"
-          size="xs"
-          class="h-6 px-2 text-xs text-muted hover:text-danger"
-          onclick={() => act(() => stopTerminal(tab))}
-        >
-          Stop
-        </Button>
-      {:else}
-        <Button
-          variant="default"
-          size="xs"
-          class="h-6 px-2 text-xs"
-          onclick={() => act(() => (tab.terminalKind === 'task' ? restartTaskRun(tab) : restartShell(tab)))}
-          >Restart</Button
-        >
-      {/if}
+      <div class="flex shrink-0 items-center gap-2">
+        {#if live}
+          <Button
+            variant="ghost"
+            size="xs"
+            class="h-6 px-2 text-xs text-muted hover:text-danger"
+            onclick={() => act(() => stopTerminal(tab))}
+          >
+            Stop
+          </Button>
+        {:else}
+          <Button
+            variant="default"
+            size="xs"
+            class="h-6 px-2 text-xs"
+            onclick={() => act(() => (tab.terminalKind === 'task' ? restartTaskRun(tab) : restartShell(tab)))}
+            >Restart</Button
+          >
+        {/if}
+      </div>
     </div>
-  </div>
+  {/if}
 </div>

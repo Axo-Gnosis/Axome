@@ -288,7 +288,7 @@ function entryForTab(tab: TextModelOwner): TextModelEntry | undefined {
 }
 
 export interface TextModelRevision {
-  model: object
+  model: MonacoModel
   version: number
 }
 

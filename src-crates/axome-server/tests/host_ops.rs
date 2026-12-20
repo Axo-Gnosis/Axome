@@ -5,11 +5,11 @@ use anyhow::Result;
 use axome_client::{Client, ClientError};
 use axome_protocol::{
     folder::PathRootKind,
-    rpc::{Open, WireError},
+    rpc::WireError,
     settings::{EffectiveSettings, NixSettings, TypographySettings, WindowSettings},
 };
 use std::{fs, path::Path};
-use support::{events_ready, next_global_settings_event, Daemon};
+use support::{next_global_settings_event, open_events, Daemon};
 
 const KEY: &str = "test:opaque";
 
@@ -230,8 +230,13 @@ async fn settings_scenarios() -> Result<()> {
     assert_eq!(fs::read_to_string(&path)?, existing);
     assert!(!daemon_effective(&client).await?.explorer.compact_folders);
 
-    let (_events_send, mut events) = client.open_stream(None, Open::Events).await?;
-    let generation = events_ready(&client, &mut events).await?;
+    let mut events = open_events(&client).await?;
+    client
+        .settings_set_nix(NixSettings {
+            eval_timeout_secs: 41,
+        })
+        .await?;
+    let generation = next_global_settings_event(&mut events, 0).await?;
 
     let window = WindowSettings {
         theme: "test-theme".to_owned(),

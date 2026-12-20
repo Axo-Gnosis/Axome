@@ -5,7 +5,6 @@
   import { DEFAULT_PERSONA_DESCRIPTION } from '$lib/features/chat/format'
   import LocationPicker from '$lib/features/inbox/LocationPicker.svelte'
   import { openSettingsPage } from '$lib/features/settings/dialog/actions'
-  import { openDraftAt } from '$lib/features/workbench/state.svelte'
   import Icon from '$lib/icons/Icon.svelte'
   import type { ChatAgentInfo } from '$lib/types/backend'
   import { cn } from '$lib/utils/cn'
@@ -16,6 +15,7 @@
 
   let {
     folderPath,
+    moveDraft,
     personas,
     selectedAgent,
     personaDisabled,
@@ -23,6 +23,7 @@
     catalogMessage
   }: {
     folderPath: string
+    moveDraft: (location: string) => void
     personas: ChatAgentInfo[]
     selectedAgent: string | null
     personaDisabled: boolean
@@ -55,7 +56,7 @@
         <span class="min-w-0 truncate font-mono text-sm text-subtle" title={displayPath}>{displayPath}</span>
       </div>
 
-      <LocationPicker value={folderPath} onChange={(location) => void openDraftAt(location)} />
+      <LocationPicker value={folderPath} onChange={moveDraft} />
     </header>
   </BlurFade>
 

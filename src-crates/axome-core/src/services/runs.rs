@@ -2,11 +2,12 @@
 
 use crate::errors::ApiError;
 use crate::services::completed_runs::{CompletedRun, CompletedRunStore, RunIdentity};
+use crate::services::folders::resolve_folder;
 use crate::services::pty::{CompletedRunSink, PtyRunState, PtyService};
 use axome_protocol::{pty::CompletedTerminalItem, rpc::RunStatus};
 use parking_lot::{Mutex, RwLock};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use tracing::warn;
 
@@ -221,6 +222,41 @@ impl RunGuard<'_> {
         Ok(identity)
     }
 
+    /// Only replay and Close can use a missing path. Both still check the full
+    /// identity with `existing` before attaching or touching the run.
+    pub(crate) fn replay_or_close_identity(
+        &self,
+        run_id: &str,
+        folder_path: &str,
+        kind: RunKind,
+        pty: &PtyService,
+    ) -> Result<RunIdentity, ApiError> {
+        let folder = match resolve_folder(folder_path) {
+            Ok(folder) => folder,
+            Err(error @ ApiError::FolderMissing { .. }) if Path::new(folder_path).is_absolute() => {
+                let finished = match pty.run_state(run_id) {
+                    Some(PtyRunState::Live) => false,
+                    Some(PtyRunState::Completed(_)) => true,
+                    // Without a record, only an archive can match. A wholly
+                    // absent ID is a no-op for Close, never an attachment.
+                    None => self
+                        .coordinator
+                        .state
+                        .lock()
+                        .records
+                        .get(run_id)
+                        .is_none_or(|record| record.archived),
+                };
+                if !finished {
+                    return Err(error);
+                }
+                folder_path.into()
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(RunIdentity { folder, kind })
+    }
+
     fn existing(
         &self,
         run_id: &str,
@@ -228,7 +264,12 @@ impl RunGuard<'_> {
         pty: &PtyService,
     ) -> Result<bool, ApiError> {
         match self.identity(run_id, pty)? {
-            Some(identity) if &identity == expected => Ok(true),
+            Some(identity)
+                if identity.folder.as_os_str() == expected.folder.as_os_str()
+                    && identity.kind == expected.kind =>
+            {
+                Ok(true)
+            }
             Some(_) => Err(conflict(run_id)),
             None => Ok(false),
         }
@@ -479,6 +520,14 @@ mod tests {
 
         fn path(&self) -> String {
             self.folder.to_string_lossy().into_owned()
+        }
+
+        /// A project we can remove without disturbing the host's own files.
+        fn removable_project(&self) -> PathBuf {
+            let project = self.folder.join("workspace/project");
+            fs::create_dir_all(&project).unwrap();
+            fs::rename(self.folder.join(".axome"), project.join(".axome")).unwrap();
+            project
         }
     }
 
@@ -1417,15 +1466,79 @@ mod tests {
     }
 
     #[test]
+    fn missing_folder_never_authorizes_live_operations_or_start() {
+        let fixture = Fixture::new("exec sleep 60");
+        let host = &fixture.host;
+        let project = fixture.removable_project();
+        let folder = project.to_string_lossy().into_owned();
+        let start = || host.tasks_start("run".into(), folder.clone(), "once".into(), None, 80, 24);
+        start().unwrap();
+        fs::rename(&project, fixture.folder.join("moved")).unwrap();
+        assert!(matches!(
+            attach(host, "run", &folder, task(), Arc::new(|_| Ok(()))),
+            Err(ApiError::FolderMissing { .. })
+        ));
+        assert!(matches!(start(), Err(ApiError::FolderMissing { .. })));
+        for action in [
+            axome_protocol::pty::TerminalAction::Stop,
+            axome_protocol::pty::TerminalAction::Close,
+        ] {
+            assert!(matches!(
+                host.terminal_action(folder.clone(), "run".into(), task(), action),
+                Err(ApiError::FolderMissing { .. })
+            ));
+        }
+        assert!(host.run_status("run").unwrap().live);
+        assert!(!project.exists());
+    }
+
+    #[test]
     fn failed_archive_delete_preserves_identity_and_can_be_retried() {
         let fixture = Fixture::with_retention("printf archived", 2);
         let host = &fixture.host;
-        let folder = fixture.path();
+        let project = fixture.removable_project();
+        let folder = project.to_string_lossy().into_owned();
         host.tasks_start("run".into(), folder.clone(), "once".into(), None, 80, 24)
             .unwrap();
         wait_until(|| {
             host.pty.run_state("run").is_none() && host.run_status("run").unwrap().exited.is_some()
         });
+        fs::remove_dir_all(&project).unwrap();
+        assert!(matches!(
+            host.terminal_action(
+                folder.clone(),
+                "run".into(),
+                task(),
+                axome_protocol::pty::TerminalAction::Stop
+            ),
+            Err(ApiError::FolderMissing { .. })
+        ));
+        let wrong = format!("{folder}-wrong");
+        assert!(matches!(
+            archived(host, "run", &wrong, task()),
+            Err(ApiError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            close(host, "run", wrong, task()),
+            Err(ApiError::InvalidArgument(_))
+        ));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let parent = project.parent().unwrap();
+            fs::set_permissions(parent, fs::Permissions::from_mode(0)).unwrap();
+            if project.canonicalize().unwrap_err().kind() == std::io::ErrorKind::PermissionDenied {
+                assert!(matches!(
+                    archived(host, "run", &folder, task()),
+                    Err(ApiError::Io(_))
+                ));
+                assert!(matches!(
+                    close(host, "run", folder.clone(), task()),
+                    Err(ApiError::Io(_))
+                ));
+            }
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).unwrap();
+        }
         host.db
             .write()
             .conn()
@@ -1459,6 +1572,7 @@ mod tests {
         assert_eq!(host.run_status("run").unwrap().exited, None);
         stop().unwrap();
         close(host, "unknown", folder, task()).unwrap(); // Close is idempotent.
+        assert!(!project.exists());
     }
 
     #[test]

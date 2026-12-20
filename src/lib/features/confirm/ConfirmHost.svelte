@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte'
   import * as Dialog from '$lib/components/ui/dialog'
   import { Button } from '$lib/components/ui/button'
   import { Input } from '$lib/components/ui/input'
@@ -6,7 +7,9 @@
   import { getPendingRequest, resolvePendingAnswer, resolvePendingConfirm } from '$lib/features/confirm/service.svelte'
   import PickList from '$lib/features/confirm/PickList.svelte'
 
-  const pending = $derived(getPendingRequest())
+  let { paused = false }: { paused?: boolean } = $props()
+  // Keep typed answers mounted behind quit, but don't open the next dialog above it.
+  const pending = $derived(paused ? untrack(getPendingRequest) : getPendingRequest())
 
   function dismissRequest(id: number, confirm: boolean) {
     return (open: boolean) => {

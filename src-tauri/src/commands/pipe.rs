@@ -1,12 +1,12 @@
 //! Desktop carrier contract (all commands are scoped to the invoking window):
 //!
-//! - `invoke('pipe_open', { messages, start })` returns an opaque connection ID string.
-//!   `start` permits starting a stopped service (the user asked for a connection);
-//!   without it the pipe only connects to a service that is already running.
+//! - `invoke('pipe_open', { messages, mode })` returns an opaque connection ID string.
+//!   `bootstrap` can start the service on launch; `discover` only reconnects.
+//!   After a requested quit, only explicit `retry` can start it again.
 //!   `messages` is a `Channel<string>` of JSON: `{"event":EventFrame}`,
 //!   `{"id":number,"response":{"Ok":Reply}}` or `{"id":number,"response":{"Err":WireError}}`,
 //!   then `{"closed":{}}` once, or `{"closed":{"reason":"quit"}}` when the service
-//!   quit on request (the app then exits). No hello or heartbeat.
+//!   quit on request (the app then requests consent to exit). No hello or heartbeat.
 //!   Opening again, reloading or destroying the window revokes the old connection
 //!   and all its streams. Reject outstanding calls on close.
 //! - `invoke('pipe_send', { text })` queues `JSON.stringify({id, host?, request})`.
@@ -21,7 +21,11 @@
 //!   occupies the entire invoke payload, so the u32 stream ID is a header.
 //! - `invoke('pipe_stream_close', { stream })` idempotently detaches that stream.
 
-use crate::{pipe::Pipes, service::LocalService};
+use crate::{
+    pipe::Pipes,
+    service::{ConnectMode, LocalService},
+    windows,
+};
 use axome_protocol::errors::ApiError;
 use std::sync::Arc;
 use tauri::{
@@ -34,17 +38,20 @@ pub async fn pipe_open(
     window: Window,
     state: State<'_, Arc<Pipes>>,
     messages: Channel<String>,
-    start: bool,
+    mode: ConnectMode,
 ) -> Result<String, ApiError> {
     let app = window.app_handle().clone();
+    if mode == ConnectMode::Retry && app.state::<windows::Windows>().quitting() {
+        return Err(ApiError::Service("Quit is in progress".into()));
+    }
     let service = app.state::<Arc<LocalService>>().inner().clone();
     state
         .open(
             window.label().to_owned(),
             service,
-            start,
+            mode,
             Arc::new(move |text| messages.send(text).map_err(|error| error.to_string())),
-            move || app.exit(0),
+            move || windows::request_quit(&app),
         )
         .await
 }

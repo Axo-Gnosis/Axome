@@ -5,9 +5,8 @@ use crate::{
     stream::{StreamReader, StreamWriter},
 };
 use axome_client::{parse_id, Client, ClientError, MachineId};
-use axome_core::services::settings_resolution::resolve_effective_settings_for_folder_path;
 use axome_protocol::{
-    machines::{MachineState, MachineStatus},
+    machines::{MachineRoute, MachineState, MachineStatus},
     rpc::{EventFrame, Open, Request, Response, WireError},
 };
 use futures_util::StreamExt;
@@ -40,9 +39,6 @@ pub(crate) async fn destination(
     if !owner.can_route() {
         return Err(unauthorized("this client cannot reach other machines"));
     }
-    if let Some(upstream) = owner.upstreams.get(id) {
-        return Ok(Destination::Machine(upstream.clone()));
-    }
     let key = parse_id(id).map_err(|error| WireError::InvalidArgument {
         message: error.to_string(),
     })?;
@@ -54,66 +50,83 @@ pub(crate) async fn destination(
         sessions.retain(|other| other.strong_count() > 0 && !other.ptr_eq(&weak));
         sessions.push(weak);
     }
-    let hints =
-        machine_hints(context, key)
-            .await
-            .map_err(|message| WireError::HostUnavailable {
-                host: id.to_owned(),
-                message,
-            })?;
-    let (tx, state) = watch::channel(None);
-    let (reported, status) = watch::channel(None);
+    let inventory = context.inventory.read();
+    let remote = inventory
+        .get(id)
+        .and_then(|row| row.ok_or_else(|| "Unknown machine".to_owned()))
+        .map_err(|message| WireError::HostUnavailable {
+            host: id.to_owned(),
+            message,
+        })?;
+    if let Some(upstream) = owner.upstreams.get(id) {
+        return Ok(Destination::Machine(upstream.clone()));
+    }
+    let state = watch::channel(State::Connecting).0;
+    let publisher = Publisher {
+        id: id.to_owned(),
+        state: state.clone(),
+        events: owner.forwarded.clone(),
+    };
     let task = tokio::spawn(maintain(
         context.clone(),
         key,
-        hints,
-        owner.forwarded.clone(),
-        tx,
-        reported,
+        remote.addresses.clone(),
+        publisher,
     ));
     let upstream = Arc::new(Upstream {
         id: id.to_owned(),
         state,
-        status,
         task,
     });
     owner.upstreams.insert(id.to_owned(), upstream.clone());
     Ok(Destination::Machine(upstream))
 }
 
-pub(crate) async fn close_machine(context: &ServerContext, id: &str) {
+pub(crate) async fn close_removed(
+    context: &ServerContext,
+    retained: &std::collections::HashMap<String, usize>,
+) {
     let sessions = context.routing_sessions.lock().clone();
     for session in sessions.into_iter().filter_map(|weak| weak.upgrade()) {
-        if let Some(upstream) = session.lock().await.upstreams.remove(id) {
+        let mut session = session.lock().await;
+        let forwarded = session.forwarded.clone();
+        session.upstreams.retain(|id, upstream| {
+            if retained.contains_key(id) {
+                return true;
+            }
+            // A list refresh can miss removal followed immediately by re-add.
+            // Order loss with both the old and next dialer's status frames.
             upstream.close();
+            if let Some(status) = upstream.status() {
+                let _ = forwarded.send(Arc::new(status));
+            }
+            false
+        });
+    }
+}
+
+/// Pairing may restore access even when the address hints haven't changed.
+pub(crate) async fn wake_machine(context: &ServerContext, id: &str) {
+    let sessions = context.routing_sessions.lock().clone();
+    for session in sessions.into_iter().filter_map(|weak| weak.upgrade()) {
+        if let Some(upstream) = session.lock().await.upstreams.get(id) {
+            if let State::Failed(_, wake) = &*upstream.state.borrow() {
+                wake.notify_one();
+            }
         }
     }
 }
 
-pub(crate) async fn machine_hints(
+pub(crate) fn machine_hints(
     context: &ServerContext,
     key: MachineId,
 ) -> Result<Vec<String>, String> {
-    let dirs = context.dirs.clone();
-    let id = key.to_string();
-    tokio::task::spawn_blocking(move || {
-        resolve_effective_settings_for_folder_path(&dirs, None)
-            .settings
-            .machines
-            .into_values()
-            .find(|remote| remote.id == id)
-            .map(|remote| remote.addresses)
-            .or_else(|| {
-                crate::membership::machines(&dirs.data)
-                    .ok()?
-                    .into_iter()
-                    .find(|machine| machine.id == id)
-                    .map(|machine| machine.addresses)
-            })
-            .ok_or_else(|| "Unknown machine".to_owned())
-    })
-    .await
-    .map_err(|error| error.to_string())?
+    context
+        .inventory
+        .read()
+        .get(&key.to_string())?
+        .map(|m| m.addresses.clone())
+        .ok_or_else(|| "Unknown machine".to_owned())
 }
 
 pub(crate) async fn dial(
@@ -131,15 +144,73 @@ pub(crate) async fn dial(
     Client::connect(network.endpoint(), addr).await
 }
 
-// None while dialing. Each backoff gets a fresh wakeup, so concurrent
-// requests share one retry and cannot accidentally skip the next backoff.
-type State = Option<Result<Arc<Client>, (String, Arc<Notify>)>>;
+enum State {
+    Connecting,
+    Ready(Arc<Client>, Option<MachineRoute>),
+    // Keep the last failure visible through the retry. Each backoff gets its
+    // own wakeup so concurrent requests share one dial.
+    Failed(String, Arc<Notify>),
+    Retired,
+}
+
+impl State {
+    fn status(&self, id: &str) -> Option<EventFrame> {
+        let (state, last_error, route) = match self {
+            Self::Connecting => return None,
+            Self::Ready(_, route) => (MachineState::Connected, None, *route),
+            Self::Failed(message, _) => (MachineState::Unreachable, Some(message.clone()), None),
+            Self::Retired => (MachineState::Idle, None, None),
+        };
+        Some(EventFrame::HostStatus {
+            host: id.to_owned(),
+            status: MachineStatus {
+                state,
+                last_error,
+                route,
+            },
+        })
+    }
+}
+
+fn retire(state: &watch::Sender<State>) {
+    if let State::Ready(client, _) = state.send_replace(State::Retired) {
+        client.close();
+    }
+}
+
+/// The dial task's only writer. Closing a route and publishing an acknowledged
+/// client (including its status) must be ordered even if abort hasn't run yet.
+struct Publisher {
+    id: String,
+    state: watch::Sender<State>,
+    events: HostEvents,
+}
+
+impl Publisher {
+    fn publish(&self, next: State) -> bool {
+        self.state.send_if_modified(|current| {
+            if matches!(current, State::Retired) {
+                return false;
+            }
+            *current = next;
+            if let Some(status) = current.status(&self.id) {
+                let _ = self.events.send(Arc::new(status));
+            }
+            true
+        })
+    }
+}
+
+impl Drop for Publisher {
+    fn drop(&mut self) {
+        // Upstream holds a sender too, so a stopped dialer must wake its waiters.
+        retire(&self.state);
+    }
+}
 
 pub(crate) struct Upstream {
     id: String,
-    state: watch::Receiver<State>,
-    /// The last `HostStatus` sent for this machine; none before the first dial ends.
-    status: watch::Receiver<Option<MachineStatus>>,
+    state: watch::Sender<State>,
     task: JoinHandle<()>,
 }
 
@@ -150,18 +221,12 @@ impl Upstream {
 
     /// The status last reported on the events stream, as a frame to send again.
     pub(crate) fn status(&self) -> Option<EventFrame> {
-        let status = self.status.borrow().clone()?;
-        Some(EventFrame::HostStatus {
-            host: self.id.clone(),
-            status,
-        })
+        self.state.borrow().status(&self.id)
     }
 
     pub(crate) fn close(&self) {
+        retire(&self.state);
         self.task.abort();
-        if let Some(Ok(client)) = &*self.state.borrow() {
-            client.close();
-        }
     }
 
     fn unavailable(&self, message: impl ToString) -> WireError {
@@ -172,27 +237,22 @@ impl Upstream {
     }
 
     async fn client(&self) -> Result<Arc<Client>, WireError> {
-        let mut state = self.state.clone();
-        let retry = match &*state.borrow_and_update() {
-            Some(Err((_, wake))) => Some(wake.clone()),
-            _ => None,
-        };
-        if let Some(wake) = retry {
-            wake.notify_one();
+        let mut state = self.state.subscribe();
+        let mut first = true;
+        loop {
+            match &*state.borrow_and_update() {
+                State::Ready(client, _) => return Ok(client.clone()),
+                State::Retired => return Err(self.unavailable("Machine disconnected")),
+                State::Failed(_, wake) if first => wake.notify_one(),
+                State::Failed(message, _) => return Err(self.unavailable(message)),
+                State::Connecting => {}
+            }
+            first = false;
             state
                 .changed()
                 .await
                 .map_err(|_| self.unavailable("Machine disconnected"))?;
         }
-        let ready = state
-            .wait_for(Option::is_some)
-            .await
-            .map_err(|_| self.unavailable("Machine disconnected"))?;
-        ready
-            .as_ref()
-            .unwrap()
-            .clone()
-            .map_err(|(message, _)| self.unavailable(message))
     }
 
     pub(crate) async fn call(&self, request: &Request) -> Response {
@@ -294,83 +354,64 @@ pub(crate) async fn backoff(delay: &mut u64) {
 async fn maintain(
     context: Arc<ServerContext>,
     key: MachineId,
-    hints: Vec<String>,
-    events: HostEvents,
-    state: watch::Sender<State>,
-    reported: watch::Sender<Option<MachineStatus>>,
+    mut hints: Vec<String>,
+    publisher: Publisher,
 ) {
-    let id = key.to_string();
-    // Record before sending, so a `Resync` never repeats an older status.
-    let status = |state, last_error, route| {
-        let status = MachineStatus {
-            state,
-            last_error,
-            route,
-        };
-        reported.send_replace(Some(status.clone()));
-        let _ = events.send(Arc::new(EventFrame::HostStatus {
-            host: id.clone(),
-            status,
-        }));
-    };
-    let mut hints = Ok(hints);
     let mut delay = 1;
     loop {
-        let connected = match hints {
-            Ok(hints) => dial(&context, key, &hints)
-                .await
-                .map_err(|error| error.to_string()),
-            Err(message) => Err(message),
-        };
-        let message = match connected {
+        let message = match dial(&context, key, &hints).await {
             Ok(client) => {
                 let client = Arc::new(client);
-                let message = match client.events().await {
-                    Ok(stream) => {
-                        tokio::pin!(stream);
-                        state.send_replace(Some(Ok(client.clone())));
-                        let mut route = client.route();
-                        status(MachineState::Connected, None, route);
-                        delay = 1;
-                        loop {
-                            let event = tokio::select! {
-                                event = stream.next() => event,
-                                _ = client.route_changed() => {
-                                    let next = client.route();
-                                    if next != route {
-                                        route = next;
-                                        status(MachineState::Connected, None, route);
-                                    }
-                                    continue;
-                                }
-                            };
-                            match event {
-                                Some(Ok(frame)) => {
-                                    if let Some(frame) = relayed(&id, frame) {
-                                        let _ = events.send(Arc::new(frame));
-                                    }
-                                }
-                                Some(Err(error)) => break error.to_string(),
-                                None => break "Events stream closed".to_owned(),
-                            }
-                        }
-                    }
-                    Err(error) => error.to_string(),
-                };
+                let result = publisher.forward(&client, &mut delay).await;
                 client.close();
-                message
+                match result {
+                    Ok(()) => return,
+                    Err(error) => error.to_string(),
+                }
             }
-            Err(message) => message,
+            Err(error) => error.to_string(),
         };
         let wake = Arc::new(Notify::new());
-        state.send_replace(Some(Err((message.clone(), wake.clone()))));
-        status(MachineState::Unreachable, Some(message), None);
+        if !publisher.publish(State::Failed(message, wake.clone())) {
+            return;
+        }
         tokio::select! {
             _ = wake.notified() => delay = 1,
             _ = backoff(&mut delay) => {},
         }
-        state.send_replace(None);
-        hints = machine_hints(&context, key).await;
+        let Ok(next) = machine_hints(&context, key) else {
+            return;
+        };
+        hints = next;
+    }
+}
+
+impl Publisher {
+    async fn forward(&self, client: &Arc<Client>, delay: &mut u64) -> Result<(), ClientError> {
+        let stream = client.events().await?;
+        tokio::pin!(stream);
+        let mut route = client.route();
+        *delay = 1;
+        while self.publish(State::Ready(client.clone(), route)) {
+            loop {
+                tokio::select! {
+                    event = stream.next() => {
+                        let frame = event.ok_or_else(|| ClientError::Transport("Events stream closed".into()))??;
+                        if let Some(frame) = relayed(&self.id, frame) {
+                            let _ = self.events.send(Arc::new(frame));
+                        }
+                    }
+                    _ = client.route_changed() => {
+                        let next = client.route();
+                        if next != route {
+                            route = next;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -391,12 +432,10 @@ fn relayed(id: &str, frame: EventFrame) -> Option<EventFrame> {
 
 #[cfg(test)]
 impl Upstream {
-    /// An upstream whose task never runs, holding `status` as last reported.
-    pub(crate) fn reported(id: &str, status: Option<MachineStatus>) -> Arc<Self> {
+    pub(crate) fn failed(id: &str, message: &str) -> Arc<Self> {
         Arc::new(Self {
             id: id.to_owned(),
-            state: watch::channel(None).1,
-            status: watch::channel(status).1,
+            state: watch::channel(State::Failed(message.into(), Arc::new(Notify::new()))).0,
             task: tokio::spawn(std::future::pending()),
         })
     }
@@ -406,6 +445,24 @@ impl Upstream {
 mod tests {
     use super::*;
     use axome_protocol::rpc::HostEventWire;
+
+    #[tokio::test]
+    async fn retirement_wakes_waiters_and_rejects_late_publication() {
+        let upstream = Upstream::failed("peer", "offline");
+        let dialer = Publisher {
+            id: upstream.id.clone(),
+            state: upstream.state.clone(),
+            events: tokio::sync::broadcast::channel(1).0,
+        };
+        let mut waiting = Box::pin(upstream.client());
+        assert!(crate::test_future::pending(&mut waiting).await);
+        upstream.close();
+        assert!(!dialer.publish(State::Failed("late".into(), Arc::new(Notify::new()))));
+        assert!(matches!(
+            waiting.await,
+            Err(WireError::HostUnavailable { .. })
+        ));
+    }
 
     #[test]
     fn an_upstream_resync_reaches_this_session() {

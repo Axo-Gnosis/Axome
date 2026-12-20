@@ -12,6 +12,8 @@
   import { activateSidebar } from '$lib/features/folders/sidebar'
   import { Button } from '$lib/components/ui/button'
   import ChatSurface from '$lib/features/workbench/surfaces/chat/ChatSurface.svelte'
+  import TerminalPreview from '$lib/features/workbench/surfaces/terminal/TerminalPreview.svelte'
+  import { getTerminalPreview } from '$lib/features/workbench/surfaces/terminal/preview.svelte'
   import LeftSidebar from '$lib/features/app-shell/sidebar/LeftSidebar.svelte'
   import UnifiedRightRail from '$lib/features/app-shell/sidebar/UnifiedRightRail.svelte'
   import RightSplitPane from '$lib/features/app-shell/RightSplitPane.svelte'
@@ -48,6 +50,7 @@
   let rightPanelWidth = $derived(getRightPanelWidth())
   let rightPanelOpen = $derived(isRightPanelOpen())
   let rightPanelView = $derived(getRightPanelView())
+  const preview = $derived(getTerminalPreview())
   const chatEntry = $derived(getSelectedChatEntry())
   const chatNow = useChatClock(() => chatEntry?.controller.state ?? null)
   const memoryBank = useFolderMemoryBank(() => chatEntry?.controller.folderPath ?? null)
@@ -195,3 +198,7 @@
     </div>
   {/if}
 </div>
+
+{#if preview}
+  <TerminalPreview terminal={preview} />
+{/if}

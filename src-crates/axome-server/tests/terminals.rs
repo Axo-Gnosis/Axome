@@ -8,7 +8,7 @@ use axome_client::{
     Client, ClientError,
 };
 use axome_protocol::{
-    pty::{PtyEvent, PtyKind, TerminalAction},
+    pty::{CompletedTerminalItem, PtyEvent, PtyKind, TerminalAction},
     rpc::{HostEventWire, Open, PtyCursor, PtyDown, Request, Response, RunStatus, WireError},
 };
 use std::{fs, path::Path, time::Duration};
@@ -227,6 +227,22 @@ async fn wait_for_exit(
     })
     .await
     .context("PTY exit event timed out")?
+}
+
+// Exit can reach the live stream before archive publication.
+async fn wait_for_archive(client: &Client) -> Result<CompletedTerminalItem> {
+    timeout(WAIT, async {
+        loop {
+            let mut items = client.list_completed_terminals().await?;
+            if let Some(item) = items.pop() {
+                assert!(items.is_empty());
+                return Ok(item);
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .context("finished run was never listed")?
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -739,15 +755,10 @@ async fn completed_run_replays_from_disk_after_daemon_restart() -> Result<()> {
     init_repo(repo.path())?;
     let client = fixture.paired_client().await?;
     let run_id = "loopback-completed-transcript";
-    start_terminal(&client, run_id, &repo.path().to_string_lossy()).await?;
-
-    let (mut send, mut recv, mut cursor) = open_shell(
-        &client,
-        run_id,
-        &repo.path().to_string_lossy(),
-        PtyCursor::default(),
-    )
-    .await?;
+    let folder = repo.path().to_string_lossy().into_owned();
+    start_terminal(&client, run_id, &folder).await?;
+    let (mut send, mut recv, mut cursor) =
+        open_shell(&client, run_id, &folder, PtyCursor::default()).await?;
     write_raw_frame(
         &mut send,
         b"printf '%s%s\\n' 'TRANSCRIPT-TAIL-' '4be71c'; exit 7\n",
@@ -762,6 +773,8 @@ async fn completed_run_replays_from_disk_after_daemon_restart() -> Result<()> {
     drop(send);
     drop(recv);
 
+    wait_for_archive(&client).await?;
+    fs::remove_dir_all(repo.path())?;
     let fixture = fixture.restart().await?;
     let client = fixture.client().await?;
     let status = client.run_status(run_id.to_owned()).await?;
@@ -772,17 +785,34 @@ async fn completed_run_replays_from_disk_after_daemon_restart() -> Result<()> {
         "a restarted daemon must still know how the run ended"
     );
 
-    let (_send, mut resumed) = client
-        .open_stream(
+    let close = |preset| {
+        client.terminal_action(
+            folder.clone(),
+            run_id.into(),
+            PtyKind::Shell { preset },
+            TerminalAction::Close,
+        )
+    };
+    assert!(matches!(
+        close(Some("other".into())).await,
+        Err(ClientError::Wire(WireError::InvalidArgument { .. }))
+    ));
+    assert!(matches!(
+        attach_task(&client, run_id, &folder).await,
+        Err(ClientError::Wire(WireError::InvalidArgument { .. }))
+    ));
+    let open = |cursor| {
+        client.open_stream(
             None,
             Open::Pty {
-                run_id: run_id.to_owned(),
-                folder_path: repo.path().to_string_lossy().into_owned(),
+                run_id: run_id.into(),
+                folder_path: folder.clone(),
                 terminal: PtyKind::Shell { preset: None },
-                cursor: finished_cursor,
+                cursor,
             },
         )
-        .await?;
+    };
+    let (_send, mut resumed) = open(finished_cursor).await?;
     let mut cursor = finished_cursor;
     assert!(matches!(
         timeout(WAIT, next_pty(&mut resumed, &mut cursor)).await??,
@@ -790,43 +820,19 @@ async fn completed_run_replays_from_disk_after_daemon_restart() -> Result<()> {
     ));
     assert_eq!(cursor, finished_cursor);
 
-    let (_send, mut recv) = client
-        .open_stream(
-            None,
-            Open::Pty {
-                run_id: run_id.to_owned(),
-                folder_path: repo.path().to_string_lossy().into_owned(),
-                terminal: PtyKind::Shell { preset: None },
-                cursor: PtyCursor::default(),
-            },
-        )
-        .await?;
     let mut cursor = PtyCursor::default();
+    let (_send, mut recv) = open(cursor).await?;
     read_until_occurrences(&mut recv, &mut cursor, TAIL, 1).await?;
     assert_eq!(
         wait_for_exit(&mut recv, &mut cursor, run_id).await?,
         Some(7)
     );
 
-    client
-        .terminal_action(
-            repo.path().to_string_lossy().into_owned(),
-            run_id.to_owned(),
-            PtyKind::Shell { preset: None },
-            TerminalAction::Close,
-        )
-        .await?;
-    let (_send, mut recv) = client
-        .open_stream(
-            None,
-            Open::Pty {
-                run_id: run_id.to_owned(),
-                folder_path: repo.path().to_string_lossy().into_owned(),
-                terminal: PtyKind::Shell { preset: None },
-                cursor: PtyCursor::default(),
-            },
-        )
-        .await?;
+    close(None).await?;
+    close(None).await?;
+    assert!(client.list_completed_terminals().await?.is_empty());
+    assert!(!repo.path().exists());
+    let (_send, mut recv) = open(PtyCursor::default()).await?;
     assert!(
         matches!(
             read_tagged_frame::<PtyDown>(&mut recv).await?,
@@ -1003,7 +1009,7 @@ async fn slow_client_recovers_twenty_mebibytes_with_contiguous_offsets() -> Resu
     let client = fixture.paired_client().await?;
     let run_id = "loopback-slow-reader";
     let folder_path = repo.path().to_string_lossy().into_owned();
-    let (_events_send, mut events_recv) = client.open_stream(None, Open::Events).await?;
+    let mut events_recv = crate::support::open_events(&client).await?;
     client
         .files_watch_dirs(folder_path.to_owned(), vec![String::new()])
         .await?;
@@ -1121,33 +1127,46 @@ async fn stopped_task_is_shared_until_any_client_closes_it() -> Result<()> {
     let code = wait_for_exit(&mut live, &mut cursor, run_id).await?;
 
     // Client B never attached; the finished run is listed once its archive lands.
-    let listed = timeout(WAIT, async {
-        loop {
-            let items = b.list_completed_terminals().await?;
-            if !items.is_empty() {
-                return Ok::<_, anyhow::Error>(items);
-            }
-            sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .context("stopped task was never listed")??;
-    assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].run_id, run_id);
-    assert_eq!(listed[0].exit_code, code);
-    assert!(listed[0].output_available);
-    let (_send, mut tail) = b.open_stream(None, open()).await?;
+    let listed = wait_for_archive(&b).await?;
+    assert_eq!(listed.run_id, run_id);
+    assert_eq!(listed.exit_code, code);
+    assert!(listed.output_available);
+    let moved = tempfile::tempdir()?;
+    fs::rename(repo.path(), moved.path().join("renamed"))?;
+    let hub = Daemon::start(None).await?;
+    let remote = hub.local_client().await?;
+    let id = remote
+        .machine_pair(fixture.pair_link(false).await?, "runner".into(), false)
+        .await?
+        .id;
+    let (_send, mut tail) = remote.open_stream(Some(&id), open()).await?;
     let mut tail_cursor = PtyCursor::default();
     read_until_occurrences(&mut tail, &mut tail_cursor, b"TAIL-marker", 1).await?;
 
-    b.terminal_action(
-        folder.clone(),
-        run_id.into(),
-        task.clone(),
-        TerminalAction::Close,
-    )
-    .await?;
+    let mut events = crate::support::open_events(&a).await?;
+    remote
+        .call(
+            Some(&id),
+            &Request::TerminalAction {
+                folder_path: folder.clone(),
+                run_id: run_id.into(),
+                terminal: task.clone(),
+                action: TerminalAction::Close,
+            },
+        )
+        .await?;
+    timeout(WAIT, async {
+        while !matches!(
+            next_host_event(&mut events).await?,
+            HostEventWire::ActiveWorkChanged(())
+        ) {}
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    assert!(!repo.path().exists());
     assert!(a.list_completed_terminals().await?.is_empty());
     assert!(b.list_completed_terminals().await?.is_empty());
+    hub.handle.shutdown().await;
+    fixture.handle.shutdown().await;
     Ok(())
 }

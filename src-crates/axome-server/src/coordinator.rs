@@ -29,7 +29,20 @@ pub(crate) fn write(dir: &Path, file: &str, value: &impl Serialize) -> io::Resul
     serde_json::to_writer(&mut temp, value)?;
     temp.as_file().sync_all()?;
     temp.persist(dir.join(file))?;
+    sync_committed_dir(dir);
     Ok(())
+}
+
+pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
+    fs::File::open(dir)?.sync_all()
+}
+
+/// The change is already visible to authorization checks. A failed directory
+/// sync cannot roll it back; callers must still publish the committed state.
+pub(crate) fn sync_committed_dir(dir: &Path) {
+    if let Err(error) = sync_dir(dir) {
+        tracing::error!(%error, "Directory sync failed: grant change committed but may not survive power loss");
+    }
 }
 
 pub(crate) fn list(data: &Path) -> io::Result<Vec<Member>> {
@@ -53,12 +66,12 @@ pub(crate) fn join(data: &Path, key: MachineId, name: String) -> io::Result<()> 
     write(data, MEMBERS, &members)
 }
 
-pub(crate) fn remove(data: &Path, id: &str) -> io::Result<bool> {
-    let mut members = list(data)?;
-    let Some(index) = members.iter().position(|m| m.id == id) else {
+pub(crate) fn remove(data: &Path, mut members: Vec<Member>, id: &str) -> io::Result<bool> {
+    let count = members.len();
+    members.retain(|m| m.id != id);
+    if count == members.len() {
         return Ok(false);
-    };
-    members.remove(index);
+    }
     write(data, MEMBERS, &members)?;
     Ok(true)
 }
@@ -68,6 +81,10 @@ pub(crate) async fn sync(
     key: MachineId,
     mut addresses: Option<Vec<String>>,
 ) -> Result<MemberSync, WireError> {
+    let _pairing = context.pairing.lock().await;
+    if !context.config.coordinator() {
+        return Err(unauthorized("not a coordinator"));
+    }
     let network = context
         .network
         .current()
@@ -86,7 +103,7 @@ pub(crate) async fn sync(
             addresses.sort();
         }
         // Sync carries no label. Pick up operator edits to the paired device name.
-        let name = auth::list(
+        let name = auth::direct_devices(
             &context.dirs.config,
             context.config.authorized_keys_file.as_deref(),
         )
@@ -105,18 +122,16 @@ pub(crate) async fn sync(
         let mut machines: Vec<_> = members
             .into_iter()
             .filter(|m| m.id != id)
-            .filter_map(|m| {
-                Some(MemberMachine {
-                    id: m.id,
-                    name: m.name,
-                    addresses: m.addresses?,
-                })
+            .map(|m| MemberMachine {
+                id: m.id,
+                name: m.name,
+                addresses: m.addresses,
             })
             .collect();
         machines.push(MemberMachine {
             id: context.config.machine_id.clone(),
             name: config::machine_name(),
-            addresses: context.config.addresses(&network, None),
+            addresses: Some(context.config.addresses(&network, None)),
         });
         let relays = context.config.own_relays().map_err(ApiError::from)?;
         Ok(MemberSync::Members(MemberList { machines, relays }))

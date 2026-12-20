@@ -72,8 +72,8 @@ pub fn run(invoke_handler: impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + '
         .manage(Arc::new(pipe::Pipes::default()))
         .on_page_load(|webview, payload| {
             if payload.event() == tauri::webview::PageLoadEvent::Started {
-                webview.state::<Arc<pipe::Pipes>>().revoke(webview.label());
                 webview.state::<Windows>().mark_loading(webview.label());
+                webview.state::<Arc<pipe::Pipes>>().revoke(webview.label());
             }
         })
         .on_window_event(|window, event| {
@@ -137,8 +137,7 @@ pub fn run(invoke_handler: impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + '
     app.run(|app_handle, event| match event {
         tauri::RunEvent::ExitRequested { .. } => {
             let windows = app_handle.state::<Windows>();
-            windows.request_exit();
-            if let Err(error) = windows.save_manifest() {
+            if let Err(error) = windows.request_exit() {
                 tracing::error!("Failed to save window manifest on exit: {error}");
             }
         }

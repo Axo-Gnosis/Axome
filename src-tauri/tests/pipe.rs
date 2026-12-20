@@ -1,20 +1,14 @@
 use crate::common;
 use anyhow::Context;
-use axome_client::{client::is_quit, local, wire::RAW_TAG};
+use axome_client::wire::RAW_TAG;
 use axome_lib::{
     pipe::Pipes,
-    service::{LocalService, LocalServiceStatus},
+    service::{ConnectMode, LocalService, LocalServiceStatus},
     EventSink,
 };
 use axome_protocol::local::HostDirs;
 use serde_json::{json, Value};
-use std::{
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 use tokio::{sync::mpsc, time::timeout};
 
 fn channel<T: Send + 'static>() -> (EventSink<T>, mpsc::UnboundedReceiver<T>) {
@@ -44,10 +38,7 @@ async fn call_event_and_pty() -> anyhow::Result<()> {
         }})
         .to_string(),
     )?;
-    let (messages, mut incoming) = channel();
-    let id = pipes
-        .open("work".into(), service.clone(), true, messages, || {})
-        .await?;
+    let (id, mut incoming) = open_pipe(&pipes, &service, "work", ConnectMode::Bootstrap).await?;
     let mut active = false;
     for (id, method, params) in [
         (1, "folder_claim", json!({"folder_path":folder})),
@@ -132,51 +123,53 @@ async fn call_event_and_pty() -> anyhow::Result<()> {
         assert!(output.recv().await.is_none());
     })
     .await?;
-    let (replacement, _next) = channel();
-    assert_ne!(
-        id,
-        pipes
-            .open("work".into(), service, false, replacement, || {})
-            .await?
-    );
-    timeout(Duration::from_secs(5), async {
-        while incoming.recv().await.unwrap() != r#"{"closed":{}}"# {}
-        assert!(incoming.recv().await.is_none());
-    })
-    .await?;
+    let (next, _replacement) = open_pipe(&pipes, &service, "work", ConnectMode::Discover).await?;
+    assert_ne!(id, next);
+    assert!(!check_close(incoming, json!({"closed":{}})).await?);
     pipes.revoke("work");
     server.shutdown().await;
     Ok(())
 }
 
-/// Open window `label`'s pipe; the receiver gets its messages, the flag its quit.
+/// Put a marker on the same queue so we check close-before-callback.
 async fn open_pipe(
     pipes: &Arc<Pipes>,
     service: &Arc<LocalService>,
     label: &str,
-) -> anyhow::Result<(mpsc::UnboundedReceiver<String>, Arc<AtomicBool>)> {
+    mode: ConnectMode,
+) -> anyhow::Result<(String, mpsc::UnboundedReceiver<String>)> {
     let (messages, incoming) = channel();
-    let quit = Arc::new(AtomicBool::new(false));
-    let flag = quit.clone();
-    pipes
-        .open(label.into(), service.clone(), false, messages, move || {
-            flag.store(true, Ordering::SeqCst)
+    let marker = messages.clone();
+    let id = pipes
+        .open(label.into(), service.clone(), mode, messages, move || {
+            let _ = marker("quit callback".into());
         })
         .await?;
-    Ok((incoming, quit))
+    Ok((id, incoming))
 }
 
-async fn closed_message(incoming: &mut mpsc::UnboundedReceiver<String>) -> anyhow::Result<Value> {
-    let closed = timeout(Duration::from_secs(5), async {
+/// Drain through channel teardown so even a late callback is counted.
+async fn check_close(
+    mut incoming: mpsc::UnboundedReceiver<String>,
+    expected: Value,
+) -> anyhow::Result<bool> {
+    timeout(Duration::from_secs(5), async {
         loop {
             let message: Value = serde_json::from_str(&incoming.recv().await.expect("no close"))?;
+            assert!(message["response"].get("Err").is_none(), "{message}");
             if message.get("closed").is_some() {
-                return anyhow::Ok(message);
+                assert_eq!(message, expected);
+                break;
             }
         }
+        let Some(marker) = incoming.recv().await else {
+            return Ok(false);
+        };
+        assert_eq!(marker, "quit callback");
+        assert!(incoming.recv().await.is_none());
+        Ok(true)
     })
-    .await??;
-    Ok(closed)
+    .await?
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -190,24 +183,52 @@ async fn a_requested_quit_closes_every_local_connection_as_quit() -> anyhow::Res
     let server = common::start_service(&dirs).await?;
     let service = Arc::new(LocalService::new(dirs.clone(), Arc::new(|_| Ok(()))));
     let pipes = Arc::new(Pipes::default());
-    let (mut incoming, quit) = open_pipe(&pipes, &service, "work").await?;
-    let other = local::connect(&dirs, &local::discover(&dirs)?).await?;
-    // A connection still in its handshake when shutdown starts gets an ordinary close.
-    other.server_config_get().await?;
+    let open = |label, mode| open_pipe(&pipes, &service, label, mode);
+    let (_, incoming) = open("work", ConnectMode::Bootstrap).await?;
+    let (_, sibling) = open("other", ConnectMode::Bootstrap).await?;
+    request_quit(&pipes, server).await?;
+    let quit = json!({"closed":{"reason":"quit"}});
+    let first = check_close(incoming, quit.clone()).await?;
+    let second = check_close(sibling, quit.clone()).await?;
+    assert_ne!(first, second, "one attempt per shutdown");
+    // Simulate a veto. A new window must not start the service.
+    assert!(open("new", ConnectMode::Bootstrap).await.is_err());
+    assert!(matches!(
+        service.status(),
+        LocalServiceStatus::Unavailable {
+            can_start: true,
+            ..
+        }
+    ));
+    // Isolation disables systemd startup. Even a later external start must
+    // not make that failed Retry count as consent to resume automatically.
+    assert!(open("work", ConnectMode::Retry).await.is_err());
+    let next = common::start_service(&dirs).await?;
+    // A second Retry dials but never installs a pipe (subscription failed or
+    // its document disappeared). The gate must still hold.
+    let pending = service.connect(ConnectMode::Retry).await?;
+    assert_ne!(service.status(), LocalServiceStatus::Connected);
+    drop(pending);
+    for mode in [ConnectMode::Bootstrap, ConnectMode::Discover] {
+        assert!(open("work", mode).await.is_err());
+    }
+    let (_, retry) = open("work", ConnectMode::Retry).await?;
+    assert_eq!(service.status(), LocalServiceStatus::Connected);
+    let (_, reconnected) = open("other", ConnectMode::Discover).await?;
+    pipes.revoke("other");
+    request_quit(&pipes, next).await?;
+    assert!(!check_close(reconnected, json!({"closed":{}})).await?);
+    assert!(check_close(retry, quit).await?);
+    Ok(())
+}
+
+async fn request_quit(pipes: &Pipes, server: axome_server::ServerHandle) -> anyhow::Result<()> {
     pipes.send(
         "work",
-        &json!({"id":1,"request":{"method":"service_quit","params":{}}}).to_string(),
+        r#"{"id":1,"request":{"method":"service_quit","params":{}}}"#,
     )?;
-    // As the service's main loop does: shut down as soon as the quit is requested.
     timeout(Duration::from_secs(5), server.quit_requested()).await?;
     server.shutdown().await;
-    assert_eq!(
-        closed_message(&mut incoming).await?,
-        json!({"closed":{"reason":"quit"}})
-    );
-    assert!(quit.load(Ordering::SeqCst));
-    let error = timeout(Duration::from_secs(5), other.closed()).await?;
-    assert!(is_quit(&error), "{error:?}");
     Ok(())
 }
 
@@ -220,13 +241,14 @@ async fn an_ordinary_stop_is_a_plain_close() -> anyhow::Result<()> {
     let server = common::start_service(&dirs).await?;
     let service = Arc::new(LocalService::new(dirs, Arc::new(|_| Ok(()))));
     let pipes = Arc::new(Pipes::default());
-    let (mut incoming, quit) = open_pipe(&pipes, &service, "work").await?;
+    let (_, incoming) = open_pipe(&pipes, &service, "work", ConnectMode::Bootstrap).await?;
     // As for SIGTERM: shutdown without a requested quit.
     server.shutdown().await;
-    assert_eq!(closed_message(&mut incoming).await?, json!({"closed":{}}));
-    assert!(!quit.load(Ordering::SeqCst));
+    assert!(!check_close(incoming, json!({"closed":{}})).await?);
     // The reconnect timer only discovers, so the gate offers a start.
-    assert!(open_pipe(&pipes, &service, "work").await.is_err());
+    assert!(open_pipe(&pipes, &service, "work", ConnectMode::Discover)
+        .await
+        .is_err());
     assert_eq!(
         service.status(),
         LocalServiceStatus::Unavailable {

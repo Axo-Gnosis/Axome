@@ -22,6 +22,8 @@ export interface OpenChatItem {
   folderPath: string
   sessionId: string | null
   title: string
+  /** Window-local recovery label, independent of the title assigned by the host. */
+  seedLabel?: string
   /** Comma-separated icon name candidates, as the host reports them. */
   icon?: string
   isChild?: true

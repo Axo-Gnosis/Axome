@@ -1,4 +1,4 @@
-use crate::support::{init_repo, machines_changed, serve_dirs, Daemon};
+use crate::support::{init_repo, machines_changed, open_events, serve_dirs, Daemon};
 use anyhow::{bail, Result};
 use axome_client::{
     transport::IDLE_TIMEOUT,
@@ -6,7 +6,7 @@ use axome_client::{
     Client, ClientError,
 };
 use axome_protocol::{
-    machines::MachineState,
+    machines::{MachineState, MachineStatus},
     pty::{PtyEvent, PtyKind, TerminalAction},
     rpc::{EventFrame, HostEventWire, Open, PtyDown, Reply, Request, Response, WireError},
 };
@@ -46,7 +46,7 @@ async fn only_local_clients_route_and_remote_events_follow_remote_claims() -> Re
         read_frame::<Response>(&mut rejected).await?,
         Err(WireError::InvalidArgument { .. })
     ));
-    let (_send, mut events) = client.open_stream(None, Open::Events).await?;
+    let mut events = open_events(&client).await?;
     let stat = client
         .call_as(Some(&id), &request, Reply::file_stat)
         .await?;
@@ -143,7 +143,7 @@ async fn expect_status(
     events: &mut axome_client::transport::RecvStream,
     id: &str,
     expected: MachineState,
-) -> Result<()> {
+) -> Result<MachineStatus> {
     timeout(WAIT, async {
         loop {
             if let EventFrame::HostStatus { host, status } = read_frame(events).await? {
@@ -153,7 +153,7 @@ async fn expect_status(
                     status.last_error.is_some(),
                     expected == MachineState::Unreachable
                 );
-                return Ok(());
+                return Ok(status);
             }
         }
     })
@@ -161,9 +161,65 @@ async fn expect_status(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn refused_event_open_never_reports_connected() -> Result<()> {
+    let (a, b, client, id) = paired_hub().await?;
+    b.local_client()
+        .await?
+        .device_remove(a.handle.id.to_string())
+        .await?;
+    let mut events = open_events(&client).await?;
+    assert!(matches!(
+        client.call(Some(&id), &Request::FolderHome {}).await,
+        Err(ClientError::Wire(WireError::HostUnavailable { .. }))
+    ));
+    expect_status(&mut events, &id, MachineState::Unreachable).await?;
+    // Restoring access must wake the existing route without another routed call.
+    client
+        .machine_pair(b.pair_link(false).await?, "B".into(), true)
+        .await?;
+    expect_status(&mut events, &id, MachineState::Connected).await?;
+    client.machine_remove(id).await?;
+    a.handle.shutdown().await;
+    b.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hand_removal_ends_both_windows_routes_and_readding_dials_again() -> Result<()> {
+    let (a, b, first, id) = paired_hub().await?;
+    let second = a.local_client().await?;
+    let mut first_events = open_events(&first).await?;
+    let mut second_events = open_events(&second).await?;
+    let request = Request::FolderHome {};
+    let mut windows = [(&first, &mut first_events), (&second, &mut second_events)];
+    for (client, events) in &mut windows {
+        client.call(Some(&id), &request).await?;
+        expect_status(events, &id, MachineState::Connected).await?;
+    }
+    // Let the inventory turn over before either window processes the removal.
+    let observer = a.local_client().await?;
+    let mut changes = open_events(&observer).await?;
+    let path = a.config.path().join("settings.jsonc");
+    let saved = fs::read(&path)?;
+    fs::write(&path, "{}")?;
+    machines_changed(&mut changes).await?;
+    fs::write(path, saved)?;
+    machines_changed(&mut changes).await?;
+    for (client, events) in windows {
+        client.call(Some(&id), &request).await?;
+        let removed = expect_status(events, &id, MachineState::Idle).await?;
+        assert_eq!(removed.route, None);
+        expect_status(events, &id, MachineState::Connected).await?;
+    }
+    a.handle.shutdown().await;
+    b.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn loss_fails_requests_and_reconnects_without_another_open() -> Result<()> {
     let (a, b, client, id) = paired_hub().await?;
-    let (_send, mut events) = client.open_stream(None, Open::Events).await?;
+    let mut events = open_events(&client).await?;
     let request = Request::FolderHome {};
     client.call(Some(&id), &request).await?;
     expect_status(&mut events, &id, MachineState::Connected).await?;
@@ -352,7 +408,7 @@ async fn one_machines_active_work_failure_leaves_the_others_listing() -> Result<
         .machine_pair(c.pair_link(false).await?, "C".into(), false)
         .await?
         .id;
-    let (_send, mut events) = client.open_stream(None, Open::Events).await?;
+    let mut events = open_events(&client).await?;
     let (_local_repo, local) = repo()?;
     let (_remote_repo, remote) = repo()?;
     shell_start(&client, None, "local-shell", &local).await?;
@@ -517,7 +573,7 @@ async fn an_unattached_stop_reaches_only_the_named_machine() -> Result<()> {
 async fn a_rename_on_another_machine_arrives_once_and_in_order() -> Result<()> {
     let (a, b, client, id) = paired_hub().await?;
     let (_repo, folder) = repo()?;
-    let (_send, mut events) = client.open_stream(None, Open::Events).await?;
+    let mut events = open_events(&client).await?;
     client
         .call(
             Some(&id),

@@ -91,8 +91,8 @@ fn deserialize_exit<'de, D: serde::Deserializer<'de>>(
 ///   call, then runs on the host.
 /// - `opt_folder_path`: claims `folder_path` when present; `None` means host-wide.
 /// - `document`: document I/O under `folder_path`, admitted without a claim.
-/// - `read`: an unclaimed read of the absolute path in the first argument
-///   (browsing, picker candidates, Home probes are not ownership).
+/// - `unclaimed`: checks the first argument is an absolute path, then runs
+///   on the host without claiming a folder (e.g. browsing or stopping a chat).
 /// - `manual`: the handler is written by hand.
 #[macro_export]
 macro_rules! axome_rpc_ops {
@@ -104,7 +104,7 @@ macro_rules! axome_rpc_ops {
             AppStatePut => app_state_put(key: String, value_json: String) -> ();
             #[route(manual)]
             AppRuntimeInfo => app_runtime_info() -> $crate::app::AppRuntimeInfo;
-            #[route(read)]
+            #[route(unclaimed)]
             ShellListPreview => shell_list_preview(folder_path: String) -> $crate::shell::ShellListing;
             #[route(host)]
             ActiveWorkList => active_work_list() -> $crate::active_work::ActiveWorkSnapshot;
@@ -112,9 +112,9 @@ macro_rules! axome_rpc_ops {
             FolderClaim => folder_claim(folder_path: String) -> ();
             #[route(manual)]
             FolderRelease => folder_release(folder_path: String) -> ();
-            #[route(read)]
+            #[route(unclaimed)]
             FolderEnv => folder_env(folder_path: String) -> std::collections::HashMap<String, String>;
-            #[route(read)]
+            #[route(unclaimed)]
             FolderPathRoot => folder_path_root(path: String) -> $crate::folder::PathRoot;
             #[route(host)]
             FolderHome => folder_home() -> String;
@@ -249,15 +249,15 @@ macro_rules! axome_rpc_ops {
             GitGetSummary => git_get_summary(
                 path: String,
             ) -> $crate::git::GitSummary;
-            #[route(read)]
+            #[route(unclaimed)]
             GitGetBrief => git_get_brief(
                 path: String,
             ) -> $crate::git::GitBrief;
-            #[route(read)]
+            #[route(unclaimed)]
             FolderResolve => folder_resolve(
                 path: String,
             ) -> $crate::folder::FolderInfo;
-            #[route(read)]
+            #[route(unclaimed)]
             FolderListEntries => folder_list_entries(
                 path: String,
                 show_hidden: bool,
@@ -639,6 +639,8 @@ macro_rules! axome_rpc_ops {
             ) -> Vec<$crate::task::TaskDefinition>;
             #[route(host)]
             ChatsList => chats_list() -> $crate::session::ChatList;
+            #[route(unclaimed)]
+            ChatsFolderReady => chats_folder_ready(folder_path: String) -> bool;
             #[route(host)]
             ChatsHome => chats_home() -> String;
             #[route(host)]
@@ -675,9 +677,9 @@ macro_rules! axome_rpc_ops {
             ChatAbort => chat_abort(folder_path: String, session_id: String) -> ();
             #[route(folder_path)]
             ChatTree => chat_tree(folder_path: String, session_id: String) -> Option<$crate::chat::ChatTreeJournal>;
-            #[route(manual)]
+            #[route(unclaimed)]
             ChatClose => chat_close(folder_path: String, session_id: String) -> ();
-            #[route(folder_path)]
+            #[route(unclaimed)]
             ChatResume => chat_resume(folder_path: String, session_id: String) -> ();
             #[route(folder_path)]
             ChatAnswer => chat_answer(folder_path: String, session_id: String, call_id: String, answers: Vec<$crate::chat::ChatAnswer>) -> ();
@@ -842,6 +844,9 @@ pub struct Routed<T> {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Open {
     Rpc(Request),
+    /// On QUIC the first response is a `Result<(), WireError>`. Success means
+    /// both subscriptions are installed; only then do `EventFrame`s follow.
+    /// The acknowledgement is transport-only, never a WebSocket message.
     Events,
     Pty {
         run_id: String,
@@ -1027,7 +1032,7 @@ pub enum HostEventWire {
     },
 }
 
-/// Wire mirror of `crate::errors::ApiError` plus transport-level auth.
+/// Wire mirror of `crate::errors::ApiError` plus transport and pairing errors.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WireError {
@@ -1099,6 +1104,11 @@ pub enum WireError {
         paths: Vec<String>,
     },
     Unauthorized {
+        message: String,
+    },
+    /// The coordinator committed the roster, but the joining machine failed
+    /// to persist local settings or membership.
+    JoinAccepted {
         message: String,
     },
     /// A write lost a race with another writer; `current_version` is what is

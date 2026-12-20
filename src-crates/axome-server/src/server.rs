@@ -117,7 +117,8 @@ pub async fn serve(options: ServeOptions) -> anyhow::Result<ServerHandle> {
     let identity = config::identity(&options.dirs.config, &loaded)?;
     let id = identity.id();
     let local_client = Identity::load_or_generate(&options.dirs.data, LOCAL_CLIENT_STEM)?.id();
-    let coordinator = crate::membership::resumable(&options.dirs.data, loaded.coordinator)?;
+    let (coordinator, managed) =
+        crate::membership::resumable(&options.dirs.data, loaded.coordinator)?;
 
     // Every failure from here on must go through `teardown`.
     let (host_events, _) = broadcast::channel(HOST_EVENT_CAPACITY);
@@ -137,6 +138,7 @@ pub async fn serve(options: ServeOptions) -> anyhow::Result<ServerHandle> {
         host.dirs.clone(),
         config,
         host_events,
+        managed,
     ));
     tokio::spawn(events::announce_machines(
         Arc::downgrade(&context),
@@ -323,6 +325,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pairing_rechecks_both_direct_and_managed_names_before_commit() {
+        use axome_protocol::machines::{Machine, MachineSource};
+        let scratch = tempfile::tempdir().unwrap();
+        let (host, context) = service(scratch.path());
+        let path = host.dirs.settings_path();
+        let id = iroh::SecretKey::generate().public().to_string();
+        let before = context.inventory.read();
+        let changed = serde_json::json!({"machines": {"desk": {"id": id}}}).to_string();
+        fs::write(&path, &changed).unwrap();
+        let edited = context.refresh_machines().await.unwrap();
+        let commit = || {
+            context.replace_machines(
+                &host,
+                &before.direct,
+                edited.direct.clone(),
+                Some((&id, "desk")),
+            )
+        };
+        assert!(commit().await.is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), changed);
+
+        fs::remove_file(&path).unwrap();
+        context.refresh_machines().await.unwrap();
+
+        let managed = Machine {
+            id: iroh::SecretKey::generate().public().to_string(),
+            name: "desk".into(),
+            addresses: vec![],
+            source: MachineSource::Coordinator,
+        };
+        context.mirror_changed(vec![managed.clone()]).await;
+        assert!(
+            matches!(commit().await, Err(axome_protocol::rpc::WireError::InvalidArgument {message}) if message.contains("managed"))
+        );
+        assert!(!path.exists());
+        assert_eq!(context.inventory.read().rows, [managed]);
+        teardown(host, &context).await;
+    }
+
+    #[tokio::test]
     async fn shutdown_during_membership_dial_does_not_rebind() {
         let scratch = tempfile::tempdir().unwrap();
         let (host, context) = service(scratch.path());
@@ -345,6 +387,8 @@ mod tests {
             .to_string(),
         )
         .unwrap();
+        let (_, machines) = crate::membership::resumable(&context.dirs.data, false).unwrap();
+        context.mirror_changed(machines).await;
         crate::membership::resume(&context, coordinator).await;
         timeout(Duration::from_secs(5), async {
             while context.network.current().await.is_none() {

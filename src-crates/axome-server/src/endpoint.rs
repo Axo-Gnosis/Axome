@@ -169,9 +169,8 @@ impl Network {
         let mut next = BTreeMap::new();
         let mut pins = HashMap::<_, HashSet<_>>::new();
         for relay in relays {
-            let relay_error = |error: anyhow::Error| {
-                ClientError::Transport(format!("relay {}: {error:#}", relay.url))
-            };
+            let relay_error =
+                |error: anyhow::Error| ClientError::Transport(format!("invalid relay: {error:#}"));
             let parsed = parse_relay(&relay.url, relay.pin.as_deref(), relay.quic_port)
                 .map_err(relay_error)?;
             if let Some(pin) = parsed.pin {

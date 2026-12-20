@@ -195,6 +195,9 @@ export const backend = {
     onChanged(handler: () => void): Promise<Unsubscribe> {
       return getHostClient().subscribe('machines-changed', handler)
     },
+    setInventory(ids: ReadonlySet<string>): void {
+      getHostClient().setInventory(ids)
+    },
     statuses(): Record<string, MachineStatus> {
       return getHostClient().statuses()
     },

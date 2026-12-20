@@ -1,4 +1,9 @@
-use crate::support::{init_repo, next_host_event, test_support::isolated, Daemon};
+use crate::support::{
+    chat_worktree::{add_linked_worktree, seed_chat, SESSION_ID},
+    init_repo, next_host_event,
+    test_support::isolated,
+    Daemon,
+};
 use anyhow::{bail, Result};
 use axome_client::{
     wire::{read_frame, read_stream_frame},
@@ -6,20 +11,94 @@ use axome_client::{
 };
 use axome_protocol::{
     chat::{ChatBlock, ChatEntryBody, ChatEvent, ChatNotice, ChatPart, ChatThinking},
+    git::{GitWorktreeOp, GitWorktreeResult},
     rpc::{ChatDown, HostEventWire, Open, Request, WireError},
     session::ChatRow,
 };
 use std::{fs, time::Duration};
 
-#[test]
-fn transfer_copies_a_chat_between_machines() -> Result<()> {
+#[tokio::test(flavor = "multi_thread")]
+async fn inbox_actions_do_not_claim_an_unopened_worktree() -> Result<()> {
+    if isolated("chats::inbox_actions_do_not_claim_an_unopened_worktree").is_none() {
+        return Ok(());
+    }
+    tokio::time::timeout(Duration::from_secs(30), inbox_actions()).await?
+}
+
+async fn inbox_actions() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let main = root.path().join("main");
+    let linked = root.path().join("linked");
+    let nested = linked.join("nested");
+    let alias = root.path().join("alias");
+    init_repo(&main)?;
+    add_linked_worktree(&main, &linked)?;
+    fs::create_dir(&nested)?;
+    std::os::unix::fs::symlink(&nested, &alias)?;
+    let daemon = Daemon::start(None).await?;
+    seed_chat(daemon.config.path(), daemon.data.path(), &nested)?;
+    let daemon = daemon.restart().await?;
+    let inbox = daemon.local_client().await?;
+    let remover = daemon.local_client().await?;
+    let main = main.to_string_lossy().into_owned();
+    let folder = alias.to_string_lossy().into_owned();
+    inbox.folder_claim(main.clone()).await?;
+    let mut changes = crate::support::open_events(&inbox).await?;
+    while !inbox.chats_folder_ready(folder.clone()).await? {
+        while !matches!(
+            next_host_event(&mut changes).await?,
+            HostEventWire::ChatsChanged(())
+        ) {}
+    }
+    inbox.chat_done(SESSION_ID.into()).await?;
+    for result in [
+        inbox
+            .chat_resume("relative".into(), SESSION_ID.into())
+            .await,
+        inbox.chat_close("relative".into(), SESSION_ID.into()).await,
+    ] {
+        assert!(matches!(
+            result,
+            Err(ClientError::Wire(WireError::InvalidArgument { .. }))
+        ));
+    }
+    assert!(chat_row(&inbox, SESSION_ID).await?.done);
+    inbox.chat_resume(folder.clone(), SESSION_ID.into()).await?;
+    assert!(!chat_row(&inbox, SESSION_ID).await?.done);
+    inbox.chat_close(folder.clone(), SESSION_ID.into()).await?;
+    let remove = GitWorktreeOp::Remove {
+        worktree_path: linked.to_string_lossy().into_owned(),
+        force: false,
+    };
+    // A real claim still blocks removal, and Stop must not release it.
+    let owner = daemon.local_client().await?;
+    owner.folder_claim(folder.clone()).await?;
+    owner.chat_close(folder.clone(), SESSION_ID.into()).await?;
+    assert!(matches!(
+        remover.git_worktree(main.clone(), remove.clone()).await,
+        Err(ClientError::Wire(WireError::InvalidArgument { message })) if message.contains("window/client")
+    ));
+    owner.folder_release(folder.clone()).await?;
+    assert!(matches!(
+        remover.git_worktree(main, remove).await?,
+        GitWorktreeResult::Removed
+    ));
+    assert!(!linked.exists());
+    inbox.chat_close(folder.clone(), SESSION_ID.into()).await?;
+    assert!(matches!(
+        inbox.chat_resume(folder, SESSION_ID.into()).await,
+        Err(ClientError::Wire(WireError::FolderMissing { .. }))
+    ));
+    daemon.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn transfer_copies_a_chat_between_machines() -> Result<()> {
     if isolated("chats::transfer_copies_a_chat_between_machines").is_none() {
         return Ok(());
     }
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?
-        .block_on(async { tokio::time::timeout(Duration::from_secs(30), transfer()).await? })
+    tokio::time::timeout(Duration::from_secs(30), transfer()).await?
 }
 
 async fn transfer() -> Result<()> {
@@ -104,7 +183,7 @@ async fn transfer() -> Result<()> {
             },
         }
     }
-    let (_events, mut changes) = target.open_stream(None, Open::Events).await?;
+    let mut changes = crate::support::open_events(&target).await?;
     let copy = client
         .chat_transfer(
             None,

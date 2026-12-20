@@ -46,9 +46,11 @@
     }
   })
 
-  function attach(terminal: TerminalDescriptor) {
+  function attach(terminal: TerminalDescriptor, finished: boolean) {
     onAttach()
-    void attachTerminal(terminal).catch((cause) => notify.error('Open terminal failed', getErrorMessage(cause)))
+    void attachTerminal(terminal, finished).catch((cause) =>
+      notify.error('Open terminal failed', getErrorMessage(cause))
+    )
   }
 
   async function close(terminal: TerminalDescriptor) {
@@ -72,7 +74,7 @@
         type="button"
         class="{appletRowClass} min-w-0 flex-1"
         title={splitLocation(run.folderPath).path}
-        onclick={() => attach(terminal)}
+        onclick={() => attach(terminal, finished)}
       >
         <span class="max-w-1/2 truncate">{terminal.label}</span>
         <span class="min-w-0 flex-1 truncate font-mono text-xs text-muted">{folderName(run.folderPath)}</span>

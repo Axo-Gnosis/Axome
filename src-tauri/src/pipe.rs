@@ -1,12 +1,12 @@
 use crate::{
-    service::{Live, LocalService},
+    service::{ConnectMode, Live, LocalService},
     EventSink,
 };
 use axome_client::{
     client::is_quit,
     transport::SendStream,
     wire::{read_tagged_buffer, write_tagged_bytes},
-    Client,
+    Client, ClientError,
 };
 use axome_protocol::{
     errors::ApiError,
@@ -40,11 +40,13 @@ enum Message {
     Closed { closed: Closed },
 }
 
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 struct Closed {
     /// `"quit"` when the service closed on a requested quit; absent otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<&'static str>,
+    #[serde(skip)]
+    initiate_quit: bool,
 }
 
 #[derive(Default)]
@@ -54,14 +56,16 @@ pub struct Pipes {
 }
 
 /// Reserve the label before dialing, so a slow open cannot undo a reload.
-struct Document {
-    id: String,
-    pipe: Option<Arc<Pipe>>,
+enum Document {
+    Opening(String),
+    Active(Arc<Pipe>),
+    // A racing pipe_send rejection must not beat the channel's typed close.
+    Quit,
 }
 
 impl Drop for Document {
     fn drop(&mut self) {
-        if let Some(pipe) = &self.pipe {
+        if let Self::Active(pipe) = self {
             pipe.client.close();
         }
     }
@@ -69,7 +73,7 @@ impl Drop for Document {
 
 struct Pipe {
     client: Client,
-    _live: Live,
+    live: Live,
     messages: Mutex<Option<EventSink<String>>>,
     streams: Mutex<HashMap<u32, Stream>>,
 }
@@ -106,45 +110,59 @@ impl Pipes {
     }
 
     fn pipe(&self, label: &str) -> Result<Arc<Pipe>, ApiError> {
-        self.documents
-            .lock()
-            .get(label)
-            .and_then(|doc| doc.pipe.clone())
-            .ok_or_else(closed)
+        match self.documents.lock().get(label) {
+            Some(Document::Active(pipe)) => Ok(pipe.clone()),
+            _ => Err(closed()),
+        }
+    }
+
+    fn finish(&self, label: &str, pipe: &Arc<Pipe>, requested: bool) -> Closed {
+        let mut docs = self.documents.lock();
+        if !matches!(docs.get(label), Some(Document::Active(current)) if Arc::ptr_eq(current, pipe))
+        {
+            return Closed::default();
+        }
+        if !requested {
+            docs.remove(label);
+            return Closed::default();
+        }
+        docs.insert(label.to_owned(), Document::Quit);
+        Closed {
+            reason: Some("quit"),
+            initiate_quit: pipe.live.begin_quit(),
+        }
     }
 
     pub async fn open(
         self: &Arc<Self>,
         label: String,
         service: Arc<LocalService>,
-        start: bool,
+        mode: ConnectMode,
         messages: EventSink<String>,
         quit: impl Fn() + Send + 'static,
     ) -> Result<String, ApiError> {
         let id = uuid::Uuid::new_v4().to_string();
-        self.documents.lock().insert(
-            label.clone(),
-            Document {
-                id: id.clone(),
-                pipe: None,
-            },
-        );
-        let (client, live) = service.connect(start).await?;
+        self.documents
+            .lock()
+            .insert(label.clone(), Document::Opening(id.clone()));
+        let (client, live) = service.connect(mode).await?;
         let events = client.events().await.map_err(ApiError::from)?;
         let pipe = Arc::new(Pipe {
             client,
-            _live: live,
+            live,
             messages: Mutex::new(Some(messages)),
             streams: Mutex::default(),
         });
         {
             let mut documents = self.documents.lock();
-            let Some(doc) = documents.get_mut(&label).filter(|doc| doc.id == id) else {
+            if !matches!(documents.get(&label), Some(Document::Opening(current)) if current == &id)
+            {
                 pipe.client.close();
                 return Err(closed());
-            };
-            doc.pipe = Some(pipe.clone());
+            }
+            documents.insert(label.clone(), Document::Active(pipe.clone()));
         }
+        pipe.live.pipe_ready();
         // The pump can end while the connection lives on (the webview stopped
         // reading, the event stream ended), so it closes the connection; the
         // watcher owns cleanup and reports why the connection ended.
@@ -160,46 +178,42 @@ impl Pipes {
         });
         let pipes = Arc::downgrade(self);
         tokio::spawn(async move {
-            let quit_observed = is_quit(&pipe.client.closed().await);
-            if let Some(pipes) = pipes.upgrade() {
-                let mut docs = pipes.documents.lock();
-                if docs
-                    .get(&label)
-                    .and_then(|d| d.pipe.as_ref())
-                    .is_some_and(|current| Arc::ptr_eq(current, &pipe))
-                {
-                    docs.remove(&label);
-                }
-            }
-            // Each window's pipe is the one owner of "the service quit".
-            if quit_observed {
-                quit();
-            }
-            let closed = Message::Closed {
-                closed: Closed {
-                    reason: quit_observed.then_some("quit"),
-                },
-            };
-            if let (Some(sink), Ok(text)) =
-                (pipe.messages.lock().take(), serde_json::to_string(&closed))
-            {
+            let requested = is_quit(&pipe.client.closed().await);
+            let closed = pipes
+                .upgrade()
+                .map(|pipes| pipes.finish(&label, &pipe, requested))
+                .unwrap_or_default();
+            let initiate = closed.initiate_quit;
+            if let (Some(sink), Ok(text)) = (
+                pipe.messages.lock().take(),
+                serde_json::to_string(&Message::Closed { closed }),
+            ) {
                 let _ = sink(text);
+            }
+            if initiate {
+                quit();
+                pipe.live.quit_announced();
             }
         });
         Ok(id)
     }
 
     pub fn send(&self, label: &str, text: &str) -> Result<(), ApiError> {
-        let pipe = self.pipe(label)?;
+        let pipe = match self.documents.lock().get(label) {
+            Some(Document::Active(pipe)) => pipe.clone(),
+            Some(Document::Quit) => return Ok(()),
+            _ => return Err(closed()),
+        };
         let Call { id, host, request } = serde_json::from_str(text).map_err(invalid)?;
         tokio::spawn(async move {
-            let response = pipe
-                .client
-                .call(host.as_deref(), &request)
-                .await
-                // A failure that is not the service's own answer is this
-                // desktop's connection to its local service, not a machine's.
-                .map_err(|error| ApiError::from(error).into());
+            let response = match pipe.client.call(host.as_deref(), &request).await {
+                Ok(reply) => Ok(reply),
+                Err(ClientError::Wire(error)) => Err(error),
+                // The watcher settles every outstanding call with the typed
+                // close, even if this RPC noticed the transport failure first.
+                Err(_) if pipe.client.closed_by_quit() => return,
+                Err(error) => Err(ApiError::from(error).into()),
+            };
             if !pipe.push(Message::Reply { id, response }) {
                 pipe.client.close();
             }

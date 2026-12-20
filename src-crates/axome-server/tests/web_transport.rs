@@ -288,9 +288,11 @@ async fn raw(ws: &mut Socket, bytes: &[u8]) -> Result<()> {
 async fn next_reply(ws: &mut Socket) -> Result<Value> {
     loop {
         let value = next_text(ws).await?;
-        if value.get("event").is_none() {
+        let Some(event) = value.get("event") else {
             return Ok(value);
-        }
+        };
+        // No QUIC subscription acknowledgement inside the web control stream.
+        serde_json::from_value::<axome_protocol::rpc::EventFrame>(event.clone())?;
     }
 }
 async fn rpc(ws: &mut Socket, id: u64, request: Request) -> Result<Response> {

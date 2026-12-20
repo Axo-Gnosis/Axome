@@ -1,6 +1,7 @@
 import { backend } from '$lib/api/backend'
 import { createStreams, EMPTY_PTY_CURSOR, type PtySinks } from '$lib/api/client.streams'
 import { Terminal } from '@xterm/xterm'
+import { installPlatform, type Platform } from '$lib/platform'
 import assert from 'node:assert/strict'
 import { test, type TestContext } from 'node:test'
 
@@ -148,6 +149,46 @@ test('startup replay received during font loading is re-registered from empty af
   assert.deepEqual(await lines(renderers[0]), ['[4 bytes of terminal history were lost]', 'prompt after mount'])
   surface.dispose()
   assert.equal(fresh.disposed, true)
+})
+
+test('isolated replay renders output but cannot launch, write to a PTY or run clipboard escapes', async (t) => {
+  const { renderers } = harness(t)
+  const writeText = t.mock.fn(async () => {})
+  const clipboard: Platform['clipboard'] = { writeText, readText: async () => '' }
+  installPlatform({ clipboard } as Platform)
+  const manager = TerminalManager.preview({
+    kind: 'terminal',
+    runId: run_id,
+    folderPath: 'axome://remote/gone',
+    label: 'Shell',
+    terminalKind: 'shell',
+    preset: 'fish',
+    taskId: null
+  })
+  t.after(() => manager.release())
+  await assert.rejects(
+    manager.launch(() => assert.fail('launched preview')),
+    /Cannot launch/
+  )
+  const run = registration()
+  const attach = mockAttach(t, run)
+  const mount = manager.attach({ append() {} } as unknown as HTMLElement)
+  await mount.attachRun()
+  const params = attach.mock.calls[0].arguments[0]
+  assert.equal(params.folderPath, manager.folderPath)
+  assert.deepEqual(params.terminal, { type: 'shell', preset: 'fish' })
+  const stream = attach.mock.calls[0].result!
+  const write = t.mock.method(stream, 'write', async () => {})
+  run.reset()
+  run.output(0, encode('saved\x1b]52;c;YmFk\x07'))
+  run.sync(0)
+  manager.sendText('input')
+  assert.equal(write.mock.callCount(), 0)
+  assert.equal(renderers[0].options.disableStdin, true)
+  assert.deepEqual(await lines(renderers[0]), ['saved'])
+  assert.equal(writeText.mock.callCount(), 0)
+  manager.release()
+  assert.equal(run.disposed, true)
 })
 
 test('a detached launch releases its registration after startup', async (t) => {

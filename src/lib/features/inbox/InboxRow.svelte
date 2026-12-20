@@ -1,3 +1,7 @@
+<script lang="ts" module>
+  export const rowHeight = { active: 43, compact: 24 }
+</script>
+
 <script lang="ts">
   import { onDestroy } from 'svelte'
   import { IconButton } from '$lib/components/ui/button'
@@ -31,16 +35,16 @@
   let {
     item,
     variant,
-    needles,
-    kbdFocused,
-    rowIndex,
+    needles = [],
+    kbdFocused = false,
+    onRemove,
     onContextMenuOpenChange
   }: {
     item: InboxItem
     variant: 'active' | 'compact' | 'search'
-    needles: readonly string[]
-    kbdFocused: boolean
-    rowIndex?: number
+    needles?: readonly string[]
+    kbdFocused?: boolean
+    onRemove: (menuOpen: boolean) => void
     onContextMenuOpenChange: (open: boolean) => void
   } = $props()
 
@@ -72,7 +76,10 @@
     onContextMenuOpenChange(open)
   }
   // A live status change can move this row out of its section while its menu is open.
-  onDestroy(() => trackMenu(false))
+  onDestroy(() => {
+    onRemove(menuOpen)
+    trackMenu(false)
+  })
 </script>
 
 {#snippet highlighted(text: string)}
@@ -97,12 +104,13 @@
             divider={false}
             density={compact ? 'compact' : 'normal'}
             class={cn(
-              !compact && 'h-auto py-1.5',
+              variant === 'search' && 'h-auto py-1.5',
               item.offline && 'opacity-50',
               item.selected && 'bg-accent-bg hover:bg-accent-bg',
               kbdFocused && 'shadow-focus-ring'
             )}
-            data-inbox-row-idx={rowIndex}
+            style={variant === 'search' ? undefined : `height: ${rowHeight[variant]}px`}
+            data-inbox-key={item.key}
             disabled={item.offline}
             aria-current={item.selected}
             actions={can.canStop || can.canFinish ? actions : undefined}

@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { createHostClient, registerHostClient } from '$lib/api/client'
+import { backend } from '$lib/api/backend'
+import { catalogHosts, refreshCatalogs } from '$lib/features/settings/state/catalogs'
 import type { ChatModelCatalog } from '$lib/types/backend'
 import { loadRuneModule } from '$lib/utils/runeModule'
 import type * as ModelState from './models.svelte'
 
-const { getChatModels, holdChatModels, loadChatModels, releaseChatModels, reloadChatModels } = await loadRuneModule<
-  typeof ModelState
->(import.meta, './models.svelte.ts')
+const { getChatModels, holdChatModels, loadChatModels, releaseChatModels } = await loadRuneModule<typeof ModelState>(
+  import.meta,
+  './models.svelte.ts'
+)
 
 const catalog: ChatModelCatalog = {
   models: [],
@@ -17,58 +19,42 @@ const catalog: ChatModelCatalog = {
   defaultServiceTier: 'standard'
 }
 
-type Request = { resolve(catalog: ChatModelCatalog): void; reject(error: Error): void }
+test('views share a catalog, refresh it while held and keep it across project switches', async (t) => {
+  const requests: PromiseWithResolvers<ChatModelCatalog>[] = []
+  t.mock.method(backend.chat, 'models', () => {
+    const request = Promise.withResolvers<ChatModelCatalog>()
+    requests.push(request)
+    return request.promise
+  })
+  t.after(() => releaseChatModels(() => true))
 
-test('views share a catalog, refresh it while held and keep it across project switches', async () => {
-  const requests: Request[] = []
-  const client = createHostClient(
-    {
-      async openControl(on) {
-        return {
-          connectionId: 'session',
-          bufferedAmount: () => 0,
-          close: on.close,
-          send(message) {
-            const { id, request } = JSON.parse(message)
-            assert.equal(request.method, 'chat_models')
-            assert.deepEqual(request.params, { folder_path: '/a' })
-            const reply = (response: unknown) => on.text(JSON.stringify({ id, response }))
-            requests.push({
-              resolve: (params) => reply({ Ok: { method: request.method, params } }),
-              reject: (error) => reply({ Err: { kind: 'host_unavailable', host: 'peer', message: error.message } })
-            })
-          }
-        }
-      },
-      openStream() {
-        throw new Error('Unexpected stream')
-      }
-    },
-    { onConnectionState() {}, onLspDisconnected() {}, onReconnected() {}, onResync() {} }
-  )
-  registerHostClient(client)
-  await client.ready
-
-  const first = holdChatModels('/a')
-  const second = holdChatModels('/a')
-  const state = getChatModels('/a')
+  const priorHosts = new Set(catalogHosts())
+  const remote = 'axome://peer/a'
+  const first = holdChatModels(remote)
+  const second = holdChatModels(remote)
+  const state = getChatModels(remote)
   assert.equal(requests.length, 1)
   assert.equal(state.catalog, null)
   requests[0].resolve(catalog)
-  await loadChatModels('/a')
+  await loadChatModels(remote)
   assert.deepEqual(state.catalog, catalog)
   const original = state.catalog
 
-  reloadChatModels(null)
+  assert.deepEqual(new Set(catalogHosts()), new Set([...priorHosts, 'peer']))
+  await refreshCatalogs(null)
+  assert.equal(requests.length, 1)
+  const recovering = refreshCatalogs('peer')
+  assert.equal(refreshCatalogs('peer'), recovering)
+  await Promise.resolve()
   requests[1].resolve(structuredClone(catalog))
-  await loadChatModels('/a')
+  await recovering
   assert.equal(state.catalog, original)
 
-  reloadChatModels(null)
-  reloadChatModels(null)
-  reloadChatModels(null)
+  const refreshed = refreshCatalogs('peer')
+  await Promise.resolve()
+  void refreshCatalogs('peer')
+  await Promise.resolve()
   assert.equal(requests.length, 3)
-  const refreshed = loadChatModels('/a')
   requests[2].resolve(catalog)
   await new Promise<void>((resolve) => setImmediate(resolve))
   assert.equal(requests.length, 4)
@@ -77,22 +63,22 @@ test('views share a catalog, refresh it while held and keep it across project sw
 
   first()
   second()
-  reloadChatModels(null)
+  await refreshCatalogs('peer')
   assert.equal(requests.length, 4)
-  assert.equal(getChatModels('/a').catalog, original)
-  const release = holdChatModels('/a')
+  assert.equal(getChatModels(remote).catalog, original)
+  const release = holdChatModels(remote)
   assert.equal(requests.length, 5)
   requests[4].reject(new Error('offline'))
-  await loadChatModels('/a')
+  await loadChatModels(remote)
   assert.equal(state.error, 'offline')
   assert.equal(state.catalog, original)
-  const retry = loadChatModels('/a')
-  assert.equal(requests.length, 6)
-  requests[5].resolve(catalog)
+  const retry = loadChatModels(remote)
+  requests[5].resolve({ ...catalog, defaultModel: 'new' })
   await retry
   assert.equal(state.error, null)
+  assert.equal(getChatModels(remote).catalog?.defaultModel, 'new')
   release()
-  releaseChatModels((path) => path === '/a')
-  assert.equal(getChatModels('/a').catalog, null)
-  client.dispose()
+  releaseChatModels((path) => path === remote)
+  assert.deepEqual(new Set(catalogHosts()), priorHosts)
+  assert.equal(getChatModels(remote).catalog, null)
 })

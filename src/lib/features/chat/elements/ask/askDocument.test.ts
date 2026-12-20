@@ -4,6 +4,7 @@ import type { ToolStep } from '../../turns'
 import {
   answerError,
   askCountdown,
+  askEdits,
   askKey,
   askNumberStep,
   askRefusal,
@@ -42,6 +43,28 @@ function document(...input: unknown[]) {
     }
   }
 }
+
+test('only changed answer values protect a draft, including invalid and cleared answers', () => {
+  const draft = document(choice, number, title)
+  const { $layout, $countdown, $title } = draft.questions
+  Object.assign($layout, { otherOpen: true, noteOpen: true, collapsed: true })
+  assert.deepEqual(askEdits(draft), [])
+  for (const [field, edit] of [
+    [$layout, { selected: [] }],
+    [$layout, { selected: ['replace'] }],
+    [$layout, { other: 'custom' }],
+    [$layout, { note: 'why' }],
+    [$title, { text: '' }],
+    [$countdown, { text: '-' }],
+    [$countdown, { skipped: true }]
+  ] as const) {
+    const initial = { ...field }
+    Object.assign(field, edit)
+    assert.equal(askEdits(draft).length, 1)
+    Object.assign(field, initial)
+    assert.deepEqual(askEdits(draft), [])
+  }
+})
 
 test('keeps wire values distinct from labels and single choice exclusive with Other', () => {
   const draft = document(choice, {
