@@ -1,26 +1,13 @@
 use axome_client::{parse_id, MachineId};
 use axome_protocol::machines::PairedDevice;
-use chrono::Utc;
-use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, OpenOptions},
     io::{self, Write},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::Path,
 };
-use uuid::Uuid;
 
 const AUTHORIZED_KEYS: &str = "authorized_keys";
-const PAIRING_TOKEN: &str = "pairing-token";
-const TOKEN_LIFETIME_SECONDS: i64 = 10 * 60;
-
-#[derive(Serialize, Deserialize)]
-struct PendingToken {
-    token: String,
-    expires_at: i64,
-    join: bool,
-}
-
 /// `extra` is an operator-managed key file (e.g. from the NixOS module) that is
 /// read-only to the server; pairing only ever appends to the config-dir file.
 pub fn is_authorized(
@@ -123,53 +110,6 @@ pub fn append_authorized(config_dir: &Path, id: MachineId, name: &str) -> io::Re
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
     writeln!(file, "{id} {name}")?;
     file.sync_data()
-}
-
-pub fn write_pairing_token(config_dir: &Path, join: bool) -> io::Result<String> {
-    fs::create_dir_all(config_dir)?;
-    let token = Uuid::new_v4().simple().to_string();
-    let pending = PendingToken {
-        token: token.clone(),
-        join,
-        expires_at: Utc::now().timestamp() + TOKEN_LIFETIME_SECONDS,
-    };
-    let contents = serde_json::to_vec(&pending).map_err(io::Error::other)?;
-    let path = config_dir.join(PAIRING_TOKEN);
-    let mut file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .mode(0o600)
-        .open(&path)?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-    file.write_all(&contents)?;
-    file.sync_all()?;
-    Ok(token)
-}
-
-pub(crate) fn consume_pairing_token(
-    config_dir: &Path,
-    presented: &str,
-    join: bool,
-) -> io::Result<bool> {
-    let path = config_dir.join(PAIRING_TOKEN);
-    let contents = match fs::read(&path) {
-        Ok(contents) => contents,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error),
-    };
-    let pending: PendingToken = match serde_json::from_slice(&contents) {
-        Ok(pending) => pending,
-        Err(_) => return Ok(false),
-    };
-    if Utc::now().timestamp() >= pending.expires_at
-        || presented != pending.token
-        || join != pending.join
-    {
-        return Ok(false);
-    }
-    fs::remove_file(path)?;
-    Ok(true)
 }
 
 #[cfg(test)]

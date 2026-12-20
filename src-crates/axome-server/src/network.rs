@@ -1,14 +1,16 @@
-use crate::{config::Listening, dispatch::ServerContext, membership, server::run_server};
-use axome_client::{
-    transport::{Network, NetworkOptions},
-    RemoteError,
+use crate::{
+    config::Listening,
+    context::ServerContext,
+    endpoint::{Network, NetworkOptions},
+    membership,
+    peer::run_server,
 };
+use axome_client::ClientError;
 use axome_core::Host;
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{net::SocketAddr, sync::Arc};
 use tokio::{
     sync::{watch, Mutex},
     task::JoinHandle,
-    time::{sleep, Instant},
 };
 
 #[derive(Default)]
@@ -26,9 +28,9 @@ struct Slot {
 }
 
 impl Slot {
-    fn open(&self) -> Result<(), RemoteError> {
+    fn open(&self) -> Result<(), ClientError> {
         if self.closed {
-            return Err(RemoteError::Transport(
+            return Err(ClientError::Transport(
                 "The service is shutting down".into(),
             ));
         }
@@ -49,37 +51,23 @@ struct Accepting {
 
 fn effective(
     context: &ServerContext,
-) -> Result<Vec<axome_protocol::server_config::SharedRelay>, RemoteError> {
+) -> Result<Vec<axome_protocol::server_config::SharedRelay>, ClientError> {
     membership::relays(&context.dirs.data)
         .map_err(anyhow::Error::from)
         .and_then(|managed| context.config.effective(managed))
-        .map_err(|e| RemoteError::Transport(e.to_string()))
+        .map_err(|e| ClientError::Transport(e.to_string()))
 }
 
 async fn bind(
     context: &ServerContext,
     listen: Option<SocketAddr>,
-) -> Result<Arc<Network>, RemoteError> {
+) -> Result<Arc<Network>, ClientError> {
     let relays = effective(context)?;
-    let until = Instant::now() + Duration::from_secs(2);
-    let network = loop {
-        let options = NetworkOptions {
-            listen,
-            port_mapping: context.config.port_mapping,
-        };
-        match Network::bind(&context.identity, options).await {
-            Ok(network) => break network,
-            Err(e)
-                if Instant::now() < until
-                    && e.to_string()
-                        .to_lowercase()
-                        .contains("address already in use") =>
-            {
-                sleep(Duration::from_millis(100)).await
-            }
-            Err(e) => return Err(e),
-        }
+    let options = NetworkOptions {
+        listen,
+        port_mapping: context.config.port_mapping,
     };
+    let network = Network::bind(&context.identity, options).await?;
     if let Err(error) = network.set_relays(&relays).await {
         network.endpoint().close().await;
         return Err(error);
@@ -97,7 +85,7 @@ impl NetworkSlot {
             .map(|running| running.network.clone())
     }
 
-    pub async fn refresh_relays(&self, context: &ServerContext) -> Result<(), RemoteError> {
+    pub async fn refresh_relays(&self, context: &ServerContext) -> Result<(), ClientError> {
         let state = self.state.lock().await;
         if let Some(running) = state.running.as_ref() {
             running.network.set_relays(&effective(context)?).await?;
@@ -106,7 +94,7 @@ impl NetworkSlot {
     }
 
     /// Without network access the first outbound call opens ephemeral sockets.
-    pub async fn get(&self, context: &ServerContext) -> Result<Arc<Network>, RemoteError> {
+    pub async fn get(&self, context: &ServerContext) -> Result<Arc<Network>, ClientError> {
         let mut state = self.state.lock().await;
         if let Some(running) = state.running.as_ref() {
             return Ok(running.network.clone());
@@ -129,7 +117,7 @@ impl NetworkSlot {
         context: &Arc<ServerContext>,
         requested: SocketAddr,
         enabled: bool,
-    ) -> Result<Option<SocketAddr>, RemoteError> {
+    ) -> Result<Option<SocketAddr>, ClientError> {
         let mut state = self.state.lock().await;
         state.open()?;
         let (next, bound) = if enabled {
@@ -142,7 +130,7 @@ impl NetworkSlot {
                 .copied()
             else {
                 network.endpoint().close().await;
-                return Err(RemoteError::Transport("No bound network socket".into()));
+                return Err(ClientError::Transport("No bound network socket".into()));
             };
             let accepting = Some(Accepting::start(host, context, network.clone()));
             (Some(Running { network, accepting }), Some(bound))

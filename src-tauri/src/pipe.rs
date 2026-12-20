@@ -5,12 +5,12 @@ use crate::{
 use axome_client::{
     client::is_quit,
     transport::SendStream,
-    wire::{read_tagged_bytes, write_tagged_bytes},
-    RemoteClient, RemoteError,
+    wire::{read_tagged_buffer, write_tagged_bytes},
+    Client,
 };
 use axome_protocol::{
     errors::ApiError,
-    rpc::{EventFrame, Open, Request, Response, Routed, WireError, MAX_FRAME_BYTES},
+    rpc::{EventFrame, Open, Request, Response, Routed, MAX_FRAME_BYTES},
 };
 use futures_util::StreamExt;
 use parking_lot::Mutex;
@@ -68,7 +68,7 @@ impl Drop for Document {
 }
 
 struct Pipe {
-    client: RemoteClient,
+    client: Client,
     _live: Live,
     messages: Mutex<Option<EventSink<String>>>,
     streams: Mutex<HashMap<u32, Stream>>,
@@ -86,10 +86,6 @@ fn closed() -> ApiError {
 
 fn invalid(error: serde_json::Error) -> ApiError {
     ApiError::InvalidArgument(error.to_string())
-}
-
-fn service_error(error: RemoteError) -> ApiError {
-    ApiError::Service(error.to_string())
 }
 
 impl Pipe {
@@ -134,7 +130,7 @@ impl Pipes {
             },
         );
         let (client, live) = service.connect(start).await?;
-        let events = client.events().await.map_err(service_error)?;
+        let events = client.events().await.map_err(ApiError::from)?;
         let pipe = Arc::new(Pipe {
             client,
             _live: live,
@@ -201,13 +197,9 @@ impl Pipes {
                 .client
                 .call(host.as_deref(), &request)
                 .await
-                .map_err(|error| match error {
-                    RemoteError::Wire(error) => error,
-                    error => WireError::HostUnavailable {
-                        host: host.unwrap_or_default(),
-                        message: error.to_string(),
-                    },
-                });
+                // A failure that is not the service's own answer is this
+                // desktop's connection to its local service, not a machine's.
+                .map_err(|error| ApiError::from(error).into());
             if !pipe.push(Message::Reply { id, response }) {
                 pipe.client.close();
             }
@@ -227,7 +219,7 @@ impl Pipes {
             .client
             .open_stream(host.as_deref(), open)
             .await
-            .map_err(service_error)?;
+            .map_err(ApiError::from)?;
         let id = self.next_stream.fetch_add(1, Ordering::Relaxed);
         let (close, mut closed) = oneshot::channel();
         pipe.streams.lock().insert(
@@ -239,17 +231,14 @@ impl Pipes {
         );
         tokio::spawn(async move {
             loop {
-                let (tag, body) = tokio::select! {
+                let frame = tokio::select! {
                     biased;
                     _ = &mut closed => break,
-                    result = read_tagged_bytes(&mut recv, MAX_FRAME_BYTES) => match result {
+                    result = read_tagged_buffer(&mut recv, MAX_FRAME_BYTES) => match result {
                         Ok(frame) => frame,
                         Err(_) => break,
                     }
                 };
-                let mut frame = Vec::with_capacity(1 + body.len());
-                frame.push(tag);
-                frame.extend_from_slice(&body);
                 // ponytail: Tauri's channel is unbounded, so a stalled webview
                 // reader buffers without limit here and the service's per-stream
                 // bound never engages for the desktop. Unmeasured; measure native
@@ -259,6 +248,7 @@ impl Pipes {
                 }
             }
             pipe.streams.lock().remove(&id);
+            // Every frame carries its tag, so only this empty buffer means closed.
             let _ = frames(Vec::new());
         });
         Ok(id)
@@ -284,7 +274,7 @@ impl Pipes {
         let mut send = writer.lock().await;
         write_tagged_bytes(&mut *send, tag, body, MAX_FRAME_BYTES)
             .await
-            .map_err(service_error)
+            .map_err(ApiError::from)
     }
 
     pub fn stream_close(&self, label: &str, stream: u32) {

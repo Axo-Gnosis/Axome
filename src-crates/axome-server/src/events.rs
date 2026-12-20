@@ -1,4 +1,4 @@
-use crate::{dispatch::ServerContext, session::Session};
+use crate::{context::ServerContext, session::Session};
 use axome_client::wire::write_frame;
 use axome_core::events::{EventSink, HostEvent};
 use axome_protocol::{

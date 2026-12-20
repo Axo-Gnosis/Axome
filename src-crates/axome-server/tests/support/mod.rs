@@ -1,12 +1,17 @@
 use anyhow::{bail, Context, Result};
 use axome_client::{
-    transport::{EndpointAddr, Network, NetworkOptions, RecvStream},
+    local,
+    transport::{EndpointAddr, RecvStream},
     wire::read_frame,
-    Identity, RemoteClient, RemoteError,
+    Client, ClientError, Identity,
 };
 use axome_protocol::rpc::{EventFrame, HostEventWire, Request};
 use axome_protocol::server_config::SharedRelay;
-use axome_server::{auth, serve, ServeOptions, ServerHandle};
+use axome_protocol::settings::{NixSettings, SettingsLayerKind};
+use axome_server::{
+    endpoint::{Network, NetworkOptions},
+    pairing, serve, ServeOptions, ServerHandle,
+};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::{
     fs::{self, OpenOptions},
@@ -15,16 +20,99 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::mpsc,
+    time::Duration,
 };
 use tempfile::TempDir;
+use tokio::time::timeout;
 
 pub const FAKE_LSP_SERVER_ID: &str = "dev.axome.nix::nil";
+pub const WAIT: Duration = Duration::from_secs(5);
+/// For PTY output and large transfers, which take longer under load.
+pub const OUTPUT_TIMEOUT: Duration = Duration::from_secs(15);
+
+pub async fn wait_closed(client: &Client) {
+    timeout(Duration::from_secs(3), client.closed())
+        .await
+        .expect("server did not close connection");
+}
+
+pub async fn root_entries(
+    client: &Client,
+    folder_path: &str,
+) -> Result<Vec<axome_protocol::files::DirEntry>, ClientError> {
+    client
+        .files_read_dir(folder_path.to_owned(), String::new(), false)
+        .await
+}
 
 pub async fn next_host_event(recv: &mut RecvStream) -> Result<HostEventWire> {
     match read_frame::<EventFrame>(recv).await? {
         EventFrame::Host { host: None, event } => Ok(event),
         other => bail!("expected a local host event, received {other:?}"),
     }
+}
+
+/// A client on the service's computer, over its loopback endpoint.
+pub async fn local_client_at(config: &Path, data: &Path) -> Result<Client> {
+    let dirs = serve_dirs(config, data).dirs;
+    Ok(local::connect(&dirs, &local::discover(&dirs)?).await?)
+}
+
+pub async fn machines_changed(events: &mut RecvStream) -> Result<()> {
+    timeout(WAIT, async {
+        loop {
+            // Other frames, routed ones included, are not this event.
+            if matches!(
+                read_frame(events).await?,
+                EventFrame::Host {
+                    host: None,
+                    event: HostEventWire::MachinesChanged(())
+                }
+            ) {
+                return Ok::<_, anyhow::Error>(());
+            }
+        }
+    })
+    .await
+    .context("no machines-changed event")?
+}
+
+/// The next global settings change newer than `after`; returns its generation.
+pub async fn next_global_settings_event(recv: &mut RecvStream, after: u64) -> Result<u64> {
+    timeout(WAIT, async {
+        loop {
+            if let HostEventWire::SettingsChanged(event) = next_host_event(recv).await? {
+                if event.layer == SettingsLayerKind::Global && event.generation > after {
+                    assert_eq!(event.folder_path, None);
+                    assert!(event.diagnostics.is_empty());
+                    return Ok::<u64, anyhow::Error>(event.generation);
+                }
+            }
+        }
+    })
+    .await
+    .context("no global settings event after update")?
+}
+
+/// Waits until `events` delivers: rewrites a global setting until its change
+/// event arrives. Returns that event's generation.
+pub async fn events_ready(client: &Client, events: &mut RecvStream) -> Result<u64> {
+    timeout(WAIT, async {
+        // One pinned read: never cancel a partial frame read between attempts.
+        let event = next_global_settings_event(events, 0);
+        tokio::pin!(event);
+        let mut attempts = tokio::time::interval(Duration::from_millis(100));
+        loop {
+            tokio::select! {
+                generation = &mut event => return generation,
+                _ = attempts.tick() => {
+                    client.settings_set_nix(NixSettings { eval_timeout_secs: 41 }).await?;
+                }
+            }
+        }
+    })
+    .await
+    .context("event stream did not become ready")?
 }
 
 pub fn serve_dirs(config: &Path, data: &Path) -> ServeOptions {
@@ -84,7 +172,8 @@ impl Daemon {
     }
 
     pub async fn pair_link(&self, join: bool) -> Result<String> {
-        Ok(crate::service::local_client(self)
+        Ok(self
+            .local_client()
             .await?
             .pairing_create(Some("127.0.0.1".into()), join)
             .await?)
@@ -94,7 +183,7 @@ impl Daemon {
         &self,
         identity: &Identity,
         addr: SocketAddr,
-    ) -> Result<RemoteClient, RemoteError> {
+    ) -> Result<Client, ClientError> {
         let network = Network::bind(
             identity,
             NetworkOptions {
@@ -103,7 +192,7 @@ impl Daemon {
             },
         )
         .await?;
-        let client = RemoteClient::connect(
+        let client = Client::connect(
             network.endpoint(),
             EndpointAddr::from_parts(self.handle.id, [iroh::TransportAddr::Ip(addr)]),
         )
@@ -112,12 +201,12 @@ impl Daemon {
         Ok(client)
     }
 
-    pub async fn client(&self) -> Result<RemoteClient, RemoteError> {
+    pub async fn client(&self) -> Result<Client, ClientError> {
         self.connect(&self.identity, self.handle.network_addr.unwrap())
             .await
     }
 
-    pub async fn client_as_new_identity(&self) -> Result<RemoteClient> {
+    pub async fn client_as_new_identity(&self) -> Result<Client> {
         let dir = tempfile::tempdir()?;
         let identity = Identity::load_or_generate(dir.path(), "peer")?;
         Ok(self
@@ -125,11 +214,15 @@ impl Daemon {
             .await?)
     }
 
-    pub async fn paired_client(&self) -> Result<RemoteClient> {
-        let token = auth::write_pairing_token(self.config.path(), false)?;
+    pub async fn paired_client(&self) -> Result<Client> {
+        let token = pairing::write_token(self.config.path(), false)?;
         let client = self.client().await?;
         client.pair(&token, "test client", false).await?;
         Ok(client)
+    }
+
+    pub async fn local_client(&self) -> Result<Client> {
+        local_client_at(self.config.path(), self.data.path()).await
     }
 
     pub async fn restart(mut self) -> Result<Self> {
@@ -189,23 +282,24 @@ pub fn local_only_requests() -> Vec<Request> {
     ]
 }
 
-pub async fn relay() -> Result<(SharedRelay, iroh_relay::server::Server)> {
+/// A self-signed relay on `host`, pinned to its certificate.
+pub async fn relay(host: Ipv4Addr) -> Result<(SharedRelay, iroh_relay::server::Server)> {
     use iroh_relay::server::{
         testing::self_signed_tls_certs_and_config, CertConfig, QuicConfig, RelayConfig, RelayUrls,
         Server, ServerConfig, TlsConfig,
     };
     use sha2::{Digest, Sha256};
     let (certs, server_config) = self_signed_tls_certs_and_config();
-    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let listener = std::net::TcpListener::bind((host, 0))?;
     let tls = TlsConfig::from_https_listener(listener, CertConfig::Manual { server_config })?;
     let url = format!("https://{}", tls.https_bind_addr);
-    let mut relay = RelayConfig::new((Ipv4Addr::LOCALHOST, 0));
+    let mut relay = RelayConfig::new((host, 0));
     relay.tls = Some(tls);
     relay.key_cache_capacity = Some(1024);
     relay.relay_urls = Some(RelayUrls::new([url.parse()?])?);
     let mut config = ServerConfig::default();
     config.relay = Some(relay);
-    config.quic = Some(QuicConfig::new((Ipv4Addr::LOCALHOST, 0)));
+    config.quic = Some(QuicConfig::new((host, 0)));
     let server = Server::spawn(config).await?;
     let shared = SharedRelay {
         url,
@@ -327,6 +421,8 @@ done
     }).to_string())?;
     Ok(())
 }
+
+pub mod chat_worktree;
 
 #[path = "../../src/test_support.rs"]
 pub mod test_support;

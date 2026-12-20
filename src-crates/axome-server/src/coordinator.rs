@@ -1,6 +1,6 @@
 //! Coordinator-side roster. All read/modify/write operations run under the
 //! pairing lock, alongside changes to authorized_keys.
-use crate::{auth, config, dispatch::ServerContext, session::unauthorized};
+use crate::{auth, config, context::ServerContext, session::unauthorized};
 use axome_client::MachineId;
 use axome_core::errors::ApiError;
 use axome_protocol::{

@@ -12,7 +12,7 @@ use axome_client::{
     local,
     transport::{RecvStream, SendStream},
     wire::read_stream_frame,
-    RemoteClient, RemoteError,
+    Client, ClientError,
 };
 use axome_protocol::{
     axo::AxoExtensionProblem,
@@ -303,16 +303,9 @@ impl std::fmt::Display for ServiceQuit {
 
 impl std::error::Error for ServiceQuit {}
 
-fn api_error(error: RemoteError) -> ApiError {
-    match error {
-        RemoteError::Wire(error) => error.into(),
-        error => ApiError::Service(error.to_string()),
-    }
-}
-
 pub struct Backend {
     pub runtime: Runtime,
-    pub client: Arc<RemoteClient>,
+    pub client: Arc<Client>,
     dirs: HostDirs,
 }
 
@@ -336,17 +329,19 @@ impl Backend {
 
     pub(crate) async fn call<T>(
         &self,
-        op: impl AsyncFnOnce(&RemoteClient) -> Result<T, RemoteError>,
+        op: impl AsyncFnOnce(&Client) -> Result<T, ClientError>,
     ) -> Result<T, ApiError> {
-        op(&self.client).await.map_err(api_error)
+        op(&self.client).await.map_err(ApiError::from)
     }
 
     pub(crate) async fn in_folder<T>(
         &self,
         folder: &str,
-        op: impl AsyncFnOnce(&RemoteClient, String) -> Result<T, RemoteError>,
+        op: impl AsyncFnOnce(&Client, String) -> Result<T, ClientError>,
     ) -> Result<T, ApiError> {
-        op(&self.client, folder.to_owned()).await.map_err(api_error)
+        op(&self.client, folder.to_owned())
+            .await
+            .map_err(ApiError::from)
     }
 
     pub(crate) async fn chats(&self) -> Result<Vec<ChatRow>, ApiError> {
@@ -364,12 +359,12 @@ impl Backend {
         self.client
             .folder_claim(path.to_owned())
             .await
-            .map_err(api_error)?;
+            .map_err(ApiError::from)?;
         if let Some(previous) = previous {
             self.client
                 .folder_release(previous.to_owned())
                 .await
-                .map_err(api_error)?;
+                .map_err(ApiError::from)?;
         }
         Ok(())
     }

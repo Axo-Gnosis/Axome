@@ -1,10 +1,17 @@
-use crate::{dispatch::ServerContext, membership};
+use crate::endpoint::{parse_relay, Network};
+use crate::{
+    context::{on_host, ServerContext},
+    machines, membership,
+};
 use anyhow::{anyhow, bail, ensure, Context};
-use axome_client::{transport::Network, Identity, MachineId};
-use axome_core::{errors::ApiError, services::settings::patch_jsonc_key};
-use axome_protocol::server_config::{
-    RelayConfig, RelayView, ServerConfig, ServerConfigView, SharedRelay, WebConfig,
-    SERVER_CONFIG_FILE,
+use axome_client::{Identity, MachineId};
+use axome_core::{errors::ApiError, services::settings::patch_jsonc_key, Host};
+use axome_protocol::{
+    rpc::WireError,
+    server_config::{
+        RelayConfig, RelayProbe, RelayView, ServerConfig, ServerConfigView, SharedRelay, WebConfig,
+        SERVER_CONFIG_FILE,
+    },
 };
 use parking_lot::RwLock;
 use serde_json::Value;
@@ -13,7 +20,10 @@ use std::{
     fs,
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
 };
 
 pub fn default_path(config_dir: &Path) -> PathBuf {
@@ -57,30 +67,18 @@ pub fn load(path: &Path) -> anyhow::Result<ServerConfig> {
 fn validate_relays(relays: &[RelayConfig]) -> anyhow::Result<()> {
     let mut urls = HashSet::new();
     for relay in relays {
-        let url: iroh::RelayUrl = relay.url.parse().context("invalid relay URL")?;
+        let parsed = parse_relay(&relay.url, relay.pin.as_deref(), relay.quic_port)?;
         ensure!(
-            matches!(url.scheme(), "http" | "https") && url.has_host() && url.port() != Some(0),
-            "expected an http or https URL"
+            urls.insert(parsed.url),
+            "duplicate relay URL: {}",
+            relay.url
         );
-        ensure!(urls.insert(url), "duplicate relay URL: {}", relay.url);
-        ensure!(relay.quic_port != Some(0), "invalid relay quicPort");
         if let Some(path) = &relay.token_file {
             ensure!(
                 relay.token.is_none(),
                 "set either token or tokenFile, not both"
             );
             ensure!(path.is_absolute(), "tokenFile must be an absolute path");
-        }
-        if let Some(pin) = &relay.pin {
-            let hash = pin
-                .split_once(':')
-                .filter(|(prefix, _)| prefix.eq_ignore_ascii_case("sha256"))
-                .map_or(pin.as_str(), |(_, hash)| hash)
-                .replace(':', "");
-            ensure!(
-                hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
-                "expected a 64-hex certificate pin"
-            );
         }
     }
     Ok(())
@@ -302,6 +300,132 @@ impl RunningConfig {
         patch_jsonc_key(&self.path, key, value)?;
         Ok(())
     }
+}
+
+/// Runs `op` on the running config off the async runtime, under host admission.
+async fn on_config<T: Send + 'static>(
+    host: &Arc<Host>,
+    context: &Arc<ServerContext>,
+    op: impl FnOnce(&RunningConfig) -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, WireError> {
+    let context = Arc::clone(context);
+    on_host(host, move |_| op(&context.config)).await
+}
+
+async fn current(context: &Arc<ServerContext>) -> Result<ServerConfigView, WireError> {
+    Ok(context.config.view(context).await?)
+}
+
+pub(crate) async fn get(context: &Arc<ServerContext>) -> Result<ServerConfigView, WireError> {
+    let _edit = context.config_edit.lock().await;
+    current(context).await
+}
+
+pub(crate) async fn set_network(
+    host: &Arc<Host>,
+    context: &Arc<ServerContext>,
+    enabled: bool,
+) -> Result<ServerConfigView, WireError> {
+    let _edit = context.config_edit.lock().await;
+    apply_network(host, context, enabled).await?;
+    current(context).await
+}
+
+async fn apply_network(
+    host: &Arc<Host>,
+    context: &Arc<ServerContext>,
+    enabled: bool,
+) -> Result<(), WireError> {
+    let config = &context.config;
+    if config.listen_override.is_some() {
+        return Err(ApiError::InvalidArgument("Network access is set by --listen".into()).into());
+    }
+    if !enabled && config.coordinator() {
+        return Err(ApiError::InvalidArgument("Turn off the coordinator first".into()).into());
+    }
+    let previous = on_config(host, context, move |config| {
+        let previous = load(&config.path)?;
+        config.write_network(enabled)?;
+        Ok(previous)
+    })
+    .await?;
+    let listen = previous.listen;
+    // Unchanged state is a no-op: a hand-edited address waits for a restart.
+    if config.network() != enabled {
+        if let Err(error) = context.network.listen(host, context, listen, enabled).await {
+            config.write_network(previous.network)?;
+            return Err(
+                ApiError::InvalidArgument(format!("Cannot listen on {listen}: {error}")).into(),
+            );
+        }
+    }
+    context.config_changed();
+    Ok(())
+}
+
+pub(crate) async fn set_coordinator(
+    host: &Arc<Host>,
+    context: &Arc<ServerContext>,
+    enabled: bool,
+) -> Result<ServerConfigView, WireError> {
+    let _edit = context.config_edit.lock().await;
+    let _joining = context.membership.lock().await;
+    if enabled && machines::membership(host).await?.is_some() {
+        return Err(
+            ApiError::InvalidArgument("Leave the managed machine list first.".into()).into(),
+        );
+    }
+    if enabled && !context.config.network() {
+        apply_network(host, context, true).await?;
+    }
+    on_config(host, context, move |config| {
+        config.write_coordinator(enabled)
+    })
+    .await?;
+    context.config_changed();
+    context.machines_changed();
+    current(context).await
+}
+
+pub(crate) async fn set_relay(
+    host: &Arc<Host>,
+    context: &Arc<ServerContext>,
+    relay: RelayConfig,
+) -> Result<ServerConfigView, WireError> {
+    edit_relays(host, context, move |config| config.set_relay(relay)).await
+}
+
+pub(crate) async fn remove_relay(
+    host: &Arc<Host>,
+    context: &Arc<ServerContext>,
+    url: String,
+) -> Result<ServerConfigView, WireError> {
+    edit_relays(host, context, move |config| config.remove_relay(url)).await
+}
+
+async fn edit_relays(
+    host: &Arc<Host>,
+    context: &Arc<ServerContext>,
+    edit: impl FnOnce(&RunningConfig) -> Result<(), ApiError> + Send + 'static,
+) -> Result<ServerConfigView, WireError> {
+    let _edit = context.config_edit.lock().await;
+    on_config(host, context, edit).await?;
+    context
+        .network
+        .refresh_relays(context)
+        .await
+        .map_err(|e| ApiError::InvalidArgument(e.to_string()))?;
+    context.config_changed();
+    if context.config.coordinator() {
+        context.machines_changed();
+    }
+    current(context).await
+}
+
+pub(crate) async fn probe_relay(url: String) -> Result<RelayProbe, WireError> {
+    Ok(crate::endpoint::probe_relay(&url)
+        .await
+        .map_err(|e| ApiError::InvalidArgument(format!("relay {url}: {e:#}")))?)
 }
 
 fn writable(path: &Path) -> bool {

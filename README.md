@@ -134,7 +134,7 @@ Axome tries direct addresses and relays together. A connection can start **Relay
 
 In **Relays**, enter the URL and optionally a token and QUIC port, then choose **Add relay**. Axome checks the HTTPS certificate. If it’s not publicly trusted, compare the displayed hash with the one from the relay operator before choosing **Trust and add**. If a self-signed certificate changes, verify the new hash and remove and re-add the relay. **Connected**, **Standby** and **Error** describe the relay, not the path to any one machine.
 
-In `server.jsonc`, each entry in `relays` needs a unique `url` after normalization. A `pin` adds a trusted certificate for all of this machine’s relays; it doesn’t disable public certificate trust. Prefer `https://host[:port]`. `quicPort` is the relay’s UDP address discovery port (default 7842), not the HTTPS port. Plain `http://` has no certificate, skips discovery and ignores `quicPort`; don’t send secrets over HTTP. The app stores an optional bearer `token` inline. In the file you can use an absolute `tokenFile` path instead, never both.
+In `server.jsonc`, each entry in `relays` needs a unique `url` after normalization. A `pin` trusts that certificate only for its relay’s host (relays on the same host share their pins); it doesn’t disable public certificate trust. Prefer `https://host[:port]`. `quicPort` is the relay’s UDP address discovery port (default 7842), not the HTTPS port. Plain `http://` has no certificate, skips discovery and ignores `quicPort`; don’t send secrets over HTTP. The app stores an optional bearer `token` inline. In the file you can use an absolute `tokenFile` path instead, never both.
 
 #### Example: a self-signed relay
 
@@ -183,7 +183,7 @@ Run `iroh-relay --config-path relay.toml` there and allow TCP 8443 and UDP 7842 
 
 **No going back after this version:** its first start upgrades `server.db` in the data directory (`~/.local/share/axome/`). Don’t start an older build against that directory afterwards: it can’t read the upgraded database, moves it aside and starts fresh, without pins, Done marks or other saved state.
 
-**Upgrading from certificate-based pairing:** Machine IDs are now public keys, not certificate fingerprints. **Keep your existing `server.pem`**: Axome reads the private key from it. Pairings aren’t migrated. On each machine, back up the following files before changing them:
+**Upgrading from certificate-based pairing:** Machine IDs are now public keys, not certificate fingerprints. Pairings aren’t migrated. On each machine, back up the following files before changing them:
 
 1. In `~/.config/axome/`, remove the paired machines from `settings.jsonc` (the `machines` section; older versions called it `remotes`) and delete Axome’s `authorized_keys` if present. In `~/.local/share/axome/`, delete `members.json` and `membership.json` if present. A machine that still holds a pre-iroh `membership.json` must delete it before starting: the service refuses to start with a membership file it cannot read.
 2. In `server.jsonc`, set `"network": true` on machines that accept connections, including coordinators. Remove any old loopback-only `listen` value to use the new default. For Nix-managed machines, [update the declarations](#declaring-machines-with-nix) with the new IDs instead of editing generated files.

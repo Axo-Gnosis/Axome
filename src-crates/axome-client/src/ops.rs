@@ -1,4 +1,4 @@
-use crate::{RemoteClient, RemoteError};
+use crate::{Client, ClientError};
 use axome_protocol::rpc::{Reply, Request};
 
 macro_rules! define_client_op {
@@ -7,7 +7,7 @@ macro_rules! define_client_op {
     (#[route($route:ident)] $variant:ident => $method:ident(
         $($arg:ident: $ty:ty),*
     ) -> $ret:ty;) => {
-        pub async fn $method(&self, $($arg: $ty),*) -> Result<$ret, RemoteError> {
+        pub async fn $method(&self, $($arg: $ty),*) -> Result<$ret, ClientError> {
             self.call_as(None, &Request::$variant { $($arg),* }, Reply::$method).await
         }
     };
@@ -20,7 +20,7 @@ macro_rules! define_client_ops {
             $($arg:ident: $ty:ty),* $(,)?
         ) -> $ret:ty;
     )*) => {
-        impl RemoteClient {
+        impl Client {
             $(define_client_op! {
                 #[route($route)] $variant => $method($($arg: $ty),*) -> $ret;
             })*

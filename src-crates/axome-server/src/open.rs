@@ -1,6 +1,6 @@
 use crate::{
     chat_stream, chat_transfer,
-    dispatch::ServerContext,
+    context::ServerContext,
     file_stream,
     folders::require_absolute,
     lsp_stream, pty_stream,

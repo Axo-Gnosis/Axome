@@ -10,8 +10,8 @@
 //!   Opening again, reloading or destroying the window revokes the old connection
 //!   and all its streams. Reject outstanding calls on close.
 //! - `invoke('pipe_send', { text })` queues `JSON.stringify({id, host?, request})`.
-//!   Replies arrive on `messages`, not the invoke promise. Transport errors are
-//!   `host_unavailable` with `host: ""` if no host was specified.
+//!   Replies arrive on `messages`, not the invoke promise. A call that never got the service's
+//!   reply (the local connection failed) is `internal` with the transport message.
 //! - `invoke('pipe_stream_open', { open, frames })` returns a numeric stream ID.
 //!   `open` is `JSON.stringify({host?, open: Open})`; `frames` is a
 //!   `Channel<ArrayBuffer>` of `[tag][body]` (0 JSON, 1 raw). An empty buffer

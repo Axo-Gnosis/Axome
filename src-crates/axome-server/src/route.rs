@@ -1,10 +1,10 @@
 use crate::{
-    dispatch::ServerContext,
+    context::ServerContext,
     events::HostEvents,
     session::{unauthorized, Session},
     stream::{StreamReader, StreamWriter},
 };
-use axome_client::{parse_id, MachineId, RemoteClient, RemoteError};
+use axome_client::{parse_id, Client, ClientError, MachineId};
 use axome_core::services::settings_resolution::resolve_effective_settings_for_folder_path;
 use axome_protocol::{
     machines::{MachineState, MachineStatus},
@@ -120,20 +120,20 @@ pub(crate) async fn dial(
     context: &ServerContext,
     id: MachineId,
     hints: &[String],
-) -> Result<RemoteClient, RemoteError> {
+) -> Result<Client, ClientError> {
     let network = context.network.get(context).await?;
     let addr = network.address_of(id, hints).await;
     if addr.addrs.is_empty() {
-        return Err(RemoteError::Transport(
+        return Err(ClientError::Transport(
             "No reachable address or relay".into(),
         ));
     }
-    RemoteClient::connect(network.endpoint(), addr).await
+    Client::connect(network.endpoint(), addr).await
 }
 
 // None while dialing. Each backoff gets a fresh wakeup, so concurrent
 // requests share one retry and cannot accidentally skip the next backoff.
-type State = Option<Result<Arc<RemoteClient>, (String, Arc<Notify>)>>;
+type State = Option<Result<Arc<Client>, (String, Arc<Notify>)>>;
 
 pub(crate) struct Upstream {
     id: String,
@@ -171,7 +171,7 @@ impl Upstream {
         }
     }
 
-    async fn client(&self) -> Result<Arc<RemoteClient>, WireError> {
+    async fn client(&self) -> Result<Arc<Client>, WireError> {
         let mut state = self.state.clone();
         let retry = match &*state.borrow_and_update() {
             Some(Err((_, wake))) => Some(wake.clone()),
@@ -201,7 +201,7 @@ impl Upstream {
             .call(None, request)
             .await
             .map_err(|error| match error {
-                RemoteError::Wire(error) => error,
+                ClientError::Wire(error) => error,
                 error => self.unavailable(error),
             })
     }
@@ -385,8 +385,7 @@ fn relayed(id: &str, frame: EventFrame) -> Option<EventFrame> {
             event,
         }),
         EventFrame::Resync => Some(EventFrame::Resync),
-        EventFrame::Host { host: Some(_), .. }
-        | EventFrame::HostStatus { .. } => None,
+        EventFrame::Host { host: Some(_), .. } | EventFrame::HostStatus { .. } => None,
     }
 }
 

@@ -1,5 +1,5 @@
 use crate::{
-    dispatch, events,
+    context, dispatch, events,
     open::serve_open,
     route::{self, Destination},
     session::{cleanup_session, unauthorized, Client, Session},
@@ -69,7 +69,7 @@ impl Default for WebHeartbeat {
 #[derive(Clone)]
 pub(crate) struct WebState {
     host: Arc<Host>,
-    context: Arc<dispatch::ServerContext>,
+    context: Arc<context::ServerContext>,
     controls: Arc<StdMutex<HashMap<String, Arc<Control>>>>,
     upgrades: TaskTracker,
     /// Wakes pending hellos. Admission checks and updates hold the controls lock.
@@ -176,7 +176,7 @@ struct EventEnvelope<'a> {
 impl WebState {
     pub(crate) fn new(
         host: Arc<Host>,
-        context: Arc<dispatch::ServerContext>,
+        context: Arc<context::ServerContext>,
         allowed_origins: Vec<Origin>,
         heartbeat: WebHeartbeat,
     ) -> Self {

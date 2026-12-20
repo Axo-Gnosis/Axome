@@ -1,4 +1,5 @@
-use crate::stream::{Frame, StreamReader, StreamWriter};
+use crate::stream::{StreamReader, StreamWriter};
+use axome_client::wire::Frame;
 use axome_core::{
     events::EventSink, services::completed_runs::CompletedRun, Host, PtyStreamAttachment,
 };

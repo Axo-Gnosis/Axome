@@ -1,9 +1,12 @@
+mod access;
 mod chats;
 mod coordinator;
+mod files;
 mod host_ops;
-mod loopback;
+mod lsp;
 mod relays;
 mod route;
 mod service;
 mod support;
+mod terminals;
 mod web_transport;

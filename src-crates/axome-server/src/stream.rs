@@ -1,5 +1,5 @@
 use axome_client::transport::{Connection, RecvStream, SendStream};
-use axome_client::wire::{self, JSON_TAG, RAW_TAG};
+use axome_client::wire::{self, Frame, JSON_TAG, RAW_TAG};
 use axome_protocol::rpc::{Response, WireError, MAX_FRAME_BYTES};
 use axum::{
     body::Bytes,
@@ -17,11 +17,6 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 type WebSink = SplitSink<WebSocket, Message>;
 type WebStream = SplitStream<WebSocket>;
-
-pub(crate) enum Frame<T> {
-    Json(T),
-    Raw(Bytes),
-}
 
 /// A framed output stream. The web variant writes directly into the socket sink:
 /// accepting a frame is never just enqueueing it in an unbounded writer actor.
@@ -249,21 +244,15 @@ impl StreamReader {
     }
 
     pub(crate) async fn read_tagged<T: DeserializeOwned>(&mut self) -> Result<Frame<T>, String> {
-        match self.read_tagged_bytes().await? {
-            Some((JSON_TAG, body)) => {
-                serde_json::from_slice(&body)
-                    .map(Frame::Json)
-                    .map_err(|error| {
-                        if let Self::Web { stop, .. } = self {
-                            signal_stop(stop, 1008);
-                        }
-                        format!("decode stream frame: {error}")
-                    })
+        let Some((tag, body)) = self.read_tagged_bytes().await? else {
+            return Err("stream closed".to_owned());
+        };
+        wire::decode(tag, body).map_err(|error| {
+            if let Self::Web { stop, .. } = self {
+                signal_stop(stop, 1008);
             }
-            Some((RAW_TAG, body)) => Ok(Frame::Raw(body)),
-            Some(_) => unreachable!(),
-            None => Err("stream closed".to_owned()),
-        }
+            error.to_string()
+        })
     }
 
     pub(crate) async fn read_tagged_bytes(&mut self) -> Result<Option<(u8, Bytes)>, String> {

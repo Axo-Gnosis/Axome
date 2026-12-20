@@ -1,7 +1,7 @@
 use crate::EventSink;
 use axome_client::{
     local::{self, LocalServiceError},
-    RemoteClient,
+    Client,
 };
 use axome_protocol::{errors::ApiError, local::HostDirs};
 use parking_lot::Mutex;
@@ -107,7 +107,7 @@ impl LocalService {
 
     /// Connect to the running service. Only `start` (the user asked for a
     /// connection) may start it; otherwise a stopped service stays stopped.
-    pub async fn connect(self: &Arc<Self>, start: bool) -> Result<(RemoteClient, Live), ApiError> {
+    pub async fn connect(self: &Arc<Self>, start: bool) -> Result<(Client, Live), ApiError> {
         match self.dial_local(start).await {
             Ok(client) => {
                 self.update(|state| {
@@ -131,7 +131,7 @@ impl LocalService {
                         message: error.to_string(),
                         can_start: !matches!(
                             error,
-                            LocalServiceError::NoUnit { .. } | LocalServiceError::NotRunning
+                            LocalServiceError::NoUnit | LocalServiceError::NotRunning
                         ),
                     },
                 };
@@ -141,7 +141,7 @@ impl LocalService {
         }
     }
 
-    async fn dial_local(&self, start: bool) -> Result<RemoteClient, LocalServiceError> {
+    async fn dial_local(&self, start: bool) -> Result<Client, LocalServiceError> {
         let service = match local::discover(&self.dirs) {
             Err(LocalServiceError::NotRunning) if start => {
                 self.set(LocalServiceStatus::Starting);

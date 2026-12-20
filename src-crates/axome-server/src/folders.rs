@@ -239,9 +239,7 @@ pub(crate) fn require_absolute(path: &str, field: &str) -> Result<(), WireError>
 mod tests {
     use super::*;
     use crate::{
-        dispatch::{handle, ServerContext},
-        session::paired_session,
-        test_future::pending,
+        context::ServerContext, dispatch::handle, session::paired_session, test_future::pending,
         test_support::isolated,
     };
     use axome_protocol::rpc::{Reply, Request};

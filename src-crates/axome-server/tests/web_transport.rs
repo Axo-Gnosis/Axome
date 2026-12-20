@@ -35,9 +35,9 @@ use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream,
 };
 
-#[path = "support/chat_worktree.rs"]
-mod chat_worktree;
-use chat_worktree::{add_linked_worktree, seed_chat, write_test_models, SESSION_ID, TEST_MODEL};
+use support::chat_worktree::{
+    add_linked_worktree, seed_chat, write_test_models, SESSION_ID, TEST_MODEL,
+};
 
 const WAIT: Duration = Duration::from_secs(8);
 const STATE_KEY: &str = "test:opaque";
@@ -98,14 +98,12 @@ impl Fixture {
     fn origin(&self) -> String {
         format!("http://{}", self.addr())
     }
-    async fn local_client(&self) -> Result<axome_client::RemoteClient> {
-        let dirs = serve_dirs(
+    async fn local_client(&self) -> Result<axome_client::Client> {
+        support::local_client_at(
             &self.home.join("server-config"),
             &self.home.join("server-data"),
         )
-        .dirs;
-        let service = axome_client::local::discover(&dirs)?;
-        Ok(axome_client::local::connect(&dirs, &service).await?)
+        .await
     }
     async fn control(&self) -> Result<(Socket, String)> {
         let mut ws = connect(self.addr(), "/ws", Some(&self.origin())).await?;
@@ -1137,18 +1135,6 @@ async fn heartbeat_liveness(home: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn global_active_work(f: &Fixture) -> Result<()> {
-    let (mut client_a, _) = f.control().await?;
-    let snapshot = success(&mut client_a, 3, Request::ActiveWorkList {})
-        .await?
-        .active_work_list()
-        .checked()?;
-    assert!(snapshot.chats.is_empty());
-
-    client_a.close(None).await?;
-    Ok(())
-}
-
 async fn multi_client_pty_and_chat_fanout(f: &Fixture) -> Result<()> {
     let (mut client_a, conn_a) = f.control().await?;
     let (mut client_b, conn_b) = f.control().await?;
@@ -1608,9 +1594,6 @@ async fn run(home: &Path) -> Result<()> {
         .await
         .context("scenario terminal_resumes_after_control_loss")?;
     lsp_ownership(&f).await.context("scenario lsp_ownership")?;
-    global_active_work(&f)
-        .await
-        .context("scenario global_active_work")?;
     multi_client_pty_and_chat_fanout(&f)
         .await
         .context("scenario multi_client_pty_and_chat_fanout")?;

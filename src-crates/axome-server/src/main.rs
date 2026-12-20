@@ -101,9 +101,10 @@ async fn run() -> anyhow::Result<()> {
     match cli.command {
         Command::Serve { listen, desktop } => {
             tracing_subscriber::fmt()
-                .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-                    EnvFilter::new("axome_server=info,axome_core=info,axome_client=info")
-                }))
+                .with_env_filter(
+                    EnvFilter::try_from_default_env()
+                        .unwrap_or_else(|_| EnvFilter::new("axome_server=info,axome_core=info")),
+                )
                 .init();
             let handle = serve(ServeOptions {
                 dirs,

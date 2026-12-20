@@ -1,7 +1,7 @@
 use crate::{
     transport::{Connection, Endpoint, EndpointAddr, RecvStream, SendStream},
     wire::{read_frame, write_frame_with_limit},
-    MachineId, RemoteError,
+    ClientError,
 };
 use axome_protocol::machines::MachineRoute;
 use axome_protocol::rpc::{
@@ -27,30 +27,26 @@ pub fn is_quit(error: &ConnectionError) -> bool {
 }
 
 /// One authenticated connection to an Axome server.
-pub struct RemoteClient {
+pub struct Client {
     connection: Connection,
     pub(crate) owned: Option<Endpoint>,
 }
 
-impl RemoteClient {
-    pub async fn connect(endpoint: &Endpoint, addr: EndpointAddr) -> Result<Self, RemoteError> {
+impl Client {
+    pub async fn connect(endpoint: &Endpoint, addr: EndpointAddr) -> Result<Self, ClientError> {
         let connection = timeout(CONNECT_TIMEOUT, endpoint.connect(addr, ALPN))
             .await
             .map_err(|_| {
-                RemoteError::Transport(format!(
+                ClientError::Transport(format!(
                     "connection timed out after {} seconds",
                     CONNECT_TIMEOUT.as_secs()
                 ))
             })?
-            .map_err(|error| RemoteError::transport("connect to machine", error))?;
+            .map_err(|error| ClientError::transport("connect to machine", error))?;
         Ok(Self {
             connection,
             owned: None,
         })
-    }
-
-    pub fn remote_id(&self) -> MachineId {
-        self.connection.remote_id()
     }
 
     pub fn route(&self) -> Option<MachineRoute> {
@@ -74,9 +70,10 @@ impl RemoteClient {
     /// not wait on a live but stuck peer sets its own bound.
     ///
     /// An RPC may carry a file body, so its open frame is bounded by the
-    /// whole-frame ceiling rather than the small intake cap. The daemon only
-    /// accepts a frame that large once this connection is paired.
-    pub async fn call(&self, host: Option<&str>, request: &Request) -> Result<Reply, RemoteError> {
+    /// whole-frame ceiling rather than the small intake cap. The service accepts
+    /// a frame that large only from a trusted session: its local client or a
+    /// paired machine.
+    pub async fn call(&self, host: Option<&str>, request: &Request) -> Result<Reply, ClientError> {
         // Serialize the RPC variant by reference: requests can contain whole files.
         #[derive(Serialize)]
         #[serde(tag = "kind", rename_all = "snake_case")]
@@ -95,17 +92,17 @@ impl RemoteClient {
         host: Option<&str>,
         request: &Request,
         pick: fn(Reply) -> Result<T, WireError>,
-    ) -> Result<T, RemoteError> {
-        pick(self.call(host, request).await?).map_err(RemoteError::Wire)
+    ) -> Result<T, ClientError> {
+        pick(self.call(host, request).await?).map_err(ClientError::Wire)
     }
 
-    async fn exchange(&self, open: &impl Serialize) -> Result<Reply, RemoteError> {
+    async fn exchange(&self, open: &impl Serialize) -> Result<Reply, ClientError> {
         let (mut send, mut recv) = self.open_frame(open, MAX_FRAME_BYTES).await?;
         send.finish()
-            .map_err(|error| RemoteError::transport("finish request stream", error))?;
+            .map_err(|error| ClientError::transport("finish request stream", error))?;
         match read_frame::<Response>(&mut recv).await? {
             Ok(reply) => Ok(reply),
-            Err(error) => Err(RemoteError::Wire(error)),
+            Err(error) => Err(ClientError::Wire(error)),
         }
     }
 
@@ -117,7 +114,7 @@ impl RemoteClient {
         &self,
         host: Option<&str>,
         open: Open,
-    ) -> Result<(SendStream, RecvStream), RemoteError> {
+    ) -> Result<(SendStream, RecvStream), ClientError> {
         self.open_frame(
             &Routed {
                 host: host.map(str::to_owned),
@@ -130,7 +127,7 @@ impl RemoteClient {
 
     pub async fn events(
         &self,
-    ) -> Result<impl Stream<Item = Result<EventFrame, RemoteError>>, RemoteError> {
+    ) -> Result<impl Stream<Item = Result<EventFrame, ClientError>>, ClientError> {
         let streams = self.open_stream(None, Open::Events).await?;
         Ok(stream::try_unfold(streams, |(send, mut recv)| async move {
             let event = read_frame(&mut recv).await?;
@@ -142,17 +139,17 @@ impl RemoteClient {
         &self,
         open: &T,
         limit: usize,
-    ) -> Result<(SendStream, RecvStream), RemoteError> {
+    ) -> Result<(SendStream, RecvStream), ClientError> {
         let (mut send, recv) = self
             .connection
             .open_bi()
             .await
-            .map_err(|error| RemoteError::Connection(format!("open stream: {error}")))?;
+            .map_err(|error| ClientError::Connection(format!("open stream: {error}")))?;
         write_frame_with_limit(&mut send, open, limit).await?;
         Ok((send, recv))
     }
 
-    pub async fn pair(&self, token: &str, name: &str, join: bool) -> Result<(), RemoteError> {
+    pub async fn pair(&self, token: &str, name: &str, join: bool) -> Result<(), ClientError> {
         self.call_as(
             None,
             &Request::Pair {
@@ -192,7 +189,7 @@ impl RemoteClient {
     }
 }
 
-impl Drop for RemoteClient {
+impl Drop for Client {
     fn drop(&mut self) {
         if let (Some(endpoint), Ok(runtime)) =
             (self.owned.take(), tokio::runtime::Handle::try_current())

@@ -1,5 +1,5 @@
 use crate::{
-    dispatch::{on_host, ServerContext},
+    context::{on_host, ServerContext},
     route::{self, Destination},
     session::Session,
     stream::{StreamReader, StreamWriter},

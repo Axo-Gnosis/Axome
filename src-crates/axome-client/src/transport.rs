@@ -1,38 +1,14 @@
-use crate::{Identity, MachineId, RemoteError};
-use axome_protocol::{
-    rpc::{ALPN, MAX_STREAMS_PER_CONNECTION},
-    server_config::{RelayProbe, SharedRelay},
-};
-use futures_util::future::join_all;
+use crate::{ClientError, Identity};
+use axome_protocol::rpc::{ALPN, MAX_STREAMS_PER_CONNECTION};
 pub use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::{
     endpoint::{presets, Builder, IdleTimeout, PortmapperConfig, QuicTransportConfig},
-    RelayConfig, RelayMap, RelayMode, RelayUrl, TransportAddr, Watcher,
+    RelayMode,
 };
 pub use iroh::{Endpoint, EndpointAddr};
-use iroh_relay::{tls::CaTlsConfig, RelayQuicConfig};
-use parking_lot::RwLock;
-use rustls::{
-    client::{
-        danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
-        WebPkiServerVerifier,
-    },
-    crypto::CryptoProvider,
-    pki_types::{CertificateDer, ServerName, UnixTime},
-    DigitallySignedStruct, SignatureScheme,
-};
-use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashSet},
-    io,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
-    sync::{Arc, OnceLock},
+    net::{Ipv4Addr, SocketAddr},
     time::Duration,
-};
-use tokio::{
-    net::{lookup_host, TcpStream},
-    sync::Mutex,
-    time::timeout,
 };
 
 /// Requests carry no deadline of their own: a call ends when its reply arrives
@@ -42,7 +18,9 @@ use tokio::{
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const KEEP_ALIVE: Duration = Duration::from_secs(5);
 
-fn builder(identity: &Identity, accept: bool) -> Builder {
+/// The endpoint every Axome node starts from: its identity, stream limits and
+/// idle timeout. `accept` admits incoming Axome connections.
+pub fn builder(identity: &Identity, accept: bool) -> Builder {
     let transport = QuicTransportConfig::builder()
         .max_concurrent_bidi_streams(MAX_STREAMS_PER_CONNECTION.into())
         .max_concurrent_uni_streams(0u32.into())
@@ -62,316 +40,14 @@ fn builder(identity: &Identity, accept: bool) -> Builder {
 }
 
 /// A private endpoint on 127.0.0.1, without relays or port mapping.
-pub async fn loopback_endpoint(identity: &Identity, accept: bool) -> Result<Endpoint, RemoteError> {
+pub async fn loopback_endpoint(identity: &Identity, accept: bool) -> Result<Endpoint, ClientError> {
     builder(identity, accept)
         .relay_mode(RelayMode::Disabled)
         .portmapper_config(PortmapperConfig::Disabled)
         .clear_ip_transports()
         .bind_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-        .map_err(|error| RemoteError::transport("configure loopback address", error))?
+        .map_err(|error| ClientError::transport("configure loopback address", error))?
         .bind()
         .await
-        .map_err(|error| RemoteError::transport("bind loopback endpoint", format!("{error:#}")))
-}
-
-pub struct NetworkOptions {
-    pub listen: Option<SocketAddr>,
-    pub port_mapping: bool,
-}
-
-type Pins = Arc<RwLock<HashSet<[u8; 32]>>>;
-
-/// The endpoint a service uses for other machines.
-pub struct Network {
-    endpoint: Endpoint,
-    pins: Pins,
-    relays: RwLock<BTreeMap<RelayUrl, SharedRelay>>,
-    relay_edit: Mutex<()>,
-}
-
-impl Network {
-    pub async fn bind(identity: &Identity, options: NetworkOptions) -> Result<Self, RemoteError> {
-        let pins = Pins::default();
-        let trusted = pins.clone();
-        let tls = CaTlsConfig::custom_server_cert_verifier(Arc::new(move |provider| {
-            Ok(Arc::new(RelayVerifier {
-                public: public_verifier(provider)?,
-                policy: Trust::PinnedOrPublic(trusted.clone()),
-            }))
-        }));
-        let mut builder = builder(identity, options.listen.is_some())
-            .relay_mode(RelayMode::Custom(RelayMap::empty()))
-            .portmapper_config(if options.port_mapping {
-                PortmapperConfig::default()
-            } else {
-                PortmapperConfig::Disabled
-            })
-            .ca_tls_config(tls);
-        if let Some(addr) = options.listen {
-            if !addr.ip().is_unspecified() {
-                builder = builder.clear_ip_transports();
-            }
-            builder = builder
-                .bind_addr(addr)
-                .map_err(|error| RemoteError::transport("configure listen address", error))?;
-        }
-        let endpoint = builder.bind().await.map_err(|error| {
-            RemoteError::transport("bind network endpoint", format!("{error:#}"))
-        })?;
-        Ok(Self {
-            endpoint,
-            pins,
-            relays: RwLock::default(),
-            relay_edit: Mutex::new(()),
-        })
-    }
-
-    pub fn endpoint(&self) -> &Endpoint {
-        &self.endpoint
-    }
-
-    /// Validate the whole replacement before changing any live relay or certificate trust.
-    pub async fn set_relays(&self, relays: &[SharedRelay]) -> Result<(), RemoteError> {
-        let mut next = BTreeMap::new();
-        let mut pins = HashSet::new();
-        for relay in relays {
-            let url = relay_url(&relay.url)?;
-            if relay.quic_port == Some(0) {
-                return Err(relay_error(&relay.url, "invalid QUIC port"));
-            }
-            if let Some(pin) = &relay.pin {
-                let pin = pin
-                    .split_once(':')
-                    .filter(|(name, _)| name.eq_ignore_ascii_case("sha256"))
-                    .map_or(pin.as_str(), |(_, hash)| hash);
-                let mut digest = [0; 32];
-                hex::decode_to_slice(pin.replace(':', ""), &mut digest)
-                    .map_err(|_| relay_error(&relay.url, "expected a 64-hex certificate pin"))?;
-                pins.insert(digest);
-            }
-            if next.insert(url, relay.clone()).is_some() {
-                return Err(relay_error(&relay.url, "duplicate URL"));
-            }
-        }
-        let _edit = self.relay_edit.lock().await;
-        *self.pins.write() = pins;
-        let old = std::mem::replace(&mut *self.relays.write(), next.clone());
-        for (url, relay) in &next {
-            if old.get(url) == Some(relay) {
-                continue;
-            }
-            let quic = (url.scheme() == "https")
-                .then(|| RelayQuicConfig::new(relay.quic_port.unwrap_or(7842)));
-            let mut config = RelayConfig::new(url.clone(), quic);
-            if let Some(token) = &relay.token {
-                config = config.with_auth_token(token.clone());
-            }
-            self.endpoint
-                .insert_relay(url.clone(), Arc::new(config))
-                .await;
-        }
-        for url in old.keys().filter(|url| !next.contains_key(*url)) {
-            self.endpoint.remove_relay(url).await;
-        }
-        Ok(())
-    }
-
-    pub fn home_relays(&self) -> Vec<(String, bool, Option<String>)> {
-        let relays = self.relays.read();
-        self.endpoint
-            .home_relay_status()
-            .get()
-            .into_iter()
-            .map(|status| {
-                // iroh normalizes URLs (including appending '/'); report the configured spelling.
-                let url = relays
-                    .get(status.url())
-                    .map_or_else(|| status.url().to_string(), |relay| relay.url.clone());
-                (
-                    url,
-                    status.is_connected(),
-                    status.last_error().map(ToString::to_string),
-                )
-            })
-            .collect()
-    }
-
-    pub async fn relay_status_changed(&self) {
-        let mut status = self.endpoint.home_relay_status();
-        status.get();
-        let _ = status.updated().await;
-    }
-
-    pub fn direct_addresses(&self) -> Vec<String> {
-        let mut addresses: Vec<_> = self
-            .endpoint
-            .addr()
-            .ip_addrs()
-            .filter(|addr| {
-                !addr.ip().is_unspecified()
-                    && !matches!(addr.ip(), IpAddr::V6(ip) if ip.is_unicast_link_local())
-            })
-            .map(ToString::to_string)
-            .collect();
-        addresses.sort();
-        addresses.dedup();
-        addresses
-    }
-
-    pub async fn addresses_changed(&self) {
-        let mut addresses = self.endpoint.watch_addr();
-        addresses.get();
-        let _ = addresses.updated().await;
-    }
-
-    pub async fn address_of(&self, id: MachineId, hints: &[String]) -> EndpointAddr {
-        let resolved = join_all(hints.iter().map(|hint| async move {
-            timeout(Duration::from_secs(3), lookup_host(hint))
-                .await
-                .ok()?
-                .ok()
-        }))
-        .await;
-        let ips = resolved
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(TransportAddr::Ip);
-        let relays = self.relays.read();
-        EndpointAddr::from_parts(
-            id,
-            relays.keys().cloned().map(TransportAddr::Relay).chain(ips),
-        )
-    }
-}
-
-fn relay_error(url: &str, error: impl std::fmt::Display) -> RemoteError {
-    RemoteError::transport(format!("relay {url}"), error)
-}
-
-fn relay_url(url: &str) -> Result<RelayUrl, RemoteError> {
-    let parsed: RelayUrl = url.parse().map_err(|error| relay_error(url, error))?;
-    if !matches!(parsed.scheme(), "http" | "https")
-        || !parsed.has_host()
-        || parsed.port() == Some(0)
-    {
-        return Err(relay_error(url, "expected an http or https URL"));
-    }
-    Ok(parsed)
-}
-
-fn public_verifier(provider: Arc<CryptoProvider>) -> io::Result<Arc<WebPkiServerVerifier>> {
-    let roots = rustls::RootCertStore {
-        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-    };
-    WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
-        .build()
-        .map_err(io::Error::other)
-}
-
-#[derive(Debug)]
-enum Trust {
-    PinnedOrPublic(Pins),
-    Probe(OnceLock<RelayProbe>),
-}
-
-#[derive(Debug)]
-struct RelayVerifier {
-    public: Arc<WebPkiServerVerifier>,
-    policy: Trust,
-}
-
-impl ServerCertVerifier for RelayVerifier {
-    fn verify_server_cert(
-        &self,
-        leaf: &CertificateDer<'_>,
-        chain: &[CertificateDer<'_>],
-        name: &ServerName<'_>,
-        ocsp: &[u8],
-        now: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        let digest: [u8; 32] = Sha256::digest(leaf.as_ref()).into();
-        let verify = || self.public.verify_server_cert(leaf, chain, name, ocsp, now);
-        match &self.policy {
-            Trust::PinnedOrPublic(pins) if !pins.read().contains(&digest) => return verify(),
-            Trust::PinnedOrPublic(_) => (),
-            Trust::Probe(result) => {
-                let _ = result.set(RelayProbe {
-                    trusted: verify().is_ok(),
-                    pin: Some(hex::encode(digest)),
-                });
-            }
-        }
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        self.public.verify_tls12_signature(message, cert, dss)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        self.public.verify_tls13_signature(message, cert, dss)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.public.supported_verify_schemes()
-    }
-}
-
-/// Inspect the HTTPS leaf certificate without sending any relay credentials.
-pub async fn probe_relay(url: &str) -> Result<RelayProbe, RemoteError> {
-    let relay = relay_url(url)?;
-    if relay.scheme() == "http" {
-        return Ok(RelayProbe {
-            trusted: true,
-            pin: None,
-        });
-    }
-    probe_https(&relay)
-        .await
-        .map_err(|error| relay_error(url, error))
-}
-
-async fn probe_https(url: &RelayUrl) -> io::Result<RelayProbe> {
-    const TIMEOUT: Duration = Duration::from_secs(5);
-    let host = url
-        .host_str()
-        .ok_or_else(|| io::Error::other("missing host"))?
-        .trim_matches(['[', ']']);
-    let name = ServerName::try_from(host.to_owned()).map_err(io::Error::other)?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let verifier = Arc::new(RelayVerifier {
-        public: public_verifier(provider.clone())?,
-        policy: Trust::Probe(OnceLock::new()),
-    });
-    let config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(io::Error::other)?
-        .dangerous()
-        .with_custom_certificate_verifier(verifier.clone())
-        .with_no_client_auth();
-    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
-    let tcp = timeout(
-        TIMEOUT,
-        TcpStream::connect((host, url.port().unwrap_or(443))),
-    )
-    .await??;
-    timeout(TIMEOUT, connector.connect(name, tcp)).await??;
-    let Trust::Probe(result) = &verifier.policy else {
-        unreachable!()
-    };
-    result
-        .get()
-        .cloned()
-        .ok_or_else(|| io::Error::other("no relay certificate"))
+        .map_err(|error| ClientError::transport("bind loopback endpoint", format!("{error:#}")))
 }

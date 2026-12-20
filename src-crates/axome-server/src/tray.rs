@@ -1,4 +1,4 @@
-use crate::{dispatch::ServerContext, instance::started_by_user_manager};
+use crate::{context::ServerContext, instance::started_by_user_manager};
 use axome_client::local::systemctl;
 use axome_core::{services::env::EnvironmentService, Host};
 use axome_protocol::{

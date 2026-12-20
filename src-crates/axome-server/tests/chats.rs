@@ -1,15 +1,12 @@
-use crate::{
-    service::local_client,
-    support::{init_repo, next_host_event, test_support::isolated, Daemon},
-};
+use crate::support::{init_repo, next_host_event, test_support::isolated, Daemon};
 use anyhow::{bail, Result};
 use axome_client::{
     wire::{read_frame, read_stream_frame},
-    RemoteClient, RemoteError,
+    Client, ClientError,
 };
 use axome_protocol::{
     chat::{ChatBlock, ChatEntryBody, ChatEvent, ChatNotice, ChatPart, ChatThinking},
-    rpc::{ChatDown, HostEventWire, Open, Reply, Request, WireError},
+    rpc::{ChatDown, HostEventWire, Open, Request, WireError},
     session::ChatRow,
 };
 use std::{fs, time::Duration};
@@ -51,8 +48,8 @@ async fn transfer() -> Result<()> {
     }
     let a = a.restart().await?;
     let b = b.restart().await?;
-    let client = local_client(&a).await?;
-    let target = local_client(&b).await?;
+    let client = a.local_client().await?;
+    let target = b.local_client().await?;
     let machine = client
         .machine_pair(b.pair_link(false).await?, "B".into(), false)
         .await?;
@@ -63,15 +60,11 @@ async fn transfer() -> Result<()> {
     let folder_path = source.path().to_string_lossy().into_owned();
     let target_folder = dest.path().to_string_lossy().into_owned();
     let session_id = client
-        .call_as(
-            None,
-            &Request::ChatCreate {
-                folder_path: folder_path.clone(),
-                model: "test/m".into(),
-                thinking: ChatThinking::Off,
-                service_tier: Default::default(),
-            },
-            Reply::chat_create,
+        .chat_create(
+            folder_path.clone(),
+            "test/m".into(),
+            ChatThinking::Off,
+            Default::default(),
         )
         .await?;
     let (_send, mut chat) = client
@@ -86,16 +79,13 @@ async fn transfer() -> Result<()> {
         .await?;
     let _ = read_frame::<ChatDown>(&mut chat).await?;
     client
-        .call(
-            None,
-            &Request::ChatPrompt {
-                folder_path: folder_path.clone(),
-                session_id: session_id.clone(),
-                request_id: "prompt".into(),
-                parts: vec![ChatPart::Text {
-                    text: "hello".into(),
-                }],
-            },
+        .chat_prompt(
+            folder_path.clone(),
+            session_id.clone(),
+            "prompt".into(),
+            vec![ChatPart::Text {
+                text: "hello".into(),
+            }],
         )
         .await?;
     let mut replied = false;
@@ -116,24 +106,18 @@ async fn transfer() -> Result<()> {
     }
     let (_events, mut changes) = target.open_stream(None, Open::Events).await?;
     let copy = client
-        .call_as(
+        .chat_transfer(
             None,
-            &Request::ChatTransfer {
-                source_host: None,
-                folder_path: folder_path.clone(),
-                session_id: session_id.clone(),
-                target_host: Some(machine.id.clone()),
-                target_folder: target_folder.clone(),
-            },
-            Reply::chat_transfer,
+            folder_path.clone(),
+            session_id.clone(),
+            Some(machine.id.clone()),
+            target_folder.clone(),
         )
         .await?;
     assert_ne!(copy.session_id, session_id);
     assert_eq!(copy.folder_path, target_folder);
     loop {
-        let list = target
-            .call_as(None, &Request::ChatsList {}, Reply::chats_list)
-            .await?;
+        let list = target.chats_list().await?;
         if list
             .chats
             .iter()
@@ -167,16 +151,12 @@ async fn transfer() -> Result<()> {
     assert!(state.entries.iter().any(|entry| matches!(&entry.body, ChatEntryBody::Notice { notice: ChatNotice::Host { text } } if text.contains("copied from") && text.contains(&folder_path) && text.contains(&target_folder))));
     // Reverse direction exercises the export stream and local import.
     let back = client
-        .call_as(
+        .chat_transfer(
+            Some(machine.id.clone()),
+            target_folder.clone(),
+            copy.session_id.clone(),
             None,
-            &Request::ChatTransfer {
-                source_host: Some(machine.id.clone()),
-                folder_path: target_folder.clone(),
-                session_id: copy.session_id.clone(),
-                target_host: None,
-                target_folder: folder_path.clone(),
-            },
-            Reply::chat_transfer,
+            folder_path.clone(),
         )
         .await?;
     assert_eq!(back.folder_path, folder_path);
@@ -186,16 +166,12 @@ async fn transfer() -> Result<()> {
     init_repo(beside.path())?;
     let beside_folder = beside.path().to_string_lossy().into_owned();
     let same = client
-        .call_as(
-            None,
-            &Request::ChatTransfer {
-                source_host: Some(machine.id.clone()),
-                folder_path: target_folder.clone(),
-                session_id: copy.session_id.clone(),
-                target_host: Some(machine.id.clone()),
-                target_folder: beside_folder.clone(),
-            },
-            Reply::chat_transfer,
+        .chat_transfer(
+            Some(machine.id.clone()),
+            target_folder.clone(),
+            copy.session_id.clone(),
+            Some(machine.id.clone()),
+            beside_folder.clone(),
         )
         .await?;
     assert_eq!(same.folder_path, beside_folder);
@@ -217,20 +193,16 @@ async fn transfer() -> Result<()> {
         ),
     ] {
         let refused = client
-            .call_as(
-                None,
-                &Request::ChatTransfer {
-                    source_host,
-                    folder_path: source_folder.into(),
-                    session_id: session_id.clone(),
-                    target_host,
-                    target_folder: target_folder.into(),
-                },
-                Reply::chat_transfer,
+            .chat_transfer(
+                source_host,
+                source_folder.into(),
+                session_id.clone(),
+                target_host,
+                target_folder.into(),
             )
             .await;
         match refused {
-            Err(RemoteError::Wire(WireError::InvalidArgument { message })) => {
+            Err(ClientError::Wire(WireError::InvalidArgument { message })) => {
                 assert_eq!(message, "remote folder_path must be absolute: relative")
             }
             other => bail!("expected the other machine's refusal, got {other:?}"),
@@ -258,32 +230,19 @@ async fn transfer() -> Result<()> {
     init_repo(elsewhere.path())?;
     let elsewhere_folder = elsewhere.path().to_string_lossy().into_owned();
     let local = client
-        .call_as(
+        .chat_transfer(
             None,
-            &Request::ChatTransfer {
-                source_host: None,
-                folder_path: folder_path.clone(),
-                session_id: session_id.clone(),
-                target_host: None,
-                target_folder: elsewhere_folder.clone(),
-            },
-            Reply::chat_transfer,
+            folder_path.clone(),
+            session_id.clone(),
+            None,
+            elsewhere_folder.clone(),
         )
         .await?;
     assert_eq!(local.folder_path, elsewhere_folder);
     assert_has_prompt(&client, &elsewhere_folder, &local.session_id).await?;
     // Continue marks the source Done; its folder is not needed for that.
-    client
-        .call(
-            None,
-            &Request::ChatDone {
-                session_id: session_id.clone(),
-            },
-        )
-        .await?;
-    let list = client
-        .call_as(None, &Request::ChatsList {}, Reply::chats_list)
-        .await?;
+    client.chat_done(session_id.clone()).await?;
+    let list = client.chats_list().await?;
     assert!(list
         .chats
         .iter()
@@ -291,16 +250,12 @@ async fn transfer() -> Result<()> {
     // Routed: the export stream on the other machine packs from a deleted folder too.
     fs::remove_dir_all(dest.path())?;
     let routed = client
-        .call_as(
+        .chat_transfer(
+            Some(machine.id.clone()),
+            target_folder,
+            copy.session_id.clone(),
             None,
-            &Request::ChatTransfer {
-                source_host: Some(machine.id.clone()),
-                folder_path: target_folder,
-                session_id: copy.session_id.clone(),
-                target_host: None,
-                target_folder: elsewhere_folder.clone(),
-            },
-            Reply::chat_transfer,
+            elsewhere_folder.clone(),
         )
         .await?;
     assert_has_prompt(&client, &elsewhere_folder, &routed.session_id).await?;
@@ -323,9 +278,7 @@ async fn transfer() -> Result<()> {
     };
     client.call(remote, &done).await?;
     assert!(chat_row(&target, &copy.session_id).await?.done);
-    let local = client
-        .call_as(None, &Request::ChatsList {}, Reply::chats_list)
-        .await?;
+    let local = client.chats_list().await?;
     assert!(!local
         .chats
         .iter()
@@ -338,21 +291,15 @@ async fn transfer() -> Result<()> {
     Ok(())
 }
 
-async fn chat_row(client: &RemoteClient, session_id: &str) -> Result<ChatRow> {
-    let list = client
-        .call_as(None, &Request::ChatsList {}, Reply::chats_list)
-        .await?;
+async fn chat_row(client: &Client, session_id: &str) -> Result<ChatRow> {
+    let list = client.chats_list().await?;
     list.chats
         .into_iter()
         .find(|row| row.session_id == session_id)
         .ok_or_else(|| anyhow::anyhow!("chat {session_id} is not listed"))
 }
 
-async fn assert_has_prompt(
-    client: &RemoteClient,
-    folder_path: &str,
-    session_id: &str,
-) -> Result<()> {
+async fn assert_has_prompt(client: &Client, folder_path: &str, session_id: &str) -> Result<()> {
     let (_send, mut chat) = client
         .open_stream(
             None,

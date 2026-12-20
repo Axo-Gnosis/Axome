@@ -1,5 +1,5 @@
 use crate::{
-    dispatch::ServerContext,
+    context::ServerContext,
     stream::{StreamReader, StreamWriter},
 };
 use axome_core::{events::EventSink, Host};

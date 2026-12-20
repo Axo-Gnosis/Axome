@@ -1,4 +1,4 @@
-use crate::RemoteError;
+use crate::ClientError;
 use ed25519_dalek::{
     pkcs8::{spki::der::pem::LineEnding, DecodePrivateKey, EncodePrivateKey},
     SigningKey,
@@ -8,6 +8,7 @@ use rustls::pki_types::{pem::PemObject, PrivateKeyDer};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, ErrorKind, Write},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -16,9 +17,9 @@ static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 pub type MachineId = iroh::EndpointId;
 
-pub fn parse_id(id: &str) -> Result<MachineId, RemoteError> {
+pub fn parse_id(id: &str) -> Result<MachineId, ClientError> {
     let invalid =
-        || RemoteError::Identity("expected a 64-character lowercase hex machine id".into());
+        || ClientError::Identity("expected a 64-character lowercase hex machine id".into());
     if id.len() != 64
         || id
             .bytes()
@@ -35,7 +36,7 @@ pub struct Identity {
 
 impl Identity {
     /// Load a persisted identity, or atomically create one when absent.
-    pub fn load_or_generate(dir: &Path, stem: &str) -> Result<Self, RemoteError> {
+    pub fn load_or_generate(dir: &Path, stem: &str) -> Result<Self, ClientError> {
         validate_stem(stem)?;
         secure_directory(dir)?;
 
@@ -51,7 +52,7 @@ impl Identity {
                 return load_existing(&identity_path);
             }
             Err(error) => {
-                return Err(RemoteError::identity(
+                return Err(ClientError::identity(
                     format!("cannot create identity file {}", identity_path.display()),
                     error,
                 ));
@@ -62,17 +63,17 @@ impl Identity {
 
     /// Load a provisioned identity (e.g. a sops/agenix secret), never
     /// generating or modifying it.
-    pub fn load(path: &Path) -> Result<Self, RemoteError> {
+    pub fn load(path: &Path) -> Result<Self, ClientError> {
         load_existing(path)
     }
 
     /// Write a new identity to `path` without overwriting, like `ssh-keygen -f`.
-    pub fn create(path: &Path) -> Result<Self, RemoteError> {
+    pub fn create(path: &Path) -> Result<Self, ClientError> {
         let stem = path
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or_else(|| {
-                RemoteError::Identity(format!("invalid identity path {}", path.display()))
+                ClientError::Identity(format!("invalid identity path {}", path.display()))
             })?;
         let dir = match path.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => parent,
@@ -80,7 +81,7 @@ impl Identity {
         };
         let temporary = generate(dir, stem)?;
         publish(&temporary.0, path).map_err(|error| {
-            RemoteError::identity(
+            ClientError::identity(
                 format!(
                     "cannot create identity file {} without overwriting existing data",
                     path.display()
@@ -101,24 +102,24 @@ impl Identity {
     }
 }
 
-fn validate_stem(stem: &str) -> Result<(), RemoteError> {
+fn validate_stem(stem: &str) -> Result<(), ClientError> {
     let mut components = Path::new(stem).components();
     if matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none() {
         Ok(())
     } else {
-        Err(RemoteError::Identity(format!(
+        Err(ClientError::Identity(format!(
             "identity stem must be one path component: {stem:?}"
         )))
     }
 }
 
-fn generate(dir: &Path, stem: &str) -> Result<TemporaryFiles, RemoteError> {
+fn generate(dir: &Path, stem: &str) -> Result<TemporaryFile, ClientError> {
     let secret = SecretKey::generate();
     let contents = SigningKey::from_bytes(&secret.to_bytes())
         .to_pkcs8_pem(LineEnding::LF)
-        .map_err(|error| RemoteError::identity("encode Ed25519 key", error))?;
+        .map_err(|error| ClientError::identity("encode Ed25519 key", error))?;
 
-    let temporary = TemporaryFiles(write_temp(dir, stem, contents.as_bytes())?);
+    let temporary = TemporaryFile(write_temp(dir, stem, contents.as_bytes())?);
     // Restore owner access stripped by umask before making the file visible.
     set_mode(&temporary.0, 0o600)?;
     Ok(temporary)
@@ -126,18 +127,18 @@ fn generate(dir: &Path, stem: &str) -> Result<TemporaryFiles, RemoteError> {
 
 /// Follows symlinks so provisioned secrets can be linked into place, and like
 /// ssh refuses a key other users can read instead of silently fixing it.
-fn load_existing(identity_path: &Path) -> Result<Identity, RemoteError> {
+fn load_existing(identity_path: &Path) -> Result<Identity, ClientError> {
     require_private_file(identity_path)?;
 
     let key = PrivateKeyDer::from_pem_file(identity_path).map_err(|error| {
-        RemoteError::Identity(format!(
+        ClientError::Identity(format!(
             "cannot read identity key {}: {error}",
             identity_path.display()
         ))
     })?;
 
     let signing = SigningKey::from_pkcs8_der(key.secret_der()).map_err(|error| {
-        RemoteError::Identity(format!(
+        ClientError::Identity(format!(
             "identity key {} is not an Ed25519 key: {error}",
             identity_path.display()
         ))
@@ -147,68 +148,53 @@ fn load_existing(identity_path: &Path) -> Result<Identity, RemoteError> {
     })
 }
 
-fn entry_exists(path: &Path) -> Result<bool, RemoteError> {
+fn entry_exists(path: &Path) -> Result<bool, ClientError> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(RemoteError::Identity(format!(
+        Err(error) => Err(ClientError::Identity(format!(
             "cannot inspect identity path {}: {error}",
             path.display()
         ))),
     }
 }
-fn require_private_file(path: &Path) -> Result<(), RemoteError> {
+fn require_private_file(path: &Path) -> Result<(), ClientError> {
     let metadata = fs::metadata(path).map_err(|error| {
-        RemoteError::Identity(format!(
+        ClientError::Identity(format!(
             "cannot inspect identity file {}: {error}",
             path.display()
         ))
     })?;
     if !metadata.file_type().is_file() {
-        return Err(RemoteError::Identity(format!(
+        return Err(ClientError::Identity(format!(
             "identity path {} is not a regular file",
             path.display()
         )));
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if metadata.permissions().mode() & 0o077 != 0 {
-            return Err(RemoteError::Identity(format!(
-                "identity file {} is accessible by other users; chmod 600 it",
-                path.display()
-            )));
-        }
+    if metadata.permissions().mode() & 0o077 != 0 {
+        return Err(ClientError::Identity(format!(
+            "identity file {} is accessible by other users; chmod 600 it",
+            path.display()
+        )));
     }
     Ok(())
 }
 
-fn secure_directory(dir: &Path) -> Result<(), RemoteError> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true).mode(0o700);
-        builder.create(dir).map_err(|error| {
-            RemoteError::Identity(format!(
+fn secure_directory(dir: &Path) -> Result<(), ClientError> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(|error| {
+            ClientError::Identity(format!(
                 "cannot create identity directory {}: {error}",
                 dir.display()
             ))
         })?;
-        set_mode(dir, 0o700)
-    }
-    #[cfg(not(unix))]
-    {
-        fs::create_dir_all(dir).map_err(|error| {
-            RemoteError::Identity(format!(
-                "cannot create identity directory {}: {error}",
-                dir.display()
-            ))
-        })
-    }
+    set_mode(dir, 0o700)
 }
 
-fn write_temp(dir: &Path, stem: &str, contents: &[u8]) -> Result<PathBuf, RemoteError> {
+fn write_temp(dir: &Path, stem: &str, contents: &[u8]) -> Result<PathBuf, ClientError> {
     for _ in 0..128 {
         let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let path = dir.join(format!(".{stem}.pem.tmp-{}-{sequence}", std::process::id()));
@@ -216,7 +202,7 @@ fn write_temp(dir: &Path, stem: &str, contents: &[u8]) -> Result<PathBuf, Remote
             Ok(file) => file,
             Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
             Err(error) => {
-                return Err(RemoteError::Identity(format!(
+                return Err(ClientError::Identity(format!(
                     "cannot create temporary identity file {}: {error}",
                     path.display()
                 )))
@@ -225,14 +211,14 @@ fn write_temp(dir: &Path, stem: &str, contents: &[u8]) -> Result<PathBuf, Remote
         if let Err(error) = file.write_all(contents).and_then(|()| file.sync_all()) {
             drop(file);
             let _ = fs::remove_file(&path);
-            return Err(RemoteError::Identity(format!(
+            return Err(ClientError::Identity(format!(
                 "cannot write temporary identity file {}: {error}",
                 path.display()
             )));
         }
         return Ok(path);
     }
-    Err(RemoteError::Identity(
+    Err(ClientError::Identity(
         "cannot allocate a temporary identity filename".to_string(),
     ))
 }
@@ -243,57 +229,33 @@ fn publish(source: &Path, destination: &Path) -> io::Result<()> {
 
 fn open_new(path: &Path, mode: u32) -> io::Result<File> {
     let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(mode);
-    }
-    #[cfg(not(unix))]
-    let _ = mode;
+    options.write(true).create_new(true).mode(mode);
     options.open(path)
 }
 
-fn set_mode(path: &Path, mode: u32) -> Result<(), RemoteError> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(|error| {
-            RemoteError::Identity(format!(
-                "cannot secure identity path {}: {error}",
-                path.display()
+fn set_mode(path: &Path, mode: u32) -> Result<(), ClientError> {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(|error| {
+        ClientError::Identity(format!(
+            "cannot secure identity path {}: {error}",
+            path.display()
+        ))
+    })
+}
+
+fn sync_directory(dir: &Path) -> Result<(), ClientError> {
+    File::open(dir)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|error| {
+            ClientError::Identity(format!(
+                "cannot persist identity directory {}: {error}",
+                dir.display()
             ))
         })
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (path, mode);
-        Ok(())
-    }
 }
 
-fn sync_directory(dir: &Path) -> Result<(), RemoteError> {
-    #[cfg(unix)]
-    {
-        File::open(dir)
-            .and_then(|directory| directory.sync_all())
-            .map_err(|error| {
-                RemoteError::Identity(format!(
-                    "cannot persist identity directory {}: {error}",
-                    dir.display()
-                ))
-            })
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = dir;
-        Ok(())
-    }
-}
+struct TemporaryFile(PathBuf);
 
-struct TemporaryFiles(PathBuf);
-
-impl Drop for TemporaryFiles {
+impl Drop for TemporaryFile {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
     }
@@ -323,22 +285,18 @@ mod tests {
         let second = Identity::load_or_generate(directory.path(), "fixture").unwrap();
         assert_eq!(first.id(), second.id());
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                fs::metadata(directory.path()).unwrap().permissions().mode() & 0o777,
-                0o700
-            );
-            assert_eq!(
-                fs::metadata(directory.path().join("fixture.pem"))
-                    .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o600
-            );
-        }
+        assert_eq!(
+            fs::metadata(directory.path()).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(directory.path().join("fixture.pem"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
     }
 
     #[test]
@@ -372,10 +330,8 @@ mod tests {
         assert!(ids.iter().all(|value| *value == ids[0]));
     }
 
-    #[cfg(unix)]
     #[test]
     fn provisioned_identity_loads_through_symlink_only_when_private() {
-        use std::os::unix::fs::PermissionsExt;
         let directory = tempfile::tempdir().unwrap();
         let secret = directory.path().join("secret.pem");
         let created = Identity::create(&secret).unwrap();
@@ -398,7 +354,6 @@ mod tests {
 
     // A provisioned link whose secret is not decrypted yet must fail, not be
     // replaced by a fresh identity with a different id.
-    #[cfg(unix)]
     #[test]
     fn dangling_identity_link_is_never_replaced() {
         let directory = tempfile::tempdir().unwrap();

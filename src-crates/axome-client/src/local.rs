@@ -1,4 +1,4 @@
-use crate::{parse_id, transport::loopback_endpoint, Identity, RemoteClient, RemoteError};
+use crate::{parse_id, transport::loopback_endpoint, Client, ClientError, Identity};
 use axome_protocol::{
     local::{HostDirs, ServiceEndpoint, SERVICE_UNIT},
     rpc::ALPN,
@@ -20,11 +20,11 @@ pub enum LocalServiceError {
     #[error("Axome service uses an incompatible protocol ({service_protocol}).")]
     Incompatible { service_protocol: String },
     #[error("Axome service is not running. Start it with: axome-server serve")]
-    NoUnit { detail: String },
+    NoUnit,
     #[error("Timed out waiting for the Axome service to start.")]
     StartTimedOut,
     #[error("Could not connect to the Axome service: {0}")]
-    Connect(#[from] RemoteError),
+    Connect(#[from] ClientError),
     #[error(transparent)]
     Io(#[from] io::Error),
 }
@@ -103,16 +103,16 @@ pub async fn start(dirs: &HostDirs) -> Result<ServiceEndpoint, LocalServiceError
 pub async fn connect(
     dirs: &HostDirs,
     service: &ServiceEndpoint,
-) -> Result<RemoteClient, LocalServiceError> {
+) -> Result<Client, LocalServiceError> {
     check_protocol(service)?;
     let identity = Identity::load(&dirs.local_client_identity_path())?;
     let address = service
         .address
         .parse()
-        .map_err(|error| RemoteError::transport("invalid service address", error))?;
+        .map_err(|error| ClientError::transport("invalid service address", error))?;
     let addr = EndpointAddr::from_parts(parse_id(&service.id)?, [TransportAddr::Ip(address)]);
     let endpoint = loopback_endpoint(&identity, false).await?;
-    let mut client = RemoteClient::connect(&endpoint, addr).await?;
+    let mut client = Client::connect(&endpoint, addr).await?;
     client.owned = Some(endpoint);
     Ok(client)
 }
@@ -123,10 +123,10 @@ const LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(10);
 /// answers at once; a wedged one must not hang the caller's start or stop.
 pub async fn lifecycle<T>(
     what: &str,
-    request: impl Future<Output = Result<T, RemoteError>>,
-) -> Result<T, RemoteError> {
+    request: impl Future<Output = Result<T, ClientError>>,
+) -> Result<T, ClientError> {
     timeout(LIFECYCLE_TIMEOUT, request).await.map_err(|_| {
-        RemoteError::Timeout(format!(
+        ClientError::Timeout(format!(
             "The Axome service did not answer {what} within {} seconds",
             LIFECYCLE_TIMEOUT.as_secs()
         ))
@@ -147,9 +147,7 @@ pub fn systemctl(action: &str, extra: &[&str]) -> Command {
 
 fn check_unit(output: io::Result<Output>) -> Result<(), LocalServiceError> {
     let output = output.map_err(|error| match error.kind() {
-        ErrorKind::NotFound => LocalServiceError::NoUnit {
-            detail: error.to_string(),
-        },
+        ErrorKind::NotFound => LocalServiceError::NoUnit,
         _ => error.into(),
     })?;
     if output.status.success() {
@@ -160,7 +158,7 @@ fn check_unit(output: io::Result<Output>) -> Result<(), LocalServiceError> {
         || detail.contains("not found")
         || detail.contains("not loaded")
     {
-        return Err(LocalServiceError::NoUnit { detail });
+        return Err(LocalServiceError::NoUnit);
     }
     Err(io::Error::other(format!("systemctl failed ({}): {detail}", output.status)).into())
 }

@@ -1,8 +1,8 @@
 //! Member-side mirror. One task owns the events stream and is the only writer
 //! until leave or shutdown joins it. Disconnects never invalidate the last copy.
-use crate::{auth, coordinator, dispatch::ServerContext, route};
+use crate::{auth, context::ServerContext, coordinator, route};
 use anyhow::Context;
-use axome_client::{parse_id, MachineId, RemoteClient, RemoteError};
+use axome_client::{parse_id, Client, ClientError, MachineId};
 use axome_core::{errors::ApiError, HostDirs};
 use axome_protocol::{
     machines::{MemberList, MemberMachine, MemberSync, Membership},
@@ -78,7 +78,7 @@ pub(crate) fn get(
 
 pub(crate) struct Worker {
     stop: oneshot::Sender<()>,
-    task: JoinHandle<Option<RemoteClient>>,
+    task: JoinHandle<Option<Client>>,
 }
 
 /// The coordinator a stored list follows. Checked before the engine starts.
@@ -99,7 +99,7 @@ pub(crate) async fn resume(context: &Arc<ServerContext>, key: MachineId) {
     *context.membership.lock().await = Some(start(context.clone(), key, None, None));
 }
 
-async fn stop_worker(slot: &mut Option<Worker>) -> Option<RemoteClient> {
+async fn stop_worker(slot: &mut Option<Worker>) -> Option<Client> {
     let worker = slot.take()?;
     let _ = worker.stop.send(());
     worker.task.await.ok().flatten()
@@ -116,7 +116,7 @@ pub(crate) async fn join(
     context: &Arc<ServerContext>,
     slot: &mut Option<Worker>,
     key: MachineId,
-    client: RemoteClient,
+    client: Client,
     relays: Vec<SharedRelay>,
 ) -> Result<(), ApiError> {
     let data = context.dirs.data.clone();
@@ -176,7 +176,7 @@ pub(crate) async fn leave(context: &Arc<ServerContext>) -> Result<(), ApiError> 
 /// through it, and its relays. Direct pairings stay. Shared by leave and a
 /// worker told `NotMember`. `Err` means the mirror is still on disk; the inner
 /// result is the relay refresh, and config listeners hear about it either way.
-async fn forget(context: &ServerContext, mirror: Mirror) -> io::Result<Result<(), RemoteError>> {
+async fn forget(context: &ServerContext, mirror: Mirror) -> io::Result<Result<(), ClientError>> {
     tokio::fs::remove_file(context.dirs.data.join(FILE)).await?;
     let mut removed: Vec<_> = mirror.machines.into_iter().map(|m| m.id).collect();
     if !removed.contains(&mirror.coordinator_id) {
@@ -203,7 +203,7 @@ async fn removed(context: &ServerContext) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn connect(context: &ServerContext, key: MachineId) -> anyhow::Result<RemoteClient> {
+async fn connect(context: &ServerContext, key: MachineId) -> anyhow::Result<Client> {
     let address = route::machine_hints(context, key)
         .await
         .map_err(anyhow::Error::msg)?;
@@ -220,7 +220,7 @@ enum End {
 fn start(
     context: Arc<ServerContext>,
     key: MachineId,
-    mut client: Option<RemoteClient>,
+    mut client: Option<Client>,
     mut first: Option<oneshot::Sender<()>>,
 ) -> Worker {
     let (stop, mut stopped) = oneshot::channel();
@@ -270,7 +270,7 @@ fn start(
 async fn follow(
     context: &ServerContext,
     key: MachineId,
-    client: &RemoteClient,
+    client: &Client,
     stopped: &mut oneshot::Receiver<()>,
     first: &mut Option<oneshot::Sender<()>>,
     delay: &mut u64,

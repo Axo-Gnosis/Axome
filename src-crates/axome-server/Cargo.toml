@@ -34,8 +34,14 @@ parking_lot.workspace = true
 iroh.workspace = true
 axum = { version = "0.8", default-features = false, features = ["http1", "query", "tokio", "tower-log", "tracing", "ws"] }
 tower-http = { version = "0.6", features = ["fs", "set-header"] }
-futures-util = { version = "0.3", features = ["sink"] }
-tokio-util = { version = "0.7", features = ["rt"] }
+futures-util = { workspace = true, features = ["sink"] }
+tokio-util = { workspace = true, features = ["rt"] }
+iroh-relay.workspace = true
+rustls.workspace = true
+webpki-roots.workspace = true
+tokio-rustls.workspace = true
+sha2.workspace = true
+hex.workspace = true
 jsonc-parser.workspace = true
 clap = { version = "4", features = ["derive"] }
 chrono.workspace = true
@@ -43,7 +49,5 @@ libc = "0.2"
 tempfile = "3"
 
 [dev-dependencies]
-iroh-relay = { version = "1.7", default-features = false, features = ["server", "test-utils", "tls-ring"] }
-hex.workspace = true
-sha2.workspace = true
+iroh-relay = { workspace = true, features = ["server", "test-utils", "tls-ring"] }
 tokio-tungstenite = "0.29"

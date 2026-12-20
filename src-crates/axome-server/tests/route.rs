@@ -1,12 +1,9 @@
-use crate::{
-    service::{local_client, machines_changed},
-    support::{init_repo, serve_dirs, Daemon},
-};
+use crate::support::{init_repo, machines_changed, serve_dirs, Daemon};
 use anyhow::{bail, Result};
 use axome_client::{
     transport::IDLE_TIMEOUT,
     wire::{read_frame, read_tagged_frame, write_raw_frame, Frame},
-    RemoteClient, RemoteError,
+    Client, ClientError,
 };
 use axome_protocol::{
     machines::MachineState,
@@ -19,10 +16,10 @@ use tokio::{sync::oneshot, time::timeout};
 
 const WAIT: Duration = Duration::from_secs(15);
 
-async fn paired_hub() -> Result<(Daemon, Daemon, RemoteClient, String)> {
+async fn paired_hub() -> Result<(Daemon, Daemon, Client, String)> {
     let a = Daemon::start(None).await?;
     let b = Daemon::start(None).await?;
-    let client = local_client(&a).await?;
+    let client = a.local_client().await?;
     let id = client
         .machine_pair(b.pair_link(false).await?, "B".into(), false)
         .await?
@@ -42,7 +39,7 @@ async fn only_local_clients_route_and_remote_events_follow_remote_claims() -> Re
     };
     let paired = a.paired_client().await?;
     assert!(matches!(paired.call(Some(&id), &request).await,
-        Err(RemoteError::Wire(WireError::Unauthorized {message})) if message == "this client cannot reach other machines"));
+        Err(ClientError::Wire(WireError::Unauthorized {message})) if message == "this client cannot reach other machines"));
     paired.close();
     let (_send, mut rejected) = client.open_stream(Some(&id), Open::Events).await?;
     assert!(matches!(
@@ -73,7 +70,7 @@ async fn only_local_clients_route_and_remote_events_follow_remote_claims() -> Re
             {
                 assert_eq!(host.as_ref(), Some(&id));
                 assert_eq!(event.folder_path, folder_path);
-                return Ok::<_, RemoteError>(());
+                return Ok::<_, ClientError>(());
             }
         }
     })
@@ -182,7 +179,7 @@ async fn loss_fails_requests_and_reconnects_without_another_open() -> Result<()>
     machines_changed(&mut events).await?;
     assert!(matches!(
         client.call(Some(&id), &request).await,
-        Err(RemoteError::Wire(WireError::HostUnavailable {host, ..})) if host == id
+        Err(ClientError::Wire(WireError::HostUnavailable {host, ..})) if host == id
     ));
     expect_status(&mut events, &id, MachineState::Unreachable).await?;
     fs::write(path, saved)?;
@@ -228,7 +225,7 @@ fn freezable_daemon() -> Result<(Daemon, mpsc::Sender<oneshot::Sender<()>>)> {
 async fn a_dead_peer_fails_a_routed_call_within_the_idle_timeout() -> Result<()> {
     let a = Daemon::start(None).await?;
     let (b, freeze) = freezable_daemon()?;
-    let client = local_client(&a).await?;
+    let client = a.local_client().await?;
     let id = client
         .machine_pair(b.pair_link(false).await?, "B".into(), false)
         .await?
@@ -241,7 +238,7 @@ async fn a_dead_peer_fails_a_routed_call_within_the_idle_timeout() -> Result<()>
     let started = std::time::Instant::now();
     let result = timeout(IDLE_TIMEOUT + WAIT, client.call(Some(&id), &request)).await?;
     assert!(
-        matches!(&result, Err(RemoteError::Wire(WireError::HostUnavailable { host, .. })) if *host == id),
+        matches!(&result, Err(ClientError::Wire(WireError::HostUnavailable { host, .. })) if *host == id),
         "{result:?}"
     );
     assert!(started.elapsed() >= IDLE_TIMEOUT - Duration::from_secs(5));
@@ -256,7 +253,7 @@ async fn a_dead_peer_fails_a_routed_call_within_the_idle_timeout() -> Result<()>
 async fn calls_parked_on_a_frozen_peer_leave_local_execution_free() -> Result<()> {
     let a = Daemon::start(None).await?;
     let (b, freeze) = freezable_daemon()?;
-    let client = local_client(&a).await?;
+    let client = a.local_client().await?;
     let id = client
         .machine_pair(b.pair_link(false).await?, "B".into(), false)
         .await?
@@ -284,7 +281,7 @@ async fn calls_parked_on_a_frozen_peer_leave_local_execution_free() -> Result<()
 }
 
 async fn shell_start(
-    client: &RemoteClient,
+    client: &Client,
     host: Option<&str>,
     run_id: &str,
     folder: &str,
@@ -306,12 +303,12 @@ async fn shell_start(
 }
 
 async fn close_run(
-    client: &RemoteClient,
+    client: &Client,
     host: Option<&str>,
     run_id: &str,
     folder: &str,
     terminal: PtyKind,
-) -> Result<(), RemoteError> {
+) -> Result<(), ClientError> {
     client
         .call_as(
             host,
@@ -327,9 +324,9 @@ async fn close_run(
 }
 
 async fn terminals(
-    client: &RemoteClient,
+    client: &Client,
     host: Option<&str>,
-) -> Result<Vec<(String, String)>, RemoteError> {
+) -> Result<Vec<(String, String)>, ClientError> {
     let work = client
         .call_as(host, &Request::ActiveWorkList {}, Reply::active_work_list)
         .await?;
@@ -368,7 +365,7 @@ async fn one_machines_active_work_failure_leaves_the_others_listing() -> Result<
         loop {
             if let EventFrame::HostStatus { host, status } = read_frame(&mut events).await? {
                 if host == c_id && status.state == MachineState::Unreachable {
-                    return Ok::<_, RemoteError>(());
+                    return Ok::<_, ClientError>(());
                 }
             }
         }
@@ -382,7 +379,7 @@ async fn one_machines_active_work_failure_leaves_the_others_listing() -> Result<
     machines_changed(&mut events).await?;
     let failed = terminals(&client, Some(&c_id)).await;
     assert!(
-        matches!(&failed, Err(RemoteError::Wire(WireError::HostUnavailable { host, .. })) if *host == c_id),
+        matches!(&failed, Err(ClientError::Wire(WireError::HostUnavailable { host, .. })) if *host == c_id),
         "{failed:?}"
     );
     assert_eq!(
@@ -416,11 +413,11 @@ async fn one_machines_active_work_failure_leaves_the_others_listing() -> Result<
 }
 
 async fn attach_shell(
-    client: &RemoteClient,
+    client: &Client,
     host: Option<&str>,
     run_id: &str,
     folder: &str,
-) -> Result<(), RemoteError> {
+) -> Result<(), ClientError> {
     let (_send, mut recv) = client
         .open_stream(
             host,
@@ -438,7 +435,7 @@ async fn attach_shell(
                 event: PtyEvent::Synced { .. },
                 ..
             }) => return Ok(()),
-            Frame::Json(PtyDown::Closed { error }) => return Err(RemoteError::Wire(error)),
+            Frame::Json(PtyDown::Closed { error }) => return Err(ClientError::Wire(error)),
             _ => {}
         }
     }
@@ -453,7 +450,7 @@ async fn an_unattached_stop_reaches_only_the_named_machine() -> Result<()> {
     let run = "same-run-id";
     let shell = || PtyKind::Shell { preset: None };
     let remote_lists_run = || async {
-        Ok::<_, RemoteError>(
+        Ok::<_, ClientError>(
             terminals(&client, Some(&id))
                 .await?
                 .iter()
@@ -477,7 +474,7 @@ async fn an_unattached_stop_reaches_only_the_named_machine() -> Result<()> {
         assert!(
             matches!(
                 refused,
-                Err(RemoteError::Wire(WireError::InvalidArgument { .. }))
+                Err(ClientError::Wire(WireError::InvalidArgument { .. }))
             ),
             "{refused:?}"
         );
@@ -505,7 +502,7 @@ async fn an_unattached_stop_reaches_only_the_named_machine() -> Result<()> {
     );
     let reattach = attach_shell(&client, Some(&id), run, &remote).await;
     assert!(
-        matches!(reattach, Err(RemoteError::Wire(WireError::NotFound { .. }))),
+        matches!(reattach, Err(ClientError::Wire(WireError::NotFound { .. }))),
         "{reattach:?}"
     );
     attach_shell(&client, None, run, &local).await?;
@@ -572,7 +569,7 @@ async fn a_rename_on_another_machine_arrives_once_and_in_order() -> Result<()> {
                     assert_eq!(host.as_ref(), Some(&id));
                     assert_eq!(path, format!("{folder}/renamed.txt"));
                     assert_eq!(moved, 1, "expected exactly one move");
-                    return Ok::<_, RemoteError>(());
+                    return Ok::<_, ClientError>(());
                 }
                 _ => {}
             }
