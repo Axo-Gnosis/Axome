@@ -5,6 +5,7 @@
 //! named tabs, telemetry deltas, and the deferred `browser` `axo_agent::Tool`.
 
 pub mod discovery;
+mod output;
 pub mod policy;
 pub mod service;
 pub mod tab;

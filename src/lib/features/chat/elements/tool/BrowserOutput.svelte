@@ -23,7 +23,7 @@
 </script>
 
 <div data-slot="browser-output" class="flex min-w-0 flex-col gap-2 px-3 py-2 font-mono text-xs text-fg">
-  {#if data.url || data.tab !== 'main' || data.consoleErrors.length > 0 || data.failedRequests.length > 0}
+  {#if data.url || data.tab !== 'main' || data.consoleErrors > 0 || data.failedRequests > 0}
     <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
       {#if data.url}
         <ToolLink onclick={() => void platform.links.openExternal(data.url!)}>
@@ -33,14 +33,14 @@
       {#if data.tab !== 'main'}
         <Badge variant="default" class="text-[11px]">{data.tab}</Badge>
       {/if}
-      {#if data.consoleErrors.length > 0}
+      {#if data.consoleErrors > 0}
         <Badge variant="danger" class="text-[11px]">
-          {formatCount(data.consoleErrors.length, 'console error')}
+          {formatCount(data.consoleErrors, 'console error')}
         </Badge>
       {/if}
-      {#if data.failedRequests.length > 0}
+      {#if data.failedRequests > 0}
         <Badge variant="danger" class="text-[11px]">
-          {formatCount(data.failedRequests.length, 'failed request')}
+          {formatCount(data.failedRequests, 'failed request')}
         </Badge>
       {/if}
     </div>

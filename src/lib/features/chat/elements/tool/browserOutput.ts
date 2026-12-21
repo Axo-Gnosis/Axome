@@ -3,28 +3,20 @@ import type { ToolStep } from '$lib/features/chat/turns'
 import { record } from '$lib/utils/record'
 import { urlDisplay } from './webOutput'
 
-export interface BrowserConsoleError {
-  level: string
-  text: string
-}
-
-export interface BrowserFailedRequest {
-  method: string
-  url: string
-  status: number | null
-  failure: string | null
-}
-
 export interface BrowserOutputData {
   action: string
   steps: string[]
   tab: string
   url: string | null
   title: string | null
-  consoleErrors: BrowserConsoleError[]
-  failedRequests: BrowserFailedRequest[]
+  consoleErrors: number
+  failedRequests: number
   spilledPath: string | null
   hasScreenshot: boolean
+}
+
+function nonNegativeCount(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.floor(value)) : 0
 }
 
 export function parseBrowserOutput(call: ToolStep): BrowserOutputData | null {
@@ -32,26 +24,6 @@ export function parseBrowserOutput(call: ToolStep): BrowserOutputData | null {
   if (typeof details.action !== 'string' && !Array.isArray(details.steps)) return null
 
   const steps = Array.isArray(details.steps) ? details.steps.filter((s): s is string => typeof s === 'string') : []
-  const consoleErrors: BrowserConsoleError[] = Array.isArray(details.consoleErrors)
-    ? details.consoleErrors
-        .map((item) => record(item))
-        .filter((item) => typeof item.text === 'string')
-        .map((item) => ({
-          level: typeof item.level === 'string' ? item.level : 'error',
-          text: String(item.text)
-        }))
-    : []
-  const failedRequests: BrowserFailedRequest[] = Array.isArray(details.failedRequests)
-    ? details.failedRequests
-        .map((item) => record(item))
-        .filter((item) => typeof item.url === 'string')
-        .map((item) => ({
-          method: typeof item.method === 'string' ? item.method : '',
-          url: String(item.url),
-          status: typeof item.status === 'number' ? item.status : null,
-          failure: typeof item.failure === 'string' ? item.failure : null
-        }))
-    : []
 
   return {
     action: typeof details.action === 'string' ? details.action : (steps[0] ?? ''),
@@ -59,8 +31,8 @@ export function parseBrowserOutput(call: ToolStep): BrowserOutputData | null {
     tab: typeof details.tab === 'string' && details.tab ? details.tab : 'main',
     url: typeof details.url === 'string' && details.url ? details.url : null,
     title: typeof details.title === 'string' && details.title ? details.title : null,
-    consoleErrors,
-    failedRequests,
+    consoleErrors: nonNegativeCount(details.consoleErrors),
+    failedRequests: nonNegativeCount(details.failedRequests),
     spilledPath: typeof details.spilledPath === 'string' && details.spilledPath ? details.spilledPath : null,
     hasScreenshot: details.hasScreenshot === true
   }
@@ -89,8 +61,8 @@ export function browserHeaderSummary(call: ToolStep): { summary: string; detail:
   if (parsed) {
     if (parsed.tab !== 'main') detailParts.push(parsed.tab)
     if (parsed.hasScreenshot) detailParts.push('screenshot')
-    if (parsed.consoleErrors.length > 0) detailParts.push(formatCount(parsed.consoleErrors.length, 'console error'))
-    if (parsed.failedRequests.length > 0) detailParts.push(formatCount(parsed.failedRequests.length, 'failed request'))
+    if (parsed.consoleErrors > 0) detailParts.push(formatCount(parsed.consoleErrors, 'console error'))
+    if (parsed.failedRequests > 0) detailParts.push(formatCount(parsed.failedRequests, 'failed request'))
   }
 
   return { summary: summary.trim(), detail: detailParts.join(' · ') }

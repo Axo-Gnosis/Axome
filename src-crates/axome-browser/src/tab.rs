@@ -9,7 +9,6 @@ use playwright_rs::protocol::{AriaSnapshotMode, AriaSnapshotOptions, Locator, Pa
 use serde::{Deserialize, Serialize};
 
 const MAX_TELEMETRY_ENTRIES: usize = 200;
-const INLINE_TEXT_CAP_BYTES: usize = 24 * 1024;
 const SETTLE_TIMEOUT: Duration = Duration::from_millis(1500);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -316,37 +315,6 @@ pub async fn capture_aria_snapshot(
     result.map_err(|err| format!("Failed to capture ARIA snapshot: {err}"))
 }
 
-/// Caps inline text output at `INLINE_TEXT_CAP_BYTES`. If exceeded, writes the
-/// full content to `local://browser/` (or `fallback_dir`) and returns the truncated
-/// preview plus saved target.
-pub async fn cap_or_spill_text(
-    text: &str,
-    session_tools: Option<&SessionTools>,
-    fallback_dir: &Path,
-    prefix: &str,
-) -> (String, Option<String>) {
-    if text.len() <= INLINE_TEXT_CAP_BYTES {
-        return (text.to_owned(), None);
-    }
-
-    let mut cut = INLINE_TEXT_CAP_BYTES;
-    while cut > 0 && !text.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    let preview = &text[..cut];
-
-    let saved =
-        save_spill_target(session_tools, fallback_dir, prefix, "txt", text.as_bytes()).await;
-    let out = match &saved {
-        Some(target) => format!(
-            "{preview}\n\n[Truncated: {} total bytes. Full output saved to {target}]",
-            text.len()
-        ),
-        None => format!("{preview}\n\n[Truncated: {} total bytes]", text.len()),
-    };
-    (out, saved)
-}
-
 pub async fn save_spill_target(
     session_tools: Option<&SessionTools>,
     fallback_dir: &Path,
@@ -450,21 +418,5 @@ mod tests {
         let third = t.drain_delta();
         assert_eq!(third.failed_requests.len(), 1);
         assert!(third.console_errors.is_empty());
-    }
-
-    #[tokio::test]
-    async fn cap_or_spill_spills_large_text() {
-        let dir = tempfile::tempdir().unwrap();
-        let small = "hello world";
-        let (out, path) = cap_or_spill_text(small, None, dir.path(), "snap").await;
-        assert_eq!(out, small);
-        assert!(path.is_none());
-
-        let big = "a".repeat(INLINE_TEXT_CAP_BYTES + 100);
-        let (out, path) = cap_or_spill_text(&big, None, dir.path(), "snap").await;
-        let saved = path.expect("expected spilled file");
-        assert!(Path::new(&saved).exists());
-        assert_eq!(std::fs::read_to_string(&saved).unwrap(), big);
-        assert!(out.contains("Truncated:"));
     }
 }

@@ -14,11 +14,12 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use url::Url;
 
+use crate::output::{bound_output, render_console_logs, render_network_logs};
 use crate::policy::validate_navigation_url;
 use crate::service::{BrowserConfig, BrowserService, ManagedTabInfo};
 use crate::tab::{
-    cap_or_spill_text, capture_aria_snapshot, parse_wait_until, resolve_locator, save_spill_target,
-    settle_after_action, ConsoleEntry, DialogEntry, NetworkEntry, TelemetryDelta,
+    capture_aria_snapshot, parse_wait_until, resolve_locator, save_spill_target,
+    settle_after_action, TelemetryDelta,
 };
 
 const MAX_BATCH_STEPS: usize = 12;
@@ -244,25 +245,42 @@ struct StepOutcome {
     action: String,
     tab: String,
     text: String,
+    /// Unmerged raw step text for the spill file when inline lines were merged (`logs`/`network`).
+    raw_text: Option<String>,
     image: Option<(String, Vec<u8>)>,
     url: Option<String>,
     title: Option<String>,
+    /// Set only by `screenshot`.
     spilled_path: Option<String>,
     delta: TelemetryDelta,
 }
 
+struct StepError {
+    message: String,
+    delta: TelemetryDelta,
+}
+
+impl From<String> for StepError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            delta: TelemetryDelta::default(),
+        }
+    }
+}
+
 impl BrowserTool {
     async fn run_steps(&self, steps: Vec<BrowserStep>) -> Result<ToolOutput, String> {
-        let mut text_parts = Vec::new();
+        let mut inline_parts = Vec::new();
+        let mut raw_parts = Vec::new();
+        let mut steps_merged = false;
         let mut content: Vec<UserBlock> = Vec::new();
         let mut step_summaries = Vec::new();
         let mut last_tab = DEFAULT_TAB.to_owned();
         let mut last_url: Option<String> = None;
         let mut last_title: Option<String> = None;
-        let mut spilled_path: Option<String> = None;
-        let mut all_console_errors = Vec::new();
-        let mut all_failed_requests = Vec::new();
-        let mut all_dialogs = Vec::new();
+        let mut screenshot_path: Option<String> = None;
+        let mut telemetry = TelemetryDelta::default();
         let mut has_screenshot = false;
 
         let total = steps.len();
@@ -272,18 +290,28 @@ impl BrowserTool {
             let outcome = match self.run_single(step, need_title).await {
                 Ok(outcome) => outcome,
                 Err(err) => {
-                    let mut msg = if total > 1 {
-                        format!("Step {}/{total} ({action}) failed: {err}", idx + 1)
+                    telemetry.console_errors.extend(err.delta.console_errors);
+                    telemetry.failed_requests.extend(err.delta.failed_requests);
+                    telemetry.dialogs.extend(err.delta.dialogs);
+                    let msg = if total > 1 {
+                        format!(
+                            "Step {}/{total} ({action}) failed: {}",
+                            idx + 1,
+                            err.message
+                        )
                     } else {
-                        err
+                        err.message
                     };
-                    append_telemetry_sections(
-                        &mut msg,
-                        &all_dialogs,
-                        &all_console_errors,
-                        &all_failed_requests,
-                    );
-                    return Err(msg);
+                    let (bounded, _) = bound_output(
+                        &msg,
+                        &msg,
+                        false,
+                        &telemetry,
+                        Some(self.session_tools.as_ref()),
+                        &self.fallback_spill_dir,
+                    )
+                    .await;
+                    return Err(bounded);
                 }
             };
 
@@ -295,15 +323,23 @@ impl BrowserTool {
                 last_title = outcome.title.clone();
             }
             if let Some(p) = outcome.spilled_path {
-                spilled_path = Some(p);
+                screenshot_path = Some(p);
             }
-            all_console_errors.extend(outcome.delta.console_errors);
-            all_failed_requests.extend(outcome.delta.failed_requests);
-            all_dialogs.extend(outcome.delta.dialogs);
+            telemetry
+                .console_errors
+                .extend(outcome.delta.console_errors);
+            telemetry
+                .failed_requests
+                .extend(outcome.delta.failed_requests);
+            telemetry.dialogs.extend(outcome.delta.dialogs);
 
             step_summaries.push(outcome.action);
+            if outcome.raw_text.is_some() {
+                steps_merged = true;
+            }
             if !outcome.text.is_empty() {
-                text_parts.push(outcome.text);
+                raw_parts.push(outcome.raw_text.unwrap_or_else(|| outcome.text.clone()));
+                inline_parts.push(outcome.text);
             }
             if let Some((mime_type, bytes)) = outcome.image {
                 has_screenshot = true;
@@ -315,13 +351,19 @@ impl BrowserTool {
             }
         }
 
-        let mut body = text_parts.join("\n\n");
-        append_telemetry_sections(
-            &mut body,
-            &all_dialogs,
-            &all_console_errors,
-            &all_failed_requests,
-        );
+        let inline_body = inline_parts.join("\n\n");
+        let raw_body = raw_parts.join("\n\n");
+        let (body, output_spill) = bound_output(
+            &inline_body,
+            &raw_body,
+            steps_merged,
+            &telemetry,
+            Some(self.session_tools.as_ref()),
+            &self.fallback_spill_dir,
+        )
+        .await;
+        // Prefer the output spill when one was written; otherwise keep the screenshot path.
+        let spilled_path = output_spill.or(screenshot_path);
 
         content.insert(0, UserBlock::Text { text: body });
 
@@ -331,9 +373,8 @@ impl BrowserTool {
             "tab": last_tab,
             "url": last_url,
             "title": last_title,
-            "consoleErrors": all_console_errors,
-            "failedRequests": all_failed_requests,
-            "dialogs": all_dialogs,
+            "consoleErrors": telemetry.console_errors.len(),
+            "failedRequests": telemetry.failed_requests.len(),
             "spilledPath": spilled_path,
             "hasScreenshot": has_screenshot,
             "guidelines": GUIDELINES,
@@ -347,7 +388,11 @@ impl BrowserTool {
         })
     }
 
-    async fn run_single(&self, step: BrowserStep, need_title: bool) -> Result<StepOutcome, String> {
+    async fn run_single(
+        &self,
+        step: BrowserStep,
+        need_title: bool,
+    ) -> Result<StepOutcome, StepError> {
         let tab_name = step.tab.clone().unwrap_or_else(|| DEFAULT_TAB.to_owned());
         let action = step.action.clone();
 
@@ -376,9 +421,14 @@ impl BrowserTool {
                     .ok_or_else(|| format!("Tab '{tab_name}' not found"))?;
                 tab.touch();
                 if let Some(ref url) = parsed {
-                    navigate_page(&tab.page, url, step.wait_until.as_deref())
-                        .await
-                        .map_err(|err| format!("Failed to open '{url}': {err}"))?;
+                    if let Err(err) =
+                        navigate_page(&tab.page, url, step.wait_until.as_deref()).await
+                    {
+                        return Err(StepError {
+                            message: format!("Failed to open '{url}': {err}"),
+                            delta: tab.drain_delta(),
+                        });
+                    }
                 }
                 let landed = tab.page.url();
                 let title = if need_title {
@@ -395,6 +445,7 @@ impl BrowserTool {
                     } else {
                         format!("Opened tab '{tab_name}': {landed} ({title})")
                     },
+                    raw_text: None,
                     image: None,
                     url: Some(landed),
                     title: need_title.then_some(title),
@@ -436,6 +487,7 @@ impl BrowserTool {
                     action,
                     tab: tab_name,
                     text,
+                    raw_text: None,
                     image: None,
                     url: None,
                     title: None,
@@ -451,6 +503,7 @@ impl BrowserTool {
                         action,
                         tab: tab_name,
                         text: "Closed all non-persistent browser tabs for this session.".to_owned(),
+                        raw_text: None,
                         image: None,
                         url: None,
                         title: None,
@@ -466,6 +519,7 @@ impl BrowserTool {
                         action,
                         tab: tab_name.clone(),
                         text: format!("Closed tab '{tab_name}'."),
+                        raw_text: None,
                         image: None,
                         url: None,
                         title: None,
@@ -473,7 +527,7 @@ impl BrowserTool {
                         delta: TelemetryDelta::default(),
                     })
                 } else {
-                    Err(format!("No open tab named '{tab_name}'"))
+                    Err(format!("No open tab named '{tab_name}'").into())
                 }
             }
 
@@ -486,7 +540,7 @@ impl BrowserTool {
         step: BrowserStep,
         tab_name: String,
         need_title: bool,
-    ) -> Result<StepOutcome, String> {
+    ) -> Result<StepOutcome, StepError> {
         let handle = self.service.session_handle(&self.session_key).await;
         let mut session = handle.lock().await;
         let tab = session
@@ -498,6 +552,7 @@ impl BrowserTool {
         let action = step.action.clone();
         let mut image: Option<(String, Vec<u8>)> = None;
         let mut spilled_path: Option<String> = None;
+        let mut raw_text: Option<String> = None;
 
         let res: Result<String, String> = async {
             let text = match action.as_str() {
@@ -540,40 +595,21 @@ impl BrowserTool {
 
                 "snapshot" => {
                     let depth = step.depth.map(|d| d.clamp(1, 32));
-                    let raw = capture_aria_snapshot(
+                    capture_aria_snapshot(
                         &tab.page,
                         step.selector.as_deref(),
                         depth,
                         step.boxes.unwrap_or(false),
                     )
-                    .await?;
-                    let (bounded, spilled) = cap_or_spill_text(
-                        &raw,
-                        Some(self.session_tools.as_ref()),
-                        &self.fallback_spill_dir,
-                        "snapshot",
-                    )
-                    .await;
-                    spilled_path = spilled;
-                    bounded
+                    .await?
                 }
 
                 "text" => {
                     let sel = clean_opt(step.selector.as_deref()).unwrap_or("body");
                     let loc = resolve_locator(&tab.page, sel);
-                    let raw = loc
-                        .inner_text()
+                    loc.inner_text()
                         .await
-                        .map_err(|err| format!("text('{sel}') failed: {err}"))?;
-                    let (bounded, spilled) = cap_or_spill_text(
-                        &raw,
-                        Some(self.session_tools.as_ref()),
-                        &self.fallback_spill_dir,
-                        "text",
-                    )
-                    .await;
-                    spilled_path = spilled;
-                    bounded
+                        .map_err(|err| format!("text('{sel}') failed: {err}"))?
                 }
 
                 "screenshot" => {
@@ -809,17 +845,7 @@ impl BrowserTool {
                         .evaluate::<(), Value>(expr, None)
                         .await
                         .map_err(|err| format!("eval failed: {err}"))?;
-                    let rendered =
-                        serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
-                    let (bounded, spilled) = cap_or_spill_text(
-                        &rendered,
-                        Some(self.session_tools.as_ref()),
-                        &self.fallback_spill_dir,
-                        "eval",
-                    )
-                    .await;
-                    spilled_path = spilled;
-                    bounded
+                    serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string())
                 }
 
                 "logs" => {
@@ -830,11 +856,9 @@ impl BrowserTool {
                     if entries.is_empty() {
                         "No console logs recorded.".to_owned()
                     } else {
-                        entries
-                            .iter()
-                            .map(|e| format!("[{}] {}", e.level, e.text))
-                            .collect::<Vec<_>>()
-                            .join("\n")
+                        let rendered = render_console_logs(&entries);
+                        raw_text = rendered.raw;
+                        rendered.inline
                     }
                 }
 
@@ -846,11 +870,9 @@ impl BrowserTool {
                     if entries.is_empty() {
                         "No matching network requests recorded.".to_owned()
                     } else {
-                        entries
-                            .iter()
-                            .map(|r| format_network_line(r, "-"))
-                            .collect::<Vec<_>>()
-                            .join("\n")
+                        let rendered = render_network_logs(&entries);
+                        raw_text = rendered.raw;
+                        rendered.inline
                     }
                 }
 
@@ -863,15 +885,7 @@ impl BrowserTool {
         let delta = tab.drain_delta();
         let text = match res {
             Ok(text) => text,
-            Err(mut err) => {
-                append_telemetry_sections(
-                    &mut err,
-                    &delta.dialogs,
-                    &delta.console_errors,
-                    &delta.failed_requests,
-                );
-                return Err(err);
-            }
+            Err(message) => return Err(StepError { message, delta }),
         };
 
         let url = tab.page.url();
@@ -885,6 +899,7 @@ impl BrowserTool {
             action,
             tab: tab_name,
             text,
+            raw_text,
             image,
             url: Some(url),
             title,
@@ -916,45 +931,6 @@ async fn navigate_page(page: &Page, url: &Url, wait_until: Option<&str>) -> Resu
         .await
         .map(|_| ())
         .map_err(|err| err.to_string())
-}
-
-fn format_network_line(entry: &NetworkEntry, fallback: &str) -> String {
-    let code = entry
-        .status
-        .map(|s| s.to_string())
-        .or_else(|| entry.failure.clone())
-        .unwrap_or_else(|| fallback.to_owned());
-    if entry.method.is_empty() {
-        format!("[{code}] {}", entry.url)
-    } else {
-        format!("[{code} {}] {}", entry.method, entry.url)
-    }
-}
-
-fn append_telemetry_sections(
-    out: &mut String,
-    dialogs: &[DialogEntry],
-    console_errors: &[ConsoleEntry],
-    failed_requests: &[NetworkEntry],
-) {
-    if !dialogs.is_empty() {
-        out.push_str("\n\nDialogs:");
-        for d in dialogs {
-            out.push_str(&format!("\n- [{} {}] {}", d.kind, d.action, d.message));
-        }
-    }
-    if !console_errors.is_empty() {
-        out.push_str("\n\nConsole errors:");
-        for e in console_errors {
-            out.push_str(&format!("\n- [{}] {}", e.level, e.text));
-        }
-    }
-    if !failed_requests.is_empty() {
-        out.push_str("\n\nFailed requests:");
-        for r in failed_requests {
-            out.push_str(&format!("\n- {}", format_network_line(r, "failed")));
-        }
-    }
 }
 
 #[cfg(test)]

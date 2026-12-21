@@ -38,8 +38,8 @@ test('formats single browser action with URL and error counts', () => {
       tab: 'main',
       url: 'http://localhost:5173/dashboard',
       title: 'Dashboard',
-      consoleErrors: [{ level: 'error', text: 'TypeError' }],
-      failedRequests: [{ method: 'GET', url: 'http://localhost:5173/api', status: 500, failure: null }],
+      consoleErrors: 1,
+      failedRequests: 1,
       hasScreenshot: false
     }
   )
@@ -51,8 +51,8 @@ test('formats single browser action with URL and error counts', () => {
   const parsed = parseBrowserOutput(call)
   assert.ok(parsed)
   assert.equal(parsed.title, 'Dashboard')
-  assert.equal(parsed.consoleErrors.length, 1)
-  assert.equal(parsed.failedRequests[0]?.status, 500)
+  assert.equal(parsed.consoleErrors, 1)
+  assert.equal(parsed.failedRequests, 1)
 })
 
 test('formats batched browser steps cleanly', () => {
@@ -70,8 +70,8 @@ test('formats batched browser steps cleanly', () => {
       tab: 'preview',
       url: 'http://localhost:5173',
       title: 'App',
-      consoleErrors: [],
-      failedRequests: [],
+      consoleErrors: 0,
+      failedRequests: 0,
       hasScreenshot: true
     }
   )
