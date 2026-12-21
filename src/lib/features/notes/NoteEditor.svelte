@@ -97,10 +97,11 @@
     if (!done && !saving) finish()
   }
 
-  async function attachFile() {
+  // Opens against the button, the same popup the chat's paperclip opens.
+  async function attachFile(anchor: HTMLElement) {
     picking = true
     try {
-      const picked = await selectFile({ path: folder })
+      const picked = await selectFile({ path: folder, anchor })
       if (picked) composer?.insertPart({ type: 'file', path: fileReference(picked.path, folder, picked.folder) })
     } finally {
       picking = false
@@ -208,7 +209,12 @@
     >
       <Icon icon={PinIcon} size={14} />
     </IconButton>
-    <IconButton size="md" tooltip="Attach file" disabled={saving} onclick={() => void attachFile()}>
+    <IconButton
+      size="md"
+      tooltip="Attach file"
+      disabled={saving}
+      onclick={(event) => event.currentTarget instanceof HTMLElement && void attachFile(event.currentTarget)}
+    >
       <Icon icon={PaperclipIcon} size={14} />
     </IconButton>
     <IconButton size="md" tooltip="Save" class="ms-auto" disabled={saving} onclick={() => void save()}>

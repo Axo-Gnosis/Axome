@@ -70,14 +70,13 @@
           tabindex="-1"
           aria-selected={index === active}
           class={cn(
-            'flex cursor-pointer items-center gap-2 px-2 py-1 text-xs text-fg',
+            'flex cursor-pointer items-center gap-2 px-2 py-1 text-xs text-fg hover:bg-overlay',
             index === active && 'bg-overlay text-bright'
           )}
           onpointerdown={(event) => {
             event.preventDefault()
             add(row.tag)
           }}
-          onpointerenter={() => (active = index)}
         >
           <span class="min-w-0 flex-1 truncate">#{row.tag}</span>
           <span class="text-subtle">{row.count ?? 'new'}</span>

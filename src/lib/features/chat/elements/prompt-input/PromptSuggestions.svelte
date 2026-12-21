@@ -40,8 +40,7 @@
     label,
     items,
     active,
-    onPick,
-    onActive
+    onPick
   }: {
     id: string
     /** What the panel hangs off: the composer, or an element around it such as a note card. */
@@ -52,7 +51,6 @@
     items: Suggestion[]
     active: number
     onPick: (index: number) => void
-    onActive: (index: number) => void
   } = $props()
 
   const groups = $derived(
@@ -100,7 +98,7 @@
   })
 </script>
 
-<!-- Pointer-down keeps focus in the composer; the composer owns the keyboard. -->
+<!-- Pointer-down keeps focus in the composer; the composer owns the keyboard. Hovering only tints a row. -->
 <Portal>
   <div
     data-slot="prompt-suggestions"
@@ -135,9 +133,6 @@
               aria-disabled={item.blocked ? true : undefined}
               data-selected={index === active ? '' : undefined}
               class={commandItemVariants({ class: item.blocked ? 'opacity-50' : '' })}
-              onpointermove={() => {
-                if (index !== active) onActive(index)
-              }}
               onclick={() => onPick(index)}
             >
               {#if item.file}<FileIcon

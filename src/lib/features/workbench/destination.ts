@@ -1,4 +1,4 @@
-// The folder palette as the one way to say where a chat lives: move an existing chat, or place the draft.
+// The folder picker as the one way to say where a chat lives: move an existing chat, or place the draft.
 import { getActiveChat } from '$lib/features/active-work/state.svelte'
 import { chooseDestination } from '$lib/features/browser/state.svelte'
 import type { ChatItemId } from '$lib/features/chat/identity'

@@ -18,15 +18,14 @@
     loop?: boolean
     label?: string
     vimBindings?: boolean
-    disablePointerSelection?: boolean
     onkeydown?: (event: KeyboardEvent) => void
-    onpointermovecapture?: (event: PointerEvent) => void
-    onpointerleavecapture?: (event: PointerEvent) => void
   } = $props()
 </script>
 
+<!-- Hovering only tints (see commandItemVariants); the pointer never moves the selection. -->
 <Command.Root
   bind:value
+  disablePointerSelection
   class={cn('flex h-full w-full flex-col overflow-hidden rounded-xl bg-raised', className)}
   {...rest}
 >

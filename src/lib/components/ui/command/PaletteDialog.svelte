@@ -16,6 +16,7 @@
     onOpenChange,
     label,
     dismissible = true,
+    class: className,
     children,
     onkeydown,
     onOpenAutoFocus
@@ -25,6 +26,8 @@
     label: string
     /** False while the palette runs something that must not be abandoned midway. */
     dismissible?: boolean
+    /** A fixed size, for palettes that must not grow and shrink with their list. */
+    class?: string
     children?: Snippet
     onkeydown?: DialogPrimitive.ContentProps['onkeydown']
     onOpenAutoFocus?: DialogPrimitive.ContentProps['onOpenAutoFocus']
@@ -37,7 +40,9 @@
     <!-- Keep the modal boundary on the palette, not the viewport, so backdrop clicks dismiss it. -->
     <DialogPrimitive.Content
       data-slot="palette-dialog"
-      class={paletteSurfaceVariants({ class: 'fixed inset-x-3 top-[15vh] z-50 mx-auto max-h-[80dvh] max-w-3xl' })}
+      class={paletteSurfaceVariants({
+        class: ['fixed inset-x-3 top-[15vh] z-50 mx-auto max-h-[80dvh] max-w-3xl', className]
+      })}
       aria-label={label}
       escapeKeydownBehavior={dismissible ? 'close' : 'ignore'}
       interactOutsideBehavior={dismissible ? 'close' : 'ignore'}

@@ -8,5 +8,6 @@ export { default as Separator } from './CommandSeparator.svelte'
 
 // Standalone palette shell; import by name next to the namespace.
 export { default as PaletteDialog, paletteSurfaceVariants } from './PaletteDialog.svelte'
-export { default as PaletteFooter, type PaletteHint } from './PaletteFooter.svelte'
+export { default as PaletteFooter } from './PaletteFooter.svelte'
+export { default as PaletteHints, type PaletteHint } from './PaletteHints.svelte'
 export { default as PaletteSearch, paletteSearchInputVariants } from './PaletteSearch.svelte'

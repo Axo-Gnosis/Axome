@@ -53,8 +53,6 @@
   let search = $state('')
   let commandValue = $state('')
   let commandListNode = $state<HTMLElement | null>(null)
-  let suppressPointerSelection = $state(false)
-  let lastPointerPosition = $state<{ x: number; y: number } | null>(null)
 
   // Prefix modes share one palette; the default mode shows app commands.
   const PREFIX_MODES = {
@@ -240,9 +238,6 @@
       return
     }
 
-    // Keyboard scrolling can fire pointermove under a stationary cursor.
-    // Keep hover selection disabled until the pointer actually moves.
-    suppressPointerSelection = true
     event.preventDefault()
     event.stopPropagation()
 
@@ -260,22 +255,6 @@
       stepCommandSelection(1)
     }
   }
-
-  function handleCommandPointerMove(event: PointerEvent): void {
-    const position = { x: event.clientX, y: event.clientY }
-    const last = lastPointerPosition
-    lastPointerPosition = position
-    if (!last) {
-      if (event.movementX !== 0 || event.movementY !== 0) suppressPointerSelection = false
-      return
-    }
-    if (last.x !== position.x || last.y !== position.y) suppressPointerSelection = false
-  }
-
-  function handleCommandPointerLeave(): void {
-    lastPointerPosition = null
-    suppressPointerSelection = false
-  }
 </script>
 
 <PaletteDialog {open} onOpenChange={(v) => setCommandPaletteOpen(v)} label="Command center">
@@ -283,10 +262,7 @@
     bind:value={commandValue}
     vimBindings={false}
     shouldFilter={false}
-    disablePointerSelection={suppressPointerSelection}
     onkeydown={handleCommandKeydown}
-    onpointermovecapture={handleCommandPointerMove}
-    onpointerleavecapture={handleCommandPointerLeave}
     class="min-h-0 overflow-visible rounded-none"
   >
     <Command.Input

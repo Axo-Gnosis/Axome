@@ -1,5 +1,5 @@
-// Browser — one location palette for navigation, a host-pinned selection, or a destination on any machine.
-// A request made from a control passes that control as `anchor`: the palette then opens against it
+// Browser — one folder and file picker for navigation, a host-pinned selection, or a destination on any machine.
+// A request made from a control passes that control as `anchor`: the picker then opens against it
 // as a popover, and asking again from the same control closes it.
 
 import { tick } from 'svelte'
@@ -34,10 +34,10 @@ export interface DestinationBrowserRequest {
   action: string
   /** A folder that cannot be chosen: where the thing already is. */
   exclude: string
-  /** A line above the list about what committing does. */
+  /** What committing does beyond the button's words; shown in the footer. */
   note?: string
   anchor?: HTMLElement
-  /** Commits to a canonical folder on any machine. Resolve true to close; a rejection shows in the palette. */
+  /** Commits to a canonical folder on any machine. Resolve true to close; a rejection shows in the picker. */
   run: (location: string) => Promise<boolean>
 }
 
@@ -71,7 +71,7 @@ export function openBrowser(options: NavigateBrowserRequest = {}): void {
   request = { ...options }
 }
 
-/** Closes the palette a second press of its own control asked for; true when that was the case. */
+/** Closes the picker a second press of its own control asked for; true when that was the case. */
 function toggledOff(anchor: HTMLElement | undefined): boolean {
   const same = !!anchor && request !== null && 'anchor' in request && request.anchor === anchor
   closeBrowser()
@@ -96,12 +96,12 @@ export async function selectFolder(options: { path: string }): Promise<string | 
   return (await select('select-folder', options.path))?.path ?? null
 }
 
-/** Choose a file, or a whole folder, on `path`'s host. */
+/** Choose a file, or a whole folder, on `path`'s host, to attach. */
 export function selectFile(options: { path: string; anchor?: HTMLElement }): Promise<BrowserSelection | null> {
   return select('select-file', options.path, options.anchor)
 }
 
-/** Choose a folder on any machine and act on it there; the palette stays open while `run` works. */
+/** Choose a folder on any machine and act on it there; the picker stays open while `run` works. */
 export function chooseDestination(options: Omit<DestinationBrowserRequest, 'kind'>): void {
   if (toggledOff(options.anchor)) return
   closeTransientModals()
@@ -154,7 +154,7 @@ export async function completeDestination(path: string, opening: DestinationBrow
     finished = await opening.run(resolved.path)
   } catch (error) {
     if (request === opening) throw error
-    // The palette was replaced while the action ran; its failure still has to be seen.
+    // The picker was replaced while the action ran; its failure still has to be seen.
     notify.error(`${opening.title} failed`, getErrorMessage(error))
     return
   }

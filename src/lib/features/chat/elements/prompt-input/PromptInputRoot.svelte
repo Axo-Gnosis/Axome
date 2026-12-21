@@ -1108,9 +1108,6 @@
             : 'Commands'}
       {items}
       {active}
-      onActive={(index) => {
-        active = index
-      }}
       onPick={(index) => choose(index)}
     />
   {/if}

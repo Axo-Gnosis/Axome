@@ -5,6 +5,8 @@
     base: [
       'relative flex cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-sm text-fg outline-none select-none',
       'data-selected:bg-accent/15 data-selected:text-bright',
+      // Hovering only tints: the pointer never moves the selection a key acts on.
+      'not-data-selected:hover:bg-overlay',
       'data-disabled:pointer-events-none data-disabled:opacity-50 disabled:pointer-events-none disabled:opacity-50',
       'focus-visible:shadow-focus-ring',
       "[&_svg]:size-4 [&_svg]:shrink-0 [&_svg:not([class*='text-'])]:text-muted"

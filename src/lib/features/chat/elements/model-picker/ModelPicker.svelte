@@ -1,16 +1,18 @@
 <!--
   @component
-  ModelPicker — the one model chooser: a trigger and one popover that sets the
-  model, its reasoning effort and its service tier together. The list on the
+  ModelPicker — the one model chooser: a trigger and one fixed-size popover that sets
+  the model, its reasoning effort and its service tier together. The list on the
   left holds roles (as @chips) and models grouped by provider; the pane on the
-  right shows the highlighted row's effort and tier. Used by the chat composer
-  and the settings forms.
+  right shows the selected row's effort and tier. Used by the chat composer and
+  the settings forms.
 
   Values are axo selectors, optionally with effort and tier suffixes.
   `''` is the "none" choice when `none` is given.
 
-  Effort and tier apply at once on the current choice. On another row they are
-  held until that row is used, so browsing never changes the model.
+  Nothing changes until Use, Enter or a double-click: effort and tier are held
+  for the selected row, and hovering only tints rows. ↑ ↓ take the keyboard from the
+  search text to the list; from there → steps to thinking and tier and ← back, and
+  ↑ ↓ move in whichever is current. Typing takes the keyboard back to the search.
 
   @param value - current selector, with its effort and tier suffixes
   @param models - available models
@@ -26,6 +28,7 @@
   @param effectiveTier - the tier requests really use, when it can differ from the chosen one
   @param shortcutHint - the key that cycles effort without opening the picker
   @param note - a line under the tier choices
+  @param preview - what Use would save, shown in the footer in place of the summary
 -->
 <script lang="ts" module>
   import type { ChatServiceTier, ChatThinking } from '$lib/types/backend'
@@ -51,10 +54,18 @@
     commandGroupHeadingVariants,
     commandItemVariants,
     paletteEmptyVariants,
-    PaletteFooter,
-    PaletteSearch,
-    paletteSurfaceVariants
+    PaletteSearch
   } from '$lib/components/ui/command'
+  import { KeyHint } from '$lib/components/ui/kbd'
+  import {
+    PICKER_ROW_HEIGHT_PX,
+    PickerFooter,
+    PickerOption,
+    pageRows,
+    pickerIntent,
+    pickerPopoverClass,
+    stepIndex
+  } from '$lib/components/ui/picker'
   import { FixedHeightVirtualList } from '$lib/components/ui/virtual-list'
   import { inputVariants } from '$lib/components/ui/input'
   import * as Popover from '$lib/components/ui/popover'
@@ -97,6 +108,7 @@
     effectiveTier,
     shortcutHint,
     note,
+    preview,
     onSelect
   }: {
     value: string
@@ -118,21 +130,22 @@
     effectiveTier?: ChatServiceTier
     shortcutHint?: string
     note?: Snippet
+    preview?: (choice: ModelChoice) => string | null
     onSelect: (choice: ModelChoice) => void
   } = $props()
 
-  // One height for every row, headings included: the virtual list positions rows by index.
-  const ROW_HEIGHT_PX = 28
   const id = $props.id()
   let search = $state('')
   let list: { scrollToIndex(index: number): void } | undefined = $state()
-  // The highlighted row by key, so it survives the list changing under it; null is the default row.
+  let listHeight = $state(0)
+  // The selected row by key, so it survives the list changing under it; null is the default row.
   let activeKey = $state<string | null>(null)
-  // Options picked on a row that is not the current choice, waiting for that row to be used.
+  // Options picked here, waiting for Use.
   let held = $state<ModelOptions>({})
-  // The column the keyboard is in, and the highlighted stop in a pane column; Space picks it.
-  let column = $state<'models' | 'thinking' | 'tier'>('models')
-  let cursor = $state(0)
+  // Where ↑ ↓ go: the list, or one of the pane's choices. → and ← step between them.
+  let area = $state<'models' | 'thinking' | 'tier'>('models')
+  // The keyboard is on the rows, not the search text: set by ↑ ↓ and clicks, cleared by typing.
+  let steering = $state(false)
 
   const resolved = $derived(resolveSelector(value, models, roles))
   const parts = $derived(resolved?.parts ?? null)
@@ -241,13 +254,11 @@
     ...(effortDefault ? [null] : []),
     ...(subject?.model?.thinking.length ? subject.model.thinking : THINKING_LEVELS)
   ])
-  // A row's own options win; otherwise the current ones carry over to it.
-  const effort = $derived(
-    held.effort !== undefined && !subject?.current ? held.effort : (subject?.own?.effort ?? parts?.effort ?? null)
-  )
+  // Options picked here win, then the row's own; otherwise the current ones carry over to it.
+  const effort = $derived(held.effort !== undefined ? held.effort : (subject?.own?.effort ?? parts?.effort ?? null))
   const tier = $derived.by(() => {
-    if (subject?.current) return parts?.tier ?? null
     if (held.tier !== undefined) return held.tier
+    if (subject?.current) return parts?.tier ?? null
     if (subject?.own?.tier) return subject.own.tier
     const now = parts?.tier ?? null
     return switchTier === 'keep' ? now : switchTier === 'reset' ? 'standard' : carriedTier(now, subject?.model)
@@ -262,32 +273,26 @@
   const remembered = $derived(tier && applied && tier !== applied ? tier : null)
   const unoffered = $derived(serviceTiers !== undefined && !applied && !!tier && !tierChoices.includes(tier))
 
-  const columns = $derived(['models', 'thinking', ...(tierStops.length > 1 ? ['tier' as const] : [])] as const)
-  const columnStops = $derived<readonly unknown[]>(column === 'thinking' ? stops : column === 'tier' ? tierStops : [])
-  const paneIndex = $derived(Math.min(cursor, columnStops.length - 1))
+  const areas = $derived(['models', 'thinking', ...(tierStops.length > 1 ? ['tier' as const] : [])] as const)
 
-  /** Moves the keyboard one column left or right; entering a pane highlights its current stop. */
-  function stepColumn(step: 1 | -1) {
-    const next = columns[columns.indexOf(column) + step]
-    if (!next) return
-    column = next
-    if (next === 'thinking') cursor = Math.max(0, stops.indexOf(effort))
-    if (next === 'tier') cursor = Math.max(0, tierStops.indexOf(tier))
-  }
-
-  /** Applies options to the current choice at once; on any other row they wait for `use`. */
+  /** Holds options for the selected row until it is used. */
   function setOptions(next: ModelOptions) {
     if (disabled || !subject) return
-    if (!subject.current) held = { ...held, ...next }
-    else if ((next.effort !== undefined && next.effort !== effort) || (next.tier !== undefined && next.tier !== tier))
-      onSelect({ selector: subject.selector, ...next })
+    held = { ...held, ...next }
   }
 
-  /** Picks the highlighted stop of the pane column the keyboard is in. */
-  function pickStop() {
-    if (column === 'thinking' && paneIndex >= 0) setOptions({ effort: stops[paneIndex] })
-    if (column === 'tier' && paneIndex >= 0) setOptions({ tier: tierStops[paneIndex] })
+  /** ↑ ↓ (and the page keys) inside the thinking or tier choices: pick the neighbouring stop. */
+  function stepStop(intent: 'up' | 'down' | 'first' | 'last' | 'pageUp' | 'pageDown') {
+    const list: readonly unknown[] = area === 'thinking' ? stops : tierStops
+    const now = area === 'thinking' ? stops.indexOf(effort) : tierStops.indexOf(tier)
+    const next = stepIndex(intent, now, list.length, () => false, list.length)
+    if (next < 0) return
+    if (area === 'thinking') setOptions({ effort: stops[next] })
+    else setOptions({ tier: tierStops[next] })
   }
+
+  /** What Use would hand back for the selected row: only the options changed here. */
+  const pending = $derived<ModelChoice | null>(subject ? { selector: subject.selector, ...held } : null)
 
   /** Chooses row `index` with the options held for it, and closes. */
   function use(index: number) {
@@ -298,7 +303,7 @@
     open = false
   }
 
-  /** Highlights row `index` and brings it into view: the nearest edge when it is drawn, centred when it is not. */
+  /** Selects row `index` and brings it into view: the nearest edge when it is drawn, centred when it is not. */
   function activate(index: number) {
     const row = rows[index]
     if (!row || row.kind === 'heading') return
@@ -310,61 +315,42 @@
     })
   }
 
-  /** The next choosable row from `from` in `step` direction, or -1. */
-  function choosable(from: number, step: 1 | -1): number {
-    for (let index = from; index >= 0 && index < rows.length; index += step) {
-      if (rows[index].kind !== 'heading') return index
-    }
-    return -1
-  }
-
-  function onSearchKey(event: KeyboardEvent) {
-    if (event.isComposing) return
-    const key = event.key
-    const down = key === 'ArrowDown' || (event.ctrlKey && (key === 'n' || key === 'j'))
-    const up = key === 'ArrowUp' || (event.ctrlKey && (key === 'p' || key === 'k'))
-    if (key === 'Enter') {
-      event.preventDefault()
-      if (activeIndex >= 0) use(activeIndex)
-      else open = false
-      return
-    }
-    // With text in the field the plain arrows move its caret, so columns take Alt.
-    if ((key === 'ArrowLeft' || key === 'ArrowRight') && (event.altKey || !search)) {
-      event.preventDefault()
-      stepColumn(key === 'ArrowRight' ? 1 : -1)
-      return
-    }
-    // In the models column Space is search text; in a pane it picks the highlighted stop.
-    if (key === ' ' && column !== 'models') {
-      event.preventDefault()
-      pickStop()
-      return
-    }
-    if (!down && !up) return
+  function onSearchKey(event: KeyboardEvent & { currentTarget: HTMLInputElement }) {
+    const intent = pickerIntent(event, event.currentTarget, steering || area !== 'models')
+    if (!intent) return
     event.preventDefault()
-    const step = down ? 1 : -1
-    if (column !== 'models') {
-      cursor = Math.min(columnStops.length - 1, Math.max(0, paneIndex + step))
-      return
+    if (intent !== 'act') steering = true
+    switch (intent) {
+      case 'act':
+        if (activeIndex >= 0 || unlisted) use(activeIndex)
+        else open = false
+        return
+      case 'in':
+        area = areas[Math.min(areas.length - 1, areas.indexOf(area) + 1)] ?? area
+        return
+      case 'out':
+        area = areas[Math.max(0, areas.indexOf(area) - 1)] ?? area
+        return
+      default: {
+        if (area !== 'models') return stepStop(intent)
+        const next = stepIndex(
+          intent,
+          activeIndex,
+          rows.length,
+          (index) => rows[index].kind === 'heading',
+          pageRows(listHeight)
+        )
+        if (next >= 0) activate(next)
+      }
     }
-    let target: number
-    if (event.metaKey) target = choosable(down ? rows.length - 1 : 0, down ? -1 : 1)
-    else if (event.altKey) {
-      // The first choosable row of the next or previous group.
-      const headings = rows.flatMap((row, index) => (row.kind === 'heading' ? [index] : []))
-      const here = headings.findLastIndex((index) => index <= activeIndex)
-      const heading = headings[here + step]
-      target = heading === undefined ? -1 : choosable(heading, 1)
-    } else target = choosable(activeIndex + step, step)
-    if (target >= 0) activate(target)
   }
 
   $effect(() => {
     if (open) return
     search = ''
     held = {}
-    column = 'models'
+    area = 'models'
+    steering = false
   })
 
   function revealChoice() {
@@ -384,6 +370,7 @@
         input.checked = input.value === (tier ?? '')
       }
     }
+    area = 'tier'
     setOptions({ tier: next })
   }
 
@@ -439,9 +426,10 @@
 
 {#snippet row(item: PickerRow, index: number)}
   {#if item.kind === 'heading'}
+    <!-- Headings share PICKER_ROW_HEIGHT_PX because the virtual list positions rows by index. -->
     <div
       role="presentation"
-      style:height="{ROW_HEIGHT_PX}px"
+      style:height="{PICKER_ROW_HEIGHT_PX}px"
       class={cn(commandGroupHeadingVariants(), 'flex items-center py-0')}
     >
       <span class="uppercase" title={item.title}>{item.label}</span>
@@ -449,21 +437,15 @@
       {#if item.origin}<span class="ms-2 font-mono">{item.origin}</span>{/if}
     </div>
   {:else}
-    {@const active = index === activeIndex}
-    <button
-      type="button"
-      role="option"
+    <PickerOption
       id={`${id}-row-${index}`}
-      tabindex="-1"
-      aria-selected={active}
-      data-selected={active ? '' : undefined}
-      style:height="{ROW_HEIGHT_PX}px"
-      class={cn(commandItemVariants(), 'w-full min-w-0 py-0 text-left')}
-      onpointermove={() => {
-        if (!active) activeKey = item.key
+      selected={index === activeIndex}
+      onselect={() => {
+        activeKey = item.key
+        area = 'models'
+        steering = true
       }}
-      onmousedown={(event) => event.preventDefault()}
-      onclick={() => use(index)}
+      onact={() => use(index)}
     >
       {#if item.kind === 'none'}
         <span class="flex-1 text-muted italic">{none}</span>
@@ -477,7 +459,7 @@
         <span class="shrink-0 text-xs text-subtle">{formatTokens(item.model.contextWindow)}</span>
       {/if}
       {@render check(item.key === selectedKey)}
-    </button>
+    </PickerOption>
   {/if}
 {/snippet}
 
@@ -490,9 +472,12 @@
 {#snippet tierChoice(option: ChatServiceTier | null, index: number, title: string, factor?: number)}
   <label
     id={`${id}-tier-${index}`}
-    data-selected={column === 'tier' && index === paneIndex ? '' : undefined}
-    class="flex cursor-pointer items-center gap-2 rounded border border-edge bg-raised px-2 py-1.5 text-sm
-    has-checked:border-accent/40 has-disabled:cursor-not-allowed has-disabled:opacity-50 data-selected:bg-overlay"
+    class={cn(
+      'flex h-8 shrink-0 cursor-pointer items-center gap-2 rounded border border-edge bg-raised px-2 text-sm',
+      'not-has-checked:hover:bg-overlay has-checked:border-accent/40',
+      'has-disabled:cursor-not-allowed has-disabled:opacity-50',
+      option === null && 'text-muted italic'
+    )}
   >
     <Radio
       name={`${id}-tier`}
@@ -523,30 +508,32 @@
 
   <section class="flex flex-col gap-1">
     <div class="flex items-center justify-between">
-      {@render heading('Thinking', column === 'thinking')}
+      {@render heading('Thinking', area === 'thinking')}
       <EffortGlyph level={effort ?? ''} size={16} />
     </div>
     <div role="radiogroup" aria-label="Reasoning effort" class="flex flex-col">
       {#each stops as stop, index (stop ?? '')}
         {@const chosen = stop === effort}
-        {@const lit = column === 'thinking' ? index === paneIndex : chosen}
         <button
           type="button"
           role="radio"
           id={`${id}-effort-${index}`}
           tabindex="-1"
           aria-checked={chosen}
-          data-selected={lit ? '' : undefined}
+          data-selected={chosen ? '' : undefined}
           {disabled}
           class={cn(
             commandItemVariants(),
-            'h-6 w-full justify-between py-0 text-left',
+            'h-5.5 w-full justify-between py-0 text-left',
             stop === 'max' && 'text-warning-bright data-selected:text-warning-bright',
             stop === null && 'text-muted italic',
             chosen && 'font-semibold'
           )}
           onmousedown={(event) => event.preventDefault()}
-          onclick={() => setOptions({ effort: stop })}
+          onclick={() => {
+            area = 'thinking'
+            setOptions({ effort: stop })
+          }}
         >
           <span>{stop ?? effortDefault}</span>
           {#if chosen}
@@ -562,7 +549,7 @@
   <fieldset {disabled} class="flex min-w-0 flex-col gap-1.5">
     <legend class="sr-only">Service tier</legend>
     <div class="flex items-baseline justify-between gap-2">
-      {@render heading('Tier', column === 'tier')}
+      {@render heading('Tier', area === 'tier')}
       <span class="text-xs text-subtle">est. cost</span>
     </div>
     {#if remembered && shown.model}
@@ -648,19 +635,19 @@
     {/if}
   </Tooltip.Root>
 
-  <Popover.Content {side} {align} class={paletteSurfaceVariants({ class: 'w-140 max-w-[calc(100vw-1.5rem)] p-0' })}>
+  <Popover.Content {side} {align} class={pickerPopoverClass}>
     <PaletteSearch>
       {#snippet children(inputClass)}
         <input
-          class={inputClass}
+          class={cn(inputClass, (steering || area !== 'models') && 'caret-transparent')}
           role="combobox"
           aria-label={label}
           aria-expanded={true}
           aria-controls={`${id}-rows`}
-          aria-activedescendant={column === 'thinking'
-            ? `${id}-effort-${paneIndex}`
-            : column === 'tier'
-              ? `${id}-tier-${paneIndex}`
+          aria-activedescendant={area === 'thinking'
+            ? `${id}-effort-${stops.indexOf(effort)}`
+            : area === 'tier'
+              ? `${id}-tier-${tierStops.indexOf(tier)}`
               : activeIndex >= 0
                 ? `${id}-row-${activeIndex}`
                 : undefined}
@@ -672,16 +659,22 @@
           oninput={(event) => {
             search = event.currentTarget.value
             activeKey = null
-            column = 'models'
+            area = 'models'
+            steering = false
             void tick().then(() => list?.scrollToIndex(0))
           }}
           onkeydown={onSearchKey}
+          onpointerdown={() => {
+            steering = false
+            area = 'models'
+          }}
         />
       {/snippet}
     </PaletteSearch>
-    <div class="flex h-[min(22rem,55dvh)] min-h-0">
+    <div class="flex min-h-0 flex-1">
       <div
         {@attach revealChoice}
+        bind:clientHeight={listHeight}
         id={`${id}-rows`}
         role="listbox"
         aria-label={label}
@@ -692,24 +685,57 @@
         {:else if !rows.length}
           <p class={paletteEmptyVariants()}>No matches</p>
         {/if}
-        <FixedHeightVirtualList bind:this={list} items={rows} rowHeight={ROW_HEIGHT_PX} key={(row) => row.key} {row} />
+        <FixedHeightVirtualList
+          bind:this={list}
+          items={rows}
+          rowHeight={PICKER_ROW_HEIGHT_PX}
+          key={(row) => row.key}
+          {row}
+        />
       </div>
       <aside
         data-slot="model-options"
         aria-label="Model options"
-        class="flex w-60 shrink-0 flex-col gap-3 overflow-y-auto border-l border-edge bg-surface p-3"
+        class="flex w-68 shrink-0 flex-col gap-3 overflow-y-auto border-l border-edge bg-surface/45 p-3"
       >
         {#if subject}{@render options(subject)}{/if}
       </aside>
     </div>
-    <PaletteFooter
-      navigate={false}
-      hints={[
-        { keys: ['↑', '↓'], label: column === 'models' ? 'model' : column },
-        { keys: search ? ['Alt+←', 'Alt+→'] : ['←', '→'], label: 'column' },
-        ...(column === 'models' ? [] : [{ keys: ['Space'], label: 'select' }]),
-        { keys: ['↵'], label: 'use' }
-      ]}
-    />
+    <PickerFooter
+      hints={area === 'models'
+        ? [
+            { keys: ['↑', '↓'], label: 'model' },
+            { keys: ['→'], label: 'thinking' }
+          ]
+        : [
+            { keys: ['↑', '↓'], label: area },
+            { keys: ['←'], label: area === 'thinking' ? 'models' : 'thinking' },
+            ...(area === 'thinking' && areas.includes('tier') ? [{ keys: ['→'], label: 'tier' }] : [])
+          ]}
+    >
+      {#snippet target()}
+        {#if pending && preview}
+          {@const saved = preview(pending)}
+          {#if saved === null}<span class="text-danger">These options can't be saved for this model</span>
+          {:else if saved === ''}Clears this setting
+          {:else}Saved as <span class="font-mono text-fg">{saved}</span>{/if}
+        {:else if subject}
+          <span class="text-fg">{subject.title}</span>
+          {#if effort}· {effort}{/if}
+          {#if tier}· {TIER_LABELS[tier]}{/if}
+        {/if}
+      {/snippet}
+      {#snippet actions()}
+        <Button
+          variant="accent"
+          size="xs"
+          disabled={disabled || (activeIndex < 0 && !unlisted)}
+          onclick={() => use(activeIndex)}
+        >
+          Use
+          <KeyHint keys="↵" class="text-ground/70" />
+        </Button>
+      {/snippet}
+    </PickerFooter>
   </Popover.Content>
 </Popover.Root>

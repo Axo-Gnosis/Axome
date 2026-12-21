@@ -1,7 +1,8 @@
 <!--
   @component
   SelectorPicker — a form field for one saved axo selector: the model picker,
-  writing the model with its effort and tier suffixes back as one string.
+  writing the model with its effort and tier suffixes back as one string. The
+  picker's footer shows the exact selector Use will save.
 -->
 <script lang="ts">
   import { notify } from '$lib/features/notifications/state.svelte'
@@ -30,14 +31,14 @@
   } = $props()
 
   const parts = $derived(resolveSelector(value, models, roles)?.parts ?? null)
-  const savedSelector = $derived(parts ? (canonicalSelector(parts, models, value) ?? value) : value)
 
-  function save(choice: ModelChoice) {
+  /** The selector a choice saves as: '' clears the field, null when another model ID would take it. */
+  function selectorFor(choice: ModelChoice): string | null {
     // The none row alone clears the field; with options it becomes a suffix-only selector.
-    if (!choice.selector && choice.effort === undefined && choice.tier === undefined) return onSelect('')
+    if (!choice.selector && choice.effort === undefined && choice.tier === undefined) return ''
     const chosen = resolveSelector(choice.selector, models, roles)
     const picked = chosen?.parts
-    if (!picked) return
+    if (!picked) return null
     // Options the choice leaves alone carry over from the saved selector, as the picker showed them.
     const next = {
       model: picked.model,
@@ -48,9 +49,14 @@
           : (picked.tier ??
             (picked.model === parts?.model ? parts.tier : carriedTier(parts?.tier ?? null, chosen?.model)))
     }
-    const target = canonicalSelector(next, models, choice.selector)
+    return canonicalSelector(next, models, choice.selector)
+  }
+
+  function save(choice: ModelChoice) {
+    const target = selectorFor(choice)
     if (target !== null) return onSelect(target)
-    notify.error('Model options not saved', 'Another model ID takes precedence over this selector.')
+    if (resolveSelector(choice.selector, models, roles))
+      notify.error('Model options not saved', 'Another model ID takes precedence over this selector.')
   }
 </script>
 
@@ -64,14 +70,8 @@
   custom
   effortDefault="Default"
   tierDefault="Chat's tier"
+  align="end"
   {disabled}
+  preview={selectorFor}
   onSelect={save}
->
-  {#snippet note()}
-    {#if savedSelector}
-      <p class="text-xs break-all text-muted">
-        Saved as <span class="font-mono">{savedSelector}</span>
-      </p>
-    {/if}
-  {/snippet}
-</ModelPicker>
+/>
