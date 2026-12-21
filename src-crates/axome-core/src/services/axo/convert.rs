@@ -1607,6 +1607,7 @@ mod tests {
     fn user(id: &str, parent: Option<&str>, submission: &str) -> Entry {
         Entry::Message {
             setup: None,
+            prompt_estimate: None,
             base: base(id, parent),
             submission_id: Some(submission.into()),
             admitted_jobs: vec![],
@@ -1621,6 +1622,7 @@ mod tests {
     fn system(id: &str, parent: Option<&str>) -> Entry {
         Entry::Message {
             setup: None,
+            prompt_estimate: None,
             base: base(id, parent),
             submission_id: None,
             admitted_jobs: vec![],
@@ -1753,6 +1755,7 @@ mod tests {
         ] {
             let entries = log(vec![Entry::Message {
                 setup: None,
+                prompt_estimate: None,
                 base: base("failure", None),
                 submission_id: None,
                 admitted_jobs: vec![],
@@ -1797,6 +1800,7 @@ mod tests {
             },
             Entry::Message {
                 setup: None,
+                prompt_estimate: None,
                 base: base("reply", Some("model")),
                 message: AgentMessage::Llm(Message::Assistant(assistant())),
                 submission_id: None,
@@ -1841,6 +1845,7 @@ mod tests {
             submitted,
             Entry::Message {
                 setup: None,
+                prompt_estimate: None,
                 base: base("delivered", Some("submission")),
                 submission_id: Some("submission".into()),
                 admitted_jobs: vec![],
@@ -1968,6 +1973,7 @@ mod tests {
                 submitted,
                 Entry::Message {
                     setup: None,
+                    prompt_estimate: None,
                     base: base("message", Some("submission")),
                     submission_id: Some("submission".into()),
                     admitted_jobs: vec![],
@@ -2146,6 +2152,7 @@ mod tests {
             },
             Entry::Message {
                 setup: None,
+                prompt_estimate: None,
                 base: base("tr_wait", Some("je1")),
                 submission_id: None,
                 admitted_jobs: vec![],
@@ -2164,6 +2171,7 @@ mod tests {
             },
             Entry::Message {
                 setup: None,
+                prompt_estimate: None,
                 base: base("tr_bash", Some("tr_wait")),
                 submission_id: None,
                 admitted_jobs: vec![],
@@ -2292,6 +2300,7 @@ mod tests {
             },
             Entry::Message {
                 setup: None,
+                prompt_estimate: None,
                 base: base("yn", Some("tb")),
                 submission_id: None,
                 admitted_jobs: vec![],
@@ -2326,6 +2335,7 @@ mod tests {
             },
             Entry::Message {
                 setup: None,
+                prompt_estimate: None,
                 base: base("hidden2", Some("hidden1")),
                 submission_id: None,
                 admitted_jobs: vec![],
