@@ -262,6 +262,7 @@ mod tests {
             default_model: Some("provider/default".into()),
             default_thinking: ChatThinking::Low,
             default_service_tier: ChatServiceTier::Flex,
+            keeps_service_tier: false,
         };
         let defaults = LaunchOptions::default();
         assert_eq!(

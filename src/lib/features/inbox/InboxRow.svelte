@@ -11,18 +11,17 @@
     PinOffIcon,
     StopIcon,
     UndoIcon,
-    FolderOpenIcon,
-    GitBranchIcon
+    FolderOpenIcon
   } from '@hugeicons/core-free-icons'
   import Icon from '$lib/icons/Icon.svelte'
   import { modelName } from '$lib/features/chat/format'
   import { displayLocation } from '$lib/features/machines/state.svelte'
   import { markChatDone, pinChat, reopenChat, stopChat } from '$lib/features/workbench/actions.svelte'
+  import { moveChatFrom } from '$lib/features/workbench/destination'
   import { openChat } from '$lib/features/workbench/state.svelte'
   import { copyToClipboard } from '$lib/utils/clipboard'
   import { cn } from '$lib/utils/cn'
   import { getPathColor } from '$lib/utils/pathColor'
-  import { showCopyChatDialog } from './copy.svelte'
   import InboxRowContent from './InboxRowContent.svelte'
   import { chatActions, formatRowTime, type InboxItem } from './items'
   import { describeRow, rowHeight, statusText, type RowVariant } from './presentation'
@@ -148,19 +147,8 @@
       >
     {/if}
     <ContextMenu.Separator />
-    <ContextMenu.Item
-      disabled={!can.canCopy}
-      title={busy ? 'Stop the chat first' : undefined}
-      onSelect={() => showCopyChatDialog(item, 'continue')}
-    >
-      <Icon icon={FolderOpenIcon} size={14} /> Continue in…
-    </ContextMenu.Item>
-    <ContextMenu.Item
-      disabled={!can.canCopy}
-      title={busy ? 'Stop the chat first' : undefined}
-      onSelect={() => showCopyChatDialog(item, 'fork')}
-    >
-      <Icon icon={GitBranchIcon} size={14} /> Fork to…
+    <ContextMenu.Item disabled={!can.canMove} onSelect={() => moveChatFrom(item)}>
+      <Icon icon={FolderOpenIcon} size={14} /> Move…
     </ContextMenu.Item>
     <ContextMenu.Separator />
     <ContextMenu.Item

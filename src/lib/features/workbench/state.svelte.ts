@@ -7,7 +7,6 @@ import { confirmAsync } from '$lib/features/confirm/service.svelte'
 import { isMachineConnected, machineInventory, machineName } from '$lib/features/machines/state.svelte'
 import { notify } from '$lib/features/notifications/state.svelte'
 import type { ChatPart } from '$lib/types/backend'
-import { showCopyChatDialog } from '$lib/features/inbox/copy.svelte'
 import { getErrorMessage, isFolderMissing, isHostUnavailable } from '$lib/utils/client-error'
 import { hostOf, splitLocation } from '$lib/utils/location'
 import { normalizeAbsolutePath } from '$lib/utils/paths'
@@ -41,12 +40,6 @@ function ensureChatItem(item: OpenChatItem): chats.ChatRegistryEntry {
     onSessionId: (sessionId) => bindChatSession(id, sessionId),
     onInfo: (title, icon) => updateChatItem(id, { title, icon }),
     onChild: () => updateChatItem(id, { isChild: true }),
-    // Unlike onMissing the view stays: the chat still exists, only its folder is gone.
-    onFolderMissing: () => {
-      const controller = chats.getController(id)
-      if (controller?.sessionId)
-        offerChatElsewhere({ folderPath: controller.folderPath, sessionId: controller.sessionId })
-    },
     onMissing: () => {
       // The service retires an unsent draft's session; start a new one in place so its text and folder survive.
       const controller = chats.getController(id)
@@ -75,29 +68,14 @@ function selectChatItem(item: OpenChatItem): ChatItemId {
   return item.key
 }
 
-/** The chat's journal outlives its folder: offer to copy it somewhere that exists. */
-export function offerChatElsewhere(source: { folderPath: string; sessionId: string }): void {
-  const { folderPath, sessionId } = source
-  forgetLastChat((chat) => chat.folderPath === folderPath && chat.sessionId === sessionId)
-  notify.warning('Chat folder is gone', `${splitLocation(folderPath).path} no longer exists.`, {
-    actions: [
-      { label: 'Continue elsewhere', run: () => showCopyChatDialog(source, 'continue') },
-      { label: 'Fork elsewhere', run: () => showCopyChatDialog(source, 'fork') }
-    ]
-  })
-}
-
 export function openChat(
   target: { folderPath: string; sessionId: string; title?: string; isChild?: true; rootSessionId?: string },
   errorTitle?: string
 ): Promise<ChatItemId | null> {
   return focusFolder(target.folderPath, (path) => selectChatItem(retainChat(path, target.sessionId, target)), {
     errorTitle,
-    onError: (error) => {
-      if (!isFolderMissing(error)) return false
-      offerChatElsewhere(target)
-      return true
-    }
+    // The chat's journal outlives its folder: it opens read-only, with nothing to claim.
+    unclaimed: isFolderMissing
   })
 }
 

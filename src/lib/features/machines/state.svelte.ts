@@ -4,7 +4,7 @@ import { getHostConnection } from '$lib/api/hostConnection.svelte'
 import type { Machine, MachineStatus } from '$lib/types/backend'
 import { getErrorMessage, logClientError } from '$lib/utils/client-error'
 import { coalesced } from '$lib/utils/coalesce'
-import { locationKey, parseWorkspaceLink, splitLocation, type HostId } from '$lib/utils/location'
+import { locationKey, parseWorkspaceLink, shortPath, splitLocation, type HostId } from '$lib/utils/location'
 import { machineLabels, resolveHost } from './identity'
 
 export type MachineView = Machine & MachineStatus
@@ -18,6 +18,8 @@ const labels = $derived(machineLabels(inventory ?? []))
 const detailReaders = new Set<() => Promise<void>>()
 // Labels only: navigation awaits `backend.chats.home`, which validates and creates the folder.
 const homes = new SvelteMap<HostId | null, string>()
+// Each machine's user home, for writing paths as `~/…`.
+const userHomes = new SvelteMap<HostId | null, string>()
 const homeReads = new Map<HostId | null, number>()
 let homeRevision = 0
 
@@ -61,6 +63,12 @@ function refreshHome(host: HostId | null) {
       if (homeReads.get(host) === current) homes.set(host, path)
     })
     .catch((error) => logClientError('Failed to read the chats home', { host, error }))
+  backend.folders
+    .home(host)
+    .then((path) => {
+      if (homeReads.get(host) === current) userHomes.set(host, splitLocation(path).path)
+    })
+    .catch((error) => logClientError('Failed to read the user home', { host, error }))
 }
 
 export function machineName(host: HostId | null): string {
@@ -72,6 +80,13 @@ export function machineName(host: HostId | null): string {
 export function displayLocation(key: string): string {
   const { host, path } = splitLocation(key)
   return host ? `${machineName(host)}:${path}` : path
+}
+
+/** Display only: the folder's name and what leads to it, as `~/Projects/` + `axome`, naming another machine. */
+export function shortLocation(key: string): { prefix: string; name: string } {
+  const { host, path } = splitLocation(key)
+  const { prefix, name } = shortPath(path, userHomes.get(host) ?? null)
+  return { prefix: host ? `${machineName(host)}:${prefix}` : prefix, name }
 }
 
 export function resolveMachine(nameOrId: string): HostId | null {
@@ -107,6 +122,7 @@ const readInventory = coalesced(async () => {
       if (host !== null && !ids.has(host)) {
         homeReads.delete(host)
         homes.delete(host)
+        userHomes.delete(host)
       }
     }
     inventory = machines

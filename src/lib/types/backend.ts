@@ -156,9 +156,11 @@ export interface ChatList {
   refreshing: boolean
 }
 
-export interface ChatCopied {
+/** The chat a move created. The original is Done unless `sourceOpen` says why not. */
+export interface ChatMoved {
   folderPath: string
   sessionId: string
+  sourceOpen: string | null
 }
 
 export type ChatThinking = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
@@ -389,6 +391,8 @@ export interface ChatModelCatalog {
   defaultModel: string | null
   defaultThinking: ChatThinking
   defaultServiceTier: ChatServiceTier
+  /** Switching models carries the service tier over instead of returning to standard. */
+  keepsServiceTier: boolean
 }
 
 export type ChatContent = { type: 'text'; text: string } | { type: 'image'; mimeType: string; data: string }
@@ -890,9 +894,13 @@ export interface ChatKeywordMatch {
   end: number
 }
 
+/** Why a chat that is not Done opened read-only. */
+export type ChatBlocked = { kind: 'folderMissing'; path: string } | { kind: 'openFailed'; message: string }
+
 export interface ChatState {
   sessionId: string
   readOnly: boolean
+  blocked: ChatBlocked | null
   isChild: boolean
   entries: ChatEntry[]
   streaming: ChatBlock[] | null
@@ -927,8 +935,7 @@ export type ChatEvent =
   | { type: 'delta'; delta: ChatDelta }
   | { type: 'jobOutput'; jobId: string; reset: boolean; output: ChatJobOutput }
   | { type: 'error'; message: string }
-  // `folderMissing` is set by the client when the chat stream is refused because the folder is gone.
-  | { type: 'closed'; message: string; missing: boolean; folderMissing?: boolean }
+  | { type: 'closed'; message: string; missing: boolean }
   | { type: 'reconnecting' }
 
 export interface ChatForkInfo {

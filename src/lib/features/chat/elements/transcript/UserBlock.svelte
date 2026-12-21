@@ -26,7 +26,7 @@
   import Icon from '$lib/icons/Icon.svelte'
   import { copyToClipboard } from '$lib/utils/clipboard'
   import { cn } from '$lib/utils/cn'
-  import { KeyHint } from '../key-hint'
+  import { KeyHint } from '$lib/components/ui/kbd'
   import { chatShortcut } from '$lib/features/chat/keymap/bindings.svelte'
   import { pickNotes } from '$lib/features/notes/state.svelte'
   import { getTranscriptRowMemory } from './rowMemory.svelte'

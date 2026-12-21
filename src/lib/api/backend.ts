@@ -53,7 +53,7 @@ import type {
   ChatChangeGroup,
   ChatChanges,
   ChatContextDetails,
-  ChatCopied,
+  ChatMoved,
   ChatList,
   ChatForkInfo,
   ChatJobOutput,
@@ -323,17 +323,18 @@ export const backend = {
     seen(host: string | null, sessionId: string, runId: string): Promise<void> {
       return callOnMachine('chat_seen', host, { sessionId, runId })
     },
-    async copyTo(source: string, sessionId: string, target: string): Promise<ChatCopied> {
+    /** Stops the chat, copies it to `target` and marks the original Done. */
+    async moveTo(source: string, sessionId: string, target: string): Promise<ChatMoved> {
       const { host: sourceHost, path: folderPath } = splitLocation(source)
       const { host: targetHost, path: targetFolder } = splitLocation(target)
-      const result = await call<ChatCopied>('chat_transfer', {
+      const result = await call<ChatMoved>('chat_move', {
         sourceHost,
         folderPath,
         sessionId,
         targetHost,
         targetFolder
       })
-      return { folderPath: locationKey(targetHost, result.folderPath), sessionId: result.sessionId }
+      return { ...result, folderPath: locationKey(targetHost, result.folderPath) }
     },
     onChanged(handler: (server: string | null) => void): Promise<Unsubscribe> {
       return getHostClient().subscribe<{ server: string | null }>('chats-changed', ({ server }) => handler(server))
@@ -437,6 +438,9 @@ export const backend = {
     /** Names the session as the user's choice, keeping its icon; null or a blank name clears both. */
     setTitle(folderPath: string, sessionId: string, title: string | null): Promise<void> {
       return call<void>('chat_set_title', { folderPath, sessionId, title })
+    },
+    setIcon(folderPath: string, sessionId: string, icon: string | null): Promise<void> {
+      return call<void>('chat_set_icon', { folderPath, sessionId, icon })
     },
     /** Asks the session's model for a new title and icon, replacing the current ones. */
     regenerateTitle(folderPath: string, sessionId: string): Promise<void> {

@@ -237,6 +237,19 @@ pub(crate) fn project_access(_folder: &Path) -> ProjectAccess {
     ProjectAccess::Trust
 }
 
+/// The cause alone, without the category prefix `ApiError` displays, for a sentence
+/// shown to the user.
+fn cause(error: ApiError) -> String {
+    match error {
+        ApiError::InvalidArgument(message)
+        | ApiError::Internal(message)
+        | ApiError::Io(message)
+        | ApiError::Database(message)
+        | ApiError::Service(message) => message,
+        other => other.to_string(),
+    }
+}
+
 pub(crate) fn axo_error(error: axo::Error) -> ApiError {
     match &error {
         axo::Error::Busy => {
@@ -1382,6 +1395,8 @@ impl AxoService {
             })
             .collect();
         Ok(ChatModelCatalog {
+            keeps_service_tier: settings.service_tier.on_model_change
+                == axo::TierOnModelChange::Keep,
             default_model: choice
                 .as_ref()
                 .and_then(|choice| choice.model.as_ref())
@@ -1517,16 +1532,38 @@ impl AxoService {
         }
     }
 
+    /// Subscribes `sink` to the chat. Only a missing session or an unreadable journal
+    /// fails: a chat whose folder is gone (`folder_missing`) or that cannot be opened for
+    /// work is served read-only, with the reason in its state.
     pub(crate) async fn attach(
         &self,
         folder: &Path,
         id: &str,
+        folder_missing: bool,
         attach_id: String,
         sink: EventSink<ChatEvent>,
     ) -> Result<(), ApiError> {
         loop {
-            match self.load(folder, id, false).await? {
-                Loaded::Live(held) => {
+            let loaded = if folder_missing {
+                // A session still loaded from before its folder was deleted stays attachable.
+                self.ensure_open()?;
+                match self.held(folder, id, false)? {
+                    Some(held) => Ok(Loaded::Live(held)),
+                    None => Err(ChatBlocked::FolderMissing {
+                        path: folder.to_string_lossy().into_owned(),
+                    }),
+                }
+            } else {
+                match self.load(folder, id, false).await {
+                    Ok(loaded) => Ok(loaded),
+                    Err(error @ ApiError::NotFound(_)) => return Err(error),
+                    Err(error) => Err(ChatBlocked::OpenFailed {
+                        message: cause(error),
+                    }),
+                }
+            };
+            let (engine, infos, blocked) = match loaded {
+                Ok(Loaded::Live(held)) => {
                     let subscribed = {
                         let sessions = self.sessions.lock();
                         sessions
@@ -1547,57 +1584,96 @@ impl AxoService {
                     if let Some(result) = subscribed {
                         return result;
                     }
+                    continue;
                 }
-                Loaded::RootClosed { engine, infos } => {
-                    let (info, _) = find_session_and_root(&infos, id)?;
-                    let by_id: HashMap<&str, &axo::SessionInfo> =
-                        infos.iter().map(|item| (item.id.as_str(), item)).collect();
-                    {
-                        let sessions = self.sessions.lock();
-                        let mut readonly = self.readonly_subscribers.lock();
-                        self.ensure_open()?;
-                        // A resume that finished since `load` has already drained this list.
-                        if writable(&sessions, id) || (info.spawn.is_none() && !self.is_done(id)) {
-                            continue;
-                        }
-                        let subs = readonly.entry(id.to_owned()).or_default();
-                        subs.retain(|(existing, _)| existing != &attach_id);
-                        subs.push((attach_id.clone(), sink.clone()));
-                    }
-                    let state = match self.models_for_folder(Some(folder)).await {
-                        Ok(models) => build_readonly_state(&engine, &models, info, &by_id).await,
-                        Err(error) => Err(error),
-                    };
-                    let mut readonly = self.readonly_subscribers.lock();
-                    let registered = readonly.get(id).is_some_and(|subs| {
-                        subs.iter().any(|(existing, held)| {
-                            existing == &attach_id && live::same_sink(held, &sink)
-                        })
-                    });
-                    // Resume upgraded this sink to the live session, or close/detach removed it.
-                    if !registered {
-                        return Ok(());
-                    }
-                    let sent = state.and_then(|state| {
-                        sink(ChatEvent::Snapshot {
-                            state: Box::new(state),
-                        })
-                        .map_err(ApiError::Internal)
-                    });
-                    if sent.is_err() {
-                        if let Some(subs) = readonly.get_mut(id) {
-                            subs.retain(|(existing, held)| {
-                                existing != &attach_id || !live::same_sink(held, &sink)
-                            });
-                            if subs.is_empty() {
-                                readonly.remove(id);
-                            }
-                        }
-                    }
-                    return sent;
+                Ok(Loaded::RootClosed { engine, infos }) => (engine, infos, None),
+                Err(blocked) => {
+                    let engine = self.engine().await?;
+                    let infos = engine.axo.list_sessions(folder).await.map_err(axo_error)?;
+                    (engine, infos, Some(blocked))
+                }
+            };
+            if self
+                .attach_readonly(&engine, &infos, folder, id, &attach_id, &sink, blocked)
+                .await?
+            {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Serves the journal as a read-only snapshot and keeps `sink` for a later resume.
+    /// Returns `false` when the session became writable meanwhile, so the caller attaches
+    /// to it instead. `blocked` says why a chat that is not Done is served this way.
+    #[allow(clippy::too_many_arguments)]
+    async fn attach_readonly(
+        &self,
+        engine: &Arc<Engine>,
+        infos: &[axo::SessionInfo],
+        folder: &Path,
+        id: &str,
+        attach_id: &str,
+        sink: &EventSink<ChatEvent>,
+        blocked: Option<ChatBlocked>,
+    ) -> Result<bool, ApiError> {
+        let (info, _) = find_session_and_root(infos, id)?;
+        let by_id: HashMap<&str, &axo::SessionInfo> =
+            infos.iter().map(|item| (item.id.as_str(), item)).collect();
+        {
+            let sessions = self.sessions.lock();
+            let mut readonly = self.readonly_subscribers.lock();
+            self.ensure_open()?;
+            // A resume that finished since `load` has already drained this list.
+            if writable(&sessions, id)
+                || (blocked.is_none() && info.spawn.is_none() && !self.is_done(id))
+            {
+                return Ok(false);
+            }
+            let subs = readonly.entry(id.to_owned()).or_default();
+            subs.retain(|(existing, _)| existing != attach_id);
+            subs.push((attach_id.to_owned(), sink.clone()));
+        }
+        // A blocked chat may have no usable folder scope; the app's models still describe it.
+        let models = match &blocked {
+            None => self.models_for_folder(Some(folder)).await,
+            Some(ChatBlocked::FolderMissing { .. }) => Ok(engine.models.clone()),
+            Some(ChatBlocked::OpenFailed { .. }) => Ok(self
+                .models_for_folder(Some(folder))
+                .await
+                .unwrap_or_else(|_| engine.models.clone())),
+        };
+        let state = match models {
+            Ok(models) => build_readonly_state(engine, &models, info, &by_id)
+                .await
+                .map(|state| ChatState { blocked, ..state }),
+            Err(error) => Err(error),
+        };
+        let mut readonly = self.readonly_subscribers.lock();
+        let registered = readonly.get(id).is_some_and(|subs| {
+            subs.iter()
+                .any(|(existing, held)| existing == attach_id && live::same_sink(held, sink))
+        });
+        // Resume upgraded this sink to the live session, or close/detach removed it.
+        if !registered {
+            return Ok(true);
+        }
+        let sent = state.and_then(|state| {
+            sink(ChatEvent::Snapshot {
+                state: Box::new(state),
+            })
+            .map_err(ApiError::Internal)
+        });
+        if sent.is_err() {
+            if let Some(subs) = readonly.get_mut(id) {
+                subs.retain(|(existing, held)| {
+                    existing != attach_id || !live::same_sink(held, sink)
+                });
+                if subs.is_empty() {
+                    readonly.remove(id);
                 }
             }
         }
+        sent.map(|()| true)
     }
 
     pub(crate) async fn resume(&self, folder: &Path, id: &str) -> Result<(), ApiError> {
@@ -1681,6 +1757,83 @@ impl AxoService {
             }
         }
         Ok(())
+    }
+
+    /// Stops a root chat's run and every running job under it, subagents and their jobs
+    /// included, then waits until all of it has settled. Each stop is recorded, so a copy
+    /// taken next has nothing to resume. A chat that is not loaded is already settled.
+    pub(crate) async fn release(&self, id: &str) -> Result<(), ApiError> {
+        const POLL: Duration = Duration::from_millis(100);
+        const TIMEOUT: Duration = Duration::from_secs(30);
+        // A pending question or review only the user can resolve never settles by waiting.
+        const AWAITING_USER: Duration = Duration::from_secs(1);
+
+        let family = |id: &str| -> Result<Vec<Arc<LiveSession>>, ApiError> {
+            let sessions = self.sessions.lock();
+            let Some(live) = sessions.get(id) else {
+                return Ok(Vec::new());
+            };
+            if live.root_id.is_some() {
+                return Err(ApiError::NotFound(format!("chat {id}")));
+            }
+            Ok(std::iter::once(live)
+                .chain(children_of(&sessions, id).map(|child| &sessions[child]))
+                .cloned()
+                .collect())
+        };
+        let Some(root) = family(id)?.into_iter().next() else {
+            return Ok(());
+        };
+        root.session.abort();
+        let mut stopped = vec![root.session.clone()];
+        let mut next = 0;
+        while let Some(session) = stopped.get(next).cloned() {
+            next += 1;
+            for job in session.jobs() {
+                if !convert::job_active(job.status) {
+                    continue;
+                }
+                // A running subagent is live, so this does not revive a parked one.
+                if let axo::JobKind::Child { session_id, .. } = &job.kind {
+                    if let Ok(child) = root.engine.axo.session(session_id).await {
+                        stopped.push(child);
+                    }
+                }
+                session.kill_job(&job.id);
+            }
+        }
+
+        let started = tokio::time::Instant::now();
+        let mut awaiting_user = None;
+        loop {
+            let family = family(id)?;
+            let working = stopped.iter().any(|session| {
+                session.is_running()
+                    || session
+                        .jobs()
+                        .iter()
+                        .any(|job| convert::job_active(job.status))
+            });
+            if !working && family.iter().all(|live| live.idle_and_unadmitted()) {
+                return Ok(());
+            }
+            if working {
+                awaiting_user = None;
+            } else if family.iter().any(|live| live.awaits_user()) {
+                let since = *awaiting_user.get_or_insert_with(tokio::time::Instant::now);
+                if since.elapsed() >= AWAITING_USER {
+                    return Err(ApiError::InvalidArgument(
+                        "Resolve the chat's pending question or review before moving it".into(),
+                    ));
+                }
+            }
+            if started.elapsed() >= TIMEOUT {
+                return Err(ApiError::InvalidArgument(
+                    "The chat did not stop. Stop it and try again.".into(),
+                ));
+            }
+            tokio::time::sleep(POLL).await;
+        }
     }
 
     /// Marks an idle root chat Done, then unloads it. `opening` keeps a load from registering
@@ -1923,6 +2076,24 @@ impl AxoService {
         let icon = title.as_ref().and_then(|_| live.session.icon());
         live.session
             .set_info(title, icon, axo::NameSource::User)
+            .await
+            .map(|_| ())
+            .map_err(axo_error)
+    }
+
+    /// Sets the session's icon, keeping its name and who named it. `None` or a blank icon
+    /// clears it. An unnamed session becomes the user's, so automatic generation, which
+    /// writes a name and an icon together, leaves the choice alone.
+    pub(crate) async fn set_icon(
+        &self,
+        folder: &Path,
+        id: &str,
+        icon: Option<String>,
+    ) -> Result<(), ApiError> {
+        let live = self.live(folder, id).await?;
+        let source = live.session.name_source().unwrap_or(axo::NameSource::User);
+        live.session
+            .set_info(live.session.name(), icon, source)
             .await
             .map(|_| ())
             .map_err(axo_error)
@@ -2777,6 +2948,7 @@ async fn build_readonly_state(
         extension_diagnostics: Vec::new(),
         session_tools: Vec::new(),
         read_only: true,
+        blocked: None,
         is_child: header.spawn.is_some(),
     })
 }

@@ -9,7 +9,7 @@ use crate::{
     stream::{StreamReader, StreamWriter},
 };
 use axome_core::Host;
-use axome_protocol::rpc::Open;
+use axome_protocol::rpc::{Open, WireError};
 use std::sync::Arc;
 use tokio::sync::{watch, Mutex};
 
@@ -61,6 +61,8 @@ pub(crate) async fn serve_open(
                 .await
             {
                 Ok(folder) => drop(folder),
+                // A chat outlives its folder: it is served read-only, without a claim.
+                Err(WireError::FolderMissing { .. }) => {}
                 Err(error) => return writer.refuse(error).await,
             }
             chat_stream::run(

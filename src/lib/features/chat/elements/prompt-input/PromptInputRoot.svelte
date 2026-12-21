@@ -63,7 +63,7 @@
   import { blobBase64, fileReference, onHost, readAttachment, uniqueName } from './attachments'
   import { listedMentions, mentionAt, mentionLister, outsidePrefix, type Listing } from './mentions'
   import { cn } from '$lib/utils/cn'
-  import { KeyHint } from '../key-hint'
+  import { KeyHint } from '$lib/components/ui/kbd'
   import PromptTextView from './PromptTextView.svelte'
   import { createPredictRequester, type TypedRun } from './predict'
 
@@ -73,6 +73,7 @@
     blocked = null,
     paused = false,
     placeholder,
+    hints = false,
     commands,
     models = [],
     extensions = null,
@@ -105,6 +106,8 @@
     /** Pause submissions without making the draft read-only. */
     paused?: boolean
     placeholder: string
+    /** Name the composer's triggers beside the placeholder; the field's accessible name stays `placeholder`. */
+    hints?: boolean
     commands: ChatCommand[]
     models?: ChatModel[]
     extensions?: ExtensionsState | null
@@ -1153,8 +1156,21 @@
   {/if}
   <div class={cn('relative', textOpen && 'hidden')}>
     <div bind:this={host} {@attach keys.scope(() => scope)}></div>
-    {#if !parts.length}<span class="pointer-events-none absolute top-3 left-4 text-base text-subtle">{placeholder}</span
-      >{/if}
+    {#if !parts.length}
+      <span
+        aria-hidden="true"
+        class="pointer-events-none absolute top-3 right-4 left-4 flex items-baseline gap-3 truncate text-base text-subtle"
+      >
+        {placeholder}
+        {#if hints}
+          <span data-slot="prompt-hints" class="flex min-w-0 gap-3 text-sm">
+            <span><span class="font-mono text-muted">/</span> commands</span>
+            <span><span class="font-mono text-muted">@</span> files</span>
+            {#if notes}<span><span class="font-mono text-muted">#</span> notes</span>{/if}
+          </span>
+        {/if}
+      </span>
+    {/if}
   </div>
   {#if start || end || sendButton}
     <div class="flex items-center gap-1.5 px-2.5 pt-1 pb-2.5">

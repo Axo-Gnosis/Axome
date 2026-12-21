@@ -63,3 +63,13 @@ pub struct ChatCopied {
     pub folder_path: String,
     pub session_id: String,
 }
+
+/// The chat a move created. The original is Done unless `source_open` says why not.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatMoved {
+    pub folder_path: String,
+    pub session_id: String,
+    /// Why the original could not be marked Done; the copy exists either way.
+    pub source_open: Option<String>,
+}

@@ -59,7 +59,7 @@ test('quit checks all retained chat input and invalidates consent when an in-fli
       restore()
     }
   })
-  const callbacks = { onSessionId() {}, onMissing() {}, onFolderMissing() {}, onInfo() {}, onChild() {} }
+  const callbacks = { onSessionId() {}, onMissing() {}, onInfo() {}, onChild() {} }
   const item = retainChat('/other', 'session', { title: 'Background' })
   const { controller } = ensureEntry(item, callbacks)
   const plan = retainChat('/project', null, { title: 'Plan' })

@@ -37,6 +37,19 @@ export function parseWorkspaceLink(link: string): { host: string; path: string }
   }
 }
 
+/**
+ * Display only: an absolute path split into its folder name and what leads to it, with
+ * `home` (the user's home on that machine) written as `~`.
+ */
+export function shortPath(path: string, home: string | null): { prefix: string; name: string } {
+  const base = home?.replace(/\/+$/, '')
+  const short = base && (path === base || path.startsWith(`${base}/`)) ? `~${path.slice(base.length)}` : path
+  const slash = short.lastIndexOf('/')
+  return slash === short.length - 1
+    ? { prefix: '', name: short }
+    : { prefix: short.slice(0, slash + 1), name: short.slice(slash + 1) }
+}
+
 /** Edit the original host ID, never a display name that could resolve to a different machine. */
 export function editableLocation(key: string): string {
   const { host, path } = splitLocation(key)

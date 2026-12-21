@@ -18,6 +18,7 @@ export const CHAT_COMMANDS = {
   pickModel: { label: 'Pick Model', context: 'surface', keys: ['Alt+M'] },
   cycleDetails: { label: 'Cycle Work Details', context: 'surface', keys: ['Alt+O'] },
   jumpToQuestion: { label: 'Jump to Open Question', context: 'surface', keys: ['Alt+A'] },
+  moveChat: { label: 'Move Chat or Choose Its Folder', context: 'surface', keys: ['Alt+P'] },
   enterTranscript: { label: 'Move Into the Transcript', context: 'surface', keys: ['Alt+ArrowUp'] },
   pageUp: { label: 'Scroll Transcript Up a Page', context: 'surface', keys: ['PageUp'] },
   pageDown: { label: 'Scroll Transcript Down a Page', context: 'surface', keys: ['PageDown'] },

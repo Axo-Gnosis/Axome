@@ -4,8 +4,11 @@
   import { backend } from '$lib/api/backend'
   import { getHostConnection } from '$lib/api/hostConnection.svelte'
   import { Button, IconButton } from '$lib/components/ui/button'
+  import { KeyHint } from '$lib/components/ui/kbd'
+  import * as Popover from '$lib/components/ui/popover'
   import {
     PaletteDialog,
+    paletteSurfaceVariants,
     PaletteFooter,
     PaletteSearch,
     commandItemVariants,
@@ -13,9 +16,17 @@
   } from '$lib/components/ui/command'
   import { openFolderPicker } from '$lib/features/app-actions/actions.svelte'
   import { recentFolders } from '$lib/features/inbox/state.svelte'
+  import { outcomeUnknown } from '$lib/api/client.protocol'
   import { getErrorMessage, isFolderMissing } from '$lib/utils/client-error'
   import { machineStatus } from '$lib/features/machines/machineStatus'
-  import { getMachines, machineName, resolveMachine } from '$lib/features/machines/state.svelte'
+  import {
+    chatsHomeLabel,
+    getMachines,
+    isMachineConnected,
+    machineName,
+    resolveMachine,
+    shortLocation
+  } from '$lib/features/machines/state.svelte'
   import { StatusDot } from '$lib/components/ui/status-dot'
   import { openMachines } from '$lib/features/machines/actions'
   import { getActiveFolderPath } from '$lib/features/workbench/focus.svelte'
@@ -41,7 +52,14 @@
   import { createTrackedAsyncLoad } from '$lib/utils/trackedAsyncLoad.svelte'
   import PathBar from './PathBar.svelte'
   import { goToFolder } from './actions'
-  import { closeBrowser, completeSelection, getBrowserRequest, isSelection } from './state.svelte'
+  import {
+    closeBrowser,
+    completeDestination,
+    completeSelection,
+    getBrowserRequest,
+    isDestination,
+    isSelection
+  } from './state.svelte'
 
   type Location = { key: string; label: string; detail: string; section: string } & (
     | { kind: 'folder'; path: string }
@@ -59,13 +77,22 @@
   const previewLoad = createTrackedAsyncLoad<string | null>()
   let request = $derived(getBrowserRequest())
   let selection = $derived(request && isSelection(request) ? request : null)
+  // A destination is a folder on any machine, committed from the footer: rows only choose it.
+  let destination = $derived(request && isDestination(request) ? request : null)
   // Picking a file lists files beside folders; Enter browses folders and Ctrl+Enter picks the open one.
   let pickingFiles = $derived(selection?.kind === 'select-file')
   let open = $derived(request !== null)
+  // The control that asked, while it is still on screen; without one the palette is a centred dialog.
+  let anchor = $derived(request && 'anchor' in request && request.anchor?.isConnected ? request.anchor : null)
+  let label = $derived(
+    destination ? destination.title : pickingFiles ? 'Select File' : selection ? 'Select Folder' : 'Open Folder'
+  )
   let input = $state<HTMLInputElement | null>(null)
   let list = $state<HTMLDivElement | null>(null)
   // Null is the locations list. Machines are locations, never a filesystem parent.
   let path = $state<string | null>(null)
+  // Guarded: bits-ui re-reads a trigger's `disabled` while tearing it down, after `path` is already null.
+  const atRoot = $derived(!path || parentFolder(path) === path)
   let search = $state('')
   let selectedKey = $state<string | null>(null)
   let editOrigin = $state<EditOrigin | null>(null)
@@ -80,16 +107,27 @@
   let enteringMachine = $state<string | null>(null)
   let choosingFolder = $state(false)
   let systemPickerOpen = $state(false)
+  // A destination's action must not be abandoned midway.
+  let dismissible = $derived(!(destination && choosingFolder))
   let navigation = 0
   let pointerPosition: { x: number; y: number } | null = null
 
   let currentFolder = $derived(getActiveFolderPath())
   const missingRecentPaths = new SvelteSet<string>()
   const machines = $derived(getMachines())
+  const hosts = $derived([null, ...machines.map(({ id }) => id)])
   const recents = $derived(
-    [null, ...machines.map(({ id }) => id)]
+    hosts
       .flatMap((host) => recentFolders(host))
-      .filter((folder) => folder !== currentFolder)
+      .filter((folder) => folder !== currentFolder && folder !== destination?.exclude)
+  )
+  const chatHomes = $derived(
+    destination
+      ? hosts
+          .filter(isMachineConnected)
+          .flatMap((host) => chatsHomeLabel(host) ?? [])
+          .filter((home) => home !== destination.exclude)
+      : []
   )
   let currentHost = $derived(
     selection ? selection.host : hostOf((editOrigin ? editOrigin.path : path) ?? currentFolder)
@@ -115,7 +153,10 @@
     selection
       ? []
       : [
-          ...(currentFolder ? [folderLocation(currentFolder, 'Current')] : []),
+          ...chatHomes.map((home) => ({ ...folderLocation(home, 'Home'), label: 'Home' })),
+          ...(currentFolder && currentFolder !== destination?.exclude && !chatHomes.includes(currentFolder)
+            ? [folderLocation(currentFolder, 'Current')]
+            : []),
           ...recents
             .filter((path) => !missingRecentPaths.has(path))
             .slice(0, term ? undefined : 8)
@@ -184,9 +225,23 @@
   })
   // Enter can complete a unique partial name. Multiple matches require an explicit choice.
   const needsChoice = $derived(term && rows[0]?.kind === 'machine' && rows[1]?.kind === 'machine')
-  let selected = $derived(rows.find((row) => row.key === selectedKey) ?? (needsChoice ? null : (rows[0] ?? null)))
+  // Inside a folder a destination defaults to that folder, so no row is chosen until asked for.
+  let selected = $derived(
+    rows.find((row) => row.key === selectedKey) ??
+      (needsChoice || (destination && path && !term) ? null : (rows[0] ?? null))
+  )
   let selectedPath = $derived(selected?.kind === 'folder' ? selected.path : null)
+  let target = $derived(destination ? (selectedPath ?? (selected ? null : path)) : null)
   let visiblePreview = $derived(previewPath === selectedPath ? preview : [])
+
+  function onOpenChange(value: boolean): void {
+    if (!value) closeBrowser()
+  }
+
+  function onOpenAutoFocus(event: Event): void {
+    event.preventDefault()
+    focusSearch()
+  }
 
   function focusSearch(): void {
     void tick().then(() => input?.focus())
@@ -237,9 +292,14 @@
     pathError = null
     try {
       if (isSelection(opening)) await completeSelection(chosen, folder, opening)
+      else if (isDestination(opening)) await completeDestination(chosen, opening)
       else await goToFolder(chosen)
     } catch (error) {
-      if (opening === request) pathError = getErrorMessage(error)
+      if (opening !== request) return
+      pathError =
+        isDestination(opening) && outcomeUnknown(error)
+          ? 'The connection dropped. Check the destination before trying again.'
+          : getErrorMessage(error)
     } finally {
       if (opening === request) choosingFolder = false
     }
@@ -462,7 +522,7 @@
       if (event.ctrlKey && path && (!editing || parsed)) void complete(path)
       else if (editing) submitLocation()
       else if (selected) activate(selected)
-      else if (selection?.kind === 'select-folder' && path) void complete(path)
+      else if ((selection?.kind === 'select-folder' || destination) && path) void complete(path)
     } else if (key === 'Escape' && editing) {
       event.preventDefault()
       event.stopPropagation()
@@ -510,6 +570,7 @@
       if (isSelection(opening)) browse(opening.path)
       else {
         showLocations()
+        if (isDestination(opening)) return
         if (opening.host !== undefined) void enterHost(opening.host)
         else if (opening.path) browse(opening.path)
       }
@@ -609,88 +670,70 @@
   {:else}<Icon icon={Settings01Icon} />{/if}
 {/snippet}
 
-<!-- Mount after the initiating dialog so equal-z portals keep this palette on top. -->
-{#if open}
-  <PaletteDialog
-    {open}
-    onOpenChange={(value) => {
-      if (!value) closeBrowser()
-    }}
-    label={pickingFiles ? 'Select File' : selection ? 'Select Folder' : 'Open Folder'}
-    onkeydown={handleKey}
-    onOpenAutoFocus={(event) => {
-      event.preventDefault()
-      focusSearch()
-    }}
-  >
-    <PaletteSearch>
-      {#snippet children(inputClass)}
-        <input
-          bind:this={input}
-          bind:value={() => search, handleInput}
-          class={cn(inputClass, editing && 'font-mono')}
-          role="combobox"
-          aria-label={editing
-            ? 'Location'
-            : path
-              ? `Filter ${pickingFiles ? 'files' : 'folders'} or enter a path`
-              : 'Search locations or enter a path'}
-          aria-expanded={true}
-          aria-controls={`${id}-locations`}
-          aria-activedescendant={selected ? `${id}-row-${rows.indexOf(selected)}` : undefined}
-          aria-autocomplete="list"
-          aria-invalid={pathError !== null}
-          placeholder={editing
-            ? 'Enter a path…'
-            : path
-              ? `Filter ${pickingFiles ? 'files' : 'folders'} or enter a path…`
-              : 'Search locations or enter a path…'}
-          spellcheck={false}
-          autocomplete="off"
-          onkeydown={handleSearchKey}
-        />
-      {/snippet}
-    </PaletteSearch>
+{#snippet palette()}
+  <PaletteSearch>
+    {#snippet children(inputClass)}
+      <input
+        bind:this={input}
+        bind:value={() => search, handleInput}
+        class={cn(inputClass, editing && 'font-mono')}
+        role="combobox"
+        aria-label={editing
+          ? 'Location'
+          : path
+            ? `Filter ${pickingFiles ? 'files' : 'folders'} or enter a path`
+            : 'Search locations or enter a path'}
+        aria-expanded={true}
+        aria-controls={`${id}-locations`}
+        aria-activedescendant={selected ? `${id}-row-${rows.indexOf(selected)}` : undefined}
+        aria-autocomplete="list"
+        aria-invalid={pathError !== null}
+        placeholder={editing
+          ? 'Enter a path…'
+          : path
+            ? `Filter ${pickingFiles ? 'files' : 'folders'} or enter a path…`
+            : 'Search locations or enter a path…'}
+        spellcheck={false}
+        autocomplete="off"
+        onkeydown={handleSearchKey}
+      />
+    {/snippet}
+  </PaletteSearch>
 
-    <div class="flex min-w-0 items-center gap-1 border-b border-edge bg-surface/60 px-2 py-1">
-      {#if path}
-        {#if !selection}
-          <IconButton size="md" tooltip="Locations" shortcut="Alt+Home" onclick={() => showLocations()}>
-            <Icon icon={ArrowLeft02Icon} size={14} />
-          </IconButton>
-        {/if}
-        <PathBar {path} onnavigate={browse} onhosts={() => showLocations(true)} hostPinned={selection !== null} />
-      {:else}
-        <span class="min-w-0 flex-1 px-1 text-xs text-muted">Locations</span>
-      {/if}
+  <div class="flex min-w-0 items-center gap-1 border-b border-edge bg-surface/60 px-2 py-1">
+    {#if path}
       {#if !selection}
-        <Button variant="ghost" size="xs" onclick={() => showLocations(true)}
-          ><Icon icon={ServerIcon} size={12} />Machines</Button
-        >
+        <IconButton size="md" tooltip="Locations" shortcut="Alt+Home" onclick={() => showLocations()}>
+          <Icon icon={ArrowLeft02Icon} size={14} />
+        </IconButton>
       {/if}
-      {#if path}
-        <IconButton
-          size="md"
-          tooltip="Parent Folder"
-          shortcut="Left"
-          disabled={parentFolder(path) === path}
-          onclick={goUp}
-        >
-          <Icon icon={ArrowUp02Icon} size={14} />
-        </IconButton>
-        <IconButton size="md" tooltip="Edit Location" shortcut="Ctrl+L" onclick={() => void editLocation()}>
-          <Icon icon={FolderOpenIcon} size={14} />
-        </IconButton>
-        <IconButton
-          size="md"
-          tooltip={`${showHidden ? 'Hide' : 'Show'} Hidden ${pickingFiles ? 'Files' : 'Folders'}`}
-          active={showHidden}
-          onclick={() => {
-            showHidden = !showHidden
-          }}
-        >
-          {#if showHidden}<Icon icon={EyeOffIcon} size={14} />{:else}<Icon icon={EyeIcon} size={14} />{/if}
-        </IconButton>
+      <PathBar {path} onnavigate={browse} onhosts={() => showLocations(true)} hostPinned={selection !== null} />
+    {:else}
+      <span class="min-w-0 flex-1 px-1 text-xs text-muted">Locations</span>
+    {/if}
+    {#if !selection}
+      <Button variant="ghost" size="xs" onclick={() => showLocations(true)}
+        ><Icon icon={ServerIcon} size={12} />Machines</Button
+      >
+    {/if}
+    {#if path}
+      <IconButton size="md" tooltip="Parent Folder" shortcut="Left" disabled={atRoot} onclick={goUp}>
+        <Icon icon={ArrowUp02Icon} size={14} />
+      </IconButton>
+      <IconButton size="md" tooltip="Edit Location" shortcut="Ctrl+L" onclick={() => void editLocation()}>
+        <Icon icon={FolderOpenIcon} size={14} />
+      </IconButton>
+      <IconButton
+        size="md"
+        tooltip={`${showHidden ? 'Hide' : 'Show'} Hidden ${pickingFiles ? 'Files' : 'Folders'}`}
+        active={showHidden}
+        onclick={() => {
+          showHidden = !showHidden
+        }}
+      >
+        {#if showHidden}<Icon icon={EyeOffIcon} size={14} />{:else}<Icon icon={EyeIcon} size={14} />{/if}
+      </IconButton>
+      {#if !destination}
         <Button
           variant={selection ? 'accent' : 'ghost'}
           size="xs"
@@ -700,117 +743,139 @@
           >{selection ? 'Select Folder' : 'Open Folder'}</Button
         >
       {/if}
-      {#if platform.native && currentHost === null && !pickingFiles}
-        <IconButton
-          size="md"
-          tooltip={selection ? 'Select with System Dialog' : 'Open with System Dialog'}
-          disabled={choosingFolder || systemPickerOpen}
-          onclick={() => void pickFolder()}
-        >
-          <Icon icon={FolderOpenIcon} size={14} />
-        </IconButton>
-      {/if}
-    </div>
-
-    {#if pathError || enteringMachine}
-      <div class="px-3 py-2 text-sm {pathError ? 'text-danger' : 'text-muted'}" role="status">
-        {pathError ?? `Opening ${enteringMachine}…`}
-      </div>
     {/if}
-    <div class={cn('grid min-h-0', path && 'grid-cols-2')}>
-      <div
-        bind:this={list}
-        id={`${id}-locations`}
-        role="listbox"
-        aria-label={path ? 'Folders' : 'Locations'}
-        aria-busy={folderLoad.loading || enteringMachine !== null || choosingFolder || systemPickerOpen}
-        class="max-h-[50vh] min-h-0 [scroll-padding-block:0.5rem] overflow-y-auto p-1"
+    {#if platform.native && currentHost === null && !pickingFiles && !destination}
+      <IconButton
+        size="md"
+        tooltip={selection ? 'Select with System Dialog' : 'Open with System Dialog'}
+        disabled={choosingFolder || systemPickerOpen}
+        onclick={() => void pickFolder()}
       >
-        {#each rows as row, index (row.key)}
-          {#if index === 0 || rows[index - 1].section !== row.section}
-            {#if index > 0}<div class="-mx-1 my-1 h-px bg-edge"></div>{/if}
-            <div class={commandGroupHeadingVariants()}>{row.section}</div>
-          {/if}
-          <button
-            type="button"
-            role="option"
-            id={`${id}-row-${index}`}
-            tabindex="-1"
-            aria-selected={selected?.key === row.key}
-            data-selected={selected?.key === row.key ? '' : undefined}
-            class={cn(commandItemVariants(), 'w-full min-w-0 text-left focus-visible:shadow-focus-ring')}
-            onpointermove={(event) => pointerSelect(event, row)}
-            onmousedown={(event) => event.preventDefault()}
-            onclick={() => {
-              if (selection && (row.kind === 'folder' || row.kind === 'file')) selectedKey = row.key
-              else activate(row, row.kind === 'folder')
-            }}
-            ondblclick={() => {
-              if (selection && (row.kind === 'folder' || row.kind === 'file')) activate(row)
-            }}
-          >
-            {@render locationIcon(row)}
-            <span class="min-w-0 truncate">{row.kind === 'machine' ? machineName(row.host) : row.label}</span>
-            {#if row.kind === 'machine' && row.host}
-              <StatusDot tone={machineStatus(row.state).tone} label={machineStatus(row.state).text} />
-            {/if}
-            {#if !path && row.detail}<span class="ml-auto min-w-0 truncate text-xs text-subtle" title={row.detail}
-                >{row.detail}</span
-              >{/if}
-            {#if row.kind === 'folder' || row.kind === 'machine'}<Icon
-                icon={ChevronRightIcon}
-                class={path ? 'ml-auto' : ''}
-              />{/if}
-          </button>
-        {:else}
-          <div class="px-2 py-6 text-center text-sm text-muted" role="status">
-            {#if folderError}<span class="text-danger">{folderError}</span>
-            {:else if folderLoad.loading}Loading…
-            {:else if term}No matching {path ? (pickingFiles ? 'entries' : 'folders') : 'locations'}.
-            {:else}{pickingFiles ? 'Empty folder.' : 'No folders.'}{/if}
-          </div>
-        {/each}
-      </div>
-      {#if path}
-        <section
-          class="max-h-[50vh] min-h-0 overflow-y-auto border-l border-edge bg-surface p-1"
-          aria-label="Folder contents"
-        >
-          <div class={cn(commandGroupHeadingVariants(), 'truncate font-mono')}>
-            {selected?.kind === 'folder' ? `${selected.label}/` : 'Folder contents'}
-          </div>
-          {#if previewError}<p class="px-2 py-2 text-sm text-danger">{previewError}</p>
-          {:else if previewLoad.loading}<p class="px-2 py-2 text-sm text-muted">Loading…</p>
-          {:else if visiblePreview.length === 0}<p class="px-2 py-2 text-sm text-subtle">
-              {selectedPath ? 'Empty folder.' : selected?.kind === 'file' ? 'No preview.' : 'Select a folder.'}
-            </p>
-          {:else}
-            {#each visiblePreview as entry (entry.path)}
-              {#if entry.is_dir}
-                <button
-                  type="button"
-                  tabindex="-1"
-                  class={cn(
-                    commandItemVariants(),
-                    'w-full min-w-0 text-left hover:bg-overlay focus-visible:shadow-focus-ring'
-                  )}
-                  onclick={() => browse(entry.path)}
-                >
-                  <FileIcon filename={entry.name} folder size={16} /><span class="truncate">{entry.name}</span><Icon
-                    icon={ChevronRightIcon}
-                    class="ml-auto"
-                  />
-                </button>
-              {:else}
-                <div class="flex min-w-0 items-center gap-2 px-2 py-1.5 text-sm text-muted">
-                  <FileIcon filename={entry.name} size={16} /><span class="truncate">{entry.name}</span>
-                </div>
-              {/if}
-            {/each}
-          {/if}
-        </section>
-      {/if}
+        <Icon icon={FolderOpenIcon} size={14} />
+      </IconButton>
+    {/if}
+  </div>
+
+  {#if pathError || enteringMachine}
+    <div class="px-3 py-2 text-sm {pathError ? 'text-danger' : 'text-muted'}" role="status">
+      {pathError ?? `Opening ${enteringMachine}…`}
     </div>
+  {:else if destination?.note}
+    <div class="px-3 py-2 text-sm text-muted">{destination.note}</div>
+  {/if}
+  <div class={cn('grid min-h-0', path && 'grid-cols-2')}>
+    <div
+      bind:this={list}
+      id={`${id}-locations`}
+      role="listbox"
+      aria-label={path ? 'Folders' : 'Locations'}
+      aria-busy={folderLoad.loading || enteringMachine !== null || choosingFolder || systemPickerOpen}
+      class="max-h-[50vh] min-h-0 [scroll-padding-block:0.5rem] overflow-y-auto p-1"
+    >
+      {#each rows as row, index (row.key)}
+        {#if index === 0 || rows[index - 1].section !== row.section}
+          {#if index > 0}<div class="-mx-1 my-1 h-px bg-edge"></div>{/if}
+          <div class={commandGroupHeadingVariants()}>{row.section}</div>
+        {/if}
+        <button
+          type="button"
+          role="option"
+          id={`${id}-row-${index}`}
+          tabindex="-1"
+          aria-selected={selected?.key === row.key}
+          data-selected={selected?.key === row.key ? '' : undefined}
+          class={cn(commandItemVariants(), 'w-full min-w-0 text-left focus-visible:shadow-focus-ring')}
+          onpointermove={(event) => pointerSelect(event, row)}
+          onmousedown={(event) => event.preventDefault()}
+          onclick={() => {
+            if ((selection || destination) && (row.kind === 'folder' || row.kind === 'file')) selectedKey = row.key
+            else activate(row, row.kind === 'folder')
+          }}
+          ondblclick={() => {
+            if (selection && (row.kind === 'folder' || row.kind === 'file')) activate(row)
+            else if (destination && row.kind === 'folder') browse(row.path)
+          }}
+        >
+          {@render locationIcon(row)}
+          <span class="min-w-0 truncate">{row.kind === 'machine' ? machineName(row.host) : row.label}</span>
+          {#if row.kind === 'machine' && row.host}
+            <StatusDot tone={machineStatus(row.state).tone} label={machineStatus(row.state).text} />
+          {/if}
+          {#if !path && row.detail}<span class="ml-auto min-w-0 truncate text-xs text-subtle" title={row.detail}
+              >{row.detail}</span
+            >{/if}
+          {#if row.kind === 'folder' || row.kind === 'machine'}<Icon
+              icon={ChevronRightIcon}
+              class={path ? 'ml-auto' : ''}
+            />{/if}
+        </button>
+      {:else}
+        <div class="px-2 py-6 text-center text-sm text-muted" role="status">
+          {#if folderError}<span class="text-danger">{folderError}</span>
+          {:else if folderLoad.loading}Loading…
+          {:else if term}No matching {path ? (pickingFiles ? 'entries' : 'folders') : 'locations'}.
+          {:else}{pickingFiles ? 'Empty folder.' : 'No folders.'}{/if}
+        </div>
+      {/each}
+    </div>
+    {#if path}
+      <section
+        class="max-h-[50vh] min-h-0 overflow-y-auto border-l border-edge bg-surface p-1"
+        aria-label="Folder contents"
+      >
+        <div class={cn(commandGroupHeadingVariants(), 'truncate font-mono')}>
+          {selected?.kind === 'folder' ? `${selected.label}/` : 'Folder contents'}
+        </div>
+        {#if previewError}<p class="px-2 py-2 text-sm text-danger">{previewError}</p>
+        {:else if previewLoad.loading}<p class="px-2 py-2 text-sm text-muted">Loading…</p>
+        {:else if visiblePreview.length === 0}<p class="px-2 py-2 text-sm text-subtle">
+            {selectedPath ? 'Empty folder.' : selected?.kind === 'file' ? 'No preview.' : 'Select a folder.'}
+          </p>
+        {:else}
+          {#each visiblePreview as entry (entry.path)}
+            {#if entry.is_dir}
+              <button
+                type="button"
+                tabindex="-1"
+                class={cn(
+                  commandItemVariants(),
+                  'w-full min-w-0 text-left hover:bg-overlay focus-visible:shadow-focus-ring'
+                )}
+                onclick={() => browse(entry.path)}
+              >
+                <FileIcon filename={entry.name} folder size={16} /><span class="truncate">{entry.name}</span><Icon
+                  icon={ChevronRightIcon}
+                  class="ml-auto"
+                />
+              </button>
+            {:else}
+              <div class="flex min-w-0 items-center gap-2 px-2 py-1.5 text-sm text-muted">
+                <FileIcon filename={entry.name} size={16} /><span class="truncate">{entry.name}</span>
+              </div>
+            {/if}
+          {/each}
+        {/if}
+      </section>
+    {/if}
+  </div>
+  {#if destination}
+    {@const place = target ? shortLocation(target) : null}
+    <PaletteFooter>
+      <span class="min-w-0 truncate font-mono" title={target ?? undefined}>
+        {#if place}{place.prefix}<span class="text-fg">{place.name}</span>{:else}Choose a folder{/if}
+      </span>
+      <Button
+        variant="accent"
+        size="xs"
+        class="shrink-0"
+        disabled={!target || choosingFolder || (editing && !parsed)}
+        onclick={() => target && void complete(target)}
+      >
+        {choosingFolder ? 'Working…' : destination.action}
+        <KeyHint keys="Enter" class="text-ground/70" />
+      </Button>
+    </PaletteFooter>
+  {:else}
     <PaletteFooter
       hints={[
         {
@@ -835,5 +900,35 @@
       ]}
       dismiss={editing ? 'cancel' : 'close'}
     />
+  {/if}
+{/snippet}
+
+<!-- Mount after the initiating dialog so equal-z portals keep this palette on top. -->
+{#if open && anchor}
+  <!-- Asked for from a control: open against it, so the palette stays where the pointer is. -->
+  <Popover.Root {open} {onOpenChange}>
+    <Popover.Content
+      customAnchor={anchor}
+      side="top"
+      align="start"
+      aria-label={label}
+      class={paletteSurfaceVariants({
+        class: 'max-h-(--bits-popover-content-available-height) w-176 max-w-[calc(100vw-1.5rem)] p-0'
+      })}
+      interactOutsideBehavior={dismissible ? 'close' : 'ignore'}
+      escapeKeydownBehavior={dismissible ? 'close' : 'ignore'}
+      onInteractOutside={(event) => {
+        // Its own control toggles it; closing here first would make that press reopen it.
+        if (event.target instanceof Node && anchor.contains(event.target)) event.preventDefault()
+      }}
+      onkeydown={handleKey}
+      {onOpenAutoFocus}
+    >
+      {@render palette()}
+    </Popover.Content>
+  </Popover.Root>
+{:else if open}
+  <PaletteDialog {open} {onOpenChange} {label} {dismissible} onkeydown={handleKey} {onOpenAutoFocus}>
+    {@render palette()}
   </PaletteDialog>
 {/if}

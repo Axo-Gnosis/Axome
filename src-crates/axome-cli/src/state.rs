@@ -1532,6 +1532,7 @@ pub(crate) fn test_chat() -> ChatState {
         session_tools: vec![],
         toolbox: Default::default(),
         read_only: false,
+        blocked: None,
         is_child: false,
     }
 }

@@ -6,6 +6,7 @@ import { createExtensionsState, type ExtensionsState } from '$lib/features/setti
 import type {
   ChatAnswer,
   ChatBlock,
+  ChatBlocked,
   ChatChanges,
   ChatEntry,
   ChatEvent,
@@ -31,7 +32,6 @@ type ChatTarget =
 export interface ChatCallbacks {
   onSessionId: (sessionId: string) => void
   onMissing: () => void
-  onFolderMissing: () => void
   onInfo: (title: string | null, icon: string | null) => void
   onChild: () => void
 }
@@ -227,6 +227,11 @@ export class ChatController {
 
   get readOnly(): boolean {
     return this.state?.readOnly ?? false
+  }
+
+  /** Why the chat is read-only although it is not Done: its folder is gone, or it could not open. */
+  get blocked(): ChatBlocked | null {
+    return this.state?.blocked ?? null
   }
 
   get extensions(): ExtensionsState | null {
@@ -433,7 +438,6 @@ export class ChatController {
         this.connection = 'closed'
         this.error = event.message || (event.missing ? 'The axo session no longer exists.' : null)
         if (event.missing) this.#callbacks?.onMissing()
-        else if (event.folderMissing) this.#callbacks?.onFolderMissing()
         break
       case 'reconnecting':
         this.connection = 'reconnecting'
@@ -615,6 +619,11 @@ export class ChatController {
   /** Names the chat; null clears the name. Resolves to the error message, or null. */
   setTitle(title: string | null): Promise<string | null> {
     return this.#attempt((folder, id) => backend.chat.setTitle(folder, id, title))
+  }
+
+  /** Sets the chat's icon; null clears it. Resolves to the error message, or null. */
+  setIcon(icon: string | null): Promise<string | null> {
+    return this.#attempt((folder, id) => backend.chat.setIcon(folder, id, icon))
   }
 
   /** Asks the model for a new title and icon. Resolves to the error message, or null. */
@@ -839,6 +848,13 @@ export class ChatController {
  * feedback, and an unmounted question or inline edit would drop its keyboard stops or move focus
  * when recreated.
  */
+/** Controller operations resolve to an error message; show it like any other axo failure. */
+export function reportFailure(operation: Promise<string | null>): void {
+  void operation.then((error) => {
+    if (error) notify.error('axo', error)
+  })
+}
+
 export function interactiveTurnIds(controller: ChatController, turns: Turn[]): string[] {
   const live = controller.state?.live
   const editing = controller.editing?.entryId

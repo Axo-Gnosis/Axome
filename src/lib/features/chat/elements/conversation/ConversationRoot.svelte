@@ -29,6 +29,7 @@
     row,
     tail,
     rail = true,
+    header,
     children,
     footer,
     onAskVisibility,
@@ -44,6 +45,8 @@
     tail?: Snippet
     /** The turn rail, and the short-chat top spacer that lets the first turn rest at the bottom as the rail expects. */
     rail?: boolean
+    /** Stays above the transcript, outside the scroller; turns fade under it once scrolled. */
+    header?: Snippet
     children?: Snippet
     footer?: Snippet
     onAskVisibility?: (visibleCallIds: string[]) => void
@@ -73,6 +76,7 @@
   )
   const pinned = $derived(controller ? interactiveTurnIds(controller, turns) : [])
   let atBottom = $state(restoredReading === null)
+  let scrolled = $state(false)
   let activeTurnId = $state<string | null>(null)
   let viewportWidth = $state(0)
   let viewportHeight = $state(0)
@@ -194,7 +198,9 @@
   }
 
   function updateAtBottom() {
-    if (!viewport?.isConnected || changing) return
+    if (!viewport?.isConnected) return
+    scrolled = viewport.scrollTop > 0
+    if (changing) return
     const maxTop = Math.max(0, viewport.scrollHeight - viewport.clientHeight)
     // Our corrections and the clamps they absorbed land on settledTop (or the new maxTop when content shrinks);
     // anything else is navigation (wheel, scrollbar, keys, in-page links, focus scrolling).
@@ -592,6 +598,20 @@
   class="flex min-h-0 flex-1 flex-col"
   {@attach enterFromBelow}
 >
+  {#if header}
+    <!-- Spans the pane, not the transcript column: the header names the whole view. -->
+    <div class="shrink-0 px-2">
+      <!-- The mirror of the composer's fade: turns dissolve under the header instead of cutting off. -->
+      <div
+        class={cn(
+          'after:duration-fast relative z-10 after:pointer-events-none after:absolute after:inset-x-0 after:top-full after:h-8 after:bg-linear-to-b after:from-ground after:from-20% after:to-transparent after:transition-opacity',
+          !scrolled && 'after:opacity-0'
+        )}
+      >
+        {@render header()}
+      </div>
+    </div>
+  {/if}
   <div class="relative flex min-h-0 flex-1 flex-col">
     <div
       bind:this={viewport}

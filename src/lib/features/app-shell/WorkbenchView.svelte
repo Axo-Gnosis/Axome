@@ -39,7 +39,11 @@
 
   let focusedFolderPath = $derived(getActiveFolderPath())
   let selectedItem = $derived(getSelectedItem())
-  let surfaceFolderPath = $derived(selectedItem?.folderPath ?? null)
+  const chatEntry = $derived(getSelectedChatEntry())
+  // A chat whose folder is gone still shows; the folder's rail and panels have nothing to load.
+  let surfaceFolderPath = $derived(
+    selectedItem && chatEntry?.controller.blocked?.kind !== 'folderMissing' ? selectedItem.folderPath : null
+  )
   let rightTabs = $derived(getRightTabs())
   let splitOpen = $derived(isSplitOpen())
   let workMode = $derived(isWorkMode())
@@ -51,7 +55,6 @@
   let rightPanelOpen = $derived(isRightPanelOpen())
   let rightPanelView = $derived(getRightPanelView())
   const preview = $derived(getTerminalPreview())
-  const chatEntry = $derived(getSelectedChatEntry())
   const chatNow = useChatClock(() => chatEntry?.controller.state ?? null)
   const memoryBank = useFolderMemoryBank(() => chatEntry?.controller.folderPath ?? null)
 

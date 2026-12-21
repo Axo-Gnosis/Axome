@@ -1,4 +1,4 @@
-import { getErrorMessage, isFolderMissing } from '$lib/utils/client-error'
+import { getErrorMessage } from '$lib/utils/client-error'
 import { hostOf, splitLocation } from '$lib/utils/location'
 import type { Carrier, StreamLink } from './carrier'
 import type { ChatEvent, FileContent, LspEvent, PtyEvent, TerminalIdentity } from '$lib/types/backend'
@@ -577,7 +577,6 @@ export function createStreams(options: StreamsOptions): Streams {
     owner.sinks.onEvent({
       type: 'closed',
       message: getErrorMessage(error),
-      folderMissing: isFolderMissing(error),
       missing: kind === 'not_found'
     })
     owner.socket?.close()

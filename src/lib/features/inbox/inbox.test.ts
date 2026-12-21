@@ -230,13 +230,13 @@ test('highlights merge overlapping case-insensitive matches', () => {
   ])
 })
 
-test('a chat can be stopped while busy, finished or copied only when idle, and nothing offline', () => {
+test('a chat can be stopped while busy, finished only when idle, moved either way, and nothing offline', () => {
   const can = (done: boolean, tone: Tone, offline = false) =>
     Object.entries(chatActions({ done, tone, offline }))
       .filter(([, allowed]) => allowed)
       .map(([name]) => name)
-  assert.deepEqual(can(false, 'idle'), ['canFinish', 'canCopy'])
-  assert.deepEqual(can(false, 'waiting'), ['canStop'])
-  assert.deepEqual(can(true, 'idle'), ['canCopy', 'canReopen'])
+  assert.deepEqual(can(false, 'idle'), ['canFinish', 'canMove'])
+  assert.deepEqual(can(false, 'waiting'), ['canStop', 'canMove'])
+  assert.deepEqual(can(true, 'idle'), ['canMove', 'canReopen'])
   assert.deepEqual(can(false, 'idle', true), [])
 })

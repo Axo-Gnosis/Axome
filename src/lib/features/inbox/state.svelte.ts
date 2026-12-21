@@ -2,7 +2,7 @@ import { SvelteMap } from 'svelte/reactivity'
 import { backend } from '$lib/api/backend'
 import { chatHostKey } from '$lib/features/chat/identity'
 import { createHostFeed, type Host, type HostFeed, type RefreshReason } from '$lib/features/machines/hostFeed.svelte'
-import { chatsHomeLabel, machineName } from '$lib/features/machines/state.svelte'
+import { chatsHomeLabel } from '$lib/features/machines/state.svelte'
 import type { ChatRow } from '$lib/types/backend'
 import { hostOf } from '$lib/utils/location'
 import { folderName } from '$lib/utils/paths'
@@ -26,12 +26,6 @@ export function isHostListed(host: Host): boolean {
 
 export function folderLabel(folderPath: string): string {
   return chatsHomeLabel(hostOf(folderPath)) === folderPath ? 'Home' : folderName(folderPath)
-}
-
-export function locationLabel(folderPath: string): string {
-  const host = hostOf(folderPath)
-  const label = folderLabel(folderPath)
-  return host ? `${machineName(host)} · ${label}` : label
 }
 
 export function recentFolders(host: Host, limit = 8): string[] {

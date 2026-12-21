@@ -400,6 +400,21 @@ impl SessionIndexService {
             })
     }
 
+    pub(crate) fn is_pinned(&self, id: &str) -> bool {
+        self.db
+            .read()
+            .conn()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM chat_flags WHERE session_id = ?1 AND mark = 'pinned')",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, id, "cannot check the pin");
+                false
+            })
+    }
+
     fn write_flags(
         &self,
         id: &str,

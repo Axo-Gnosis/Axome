@@ -12,7 +12,7 @@ using runes = { [Symbol.dispose]: useRunes() }
 const chats = await import('$lib/features/chat/registry')
 const { clearAllNotifications, getNotifications } = await import('$lib/features/notifications/state.svelte')
 const { getPendingRequest, resolvePendingConfirm } = await import('$lib/features/confirm/service.svelte')
-const { copyChat, markChatDone } = await import('./actions.svelte')
+const { markChatDone, moveChat } = await import('./actions.svelte')
 const { clearFolderFocus, getActiveFolderPath } = await import('./focus.svelte')
 const {
   getDraft,
@@ -33,7 +33,8 @@ const catalog: ChatModelCatalog = {
   roles: [],
   defaultModel: 'model',
   defaultThinking: 'off',
-  defaultServiceTier: 'standard'
+  defaultServiceTier: 'standard',
+  keepsServiceTier: false
 }
 
 function workbench(t: TestContext) {
@@ -112,35 +113,29 @@ test('a background draft whose session the service retired keeps its view, text 
   assert.deepEqual(getNotifications(), [])
 })
 
-test('a chat stream refused because the folder is gone keeps its view and offers Continue / Fork elsewhere', async (t) => {
-  const { attach } = workbench(t)
+test('a chat whose folder is gone opens without a folder claim', async (t) => {
+  const { claim, release } = workbench(t)
+  assert.ok(await openChat({ folderPath: '/other', sessionId: 'kept' }))
+  const missing = { kind: 'folderMissing', path: folderPath, message: 'Folder not found: /project' }
+  claim.mock.mockImplementationOnce(async () => {
+    throw missing
+  })
 
   const id = await openChat({ folderPath, sessionId: 'stored' })
-  assert.ok(id)
-  const controller = chats.getController(id)!
-  await controller.attach()
-  attach.mock.calls[0].arguments[1].onEvent({
-    type: 'closed',
-    message: 'Folder not found: /project',
-    missing: false,
-    folderMissing: true
-  })
-  await setImmediate()
 
-  assert.equal(controller.connection, 'closed')
+  assert.ok(id)
+  assert.equal(getSelectedItem()?.key, id)
+  assert.equal(getActiveFolderPath(), null)
   assert.deepEqual(
-    getOpenItems().map((item) => [item.key, item.sessionId]),
-    [[id, 'stored']]
+    release.mock.calls.map((call) => call.arguments[0]),
+    [folderPath, '/other']
   )
-  assert.deepEqual(
-    getNotifications().map((n) => [n.tone, n.title, n.actions?.map((action) => action.label)]),
-    [['warning', 'Chat folder is gone', ['Continue elsewhere', 'Fork elsewhere']]]
-  )
+  assert.deepEqual(getNotifications(), [])
 })
 
 test('eviction takes the least recent view without unsent work, and never one with it', (t) => {
   workbench(t)
-  const callbacks = { onSessionId() {}, onMissing() {}, onFolderMissing() {}, onInfo() {}, onChild() {} }
+  const callbacks = { onSessionId() {}, onMissing() {}, onInfo() {}, onChild() {} }
   const open = (sessionId: string) => {
     const item = retainChat(folderPath, sessionId)
     chats.ensureEntry(item, callbacks)
@@ -175,11 +170,11 @@ test('eviction takes the least recent view without unsent work, and never one wi
 })
 
 const source = { folderPath, sessionId: 'root', title: 'Root Chat' }
-const copied = { folderPath: '/other', sessionId: 'copy' }
+const moved = { folderPath: '/other', sessionId: 'copy', sourceOpen: null as string | null }
 
-test('Done and Continue preflight root and child work before mutation; Fork leaves both alone', async (t) => {
+test('Done and Move preflight root and child work before mutation', async (t) => {
   workbench(t)
-  const copy = t.mock.method(backend.chats, 'copyTo', async () => copied)
+  const move = t.mock.method(backend.chats, 'moveTo', async () => moved)
   const done = t.mock.method(backend.chats, 'done', async () => {})
   const root = (await openChat(source))!
   const task = { folderPath, sessionId: 'child', rootSessionId: 'root', title: 'Task' }
@@ -189,48 +184,54 @@ test('Done and Continue preflight root and child work before mutation; Fork leav
   chats.getController(child)!.askDrafts.call = ask
   ask.questions.$name.text = 'edited'
 
-  for (const action of [() => markChatDone(folderPath, 'root'), () => copyChat(source, '/other', 'continue')]) {
+  for (const action of [() => markChatDone(folderPath, 'root'), () => moveChat(source, '/other')]) {
     const result = action()
     const message = await confirm(false)
     for (const name of ['Root Chat', 'Task', 'draft', 'Ask answers']) assert.ok(message.includes(name), message)
     assert.equal(await result, false)
   }
-  const stale = copyChat(source, '/other', 'continue')
+  const stale = moveChat(source, '/other')
   ask.questions.$name.text = 'changed during confirmation'
   await confirm(true)
   assert.equal(await stale, false)
-  assert.equal(copy.mock.callCount(), 0)
-  assert.equal(done.mock.callCount(), 0)
-  assert.equal(await copyChat(source, '/other', 'fork'), true)
-  assert.equal(copy.mock.callCount(), 1)
+  assert.equal(move.mock.callCount(), 0)
   assert.equal(done.mock.callCount(), 0)
   assert.deepEqual(chats.getController(root)?.draft, text('unsent'))
   assert.equal(chats.getController(child)?.askDrafts.call, ask)
 })
 
-test('a successful copy is never retried or its source discarded after edits or a failed Done', async (t) => {
+test('a move that went through opens the copy, and never discards a source that changed or stayed open', async (t) => {
   workbench(t)
   const root = (await openChat(source))!
   const controller = chats.getController(root)!
   controller.draft = text('before')
-  const copy = t.mock.method(backend.chats, 'copyTo', async () => copied)
-  copy.mock.mockImplementationOnce(async () => {
+  const move = t.mock.method(backend.chats, 'moveTo', async () => moved)
+  // The source is edited while the move runs; then the service could not mark it Done.
+  move.mock.mockImplementationOnce(async () => {
     controller.draft = text('after')
-    return copied
-  })
-  const done = t.mock.method(backend.chats, 'done', async () => {
-    throw new Error('busy')
-  })
-  for (const attempt of [1, 2]) {
-    const result = copyChat(source, '/other', 'continue')
+    return moved
+  }, 0)
+  move.mock.mockImplementationOnce(async () => ({ ...moved, sourceOpen: 'busy' }), 1)
+  for (const [attempt, title] of [/original kept open/, /original not closed/].entries()) {
+    const result = moveChat(source, '/other')
     await confirm(true)
     assert.equal(await result, true)
-    assert.equal(copy.mock.callCount(), attempt)
-    assert.equal(done.mock.callCount(), attempt - 1)
+    assert.equal(move.mock.callCount(), attempt + 1)
     assert.deepEqual(chats.getController(root)?.draft, text('after'))
-    assert.match(getNotifications()[0].title, /copy.*original/i)
+    assert.match(getNotifications()[0].title, title)
+    assert.equal(getSelectedItem()?.sessionId, 'copy')
     clearAllNotifications()
   }
+
+  // Nothing in the way: the original's view closes and the copy is what shows.
+  controller.draft = []
+  assert.equal(await moveChat(source, '/other'), true)
+  assert.equal(chats.getController(root), undefined)
+  assert.deepEqual(
+    getOpenItems().map((item) => item.sessionId),
+    ['copy']
+  )
+  assert.deepEqual(getNotifications(), [])
 })
 
 test('Done cannot discard a replacement controller even with byte-identical input', async (t) => {
@@ -284,7 +285,7 @@ test('a picker result queued behind another selection cannot close or move the o
   workbench(t)
   const key = (await openDraftAt(folderPath, text('unsent')))!
   const revision = getSelectionRevision()
-  const selected = openChat(copied)
+  const selected = openChat(moved)
   assert.equal(await openDraftAt('/late', [], { key, revision }), null)
   assert.equal(getSelectedItem()?.key, await selected)
   assert.equal(getDraft()?.key, key)

@@ -3,7 +3,7 @@
   import { Button } from '$lib/components/ui/button'
   import { Textarea } from '$lib/components/ui/input'
   import type { ChatReview } from '$lib/types/backend'
-  import { KeyHint } from '../key-hint'
+  import { KeyHint } from '$lib/components/ui/kbd'
   import { chatShortcut } from '$lib/features/chat/keymap/bindings.svelte'
   import { getTranscriptNav } from '$lib/features/chat/keymap/nav.svelte'
   import { getChatKeys } from '$lib/features/chat/keymap/router.svelte'

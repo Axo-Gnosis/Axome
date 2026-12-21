@@ -187,7 +187,7 @@ impl Fixture {
     async fn attach_with_sink(&self, id: &str, attach_id: &str) -> (Events, EventSink<ChatEvent>) {
         let (events, sink) = collector();
         self.service
-            .attach(&self.folder, id, attach_id.into(), sink.clone())
+            .attach(&self.folder, id, false, attach_id.into(), sink.clone())
             .await
             .unwrap();
         (events, sink)
@@ -736,7 +736,7 @@ async fn memory_capture_is_cursor_bound_and_never_recursive() {
     let (writer_events, sink) = collector();
     fixture
         .service
-        .attach(&writer_dir, &writer_id, "writer".into(), sink)
+        .attach(&writer_dir, &writer_id, false, "writer".into(), sink)
         .await
         .unwrap();
     fixture
@@ -1627,7 +1627,7 @@ async fn stale_stream_detach_keeps_replacement_subscriber() {
     for sink in [&first, &second] {
         fixture
             .service
-            .attach(&fixture.folder, &id, "same".into(), sink.clone())
+            .attach(&fixture.folder, &id, false, "same".into(), sink.clone())
             .await
             .unwrap();
     }
@@ -1946,6 +1946,18 @@ async fn first_reply_generates_a_title_and_icon_and_a_rename_keeps_the_icon() {
         .await
         .unwrap();
     assert_eq!(chat("Mine").await.icon.as_deref(), Some("message,bug-01"));
+
+    // An icon alone keeps the name; clearing it clears only the icon.
+    let service = &fixture.service;
+    service
+        .set_icon(&fixture.folder, &id, Some("rocket-01".into()))
+        .await
+        .unwrap();
+    wait_until(|| service.active_chats()[0].icon.as_deref() == Some("rocket-01")).await;
+    assert_eq!(chat("Mine").await.icon.as_deref(), Some("rocket-01"));
+    service.set_icon(&fixture.folder, &id, None).await.unwrap();
+    wait_until(|| service.active_chats()[0].icon.is_none()).await;
+    assert_eq!(chat("Mine").await.icon, None);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2689,7 +2701,7 @@ async fn check_unseen_after_lag(abort: bool) {
     });
     fixture
         .service
-        .attach(&fixture.folder, &id, "a".into(), sink)
+        .attach(&fixture.folder, &id, false, "a".into(), sink)
         .await
         .unwrap();
     events.lock().clear(); // Drop the initial snapshot; the next one is the lag rebuild.
@@ -3577,4 +3589,141 @@ async fn web_search_tool_uses_configured_searxng_backend() {
     assert_eq!(provider, "searxng");
 
     server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_whose_folder_is_gone_or_cannot_open_attaches_read_only() {
+    let fixture = Fixture::new(vec![ScriptedTurn::Reply(reply_text("hello"))]).await;
+    let id = fixture.create().await;
+    let events = fixture.attach(&id, "a").await;
+    fixture.prompt(&id, "first", &events, 1).await;
+    fixture.service.close(&id).await.unwrap();
+
+    let blocked = |events: &Events| match events.lock().first() {
+        Some(ChatEvent::Snapshot { state }) => {
+            assert!(state.read_only);
+            assert!(!state.entries.is_empty());
+            state.blocked.clone()
+        }
+        other => panic!("expected a snapshot, got {other:?}"),
+    };
+    let attach = async |folder_missing: bool, attach_id: &str| {
+        let (events, sink) = collector();
+        fixture
+            .service
+            .attach(&fixture.folder, &id, folder_missing, attach_id.into(), sink)
+            .await
+            .unwrap();
+        events
+    };
+
+    std::fs::remove_dir_all(&fixture.folder).unwrap();
+    let gone = attach(true, "gone").await;
+    assert_eq!(
+        blocked(&gone),
+        Some(axome_protocol::chat::ChatBlocked::FolderMissing {
+            path: fixture.folder.to_string_lossy().into_owned()
+        })
+    );
+
+    // Something that is not a folder now sits at the path, so the session cannot open.
+    std::fs::write(&fixture.folder, "").unwrap();
+    let failed = attach(false, "failed").await;
+    assert!(
+        matches!(blocked(&failed), Some(axome_protocol::chat::ChatBlocked::OpenFailed { message }) if !message.is_empty())
+    );
+    // A session that does not exist is still refused.
+    let (_events, sink) = collector();
+    assert!(matches!(
+        fixture
+            .service
+            .attach(&fixture.folder, "missing", false, "none".into(), sink)
+            .await,
+        Err(crate::errors::ApiError::NotFound(_))
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn release_stops_a_running_chat_so_its_copy_has_nothing_to_resume() {
+    if isolated_reopen_test("release_stops_a_running_chat_so_its_copy_has_nothing_to_resume") {
+        return;
+    }
+    let fixture = Fixture::new(vec![
+        ScriptedTurn::Reply(reply_tool_calls(&[(
+            "call_bg",
+            "bash",
+            json!({"command": "sleep 300", "async": true}),
+        )])),
+        ScriptedTurn::Reply(reply_tool_calls(&[(
+            "call_fg",
+            "bash",
+            json!({"command": "touch fg-started; sleep 300"}),
+        )])),
+    ])
+    .await;
+    let id = fixture.create().await;
+    let events = fixture.attach(&id, "a").await;
+    fixture
+        .service
+        .prompt(&fixture.folder, &id, "req".into(), text_parts("work"))
+        .await
+        .unwrap();
+    wait_until(|| fixture.folder.join("fg-started").exists()).await;
+    assert!(fixture.service.finish(&id).await.is_err());
+
+    fixture.service.release(&id).await.unwrap();
+    wait_until(|| {
+        events.lock().iter().any(|event| {
+            matches!(
+                event,
+                ChatEvent::Entry {
+                    entry: ChatEntry {
+                        body: ChatEntryBody::RunEnd {
+                            outcome: ChatRunOutcome::Aborted,
+                            ..
+                        },
+                        ..
+                    }
+                }
+            )
+        })
+    })
+    .await;
+    {
+        let sessions = fixture.service.sessions.lock();
+        assert!(sessions[&id].idle_and_unadmitted());
+        assert!(sessions[&id]
+            .session
+            .jobs()
+            .iter()
+            .all(|job| job.status == axo::JobStatus::Failed));
+    }
+    // Releasing an idle or unloaded chat changes nothing.
+    fixture.service.release(&id).await.unwrap();
+    fixture.service.release("unloaded").await.unwrap();
+
+    let archive = fixture.dir.join("chat.tar");
+    let elsewhere = fixture.dir.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    fixture
+        .service
+        .pack(&fixture.folder, &id, &archive)
+        .await
+        .unwrap();
+    let copy = fixture.service.unpack(&archive, &elsewhere).await.unwrap();
+    let (opened, sink) = collector();
+    fixture
+        .service
+        .attach(&elsewhere, &copy.session_id, false, "copy".into(), sink)
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let opened = opened.lock();
+    let Some(ChatEvent::Snapshot { state }) = opened.first() else {
+        panic!("expected a snapshot, got {:?}", opened.first());
+    };
+    assert!(!state.read_only && !state.live.running);
+    assert!(state.live.jobs.iter().all(|job| !job.status.is_active()));
+    assert_eq!(opened.len(), 1, "the copy started work: {opened:?}");
+    assert_eq!(fixture.api.requests().len(), 2);
 }

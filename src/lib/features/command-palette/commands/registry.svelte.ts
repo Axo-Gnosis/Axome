@@ -54,7 +54,7 @@ import {
 import { getTasksReactive } from '$lib/features/tasks/state.svelte'
 import { getLastTaskId } from '$lib/features/tasks/service.svelte'
 import { getActiveChat } from '$lib/features/active-work/state.svelte'
-import { showCopyChatDialog } from '$lib/features/inbox/copy.svelte'
+import { moveChatFrom } from '$lib/features/workbench/destination'
 import { chatActions } from '$lib/features/inbox/items'
 import { getChatRow } from '$lib/features/inbox/state.svelte'
 import { closeActiveRightTab, markChatDone } from '$lib/features/workbench/actions.svelte'
@@ -70,7 +70,6 @@ import {
   BellIcon,
   BrainIcon,
   CheckIcon,
-  GitBranchIcon,
   ClipboardPasteIcon,
   CompassIcon,
   FilePlusCornerIcon,
@@ -176,24 +175,16 @@ function folderCommand({
   return { ...definition, visible: when, canRun: when }
 }
 
-function chatCommand(
-  id: string,
-  label: string,
-  icon: IconData,
-  mode: 'done' | 'continue' | 'fork'
-): AppCommandDefinition {
+function chatCommand(id: string, label: string, icon: IconData, mode: 'done' | 'move'): AppCommandDefinition {
   function target() {
     const selected = getSelectedItem()
     if (!selected?.sessionId || selected.isChild) return null
     const { folderPath, sessionId } = selected
     const row = getChatRow(folderPath, sessionId)
     if (!row) return null
-    const can = chatActions({
-      done: row.done,
-      tone: getActiveChat(folderPath, sessionId)?.summary.tone ?? 'idle',
-      offline: !isMachineConnected(hostOf(folderPath))
-    })
-    return (mode === 'done' ? can.canFinish : can.canCopy) ? row : null
+    const tone = getActiveChat(folderPath, sessionId)?.summary.tone ?? 'idle'
+    const can = chatActions({ done: row.done, tone, offline: !isMachineConnected(hostOf(folderPath)) })
+    return (mode === 'done' ? can.canFinish : can.canMove) ? row : null
   }
   const available = () => target() !== null
   return {
@@ -208,7 +199,7 @@ function chatCommand(
       const row = target()
       if (!row) return
       if (mode === 'done') return markChatDone(row.folderPath, row.sessionId)
-      showCopyChatDialog(row, mode)
+      moveChatFrom(row)
     }
   }
 }
@@ -432,8 +423,7 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
       run: newChat
     }),
     chatCommand('mark-chat-done', 'Mark Chat Done', CheckIcon, 'done'),
-    chatCommand('continue-chat-in', 'Continue Chat in…', FolderOpenIcon, 'continue'),
-    chatCommand('fork-chat-to', 'Fork Chat to…', GitBranchIcon, 'fork'),
+    chatCommand('move-chat', 'Move Chat…', FolderOpenIcon, 'move'),
     folderCommand({
       id: 'new-note',
       label: 'New Note',

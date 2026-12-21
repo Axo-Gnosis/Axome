@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import type { ChatModel } from '$lib/types/backend'
-import { canonicalSelector, joinSelector, resolveSelector, splitSelector } from './selector'
+import { canonicalSelector, carriedTier, joinSelector, resolveSelector, splitSelector } from './selector'
 
 test('effort and tier suffix orders resolve alike and join canonically', () => {
   const parts = { model: 'gpt-x', effort: 'high', tier: 'fast' } as const
@@ -95,4 +95,15 @@ test('model lookup follows a single role target and finds nothing when the model
     ]),
     null
   )
+})
+
+test('a tier follows a choice only onto a model that offers it', () => {
+  const offers = { serviceTiers: { fast: 2 } } as unknown as Parameters<typeof carriedTier>[1]
+  const plain = { serviceTiers: {} } as unknown as Parameters<typeof carriedTier>[1]
+  assert.equal(carriedTier('fast', offers), 'fast')
+  assert.equal(carriedTier('fast', plain), null)
+  assert.equal(carriedTier('standard', plain), 'standard')
+  // An unknown model (a role with no target, a typed selector) is not second-guessed.
+  assert.equal(carriedTier('fast', undefined), 'fast')
+  assert.equal(carriedTier(null, offers), null)
 })

@@ -20,10 +20,17 @@
     align?: 'start' | 'center' | 'end'
     side?: 'top' | 'right' | 'bottom' | 'left'
     customAnchor?: HTMLElement | string | null
+    'aria-label'?: string
     /** Called when the popover would focus its first focusable child; prevent it to focus something else. */
     onOpenAutoFocus?: (event: Event) => void
     /** Called when the popover closes and would restore focus to its trigger. */
     onCloseAutoFocus?: (event: Event) => void
+    /** Called for a press or focus outside; prevent it to keep the popover open. */
+    onInteractOutside?: (event: PointerEvent) => void
+    /** `ignore` keeps the popover open while it runs something that must not be abandoned. */
+    interactOutsideBehavior?: 'close' | 'ignore'
+    escapeKeydownBehavior?: 'close' | 'ignore'
+    onkeydown?: (event: KeyboardEvent & { currentTarget: EventTarget & HTMLDivElement }) => void
     onpointerenter?: (event: PointerEvent) => void
     onpointerleave?: (event: PointerEvent) => void
   } = $props()

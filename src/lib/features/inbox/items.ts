@@ -122,7 +122,8 @@ export function chatActions({
   return {
     canFinish: !offline && !done && !busy,
     canStop: !offline && !done && busy,
-    canCopy: !offline && !busy,
+    // Moving stops a working chat first, so it needs no idle chat.
+    canMove: !offline,
     canReopen: !offline && done
   }
 }

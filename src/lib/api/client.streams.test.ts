@@ -53,9 +53,7 @@ test('a refusal ends the stream with the structured error, even before the open 
       { onEvent: (event) => events.push(event) }
     )
     await chat.ready
-    assert.deepEqual(events, [
-      { type: 'closed', message: `Folder not found: ${folder}`, folderMissing: true, missing: false }
-    ])
+    assert.deepEqual(events, [{ type: 'closed', message: `Folder not found: ${folder}`, missing: false }])
     await afterRetry()
     assert.deepEqual(opens, ['file_read', 'chat'], 'a final refusal is not retried')
   } finally {

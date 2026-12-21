@@ -40,7 +40,7 @@ test('only location arguments determine the destination, and nested schemas keep
   }
   for (const [method, values, params] of cases) assert.deepEqual(routeRequest(method, values), { host, params }, method)
   const transfer = { sourceHost: host, folderPath: path, sessionId: 's', targetHost: null, targetFolder: '/to' }
-  assert.deepEqual(routeRequest('chat_transfer', transfer), {
+  assert.deepEqual(routeRequest('chat_move', transfer), {
     host: null,
     params: { source_host: host, folder_path: path, session_id: 's', target_host: null, target_folder: '/to' }
   })

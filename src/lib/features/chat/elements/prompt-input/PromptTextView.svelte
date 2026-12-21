@@ -19,7 +19,7 @@
   import { getChatKeys, type KeyScope } from '$lib/features/chat/keymap/router.svelte'
   import { isLargePaste, partRef, partText } from '$lib/features/chat/parts/parts'
   import { openPart } from '$lib/features/chat/parts/open'
-  import { KeyHint } from '../key-hint'
+  import { KeyHint } from '$lib/components/ui/kbd'
   import { listedMentions, mentionLister, outsidePrefix, projectPathsFor, type Mention } from './mentions'
   import { PROMPT_LANGUAGE, promptModels, registerPromptLanguage } from './promptLanguage'
   import { runAroundCaret, type TypedRun } from './predict'

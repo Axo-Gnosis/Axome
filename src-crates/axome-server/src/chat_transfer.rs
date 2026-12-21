@@ -14,7 +14,7 @@ use axome_protocol::{
         ChatExportDown, ChatImportDown, ChatImportUp, Open, Request, WireError,
         MAX_FILE_CHUNK_BYTES,
     },
-    session::ChatCopied,
+    session::{ChatCopied, ChatMoved},
 };
 use serde::de::DeserializeOwned;
 use std::{path::Path, sync::Arc};
@@ -155,7 +155,11 @@ pub(crate) async fn import(
     }
 }
 
-pub(crate) async fn run(
+/// Moves a chat: stops what it is running, copies it to the target, marks the original
+/// Done and carries its pin. Nothing is copied unless the chat stopped; once the copy
+/// exists it is kept, and a failure to close the original is reported in the result.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn move_chat(
     context: &Arc<ServerContext>,
     host: &Arc<Host>,
     session: &Arc<Mutex<Session>>,
@@ -164,19 +168,13 @@ pub(crate) async fn run(
     session_id: String,
     target_host: Option<String>,
     target_folder: String,
-) -> Result<ChatCopied, WireError> {
+) -> Result<ChatMoved, WireError> {
     let source = route::destination(context, session, source_host.as_deref()).await?;
     let target = route::destination(context, session, target_host.as_deref()).await?;
-    match (&source, &target) {
-        (Destination::Here, Destination::Here) => {
-            return on_host(host, move |host| {
-                host.chat_copy(folder_path, session_id, target_folder)
-            })
-            .await;
-        }
-        (Destination::Machine(a), Destination::Machine(b)) if a.id() == b.id() => {
+    if let (Destination::Machine(a), Destination::Machine(b)) = (&source, &target) {
+        if a.id() == b.id() {
             return a
-                .call(&Request::ChatTransfer {
+                .call(&Request::ChatMove {
                     source_host: None,
                     folder_path,
                     session_id,
@@ -184,9 +182,73 @@ pub(crate) async fn run(
                     target_folder,
                 })
                 .await?
-                .chat_transfer();
+                .chat_move();
         }
-        _ => {}
+    }
+    let pinned = match &source {
+        Destination::Here => {
+            let id = session_id.clone();
+            on_host(host, move |host| host.chat_release(id)).await?
+        }
+        Destination::Machine(remote) => remote
+            .call(&Request::ChatRelease {
+                session_id: session_id.clone(),
+            })
+            .await?
+            .chat_release()?,
+    };
+    let copied = copy(
+        host,
+        &source,
+        &target,
+        folder_path,
+        session_id.clone(),
+        target_folder,
+    )
+    .await?;
+    let done = match &source {
+        Destination::Here => on_host(host, move |host| host.chat_done(session_id)).await,
+        Destination::Machine(remote) => remote
+            .call(&Request::ChatDone { session_id })
+            .await
+            .and_then(|reply| reply.chat_done()),
+    };
+    if pinned {
+        let id = copied.session_id.clone();
+        let pin = match &target {
+            Destination::Here => on_host(host, move |host| host.chat_set_pinned(id, true)).await,
+            Destination::Machine(remote) => remote
+                .call(&Request::ChatSetPinned {
+                    session_id: id,
+                    pinned: true,
+                })
+                .await
+                .and_then(|reply| reply.chat_set_pinned()),
+        };
+        if let Err(error) = pin {
+            tracing::warn!(?error, "a moved chat lost its pin");
+        }
+    }
+    Ok(ChatMoved {
+        folder_path: copied.folder_path,
+        session_id: copied.session_id,
+        source_open: done.err().map(|error| ApiError::from(error).to_string()),
+    })
+}
+
+async fn copy(
+    host: &Arc<Host>,
+    source: &Destination,
+    target: &Destination,
+    folder_path: String,
+    session_id: String,
+    target_folder: String,
+) -> Result<ChatCopied, WireError> {
+    if let (Destination::Here, Destination::Here) = (source, target) {
+        return on_host(host, move |host| {
+            host.chat_copy(folder_path, session_id, target_folder)
+        })
+        .await;
     }
     let archive = match source {
         Destination::Here => {

@@ -341,6 +341,7 @@ Terse, terminal-native, developer-to-developer. No marketing copy. The reader ha
 
 - **"You"** is used sparingly and only when the user performed the action: _"You have 3 unsaved files."_
 - Never _"we"_ or _"our"_. Axome does not personify itself.
+- **One exception: the new-chat hero.** Its headline pair speaks as axo, to the person about to start work, and may say _"we"_, _"let's"_ and _"I"_ (`greetings.ts`). It is the only copy with a voice of its own; chrome, notes, dialogs and errors around it stay factual.
 
 ### Vocabulary
 
@@ -360,7 +361,7 @@ Terse, terminal-native, developer-to-developer. No marketing copy. The reader ha
 ### Banned
 
 - Emoji. Emoticons. Exclamation marks in chrome.
-- _"Let's get started!"_, _"Sure thing!"_, _"Oops!"_, _"Whoops"_, _"Awesome!"_.
+- _"Let's get started!"_, _"Sure thing!"_, _"Oops!"_, _"Whoops"_, _"Awesome!"_. The hero's dry _"Let's…"_ lines are the exception above; they still take no exclamation marks.
 - Generic "Are you sure?" confirms. State what will happen, factually.
 
 ---
@@ -467,6 +468,8 @@ Focus uses border-swap (see §8.1). No outline.
 
 `inline-flex items-center justify-center h-6 min-w-6 px-1.5 rounded-md border border-edge bg-surface font-mono text-sm font-medium text-fg shadow-kbd-inset select-none pointer-events-none`.
 
+`KeyHint` (also `ui/kbd`) is the unboxed form for a key named inside a control or a line of hints: `font-mono text-2xs font-normal text-muted`, e.g. `Move Here <KeyHint keys="Enter" />` in a button. Use `Kbd` when the key stands alone as a chip, `KeyHint` when it rides along with a label.
+
 ### 11.6 Badge
 
 Pill, `rounded-full`. `inline-flex items-center px-2 py-0.5 text-xs uppercase tracking-wide font-medium`.
@@ -549,7 +552,7 @@ The two cursor gradients have a fixed 200px radius; the spotlight uses `var(--co
 
 ### 11.12 Command palette
 
-`paletteSurfaceVariants` in `ui/command` owns the shared shell (`bg-raised border border-edge rounded-xl shadow-popover`), and `PaletteDialog` wraps it for modal palettes (`CommandCenter.svelte`, `Browser.svelte`: `max-w-3xl`, 12px viewport gutters, top at 15vh, height capped at 80dvh, backdrop dismiss). Inline/popover palettes (`PromptSuggestions.svelte`, `ModelPicker.svelte`) reuse `paletteSurfaceVariants`, `commandItemVariants`, `commandGroupHeadingVariants`, `paletteEmptyVariants`, and `Command.List` scroll-padding. `PaletteFooter` is data-driven (`hints` + `dismiss`, prepending `↑`/`↓ navigate` and trailing `Esc` automatically) — never hand-roll `<Kbd>` footer markup in consumers. Folder previews step down to `bg-surface`.
+`paletteSurfaceVariants` in `ui/command` owns the shared shell (`bg-raised border border-edge rounded-xl shadow-popover`), and `PaletteDialog` wraps it for modal palettes (`CommandCenter.svelte`, `Browser.svelte`: `max-w-3xl`, 12px viewport gutters, top at 15vh, height capped at 80dvh, backdrop dismiss). A palette asked for from a control opens against that control instead, as a `Popover.Content` with the same surface (`Browser` given an `anchor`: the composer's Attach and folder buttons, `side="top"`, `w-176`); a second press of the control closes it. Reach for the centred dialog only when nothing on screen asked. Inline/popover palettes (`PromptSuggestions.svelte`, `ModelPicker.svelte`) reuse `paletteSurfaceVariants`, `commandItemVariants`, `commandGroupHeadingVariants`, `paletteEmptyVariants`, and `Command.List` scroll-padding. `PaletteFooter` is data-driven (`hints` + `dismiss`, prepending `↑`/`↓ navigate` and trailing `Esc` automatically) — never hand-roll `<Kbd>` footer markup in consumers. A palette that ends in a commit instead of a pick (Browser choosing a destination) passes `children`: the target on the left in mono, one `accent` `xs` button with a `KeyHint` on the right. While that commit runs, `PaletteDialog`'s `dismissible={false}` ignores Esc and backdrop clicks. Folder previews step down to `bg-surface`.
 
 ### 11.13 Toast / notification
 
@@ -597,7 +600,7 @@ No cards: hierarchy comes from spacing and hairlines. User-entry lists inside a 
 
 `ui/chip` `Chip` is the inline token used for composer parts and `@role` names: `rounded-sm px-1`, `default` (`bg-raised text-fg`) or `accent` (`bg-accent-bg text-accent`) tone, mono for `@role`.
 
-Every model choice uses `ModelPicker` (`features/chat/elements/model-picker`), never a select or text field: a trigger (`ghost` in the composer toolbar, `field` in forms) opening a searchable popover with an optional "none" row, Roles as accent chips with their resolved model, then models grouped by provider with context size, and a `PaletteFooter` of key hints. `custom` lets forms accept a typed `provider/model` or `@role` that isn't listed. Reasoning effort lives in the companion `EffortPicker` beside `ModelPicker`: its trigger pairs `EffortGlyph` (an animated radial gauge sweeping from empty `off`, 1/8 `minimal`, 1/4 `low`, 2/4 `medium`, 3/4 `high` to full `xhigh`, and igniting a `warning` halo + star flare on `max`) with the level name, and opens a compact popover with a ticked `Slider`. Forms editing one stored `model:effort:tier` selector use `SelectorPicker`, which pairs `ModelPicker` and `EffortPicker` and goes through `resolveSelector`/`canonicalSelector`; an unknown model offers every effort level.
+Every model choice uses `ModelPicker` (`features/chat/elements/model-picker`), never a select or text field. One popover sets the model, its reasoning effort and its service tier: `paletteSurfaceVariants` at `w-140`, a `PaletteSearch`, then two columns at a fixed `h-[min(22rem,55dvh)]`. The left column is the list: an optional "none" row, Roles as accent chips with their resolved model, then models grouped by provider with context size. The right column (`w-60 bg-surface border-l`) describes the highlighted row: its name and provider, **Thinking** as a column of `commandItemVariants` rows (`h-6`, the chosen one `data-selected` with its description, `max` in `warning-bright`) under an `EffortGlyph`, and **Tier** as bordered `Radio` rows with the cost factor. Effort and tier apply at once on the current choice; on another row they are held until that row is used (Enter or a click). Focus never leaves the search field: `←`/`→` move between the model, Thinking and Tier columns (`Alt+←`/`Alt+→` once there is search text; the column the keyboard is in has an `accent` heading), `↑`/`↓` move within it, `Space` picks the highlighted thinking level or tier, and the `PaletteFooter` names them. The `ghost` trigger (composer toolbar) is the `EffortGlyph` (an animated radial gauge sweeping from empty `off`, 1/8 `minimal`, 1/4 `low`, 2/4 `medium`, 3/4 `high` to full `xhigh`, igniting a `warning` halo + star flare on `max`), then the model name; its tooltip names only the shortcuts (open, cycle effort), since the popover shows the rest; the `field` trigger (forms) spells the selector out. `custom` lets forms accept a typed `provider/model` or `@role` that isn't listed. Forms editing one stored `model:effort:tier` selector use `SelectorPicker`, which wraps `ModelPicker` with "Default" effort and "Chat's tier" stops and goes through `resolveSelector`/`canonicalSelector`; an unknown model offers every effort level.
 
 `ui/slider` `Slider` is the single-value slider: `h-5` pill track in `bg-surface`, filled range `bg-accent-dim`, `bg-max` thumb with `shadow-focus-ring` focus; `ticks` dots every step (`bg-subtle`, `bg-ground/40` inside the range) for discrete scales.
 
@@ -614,6 +617,18 @@ Markdown files open in **Writing**, a CodeMirror view (`renderers/codemirror/mar
 Only in the chat inbox, use a short reason with a Hugeicons glyph or the shared Spinner **instead of** a status dot. Waiting questions, reviews and interruptions use warning, failures danger, work accent, replies bright. Unread titles are semibold. Pinning changes the section, not the row treatment. Attention rows size to their content (`py-2`, up to two preview lines) and render in normal flow with Pinned; virtualized lists use 46px for regular chats and 26px for Done; search rows are a fixed 64px in normal flow. Use SidebarRow’s top-end actions; only the title yields space. Keep the reason readable before the time or path.
 
 Use `getPathColor` for folder text only (remote machine stays muted). Only the selected chat repeats that color on a 3px left edge with a 10px glow and a 270° wash (18/8/1.5% at 0/46/100%, 22/10/3% on hover). Keep the peach focus ring independent of selection and hover instant. No other sidebar gets this treatment.
+
+### 11.22 Chat header and hero
+
+**Header** (`ChatHeader`, through `Conversation`'s `header` slot, outside the scroller): `flex h-10 items-center gap-2` on `ground`, no border, spanning the pane (`px-2`) rather than the transcript column. A 28px `IconButton` holds the chat's icon in `text-accent`; the title is a `TitleField` at `text-base font-semibold` (text that becomes an `Input` when clicked). Turns fade under the header once the transcript is scrolled.
+
+**Folder** (`ChatFolder`, in the composer toolbar after Attach): a `ghost` `sm` button like the model picker at the other end (`max-w-64 hover:bg-raised`), no icon, the path in mono with its leading part `text-subtle` and the folder name in `getPathColor`. The leading part truncates first. A folder that no longer exists is `text-danger`, its path struck through.
+
+**Hero** (new-chat stage only): one headline pair, `text-4xl font-bold text-bright` over `text-base text-muted`, entering through `BlurFade` (0.5s, 10px). No mark. The stage sits on the composer: bottom-left of the transcript column and as wide as the input, with the persona cards (one row of four `default` buttons, the rest behind a `text` **All agents** toggle) between the headline and the composer. One pair per draft; it never changes while the draft is on screen.
+
+**Icon picker**: a `Dialog` at `max-w-[420px]` with a `SearchInput` over a 10-column grid of 28px `IconButton`s (16px icons, slug as tooltip, the current one `active`), `ghost` footer actions.
+
+**Composer hints**: beside the placeholder, `text-sm text-subtle` with the trigger characters in `font-mono text-muted`. They are decoration: the field's accessible name stays the placeholder.
 
 ---
 
@@ -638,7 +653,7 @@ Use `getPathColor` for folder text only (remote machine stays muted). Only the s
 - Don't nest same-level surfaces.
 - Don't use `ring-*`. Use `shadow-focus-ring` or border-swap.
 - Don't use `shadow-sm` / `shadow-md` / other Tailwind default shadows.
-- Don't gradient-fill backgrounds. Exceptions: MagicCard, inbox selection (§11.21), and the chat composer's `ground → transparent` scroll fade (a scrim over scrolling content, not decoration).
+- Don't gradient-fill backgrounds. Exceptions: MagicCard, inbox selection (§11.21), and the chat's two `ground → transparent` scroll fades, above the composer and under the header (scrims over scrolling content, not decoration).
 - Don't write `<slot>`. Children are `Snippet` props rendered with `{@render children()}`.
 - Don't emoji. Don't unicode-icon. Don't exclamation-mark in chrome.
 - Don't reach for `bits-ui` in feature code. Use `ui/*` wrappers.

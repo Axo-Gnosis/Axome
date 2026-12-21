@@ -147,6 +147,17 @@ impl Host {
             .block_on(self.axo.set_title(&folder, &session_id, title))?
     }
 
+    pub fn chat_set_icon(
+        &self,
+        folder_path: String,
+        session_id: String,
+        icon: Option<String>,
+    ) -> Result<(), ApiError> {
+        let folder = resolve_folder(&folder_path)?;
+        self.axo
+            .block_on(self.axo.set_icon(&folder, &session_id, icon))?
+    }
+
     pub fn chat_regenerate_title(
         &self,
         folder_path: String,
@@ -379,9 +390,15 @@ impl Host {
         attach_id: String,
         events: EventSink<ChatEvent>,
     ) -> Result<(), ApiError> {
-        let folder = resolve_folder(&folder_path)?;
-        self.axo
-            .block_on(self.axo.attach(&folder, &session_id, attach_id, events))?
+        let folder = super::chats::recorded_folder(&folder_path)?;
+        let folder_missing = !folder.is_dir();
+        self.axo.block_on(self.axo.attach(
+            &folder,
+            &session_id,
+            folder_missing,
+            attach_id,
+            events,
+        ))?
     }
 
     pub fn chat_detach_sink(&self, session_id: &str, attach_id: &str, sink: &EventSink<ChatEvent>) {

@@ -25,8 +25,6 @@
   import { getSettingsIssueStatus } from '$lib/features/settings/state/diagnostics.svelte'
   import { isNotificationCenterOpen } from '$lib/features/notifications/state.svelte'
   import InboxNavigator from '$lib/features/inbox/InboxNavigator.svelte'
-  import CopyChatDialog from '$lib/features/inbox/CopyChatDialog.svelte'
-  import { getCopyRequest } from '$lib/features/inbox/copy.svelte'
   import { newChat } from '$lib/features/workbench/state.svelte'
   import { getRecoverableSeeds, getSelectedFolder } from '$lib/features/workbench/openItems.svelte'
   import { chooseSeedRecovery } from '$lib/features/workbench/seedRecovery'
@@ -40,7 +38,6 @@
   let resizing = $state(false)
   let resizeStartWidth = 0
   let resizeStartX = 0
-  const copyRequest = $derived(getCopyRequest())
   let activeFolderPath = $derived(getSelectedFolder())
   let navigator: InboxNavigator | undefined = $state()
   let footerEl = $state<HTMLDivElement | null>(null)
@@ -204,11 +201,6 @@
     <!-- Footer -->
     <div bind:this={footerEl} class="flex h-9 shrink-0 items-center justify-between border-t border-edge px-2">
       <div class="flex items-center gap-0.5">
-        <NotificationsApplet side="top" anchor={footerEl} />
-        <MachinesApplet bind:open={serverOpen} side="top" anchor={footerEl} />
-        <SubscriptionsApplet bind:open={subsOpen} folderPath={activeFolderPath} side="top" anchor={footerEl} />
-      </div>
-      <div class="flex items-center gap-0.5">
         <RailButton
           tooltipSide="top"
           suppressTooltip={isSettingsOpen()}
@@ -219,8 +211,11 @@
         >
           <Icon icon={Settings01Icon} size={15} />
         </RailButton>
-        <AppInfo bind:open={appInfoOpen} side="top" anchor={footerEl} />
+        <NotificationsApplet side="top" anchor={footerEl} />
+        <SubscriptionsApplet bind:open={subsOpen} folderPath={activeFolderPath} side="top" anchor={footerEl} />
+        <MachinesApplet bind:open={serverOpen} side="top" anchor={footerEl} />
       </div>
+      <AppInfo bind:open={appInfoOpen} side="top" anchor={footerEl} />
     </div>
     <ResizeDivider
       direction="col"
@@ -240,6 +235,3 @@
     />
   </aside>
 </div>
-{#if copyRequest}
-  <CopyChatDialog {...copyRequest} />
-{/if}

@@ -9,14 +9,13 @@
   import { backend } from '$lib/api/backend'
   import { getErrorMessage } from '$lib/utils/client-error'
   import { Button, IconButton } from '$lib/components/ui/button'
-  import { Input } from '$lib/components/ui/input'
   import SidebarDivision from '$lib/components/layout/SidebarDivision.svelte'
   import { SidebarNote, SidebarRow } from '$lib/components/ui/sidebar-row'
   import { cn } from '$lib/utils/cn'
   import { StatusDot, type ToneStatus } from '$lib/components/ui/status-dot'
   import { InfoTooltip } from '$lib/components/ui/tooltip'
   import SidebarPanel from '$lib/components/layout/SidebarPanel.svelte'
-  import type { ChatController } from '$lib/features/chat/controller.svelte'
+  import { reportFailure, type ChatController } from '$lib/features/chat/controller.svelte'
   import { Select } from '$lib/components/ui/select'
   import {
     DEFAULT_PERSONA_DESCRIPTION,
@@ -27,9 +26,9 @@
     formatTokens,
     modelName
   } from '$lib/features/chat/format'
+  import { TitleField } from '$lib/features/chat/elements/title-field'
   import { isActiveJob } from '$lib/features/chat/jobs'
   import { pendingSetup, turnEndNotice } from '$lib/features/chat/turns'
-  import { notify } from '$lib/features/notifications/state.svelte'
   import { openOwnedPath } from '$lib/features/workbench/links/openLink'
   import FileIcon from '$lib/icons/FileIcon.svelte'
   import Icon, { type IconData } from '$lib/icons/Icon.svelte'
@@ -60,8 +59,6 @@
 
   const { state: chat, turns, personas } = $derived(controller)
 
-  // The title being edited; null while it shows as text.
-  let editing = $state<string | null>(null)
   const locked = $derived(controller.connection !== 'live' || (chat?.readOnly ?? true))
   const pending = $derived(chat && !chat.isChild ? pendingSetup(turns, chat.live) : [])
   const status = $derived.by((): ToneStatus | null => {
@@ -76,24 +73,10 @@
   })
   const started = $derived(formatTime(turns[0]?.startedAt ?? null))
 
-  // Operations resolve to an error message; show it like any other axo failure.
-  function report(operation: Promise<string | null>) {
-    void operation.then((error) => {
-      if (error) notify.error('axo', error)
-    })
-  }
-
-  function commitTitle() {
-    if (editing === null) return
-    const title = editing.trim() || null
-    editing = null
-    report(controller.setTitle(title))
-  }
-
   let regenerating = $state(false)
   function regenerate() {
     regenerating = true
-    report(
+    reportFailure(
       controller.regenerateTitle().finally(() => {
         regenerating = false
       })
@@ -214,34 +197,12 @@
         <SidebarRow behavior="display" class="first:border-t-0">
           <span class="w-16 shrink-0 text-muted">Title</span>
           <NamedIcon name={chat.live.icon} fallback={MessagesSquareIcon} size={13} class="shrink-0 text-accent" />
-          {#if editing !== null}
-            <!-- svelte-ignore a11y_autofocus — the input replaces the title the user just clicked -->
-            <Input
-              bind:value={editing}
-              aria-label="Chat title"
-              placeholder="Clear to use the first message"
-              class="-ms-1.5 h-5.5 min-w-0 flex-1 px-1.5 py-0 text-sm"
-              autofocus
-              onkeydown={(event) => {
-                if (event.key === 'Enter') commitTitle()
-                else if (event.key === 'Escape') editing = null
-              }}
-              onblur={() => (editing = null)}
-            />
-          {:else}
-            <Button
-              variant="text"
-              disabled={locked}
-              class={cn(
-                'h-auto min-w-0 flex-1 justify-start p-0 text-sm font-normal',
-                chat.live.title ? 'text-fg' : 'text-muted'
-              )}
-              title="Rename"
-              onclick={() => (editing = chat?.live.title ?? '')}
-            >
-              <span class="truncate">{chat.live.title ?? 'New Chat'}</span>
-            </Button>
-          {/if}
+          <TitleField
+            title={chat.live.title}
+            placeholder="New Chat"
+            {locked}
+            onCommit={(title) => reportFailure(controller.setTitle(title))}
+          />
           {#if !chat.isChild}
             <IconButton
               tooltip="Regenerate title and icon"
@@ -286,7 +247,7 @@
                 }))
               ]}
               disabled={locked}
-              onValueChange={(agent) => report(controller.setAgent(agent || null))}
+              onValueChange={(agent) => reportFailure(controller.setAgent(agent || null))}
             />
             {#if pending.some((change) => change.key === 'persona')}{@render nextLabel()}{/if}
           </SidebarRow>
@@ -308,7 +269,7 @@
                 }))
               ]}
               disabled={locked}
-              onValueChange={(mode) => report(controller.setMode(mode || null))}
+              onValueChange={(mode) => reportFailure(controller.setMode(mode || null))}
             />
             {#if pending.some((change) => change.key === 'mode')}{@render nextLabel()}{/if}
           </SidebarRow>

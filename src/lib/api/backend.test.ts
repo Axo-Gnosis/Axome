@@ -4,11 +4,11 @@ import { backend } from './backend'
 import { createHostClient, registerHostClient } from './client'
 
 const replies: Record<string, unknown> = {
-  chat_transfer: { folderPath: '/canonical', sessionId: 'new' },
+  chat_move: { folderPath: '/canonical', sessionId: 'new', sourceOpen: null },
   chats_home: '/home'
 }
 
-test('the machine travels in the envelope, never in daemon arguments, except chat transfer endpoints', async () => {
+test('the machine travels in the envelope, never in daemon arguments, except chat move endpoints', async () => {
   const calls: unknown[] = []
   const client = createHostClient(
     {
@@ -47,9 +47,10 @@ test('the machine travels in the envelope, never in daemon arguments, except cha
       backend.settings.getEffective('/project')
     ])
     assert.equal(await backend.chats.home('peer'), 'axome://peer/home')
-    assert.deepEqual(await backend.chats.copyTo('axome://peer/from', 's', 'axome://other/to'), {
+    assert.deepEqual(await backend.chats.moveTo('axome://peer/from', 's', 'axome://other/to'), {
       folderPath: 'axome://other/canonical',
-      sessionId: 'new'
+      sessionId: 'new',
+      sourceOpen: null
     })
     // A scope folder on one machine and a host folder on another is a caller bug, not a silent pick.
     await assert.rejects(backend.axo.extensions('axome://peer/project', 'axome://other/'), /Invalid argument/)
@@ -60,7 +61,7 @@ test('the machine travels in the envelope, never in daemon arguments, except cha
       ['peer', 'chats_home', {}],
       [
         undefined,
-        'chat_transfer',
+        'chat_move',
         { source_host: 'peer', folder_path: '/from', session_id: 's', target_host: 'other', target_folder: '/to' }
       ]
     ])

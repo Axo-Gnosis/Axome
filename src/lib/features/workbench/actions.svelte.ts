@@ -188,38 +188,29 @@ function snapshotChatFamily(folderPath: string, sessionId: string) {
   )
 }
 
-async function finishChat(
-  folderPath: string,
-  sessionId: string,
-  checked: ReturnType<typeof snapshotChats>,
-  copied: boolean
-): Promise<{ selectedRemoved: boolean } | null> {
-  const failure = copied ? 'Copy created, original not closed locally' : 'Could not mark chat done'
+export async function markChatDone(folderPath: string, sessionId: string): Promise<boolean> {
+  const checked = snapshotChatFamily(folderPath, sessionId)
+  if (!(await checked.confirm('Discard and Mark Done'))) return false
+  const failure = 'Could not mark chat done'
   try {
     if (!checked.unchanged()) {
-      notify.warning(failure, 'The original chat changed. Review it before marking it Done.')
-      return null
+      notify.warning(failure, 'The chat changed. Review it before marking it Done.')
+      return false
     }
     await backend.chats.done(hostOf(folderPath), sessionId)
     if (!checked.unchanged()) {
       notify.warning(
-        copied ? 'Copy created, original kept open locally' : 'Chat marked Done and kept open locally',
+        'Chat marked Done and kept open locally',
         'The chat changed while being marked Done. Reopen it to continue editing.'
       )
-      return { selectedRemoved: false }
+      return true
     }
-    const selectedRemoved = await closeChatViews(checked.matches, { fallback: !copied })
-    return { selectedRemoved }
+    await closeChatViews(checked.matches)
+    return true
   } catch (error) {
     notify.error(failure, getErrorMessage(error))
-    return null
+    return false
   }
-}
-
-export async function markChatDone(folderPath: string, sessionId: string): Promise<boolean> {
-  const checked = snapshotChatFamily(folderPath, sessionId)
-  if (!(await checked.confirm('Discard and Mark Done'))) return false
-  return (await finishChat(folderPath, sessionId, checked, false)) !== null
 }
 
 export async function reopenChat(folderPath: string, sessionId: string): Promise<void> {
@@ -238,30 +229,31 @@ export async function pinChat(folderPath: string, sessionId: string, pinned: boo
   }
 }
 
-export async function copyChat(
-  source: { folderPath: string; sessionId: string },
-  target: string,
-  mode: 'continue' | 'fork'
-): Promise<boolean> {
+/**
+ * Moves a chat to `target`: the service stops it if it is working, copies it there and marks
+ * the original Done; this window then shows the copy. Resolves false when nothing moved, and
+ * throws when the move request fails. A move that succeeded is never retried.
+ */
+export async function moveChat(source: { folderPath: string; sessionId: string }, target: string): Promise<boolean> {
   const { folderPath, sessionId } = source
-  const checked = mode === 'continue' ? snapshotChatFamily(folderPath, sessionId) : null
-  if (checked) {
-    if (!(await checked.confirm('Discard and Continue'))) return false
-    if (!checked.unchanged()) {
-      notify.warning('Chat not copied', 'The original chat changed. Review it before continuing.')
-      return false
-    }
+  const checked = snapshotChatFamily(folderPath, sessionId)
+  if (!(await checked.confirm('Discard and Move'))) return false
+  if (!checked.unchanged()) {
+    notify.warning('Chat not moved', 'The chat changed. Review it before moving it.')
+    return false
   }
-  const copied = await backend.chats.copyTo(folderPath, sessionId, target)
-  // Finish before opening so cache eviction cannot invalidate consent.
-  const finished = checked && (await finishChat(folderPath, sessionId, checked, true))
-  const errorTitle = "Copied, but couldn't open the copy"
+  const moved = await backend.chats.moveTo(folderPath, sessionId, target)
+  if (moved.sourceOpen !== null) notify.warning('Moved, original not closed', moved.sourceOpen)
+  else if (!checked.unchanged()) {
+    notify.warning('Moved, original kept open locally', 'The original chat changed while it moved.')
+  } else await closeChatViews(checked.matches, { fallback: false })
+  const errorTitle = "Moved, but couldn't open the chat"
   try {
-    await openChat(copied, errorTitle)
+    await openChat(moved, errorTitle)
   } catch (error) {
     notify.error(errorTitle, getErrorMessage(error))
   }
-  if (finished?.selectedRemoved && !getSelectedItem()) await newChat()
+  if (!getSelectedItem()) await newChat()
   return true
 }
 

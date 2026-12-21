@@ -500,6 +500,10 @@ fn job_refs(details: Option<&serde_json::Value>, delivered_jobs: &[String]) -> V
     }
 }
 
+/// axo tells the model its conversation was copied to another folder. A move shows in the
+/// chat's folder, so the transcript does not repeat it.
+const MOVED_NOTE: &str = "session_moved";
+
 fn custom_extension_id(custom_type: &str) -> Option<&str> {
     let (id, local) = custom_type.split_once(':')?;
     (!id.is_empty() && !local.is_empty()).then_some(id)
@@ -864,7 +868,7 @@ fn entry_with(entries: &[SeqEntry], at: usize, index: &TranscriptIndex<'_>) -> O
             details,
             display: true,
             ..
-        } => ChatEntryBody::Notice {
+        } if custom_type != MOVED_NOTE => ChatEntryBody::Notice {
             notice: notice_from_custom(
                 index,
                 custom_type,
@@ -1169,12 +1173,15 @@ pub(super) fn answer(value: ChatAnswer) -> axo::Answer {
     }
 }
 
+pub(super) fn job_active(status: axo::JobStatus) -> bool {
+    matches!(
+        status,
+        axo::JobStatus::Queued | axo::JobStatus::Running | axo::JobStatus::HelpersRunning
+    )
+}
+
 pub(super) fn job(info: &axo::JobInfo, closed_session: bool) -> ChatJob {
-    let status = if (closed_session
-        && matches!(
-            info.status,
-            axo::JobStatus::Queued | axo::JobStatus::Running | axo::JobStatus::HelpersRunning
-        ))
+    let status = if (closed_session && job_active(info.status))
         || (matches!(info.status, axo::JobStatus::Failed)
             && matches!(
                 &info.kind,

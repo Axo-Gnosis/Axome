@@ -554,6 +554,7 @@ impl RelayState {
             session_tools: self.session_tools.clone(),
             toolbox: self.toolbox.clone(),
             read_only: false,
+            blocked: None,
             is_child: self.is_child,
         }
     }
@@ -1968,6 +1969,12 @@ impl LiveSession {
             let state = self.state.lock();
             state.subscribers.is_empty() && !state.busy()
         }
+    }
+
+    /// A question or review is waiting on the user.
+    pub(super) fn awaits_user(&self) -> bool {
+        let state = self.state.lock();
+        !state.live.questions.is_empty() || !state.live.reviews.is_empty()
     }
 
     /// No input is being admitted and neither the mirrored state nor axo's own flag shows

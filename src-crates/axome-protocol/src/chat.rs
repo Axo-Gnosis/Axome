@@ -135,6 +135,8 @@ pub struct ChatModelCatalog {
     pub default_model: Option<String>,
     pub default_thinking: ChatThinking,
     pub default_service_tier: ChatServiceTier,
+    /// Switching models carries the service tier over instead of returning to standard.
+    pub keeps_service_tier: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1032,7 +1034,23 @@ pub struct ChatState {
     pub session_tools: Vec<ChatSessionTool>,
     pub toolbox: ChatToolbox,
     pub read_only: bool,
+    /// Why a read-only chat cannot be resumed as it is; `None` for a Done chat or a subagent.
+    pub blocked: Option<ChatBlocked>,
     pub is_child: bool,
+}
+
+/// Why a chat opened read-only although it is not Done.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum ChatBlocked {
+    /// The chat's folder no longer exists.
+    FolderMissing { path: String },
+    /// The session could not be opened for work; `message` is the cause.
+    OpenFailed { message: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

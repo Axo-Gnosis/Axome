@@ -34,16 +34,16 @@ iroh-relay = { version = "1.7", default-features = false }
 ed25519-dalek = { version = "3", features = ["pkcs8", "pem"] }
 webpki-roots = "1"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
-axo = { git = "https://git.ryot.foo/toph/axo.git", rev = "22c92d46a44dd48b53df4aa2bca9fa7dea38aed2" }
-axo-agent = { git = "https://git.ryot.foo/toph/axo.git", rev = "22c92d46a44dd48b53df4aa2bca9fa7dea38aed2" }
-axo-ai = { git = "https://git.ryot.foo/toph/axo.git", rev = "22c92d46a44dd48b53df4aa2bca9fa7dea38aed2" }
-axo-extensions = { git = "https://git.ryot.foo/toph/axo.git", rev = "22c92d46a44dd48b53df4aa2bca9fa7dea38aed2" }
-axo-codex = { git = "https://git.ryot.foo/toph/axo.git", rev = "22c92d46a44dd48b53df4aa2bca9fa7dea38aed2" }
-axo-anthropic-auth = { git = "https://git.ryot.foo/toph/axo.git", rev = "22c92d46a44dd48b53df4aa2bca9fa7dea38aed2" }
-axo-predict = { git = "https://git.ryot.foo/toph/axo.git", rev = "22c92d46a44dd48b53df4aa2bca9fa7dea38aed2" }
-axo-models = { git = "https://git.ryot.foo/toph/axo.git", rev = "22c92d46a44dd48b53df4aa2bca9fa7dea38aed2" }
-axo-memory = { git = "https://git.ryot.foo/toph/axo.git", rev = "22c92d46a44dd48b53df4aa2bca9fa7dea38aed2" }
-axo-pi = { git = "https://git.ryot.foo/toph/axo.git", rev = "22c92d46a44dd48b53df4aa2bca9fa7dea38aed2" }
+axo = { git = "https://git.ryot.foo/toph/axo.git", rev = "5448bd73c675d6e9c3a0cb48556d36e840538bde" }
+axo-agent = { git = "https://git.ryot.foo/toph/axo.git", rev = "5448bd73c675d6e9c3a0cb48556d36e840538bde" }
+axo-ai = { git = "https://git.ryot.foo/toph/axo.git", rev = "5448bd73c675d6e9c3a0cb48556d36e840538bde" }
+axo-extensions = { git = "https://git.ryot.foo/toph/axo.git", rev = "5448bd73c675d6e9c3a0cb48556d36e840538bde" }
+axo-codex = { git = "https://git.ryot.foo/toph/axo.git", rev = "5448bd73c675d6e9c3a0cb48556d36e840538bde" }
+axo-anthropic-auth = { git = "https://git.ryot.foo/toph/axo.git", rev = "5448bd73c675d6e9c3a0cb48556d36e840538bde" }
+axo-predict = { git = "https://git.ryot.foo/toph/axo.git", rev = "5448bd73c675d6e9c3a0cb48556d36e840538bde" }
+axo-models = { git = "https://git.ryot.foo/toph/axo.git", rev = "5448bd73c675d6e9c3a0cb48556d36e840538bde" }
+axo-memory = { git = "https://git.ryot.foo/toph/axo.git", rev = "5448bd73c675d6e9c3a0cb48556d36e840538bde" }
+axo-pi = { git = "https://git.ryot.foo/toph/axo.git", rev = "5448bd73c675d6e9c3a0cb48556d36e840538bde" }
 async-trait = "0.1"
 tokio-util = { version = "0.7", features = ["rt"] }
 futures-util = "0.3"

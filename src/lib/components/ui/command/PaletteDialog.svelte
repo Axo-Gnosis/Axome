@@ -15,6 +15,7 @@
     open,
     onOpenChange,
     label,
+    dismissible = true,
     children,
     onkeydown,
     onOpenAutoFocus
@@ -22,6 +23,8 @@
     open: boolean
     onOpenChange: (open: boolean) => void
     label: string
+    /** False while the palette runs something that must not be abandoned midway. */
+    dismissible?: boolean
     children?: Snippet
     onkeydown?: DialogPrimitive.ContentProps['onkeydown']
     onOpenAutoFocus?: DialogPrimitive.ContentProps['onOpenAutoFocus']
@@ -36,6 +39,8 @@
       data-slot="palette-dialog"
       class={paletteSurfaceVariants({ class: 'fixed inset-x-3 top-[15vh] z-50 mx-auto max-h-[80dvh] max-w-3xl' })}
       aria-label={label}
+      escapeKeydownBehavior={dismissible ? 'close' : 'ignore'}
+      interactOutsideBehavior={dismissible ? 'close' : 'ignore'}
       {onkeydown}
       {onOpenAutoFocus}
     >

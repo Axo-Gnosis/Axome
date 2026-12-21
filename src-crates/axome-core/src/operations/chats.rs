@@ -26,10 +26,10 @@ fn require_absolute(path: &str) -> Result<(), ApiError> {
     ))
 }
 
-/// The folder a chat is copied from. Its journal lives in axo's store, so a
+/// The folder a chat was recorded in. Its journal lives in axo's store, so a
 /// folder that no longer exists still names the chat: use the recorded path.
 /// Any other failure (unreadable, not a directory) still refuses.
-fn source_folder(path: &str) -> Result<PathBuf, ApiError> {
+pub(crate) fn recorded_folder(path: &str) -> Result<PathBuf, ApiError> {
     require_absolute(path)?;
     match resolve_folder(path) {
         Err(ApiError::FolderMissing { .. }) => Ok(PathBuf::from(path)),
@@ -67,6 +67,12 @@ impl Host {
         Ok(())
     }
 
+    /// Stops everything the chat is running and waits for it; returns whether it is pinned.
+    pub fn chat_release(&self, session_id: String) -> Result<bool, ApiError> {
+        self.axo.block_on(self.axo.release(&session_id))??;
+        Ok(self.session_index.is_pinned(&session_id))
+    }
+
     pub fn chat_done(&self, session_id: String) -> Result<(), ApiError> {
         self.axo.block_on(self.axo.finish(&session_id))?
     }
@@ -94,7 +100,7 @@ impl Host {
         folder_path: String,
         session_id: String,
     ) -> Result<TempPath, ApiError> {
-        let folder = source_folder(&folder_path)?;
+        let folder = recorded_folder(&folder_path)?;
         let transfer = self.dirs.transfer();
         DirBuilder::new()
             .recursive(true)
@@ -138,23 +144,23 @@ mod tests {
         let path = |name: &str| root.path().join(name).to_string_lossy().into_owned();
 
         let gone = path("gone");
-        assert_eq!(source_folder(&gone).unwrap(), PathBuf::from(&gone));
+        assert_eq!(recorded_folder(&gone).unwrap(), PathBuf::from(&gone));
         assert!(matches!(
             destination_folder(&gone),
             Err(ApiError::FolderMissing { .. })
         ));
         assert!(matches!(
-            source_folder("relative/gone"),
+            recorded_folder("relative/gone"),
             Err(ApiError::InvalidArgument(_))
         ));
 
         fs::write(root.path().join("file"), "").unwrap();
         assert!(matches!(
-            source_folder(&path("file")),
+            recorded_folder(&path("file")),
             Err(ApiError::InvalidArgument(_))
         ));
         assert!(matches!(
-            source_folder(&path("file/below")),
+            recorded_folder(&path("file/below")),
             Err(ApiError::InvalidArgument(_))
         ));
 
@@ -162,7 +168,7 @@ mod tests {
         let locked = root.path().join("locked");
         fs::create_dir_all(locked.join("chat")).unwrap();
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
-        let result = source_folder(&path("locked/chat"));
+        let result = recorded_folder(&path("locked/chat"));
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
         // Root ignores permissions; the check only means something for other users.
         if unsafe { libc::geteuid() } != 0 {

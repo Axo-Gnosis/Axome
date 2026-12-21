@@ -649,11 +649,14 @@ macro_rules! axome_rpc_ops {
             ChatDone => chat_done(session_id: String) -> ();
             #[route(host)]
             ChatSeen => chat_seen(session_id: String, run_id: String) -> ();
+            // Stops the chat's run, subagents and jobs and waits for them; returns whether it is pinned.
+            #[route(host)]
+            ChatRelease => chat_release(session_id: String) -> bool;
             // A hub operation with two machine operands, exempt from envelope routing: the service
             // that receives it moves the chat from `source_host` to `target_host` (None: itself).
             #[route(manual)]
-            ChatTransfer => chat_transfer(source_host: Option<String>, folder_path: String, session_id: String,
-                                              target_host: Option<String>, target_folder: String) -> $crate::session::ChatCopied;
+            ChatMove => chat_move(source_host: Option<String>, folder_path: String, session_id: String,
+                                      target_host: Option<String>, target_folder: String) -> $crate::session::ChatMoved;
             #[route(folder_path)]
             ChatModels => chat_models(folder_path: String) -> $crate::chat::ChatModelCatalog;
             #[route(folder_path)]
@@ -713,6 +716,8 @@ macro_rules! axome_rpc_ops {
             ChatSetMode => chat_set_mode(folder_path: String, session_id: String, mode: Option<String>, parts: Vec<$crate::chat::ChatPart>) -> ();
             #[route(folder_path)]
             ChatSetTitle => chat_set_title(folder_path: String, session_id: String, title: Option<String>) -> ();
+            #[route(folder_path)]
+            ChatSetIcon => chat_set_icon(folder_path: String, session_id: String, icon: Option<String>) -> ();
             #[route(folder_path)]
             ChatRegenerateTitle => chat_regenerate_title(folder_path: String, session_id: String) -> ();
             #[route(folder_path)]

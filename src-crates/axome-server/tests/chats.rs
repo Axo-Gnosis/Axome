@@ -11,7 +11,7 @@ use axome_client::{
     Client, ClientError,
 };
 use axome_protocol::{
-    chat::{ChatBlock, ChatEntryBody, ChatEvent, ChatNotice, ChatPart, ChatThinking},
+    chat::{ChatBlock, ChatBlocked, ChatEntryBody, ChatEvent, ChatPart, ChatThinking},
     git::{GitWorktreeOp, GitWorktreeResult},
     rpc::{ChatDown, HostEventWire, Open, Request, WireError},
     session::ChatRow,
@@ -95,8 +95,8 @@ async fn inbox_actions() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn transfer_copies_a_chat_between_machines() -> Result<()> {
-    if isolated("chats::transfer_copies_a_chat_between_machines").is_none() {
+async fn move_carries_a_chat_between_machines() -> Result<()> {
+    if isolated("chats::move_carries_a_chat_between_machines").is_none() {
         return Ok(());
     }
     tokio::time::timeout(Duration::from_secs(30), transfer()).await?
@@ -160,8 +160,9 @@ async fn transfer() -> Result<()> {
     let _ = read_frame::<ChatDown>(&mut chat).await?;
     prompt_and_wait(&client, &mut chat, &folder_path, &session_id, "hello").await?;
     let mut changes = crate::support::open_events(&target).await?;
+    client.chat_set_pinned(session_id.clone(), true).await?;
     let copy = client
-        .chat_transfer(
+        .chat_move(
             None,
             folder_path.clone(),
             session_id.clone(),
@@ -171,6 +172,10 @@ async fn transfer() -> Result<()> {
         .await?;
     assert_ne!(copy.session_id, session_id);
     assert_eq!(copy.folder_path, target_folder);
+    // The original is Done, and its pin went with the copy.
+    assert_eq!(copy.source_open, None);
+    let original = chat_row(&client, &session_id).await?;
+    assert!(original.done && !original.pinned);
     loop {
         let list = target.chats_list().await?;
         if list
@@ -202,8 +207,12 @@ async fn transfer() -> Result<()> {
         bail!("missing snapshot")
     };
     assert!(state.entries.iter().any(|entry| matches!(&entry.body, ChatEntryBody::User { parts, .. } if matches!(parts.as_slice(), [ChatPart::Text { text }] if text == "hello"))));
+    // The model is told about the move; the transcript does not show it.
+    assert!(!state
+        .entries
+        .iter()
+        .any(|entry| matches!(&entry.body, ChatEntryBody::Notice { .. })));
     assert!(state.entries.iter().any(|entry| matches!(&entry.body, ChatEntryBody::Assistant { blocks, .. } if matches!(blocks.as_slice(), [ChatBlock::Text { text }] if text == "hello back"))), "{:?}", state.entries);
-    assert!(state.entries.iter().any(|entry| matches!(&entry.body, ChatEntryBody::Notice { notice: ChatNotice::Host { text } } if text.contains("copied from") && text.contains(&folder_path) && text.contains(&target_folder))));
     // Imported history isn't unread. Complete a new run on the target to exercise routed Seen.
     assert!(chat_row(&target, &copy.session_id)
         .await?
@@ -217,9 +226,30 @@ async fn transfer() -> Result<()> {
         "again",
     )
     .await?;
+    // Marks are routed by the envelope: they change the other machine's index, not this one's.
+    // The copy arrived pinned; pinning it again changes nothing.
+    let remote = Some(machine.id.as_str());
+    let pin = Request::ChatSetPinned {
+        session_id: copy.session_id.clone(),
+        pinned: true,
+    };
+    client.call(remote, &pin).await?;
+    let row = chat_row(&target, &copy.session_id).await?;
+    assert!(row.pinned);
+    let run_id = row.unseen_run_id.context("the new run is unread")?;
+    let seen = |run_id: &str| Request::ChatSeen {
+        session_id: copy.session_id.clone(),
+        run_id: run_id.into(),
+    };
+    client.call(remote, &seen("older-run")).await?;
+    let unread = chat_row(&target, &copy.session_id).await?.unseen_run_id;
+    assert_eq!(unread.as_deref(), Some(run_id.as_str()));
+    client.call(remote, &seen(&run_id)).await?;
+    let row = chat_row(&target, &copy.session_id).await?;
+    assert!(row.pinned && row.unseen_run_id.is_none());
     // Reverse direction exercises the export stream and local import.
     let back = client
-        .chat_transfer(
+        .chat_move(
             Some(machine.id.clone()),
             target_folder.clone(),
             copy.session_id.clone(),
@@ -229,12 +259,25 @@ async fn transfer() -> Result<()> {
         .await?;
     assert_eq!(back.folder_path, folder_path);
     assert_ne!(back.session_id, session_id);
+    // The move marked the chat Done on the other machine and carried its pin back here.
+    assert!(chat_row(&target, &copy.session_id).await?.done);
+    let mut arrived = chat_row(&client, &back.session_id).await;
+    while arrived.is_err() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        arrived = chat_row(&client, &back.session_id).await;
+    }
+    assert!(arrived?.pinned);
+    let listed = client.chats_list().await?;
+    assert!(!listed
+        .chats
+        .iter()
+        .any(|row| row.session_id == copy.session_id));
     // Both ends on one other machine: the hub forwards the transfer, and the copy stays there.
     let beside = tempfile::tempdir()?;
     init_repo(beside.path())?;
     let beside_folder = beside.path().to_string_lossy().into_owned();
     let same = client
-        .chat_transfer(
+        .chat_move(
             Some(machine.id.clone()),
             target_folder.clone(),
             copy.session_id.clone(),
@@ -261,7 +304,7 @@ async fn transfer() -> Result<()> {
         ),
     ] {
         let refused = client
-            .chat_transfer(
+            .chat_move(
                 source_host,
                 source_folder.into(),
                 session_id.clone(),
@@ -277,7 +320,7 @@ async fn transfer() -> Result<()> {
         }
     }
 
-    // A chat whose folder was deleted cannot be attached, but can be continued elsewhere.
+    // A chat whose folder was deleted opens read-only and can be moved elsewhere.
     fs::remove_dir_all(source.path())?;
     let (_send, mut gone) = client
         .open_stream(
@@ -289,16 +332,26 @@ async fn transfer() -> Result<()> {
             },
         )
         .await?;
-    // The attach is refused before it serves, so the refusal is the one shape every stream uses.
     match read_stream_frame::<ChatDown>(&mut gone).await? {
-        Err(WireError::FolderMissing { path }) => assert_eq!(path, folder_path),
-        frame => bail!("expected a FolderMissing refusal, got {frame:?}"),
+        Ok(ChatDown::Event { event }) => {
+            let ChatEvent::Snapshot { state } = *event else {
+                bail!("expected a snapshot first");
+            };
+            assert!(state.read_only);
+            assert_eq!(
+                state.blocked,
+                Some(ChatBlocked::FolderMissing {
+                    path: folder_path.clone()
+                })
+            );
+        }
+        frame => bail!("expected a read-only snapshot, got {frame:?}"),
     }
     let elsewhere = tempfile::tempdir()?;
     init_repo(elsewhere.path())?;
     let elsewhere_folder = elsewhere.path().to_string_lossy().into_owned();
     let local = client
-        .chat_transfer(
+        .chat_move(
             None,
             folder_path.clone(),
             session_id.clone(),
@@ -308,8 +361,8 @@ async fn transfer() -> Result<()> {
         .await?;
     assert_eq!(local.folder_path, elsewhere_folder);
     assert_has_prompt(&client, &elsewhere_folder, &local.session_id).await?;
-    // Continue marks the source Done; its folder is not needed for that.
-    client.chat_done(session_id.clone()).await?;
+    // The move marks the source Done; its folder is not needed for that.
+    assert_eq!(local.source_open, None);
     let list = client.chats_list().await?;
     assert!(list
         .chats
@@ -318,7 +371,7 @@ async fn transfer() -> Result<()> {
     // Routed: the export stream on the other machine packs from a deleted folder too.
     fs::remove_dir_all(dest.path())?;
     let routed = client
-        .chat_transfer(
+        .chat_move(
             Some(machine.id.clone()),
             target_folder,
             copy.session_id.clone(),
@@ -327,37 +380,6 @@ async fn transfer() -> Result<()> {
         )
         .await?;
     assert_has_prompt(&client, &elsewhere_folder, &routed.session_id).await?;
-    // Marks are routed by the envelope: they change the other machine's index, not this one's.
-    // Pinned and Done are one mark, so each is checked before the next replaces it.
-    let remote = Some(machine.id.as_str());
-    let pin = Request::ChatSetPinned {
-        session_id: copy.session_id.clone(),
-        pinned: true,
-    };
-    client.call(remote, &pin).await?;
-    let row = chat_row(&target, &copy.session_id).await?;
-    assert!(row.pinned);
-    let run_id = row.unseen_run_id.context("the new run is unread")?;
-    let seen = |run_id: &str| Request::ChatSeen {
-        session_id: copy.session_id.clone(),
-        run_id: run_id.into(),
-    };
-    client.call(remote, &seen("older-run")).await?;
-    let unread = chat_row(&target, &copy.session_id).await?.unseen_run_id;
-    assert_eq!(unread.as_deref(), Some(run_id.as_str()));
-    client.call(remote, &seen(&run_id)).await?;
-    let row = chat_row(&target, &copy.session_id).await?;
-    assert!(row.pinned && row.unseen_run_id.is_none());
-    let done = Request::ChatDone {
-        session_id: copy.session_id.clone(),
-    };
-    client.call(remote, &done).await?;
-    assert!(chat_row(&target, &copy.session_id).await?.done);
-    let local = client.chats_list().await?;
-    assert!(!local
-        .chats
-        .iter()
-        .any(|row| row.session_id == copy.session_id));
     client.close();
     target.close();
     a.handle.shutdown().await;

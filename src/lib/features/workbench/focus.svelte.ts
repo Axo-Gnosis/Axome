@@ -39,6 +39,8 @@ export interface FocusOptions {
   errorTitle?: string
   /** Report a failed resolve or claim instead of the generic toast; return false to fall back to it. */
   onError?: (error: unknown) => boolean
+  /** Select anyway, with no folder focused, when the claim failed for this reason (a chat whose folder is gone). */
+  unclaimed?: (error: unknown) => boolean
 }
 
 /** Claim before publishing focus, and finish selection before another request can replace it. */
@@ -70,7 +72,19 @@ export function focusFolder<T>(
         }
       }
     } catch (error) {
-      if (!current() || options?.onError?.(error)) return null
+      if (!current()) return null
+      if (options?.unclaimed?.(error)) {
+        if (previous !== null) publishFocus(null)
+        try {
+          return await select(normalizeAbsolutePath(path), previous !== null)
+        } finally {
+          if (previous !== null) {
+            rememberSidebar(previous)
+            await releaseClaim(previous)
+          }
+        }
+      }
+      if (options?.onError?.(error)) return null
       notify.error(options?.errorTitle ?? 'Could not open folder', getErrorMessage(error))
       return null
     }

@@ -1,7 +1,11 @@
-// Browser — one location palette for navigation or a host-pinned folder selection.
+// Browser — one location palette for navigation, a host-pinned selection, or a destination on any machine.
+// A request made from a control passes that control as `anchor`: the palette then opens against it
+// as a popover, and asking again from the same control closes it.
 
 import { tick } from 'svelte'
 import { backend } from '$lib/api/backend'
+import { notify } from '$lib/features/notifications/state.svelte'
+import { getErrorMessage } from '$lib/utils/client-error'
 import { closeTransientModals, registerModal } from '$lib/utils/modalRegistry.svelte'
 import { hostOf } from '$lib/utils/location'
 
@@ -19,13 +23,33 @@ export interface SelectBrowserRequest {
   /** Start browsing here and keep selection on this path's host. */
   path: string
   host: string | null
+  anchor?: HTMLElement
 }
 
-export type BrowserRequest = NavigateBrowserRequest | SelectBrowserRequest
+export interface DestinationBrowserRequest {
+  kind: 'destination'
+  /** The dialog's name, e.g. "Move Chat". */
+  title: string
+  /** The commit button's label, e.g. "Move Here". */
+  action: string
+  /** A folder that cannot be chosen: where the thing already is. */
+  exclude: string
+  /** A line above the list about what committing does. */
+  note?: string
+  anchor?: HTMLElement
+  /** Commits to a canonical folder on any machine. Resolve true to close; a rejection shows in the palette. */
+  run: (location: string) => Promise<boolean>
+}
+
+export type BrowserRequest = NavigateBrowserRequest | SelectBrowserRequest | DestinationBrowserRequest
 export type BrowserSelection = { path: string; folder: boolean }
 
 export function isSelection(request: BrowserRequest): request is SelectBrowserRequest {
   return request.kind === 'select-folder' || request.kind === 'select-file'
+}
+
+export function isDestination(request: BrowserRequest): request is DestinationBrowserRequest {
+  return request.kind === 'destination'
 }
 
 let request = $state<BrowserRequest | null>(null)
@@ -47,12 +71,23 @@ export function openBrowser(options: NavigateBrowserRequest = {}): void {
   request = { ...options }
 }
 
-function select(kind: SelectBrowserRequest['kind'], path: string): Promise<BrowserSelection | null> {
+/** Closes the palette a second press of its own control asked for; true when that was the case. */
+function toggledOff(anchor: HTMLElement | undefined): boolean {
+  const same = !!anchor && request !== null && 'anchor' in request && request.anchor === anchor
   closeBrowser()
+  return same
+}
+
+function select(
+  kind: SelectBrowserRequest['kind'],
+  path: string,
+  anchor?: HTMLElement
+): Promise<BrowserSelection | null> {
+  if (toggledOff(anchor)) return Promise.resolve(null)
   selectionFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
   const { promise, resolve } = Promise.withResolvers<BrowserSelection | null>()
   resolveSelection = resolve
-  request = { kind, path, host: hostOf(path) }
+  request = { kind, path, host: hostOf(path), anchor }
   return promise
 }
 
@@ -62,8 +97,15 @@ export async function selectFolder(options: { path: string }): Promise<string | 
 }
 
 /** Choose a file, or a whole folder, on `path`'s host. */
-export function selectFile(options: { path: string }): Promise<BrowserSelection | null> {
-  return select('select-file', options.path)
+export function selectFile(options: { path: string; anchor?: HTMLElement }): Promise<BrowserSelection | null> {
+  return select('select-file', options.path, options.anchor)
+}
+
+/** Choose a folder on any machine and act on it there; the palette stays open while `run` works. */
+export function chooseDestination(options: Omit<DestinationBrowserRequest, 'kind'>): void {
+  if (toggledOff(options.anchor)) return
+  closeTransientModals()
+  request = { kind: 'destination', ...options }
 }
 
 function finishSelection(selection: BrowserSelection | null): void {
@@ -99,6 +141,24 @@ export async function completeSelection(path: string, folder: boolean, opening: 
     throw new Error('Select a folder on the same machine.')
   }
   finishSelection({ path: resolved.path, folder })
+}
+
+/** Canonicalizes the chosen folder, then runs the destination's action on it. */
+export async function completeDestination(path: string, opening: DestinationBrowserRequest): Promise<void> {
+  if (request !== opening) return
+  const resolved = await backend.folders.resolve(path)
+  if (request !== opening) return
+  if (resolved.path === opening.exclude) throw new Error('It is already in this folder.')
+  let finished: boolean
+  try {
+    finished = await opening.run(resolved.path)
+  } catch (error) {
+    if (request === opening) throw error
+    // The palette was replaced while the action ran; its failure still has to be seen.
+    notify.error(`${opening.title} failed`, getErrorMessage(error))
+    return
+  }
+  if (finished && request === opening) closeBrowser()
 }
 
 registerModal({ isOpen: isBrowserOpen, close: closeBrowser })

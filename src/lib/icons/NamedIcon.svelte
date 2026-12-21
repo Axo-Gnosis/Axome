@@ -3,7 +3,7 @@
   NamedIcon — renders a Hugeicons icon by kebab-case slug as shown in hugeicons.com URLs
   ("play", "search-01", "git-branch"), or by a comma-separated list of candidate slugs, the first
   that exists winning. A slug without a variant number also tries "<slug>-01". Used for names from
-  user config (.axome/tasks.jsonc) and for generated chat icons.
+  user config (.axome/tasks.jsonc) and for chat icons, generated or picked.
   Each icon loads as its own chunk; missing or unknown names render `fallback`.
 -->
 <script lang="ts" module>
@@ -22,7 +22,7 @@
   }
 
   /** The loader key of the first candidate in a comma-separated list that exists, trying `<slug>` then `<slug>-01`. */
-  function resolveIconKey(name: string | null | undefined): string | null {
+  export function resolveIconKey(name: string | null | undefined): string | null {
     for (const slug of (name ?? '').split(',')) {
       const base = slug.trim()
       if (!base) continue

@@ -4,11 +4,15 @@
   import { Button, IconButton } from '$lib/components/ui/button'
   import { TidalStipple, type StippleParams } from '$lib/components/ui/tidal-stipple'
   import ChatEmptyStage from './ChatEmptyStage.svelte'
+  import ChatFolder from './ChatFolder.svelte'
+  import ChatHeader from './ChatHeader.svelte'
+  import { retireGreeting } from './greetings'
+  import { reportFailure } from '$lib/features/chat/controller.svelte'
   import type { ChatRegistryEntry } from '$lib/features/chat/registry'
   import { getChatRow } from '$lib/features/inbox/state.svelte'
   import { forkAndOpenChat, reopenChat } from '$lib/features/workbench/actions.svelte'
   import { getDraft, getSelectedItem, getSelectionRevision } from '$lib/features/workbench/openItems.svelte'
-  import { openDraftAt } from '$lib/features/workbench/state.svelte'
+  import { moveChatFrom, startDraftAt } from '$lib/features/workbench/destination'
   import { saveLastChat } from '$lib/features/workbench/persistence'
   import { getChatModels, holdChatModels, loadChatModels, MODELS_HINT } from '$lib/features/chat/models.svelte'
   import { chatShortcut } from '$lib/features/chat/keymap/bindings.svelte'
@@ -42,7 +46,13 @@
   import { QueuedMessages } from '$lib/features/chat/elements/queued-messages'
   import { askCountdown } from '$lib/features/chat/elements/ask/askDocument'
   import { fileReference } from '$lib/features/chat/elements/prompt-input/attachments'
-  import { ModelPicker, EffortPicker, THINKING_LEVELS } from '$lib/features/chat/elements/model-picker'
+  import {
+    canonicalSelector,
+    ModelPicker,
+    resolveSelector,
+    THINKING_LEVELS,
+    type ModelChoice
+  } from '$lib/features/chat/elements/model-picker'
   import { ComposerNote } from '$lib/features/chat/elements/composer-note'
   import { backend } from '$lib/api/backend'
   import { hasContent } from '$lib/features/chat/parts/parts'
@@ -71,11 +81,10 @@
   const done = $derived(row?.done)
   const draftKey = $derived(getDraft()?.key)
   const selectedKey = $derived(getSelectedItem()?.key)
-  const moveDraft = $derived.by(() => {
+  // The unsent draft this surface shows; the revision fences a draft replaced while its folder is chosen.
+  const draftOrigin = $derived.by(() => {
     const key = draftKey
-    if (!key || key !== selectedKey) return null
-    const revision = getSelectionRevision()
-    return (location: string) => void openDraftAt(location, undefined, { key, revision })
+    return key && key === selectedKey ? { key, revision: getSelectionRevision() } : null
   })
 
   $effect(() => {
@@ -107,8 +116,13 @@
       : undefined
   )
   const chat = $derived(controller.state)
+  const blocked = $derived(controller.blocked)
+  // Nothing folder-scoped can load for a chat whose folder is gone.
+  const folderGone = $derived(blocked?.kind === 'folderMissing')
   $effect(() => controller.holdExtensions())
-  $effect(() => holdChatModels(folderPath))
+  $effect(() => {
+    if (!folderGone) return holdChatModels(folderPath)
+  })
   const models = $derived(getChatModels(folderPath))
   const catalog = $derived(models.catalog)
   const available = $derived(catalog?.models ?? [])
@@ -142,13 +156,33 @@
   const thinking = $derived(chat?.live.selected.thinking ?? 'off')
   const levels = $derived(current?.thinking ?? THINKING_LEVELS)
   // Sends and session commands wait for a connected session that is not in maintenance; the draft never waits.
-  const paused = $derived(controller.relocating || controller.connection !== 'live' || !!chat?.live.maintenance)
-  const modelDisabled = $derived(paused || controller.readOnly || !available.length)
+  const paused = $derived(
+    controller.relocating || controller.connection !== 'live' || !!chat?.live.maintenance || !!blocked
+  )
+  // The model with its effort and tier as one selector, the way the picker reads and writes a choice.
+  const selection = $derived(
+    model
+      ? (canonicalSelector({ model, effort: thinking, tier: chat?.live.selected.serviceTier ?? null }, available) ??
+          model)
+      : ''
+  )
+  const modelDisabled = $derived(paused || controller.readOnly || (!available.length && !model))
   const canSend = $derived(!paused && !!model && !modelUnavailable && hasContent(controller.draft))
   const imageWarning = $derived(current?.images === false && controller.draft.some(isImagePart))
   const owner = $derived({ folderPath, sessionId })
   const canBranch = $derived(controller.connection === 'live' && !controller.readOnly && !controller.busy)
   const root = $derived(!!chat && !chat.isChild)
+  const headerPlaceholder = $derived(draftOrigin ? 'New Chat' : (root && row?.title) || 'Untitled Chat')
+  // The composer's folder button: a draft chooses where it starts, a saved chat moves there.
+  // The picker opens against whatever asked for it; the shortcut asks on the button's behalf.
+  let folderButton = $state<HTMLElement | null>(null)
+  const onPath = $derived.by(() => {
+    const origin = draftOrigin
+    if (origin) return (anchor?: HTMLElement) => startDraftAt(folderPath, origin, anchor ?? folderButton ?? undefined)
+    if (!root || !sessionId || !controller.hasJournal) return undefined
+    const source = { folderPath, sessionId }
+    return (anchor?: HTMLElement) => moveChatFrom(source, anchor ?? folderButton ?? undefined)
+  })
   const keywordNames = $derived(root ? (chat?.toolbox.keywords ?? []).map((k) => k.name) : [])
   const keywordMatches = $derived.by(() => {
     if (!root || !sessionId || controller.readOnly) return undefined
@@ -208,10 +242,12 @@
     if (controller.connection === 'detached') void reconnect()
   })
 
-  $effect(() => void ensureNotes(folderPath))
+  $effect(() => {
+    if (!folderGone) void ensureNotes(folderPath)
+  })
 
   $effect(() => {
-    if (sessionId) void loadCaptures(folderPath, { sessionId, bank: null, limit: 500 })
+    if (sessionId && !folderGone) void loadCaptures(folderPath, { sessionId, bank: null, limit: 500 })
   })
 
   async function reconnect() {
@@ -221,18 +257,12 @@
 
   function onSubmit() {
     if (!canSend) return
+    if (draftOrigin) retireGreeting()
     return controller.send().then(() => conversation?.scrollToBottom())
   }
 
-  // Operations resolve to an error message; show it like any other axo failure.
-  function report(operation: Promise<string | null>) {
-    void operation.then((error) => {
-      if (error) notify.error('axo', error)
-    })
-  }
-
   function configure(name: string, args: Record<string, unknown>) {
-    report(controller.runCommand(name, args))
+    reportFailure(controller.runCommand(name, args))
   }
 
   async function stop() {
@@ -243,9 +273,23 @@
     }
   }
 
+  /** The picker's choice as session commands: another model takes its options along, the same one changes only them. */
+  function chooseModel(choice: ModelChoice) {
+    const picked = resolveSelector(choice.selector, available)?.parts
+    if (!picked) return
+    const effort = choice.effort ?? picked.effort
+    const tier = choice.tier ?? picked.tier
+    if (picked.model && picked.model !== model) {
+      const selector = canonicalSelector({ model: picked.model, effort, tier }, available, choice.selector)
+      return configure('model', { model: selector ?? picked.model })
+    }
+    if (effort && effort !== thinking) configure('thinking', { level: effort })
+    if (tier && tier !== chat?.live.selected.serviceTier) configure('tier', { tier })
+  }
+
   // `@` covers project files; the paperclip browses the whole machine the chat runs on.
-  async function attachFile() {
-    const picked = await selectFile({ path: folderPath })
+  async function attachFile(anchor: HTMLElement) {
+    const picked = await selectFile({ path: folderPath, anchor })
     if (picked) composer?.insertPart({ type: 'file', path: fileReference(picked.path, folderPath, picked.folder) })
   }
 
@@ -351,6 +395,10 @@
         if (!ask) return false
         if (!event.repeat) enterAsk(ask.callId)
       },
+      moveChat: (event) => {
+        if (!onPath) return false
+        if (!event.repeat) onPath()
+      },
       enterTranscript: () => nav.enter(),
       pageUp: () => conversation?.scrollPage(-1),
       pageDown: () => conversation?.scrollPage(1)
@@ -386,14 +434,20 @@
         scrollState={view.scroll}
         rowMemory={view.rows}
       >
-        {#if moveDraft}
+        {#snippet header()}
+          <ChatHeader
+            {controller}
+            placeholder={headerPlaceholder}
+            locked={!!draftOrigin || !controller.hasJournal || controller.connection !== 'live' || controller.readOnly}
+          />
+        {/snippet}
+        {#if draftOrigin}
           <ChatEmptyStage
-            {moveDraft}
-            {folderPath}
+            ready={chat !== null || controller.connection === 'closed'}
             {personas}
             selectedAgent={chat?.live.selected.agent ?? null}
             personaDisabled={controller.connection !== 'live' || controller.readOnly}
-            onSelectPersona={(agent) => report(controller.setAgent(agent))}
+            onSelectPersona={(agent) => reportFailure(controller.setAgent(agent))}
             {catalogMessage}
           />
         {/if}
@@ -472,7 +526,27 @@
               {/if}
             </div>
           {:else}
-            {#if controller.readOnly && sessionId}
+            {#if blocked?.kind === 'folderMissing'}
+              <ComposerNote tone="danger">
+                This chat's folder is gone. Move it to keep working.
+                {#snippet action()}
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    disabled={!onPath}
+                    onclick={(event) => onPath?.(event.currentTarget)}>Move…</Button
+                  >
+                {/snippet}
+              </ComposerNote>
+            {:else if blocked?.kind === 'openFailed'}
+              <ComposerNote tone="danger">
+                <span class="min-w-0 truncate" title={blocked.message}>Can't continue this chat: {blocked.message}</span
+                >
+                {#snippet action()}
+                  <Button variant="outline" size="xs" onclick={() => void reconnect()}>Retry</Button>
+                {/snippet}
+              </ComposerNote>
+            {:else if controller.readOnly && sessionId}
               <ComposerNote>
                 Done. Send a message to reopen it.
                 {#snippet action()}
@@ -503,13 +577,13 @@
                 {/snippet}
               </ComposerNote>
             {/if}
-            {#if pending.length}
+            {#if pending.length && !blocked}
               {#snippet revert()}
                 <Button
                   variant="ghost"
                   size="xs"
                   disabled={controller.connection !== 'live'}
-                  onclick={() => report(controller.revertSetup(pending))}>Cancel</Button
+                  onclick={() => reportFailure(controller.revertSetup(pending))}>Cancel</Button
                 >
               {/snippet}
               <ComposerNote action={revert}>
@@ -531,7 +605,7 @@
                 >
               </ComposerNote>
             {/if}
-            {#if models.error && turns.length}
+            {#if models.error && turns.length && !folderGone}
               <ComposerNote tone="danger">
                 <span class="min-w-0 truncate">Models didn't load: {models.error}</span>
                 {#snippet action()}
@@ -555,12 +629,15 @@
               onStop={running ? () => void stop() : undefined}
               onLeaveUp={() => nav.enter()}
               {paused}
-              blocked={modelUnavailable
-                ? `${model} is no longer available. Pick another model to continue.`
-                : chat && !model
-                  ? 'Pick a model to start.'
-                  : null}
+              blocked={blocked
+                ? null
+                : modelUnavailable
+                  ? `${model} is no longer available. Pick another model to continue.`
+                  : chat && !model
+                    ? 'Pick a model to start.'
+                    : null}
               placeholder={pendingAsks.length ? 'Or reply here to steer instead…' : running ? 'Steer axo…' : 'Ask axo…'}
+              hints={!running && !pendingAsks.length}
               commands={chat?.commands ?? []}
               {onSubmit}
               onFollowUp={() => {
@@ -569,52 +646,47 @@
             >
               {#snippet start()}
                 <IconButton
-                  tooltip="Attach File"
-                  tooltipSide="top"
+                  ariaLabel="Attach File"
                   size="md"
                   class="hover:bg-raised"
-                  onclick={() => void attachFile()}
+                  onclick={(event) =>
+                    event.currentTarget instanceof HTMLElement && void attachFile(event.currentTarget)}
                 >
                   <Icon icon={PaperclipIcon} size={14} />
                 </IconButton>
+                {#if !chat?.isChild}
+                  <ChatFolder
+                    {folderPath}
+                    gone={folderGone}
+                    draft={!!draftOrigin}
+                    onPick={onPath}
+                    bind:ref={folderButton}
+                  />
+                {/if}
               {/snippet}
               {#snippet end()}
                 <ModelPicker
                   variant="ghost"
                   label={chatShortcut('pickModel') ? `Model (${chatShortcut('pickModel')})` : 'Model'}
-                  value={model ?? ''}
+                  value={selection}
                   models={available}
                   loaded={!!catalog}
                   roles={catalog?.roles ?? []}
+                  switchTier={catalog?.keepsServiceTier ? 'keep' : 'reset'}
+                  effectiveTier={chat?.live.selected.appliedServiceTier}
+                  shortcutHint={chatShortcut('cycleThinking')}
                   side="top"
                   align="end"
                   bind:open={modelOpen}
                   disabled={modelDisabled}
-                  onSelect={(value) => configure('model', { model: value })}
-                />
-                <EffortPicker
-                  variant="ghost"
-                  label="Model options"
-                  shortcutHint={chatShortcut('cycleThinking')}
-                  tier={chat?.live.selected.serviceTier}
-                  effectiveTier={chat?.live.selected.appliedServiceTier}
-                  serviceTiers={current?.serviceTiers}
-                  modelName={current?.name ?? model ?? undefined}
-                  tierDisabled={!current}
-                  value={thinking}
-                  {levels}
-                  side="top"
-                  align="end"
-                  disabled={paused || controller.readOnly || !model}
-                  onSelect={(level) => configure('thinking', { level })}
-                  onTierSelect={(tier) => configure('tier', { tier: tier ?? 'standard' })}
+                  onSelect={chooseModel}
                 >
-                  {#snippet tierNote()}
+                  {#snippet note()}
                     <p class="text-xs text-muted">
                       Applies from the next request. Also <span class="font-mono">/tier fast</span>.
                     </p>
                   {/snippet}
-                </EffortPicker>
+                </ModelPicker>
               {/snippet}
             </PromptInput>
             {#if imageWarning}

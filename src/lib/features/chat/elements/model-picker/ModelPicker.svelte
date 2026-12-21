@@ -1,25 +1,52 @@
 <!--
   @component
-  ModelPicker — the one model chooser: a trigger showing the current choice
-  and a searchable popover listing roles (as @chips) and models grouped by
-  provider. Used by the chat composer and the agent settings.
+  ModelPicker — the one model chooser: a trigger and one popover that sets the
+  model, its reasoning effort and its service tier together. The list on the
+  left holds roles (as @chips) and models grouped by provider; the pane on the
+  right shows the highlighted row's effort and tier. Used by the chat composer
+  and the settings forms.
 
   Values are axo selectors, optionally with effort and tier suffixes.
   `''` is the "none" choice when `none` is given.
 
-  @param value - current selector
+  Effort and tier apply at once on the current choice. On another row they are
+  held until that row is used, so browsing never changes the model.
+
+  @param value - current selector, with its effort and tier suffixes
   @param models - available models
   @param loaded - false while the model list is still unknown; an unlisted value is then shown plainly, not as unavailable
   @param roles - roles offered first; omit where a role can't be chosen
   @param none - label of the empty choice (e.g. "Inherits @default"); omitted = no empty choice
   @param custom - offer typed model, role or suffix-only selectors that aren't listed
-  @param variant - `ghost` (composer toolbar) or `field` (form control)
+  @param variant - `ghost` (composer toolbar: effort glyph and model name) or `field` (form control)
   @param label - accessible name and tooltip
+  @param effortDefault - label of a leading "no effort suffix" stop; omitted = an effort is always set
+  @param tierDefault - label of a leading "no tier suffix" choice
+  @param switchTier - the tier another model starts with: the current one when it `offers` it (default), always `keep`, or `reset` to Standard
+  @param effectiveTier - the tier requests really use, when it can differ from the chosen one
+  @param shortcutHint - the key that cycles effort without opening the picker
+  @param note - a line under the tier choices
 -->
+<script lang="ts" module>
+  import type { ChatServiceTier, ChatThinking } from '$lib/types/backend'
+
+  /** What the picker hands back: a row, plus only the options that were changed here. */
+  export interface ModelChoice {
+    /** A model selector, `@role`, a typed selector, or `''` for the none choice. */
+    selector: string
+    /** `null` is the default stop; absent means effort was not touched. */
+    effort?: ChatThinking | null
+    /** `null` is the default choice; absent means tier was not touched. */
+    tier?: ChatServiceTier | null
+  }
+
+  type ModelOptions = Pick<ModelChoice, 'effort' | 'tier'>
+</script>
+
 <script lang="ts">
   import { Button } from '$lib/components/ui/button'
   import { Chip } from '$lib/components/ui/chip'
-  import { tick, untrack } from 'svelte'
+  import { tick, untrack, type Snippet } from 'svelte'
   import {
     commandGroupHeadingVariants,
     commandItemVariants,
@@ -31,14 +58,24 @@
   import { FixedHeightVirtualList } from '$lib/components/ui/virtual-list'
   import { inputVariants } from '$lib/components/ui/input'
   import * as Popover from '$lib/components/ui/popover'
+  import { Radio } from '$lib/components/ui/radio'
   import * as Tooltip from '$lib/components/ui/tooltip'
   import { formatTokens } from '$lib/features/chat/format'
   import Icon from '$lib/icons/Icon.svelte'
   import type { ChatModel, ChatModelRole } from '$lib/types/backend'
   import { cn } from '$lib/utils/cn'
+  import EffortGlyph from './EffortGlyph.svelte'
   import { pickerRows, type PickerRow } from './rows'
   import { ArrowDown01Icon, CheckIcon } from '@hugeicons/core-free-icons'
-  import { resolveSelector, TIER_LABELS, type SelectorParts } from './selector'
+  import {
+    carriedTier,
+    EFFORT_DESCRIPTIONS,
+    resolveSelector,
+    SERVICE_TIERS,
+    THINKING_LEVELS,
+    TIER_LABELS,
+    type SelectorParts
+  } from './selector'
 
   let {
     value,
@@ -54,6 +91,12 @@
     side = 'bottom',
     align = 'start',
     class: className,
+    effortDefault,
+    tierDefault,
+    switchTier = 'offers',
+    effectiveTier,
+    shortcutHint,
+    note,
     onSelect
   }: {
     value: string
@@ -69,7 +112,13 @@
     side?: 'top' | 'bottom'
     align?: 'start' | 'end'
     class?: string
-    onSelect: (value: string) => void
+    effortDefault?: string
+    tierDefault?: string
+    switchTier?: 'offers' | 'keep' | 'reset'
+    effectiveTier?: ChatServiceTier
+    shortcutHint?: string
+    note?: Snippet
+    onSelect: (choice: ModelChoice) => void
   } = $props()
 
   // One height for every row, headings included: the virtual list positions rows by index.
@@ -77,8 +126,13 @@
   const id = $props.id()
   let search = $state('')
   let list: { scrollToIndex(index: number): void } | undefined = $state()
-  // The highlighted row by key, so it survives the list changing under it; null is the first choosable row.
+  // The highlighted row by key, so it survives the list changing under it; null is the default row.
   let activeKey = $state<string | null>(null)
+  // Options picked on a row that is not the current choice, waiting for that row to be used.
+  let held = $state<ModelOptions>({})
+  // The column the keyboard is in, and the highlighted stop in a pane column; Space picks it.
+  let column = $state<'models' | 'thinking' | 'tier'>('models')
+  let cursor = $state(0)
 
   const resolved = $derived(resolveSelector(value, models, roles))
   const parts = $derived(resolved?.parts ?? null)
@@ -106,25 +160,142 @@
     return `${name}${via ? ` via ${via}` : ''}${effort ? ` · ${effort}` : ''}${tier && tier !== 'standard' ? ` · ${TIER_LABELS[tier]}` : ''}`
   }
 
-  function choose(next: string) {
-    onSelect(next)
-    open = false
-  }
-
   const rows = $derived(pickerRows({ models, roles, none, typed: offerTyped ? typed : null, search }))
   const selectedKey = $derived(
-    currentRole ? `role:${currentRole.name}` : parts?.model ? `model:${parts.model}` : value === '' ? 'none' : null
+    currentRole ? `role:${currentRole.name}` : parts?.model ? `model:${parts.model}` : parts ? 'none' : null
   )
+  // A current choice the list does not offer (a typed model, a suffix-only selector) still owns the pane.
+  const unlisted = $derived(!!value && !typed && !!parts && !rows.some((row) => row.key === selectedKey))
   const activeIndex = $derived.by(() => {
     const found = rows.findIndex((row) => row.kind !== 'heading' && row.key === activeKey)
-    return found >= 0 ? found : rows.findIndex((row) => row.kind !== 'heading')
+    if (found >= 0 || unlisted) return found
+    return rows.findIndex((row) => row.kind !== 'heading')
   })
 
-  function pick(row: PickerRow) {
-    if (row.kind === 'none') choose('')
-    else if (row.kind === 'typed') choose(row.value)
-    else if (row.kind === 'role') choose(`@${row.role.name}`)
-    else if (row.kind === 'model') choose(row.model.selector)
+  /** What the pane describes: the highlighted row, or the current choice when it is not listed. */
+  interface Subject {
+    selector: string
+    model: ChatModel | undefined
+    /** The choice the chat or form holds now. */
+    current: boolean
+    title: string
+    detail: string
+    /** Effort and tier the row itself carries (a role's target, a typed suffix). */
+    own: SelectorParts | null
+  }
+
+  function describe(model: ChatModel): string {
+    return `${model.providerName}${model.via ? ` via ${model.via}` : ''} · ${formatTokens(model.contextWindow)} context`
+  }
+
+  function subjectOf(row: PickerRow | undefined): Subject | null {
+    if (!row) {
+      if (!unlisted || !parts) return null
+      return {
+        selector: parts.model,
+        model: current,
+        current: true,
+        title: current?.name ?? (parts.model || none || 'No model'),
+        detail: current ? describe(current) : parts.model && loaded ? 'Not in the model list' : '',
+        own: null
+      }
+    }
+    if (row.kind === 'heading') return null
+    const isCurrent = row.key === selectedKey
+    if (row.kind === 'model')
+      return {
+        selector: row.model.selector,
+        model: row.model,
+        current: isCurrent,
+        title: row.model.name,
+        detail: describe(row.model),
+        own: null
+      }
+    if (row.kind === 'role') {
+      const target = row.role.model ? resolveSelector(row.role.model, models) : null
+      return {
+        selector: `@${row.role.name}`,
+        model: target?.model,
+        current: isCurrent,
+        title: `@${row.role.name}`,
+        detail: roleTarget(row.role),
+        own: target?.parts ?? null
+      }
+    }
+    if (row.kind === 'typed') {
+      const target = resolveSelector(row.value, models, roles)
+      return {
+        selector: row.value,
+        model: target?.model,
+        current: false,
+        title: row.value,
+        detail: target?.model ? describe(target.model) : 'Typed selector',
+        own: target?.parts ?? null
+      }
+    }
+    return { selector: '', model: undefined, current: isCurrent, title: none ?? 'None', detail: '', own: null }
+  }
+
+  const subject = $derived(subjectOf(rows[activeIndex]))
+  const stops = $derived<readonly (ChatThinking | null)[]>([
+    ...(effortDefault ? [null] : []),
+    ...(subject?.model?.thinking.length ? subject.model.thinking : THINKING_LEVELS)
+  ])
+  // A row's own options win; otherwise the current ones carry over to it.
+  const effort = $derived(
+    held.effort !== undefined && !subject?.current ? held.effort : (subject?.own?.effort ?? parts?.effort ?? null)
+  )
+  const tier = $derived.by(() => {
+    if (subject?.current) return parts?.tier ?? null
+    if (held.tier !== undefined) return held.tier
+    if (subject?.own?.tier) return subject.own.tier
+    const now = parts?.tier ?? null
+    return switchTier === 'keep' ? now : switchTier === 'reset' ? 'standard' : carriedTier(now, subject?.model)
+  })
+  const serviceTiers = $derived(subject?.model?.serviceTiers)
+  const tierChoices = $derived(
+    SERVICE_TIERS.filter((option) => option === 'standard' || serviceTiers?.[option] !== undefined)
+  )
+  const tierStops = $derived<readonly (ChatServiceTier | null)[]>([...(tierDefault ? [null] : []), ...tierChoices])
+  const standardOnly = $derived(serviceTiers !== undefined && tierChoices.length === 1)
+  const applied = $derived(subject?.current ? effectiveTier : undefined)
+  const remembered = $derived(tier && applied && tier !== applied ? tier : null)
+  const unoffered = $derived(serviceTiers !== undefined && !applied && !!tier && !tierChoices.includes(tier))
+
+  const columns = $derived(['models', 'thinking', ...(tierStops.length > 1 ? ['tier' as const] : [])] as const)
+  const columnStops = $derived<readonly unknown[]>(column === 'thinking' ? stops : column === 'tier' ? tierStops : [])
+  const paneIndex = $derived(Math.min(cursor, columnStops.length - 1))
+
+  /** Moves the keyboard one column left or right; entering a pane highlights its current stop. */
+  function stepColumn(step: 1 | -1) {
+    const next = columns[columns.indexOf(column) + step]
+    if (!next) return
+    column = next
+    if (next === 'thinking') cursor = Math.max(0, stops.indexOf(effort))
+    if (next === 'tier') cursor = Math.max(0, tierStops.indexOf(tier))
+  }
+
+  /** Applies options to the current choice at once; on any other row they wait for `use`. */
+  function setOptions(next: ModelOptions) {
+    if (disabled || !subject) return
+    if (!subject.current) held = { ...held, ...next }
+    else if ((next.effort !== undefined && next.effort !== effort) || (next.tier !== undefined && next.tier !== tier))
+      onSelect({ selector: subject.selector, ...next })
+  }
+
+  /** Picks the highlighted stop of the pane column the keyboard is in. */
+  function pickStop() {
+    if (column === 'thinking' && paneIndex >= 0) setOptions({ effort: stops[paneIndex] })
+    if (column === 'tier' && paneIndex >= 0) setOptions({ tier: tierStops[paneIndex] })
+  }
+
+  /** Chooses row `index` with the options held for it, and closes. */
+  function use(index: number) {
+    const picked = subjectOf(rows[index])
+    if (!picked) return
+    const changed = held.effort !== undefined || held.tier !== undefined
+    if (!picked.current || changed) onSelect({ selector: picked.selector, ...held })
+    open = false
   }
 
   /** Highlights row `index` and brings it into view: the nearest edge when it is drawn, centred when it is not. */
@@ -154,12 +325,29 @@
     const up = key === 'ArrowUp' || (event.ctrlKey && (key === 'p' || key === 'k'))
     if (key === 'Enter') {
       event.preventDefault()
-      if (rows[activeIndex]) pick(rows[activeIndex])
+      if (activeIndex >= 0) use(activeIndex)
+      else open = false
+      return
+    }
+    // With text in the field the plain arrows move its caret, so columns take Alt.
+    if ((key === 'ArrowLeft' || key === 'ArrowRight') && (event.altKey || !search)) {
+      event.preventDefault()
+      stepColumn(key === 'ArrowRight' ? 1 : -1)
+      return
+    }
+    // In the models column Space is search text; in a pane it picks the highlighted stop.
+    if (key === ' ' && column !== 'models') {
+      event.preventDefault()
+      pickStop()
       return
     }
     if (!down && !up) return
     event.preventDefault()
     const step = down ? 1 : -1
+    if (column !== 'models') {
+      cursor = Math.min(columnStops.length - 1, Math.max(0, paneIndex + step))
+      return
+    }
     let target: number
     if (event.metaKey) target = choosable(down ? rows.length - 1 : 0, down ? -1 : 1)
     else if (event.altKey) {
@@ -173,7 +361,10 @@
   }
 
   $effect(() => {
-    if (!open) search = ''
+    if (open) return
+    search = ''
+    held = {}
+    column = 'models'
   })
 
   function revealChoice() {
@@ -181,32 +372,62 @@
     const index = untrack(() => activeIndex)
     if (index >= 0) void tick().then(() => list?.scrollToIndex(index))
   }
+
+  function pickTier(event: Event, next: ChatServiceTier | null) {
+    // Keep the checked state tied to the shown selection, not the click or arrow key.
+    if (event.type === 'click') event.preventDefault()
+    else if (event.currentTarget instanceof HTMLInputElement) {
+      const root = event.currentTarget.closest('fieldset') ?? document
+      for (const input of root.querySelectorAll<HTMLInputElement>(
+        `input[type="radio"][name="${CSS.escape(event.currentTarget.name)}"]`
+      )) {
+        input.checked = input.value === (tier ?? '')
+      }
+    }
+    setOptions({ tier: next })
+  }
+
+  const unavailable = $derived(
+    !current && !currentRole && !!value && (!parts || (loaded && !!parts.model))
+      ? !parts
+        ? 'invalid selector'
+        : parts.model.startsWith('@')
+          ? 'unknown role'
+          : 'unavailable'
+      : null
+  )
 </script>
 
 {#snippet summary()}
   {#if currentRole}
-    <Chip tone="accent" class="font-mono">{value}</Chip>
-    {#if variant === 'field'}
-      <span class="truncate text-muted">{roleTarget(currentRole, parts ?? undefined)}</span>
-    {/if}
+    <Chip tone="accent" class="font-mono">{parts?.model}</Chip>
+    <span class="truncate text-muted">{roleTarget(currentRole, parts ?? undefined)}</span>
   {:else if current}
-    {#if variant === 'field'}<span class="shrink-0 text-muted">{current.providerName} /</span>{/if}
-    <span class="truncate {variant === 'field' ? 'text-bright' : ''}">{current.name}</span>
+    <span class="shrink-0 text-muted">{current.providerName} /</span>
+    <span class="truncate text-bright">{current.name}</span>
     {#if current.via}<span class="shrink-0 text-xs text-subtle">via {current.via}</span>{/if}
     {#if parts?.effort}<span class="shrink-0 text-xs text-muted">· {parts.effort}</span>{/if}
     {#if parts?.tier && parts.tier !== 'standard'}
       <span class="shrink-0 text-xs text-muted">· {TIER_LABELS[parts.tier]}</span>
     {/if}
-    {#if variant === 'field'}
-      <span class="shrink-0 text-xs text-subtle">{formatTokens(current.contextWindow)}</span>
-    {/if}
+    <span class="shrink-0 text-xs text-subtle">{formatTokens(current.contextWindow)}</span>
   {:else if value}
     <span class="truncate">{value}</span>
-    {#if !parts}
-      <span class="shrink-0 text-danger">· invalid selector</span>
-    {:else if loaded && parts.model}
-      <span class="shrink-0 text-danger">· {parts.model.startsWith('@') ? 'unknown role' : 'unavailable'}</span>
-    {/if}
+    {#if unavailable}<span class="shrink-0 text-danger">· {unavailable}</span>{/if}
+  {:else}
+    <span class="truncate text-subtle italic">{none ?? 'Choose a model'}</span>
+  {/if}
+{/snippet}
+
+<!-- The composer shows the effort gauge and the model; everything else is in the tooltip and the popover. -->
+{#snippet compact()}
+  <EffortGlyph level={parts?.effort ?? ''} size={16} class="shrink-0" />
+  {#if currentRole}
+    <Chip tone="accent" class="truncate font-mono">{parts?.model}</Chip>
+  {:else if current}
+    <span class="truncate">{current.name}</span>
+  {:else if value}
+    <span class={cn('truncate', unavailable && 'text-danger')}>{parts?.model || value}</span>
   {:else}
     <span class="truncate text-subtle italic">{none ?? 'Choose a model'}</span>
   {/if}
@@ -242,7 +463,7 @@
         if (!active) activeKey = item.key
       }}
       onmousedown={(event) => event.preventDefault()}
-      onclick={() => pick(item)}
+      onclick={() => use(index)}
     >
       {#if item.kind === 'none'}
         <span class="flex-1 text-muted italic">{none}</span>
@@ -260,6 +481,125 @@
   {/if}
 {/snippet}
 
+{#snippet heading(text: string, keyboard = false)}
+  <span class={cn('text-xs font-semibold tracking-wide uppercase', keyboard ? 'text-accent' : 'text-muted')}>
+    {text}
+  </span>
+{/snippet}
+
+{#snippet tierChoice(option: ChatServiceTier | null, index: number, title: string, factor?: number)}
+  <label
+    id={`${id}-tier-${index}`}
+    data-selected={column === 'tier' && index === paneIndex ? '' : undefined}
+    class="flex cursor-pointer items-center gap-2 rounded border border-edge bg-raised px-2 py-1.5 text-sm
+    has-checked:border-accent/40 has-disabled:cursor-not-allowed has-disabled:opacity-50 data-selected:bg-overlay"
+  >
+    <Radio
+      name={`${id}-tier`}
+      value={option ?? ''}
+      checked={tier === option}
+      tabindex={-1}
+      onmousedown={(event) => event.preventDefault()}
+      onclick={(event) => pickTier(event, option)}
+      onchange={(event) => pickTier(event, option)}
+    />
+    <span class="text-fg">{title}</span>
+    {#if option && option !== 'standard'}
+      <span class="truncate text-xs text-muted">{option === 'flex' ? 'slower, cheaper' : 'priority'}</span>
+    {/if}
+    {#if factor !== undefined}
+      <span class="ms-auto font-mono text-xs text-muted">{factor}×</span>
+    {/if}
+  </label>
+{/snippet}
+
+{#snippet options(shown: Subject)}
+  <div class="flex items-start gap-2">
+    <div class="min-w-0 flex-1">
+      <p class="truncate text-md font-semibold text-bright" title={shown.title}>{shown.title}</p>
+      {#if shown.detail}<p class="truncate text-xs text-muted" title={shown.detail}>{shown.detail}</p>{/if}
+    </div>
+  </div>
+
+  <section class="flex flex-col gap-1">
+    <div class="flex items-center justify-between">
+      {@render heading('Thinking', column === 'thinking')}
+      <EffortGlyph level={effort ?? ''} size={16} />
+    </div>
+    <div role="radiogroup" aria-label="Reasoning effort" class="flex flex-col">
+      {#each stops as stop, index (stop ?? '')}
+        {@const chosen = stop === effort}
+        {@const lit = column === 'thinking' ? index === paneIndex : chosen}
+        <button
+          type="button"
+          role="radio"
+          id={`${id}-effort-${index}`}
+          tabindex="-1"
+          aria-checked={chosen}
+          data-selected={lit ? '' : undefined}
+          {disabled}
+          class={cn(
+            commandItemVariants(),
+            'h-6 w-full justify-between py-0 text-left',
+            stop === 'max' && 'text-warning-bright data-selected:text-warning-bright',
+            stop === null && 'text-muted italic',
+            chosen && 'font-semibold'
+          )}
+          onmousedown={(event) => event.preventDefault()}
+          onclick={() => setOptions({ effort: stop })}
+        >
+          <span>{stop ?? effortDefault}</span>
+          {#if chosen}
+            <span class="truncate text-xs font-normal text-muted not-italic">
+              {stop ? EFFORT_DESCRIPTIONS[stop] : 'No effort set'}
+            </span>
+          {/if}
+        </button>
+      {/each}
+    </div>
+  </section>
+
+  <fieldset {disabled} class="flex min-w-0 flex-col gap-1.5">
+    <legend class="sr-only">Service tier</legend>
+    <div class="flex items-baseline justify-between gap-2">
+      {@render heading('Tier', column === 'tier')}
+      <span class="text-xs text-subtle">est. cost</span>
+    </div>
+    {#if remembered && shown.model}
+      <div class="rounded border border-warning/40 bg-warning-bg px-2 py-1.5 text-xs text-warning-bright">
+        <p>
+          {TIER_LABELS[remembered]} is remembered, but {shown.model.name}
+          {standardOnly ? 'can only use Standard' : `cannot use ${TIER_LABELS[remembered]}`}. Requests use Standard.
+        </p>
+        <Button
+          variant="text"
+          size="xs"
+          tabindex={-1}
+          onmousedown={(event) => event.preventDefault()}
+          onclick={() => setOptions({ tier: 'standard' })}
+        >
+          Use Standard
+        </Button>
+      </div>
+    {/if}
+    {#each tierStops as option, index (option ?? '')}
+      {@render tierChoice(
+        option,
+        index,
+        option ? TIER_LABELS[option] : (tierDefault ?? ''),
+        option === null ? undefined : option === 'standard' ? 1 : serviceTiers?.[option]
+      )}
+    {/each}
+    {#if standardOnly && !remembered && !unoffered}
+      <p class="text-xs text-muted">Standard only on this model.</p>
+    {/if}
+    {#if unoffered && tier}
+      <p class="text-xs text-muted">{TIER_LABELS[tier]} is saved but isn't offered here.</p>
+    {/if}
+  </fieldset>
+  {#if note}{@render note()}{/if}
+{/snippet}
+
 <Popover.Root bind:open>
   <Tooltip.Root>
     <Tooltip.Trigger {disabled}>
@@ -274,10 +614,9 @@
                 size="sm"
                 aria-label={label}
                 {disabled}
-                class={cn('max-w-64 hover:bg-raised', className)}
+                class={cn('max-w-64 min-w-0 gap-2 hover:bg-raised', className)}
               >
-                {@render summary()}
-                <Icon icon={ArrowDown01Icon} size={12} />
+                {@render compact()}
               </Button>
             {:else}
               <button
@@ -293,6 +632,7 @@
                 )}
               >
                 <span class="flex min-w-0 flex-1 items-center gap-1.5">{@render summary()}</span>
+                <EffortGlyph level={parts?.effort ?? ''} size={16} class="shrink-0" />
                 <Icon icon={ArrowDown01Icon} size={14} class="shrink-0 text-muted" />
               </button>
             {/if}
@@ -300,10 +640,15 @@
         </Popover.Trigger>
       {/snippet}
     </Tooltip.Trigger>
-    {#if variant === 'ghost'}<Tooltip.Content>{label}</Tooltip.Content>{/if}
+    {#if variant === 'ghost'}
+      <Tooltip.Content>
+        {label}
+        {#if shortcutHint}<span class="block text-xs text-muted">Cycle reasoning effort ({shortcutHint})</span>{/if}
+      </Tooltip.Content>
+    {/if}
   </Tooltip.Root>
 
-  <Popover.Content {side} {align} class={paletteSurfaceVariants({ class: 'w-104 p-0' })}>
+  <Popover.Content {side} {align} class={paletteSurfaceVariants({ class: 'w-140 max-w-[calc(100vw-1.5rem)] p-0' })}>
     <PaletteSearch>
       {#snippet children(inputClass)}
         <input
@@ -312,35 +657,59 @@
           aria-label={label}
           aria-expanded={true}
           aria-controls={`${id}-rows`}
-          aria-activedescendant={activeIndex >= 0 ? `${id}-row-${activeIndex}` : undefined}
+          aria-activedescendant={column === 'thinking'
+            ? `${id}-effort-${paneIndex}`
+            : column === 'tier'
+              ? `${id}-tier-${paneIndex}`
+              : activeIndex >= 0
+                ? `${id}-row-${activeIndex}`
+                : undefined}
           aria-autocomplete="list"
-          placeholder="Search models and roles…"
+          placeholder={roles ? 'Search models and roles…' : 'Search models…'}
           spellcheck={false}
           autocomplete="off"
           value={search}
           oninput={(event) => {
             search = event.currentTarget.value
             activeKey = null
+            column = 'models'
             void tick().then(() => list?.scrollToIndex(0))
           }}
           onkeydown={onSearchKey}
         />
       {/snippet}
     </PaletteSearch>
-    <div
-      {@attach revealChoice}
-      id={`${id}-rows`}
-      role="listbox"
-      aria-label={label}
-      class="max-h-80 overflow-x-hidden overflow-y-auto p-1"
-    >
-      {#if invalidTyped}
-        <p role="status" class="px-2 py-1.5 text-sm text-danger-bright">Invalid model selector</p>
-      {:else if !rows.length}
-        <p class={paletteEmptyVariants()}>No matches</p>
-      {/if}
-      <FixedHeightVirtualList bind:this={list} items={rows} rowHeight={ROW_HEIGHT_PX} key={(row) => row.key} {row} />
+    <div class="flex h-[min(22rem,55dvh)] min-h-0">
+      <div
+        {@attach revealChoice}
+        id={`${id}-rows`}
+        role="listbox"
+        aria-label={label}
+        class="min-w-0 flex-1 overflow-x-hidden overflow-y-auto p-1"
+      >
+        {#if invalidTyped}
+          <p role="status" class="px-2 py-1.5 text-sm text-danger-bright">Invalid model selector</p>
+        {:else if !rows.length}
+          <p class={paletteEmptyVariants()}>No matches</p>
+        {/if}
+        <FixedHeightVirtualList bind:this={list} items={rows} rowHeight={ROW_HEIGHT_PX} key={(row) => row.key} {row} />
+      </div>
+      <aside
+        data-slot="model-options"
+        aria-label="Model options"
+        class="flex w-60 shrink-0 flex-col gap-3 overflow-y-auto border-l border-edge bg-surface p-3"
+      >
+        {#if subject}{@render options(subject)}{/if}
+      </aside>
     </div>
-    <PaletteFooter hints={[{ keys: ['↵'], label: 'select' }]} />
+    <PaletteFooter
+      navigate={false}
+      hints={[
+        { keys: ['↑', '↓'], label: column === 'models' ? 'model' : column },
+        { keys: search ? ['Alt+←', 'Alt+→'] : ['←', '→'], label: 'column' },
+        ...(column === 'models' ? [] : [{ keys: ['Space'], label: 'select' }]),
+        { keys: ['↵'], label: 'use' }
+      ]}
+    />
   </Popover.Content>
 </Popover.Root>

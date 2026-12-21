@@ -96,4 +96,9 @@ export function canonicalSelector(
   return null
 }
 
+/** The tier that follows a choice onto `model`: kept when that model offers it or is unknown, dropped otherwise. */
+export function carriedTier(tier: ChatServiceTier | null, model: ChatModel | undefined): ChatServiceTier | null {
+  return tier && (!model || tier === 'standard' || model.serviceTiers[tier] !== undefined) ? tier : null
+}
+
 export const ROLE_NAME = /^[a-z][a-z0-9-]*$/

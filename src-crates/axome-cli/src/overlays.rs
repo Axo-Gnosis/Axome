@@ -1549,6 +1549,7 @@ mod model_picker_tests {
             default_model: Some("test/model-00".into()),
             default_thinking: ChatThinking::Medium,
             default_service_tier: ChatServiceTier::Standard,
+            keeps_service_tier: false,
         };
         catalog
             .models

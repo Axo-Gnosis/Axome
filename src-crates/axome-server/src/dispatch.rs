@@ -306,15 +306,15 @@ impl DispatchRuntime<'_> {
         pairing::create(self.host, self.context, host, join).await
     }
 
-    async fn chat_transfer(
+    async fn chat_move(
         &self,
         source_host: Option<String>,
         folder_path: String,
         session_id: String,
         target_host: Option<String>,
         target_folder: String,
-    ) -> Result<axome_protocol::session::ChatCopied, WireError> {
-        crate::chat_transfer::run(
+    ) -> Result<axome_protocol::session::ChatMoved, WireError> {
+        crate::chat_transfer::move_chat(
             self.context,
             self.host,
             self.session,
