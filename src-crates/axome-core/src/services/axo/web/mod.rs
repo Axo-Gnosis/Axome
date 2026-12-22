@@ -163,6 +163,7 @@ impl super::AxoService {
         let (docs_sources, cache_bytes) = self.web.docs.status(&cfg.docs)?;
         Ok(AxoWebToolsStatusPayload {
             search_providers,
+            search_engines: providers::search_engines(),
             docs_sources,
             cache_bytes,
         })

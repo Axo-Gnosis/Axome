@@ -38,10 +38,9 @@
 
 <SelectPrimitive.Root
   type="single"
-  {value}
+  bind:value={() => value, (next) => (value = next as T)}
   onValueChange={(next) => {
-    value = next as T
-    onValueChange?.(value)
+    onValueChange?.(next as T)
   }}
   {disabled}
   items={options}

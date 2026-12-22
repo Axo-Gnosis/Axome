@@ -3,7 +3,7 @@
   import { Button } from '$lib/components/ui/button'
   import { Input } from '$lib/components/ui/input'
   import BinaryRow from './BinaryRow.svelte'
-  import * as Tabs from '$lib/components/ui/tabs'
+  import { Select } from '$lib/components/ui/select'
   import { AlertCircleIcon, RefreshCwIcon } from '@hugeicons/core-free-icons'
   import Icon from '$lib/icons/Icon.svelte'
   import { getLspServers, getLspServersLoading, loadLspServers } from '$lib/features/settings/state/lspSettings.svelte'
@@ -49,6 +49,12 @@
     trace: 'off' | 'messages' | 'verbose'
     settings: unknown | null
   }
+
+  const TRACE_LEVELS: { value: Draft['trace']; label: string }[] = [
+    { value: 'off', label: 'Off' },
+    { value: 'messages', label: 'Messages' },
+    { value: 'verbose', label: 'Verbose' }
+  ]
 
   let drafts = $state<Record<string, Draft>>({})
 
@@ -159,13 +165,13 @@
         {@const selected = selectedFormatter(policy)}
         {@const status = formatterStatuses.find((entry) => entry.formatter_id === selected)}
         <SettingRow label={policy.language_label} stacked as="div">
-          <Tabs.Root value={selected} onValueChange={(value) => saveFormatter(policy, value)}>
-            <Tabs.List>
-              {#each policy.options as option (option.id)}
-                <Tabs.Trigger value={option.id}>{option.label}</Tabs.Trigger>
-              {/each}
-            </Tabs.List>
-          </Tabs.Root>
+          <Select
+            class="w-56 self-start"
+            aria-label={`Formatter for ${policy.language_label}`}
+            value={selected}
+            items={policy.options.map((option) => ({ value: option.id, label: option.label }))}
+            onValueChange={(value) => saveFormatter(policy, value)}
+          />
           {#if status}
             <div class="flex min-w-0 flex-col gap-0.5">
               <div class="flex items-center gap-2">
@@ -241,18 +247,13 @@
             />
           </SettingRow>
 
-          <SettingRow label="Trace" as="div">
-            <div class="flex flex-wrap gap-2">
-              {#each ['off', 'messages', 'verbose'] as trace}
-                <Button
-                  variant={draft.trace === trace ? 'outline' : 'ghost'}
-                  size="xs"
-                  onclick={() => updateServer(id, 'trace', trace)}
-                >
-                  {trace}
-                </Button>
-              {/each}
-            </div>
+          <SettingRow label="Trace">
+            <Select
+              aria-label={`Trace for ${entry.server.label}`}
+              value={draft.trace}
+              items={TRACE_LEVELS}
+              onValueChange={(trace) => updateServer(id, 'trace', trace)}
+            />
           </SettingRow>
 
           <SettingRow label="Preferences" stacked as="div">

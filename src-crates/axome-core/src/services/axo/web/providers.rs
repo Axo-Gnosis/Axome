@@ -5,13 +5,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axo_ai::FileCredentialStore;
+use axome_protocol::axo::AxoSearchEngine;
 use axome_protocol::axo_settings::AxoWebSearchSettings;
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use super::auth::{resolve_search_key, resolve_searxng_url};
+use super::auth::{find_search_spec, resolve_search_key, resolve_searxng_url};
 use super::grounded::{posts_to_chat_host, search_grounded};
 use super::Grounded;
 
@@ -21,6 +22,32 @@ const PARALLEL_MCP_URL: &str = "https://search.parallel.ai/mcp";
 const DEFAULT_DEDICATED_ORDER: &[&str] = &["searxng", "tavily", "exa", "brave", "perplexity"];
 const DEFAULT_GROUNDED_ORDER: &[&str] = &["openai-codex", "anthropic", "openai", "google"];
 const EXTRACT_CHAIN: &[&str] = &["parallel", "tavily", "exa"];
+
+pub(crate) fn search_engines() -> Vec<AxoSearchEngine> {
+    DEFAULT_DEDICATED_ORDER
+        .iter()
+        .chain(std::iter::once(&"parallel"))
+        .chain(DEFAULT_GROUNDED_ORDER.iter())
+        .map(|&id| AxoSearchEngine {
+            id: id.to_owned(),
+            label: search_engine_label(id).to_owned(),
+        })
+        .collect()
+}
+
+fn search_engine_label(id: &'static str) -> &'static str {
+    if let Some(spec) = find_search_spec(id) {
+        return spec.label;
+    }
+    match id {
+        "searxng" => "SearXNG",
+        "openai-codex" => "OpenAI Codex",
+        "anthropic" => "Anthropic",
+        "openai" => "OpenAI",
+        "google" => "Google",
+        _ => id,
+    }
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct SearchRequest {

@@ -374,8 +374,14 @@ interface AxoDocsSourceInfo {
   stale: boolean
 }
 
+export interface AxoSearchEngine {
+  id: string
+  label: string
+}
+
 export interface AxoWebToolsStatusPayload {
   searchProviders: AxoSearchProviderStatus[]
+  searchEngines: AxoSearchEngine[]
   docsSources: AxoDocsSourceInfo[]
   cacheBytes: number
 }

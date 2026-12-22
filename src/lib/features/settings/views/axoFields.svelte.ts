@@ -7,11 +7,15 @@ import { getSettings, getSettingsHost } from '../state/settings.svelte'
 /** Keep field drafts, null-on-empty values, and debounce keys consistent across axo pages. */
 export function createAxoFields() {
   const host = getSettingsHost()
-  const draft = $state<Record<string, string>>({})
+  const drafts = $state<Record<string, unknown>>({})
+  const turns = new Map<string, number>()
   const saver = createAutoSaver()
-  function save(path: string[], value: unknown, text?: string) {
+
+  function save(path: string[], value: unknown, pending?: unknown) {
     const key = JSON.stringify(path)
-    if (text !== undefined) draft[key] = text
+    const turn = (turns.get(key) ?? 0) + 1
+    turns.set(key, turn)
+    if (pending !== undefined) drafts[key] = pending
     const patch = path.reduceRight<Record<string, unknown>>(
       (nested, part, index) => ({ [part]: index === path.length - 1 ? value : nested }),
       {}
@@ -19,17 +23,27 @@ export function createAxoFields() {
     saver.schedule(key, async () => {
       try {
         await saveAxo(patch, host)
-        if (text !== undefined && draft[key] === text) delete draft[key]
       } catch (error) {
         notify.error('Save agent settings failed', getErrorMessage(error))
+      } finally {
+        if (turns.get(key) === turn) delete drafts[key]
       }
     })
   }
 
+  function draft<T>(path: string[], saved: T): T {
+    const key = JSON.stringify(path)
+    return Object.hasOwn(drafts, key) ? (drafts[key] as T) : saved
+  }
+
   function number(path: string[], input: HTMLInputElement) {
     const text = input.value
-    draft[JSON.stringify(path)] = text
-    if (!input.validity.valid) return
+    const key = JSON.stringify(path)
+    drafts[key] = text
+    if (!input.validity.valid) {
+      turns.set(key, (turns.get(key) ?? 0) + 1)
+      return
+    }
     save(path, text === '' ? null : Number(text), text)
   }
 
@@ -38,8 +52,9 @@ export function createAxoFields() {
     get settings() {
       return getSettings()?.axo
     },
+    draft,
     value(path: string[], saved: string | number | null): string | number {
-      return draft[JSON.stringify(path)] ?? saved ?? ''
+      return draft(path, saved ?? '')
     },
     save,
     number

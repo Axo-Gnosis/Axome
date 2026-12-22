@@ -13,6 +13,8 @@
   import type { MemorySettings, MemoryStatus } from '$lib/types/backend'
   import { getErrorMessage } from '$lib/utils/client-error'
   import { timeAgo } from '$lib/utils/date'
+  import SettingList from '../dialog/SettingList.svelte'
+  import SettingListRow from '../dialog/SettingListRow.svelte'
   import SettingRow from '../dialog/SettingRow.svelte'
   import SettingsSection from '../dialog/SettingsSection.svelte'
 
@@ -105,12 +107,12 @@
 
 <SettingsSection title="Memory">
   <SettingRow
-    label="Enable Memory"
+    label="Enable memory"
     description="Adds memory tools to chats and captures notes after sessions. Notes are Markdown files on this host."
     as="div"
   >
     <Switch
-      aria-label="Enable Memory"
+      aria-label="Enable memory"
       checked={settings?.enabled ?? false}
       disabled={!settings || busy}
       onCheckedChange={(enabled) => update({ enabled })}
@@ -127,29 +129,29 @@
 
 <div class:opacity-50={!settings?.enabled}>
   <SettingsSection title="Capture">
-    <SettingRow label="After Compaction" as="div">
+    <SettingRow label="After compaction" as="div">
       <Switch
-        aria-label="After Compaction"
+        aria-label="After compaction"
         checked={settings?.capture.compaction ?? true}
         {disabled}
         onCheckedChange={(compaction) => settings && update({ capture: { ...settings.capture, compaction } })}
       />
     </SettingRow>
-    <SettingRow label="After Closing a Chat" as="div">
+    <SettingRow label="After closing a chat" as="div">
       <Switch
-        aria-label="After Closing a Chat"
+        aria-label="After closing a chat"
         checked={settings?.capture.close ?? true}
         {disabled}
         onCheckedChange={(close) => settings && update({ capture: { ...settings.capture, close } })}
       />
     </SettingRow>
     <SettingRow
-      label="Notify After Saving From a Closed Chat"
+      label="Notify after saving from a closed chat"
       description="Off: only failures notify. Saves still show in the chat and the Memory panel."
       as="div"
     >
       <Switch
-        aria-label="Notify After Saving From a Closed Chat"
+        aria-label="Notify after saving from a closed chat"
         checked={settings?.capture.notify ?? true}
         {disabled}
         onCheckedChange={(notify) => settings && update({ capture: { ...settings.capture, notify } })}
@@ -189,18 +191,18 @@
 
   <SettingsSection title="Search">
     <SettingRow
-      label="Semantic Search"
+      label="Semantic search"
       description="Downloads a 133 MB embedding model once and runs it on this host."
       as="div"
     >
       <Switch
-        aria-label="Semantic Search"
+        aria-label="Semantic search"
         checked={settings?.semantic ?? true}
         {disabled}
         onCheckedChange={(semantic) => update({ semantic })}
       />
     </SettingRow>
-    <SettingRow label="Embedding Model" description={embedLabel} as="div">
+    <SettingRow label="Embedding model" description={embedLabel} as="div">
       {#if status?.embed.state === 'failed'}
         <Button variant="text" size="sm" {disabled} onclick={() => runAction(() => backend.memory.retryDownload(host))}
           >Retry</Button
@@ -213,33 +215,49 @@
   </SettingsSection>
 
   <SettingsSection title="Banks">
-    <div class="divide-y divide-edge">
+    <SettingList>
       {#each status?.banks ?? [] as bank (bank.name)}
-        <SettingRow label={bank.name} as="div" stacked class="py-3 first:pt-0 last:pb-0">
-          {#snippet description()}
-            <span class="font-mono break-all">{bank.path}</span> · {bank.notes} notes
-          {/snippet}
-          <div class="flex flex-wrap items-center gap-2">
-            {#if bank.default}<Badge>Default</Badge>{/if}
-            <Button variant="text" size="sm" {disabled} onclick={() => runAction(() => openBank(host, bank.name))}
-              >Open</Button
+        <SettingListRow>
+          <span class="flex min-w-0 flex-1 flex-col gap-0.5">
+            <span class="flex items-center gap-2 text-base text-fg">
+              {bank.name}
+              {#if bank.default}<Badge>Default</Badge>{/if}
+            </span>
+            <span class="text-sm text-muted"
+              ><span class="font-mono break-all">{bank.path}</span> · {bank.notes} notes</span
             >
-            {#if !bank.default}
-              <Button variant="text" size="sm" {disabled} onclick={() => update({ bank: bank.name })}
-                >Make Default</Button
-              >
-            {/if}
-            {#if bank.name !== 'main'}
-              <Button variant="text" size="sm" {disabled} onclick={() => removeBank(bank.name)}>Remove</Button>
-            {/if}
-          </div>
-        </SettingRow>
+          </span>
+          <Button variant="ghost" size="sm" {disabled} onclick={() => runAction(() => openBank(host, bank.name))}
+            >Open</Button
+          >
+          {#if !bank.default}
+            <Button variant="ghost" size="sm" {disabled} onclick={() => update({ bank: bank.name })}
+              >Make Default</Button
+            >
+          {/if}
+          {#if bank.name !== 'main'}
+            <Button variant="ghost" size="sm" {disabled} onclick={() => removeBank(bank.name)}>Remove</Button>
+          {/if}
+        </SettingListRow>
       {/each}
-    </div>
-    <SettingRow label="Add Bank" stacked as="div">
-      <Input aria-label="Bank name" placeholder="Name" pattern={BANK_NAME} bind:value={name} {disabled} />
-      <Input aria-label="Bank path" placeholder="Default location" bind:value={path} {disabled} />
-      <div><Button size="sm" disabled={disabled || !validName} onclick={addBank}>Add</Button></div>
-    </SettingRow>
+      {#snippet add()}
+        <Input
+          class="w-40 shrink-0"
+          aria-label="Bank name"
+          placeholder="Name"
+          pattern={BANK_NAME}
+          bind:value={name}
+          {disabled}
+        />
+        <Input
+          class="min-w-0 flex-1"
+          aria-label="Bank path"
+          placeholder="Default location"
+          bind:value={path}
+          {disabled}
+        />
+        <Button size="sm" disabled={disabled || !validName} onclick={addBank}>Add Bank</Button>
+      {/snippet}
+    </SettingList>
   </SettingsSection>
 </div>

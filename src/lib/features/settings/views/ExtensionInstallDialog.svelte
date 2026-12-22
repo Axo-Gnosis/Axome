@@ -7,7 +7,7 @@
   import { Input } from '$lib/components/ui/input'
   import { Spinner } from '$lib/components/ui/progress'
   import * as Tabs from '$lib/components/ui/tabs'
-  import { selectFolder } from '$lib/features/browser/state.svelte'
+  import { pickFolder } from '$lib/features/browser/pickFolder'
   import { notify } from '$lib/features/notifications/state.svelte'
   import { platform } from '$lib/platform'
   import type {
@@ -19,7 +19,7 @@
   } from '$lib/types/backend'
   import { getErrorMessage } from '$lib/utils/client-error'
   import { copyToClipboard } from '$lib/utils/clipboard'
-  import { hostOf, splitLocation } from '$lib/utils/location'
+  import { splitLocation } from '$lib/utils/location'
   import { extensionAddsText, shortRevision, type ExtensionsState } from '../state/extensions.svelte'
 
   let {
@@ -131,15 +131,10 @@
     const current = generation
     browsing = true
     try {
-      const server = hostOf(host)
-      const path = localBrowser
-        ? await localBrowser.dialogs.selectDirectory()
-        : await backend.folders
-            .home(server)
-            .then((home) => (current === generation ? selectFolder({ path: home }) : null))
+      const path = await pickFolder(host, () => current === generation)
       if (path && current === generation) {
         invalidateInspection()
-        folder = splitLocation(path).path
+        folder = path
       }
     } catch (cause) {
       if (current === generation) error = getErrorMessage(cause)

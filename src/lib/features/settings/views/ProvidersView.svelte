@@ -2,8 +2,8 @@
   @component
   ProvidersView — top-level overview and drill-down router for Settings → Providers.
   At the top level: a compact Usage strip for signed-in subscription accounts, a clean
-  one-line provider list (clicking any row opens ProviderDetail), then Model Availability,
-  the pi bridge, and the Sidebar rail applet settings.
+  one-line provider list (clicking any row opens ProviderDetail), then Model Availability
+  and the pi bridge.
 -->
 
 <script lang="ts">
@@ -15,8 +15,6 @@
   import * as DropdownMenu from '$lib/components/ui/dropdown-menu'
   import { SearchInput } from '$lib/components/ui/input'
   import { Spinner } from '$lib/components/ui/progress'
-  import { Select } from '$lib/components/ui/select'
-  import { Switch } from '$lib/components/ui/switch'
   import UsageLimitRow from '$lib/features/accounts/UsageLimitRow.svelte'
   import { formatUpdatedAge, limitTone } from '$lib/features/accounts/format'
   import { compareProviders, isConfigured, isSignedInAccount, providerLabel } from '$lib/features/accounts/providers'
@@ -28,22 +26,16 @@
     watchHostAccounts
   } from '$lib/features/accounts/state.svelte'
   import { splitSelector } from '$lib/features/chat/elements/model-picker/selector'
-  import { notify } from '$lib/features/notifications/state.svelte'
   import Icon from '$lib/icons/Icon.svelte'
   import { platform } from '$lib/platform'
-  import type {
-    AxoModelRuleOp,
-    AxoModelRuleSide,
-    AxoProvider,
-    AxoProviderModel,
-    WindowSettings
-  } from '$lib/types/backend'
+  import type { AxoModelRuleOp, AxoModelRuleSide, AxoProvider, AxoProviderModel } from '$lib/types/backend'
   import { getErrorMessage } from '$lib/utils/client-error'
   import { ArrowRight01Icon, MoreHorizontalIcon, RefreshIcon } from '@hugeicons/core-free-icons'
+  import SettingList from '../dialog/SettingList.svelte'
   import SettingRow from '../dialog/SettingRow.svelte'
   import SettingsSection from '../dialog/SettingsSection.svelte'
   import { closeProviderDetail, getProviderDetail, setProviderDetail } from '../dialog/state.svelte'
-  import { getDesktopSettings, getSettingsHost, patchWindowSettings } from '../state/settings.svelte'
+  import { getDesktopSettings, getSettingsHost } from '../state/settings.svelte'
   import AddProviderDialog from './AddProviderDialog.svelte'
   import { createAxoFields } from './axoFields.svelte'
   import ModelRuleEditor from './ModelRuleEditor.svelte'
@@ -56,7 +48,6 @@
   const fields = createAxoFields()
   const accountsState = $derived(getHostAccountsState(host))
   const desktop = $derived(getDesktopSettings())
-  const showApplet = $derived(desktop?.window.showSubscriptionsApplet ?? true)
   const warnAt = $derived(desktop?.window.subscriptionsWarnAt ?? null)
   const detailTarget = $derived(getProviderDetail())
 
@@ -268,13 +259,6 @@
     }
   }
 
-  const WARN_OPTIONS = [
-    { value: '70', label: '70% of a window' },
-    { value: '80', label: '80% of a window' },
-    { value: '90', label: '90% of a window' },
-    { value: 'off', label: 'Off' }
-  ]
-
   onMount(() => {
     const stop = watchHostAccounts(host)
     // Opening checks every healthy account; before the first load this waits for it.
@@ -287,12 +271,6 @@
       clearInterval(timer)
     }
   })
-
-  function saveWindowSettings(patch: Partial<WindowSettings>): void {
-    void patchWindowSettings(patch).catch((cause) =>
-      notify.error('Failed to save sidebar rail settings', getErrorMessage(cause))
-    )
-  }
 </script>
 
 <ProviderCredentials
@@ -466,7 +444,7 @@
           </div>
 
           {#snippet list(providers: AxoProvider[])}
-            <div class="flex flex-col divide-y divide-edge overflow-hidden rounded-lg border border-edge bg-surface">
+            <SettingList>
               {#each providers as provider (provider.id)}
                 {@const found = matchProvider(provider)}
                 {@const modelMatches = found?.kind === 'models' ? found.count : 0}
@@ -481,7 +459,7 @@
                   onTick={tick}
                 />
               {/each}
-            </div>
+            </SettingList>
           {/snippet}
 
           {#if !accountsState.loaded}
@@ -556,37 +534,6 @@
       </SettingsSection>
 
       <PiSection {host} {fields} {accountsState} />
-
-      <SettingsSection
-        title="Sidebar rail"
-        description={host ? 'These preferences apply to this desktop window.' : undefined}
-      >
-        <SettingRow
-          label="Show the Subscriptions applet"
-          description="A usage gauge at the foot of the sidebar rail, next to Nix and Notifications. Hidden when no usage-reporting account is signed in."
-        >
-          <Switch
-            aria-label="Show the Subscriptions applet"
-            checked={showApplet}
-            disabled={!desktop}
-            onCheckedChange={(checked) => saveWindowSettings({ showSubscriptionsApplet: checked })}
-          />
-        </SettingRow>
-
-        <SettingRow label="Warn at" description="The applet gauge turns amber and gets a dot from this point.">
-          <Select
-            class="w-44 shrink-0"
-            aria-label="Warn at"
-            value={warnAt === null ? 'off' : String(warnAt)}
-            disabled={!desktop || !showApplet}
-            items={WARN_OPTIONS}
-            onValueChange={(next) =>
-              saveWindowSettings({
-                subscriptionsWarnAt: next === 'off' ? null : Number(next)
-              })}
-          />
-        </SettingRow>
-      </SettingsSection>
     {/if}
 
     <AddProviderDialog

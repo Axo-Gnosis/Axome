@@ -6,10 +6,13 @@
   import type { ShellConfig } from '$lib/types/backend'
   import { getErrorMessage } from '$lib/utils/client-error'
   import { createAutoSaver } from './autoSaver.svelte'
+  import SettingList from '../dialog/SettingList.svelte'
+  import SettingListRow from '../dialog/SettingListRow.svelte'
   import SettingsSection from '../dialog/SettingsSection.svelte'
   import SettingRow from '../dialog/SettingRow.svelte'
 
   let settings = $derived(getSettings())
+  let presets = $derived(Object.entries(settings?.shell.presets ?? {}))
   const host = getSettingsHost()
   type Draft = { binaryPath: string; extraArgs: string }
   // Keep edits local so a backend refresh cannot replace pending input.
@@ -59,24 +62,26 @@
 </SettingsSection>
 
 <SettingsSection title="Presets">
-  <div class="divide-y divide-edge">
-    {#each Object.entries(settings?.shell.presets ?? {}) as [name, preset] (name)}
-      <div class="flex flex-col gap-1 py-4 first:pt-0 last:pb-0">
-        <div class="flex items-center gap-2">
-          <span class="font-mono text-sm text-fg">{name}</span>
-          {#if name === settings?.shell.defaultPreset}
-            <Badge>Default</Badge>
+  {#if presets.length > 0}
+    <SettingList>
+      {#each presets as [name, preset] (name)}
+        <SettingListRow class="flex-col items-stretch gap-1 py-2.5">
+          <div class="flex items-center gap-2">
+            <span class="font-mono text-sm text-fg">{name}</span>
+            {#if name === settings?.shell.defaultPreset}
+              <Badge>Default</Badge>
+            {/if}
+          </div>
+          <div class="font-mono text-xs break-all text-muted">
+            {preset.command ?? 'default shell'}{preset.args.length ? ` ${preset.args.join(' ')}` : ''}
+          </div>
+          {#if preset.startup}
+            <div class="font-mono text-xs break-all whitespace-pre-wrap text-muted">{preset.startup}</div>
           {/if}
-        </div>
-        <div class="font-mono text-xs break-all text-muted">
-          {preset.command ?? 'default shell'}{preset.args.length ? ` ${preset.args.join(' ')}` : ''}
-        </div>
-        {#if preset.startup}
-          <div class="font-mono text-xs break-all whitespace-pre-wrap text-muted">{preset.startup}</div>
-        {/if}
-      </div>
-    {/each}
-  </div>
+        </SettingListRow>
+      {/each}
+    </SettingList>
+  {/if}
   <p class="text-sm text-muted">
     Add presets under <code class="font-mono">shell.presets</code> and pick one with
     <code class="font-mono">shell.defaultPreset</code> in settings.jsonc.

@@ -9,6 +9,7 @@
   import { StatusDot, type StatusTone } from '$lib/components/ui/status-dot'
   import { reloadHostAccounts, type HostAccountsState } from '$lib/features/accounts/state.svelte'
   import type { AxoPiCredentials, AxoPiStatus } from '$lib/types/backend'
+  import SettingGroup from '../dialog/SettingGroup.svelte'
   import SettingRow from '../dialog/SettingRow.svelte'
   import SettingsSection from '../dialog/SettingsSection.svelte'
   import AxoToggleRow from './AxoToggleRow.svelte'
@@ -58,39 +59,41 @@
   <AxoToggleRow
     {fields}
     path={['pi', 'enabled']}
-    label="Use pi Accounts"
+    label="Use pi accounts"
     description="Publish the accounts pi is signed in to. Needs Bun."
     checked={piEnabled}
   />
-  <SettingRow
-    label="Logins"
-    description={piSettings?.credentials === 'separate'
-      ? 'Separate: Axome keeps its own pi login files on the selected host. Switching restarts pi and copies no tokens.'
-      : 'Shared: sign-in and sign-out also affect the pi installed on the selected host (PI_CODING_AGENT_DIR or ~/.pi/agent). Switching restarts pi and copies no tokens.'}
-  >
-    <Select
-      class="w-44 shrink-0"
-      aria-label="Logins"
-      value={piSettings?.credentials ?? 'shared'}
-      disabled={!fields.settings || !piEnabled}
-      items={PI_CREDENTIALS}
-      onValueChange={saveCredentials}
-    />
-  </SettingRow>
-  <SettingRow label="Status" as="div">
-    {#snippet description()}
-      {@const status = piStatus(pi)}
-      <span class="flex flex-col gap-1">
-        <span class="flex items-center gap-2">
-          <StatusDot tone={status.tone} label={status.label} />
-          <span class={status.tone === 'danger' ? 'text-danger' : undefined}>{status.label}</span>
+  <SettingGroup disabled={!piEnabled}>
+    <SettingRow
+      label="Logins"
+      description={piSettings?.credentials === 'separate'
+        ? 'Separate: Axome keeps its own pi login files on the selected host. Switching restarts pi and copies no tokens.'
+        : 'Shared: sign-in and sign-out also affect the pi installed on the selected host (PI_CODING_AGENT_DIR or ~/.pi/agent). Switching restarts pi and copies no tokens.'}
+    >
+      <Select
+        class="w-44 shrink-0"
+        aria-label="Logins"
+        value={piSettings?.credentials ?? 'shared'}
+        disabled={!fields.settings}
+        items={PI_CREDENTIALS}
+        onValueChange={saveCredentials}
+      />
+    </SettingRow>
+    <SettingRow label="Status" as="div">
+      {#snippet description()}
+        {@const status = piStatus(pi)}
+        <span class="flex flex-col gap-1">
+          <span class="flex items-center gap-2">
+            <StatusDot tone={status.tone} label={status.label} />
+            <span class={status.tone === 'danger' ? 'text-danger' : undefined}>{status.label}</span>
+          </span>
+          {#if piRunning && pi?.credentials === 'shared' && !pi.setUp}
+            <span class="text-subtle">No pi logins on this machine yet. Add one via Add Provider above.</span>
+          {:else if piRunning && piAccounts === 0}
+            <span class="text-subtle">Add pi accounts through Add Provider above.</span>
+          {/if}
         </span>
-        {#if piRunning && pi?.credentials === 'shared' && !pi.setUp}
-          <span class="text-subtle">No pi logins on this machine yet. Add one via Add Provider above.</span>
-        {:else if piRunning && piAccounts === 0}
-          <span class="text-subtle">Add pi accounts through Add Provider above.</span>
-        {/if}
-      </span>
-    {/snippet}
-  </SettingRow>
+      {/snippet}
+    </SettingRow>
+  </SettingGroup>
 </SettingsSection>

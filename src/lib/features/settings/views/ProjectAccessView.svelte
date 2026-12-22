@@ -5,22 +5,29 @@
   import AxoToggleRow from './AxoToggleRow.svelte'
   import AxoChoiceRow from './AxoChoiceRow.svelte'
   import type { AxoProjectAccess } from '$lib/types/backend'
+  import SettingList from '../dialog/SettingList.svelte'
+  import SettingListRow from '../dialog/SettingListRow.svelte'
   import SettingRow from '../dialog/SettingRow.svelte'
   import SettingsSection from '../dialog/SettingsSection.svelte'
   import { createAxoFields } from './axoFields.svelte'
 
   const fields = createAxoFields()
-  const access: AxoProjectAccess[] = ['ignore', 'read', 'trust']
+  const access: { value: AxoProjectAccess; label: string }[] = [
+    { value: 'ignore', label: 'Ignore' },
+    { value: 'read', label: 'Read' },
+    { value: 'trust', label: 'Trust' }
+  ]
   let settings = $derived(fields.settings)
   let glob = $state('')
   let globAccess = $state<AxoProjectAccess>('read')
-  let pathsDraft = $state<Record<string, AxoProjectAccess | null> | null>(null)
-  let paths = $derived(pathsDraft ?? settings?.project.paths ?? {})
+  let paths = $derived(
+    fields.draft<Record<string, AxoProjectAccess | null>>(['project', 'paths'], settings?.project.paths ?? {})
+  )
 
   function setPath(name: string, value: AxoProjectAccess | null) {
     // Keep deletion markers in the coalesced map so a later edit cannot resurrect a removed glob.
-    pathsDraft = { ...paths, [name]: value }
-    fields.save(['project', 'paths'], { ...pathsDraft })
+    const next: Record<string, AxoProjectAccess | null> = { ...paths, [name]: value }
+    fields.save(['project', 'paths'], next, next)
   }
 
   function addPath() {
@@ -57,10 +64,11 @@
 </SettingsSection>
 
 <SettingsSection title="Path Access" description="Globs are evaluated in file order. New entries are appended.">
-  <div class="divide-y divide-edge">
+  <SettingList>
     {#each Object.entries(paths) as [name, mode] (name)}
       {#if mode !== null}
-        <SettingRow label={name} as="div" class="py-3 first:pt-0 last:pb-0">
+        <SettingListRow>
+          <span class="min-w-0 flex-1 font-mono text-sm break-all text-fg">{name}</span>
           <Select
             aria-label={`Access for ${name}`}
             value={mode}
@@ -68,17 +76,15 @@
             items={access}
           />
           <Button size="sm" variant="ghost" onclick={() => setPath(name, null)}>Remove</Button>
-        </SettingRow>
+        </SettingListRow>
       {/if}
     {/each}
-  </div>
-  <SettingRow label="New path" stacked as="div">
-    <div class="flex items-center gap-2">
-      <Input aria-label="Project path glob" placeholder="/path/**" bind:value={glob} />
+    {#snippet add()}
+      <Input class="min-w-0 flex-1" aria-label="Project path glob" placeholder="/path/**" bind:value={glob} />
       <Select aria-label="New path access" bind:value={globAccess} items={access} />
       <Button size="sm" disabled={!settings || !glob.trim() || paths[glob.trim()] != null} onclick={addPath}
         >Add Path</Button
       >
-    </div>
-  </SettingRow>
+    {/snippet}
+  </SettingList>
 </SettingsSection>

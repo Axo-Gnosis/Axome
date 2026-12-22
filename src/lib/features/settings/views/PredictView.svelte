@@ -15,6 +15,7 @@
   import { getDesktopSettings, loadSettings, savePredictSettings } from '../state/settings.svelte'
   import type { PredictSettings, PredictStatus } from '$lib/types/backend'
   import { getErrorMessage } from '$lib/utils/client-error'
+  import SettingGroup from '../dialog/SettingGroup.svelte'
   import SettingRow from '../dialog/SettingRow.svelte'
   import SettingsSection from '../dialog/SettingsSection.svelte'
 
@@ -126,22 +127,20 @@
 
 <SettingsSection title="Predictive Text">
   <SettingRow
-    label="Enable Predictive Text"
+    label="Enable predictive text"
     description="Shows inline ghost-text word completions while typing prompts. Learns from prompts you submit; everything stays on this machine."
     as="div"
   >
     <Switch
-      aria-label="Enable Predictive Text"
+      aria-label="Enable predictive text"
       checked={settings?.enabled ?? true}
       disabled={!settings || busy}
       onCheckedChange={(enabled) => update({ enabled })}
     />
   </SettingRow>
-</SettingsSection>
 
-<div class:opacity-50={!settings?.enabled}>
-  <SettingsSection title="Language Model">
-    <SettingRow label="Use Local Language Model" as="div">
+  <SettingGroup disabled={!settings?.enabled}>
+    <SettingRow label="Use local language model" as="div">
       {#snippet description()}
         <span class="block">
           Adds SmolLM2-135M (145 MB download, runs on CPU) for stronger word completions and next-word suggestions.
@@ -160,61 +159,63 @@
           <Button size="sm" variant="outline" disabled={busy} onclick={resetLearned}>Retry</Button>
         {/if}
         <Switch
-          aria-label="Use Local Language Model"
+          aria-label="Use local language model"
           checked={settings?.model ?? false}
-          disabled={!settings?.enabled || busy}
+          disabled={busy}
           onCheckedChange={(model) => update({ model })}
         />
       </div>
     </SettingRow>
 
-    <SettingRow
-      label="Next-Word Suggestions"
-      description="How many words to suggest beyond the current word. Requires the language model."
-    >
-      <Select
-        class="w-44 shrink-0"
-        value={nextWordsValue}
-        disabled={!settings?.enabled || !settings?.model || busy}
-        onValueChange={(value) => update({ nextWords: Number(value) })}
-        items={[
-          { value: '0', label: 'Current word only' },
-          { value: '1', label: '+1 word' },
-          { value: '2', label: '+2 words' }
-        ]}
-      />
-    </SettingRow>
+    <SettingGroup disabled={!settings?.model}>
+      <SettingRow
+        label="Next-word suggestions"
+        description="How many words to suggest beyond the current word. Requires the language model."
+      >
+        <Select
+          class="w-44 shrink-0"
+          value={nextWordsValue}
+          disabled={busy}
+          onValueChange={(value) => update({ nextWords: Number(value) })}
+          items={[
+            { value: '0', label: 'Current word only' },
+            { value: '1', label: '+1 word' },
+            { value: '2', label: '+2 words' }
+          ]}
+        />
+      </SettingRow>
 
-    <SettingRow
-      label="Next-Word Sensitivity"
-      description="Minimum confidence required before showing a next-word ghost. Lower values suggest more often."
-    >
-      <Select
-        class="w-48 shrink-0"
-        value={thresholdValue}
-        disabled={!settings?.enabled || !settings?.model || (settings?.nextWords ?? 1) === 0 || busy}
-        onValueChange={(value) => update({ nextWordThreshold: Number(value) })}
-        items={THRESHOLD_PRESETS}
-      />
-    </SettingRow>
-  </SettingsSection>
+      <SettingRow
+        label="Next-word sensitivity"
+        description="Minimum confidence required before showing a next-word ghost. Lower values suggest more often."
+      >
+        <Select
+          class="w-48 shrink-0"
+          value={thresholdValue}
+          disabled={(settings?.nextWords ?? 1) === 0 || busy}
+          onValueChange={(value) => update({ nextWordThreshold: Number(value) })}
+          items={THRESHOLD_PRESETS}
+        />
+      </SettingRow>
+    </SettingGroup>
+  </SettingGroup>
+</SettingsSection>
 
-  <SettingsSection title="Learned Data">
-    <SettingRow
-      label="Seed from Chat History"
-      description="Imports past prompts you typed in local Axo sessions. Runs automatically once on first enable, never after a reset."
-      as="div"
-    >
-      <Button size="sm" variant="outline" disabled={!settings?.enabled || busy} onclick={seedFromHistory}>
-        Seed from History
-      </Button>
-    </SettingRow>
-    <SettingRow
-      label="Reset Learned Data"
-      description="Clears your personal word counts and recent-prompt memory stored under this desktop's data directory."
-      as="div"
-    >
-      <Button size="sm" variant="outline" disabled={busy} onclick={resetLearned}>Reset</Button>
-    </SettingRow>
-  </SettingsSection>
-</div>
+<SettingsSection title="Learned Data">
+  <SettingRow
+    label="Seed from chat history"
+    description="Imports past prompts you typed in local Axo sessions. Runs automatically once on first enable, never after a reset."
+    as="div"
+  >
+    <Button size="sm" variant="outline" disabled={!settings?.enabled || busy} onclick={seedFromHistory}>
+      Seed from History
+    </Button>
+  </SettingRow>
+  <SettingRow
+    label="Reset learned data"
+    description="Clears your personal word counts and recent-prompt memory stored under this desktop's data directory."
+    as="div"
+  >
+    <Button size="sm" variant="outline" disabled={busy} onclick={resetLearned}>Reset</Button>
+  </SettingRow>
+</SettingsSection>

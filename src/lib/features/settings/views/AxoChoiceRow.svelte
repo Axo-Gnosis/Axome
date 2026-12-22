@@ -6,11 +6,20 @@
     fields,
     path,
     label,
+    description,
     value,
     choices
-  }: { fields: AxoFields; path: string[]; label: string; value: string; choices: readonly string[] } = $props()
+  }: {
+    fields: AxoFields
+    path: string[]
+    label: string
+    description?: string
+    value: string
+    /** Saved values, or values with the words shown for them. */
+    choices: readonly (string | { value: string; label: string })[]
+  } = $props()
 </script>
 
-<SettingRow {label}>
+<SettingRow {label} {description}>
   <Select {value} disabled={!fields.settings} onValueChange={(next) => fields.save(path, next)} items={choices} />
 </SettingRow>

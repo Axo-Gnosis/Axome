@@ -325,8 +325,16 @@ pub struct AxoDocsSourceInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AxoSearchEngine {
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AxoWebToolsStatusPayload {
     pub search_providers: Vec<AxoSearchProviderStatus>,
+    pub search_engines: Vec<AxoSearchEngine>,
     pub docs_sources: Vec<AxoDocsSourceInfo>,
     pub cache_bytes: u64,
 }

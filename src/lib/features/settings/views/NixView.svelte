@@ -9,7 +9,7 @@
 -->
 
 <script lang="ts">
-  import { Input } from '$lib/components/ui/input'
+  import { NumberInput } from '$lib/components/ui/input'
   import LanguageSettingsView from './LanguageSettingsView.svelte'
   import type { SettingsPage } from '$lib/types/backend'
   import { notify } from '$lib/features/notifications/state.svelte'
@@ -44,9 +44,9 @@
 
 <SettingsSection title="Runtime">
   <SettingRow label="Eval timeout" description="Cold stores need 300s+; first flake build may take minutes.">
-    <Input
-      class="w-24"
-      type="number"
+    <NumberInput
+      class="w-36"
+      unit="seconds"
       min="30"
       max="3600"
       step="30"
@@ -57,7 +57,6 @@
       }}
       disabled={!settings}
     />
-    <span class="text-sm text-subtle">seconds</span>
   </SettingRow>
 </SettingsSection>
 
