@@ -121,6 +121,7 @@ impl AgyBridge {
             .map_err(|error| format!("agy driver registration failed: {error}"))?;
         let task = {
             let agy = agy.clone();
+            let drivers = Arc::clone(axo.drivers());
             let changes = Arc::clone(&self.changes);
             tokio::spawn(async move {
                 let mut binary = agy.subscribe_binary();
@@ -141,10 +142,19 @@ impl AgyBridge {
                                 break;
                             }
                             // Download progress is not in the status; only a new state is.
-                            let now = std::mem::discriminant(&*binary.borrow_and_update());
-                            if now != last || matches!(*binary.borrow(), axo_agy::BinaryState::Ready(_)) {
+                            let ready = matches!(*binary.borrow_and_update(), axo_agy::BinaryState::Ready(_));
+                            let now = std::mem::discriminant(&*binary.borrow());
+                            if now != last || ready {
                                 last = now;
                                 changes.send_modify(|rev| *rev += 1);
+                            }
+                            if ready {
+                                let drivers = Arc::clone(&drivers);
+                                tokio::spawn(async move {
+                                    if let Err(error) = drivers.refresh_models(axo_agy::DRIVER_ID).await {
+                                        tracing::debug!(%error, "agy model refresh skipped");
+                                    }
+                                });
                             }
                         }
                     }

@@ -195,12 +195,18 @@ impl AxoService {
                     "{provider} does not support login"
                 )));
             }
+            let drivers = Arc::clone(engine.axo.drivers());
+            let driver_id = provider.clone();
             return self
                 .start_login(provider, move |interaction| async move {
                     factory
                         .login(&interaction)
                         .await
-                        .map_err(|error| error.to_string())
+                        .map_err(|error| error.to_string())?;
+                    if let Err(error) = drivers.refresh_models(&driver_id).await {
+                        tracing::debug!(driver = %driver_id, %error, "driver model refresh after login failed");
+                    }
+                    Ok(())
                 })
                 .await;
         }
