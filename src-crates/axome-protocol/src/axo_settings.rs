@@ -46,6 +46,8 @@ pub struct AxoSettings {
     pub browser: AxoBrowserSettings,
     /// Axome-owned: the pi bridge; axo ignores the key.
     pub pi: AxoPiSettings,
+    /// Axome-owned: the Antigravity (agy) ACP bridge; axo ignores the key.
+    pub agy: AxoAgySettings,
     /// Axome-owned: the global model policy layer; axo ignores the key.
     pub model_policy: AxoModelPolicy,
 }
@@ -92,6 +94,7 @@ impl Default for AxoSettings {
             docs: AxoDocsSettings::default(),
             browser: AxoBrowserSettings::default(),
             pi: AxoPiSettings::default(),
+            agy: AxoAgySettings::default(),
             model_policy: AxoModelPolicy::default(),
         }
     }
@@ -503,6 +506,24 @@ pub enum AxoPiCredentials {
     #[default]
     Shared,
     Separate,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub struct AxoAgySettings {
+    /// Publish Google Antigravity (`agy acp`) as a driver backend. Default false.
+    pub enabled: bool,
+    /// Which `agy` binary the bridge may run.
+    pub binary: AxoAgyBinaryPolicy,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum AxoAgyBinaryPolicy {
+    #[default]
+    Auto,
+    SystemOnly,
+    ManagedOnly,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

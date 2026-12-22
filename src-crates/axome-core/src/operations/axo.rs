@@ -9,7 +9,10 @@ use serde_json::{json, Value};
 use crate::services::axo::extensions::{
     scope_folder as resolve_extension_scope, validate_enabled, validate_project_entries,
 };
-use crate::services::axo::{policy, providers::provider_models};
+use crate::services::axo::{
+    policy,
+    providers::{account, provider_models},
+};
 use crate::{errors::ApiError, services::settings::SettingsService, Host};
 use std::path::{Path, PathBuf};
 
@@ -30,40 +33,40 @@ impl Host {
         &self,
         providers: Vec<String>,
     ) -> Result<std::collections::BTreeMap<String, Vec<AxoProviderModel>>, ApiError> {
+        let engine = self.axo.block_on(self.axo.engine())??;
         let (snapshot, applied) = self.axo.block_on(self.axo.published_models())??;
-        provider_models(&snapshot, &applied, providers)
+        provider_models(
+            &engine.models,
+            &snapshot,
+            &applied,
+            engine.axo.drivers(),
+            providers,
+        )
     }
 
     pub fn axo_provider_relist(&self, provider: String) -> Result<(), ApiError> {
         self.axo.block_on(async {
-            self.axo
-                .engine()
-                .await?
-                .models
-                .relist(&provider)
-                .map_err(|error| ApiError::InvalidArgument(error.to_string()))
+            let engine = self.axo.engine().await?;
+            let drivers = engine.axo.drivers();
+            account(&engine.models, drivers, &provider)
+                .ok_or_else(|| ApiError::InvalidArgument(format!("Unknown provider {provider}")))?
+                .relist(&engine.models, drivers)
+                .await
         })?
     }
 
     pub fn axo_model_policy_set(&self, target: String, enabled: bool) -> Result<(), ApiError> {
         let engine = self.axo.block_on(self.axo.engine())??;
         let id = target.split_once('/').map_or(target.as_str(), |(id, _)| id);
-        let provider = engine
-            .models
-            .providers()
-            .into_iter()
-            .find(|p| p.id == id)
-            .ok_or_else(|| ApiError::InvalidArgument(format!("Unknown provider {id}")))?;
-        let rows = self.axo_provider_models(vec![provider.id])?;
+        let blocked_by = account(&engine.models, engine.axo.drivers(), id)
+            .ok_or_else(|| ApiError::InvalidArgument(format!("Unknown provider {id}")))?
+            .blocked_by(&engine.models);
+        let model_rows = self
+            .axo_provider_models(vec![id.to_owned()])?
+            .remove(id)
+            .unwrap_or_default();
         self.update_model_policy(|current| {
-            policy::set(
-                current,
-                id,
-                &provider.blocked_by,
-                &rows[id],
-                &target,
-                enabled,
-            )
+            policy::set(current, id, &blocked_by, &model_rows, &target, enabled)
         })
     }
 
@@ -351,6 +354,10 @@ impl Host {
             .block_on(self.axo.pi_sign_in_start(provider, method))?
     }
 
+    pub fn axo_agy_update(&self) -> Result<AxoAgyStatus, ApiError> {
+        self.axo.block_on(self.axo.agy_update())?
+    }
+
     pub fn axo_login_submit(
         &self,
         login_id: String,
@@ -413,8 +420,12 @@ impl Host {
             policy::validate(&settings.model_policy)?;
             validate_enabled(&settings.extensions, false)?;
             validate_project_entries(&settings.project_extensions)?;
-            self.axo
-                .validate_model_selectors(&previous, &settings, &engine.models)?;
+            self.axo.validate_model_selectors(
+                &previous,
+                &settings,
+                &engine.models,
+                engine.axo.drivers(),
+            )?;
             Ok(current)
         })?;
         Ok(self.settings_get_effective(None)?.settings.axo)

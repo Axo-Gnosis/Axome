@@ -91,6 +91,12 @@ jobs:
           install -Dm755 packaging/axome-server stage/axome-server/bin/axome-server
           install -Dm755 target/release/axome-server stage/axome-server/libexec/axome-server
           install -Dm755 "$bun_bin" stage/axome-server/lib/axome/bun
+          # agy's hook forwarder: one std-only file from the pinned axo source.
+          agy_manifest="$(cargo metadata --locked --format-version 1 \
+            | jq -er '.packages[] | select(.name == "axo-agy") | .manifest_path')"
+          mkdir -p stage/axome-server/lib/axome
+          rustc --edition 2024 -C opt-level=3 -o stage/axome-server/lib/axome/axo-agy-hook \
+            "$(dirname "$agy_manifest")/src/bin/axo-agy-hook.rs"
           # A failed driver download only warns at build time; never ship without it.
           driver=("$PLAYWRIGHT_DRIVER_CACHE_DIR"/*/)
           test "${#driver[@]}" -eq 1 && test -f "${driver[0]}package/cli.js"

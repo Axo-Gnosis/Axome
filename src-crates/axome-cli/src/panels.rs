@@ -694,6 +694,26 @@ fn render_session_tab(state: &AppState, palette: &Palette, w: usize, out: &mut V
         &chat.session_id[..chat.session_id.len().min(12)],
         if chat.live.running { "running" } else { "idle" }
     ))));
+    let sel_model = chat.live.selected.model.as_deref();
+    match &chat.backend {
+        axome_protocol::chat::ChatBackend::Native => {}
+        axome_protocol::chat::ChatBackend::Driven => {
+            out.push(Line::from(palette.muted("Backend: driven")));
+        }
+        axome_protocol::chat::ChatBackend::Driver { driver } => {
+            let via = chat
+                .live
+                .available_models
+                .iter()
+                .find(|m| Some(m.selector.as_str()) == sel_model)
+                .and_then(|m| m.via.as_deref());
+            let label = match via {
+                Some(via) => format!("Backend: {driver} ({via})"),
+                None => format!("Backend: {driver}"),
+            };
+            out.push(Line::from(palette.accent_soft(label)));
+        }
+    }
     out.push(Line::default());
 
     let sel = &chat.live.selected;
@@ -711,8 +731,8 @@ fn render_session_tab(state: &AppState, palette: &Palette, w: usize, out: &mut V
     )));
     out.push(Line::from(format!(
         "Effort:  {} · Tier: {}",
-        thinking_label(sel.thinking),
-        tier_label(sel.applied_service_tier)
+        sel.thinking.map_or("n/a", thinking_label),
+        sel.applied_service_tier.map_or("n/a", tier_label)
     )));
     out.push(Line::default());
 
@@ -797,9 +817,16 @@ fn render_session_tab(state: &AppState, palette: &Palette, w: usize, out: &mut V
     }
 
     out.push(Line::default());
-    out.push(Line::from(palette.muted(
-        "g regen title · c compact · f fork latest · /nix · /worktree",
-    )));
+    let mut hints = vec!["g regen title"];
+    if chat.capabilities.can_compact {
+        hints.push("c compact");
+    }
+    if chat.capabilities.can_fork_leaf || chat.capabilities.can_fork_at_entry {
+        hints.push("f fork latest");
+    }
+    hints.push("/nix");
+    hints.push("/worktree");
+    out.push(Line::from(palette.muted(hints.join(" · "))));
 }
 
 fn render_toolbox_tab(state: &AppState, palette: &Palette, w: usize, out: &mut Vec<Line<'static>>) {

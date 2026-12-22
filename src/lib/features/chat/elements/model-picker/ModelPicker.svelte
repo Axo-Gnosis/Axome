@@ -73,7 +73,7 @@
   import * as Tooltip from '$lib/components/ui/tooltip'
   import { formatTokens } from '$lib/features/chat/format'
   import Icon from '$lib/icons/Icon.svelte'
-  import type { ChatModel, ChatModelRole } from '$lib/types/backend'
+  import type { ChatBackend, ChatModel, ChatModelRole } from '$lib/types/backend'
   import { cn } from '$lib/utils/cn'
   import EffortGlyph from './EffortGlyph.svelte'
   import { pickerRows, type PickerRow } from './rows'
@@ -81,9 +81,10 @@
   import {
     carriedTier,
     EFFORT_DESCRIPTIONS,
+    isCrossBackend,
     resolveSelector,
     SERVICE_TIERS,
-    THINKING_LEVELS,
+    thinkingLevels,
     TIER_LABELS,
     type SelectorParts
   } from './selector'
@@ -106,6 +107,10 @@
     tierDefault,
     switchTier = 'offers',
     effectiveTier,
+    currentBackend,
+    hasHistory = false,
+    canSwitchTier,
+    availableThinking,
     shortcutHint,
     note,
     preview,
@@ -128,6 +133,10 @@
     tierDefault?: string
     switchTier?: 'offers' | 'keep' | 'reset'
     effectiveTier?: ChatServiceTier
+    currentBackend?: ChatBackend
+    hasHistory?: boolean
+    canSwitchTier?: boolean
+    availableThinking?: ChatThinking[]
     shortcutHint?: string
     note?: Snippet
     preview?: (choice: ModelChoice) => string | null
@@ -252,7 +261,7 @@
   const subject = $derived(subjectOf(rows[activeIndex]))
   const stops = $derived<readonly (ChatThinking | null)[]>([
     ...(effortDefault ? [null] : []),
-    ...(subject?.model?.thinking.length ? subject.model.thinking : THINKING_LEVELS)
+    ...thinkingLevels(subject?.model, !!subject?.current, availableThinking ?? [])
   ])
   // Options picked here win, then the row's own; otherwise the current ones carry over to it.
   const effort = $derived(held.effort !== undefined ? held.effort : (subject?.own?.effort ?? parts?.effort ?? null))
@@ -272,8 +281,17 @@
   const applied = $derived(subject?.current ? effectiveTier : undefined)
   const remembered = $derived(tier && applied && tier !== applied ? tier : null)
   const unoffered = $derived(serviceTiers !== undefined && !applied && !!tier && !tierChoices.includes(tier))
+  const showTiers = $derived(canSwitchTier !== false && (tierStops.length > 1 || !!remembered || unoffered))
+  const handoffPreview = $derived.by(() => {
+    if (!hasHistory || !isCrossBackend(currentBackend, subject?.model)) return null
+    return 'Continues this conversation in a new chat'
+  })
 
-  const areas = $derived(['models', 'thinking', ...(tierStops.length > 1 ? ['tier' as const] : [])] as const)
+  const areas = $derived([
+    'models',
+    'thinking',
+    ...(showTiers && tierStops.length > 1 ? ['tier' as const] : [])
+  ] as const)
 
   /** Holds options for the selected row until it is used. */
   function setOptions(next: ModelOptions) {
@@ -546,44 +564,46 @@
     </div>
   </section>
 
-  <fieldset {disabled} class="flex min-w-0 flex-col gap-1.5">
-    <legend class="sr-only">Service tier</legend>
-    <div class="flex items-baseline justify-between gap-2">
-      {@render heading('Tier', area === 'tier')}
-      <span class="text-xs text-subtle">est. cost</span>
-    </div>
-    {#if remembered && shown.model}
-      <div class="rounded border border-warning/40 bg-warning-bg px-2 py-1.5 text-xs text-warning-bright">
-        <p>
-          {TIER_LABELS[remembered]} is remembered, but {shown.model.name}
-          {standardOnly ? 'can only use Standard' : `cannot use ${TIER_LABELS[remembered]}`}. Requests use Standard.
-        </p>
-        <Button
-          variant="text"
-          size="xs"
-          tabindex={-1}
-          onmousedown={(event) => event.preventDefault()}
-          onclick={() => setOptions({ tier: 'standard' })}
-        >
-          Use Standard
-        </Button>
+  {#if showTiers}
+    <fieldset {disabled} class="flex min-w-0 flex-col gap-1.5">
+      <legend class="sr-only">Service tier</legend>
+      <div class="flex items-baseline justify-between gap-2">
+        {@render heading('Tier', area === 'tier')}
+        <span class="text-xs text-subtle">est. cost</span>
       </div>
-    {/if}
-    {#each tierStops as option, index (option ?? '')}
-      {@render tierChoice(
-        option,
-        index,
-        option ? TIER_LABELS[option] : (tierDefault ?? ''),
-        option === null ? undefined : option === 'standard' ? 1 : serviceTiers?.[option]
-      )}
-    {/each}
-    {#if standardOnly && !remembered && !unoffered}
-      <p class="text-xs text-muted">Standard only on this model.</p>
-    {/if}
-    {#if unoffered && tier}
-      <p class="text-xs text-muted">{TIER_LABELS[tier]} is saved but isn't offered here.</p>
-    {/if}
-  </fieldset>
+      {#if remembered && shown.model}
+        <div class="rounded border border-warning/40 bg-warning-bg px-2 py-1.5 text-xs text-warning-bright">
+          <p>
+            {TIER_LABELS[remembered]} is remembered, but {shown.model.name}
+            {standardOnly ? 'can only use Standard' : `cannot use ${TIER_LABELS[remembered]}`}. Requests use Standard.
+          </p>
+          <Button
+            variant="text"
+            size="xs"
+            tabindex={-1}
+            onmousedown={(event) => event.preventDefault()}
+            onclick={() => setOptions({ tier: 'standard' })}
+          >
+            Use Standard
+          </Button>
+        </div>
+      {/if}
+      {#each tierStops as option, index (option ?? '')}
+        {@render tierChoice(
+          option,
+          index,
+          option ? TIER_LABELS[option] : (tierDefault ?? ''),
+          option === null ? undefined : option === 'standard' ? 1 : serviceTiers?.[option]
+        )}
+      {/each}
+      {#if standardOnly && !remembered && !unoffered}
+        <p class="text-xs text-muted">Standard only on this model.</p>
+      {/if}
+      {#if unoffered && tier}
+        <p class="text-xs text-muted">{TIER_LABELS[tier]} is saved but isn't offered here.</p>
+      {/if}
+    </fieldset>
+  {/if}
   {#if note}{@render note()}{/if}
 {/snippet}
 
@@ -719,10 +739,12 @@
           {#if saved === null}<span class="text-danger">These options can't be saved for this model</span>
           {:else if saved === ''}Clears this setting
           {:else}Saved as <span class="font-mono text-fg">{saved}</span>{/if}
+        {:else if handoffPreview}
+          <span class="text-accent">{handoffPreview}</span>
         {:else if subject}
           <span class="text-fg">{subject.title}</span>
           {#if effort}· {effort}{/if}
-          {#if tier}· {TIER_LABELS[tier]}{/if}
+          {#if tier && showTiers}· {TIER_LABELS[tier]}{/if}
         {/if}
       {/snippet}
       {#snippet actions()}

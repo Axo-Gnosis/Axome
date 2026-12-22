@@ -48,9 +48,10 @@
   import { fileReference } from '$lib/features/chat/elements/prompt-input/attachments'
   import {
     canonicalSelector,
+    mergeModels,
     ModelPicker,
     resolveSelector,
-    THINKING_LEVELS,
+    thinkingLevels,
     type ModelChoice
   } from '$lib/features/chat/elements/model-picker'
   import { ComposerNote } from '$lib/features/chat/elements/composer-note'
@@ -110,8 +111,12 @@
   })
 
   // Forking copies the path into a new session, so it needs a connection but not an idle chat.
+  const capabilities = $derived(controller.capabilities)
+  const canFork = $derived(capabilities?.canForkAtEntry ?? true)
+  const canNavigate = $derived(capabilities?.canNavigate ?? true)
+  const canSwitchTier = $derived(capabilities?.canSwitchTier ?? true)
   const onFork = $derived(
-    controller.connection === 'live' && !controller.readOnly
+    controller.connection === 'live' && !controller.readOnly && canFork
       ? (entryId: string) => void forkAndOpenChat(controller, entryId)
       : undefined
   )
@@ -125,7 +130,7 @@
   })
   const models = $derived(getChatModels(folderPath))
   const catalog = $derived(models.catalog)
-  const available = $derived(catalog?.models ?? [])
+  const available = $derived(mergeModels(catalog?.models ?? [], chat?.live.availableModels ?? []))
   const { turns, personas } = $derived(controller)
   const jobIndex = $derived(transcriptJobs(turns))
   const captures = $derived(sessionCaptures(folderPath, sessionId).filter(isShown))
@@ -154,7 +159,7 @@
   const current = $derived(available.find((item) => item.selector === model))
   const modelUnavailable = $derived(!!model && !!catalog && !current)
   const thinking = $derived(chat?.live.selected.thinking ?? 'off')
-  const levels = $derived(current?.thinking ?? THINKING_LEVELS)
+  const levels = $derived(thinkingLevels(current, true, chat?.live.availableThinking ?? []))
   // Sends and session commands wait for a connected session that is not in maintenance; the draft never waits.
   const paused = $derived(
     controller.relocating || controller.connection !== 'live' || !!chat?.live.maintenance || !!blocked
@@ -162,15 +167,19 @@
   // The model with its effort and tier as one selector, the way the picker reads and writes a choice.
   const selection = $derived(
     model
-      ? (canonicalSelector({ model, effort: thinking, tier: chat?.live.selected.serviceTier ?? null }, available) ??
-          model)
+      ? (canonicalSelector(
+          { model, effort: chat?.live.selected.thinking ?? null, tier: chat?.live.selected.serviceTier ?? null },
+          available
+        ) ?? model)
       : ''
   )
   const modelDisabled = $derived(paused || controller.readOnly || (!available.length && !model))
   const canSend = $derived(!paused && !!model && !modelUnavailable && hasContent(controller.draft))
   const imageWarning = $derived(current?.images === false && controller.draft.some(isImagePart))
   const owner = $derived({ folderPath, sessionId })
-  const canBranch = $derived(controller.connection === 'live' && !controller.readOnly && !controller.busy)
+  const canBranch = $derived(
+    controller.connection === 'live' && !controller.readOnly && !controller.busy && canNavigate
+  )
   const root = $derived(!!chat && !chat.isChild)
   const headerPlaceholder = $derived(draftOrigin ? 'New Chat' : (root && row?.title) || 'Untitled Chat')
   // The composer's folder button: a draft chooses where it starts, a saved chat moves there.
@@ -374,7 +383,8 @@
   const surface: KeyScope = {
     commands: {
       cycleThinking: () => {
-        if (paused || controller.readOnly || !model || !levels.length) return false
+        if (paused || controller.readOnly || !model || !levels.length || capabilities?.canSwitchThinking === false)
+          return false
         configure('thinking', { level: levels[(levels.indexOf(thinking) + 1) % levels.length] })
       },
       pickModel: () => {
@@ -673,7 +683,11 @@
                   loaded={!!catalog}
                   roles={catalog?.roles ?? []}
                   switchTier={catalog?.keepsServiceTier ? 'keep' : 'reset'}
-                  effectiveTier={chat?.live.selected.appliedServiceTier}
+                  effectiveTier={chat?.live.selected.appliedServiceTier ?? undefined}
+                  currentBackend={controller.backend}
+                  hasHistory={controller.hasJournal}
+                  {canSwitchTier}
+                  availableThinking={chat?.live.availableThinking}
                   shortcutHint={chatShortcut('cycleThinking')}
                   side="top"
                   align="end"
@@ -683,7 +697,8 @@
                 >
                   {#snippet note()}
                     <p class="text-xs text-muted">
-                      Applies from the next request. Also <span class="font-mono">/tier fast</span>.
+                      Applies from the next request.{#if canSwitchTier}
+                        Also <span class="font-mono">/tier fast</span>.{/if}
                     </p>
                   {/snippet}
                 </ModelPicker>

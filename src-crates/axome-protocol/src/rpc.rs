@@ -525,6 +525,8 @@ macro_rules! axome_rpc_ops {
             #[route(host)]
             AxoPiSignInStart => axo_pi_sign_in_start(provider: String, method: $crate::axo::AxoPiMethod) -> $crate::axo::AxoLoginStarted;
             #[route(host)]
+            AxoAgyUpdate => axo_agy_update() -> $crate::axo::AxoAgyStatus;
+            #[route(host)]
             AxoLoginSubmit => axo_login_submit(login_id: String, question_id: u32, answer: String) -> ();
             #[route(host)]
             AxoLoginStatus => axo_login_status(login_id: String) -> $crate::axo::AxoLoginStatus;

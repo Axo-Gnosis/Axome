@@ -11,6 +11,7 @@ function model(provider: string, name: string): ChatModel {
     name,
     via: null,
     origin: null,
+    backend: { kind: 'native' },
     thinking: [],
     serviceTiers: {},
     contextWindow: 100000,

@@ -21,6 +21,35 @@ use super::extensions::SessionExtensions;
 use super::{axo_error, convert, history, AxoService};
 use crate::{errors::ApiError, events::EventSink};
 
+/// Why a prompt or command a spawned task ran failed, with axo's error still typed so the
+/// service can route a cross-backend switch before it becomes an `ApiError`.
+#[derive(Debug)]
+pub(super) enum Failure {
+    Axo(axo::Error),
+    Api(ApiError),
+}
+
+impl Failure {
+    fn stopped() -> Self {
+        Self::Api(ApiError::Internal("axo prompt driver stopped".into()))
+    }
+}
+
+impl From<ApiError> for Failure {
+    fn from(error: ApiError) -> Self {
+        Self::Api(error)
+    }
+}
+
+impl From<Failure> for ApiError {
+    fn from(failure: Failure) -> Self {
+        match failure {
+            Failure::Axo(error) => axo_error(error),
+            Failure::Api(error) => error,
+        }
+    }
+}
+
 pub(super) const MAX_JOB_SCROLLBACK_BYTES: u64 = 128 * 1024;
 const MAX_STRIP_CELLS: usize = 120;
 const TOOL_ARG_DELTA_THROTTLE: std::time::Duration = std::time::Duration::from_millis(50);
@@ -255,6 +284,8 @@ struct RelayState {
     toolbox: ChatToolbox,
     session_tools: Vec<ChatSessionTool>,
     is_child: bool,
+    backend: ChatBackend,
+    capabilities: ChatCapabilities,
     subscribers: Vec<(String, EventSink<ChatEvent>)>,
     waiters: HashMap<String, oneshot::Sender<()>>,
     submitted: bool,
@@ -336,7 +367,7 @@ impl RelayState {
         let stats = convert::stats(
             &entries,
             &path,
-            Self::selection_window(session, model),
+            Self::selection_window(session, model.as_ref()),
             context,
             has_children.then_some(&snapshot.tree_usage),
         );
@@ -423,6 +454,12 @@ impl RelayState {
                 .map(|result| chat_review(&modes, result.call_id, result.mode, result.result))
                 .collect(),
             files_revision: 0,
+            available_models: convert::live_models(session),
+            available_thinking: session
+                .available_thinking()
+                .into_iter()
+                .map(convert::thinking_to_wire)
+                .collect(),
         };
         let submitted = entries
             .iter()
@@ -465,6 +502,8 @@ impl RelayState {
             toolbox,
             session_tools,
             is_child,
+            backend: convert::backend(&session.backend()),
+            capabilities: convert::capabilities(session.capabilities()),
             subscribers: Vec::new(),
             waiters: HashMap::new(),
             submitted,
@@ -488,13 +527,16 @@ impl RelayState {
         );
     }
 
-    fn selection_window(session: &axo::Session, model: &axo_ai::Model) -> u64 {
+    fn selection_window(session: &axo::Session, model: Option<&axo::ActiveModel>) -> u64 {
+        let Some(window) = model.and_then(axo::ActiveModel::context_window) else {
+            return 0;
+        };
         session
             .config()
             .settings
             .compaction
             .max_context
-            .map_or(model.context_window, |cap| cap.min(model.context_window))
+            .map_or(window, |cap| cap.min(window))
     }
 
     fn refresh_catalog(
@@ -556,6 +598,8 @@ impl RelayState {
             read_only: false,
             blocked: None,
             is_child: self.is_child,
+            backend: self.backend.clone(),
+            capabilities: self.capabilities,
         }
     }
 
@@ -1008,6 +1052,9 @@ impl RelayState {
                     | Entry::ScriptStore { .. }
                     | Entry::JobEnd { .. }
                     | Entry::FileRestore { .. }
+                    | Entry::HostToolCall { .. }
+                    | Entry::JobReceipt { .. }
+                    | Entry::DriverState { .. }
                     | Entry::Unknown(_) => {}
                 }
                 if !linear {
@@ -1238,10 +1285,23 @@ impl RelayState {
                 changed |= self.live.selected != selected || self.live.effective != effective;
                 self.live.selected = selected;
                 self.live.effective = effective;
-                let window = Self::selection_window(session, &setup.effective.model);
+                let window = Self::selection_window(session, setup.effective.model.as_ref());
                 if self.live.stats.context_window != window {
                     self.context = None;
                     self.refresh_stats(window);
+                    changed = true;
+                }
+                let available_models = convert::live_models(session);
+                let available_thinking: Vec<_> = session
+                    .available_thinking()
+                    .into_iter()
+                    .map(convert::thinking_to_wire)
+                    .collect();
+                if self.live.available_models != available_models
+                    || self.live.available_thinking != available_thinking
+                {
+                    self.live.available_models = available_models;
+                    self.live.available_thinking = available_thinking;
                     changed = true;
                 }
                 // Tool allowance follows the effective persona and mode.
@@ -1250,6 +1310,12 @@ impl RelayState {
                 }
                 // axo publishes Setup before it installs a new persona's tools; its Context event follows them.
                 self.catalog_stale |= persona_changed;
+            }
+            SessionEvent::ToolsChanged => self.refresh_catalog(session, None),
+            SessionEvent::SelectionKept { cause, skipped } => {
+                for event in convert::selection_kept(cause, skipped) {
+                    self.broadcast(event);
+                }
             }
             SessionEvent::TreeFilesChanged { .. } => {
                 self.live.files_revision += 1;
@@ -2029,6 +2095,14 @@ impl LiveSession {
             .cloned()
     }
 
+    /// Tells every attachment the chat moved to `session_id`.
+    pub(super) fn broadcast_handed_off(&self, session_id: String, outcome: ChatHandoffOutcome) {
+        self.state.lock().broadcast(ChatEvent::HandedOff {
+            session_id,
+            outcome,
+        });
+    }
+
     pub(super) fn broadcast_error(&self, message: String) {
         self.state.lock().broadcast(ChatEvent::Error { message });
     }
@@ -2046,7 +2120,7 @@ impl LiveSession {
 
     /// Registered handlers resolve only on completion. Built-ins may resolve when maintenance
     /// starts; its later failure reaches attachments as `ChatEvent::Error` via `MaintenanceEnd`.
-    pub(super) async fn run_command(&self, command: axo::Command) -> Result<(), ApiError> {
+    pub(super) async fn run_command(&self, command: axo::Command) -> Result<(), Failure> {
         let started = (!matches!(command, axo::Command::Registered { .. }))
             .then(|| self.maintenance_starts.subscribe());
         let session = self.session.clone();
@@ -2064,15 +2138,19 @@ impl LiveSession {
             done.await
         };
         result
-            .map_err(|error| ApiError::Internal(format!("axo command task failed: {error}")))?
-            .map_err(axo_error)
+            .map_err(|error| {
+                Failure::Api(ApiError::Internal(format!(
+                    "axo command task failed: {error}"
+                )))
+            })?
+            .map_err(Failure::Axo)
     }
 
     pub(super) async fn prompt(
         self: &Arc<Self>,
         request_id: String,
         parts: Vec<ChatPart>,
-    ) -> Result<(), ApiError> {
+    ) -> Result<(), Failure> {
         let input = convert::parts_from_wire(parts)?;
         let (submitted, mut submission) = oneshot::channel();
         self.state
@@ -2104,7 +2182,7 @@ impl LiveSession {
             let result = match result {
                 Ok(result) => result.map(|_| ()).map_err(|error| {
                     let message = error.to_string();
-                    (axo_error(error), Some(message))
+                    (Failure::Axo(error), Some(message))
                 }),
                 Err(error) => {
                     let message = error.to_string();
@@ -2112,7 +2190,9 @@ impl LiveSession {
                         service.crashed(&live.id, message.clone());
                     }
                     Err((
-                        ApiError::Internal(format!("axo session stopped unexpectedly: {message}")),
+                        Failure::Api(ApiError::Internal(format!(
+                            "axo session stopped unexpectedly: {message}"
+                        ))),
                         None,
                     ))
                 }
@@ -2125,11 +2205,11 @@ impl LiveSession {
             biased;
             result = &mut settled => {
                 self.state.lock().waiters.remove(&request_id);
-                result.map_err(|_| ApiError::Internal("axo prompt driver stopped".into()))?.map_err(|(error, _)| error)
+                result.map_err(|_| Failure::stopped())?.map_err(|(error, _)| error)
             }
             result = &mut submission => {
                 if result.is_err() {
-                    return settled.await.map_err(|_| ApiError::Internal("axo prompt driver stopped".into()))?.map_err(|(error, _)| error);
+                    return settled.await.map_err(|_| Failure::stopped())?.map_err(|(error, _)| error);
                 }
                 // Close before checking a result already sent, so no later driver error is lost.
                 settled.close();

@@ -1,4 +1,4 @@
-import type { ChatModel, ChatModelRole, ChatServiceTier, ChatThinking } from '$lib/types/backend'
+import type { ChatBackend, ChatModel, ChatModelRole, ChatServiceTier, ChatThinking } from '$lib/types/backend'
 
 export const THINKING_LEVELS: readonly ChatThinking[] = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
 
@@ -102,3 +102,28 @@ export function carriedTier(tier: ChatServiceTier | null, model: ChatModel | und
 }
 
 export const ROLE_NAME = /^[a-z][a-z0-9-]*$/
+
+/** The catalog plus any rows only the session's driver advertises. */
+export function mergeModels(base: ChatModel[], live: readonly ChatModel[]): ChatModel[] {
+  const known = new Set(base.map((model) => model.selector))
+  const extra = live.filter((model) => !known.has(model.selector))
+  return extra.length ? [...base, ...extra] : base
+}
+
+/** Thinking levels for `model`: the session's live levels when it is the selected model, else its own. */
+export function thinkingLevels(
+  model: ChatModel | undefined,
+  selected: boolean,
+  live: readonly ChatThinking[]
+): readonly ChatThinking[] {
+  if (selected && live.length) return live
+  return model?.thinking.length ? model.thinking : THINKING_LEVELS
+}
+
+/** Display only: whether picking `model` continues the chat on another backend (the server decides). */
+export function isCrossBackend(current: ChatBackend | undefined, model: ChatModel | undefined): boolean {
+  if (!current || !model) return false
+  const target = model.backend
+  if (target.kind !== current.kind) return true
+  return target.kind === 'driver' && current.kind === 'driver' && target.driver !== current.driver
+}

@@ -37,6 +37,7 @@
   import { closeProviderDetail, getProviderDetail, setProviderDetail } from '../dialog/state.svelte'
   import { getDesktopSettings, getSettingsHost } from '../state/settings.svelte'
   import AddProviderDialog from './AddProviderDialog.svelte'
+  import AgySection from './AgySection.svelte'
   import { createAxoFields } from './axoFields.svelte'
   import ModelRuleEditor from './ModelRuleEditor.svelte'
   import PiSection from './PiSection.svelte'
@@ -534,6 +535,7 @@
       </SettingsSection>
 
       <PiSection {host} {fields} {accountsState} />
+      <AgySection {host} {fields} {accountsState} />
     {/if}
 
     <AddProviderDialog

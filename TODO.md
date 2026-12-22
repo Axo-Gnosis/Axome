@@ -8,6 +8,8 @@ Register new features, views, and actions as commands so they are discoverable i
 
 ## Backlog
 
+- **Revisit cross-backend mode/keyword handoff and `model:` overrides:** After using `Session::handoff` for modes (`/plan`, `/research`) and keywords in daily work, check back on how it feels in practice and reconsider whether `model:` overrides on modes and keywords should be simplified or redesigned.
+- **`axo-agy-hook` packaging check:** Nix and the release workflow build the hook from the pinned `axo` source and set `AXOME_AGY_HOOK`. Run one Antigravity turn from a packaged build: it is the only proof the hook is found.
 - Memory: gate folder-level `memory.bank`/`memory.banks` on Workspace Trust ([D4](docs/plan/design.md#decisions)) once it exists; today any opened repo may point memory at any bank or path.
 - pi service tiers (design in `extras/axo-pi/README.md` § Open work).
 
@@ -85,6 +87,8 @@ Register new features, views, and actions as commands so they are discoverable i
   Add a Duplicate action and an explicit Delete Permanently (menu item / Shift+Delete). The delete dialog says "Delete File" for folders too.
 - [ ] File preview/viewer for common types
   Images, audio, video, and markdown preview exist. Missing: JSON/CSV/structured data views, SVG as image, PDF, and media preview for files opened at a git ref.
+- [ ] Chat multimodal uploads and previews for PDF, audio, and video
+  Companion to `axo/plan/plan.md`: once `axo` extends `UserBlock`, `PromptPart`, and `read` beyond text + images, wire composer uploads, `@file` attachment hints, and transcript previews for PDF, audio, and video across both native and ACP driver chats.
 
 ### Notifications & Feedback
 

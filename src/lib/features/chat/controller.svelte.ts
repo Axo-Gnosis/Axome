@@ -5,12 +5,15 @@ import { notify } from '$lib/features/notifications/state.svelte'
 import { createExtensionsState, type ExtensionsState } from '$lib/features/settings/state/extensions.svelte'
 import type {
   ChatAnswer,
+  ChatBackend,
   ChatBlock,
   ChatBlocked,
+  ChatCapabilities,
   ChatChanges,
   ChatEntry,
   ChatEvent,
   ChatForkInfo,
+  ChatHandoffOutcome,
   ChatJobOutput,
   ChatPart,
   ChatPlanThen,
@@ -37,6 +40,14 @@ export interface ChatCallbacks {
 }
 
 type JobOutputEvent = Extract<ChatEvent, { type: 'jobOutput' }>
+
+/** The note shown after a handoff; an empty swap moved nothing, so it needs none. */
+const HANDOFF_NOTES: Record<ChatHandoffOutcome, string | null> = {
+  emptySwap: null,
+  fullHistory: 'It carries the full history of this conversation.',
+  summarized: 'It starts from a summary of this conversation and its recent messages.',
+  excerpt: 'It starts from the recent messages of this conversation.'
+}
 
 function mergeJobOutput(prev: ChatJobOutput | undefined, event: JobOutputEvent): ChatJobOutput {
   const chunks = event.reset || !prev ? [] : prev.chunks.map((chunk) => ({ ...chunk }))
@@ -148,6 +159,8 @@ export class ChatController {
   #ready = false
   #handle: StreamHandle<void> | null = null
   #generation = 0
+  // The session this view last followed a handoff from: a send to it already reached the new session.
+  #handedOffFrom: string | null = null
   #closing = false
   #draftMoves = $state(0)
   #submitting = 0
@@ -232,6 +245,14 @@ export class ChatController {
   /** Why the chat is read-only although it is not Done: its folder is gone, or it could not open. */
   get blocked(): ChatBlocked | null {
     return this.state?.blocked ?? null
+  }
+
+  get backend(): ChatBackend | undefined {
+    return this.state?.backend
+  }
+
+  get capabilities(): ChatCapabilities | undefined {
+    return this.state?.capabilities
   }
 
   get extensions(): ExtensionsState | null {
@@ -433,6 +454,12 @@ export class ChatController {
       case 'error':
         notify.error('axo', event.message)
         break
+      case 'handedOff':
+        this.#followHandoff(event.sessionId, event.outcome)
+        break
+      case 'selectionKept':
+        notify.warning(`Kept the current selection instead of ${event.requested}`, event.reason)
+        break
       case 'closed':
         if (this.#closing) return
         this.connection = 'closed'
@@ -541,6 +568,17 @@ export class ChatController {
       : backend.chat.prompt(folder, id, crypto.randomUUID(), parts)
   }
 
+  /** Follows the conversation into the session the server handed it off to. */
+  #followHandoff(sessionId: string, outcome: ChatHandoffOutcome): void {
+    const note = HANDOFF_NOTES[outcome]
+    if (note) notify.info('Continued in a new chat', note)
+    this.#handedOffFrom = this.#sessionId
+    this.#sessionId = sessionId
+    this.#callbacks?.onSessionId(sessionId)
+    // attach stores the failure for the closed-connection status line.
+    void this.attach().catch(() => {})
+  }
+
   async send(): Promise<void> {
     return this.#submitDraft((folder, id, parts) => this.#deliver(folder, id, parts))
   }
@@ -549,8 +587,11 @@ export class ChatController {
     const parts = this.draft
     if (!this.#validateParts(parts)) return
     const generation = this.#generation
+    const sentTo = this.sessionId
     const result = await this.#withSession(this.#composerAction((folder, id) => operation(folder, id, parts), parts))
-    if (result && generation === this.#generation && this.draft === parts) this.draft = []
+    // The server replays a send that triggered a handoff on the new session, so it counts as sent there.
+    const sameChat = generation === this.#generation || (sentTo !== null && this.#handedOffFrom === sentTo)
+    if (result && sameChat && this.draft === parts) this.draft = []
   }
 
   #composerAction(operation: (folder: string, id: string) => Promise<unknown>, parts?: ChatPart[]) {

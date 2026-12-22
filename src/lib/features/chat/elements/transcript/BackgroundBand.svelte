@@ -87,7 +87,11 @@
     const parts: Part[] = steps.map((step) => {
       switch (step.kind) {
         case 'compaction':
-          return { key: step.id, label: `Compacted · ${tokens(step)}`, icon: UnfoldLessIcon }
+          return {
+            key: step.id,
+            label: step.reason === 'handoff' ? 'Handed off with a summary' : `Compacted · ${tokens(step)}`,
+            icon: UnfoldLessIcon
+          }
         case 'contextMoved':
           return { key: step.id, label: moved(step), icon: InfoIcon }
         case 'branchSummary':
@@ -180,11 +184,15 @@
       {#each steps as step (step.id)}
         <section class="flex flex-col gap-1.5 border-t border-edge px-3 py-2.5 first-of-type:border-t-0">
           {#if step.kind === 'compaction'}
-            {@render head(UnfoldLessIcon, 'Compacted the conversation', `${tokens(step)} tokens`)}
+            {@render head(
+              UnfoldLessIcon,
+              step.reason === 'handoff' ? 'Continued from another chat' : 'Compacted the conversation',
+              `${tokens(step)} tokens`
+            )}
             <CodeBlock
               code={step.summary}
               lang="markdown"
-              label="Compaction summary"
+              label={step.reason === 'handoff' ? 'Handoff summary' : 'Compaction summary'}
               bind:wrap={
                 () => memory.get(step.id + ':wrap', false), (value) => memory.set(step.id + ':wrap', value, false)
               }

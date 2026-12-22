@@ -364,6 +364,9 @@ fn parse_row(path: &Path) -> std::io::Result<HistoryRow> {
                 | Entry::FileRestore { .. }
                 | Entry::NestedToolCall { .. }
                 | Entry::ScriptStore { .. }
+                | Entry::HostToolCall { .. }
+                | Entry::JobReceipt { .. }
+                | Entry::DriverState { .. }
                 | Entry::Usage { .. }
                 | Entry::Side { .. }
                 | Entry::Compaction { .. }
@@ -516,6 +519,7 @@ mod tests {
             name: None,
             icon: None,
             source: None,
+            backend: axo::SessionBackend::Native,
         };
         let (rows, skipped) = summarize(
             vec![

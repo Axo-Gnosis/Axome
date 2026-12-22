@@ -6,9 +6,10 @@ use axo_ai::{CredentialStore, FileCredentialStore, Models, ModelsConfig, ModelsO
 
 use axome_protocol::{
     axo::POLICY_ORIGIN,
-    axo_settings::{AxoModelPolicy, AxoPiSettings},
+    axo_settings::{AxoAgySettings, AxoModelPolicy, AxoPiSettings},
 };
 
+use super::agy::AgyBridge;
 use super::extensions::ExtensionService;
 use super::pi::PiBridge;
 use super::{
@@ -26,6 +27,7 @@ pub(crate) struct Engine {
     pub models: Arc<Models>,
     pub(super) extensions: ExtensionService,
     pub(super) pi: PiBridge,
+    pub(super) agy: AgyBridge,
     pub(super) policy: EnginePolicy,
 }
 
@@ -137,6 +139,7 @@ impl Engine {
             }
             Err(error) => tracing::warn!(%error, "pi configuration failed"),
         }
+        let agy = AgyBridge::new(AxoAgySettings::default());
         let extensions = ExtensionService::new(axo.clone(), dirs, bun).await?;
         Ok((
             Self {
@@ -144,6 +147,7 @@ impl Engine {
                 models,
                 extensions,
                 pi,
+                agy,
                 policy,
             },
             models_error,

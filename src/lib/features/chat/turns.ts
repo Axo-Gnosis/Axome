@@ -307,8 +307,8 @@ export function pendingSetup(turns: Turn[], live: ChatLive): SetupChange[] {
     model: string | null
     thinking: string | null
     /** The tier requests got, and the tier that was chosen for them. */
-    tier: ChatServiceTier
-    chosenTier: ChatServiceTier
+    tier: ChatServiceTier | null
+    chosenTier: ChatServiceTier | null
   }
   // Not `live.running`: that also covers standalone maintenance, when no request is in flight.
   if (turns.at(-1)?.running) {
@@ -332,9 +332,14 @@ export function pendingSetup(turns: Turn[], live: ChatLive): SetupChange[] {
   if (to.mode !== from.mode) changes.push({ key: 'mode', from: from.mode, to: to.mode })
   if (to.model !== null && from.model !== null && to.model !== from.model)
     changes.push({ key: 'model', from: from.model, to: to.model })
-  if (from.thinking !== null && to.thinking !== from.thinking)
+  if (from.thinking !== null && to.thinking !== null && to.thinking !== from.thinking)
     changes.push({ key: 'thinking', from: from.thinking, to: to.thinking })
-  if (to.serviceTier !== from.chosenTier && to.appliedServiceTier !== from.tier)
+  if (
+    to.serviceTier !== null &&
+    from.chosenTier !== null &&
+    to.serviceTier !== from.chosenTier &&
+    to.appliedServiceTier !== from.tier
+  )
     changes.push({ key: 'tier', from: from.chosenTier, to: to.appliedServiceTier })
   return changes
 }

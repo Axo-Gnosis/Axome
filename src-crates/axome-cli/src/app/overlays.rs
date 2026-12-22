@@ -80,7 +80,11 @@ impl App<'_> {
                         }
                     }
                     (false, false, KeyCode::Enter) => {
-                        if let Some(row) = rows.get((*selected).min(rows.len().saturating_sub(1))) {
+                        if !self.state.require(|c| c.can_navigate, "Branch navigation") {
+                            keep = false;
+                        } else if let Some(row) =
+                            rows.get((*selected).min(rows.len().saturating_sub(1)))
+                        {
                             let entry_id = row.entry_id.clone();
                             if let Some(sid) = self.state.session_id().map(ToOwned::to_owned) {
                                 keep = false;
@@ -196,11 +200,15 @@ impl App<'_> {
                 KeyCode::Esc => keep = false,
                 KeyCode::Up => *selected = selected.saturating_sub(1),
                 KeyCode::Down => {
-                    let max = filter_palette(query).len().saturating_sub(1);
+                    let max =
+                        filter_palette(query, self.state.chat.as_ref().map(|c| c.capabilities))
+                            .len()
+                            .saturating_sub(1);
                     *selected = (*selected + 1).min(max);
                 }
                 KeyCode::Enter => {
-                    let items = filter_palette(query);
+                    let items =
+                        filter_palette(query, self.state.chat.as_ref().map(|c| c.capabilities));
                     if let Some((_, _, _, action)) = items.get(*selected).copied() {
                         keep = false;
                         self.run_palette_action(*action).await;
@@ -305,7 +313,8 @@ impl App<'_> {
             } => match (ctrl, key.code) {
                 (false, KeyCode::Esc) => keep = false,
                 (false, KeyCode::Tab) => {
-                    *tab = (*tab + 1) % 4;
+                    let count = if self.state.show_tiers() { 4 } else { 3 };
+                    *tab = (*tab + 1) % count;
                     *selected = 0;
                 }
                 (true, KeyCode::Char('r')) => {
@@ -349,7 +358,7 @@ impl App<'_> {
                     let choices = model_choices(&self.state, *tab, query);
                     *selected = bounded_model_index(*selected, choices.len());
                     if let Some(ModelChoice::Model(model)) = choices.get(*selected) {
-                        let len = model.thinking.len();
+                        let len = self.state.thinking_levels(&model.selector).len();
                         let index = bounded_model_index(*effort_idx, len);
                         *effort_idx = if code == KeyCode::Left {
                             index.saturating_sub(1)
@@ -785,37 +794,21 @@ impl App<'_> {
                     .map_err(|err| format!("Role switch failed: {err}"))
             }
             ModelChoice::Model(model) => {
-                let selector = model.selector.clone();
-                let effort = model_effort(model, effort_idx);
-                let (model_sid, args) = (sid.clone(), json!({ "model": selector }));
-                match self
-                    .backend
+                // One command carries the effort as a `:thinking` suffix, so a switch the
+                // server hands off to another backend keeps it.
+                let selector =
+                    match model_effort(self.state.thinking_levels(&model.selector), effort_idx) {
+                        Some(effort) => format!("{}:{}", model.selector, thinking_label(effort)),
+                        None => model.selector.clone(),
+                    };
+                let args = json!({ "model": selector });
+                self.backend
                     .in_folder(&folder, async |c, folder| {
-                        c.chat_run_command(folder, model_sid, "model".into(), args)
-                            .await
+                        c.chat_run_command(folder, sid, "model".into(), args).await
                     })
                     .await
-                {
-                    Err(err) => Err(format!("Model switch failed: {err}")),
-                    Ok(()) => {
-                        let result = if let Some(effort) = effort {
-                            let args = json!({ "level": thinking_label(effort) });
-                            self.backend
-                                .in_folder(&folder, async |c, folder| {
-                                    c.chat_run_command(folder, sid, "thinking".into(), args)
-                                        .await
-                                })
-                                .await
-                        } else {
-                            Ok(())
-                        };
-                        result
-                            .map(|()| format!("Model: {selector}"))
-                            .map_err(|err| {
-                                format!("Model: {selector}; effort switch failed: {err}")
-                            })
-                    }
-                }
+                    .map(|()| format!("Model: {selector}"))
+                    .map_err(|err| format!("Model switch failed: {err}"))
             }
             ModelChoice::Persona(name, _) => {
                 let agent = name.map(str::to_owned);
@@ -894,6 +887,11 @@ impl App<'_> {
     }
 
     pub(super) fn open_models_overlay(&mut self, tab: usize) {
+        if tab == 3 && !self.state.show_tiers() {
+            self.state
+                .set_toast("Service tiers are not available for this model.", true);
+            return;
+        }
         self.overlay = Some(Overlay::Models {
             tab,
             query: String::new(),

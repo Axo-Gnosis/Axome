@@ -34,6 +34,7 @@ let
         .package.version;
     }
   );
+  axoAgyHook = pkgs.callPackage ./axo-agy-hook.nix { };
   unwrapped = craneLib.buildPackage (
     serverArgs
     // {
@@ -55,6 +56,7 @@ pkgs.runCommand "axome-server-${version}"
     makeWrapper "${unwrapped}/bin/axome-server" "$out/bin/axome-server" \
       --set-default PLAYWRIGHT_NODE_EXE "${lib.getExe pkgs.nodejs}" \
       --set-default PLAYWRIGHT_CLI_JS "${pkgs.playwright-driver}/cli.js" \
+      --set-default AXOME_AGY_HOOK "${lib.getExe axoAgyHook}" \
       --add-flags "--web-assets-dir ${webFrontend} --bun ${pkgs.bun}/bin/bun"
     mkdir -p "$out/lib/systemd/user"
     substitute ${src + "/packaging/axome-server.service"} "$out/lib/systemd/user/axome-server.service" \

@@ -158,14 +158,20 @@ impl App<'_> {
             LocalCommand::Roles => self.open_models_overlay(0),
             LocalCommand::Models => self.open_models_overlay(1),
             LocalCommand::Tier => {
+                if !self.state.require(|c| c.can_switch_tier, "Service tier") {
+                    return;
+                }
                 if let Some(sid) = self.state.session_id().map(ToOwned::to_owned) {
                     let args = json!({ "tier": if arg.is_empty() { "standard" } else { arg } });
-                    let _ = self
+                    if let Err(err) = self
                         .backend
                         .in_folder(&self.state.folder, async |c, folder| {
                             c.chat_run_command(folder, sid, "tier".into(), args).await
                         })
-                        .await;
+                        .await
+                    {
+                        self.state.set_toast(format!("Tier failed: {err}"), true);
+                    }
                 }
             }
             LocalCommand::Persona => {
@@ -416,32 +422,18 @@ impl App<'_> {
     }
 
     pub(super) async fn cycle_effort(&mut self) {
+        if !self
+            .state
+            .require(|c| c.can_switch_thinking, "Reasoning effort switching")
+        {
+            return;
+        }
         let Some(chat) = self.state.chat.as_ref() else {
             return;
         };
         let sid = chat.session_id.clone();
-        let cur = chat.live.selected.thinking;
-        let supported = chat
-            .live
-            .selected
-            .model
-            .as_deref()
-            .and_then(|sel| {
-                self.state
-                    .catalog
-                    .as_ref()
-                    .and_then(|c| c.models.iter().find(|m| m.selector == sel))
-            })
-            .map(|m| m.thinking.clone())
-            .unwrap_or_else(|| {
-                vec![
-                    ChatThinking::Off,
-                    ChatThinking::Low,
-                    ChatThinking::Medium,
-                    ChatThinking::High,
-                ]
-            });
-        let next = next_effort(cur, &supported);
+        let cur = chat.live.selected.thinking.unwrap_or(ChatThinking::Off);
+        let next = next_effort(cur, &chat.live.available_thinking);
         let _ = self
             .backend
             .in_folder(&self.state.folder, async |c, folder| {
@@ -459,6 +451,9 @@ impl App<'_> {
     }
 
     pub(super) async fn run_compact(&mut self) {
+        if !self.state.require(|c| c.can_compact, "Compaction") {
+            return;
+        }
         if let Some(sid) = self.state.session_id().map(ToOwned::to_owned) {
             if let Err(err) = self
                 .backend
@@ -491,6 +486,9 @@ impl App<'_> {
     }
 
     pub(super) async fn fork_entry(&mut self, entry_id: String) {
+        if !self.state.require(|c| c.can_fork_at_entry, "Forking") {
+            return;
+        }
         let Some(sid) = self.state.session_id().map(ToOwned::to_owned) else {
             return;
         };
@@ -677,6 +675,9 @@ impl App<'_> {
     }
 
     pub(super) async fn edit_and_branch_selected_turn(&mut self) {
+        if !self.state.require(|c| c.can_navigate, "Branch navigation") {
+            return;
+        }
         let (Some(entry_id), Some(chat)) = (
             self.state.selected_turn.as_deref(),
             self.state.chat.as_ref(),
@@ -723,6 +724,9 @@ impl App<'_> {
     }
 
     pub(super) async fn cycle_selected_turn_branch(&mut self, delta: isize) {
+        if !self.state.require(|c| c.can_navigate, "Branch navigation") {
+            return;
+        }
         let (Some(entry_id), Some(chat)) = (
             self.state.selected_turn.as_deref(),
             self.state.chat.as_ref(),

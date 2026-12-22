@@ -71,6 +71,10 @@
     if (last && turnEndNotice(last)?.kind === 'failed') return { tone: 'danger', text: 'Error' }
     return { tone: 'idle', text: 'Idle' }
   })
+  // The server's label for how the driver reaches the selected model, when it names one.
+  const driverVia = $derived(
+    chat?.live.availableModels.find((model) => model.selector === chat.live.selected.model)?.via ?? null
+  )
   const started = $derived(formatTime(turns[0]?.startedAt ?? null))
 
   let regenerating = $state(false)
@@ -230,6 +234,14 @@
             >{started ?? 'not yet'}</span
           >
         </SidebarRow>
+        {#if chat.backend.kind !== 'native'}
+          <SidebarRow behavior="display">
+            <span class="w-16 shrink-0 text-muted">Backend</span>
+            <span class="font-mono text-xs text-fg">
+              {chat.backend.kind === 'driver' ? chat.backend.driver : 'driven'}{#if driverVia}{' '}via {driverVia}{/if}
+            </span>
+          </SidebarRow>
+        {/if}
         {#if personas.length}
           <SidebarRow behavior="display">
             <span class="w-16 shrink-0 text-muted">Persona</span>
@@ -277,8 +289,8 @@
         <SidebarRow behavior="display">
           <span class="w-16 shrink-0 text-muted">Model</span>
           <span class="min-w-0 truncate text-fg" title={chat.live.selected.model ?? undefined}
-            >{chat.live.selected.model ? modelName(chat.live.selected.model) : 'none'} · {chat.live.selected
-              .thinking}</span
+            >{chat.live.selected.model ? modelName(chat.live.selected.model) : 'none'}{#if chat.live.selected.thinking}
+              · {chat.live.selected.thinking}{/if}</span
           >
           {#if pending.some((change) => ['model', 'thinking', 'tier'].includes(change.key))}
             {@render nextLabel()}
@@ -342,7 +354,7 @@
           {:else}
             <p class="text-xs text-muted">No usage reported yet</p>
           {/if}
-          {#if triggerTokens !== null}
+          {#if triggerTokens !== null && chat.capabilities.canCompact}
             <p class="text-xs text-muted">Auto-compacts at {formatTokens(triggerTokens)} tokens.</p>
           {/if}
         </div>

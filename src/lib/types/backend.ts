@@ -171,10 +171,12 @@ export interface ChatModel {
   /** Stable provider id. */
   provider: string
   providerName: string
-  /** The service the provider reaches this model through, when it is not the provider itself. */
+  /** The service the provider reaches this model through, when it is not the provider itself; a server-written label. */
   via: string | null
   /** The extension that contributes the provider. */
   origin: string | null
+  /** The session backend a chat on this model runs on. */
+  backend: ChatBackend
   name: string
   thinking: ChatThinking[]
   serviceTiers: Partial<Record<ChatServiceTier, number>>
@@ -254,6 +256,8 @@ export interface AxoProvider {
   /** A local credential resolution failure; never proof a server refused a token. */
   problem: string | null
   supportsUsage: boolean
+  /** Backed by an external session driver rather than a native provider. */
+  driver: boolean
   /** All known models, including those a policy blocks. */
   models: number
   /** Models the policy admits. */
@@ -305,6 +309,27 @@ export interface AxoProvidersPayload {
   modelsFile: AxoModelsFile
   /** The host's pi bridge; project views share it. */
   pi: AxoPiStatus
+  /** The host's Antigravity (`agy acp`) bridge; project views share it. */
+  agy: AxoAgyStatus
+}
+
+export type AxoAgyBinaryPolicy = 'auto' | 'systemOnly' | 'managedOnly'
+export type AxoAgyState = 'off' | 'installing' | 'ready' | 'failed'
+export type AxoAgyBinarySource = 'system' | 'managed'
+
+export interface AxoAgyStatus {
+  enabled: boolean
+  binary: AxoAgyBinaryPolicy
+  state: AxoAgyState
+  version: string | null
+  source: AxoAgyBinarySource | null
+  path: string | null
+  error: string | null
+}
+
+export interface AxoAgySettings {
+  enabled: boolean
+  binary: AxoAgyBinaryPolicy
 }
 
 export type AxoPiCredentials = 'shared' | 'separate'
@@ -537,7 +562,7 @@ export type ChatEntryBody =
   | { kind: 'serviceTierChange'; serviceTier: ChatServiceTier }
   | { kind: 'agentChange'; agent: string | null }
   | { kind: 'modeChange'; mode: string | null; accepted: { callId: string; result: unknown } | null }
-  | { kind: 'compaction'; summary: string; tokensBefore: number }
+  | { kind: 'compaction'; summary: string; tokensBefore: number; reason: ChatCompactionReason | null }
   | { kind: 'branchSummary'; summary: string }
   | { kind: 'contextMoved'; blocks: number }
   | { kind: 'runEnd'; outcome: ChatRunOutcome; reason: string | null }
@@ -734,6 +759,20 @@ export interface ChatNestedToolCall {
   timestamp: string
 }
 
+export type ChatBackend = { kind: 'native' } | { kind: 'driven' } | { kind: 'driver'; driver: string }
+
+export interface ChatCapabilities {
+  canCompact: boolean
+  canShake: boolean
+  canNavigate: boolean
+  canForkLeaf: boolean
+  canForkAtEntry: boolean
+  canSwitchModel: boolean
+  canSwitchThinking: boolean
+  canSwitchTier: boolean
+  canSide: boolean
+}
+
 /** One request setup: what was picked (`ChatLive.selected`) or what requests run with (`ChatLive.effective`). */
 export interface ChatSetup {
   /** The persona; `null` = Default. */
@@ -741,11 +780,11 @@ export interface ChatSetup {
   mode: string | null
   /** "provider/model" selector; `null` only for a read-only session with no recorded model. */
   model: string | null
-  thinking: ChatThinking
+  thinking: ChatThinking | null
   /** The chosen tier. */
-  serviceTier: ChatServiceTier
+  serviceTier: ChatServiceTier | null
   /** The tier `model` applies for that choice: the chosen one if supported, else standard. */
-  appliedServiceTier: ChatServiceTier
+  appliedServiceTier: ChatServiceTier | null
 }
 
 /** The persona and mode an assistant reply ran under. */
@@ -776,6 +815,10 @@ export interface ChatLive {
   reviews: ChatReview[]
   /** Bumped when a file change is journaled in this session or a descendant. */
   filesRevision: number
+  /** The driver's own model list; empty unless the session runs on a driver. */
+  availableModels: ChatModel[]
+  /** Thinking levels for the selected model. */
+  availableThinking: ChatThinking[]
 }
 
 /** A mode result awaiting review, mirroring `axo::PendingResult`. */
@@ -843,6 +886,12 @@ interface ChatModeInfo {
   /** The mode is marked `axome: { plan: true }`. */
   plan: boolean
 }
+
+/** Why a compaction checkpoint was written; `handoff` marks the summary a handoff seeded a new session with. */
+export type ChatCompactionReason = 'manual' | 'threshold' | 'overflow' | 'handoff'
+
+/** How a handoff carried the conversation into its new session. */
+export type ChatHandoffOutcome = 'emptySwap' | 'fullHistory' | 'summarized' | 'excerpt'
 
 /** What follows accepting a reviewed plan. */
 export type ChatPlanThen = 'save' | 'work' | 'compactWork'
@@ -916,6 +965,8 @@ export interface ChatState {
   extensionDiagnostics: string[]
   sessionTools: ChatSessionTool[]
   toolbox: ChatToolbox
+  backend: ChatBackend
+  capabilities: ChatCapabilities
 }
 
 type ChatDelta =
@@ -942,6 +993,10 @@ export type ChatEvent =
   | { type: 'jobOutput'; jobId: string; reset: boolean; output: ChatJobOutput }
   | { type: 'error'; message: string }
   | { type: 'closed'; message: string; missing: boolean }
+  /** The conversation moved to `sessionId`; follow it. */
+  | { type: 'handedOff'; sessionId: string; outcome: ChatHandoffOutcome }
+  /** A requested selection was not applied; `reason` is a finished sentence. */
+  | { type: 'selectionKept'; requested: string; reason: string }
   | { type: 'reconnecting' }
 
 export interface ChatForkInfo {
@@ -1312,6 +1367,8 @@ export interface AxoSettings {
   generateTitles: boolean
   /** The pi bridge; global settings only. */
   pi: { enabled: boolean; credentials: AxoPiCredentials }
+  /** The Antigravity (`agy acp`) bridge; global settings only. */
+  agy: AxoAgySettings
   /** Which models Axome admits; global settings only. */
   modelPolicy: AxoModelPolicy
   modelRoles: Record<string, string>

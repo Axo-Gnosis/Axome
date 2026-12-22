@@ -1,4 +1,6 @@
-use crate::axo_settings::{AxoModelPolicyRules, AxoPiCredentials, AxoProjectAccess};
+use crate::axo_settings::{
+    AxoAgyBinaryPolicy, AxoModelPolicyRules, AxoPiCredentials, AxoProjectAccess,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -10,6 +12,36 @@ pub struct AxoProvidersPayload {
     pub models_file: AxoModelsFile,
     /// The host's pi bridge; project views share it.
     pub pi: AxoPiStatus,
+    /// The host's Antigravity (`agy acp`) bridge; project views share it.
+    pub agy: AxoAgyStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AxoAgyStatus {
+    pub enabled: bool,
+    pub binary: AxoAgyBinaryPolicy,
+    pub state: AxoAgyState,
+    pub version: Option<String>,
+    pub source: Option<AxoAgyBinarySource>,
+    pub path: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AxoAgyState {
+    Off,
+    Installing,
+    Ready,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AxoAgyBinarySource {
+    System,
+    Managed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +114,8 @@ pub struct AxoProvider {
     /// The local credential resolution failure, if any. Never proof a server refused a token.
     pub problem: Option<String>,
     pub supports_usage: bool,
+    /// The row is an external driver backend, not a native provider.
+    pub driver: bool,
     /// All known models, including those blocked by policy.
     pub models: u32,
     pub shown: u32,

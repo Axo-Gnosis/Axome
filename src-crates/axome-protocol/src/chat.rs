@@ -104,8 +104,11 @@ pub struct ChatModel {
     pub provider: String,
     /// The provider's display name.
     pub provider_name: String,
-    /// The service the provider reaches this model through, when it is not the provider itself.
+    /// A display label for the service the provider reaches this model through, written by the
+    /// server; `None` when it is the provider itself.
     pub via: Option<String>,
+    /// The backend a session runs on with this model selected.
+    pub backend: ChatBackend,
     /// The extension id that contributes the provider.
     pub origin: Option<String>,
     pub name: String,
@@ -428,6 +431,8 @@ pub enum ChatEntryBody {
     Compaction {
         summary: String,
         tokens_before: u64,
+        /// `None` for checkpoints written before axo recorded why they ran.
+        reason: Option<ChatCompactionReason>,
     },
     BranchSummary {
         summary: String,
@@ -452,6 +457,30 @@ pub enum ChatEntryBody {
 pub enum ChatSender {
     Agent { name: Option<String> },
     Extension { id: String },
+}
+
+/// Why a compaction checkpoint ran; `Handoff` marks the start of a handed-off conversation.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ChatCompactionReason {
+    Manual,
+    Threshold,
+    Overflow,
+    Handoff,
+}
+
+/// How a cross-backend switch carried the conversation into the new session.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ChatHandoffOutcome {
+    /// The source had no history; it was closed and deleted.
+    EmptySwap,
+    /// The whole branch was copied.
+    FullHistory,
+    /// The history was summarised into a checkpoint.
+    Summarized,
+    /// Only a recent excerpt was carried over.
+    Excerpt,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -764,6 +793,28 @@ pub struct ChatNestedToolCall {
     pub timestamp: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ChatBackend {
+    Native,
+    Driven,
+    Driver { driver: String },
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatCapabilities {
+    pub can_compact: bool,
+    pub can_shake: bool,
+    pub can_navigate: bool,
+    pub can_fork_leaf: bool,
+    pub can_fork_at_entry: bool,
+    pub can_switch_model: bool,
+    pub can_switch_thinking: bool,
+    pub can_switch_tier: bool,
+    pub can_side: bool,
+}
+
 /// One request setup: what was picked (`ChatLive::selected`) or what requests run with (`ChatLive::effective`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -773,11 +824,11 @@ pub struct ChatSetup {
     pub mode: Option<String>,
     /// "provider/model" selector; `None` only for a read-only session with no recorded model.
     pub model: Option<String>,
-    pub thinking: ChatThinking,
+    pub thinking: Option<ChatThinking>,
     /// The chosen tier.
-    pub service_tier: ChatServiceTier,
+    pub service_tier: Option<ChatServiceTier>,
     /// The tier `model` applies for that choice: the chosen one if supported, else standard.
-    pub applied_service_tier: ChatServiceTier,
+    pub applied_service_tier: Option<ChatServiceTier>,
 }
 
 /// The persona and mode an assistant reply ran under.
@@ -814,6 +865,10 @@ pub struct ChatLive {
     /// Bumped when a file change is journaled in this session or a descendant.
     #[serde(default)]
     pub files_revision: u64,
+    /// The models the session's driver advertises; empty on native sessions (the catalog is the list).
+    pub available_models: Vec<ChatModel>,
+    /// The thinking levels of the selected model.
+    pub available_thinking: Vec<ChatThinking>,
 }
 
 /// A reviewed mode result the user accepted, recorded on the `mode_change` it ended.
@@ -1037,6 +1092,8 @@ pub struct ChatState {
     /// Why a read-only chat cannot be resumed as it is; `None` for a Done chat or a subagent.
     pub blocked: Option<ChatBlocked>,
     pub is_child: bool,
+    pub backend: ChatBackend,
+    pub capabilities: ChatCapabilities,
 }
 
 /// Why a chat opened read-only although it is not Done.
@@ -1117,6 +1174,18 @@ pub enum ChatEvent {
     },
     Error {
         message: String,
+    },
+    /// A cross-backend switch moved this chat to `session_id`; clients follow it. After an
+    /// `EmptySwap` this session closes next.
+    HandedOff {
+        session_id: String,
+        outcome: ChatHandoffOutcome,
+    },
+    /// A mode or keyword asked for a selection the session could not apply mid-turn and kept the
+    /// current one. `requested` is the selector (or "service tier"); `reason` is a full sentence.
+    SelectionKept {
+        requested: String,
+        reason: String,
     },
     /// The stream ended for good; `missing` = the session does not exist.
     Closed {

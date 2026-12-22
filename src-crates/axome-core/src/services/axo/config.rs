@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use axo::{ConfigLayer, ConfigSource, PromptOverride, UserConfig, PROMPT_NAMES};
-use axome_protocol::axo_settings::{AxoModelPolicy, AxoPiSettings};
+use axome_protocol::axo_settings::{AxoAgySettings, AxoModelPolicy, AxoPiSettings};
 use axome_protocol::settings::SettingsLayerKind;
 
 use crate::{
@@ -20,6 +20,7 @@ pub(super) struct HostSettings {
     /// `Err` holds an `InvalidArgument` message for a hand edit that no longer parses.
     pub policy: Result<AxoModelPolicy, String>,
     pub pi: Result<AxoPiSettings, String>,
+    pub agy: Result<AxoAgySettings, String>,
     /// The unvalidated layer; the extension service keeps its own last-good lists and
     /// diagnostics for malformed entries.
     pub layer: SettingsLayerLoad,
@@ -56,6 +57,11 @@ impl HostSettings {
             .transpose()
             .map(Option::unwrap_or_default)
             .map_err(|error| format!("axo.pi: {error}"));
+        let agy = take("agy")
+            .map(serde_json::from_value)
+            .transpose()
+            .map(Option::unwrap_or_default)
+            .map_err(|error| format!("axo.agy: {error}"));
         let extended_context = take("extendedContext")
             .and_then(|value| value.as_bool())
             .unwrap_or(false);
@@ -63,6 +69,7 @@ impl HostSettings {
             extended_context,
             policy,
             pi,
+            agy,
             layer,
         })
     }

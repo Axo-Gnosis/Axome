@@ -696,3 +696,13 @@ Slices 1–7 run on `614089b`; slice 8 waits for the handoff.
 **Ceiling:** lazy project-scope configure still runs in the caller's future (marked active and stale before awaiting, so it is reconfigured after cancellation or failure, but not completed by a host-owned task).
 
 **Not verified:** desktop and remote manual passes, the isolated pin, Nix packaging.
+
+### ACP + Google Antigravity (`axo-agy`) adoption
+
+**Status:** Implemented on `axo` `238f9c8`.
+
+- **Protocol & core:** `axo.agy` settings (`enabled`, `binary`: `auto`/`systemOnly`/`managedOnly`, global-only), `AxoAgyStatus`, `AxoAgyUpdate`, `AxoProvider.driver`, typed `ChatModel.backend` and `ChatState.backend`, `ChatCapabilities`, optional `ChatSetup.{thinking, serviceTier, appliedServiceTier}`. `ChatLive.availableModels` is filled only for driver sessions; `ChatLive.availableThinking` holds the selected model's levels.
+- **Cross-backend routing:** axo refuses a model on another backend with a typed error naming the requested target. `AxoService` handles it in one place: hand off, register the new chat, broadcast `ChatEvent::HandedOff { sessionId, outcome }` on the old one, replay the prompt. Clients only follow the new session id. Mid-turn changes keep the model and send `ChatEvent::SelectionKept`. The durable marker is the compaction entry with reason `handoff`. Accepting a plan hands back to the backend the chat came from.
+- **Host integration:** `AgyBridge` maps settings onto one `axo_agy::Agy`, which owns the binary, downloads, sign-in and search; its driver registers as soon as it is enabled. Providers and drivers go through one account resolver (a native provider wins an equal id). `agy` web search is opt-in and reuses `webSearch.groundedModel`.
+- **Packaging:** Nix (`nix/pkgs/axo-agy-hook.nix`) and the release workflow compile `axo-agy-hook` from the pinned `axo` source and set `AXOME_AGY_HOOK`.
+- **Revisit later:** After using cross-backend handoff for modes (`/plan`, `/research`) and keywords in real daily work, check back on whether `model:` overrides on modes and keywords should be simplified or redesigned.

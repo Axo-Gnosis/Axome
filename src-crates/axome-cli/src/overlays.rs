@@ -12,10 +12,10 @@ use std::ops::RangeInclusive;
 
 use axome_protocol::{
     axo::{
-        AxoAuthState, AxoCredentialSource, AxoLoginQuestionKind, AxoLoginStatus, AxoProvider,
-        POLICY_ORIGIN,
+        AxoAgyState, AxoAgyStatus, AxoAuthState, AxoCredentialSource, AxoLoginQuestionKind,
+        AxoLoginStatus, AxoProvider, POLICY_ORIGIN,
     },
-    chat::{ChatAgentRunAs, ChatModel, ChatServiceTier, ChatThinking},
+    chat::{ChatAgentRunAs, ChatCapabilities, ChatModel, ChatServiceTier, ChatThinking},
     session::ChatRow,
 };
 use crossterm::event::KeyCode;
@@ -480,9 +480,7 @@ pub(crate) fn model_choices<'a>(
         1 => {
             let q = query.to_lowercase();
             state
-                .catalog
-                .iter()
-                .flat_map(|cat| &cat.models)
+                .models()
                 .filter(|m| {
                     q.is_empty() || fuzzy_score(&format!("{} {}", m.selector, m.name), &q).is_some()
                 })
@@ -501,19 +499,24 @@ pub(crate) fn model_choices<'a>(
                     .map(|a| ModelChoice::Persona(Some(&a.name), &a.description)),
             )
             .collect(),
-        _ => [
-            ModelChoice::Tier(
-                ChatServiceTier::Standard,
-                "Standard — default pricing & speed",
-            ),
-            ModelChoice::Tier(ChatServiceTier::Flex, "Flex — lower cost, relaxed latency"),
-            ModelChoice::Tier(ChatServiceTier::Fast, "Fast — priority throughput"),
-            ModelChoice::Tier(
-                ChatServiceTier::Ultrafast,
-                "Ultrafast — lowest latency where supported",
-            ),
-        ]
-        .into(),
+        _ => {
+            if !state.show_tiers() {
+                return Vec::new();
+            }
+            [
+                ModelChoice::Tier(
+                    ChatServiceTier::Standard,
+                    "Standard — default pricing & speed",
+                ),
+                ModelChoice::Tier(ChatServiceTier::Flex, "Flex — lower cost, relaxed latency"),
+                ModelChoice::Tier(ChatServiceTier::Fast, "Fast — priority throughput"),
+                ModelChoice::Tier(
+                    ChatServiceTier::Ultrafast,
+                    "Ultrafast — lowest latency where supported",
+                ),
+            ]
+            .into()
+        }
     }
 }
 
@@ -531,10 +534,9 @@ pub(crate) fn model_choice_at(
     })
 }
 
-pub(crate) fn model_effort(model: &ChatModel, index: usize) -> Option<ChatThinking> {
-    model
-        .thinking
-        .get(bounded_model_index(index, model.thinking.len()))
+pub(crate) fn model_effort(levels: &[ChatThinking], index: usize) -> Option<ChatThinking> {
+    levels
+        .get(bounded_model_index(index, levels.len()))
         .copied()
 }
 
@@ -974,26 +976,32 @@ fn render_overlay_content(
             selected,
             effort_idx,
         } => {
-            let choices = model_choices(state, *tab, query);
+            let show_tiers = state.show_tiers();
+            let active_tab = if *tab == 3 && !show_tiers { 1 } else { *tab };
+            let choices = model_choices(state, active_tab, query);
             let sel = bounded_model_index(*selected, choices.len());
             let current = state
                 .chat
                 .as_ref()
                 .and_then(|c| c.live.selected.model.as_deref());
-            let effort_model = match choices.get(sel) {
-                Some(ModelChoice::Model(model))
-                    if !model.thinking.is_empty() && body_height >= 3 =>
-                {
-                    Some(*model)
+            let effort_levels = match choices.get(sel) {
+                Some(ModelChoice::Model(model)) if body_height >= 3 => {
+                    let levels = state.thinking_levels(&model.selector);
+                    (!levels.is_empty()).then_some(levels)
                 }
                 _ => None,
             };
             if body_height >= 2 {
-                let tab_spans: Vec<Span<'static>> = ["Roles", "Models", "Personas", "Tiers"]
+                let labels: &[&str] = if show_tiers {
+                    &["Roles", "Models", "Personas", "Tiers"]
+                } else {
+                    &["Roles", "Models", "Personas"]
+                };
+                let tab_spans: Vec<Span<'static>> = labels
                     .iter()
                     .enumerate()
                     .map(|(i, t)| {
-                        if i == *tab {
+                        if i == active_tab {
                             palette.user_badge(format!(" {t} "))
                         } else {
                             palette.muted(format!(" {t} "))
@@ -1004,13 +1012,14 @@ fn render_overlay_content(
                 hdr_spans.push(Span::raw(format!("   Search: {query}█")));
                 out.push(Line::from(hdr_spans));
             }
-            if body_height >= 3 + usize::from(effort_model.is_some()) {
+            if body_height >= 3 + usize::from(effort_levels.is_some()) {
                 out.push(palette.divider(w));
             }
-            let choice_rows = body_height - out.len() - usize::from(effort_model.is_some());
+            let choice_rows = body_height - out.len() - usize::from(effort_levels.is_some());
             if choices.is_empty() {
                 out.push(Line::from(palette.dim(
-                    if *tab == 1 && state.catalog.is_none() {
+                    if active_tab == 1 && state.catalog.is_none() && state.models().next().is_none()
+                    {
                         "Model catalog loading…"
                     } else {
                         "No matching choices."
@@ -1038,15 +1047,22 @@ fn render_overlay_content(
                         } else {
                             "  "
                         };
-                        let ctx = format!("{}k", model.context_window / 1000);
-                        Line::from(vec![
+                        let mut spans = vec![
                             Span::raw(cur),
                             palette.bright(model.selector.as_str()),
                             Span::raw("  "),
                             palette.dim(model.name.as_str()),
-                            Span::raw("  "),
-                            palette.muted(format!("[{ctx}]")),
-                        ])
+                        ];
+                        if model.context_window > 0 {
+                            spans.push(Span::raw("  "));
+                            spans
+                                .push(palette.muted(format!("[{}k]", model.context_window / 1000)));
+                        }
+                        if state.crosses_backend(model) {
+                            spans.push(Span::raw(" "));
+                            spans.push(palette.warn("[handoff]"));
+                        }
+                        Line::from(spans)
                     }
                     ModelChoice::Persona(name, desc) => {
                         Line::from(format!("{} - {desc}", name.unwrap_or("Default")))
@@ -1061,10 +1077,9 @@ fn render_overlay_content(
                     out.push(truncate_line(row, w, Some("…")));
                 }
             }
-            if let Some(model) = effort_model {
-                let effort = model_effort(model, *effort_idx);
-                let levels: Vec<Span<'static>> = model
-                    .thinking
+            if let Some(levels) = effort_levels {
+                let effort = model_effort(levels, *effort_idx);
+                let level_spans: Vec<Span<'static>> = levels
                     .iter()
                     .map(|&t| {
                         let label = format!(" {} ", thinking_label(t));
@@ -1076,10 +1091,10 @@ fn render_overlay_content(
                     })
                     .collect();
                 let mut eff_spans = vec![Span::raw("Effort (←/→): ")];
-                eff_spans.extend(join_spans(levels, Span::raw(" ")).spans);
+                eff_spans.extend(join_spans(level_spans, Span::raw(" ")).spans);
                 out.push(Line::from(eff_spans));
             }
-            if *tab == 0 && out.len() < body_height {
+            if active_tab == 0 && out.len() < body_height {
                 out.push(Line::from(palette.muted(
                     "Enter switch chat to role · e configure roles in Settings (Alt+,)",
                 )));
@@ -1180,7 +1195,7 @@ fn render_overlay_content(
         Overlay::Palette { query, selected } => {
             out.push(Line::from(format!("Search: {query}█")));
             out.push(palette.divider(w));
-            let matches = filter_palette(query);
+            let matches = filter_palette(query, state.chat.as_ref().map(|c| c.capabilities));
             let sel = (*selected).min(matches.len().saturating_sub(1));
             let start = sel.saturating_sub(10);
             for (i, (cat, label, keys, action)) in matches.iter().enumerate().skip(start).take(13) {
@@ -1422,6 +1437,9 @@ fn render_providers_content(
             }
             None => out.extend(models_error.map(banner)),
         }
+        if out.len() < body_height {
+            out.push(agy_status_line(&payload.agy, palette, w));
+        }
     } else {
         out.push(Line::from(palette.dim("Loading providers…")));
     }
@@ -1457,12 +1475,42 @@ fn render_providers_content(
     ("Providers & Accounts".into(), legend.join(" · "), out)
 }
 
+fn agy_status_line(agy: &AxoAgyStatus, palette: &Palette, w: usize) -> Line<'static> {
+    let status = match agy.state {
+        AxoAgyState::Off => palette.muted("Off"),
+        AxoAgyState::Installing => palette.warn("Installing…"),
+        AxoAgyState::Ready => match agy.version.as_deref() {
+            Some(v) => {
+                let clean = v.strip_prefix('v').unwrap_or(v);
+                palette.ok(format!("Ready v{clean}"))
+            }
+            None => palette.ok("Ready"),
+        },
+        AxoAgyState::Failed => match agy.error.as_deref() {
+            Some(err) => palette.err(format!("Failed: {err}")),
+            None => palette.err("Failed"),
+        },
+    };
+    truncate_line(
+        Line::from(vec![palette.accent_soft("AGY: "), status]),
+        w,
+        Some("…"),
+    )
+}
+
 pub fn filter_palette(
     query: &str,
+    capabilities: Option<ChatCapabilities>,
 ) -> Vec<&'static (&'static str, &'static str, &'static str, PaletteAction)> {
     let q = query.to_lowercase();
     PALETTE_ENTRIES
         .iter()
+        .filter(|(_, _, _, action)| match (capabilities, action) {
+            (Some(caps), PaletteAction::Compact) => caps.can_compact,
+            (Some(caps), PaletteAction::CycleEffort) => caps.can_switch_thinking,
+            (Some(caps), PaletteAction::ForkLatest) => caps.can_fork_leaf || caps.can_fork_at_entry,
+            _ => true,
+        })
         .filter(|(cat, label, keys, _)| {
             q.is_empty() || fuzzy_score(&format!("{cat} {label} {keys}"), &q).is_some()
         })
@@ -1507,6 +1555,7 @@ mod model_picker_tests {
             provider_name: "Test".into(),
             via: None,
             origin: None,
+            backend: axome_protocol::chat::ChatBackend::Native,
             name: name.into(),
             thinking: vec![ChatThinking::Off, ChatThinking::High],
             service_tiers: Default::default(),
@@ -1740,7 +1789,10 @@ mod model_picker_tests {
         else {
             panic!("expected the filtered model");
         };
-        assert_eq!(model_effort(model, usize::MAX), Some(ChatThinking::High));
+        assert_eq!(
+            model_effort(&model.thinking, usize::MAX),
+            Some(ChatThinking::High)
+        );
 
         state.catalog.as_mut().unwrap().models.pop();
         let rows = picker_frame(&state, &overlay, plain_caps(), 11);
@@ -1768,6 +1820,7 @@ mod model_picker_tests {
             actions,
             problem: None,
             supports_usage: false,
+            driver: false,
             models: 1,
             shown: 1,
             blocked_by: Vec::new(),
@@ -1795,6 +1848,15 @@ mod model_picker_tests {
                 credentials: Default::default(),
                 state: axome_protocol::axo::AxoPiState::Off,
                 set_up: false,
+                error: None,
+            },
+            agy: axome_protocol::axo::AxoAgyStatus {
+                enabled: false,
+                binary: Default::default(),
+                state: axome_protocol::axo::AxoAgyState::Off,
+                version: None,
+                source: None,
+                path: None,
                 error: None,
             },
         });
@@ -1914,6 +1976,15 @@ mod model_picker_tests {
                 set_up: false,
                 error: None,
             },
+            agy: axome_protocol::axo::AxoAgyStatus {
+                enabled: false,
+                binary: Default::default(),
+                state: axome_protocol::axo::AxoAgyState::Off,
+                version: None,
+                source: None,
+                path: None,
+                error: None,
+            },
         });
         // The selection predates a reload that shrank the list.
         let overlay = Overlay::Providers(ProvidersSheet {
@@ -2004,6 +2075,91 @@ mod model_picker_tests {
             p.source = source;
             assert_eq!(provider_hints(&p), [hint]);
         }
+    }
+
+    #[test]
+    fn dynamic_driver_models_capabilities_and_agy_status() {
+        let mut state = picker_state();
+        let mut agy_model = model("agy/gemini-3-pro".into(), "Gemini 3 Pro");
+        agy_model.provider = "agy".into();
+        agy_model.provider_name = "Antigravity".into();
+        agy_model.thinking = vec![ChatThinking::Low, ChatThinking::High];
+        agy_model.context_window = 0;
+        agy_model.backend = axome_protocol::chat::ChatBackend::Driver {
+            driver: "agy".into(),
+        };
+        let native = model("test/model-00".into(), "Base model");
+
+        let chat = state.chat.as_mut().unwrap();
+        chat.backend = axome_protocol::chat::ChatBackend::Driver {
+            driver: "agy".into(),
+        };
+        chat.capabilities = ChatCapabilities {
+            can_switch_model: true,
+            can_switch_thinking: true,
+            ..Default::default()
+        };
+        chat.live.selected.model = Some("agy/gemini-3-pro".into());
+        chat.live.available_models = vec![agy_model];
+        chat.live.available_thinking = vec![ChatThinking::Low, ChatThinking::High];
+
+        assert!(!state.show_tiers());
+        assert!(model_choices(&state, 3, "").is_empty());
+        assert!(state.crosses_backend(&native));
+        assert!(!state.crosses_backend(&state.chat.as_ref().unwrap().live.available_models[0]));
+
+        let models = model_choices(&state, 1, "gemini");
+        assert_eq!(models.len(), 1);
+        let ModelChoice::Model(found) = models[0] else {
+            panic!("expected live driver model");
+        };
+        assert_eq!(found.selector, "agy/gemini-3-pro");
+        assert_eq!(
+            state.thinking_levels(&found.selector),
+            &[ChatThinking::Low, ChatThinking::High]
+        );
+
+        let palette_actions: Vec<_> = filter_palette("", Some(state.capabilities()))
+            .into_iter()
+            .map(|(_, _, _, action)| *action)
+            .collect();
+        assert!(!palette_actions.contains(&PaletteAction::Compact));
+        assert!(!palette_actions.contains(&PaletteAction::ForkLatest));
+        assert!(palette_actions.contains(&PaletteAction::CycleEffort));
+
+        let pal = Palette {
+            mode: ThemeMode::Terminal,
+            caps: plain_caps(),
+            folder_tone: None,
+        };
+        let status = |st, ver: Option<&str>, err: Option<&str>| {
+            line_plain_text(&agy_status_line(
+                &AxoAgyStatus {
+                    enabled: st != AxoAgyState::Off,
+                    binary: Default::default(),
+                    state: st,
+                    version: ver.map(str::to_owned),
+                    source: None,
+                    path: None,
+                    error: err.map(str::to_owned),
+                },
+                &pal,
+                80,
+            ))
+        };
+        assert_eq!(status(AxoAgyState::Off, None, None), "AGY: Off");
+        assert_eq!(
+            status(AxoAgyState::Installing, None, None),
+            "AGY: Installing…"
+        );
+        assert_eq!(
+            status(AxoAgyState::Ready, Some("v1.2.3"), None),
+            "AGY: Ready v1.2.3"
+        );
+        assert_eq!(
+            status(AxoAgyState::Failed, None, Some("boom")),
+            "AGY: Failed: boom"
+        );
     }
 }
 

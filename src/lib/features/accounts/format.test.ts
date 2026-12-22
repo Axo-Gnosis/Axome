@@ -19,6 +19,7 @@ function makeProvider(overrides: Partial<AxoProvider> & { id: string }): AxoProv
     actions: { setKey: false, login: true, logout: true },
     problem: null,
     supportsUsage: true,
+    driver: false,
     models: 3,
     shown: 3,
     blockedBy: [],

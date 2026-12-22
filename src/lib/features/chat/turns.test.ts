@@ -42,7 +42,9 @@ const live: ChatLive = {
     usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: 0, costBilled: false },
     tree: null
   },
-  reviews: []
+  reviews: [],
+  availableModels: [],
+  availableThinking: []
 }
 function entry(id: string, body: ChatEntryBody): ChatEntry {
   return { id, timestamp: '2026-01-01T00:00:00Z', body }
@@ -118,7 +120,14 @@ test('finished turns stay stable across deltas but follow late results and post-
 
 test('steps retain final text in order and pair tool results', () => {
   const [turn] = transcriptTurns(
-    [user, work, result, message, entry('compact', { kind: 'compaction', summary: 'Summary', tokensBefore: 10 }), end],
+    [
+      user,
+      work,
+      result,
+      message,
+      entry('compact', { kind: 'compaction', summary: 'Summary', tokensBefore: 10, reason: 'threshold' }),
+      end
+    ],
     null,
     live
   )
@@ -401,7 +410,11 @@ test('later config entries add no steps and maintenance joins the turn without e
       { id: 'tier', timestamp: '2026-01-01T01:00:01Z', body: { kind: 'serviceTierChange', serviceTier: 'fast' } },
       { id: 'agent', timestamp: '2026-01-01T01:00:02Z', body: { kind: 'agentChange', agent: 'reviewer' } },
       { id: 'mode', timestamp: '2026-01-01T01:00:03Z', body: { kind: 'modeChange', mode: 'plan', accepted: null } },
-      { id: 'compact', timestamp: '2026-01-01T01:00:05Z', body: { kind: 'compaction', summary: 's', tokensBefore: 1 } }
+      {
+        id: 'compact',
+        timestamp: '2026-01-01T01:00:05Z',
+        body: { kind: 'compaction', summary: 's', tokensBefore: 1, reason: 'threshold' }
+      }
     ],
     null,
     live
@@ -436,8 +449,8 @@ test('compactionTokensAfter reads post-compaction assistant input tokens or fall
     durationMs: 10,
     setup: null
   })
-  const compact1 = entry('c1', { kind: 'compaction', summary: 'First', tokensBefore: 196_000 })
-  const compact2 = entry('c2', { kind: 'compaction', summary: 'Second', tokensBefore: 180_000 })
+  const compact1 = entry('c1', { kind: 'compaction', summary: 'First', tokensBefore: 196_000, reason: 'threshold' })
+  const compact2 = entry('c2', { kind: 'compaction', summary: 'Second', tokensBefore: 180_000, reason: 'threshold' })
   const turns = transcriptTurns(
     [user, message, end, compact1, entry('u2', user.body), afterMsg, end, compact2],
     null,

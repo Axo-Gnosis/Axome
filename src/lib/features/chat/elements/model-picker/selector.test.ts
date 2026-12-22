@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import type { ChatModel } from '$lib/types/backend'
-import { canonicalSelector, carriedTier, joinSelector, resolveSelector, splitSelector } from './selector'
+import { canonicalSelector, carriedTier, joinSelector, mergeModels, resolveSelector, splitSelector } from './selector'
 
 test('effort and tier suffix orders resolve alike and join canonically', () => {
   const parts = { model: 'gpt-x', effort: 'high', tier: 'fast' } as const
@@ -47,6 +47,7 @@ const model: ChatModel = {
   providerName: 'P',
   via: null,
   origin: null,
+  backend: { kind: 'native' },
   name: 'Model',
   thinking: ['high'],
   serviceTiers: { fast: 2 },
@@ -106,4 +107,16 @@ test('a tier follows a choice only onto a model that offers it', () => {
   // An unknown model (a role with no target, a typed selector) is not second-guessed.
   assert.equal(carriedTier('fast', undefined), 'fast')
   assert.equal(carriedTier(null, offers), null)
+})
+
+test('mergeModels keeps catalog rows and appends only driver-live ones', () => {
+  const updated: ChatModel = { ...model, thinking: ['low', 'high'] }
+  const added: ChatModel = {
+    ...model,
+    selector: 'agy/flash',
+    provider: 'agy',
+    backend: { kind: 'driver', driver: 'agy' }
+  }
+  assert.equal(mergeModels(models, []), models)
+  assert.deepEqual(mergeModels(models, [updated, added]), [model, colonModel, added])
 })

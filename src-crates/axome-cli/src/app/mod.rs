@@ -19,7 +19,7 @@ use crate::launch::LaunchOptions;
 use anyhow::{Context, Result};
 use axome_protocol::{
     axo::AxoLoginStatus,
-    chat::{ChatEvent, ChatModelCatalog, ChatPart},
+    chat::{ChatEvent, ChatHandoffOutcome, ChatModelCatalog, ChatPart},
 };
 use crossterm::event::EventStream;
 use futures_util::StreamExt;
@@ -484,6 +484,13 @@ impl App<'_> {
     }
 
     async fn handle_chat_event(&mut self, ev: ChatEvent) {
+        if let ChatEvent::HandedOff {
+            session_id,
+            outcome,
+        } = ev
+        {
+            return self.follow_handoff(session_id, outcome).await;
+        }
         let reshaped = matches!(ev, ChatEvent::Entry { .. } | ChatEvent::Snapshot { .. });
         let changed = self.state.apply_chat_event(ev);
         if reshaped {
@@ -499,6 +506,26 @@ impl App<'_> {
         .await;
         if changed.title {
             self.sync_title();
+        }
+    }
+
+    /// The open chat moved to another backend: attach the new session the server opened.
+    async fn follow_handoff(&mut self, session_id: String, outcome: ChatHandoffOutcome) {
+        let note = match outcome {
+            ChatHandoffOutcome::EmptySwap => "Switched backend in a fresh session.",
+            ChatHandoffOutcome::FullHistory => "Handed off to a new session with the full history.",
+            ChatHandoffOutcome::Summarized => {
+                "Handed off to a new session with a summary of earlier turns."
+            }
+            ChatHandoffOutcome::Excerpt => {
+                "Handed off to a new session with recent turns only (summary failed)."
+            }
+        };
+        match self.attach_session(session_id).await {
+            Ok(()) => self.state.set_toast(note, false),
+            Err(err) => self
+                .state
+                .set_toast(format!("Attach handed-off session failed: {err}"), true),
         }
     }
 
@@ -765,11 +792,6 @@ impl App<'_> {
             .map(|c| c.commands.as_slice())
             .unwrap_or_default();
         let toolbox = self.state.chat.as_ref().map(|c| &c.toolbox);
-        let current_model = self
-            .state
-            .chat
-            .as_ref()
-            .and_then(|c| c.live.selected.model.as_deref());
         let ctx = CompletionContext {
             commands,
             catalog: self.state.catalog.as_ref(),
@@ -777,8 +799,12 @@ impl App<'_> {
             toolbox,
             folder_chats: self.state.folder_chats().collect(),
             notes: &self.state.notes,
-            current_model,
             running: self.state.is_running(),
+            models: self.state.models().collect(),
+            thinking: self
+                .state
+                .selected_model()
+                .map_or(&[], |sel| self.state.thinking_levels(sel)),
         };
         self.composer.refresh_popup(&ctx);
     }

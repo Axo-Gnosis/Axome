@@ -561,6 +561,9 @@ fn anchor<'a>(value: &'a Entry, by_id: &HashMap<&'a str, &'a Entry>) -> Option<&
             | Entry::FileRestore { .. }
             | Entry::NestedToolCall { .. }
             | Entry::ScriptStore { .. }
+            | Entry::HostToolCall { .. }
+            | Entry::JobReceipt { .. }
+            | Entry::DriverState { .. }
             | Entry::Message {
                 message: AgentMessage::Llm(Message::System(_)),
                 ..
@@ -651,6 +654,9 @@ fn moved_blocks(entries: &[SeqEntry], at: usize) -> u32 {
                 | Entry::FileRestore { .. }
                 | Entry::NestedToolCall { .. }
                 | Entry::ScriptStore { .. }
+                | Entry::HostToolCall { .. }
+                | Entry::JobReceipt { .. }
+                | Entry::DriverState { .. }
                 | Entry::Unknown(_) => return 0,
             };
             let Ok(content) = content else {
@@ -917,10 +923,12 @@ fn entry_with(entries: &[SeqEntry], at: usize, index: &TranscriptIndex<'_>) -> O
         Entry::Compaction {
             summary,
             tokens_before,
+            reason,
             ..
         } => ChatEntryBody::Compaction {
             summary: summary.clone(),
             tokens_before: *tokens_before,
+            reason: reason.map(compaction_reason),
         },
         Entry::BranchSummary { summary, .. } => ChatEntryBody::BranchSummary {
             summary: summary.clone(),
@@ -939,6 +947,22 @@ fn entry_with(entries: &[SeqEntry], at: usize, index: &TranscriptIndex<'_>) -> O
                 RunOutcome::Interrupted => ChatRunOutcome::Interrupted,
             },
             reason: reason.clone(),
+        },
+        Entry::HostToolCall {
+            call_id,
+            name,
+            content: blocks,
+            details,
+            is_error,
+            ..
+        } => ChatEntryBody::ToolResult {
+            call_id: call_id.clone(),
+            tool_name: name.clone(),
+            content: content(blocks),
+            details: details.clone(),
+            is_error: *is_error,
+            duration_ms: None,
+            deliverables: Vec::new(),
         },
         Entry::Message {
             message: AgentMessage::Llm(Message::System(_)) | AgentMessage::Custom(_),
@@ -963,6 +987,8 @@ fn entry_with(entries: &[SeqEntry], at: usize, index: &TranscriptIndex<'_>) -> O
         | Entry::FileRestore { .. }
         | Entry::NestedToolCall { .. }
         | Entry::ScriptStore { .. }
+        | Entry::JobReceipt { .. }
+        | Entry::DriverState { .. }
         | Entry::Unknown(_) => return None,
     };
     Some(ChatEntry {
@@ -1007,14 +1033,179 @@ pub(super) fn title_of<'a>(entries: impl IntoIterator<Item = &'a Entry>) -> Opti
     name.or(prompt.as_deref()).and_then(normalize_title)
 }
 
+pub(super) fn backend(value: &axo::SessionBackend) -> ChatBackend {
+    match value {
+        axo::SessionBackend::Native => ChatBackend::Native,
+        axo::SessionBackend::Driven => ChatBackend::Driven,
+        axo::SessionBackend::Driver { driver } => ChatBackend::Driver {
+            driver: driver.clone(),
+        },
+    }
+}
+
+pub(super) fn capabilities(value: axo::SessionCapabilities) -> ChatCapabilities {
+    ChatCapabilities {
+        can_compact: value.can_compact,
+        can_shake: value.can_shake,
+        can_navigate: value.can_navigate,
+        can_fork_leaf: value.can_fork_leaf,
+        can_fork_at_entry: value.can_fork_at_entry,
+        can_switch_model: value.can_switch_model,
+        can_switch_thinking: value.can_switch_thinking,
+        can_switch_tier: value.can_switch_tier,
+        can_side: value.can_side,
+    }
+}
+
+/// The `via` label of every driver-backed model row.
+pub(super) const DRIVER_VIA: &str = "acp";
+
+/// A native registry model as a picker row.
+pub(super) fn registry_model(
+    model: &axo_ai::Model,
+    provider_name: &str,
+    via: Option<String>,
+    origin: Option<String>,
+) -> ChatModel {
+    ChatModel {
+        selector: format!("{}/{}", model.provider, model.id),
+        provider: model.provider.clone(),
+        provider_name: provider_name.to_owned(),
+        via,
+        backend: ChatBackend::Native,
+        origin,
+        name: model.name.clone(),
+        thinking: axo_ai::thinking::supported_levels(model)
+            .into_iter()
+            .map(thinking_to_wire)
+            .collect(),
+        service_tiers: model
+            .service_tiers
+            .iter()
+            .filter(|&(&tier, _)| {
+                tier != ServiceTier::Standard && model.effective_tier(tier) == tier
+            })
+            .map(|(&tier, &factor)| (service_tier_to_wire(tier), factor))
+            .collect(),
+        context_window: model.context_window,
+        images: model.input.contains(&axo_ai::InputKind::Image),
+    }
+}
+
+/// A driver's model as a picker row, for the catalog and a driver session's live list alike.
+/// An unknown context window is `0`.
+pub(super) fn driver_model(model: &axo::DriverModel, display_name: &str) -> ChatModel {
+    ChatModel {
+        selector: model.selector(),
+        provider: model.driver.clone(),
+        provider_name: display_name.to_owned(),
+        via: Some(DRIVER_VIA.to_owned()),
+        backend: ChatBackend::Driver {
+            driver: model.driver.clone(),
+        },
+        origin: None,
+        name: model.name.clone(),
+        thinking: model
+            .thinking_levels
+            .iter()
+            .copied()
+            .map(thinking_to_wire)
+            .collect(),
+        service_tiers: BTreeMap::new(),
+        context_window: model.context_window.unwrap_or(0),
+        // ponytail: drivers do not report image input; assume ACP prompt images are accepted.
+        images: true,
+    }
+}
+
+/// The models a driver session advertises; empty on a native session, whose list is the catalog.
+pub(super) fn live_models(session: &axo::Session) -> Vec<ChatModel> {
+    session
+        .available_models()
+        .into_iter()
+        .filter_map(|model| match model {
+            axo::ActiveModel::Driver(model) => Some(driver_model(&model, &model.driver)),
+            axo::ActiveModel::Registry(_) => None,
+        })
+        .collect()
+}
+
+pub(super) fn handoff_outcome(outcome: axo::HandoffOutcome) -> ChatHandoffOutcome {
+    match outcome {
+        axo::HandoffOutcome::EmptySwap => ChatHandoffOutcome::EmptySwap,
+        axo::HandoffOutcome::FullHistory => ChatHandoffOutcome::FullHistory,
+        axo::HandoffOutcome::Summarized => ChatHandoffOutcome::Summarized,
+        axo::HandoffOutcome::Excerpt => ChatHandoffOutcome::Excerpt,
+    }
+}
+
+pub(super) fn compaction_reason(reason: axo::store::CompactionReason) -> ChatCompactionReason {
+    match reason {
+        axo::store::CompactionReason::Manual => ChatCompactionReason::Manual,
+        axo::store::CompactionReason::Threshold => ChatCompactionReason::Threshold,
+        axo::store::CompactionReason::Overflow => ChatCompactionReason::Overflow,
+        axo::store::CompactionReason::Handoff => ChatCompactionReason::Handoff,
+    }
+}
+
+/// One `SelectionKept` event per skipped part, each with a finished sentence.
+pub(super) fn selection_kept(
+    cause: &axo::store::ChangeCause,
+    skipped: &[axo::SelectionSkip],
+) -> Vec<ChatEvent> {
+    use axo::store::ChangeCause;
+    let who = match cause {
+        ChangeCause::Agent { name } => format!("Persona {name}"),
+        ChangeCause::ModeEntered { name } => format!("Mode {name}"),
+        ChangeCause::ModeExited { name } => format!("Leaving mode {name}"),
+        ChangeCause::Keyword { name, .. } => format!("Keyword {name}"),
+        _ => "This change".to_owned(),
+    };
+    skipped
+        .iter()
+        .map(|skip| match skip {
+            axo::SelectionSkip::Model { requested, reason } => {
+                let selector = &requested.selector;
+                let reason = match reason {
+                    axo::SkipReason::CrossBackend { to } => {
+                        let backend = if to == "native" { "axo's native models" } else { to };
+                        format!(
+                            "{who} asks for {selector}, which runs on {backend}; the current model is kept until this turn ends. Pick it to hand the chat off."
+                        )
+                    }
+                    axo::SkipReason::Unsupported => format!(
+                        "{who} asks for {selector}, but this chat's backend cannot switch models; the current model is kept."
+                    ),
+                };
+                ChatEvent::SelectionKept {
+                    requested: selector.clone(),
+                    reason,
+                }
+            }
+            axo::SelectionSkip::Tier => ChatEvent::SelectionKept {
+                requested: "service tier".to_owned(),
+                reason: format!(
+                    "{who} asks for a service tier, but this chat's backend cannot switch tiers; the current tier is kept."
+                ),
+            },
+        })
+        .collect()
+}
+
 pub(super) fn setup(setup: &axo::RequestSetup) -> ChatSetup {
+    let applied_service_tier = match (setup.model.as_ref(), setup.service_tier) {
+        (Some(axo::ActiveModel::Registry(model)), Some(tier)) => {
+            Some(service_tier_to_wire(model.effective_tier(tier)))
+        }
+        _ => None,
+    };
     ChatSetup {
         agent: setup.agent.clone(),
         mode: setup.mode.clone(),
-        model: Some(format!("{}/{}", setup.model.provider, setup.model.id)),
-        thinking: thinking_to_wire(setup.thinking),
-        service_tier: service_tier_to_wire(setup.service_tier),
-        applied_service_tier: service_tier_to_wire(setup.model.effective_tier(setup.service_tier)),
+        model: setup.model.as_ref().map(axo::ActiveModel::selector),
+        thinking: setup.thinking.map(thinking_to_wire),
+        service_tier: setup.service_tier.map(service_tier_to_wire),
+        applied_service_tier,
     }
 }
 
@@ -1094,8 +1285,8 @@ pub(super) fn stats(
     if let Some(ctx) = context {
         stats.context_tokens = ctx.tokens;
         stats.context_window = ctx.window;
-        stats.context_trigger = Some(ctx.trigger);
-        stats.context_reserve = Some(ctx.reserve);
+        stats.context_trigger = ctx.trigger;
+        stats.context_reserve = ctx.reserve;
     }
     stats
 }
@@ -1797,6 +1988,8 @@ mod tests {
                 base: base("model", Some("hidden")),
                 provider: "test".into(),
                 model_id: "m".into(),
+                model_name: None,
+                context_window: None,
             },
             Entry::Message {
                 setup: None,

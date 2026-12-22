@@ -72,6 +72,9 @@
     onclick={onOpen}
   >
     <ProviderIdentity {provider} {usage} class="shrink-0 text-sm" />
+    {#if provider.driver}
+      <Badge>Driver</Badge>
+    {/if}
     {#each providerRoles as role (role)}
       <Chip tone="accent" class="font-mono text-xs">@{role}</Chip>
     {/each}

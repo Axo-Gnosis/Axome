@@ -249,6 +249,7 @@ mod tests {
                 provider_name: "Provider".into(),
                 via: None,
                 origin: None,
+                backend: axome_protocol::chat::ChatBackend::Native,
                 name: "First".into(),
                 thinking: vec![ChatThinking::Low],
                 service_tiers: Default::default(),

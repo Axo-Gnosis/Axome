@@ -13,8 +13,9 @@ mod search_tool;
 use std::path::Path;
 use std::sync::{Arc, Weak};
 
-use axo::{HostTool, Scheme, SessionTools};
-use axo_ai::{Credential, CredentialStore, FileCredentialStore, Model, Models};
+use axo::{ActiveModel, HostTool, Scheme, SessionTools};
+use axo_agy::Agy;
+use axo_ai::{AuthState, Credential, CredentialStore, FileCredentialStore, Models, ThinkingLevel};
 use axome_protocol::axo::AxoWebToolsStatusPayload;
 
 use crate::errors::ApiError;
@@ -32,12 +33,15 @@ pub(super) fn settings(dirs: &HostDirs, folder: Option<&Path>) -> AxoSettings {
         .axo
 }
 
-/// What grounded search authenticates with: the registry, the session's provider, and the
-/// preferred grounded model (Settings › Tools, else `@dash`).
+/// What grounded search authenticates with: the registry, the session's provider, the
+/// preferred grounded model (Settings › Tools, else `@dash`), and the AGY handle when enabled.
 pub(crate) struct Grounded {
     pub models: Arc<Models>,
     pub active_provider: Option<String>,
-    pub preferred: Option<Model>,
+    pub preferred: Option<ActiveModel>,
+    /// The thinking level `preferred` was selected with; only driver search uses it.
+    pub thinking: Option<ThinkingLevel>,
+    pub agy: Option<Agy>,
 }
 
 pub(crate) struct WebTools {
@@ -132,34 +136,51 @@ impl super::AxoService {
             .sessions
             .lock()
             .get(session_id)
-            .map(|live| live.session.model().provider);
+            .and_then(|live| live.session.model())
+            .map(|model| model.provider().to_owned());
         let selector = settings
             .grounded_model
             .as_deref()
             .map(str::trim)
             .filter(|selector| !selector.is_empty())
             .unwrap_or("@dash");
-        let preferred = super::bundled::catalog(&engine.axo, folder, super::project_access(folder))
+        let choice = super::bundled::catalog(&engine.axo, folder, super::project_access(folder))
             .ok()
             .and_then(|catalog| {
                 catalog
                     .config
                     .settings
-                    .resolve_model(&engine.models, selector)
+                    .resolve_target(&engine.models, engine.axo.drivers(), selector)
                     .ok()
-            })
-            .and_then(|choice| choice.model);
+            });
+        let (preferred, thinking) =
+            choice.map_or((None, None), |choice| (choice.target, choice.thinking));
         Some(Grounded {
             models: engine.models.clone(),
             active_provider,
             preferred,
+            thinking,
+            agy: engine.agy.instance(),
         })
     }
 
     pub(crate) async fn web_tools_status(&self) -> Result<AxoWebToolsStatusPayload, ApiError> {
         let cfg = settings(&self.dirs, None);
+        let agy = self
+            .engine()
+            .await
+            .ok()
+            .and_then(|engine| engine.agy.instance());
+        let agy_configured = match agy {
+            Some(agy) => agy
+                .auth_status()
+                .await
+                .is_ok_and(|status| status.state == AuthState::SignedIn),
+            None => false,
+        };
         let search_providers =
-            auth::search_provider_statuses(&self.credentials, &cfg.web_search).await;
+            auth::search_provider_statuses(&self.credentials, &cfg.web_search, agy_configured)
+                .await;
         let (docs_sources, cache_bytes) = self.web.docs.status(&cfg.docs)?;
         Ok(AxoWebToolsStatusPayload {
             search_providers,

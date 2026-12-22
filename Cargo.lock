@@ -50,6 +50,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent-client-protocol-schema"
+version = "1.26.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e00085ef4e3a224d41825701927451b5540f7004e0b4c03e27b22ad1c4c36d80"
+dependencies = [
+ "anyhow",
+ "derive_more",
+ "indexmap 2.14.2",
+ "serde",
+ "serde_json",
+ "serde_with",
+ "strum",
+]
+
+[[package]]
 name = "ahash"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -506,7 +521,7 @@ dependencies = [
 [[package]]
 name = "axo"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/axo.git?rev=51327149e06cf5c981b5debd827a317c9d015da4#51327149e06cf5c981b5debd827a317c9d015da4"
+source = "git+https://git.ryot.foo/toph/axo.git?rev=238f9c8df9cc65e7a454e1baffb832b6aed6ae47#238f9c8df9cc65e7a454e1baffb832b6aed6ae47"
 dependencies = [
  "async-trait",
  "axo-agent",
@@ -522,7 +537,7 @@ dependencies = [
  "ignore",
  "image",
  "indexmap 2.14.2",
- "jiff",
+ "jiff 0.2.38",
  "jsonschema",
  "landlock",
  "rand 0.10.3",
@@ -549,9 +564,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "axo-acp"
+version = "0.0.0"
+source = "git+https://git.ryot.foo/toph/axo.git?rev=238f9c8df9cc65e7a454e1baffb832b6aed6ae47#238f9c8df9cc65e7a454e1baffb832b6aed6ae47"
+dependencies = [
+ "agent-client-protocol-schema",
+ "async-trait",
+ "axo",
+ "axo-agent",
+ "axo-ai",
+ "axo-mcp",
+ "indexmap 2.14.2",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "axo-agent"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/axo.git?rev=51327149e06cf5c981b5debd827a317c9d015da4#51327149e06cf5c981b5debd827a317c9d015da4"
+source = "git+https://git.ryot.foo/toph/axo.git?rev=238f9c8df9cc65e7a454e1baffb832b6aed6ae47#238f9c8df9cc65e7a454e1baffb832b6aed6ae47"
 dependencies = [
  "async-trait",
  "axo-ai",
@@ -567,16 +603,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "axo-agy"
+version = "0.0.0"
+source = "git+https://git.ryot.foo/toph/axo.git?rev=238f9c8df9cc65e7a454e1baffb832b6aed6ae47#238f9c8df9cc65e7a454e1baffb832b6aed6ae47"
+dependencies = [
+ "async-trait",
+ "axo",
+ "axo-acp",
+ "axo-agent",
+ "axo-ai",
+ "axum",
+ "base64 0.23.1",
+ "flate2",
+ "jiff 0.2.38",
+ "rand 0.10.3",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tar",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "axo-ai"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/axo.git?rev=51327149e06cf5c981b5debd827a317c9d015da4#51327149e06cf5c981b5debd827a317c9d015da4"
+source = "git+https://git.ryot.foo/toph/axo.git?rev=238f9c8df9cc65e7a454e1baffb832b6aed6ae47#238f9c8df9cc65e7a454e1baffb832b6aed6ae47"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
  "bytes",
  "futures",
  "indexmap 2.14.2",
- "jiff",
+ "jiff 0.2.38",
  "jsonc-parser",
  "rand 0.10.3",
  "regex",
@@ -597,12 +660,12 @@ dependencies = [
 [[package]]
 name = "axo-anthropic-auth"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/axo.git?rev=51327149e06cf5c981b5debd827a317c9d015da4#51327149e06cf5c981b5debd827a317c9d015da4"
+source = "git+https://git.ryot.foo/toph/axo.git?rev=238f9c8df9cc65e7a454e1baffb832b6aed6ae47#238f9c8df9cc65e7a454e1baffb832b6aed6ae47"
 dependencies = [
  "async-trait",
  "axo-ai",
  "axo-oauth",
- "jiff",
+ "jiff 0.2.38",
  "reqwest",
  "serde_json",
  "tokio",
@@ -613,7 +676,7 @@ dependencies = [
 [[package]]
 name = "axo-codex"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/axo.git?rev=51327149e06cf5c981b5debd827a317c9d015da4#51327149e06cf5c981b5debd827a317c9d015da4"
+source = "git+https://git.ryot.foo/toph/axo.git?rev=238f9c8df9cc65e7a454e1baffb832b6aed6ae47#238f9c8df9cc65e7a454e1baffb832b6aed6ae47"
 dependencies = [
  "async-trait",
  "axo-ai",
@@ -632,7 +695,7 @@ dependencies = [
 [[package]]
 name = "axo-extensions"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/axo.git?rev=51327149e06cf5c981b5debd827a317c9d015da4#51327149e06cf5c981b5debd827a317c9d015da4"
+source = "git+https://git.ryot.foo/toph/axo.git?rev=238f9c8df9cc65e7a454e1baffb832b6aed6ae47#238f9c8df9cc65e7a454e1baffb832b6aed6ae47"
 dependencies = [
  "async-trait",
  "axo",
@@ -660,7 +723,7 @@ dependencies = [
 [[package]]
 name = "axo-macros"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/axo.git?rev=51327149e06cf5c981b5debd827a317c9d015da4#51327149e06cf5c981b5debd827a317c9d015da4"
+source = "git+https://git.ryot.foo/toph/axo.git?rev=238f9c8df9cc65e7a454e1baffb832b6aed6ae47#238f9c8df9cc65e7a454e1baffb832b6aed6ae47"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -668,9 +731,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "axo-mcp"
+version = "0.0.0"
+source = "git+https://git.ryot.foo/toph/axo.git?rev=238f9c8df9cc65e7a454e1baffb832b6aed6ae47#238f9c8df9cc65e7a454e1baffb832b6aed6ae47"
+dependencies = [
+ "async-trait",
+ "axo",
+ "axo-agent",
+ "axo-ai",
+ "axum",
+ "base64 0.23.1",
+ "rand 0.10.3",
+ "rmcp",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "axo-memory"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/axo.git?rev=51327149e06cf5c981b5debd827a317c9d015da4#51327149e06cf5c981b5debd827a317c9d015da4"
+source = "git+https://git.ryot.foo/toph/axo.git?rev=238f9c8df9cc65e7a454e1baffb832b6aed6ae47#238f9c8df9cc65e7a454e1baffb832b6aed6ae47"
 dependencies = [
  "async-trait",
  "axo",
@@ -700,7 +783,7 @@ dependencies = [
 [[package]]
 name = "axo-models"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/axo.git?rev=51327149e06cf5c981b5debd827a317c9d015da4#51327149e06cf5c981b5debd827a317c9d015da4"
+source = "git+https://git.ryot.foo/toph/axo.git?rev=238f9c8df9cc65e7a454e1baffb832b6aed6ae47#238f9c8df9cc65e7a454e1baffb832b6aed6ae47"
 dependencies = [
  "reqwest",
  "sha2 0.11.1",
@@ -710,7 +793,7 @@ dependencies = [
 [[package]]
 name = "axo-oauth"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/axo.git?rev=51327149e06cf5c981b5debd827a317c9d015da4#51327149e06cf5c981b5debd827a317c9d015da4"
+source = "git+https://git.ryot.foo/toph/axo.git?rev=238f9c8df9cc65e7a454e1baffb832b6aed6ae47#238f9c8df9cc65e7a454e1baffb832b6aed6ae47"
 dependencies = [
  "axo-ai",
  "base64 0.23.1",
@@ -724,13 +807,13 @@ dependencies = [
 [[package]]
 name = "axo-pi"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/axo.git?rev=51327149e06cf5c981b5debd827a317c9d015da4#51327149e06cf5c981b5debd827a317c9d015da4"
+source = "git+https://git.ryot.foo/toph/axo.git?rev=238f9c8df9cc65e7a454e1baffb832b6aed6ae47#238f9c8df9cc65e7a454e1baffb832b6aed6ae47"
 dependencies = [
  "async-trait",
  "axo",
  "axo-ai",
  "futures",
- "jiff",
+ "jiff 0.2.38",
  "rand 0.10.3",
  "reqwest",
  "serde",
@@ -745,7 +828,7 @@ dependencies = [
 [[package]]
 name = "axo-predict"
 version = "0.0.0"
-source = "git+https://git.ryot.foo/toph/axo.git?rev=51327149e06cf5c981b5debd827a317c9d015da4#51327149e06cf5c981b5debd827a317c9d015da4"
+source = "git+https://git.ryot.foo/toph/axo.git?rev=238f9c8df9cc65e7a454e1baffb832b6aed6ae47#238f9c8df9cc65e7a454e1baffb832b6aed6ae47"
 dependencies = [
  "anyhow",
  "axo-models",
@@ -861,6 +944,7 @@ dependencies = [
  "async-trait",
  "axo",
  "axo-agent",
+ "axo-agy",
  "axo-ai",
  "axo-anthropic-auth",
  "axo-codex",
@@ -976,6 +1060,7 @@ dependencies = [
  "percent-encoding",
  "pin-project-lite",
  "serde_core",
+ "serde_json",
  "serde_path_to_error",
  "serde_urlencoded",
  "sha1 0.10.7",
@@ -4411,14 +4496,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b2b005715dcbeb0089a3c0dab99f2ff1cc3b2525323552703d648585d342a383"
 dependencies = [
  "defmt",
- "jiff-core",
- "jiff-static",
+ "jiff-core 0.1.0",
+ "jiff-static 0.2.38",
  "jiff-tzdb-platform",
  "log",
  "portable-atomic",
  "portable-atomic-util",
  "serde_core",
  "windows-link 0.2.1",
+]
+
+[[package]]
+name = "jiff"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d5393684dfd5427b4d4082e58d89fcbf1d7ed781ccb099fa4abd2274a77c2ec"
+dependencies = [
+ "jiff-core 1.1.1",
+ "jiff-static 1.1.1",
+ "log",
+ "portable-atomic",
+ "portable-atomic-util",
+ "serde_core",
 ]
 
 [[package]]
@@ -4431,15 +4530,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "jiff-core"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b1f918f02a7e79250969f68b51dd20caaf737427f9d48d66067690338cbce62c"
+dependencies = [
+ "log",
+]
+
+[[package]]
 name = "jiff-static"
 version = "0.2.38"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2cc9817253cf7c7ee4684451bd327e88d6f3658014e54a29198625590650695c"
 dependencies = [
- "jiff-core",
+ "jiff-core 0.1.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "jiff-static"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b59343d353d716f83000dd6cb7aad197cdb44001e4ada78d71f93d4e57bb851b"
+dependencies = [
+ "jiff-core 1.1.1",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.3",
 ]
 
 [[package]]
@@ -7338,6 +7458,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "rmcp"
+version = "3.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e0bd0df65c02a8f9ea22a93879a9dffb1636f1ec5fb248b932067c1f2d7e7e50"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "bytes",
+ "futures",
+ "http",
+ "http-body",
+ "http-body-util",
+ "indexmap 2.14.2",
+ "jiff 1.1.1",
+ "libc",
+ "pastey",
+ "percent-encoding",
+ "pin-project-lite",
+ "rand 0.10.3",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "sse-stream",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tower-service",
+ "tracing",
+ "unicode-general-category",
+ "unicode-normalization",
+ "uuid",
+]
+
+[[package]]
 name = "rquickjs"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7903,7 +8058,7 @@ dependencies = [
  "hex",
  "indexmap 1.9.3",
  "indexmap 2.14.2",
- "jiff",
+ "jiff 0.2.38",
  "schemars 0.9.0",
  "schemars 1.2.3",
  "serde_core",
@@ -8330,6 +8485,19 @@ name = "sponge-cursor"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a0219bd7d979d58245a4f41f695e1ac9f8befdffadd7f61f1bae9e39abc6620"
+
+[[package]]
+name = "sse-stream"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c25ac7aff0abd1dbc474536e40416e1102c7dd9bfba0b9861c6d357f835dcfb4"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "http-body",
+ "http-body-util",
+ "pin-project-lite",
+]
 
 [[package]]
 name = "stable_deref_trait"

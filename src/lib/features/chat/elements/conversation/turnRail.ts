@@ -21,7 +21,7 @@ function userLabel(turn: Turn): string {
       const text = step.notice.text.replace(/\s+/g, ' ').trim()
       if (text) return text
     }
-    if (step.kind === 'compaction') return 'Compaction summary'
+    if (step.kind === 'compaction') return step.reason === 'handoff' ? 'Handoff summary' : 'Compaction summary'
     if (step.kind === 'branchSummary') return 'Branch summary'
   }
   return 'Turn'

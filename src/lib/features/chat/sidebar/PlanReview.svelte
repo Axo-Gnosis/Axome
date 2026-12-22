@@ -22,6 +22,7 @@
   const result = $derived(record(review.result))
   const title = $derived(typeof result.title === 'string' ? result.title : '')
   const canReview = $derived(controller.connection === 'live' && !controller.readOnly && !controller.busy)
+  const canCompact = $derived(controller.capabilities?.canCompact ?? true)
   let saveAsDraft = $state<string | null>(null)
   const saveAs = $derived(saveAsDraft ?? (typeof result.saveAs === 'string' ? result.saveAs : ''))
   const freeze = () => {
@@ -103,9 +104,11 @@
       <Button type="button" variant="accent" size="xs" disabled={!canAccept} onclick={() => accept('work')}>
         Work
       </Button>
-      <Button type="button" size="xs" disabled={!canAccept} onclick={() => accept('compactWork')}>
-        Compact & Work
-      </Button>
+      {#if canCompact}
+        <Button type="button" size="xs" disabled={!canAccept} onclick={() => accept('compactWork')}>
+          Compact & Work
+        </Button>
+      {/if}
       <Button type="button" size="xs" disabled={!canAccept} onclick={() => accept('save', true)}>
         Work in New Session
       </Button>

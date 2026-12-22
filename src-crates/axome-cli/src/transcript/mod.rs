@@ -8,9 +8,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use axome_protocol::chat::{
-    ChatBlock, ChatContent, ChatDeliverable, ChatEntry, ChatEntryBody, ChatFileChange,
-    ChatMaintenance, ChatNestedCellState, ChatNotice, ChatPart, ChatRunOutcome, ChatSender,
-    ChatState, ChatStopReason, ChatToolRun,
+    ChatBlock, ChatCompactionReason, ChatContent, ChatDeliverable, ChatEntry, ChatEntryBody,
+    ChatFileChange, ChatMaintenance, ChatNestedCellState, ChatNotice, ChatPart, ChatRunOutcome,
+    ChatSender, ChatState, ChatStopReason, ChatToolRun,
 };
 use ratatui::text::{Line, Span};
 
@@ -450,13 +450,15 @@ impl Writer<'_> {
                 ChatEntryBody::Compaction {
                     tokens_before,
                     summary,
+                    reason,
                 } => {
                     self.flush_card(&mut card);
                     ensure_gap(&mut self.out);
-                    let label = format!(
-                        "Compacted · {} tokens before",
-                        format_tokens(*tokens_before)
-                    );
+                    let verb = match reason {
+                        Some(ChatCompactionReason::Handoff) => "Handed off",
+                        _ => "Compacted",
+                    };
+                    let label = format!("{verb} · {} tokens before", format_tokens(*tokens_before));
                     self.out.push(palette.labeled_rule(&label, w));
                     if state.fold_level == FoldLevel::OpenAll && !summary.is_empty() {
                         self.rich.append(summary, w, 4, &mut self.out);

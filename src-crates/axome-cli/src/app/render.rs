@@ -538,19 +538,19 @@ fn build_status_bar(
             [palette.dim(sel.model.as_deref().unwrap_or("select model").to_owned())],
             Some(HeaderAction::Models),
         );
-        if sel.thinking != ChatThinking::Off {
+        if let Some(thinking) = sel.thinking.filter(|t| *t != ChatThinking::Off) {
             right.push([sep.clone()], None);
             right.push(
-                [palette.dim(thinking_label(sel.thinking))],
+                [palette.dim(thinking_label(thinking))],
                 Some(HeaderAction::CycleEffort),
             );
         }
-        if sel.applied_service_tier != ChatServiceTier::Standard {
+        if let Some(tier) = sel
+            .applied_service_tier
+            .filter(|t| *t != ChatServiceTier::Standard && chat.capabilities.can_switch_tier)
+        {
             right.push([sep.clone()], None);
-            right.push(
-                [palette.dim(tier_label(sel.applied_service_tier))],
-                Some(HeaderAction::Tiers),
-            );
+            right.push([palette.dim(tier_label(tier))], Some(HeaderAction::Tiers));
         }
         right.push([palette.muted("  ")], None);
     }
@@ -770,8 +770,8 @@ mod tests {
         chat.live.selected.mode = Some("research".into());
         chat.live.selected.agent = Some("axophyte".into());
         chat.live.selected.model = Some("zebes/qwen4-35b".into());
-        chat.live.selected.thinking = ChatThinking::Xhigh;
-        chat.live.selected.applied_service_tier = ChatServiceTier::Fast;
+        chat.live.selected.thinking = Some(ChatThinking::Xhigh);
+        chat.live.selected.applied_service_tier = Some(ChatServiceTier::Fast);
         chat.live.stats.context_window = 200_000;
         chat.live.stats.context_tokens = 24_000;
         state.chat = Some(chat);

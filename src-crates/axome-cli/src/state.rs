@@ -9,10 +9,10 @@ use std::time::{Instant, SystemTime};
 use axome_protocol::{
     axo::{AxoAccountUsage, AxoExtensions, AxoProvidersPayload},
     chat::{
-        ChatAnswer, ChatAnswerValue, ChatAskBlock, ChatBlock, ChatChanges, ChatContextDetails,
-        ChatDelta, ChatEntryBody, ChatEvent, ChatFileChange, ChatJobOutput, ChatLive,
-        ChatLocalFiles, ChatModelCatalog, ChatNestedToolCall, ChatPlanThen, ChatQuestions,
-        ChatReview, ChatServiceTier, ChatState, ChatThinking,
+        ChatAnswer, ChatAnswerValue, ChatAskBlock, ChatBackend, ChatBlock, ChatCapabilities,
+        ChatChanges, ChatContextDetails, ChatDelta, ChatEntryBody, ChatEvent, ChatFileChange,
+        ChatJobOutput, ChatLive, ChatLocalFiles, ChatModel, ChatModelCatalog, ChatNestedToolCall,
+        ChatPlanThen, ChatQuestions, ChatReview, ChatServiceTier, ChatState, ChatThinking,
     },
     git::{GitBrief, GitWorktreeList},
     memory::{MemoryCaptureRun, MemoryStatus},
@@ -984,6 +984,80 @@ impl AppState {
         self.chat.as_ref().map(|c| c.session_id.as_str())
     }
 
+    pub fn capabilities(&self) -> ChatCapabilities {
+        self.chat
+            .as_ref()
+            .map_or_else(ChatCapabilities::default, |c| c.capabilities)
+    }
+
+    /// Guards a UI action on a session capability, toasting `what` when the session lacks it.
+    pub fn require(&mut self, cap: impl Fn(ChatCapabilities) -> bool, what: &str) -> bool {
+        let supported = cap(self.capabilities());
+        if !supported {
+            self.set_toast(format!("{what} is not supported by this session."), true);
+        }
+        supported
+    }
+
+    /// The one model list: the folder catalog, then any rows only the attached
+    /// driver session advertises.
+    pub fn models(&self) -> impl Iterator<Item = &ChatModel> {
+        let catalog = self.catalog.iter().flat_map(|c| &c.models);
+        let live = self
+            .chat
+            .iter()
+            .flat_map(|c| &c.live.available_models)
+            .filter(move |m| {
+                !self
+                    .catalog
+                    .iter()
+                    .flat_map(|c| &c.models)
+                    .any(|known| known.selector == m.selector)
+            });
+        catalog.chain(live)
+    }
+
+    pub fn model_info(&self, selector: &str) -> Option<&ChatModel> {
+        self.models().find(|m| m.selector == selector)
+    }
+
+    pub fn selected_model(&self) -> Option<&str> {
+        self.chat.as_ref()?.live.selected.model.as_deref()
+    }
+
+    /// Thinking levels for `selector`: the live levels when it is the selected
+    /// model, else the catalog row's.
+    pub fn thinking_levels(&self, selector: &str) -> &[ChatThinking] {
+        match self.chat.as_ref() {
+            Some(chat) if self.selected_model() == Some(selector) => &chat.live.available_thinking,
+            _ => self.model_info(selector).map_or(&[], |m| &m.thinking),
+        }
+    }
+
+    /// Whether `model` lives on another backend than the attached session (display only;
+    /// the server routes the switch).
+    pub fn crosses_backend(&self, model: &ChatModel) -> bool {
+        let Some(chat) = self.chat.as_ref() else {
+            return false;
+        };
+        match (&chat.backend, &model.backend) {
+            (ChatBackend::Driver { driver: a }, ChatBackend::Driver { driver: b }) => a != b,
+            (ChatBackend::Driver { .. }, _) | (_, ChatBackend::Driver { .. }) => true,
+            _ => false,
+        }
+    }
+
+    /// Whether service tier controls should be shown for the active session and model.
+    pub fn show_tiers(&self) -> bool {
+        if !self.capabilities().can_switch_tier {
+            return false;
+        }
+        match self.selected_model().and_then(|sel| self.model_info(sel)) {
+            Some(model) => !model.service_tiers.is_empty(),
+            None => true,
+        }
+    }
+
     /// The pending review owns its target, even if it has no usable file.
     pub(crate) fn plan_preview_target(&self) -> Option<PlanTarget<&str>> {
         let chat = self.chat.as_ref()?;
@@ -1099,6 +1173,9 @@ impl AppState {
             }
             ChatEvent::Reconnecting => {
                 self.set_toast("Reconnecting to session…", false);
+            }
+            ChatEvent::SelectionKept { ref reason, .. } => {
+                self.set_toast(reason.clone(), false);
             }
             ChatEvent::JobOutput {
                 job_id,
@@ -1235,11 +1312,15 @@ impl AppState {
                     diffs.push(format!("model: {m}"));
                 }
             }
-            if thinking.is_some_and(|t| t != sel.thinking) {
-                diffs.push(format!("effort: {}", thinking_label(sel.thinking)));
+            if let Some(selected_thinking) = sel.thinking {
+                if thinking.is_some_and(|t| t != selected_thinking) {
+                    diffs.push(format!("effort: {}", thinking_label(selected_thinking)));
+                }
             }
-            if sel.applied_service_tier != tier {
-                diffs.push(format!("tier: {}", tier_label(sel.applied_service_tier)));
+            if let Some(selected_tier) = sel.applied_service_tier {
+                if selected_tier != tier {
+                    diffs.push(format!("tier: {}", tier_label(selected_tier)));
+                }
             }
             return diffs;
         };
@@ -1260,10 +1341,14 @@ impl AppState {
             }
         }
         if sel.thinking != base.3 {
-            diffs.push(format!("effort: {}", thinking_label(sel.thinking)));
+            if let Some(selected_thinking) = sel.thinking {
+                diffs.push(format!("effort: {}", thinking_label(selected_thinking)));
+            }
         }
         if sel.applied_service_tier != base.4 {
-            diffs.push(format!("tier: {}", tier_label(sel.applied_service_tier)));
+            if let Some(selected_tier) = sel.applied_service_tier {
+                diffs.push(format!("tier: {}", tier_label(selected_tier)));
+            }
         }
         diffs
     }
@@ -1366,7 +1451,9 @@ fn reduce_chat(chat: &mut Option<ChatState>, event: ChatEvent) -> ChatInvalidati
         ChatEvent::Error { .. }
         | ChatEvent::Closed { .. }
         | ChatEvent::Reconnecting
-        | ChatEvent::JobOutput { .. } => {}
+        | ChatEvent::JobOutput { .. }
+        | ChatEvent::HandedOff { .. }
+        | ChatEvent::SelectionKept { .. } => {}
     }
     ChatInvalidation::default()
 }
@@ -1485,9 +1572,9 @@ pub(crate) fn test_chat() -> ChatState {
         agent: None,
         mode: None,
         model: Some("test/m".into()),
-        thinking: ChatThinking::Medium,
-        service_tier: ChatServiceTier::Standard,
-        applied_service_tier: ChatServiceTier::Standard,
+        thinking: Some(ChatThinking::Medium),
+        service_tier: Some(ChatServiceTier::Standard),
+        applied_service_tier: Some(ChatServiceTier::Standard),
     };
     ChatState {
         session_id: "s1".into(),
@@ -1525,6 +1612,8 @@ pub(crate) fn test_chat() -> ChatState {
             jobs: vec![],
             reviews: vec![],
             files_revision: 0,
+            available_models: vec![],
+            available_thinking: vec![ChatThinking::Medium],
         },
         commands: vec![],
         tool_origins: BTreeMap::new(),
@@ -1534,6 +1623,18 @@ pub(crate) fn test_chat() -> ChatState {
         read_only: false,
         blocked: None,
         is_child: false,
+        backend: axome_protocol::chat::ChatBackend::Native,
+        capabilities: axome_protocol::chat::ChatCapabilities {
+            can_compact: true,
+            can_shake: true,
+            can_navigate: true,
+            can_fork_leaf: true,
+            can_fork_at_entry: true,
+            can_switch_model: true,
+            can_switch_thinking: true,
+            can_switch_tier: true,
+            can_side: true,
+        },
     }
 }
 

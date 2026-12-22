@@ -79,7 +79,8 @@ fn auth_headers(builder: reqwest::RequestBuilder, auth: &ModelAuth) -> reqwest::
     })
 }
 
-fn format_grounded_query(req: &SearchRequest) -> String {
+/// The query with its time and domain filters spelled out.
+pub(super) fn format_grounded_query(req: &SearchRequest) -> String {
     let mut parts = vec![req.query.clone()];
     if let Some(recency) = &req.recency {
         parts.push(format!("(time filter: past {recency})"));

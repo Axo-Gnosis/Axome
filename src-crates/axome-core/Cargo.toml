@@ -29,6 +29,7 @@ axo-predict.workspace = true
 axo-models.workspace = true
 axo-memory.workspace = true
 axo-pi.workspace = true
+axo-agy.workspace = true
 async-trait.workspace = true
 tokio-util = { workspace = true, features = ["rt"] }
 futures-util.workspace = true

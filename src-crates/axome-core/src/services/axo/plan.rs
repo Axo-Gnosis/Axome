@@ -12,7 +12,7 @@ use axome_protocol::chat::{plan_work_parts, ChatPlanThen};
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
-use super::{axo_error, config, convert, AxoService, Held};
+use super::{axo_error, config, convert, current_mode, AxoService, Held};
 use crate::{errors::ApiError, HostDirs};
 
 /// Compactions retried after `Busy`, when something else took the idle slot first.
@@ -44,6 +44,11 @@ impl AxoService {
         ) else {
             return Err(ApiError::InvalidArgument("Not a plan result".into()));
         };
+        if matches!(then, ChatPlanThen::CompactWork) && !held.session.capabilities().can_compact {
+            return Err(ApiError::InvalidArgument(
+                "Compaction is not supported on this backend".into(),
+            ));
+        }
         let draft = local_draft(held.session.schemes(), file).await?;
         let configured = config::plans_dir(&self.dirs, folder).map_err(axo_error)?;
         let configured = Path::new(&configured);
@@ -77,25 +82,29 @@ impl AxoService {
                 },
             )
             .await;
-        if let Err(error) = accepted {
-            // An error can follow the recorded acceptance (a failed setup latch); the saved
-            // file is then the accepted result and stays. Only a refusal removes it.
-            let pending = held
-                .session
-                .attach(Some(u64::MAX))
-                .await
-                .live
-                .pending_result;
-            if pending.is_some_and(|pending| pending.call_id == call_id) {
-                blocking(move || {
-                    remove_created(&target);
-                    Ok(())
-                })
-                .await?;
-                return Err(axo_error(error));
+        let restore = match accepted {
+            Ok(accepted) => accepted.restore_skipped,
+            Err(error) => {
+                // An error can follow the recorded acceptance (a failed setup latch); the saved
+                // file is then the accepted result and stays. Only a refusal removes it.
+                let pending = held
+                    .session
+                    .attach(Some(u64::MAX))
+                    .await
+                    .live
+                    .pending_result;
+                if pending.is_some_and(|pending| pending.call_id == call_id) {
+                    blocking(move || {
+                        remove_created(&target);
+                        Ok(())
+                    })
+                    .await?;
+                    return Err(axo_error(error));
+                }
+                tracing::warn!(%error, "plan accepted, but axo reported an error afterwards");
+                None
             }
-            tracing::warn!(%error, "plan accepted, but axo reported an error afterwards");
-        }
+        };
         // Resolved again so the deleted path is still contained in this session's
         // `local://` root at deletion time; `remove_file` never follows a final symlink.
         match local_draft(held.session.schemes(), file).await {
@@ -110,10 +119,20 @@ impl AxoService {
             }
             Err(error) => tracing::warn!(%error, "accepted plan draft no longer resolves; kept"),
         }
-        match then {
-            ChatPlanThen::Save => {}
-            ChatPlanThen::Work => self.work_on_plan(&held, call_id, path.clone(), false),
-            ChatPlanThen::CompactWork => self.work_on_plan(&held, call_id, path.clone(), true),
+        let compact = matches!(then, ChatPlanThen::CompactWork);
+        match (then, restore) {
+            (ChatPlanThen::Save, _) => {}
+            // The plan ran on another backend than the chat's (D4): work back on the original.
+            (_, Some(target)) => {
+                let mode = current_mode(&held);
+                let (next, outcome) = self.hand_off(folder, held, target, mode).await?;
+                // Only a full copy brings the old context along; summaries are compact already.
+                let compact = compact
+                    && outcome == axo::HandoffOutcome::FullHistory
+                    && next.session.capabilities().can_compact;
+                self.work_on_plan(&next, call_id, path.clone(), compact);
+            }
+            (_, None) => self.work_on_plan(&held, call_id, path.clone(), compact),
         }
         Ok(path)
     }
@@ -164,7 +183,7 @@ impl AxoService {
                     .prompt(format!("plan-{call_id}"), plan_work_parts(&path))
                     .await
                     .err()
-                    .map(|error| error.to_string())
+                    .map(|error| ApiError::from(error).to_string())
             }
             .await;
             if let Some(message) = failure {

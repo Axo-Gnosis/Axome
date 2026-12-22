@@ -32,6 +32,7 @@ import type {
   AxoInstallOutcome,
   AxoRunnerMemory,
   AxoAccountUsage,
+  AxoAgyStatus,
   AxoProvidersPayload,
   AxoProviderModel,
   AxoModelRuleOp,
@@ -932,6 +933,9 @@ export const backend = {
     },
     piSignInStart(provider: string, method: AxoPiMethod, folderPath?: string | null): Promise<AxoLoginStarted> {
       return callOnHost('axo_pi_sign_in_start', folderPath, { provider, method })
+    },
+    updateAgy(folderPath?: string | null): Promise<AxoAgyStatus> {
+      return callOnHost('axo_agy_update', folderPath)
     },
     loginSubmit(loginId: string, questionId: number, answer: string, folderPath?: string | null): Promise<void> {
       return callOnHost('axo_login_submit', folderPath, { loginId, questionId, answer })

@@ -8,8 +8,9 @@ use axo_ai::testing::{reply_text, reply_tool_calls};
 use axo_ai::{FileCredentialStore, Models, ModelsConfig, ModelsOptions, ScriptedApi, ScriptedTurn};
 use axome_protocol::chat::{
     ChatAnswer, ChatAnswerValue, ChatAskBlock, ChatBlock, ChatChangeGroup, ChatCommandKind,
-    ChatEntry, ChatEntryBody, ChatEvent, ChatJobKind, ChatJobStatus, ChatLinkTarget, ChatLive,
-    ChatOutputChunk, ChatOutputStream, ChatPart, ChatRunOutcome, ChatServiceTier, ChatThinking,
+    ChatEntry, ChatEntryBody, ChatEvent, ChatHandoffOutcome, ChatJobKind, ChatJobStatus,
+    ChatLinkTarget, ChatLive, ChatOutputChunk, ChatOutputStream, ChatPart, ChatRunOutcome,
+    ChatServiceTier, ChatThinking,
 };
 use axome_protocol::file_diff::GitStatus;
 use axome_protocol::memory::{MemoryCaptureQuery, MemoryCaptureTrigger, MemoryFactOutcome};
@@ -147,6 +148,7 @@ impl Fixture {
                     enabled: false,
                     ..Default::default()
                 }),
+                agy: super::agy::AgyBridge::new(Default::default()),
             })
             .await;
         Self {
@@ -256,7 +258,7 @@ async fn settings_model_policy_applies_without_reload_and_refuses_blocked_roles(
     settings.model_roles.insert("work".into(), "test/m2".into());
     let error = fixture
         .service
-        .validate_model_selectors(&previous, &settings, &engine.models)
+        .validate_model_selectors(&previous, &settings, &engine.models, engine.axo.drivers())
         .unwrap_err();
     assert!(
         matches!(&error, ApiError::InvalidArgument(message) if message.contains("blocked by Axome settings")),
@@ -3726,4 +3728,290 @@ async fn release_stops_a_running_chat_so_its_copy_has_nothing_to_resume() {
     assert!(state.live.jobs.iter().all(|job| !job.status.is_active()));
     assert_eq!(opened.len(), 1, "the copy started work: {opened:?}");
     assert_eq!(fixture.api.requests().len(), 2);
+}
+
+/// An in-process driver that answers every run with one reply and records the user text it saw.
+struct RouterDriver {
+    seen: Arc<Mutex<Vec<String>>>,
+}
+
+fn router_model(id: &str) -> axo::DriverModel {
+    axo::DriverModel {
+        driver: "fake".into(),
+        id: id.into(),
+        name: format!("Fake {id}"),
+        context_window: Some(128_000),
+        thinking_levels: vec![axo_ai::ThinkingLevel::Off, axo_ai::ThinkingLevel::Medium],
+    }
+}
+
+#[async_trait::async_trait]
+impl axo::SessionDriverFactory for RouterDriver {
+    fn id(&self) -> &str {
+        "fake"
+    }
+    fn display_name(&self) -> &str {
+        "Fake"
+    }
+    fn models(&self) -> Vec<axo::DriverModel> {
+        vec![router_model("alpha")]
+    }
+    async fn create(
+        &self,
+        cx: axo::DriverInitContext,
+    ) -> Result<Arc<dyn axo::SessionDriver>, axo::Error> {
+        Ok(Arc::new(RouterSession {
+            cx,
+            seen: Arc::clone(&self.seen),
+        }))
+    }
+    async fn resume(
+        &self,
+        cx: axo::DriverInitContext,
+        _saved_state: Option<Value>,
+    ) -> Result<Arc<dyn axo::SessionDriver>, axo::Error> {
+        self.create(cx).await
+    }
+}
+
+struct RouterSession {
+    cx: axo::DriverInitContext,
+    seen: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait::async_trait]
+impl axo::SessionDriver for RouterSession {
+    fn capabilities(&self) -> axo::SessionCapabilities {
+        axo::SessionCapabilities {
+            can_prompt: true,
+            can_steer_mid_turn: false,
+            can_compact: false,
+            can_shake: false,
+            can_navigate: false,
+            can_fork_leaf: false,
+            can_fork_at_entry: false,
+            can_side: false,
+            can_resume: true,
+            can_switch_model: true,
+            can_switch_thinking: true,
+            can_switch_tier: false,
+        }
+    }
+    fn initial_model(&self) -> Option<axo::DriverModel> {
+        Some(router_model("alpha"))
+    }
+    fn available_models(&self) -> Vec<axo::DriverModel> {
+        vec![router_model("alpha")]
+    }
+    async fn run(
+        &self,
+        run: Arc<axo::DriverRun>,
+        input: Vec<axo_agent::QueuedMessage>,
+        _cancel: axo::RunCancel,
+    ) -> Result<axo_agent::RunOutcome, axo::Error> {
+        for message in &input {
+            if let axo_agent::AgentMessage::Llm(axo_ai::Message::User(user)) = &message.message {
+                self.seen.lock().push(
+                    user.content
+                        .iter()
+                        .filter_map(axo_ai::UserBlock::as_text)
+                        .collect(),
+                );
+            }
+        }
+        run.commit_user_messages(input).await?;
+        let reply = axo_ai::AssistantMessage {
+            content: vec![axo_ai::AssistantBlock::Text {
+                text: "driver ok".into(),
+                text_signature: None,
+            }],
+            api: axo_ai::ApiKind::ProviderEncoded,
+            provider: "fake".into(),
+            model: "alpha".into(),
+            response_model: None,
+            response_id: None,
+            provider_thinking_level: None,
+            thinking_level: None,
+            service_tier: axo_ai::ServiceTier::Standard,
+            usage: axo_ai::Usage {
+                input: 10,
+                output: 5,
+                ..Default::default()
+            },
+            stop_reason: axo_ai::StopReason::Stop,
+            error_message: None,
+            failure: None,
+            raw_stop_reason: None,
+            timestamp: axo_ai::now_ms(),
+            duration_ms: Some(1),
+        };
+        run.commit_round(reply, Vec::new()).await?;
+        self.cx.set_context_usage(100, 128_000);
+        Ok(axo_agent::RunOutcome::Done)
+    }
+}
+
+impl Fixture {
+    /// Registers the `fake` driver; returns the user texts its runs see.
+    async fn with_router_driver(&self) -> Arc<Mutex<Vec<String>>> {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        self.service
+            .engine()
+            .await
+            .unwrap()
+            .axo
+            .drivers()
+            .register(Arc::new(RouterDriver {
+                seen: Arc::clone(&seen),
+            }))
+            .unwrap();
+        seen
+    }
+}
+
+/// The session a `HandedOff` event on `events` moved to, and how.
+fn handed_off(events: &Events) -> Option<(String, ChatHandoffOutcome)> {
+    events.lock().iter().find_map(|event| match event {
+        ChatEvent::HandedOff {
+            session_id,
+            outcome,
+        } => Some((session_id.clone(), *outcome)),
+        _ => None,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn empty_chat_picking_a_driver_model_swaps_and_adopts_the_default() {
+    let fixture = Fixture::new(vec![]).await;
+    fixture.with_router_driver().await;
+    let id = fixture.create().await;
+    // `create` adopted `test/m`; start over as a first-run host with no default.
+    std::fs::write(
+        fixture.service.dirs.settings_path(),
+        json!({"axo": {"generateTitles": false, "pi": {"enabled": false}}}).to_string(),
+    )
+    .unwrap();
+    let events = fixture.attach(&id, "a").await;
+    let second = fixture.attach(&id, "b").await;
+    fixture
+        .service
+        .run_command(
+            &fixture.folder,
+            &id,
+            "model".into(),
+            json!({"model": "fake/alpha"}),
+        )
+        .await
+        .unwrap();
+    let (next, outcome) = handed_off(&events).expect("the chat was handed off");
+    assert_eq!(outcome, ChatHandoffOutcome::EmptySwap);
+    assert_ne!(next, id);
+    // Every attachment hears the move before the old session closes.
+    for events in [&events, &second] {
+        let events = events.lock();
+        let moved = events
+            .iter()
+            .position(|e| matches!(e, ChatEvent::HandedOff { .. }))
+            .unwrap();
+        let closed = events
+            .iter()
+            .position(|e| matches!(e, ChatEvent::Closed { .. }))
+            .expect("the empty source closed");
+        assert!(moved < closed);
+    }
+    assert_eq!(fixture.global()["defaultModel"], "fake/alpha");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn keyword_on_another_backend_hands_off_and_delivers_the_prompt_once() {
+    let fixture =
+        Fixture::with_settings(vec![], json!({"modelRoles": {"conduct": "fake/alpha"}})).await;
+    let seen = fixture.with_router_driver().await;
+    let id = fixture.create().await;
+    let events = fixture.attach(&id, "a").await;
+    fixture
+        .service
+        .prompt(
+            &fixture.folder,
+            &id,
+            "request-keyword".into(),
+            text_parts("orchestrate the release"),
+        )
+        .await
+        .unwrap();
+    let (next, _) = handed_off(&events).expect("the keyword handed the chat off");
+    let moved = fixture.attach(&next, "moved").await;
+    wait_settled(&moved, 1).await;
+    let seen = seen.lock();
+    assert_eq!(
+        seen.iter()
+            .filter(|text| text.contains("orchestrate the release"))
+            .count(),
+        1,
+        "{seen:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn accepting_a_plan_works_back_on_the_original_backend() {
+    let reply = reply_tool_calls(&[(
+        "review-1",
+        "yield",
+        json!({"title": "Draft", "file": "local://draft.md", "saveAs": "draft.md"}),
+    )]);
+    let fixture = Fixture::with_settings(
+        vec![ScriptedTurn::Reply(reply)],
+        json!({"modelRoles": {"reason": "test/m"}}),
+    )
+    .await;
+    let seen = fixture.with_router_driver().await;
+    let id = fixture
+        .service
+        .create(
+            &fixture.folder,
+            "fake/alpha".into(),
+            ChatThinking::Off,
+            ChatServiceTier::Standard,
+        )
+        .await
+        .unwrap();
+    let events = fixture.attach(&id, "a").await;
+    // Plan mode's model is native: entering it moves the chat there.
+    fixture
+        .service
+        .set_mode(&fixture.folder, &id, Some("plan".into()), vec![])
+        .await
+        .unwrap();
+    let (planning, _) = handed_off(&events).expect("plan mode handed the chat off");
+    let plan_events = fixture.attach(&planning, "plan").await;
+    fixture.prompt(&planning, "plan it", &plan_events, 1).await;
+    {
+        let held = fixture
+            .service
+            .live(&fixture.folder, &planning)
+            .await
+            .unwrap();
+        let schemes = held.session.schemes();
+        let url = schemes.exact("local://draft.md").unwrap();
+        let axo::schemes::Target::File { path, .. } = schemes.resolve(&url).await.unwrap() else {
+            panic!("local:// is a file scheme");
+        };
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "# Draft\n").unwrap();
+    }
+    let path = fixture
+        .service
+        .accept_plan(
+            &fixture.folder,
+            &planning,
+            "review-1".into(),
+            "draft.md".into(),
+            axome_protocol::chat::ChatPlanThen::Work,
+        )
+        .await
+        .unwrap();
+    let (working, _) = handed_off(&plan_events).expect("accepting worked back on the driver");
+    let work_events = fixture.attach(&working, "work").await;
+    wait_until(|| seen.lock().iter().any(|text| text.contains(&path))).await;
+    wait_settled(&work_events, 1).await;
 }

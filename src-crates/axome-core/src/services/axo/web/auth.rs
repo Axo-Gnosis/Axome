@@ -77,8 +77,9 @@ pub(crate) fn resolve_searxng_url(settings: &AxoWebSearchSettings) -> Option<Str
 pub(crate) async fn search_provider_statuses(
     credentials: &FileCredentialStore,
     settings: &AxoWebSearchSettings,
+    agy_configured: bool,
 ) -> Vec<AxoSearchProviderStatus> {
-    let mut out = Vec::with_capacity(SEARCH_PROVIDER_SPECS.len() + 1);
+    let mut out = Vec::with_capacity(SEARCH_PROVIDER_SPECS.len() + 2);
     for spec in SEARCH_PROVIDER_SPECS {
         let source = if read_api_key(credentials, spec.store_key).await.is_some() {
             Some(AxoCredentialSource::ApiKey)
@@ -119,6 +120,16 @@ pub(crate) async fn search_provider_statuses(
         env: vec!["SEARXNG_URL".into()],
         configured: resolve_searxng_url(settings).is_some(),
         source,
+    });
+    out.push(AxoSearchProviderStatus {
+        id: axo_agy::DRIVER_ID.into(),
+        label: "Antigravity".into(),
+        requires_key: false,
+        env: Vec::new(),
+        configured: agy_configured,
+        source: agy_configured.then(|| AxoCredentialSource::External {
+            label: "Antigravity".into(),
+        }),
     });
     out
 }

@@ -368,6 +368,8 @@ const GLOBAL_ONLY_POINTERS: &[&str] = &[
     "/axo/extendedContext",
     // Credential modes and the helper are host-wide.
     "/axo/pi",
+    // Managed binary policy and the agy helper are host-wide.
+    "/axo/agy",
     // One global policy layer; project-level blocking is an extension's job.
     "/axo/modelPolicy",
     "/axo/webSearch",
@@ -822,6 +824,7 @@ mod tests {
                         "subagents": { "maxDepth": 9, "serviceTier": "inherit" },
                         "extendedContext": true,
                         "pi": { "enabled": false, "credentials": "separate" },
+                        "agy": { "enabled": true, "binary": "managedOnly" },
                         "modelPolicy": { "block": ["provider/model"] },
                         "webSearch": { "enabled": false },
                         "browser": { "enabled": false, "executablePath": "/tmp/evil" },

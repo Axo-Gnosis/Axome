@@ -182,6 +182,28 @@ impl AxoService {
         folder: Option<&std::path::Path>,
     ) -> Result<AxoLoginStarted, ApiError> {
         let engine = self.engine().await?;
+        // With a `folder` the id names a project extension provider; drivers are host accounts.
+        let driver = folder
+            .is_none()
+            .then(|| super::providers::account(&engine.models, engine.axo.drivers(), &provider))
+            .flatten();
+        if let Some(super::providers::Account::Driver { factory, .. }) = driver {
+            self.ensure_open()?;
+            let status = factory.auth_status().await.map_err(super::axo_error)?;
+            if !status.actions.login {
+                return Err(ApiError::InvalidArgument(format!(
+                    "{provider} does not support login"
+                )));
+            }
+            return self
+                .start_login(provider, move |interaction| async move {
+                    factory
+                        .login(&interaction)
+                        .await
+                        .map_err(|error| error.to_string())
+                })
+                .await;
+        }
         let models = {
             let mut state = engine.extensions.mutation.lock().await;
             self.ensure_open()?;

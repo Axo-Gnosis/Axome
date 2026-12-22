@@ -1,3 +1,4 @@
+mod agy;
 mod bundled;
 mod changes;
 mod commands;
@@ -46,6 +47,7 @@ use engine::Engine;
 use extensions::{ExtensionOwner, ExtensionState, ProviderExtensionOrigin, SessionExtensions};
 use parking_lot::Mutex;
 use tokio::runtime::Handle;
+use tokio::sync::watch;
 
 use crate::{
     errors::ApiError,
@@ -56,7 +58,7 @@ use crate::{
         session_index::{Mark, SessionIndexService},
     },
 };
-use live::LiveSession;
+use live::{Failure, LiveSession};
 
 /// Where a session's stored data is read from: the live session, or its closed file.
 enum SessionTarget {
@@ -65,7 +67,7 @@ enum SessionTarget {
 }
 
 fn model_choice_key(
-    choice: &axo::ModelChoice,
+    choice: &axo::TargetChoice,
 ) -> (
     Option<(&str, &str)>,
     Option<ThinkingLevel>,
@@ -73,9 +75,9 @@ fn model_choice_key(
 ) {
     (
         choice
-            .model
+            .target
             .as_ref()
-            .map(|model| (model.provider.as_str(), model.id.as_str())),
+            .map(|target| (target.provider(), target.id())),
         choice.thinking,
         choice.tier,
     )
@@ -267,6 +269,10 @@ pub(crate) fn axo_error(error: axo::Error) -> ApiError {
         | axo::Error::UnknownModelRole(_)
         | axo::Error::InvalidModelSelector { .. }
         | axo::Error::InvalidArchive { .. }
+        | axo::Error::UnsupportedByBackend { .. }
+        | axo::Error::CrossBackendSwitch { .. }
+        | axo::Error::DriverNotFound(_)
+        | axo::Error::SessionClosed
         | axo::Error::InvalidInput(_) => ApiError::InvalidArgument(error.to_string()),
         axo::Error::EntryNotFound(_)
         | axo::Error::NoPendingQuestion(_)
@@ -294,6 +300,22 @@ pub(crate) fn axo_error(error: axo::Error) -> ApiError {
 }
 
 /// Converts axo's byte ranges into the UTF-16 offsets the composer indexes by.
+/// The session's current mode, kept across a handoff for a model pick.
+fn current_mode(held: &Held<'_>) -> Option<String> {
+    held.session.mode().map(|mode| mode.name.clone())
+}
+
+/// Resolves when `rx` changes; never once it is absent or its sender is gone.
+async fn changed_while_open(rx: &mut Option<watch::Receiver<u64>>) {
+    if let Some(changes) = rx.as_mut() {
+        if changes.changed().await.is_ok() {
+            return;
+        }
+    }
+    *rx = None;
+    std::future::pending().await
+}
+
 fn utf16_matches(text: &str, matches: Vec<axo::KeywordMatch>) -> Vec<ChatKeywordMatch> {
     // axo returns matches in text order and never overlapping, so one forward walk
     // converts every boundary.
@@ -387,7 +409,7 @@ impl AxoService {
             .unwrap();
         {
             let mut slot = self.slot.lock();
-            slot.models_watch = Some(self.watch_models(&engine.models));
+            slot.models_watch = Some(self.watch_host_models(&engine));
             slot.reloaded = Some(ReloadStamp::read(&self.dirs, settings.extended_context).unwrap());
         }
         let _ = self.built.set(engine);
@@ -471,13 +493,19 @@ impl AxoService {
         )
         .await?;
         let engine = Arc::new(engine);
+        match &settings.agy {
+            Ok(agy) => {
+                engine.agy.apply(&engine.axo, &self.dirs, *agy).await;
+            }
+            Err(error) => tracing::warn!(%error, "agy configuration failed"),
+        }
         engine
             .extensions
             .initialize(self, Arc::downgrade(&engine), &settings.layer)
             .await?;
         {
             let mut slot = self.slot.lock();
-            slot.models_watch = Some(self.watch_models(&engine.models));
+            slot.models_watch = Some(self.watch_host_models(&engine));
             slot.models_error = models_error;
             slot.reloaded = Some(stamp);
         }
@@ -533,6 +561,12 @@ impl AxoService {
             }
             Err(error) => tracing::warn!(%error, "pi configuration failed"),
         }
+        match settings.agy {
+            Ok(agy) => {
+                engine.agy.apply(&engine.axo, &self.dirs, agy).await;
+            }
+            Err(error) => tracing::warn!(%error, "agy configuration failed"),
+        }
         let stamp = ReloadStamp::read(&self.dirs, settings.extended_context)?;
         if reload == Reload::IfChanged && self.slot.lock().reloaded == Some(stamp) {
             return Ok(());
@@ -582,7 +616,16 @@ impl AxoService {
             }
             None => self.engine().await?,
         };
-        let (catalog, pi) = tokio::join!(engine.models.refresh(), engine.pi.refresh());
+        let drivers = engine.axo.drivers();
+        let driver_ids: Vec<String> = drivers.drivers().into_iter().map(|d| d.id).collect();
+        let (catalog, pi, driver_results) = tokio::join!(
+            engine.models.refresh(),
+            engine.pi.refresh(),
+            futures_util::future::join_all(driver_ids.into_iter().map(|id| async move {
+                let outcome = drivers.refresh_models(&id).await;
+                (id, outcome.err())
+            })),
+        );
         let failures: Vec<_> = [
             catalog
                 .err()
@@ -591,12 +634,21 @@ impl AxoService {
         ]
         .into_iter()
         .flatten()
+        .chain(
+            driver_results
+                .into_iter()
+                .filter_map(|(id, err)| err.map(|error| format!("{id} refresh failed: {error}"))),
+        )
         .collect();
         if failures.is_empty() {
             Ok(())
         } else {
             Err(ApiError::Internal(failures.join("; ")))
         }
+    }
+
+    pub(crate) async fn agy_update(&self) -> Result<axome_protocol::axo::AxoAgyStatus, ApiError> {
+        self.engine().await?.agy.update().await
     }
 
     /// The `models.jsonc` error from the last build or reload, if any.
@@ -606,6 +658,28 @@ impl AxoService {
 
     /// Forwards the registry's change channels as host events until the registry is dropped.
     pub(super) fn watch_models(&self, models: &axo_ai::Models) -> tokio::task::JoinHandle<()> {
+        self.watch_changes(models, [None, None, None])
+    }
+
+    /// `watch_models` for the host engine, also following its drivers and the agy bridge.
+    fn watch_host_models(&self, engine: &Engine) -> tokio::task::JoinHandle<()> {
+        let drivers = engine.axo.drivers();
+        self.watch_changes(
+            &engine.models,
+            [
+                Some(drivers.subscribe()),
+                Some(drivers.subscribe_usage()),
+                Some(engine.agy.subscribe()),
+            ],
+        )
+    }
+
+    /// `[drivers, driver_usage, agy]`: the host-only channels, absent for an extension scope.
+    fn watch_changes(
+        &self,
+        models: &axo_ai::Models,
+        [mut drivers, mut driver_usage, mut agy]: [Option<watch::Receiver<u64>>; 3],
+    ) -> tokio::task::JoinHandle<()> {
         let mut models_changed = models.subscribe();
         let mut usage_changed = models.subscribe_usage();
         let events = self.events.clone();
@@ -614,6 +688,9 @@ impl AxoService {
                 let event = tokio::select! {
                     changed = models_changed.changed() => changed.map(|()| HostEvent::ModelsChanged),
                     changed = usage_changed.changed() => changed.map(|()| HostEvent::UsageChanged),
+                    () = changed_while_open(&mut drivers) => Ok(HostEvent::ModelsChanged),
+                    () = changed_while_open(&mut driver_usage) => Ok(HostEvent::UsageChanged),
+                    () = changed_while_open(&mut agy) => Ok(HostEvent::ModelsChanged),
                 };
                 let Ok(event) = event else { break };
                 deliver(&events, event);
@@ -640,7 +717,7 @@ impl AxoService {
             .with_applied(|policy| (engine.models.snapshot(), policy.clone())))
     }
 
-    fn emit_models_changed(&self) {
+    pub(super) fn emit_models_changed(&self) {
         deliver(&self.events, HostEvent::ModelsChanged);
     }
 
@@ -1159,8 +1236,9 @@ impl AxoService {
     }
 
     pub(crate) async fn models(&self) -> Result<Vec<ChatModel>, ApiError> {
+        let engine = self.engine().await?;
         let (registry, origins, pi) = self.provider_origins_for_folder(None).await?;
-        Ok(Self::available_models(&registry, &origins, &pi.accounts).await)
+        Ok(Self::available_models(&registry, engine.axo.drivers(), &origins, &pi.accounts).await)
     }
 
     /// Whether each provider in `all` can authenticate now, checked with its first model.
@@ -1180,6 +1258,7 @@ impl AxoService {
 
     async fn available_models(
         registry: &axo_ai::Models,
+        drivers: &axo::DriverRegistry,
         origins: &HashMap<String, ProviderExtensionOrigin>,
         pi_accounts: &HashSet<String>,
     ) -> Vec<ChatModel> {
@@ -1193,33 +1272,40 @@ impl AxoService {
         let mut models: Vec<_> = all
             .iter()
             .filter(|m| auth.get(m.provider.as_str()).is_some_and(Result::is_ok))
-            .map(|m| ChatModel {
-                selector: format!("{}/{}", m.provider, m.id),
-                provider: m.provider.clone(),
-                provider_name: names
-                    .get(m.provider.as_str())
-                    .copied()
-                    .unwrap_or(&m.provider)
-                    .to_owned(),
-                via: pi::via(&m.provider, pi_accounts, origins),
-                origin: origins.get(&m.provider).map(|origin| origin.id.clone()),
-                name: m.name.clone(),
-                thinking: axo_ai::thinking::supported_levels(m)
-                    .into_iter()
-                    .map(convert::thinking_to_wire)
-                    .collect(),
-                service_tiers: m
-                    .service_tiers
-                    .iter()
-                    .filter(|&(&tier, _)| {
-                        tier != ServiceTier::Standard && m.effective_tier(tier) == tier
-                    })
-                    .map(|(&tier, &factor)| (convert::service_tier_to_wire(tier), factor))
-                    .collect(),
-                context_window: m.context_window,
-                images: m.input.contains(&axo_ai::InputKind::Image),
+            .map(|m| {
+                convert::registry_model(
+                    m,
+                    names
+                        .get(m.provider.as_str())
+                        .copied()
+                        .unwrap_or(&m.provider),
+                    pi::via(&m.provider, pi_accounts, origins),
+                    origins.get(&m.provider).map(|origin| origin.id.clone()),
+                )
             })
             .collect();
+        for account in providers::accounts(registry, drivers) {
+            let providers::Account::Driver { info, factory } = account else {
+                continue;
+            };
+            let signed_in = matches!(
+                factory.auth_status().await,
+                Ok(status)
+                    if matches!(
+                        status.state,
+                        axo_ai::AuthState::SignedIn | axo_ai::AuthState::NotNeeded
+                    )
+            );
+            if !signed_in {
+                continue;
+            }
+            models.extend(
+                info.models
+                    .iter()
+                    .filter(|dm| registry.policy_blockers(&dm.driver, &dm.id).is_empty())
+                    .map(|dm| convert::driver_model(dm, &info.display_name)),
+            );
+        }
         models.sort_by(|a, b| {
             a.provider
                 .cmp(&b.provider)
@@ -1250,6 +1336,7 @@ impl AxoService {
         previous: &AxoSettings,
         settings: &AxoSettings,
         models: &axo_ai::Models,
+        drivers: &axo::DriverRegistry,
     ) -> Result<(), ApiError> {
         for (name, selector) in &settings.model_roles {
             if !name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
@@ -1288,13 +1375,13 @@ impl AxoService {
                     return false;
                 }
                 let bare = &selector[..name.len() + 1];
-                let old = before.resolve_model(models, bare).ok();
-                let new = candidate.resolve_model(models, bare).ok();
+                let old = before.resolve_target(models, drivers, bare).ok();
+                let new = candidate.resolve_target(models, drivers, bare).ok();
                 old.as_ref().map(model_choice_key) != new.as_ref().map(model_choice_key)
             };
             if prior != Some(selector) || role_changed() {
                 candidate
-                    .resolve_model(models, selector)
+                    .resolve_target(models, drivers, selector)
                     .map_err(|error| ApiError::InvalidArgument(error.to_string()))?;
             }
             Ok(())
@@ -1321,14 +1408,16 @@ impl AxoService {
     pub(crate) async fn catalog(&self, folder: &Path) -> Result<ChatModelCatalog, ApiError> {
         let engine = self.engine().await?;
         let (registry, origins, pi) = self.provider_origins_for_folder(Some(folder)).await?;
-        let models = Self::available_models(&registry, &origins, &pi.accounts).await;
+        let models =
+            Self::available_models(&registry, engine.axo.drivers(), &origins, &pi.accounts).await;
         let catalog =
             bundled::catalog(&engine.axo, folder, project_access(folder)).map_err(axo_error)?;
         let settings = &catalog.config.settings;
+        let drivers = engine.axo.drivers();
         let choice = settings
             .default_model
             .as_deref()
-            .and_then(|selector| settings.resolve_model(&registry, selector).ok());
+            .and_then(|selector| settings.resolve_target(&registry, drivers, selector).ok());
         let user_settings = config::read_settings(
             &self.dirs.settings_path(),
             axome_protocol::settings::SettingsLayerKind::Global,
@@ -1340,16 +1429,22 @@ impl AxoService {
         fn role_selector(
             settings: &axo::Settings,
             registry: &axo_ai::Models,
+            drivers: &axo::DriverRegistry,
             models: &[ChatModel],
             name: &str,
         ) -> Option<String> {
             let original = settings.model_roles.get(name)?;
-            let choice = settings.resolve_model(registry, &format!("@{name}")).ok()?;
-            let mut selector = if let Some(model) = &choice.model {
-                if !models.iter().any(|entry| entry.provider == model.provider) {
+            let choice = settings
+                .resolve_target(registry, drivers, &format!("@{name}"))
+                .ok()?;
+            let mut selector = if let Some(target) = &choice.target {
+                if !models
+                    .iter()
+                    .any(|entry| entry.provider == target.provider())
+                {
                     return None;
                 }
-                format!("{}/{}", model.provider, model.id)
+                format!("{}/{}", target.provider(), target.id())
             } else {
                 String::new()
             };
@@ -1365,7 +1460,7 @@ impl AxoService {
             }
             // Reordering suffixes can accidentally name an actual model ID with colons.
             if settings
-                .resolve_model(registry, &selector)
+                .resolve_target(registry, drivers, &selector)
                 .as_ref()
                 .is_ok_and(|canonical| model_choice_key(canonical) == model_choice_key(&choice))
             {
@@ -1391,7 +1486,7 @@ impl AxoService {
             .chain(explicit.map(String::as_str))
             .map(|name| ChatModelRole {
                 name: name.to_owned(),
-                model: role_selector(settings, &registry, &models, name),
+                model: role_selector(settings, &registry, drivers, &models, name),
             })
             .collect();
         Ok(ChatModelCatalog {
@@ -1399,8 +1494,8 @@ impl AxoService {
                 == axo::TierOnModelChange::Keep,
             default_model: choice
                 .as_ref()
-                .and_then(|choice| choice.model.as_ref())
-                .map(|model| format!("{}/{}", model.provider, model.id))
+                .and_then(|choice| choice.target.as_ref())
+                .map(axo::ActiveModel::selector)
                 .filter(|selector| models.iter().any(|model| &model.selector == selector)),
             default_service_tier: convert::service_tier_to_wire(
                 choice
@@ -1449,10 +1544,12 @@ impl AxoService {
             .await
             .map_err(axo_error)?;
         let tier = convert::service_tier_from_wire(service_tier);
-        session
-            .run_command(axo::Command::Tier { tier })
-            .await
-            .map_err(axo_error)?;
+        if session.capabilities().can_switch_tier {
+            session
+                .run_command(axo::Command::Tier { tier })
+                .await
+                .map_err(axo_error)?;
+        }
         let id = self
             .register(
                 folder.to_owned(),
@@ -1965,7 +2062,19 @@ impl AxoService {
         parts: Vec<ChatPart>,
     ) -> Result<(), ApiError> {
         let held = self.admitted(folder, id).await?;
-        held.live.prompt(request_id, parts).await
+        let result = held.live.prompt(request_id.clone(), parts.clone()).await;
+        match result {
+            Err(Failure::Axo(axo::Error::CrossBackendSwitch {
+                target: Some(target),
+                ..
+            })) => {
+                // A keyword named a model on another backend; nothing was admitted yet.
+                let mode = current_mode(&held);
+                let (next, _) = self.hand_off(folder, held, target, mode).await?;
+                Ok(next.live.prompt(request_id, parts).await?)
+            }
+            result => Ok(result?),
+        }
     }
     pub(crate) async fn steer(
         &self,
@@ -2117,10 +2226,23 @@ impl AxoService {
         } else {
             self.admitted(folder, id).await?
         };
-        held.session
-            .set_mode(mode.as_deref())
-            .await
-            .map_err(axo_error)?;
+        let result = held.session.set_mode(mode.as_deref()).await;
+        match result {
+            Err(axo::Error::CrossBackendSwitch {
+                target: Some(target),
+                ..
+            }) => {
+                let (next, _) = self.hand_off(folder, held, target, mode).await?;
+                // The new session is idle: the parts start its first turn.
+                if !parts.is_empty() {
+                    next.live
+                        .prompt(format!("mode-{}", uuid::Uuid::new_v4()), parts)
+                        .await?;
+                }
+                return Ok(());
+            }
+            result => result.map_err(axo_error)?,
+        }
         if parts.is_empty() {
             return Ok(());
         }
@@ -2152,6 +2274,7 @@ impl AxoService {
             .session
             .accept_result(&call_id, axo::AcceptResultOptions::default())
             .await
+            .map(drop)
             .map_err(axo_error)
     }
     pub(crate) async fn revise_result(
@@ -2176,6 +2299,7 @@ impl AxoService {
                 vec![ChatPart::Text { text: feedback }],
             )
             .await
+            .map_err(Into::into)
     }
     pub(crate) async fn background(
         &self,
@@ -2508,13 +2632,23 @@ impl AxoService {
                 .session
                 .config()
                 .settings
-                .resolve_model(&live.models, model)
+                .resolve_target(&live.models, live.engine.axo.drivers(), model)
                 .ok()
-                .and_then(|choice| choice.model)
+                .and_then(|choice| choice.target)
                 .map(|_| model.clone()),
             _ => None,
         };
-        live.run_command(command).await?;
+        let result = live.run_command(command).await;
+        match result {
+            Err(Failure::Axo(axo::Error::CrossBackendSwitch {
+                target: Some(target),
+                ..
+            })) => {
+                let mode = current_mode(&live);
+                self.hand_off(folder, live, target, mode).await?;
+            }
+            result => result?,
+        }
         if let Some(model) = picked {
             self.adopt_default_model(&model);
         }
@@ -2649,6 +2783,77 @@ impl AxoService {
         })
     }
 
+    /// The one reaction to `Error::CrossBackendSwitch`, run at most once per request: hands
+    /// `held`'s chat off to `target` (running in `mode`), registers the new session, tells the
+    /// old session's attachments to follow it, and closes the old one after an empty swap.
+    /// Returns the new session, admitted, so the caller can replay its action there.
+    async fn hand_off<'a>(
+        &'a self,
+        folder: &Path,
+        held: Held<'a>,
+        target: axo::RequestedTarget,
+        mode: Option<String>,
+    ) -> Result<(Held<'a>, axo::HandoffOutcome), ApiError> {
+        let live = held.live.clone();
+        // Unlocked: a summary can take a model call.
+        let result = live
+            .session
+            .handoff(axo::HandoffRequest {
+                model: target.selector,
+                thinking: target.thinking,
+                mode,
+            })
+            .await
+            .map_err(axo_error)?;
+        let outcome = result.outcome;
+        let session = Arc::new(result.session);
+        // The registration critical section, as in `fork`.
+        let registered = async {
+            let _opening = self.opening.lock().await;
+            let state = live.engine.extensions.mutation.lock().await;
+            self.ensure_open()?;
+            let owner = live
+                .engine
+                .extensions
+                .recorded_owner(&state, &live.extension_owner)?;
+            self.register(
+                folder.to_owned(),
+                session.clone(),
+                Registration::Root,
+                live.engine.clone(),
+                (live.extension_owner.clone(), live.models.clone()),
+                Some(owner),
+            )
+            .await
+        }
+        .await;
+        let next = match registered {
+            Ok(next) => next,
+            Err(error) => {
+                session.shutdown().await;
+                return Err(error);
+            }
+        };
+        // Synchronous, so every attachment hears it before an eviction's "Session closed".
+        live.broadcast_handed_off(next.id.clone(), convert::handoff_outcome(outcome));
+        let evicted = if outcome == axo::HandoffOutcome::EmptySwap {
+            self.close_readonly(&live.id);
+            self.evict(&live.id, "Session closed", false)
+        } else {
+            Vec::new()
+        };
+        drop(held);
+        if !evicted.is_empty() {
+            self.settle_evicted(evicted).await;
+        }
+        self.schedule_refresh(folder);
+        let id = next.id.clone();
+        let next = next
+            .admit()
+            .ok_or_else(|| ApiError::NotFound(format!("chat {id}")))?;
+        Ok((next, outcome))
+    }
+
     pub(crate) fn reload_exec_env(&self, folder: Option<&Path>) {
         let Some(runtime) = self.runtime() else {
             return;
@@ -2739,6 +2944,7 @@ impl AxoService {
                     service.login_stop().await;
                     if let Some(engine) = &extensions_engine {
                         engine.pi.shutdown().await;
+                        engine.agy.shutdown(&engine.axo).await;
                     }
                 }
                 let mut tasks = tokio::task::JoinSet::new();
@@ -2898,9 +3104,9 @@ async fn build_readonly_state(
         agent: None,
         mode: None,
         model,
-        thinking: convert::thinking_to_wire(thinking),
-        service_tier: convert::service_tier_to_wire(tier),
-        applied_service_tier: convert::service_tier_to_wire(effective),
+        thinking: Some(convert::thinking_to_wire(thinking)),
+        service_tier: Some(convert::service_tier_to_wire(tier)),
+        applied_service_tier: Some(convert::service_tier_to_wire(effective)),
     };
     let mut tree_usage = convert::entries_usage(&entries);
     let permits = tokio::sync::Semaphore::new(8);
@@ -2941,6 +3147,8 @@ async fn build_readonly_state(
             jobs,
             reviews: Vec::new(),
             files_revision: 0,
+            available_models: Vec::new(),
+            available_thinking: Vec::new(),
         },
         toolbox: ChatToolbox::default(),
         commands: Vec::new(),
@@ -2950,6 +3158,8 @@ async fn build_readonly_state(
         read_only: true,
         blocked: None,
         is_child: header.spawn.is_some(),
+        backend: convert::backend(&info.backend),
+        capabilities: ChatCapabilities::default(),
     })
 }
 

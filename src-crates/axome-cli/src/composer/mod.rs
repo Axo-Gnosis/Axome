@@ -1627,8 +1627,9 @@ mod tests {
             toolbox: None,
             folder_chats: Vec::new(),
             notes: &[],
-            current_model: None,
             running: false,
+            models: Vec::new(),
+            thinking: &[],
         };
         c.refresh_popup(&ctx);
         match c.popup.as_ref().map(|p| &p.contents) {
@@ -1664,8 +1665,9 @@ mod tests {
             toolbox: None,
             folder_chats: Vec::new(),
             notes: &[],
-            current_model: None,
             running: false,
+            models: Vec::new(),
+            thinking: &[],
         }
     }
 
@@ -1765,8 +1767,9 @@ mod tests {
             toolbox: None,
             folder_chats: Vec::new(),
             notes: &notes,
-            current_model: None,
             running: false,
+            models: Vec::new(),
+            thinking: &[],
         };
         c.clear();
         c.editor.set_text("check #rel");
@@ -1966,8 +1969,9 @@ mod tests {
             toolbox: None,
             folder_chats: Vec::new(),
             notes: &[],
-            current_model: None,
             running: false,
+            models: Vec::new(),
+            thinking: &[],
         };
         c.editor.set_text("/nav");
         c.editor.move_to_end();

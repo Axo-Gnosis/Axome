@@ -6,8 +6,8 @@ use std::path::Path;
 use axome_protocol::{
     axo_settings::AxoSettings,
     chat::{
-        ChatAgentRunAs, ChatCommand, ChatCommandKind, ChatCommandPolicy, ChatModelCatalog,
-        ChatThinking, ChatToolbox,
+        ChatAgentRunAs, ChatCommand, ChatCommandKind, ChatCommandPolicy, ChatModel,
+        ChatModelCatalog, ChatThinking, ChatToolbox,
     },
     notes::Note,
     session::ChatRow,
@@ -36,8 +36,11 @@ pub struct CompletionContext<'a> {
     pub toolbox: Option<&'a ChatToolbox>,
     pub folder_chats: Vec<&'a ChatRow>,
     pub notes: &'a [Note],
-    pub current_model: Option<&'a str>,
     pub running: bool,
+    /// [`AppState::models`].
+    pub models: Vec<&'a ChatModel>,
+    /// Thinking levels of the selected model.
+    pub thinking: &'a [ChatThinking],
 }
 
 #[derive(Debug, Clone)]
@@ -267,18 +270,19 @@ pub(super) fn build_arg_completions(
                     });
                 }
             }
-            if let Some(cat) = ctx.catalog {
-                for m in &cat.models {
-                    if q.is_empty()
-                        || fuzzy_score(&format!("{} {}", m.selector, m.name), &q).is_some()
-                    {
-                        items.push(ArgItem {
-                            label: m.selector.clone(),
-                            insert: m.selector.clone(),
-                            description: format!("{} ({}k)", m.name, m.context_window / 1000),
-                            is_role: false,
-                        });
-                    }
+            for m in &ctx.models {
+                if q.is_empty() || fuzzy_score(&format!("{} {}", m.selector, m.name), &q).is_some()
+                {
+                    let description = match m.context_window {
+                        0 => m.name.clone(),
+                        window => format!("{} ({}k)", m.name, window / 1000),
+                    };
+                    items.push(ArgItem {
+                        label: m.selector.clone(),
+                        insert: m.selector.clone(),
+                        description,
+                        is_role: false,
+                    });
                 }
             }
             return Some((
@@ -289,27 +293,10 @@ pub(super) fn build_arg_completions(
             ));
         }
         "thinking" | "effort" => {
-            let levels = ctx
-                .current_model
-                .and_then(|sel| {
-                    ctx.catalog
-                        .and_then(|c| c.models.iter().find(|m| m.selector == sel))
-                })
-                .map(|m| m.thinking.clone())
-                .unwrap_or_else(|| {
-                    vec![
-                        ChatThinking::Off,
-                        ChatThinking::Minimal,
-                        ChatThinking::Low,
-                        ChatThinking::Medium,
-                        ChatThinking::High,
-                        ChatThinking::Xhigh,
-                        ChatThinking::Max,
-                    ]
-                });
-            let items: Vec<ArgItem> = levels
-                .into_iter()
-                .map(|t| {
+            let items: Vec<ArgItem> = ctx
+                .thinking
+                .iter()
+                .map(|&t| {
                     let lbl = thinking_label(t).to_owned();
                     ArgItem {
                         label: lbl.clone(),

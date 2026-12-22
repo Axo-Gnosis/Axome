@@ -1,6 +1,7 @@
 //! Non-interactive one-shot print mode (`-p` / piped stdin) with optional
 //! structured JSONL streaming (`--json`).
 
+use std::collections::{HashSet, VecDeque};
 use std::io::{self, IsTerminal, Read, Write};
 
 use anyhow::{anyhow, Context, Result};
@@ -69,7 +70,8 @@ pub async fn run_print(backend: &Backend, opts: PrintOptions) -> Result<()> {
         .chat_attach(opts.folder.clone(), session_id.clone())
         .await?;
 
-    let output = PrintOutput::start(io::stdout(), io::stderr(), opts.json, snapshot)?;
+    let mut output = PrintOutput::start(io::stdout(), io::stderr(), opts.json, snapshot)?;
+    let mut session_id = session_id;
 
     // Register before submission so an interrupt during the prompt RPC is not lost.
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
@@ -83,12 +85,23 @@ pub async fn run_print(backend: &Backend, opts: PrintOptions) -> Result<()> {
         )
         .await?;
 
-    let error = tokio::select! {
-        _ = interrupt.recv() => anyhow!("interrupted"),
-        result = output.stream(&mut sub.events) => match result {
-            Err(error) if error.is::<io::Error>() => error,
-            other => return other,
-        },
+    // A prompt the server hands off to another backend is answered in the new session.
+    let error = loop {
+        let result = tokio::select! {
+            _ = interrupt.recv() => break anyhow!("interrupted"),
+            result = output.stream(&mut sub.events) => result,
+        };
+        let next = match result {
+            Ok(StreamEnd::Done) => return Ok(()),
+            Ok(StreamEnd::HandedOff(next)) => next,
+            Err(error) if error.is::<io::Error>() => break error,
+            Err(error) => return Err(error),
+        };
+        let (snapshot, next_sub) = backend
+            .chat_attach(opts.folder.clone(), next.clone())
+            .await?;
+        output.follow(snapshot)?;
+        (session_id, sub) = (next, next_sub);
     };
     backend
         .in_folder(&opts.folder, async |c, folder| {
@@ -99,40 +112,91 @@ pub async fn run_print(backend: &Backend, opts: PrintOptions) -> Result<()> {
     Err(error)
 }
 
+#[derive(Debug, PartialEq)]
+enum StreamEnd {
+    Done,
+    /// The session handed the prompt off to this session id.
+    HandedOff(String),
+}
+
 struct PrintOutput<W, E> {
     stdout: W,
     stderr: E,
     json: bool,
+    streamed_any_text: bool,
+    saw_running: bool,
+    /// Entries of the snapshots so far; a handed-off session keeps the ids it copied.
+    known: HashSet<String>,
+    /// What a handed-off session did before it was attached, processed before live events.
+    backlog: VecDeque<ChatEvent>,
 }
 
 impl<W: Write, E: Write> PrintOutput<W, E> {
-    fn start(mut stdout: W, stderr: E, json: bool, snapshot: Box<ChatState>) -> Result<Self> {
-        if json {
-            emit_json(&mut stdout, &ChatEvent::Snapshot { state: snapshot })?;
-        }
-        Ok(Self {
+    fn start(stdout: W, stderr: E, json: bool, snapshot: Box<ChatState>) -> Result<Self> {
+        let mut output = Self {
             stdout,
             stderr,
             json,
-        })
+            streamed_any_text: false,
+            saw_running: false,
+            known: entry_ids(&snapshot),
+            backlog: VecDeque::new(),
+        };
+        if json {
+            emit_json(&mut output.stdout, &ChatEvent::Snapshot { state: snapshot })?;
+        }
+        Ok(output)
     }
 
-    async fn stream(mut self, events: &mut UnboundedReceiver<ChatEvent>) -> Result<()> {
-        let mut streamed_any_text = false;
-        let mut saw_running = false;
+    /// Picks up a handed-off session, which may already be mid-answer or even done.
+    fn follow(&mut self, snapshot: Box<ChatState>) -> Result<()> {
+        self.saw_running = false;
+        self.streamed_any_text = false;
+        let known = std::mem::replace(&mut self.known, entry_ids(&snapshot));
+        self.backlog.push_back(ChatEvent::Live {
+            live: Box::new(snapshot.live.clone()),
+        });
+        for entry in &snapshot.entries {
+            if !known.contains(&entry.id) {
+                self.backlog.push_back(ChatEvent::Entry {
+                    entry: entry.clone(),
+                });
+            }
+        }
+        for (index, block) in snapshot.streaming.iter().flatten().enumerate() {
+            if let ChatBlock::Text { text } = block {
+                self.backlog.push_back(ChatEvent::Delta {
+                    delta: ChatDelta::Text {
+                        index: index as _,
+                        text: text.clone(),
+                    },
+                });
+            }
+        }
+        if self.json {
+            emit_json(&mut self.stdout, &ChatEvent::Snapshot { state: snapshot })?;
+        }
+        Ok(())
+    }
+
+    async fn stream(&mut self, events: &mut UnboundedReceiver<ChatEvent>) -> Result<StreamEnd> {
         let mut awaiting_review = false;
         let mut failed_msg = None;
 
         let failure = loop {
-            let Some(ev) = events.recv().await else {
-                break Some(failed_msg.unwrap_or_else(|| {
-                    "chat event stream ended before the turn completed".into()
-                }));
+            let ev = if let Some(ev) = self.backlog.pop_front() {
+                ev // Already in the emitted snapshot.
+            } else {
+                let Some(ev) = events.recv().await else {
+                    break Some(failed_msg.unwrap_or_else(|| {
+                        "chat event stream ended before the turn completed".into()
+                    }));
+                };
+                if self.json {
+                    emit_json(&mut self.stdout, &ev)?;
+                }
+                ev
             };
-
-            if self.json {
-                emit_json(&mut self.stdout, &ev)?;
-            }
             match ev {
                 ChatEvent::Delta {
                     delta: ChatDelta::Text { text, .. },
@@ -141,7 +205,7 @@ impl<W: Write, E: Write> PrintOutput<W, E> {
                         self.stdout.write_all(text.as_bytes())?;
                         self.stdout.flush()?;
                     }
-                    streamed_any_text = true;
+                    self.streamed_any_text = true;
                 }
                 ChatEvent::Delta {
                     delta:
@@ -157,7 +221,7 @@ impl<W: Write, E: Write> PrintOutput<W, E> {
                 }
                 ChatEvent::Entry { entry } => match entry.body {
                     ChatEntryBody::Assistant { blocks, error, .. } => {
-                        if !self.json && !streamed_any_text {
+                        if !self.json && !self.streamed_any_text {
                             for b in blocks {
                                 if let ChatBlock::Text { text } = b {
                                     self.stdout.write_all(text.as_bytes())?;
@@ -165,7 +229,7 @@ impl<W: Write, E: Write> PrintOutput<W, E> {
                             }
                             self.stdout.flush()?;
                         }
-                        streamed_any_text = false;
+                        self.streamed_any_text = false;
                         if let Some(err) = error {
                             failed_msg = Some(err);
                         }
@@ -187,10 +251,16 @@ impl<W: Write, E: Write> PrintOutput<W, E> {
                 ChatEvent::Live { live } => {
                     awaiting_review = !live.reviews.is_empty();
                     if live.running {
-                        saw_running = true;
-                    } else if saw_running && live.questions.is_empty() && live.reviews.is_empty() {
+                        self.saw_running = true;
+                    } else if self.saw_running
+                        && live.questions.is_empty()
+                        && live.reviews.is_empty()
+                    {
                         break failed_msg;
                     }
+                }
+                ChatEvent::HandedOff { session_id, .. } => {
+                    return Ok(StreamEnd::HandedOff(session_id));
                 }
                 ChatEvent::Error { message } | ChatEvent::Closed { message, .. } => {
                     break Some(message);
@@ -207,8 +277,16 @@ impl<W: Write, E: Write> PrintOutput<W, E> {
         if let Some(err) = failure {
             return Err(anyhow!("{err}"));
         }
-        Ok(())
+        Ok(StreamEnd::Done)
     }
+}
+
+fn entry_ids(snapshot: &ChatState) -> HashSet<String> {
+    snapshot
+        .entries
+        .iter()
+        .map(|entry| entry.id.clone())
+        .collect()
 }
 
 fn emit_json(stdout: &mut impl Write, ev: &ChatEvent) -> Result<()> {
@@ -342,6 +420,48 @@ mod tests {
         assert_eq!(lines, expected);
     }
 
+    /// A script must not hang when the new session finished before it was attached.
+    #[tokio::test]
+    async fn a_handed_off_turn_that_already_finished_is_printed_once() {
+        let of = |event| match event {
+            ChatEvent::Entry { entry } => entry,
+            _ => unreachable!(),
+        };
+        let run_end = |id: &str| {
+            of(entry(
+                id,
+                ChatEntryBody::RunEnd {
+                    outcome: ChatRunOutcome::Done,
+                    reason: None,
+                },
+            ))
+        };
+        let mut old = Box::new(test_chat());
+        old.entries = vec![
+            of(assistant("a1", "old answer", ChatStopReason::Stop)),
+            run_end("r1"),
+        ];
+        let mut next = old.clone();
+        next.entries.extend([
+            of(assistant("a2", "new answer", ChatStopReason::Stop)),
+            run_end("r2"),
+        ]);
+        let (_open, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let mut stdout = Vec::new();
+        let mut output = PrintOutput::start(&mut stdout, Vec::new(), false, old).unwrap();
+        output.follow(next).unwrap();
+        let end = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            output.stream(&mut events),
+        )
+        .await
+        .expect("finished without live events")
+        .unwrap();
+        assert_eq!(end, StreamEnd::Done);
+        drop(output);
+        assert_eq!(String::from_utf8(stdout).unwrap(), "new answer\n");
+    }
+
     #[tokio::test]
     async fn plain_stream_avoids_duplicate_text_and_keeps_tools_on_stderr() {
         let snapshot = Box::new(test_chat());
@@ -380,11 +500,9 @@ mod tests {
             let (writer, reader) = std::os::unix::net::UnixStream::pair().unwrap();
             drop(reader);
             // The turn has already started; break the pipe on the first delta.
-            let output = PrintOutput {
-                stdout: writer,
-                stderr: io::sink(),
-                json,
-            };
+            let mut output =
+                PrintOutput::start(writer, io::sink(), false, Box::new(test_chat())).unwrap();
+            output.json = json;
             let mut events = queued_events([text_delta("answer")]);
             let error = output.stream(&mut events).await.unwrap_err();
             assert_eq!(

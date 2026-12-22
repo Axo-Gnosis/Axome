@@ -86,7 +86,7 @@
 
   function searchSourceLabel(provider: AxoSearchProviderStatus): string {
     const { source } = provider
-    if (source === null) return provider.requiresKey ? 'Not configured' : 'Keyless default'
+    if (source === null) return provider.requiresKey || !provider.configured ? 'Not configured' : 'Keyless default'
     if (source.kind === 'config') return 'Configured'
     if (source.kind === 'env') return `Env: ${source.name}`
     return credentialSourceLabel(source)
@@ -500,7 +500,11 @@
               <StatusDot tone={provider.configured ? 'success' : 'idle'} />
               {searchSourceLabel(provider)}
             </span>
-            {#if provider.id !== 'searxng'}
+            {#if !provider.requiresKey}
+              <Badge variant={provider.configured ? 'success' : 'default'}
+                >{provider.configured ? 'Active' : 'Unset'}</Badge
+              >
+            {:else}
               {#if provider.source?.kind === 'apiKey'}
                 <Button size="sm" variant="ghost" disabled={webBusy} onclick={() => removeSearchKey(provider.id)}
                   >Remove</Button
@@ -514,10 +518,6 @@
                   keyTarget = provider
                   keyValue = ''
                 }}>{provider.source?.kind === 'apiKey' ? 'Update key' : 'Set key'}</Button
-              >
-            {:else}
-              <Badge variant={provider.configured ? 'success' : 'default'}
-                >{provider.configured ? 'Active' : 'Unset'}</Badge
               >
             {/if}
           </SettingListRow>

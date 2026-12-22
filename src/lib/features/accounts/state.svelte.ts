@@ -1,6 +1,13 @@
 import { backend } from '$lib/api/backend'
 import { watchCatalog } from '$lib/features/settings/state/catalogs'
-import type { AxoAccountUsage, AxoModelPolicyRules, AxoModelsFile, AxoPiStatus, AxoProvider } from '$lib/types/backend'
+import type {
+  AxoAccountUsage,
+  AxoAgyStatus,
+  AxoModelPolicyRules,
+  AxoModelsFile,
+  AxoPiStatus,
+  AxoProvider
+} from '$lib/types/backend'
 import { getErrorMessage } from '$lib/utils/client-error'
 import { hostOf } from '$lib/utils/location'
 import { denseModelRules } from './policyRules'
@@ -15,6 +22,8 @@ export interface HostAccountsState {
   providers: AxoProvider[]
   /** The host's pi bridge, from the same read as `providers`; null before the first. */
   pi: AxoPiStatus | null
+  /** The host's Antigravity (`agy acp`) bridge, from the same read as `providers`; null before the first. */
+  agy: AxoAgyStatus | null
   /** The host's models.jsonc, from the same read; null before the first. */
   modelsFile: AxoModelsFile | null
   /** The global and per-provider regex allow/block rules, from the same read. */
@@ -59,6 +68,7 @@ function entryFor(host: string | null): Entry {
     const state = $state<HostAccountsState>({
       providers: [],
       pi: null,
+      agy: null,
       modelsFile: null,
       policyRules: { allow: [], block: [], providers: {} },
       usage: {},
@@ -127,6 +137,7 @@ async function runReload(entry: Entry, ticket: number): Promise<void> {
   const { state } = entry
   state.providers = read.providers
   state.pi = read.pi
+  state.agy = read.agy
   state.modelsFile = read.modelsFile
   state.policyRules = denseModelRules(read.policyRules)
   state.loaded = true

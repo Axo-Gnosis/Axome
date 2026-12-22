@@ -1,8 +1,10 @@
 #!/bin/sh
 # Launcher for packaged and tarball installs; resolves through the /usr/bin symlink
-# so both share one layout: bin/ (this), libexec/ (binary), lib/axome/{bun,playwright},
+# so both share one layout: bin/ (this), libexec/ (binary), lib/axome/{bun,playwright,axo-agy-hook},
 # share/axome/web.
 base="$(dirname "$(dirname "$(readlink -f "$0")")")"
 # The browser tool's Playwright driver; an existing override wins.
 export PLAYWRIGHT_DRIVER_PATH="${PLAYWRIGHT_DRIVER_PATH:-$base/lib/axome/playwright}"
+# Antigravity sessions run this hook forwarder; an existing override wins.
+export AXOME_AGY_HOOK="${AXOME_AGY_HOOK:-$base/lib/axome/axo-agy-hook}"
 exec "$base/libexec/axome-server" --web-assets-dir "$base/share/axome/web" "$@"

@@ -128,7 +128,8 @@ test('adjacent maintenance becomes one band between the work blocks around it', 
     ...times,
     kind: 'compaction',
     summary: 'Summary',
-    tokensBefore: 10
+    tokensBefore: 10,
+    reason: 'threshold'
   }
   const moved: Step = { id: 'moved', entryId: 'moved', ...times, kind: 'contextMoved', blocks: 2 }
   assert.deepEqual(segmentSteps(groupSteps([first, compaction, moved, last]), none), [

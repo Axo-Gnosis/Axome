@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use super::auth::{find_search_spec, resolve_search_key, resolve_searxng_url};
-use super::grounded::{posts_to_chat_host, search_grounded};
+use super::grounded::{format_grounded_query, posts_to_chat_host, search_grounded};
 use super::Grounded;
 
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(20);
@@ -28,6 +28,7 @@ pub(crate) fn search_engines() -> Vec<AxoSearchEngine> {
         .iter()
         .chain(std::iter::once(&"parallel"))
         .chain(DEFAULT_GROUNDED_ORDER.iter())
+        .chain(std::iter::once(&axo_agy::DRIVER_ID))
         .map(|&id| AxoSearchEngine {
             id: id.to_owned(),
             label: search_engine_label(id).to_owned(),
@@ -45,6 +46,7 @@ fn search_engine_label(id: &'static str) -> &'static str {
         "anthropic" => "Anthropic",
         "openai" => "OpenAI",
         "google" => "Google",
+        axo_agy::DRIVER_ID => "Antigravity",
         _ => id,
     }
 }
@@ -146,6 +148,7 @@ pub(crate) async fn run_search(
                 let preferred = grounded
                     .preferred
                     .as_ref()
+                    .and_then(|model| model.as_registry())
                     .filter(|model| model.provider == provider);
                 let all = grounded.models.all();
                 let Some(auth_model) = preferred.or_else(|| {
@@ -175,6 +178,38 @@ pub(crate) async fn run_search(
                 }
                 let model_id = preferred.map(|model| model.id.as_str());
                 search_grounded(http, provider, model_id, &auth, req, cancel).await
+            }
+            provider @ axo_agy::DRIVER_ID => {
+                let Some(agy) = grounded.and_then(|g| g.agy.as_ref()) else {
+                    failures.push(ProviderFailure {
+                        provider: provider.to_owned(),
+                        reason: "Antigravity is not enabled or ready".into(),
+                    });
+                    continue;
+                };
+                let (model, thinking) = grounded
+                    .and_then(|g| {
+                        let model = g.preferred.as_ref()?.as_driver()?;
+                        (model.driver == provider).then(|| (Some(model.id.clone()), g.thinking))
+                    })
+                    .unwrap_or((None, None));
+                let search_req = axo_agy::SearchRequest {
+                    query: format_grounded_query(req),
+                    model,
+                    thinking,
+                };
+                timed(cancel, SEARCH_TIMEOUT, async move {
+                    agy.search(search_req, cancel.clone())
+                        .await
+                        .map(|res| {
+                            (
+                                (!res.text.trim().is_empty()).then_some(res.text),
+                                Vec::new(),
+                            )
+                        })
+                        .map_err(|e| e.to_string())
+                })
+                .await
             }
             other => {
                 failures.push(ProviderFailure {
@@ -344,10 +379,7 @@ fn build_search_chain(settings: &AxoWebSearchSettings, grounded: Option<&Grounde
     }
     push("parallel");
     if let Some(grounded) = grounded {
-        let preferred = grounded
-            .preferred
-            .as_ref()
-            .map(|model| model.provider.as_str());
+        let preferred = grounded.preferred.as_ref().map(|model| model.provider());
         for id in [grounded.active_provider.as_deref(), preferred]
             .into_iter()
             .flatten()
