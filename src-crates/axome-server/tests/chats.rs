@@ -160,7 +160,6 @@ async fn transfer() -> Result<()> {
     let _ = read_frame::<ChatDown>(&mut chat).await?;
     prompt_and_wait(&client, &mut chat, &folder_path, &session_id, "hello").await?;
     let mut changes = crate::support::open_events(&target).await?;
-    client.chat_set_pinned(session_id.clone(), true).await?;
     let copy = client
         .chat_move(
             None,
@@ -172,10 +171,10 @@ async fn transfer() -> Result<()> {
         .await?;
     assert_ne!(copy.session_id, session_id);
     assert_eq!(copy.folder_path, target_folder);
-    // The original is Done, and its pin went with the copy.
+    // The original is Done.
     assert_eq!(copy.source_open, None);
     let original = chat_row(&client, &session_id).await?;
-    assert!(original.done && !original.pinned);
+    assert!(original.done);
     loop {
         let list = target.chats_list().await?;
         if list
@@ -227,15 +226,8 @@ async fn transfer() -> Result<()> {
     )
     .await?;
     // Marks are routed by the envelope: they change the other machine's index, not this one's.
-    // The copy arrived pinned; pinning it again changes nothing.
     let remote = Some(machine.id.as_str());
-    let pin = Request::ChatSetPinned {
-        session_id: copy.session_id.clone(),
-        pinned: true,
-    };
-    client.call(remote, &pin).await?;
     let row = chat_row(&target, &copy.session_id).await?;
-    assert!(row.pinned);
     let run_id = row.unseen_run_id.context("the new run is unread")?;
     let seen = |run_id: &str| Request::ChatSeen {
         session_id: copy.session_id.clone(),
@@ -246,7 +238,7 @@ async fn transfer() -> Result<()> {
     assert_eq!(unread.as_deref(), Some(run_id.as_str()));
     client.call(remote, &seen(&run_id)).await?;
     let row = chat_row(&target, &copy.session_id).await?;
-    assert!(row.pinned && row.unseen_run_id.is_none());
+    assert!(row.unseen_run_id.is_none());
     // Reverse direction exercises the export stream and local import.
     let back = client
         .chat_move(
@@ -259,14 +251,14 @@ async fn transfer() -> Result<()> {
         .await?;
     assert_eq!(back.folder_path, folder_path);
     assert_ne!(back.session_id, session_id);
-    // The move marked the chat Done on the other machine and carried its pin back here.
+    // The move marked the chat Done on the other machine.
     assert!(chat_row(&target, &copy.session_id).await?.done);
     let mut arrived = chat_row(&client, &back.session_id).await;
     while arrived.is_err() {
         tokio::time::sleep(Duration::from_millis(50)).await;
         arrived = chat_row(&client, &back.session_id).await;
     }
-    assert!(arrived?.pinned);
+    assert!(!arrived?.done);
     let listed = client.chats_list().await?;
     assert!(!listed
         .chats

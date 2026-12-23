@@ -38,9 +38,18 @@ export function mediaKind(filePath: string): MediaKind | null {
   return null
 }
 
-// SVG renders as an image in markdown but stays editable XML: typed here, never a media kind or binary.
+/** SVG draws as an image but stays editable XML: never a media kind or binary. */
+export function isSvgFile(filePath: string): boolean {
+  return fileExtension(filePath) === 'svg'
+}
+
+/** Files an `<img>` can show, SVG included. */
+export function isImageFile(filePath: string): boolean {
+  return mediaKind(filePath) === 'image' || isSvgFile(filePath)
+}
+
 export function mediaMimeType(filePath: string): string {
   const ext = fileExtension(filePath)
-  if (ext === 'svg') return 'image/svg+xml'
+  if (isSvgFile(filePath)) return 'image/svg+xml'
   return Object.hasOwn(MEDIA_MIME_TYPES, ext) ? MEDIA_MIME_TYPES[ext] : 'application/octet-stream'
 }

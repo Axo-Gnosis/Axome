@@ -3,7 +3,7 @@ import type { Unsubscribe } from '$lib/api/client'
 import { chatHostKey } from '$lib/features/chat/identity'
 import { notify } from '$lib/features/notifications/state.svelte'
 import { closeSettings } from '$lib/features/settings/dialog/state.svelte'
-import { openChat, openDraftAt } from '$lib/features/workbench/state.svelte'
+import { openChat, openFolder } from '$lib/features/workbench/state.svelte'
 import { openFileLocation } from '$lib/features/workbench/links/openLink'
 import type { MemoryCapturedFact } from '$lib/types/backend'
 import { getErrorMessage } from '$lib/utils/client-error'
@@ -18,7 +18,7 @@ export async function openNote(hostFolder: string | null, fact: MemoryCapturedFa
 export async function openBank(hostFolder: string | null, bank: string): Promise<void> {
   try {
     const directory = await backend.memory.ensureBank(bank, hostFolder)
-    await openDraftAt(directory)
+    await openFolder(directory)
   } catch (error) {
     notify.error('Open memory bank failed', getErrorMessage(error))
   }

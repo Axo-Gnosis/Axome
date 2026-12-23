@@ -1,6 +1,6 @@
 <!--
   @component
-  AppInfo — the Axome applet at the end of the sidebar footer; a fastfetch-style runtime summary.
+  AppInfo — the Axome logo at the start of the sidebar header; a fastfetch-style runtime summary.
 -->
 
 <script lang="ts">
@@ -115,7 +115,7 @@
 
 <RailApplet label={app.info?.name ?? 'Axome'} {status} {side} {anchor} bind:open>
   {#snippet icon()}
-    <img src={appIconUrl} alt="" class="size-4.5" />
+    <img src={appIconUrl} alt="" class="h-3.5 w-auto" />
   {/snippet}
 
   <div class="p-1 font-mono text-xs">

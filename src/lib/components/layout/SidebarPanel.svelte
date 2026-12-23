@@ -23,7 +23,8 @@
 </script>
 
 <aside class="flex h-full flex-col bg-ground">
-  <SidebarHeader {title} actions={headerActions} />
+  <!-- Lines up with the left sidebar's header and the tab strip. -->
+  <SidebarHeader {title} actions={headerActions} class="h-9 min-h-9" />
   <div class="min-h-0 flex-1 overflow-hidden">
     {@render children?.()}
   </div>

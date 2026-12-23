@@ -160,7 +160,11 @@
   }
 
   let places = $derived.by<Row[]>(() => {
-    const found: Row[] = chatHomes.map((home) => ({ ...folderRow(home, 'Home'), detail: 'New chats start here' }))
+    const found: Row[] = chatHomes.map((home) => ({
+      ...folderRow(home, 'Space'),
+      label: 'Space',
+      detail: 'New chats start here'
+    }))
     if (currentFolder && hostAllowed(hostOf(currentFolder)) && !chatHomes.includes(currentFolder)) {
       // Where the thing already is: shown so the list reads right, never chosen.
       const here = currentFolder === destination?.exclude

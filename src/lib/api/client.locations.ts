@@ -7,6 +7,7 @@ import type {
   GitWorktreeList,
   GitWorktreeOp,
   GitWorktreeResult,
+  ProjectRow,
   SettingsDiagnostic
 } from '$lib/types/backend'
 import { hostOf, locationKey, splitLocation } from '$lib/utils/location'
@@ -100,6 +101,9 @@ export function qualifyReply(method: string, host: string, value: unknown): unkn
     case 'chats_list':
       for (const chat of (value as ChatList).chats) chat.folderPath = key(chat.folderPath)
       break
+    case 'projects_list':
+      for (const row of value as ProjectRow[]) row.folderPath = key(row.folderPath)
+      break
     case 'list_completed_terminals':
       for (const item of value as { folderPath: string }[]) item.folderPath = key(item.folderPath)
       break
@@ -191,6 +195,7 @@ export function dispatchHostEvent(
       payload = { folderPath: key(payload) }
       break
     case 'chats_changed':
+    case 'projects_changed':
     case 'active_work_changed':
     case 'models_changed':
     case 'usage_changed':

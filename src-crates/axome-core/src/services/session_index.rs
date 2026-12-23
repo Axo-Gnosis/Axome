@@ -9,9 +9,8 @@ use std::{
 use axome_protocol::session::{
     ChatList, ChatRow, ChatRunSummary, LastMessage, MessageRole, SettledOutcome,
 };
-use chrono::{SecondsFormat, Utc};
 use parking_lot::Mutex;
-use rusqlite::{params, Connection, Row, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use tokio::{
     runtime::Handle,
     sync::{RwLock, Semaphore},
@@ -86,7 +85,7 @@ fn outcome_text(outcome: SettledOutcome) -> &'static str {
 fn read_chats(conn: &Connection) -> rusqlite::Result<Vec<ChatRow>> {
     let mut statement = conn.prepare(
         "SELECT i.folder_path, i.session_id, i.title, i.updated_at, i.model,
-                i.last_message, i.last_message_role, i.message_count, i.icon, f.mark,
+                i.last_message, i.last_message_role, i.message_count, i.icon, COALESCE(f.done, 0),
                 i.run_id, i.run_outcome, i.run_detail, f.unseen_run_id
          FROM indexed_sessions i LEFT JOIN chat_flags f USING (session_id)
          ORDER BY i.updated_at DESC, i.session_id",
@@ -100,7 +99,7 @@ fn read_chats(conn: &Connection) -> rusqlite::Result<Vec<ChatRow>> {
             Some("agent") => Some(MessageRole::Agent),
             _ => None,
         };
-        let mark = row.get_ref(9)?.as_str().ok();
+        let done: i64 = row.get(9)?;
         let outcome = match row.get_ref(11)?.as_str().ok() {
             Some("done") => Some(SettledOutcome::Done),
             Some("failed") => Some(SettledOutcome::Failed),
@@ -126,29 +125,12 @@ fn read_chats(conn: &Connection) -> rusqlite::Result<Vec<ChatRow>> {
                 .map(|(role, text)| LastMessage { role, text }),
             message_count: row.get(7)?,
             icon: text(row, 8)?,
-            pinned: mark == Some("pinned"),
-            done: mark == Some("done"),
+            done: done != 0,
             last_run,
             unseen_run_id: text(row, 13)?,
         }))
     })?;
     rows.filter_map(Result::transpose).collect()
-}
-
-/// Done replaces a pin; only an explicit reopen can clear Done.
-#[derive(Clone, Copy)]
-pub(crate) enum Mark {
-    Pinned,
-    Done,
-}
-
-impl Mark {
-    fn as_str(self) -> &'static str {
-        match self {
-            Mark::Pinned => "pinned",
-            Mark::Done => "done",
-        }
-    }
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -158,10 +140,6 @@ enum Target {
 }
 
 const WORKERS: u32 = 2;
-
-fn now() -> String {
-    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
-}
 
 struct Job {
     dirty: bool,
@@ -390,28 +368,15 @@ impl SessionIndexService {
             .read()
             .conn()
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM chat_flags WHERE session_id = ?1 AND mark = 'done')",
+                "SELECT done FROM chat_flags WHERE session_id = ?1",
                 [id],
-                |row| row.get(0),
+                |row| row.get::<_, i64>(0),
             )
+            .optional()
+            .map(|done| done == Some(1))
             .unwrap_or_else(|error| {
                 tracing::warn!(%error, id, "cannot check Done; keeping chat read-only");
                 true
-            })
-    }
-
-    pub(crate) fn is_pinned(&self, id: &str) -> bool {
-        self.db
-            .read()
-            .conn()
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM chat_flags WHERE session_id = ?1 AND mark = 'pinned')",
-                [id],
-                |row| row.get(0),
-            )
-            .unwrap_or_else(|error| {
-                tracing::warn!(%error, id, "cannot check the pin");
-                false
             })
     }
 
@@ -428,36 +393,31 @@ impl SessionIndexService {
         let tx = db.conn().unchecked_transaction()?;
         let changed = write(&tx)? != 0;
         tx.execute(
-            "DELETE FROM chat_flags WHERE session_id = ?1 AND mark IS NULL AND unseen_run_id IS NULL",
+            "DELETE FROM chat_flags WHERE session_id = ?1 AND done = 0 AND unseen_run_id IS NULL",
             [id],
         )?;
         tx.commit()?;
         Ok(changed)
     }
 
-    pub(crate) fn set_mark(&self, id: &str, mark: Mark, on: bool) -> Result<(), ApiError> {
-        if self.write_mark(id, mark, on)? {
-            self.emit();
-        }
-        Ok(())
-    }
-
-    /// `set_mark` without the change event, for a caller holding a lock no event may be
+    /// Persists Done without emitting a change event, for a caller holding a lock no event may be
     /// delivered under; it calls `emit` once that lock is released if this returns `true`.
-    pub(crate) fn write_mark(&self, id: &str, mark: Mark, on: bool) -> Result<bool, ApiError> {
-        self.write_flags(id, |conn| if on {
-            conn.execute(
-                "INSERT INTO chat_flags (session_id, mark, marked_at) VALUES (?1, ?2, ?3)
-                 ON CONFLICT (session_id) DO UPDATE SET mark = excluded.mark, marked_at = excluded.marked_at,
-                 unseen_run_id = CASE WHEN excluded.mark = 'done' THEN NULL ELSE unseen_run_id END
-                 WHERE mark IS NOT 'done' AND mark IS NOT excluded.mark",
-                params![id, mark.as_str(), now()],
-            )
-        } else {
-            conn.execute(
-                "UPDATE chat_flags SET mark = NULL, marked_at = NULL WHERE session_id = ?1 AND mark = ?2",
-                params![id, mark.as_str()],
-            )
+    /// Only an explicit reopen (`done == false`) can clear Done.
+    pub(crate) fn write_done(&self, id: &str, done: bool) -> Result<bool, ApiError> {
+        self.write_flags(id, |conn| {
+            if done {
+                conn.execute(
+                    "INSERT INTO chat_flags (session_id, done) VALUES (?1, 1)
+                     ON CONFLICT (session_id) DO UPDATE SET done = 1, unseen_run_id = NULL
+                     WHERE done = 0",
+                    [id],
+                )
+            } else {
+                conn.execute(
+                    "UPDATE chat_flags SET done = 0 WHERE session_id = ?1 AND done = 1",
+                    [id],
+                )
+            }
         })
     }
 
@@ -467,7 +427,7 @@ impl SessionIndexService {
             run_id,
             "INSERT INTO chat_flags (session_id, unseen_run_id) VALUES (?1, ?2)
              ON CONFLICT (session_id) DO UPDATE SET unseen_run_id = excluded.unseen_run_id
-             WHERE mark IS NOT 'done' AND unseen_run_id IS NOT excluded.unseen_run_id",
+             WHERE done = 0 AND unseen_run_id IS NOT excluded.unseen_run_id",
         )
     }
 
@@ -550,15 +510,14 @@ mod tests {
         index
             .save_sweep(vec![listing("/a", "one", "t1"), listing("/b", "two", "t2")])
             .unwrap();
-        index.set_mark("one", Mark::Pinned, true).unwrap();
-        index.set_mark("one", Mark::Done, false).unwrap();
+        assert!(index.write_done("one", true).unwrap());
         assert!(index.mark_unseen("two", "a").unwrap());
         let chats = index.list().unwrap().chats;
         assert_eq!(chats.len(), 2);
         assert_eq!(chats[0].folder_path, "/b");
         assert!(chats[0].unseen_run_id.is_some());
         assert_eq!(chats[1].folder_path, "/a");
-        assert!(chats[1].pinned);
+        assert!(chats[1].done);
         assert!(index.mark_seen("two", "a").unwrap());
         assert!(!index.mark_seen("two", "a").unwrap());
     }
@@ -577,15 +536,13 @@ mod tests {
         index.save_sweep(vec![folder.clone()]).unwrap();
         assert!(index.mark_unseen("one", "a").unwrap());
         assert!(!index.mark_unseen("one", "a").unwrap());
-        index.set_mark("one", Mark::Pinned, true).unwrap();
-        index.set_mark("one", Mark::Pinned, false).unwrap();
         assert_eq!(chat().unseen_run_id.as_deref(), Some("a"));
 
         // Notification arrives before the index has refreshed.
         assert!(index.mark_unseen("one", "b").unwrap());
         assert_eq!(chat().last_run, Some(reply));
         assert!(!index.mark_seen("one", "a").unwrap());
-        assert_eq!(changes.len(), 4);
+        assert_eq!(changes.len(), 2);
 
         let failure = ChatRunSummary {
             run_id: "b".into(),
@@ -601,7 +558,7 @@ mod tests {
         let seen = chat();
         assert_eq!(seen.unseen_run_id, None);
         assert_eq!(seen.last_run, Some(failure));
-        assert_eq!(changes.len(), 5);
+        assert_eq!(changes.len(), 3);
 
         drop(index);
         let (_dir, restarted, _) = fixture_in(dir);
@@ -613,97 +570,106 @@ mod tests {
     }
 
     #[test]
-    fn done_replaces_pinned_and_clears_unseen() {
+    fn done_clears_unseen_and_blocks_new_unread() {
         let (_dir, index, changes) = fixture();
         index.save_sweep(vec![listing("/a", "one", "t1")]).unwrap();
         assert!(index.mark_unseen("one", "a").unwrap());
-        // The unseen-only row has a NULL mark, which must still accept a pin.
-        index.set_mark("one", Mark::Pinned, true).unwrap();
-        let chat = index.list().unwrap().chats.pop().unwrap();
-        assert!(chat.pinned);
-        assert_eq!(chat.unseen_run_id.as_deref(), Some("a"));
-        index.set_mark("one", Mark::Done, true).unwrap();
+        assert_eq!(
+            index.list().unwrap().chats[0].unseen_run_id.as_deref(),
+            Some("a")
+        );
+        assert!(index.write_done("one", true).unwrap());
         assert!(!index.mark_unseen("one", "b").unwrap());
         let chat = index.list().unwrap().chats.pop().unwrap();
-        assert!(chat.done && !chat.pinned);
+        assert!(chat.done);
         assert_eq!(chat.unseen_run_id, None);
-        assert_eq!(changes.len(), 3);
-        index.set_mark("one", Mark::Pinned, true).unwrap();
-        index.set_mark("one", Mark::Pinned, false).unwrap();
-        index.set_mark("one", Mark::Done, true).unwrap();
+        assert_eq!(changes.len(), 1);
+        assert!(!index.write_done("one", true).unwrap());
         assert!(index.is_done("one"));
-        assert_eq!(changes.len(), 3);
-        index.set_mark("one", Mark::Done, false).unwrap();
-        index.set_mark("one", Mark::Pinned, true).unwrap();
-        index.set_mark("one", Mark::Pinned, true).unwrap();
-        assert!(index.list().unwrap().chats[0].pinned);
-        assert_eq!(changes.len(), 5);
-    }
-
-    /// V5 and V6 must carry pins and Done over intact even if the first sweep fails. V6 clears
-    /// unread marks, which named no run. A sweep must not infer Done or unread from journals.
-    #[test]
-    fn v4_inbox_survives_migrations_and_the_first_sweep() {
-        let dir = tempfile::tempdir().unwrap();
-        {
-            let mut conn = Connection::open(dir.path().join("test.db")).unwrap();
-            crate::services::db::migrations::runner()
-                .set_target(refinery::Target::Version(4))
-                .run(&mut conn)
-                .unwrap();
-            conn.execute_batch(
-                "INSERT INTO session_index_folders (folder_path, refreshed_at, warning)
-                   VALUES ('/a', 't0', 'stale'), ('/b', 't0', NULL);
-                 INSERT INTO indexed_sessions (folder_path, session_id, title, updated_at, message_count, icon)
-                   VALUES ('/a', 'pinned', 'Pinned', 't4', 2, 'star'), ('/a', 'done', NULL, 't3', 1, NULL),
-                          ('/b', 'unseen', NULL, 't2', 1, NULL), ('/b', 'plain', NULL, 't1', 1, NULL);
-                 INSERT INTO chat_flags (session_id, mark, marked_at, unseen)
-                   VALUES ('pinned', 'pinned', 't', 0), ('done', 'done', 't', 0), ('unseen', NULL, NULL, 1);
-                 INSERT INTO app_state (key, value_json, updated_at)
-                   VALUES ('inbox_cutover', 'true', 't'), ('layout', '{}', 't');",
+        assert_eq!(changes.len(), 1);
+        assert!(index.write_done("one", false).unwrap());
+        assert!(!index.is_done("one"));
+        assert_eq!(changes.len(), 1);
+        let flag_rows: i64 = index
+            .db
+            .read()
+            .conn()
+            .query_row(
+                "SELECT count(*) FROM chat_flags WHERE session_id = 'one'",
+                [],
+                |row| row.get(0),
             )
             .unwrap();
-        }
-        let (dir, index, _) = fixture_in(dir);
+        assert_eq!(flag_rows, 0);
+    }
+
+    /// Done and unseen flags live outside `indexed_sessions`, so sweeps and failed sweeps
+    /// must leave them intact and must not infer flags from journals.
+    #[test]
+    fn chat_flags_survive_sweep_and_stay_done_or_unseen() {
+        let (_dir, index, _) = fixture();
         let flags = |chats: &[ChatRow]| -> Vec<_> {
-            chats
+            let mut rows: Vec<_> = chats
                 .iter()
                 .map(|chat| {
                     (
                         chat.session_id.clone(),
-                        chat.pinned,
                         chat.done,
-                        chat.unseen_run_id.is_some(),
+                        chat.unseen_run_id.clone(),
                     )
                 })
-                .collect()
+                .collect();
+            rows.sort();
+            rows
         };
+        index
+            .save_sweep(vec![
+                (
+                    "/a".into(),
+                    vec![
+                        HistoryRow {
+                            id: "done".into(),
+                            updated_at: Some("t3".into()),
+                            ..Default::default()
+                        },
+                        HistoryRow {
+                            id: "plain".into(),
+                            updated_at: Some("t1".into()),
+                            ..Default::default()
+                        },
+                    ],
+                    0,
+                ),
+                listing("/b", "unseen", "t2"),
+            ])
+            .unwrap();
+        assert!(index.write_done("done", true).unwrap());
+        assert!(index.mark_unseen("unseen", "r1").unwrap());
+        assert!(index.is_done("done"));
+        assert!(!index.is_done("unseen"));
+        assert!(!index.is_done("plain"));
+
         let before = index.list().unwrap().chats;
         assert_eq!(
             flags(&before),
             [
-                ("pinned".into(), true, false, false),
-                ("done".into(), false, true, false),
-                ("unseen".into(), false, false, false),
-                ("plain".into(), false, false, false),
+                ("done".into(), true, None),
+                ("plain".into(), false, None),
+                ("unseen".into(), false, Some("r1".into())),
             ]
         );
-        assert!(before
-            .iter()
-            .all(|chat| chat.last_run.is_none() && chat.unseen_run_id.is_none()));
-        assert_eq!(before[0].title.as_deref(), Some("Pinned"));
-        assert_eq!(before[0].icon.as_deref(), Some("star"));
-        let conn = Connection::open(dir.path().join("test.db")).unwrap();
-        let state: Vec<String> = conn
-            .prepare("SELECT key FROM app_state ORDER BY key")
-            .unwrap()
-            .query_map([], |row| row.get(0))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
-        assert_eq!(state, ["layout"]);
 
-        // `/a` is gone from disk; `/b` gained a chat.
+        let mut bad = listing("/b", "bad", "t4");
+        bad.1.push(bad.1[0].clone());
+        assert!(index
+            .save_sweep(vec![listing("/a", "new", "t4"), bad])
+            .is_err());
+        assert_eq!(index.list().unwrap().chats, before);
+        assert!(index.is_done("done"));
+        assert!(!index.is_done("unseen"));
+        assert!(!index.is_done("plain"));
+
+        // `/a` is gone from disk; `/b` gained a chat and `unseen` gained an interrupted run.
         let interruption = ChatRunSummary {
             run_id: "recovered".into(),
             outcome: SettledOutcome::Interrupted,
@@ -712,11 +678,11 @@ mod tests {
         index
             .save_sweep(vec![(
                 "/b".into(),
-                ["unseen", "plain", "new"]
+                ["unseen", "new"]
                     .map(|id| HistoryRow {
                         id: id.into(),
                         updated_at: Some("t5".into()),
-                        last_run: (id == "plain").then(|| interruption.clone()),
+                        last_run: (id == "unseen").then(|| interruption.clone()),
                         ..Default::default()
                     })
                     .into(),
@@ -724,20 +690,25 @@ mod tests {
             )])
             .unwrap();
         let after = index.list().unwrap().chats;
-        let plain = after
-            .iter()
-            .find(|chat| chat.session_id == "plain")
-            .unwrap();
-        assert_eq!(plain.last_run.as_ref(), Some(&interruption));
-        let mut after = flags(&after);
-        after.sort();
         assert_eq!(
-            after,
+            flags(&after),
             [
-                ("new".into(), false, false, false),
-                ("plain".into(), false, false, false),
-                ("unseen".into(), false, false, false),
+                ("new".into(), false, None),
+                ("unseen".into(), false, Some("r1".into())),
             ]
+        );
+        let unseen = after
+            .iter()
+            .find(|chat| chat.session_id == "unseen")
+            .unwrap();
+        assert_eq!(unseen.last_run.as_ref(), Some(&interruption));
+        assert!(index.is_done("done"));
+
+        // Re-indexing `done` later preserves its flag.
+        index.save_sweep(vec![listing("/a", "done", "t6")]).unwrap();
+        assert_eq!(
+            flags(&index.list().unwrap().chats),
+            [("done".into(), true, None)]
         );
     }
 

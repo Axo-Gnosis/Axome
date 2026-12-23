@@ -1,4 +1,5 @@
 import type { ChatCommand, ChatPart } from '$lib/types/backend'
+import { NOTE_SCHEME, parseNoteUrl } from '$lib/utils/urls'
 
 /** Whether a message has something to send: non-blank text or any chip. */
 export function hasContent(parts: ChatPart[]): boolean {
@@ -94,26 +95,6 @@ export function partLabel(part: ChatPart): string {
     case 'content':
       return part.name
   }
-}
-
-export const NOTE_SCHEME = 'note://'
-
-/** A literal `note://` reference: the note itself (`name: null`) or a file stored with it. */
-export interface NoteUrl {
-  id: string
-  name: string | null
-}
-
-/**
- * Reads a `note://` URL the way axo's scheme does: trailing slashes dropped, then
- * `<id>` or `<id>/<name>`, every other character literal (nothing decoded, no `:line` suffix).
- * Null for an empty reference; the backend validates the components themselves.
- */
-export function parseNoteUrl(url: string): NoteUrl | null {
-  const path = url.slice(NOTE_SCHEME.length).replace(/\/+$/, '')
-  const slash = path.indexOf('/')
-  const [id, name] = slash < 0 ? [path, null] : [path.slice(0, slash), path.slice(slash + 1)]
-  return id ? { id, name } : null
 }
 
 /** The note a `note://<id>` file part points at; null for any other part, or a file stored in a note. */

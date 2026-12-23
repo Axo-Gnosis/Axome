@@ -96,6 +96,7 @@ struct Parsed {
     len: u64,
     modified: SystemTime,
     row: HistoryRow,
+    last_activity: Option<DateTime<Utc>>,
 }
 
 /// Last parse of each session file; a rescan re-reads only files whose length or mtime moved.
@@ -107,8 +108,8 @@ static PARSED: LazyLock<Mutex<HashMap<PathBuf, Parsed>>> = LazyLock::new(Mutex::
 fn parsed(
     path: &Path,
     metadata: &std::fs::Metadata,
-    parse: impl FnOnce() -> std::io::Result<HistoryRow>,
-) -> std::io::Result<HistoryRow> {
+    parse: impl FnOnce() -> std::io::Result<(HistoryRow, Option<DateTime<Utc>>)>,
+) -> std::io::Result<(HistoryRow, Option<DateTime<Utc>>)> {
     let Ok(modified) = metadata.modified() else {
         return parse();
     };
@@ -117,18 +118,19 @@ fn parsed(
         .get(path)
         .filter(|hit| hit.len == metadata.len() && hit.modified == modified)
     {
-        return Ok(hit.row.clone());
+        return Ok((hit.row.clone(), hit.last_activity));
     }
-    let row = parse()?;
+    let (row, last_activity) = parse()?;
     PARSED.lock().insert(
         path.to_owned(),
         Parsed {
             len: metadata.len(),
             modified,
             row: row.clone(),
+            last_activity,
         },
     );
-    Ok(row)
+    Ok((row, last_activity))
 }
 
 /// Appends `words` single-spaced to `out`, capped at 200 characters with no trailing
@@ -187,28 +189,36 @@ pub(super) fn summarize_all(
 
 pub(super) fn summarize(infos: Vec<axo::SessionInfo>, folder: &Path) -> (Vec<HistoryRow>, usize) {
     let mut skipped = 0;
-    let mut seen = HashMap::<String, (Option<DateTime<Utc>>, HistoryRow)>::new();
+    let mut seen = HashMap::<String, ((Option<DateTime<Utc>>, i64), HistoryRow)>::new();
     for info in infos {
         let id = info.id.trim();
         if id.is_empty() || info.spawn.is_some() || info.cwd != folder {
             continue;
         }
-        let Some(mut row) = readable(parse_row(&info.path), &mut skipped) else {
+        let Some((mut row, last_activity)) = readable(parse_row(&info.path), &mut skipped) else {
             continue;
         };
-        let updated = DateTime::<Utc>::from_timestamp_millis(info.modified_at);
-        if seen
-            .get(id)
-            .is_some_and(|(previous, _)| *previous >= updated)
-        {
+        // Prefer the latest real chat activity recorded in the journal over file mtime,
+        // because opening an older session can append bookkeeping (system prompt sync,
+        // model/agent selection changes) without anything happening in the chat.
+        let updated =
+            last_activity.or_else(|| DateTime::<Utc>::from_timestamp_millis(info.modified_at));
+        let rank = (updated, info.modified_at);
+        if seen.get(id).is_some_and(|(previous, _)| *previous >= rank) {
             continue;
         }
         row.id = id.to_owned();
         row.icon = info.icon;
-        row.updated_at = updated.map(|time| time.to_rfc3339_opts(SecondsFormat::Millis, true));
-        seen.insert(row.id.clone(), (updated, row));
+        seen.insert(row.id.clone(), (rank, row));
     }
-    (seen.into_values().map(|(_, row)| row).collect(), skipped)
+    let rows = seen
+        .into_values()
+        .map(|((updated, _), mut row)| {
+            row.updated_at = updated.map(|time| time.to_rfc3339_opts(SecondsFormat::Millis, true));
+            row
+        })
+        .collect();
+    (rows, skipped)
 }
 
 fn push_preview<'a>(out: &mut String, texts: impl IntoIterator<Item = &'a str>) -> bool {
@@ -268,8 +278,58 @@ fn run_summary(
     })
 }
 
-fn parse_row(path: &Path) -> std::io::Result<HistoryRow> {
-    let read = || -> std::io::Result<HistoryRow> {
+fn activity_base(entry: &Entry) -> Option<&axo::store::EntryBase> {
+    match entry {
+        Entry::Submission { base, .. }
+        | Entry::RunStart { base, .. }
+        | Entry::RunResumed { base, .. }
+        | Entry::RunEnd { base, .. }
+        | Entry::Message {
+            base,
+            message:
+                AgentMessage::Llm(Message::User(_) | Message::Assistant(_) | Message::ToolResult(_)),
+            ..
+        }
+        | Entry::JobStart { base, .. }
+        | Entry::ChildStart { base, .. }
+        | Entry::JobEnd { base, .. }
+        | Entry::Compaction { base, .. }
+        | Entry::BranchSummary { base, .. }
+        | Entry::FileRestore { base, .. } => Some(base),
+        Entry::Message { .. }
+        | Entry::SessionInfo { .. }
+        | Entry::ThinkingLevelChange { .. }
+        | Entry::ServiceTierChange { .. }
+        | Entry::ModelChange { .. }
+        | Entry::AgentChange { .. }
+        | Entry::ModeChange { .. }
+        | Entry::NestedToolCall { .. }
+        | Entry::ScriptStore { .. }
+        | Entry::HostToolCall { .. }
+        | Entry::JobReceipt { .. }
+        | Entry::DriverState { .. }
+        | Entry::Usage { .. }
+        | Entry::Side { .. }
+        | Entry::Custom { .. }
+        | Entry::CustomMessage { .. }
+        | Entry::ContextEdit { .. }
+        | Entry::Label { .. }
+        | Entry::Leaf { .. }
+        | Entry::SubmissionWithdrawn { .. }
+        | Entry::Unknown(_) => None,
+    }
+}
+
+fn record_activity(last: &mut Option<DateTime<Utc>>, base: &axo::store::EntryBase) {
+    let Ok(ts) = DateTime::parse_from_rfc3339(&base.timestamp) else {
+        return;
+    };
+    let ts = ts.with_timezone(&Utc);
+    *last = Some(last.map_or(ts, |prev| prev.max(ts)));
+}
+
+fn parse_row(path: &Path) -> std::io::Result<(HistoryRow, Option<DateTime<Utc>>)> {
+    let read = || -> std::io::Result<(HistoryRow, Option<DateTime<Utc>>)> {
         let mut entries = Vec::new();
         let mut notices = HashSet::new();
         let mut row = HistoryRow {
@@ -278,6 +338,7 @@ fn parse_row(path: &Path) -> std::io::Result<HistoryRow> {
         };
         let mut header = true;
         let mut current_run = None;
+        let mut last_activity = None;
         // Only reuse the indexed preview if this turn supplied it, not a prior run or the user.
         let mut has_reply = false;
         each_line(File::open(path)?, |line| {
@@ -289,6 +350,12 @@ fn parse_row(path: &Path) -> std::io::Result<HistoryRow> {
                     "\"type\":\"run_start\"",
                     "\"type\":\"run_resumed\"",
                     "\"type\":\"run_end\"",
+                    "\"type\":\"job_start\"",
+                    "\"type\":\"child_start\"",
+                    "\"type\":\"job_end\"",
+                    "\"type\":\"compaction\"",
+                    "\"type\":\"branch_summary\"",
+                    "\"type\":\"file_restore\"",
                 ]
                 .iter()
                 .any(|kind| line.contains(kind))
@@ -298,6 +365,9 @@ fn parse_row(path: &Path) -> std::io::Result<HistoryRow> {
             let Ok(entry) = serde_json::from_str::<Entry>(line) else {
                 return ControlFlow::Continue(());
             };
+            if let Some(base) = activity_base(&entry) {
+                record_activity(&mut last_activity, base);
+            }
             // Count stored user/assistant messages with text, not submissions,
             // tool-only replies, system messages, or branch/navigation records.
             match entry {
@@ -352,37 +422,12 @@ fn parse_row(path: &Path) -> std::io::Result<HistoryRow> {
                 entry @ (Entry::Submission { .. } | Entry::SessionInfo { .. }) => {
                     entries.push(entry)
                 }
-                Entry::Message { .. }
-                | Entry::ThinkingLevelChange { .. }
-                | Entry::ServiceTierChange { .. }
-                | Entry::ModelChange { .. }
-                | Entry::AgentChange { .. }
-                | Entry::ModeChange { .. }
-                | Entry::JobStart { .. }
-                | Entry::ChildStart { .. }
-                | Entry::JobEnd { .. }
-                | Entry::FileRestore { .. }
-                | Entry::NestedToolCall { .. }
-                | Entry::ScriptStore { .. }
-                | Entry::HostToolCall { .. }
-                | Entry::JobReceipt { .. }
-                | Entry::DriverState { .. }
-                | Entry::Usage { .. }
-                | Entry::Side { .. }
-                | Entry::Compaction { .. }
-                | Entry::BranchSummary { .. }
-                | Entry::Custom { .. }
-                | Entry::CustomMessage { .. }
-                | Entry::ContextEdit { .. }
-                | Entry::Label { .. }
-                | Entry::Leaf { .. }
-                | Entry::SubmissionWithdrawn { .. }
-                | Entry::Unknown(_) => {}
+                _ => {}
             }
             ControlFlow::Continue(())
         })?;
         row.title = convert::title_of(entries.iter());
-        Ok(row)
+        Ok((row, last_activity))
     };
     let metadata = std::fs::metadata(path)?;
     parsed(path, &metadata, read)
@@ -443,7 +488,7 @@ mod tests {
             entry["id"] = json!("entry");
             entry["timestamp"] = json!("2026-11-30T10:00:00Z");
             writeln!(file, "{entry}").unwrap();
-            parse_row(file.path()).unwrap()
+            parse_row(file.path()).unwrap().0
         };
         let message = |msg| json!({"type":"message", "message": AgentMessage::Llm(msg)});
         let start = |id: &str| json!({"type":"run_start", "runId":id});
@@ -550,12 +595,16 @@ mod tests {
             let metadata = std::fs::metadata(&path).unwrap();
             parsed(&path, &metadata, || {
                 parses.set(parses.get() + 1);
-                Ok(HistoryRow {
-                    title: Some(std::fs::read_to_string(&path)?),
-                    ..HistoryRow::default()
-                })
+                Ok((
+                    HistoryRow {
+                        title: Some(std::fs::read_to_string(&path)?),
+                        ..HistoryRow::default()
+                    },
+                    None,
+                ))
             })
             .unwrap()
+            .0
         };
 
         let first = read();
@@ -573,5 +622,81 @@ mod tests {
         assert_eq!(parses.get(), 2);
 
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn updated_at_tracks_last_activity_not_open_bookkeeping_or_mtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path();
+        let path = folder.join("session.jsonl");
+        let lines = [
+            serde_json::json!({"type": "session", "version": 1, "id": "s1", "timestamp": "2026-12-20T10:00:00Z", "cwd": folder}),
+            serde_json::json!({
+                "type": "message",
+                "id": "m1",
+                "timestamp": "2026-12-20T10:01:00.000Z",
+                "message": {"role": "user", "content": [{"type": "text", "text": "hello"}], "timestamp": 1}
+            }),
+            serde_json::json!({
+                "type": "run_end",
+                "id": "r1",
+                "timestamp": "2026-12-20T10:02:00.000Z",
+                "runId": "run-1",
+                "outcome": "done"
+            }),
+            // Bookkeeping appended when the session is merely reopened days later.
+            serde_json::json!({
+                "type": "model_change",
+                "id": "mc1",
+                "timestamp": "2026-12-23T22:00:00.000Z",
+                "provider": "openai",
+                "modelId": "gpt-5"
+            }),
+            serde_json::json!({
+                "type": "message",
+                "id": "sys1",
+                "timestamp": "2026-12-23T22:00:01.000Z",
+                "message": {"role": "system", "sections": [{"name": "date", "content": "2026-12-23"}], "timestamp": 2}
+            }),
+            serde_json::json!({
+                "type": "session_info",
+                "id": "si1",
+                "timestamp": "2026-12-23T22:00:02.000Z",
+                "name": "Old chat"
+            }),
+        ];
+        let body = lines
+            .iter()
+            .map(serde_json::Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(&path, body).unwrap();
+
+        let (rows, skipped) = summarize(
+            vec![axo::SessionInfo {
+                path,
+                id: "s1".into(),
+                timestamp: "2026-12-20T10:00:00Z".into(),
+                cwd: folder.to_owned(),
+                parent_session: None,
+                spawn: None,
+                // File mtime was bumped to "now" when the session was reopened.
+                modified_at: DateTime::parse_from_rfc3339("2026-12-23T22:00:05.000Z")
+                    .unwrap()
+                    .timestamp_millis(),
+                name: None,
+                icon: None,
+                source: None,
+                backend: axo::SessionBackend::Native,
+            }],
+            folder,
+        );
+        assert_eq!(skipped, 0);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].updated_at.as_deref(),
+            Some("2026-12-20T10:02:00.000Z")
+        );
     }
 }

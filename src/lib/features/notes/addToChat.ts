@@ -1,5 +1,5 @@
-import { NOTE_SCHEME } from '$lib/features/chat/parts/parts'
-import { getSelectedChatEntry, openDraftAt } from '$lib/features/workbench/state.svelte'
+import { NOTE_SCHEME } from '$lib/utils/urls'
+import { getSelectedChatEntry, openFolder } from '$lib/features/workbench/state.svelte'
 import type { ChatPart } from '$lib/types/backend'
 import { normalizeAbsolutePath } from '$lib/utils/paths'
 
@@ -14,7 +14,7 @@ export function addNoteToChat(folderPath: string, noteId: string): void {
     { type: 'text', text: ' ' }
   ]
   if (controller?.folderPath !== normalizeAbsolutePath(folderPath)) {
-    void openDraftAt(folderPath, parts)
+    void openFolder(folderPath, { seed: parts })
     return
   }
   const draft: ChatPart[] = [...controller.draft]

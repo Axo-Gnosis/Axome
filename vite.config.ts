@@ -1,18 +1,24 @@
+import { createHash } from 'node:crypto'
 import { statfsSync } from 'node:fs'
-import { resolve, sep } from 'node:path'
+import { homedir } from 'node:os'
+import { join, resolve, sep } from 'node:path'
 import { sveltekit } from '@sveltejs/kit/vite'
 import tailwindcss from '@tailwindcss/vite'
 import { defineConfig } from 'vite'
 
 // Tauri expects a fixed port during dev
 const host = process.env.TAURI_DEV_HOST
-const web = process.env.AXOME_TARGET === 'web'
+const target = process.env.AXOME_TARGET === 'web' ? 'web' : 'desktop'
+const web = target === 'web'
 const rootDir = process.cwd()
 const uiWatchRoots = [resolve(rootDir, 'src')]
+// 400 static file-icon SVGs never change during UI work; polling them over NFS wastes stat RPCs.
+const ignoredUiPaths = [resolve(rootDir, 'src/lib/assets/bearded')]
 
 function isUiWatchPath(path: string): boolean {
   const absPath = resolve(path)
   if (absPath === rootDir) return true
+  if (ignoredUiPaths.some((dir) => absPath === dir || absPath.startsWith(`${dir}${sep}`))) return false
   return uiWatchRoots.some((watchRoot) => {
     const isWatchRoot = absPath === watchRoot
     const isInsideWatchRoot = absPath.startsWith(`${watchRoot}${sep}`)
@@ -30,9 +36,21 @@ function isNetworkFs(dir = rootDir): boolean {
   }
 }
 
+const networkFs = isNetworkFs()
 const envPolling = process.env.CHOKIDAR_USEPOLLING ?? process.env.VITE_USE_POLLING
-const usePolling = envPolling !== undefined ? envPolling === 'true' || envPolling === '1' : isNetworkFs()
-const pollInterval = Number(process.env.CHOKIDAR_INTERVAL || 150)
+const usePolling = envPolling !== undefined ? envPolling === 'true' || envPolling === '1' : networkFs
+const pollInterval = Number(process.env.CHOKIDAR_INTERVAL || (networkFs ? 300 : 150))
+
+// Keep Vite's pre-bundled dep cache on local disk when the repo sits on NFS, and
+// separate desktop and web dev servers so they can run side by side.
+function resolveCacheDir(): string | undefined {
+  if (networkFs) {
+    const cacheBase = process.env.XDG_CACHE_HOME || join(homedir(), '.cache')
+    const repoHash = createHash('sha1').update(rootDir).digest('hex').slice(0, 10)
+    return join(cacheBase, 'axome', 'vite', `${repoHash}-${target}`)
+  }
+  return web ? 'node_modules/.vite-web' : undefined
+}
 
 export default defineConfig({
   plugins: [tailwindcss(), sveltekit()],
@@ -43,19 +61,46 @@ export default defineConfig({
   // Prevent vite from obscuring Rust errors
   clearScreen: false,
 
-  // Desktop and web dev servers run side by side; never share a dep cache.
-  cacheDir: web ? 'node_modules/.vite-web' : undefined,
+  cacheDir: resolveCacheDir(),
 
-  // Pre-bundle Monaco worker entry points so dev doesn't re-scan them on each load.
+  // Pre-bundle heavy and eagerly imported JS packages so dev loads a few local chunks
+  // instead of hundreds of individual node_modules files over NFS.
   optimizeDeps: {
-    // Discovery is off; every dependency that needs dev pre-bundling is listed explicitly.
+    // Discovery stays off so dynamic icon/grammar modules aren't crawled into thousands of chunks.
     noDiscovery: true,
     include: [
       // Root index re-exports ~6k per-icon modules; pre-bundle it so dev loads one module, not thousands.
       '@hugeicons/core-free-icons',
-      // Markdown parsing uses CommonJS dependencies; discovery is disabled above.
+      // Markdown pipeline ships hundreds of small ESM/CJS modules loaded on initial boot.
       'unified',
       'remark-parse',
+      'remark-gfm',
+      'remark-github-blockquote-alert',
+      'remark-rehype',
+      'rehype-raw',
+      'rehype-sanitize',
+      'rehype-slug',
+      'rehype-stringify',
+      'github-slugger',
+      'unist-util-visit',
+      // Styling & diff utilities loaded eagerly on initial boot.
+      'clsx',
+      'diff',
+      'tailwind-merge',
+      'tailwind-variants',
+      ...(web
+        ? []
+        : [
+            // Tauri runtime packages loaded on desktop boot.
+            '@tauri-apps/api/app',
+            '@tauri-apps/api/core',
+            '@tauri-apps/api/event',
+            '@tauri-apps/api/webview',
+            '@tauri-apps/api/window',
+            '@tauri-apps/plugin-clipboard-manager',
+            '@tauri-apps/plugin-dialog',
+            '@tauri-apps/plugin-opener'
+          ]),
       // The diff renderer ships CommonJS dependencies and hundreds of small modules.
       '@pierre/diffs',
       '@pierre/diffs/worker',
@@ -72,6 +117,11 @@ export default defineConfig({
     port: web ? 1430 : 1420,
     strictPort: true,
     host: host || '127.0.0.1',
+    // Pre-transform the active target's CSS and entry routes while Tauri/Cargo starts up
+    // so the webview opens directly into a warm module graph.
+    warmup: {
+      clientFiles: ['./src/app.css', `./src/routes-${target}/+layout.svelte`, `./src/routes-${target}/+page.svelte`]
+    },
     hmr: host
       ? {
           protocol: 'ws',

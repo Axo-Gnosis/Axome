@@ -5,12 +5,15 @@
   import { loadIntegrationCatalog } from '$lib/features/integrations/catalog.svelte'
   import WorkbenchView from '$lib/features/app-shell/WorkbenchView.svelte'
   import { initChatLists } from '$lib/features/inbox/state.svelte'
+  import { initProjectLists } from '$lib/features/projects/state.svelte'
   import { loadShells } from '$lib/features/shells/state.svelte'
   import { reconcile } from '$lib/features/workbench/openItems.svelte'
-  import { restoreWorkbench, openDraftAt } from '$lib/features/workbench/state.svelte'
-  import { ensureTextFileSyncListeners } from '$lib/features/workbench/surfaces/text/service.svelte'
+  import { getActiveFolderPath } from '$lib/features/workbench/focus.svelte'
+  import { openFolder, openInFolder, restoreWorkbench } from '$lib/features/workbench/state.svelte'
+  import { ensureTextFileSyncListeners, openDiskFile } from '$lib/features/workbench/surfaces/text/service.svelte'
   import type { OpenTarget } from '$lib/types/backend'
   import { describeClientError, logClientError } from '$lib/utils/client-error'
+  import { isPathWithin } from '$lib/utils/paths'
   import { markDeepLinksReady } from '$lib/features/machines/deepLink'
   import { resolveWorkspaceLink } from '$lib/features/machines/state.svelte'
   import { notify } from '$lib/features/notifications/state.svelte'
@@ -22,14 +25,21 @@
     try {
       switch (target.type) {
         case 'link':
-          await openDraftAt(await resolveWorkspaceLink(target.url))
+          await openFolder(await resolveWorkspaceLink(target.url))
           break
         case 'folder':
-          await openDraftAt(target.folder_path)
+          await openFolder(target.folder_path)
           break
-        case 'file':
-          await openDraftAt(target.folder_path, [{ type: 'file', path: target.path }])
+        case 'file': {
+          // Keep the project on screen when it already contains the file; else use the owner the shell suggested.
+          const current = getActiveFolderPath()
+          const owner = current && isPathWithin(current, target.path) ? current : target.folder_path
+          await openInFolder(owner, (folder) => openDiskFile(folder, target.path, { temporary: false }), {
+            resolve: true,
+            expandTabs: true
+          })
           break
+        }
       }
     } catch (error) {
       notify.error('Failed to open path', describeClientError(error))
@@ -43,6 +53,7 @@
     let disposed = false
     let unlisten: (() => void) | undefined
     let lists: ReturnType<typeof initChatLists> | undefined
+    let projects: ReturnType<typeof initProjectLists> | undefined
     let activeWork: ReturnType<typeof initActiveWorkState> | undefined
 
     function dispose(): void {
@@ -50,6 +61,7 @@
       disposed = true
       activeWork?.dispose()
       lists?.dispose()
+      projects?.dispose()
       unlisten?.()
     }
 
@@ -72,6 +84,7 @@
         }
 
         lists = initChatLists()
+        projects = initProjectLists()
 
         await ensureTextFileSyncListeners()
         if (disposed) return

@@ -8,29 +8,28 @@
     titleExtra,
     actions,
     on = 'ground',
-    tone = 'default',
-    compact = false
+    compact = false,
+    class: className
   }: {
     title: string
     titleExtra?: Snippet
     actions?: Snippet
     on?: 'ground' | 'surface'
-    tone?: 'default' | 'warning'
     compact?: boolean
+    class?: string
   } = $props()
 </script>
 
 <PanelHeader
-  class={cn('pr-1.5 pl-2.5', on === 'surface' ? 'bg-surface' : 'bg-ground', compact && 'h-7 min-h-7 border-b-0')}
+  class={cn(
+    'pr-1.5 pl-2.5',
+    on === 'surface' ? 'bg-surface' : 'bg-ground',
+    compact && 'h-7 min-h-7 border-b-0',
+    className
+  )}
 >
   {#snippet left()}
-    <span
-      class={cn(
-        'min-w-0 truncate text-xs font-semibold tracking-wide uppercase',
-        tone === 'warning' ? 'text-warning' : 'text-muted'
-      )}
-      {title}>{title}</span
-    >
+    <span class="min-w-0 truncate text-xs font-semibold tracking-wide text-muted uppercase" {title}>{title}</span>
     {#if titleExtra}{@render titleExtra()}{/if}
   {/snippet}
   {#snippet right()}

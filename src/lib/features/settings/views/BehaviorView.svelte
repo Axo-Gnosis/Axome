@@ -60,7 +60,7 @@
   <AxoTextRow
     {fields}
     path={['homeFolder']}
-    label="Home folder"
+    label="Space folder"
     description="Where chats without a folder run on this machine. Empty uses ~/Axome."
     value={settings?.homeFolder ?? null}
     placeholder="~/Axome"

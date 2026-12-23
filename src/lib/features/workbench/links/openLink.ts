@@ -5,12 +5,12 @@ import { getErrorMessage } from '$lib/utils/client-error'
 import { hostOf, locationKey } from '$lib/utils/location'
 import { isPathWithin, toProjectRelativePath } from '$lib/utils/paths'
 import { revealPath } from '$lib/features/files/explorer.svelte'
-import { openInFolder, openDraftAt } from '$lib/features/workbench/state.svelte'
+import { openFolder, openInFolder } from '$lib/features/workbench/state.svelte'
 import { openDiskFile, openTextFile, type TextRevealTarget } from '$lib/features/workbench/surfaces/text/service.svelte'
 import { platform } from '$lib/platform'
 import { parseFilePathAndLocation, parseLinkTarget, type ParsedLinkTarget } from './parseLink'
-import { isSchemeUrl } from '$lib/utils/urls'
-import { NOTE_SCHEME, parseNoteUrl } from '$lib/features/chat/parts/parts'
+import { decodeUrlPath, isSchemeUrl, NOTE_SCHEME, parseNoteUrl } from '$lib/utils/urls'
+import { resolveMarkdownLocalPath } from '$lib/utils/mediaAssets'
 import { revealNote } from '$lib/features/notes/navigation.svelte'
 import { diskLocation } from '$lib/features/workbench/document'
 
@@ -64,28 +64,66 @@ export interface LinkOwner {
   documentPath?: string
 }
 
+export interface MarkdownLinkContext {
+  /** Project that owns opened links; relative links resolve against it when `documentPath` is absent. */
+  folderPath?: string
+  /** The document's path under `folderPath`. */
+  filePath?: string | null
+  /** The document's disk path; relative links resolve against it. */
+  documentPath?: string | null
+  sessionId?: string | null
+}
+
+/** Opens a non-`#` link from a Markdown document. */
+export function openMarkdownTarget(href: string, context: MarkdownLinkContext): void {
+  const { folderPath, filePath, documentPath, sessionId } = context
+  let target = href
+  let encoded = true
+  // Exclude scheme URLs (`issue://`, `pr://`, `mailto:`, `tel:`) and protocol-relative URLs,
+  // while letting `Cargo.toml:12` resolve as a relative file link.
+  const isRelative = !isSchemeUrl(href) && !/^(?:mailto|tel):/i.test(href) && !href.startsWith('//')
+  if (documentPath && isRelative) {
+    // Like project documents, a query is not part of the linked file's name.
+    target = href.replace(/\?[^#]*/, '')
+  } else if (filePath && isRelative) {
+    const hashIndex = href.indexOf('#')
+    const pathPart = hashIndex !== -1 ? href.slice(0, hashIndex) : href
+    const hashPart = hashIndex !== -1 ? href.slice(hashIndex) : ''
+    const resolved = resolveMarkdownLocalPath(filePath, pathPart)
+    if (resolved) {
+      target = `${resolved}${hashPart}`
+      // Resolving already decoded the path; a second pass would corrupt a literal `%`.
+      encoded = false
+    }
+  }
+  void openLink(target, folderPath ? { folderPath, sessionId, documentPath: documentPath ?? undefined } : undefined, {
+    encoded
+  })
+}
+
 export type LinkOpenResult = { handled: true; opened: boolean } | { handled: false; opened: false }
 
 /** A handled link may have failed to open, or have no separate destination. */
-export async function openLink(rawTarget: string, owner?: LinkOwner | null): Promise<LinkOpenResult> {
+export async function openLink(
+  rawTarget: string,
+  owner?: LinkOwner | null,
+  /** `encoded`: a Markdown destination, percent-decoded after its location is parsed. */
+  options: { encoded?: boolean } = {}
+): Promise<LinkOpenResult> {
   const folderPath = owner?.folderPath
+  const decode = (path: string) => (options.encoded ? decodeUrlPath(path) : path)
   try {
-    if (rawTarget.startsWith(NOTE_SCHEME)) {
-      return { handled: true, opened: await openNoteLink(rawTarget, folderPath) }
-    }
     const target = parseLinkTarget(rawTarget)
+    if (target.kind === 'uri' && target.scheme === 'note') {
+      return { handled: true, opened: await openNoteLink(target.url ?? rawTarget, folderPath) }
+    }
     const scheme = target.scheme
     if (owner?.sessionId && scheme && !['http', 'https', 'file', 'axome', 'issue', 'pr'].includes(scheme)) {
-      const url = target.url ?? rawTarget
-      const location = parseFilePathAndLocation(url)
-      const resolved = await backend.chat.resolveLink(
-        owner.folderPath,
-        owner.sessionId,
-        location.reveal ? location.filePath : url
-      )
+      const location = parseFilePathAndLocation(target.url ?? rawTarget)
+      const resolved = await backend.chat.resolveLink(owner.folderPath, owner.sessionId, decode(location.filePath))
       if (resolved.kind === 'file') {
         const opened = resolved.isDir
-          ? (await openDraftAt(await resolveFileLocationPath(resolved.path, folderPath))) !== null
+          ? (await openFolder(await resolveFileLocationPath(resolved.path, folderPath))) !== null
           : await openFileLocation(resolved.path, location.reveal, folderPath)
         return { handled: true, opened }
       }
@@ -111,15 +149,8 @@ export async function openLink(rawTarget: string, owner?: LinkOwner | null): Pro
     if (target.kind === 'file') {
       const path = target.path ?? rawTarget
       const documentFolder = owner?.documentPath && diskLocation(owner.documentPath).folderPath
-      let literal = path
-      if (documentFolder) {
-        // Parse the link's location before decoding its path, so %23 and %3A are literal bytes.
-        try {
-          literal = decodeURIComponent(path)
-        } catch {
-          /* Leave malformed escapes literal. */
-        }
-      }
+      // Parse the link's location before decoding its path, so %23 and %3A are literal bytes.
+      const literal = decode(path)
       return { handled: true, opened: await openFileLocation(literal, target.reveal, folderPath, documentFolder) }
     }
   } catch (error) {
@@ -197,7 +228,7 @@ async function handleFileScheme(
   const location = parsedUrl.hash
     ? { filePath: parsedUrl.pathname, reveal: parseFilePathAndLocation(`dummy${parsedUrl.hash}`).reveal }
     : parseFilePathAndLocation(parsedUrl.pathname)
-  return openFileLocation(decodeURIComponent(location.filePath), location.reveal, folderPath, documentFolder)
+  return openFileLocation(decodeUrlPath(location.filePath), location.reveal, folderPath, documentFolder)
 }
 
 async function handleIssueOrPrScheme(
@@ -267,7 +298,7 @@ export async function openFileLocation(
           return (await openInFolder(folderPath, (folder) => revealPath(folder, relative))) !== null
         }
       }
-      return (await openDraftAt(directory.path)) !== null
+      return (await openFolder(directory.path)) !== null
     }
 
     // Canonicalize the parent, not the filename: preserve .. through symlink parents

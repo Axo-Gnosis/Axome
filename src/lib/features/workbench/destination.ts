@@ -1,10 +1,9 @@
 // The folder picker as the one way to say where a chat lives: move an existing chat, or place the draft.
 import { getActiveChat } from '$lib/features/active-work/state.svelte'
 import { chooseDestination } from '$lib/features/browser/state.svelte'
-import type { ChatItemId } from '$lib/features/chat/identity'
 import { getChatRow } from '$lib/features/inbox/state.svelte'
 import { moveChat } from './actions.svelte'
-import { openDraftAt } from './state.svelte'
+import { openFolder, type DraftOrigin } from './state.svelte'
 
 /** Ask where to move the chat, saying so when the move will stop it first. */
 export function moveChatFrom(source: { folderPath: string; sessionId: string }, anchor?: HTMLElement): void {
@@ -23,16 +22,12 @@ export function moveChatFrom(source: { folderPath: string; sessionId: string }, 
 }
 
 /** Ask where the unsent draft should start; `origin` fences a draft that was replaced meanwhile. */
-export function startDraftAt(
-  folderPath: string,
-  origin: { key: ChatItemId; revision: number },
-  anchor?: HTMLElement
-): void {
+export function startDraftAt(folderPath: string, origin: DraftOrigin, anchor?: HTMLElement): void {
   chooseDestination({
     anchor,
     title: 'New Chat Folder',
     action: 'Start Here',
     exclude: folderPath,
-    run: async (target) => (await openDraftAt(target, undefined, origin)) !== null
+    run: async (target) => (await openFolder(target, { origin })) !== null
   })
 }

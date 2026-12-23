@@ -10,7 +10,7 @@ CREATE TABLE folder_nix_envs (
   updated_at    TEXT NOT NULL
 );
 
--- Key/value state: the saved-project catalog, window manifest, per-window
+-- Key/value state: window manifest, per-window
 -- workbench layouts, and other frontend-owned preferences.
 CREATE TABLE app_state (
   key        TEXT PRIMARY KEY,
@@ -36,15 +36,8 @@ CREATE TABLE completed_runs (
 CREATE INDEX completed_runs_finished_at ON completed_runs (finished_at);
 
 -- Sidebar cache of chat history, rebuilt from axo's session journals.
-CREATE TABLE session_index_folders (
-  folder_path  TEXT PRIMARY KEY NOT NULL,
-  refreshed_at TEXT,
-  error        TEXT,
-  warning      TEXT
-);
-
 CREATE TABLE indexed_sessions (
-  folder_path       TEXT NOT NULL REFERENCES session_index_folders (folder_path) ON DELETE CASCADE,
+  folder_path       TEXT NOT NULL,
   session_id        TEXT NOT NULL,
   title             TEXT,
   updated_at        TEXT,
@@ -52,11 +45,23 @@ CREATE TABLE indexed_sessions (
   last_message      TEXT,
   last_message_role TEXT CHECK (last_message_role IN ('user', 'agent')),
   message_count     INTEGER CHECK (message_count >= 0 AND message_count <= 4294967295),
+  icon              TEXT,
+  run_id            TEXT,
+  run_outcome       TEXT CHECK (run_outcome IN ('done', 'failed', 'interrupted')),
+  run_detail        TEXT,
   PRIMARY KEY (folder_path, session_id)
 );
 
--- Keyed by journal session ID, so an index refresh never clears an archive.
-CREATE TABLE archived_sessions (
-  session_id  TEXT PRIMARY KEY NOT NULL,
-  archived_at TEXT NOT NULL
+-- Durable chat flags keyed by journal session ID, so an index refresh never clears them.
+CREATE TABLE chat_flags (
+  session_id    TEXT PRIMARY KEY NOT NULL,
+  done          INTEGER NOT NULL DEFAULT 0 CHECK (done IN (0, 1)),
+  unseen_run_id TEXT
+);
+
+-- Folders this host remembers as projects. "Open" is client state and is not stored.
+CREATE TABLE projects (
+  folder_path TEXT PRIMARY KEY NOT NULL,
+  pinned      INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
+  opened_at   TEXT NOT NULL
 );

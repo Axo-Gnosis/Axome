@@ -31,10 +31,6 @@ export function getSelectedItem(): OpenChatItem | undefined {
   return selection ? getOpenItem(selection) : undefined
 }
 
-export function getSelectedFolder(): string | null {
-  return getSelectedItem()?.folderPath ?? null
-}
-
 export function isChatSelected(folderPath: string, sessionId: string): boolean {
   const item = getSelectedItem()
   return item?.folderPath === folderPath && (item.sessionId === sessionId || item.rootSessionId === sessionId)

@@ -24,13 +24,15 @@
   import { isSettingsOpen } from '$lib/features/settings/dialog/state.svelte'
   import { getSettingsIssueStatus } from '$lib/features/settings/state/diagnostics.svelte'
   import { isNotificationCenterOpen } from '$lib/features/notifications/state.svelte'
+  import { openBrowser } from '$lib/features/browser/state.svelte'
   import InboxNavigator from '$lib/features/inbox/InboxNavigator.svelte'
+  import { getActiveFolderPath } from '$lib/features/workbench/focus.svelte'
   import { newChat } from '$lib/features/workbench/state.svelte'
-  import { getRecoverableSeeds, getSelectedFolder } from '$lib/features/workbench/openItems.svelte'
+  import { getRecoverableSeeds } from '$lib/features/workbench/openItems.svelte'
   import { chooseSeedRecovery } from '$lib/features/workbench/seedRecovery'
   import Icon from '$lib/icons/Icon.svelte'
   import { cn } from '$lib/utils/cn'
-  import { Add01Icon, HistoryIcon, PanelLeftOpenIcon, Settings01Icon } from '@hugeicons/core-free-icons'
+  import { FolderAddIcon, HistoryIcon, LayoutAlignLeftIcon, Settings01Icon } from '@hugeicons/core-free-icons'
 
   let pinned = $derived(isLeftSidebarPinned())
   const pinShortcut = $derived(formatShortcut(getCommandShortcut('toggle-sidebar')))
@@ -38,8 +40,9 @@
   let resizing = $state(false)
   let resizeStartWidth = 0
   let resizeStartX = 0
-  let activeFolderPath = $derived(getSelectedFolder())
+  let activeFolderPath = $derived(getActiveFolderPath())
   let navigator: InboxNavigator | undefined = $state()
+  let headerEl = $state<HTMLDivElement | null>(null)
   let footerEl = $state<HTMLDivElement | null>(null)
 
   let hoverOpen = $state(false)
@@ -100,7 +103,7 @@
     if (!pinned) scheduleHoverClose()
   }
 
-  // Unpinning via either the header or a shortcut starts a fresh hover interaction.
+  // Unpinning via either the footer button or a shortcut starts a fresh hover interaction.
   $effect.pre(() => {
     if (pinned) return
     cancelHoverClose()
@@ -148,22 +151,23 @@
 >
   <aside
     data-slot={pinned ? 'left-sidebar' : 'left-sidebar-floating'}
-    aria-label="Chats"
+    aria-label="Projects and chats"
     class={cn(
       'relative flex flex-1 flex-col overflow-hidden bg-surface transition-[border-radius,box-shadow] duration-200 ease-drawer motion-reduce:transition-none',
       pinned ? 'rounded-none border-r border-edge shadow-none' : 'rounded-xl border border-edge shadow-popover'
     )}
   >
     <!-- Header -->
-    <div class="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-edge px-2">
-      <div class="flex min-w-0 items-center gap-1">
+    <div bind:this={headerEl} class="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-edge px-2">
+      <div class="flex min-w-0 items-center">
+        <AppInfo bind:open={appInfoOpen} side="bottom" anchor={headerEl} />
         <Button
           type="button"
           variant="text"
           size="xs"
           class="h-7 min-w-0 shrink justify-start truncate rounded-md px-1 py-0 text-left text-lg leading-none font-black tracking-wider text-bright uppercase hover:text-max"
           onclick={() => void newChat()}
-          title="New chat"
+          title="New chat in Space"
         >
           AXOME
         </Button>
@@ -177,21 +181,11 @@
         {/if}
         <IconButton
           size="md"
-          tooltip="New chat"
-          shortcut={formatShortcut(getCommandShortcut('new-chat'))}
-          onclick={() => void newChat()}
+          tooltip="Open project"
+          shortcut={formatShortcut(getCommandShortcut('open-folder'))}
+          onclick={() => openBrowser()}
         >
-          <Icon icon={Add01Icon} size={15} />
-        </IconButton>
-        <IconButton
-          size="md"
-          tooltip={pinned ? 'Hide sidebar' : 'Pin sidebar'}
-          shortcut={pinShortcut}
-          tooltipSide="bottom"
-          active={pinned}
-          onclick={toggleLeftSidebarPinned}
-        >
-          <Icon icon={PanelLeftOpenIcon} size={15} />
+          <Icon icon={FolderAddIcon} size={15} />
         </IconButton>
       </div>
     </div>
@@ -215,7 +209,16 @@
         <SubscriptionsApplet bind:open={subsOpen} folderPath={activeFolderPath} side="top" anchor={footerEl} />
         <MachinesApplet bind:open={serverOpen} side="top" anchor={footerEl} />
       </div>
-      <AppInfo bind:open={appInfoOpen} side="top" anchor={footerEl} />
+      <IconButton
+        size="md"
+        tooltip="Float Sidebar"
+        shortcut={pinShortcut}
+        tooltipSide="top"
+        active={!pinned}
+        onclick={toggleLeftSidebarPinned}
+      >
+        <Icon icon={LayoutAlignLeftIcon} size={15} />
+      </IconButton>
     </div>
     <ResizeDivider
       direction="col"

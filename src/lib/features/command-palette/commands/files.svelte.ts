@@ -2,7 +2,7 @@ import { File02Icon } from '@hugeicons/core-free-icons'
 import type { Command, CommandGroup } from './types'
 import { getProjectFilePaths } from '$lib/features/files/projectFiles.svelte'
 import { rankPaths } from '$lib/features/files/rankPaths'
-import { getSelectedFolder } from '$lib/features/workbench/openItems.svelte'
+import { getActiveFolderPath } from '$lib/features/workbench/focus.svelte'
 import { openTextFile } from '$lib/features/workbench/surfaces/text/service.svelte'
 import { basename, dirname } from '$lib/utils/paths'
 
@@ -64,7 +64,7 @@ export function getFilePaletteGroups(
       onSelect: onPick
         ? () => onPick(path)
         : () => {
-            if (getSelectedFolder() !== folderPath) return
+            if (getActiveFolderPath() !== folderPath) return
             void openTextFile(folderPath, path, {
               temporary: false,
               reveal: line !== null ? { kind: 'position', lineNumber: line, column: 1 } : undefined

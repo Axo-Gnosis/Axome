@@ -1,7 +1,7 @@
 // Workbench restore state is local to a desktop window or browser tab.
 //
 // Stores only view-local layout preferences:
-// - Per-folder right-pane tabs, split/work mode
+// - Per-folder right-pane tabs and pane layout
 // - Last chat with a transcript
 
 import {
@@ -9,6 +9,7 @@ import {
   type ChatDiffFile,
   type CompareFileSide,
   type DiffSource,
+  type PaneLayout,
   type PersistedRightTab,
   type RightPane,
   type RightTab
@@ -32,8 +33,7 @@ let stopped = false
 interface PersistedRightPane {
   tabs: PersistedRightTab[]
   activeIndex: number | null
-  splitOpen: boolean
-  workMode: boolean
+  layout: PaneLayout
 }
 
 interface LastChat {
@@ -311,11 +311,11 @@ function serializeRightPane(pane: RightPane): PersistedRightPane {
     if (tab.id === pane.activeTabId) activeIndex = tabs.length
     tabs.push(persisted)
   }
+  const layout: PaneLayout = tabs.length > 0 ? pane.layout : 'chat'
   return {
     tabs,
     activeIndex,
-    splitOpen: pane.splitOpen && tabs.length > 0,
-    workMode: pane.workMode
+    layout
   }
 }
 
@@ -339,11 +339,12 @@ export function loadRightPanes(): Record<string, RightPane> {
         return tab?.folderPath === path ? tab : null
       })
       const tabs = decoded.filter((tab) => tab !== null)
+      const layout: PaneLayout =
+        tabs.length > 0 && (value.layout === 'split' || value.layout === 'tabs') ? value.layout : 'chat'
       result[path] = {
         tabs,
         activeTabId: (isCount(value.activeIndex) ? decoded[value.activeIndex]?.id : null) ?? tabs.at(-1)?.id ?? null,
-        splitOpen: Boolean(value.splitOpen) && tabs.length > 0,
-        workMode: Boolean(value.workMode)
+        layout
       }
     }
     return result
@@ -398,9 +399,7 @@ function writeRightPanesNow(panes: Record<string, RightPane>): void {
   const serialized: Record<string, PersistedRightPane> = {}
   for (const [key, pane] of Object.entries(panes)) {
     const entry = serializeRightPane(pane)
-    if (entry.tabs.length > 0 || entry.workMode) {
-      serialized[key] = entry
-    }
+    if (entry.tabs.length > 0) serialized[key] = entry
   }
   writeRestoreField('rightPanes', serialized)
 }

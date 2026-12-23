@@ -52,11 +52,7 @@ use tokio::sync::watch;
 use crate::{
     errors::ApiError,
     events::{deliver, EventSink, HostEvent},
-    services::{
-        db::DatabaseService,
-        notes::NotesService,
-        session_index::{Mark, SessionIndexService},
-    },
+    services::{db::DatabaseService, notes::NotesService, session_index::SessionIndexService},
 };
 use live::{Failure, LiveSession};
 
@@ -775,7 +771,7 @@ impl AxoService {
             ))),
             host: axo::Registrations {
                 definitions: bundled::definitions(bundled::session_modes(&plans_dir)),
-                sections: Vec::new(),
+                sections: bundled::sections(),
                 tools,
                 schemes: self.host_schemes(folder),
                 commands: commands::host_commands(),
@@ -1805,7 +1801,7 @@ impl AxoService {
             };
             let target = root.unwrap_or(&held.live);
             let changed = match &index {
-                Some(index) => index.write_mark(&target.id, Mark::Done, false)?,
+                Some(index) => index.write_done(&target.id, false)?,
                 None => false,
             };
             target.pending_resume.store(false, Ordering::Release);
@@ -1964,7 +1960,7 @@ impl AxoService {
             }
             // The index takes only its own locks, so using it under the registry lock is
             // safe; its change event waits until the lock is released.
-            let changed = index.write_mark(id, Mark::Done, true)?;
+            let changed = index.write_done(id, true)?;
             let evicted = self.evict_locked(&mut sessions, id, "Session closed", true);
             (index, evicted, changed)
         };

@@ -6,8 +6,8 @@
   import Icon from '$lib/icons/Icon.svelte'
 
   let {
-    sideBySide = $bindable(true),
-    wrap = $bindable(false),
+    sideBySide = $bindable(),
+    wrap = $bindable(),
     anyExpanded = false,
     onToggleAll
   }: {

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import MarkdownRenderer from '$lib/components/markdown/MarkdownRenderer.svelte'
+  import MarkdownRenderer from '$lib/features/chat/markdown/MarkdownRenderer.svelte'
   import { Button } from '$lib/components/ui/button'
   import { Textarea } from '$lib/components/ui/input'
   import type { ChatReview } from '$lib/types/backend'

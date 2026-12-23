@@ -1,5 +1,5 @@
 <script lang="ts">
-  import CodeBlock from '$lib/components/markdown/CodeBlock.svelte'
+  import CodeBlock from '$lib/features/chat/markdown/CodeBlock.svelte'
   import { Button } from '$lib/components/ui/button'
   import { DisclosureChevron } from '$lib/components/ui/disclosure-chevron'
   import { Spinner } from '$lib/components/ui/progress'

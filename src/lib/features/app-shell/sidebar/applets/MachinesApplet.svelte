@@ -9,7 +9,7 @@
   import { machineStatus } from '$lib/features/machines/machineStatus'
   import { getMachines, isMachineConnected, machineName } from '$lib/features/machines/state.svelte'
   import { notify } from '$lib/features/notifications/state.svelte'
-  import { openDraftAt } from '$lib/features/workbench/state.svelte'
+  import { openFolder } from '$lib/features/workbench/state.svelte'
   import Icon from '$lib/icons/Icon.svelte'
   import { platform } from '$lib/platform'
   import { getErrorMessage } from '$lib/utils/client-error'
@@ -51,7 +51,7 @@
     try {
       const path = await backend.folders.workingDirectory(host)
       const folder = await selectFolder({ path })
-      if (folder) await openDraftAt(folder)
+      if (folder) await openFolder(folder)
     } catch (error) {
       notify.error('Open folder failed', getErrorMessage(error))
     }

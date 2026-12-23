@@ -1,10 +1,11 @@
 import { modelName } from '$lib/features/chat/format'
-import { splitLocation } from '$lib/utils/location'
+import { hostOf, splitLocation } from '$lib/utils/location'
 import { splitTokens } from '$lib/utils/queryTokens'
-import { calendarBoundaries, needsAttention, type Section, type InboxItem } from './items'
+import { calendarBoundaries, needsAttention, type InboxItem } from './items'
+import type { ProjectGroup } from './projectGroups'
 
-/** The `is:` facets. Each matches on its own, independent of the exclusive sections. */
-export const STATUS_FILTERS = ['pinned', 'needs', 'working', 'done'] as const satisfies readonly Section[]
+/** The `is:` facets. */
+export const STATUS_FILTERS = ['needs', 'working', 'done'] as const
 export type InboxStatusFilter = (typeof STATUS_FILTERS)[number]
 export type InboxWhenFilter = 'today' | 'week' | 'month'
 
@@ -50,7 +51,7 @@ export function modelKey(model: string): string {
 function matchesStatus(item: InboxItem, status: InboxStatusFilter): boolean {
   if (status === 'needs') return needsAttention(item)
   if (status === 'working') return item.summary.tone === 'working'
-  return item[status]
+  return item.done
 }
 
 export function matchesInboxItem(item: InboxItem, query: InboxQuery, nowMs = Date.now()): boolean {
@@ -63,12 +64,44 @@ export function matchesInboxItem(item: InboxItem, query: InboxQuery, nowMs = Dat
     if (!whens.some((when) => item.updatedMs >= { today, week, month }[when])) return false
   }
   const { path } = splitLocation(item.folderPath)
-  if (paths.length && !paths.some((needle) => path.toLowerCase().includes(needle))) return false
+  if (
+    paths.length &&
+    !paths.some((needle) => path.toLowerCase().includes(needle) || (item.isSpace && needle === 'space'))
+  ) {
+    return false
+  }
   if (!texts.length) return true
-  const hay = [item.title, item.lastMessage?.text, item.sessionId, item.model, path, item.machine]
+  const hay = [item.title, item.lastMessage?.text, item.sessionId, item.model, path, item.folder, item.machine]
     .join('\n')
     .toLowerCase()
   return texts.every((needle) => hay.includes(needle))
+}
+
+/** Matches a project row in search when no chat-only filters (`is:`, `model:`, `when:`) are active. */
+export function matchesProjectGroup(
+  project: ProjectGroup,
+  query: InboxQuery,
+  machineName: (host: string | null) => string
+): boolean {
+  if (query.statuses.length || query.models.length || query.whens.length) return false
+  const machines = project.folderPaths.map((p) => machineName(hostOf(p)))
+  if (query.hosts.length && !query.hosts.some((h) => machines.some((m) => machineKey(m).includes(h)))) return false
+  const lowerPath = project.path.toLowerCase()
+  if (
+    query.paths.length &&
+    !query.paths.some((needle) => lowerPath.includes(needle) || (project.isSpace && needle === 'space'))
+  ) {
+    return false
+  }
+  if (!query.texts.length) return true
+  const hay = [project.name, project.path, ...machines].join('\n').toLowerCase()
+  return query.texts.every((needle) => hay.includes(needle))
+}
+
+/** Query string placed in the search bar by a project's "Show Done Chats" menu item. */
+export function formatProjectDoneQuery(project: Pick<ProjectGroup, 'isSpace' | 'path'>): string {
+  if (project.isSpace) return 'is:done path:Space'
+  return /\s/.test(project.path) ? `is:done path:"${project.path}"` : `is:done path:${project.path}`
 }
 
 export interface HighlightSegment {

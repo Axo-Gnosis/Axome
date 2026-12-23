@@ -124,7 +124,7 @@ Press `F1` inside `axome-cli` for the built-in reference, or `Ctrl+P` for the Co
 | --- | --- |
 | `Esc Esc` / `Ctrl+T` | Open Session Tree |
 | `Ctrl+P` / `Alt+,` | Command Palette / Settings & Model Roles |
-| `/resume` / `Ctrl+S` | Switch chats (`Tab` for All Chats, `Alt+P` to pin, `Alt+A` for Done). Search `is:done` and reopen with `Enter` before pinning, or `path:` to filter by folder. |
+| `/resume` / `Ctrl+S` | Switch chats (`Enter` open, `Tab` scope, `Alt+A` done, `Alt+X` close, `Ctrl+N` new). Search `is:done` and reopen with `Enter`, or `path:` to filter by folder. |
 | `Ctrl+M` / `Ctrl+L` | Models & Roles / Providers & Accounts |
 | `Ctrl+D` / `Left` `Right` / `Tab` | Toggle inspector panel / switch top tabs / sub-tabs |
 | Drag seam / `<` `>` / `m` | Resize or expand inspector panel |

@@ -2,8 +2,25 @@
 // query string stays the single source of truth for what's visible; filter
 // menus toggle literal tokens in it instead of owning parallel state.
 
+/** Splits on whitespace while keeping double-quoted text inside a token (e.g. path:"my repo"). */
 export function splitTokens(query: string): string[] {
-  return query.split(/\s+/).filter(Boolean)
+  const tokens: string[] = []
+  let current = ''
+  let quoted = false
+  for (const ch of query) {
+    if (ch === '"') {
+      quoted = !quoted
+    } else if (!quoted && /\s/.test(ch)) {
+      if (current) {
+        tokens.push(current)
+        current = ''
+      }
+    } else {
+      current += ch
+    }
+  }
+  if (current) tokens.push(current)
+  return tokens
 }
 
 /** A test for "every word of `query` appears in the given text", ignoring case. An empty query matches everything. */
@@ -33,5 +50,5 @@ export function toggleToken(query: string, token: string, exclusivePrefix?: stri
     return true
   })
   if (!hadExact) next.push(token)
-  return next.join(' ')
+  return next.map((t) => (/\s/.test(t) ? t.replace(/^([^:]*:)?(.*)$/, (_, p = '', v) => `${p}"${v}"`) : t)).join(' ')
 }

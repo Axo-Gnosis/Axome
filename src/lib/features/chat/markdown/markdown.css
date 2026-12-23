@@ -1,5 +1,4 @@
 @import 'github-markdown-css/github-markdown.css';
-@reference '../../../app.css';
 
 /* GitHub markdown layout, using Axome's palette and type scale. */
 .markdown-body {
@@ -31,16 +30,26 @@
 
 /* The alert plugin emits an icon without GitHub's spacing class. */
 .markdown-body .markdown-alert-title {
-  @apply gap-2;
+  gap: calc(var(--spacing) * 2);
 }
 
 /* Restore browser markers removed by Tailwind's preflight. */
 .markdown-body ul {
-  @apply list-disc;
+  list-style-type: disc;
 }
 
 .markdown-body ol {
-  @apply list-decimal;
+  list-style-type: decimal;
+}
+
+/* Tall screenshots must not take over the transcript; a click opens the file. */
+.markdown-body img {
+  max-height: calc(var(--spacing) * 96);
+}
+
+/* A code span that names a file keeps its chip look; only hover shows the link. */
+.markdown-body a.axome-code-link {
+  color: inherit;
 }
 
 /* Isolate CodeBlock raw code from github-markdown-css pre/code rules. */

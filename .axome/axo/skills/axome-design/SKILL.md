@@ -57,7 +57,7 @@ Four steps, darkest to lightest. Every element sits on exactly one.
 | Token     | Hex       | Where it lives                                                                                           |
 | --------- | --------- | -------------------------------------------------------------------------------------------------------- |
 | `ground`  | `#131313` | App background, terminal pane, editor canvas, active project tab fuses with this.                        |
-| `surface` | `#201c1a` | Title bar, sidebars, panel headers, inputs, default buttons, Home project cards.                         |
+| `surface` | `#201c1a` | Sidebars, panel headers, tab bars, inputs, default buttons. |
 | `raised`  | `#2f2926` | Active sidebar tabs, command palette body, cards inside a panel, tooltip/dropdown body.                   |
 | `overlay` | `#3c3532` | Menus, context menus, tooltips when they need extra lift above a `raised` surface.                       |
 
@@ -131,8 +131,6 @@ Session state lives on **status dots**, not on badges or alert banners. Inbox ro
 
 **User override:** Settings → Appearance → Typography (`typography` in global `settings.jsonc`) puts a freeform family ahead of each bundled chain at runtime; terminals may override the code font. Components therefore reference `font-sans` / `font-mono` / `var(--font-*)` and never hardcode a family; canvas-measured surfaces (Monaco, xterm) read `settings/state/typography.svelte.ts`.
 
-**Brand exception:** OMP provider wordmark may use bundled Plantin MT Pro via `--font-plantin`.
-
 Mono is for _data_: session IDs, file paths, kbd keys, timestamps, branch names, kicker labels, terminal output.
 
 ### 3.2 Scale
@@ -174,7 +172,7 @@ All sizes ship as Tailwind utilities (`text-2xs` … `text-5xl`). Use the named 
   - **9–11px** — badges, status glyphs.
   - **12px** — inline with `text-sm` chrome (kbd hints, command palette icons).
   - **14–16px** — buttons, menu items, panel header actions.
-  - **18px** — titlebar logo.
+  - **14px tall** — the Axome logo in the sidebar header.
   - **28–30px** — empty-state hero icons.
 - Color inherited from `color:`. Match the surrounding text role (`text-muted` secondary, `text-bright` hover, `text-accent` active, `text-danger`/`text-success`/`text-warning` for semantics).
 - Config-supplied names (task icons) render through `$lib/icons/NamedIcon.svelte` with a required fallback.
@@ -185,12 +183,8 @@ All sizes ship as Tailwind utilities (`text-2xs` … `text-5xl`). Use the named 
 
 Raw assets live under `src/lib/assets/` and are imported (`?url`), never served from a public folder, so Vite hashes them and a missing file fails the build. There is no `static/` directory.
 
-- `axome.svg` — app logo. `github.svg`, `nixos.svg`.
-- Provider marks and wordmarks: `providers/*.svg`, wired in `src/lib/features/sessions/providers/catalog.ts`.
+- `axome.svg` — app logo, cropped to its artwork: size it by height (`h-3.5 w-auto`), never in a square box. `github.svg`, `nixos.svg`.
 - Monochrome marks (wordmarks, Nix) paint through `MaskIcon` so they take the text color. Supply `label` for meaningful standalone images; omit it for decorative marks inside labelled controls.
-- Generic options are not brands: Terminal and New File use Hugeicons (`TerminalIcon`, `FilePlusCornerIcon`) via `HarnessIcon`, colored by tokens like any other UI icon.
-
-**Provider presence rule.** Provider logos render full-color when the provider is detected, `grayscale + 50% opacity` when not. This is how Axome communicates "connected vs not available" — no extra dot, no extra label.
 
 ### 4.3 File-type icons
 
@@ -210,7 +204,7 @@ Values are Tailwind v4's: `rounded-sm` and bare `rounded` are both 4px (v3's 2px
 
 | Utility        | Size   | Use                                                                                                             |
 | -------------- | ------ | --------------------------------------------------------------------------------------------------------------- |
-| `rounded-none` | 0      | Title bar chrome, tabs, activity bar icons, window controls, panel headers. The default for chrome.             |
+| `rounded-none` | 0      | Sidebar and tab bar chrome, tabs, panel headers. The default for chrome.                                        |
 | `rounded`      | 4px    | Inputs, select triggers, the segmented `TabsList`. The lightest rounding that reads as "this element is a control." |
 | `rounded-sm`   | 4px    | Checkbox, menu items, `Chip`.                                                                                   |
 | `rounded-md`   | 6px    | Kbd chips, `ToggleChip`, code blocks.                                                                           |
@@ -219,7 +213,7 @@ Values are Tailwind v4's: `rounded-sm` and bare `rounded` are both 4px (v3's 2px
 | `rounded-2xl`  | 16px   | `Dialog.Content` only. The largest radius in the app.                                                           |
 | `rounded-full` | 9999px | Status dots, badges, switch, slider, avatars.                                                                   |
 
-**Rule.** Chrome (title bar, sidebars, tabs) is square. Only things that _detach from_ the chrome — buttons, dialogs, menus, tooltips, the command palette — carry rounding. Status dots are circles because they are dots.
+**Rule.** Chrome (sidebars, tab bars, tabs) is square. Only things that _detach from_ the chrome — buttons, dialogs, menus, tooltips, the command palette — carry rounding. Status dots are circles because they are dots.
 
 ---
 
@@ -261,7 +255,7 @@ Elevation shadow is reserved for **floating surfaces only**. Cards, buttons, inp
 
 | Class                  | What it does                                  | Where                                                   |
 | ---------------------- | --------------------------------------------- | ------------------------------------------------------- |
-| `beam-sweep`            | 3s horizontal gradient sweep                  | Active project tab underline only.                      |
+| `beam-sweep-x` / `beam-sweep-y` | 3s horizontal or vertical gradient sweep | `TabBeam` loading track (used by `NotificationItem.svelte`). |
 | `animate-working-wave` | 3s muted → peach foreground color wave       | Live chat “Working for …” label only.                   |
 | `animate-working-dot`  | Staggered muted → peach color activity       | The three inline dots beside the live working label.   |
 
@@ -317,8 +311,9 @@ Axome is dense but not cramped. Stay on the Tailwind 4px scale. Common rhythms:
 
 Fixed chrome dimensions (these are load-bearing):
 
-- Title bar: **36px** min height.
-- Sidebar rail: **36px** wide (`RAIL_WIDTH_CLASS`, `w-9`), matches the title bar's logo column.
+- Window header line: **36px** (`h-9`). The left sidebar header, the tab strip and the right panel's title (`SidebarPanel`) sit side by side, so their bottom borders must form one line. Headers further down stay at 32px (`PanelHeader`).
+- Window footer line: **36px** (`h-9`), for the same reason: the left sidebar footer and the terminal status bar. The logo opens the sidebar header; the **Float Sidebar** toggle closes the footer.
+- Sidebar rail: **36px** wide (`RAIL_WIDTH_CLASS`, `w-9`), matches the left sidebar's logo column and the tab bar's **Expand tabs** button column.
 - Kbd chip: **24px** tall (`h-6`).
 - Status dot: **8px** circle.
 
@@ -425,11 +420,11 @@ Rules:
 ### 11.2 Button
 
 `variant`: `default | ghost | text | outline | destructive | accent`
-`size`: `default | sm | xs | icon | icon-sm`
+`size`: `default | sm | xs | icon`
 
 | Variant     | Classes                                                                           |
 | ----------- | --------------------------------------------------------------------------------- |
-| default     | `bg-surface border border-edge text-fg hover:border-accent/40 hover:text-bright` (matches the Home project card) |
+| default     | `bg-surface border border-edge text-fg hover:border-accent/40 hover:text-bright`  |
 | ghost       | `bg-transparent border-none text-muted hover:bg-surface hover:text-bright`        |
 | text        | `bg-transparent border-none rounded-none text-muted hover:text-bright`            |
 | outline     | `bg-transparent border border-edge text-fg hover:border-accent hover:text-bright` |
@@ -441,14 +436,13 @@ Rules:
 | default | `px-4 py-2 text-base`  |
 | sm      | `px-3 py-1.5 text-sm`  |
 | xs      | `px-2.5 py-1 text-xs`  |
-| icon    | `w-7 h-7 p-0`          |
-| icon-sm | `w-5 h-5 p-0`          |
+| icon    | `size-7 p-0`           |
 
 Base: `inline-flex shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-lg font-medium transition-colors focus-visible:shadow-focus-ring focus-visible:outline-none disabled:pointer-events-none disabled:opacity-50`. Labels never wrap or squeeze; constrain the surrounding layout instead.
 
 ### 11.3 IconButton
 
-Wraps `Button` with tooltip + `aria-label`. Always accepts `tooltip: string` and an optional `shortcut: string`. For titlebar/chrome flat icon buttons, use a `shape: 'flat'` variant (see roadmap — not yet landed).
+Ghost icon-only button (`iconButtonVariants`: `size`: `sm` `w-5 h-5` default | `md` `w-7 h-7`; `tone`: `default` | `danger`; `active`: `boolean`) with optional `tooltip: string` (which also drives `aria-label`; omit only when nested inside another tooltip or covered by `ariaLabel`) and optional `shortcut: string`.
 
 `active` also supplies `aria-pressed`: omitted for non-toggles, explicitly `false` for inactive toggles. Tooltip placement defaults to `bottom`; callers specify only other sides.
 
@@ -500,13 +494,9 @@ Active states (`working`, `danger`) may add a 3px halo via `shadow-[0_0_0_3px_rg
 
 ### 11.8 Tab
 
-**Project variant** (lives in titlebar): `h-8 rounded-none`. Active = `bg-raised text-bright border border-edge border-b-0` + animated **bottom** accent line (2px, `bg-accent`, `beam-sweep` 3s). Inactive = `hover:bg-raised hover:text-bright`.
+**Split-pane tab** (`TabButton` inside `TabStrip`, `RightSplitPane.svelte`): `h-full shrink-0 gap-1.5 border-r border-edge/50 pr-1.5 pl-2.5 text-xs`. Active = `bg-ground text-bright`. Inactive = `bg-transparent text-muted hover:bg-raised/60 hover:text-fg`. No beam; the background change is the indicator. Temporary (preview) tabs render italic until promoted via double-click.
 
-The beam is always `accent`. Session state is carried by the status dot inside the tab, not by the beam color.
-
-**Pane variant** (sessions/files/diffs/commits): `self-stretch text-sm`. Active = `bg-surface text-fg`. No beam; the bg change is the indicator. Temporary (preview) tabs render italic until promoted via double-click.
-
-Close affordance: hidden until hover, `text-muted hover:bg-edge hover:text-bright`.
+Close affordance (`Cancel01Icon`, 12px): `opacity-70` on active, `opacity-0` on inactive, revealing to `opacity-100` on hover/focus, `text-muted hover:bg-overlay hover:text-bright`.
 
 `TabButton` keeps its native `auxclick` listener bound and checks the optional consumer callback inside it. Locking disables the callback, not the listener; conditionally removing a spread handler can leave a stale native listener calling `undefined`.
 
@@ -542,13 +532,9 @@ Shortcut = `<span>` with `ms-auto ps-6 text-xs text-subtle`, placed last in an i
 
 Separator = `mx-2 my-1 h-px bg-edge`.
 
-### 11.11 MagicCard (exception)
+### 11.11 Reserved (former decorative card removed)
 
-`src/lib/components/ui/magic-card/MagicCard.svelte` is the **one** decorative surface in the system. At rest it is the Home project card: `bg-surface`, 1px `edge` border, `rounded-lg`, no scale. On hover its border lights with a cursor-following radial gradient in the option's own colors (`gradientFrom` → `gradientTo`), and the fill lifts toward `raised` around the cursor.
-
-The two cursor gradients have a fixed 200px radius; the spotlight uses `var(--color-raised)` at 0.8 opacity. Only `gradientFrom` / `gradientTo`, `disabled`, `onclick`, children and class are public knobs.
-
-**Scope is tight:** currently used only on the new tab page's start options (providers, Terminal, New File). Do not extend to other surfaces without updating this doc first. If a new use case appears, propose it.
+Do not add decorative gradient cards. Use `bg-surface` with a 1px `edge` border and surface steps instead.
 
 ### 11.12 Command palette
 
@@ -570,9 +556,13 @@ Variants: `info` (use `accent`), `success`, `warning`, `danger`. Leading icon us
 
 ### 11.15 Rail and applets
 
-Everything at the sidebar rail is a `RailButton` (`app-shell/sidebar/RailButton.svelte`): an `IconButton size="md"` with a right-side tooltip, `active` pinning the hover look, and a bottom-right `StatusDot corner` unless the status is idle. Bits triggers wrap it through their `child` snippet.
+Everything on the right rail and in the sidebar footer uses `RailButton` (`app-shell/sidebar/RailButton.svelte`): an `IconButton size="md"` with `tooltipSide` (default `'right'`), `active` pinning the hover look, and a bottom-right `StatusDot corner` unless `status` is idle or `showStatusDot` is `false`. Bits triggers wrap it through their `child` snippet.
 
-An **applet** is any item docked at the rail foot. Foot order: Nix, then Remotes (desktop) or Server (web), then Notifications, then the temporary app menu (`AppMenu`, a hamburger dropdown slated for removal), then Settings (a plain `RailButton` that opens the Settings window and carries the settings-issue dot). Panel applets (Nix, Remotes, Server) wrap the button in `RailApplet`: a popover with a header (icon tile, label, status line), a body and an action row. Every applet:
+- **Left sidebar header** (`LeftSidebar.svelte`, `h-9`): `AppInfo` (Axome logo wrapping `RailApplet` with runtime stats and GitHub link) + **AXOME** button (starts a new chat in Space); right side has conditional **Recover plan chat** (`HistoryIcon`, when recoverable seeds exist) + **Open project** (`FolderAddIcon`).
+- **Left sidebar footer** (`LeftSidebar.svelte`, `h-9`): **Settings** (`RailButton`, opens Settings and carries the settings-issue dot), **Notifications** (`NotificationsApplet`), **Subscriptions** (`SubscriptionsApplet`, `showStatusDot={false}`), **Machines** (`MachinesApplet`), and on the right the **Float Sidebar** toggle (`IconButton`, `LayoutAlignLeftIcon`, `active={!pinned}`, `toggle-sidebar` / `Ctrl+Alt+B`).
+- **Right rail** (`UnifiedRightRail.svelte`, `w-9`): project panels **Files** (`FolderOpenIcon`), **Git** (`GitBranchIcon`, change-count badge and operation dot), and **Notes** (`NoteIcon`); a hairline divider and active chat panels via `ChatRailItems` (**Session** `ProgressRing`, **Toolbox**, **Session Files**, conditional **Memory**, **Subagents & Teams**, **Background Jobs**, conditional **Plan**); **Nix** (`NixApplet`) docked at the bottom.
+
+Panel applets (`AppInfo`, `NotificationsApplet`, `SubscriptionsApplet`, `MachinesApplet`, `NixApplet`) wrap `RailApplet`: a popover with a header (icon tile, label, status line), a body, and an optional action row. Every applet:
 
 - renders nothing when it has nothing to offer;
 - exposes its state as one `ToneStatus { tone, text }`; the corner dot, the tooltip `"<label> · <text>"`, the aria name and the panel status line all derive from it, so state is never shown by colour alone;
@@ -583,7 +573,7 @@ An **applet** is any item docked at the rail foot. Foot order: Nix, then Remotes
 
 `ui/progress`: `Spinner` is the one loading indicator: Hugeicons `RefreshCwIcon` rendered by `Icon`, whose paths spin around the viewBox center (`*:origin-[12px_12px] *:animate-spin`). Never spin the element box: at fractional display scales WebKit snaps a spinning layer to device pixels and the glyph swings off-center. It paints in `currentColor`, so tint it with a text class (`text-muted` in headers, inherited inside filled chips). Pass `label` when it is the only loading cue; it then reads as `role="status"`.
 
-Views that keep themselves current carry no Refresh buttons; a section shows a `Spinner` beside its heading or in its toolbar only while a background refresh runs. A view with no live source, like Home's activity map, keeps its Rescan button and swaps the icon for `Spinner` while scanning. Don't hand-roll another spinning icon.
+Views that keep themselves current carry no Refresh buttons; a section shows a `Spinner` beside its heading or in its toolbar only while a background refresh runs. A view with no live source keeps its Rescan button and swaps the icon for `Spinner` while scanning. Don't hand-roll another spinning icon.
 
 ### 11.17 Settings
 
@@ -612,19 +602,29 @@ Every model choice uses `ModelPicker` (`features/chat/elements/model-picker`), n
 
 Markdown files open in **Writing**, a CodeMirror view (`renderers/codemirror/markdown/`) over the file's Monaco model; **Source** is Monaco itself. Writing's colours live in its CodeMirror themes as `var(--color-*)`, never hex. The canvas is `ground`; prose is `font-sans` at `text-base` with a 1.6 line height, and Markdown syntax is hidden away from the selection. `.mdx` opens in Source by default; the view and width are remembered per machine. The tab header carries Writing's widths as a `Tabs` group (Narrow `88ch`, Wide `120ch` default, Full), then a Writing | Source `Tabs` group, last before Save so it never moves when the widths hide. Code fences and frontmatter sit on `surface`. Alerts use the preview's semantic colours (note `accent`, tip `success`, important `pink`, warning `warning`, caution `danger`) as a 0.25em left border and title colour. Find and Go to Line are `raised` floating panels with `shadow-popover`, anchored top right, square on top and 8px on the bottom corners; their controls are `Input` and `IconButton`.
 
-### 11.21 Inbox rows
+SVG files follow the same shape: a Preview | Source `Tabs` group, Preview by default, remembered per machine. The picture fits the pane over a `subtle`/`muted` checkerboard, so black and white artwork both show through transparency.
 
-Only in the chat inbox, use a short reason with a Hugeicons glyph or the shared Spinner **instead of** a status dot. Waiting questions, reviews and interruptions use warning, failures danger, work accent, replies bright. Unread titles are semibold. Pinning changes the section, not the row treatment. Attention rows size to their content (`py-2`, up to two preview lines) and render in normal flow with Pinned; virtualized lists use 46px for regular chats and 26px for Done; search rows are a fixed 64px in normal flow. Use SidebarRow’s top-end actions; only the title yields space. Keep the reason readable before the time or path.
+### 11.21 Sidebar project groups and chat rows
 
-Use `getPathColor` for folder text only (remote machine stays muted). Only the selected chat repeats that color on a 3px left edge with a 10px glow and a 270° wash (18/8/1.5% at 0/46/100%, 22/10/3% on hover). Keep the peach focus ring independent of selection and hover instant. No other sidebar gets this treatment.
+The left sidebar has one unified tree: **Space** at the top (no section heading, `Saturn01Icon` prefix, hairline divider below), then **Pinned**, **Active**, and **Recent** as `SidebarDivision`s with a count. Empty sections disappear. Projects across machines with the exact same path merge into one group.
 
-### 11.22 Chat header and hero
+**Project rows** (`ProjectGroupRow`): one 28px line (`h-7`, `pl-2.5` matching section headers and chat rows) with a 13px path-colored icon (`Saturn01Icon` on Space, `FolderOpenIcon` when expanded with chats, `Folder01Icon` when collapsed or empty) and the project name in `getPathColor`. At rest, expanded projects show only their combined terminal count (`TerminalIcon` + count, `text-accent` running or `text-danger` failed) when non-zero; collapsed projects show chat count (`Message01Icon` + count, colored by highest attention tone) and terminal count. Hovering or keyboard focus swaps the counts for **Collapse/Expand** (only when the project has chats) and **+** (`Add01Icon`, New Chat Here). Clicking a project expands it if collapsed and opens its empty new-chat stage; middle-clicking collapses/expands it. Highlighted with `.sidebar-current` when its new-chat draft is selected.
 
-**Header** (`ChatHeader`, through `Conversation`'s `header` slot, outside the scroller): `flex h-10 items-center gap-2` on `ground`, no border, spanning the pane (`px-2`) rather than the transcript column. A 28px `IconButton` holds the chat's icon in `text-accent`; the title is a `TitleField` at `text-base font-semibold` (text that becomes an `Input` when clicked). Turns fade under the header once the transcript is scrolled.
+**Chat rows** (`InboxRow` / `InboxRowContent`): aligned flush with section headers and project rows (`pl-2.5`), with a `13px` icon (`NamedIcon`, fallback `MessagesSquareIcon`), right-aligned age on the title row (hidden on hover/focus when a quick action is available), and adaptive height — **1 line** when local, default branch (`main`/`master`/none), and idle; **2 lines** when remote, non-default branch, offline, or working (`machine`, `GitBranchIcon` + branch, state glyph/`Spinner`); **3 lines** for `Question`, `Review`, `Failed`, `Interrupted`, and `New reply` (2-line detail). Middle-clicking marks an idle chat Done or stops a busy chat. Use Hugeicons glyphs or the shared `Spinner` **instead of** status dots: waiting/interrupted use `warning`, failures `danger`, work `accent`, replies `bright`. Unread titles are semibold; viewing clears unread emphasis while questions/reviews stay until resolved and failures/interruptions stay until the next turn. **Done** chats are excluded from the tree and opened via search (`is:done`) or a project’s **Show Done Chats** menu item. Search rows always render all three rows: title + timestamp, `[machine:]project` + `GitBranchIcon` + branch + state, and `You:`/`Agent:` preview.
+
+Use `getPathColor` for project names (remote machine stays muted). Only the selected chat or active project draft repeats that color on a 3px left edge with a 10px glow and a 270° wash (18/8/1.5% at 0/46/100%, 22/10/3% on hover): the shared `.sidebar-current` class in `app.css`, fed by `--path-color`. Keep the peach focus ring independent of selection and hover instant.
+
+### 11.22 Chat header, empty stage, and split chat toggle
+
+**Header** (`ChatHeader`, through `Conversation`'s `header` slot, outside the scroller): `flex h-9 min-w-0 items-center gap-2` on `ground`, no border, spanning the pane rather than the transcript column so it aligns vertically with the 36px sidebar and tab headers. A 28px `IconButton` holds the chat's icon (`NamedIcon`, fallback `MessagesSquareIcon`) in `text-accent`; the title is a `TitleField` at `text-base font-semibold` (text that becomes an `Input` when clicked). When split tabs exist for the folder, a 28px `IconButton` at the far right switches `PaneLayout` (`'chat' | 'split' | 'tabs'`) to `'chat'` (`SquareChevronRightIcon`, "Expand chat") and flips to `SquareChevronLeftIcon` ("Show tabs") to restore `'split'`. Turns fade under the header once the transcript is scrolled.
 
 **Folder** (`ChatFolder`, in the composer toolbar after Attach): a `ghost` `sm` button like the model picker at the other end (`max-w-64 hover:bg-raised`), no icon, the path in mono with its leading part `text-subtle` and the folder name in `getPathColor`. The leading part truncates first. A folder that no longer exists is `text-danger`, its path struck through.
 
-**Hero** (new-chat stage only): one headline pair, `text-4xl font-bold text-bright` over `text-base text-muted`, entering through `BlurFade` (0.5s, 10px). No mark. The stage sits on the composer: bottom-left of the transcript column and as wide as the input, with the persona cards (one row of four `default` buttons, the rest behind a `text` **All agents** toggle) between the headline and the composer. One pair per draft; it never changes while the draft is on screen.
+**Empty stage** (`ChatEmptyStage`, new-chat / empty-project stage): sits on the composer, bottom-left of the transcript column and as wide as the input. One headline pair (`text-4xl font-bold text-bright` over `text-base text-muted`) via `BlurFade`, persona cards (one row of four `default` buttons, rest behind `text` **All agents**), a **Which machine?** radio row of `default` cards (`ComputerIcon` / `ServerStack01Icon` + branch or `Offline`) whenever more than one machine has the project path, and a compact row of three `default` `sm` buttons above the composer (**Find a File**, **New Terminal**, **Show Files**).
+
+**Expand tabs** (`RightSplitPane`): the 36px tab bar starts with a `w-9` bordered cell (`border-r border-edge`) holding an `IconButton` (`size="md"`) using `SquareChevronLeftIcon` ("Expand tabs") to set `PaneLayout` to `'tabs'` and hide the chat column, flipping to `SquareChevronRightIcon` ("Show chat") to restore `'split'`. Opening an external file passes `expandTabs: true`, setting `PaneLayout` to `'tabs'`. Selecting any chat or closing the last tab restores chat automatically. The right rail holds no split toggle, and the left sidebar header keeps a conditional **Recover plan chat** (`HistoryIcon`) button beside **Open project** (`FolderAddIcon`).
+
+**Turn rail** (`TurnRail`): one 6px `bg-subtle/80` dot per turn down the right edge, the current one 8px `bg-bright`, hovered `bg-muted`. Past 30 turns, tens fold into 6×14px pills, except the ten you are in and its nearer neighbour. Tens count from the first turn so a pill never changes meaning. A dot previews its turn, a pill lists its ten prompts. A rail taller than the pane scrolls to keep the current dot in view.
 
 **Icon picker**: a `Dialog` at `max-w-[420px]` with a `SearchInput` over a 10-column grid of 28px `IconButton`s (16px icons, slug as tooltip, the current one `active`), `ghost` footer actions.
 
@@ -653,7 +653,7 @@ Use `getPathColor` for folder text only (remote machine stays muted). Only the s
 - Don't nest same-level surfaces.
 - Don't use `ring-*`. Use `shadow-focus-ring` or border-swap.
 - Don't use `shadow-sm` / `shadow-md` / other Tailwind default shadows.
-- Don't gradient-fill backgrounds. Exceptions: MagicCard, inbox selection (§11.21), and the chat's two `ground → transparent` scroll fades, above the composer and under the header (scrims over scrolling content, not decoration).
+- Don't gradient-fill backgrounds. Exceptions: the selected inbox or project row (§11.21), and the chat's two `ground → transparent` scroll fades, above the composer and under the header (scrims over scrolling content, not decoration).
 - Don't write `<slot>`. Children are `Snippet` props rendered with `{@render children()}`.
 - Don't emoji. Don't unicode-icon. Don't exclamation-mark in chrome.
 - Don't reach for `bits-ui` in feature code. Use `ui/*` wrappers.

@@ -2,6 +2,7 @@ import { backend } from '$lib/api/backend'
 import { OUTCOME_UNKNOWN } from '$lib/api/client.protocol'
 import type { ChatSinks } from '$lib/api/client.streams'
 import { createAskDraft, parseAskBlocks } from '$lib/features/chat/elements/ask/askDocument'
+import { installPlatform, type Platform } from '$lib/platform'
 import type { ChatModelCatalog, ChatPart } from '$lib/types/backend'
 import { useRunes, useScratchStorage } from './testStorage'
 import assert from 'node:assert/strict'
@@ -25,7 +26,9 @@ const {
   selectOpenItem
 } = await import('./openItems.svelte')
 const { flushWorkbench } = await import('./persistence')
-const { newChat, openChat, openDraftAt, openInFolder, openSeededChat, recoverSeed } = await import('./state.svelte')
+const { getPaneLayout, openTextTab, setPaneLayout, closeRightTabs } = await import('./rightPane.svelte')
+const { chatsHomeLabel, initMachines } = await import('$lib/features/machines/state.svelte')
+const { newChat, openChat, openFolder, openInFolder, openSeededChat, recoverSeed } = await import('./state.svelte')
 
 const folderPath = '/project'
 const catalog: ChatModelCatalog = {
@@ -39,6 +42,7 @@ const catalog: ChatModelCatalog = {
 
 function workbench(t: TestContext) {
   const restoreRunes = useRunes()
+  installPlatform({ clientId: 'chat-views', native: null } as Platform)
   const resolve = t.mock.method(backend.folders, 'resolve', async (path: string) => ({ path }))
   const claim = t.mock.method(backend.folders, 'claim', async () => {})
   const release = t.mock.method(backend.folders, 'release', async () => {})
@@ -50,6 +54,7 @@ function workbench(t: TestContext) {
     dispose() {}
   }))
   const close = t.mock.method(backend.chat, 'close', async () => {})
+  const opened = t.mock.method(backend.projects, 'opened', async () => {})
   const restoreStorage = useScratchStorage()
   t.after(async () => {
     try {
@@ -66,7 +71,7 @@ function workbench(t: TestContext) {
       restoreRunes()
     }
   })
-  return { resolve, claim, release, create, attach, close }
+  return { resolve, claim, release, create, attach, close, opened }
 }
 
 function text(text: string): ChatPart[] {
@@ -85,7 +90,7 @@ async function confirm(answer: boolean) {
 test('a background draft whose session the service retired keeps its view, text and folder', async (t) => {
   const { create, attach } = workbench(t)
 
-  const id = await openDraftAt(folderPath)
+  const id = await openFolder(folderPath)
   assert.ok(id)
   const controller = chats.getController(id)!
   await controller.attach()
@@ -111,6 +116,106 @@ test('a background draft whose session the service retired keeps its view, text 
   )
   assert.equal(getSelectedItem()?.key, stored)
   assert.deepEqual(getNotifications(), [])
+})
+
+test('opening a project starts a draft, and hiding chat clears when tabs close or a chat opens', async (t) => {
+  const { opened } = workbench(t)
+  const chat = await openChat({ folderPath, sessionId: 'stored' })
+  assert.ok(chat)
+
+  // Opening a folder with a tab and expandTabs fills the workspace until toggled back or tabs close.
+  await openInFolder(
+    folderPath,
+    (path) => openTextTab(path, { kind: 'disk', path: `${path}/README.md` }, { temporary: false }),
+    { expandTabs: true }
+  )
+  assert.equal(getPaneLayout(folderPath), 'tabs')
+  setPaneLayout('split', folderPath)
+  assert.equal(getPaneLayout(folderPath), 'split')
+  setPaneLayout('tabs', folderPath)
+  assert.equal(getPaneLayout(folderPath), 'tabs')
+
+  // Switching to chat collapses the split pane; showing tabs restores split view.
+  setPaneLayout('chat', folderPath)
+  assert.equal(getPaneLayout(folderPath), 'chat')
+  // Opening a chat while collapsed keeps tabs collapsed.
+  await openChat({ folderPath, sessionId: 'stored' })
+  assert.equal(getPaneLayout(folderPath), 'chat')
+  setPaneLayout('split', folderPath)
+  assert.equal(getPaneLayout(folderPath), 'split')
+
+  // Clicking a chat while tabs are expanded switches to split without collapsing tabs.
+  setPaneLayout('tabs', folderPath)
+  await openChat({ folderPath, sessionId: 'stored' })
+  assert.equal(getPaneLayout(folderPath), 'split')
+
+  // Closing the last tab while tabs are expanded resets layout to chat, and empty panes stay in chat.
+  setPaneLayout('tabs', folderPath)
+  assert.equal(getPaneLayout(folderPath), 'tabs')
+  await closeRightTabs(() => true)
+  assert.equal(getPaneLayout(folderPath), 'chat')
+  setPaneLayout('tabs', folderPath)
+  assert.equal(getPaneLayout(folderPath), 'chat')
+
+  // Opening a project always lands on its empty new-chat stage (never jumps into a saved chat).
+  assert.equal((await openFolder('/other')) !== null, true)
+  assert.equal(getActiveFolderPath(), '/other')
+  assert.equal(getDraft()?.folderPath, '/other')
+  assert.equal((await openFolder(folderPath)) !== null, true)
+  assert.equal(getActiveFolderPath(), folderPath)
+  assert.equal(getDraft()?.folderPath, folderPath)
+  assert.notEqual(getSelectedItem()?.key, chat)
+  assert.ok(opened.mock.calls.some((call) => (call.arguments as unknown[])[0] === '/other'))
+})
+
+test('recordProjectOpened fires once for same-folder and cross-folder openInFolder, and never for Space', async (t) => {
+  const { opened } = workbench(t)
+  const hadEffect = Object.getOwnPropertyDescriptor(globalThis, '$effect')
+  Object.defineProperty(globalThis, '$effect', {
+    configurable: true,
+    value: Object.assign((fn: () => void) => fn(), { root: (fn: () => void) => (fn(), () => {}) })
+  })
+  t.after(() => {
+    if (hadEffect) Object.defineProperty(globalThis, '$effect', hadEffect)
+    else Reflect.deleteProperty(globalThis, '$effect')
+  })
+  t.mock.method(backend.chats, 'home', async () => '/home')
+  t.mock.method(backend.folders, 'home', async () => '/home')
+  const listeners = Promise.withResolvers<() => void>()
+  t.mock.method(backend.machines, 'onChanged', () => listeners.promise)
+  t.mock.method(backend.machines, 'onStatus', async () => () => {})
+  t.mock.method(backend.settings, 'onChanged', async () => () => {})
+  const stopMachines = initMachines()
+  t.after(() => {
+    stopMachines()
+    listeners.resolve(() => {})
+  })
+  await setImmediate()
+  assert.equal(chatsHomeLabel(null), '/home')
+
+  // Seed an initial draft in /project, then switch to /other via openInFolder (cross-folder).
+  assert.ok(await openFolder(folderPath))
+  opened.mock.resetCalls()
+  assert.equal(await openInFolder('/other', () => 'cross'), 'cross')
+  assert.deepEqual(
+    opened.mock.calls.map((call) => call.arguments[0]),
+    ['/other']
+  )
+
+  // Calling openInFolder in the already active /other folder (same-folder) fires once.
+  opened.mock.resetCalls()
+  assert.equal(await openInFolder('/other', () => 'same'), 'same')
+  assert.deepEqual(
+    opened.mock.calls.map((call) => call.arguments[0]),
+    ['/other']
+  )
+
+  // Space opens never record a project open, whether via openFolder or newChat().
+  opened.mock.resetCalls()
+  assert.ok(await openFolder('/home'))
+  removeOpenItems(() => true)
+  assert.ok(await newChat())
+  assert.equal(opened.mock.callCount(), 0)
 })
 
 test('a chat whose folder is gone opens without a folder claim', async (t) => {
@@ -254,15 +359,15 @@ test('Done cannot discard a replacement controller even with byte-identical inpu
 test('denied and cancelled moves keep selection, release claims and never append a destination seed', async (t) => {
   const { claim, release, close } = workbench(t)
   const parts: ChatPart[] = [...text('draft'), { type: 'file', path: 'note://old/file' }]
-  const key = (await openDraftAt(folderPath, parts))!
+  const key = (await openFolder(folderPath, { seed: parts }))!
   const controller = chats.getController(key)!
   await controller.attach()
   claim.mock.mockImplementationOnce(async () => {
     throw new Error('denied')
   })
-  assert.equal(await openDraftAt('/denied'), null)
+  assert.equal(await openFolder('/denied'), null)
   const seed: ChatPart[] = [{ type: 'file', path: 'note://new' }]
-  const cancelled = openDraftAt('/other', seed)
+  const cancelled = openFolder('/other', { seed })
   assert.match(await confirm(false), /note:\/\/old\/file/)
   assert.equal(await cancelled, null)
   assert.deepEqual(
@@ -275,7 +380,7 @@ test('denied and cancelled moves keep selection, release claims and never append
   assert.equal(controller.relocating, false)
   assert.deepEqual(controller.draft, parts)
 
-  const moved = openDraftAt('/other', seed)
+  const moved = openFolder('/other', { seed })
   await confirm(true)
   assert.deepEqual(chats.getController((await moved)!)?.draft, [...text('draft'), ...seed])
   assert.equal(close.mock.callCount(), 1)
@@ -283,18 +388,18 @@ test('denied and cancelled moves keep selection, release claims and never append
 
 test('a picker result queued behind another selection cannot close or move the old draft', async (t) => {
   workbench(t)
-  const key = (await openDraftAt(folderPath, text('unsent')))!
+  const key = (await openFolder(folderPath, { seed: text('unsent') }))!
   const revision = getSelectionRevision()
   const selected = openChat(moved)
-  assert.equal(await openDraftAt('/late', [], { key, revision }), null)
+  assert.equal(await openFolder('/late', { seed: [], origin: { key, revision } }), null)
   assert.equal(getSelectedItem()?.key, await selected)
   assert.equal(getDraft()?.key, key)
   assert.deepEqual(chats.getController(key)?.draft, text('unsent'))
 })
 
-test('an unavailable draft moves to local Home without waiting for or closing a late remote session', async (t) => {
+test('an unavailable draft moves to local Space without waiting for or closing a late remote session', async (t) => {
   const { resolve, create, attach, close } = workbench(t)
-  const key = (await openDraftAt('axome://remote/project', text('keep')))!
+  const key = (await openFolder('axome://remote/project', { seed: text('keep') }))!
   const creating = Promise.withResolvers<string>()
   create.mock.mockImplementationOnce(() => creating.promise)
   const pending = chats.getController(key)!.attach()
@@ -318,7 +423,7 @@ test('an unavailable draft moves to local Home without waiting for or closing a 
 for (const outcome of ['accepted', 'unknown', 'refused']) {
   test(`a first send blocks relocation until journaled unless refused: ${outcome}`, async (t) => {
     const { close } = workbench(t)
-    const key = (await openDraftAt(folderPath, text('sending')))!
+    const key = (await openFolder(folderPath, { seed: text('sending') }))!
     const controller = chats.getController(key)!
     const send = Promise.withResolvers<void>()
     t.mock.method(backend.chat, 'prompt', () => send.promise)
@@ -329,10 +434,10 @@ for (const outcome of ['accepted', 'unknown', 'refused']) {
     else send.reject(new Error(outcome === 'unknown' ? OUTCOME_UNKNOWN : 'denied'))
     await pending
     if (outcome === 'refused') {
-      const moved = (await openDraftAt('/other'))!
+      const moved = (await openFolder('/other'))!
       assert.deepEqual(chats.getController(moved)?.draft, text('sending'))
     } else {
-      assert.equal(await openDraftAt('/other'), null)
+      assert.equal(await openFolder('/other'), null)
       assert.equal(getDraft()?.key, key)
       assert.equal(close.mock.callCount(), 0)
     }
@@ -341,7 +446,7 @@ for (const outcome of ['accepted', 'unknown', 'refused']) {
 
 test('failed focus, attach and first delivery preserve distinct plans for manual retry', async (t) => {
   const { claim, attach } = workbench(t)
-  const draft = (await openDraftAt(folderPath, text('ordinary')))!
+  const draft = (await openFolder(folderPath, { seed: text('ordinary') }))!
   claim.mock.mockImplementationOnce(async () => {
     throw new Error('denied')
   })

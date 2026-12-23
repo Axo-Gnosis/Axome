@@ -10,6 +10,8 @@ import rehypeSanitize, { defaultSchema, type Options } from 'rehype-sanitize'
 import rehypeStringify from 'rehype-stringify'
 import { SKIP, visit } from 'unist-util-visit'
 import { isLoadableImageSrc, markdownImageSrc } from '$lib/utils/mediaAssets'
+import { SESSION_SCHEMES, URL_SCHEME_RE } from '$lib/utils/urls'
+import { rehypeChatLinks } from './chatLinks'
 import { normalizeNestedMarkdownFences } from './markdownBlocks'
 
 export interface MarkdownCodeBlock {
@@ -18,6 +20,17 @@ export interface MarkdownCodeBlock {
 }
 
 export type MarkdownImage = Promise<{ url: string | null; local: boolean }>
+
+const UNAVAILABLE = { url: null, local: true }
+const BARE_FILE_LOCATION = /^[^/?#:]+\.[^/?#:]+:\d+(?::\d+)?(?:-\d+)?$/
+
+function normalizeDestination(value: string, link: boolean): string {
+  const trimmed = value.trim()
+  // `name.ext:12` reads as a protocol to the sanitizer; anchor it as a path.
+  if (link && BARE_FILE_LOCATION.test(trimmed)) return `./${trimmed}`
+  // The sanitizer compares protocol names case-sensitively.
+  return trimmed.replace(URL_SCHEME_RE, (scheme) => scheme.toLowerCase())
+}
 
 function collectText(nodes: ElementContent[]): string {
   let out = ''
@@ -54,32 +67,17 @@ const markdownSchema: Options = {
   protocols: {
     ...defaultSchema.protocols,
     // App links are dispatched through openLink, never browser navigation.
-    href: [
-      'http',
-      'https',
-      'mailto',
-      'file',
-      'issue',
-      'pr',
-      'omp',
-      'skill',
-      'rule',
-      'local',
-      'artifact',
-      'history',
-      'agent',
-      'memory'
-    ],
+    href: ['http', 'https', 'mailto', 'tel', 'file', 'axome', 'issue', 'pr', ...SESSION_SCHEMES],
     // Embedded images are MIME-checked after sanitization; data links stay blocked.
-    src: [...(defaultSchema.protocols?.src ?? []), 'data', 'file']
+    src: [...(defaultSchema.protocols?.src ?? []), 'data', 'file', ...SESSION_SCHEMES]
   }
 }
 
 export async function renderMarkdown(
   source: string,
   folderPath?: string,
-  filePath?: string | null,
-  loadLocalImage?: (filePath: string) => Promise<string | null>
+  /** Resolved asset path or session URL → object URL. */
+  loadImage?: (pathOrUrl: string) => Promise<string | null>
 ): Promise<{ html: string; images: MarkdownImage[]; codeBlocks: MarkdownCodeBlock[] }> {
   const images: MarkdownImage[] = []
   const codeBlocks: MarkdownCodeBlock[] = []
@@ -92,30 +90,31 @@ export async function renderMarkdown(
     .use(rehypeRaw)
     .use(rehypeSlug)
     .use(() => (tree: Root) => {
-      // The sanitizer compares protocol names case-sensitively.
-      visit(tree, 'element', (node) => {
-        if (node.tagName === 'img' && typeof node.properties.src === 'string') {
-          node.properties.src = node.properties.src.replace(/^\s*file:/i, 'file:')
+      visit(tree, 'element', ({ tagName, properties }) => {
+        if (tagName === 'a' && typeof properties.href === 'string') {
+          properties.href = normalizeDestination(properties.href, true)
+        } else if (tagName === 'img' && typeof properties.src === 'string') {
+          properties.src = normalizeDestination(properties.src, false)
         }
       })
     })
     // Sanitize raw HTML and generated IDs before trusted asset/code-slot transforms.
     .use(rehypeSanitize, markdownSchema)
+    .use(rehypeChatLinks)
     .use(() => (tree: Root) => {
       visit(tree, 'element', (node, index, parent) => {
-        if (node.tagName === 'img' && typeof node.properties.src === 'string') {
-          const src = node.properties.src.trim()
-          if (!isLoadableImageSrc(src)) {
-            delete node.properties.src
-          } else {
-            // Trusted URLs are applied after publication; image I/O must not block the document.
-            node.properties.dataAxomeImage = String(images.length)
-            node.properties.ariaBusy = 'true'
-            delete node.properties.src
-            images.push(
-              markdownImageSrc(src, folderPath, filePath, loadLocalImage).catch(() => ({ url: null, local: true }))
-            )
-          }
+        if (node.tagName === 'img') {
+          // Trusted URLs are applied after publication; image I/O must not block the document.
+          // A rejected or missing source takes a slot too, so it shows the unavailable text.
+          const src = typeof node.properties.src === 'string' ? node.properties.src.trim() : ''
+          node.properties.dataAxomeImage = String(images.length)
+          node.properties.ariaBusy = 'true'
+          delete node.properties.src
+          images.push(
+            src && isLoadableImageSrc(src)
+              ? markdownImageSrc(src, folderPath, undefined, loadImage).catch(() => UNAVAILABLE)
+              : Promise.resolve(UNAVAILABLE)
+          )
           return
         }
         if (node.tagName === 'pre' && parent && index !== undefined) {

@@ -214,9 +214,9 @@ function makeHandle<View>(entry: TextModelEntry, tabId: string, viewKind?: strin
 }
 
 /** Reopen dirty buffers without reading a potentially much larger replacement. */
-export function retainedTextModelBase(diskPath: string): string | null {
+export function retainedTextModel(diskPath: string): { base: string; value: string } | null {
   const entry = entries.get(diskPath)
-  return entry && isDirty(entry) ? entry.savedValue : null
+  return entry && isDirty(entry) ? { base: entry.savedValue, value: entry.model.getValue() } : null
 }
 
 export function acquireTextModel<View = MonacoViewState>(

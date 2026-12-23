@@ -27,7 +27,7 @@
   import type { FolderEntry } from '$lib/types/backend'
   import { cn } from '$lib/utils/cn'
   import { getErrorMessage } from '$lib/utils/client-error'
-  import { mediaKind } from '$lib/utils/media'
+  import { isImageFile } from '$lib/utils/media'
   import { basename, fileExtension } from '$lib/utils/paths'
   import { createTrackedAsyncLoad } from '$lib/utils/trackedAsyncLoad.svelte'
   import { ChevronRightIcon, MonitorIcon, ServerIcon } from '@hugeicons/core-free-icons'
@@ -97,7 +97,7 @@
 
   function fileKind(filePath: string): string {
     const extension = fileExtension(filePath).toUpperCase()
-    if (mediaKind(filePath) === 'image') return `${extension} image`
+    if (isImageFile(filePath)) return `${extension} image`
     return extension ? `${extension} file` : 'File'
   }
 
@@ -145,7 +145,7 @@
   // Images get a thumbnail; nothing else is read.
   $effect(() => {
     const facts = fileFacts
-    if (!facts || facts.size === null || facts.size > THUMBNAIL_MAX_BYTES || mediaKind(facts.path) !== 'image') return
+    if (!facts || facts.size === null || facts.size > THUMBNAIL_MAX_BYTES || !isImageFile(facts.path)) return
     const { folderPath, filePath } = diskLocation(facts.path)
     const controller = new AbortController()
     let handle: AssetHandle | null = null

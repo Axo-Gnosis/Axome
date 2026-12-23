@@ -8,7 +8,6 @@
       "model": "anthropic/claude-opus-4-20250514",
       "folder": "/repo/rust/Axome",
       "daysAgo": 0,
-      "pinned": true,
       "done": false
     },
     {
@@ -18,7 +17,6 @@
       "model": "zebes/qwen4-35b",
       "folder": "/repo/rust/Axome",
       "daysAgo": 10,
-      "pinned": false,
       "done": false
     },
     {
@@ -28,7 +26,6 @@
       "model": "anthropic/claude-opus-4-20250514",
       "folder": "/src/demo",
       "daysAgo": 2,
-      "pinned": false,
       "done": true
     },
     {
@@ -38,7 +35,6 @@
       "model": null,
       "folder": "/src/demo",
       "daysAgo": 40,
-      "pinned": false,
       "done": false
     }
   ],
@@ -46,8 +42,6 @@
     { "query": "shake", "ids": ["one", "three"] },
     { "query": "SHAKE keys", "ids": [] },
     { "query": "is:done shake", "ids": ["three"] },
-    { "query": "is:pinned is:done", "ids": ["one", "three"] },
-    { "query": "is:pinned", "ids": ["one"] },
     { "query": "model:claude-opus-4", "ids": ["one", "three"] },
     { "query": "model:claude", "ids": [] },
     { "query": "model:qwen4-35b model:claude-opus-4", "ids": ["one", "two", "three"] },

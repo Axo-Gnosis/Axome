@@ -928,7 +928,7 @@ fn render_welcome(
     }
 
     // Recent chats in this folder.
-    let mut recent: Vec<_> = state
+    let recent: Vec<_> = state
         .folder_chats()
         .filter(|s| {
             !s.done
@@ -938,7 +938,6 @@ fn render_welcome(
                     || s.message_count.unwrap_or(0) > 0)
         })
         .collect();
-    recent.sort_by_key(|row| !row.pinned);
 
     if !recent.is_empty() {
         let total = recent.len();
@@ -973,11 +972,7 @@ fn render_welcome(
                 .as_deref()
                 .and_then(format_relative_age)
                 .unwrap_or_default();
-            let marker = if session.pinned {
-                palette.accent(if unicode { "★ " } else { "* " })
-            } else {
-                palette.accent_soft(if unicode { "▸ " } else { "> " })
-            };
+            let marker = palette.accent_soft(if unicode { "▸ " } else { "> " });
             // Inner row width: 2 spaces extra indent + 2-col marker + age + min 2-col gap.
             let title_budget = col_w.saturating_sub(4 + age.len() + 2).max(12);
             let title = truncate_str(raw_title, title_budget, Some("…"));
@@ -3022,7 +3017,6 @@ mod tests {
                 updated_at: Some(now.to_rfc3339()),
                 model: None,
                 done: false,
-                pinned: false,
             },
             ChatRow {
                 folder_path: state.folder.clone(),
@@ -3036,7 +3030,6 @@ mod tests {
                 updated_at: Some(now.to_rfc3339()),
                 model: None,
                 done: true,
-                pinned: false,
             },
             ChatRow {
                 folder_path: state.folder.clone(),
@@ -3050,13 +3043,12 @@ mod tests {
                 updated_at: Some((now - chrono::Duration::minutes(15)).to_rfc3339()),
                 model: None,
                 done: false,
-                pinned: false,
             },
             ChatRow {
                 folder_path: state.folder.clone(),
                 unseen_run_id: None,
                 last_run: None,
-                session_id: "sess-pinned".into(),
+                session_id: "sess-older".into(),
                 title: Some("Main architecture".into()),
                 icon: None,
                 last_message: None,
@@ -3064,7 +3056,6 @@ mod tests {
                 updated_at: Some((now - chrono::Duration::days(2)).to_rfc3339()),
                 model: None,
                 done: false,
-                pinned: true,
             },
         ];
         state.chat = Some(chat);
@@ -3101,7 +3092,7 @@ mod tests {
         assert!(!text.contains("zebes/qwen4-35b"));
         assert!(!text.contains("Ctrl+T session tree"));
 
-        // Pinned session comes before non-pinned and wires clickable ResumeSession targets.
+        // Preserves host order and wires clickable ResumeSession targets.
         let resumed: Vec<&str> = rendered
             .click_targets
             .iter()
@@ -3110,6 +3101,6 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(resumed, vec!["sess-pinned", "sess-recent"]);
+        assert_eq!(resumed, vec!["sess-recent", "sess-older"]);
     }
 }

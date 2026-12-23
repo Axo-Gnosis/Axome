@@ -195,7 +195,7 @@ mod tests {
     use super::*;
     use axome_protocol::chat::{ChatModel, ChatModelRole};
 
-    fn indexed(folder: &str, id: &str, done: bool, pinned: bool) -> ChatRow {
+    fn indexed(folder: &str, id: &str, done: bool) -> ChatRow {
         ChatRow {
             session_id: id.into(),
             folder_path: folder.into(),
@@ -208,17 +208,16 @@ mod tests {
             updated_at: None,
             model: None,
             done,
-            pinned,
         }
     }
 
     #[test]
     fn resume_beats_continue_and_continue_skips_done_and_other_folders() {
         let all = vec![
-            indexed("other", "elsewhere", false, false),
-            indexed("here", "done", true, false),
-            indexed("here", "latest", false, false),
-            indexed("here", "older-pinned", false, true),
+            indexed("other", "elsewhere", false),
+            indexed("here", "done", true),
+            indexed("here", "latest", false),
+            indexed("here", "older", false),
         ];
         let mut launch = LaunchOptions {
             resume: Some("requested".into()),
@@ -229,13 +228,12 @@ mod tests {
         launch.resume = None;
         assert_eq!(launch.target(&all, "here").as_deref(), Some("latest"));
         assert_eq!(launch.target(&all, "nowhere"), None);
-        // The picker deliberately orders pins ahead of the launch target.
         let rows = crate::overlays::filter_sessions(&all, Some("here"), "");
-        assert_eq!(rows[0].session_id, "older-pinned");
+        assert_eq!(rows[0].session_id, "latest");
         assert_eq!(rows.len(), 2);
-        let rows = crate::overlays::filter_sessions(&all, None, "is:done is:pinned");
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[1].session_id, "done");
+        let rows = crate::overlays::filter_sessions(&all, None, "is:done");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].session_id, "done");
         let rows = crate::overlays::filter_sessions(&all, None, "path:other");
         assert_eq!(rows[0].session_id, "elsewhere");
     }

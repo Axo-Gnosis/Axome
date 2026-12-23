@@ -3,18 +3,22 @@ import assert from 'node:assert/strict'
 import { IDLE_CHAT_SUMMARY, projectActiveChats } from '$lib/features/active-work/projection'
 import { chatHostKey } from '$lib/features/chat/identity'
 import type { ActiveChatItem, ChatRow } from '$lib/types/backend'
-import { buildInboxItems, chatActions, groupInbox, sectionOf, sortInboxItems, type InboxItem } from './items'
-import { describeRow, rowVariant, statusText } from './presentation'
-import { highlightSegments, matchesInboxItem, parseInboxQuery } from './query'
+import { buildInboxItems, chatActions, sortInboxItems, type InboxItem } from './items'
+import { describeRow, rowNeedsSecondLine, statusText } from './presentation'
+import { buildProjectGroups, sortProjectChats } from './projectGroups'
+import { formatProjectDoneQuery, highlightSegments, matchesInboxItem, parseInboxQuery } from './query'
 import examples from '../../../../src-crates/axome-cli/src/session_query.examples.json'
 
 const folderPath = '/repo/axome'
 const remote = `axome://remote${folderPath}`
+const spaceLocal = '/home/toph/Axome'
+const spaceRemote = 'axome://remote/home/dev/Axome'
 const now = new Date(2026, 10, 27, 18).getTime()
 const daysAgo = (days: number) => new Date(2026, 10, 27 - days, 12).toISOString()
 const view = {
   machineName: (host: string | null) => host ?? 'This Machine',
-  folderLabel: (path: string) => path,
+  folderLabel: (path: string) => (path === spaceLocal || path === spaceRemote ? 'Space' : path),
+  isSpace: (path: string) => path === spaceLocal || path === spaceRemote,
   isMachineConnected: (host: string | null) => host !== 'other',
   isChatSelected: (path: string, id: string) => path === remote && id === 'same'
 }
@@ -29,7 +33,6 @@ function row(sessionId: string, changes: Partial<ChatRow> = {}): ChatRow {
     lastMessage: null,
     messageCount: 5,
     model: 'anthropic/claude-sonnet-4-5',
-    pinned: false,
     done: false,
     unseenRunId: null,
     lastRun: null,
@@ -69,7 +72,7 @@ test('host-qualified keys join only the corresponding live chats, not active dra
 
 const sample = buildInboxItems(
   [
-    row('one', { title: 'Keymap', messageCount: 10, pinned: true }),
+    row('one', { title: 'Keymap', messageCount: 10 }),
     row('two', { folderPath: remote, unseenRunId: 'run', updatedAt: daysAgo(2), messageCount: 40 }),
     row('three', {
       done: true,
@@ -82,21 +85,15 @@ const sample = buildInboxItems(
   view
 )
 const ids = (items: InboxItem[]) => items.map(({ sessionId }) => sessionId)
-type Tone = InboxItem['summary']['tone']
-const toned = (item: InboxItem, tone: Tone): InboxItem => ({ ...item, summary: { ...item.summary, tone } })
 
-test('each row occupies just one section; selected suppresses unseen, never waiting', () => {
-  const item = sample[1]
-  assert.deepEqual(sample.map(sectionOf), ['pinned', 'needs', 'done'])
-  assert.equal(sectionOf({ ...item, selected: true }), 'chats')
-  assert.equal(sectionOf(toned({ ...item, selected: true }, 'waiting')), 'needs')
-  assert.equal(sectionOf(toned(item, 'working')), 'needs')
-  assert.equal(sectionOf(toned({ ...item, unseenRunId: null }, 'working')), 'working')
-  assert.equal(sectionOf(toned({ ...item, pinned: true }, 'waiting')), 'pinned')
-  assert.equal(sectionOf({ ...item, done: true, pinned: true }), 'done')
-})
+test('chat rows stay one line when local, default branch, and idle; expand for remote, branch, or state', () => {
+  const idle = sample[0]
+  assert.equal(rowNeedsSecondLine(idle, describeRow(idle), 'main'), false)
+  assert.equal(rowNeedsSecondLine(idle, describeRow(idle), 'master'), false)
+  assert.equal(rowNeedsSecondLine(idle, describeRow(idle), null), false)
+  assert.equal(rowNeedsSecondLine(idle, describeRow(idle), 'relay-fix'), true)
+  assert.equal(rowNeedsSecondLine(sample[1], describeRow(sample[1]), 'main'), true)
 
-test('pinning changes the section, not the live reason or density', () => {
   const summary = {
     ...IDLE_CHAT_SUMMARY,
     running: true,
@@ -104,7 +101,6 @@ test('pinning changes the section, not the live reason or density', () => {
     activeChildren: 2,
     tone: 'working'
   } as const
-  const idle = sample[0]
   const working = { ...idle, summary }
   const waiting = {
     ...idle,
@@ -112,131 +108,196 @@ test('pinning changes the section, not the live reason or density', () => {
     summary: { ...summary, tone: 'waiting', pendingQuestions: 2, pendingReviews: 1, waitingAgentText: 'Choose a file' }
   } as const
   const failed = { ...idle, lastRun: { runId: 'a', outcome: 'failed', detail: 'No response' } } as const
-  const unread = { ...failed, unseenRunId: 'a' }
-  const states = [idle, waiting, working, unread, failed, { ...working, lastRun: failed.lastRun }]
-  assert.deepEqual(
-    states.map(sectionOf),
-    states.map(() => 'pinned')
-  )
-  const unpinned = states.map((item) => ({ ...item, pinned: false }))
-  assert.deepEqual(unpinned.map(sectionOf), ['chats', 'needs', 'working', 'needs', 'chats', 'working'])
-  for (const rows of [states, unpinned]) {
-    assert.deepEqual(
-      rows.map((row) => rowVariant(row, false)),
-      ['regular', 'attention', 'regular', 'attention', 'regular', 'regular']
-    )
-    assert.deepEqual(
-      rows.map((row) => describeRow(row).kind),
-      ['idle', 'question', 'agents', 'failed', 'failed', 'agents']
-    )
-  }
+
+  assert.equal(describeRow(working).detail, null)
+  assert.equal(describeRow(waiting).detail, 'Choose a file')
+  assert.equal(describeRow(failed).detail, 'No response')
   assert.deepEqual(describeRow(waiting), { kind: 'question', label: '2 questions', detail: 'Choose a file' })
-  assert.equal(statusText(waiting, describeRow(waiting)), 'Pinned · 2 questions · Review · 2 subagents · 1 command')
+  assert.equal(statusText(waiting, describeRow(waiting)), '2 questions · Review · 2 subagents · 1 command')
   assert.deepEqual(describeRow({ ...waiting, offline: true }), { kind: 'offline', label: 'Offline', detail: null })
-  assert.equal(rowVariant(unread, true), 'search')
 })
 
 test('only the observed completion can supply a new reply or a failure detail', () => {
   const lastRun = { runId: 'one', outcome: 'done', detail: 'Agent response' } as const
-  const item = { ...sample[1], unseenRunId: 'one', lastRun }
-  assert.deepEqual(describeRow(item), { kind: 'reply', label: 'New reply', detail: lastRun.detail })
-  const updated = { kind: 'updated', label: 'Updated', detail: null }
-  assert.deepEqual(describeRow({ ...item, unseenRunId: 'two' }), updated)
-  assert.equal(describeRow({ ...item, unseenRunId: null }).kind, 'idle')
-  assert.deepEqual(describeRow({ ...item, lastRun: { ...lastRun, detail: null } }), updated)
-  const interrupted = { ...item, lastRun: { ...lastRun, outcome: 'interrupted', detail: null } } as const
-  assert.equal(describeRow({ ...interrupted, unseenRunId: null }).kind, 'interrupted')
-  assert.equal(describeRow({ ...interrupted, selected: true, unseenRunId: 'two' }).kind, 'idle')
-  assert.equal(describeRow(toned(interrupted, 'working')).kind, 'interrupted')
-  assert.equal(chatActions({ ...interrupted, tone: 'working' }).canStop, true)
+  const reply = { ...sample[0], unseenRunId: 'one', lastRun }
+  assert.deepEqual(describeRow(reply), { kind: 'reply', label: 'New reply', detail: 'Agent response' })
+  assert.deepEqual(describeRow({ ...reply, selected: true }), { kind: 'idle', label: 'Idle', detail: null })
+  assert.deepEqual(describeRow({ ...reply, unseenRunId: 'two' }), { kind: 'updated', label: 'Updated', detail: null })
 })
 
-test('same field OR, across fields AND; free text searches Done too', () => {
-  const search = (raw: string) => ids(sample.filter((item) => matchesInboxItem(item, parseInboxQuery(raw), now)))
+test('project groups merge by literal path across machines, merge Space, and split Pinned / Active / Recent', () => {
+  const kind = { type: 'shell' as const, preset: null }
+  const chats = buildInboxItems(
+    [
+      row('s1', { folderPath: spaceLocal, updatedAt: daysAgo(1) }),
+      row('s2', { folderPath: spaceRemote, updatedAt: daysAgo(0) }),
+      row('a1', { folderPath, updatedAt: daysAgo(2) }),
+      row('a2', { folderPath: remote, updatedAt: daysAgo(0) }),
+      row('done-only', { folderPath: '/repo/dormant', done: true, updatedAt: daysAgo(1) }),
+      row('active-chat', { folderPath: '/repo/live', updatedAt: daysAgo(3) })
+    ],
+    [],
+    view
+  )
+  const tree = buildProjectGroups({
+    chats,
+    projectRows: [
+      { folderPath, pinned: true, openedAt: daysAgo(0) },
+      { folderPath: '/repo/empty', pinned: false, openedAt: daysAgo(0) }
+    ],
+    terminals: [
+      { runId: 'r-local', kind, folderPath, startedAt: 0 },
+      { runId: 'r-remote', kind, folderPath: remote, startedAt: 0 },
+      { runId: 'r-term-only', kind, folderPath: '/repo/term-only', startedAt: 0 }
+    ],
+    finishedTerminals: [
+      { runId: 'r-remote-failed', kind, folderPath: remote, finishedAt: 0, exitCode: 1, outputAvailable: true }
+    ],
+    openTabFolders: ['/repo/tab-only'],
+    localSpacePath: spaceLocal,
+    focusedFolderPath: '/repo/empty',
+    sort: 'updated:desc',
+    view: { isSpace: view.isSpace, isMachineConnected: view.isMachineConnected }
+  })
+
+  assert.equal(tree.space?.name, 'Space')
+  assert.equal(tree.space?.chats.length, 2)
+  assert.deepEqual(
+    tree.sections.map(({ section, projects }) => [section, projects.map((p) => p.name)]),
+    [
+      ['pinned', ['axome']],
+      ['active', ['live', 'tab-only', 'term-only']],
+      ['recent', ['empty', 'dormant']]
+    ]
+  )
+  const axome = tree.sections[0].projects[0]
+  assert.deepEqual(axome.folderPaths, [folderPath, remote])
+  assert.equal(axome.terminalCount, 3)
+  assert.equal(axome.terminalState, 'failed')
+  assert.equal(axome.focused, false)
+  assert.equal(tree.sections[2].projects[0].focused, true)
+  assert.equal(tree.sections[2].projects[1].doneCount, 1)
+})
+
+test('urgent chats float to top inside a project under default sort', () => {
+  const chats = buildInboxItems(
+    [
+      row('newest-idle', { updatedAt: daysAgo(0) }),
+      row('older-waiting', { updatedAt: daysAgo(2) }),
+      row('mid-unread', { updatedAt: daysAgo(1), unseenRunId: 'u' })
+    ],
+    [],
+    view
+  )
+  chats[1] = { ...chats[1], summary: { ...IDLE_CHAT_SUMMARY, tone: 'waiting', pendingQuestions: 1 } }
+  assert.deepEqual(ids(sortProjectChats(chats, 'updated:desc')), ['older-waiting', 'mid-unread', 'newest-idle'])
+})
+
+test('working-after-failure urgency is 0 and sorts below unread and failed chats', () => {
+  const chats = buildInboxItems(
+    [
+      row('newest-working', {
+        updatedAt: daysAgo(0),
+        lastRun: { runId: 'f1', outcome: 'failed', detail: 'Timed out' }
+      }),
+      row('mid-failed', {
+        updatedAt: daysAgo(1),
+        lastRun: { runId: 'f2', outcome: 'failed', detail: 'No response' }
+      }),
+      row('oldest-unread', { updatedAt: daysAgo(2), unseenRunId: 'u' })
+    ],
+    [],
+    view
+  )
+  chats[0] = { ...chats[0], summary: { ...IDLE_CHAT_SUMMARY, running: true, tone: 'working' } }
+  assert.deepEqual(ids(sortProjectChats(chats, 'updated:desc')), ['oldest-unread', 'mid-failed', 'newest-working'])
+})
+
+test('offline unread chats do not brighten project attention', () => {
+  const offlineFolder = `axome://other${folderPath}`
+  const chats = buildInboxItems([row('offline-unread', { folderPath: offlineFolder, unseenRunId: 'u' })], [], view)
+  const tree = buildProjectGroups({
+    chats,
+    projectRows: [],
+    terminals: [],
+    finishedTerminals: [],
+    openTabFolders: [],
+    localSpacePath: null,
+    focusedFolderPath: null,
+    sort: 'updated:desc',
+    view: { isSpace: view.isSpace, isMachineConnected: view.isMachineConnected }
+  })
+  assert.equal(tree.all[0].attentionTone, null)
+})
+
+test('query operators OR within a field, AND across fields, and format done filters cleanly', () => {
+  const search = (q: string) => ids(sample.filter((item) => matchesInboxItem(item, parseInboxQuery(q), now)))
   assert.deepEqual(search('keymap'), ['one', 'three'])
-  assert.deepEqual(search('is:done keymap when:month'), ['three'])
-  assert.deepEqual(search('is:pinned is:needs when:week'), ['one', 'two'])
-  assert.deepEqual(search('host:ThisMachine host:mot path:repo path:demo when:today'), ['one'])
-  assert.deepEqual(search('host:MOT path:axome model:claude-sonnet-4-5'), ['two'])
-  assert.deepEqual(search('host:remote path:remote'), [])
-  assert.deepEqual(search('three anthropic demo machine'), ['three'])
-  const working = toned(sample[0], 'working')
-  assert.equal(matchesInboxItem(working, parseInboxQuery('is:working')), true)
-  assert.deepEqual(parseInboxQuery('kind:chat project:demo is:open').texts, ['kind:chat', 'project:demo', 'is:open'])
-  // Sections are exclusive, facets are not: a pinned waiting chat is in Pinned and matches is:needs.
-  const pinnedWaiting = toned(sample[0], 'waiting')
-  assert.equal(sectionOf(pinnedWaiting), 'pinned')
-  assert.equal(matchesInboxItem(pinnedWaiting, parseInboxQuery('is:needs')), true)
-  assert.deepEqual(parseInboxQuery('is:chats'), { ...parseInboxQuery(''), texts: ['is:chats'] })
+  assert.deepEqual(search('is:needs when:week'), ['two'])
+  assert.deepEqual(search('host:remote'), ['two'])
+  assert.deepEqual(search('is:done path:demo'), ['three'])
+  assert.equal(formatProjectDoneQuery({ isSpace: true, path: spaceLocal }), 'is:done path:Space')
+  assert.equal(formatProjectDoneQuery({ isSpace: false, path: '/my repo/app' }), 'is:done path:"/my repo/app"')
 })
 
-test('groups sections in order; questions and reviews lead Needs You, then the chosen sort', () => {
-  const needs = (sessionId: string, updatedAt: string, tone: Tone) =>
-    toned({ ...sample[1], sessionId, updatedAt, updatedMs: Date.parse(updatedAt) }, tone)
-  const items = [...sample, needs('older', daysAgo(5), 'waiting'), needs('newer', daysAgo(1), 'idle')]
-  const groups = groupInbox(items, 'updated:desc')
-  assert.deepEqual(
-    groups.map(({ section, rows }) => [section, ids(rows)]),
-    [
-      ['pinned', ['one']],
-      ['needs', ['older', 'newer', 'two']],
-      ['done', ['three']]
-    ]
-  )
+test('sorts by recency, oldest first, or message count with unknown counts last', () => {
+  const none = { ...sample[0], sessionId: 'none', updatedAt: null, updatedMs: 0, messageCount: null }
+  assert.deepEqual(ids(sortInboxItems([sample[2], sample[0], sample[1]], 'updated:desc')), ['one', 'two', 'three'])
+  assert.deepEqual(ids(sortInboxItems([none, sample[0], sample[2]], 'updated:asc')), ['three', 'one', 'none'])
+  assert.deepEqual(ids(sortInboxItems([none, sample[0], sample[1]], 'messages:desc')), ['two', 'one', 'none'])
 })
 
-test('offline rows keep their last known section', () => {
-  const offline = sample.map((item) => ({ ...item, offline: true }))
-  assert.deepEqual(
-    groupInbox(offline, 'updated:desc').map(({ section, rows }) => [section, ids(rows)]),
-    [
-      ['pinned', ['one']],
-      ['needs', ['two']],
-      ['done', ['three']]
-    ]
-  )
-})
-
-test('matches the examples shared with the CLI', () => {
+test('matches the query examples shared with the CLI', () => {
+  const at = (days: number) => new Date(2026, 10, 27 - days, 12).toISOString()
   const rows = examples.rows.map((ex) =>
     row(ex.id, {
-      folderPath: ex.folder,
       title: ex.title,
-      lastMessage: ex.lastMessage === null ? null : { role: 'user', text: ex.lastMessage },
+      lastMessage: ex.lastMessage ? { role: 'user', text: ex.lastMessage } : null,
       model: ex.model,
-      updatedAt: daysAgo(ex.daysAgo),
-      pinned: ex.pinned,
+      folderPath: ex.folder,
+      updatedAt: at(ex.daysAgo),
       done: ex.done
     })
   )
   const items = buildInboxItems(rows, [], view)
   for (const { query, ids: expected } of examples.queries) {
-    const parsed = parseInboxQuery(query)
-    assert.deepEqual(ids(items.filter((item) => matchesInboxItem(item, parsed, now))), expected, query)
+    const actual = ids(items.filter((item) => matchesInboxItem(item, parseInboxQuery(query), now)))
+    assert.deepEqual(actual, expected, `query ${JSON.stringify(query)}`)
   }
 })
 
-test('sorts by newest, oldest and most messages', () => {
-  assert.deepEqual(ids(sortInboxItems(sample, 'updated:desc')), ['one', 'two', 'three'])
-  assert.deepEqual(ids(sortInboxItems(sample, 'updated:asc')), ['three', 'two', 'one'])
-  assert.deepEqual(ids(sortInboxItems(sample, 'messages:desc')), ['two', 'one', 'three'])
+test('available chat actions follow live tone, Done and connection state', () => {
+  assert.deepEqual(chatActions({ done: false, tone: 'idle', offline: false }), {
+    canFinish: true,
+    canStop: false,
+    canMove: true,
+    canReopen: false
+  })
+  assert.deepEqual(chatActions({ done: false, tone: 'working', offline: false }), {
+    canFinish: false,
+    canStop: true,
+    canMove: true,
+    canReopen: false
+  })
+  assert.deepEqual(chatActions({ done: true, tone: 'idle', offline: false }), {
+    canFinish: false,
+    canStop: false,
+    canMove: true,
+    canReopen: true
+  })
+  assert.deepEqual(chatActions({ done: false, tone: 'idle', offline: true }), {
+    canFinish: false,
+    canStop: false,
+    canMove: false,
+    canReopen: false
+  })
 })
 
-test('highlights merge overlapping case-insensitive matches', () => {
-  assert.deepEqual(highlightSegments('Chat Keymap router', ['keymap', 'key']), [
-    { text: 'Chat ', match: false },
+test('highlight merges overlapping matches without dropping text', () => {
+  assert.deepEqual(highlightSegments('Keymap keys', ['key', 'keymap']), [
     { text: 'Keymap', match: true },
-    { text: ' router', match: false }
+    { text: ' ', match: false },
+    { text: 'key', match: true },
+    { text: 's', match: false }
   ])
-})
-
-test('a chat can be stopped while busy, finished only when idle, moved either way, and nothing offline', () => {
-  const can = (done: boolean, tone: Tone, offline = false) =>
-    Object.entries(chatActions({ done, tone, offline }))
-      .filter(([, allowed]) => allowed)
-      .map(([name]) => name)
-  assert.deepEqual(can(false, 'idle'), ['canFinish', 'canMove'])
-  assert.deepEqual(can(false, 'waiting'), ['canStop', 'canMove'])
-  assert.deepEqual(can(true, 'idle'), ['canMove', 'canReopen'])
-  assert.deepEqual(can(false, 'idle', true), [])
 })

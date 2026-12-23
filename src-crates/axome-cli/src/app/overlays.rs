@@ -251,23 +251,15 @@ impl App<'_> {
                     (false, false, KeyCode::Down) => {
                         *selected = (*selected + 1).min(len.saturating_sub(1));
                     }
-                    (false, true, KeyCode::Char(key @ ('a' | 'p'))) => {
-                        if let Some(row) = picked.filter(|row| key != 'p' || !row.done) {
+                    (false, true, KeyCode::Char('a')) => {
+                        if let Some(row) = picked {
                             let sid = row.session_id;
                             let attached = self.state.session_id() == Some(sid.as_str());
-                            let result = if key == 'p' {
-                                let pinned = !row.pinned;
-                                self.backend
-                                    .call(async |c| c.chat_set_pinned(sid, pinned).await)
-                                    .await
-                            } else {
-                                self.backend.call(async |c| c.chat_done(sid).await).await
-                            };
-                            match result {
+                            match self.backend.call(async |c| c.chat_done(sid).await).await {
                                 Err(error) => self
                                     .state
                                     .set_toast(format!("Chat update failed: {error}"), true),
-                                Ok(()) if key == 'a' && attached => self.leave_done_chat().await,
+                                Ok(()) if attached => self.leave_done_chat().await,
                                 Ok(()) => {}
                             }
                         }

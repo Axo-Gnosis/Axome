@@ -10,8 +10,10 @@
   import { reportFailure, type ChatController } from '$lib/features/chat/controller.svelte'
   import { IconPicker } from '$lib/features/chat/elements/icon-picker'
   import { TitleField } from '$lib/features/chat/elements/title-field'
+  import { getPaneLayout, getRightTabs, setPaneLayout } from '$lib/features/workbench/rightPane.svelte'
+  import Icon from '$lib/icons/Icon.svelte'
   import NamedIcon from '$lib/icons/NamedIcon.svelte'
-  import { MessagesSquareIcon } from '@hugeicons/core-free-icons'
+  import { MessagesSquareIcon, SquareChevronLeftIcon, SquareChevronRightIcon } from '@hugeicons/core-free-icons'
 
   let {
     controller,
@@ -24,10 +26,14 @@
   } = $props()
 
   const live = $derived(controller.state?.live)
+  const hasTabs = $derived(
+    controller.blocked?.kind !== 'folderMissing' && getRightTabs(controller.folderPath).length > 0
+  )
+  const splitOpen = $derived(getPaneLayout(controller.folderPath) !== 'chat')
   let pickingIcon = $state(false)
 </script>
 
-<header data-slot="chat-header" class="flex h-10 min-w-0 items-center gap-2">
+<header data-slot="chat-header" class="flex h-9 min-w-0 items-center gap-2">
   <IconButton
     size="md"
     tooltip="Change Icon"
@@ -45,6 +51,16 @@
     {locked}
     onCommit={(title) => reportFailure(controller.setTitle(title))}
   />
+  {#if hasTabs}
+    <IconButton
+      size="md"
+      tooltip={splitOpen ? 'Expand chat' : 'Show tabs'}
+      class="shrink-0"
+      onclick={() => setPaneLayout(splitOpen ? 'chat' : 'split', controller.folderPath)}
+    >
+      <Icon icon={splitOpen ? SquareChevronRightIcon : SquareChevronLeftIcon} size={15} />
+    </IconButton>
+  {/if}
 </header>
 {#if !locked}
   <IconPicker

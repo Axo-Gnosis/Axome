@@ -138,11 +138,16 @@ export interface ChatRow {
   messageCount: number | null
   updatedAt: string | null
   model: string | null
-  pinned: boolean
   done: boolean
   /** The completion the user has not seen yet. */
   unseenRunId: string | null
   lastRun: ChatRunSummary | null
+}
+
+export interface ProjectRow {
+  folderPath: string
+  pinned: boolean
+  openedAt: string
 }
 
 export interface ChatRunSummary {
@@ -1714,6 +1719,17 @@ export interface GitChange {
   deletions: number | null
   /** Original path of a staged rename or copy. */
   old_path: string | null
+}
+
+/** One `git status`, for a folder that is not claimed. Field names are the wire's. */
+export interface GitBrief {
+  is_repo: boolean
+  branch: string | null
+  changed: number
+  additions: number
+  deletions: number
+  ahead: number | null
+  behind: number | null
 }
 
 export interface GitSummary {

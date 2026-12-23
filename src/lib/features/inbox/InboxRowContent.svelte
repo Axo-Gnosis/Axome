@@ -1,157 +1,172 @@
 <script lang="ts" module>
   import {
-    FileCheckIcon,
+    Alert02Icon,
+    BotIcon,
+    CheckmarkCircle02Icon,
+    FileValidationIcon,
     HelpCircleIcon,
-    MessageSquareIcon,
-    MessagesSquareIcon,
+    Message01Icon,
     PauseCircleIcon,
-    PinIcon,
     TerminalIcon,
-    TriangleAlertIcon,
-    WifiOffIcon
+    WifiDisconnected01Icon
   } from '@hugeicons/core-free-icons'
-  import { statusToneText } from '$lib/components/ui/status-dot'
+  import type { IconData } from '$lib/icons/Icon.svelte'
+  import type { RowDescription } from './presentation'
 
-  const glyphs = {
-    question: [HelpCircleIcon, statusToneText.waiting],
-    review: [FileCheckIcon, statusToneText.waiting],
-    failed: [TriangleAlertIcon, statusToneText.danger],
-    interrupted: [PauseCircleIcon, statusToneText.waiting],
-    reply: [MessageSquareIcon, 'text-bright'],
-    updated: [MessageSquareIcon, 'text-bright'],
-    offline: [WifiOffIcon, statusToneText.idle],
-    command: [TerminalIcon, statusToneText.working],
-    agents: [null, statusToneText.working],
-    working: [null, statusToneText.working],
-    done: [null, statusToneText.idle]
-  } as const
+  type ReasonGlyph = { icon: IconData; tone: string } | { spinner: true; tone: string }
 
-  const STATUS_GLYPH = 'me-1 inline-block align-[-0.125em]'
+  const REASON_GLYPHS: Record<Exclude<RowDescription['kind'], 'idle'>, ReasonGlyph> = {
+    question: { icon: HelpCircleIcon, tone: 'text-warning' },
+    review: { icon: FileValidationIcon, tone: 'text-warning' },
+    failed: { icon: Alert02Icon, tone: 'text-danger' },
+    interrupted: { icon: PauseCircleIcon, tone: 'text-warning' },
+    reply: { icon: Message01Icon, tone: 'text-bright' },
+    updated: { icon: Message01Icon, tone: 'text-bright' },
+    agents: { icon: BotIcon, tone: 'text-accent' },
+    command: { icon: TerminalIcon, tone: 'text-accent' },
+    working: { spinner: true, tone: 'text-accent' },
+    offline: { icon: WifiDisconnected01Icon, tone: 'text-muted' },
+    done: { icon: CheckmarkCircle02Icon, tone: 'text-subtle' }
+  }
 </script>
 
 <script lang="ts">
   import { Spinner } from '$lib/components/ui/progress'
+  import { GitBranchIcon, MessagesSquareIcon } from '@hugeicons/core-free-icons'
   import Icon from '$lib/icons/Icon.svelte'
   import NamedIcon from '$lib/icons/NamedIcon.svelte'
   import { cn } from '$lib/utils/cn'
   import { formatRowTime, isUnread, type InboxItem } from './items'
-  import type { RowDescription, RowVariant } from './presentation'
+  import { isDefaultBranch } from './presentation'
   import { highlightSegments } from './query'
 
   let {
     item,
-    variant,
+    searching,
+    branch,
     reason,
     needles,
-    nowMs
+    nowMs,
+    singleLine = false,
+    hasAction = false
   }: {
     item: InboxItem
-    variant: RowVariant
+    searching: boolean
+    branch: string | null
     reason: RowDescription
     needles: readonly string[]
     nowMs: number
+    singleLine?: boolean
+    hasAction?: boolean
   } = $props()
 
-  const compact = $derived(variant === 'compact')
-  const searching = $derived(variant === 'search')
   const unread = $derived(isUnread(item))
-  const bright = $derived(item.selected || unread)
-  const time = $derived(formatRowTime(item.updatedAt, nowMs, searching ? 'result' : compact ? 'clock' : 'age'))
-  const message = $derived(item.offline ? null : item.lastMessage)
-  const idlePreview = $derived(!searching && reason.kind === 'idle' && message)
+  const showBranch = $derived(!isDefaultBranch(branch))
+  const time = $derived(
+    reason.kind === 'offline' && !searching ? null : formatRowTime(item.updatedAt, nowMs, searching ? 'result' : 'age')
+  )
+  const titleHighlighted = $derived(searching ? highlightSegments(item.title, needles) : null)
+  const preview = $derived(item.lastMessage)
+  const previewHighlighted = $derived(searching && preview ? highlightSegments(preview.text, needles) : null)
+  const glyph = $derived(reason.kind === 'idle' ? null : REASON_GLYPHS[reason.kind])
+
+  const activeTitle = $derived(unread || reason.kind === 'question' || reason.kind === 'review')
+  const titleClass = $derived(
+    cn(
+      'min-w-0 flex-1 truncate text-sm',
+      item.done
+        ? 'text-muted'
+        : activeTitle
+          ? 'font-semibold text-bright'
+          : item.selected
+            ? 'font-medium text-bright'
+            : 'text-fg'
+    )
+  )
 </script>
 
-{#snippet highlighted(text: string)}
-  {#each highlightSegments(text, needles) as seg, i (i)}
-    {#if seg.match}<mark class="bg-accent/25 text-bright">{seg.text}</mark>{:else}{seg.text}{/if}
+{#snippet highlighted(segments: ReturnType<typeof highlightSegments>)}
+  {#each segments as segment, index (index)}
+    {#if segment.match}
+      <mark class="rounded-sm bg-accent-bg px-0.5 text-accent">{segment.text}</mark>
+    {:else}{segment.text}{/if}
   {/each}
 {/snippet}
 
-{#snippet location()}
-  <span class={cn('flex min-w-0 font-mono text-xs text-muted', compact ? 'max-w-[38%]' : 'max-w-[55%]')}>
-    {#if item.remote}<span class="max-w-[45%] truncate">{@render highlighted(item.machine)}</span>:{/if}
-    <span class="truncate text-(color:--path-color)">{@render highlighted(item.folder)}</span>
-  </span>
-{/snippet}
-
-{#snippet status()}
-  {#if reason.kind !== 'idle'}
-    {@const [icon, color] = glyphs[reason.kind]}
-    <!-- Inline, not flex: flex centers the glyph on the line box (descender room included), so it sits below the capitals.
-         Sitting it 0.125em under the baseline centers it on the cap height for any interface font. -->
-    <span class={cn('shrink-0 font-mono text-xs whitespace-nowrap', color)}
-      >{#if icon}<Icon {icon} size={11} class={STATUS_GLYPH} />{:else if reason.kind !== 'done'}<Spinner
-          size={11}
-          class={cn(STATUS_GLYPH, 'motion-reduce:*:animate-none')}
-        />{/if}{#if reason.kind === 'agents'}
-        <span class="@max-[240px]:hidden">{reason.label}</span>
-        <span class="@[240px]:hidden">{reason.label.replace('subagent', 'agent')}</span>
+{#snippet stateIndicator()}
+  {#if glyph}
+    <span class={cn('inline-flex shrink-0 items-center gap-1', glyph.tone)}>
+      {#if 'spinner' in glyph}
+        <Spinner size={11} />
       {:else}
-        {reason.label}
+        <Icon icon={glyph.icon} size={11} class="shrink-0" />
       {/if}
+      <span>{reason.label}</span>
     </span>
   {/if}
 {/snippet}
 
-{#snippet timestamp()}
-  {#if time}
-    <span
-      class={cn(
-        'ms-auto shrink-0 font-mono text-xs tabular-nums group-hover/inbox:text-muted',
-        item.selected ? 'text-muted' : 'text-subtle',
-        (searching || (!compact && reason.kind !== 'idle')) && '@max-[240px]:hidden'
-      )}>{time}</span
-    >
-  {/if}
-{/snippet}
-
-<span class={cn('flex min-w-0 flex-1 gap-1.5', compact ? 'items-center' : 'items-start')}>
-  <NamedIcon
-    name={item.icon}
-    fallback={MessagesSquareIcon}
-    size={13}
-    class={cn('shrink-0', !compact && 'mt-px', bright ? 'text-bright' : 'text-muted', item.offline && 'opacity-50')}
-  />
-  <span class="flex min-w-0 flex-1 flex-col gap-0.5">
-    <span
-      class="flex min-w-0 items-center gap-1.5 group-hover/sidebar-row:pe-12 group-has-[:focus-visible]/sidebar-row:pe-12"
-    >
+<div class="flex min-w-0 flex-1 flex-col gap-0.5">
+  <!-- Row 1: chat icon + title + time -->
+  <div
+    class={cn(
+      'flex min-w-0 items-center gap-1.5',
+      hasAction && !singleLine && 'group-hover/sidebar-row:pe-7 group-has-[:focus-visible]/sidebar-row:pe-7'
+    )}
+  >
+    <NamedIcon
+      name={item.icon}
+      fallback={MessagesSquareIcon}
+      size={13}
+      class={cn('shrink-0', item.selected ? 'text-bright' : 'text-muted')}
+    />
+    <span class={titleClass}>
+      {#if titleHighlighted}{@render highlighted(titleHighlighted)}{:else}{item.title}{/if}
+    </span>
+    {#if time}
       <span
         class={cn(
-          'min-w-0 truncate text-sm',
-          compact ? 'text-muted' : 'text-fg',
-          bright && 'text-bright',
-          unread && 'font-semibold',
-          item.offline && 'opacity-50'
-        )}>{@render highlighted(item.title)}</span
+          'shrink-0 font-mono text-2xs text-subtle tabular-nums',
+          hasAction && 'group-hover/sidebar-row:hidden group-has-[:focus-visible]/sidebar-row:hidden'
+        )}>{time}</span
       >
-      {#if searching && item.pinned}<Icon icon={PinIcon} size={11} class="shrink-0 text-muted" />{/if}
-    </span>
-    {#if !compact}
-      <span class="flex min-w-0 items-center gap-1.5 font-mono text-xs text-muted">
-        {@render location()}
-        {#if idlePreview}
-          <span class="text-subtle">·</span>
-          <span class="min-w-0 flex-1 truncate">{idlePreview.role === 'user' ? 'You: ' : ''}{idlePreview.text}</span>
-        {:else}
-          {@render status()}
-        {/if}
-        {@render timestamp()}
-      </span>
-      {#if searching && message}
-        <span class="truncate text-xs text-fg"
-          ><span class="text-subtle">{message.role === 'user' ? 'You' : 'Agent'}:</span>
-          {@render highlighted(message.text)}</span
-        >
-      {:else if variant === 'attention' && reason.detail}
-        <span class="line-clamp-2 text-xs wrap-anywhere text-fg"
-          >{#if reason.kind === 'reply'}<span class="text-subtle">Agent:</span>{' '}{/if}{reason.detail}</span
-        >
-      {/if}
     {/if}
-  </span>
-  {#if compact}
-    {@render location()}
-    {#if item.offline}{@render status()}{:else}{@render timestamp()}{/if}
+  </div>
+
+  <!-- Row 2: metadata (omitted for idle local chats on default branch) -->
+  {#if !singleLine}
+    <div class="flex min-w-0 items-center gap-1.5 ps-[19px] text-xs">
+      {#if searching}
+        <span class="min-w-0 truncate font-mono">
+          {#if item.remote}<span class="text-muted">{item.machine}:</span>{/if}<span class="text-(color:--path-color)"
+            >{item.folder}</span
+          >
+        </span>
+      {:else if item.remote}
+        <span class="shrink-0 font-mono text-muted">{item.machine}</span>
+      {/if}
+      {#if showBranch}
+        <span class="inline-flex min-w-0 shrink items-center gap-0.5 font-mono text-muted">
+          <Icon icon={GitBranchIcon} size={10} class="shrink-0 text-subtle" />
+          <span class="truncate">{branch}</span>
+        </span>
+      {/if}
+      {#if reason.kind !== 'idle'}
+        {@render stateIndicator()}
+      {/if}
+    </div>
   {/if}
-</span>
+
+  <!-- Row 3: attention detail (2 lines) or search snippet (1 line) -->
+  {#if !searching && reason.detail}
+    <p class="line-clamp-2 ps-[19px] text-xs leading-snug wrap-anywhere text-fg/85">
+      {#if reason.kind === 'reply'}<span class="text-muted">Agent: </span>{/if}{reason.detail}
+    </p>
+  {:else if searching && preview && previewHighlighted}
+    <p class="truncate ps-[19px] text-xs text-muted">
+      <span class="text-subtle">{preview.role === 'user' ? 'You' : 'Agent'}: </span>{@render highlighted(
+        previewHighlighted
+      )}
+    </p>
+  {/if}
+</div>

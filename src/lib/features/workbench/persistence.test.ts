@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test, { afterEach, beforeEach, mock } from 'node:test'
 import { installPlatform, type Platform } from '$lib/platform'
-import type { DiffSource, RightTab } from './model'
+import type { DiffSource, RightPane, RightTab } from './model'
 import {
   flushWorkbench,
   forgetLastChat,
@@ -29,10 +29,18 @@ afterEach(() => {
   restoreStorage()
 })
 
+/** Only a pane with tabs is saved. */
+function pane(folderPath: string): RightPane {
+  const target = { kind: 'disk' as const, path: `${folderPath}/file.txt` }
+  return {
+    tabs: [{ kind: 'text', id: 'tab', folderPath, target, temporary: false }],
+    activeTabId: 'tab',
+    layout: 'chat'
+  }
+}
+
 function queuePanes(name: string): void {
-  saveRightPanes(() => ({
-    [`/${name}`]: { tabs: [], activeTabId: null, splitOpen: false, workMode: true }
-  }))
+  saveRightPanes(() => ({ [`/${name}`]: pane(`/${name}`) }))
 }
 
 function chat(name: string) {
@@ -51,10 +59,7 @@ function assertLayout(panes: string | null, last = panes): void {
 }
 
 test('ignores legacy keys and initializes a seedless web tab only once', () => {
-  localStorage.setItem(
-    'axome:right-pane:v1',
-    JSON.stringify({ '/legacy': { tabs: [], activeTabId: null, splitOpen: false, workMode: true } })
-  )
+  localStorage.setItem('axome:right-pane:v1', JSON.stringify({ '/legacy': pane('/legacy') }))
   localStorage.setItem(
     'axome:open-items:v1',
     JSON.stringify([{ kind: 'chat', folderPath: '/legacy', sessionId: 'legacy', title: 'Legacy' }])
@@ -130,19 +135,7 @@ test('web tabs diverge and a fresh tab receives the last writer’s whole snapsh
 test('local and remote folders with the same path keep separate panes and focus', () => {
   const paths = ['/repo', 'axome://host1/repo', 'axome://host2/repo']
   useClient('window', null)
-  saveRightPanes(() =>
-    Object.fromEntries(
-      paths.map((path) => [
-        path,
-        {
-          tabs: [],
-          activeTabId: null,
-          splitOpen: false,
-          workMode: true
-        }
-      ])
-    )
-  )
+  saveRightPanes(() => Object.fromEntries(paths.map((path) => [path, pane(path)])))
   flushWorkbench()
   for (const path of paths) {
     const target = { folderPath: path, sessionId: 'same' }
@@ -227,9 +220,8 @@ test('restores pane order, selection and disk authority without persisting termi
     { kind: 'text', id: 'untitled', folderPath, target: { kind: 'untitled', name: 'Untitled-1' }, temporary: false }
   ]
   saveRightPanes(() => ({
-    [folderPath]: { tabs, activeTabId: snapshot.id, splitOpen: true, workMode: true },
-    '/empty': { tabs: [], activeTabId: null, splitOpen: true, workMode: true },
-    [remote]: { tabs: [remoteTerminal], activeTabId: null, splitOpen: false, workMode: false }
+    [folderPath]: { tabs, activeTabId: snapshot.id, layout: 'tabs' },
+    [remote]: { tabs: [remoteTerminal], activeTabId: null, layout: 'chat' }
   }))
   flushWorkbench()
 
@@ -249,13 +241,14 @@ test('restores pane order, selection and disk authority without persisting termi
   ])
   assert.equal('revealNonce' in raw[folderPath].tabs[2].source, false)
   assert.equal('revealNonce' in raw[folderPath].tabs[7].source, false)
+  assert.equal(raw[folderPath].layout, 'tabs')
+  assert.equal(raw[remote].layout, 'chat')
 
   const restored = loadRightPanes()
   const pane = restored[folderPath]
   assert.equal(pane.activeTabId, pane.tabs[1].id)
-  assert.equal(pane.splitOpen, true)
-  assert.equal(pane.workMode, true)
-  assert.equal(restored['/empty'].splitOpen, false)
+  assert.equal(pane.layout, 'tabs')
+  assert.equal(restored[remote].layout, 'chat')
   const ids = pane.tabs.map((tab) => tab.id)
   assert.equal(new Set(ids).size, tabs.length - 2)
   const [restoredTerminal] = restored[remote].tabs
@@ -293,7 +286,7 @@ test('rejects malformed or cross-pane records without losing their neighbors', (
     'axome:workbench:desktop:v1:window:rightPanes',
     JSON.stringify({
       [folderPath]: {
-        splitOpen: true,
+        layout: 'split',
         tabs: [
           diff({ kind: 'unknown' }),
           diff({ kind: 'working', staged: false }),
@@ -313,8 +306,15 @@ test('rejects malformed or cross-pane records without losing their neighbors', (
           diff(null)
         ]
       },
-      'local:/repo': { workMode: true, tabs: [] },
-      '/other': { workMode: true, tabs: [] }
+      'local:/repo': { tabs: [] },
+      '/other': { tabs: [], layout: 'tabs' },
+      '/legacy': {
+        splitOpen: true,
+        chatHidden: true,
+        tabs: [
+          { kind: 'text', folderPath: '/legacy', target: { kind: 'disk', path: '/legacy/a.ts' }, temporary: false }
+        ]
+      }
     })
   )
 
@@ -325,9 +325,10 @@ test('rejects malformed or cross-pane records without losing their neighbors', (
     [{ kind: 'working', staged: false, scopePath: null, revealNonce: 0 }, compare]
   )
   assert.equal(pane.activeTabId, pane.tabs.at(-1)?.id)
-  assert.equal(pane.splitOpen, true)
-  assert.deepEqual(Object.keys(panes), [folderPath, '/other'])
-  assert.equal(panes['/other'].workMode, true)
+  assert.equal(pane.layout, 'split')
+  assert.equal(panes['/other'].layout, 'chat')
+  assert.equal(panes['/legacy'].layout, 'chat')
+  assert.deepEqual(Object.keys(panes), [folderPath, '/other', '/legacy'])
 })
 
 test('rejects incomplete last chat identities', () => {
@@ -382,7 +383,7 @@ test('a throwing producer stays dirty and produces the latest state on retry', (
   let ready = false
   saveRightPanes(() => {
     if (!ready) throw new Error('Layout not ready')
-    return { '/latest': { tabs: [], activeTabId: null, splitOpen: false, workMode: true } }
+    return { '/latest': pane('/latest') }
   })
 
   mock.timers.tick(200)

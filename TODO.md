@@ -86,7 +86,7 @@ Register new features, views, and actions as commands so they are discoverable i
 - [ ] File operations follow-through
   Add a Duplicate action and an explicit Delete Permanently (menu item / Shift+Delete). The delete dialog says "Delete File" for folders too.
 - [ ] File preview/viewer for common types
-  Images, audio, video, and markdown preview exist. Missing: JSON/CSV/structured data views, SVG as image, PDF, and media preview for files opened at a git ref.
+  Images, SVG, audio, video, and markdown preview exist. Missing: PDF (planned in `.axome/plans/pdf-viewer.md`), JSON/CSV/structured data views, and media preview for files opened at a git ref.
 - [ ] Chat multimodal uploads and previews for PDF, audio, and video
   Companion to `axo/plan/plan.md`: once `axo` extends `UserBlock`, `PromptPart`, and `read` beyond text + images, wire composer uploads, `@file` attachment hints, and transcript previews for PDF, audio, and video across both native and ACP driver chats.
 

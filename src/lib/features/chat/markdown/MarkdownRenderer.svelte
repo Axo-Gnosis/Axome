@@ -2,27 +2,24 @@
   import './markdown.css'
   import { getAllContexts, mount, onDestroy, tick, unmount } from 'svelte'
   import { renderMarkdown } from './renderMarkdown'
-  import { createMarkdownImageLoader, type MarkdownImageLoader } from './imageLoader'
-  import { openMarkdownTarget } from './openHref'
+  import { createMarkdownImageLoader, type MarkdownImageLoader } from '$lib/utils/imageLoader'
+  import { openMarkdownTarget } from '$lib/features/workbench/links/openLink'
+  import { loadSessionAsset } from '$lib/features/workbench/links/sessionAsset'
+  import { platform } from '$lib/platform'
   import { getErrorMessage } from '$lib/utils/client-error'
   import { cn } from '$lib/utils/cn'
+  import { decodeUrlPath, isSessionUrl } from '$lib/utils/urls'
 
   let {
     source,
     folderPath,
     sessionId,
-    filePath,
-    linkOwner,
-    documentPath,
     depth = 0,
     class: className
   }: {
     source: string
     folderPath?: string
     sessionId?: string | null
-    filePath?: string | null
-    linkOwner?: string
-    documentPath?: string | null
     depth?: number
     class?: string
   } = $props()
@@ -31,7 +28,7 @@
   // Read through deriveds: a parent that re-renders with equal values must not render the document again.
   const text = $derived(source)
   const folder = $derived(folderPath)
-  const file = $derived(filePath)
+  const session = $derived(sessionId)
   let rendered = $state.raw<Awaited<ReturnType<typeof renderMarkdown>> | null>(null)
   let error = $state<string | null>(null)
   let root: HTMLDivElement
@@ -49,7 +46,7 @@
     node.replaceWith(fallback)
   }
 
-  // Document-scoped stream-backed images; replaced when the document's location changes.
+  // Document-scoped stream-backed images; replaced when the document's location or session changes.
   let images: MarkdownImageLoader | null = null
   let generation = 0
   let context: string | undefined
@@ -61,7 +58,7 @@
   }
 
   $effect(() => {
-    const nextContext = JSON.stringify([folder ?? null, file ?? null])
+    const nextContext = JSON.stringify([folder ?? null, session ?? null])
     if (context !== undefined && context !== nextContext) {
       invalidateImages()
       rendered = null
@@ -71,8 +68,14 @@
 
     const current = ++generation
     const used = new Set<string>()
-    const loader = folder ? (images ??= createMarkdownImageLoader(folder)) : null
-    const loadLocalImage = loader
+    const loader = folder
+      ? (images ??= createMarkdownImageLoader((path, signal) =>
+          isSessionUrl(path)
+            ? loadSessionAsset(folder, session, path, signal)
+            : platform.assets.load(folder, path, signal)
+        ))
+      : null
+    const loadImage = loader
       ? (path: string) => {
           // A superseded render cannot start new loads.
           if (current !== generation) return Promise.resolve(null)
@@ -81,7 +84,7 @@
         }
       : undefined
     // Keep displayed URLs alive until the next document replaces their nodes.
-    renderMarkdown(text, folder, file, loadLocalImage).then(
+    renderMarkdown(text, folder, loadImage).then(
       async (result) => {
         if (current !== generation) return
         unmountCodeBlocks()
@@ -104,7 +107,6 @@
                   lang: block.lang,
                   folderPath,
                   sessionId,
-                  filePath,
                   depth
                 },
                 context: componentContext
@@ -154,20 +156,16 @@
     event.preventDefault()
 
     if (href.startsWith('#')) {
-      let id = href.slice(1)
-      try {
-        id = decodeURIComponent(id)
-      } catch {
-        // Malformed percent escapes remain literal anchor text.
-      }
+      const id = decodeUrlPath(href.slice(1))
+      const selector = `[id="${CSS.escape(id)}"], [id="${CSS.escape('user-content-' + id)}"]`
+      // A reply renders as several blocks, each with its own footnote ids: look in this block first.
       const target =
-        root.querySelector<HTMLElement>(`[id="${CSS.escape(id)}"]`) ??
-        root.querySelector<HTMLElement>(`[id="${CSS.escape('user-content-' + id)}"]`)
+        root.querySelector(selector) ?? root.closest('[data-slot="message-response"]')?.querySelector(selector)
       target?.scrollIntoView({ block: 'start' })
       return
     }
 
-    openMarkdownTarget(href, { folderPath, filePath, linkOwner, documentPath, sessionId })
+    openMarkdownTarget(href, { folderPath, sessionId })
   }
 </script>
 

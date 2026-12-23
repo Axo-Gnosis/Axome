@@ -17,6 +17,7 @@ pub(crate) mod memory;
 pub mod nix;
 pub(crate) mod notes;
 pub mod predict;
+pub(crate) mod projects;
 pub mod pty;
 pub(crate) mod removal;
 pub(crate) mod runs;

@@ -6,6 +6,7 @@ import {
   type DiffSource,
   type DiffTab,
   type OpenDiffSource,
+  type PaneLayout,
   type RightPane,
   type RightTab,
   type TabId,
@@ -28,8 +29,7 @@ import { commitActivation } from './activation.svelte'
 const EMPTY_PANE: RightPane = {
   tabs: [],
   activeTabId: null,
-  splitOpen: false,
-  workMode: false
+  layout: 'chat'
 }
 
 let rightPanes = $state<Record<string, RightPane>>({})
@@ -112,6 +112,11 @@ export function getAllRightTabs(): RightTab[] {
   return Object.values(rightPanes).flatMap((pane) => pane.tabs)
 }
 
+/** Folders that have open right-pane tabs in this window. */
+export function getOpenTabFolders(): string[] {
+  return Object.entries(rightPanes).flatMap(([key, pane]) => (pane.tabs.length ? [key] : []))
+}
+
 export function getActiveRightTab(folderPath?: string | null): RightTab | null {
   const pane = getRightPane(folderPath)
   if (!pane.activeTabId) return null
@@ -123,31 +128,24 @@ export function getActiveTextFilePath(folderPath?: string): string | null {
   return tab?.kind === 'text' && tab.target.kind === 'disk' ? textProjectFile(tab) : null
 }
 
-export function isSplitOpen(): boolean {
-  return getRightPane().splitOpen
+export function getPaneLayout(folderPath?: string | null): PaneLayout {
+  const pane = getRightPane(folderPath)
+  return pane.tabs.length > 0 ? pane.layout : 'chat'
 }
 
-export function isWorkMode(): boolean {
-  return getRightPane().workMode
-}
-
-export function toggleSplit(folderPath?: string | null): void {
+export function setPaneLayout(layout: PaneLayout, folderPath?: string | null): void {
   const key = resolvePaneKey(folderPath)
   if (!key) return
   const pane = readPane(key)
-  writePane(key, { ...pane, splitOpen: !pane.splitOpen })
-}
-
-export function toggleWorkMode(folderPath?: string | null): void {
-  const key = resolvePaneKey(folderPath)
-  if (!key) return
-  const pane = readPane(key)
-  writePane(key, { ...pane, workMode: !pane.workMode })
+  const next = pane.tabs.length > 0 ? layout : 'chat'
+  if (pane.layout === next) return
+  writePane(key, { ...pane, layout: next })
 }
 
 function activateTab(key: string, pane: RightPane, tabId: TabId, promoted = false): void {
-  if (pane.activeTabId !== tabId || !pane.splitOpen) {
-    writePane(key, { ...pane, activeTabId: tabId, splitOpen: true }, true)
+  const layout = pane.layout === 'chat' ? 'split' : pane.layout
+  if (pane.activeTabId !== tabId || pane.layout !== layout) {
+    writePane(key, { ...pane, activeTabId: tabId, layout }, true)
   } else {
     commitPanes(rightPanes, key)
     if (promoted) persistPanes()
@@ -205,7 +203,11 @@ function commitTab(plan: TabPlan<RightTab>, tab: RightTab): TabId {
   if (plan.kind === 'replace' && plan.occupant.kind === 'text') forgetTab(plan.occupant)
   tabs[plan.index] = tab
   if (tab.kind === 'text') retainTextTab(tab)
-  writePane(plan.key, { ...plan.pane, tabs, activeTabId: tab.id, splitOpen: true }, plan.kind === 'reuse')
+  writePane(
+    plan.key,
+    { ...plan.pane, tabs, activeTabId: tab.id, layout: plan.pane.layout === 'chat' ? 'split' : plan.pane.layout },
+    plan.kind === 'reuse'
+  )
   return tab.id
 }
 
@@ -246,12 +248,12 @@ export function openTextTab(
   })
 }
 
-export function createUntitledTextTab(folderPath: string): TabId {
+export function createUntitledTextTab(folderPath: string, extension = ''): TabId {
   return commitTab(planTab(folderPath, false), {
     kind: 'text',
     id: generateTabId(),
     folderPath,
-    target: { kind: 'untitled', name: 'Untitled-' + ++untitledCounter },
+    target: { kind: 'untitled', name: 'Untitled-' + ++untitledCounter + extension },
     temporary: false
   })
 }
@@ -411,7 +413,7 @@ function removeTabs(key: string, pane: RightPane, matches: (tab: RightTab) => bo
       tabs,
       activeTabId:
         activeIndex === undefined ? pane.activeTabId : (tabs[Math.min(activeIndex, tabs.length - 1)]?.id ?? null),
-      splitOpen: tabs.length > 0 && pane.splitOpen
+      layout: tabs.length > 0 ? pane.layout : 'chat'
     })
   }
 }

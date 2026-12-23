@@ -6,12 +6,12 @@ import { EditorView } from '@codemirror/view'
 import type { SyntaxNode, Tree } from '@lezer/common'
 import GithubSlugger from 'github-slugger'
 import { backend } from '$lib/api/backend'
-import { openMarkdownTarget } from '$lib/components/markdown/openHref'
-import { mediaKind } from '$lib/utils/media'
+import { openMarkdownTarget } from '$lib/features/workbench/links/openLink'
+import { isImageFile } from '$lib/utils/media'
 import { ensureProjectFiles, getProjectFilePaths } from '$lib/features/files/projectFiles.svelte'
 import { rankPaths } from '$lib/features/files/rankPaths'
 import { resolveMarkdownLocalPath } from '$lib/utils/mediaAssets'
-import { fileExtension } from '$lib/utils/paths'
+import { decodeUrlPath } from '$lib/utils/urls'
 import { markdownContext } from './context'
 import { markdownSupport } from './language'
 
@@ -74,19 +74,10 @@ function documentHeadings(state: EditorState): Heading[] {
   return collectHeadings(tree, (from, to) => state.sliceDoc(from, to))
 }
 
-function decode(value: string): string {
-  try {
-    return decodeURIComponent(value)
-  } catch {
-    // Malformed percent escapes remain literal anchor text.
-    return value
-  }
-}
-
 /** Ctrl+click target: `#slug` jumps within the document; anything else opens like the preview does. */
 export function openMarkdownHref(view: EditorView, href: string): void {
   if (href.startsWith('#')) {
-    const slug = decode(href.slice(1))
+    const slug = decodeUrlPath(href.slice(1))
     const heading = documentHeadings(view.state).find((candidate) => candidate.slug === slug)
     if (!heading) return
     view.dispatch({
@@ -98,9 +89,8 @@ export function openMarkdownHref(view: EditorView, href: string): void {
   }
   const context = view.state.facet(markdownContext)
   openMarkdownTarget(href, {
-    folderPath: context.markdownFolder,
+    folderPath: context.folderPath,
     filePath: context.markdownFile,
-    linkOwner: context.folderPath,
     documentPath: context.diskPath
   })
 }
@@ -140,10 +130,6 @@ async function fileHeadings(folderPath: string, projectPath: string): Promise<He
 const LINK_START = /(!?)\[[^\]]*\]\(([^)\s]*)$/
 const MAX_FILE_OPTIONS = 50
 
-function isImagePath(path: string): boolean {
-  return mediaKind(path) === 'image' || fileExtension(path) === 'svg'
-}
-
 export async function linkCompletion(completion: CompletionContext): Promise<CompletionResult | null> {
   const { state, pos } = completion
   const line = state.doc.lineAt(pos)
@@ -175,9 +161,9 @@ export async function linkCompletion(completion: CompletionContext): Promise<Com
   await ensureProjectFiles(context.folderPath)
   if (completion.aborted) return null
   const paths = getProjectFilePaths(context.folderPath).filter(
-    (path) => path !== fromFile && (!bang || isImagePath(path))
+    (path) => path !== fromFile && (!bang || isImageFile(path))
   )
-  const options: Completion[] = rankPaths(paths, decode(typed), MAX_FILE_OPTIONS).map(({ path }) => ({
+  const options: Completion[] = rankPaths(paths, decodeUrlPath(typed), MAX_FILE_OPTIONS).map(({ path }) => ({
     label: path,
     apply: relativeLinkPath(fromFile, path)
   }))

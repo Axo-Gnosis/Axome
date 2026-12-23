@@ -33,13 +33,13 @@
     hasContent,
     invokedCommand,
     isLargePaste,
-    NOTE_SCHEME,
     partText,
     partsText
   } from '$lib/features/chat/parts/parts'
   import { chatShortcut } from '$lib/features/chat/keymap/bindings.svelte'
   import { getChatKeys, type KeyScope } from '$lib/features/chat/keymap/router.svelte'
   import { resolveProjectFile } from '$lib/utils/paths'
+  import { NOTE_SCHEME } from '$lib/utils/urls'
   import {
     promptSchema,
     partsDocument,
@@ -93,7 +93,6 @@
     hint = null,
     textView = false,
     suggestionsBelow,
-    submitOnEnter = true,
     sendButton = true,
     checklist = false,
     predict = true,
@@ -135,8 +134,6 @@
     textView?: boolean
     /** Hang the `@`, `/` and `#` suggestions below this element (a note card) instead of above the input. */
     suggestionsBelow?: HTMLElement
-    /** Enter runs `onSubmit`. False: Enter is a new line and nothing submits from the keyboard. */
-    submitOnEnter?: boolean
     /** Show the built-in send button. */
     sendButton?: boolean
     /** Draw `- [ ]` lines as checkboxes and enable `toggleChecklist`. */
@@ -364,7 +361,7 @@
     view.dispatch(tr.scrollIntoView())
     view.focus()
   }
-  /** Enter in a non-submitting composer: a new line that continues a checklist, or ends it on an empty item. */
+  /** A new line that continues a checklist, or ends it on an empty item. */
   function newLine() {
     const { state } = view!
     const start = lineStart(state.doc, state.selection.from)
@@ -775,17 +772,15 @@
     commands: {
       send: () => {
         if (disabled || listing()) return false
-        if (submitOnEnter) void submit(false)
-        else if (view) newLine()
-        else return false
+        void submit(false)
       },
       followUp: () => {
-        if (!submitOnEnter || disabled || listing()) return false
+        if (disabled || listing()) return false
         void submit(true)
       },
       newline: () => {
         if (disabled || !view) return false
-        view.dispatch(view.state.tr.insertText('\n'))
+        newLine()
       },
       activate: () => {
         if (!listing()) return false

@@ -8,7 +8,7 @@
   import type { ToolStep } from '$lib/features/chat/turns'
   import type { BlockView } from '$lib/features/chat/view'
   import { openLink, openOwnedPath } from '$lib/features/workbench/links/openLink'
-  import { NOTE_SCHEME } from '$lib/features/chat/parts/parts'
+  import { NOTE_SCHEME } from '$lib/utils/urls'
   import { CircleXIcon } from '@hugeicons/core-free-icons'
   import Icon from '$lib/icons/Icon.svelte'
   import FileIcon from '$lib/icons/FileIcon.svelte'

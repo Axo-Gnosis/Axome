@@ -4,7 +4,7 @@ import { getHostConnection } from '$lib/api/hostConnection.svelte'
 import type { Machine, MachineStatus } from '$lib/types/backend'
 import { getErrorMessage, logClientError } from '$lib/utils/client-error'
 import { coalesced } from '$lib/utils/coalesce'
-import { locationKey, parseWorkspaceLink, shortPath, splitLocation, type HostId } from '$lib/utils/location'
+import { hostOf, locationKey, parseWorkspaceLink, shortPath, splitLocation, type HostId } from '$lib/utils/location'
 import { machineLabels, resolveHost } from './identity'
 
 export type MachineView = Machine & MachineStatus
@@ -52,6 +52,10 @@ export function isMachineConnected(host: HostId | null): boolean {
 
 export function chatsHomeLabel(host: HostId | null): string | null {
   return homes.get(host) ?? null
+}
+
+export function isSpaceFolder(folderPath: string): boolean {
+  return chatsHomeLabel(hostOf(folderPath)) === folderPath
 }
 
 function refreshHome(host: HostId | null) {

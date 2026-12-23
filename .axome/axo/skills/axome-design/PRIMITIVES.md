@@ -9,11 +9,11 @@ Scope: primitives only. Feature code migrations (SettingsDialog raw inputs, sess
 Phases 1–6 and 7a/7c/7d **landed**:
 - Literal `text-[…]` → named scale across all primitives.
 - Hand-rolled popover `shadow-[…]` → `shadow-popover`; kbd → `shadow-kbd-inset`.
-- `focus-visible:shadow-focus-ring` rolled out to Button, Tabs.Trigger, DropdownMenu.Item, ContextMenu.Item, TabButton, Checkbox, and the titlebar palette trigger.
-- New primitive: `Checkbox`. The single-consumer palette trigger now lives in `TitleBar.svelte`, not `ui/`. `IconButton` gained `shape: 'rounded' | 'flat'` + `tone: 'default' | 'danger'`.
-- `TabBeam` accepts `position: 'top' | 'left'`; `TabButton` lost `beamVariant` (status dots carry state).
-- TitleBar live-reads `getCommandShortcut('toggle-command-palette')` and `getCommandShortcut('open-folder')` for palette and browser hints.
-- SettingsDialog migrated to `<Input>` + `<Checkbox>`. TitleBar/WindowControls migrated to `<IconButton shape="flat">`.
+- `focus-visible:shadow-focus-ring` rolled out to Button, Tabs.Trigger, DropdownMenu.Item, ContextMenu.Item, TabButton, and Checkbox.
+- New primitive: `Checkbox`. `IconButton` uses `size: 'sm' | 'md'`, `tone: 'default' | 'danger'`, and `active?: boolean` (the legacy title bar and `shape` variant were removed).
+- `TabBeam` accepts `position: 'top' | 'left'` and is used for loading tracks (e.g. `NotificationItem.svelte`); `TabButton` has no beam.
+- `LeftSidebar` live-reads `getCommandShortcut('toggle-sidebar')` and `getCommandShortcut('open-folder')` for Float Sidebar and Open project hints.
+- SettingsDialog migrated to `<Input>` + `<Checkbox>`.
 - Legacy `.btn-sm`, `.field-input`, `.btn-ghost` removed from `src/app.css`. Unused `ui/menubar/` folder deleted.
 
 Still deferred: Phase 4d (Radio/Switch/Select — no consumer yet), deeper SettingsDialog refactor (draft-hydration `$effect` → explicit hydrate function).
@@ -29,7 +29,7 @@ Primitives that exist today under `src/lib/components/ui/`:
 | `alert/` | `Alert.svelte`, `AlertDescription.svelte`, `AlertTitle.svelte` | Uses `text-[0.75rem]`, `text-[0.7rem]`, `text-[0.72rem]`. **Migrate to named scale.** |
 | `badge/` | `Badge.svelte` | `text-xs`; variants `default`, `success`, `warning`, `danger`, `accent`. Neutral badges use the default, not a `muted` alias. |
 | `blur-fade/` | `BlurFade.svelte` | CSS stage entrance: fixed 6px blur and upward Y motion; `duration=0.4`, `offset=8`, `delay=0`. Headers retain `duration=0.5`, `offset=10`; no direction/blur props. |
-| `button/` | `Button.svelte`, `IconButton.svelte` | Size variants use `text-[0.82rem]`, `text-[0.72rem]`, `text-[0.68rem]`. **Migrate.** Missing focus-ring. IconButton needs `shape` variant for flat chrome. |
+| `button/` | `Button.svelte`, `IconButton.svelte` | `Button` sizes: `default`, `sm`, `xs`, `icon`. `IconButton` sizes: `sm`, `md`; `tone`: `default`, `danger`; `active?: boolean`. Both carry `focus-visible:shadow-focus-ring`. |
 | `button-group/` | `ButtonGroup.svelte` | Horizontal-only `ButtonGroup`; forwards native attributes and preserves `role="group"`. |
 | `tab-strip/` | `TabStrip.svelte`, `TabButton.svelte` | Right-pane tab list with arrow-key focus. Each `TabButton` has a leading snippet, selected state and optional keyboard-accessible close control. Both the tab and close control use the focus ring. |
 | `command/` | command components, palette dialog/search/footer | Named scale. `PaletteDialog` imports Bits UI directly inside `ui/`; features use the palette wrapper. |
@@ -37,15 +37,13 @@ Primitives that exist today under `src/lib/components/ui/`:
 | `dialog/` | content, description, footer, header, overlay, title | Public root and styled parts only; content forwards dismissal policies and `aria-busy`. |
 | `dropdown-menu/` | content, item, separator | Shares `menu-recipe.ts` with context menus; no unused submenu/group exports. |
 | `input/` | `Input.svelte`, `Textarea.svelte` | Textarea uses `text-[0.75rem]`. Migrate. |
-| `kbd/` | `Kbd.svelte`, `KbdGroup.svelte` | Named scale and `shadow-kbd-inset`. `KbdGroup` groups caller-supplied chips and separators; it does not parse shortcuts. |
-| `magic-card/` | `MagicCard.svelte` | Keep — new-tab start options only. Cursor gradients fixed at 200px, spotlight uses `raised` at 0.8 opacity; only gradient endpoints, disabled and click action remain tunable. |
-| `menubar/` | 5 files | **Unused after AppMenuBar deletion.** Candidate for removal. |
+| `kbd/` | `Kbd.svelte`, `KbdGroup.svelte`, `KeyHint.svelte` | Named scale and `shadow-kbd-inset`. `KbdGroup` groups caller-supplied chips and separators; it does not parse shortcuts. |
 | `tidal-stipple/` | `TidalStipple.svelte`, `params.ts`, `shader.ts`, `StippleTuner.svelte` (dev, off via `STIPPLE_TUNER`) | Stage atmosphere only (WebGL2 stippled density wave). Reads `--color-ground`, `--color-warm`, and `--color-accent` from computed styles; pauses when hidden, zero-sized, or offscreen, and respects `prefers-reduced-motion`. |
 | `resizable/` | `ResizableHandle.svelte`, `ResizablePane.svelte`, `ResizablePaneGroup.svelte` | Pane takes an optional `header`; `collapsible` panes fold to it (`bind:collapsed`). |
 | `progress/` | `ProgressRing.svelte`, `Spinner.svelte` | Ring displays a determinate fraction; spinner indicates loading. |
 | `scroll-area/` | `ScrollArea.svelte` | Vertical scrollbar only; keeps native prop forwarding. |
 | `separator/` | `Separator.svelte` | Inventory check. |
-| `TabBeam.svelte` | single file | Horizontal top or vertical left sweep; local `BeamPosition` union, accent default with optional custom project color. No semantic color variants. |
+| `TabBeam.svelte` | single file | Horizontal top or vertical left sweep; local `BeamPosition` union, accent default with optional custom project color. Used by loading tracks (e.g. `NotificationItem.svelte`). |
 | `tabs/` | `TabsList.svelte`, `TabsTrigger.svelte` | `text-[0.72rem]`. Migrate. |
 | `tooltip/` | `TooltipContent.svelte`, `InfoTooltip.svelte` | `text-[0.72rem]`, `text-[0.68rem]`, hand-rolled shadow → `shadow-popover`. |
 
@@ -137,9 +135,9 @@ Defer until a concrete consumer exists. Not blocking.
 
 ---
 
-## Phase 5 — Titlebar palette trigger
+## Phase 5 — Command palette shortcut
 
-The title bar's Commands button is an `IconButton size="md"` with `getCommandShortcut('toggle-command-palette')`.
+Superseded by `CommandCenter` and `LeftSidebar` (the former title bar palette trigger was removed).
 
 ---
 
@@ -171,7 +169,7 @@ After Phase 7a, `.field-input` has no consumer. Remove from `src/app.css`. Same 
 
 ### 7d · Remove unused menubar primitives
 
-`src/lib/components/ui/menubar/*` is unused after AppMenuBar deletion. Either delete the whole folder or leave a `// UNUSED:` comment. Preference: delete; re-add only with a concrete consumer.
+`src/lib/components/ui/menubar/*` was deleted after the app menu bar was removed. Re-add only with a concrete consumer.
 
 ---
 
@@ -182,8 +180,8 @@ Recommended:
 1. **Phase 1** (literal → named scale) — mechanical, no behavior change, large blast radius but easy to verify.
 2. **Phase 2** (shadow replacement) — trivial.
 3. **Phase 3** (focus rings) — adds keyboard-accessibility we're currently missing.
-4. **Phase 4b** (IconButton shape variant) — unblocks titlebar cleanup.
-5. **Phase 5** (titlebar palette trigger) + live shortcut read.
+4. **Phase 4b** (IconButton `tone`/`active` variants — complete; legacy `shape` variant removed).
+5. **Phase 5** (command palette trigger — superseded; former title bar removed).
 6. **Phase 6** (TabBeam simplification).
 7. **Phase 4c** (Checkbox primitive) — unblocks SettingsDialog.
 8. **Phase 7** (feature-code cleanup) — finishes the story.
@@ -200,7 +198,7 @@ After every phase:
 - `bun run build` — success.
 - Visual spot-check:
   - Command palette opens with correct sizing.
-  - Project tab active state reads with beam at bottom.
+  - Split-pane active tab shows `bg-ground` and `text-bright`.
   - Dialog content elevates above backdrop.
   - Kbd chips in tooltips/palette look correct.
   - Status dots animate on working sessions.

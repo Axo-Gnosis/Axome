@@ -1,7 +1,8 @@
 <!--
   @component
-  WorkbenchView — Chat-first layout shell:
-  [LeftSidebar] | [ChatSurface] | [RightSplitPane] | [ResizeDivider] | [UnifiedRightRail] | [Active Right Panel]
+  WorkbenchView — layout shell:
+  [LeftSidebar] | [ChatSurface] | [RightSplitPane] | [UnifiedRightRail] | [Active Right Panel]
+  ChatSurface can be hidden while tabs are open so RightSplitPane takes the full width.
 -->
 
 <script lang="ts">
@@ -35,7 +36,7 @@
   import { getSelectedItem } from '$lib/features/workbench/openItems.svelte'
   import { getSelectedChatEntry, newChat } from '$lib/features/workbench/state.svelte'
   import { getActiveFolderPath } from '$lib/features/workbench/focus.svelte'
-  import { getRightTabs, isSplitOpen, isWorkMode } from '$lib/features/workbench/rightPane.svelte'
+  import { getPaneLayout } from '$lib/features/workbench/rightPane.svelte'
 
   let focusedFolderPath = $derived(getActiveFolderPath())
   let selectedItem = $derived(getSelectedItem())
@@ -44,12 +45,11 @@
   let surfaceFolderPath = $derived(
     selectedItem && chatEntry?.controller.blocked?.kind !== 'folderMissing' ? selectedItem.folderPath : null
   )
-  let rightTabs = $derived(getRightTabs())
-  let splitOpen = $derived(isSplitOpen())
-  let workMode = $derived(isWorkMode())
-
   let showRightRail = $derived(surfaceFolderPath !== null)
-  let showSplitPane = $derived(showRightRail && splitOpen && rightTabs.length > 0)
+  let paneLayout = $derived(surfaceFolderPath ? getPaneLayout() : 'chat')
+  let showSplitPane = $derived(paneLayout !== 'chat')
+  let chatHidden = $derived(paneLayout === 'tabs')
+  const visibleChatEntry = $derived(chatHidden ? null : chatEntry)
 
   let rightPanelWidth = $derived(getRightPanelWidth())
   let rightPanelOpen = $derived(isRightPanelOpen())
@@ -59,7 +59,7 @@
   const memoryBank = useFolderMemoryBank(() => chatEntry?.controller.folderPath ?? null)
 
   const chatPanelView = $derived(toChatPanelView(rightPanelView))
-  const activeChatPanelView = $derived(rightPanelOpen && chatEntry ? chatPanelView : null)
+  const activeChatPanelView = $derived(rightPanelOpen && visibleChatEntry ? chatPanelView : null)
   const activeProjectPanelFolder = $derived(rightPanelOpen && !chatPanelView ? surfaceFolderPath : null)
   let hasRightPanel = $derived(activeProjectPanelFolder !== null || activeChatPanelView !== null)
 
@@ -74,13 +74,7 @@
   let splitStartX = 0
   let splitWorkspaceWidth = 1
 
-  let effectiveRightRatio = $derived(customSplitRatio ?? (workMode ? 65 : 52))
-
-  // Reset custom split override when toggling work mode so presets feel crisp.
-  $effect(() => {
-    void workMode
-    customSplitRatio = null
-  })
+  let effectiveRightRatio = $derived(customSplitRatio ?? 52)
 
   $effect.pre(() => {
     const path = focusedFolderPath
@@ -103,42 +97,49 @@
 <div class="flex min-h-0 flex-1 overflow-hidden bg-ground">
   <LeftSidebar />
 
-  <!-- Main workspace (selected chat + optional RightSplitPane) -->
+  <!-- Main workspace: chat with optional split, or tabs at full width when chat is hidden -->
   <div bind:this={workspaceEl} class="flex min-h-0 min-w-0 flex-1 overflow-hidden">
-    <div
-      class="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
-      role="region"
-      aria-label="Workbench surface"
-    >
-      {#if chatEntry}
-        {#key chatEntry}
-          <ChatSurface entry={chatEntry} now={chatNow()} />
-        {/key}
-      {:else}
-        <div class="flex flex-1 flex-col items-center justify-center gap-3 text-muted">
-          <p>No chat selected.</p>
-          <Button onclick={() => void newChat()}>New chat</Button>
-        </div>
-      {/if}
-    </div>
+    {#if !chatHidden}
+      <div
+        class="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+        role="region"
+        aria-label="Workbench surface"
+      >
+        {#if chatEntry}
+          {#key chatEntry}
+            <ChatSurface entry={chatEntry} now={chatNow()} />
+          {/key}
+        {:else}
+          <div class="flex flex-1 flex-col items-center justify-center gap-3 text-muted">
+            <p>No chat selected.</p>
+            <Button onclick={() => void newChat()}>New chat</Button>
+          </div>
+        {/if}
+      </div>
+    {/if}
 
     {#if showSplitPane}
-      <ResizeDivider
-        direction="col"
-        aria-label="Resize split pane"
-        onResizeStart={(e) => {
-          const rect = workspaceEl?.getBoundingClientRect()
-          splitWorkspaceWidth = Math.max(1, rect?.width ?? 1)
-          splitStartWidth = (effectiveRightRatio / 100) * splitWorkspaceWidth
-          splitStartX = e.clientX
-        }}
-        onResize={(e) => {
-          const delta = splitStartX - e.clientX
-          const nextPct = ((splitStartWidth + delta) / splitWorkspaceWidth) * 100
-          customSplitRatio = Math.max(25, Math.min(78, nextPct))
-        }}
-      />
-      <div class="flex min-h-0 shrink-0 flex-col overflow-hidden" style:width="{effectiveRightRatio}%">
+      {#if !chatHidden}
+        <ResizeDivider
+          direction="col"
+          aria-label="Resize split pane"
+          onResizeStart={(e) => {
+            const rect = workspaceEl?.getBoundingClientRect()
+            splitWorkspaceWidth = Math.max(1, rect?.width ?? 1)
+            splitStartWidth = (effectiveRightRatio / 100) * splitWorkspaceWidth
+            splitStartX = e.clientX
+          }}
+          onResize={(e) => {
+            const delta = splitStartX - e.clientX
+            const nextPct = ((splitStartWidth + delta) / splitWorkspaceWidth) * 100
+            customSplitRatio = Math.max(25, Math.min(78, nextPct))
+          }}
+        />
+      {/if}
+      <div
+        class={cn('flex min-h-0 flex-col overflow-hidden', chatHidden ? 'min-w-0 flex-1' : 'shrink-0')}
+        style:width={chatHidden ? undefined : `${effectiveRightRatio}%`}
+      >
         <RightSplitPane />
       </div>
     {/if}
@@ -164,7 +165,7 @@
 
   <!-- Unified Right Rail -->
   {#if surfaceFolderPath}
-    <UnifiedRightRail folderPath={surfaceFolderPath} {chatEntry} memoryBank={memoryBank()} />
+    <UnifiedRightRail folderPath={surfaceFolderPath} chatEntry={visibleChatEntry} memoryBank={memoryBank()} />
   {/if}
 
   <!-- Active Right Panel (smoothly glides open/closed to the right of the rail) -->
@@ -191,9 +192,14 @@
                 <FilesSidebar folderPath={activeProjectPanelFolder} />
               {/if}
             {/key}
-          {:else if activeChatPanelView && chatEntry}
-            {#key chatEntry}
-              <ChatPanel view={activeChatPanelView} entry={chatEntry} now={chatNow()} memoryBank={memoryBank()} />
+          {:else if activeChatPanelView && visibleChatEntry}
+            {#key visibleChatEntry}
+              <ChatPanel
+                view={activeChatPanelView}
+                entry={visibleChatEntry}
+                now={chatNow()}
+                memoryBank={memoryBank()}
+              />
             {/key}
           {/if}
         </div>

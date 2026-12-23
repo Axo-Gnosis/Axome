@@ -42,7 +42,6 @@ pub struct ChatRow {
     pub updated_at: Option<String>,
     /// Model used by the latest assistant turn, not the configured default.
     pub model: Option<String>,
-    pub pinned: bool,
     pub done: bool,
     /// The completion the user has not seen yet. May precede the index refresh for that run.
     pub unseen_run_id: Option<String>,

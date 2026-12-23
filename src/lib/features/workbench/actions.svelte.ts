@@ -28,7 +28,14 @@ import {
   removeOpenItems
 } from './openItems.svelte'
 import { forgetLastChat } from './persistence'
-import { closeRightTab, closeRightTabs, getActiveRightTab, getAllRightTabs, getRightTab } from './rightPane.svelte'
+import {
+  closeRightTab,
+  closeRightTabs,
+  getActiveRightTab,
+  getAllRightTabs,
+  getRightTab,
+  getRightTabs
+} from './rightPane.svelte'
 import { closeChatViews, newChat, openChat } from './state.svelte'
 import { getDirtyTextSurfaceCount, isLastTextReference, isTextSurfaceDirty } from './surfaces/text/buffers.svelte'
 import { textTargetName } from './document'
@@ -134,6 +141,20 @@ export function closeActiveRightTab(): Promise<boolean> {
   return tab ? closeCheckedTab(tab) : Promise.resolve(false)
 }
 
+/** Close a project's tabs across its folders in this window. Resolves false when a tab stayed open. */
+export async function closeProjectGroup(folderPaths: readonly string[]): Promise<boolean> {
+  for (const folderPath of folderPaths) {
+    for (const tab of [...getRightTabs(folderPath)]) if (!(await closeCheckedTab(tab))) return false
+  }
+  return true
+}
+
+export async function pinProjectGroup(folderPaths: readonly string[], pinned: boolean): Promise<void> {
+  const results = await Promise.allSettled(folderPaths.map((path) => backend.projects.setPinned(path, pinned)))
+  const failed = results.find((r): r is PromiseRejectedResult => r.status === 'rejected')
+  if (failed) notify.error(pinned ? 'Pin project failed' : 'Unpin project failed', getErrorMessage(failed.reason))
+}
+
 function controllerForSession(folderPath: string, sessionId: string): ChatController | undefined {
   const item = getOpenChatForSession(folderPath, sessionId)
   const controller = item && chats.getController(item.key)
@@ -218,14 +239,6 @@ export async function reopenChat(folderPath: string, sessionId: string): Promise
     await backend.chat.resume(folderPath, sessionId)
   } catch (error) {
     notify.error('Reopen chat failed', getErrorMessage(error))
-  }
-}
-
-export async function pinChat(folderPath: string, sessionId: string, pinned: boolean): Promise<void> {
-  try {
-    await backend.chats.setPinned(hostOf(folderPath), sessionId, pinned)
-  } catch (error) {
-    notify.error(pinned ? 'Pin chat failed' : 'Unpin chat failed', getErrorMessage(error))
   }
 }
 

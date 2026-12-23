@@ -10,10 +10,15 @@
   import { logicalKey } from '$lib/utils/keyboardEvent'
   import { hasToken, toggleToken } from '$lib/utils/queryTokens'
   import { FilterIcon } from '@hugeicons/core-free-icons'
-  import { sections, type InboxItem, type InboxSort } from './items'
-  import { machineKey, modelKey, STATUS_FILTERS, type InboxQuery } from './query'
+  import type { InboxItem, InboxSort } from './items'
+  import { machineKey, modelKey, STATUS_FILTERS, type InboxQuery, type InboxStatusFilter } from './query'
 
-  const STATUS_TOKENS = STATUS_FILTERS.map((status) => [`is:${status}`, sections[status]] as const)
+  const STATUS_LABEL: Record<InboxStatusFilter, string> = {
+    needs: 'Needs you',
+    working: 'Working',
+    done: 'Done'
+  }
+  const STATUS_TOKENS = STATUS_FILTERS.map((status) => [`is:${status}`, STATUS_LABEL[status]] as const)
   const WHEN_CHIPS: ReadonlyArray<readonly [string, string]> = [
     ['when:today', 'Today'],
     ['when:week', 'Week'],

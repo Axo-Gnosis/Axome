@@ -147,6 +147,7 @@ test('host events retain relative fields and filter remote machine changes', () 
     ['tasks_changed', path, key],
     ['nix_changed', path, { folderPath: key }],
     ['chats_changed', null, { server: host }],
+    ['projects_changed', null, { server: host }],
     ['notes_changed', path, { folderPath: key }],
     ['active_work_changed', null, { server: host }],
     ['models_changed', null, { server: host }],

@@ -578,19 +578,17 @@ impl Overlay {
     }
 }
 
-/// The host returns newest first; the picker also floats pinned chats.
+/// The host returns newest first.
 pub fn filter_sessions<'a>(
     chats: &'a [ChatRow],
     folder: Option<&str>,
     query: &str,
 ) -> Vec<&'a ChatRow> {
     let parsed = SessionQuery::parse(query);
-    let mut rows: Vec<_> = chats
+    chats
         .iter()
         .filter(|row| folder.is_none_or(|path| row.folder_path == path) && parsed.matches(row))
-        .collect();
-    rows.sort_by_key(|row| !row.pinned);
-    rows
+        .collect()
 }
 
 /// Renders the active overlay as a full-width bottom-anchored sheet into a
@@ -913,7 +911,7 @@ fn render_overlay_content(
                 Span::raw(format!("Search: {query}█   ")),
                 palette.chip(format!(" {scope} ")),
                 Span::raw("  "),
-                palette.dim("is:pinned|done · path: · model: · when:today|week|month"),
+                palette.dim("is:done · path: · model: · when:today|week|month"),
             ]));
             out.push(palette.divider(w));
 
@@ -930,7 +928,6 @@ fn render_overlay_content(
             } else {
                 let start = selected.saturating_sub(10);
                 for (i, s) in filtered.iter().enumerate().skip(start).take(12) {
-                    let pin = if s.pinned { "★ " } else { "" };
                     let done = if s.done { "[done] " } else { "" };
                     let active = if state.session_id() == Some(s.session_id.as_str()) {
                         "● "
@@ -951,7 +948,7 @@ fn render_overlay_content(
                     let model = s.model.as_deref().unwrap_or("");
                     let row = Line::from(vec![
                         Span::raw(format!(
-                            "{active}{pin}{done}{folder_tag}{}  ",
+                            "{active}{done}{folder_tag}{}  ",
                             truncate_str(title, w.saturating_sub(26), Some("…"))
                         )),
                         palette.muted(model),
@@ -965,7 +962,7 @@ fn render_overlay_content(
             }
             (
                 "Chats".into(),
-                "Enter open · Tab scope · Alt+P pin · Alt+A done · Alt+X close · Ctrl+N new".into(),
+                "Enter open · Tab scope · Alt+A done · Alt+X close · Ctrl+N new".into(),
                 out,
             )
         }

@@ -2,9 +2,8 @@ import { SvelteMap } from 'svelte/reactivity'
 import { backend } from '$lib/api/backend'
 import { chatHostKey } from '$lib/features/chat/identity'
 import { createHostFeed, type Host, type HostFeed, type RefreshReason } from '$lib/features/machines/hostFeed.svelte'
-import { chatsHomeLabel } from '$lib/features/machines/state.svelte'
+import { chatsHomeLabel, isSpaceFolder } from '$lib/features/machines/state.svelte'
 import type { ChatRow } from '$lib/types/backend'
-import { hostOf } from '$lib/utils/location'
 import { folderName } from '$lib/utils/paths'
 
 const lists = new SvelteMap<Host, ChatRow[]>()
@@ -25,16 +24,16 @@ export function isHostListed(host: Host): boolean {
 }
 
 export function folderLabel(folderPath: string): string {
-  return chatsHomeLabel(hostOf(folderPath)) === folderPath ? 'Home' : folderName(folderPath)
+  return isSpaceFolder(folderPath) ? 'Space' : folderName(folderPath)
 }
 
 export function recentFolders(host: Host, limit = 8): string[] {
-  const home = chatsHomeLabel(host)
+  const space = chatsHomeLabel(host)
   const recent = new Set<string>()
   // The service already lists chats newest first.
   for (const { folderPath } of lists.get(host) ?? []) {
     if (recent.size >= limit) break
-    if (folderPath !== home) recent.add(folderPath)
+    if (folderPath !== space) recent.add(folderPath)
   }
   return [...recent]
 }

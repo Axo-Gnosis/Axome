@@ -646,14 +646,18 @@ macro_rules! axome_rpc_ops {
             #[route(host)]
             ChatsHome => chats_home() -> String;
             #[route(host)]
-            ChatSetPinned => chat_set_pinned(session_id: String, pinned: bool) -> ();
-            #[route(host)]
             ChatDone => chat_done(session_id: String) -> ();
             #[route(host)]
             ChatSeen => chat_seen(session_id: String, run_id: String) -> ();
-            // Stops the chat's run, subagents and jobs and waits for them; returns whether it is pinned.
             #[route(host)]
-            ChatRelease => chat_release(session_id: String) -> bool;
+            ProjectsList => projects_list() -> Vec<$crate::folder::ProjectRow>;
+            #[route(unclaimed)]
+            ProjectOpened => project_opened(folder_path: String) -> ();
+            #[route(unclaimed)]
+            ProjectSetPinned => project_set_pinned(folder_path: String, pinned: bool) -> ();
+            // Stops the chat's run, subagents and jobs and waits for them.
+            #[route(host)]
+            ChatRelease => chat_release(session_id: String) -> ();
             // A hub operation with two machine operands, exempt from envelope routing: the service
             // that receives it moves the chat from `source_host` to `target_host` (None: itself).
             #[route(manual)]
@@ -1023,6 +1027,8 @@ pub enum HostEventWire {
     TasksChanged(String),
     NixChanged(String),
     ChatsChanged(()),
+    /// Project pins or opens changed; clients should refresh `projects_list`.
+    ProjectsChanged(()),
     NotesChanged(String),
     /// Active chats or terminals changed; clients should refresh `active_work_list`.
     ActiveWorkChanged(()),

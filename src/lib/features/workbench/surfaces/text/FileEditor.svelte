@@ -12,9 +12,9 @@
   import MarkdownEditor from '$lib/features/editor/renderers/codemirror/markdown/MarkdownEditor.svelte'
   import type { MarkdownWidth } from '$lib/features/editor/renderers/codemirror/markdown/view'
   import { parseConflictBlocks } from '$lib/features/editor/conflicts/conflictParser'
-  import { retainedTextModelBase } from '$lib/features/editor/renderers/monaco/text/modelCache'
+  import { retainedTextModel } from '$lib/features/editor/renderers/monaco/text/modelCache'
   import { filePathToLanguage, isBinaryFile } from '$lib/features/editor/languageMap'
-  import { mediaKind } from '$lib/utils/media'
+  import { isSvgFile, mediaKind } from '$lib/utils/media'
   import { lspSelectorsMatch } from '$lib/features/editor/lsp/registry'
   import { hostRootKey, splitLocation } from '$lib/utils/location'
   import { dirname, isMarkdownFile } from '$lib/utils/paths'
@@ -29,6 +29,8 @@
   import type { TextTab } from '$lib/features/workbench/model'
   import { canObserveActiveWork } from '$lib/features/active-work/state.svelte'
   import MediaViewer from '$lib/features/workbench/surfaces/text/MediaViewer.svelte'
+  import SvgPreview from '$lib/features/workbench/surfaces/text/SvgPreview.svelte'
+  import { getSvgMode, setSvgMode, type SvgSurfaceMode } from '$lib/features/workbench/surfaces/text/svgPrefs.svelte'
   import {
     approveLargeTextFile,
     isLargeTextFileApproved,
@@ -90,10 +92,14 @@
   // on tab close.
   let dirty = $derived(!isReadonly && editContent !== baseContent)
 
-  let isMarkdown = $derived(!streamed && !isUntitled && isMarkdownFile(name))
+  let isMarkdown = $derived(!streamed && isMarkdownFile(name))
+  let isSvg = $derived(!streamed && isSvgFile(name))
+  // A link to a line shows this tab's source without changing how other SVGs open.
+  let svgLineShown = $state(false)
+  const svgMode = $derived<SvgSurfaceMode>(svgLineShown ? 'source' : getSvgMode())
   let isBinary = $derived(!isUntitled && isBinaryFile(name))
   let mediaKindValue = $derived(diskPath ? mediaKind(name) : null)
-  let language = $derived(!isUntitled ? filePathToLanguage(folderPath, projectFile ?? name) : 'plaintext')
+  let language = $derived(isUntitled && !isMarkdown ? 'plaintext' : filePathToLanguage(folderPath, projectFile ?? name))
   let isNix = $derived(language === 'nix')
   let gitDiffRevision = $derived(
     !projectFile || !diskPath
@@ -201,13 +207,14 @@
     }
   }
 
-  function applyRead(token: number, value: string) {
+  function applyRead(token: number, value: string, editValue = value) {
     if (token !== readToken) return
     readBlocked = false
     error = null
     largeFileSize = null
     content = value
-    editContent = value
+    editContent = editValue
+    if (editValue !== value) retainedDirtyPending = false
   }
 
   async function load(approved = false) {
@@ -225,9 +232,9 @@
       } else if (snapshot) {
         applyRead(token, await backend.git.showFile(folderPath, snapshot.gitRef, snapshot.filePath))
       } else if (path && location) {
-        const retained = retainedTextModelBase(path)
+        const retained = retainedTextModel(path)
         if (retained !== null) {
-          applyRead(token, retained)
+          applyRead(token, retained.base, retained.value)
           return
         }
         const priorBase = getTextDiskBase(path)
@@ -235,10 +242,14 @@
         if (!file || token !== readToken) return
         // Another presentation can begin editing or save while this read is in flight.
         const currentBase = getTextDiskBase(path)
-        const dirtyBase = retainedTextModelBase(path)
+        const dirtyModel = retainedTextModel(path)
         const newerBase = currentBase !== priorBase ? currentBase?.value : undefined
-        if (dirtyBase !== null || newerBase !== undefined) {
-          applyRead(token, dirtyBase ?? newerBase ?? file.content)
+        if (dirtyModel !== null || newerBase !== undefined) {
+          applyRead(
+            token,
+            dirtyModel?.base ?? newerBase ?? file.content,
+            dirtyModel?.value ?? newerBase ?? file.content
+          )
           return
         }
         applyRead(token, file.content)
@@ -276,7 +287,9 @@
       }
       saving = true
       try {
-        const chosen = await native.dialogs.saveAs({ title: 'Save file', defaultPath: folderPath })
+        // Propose the extension the tab already has; a plain untitled file has none worth keeping.
+        const defaultPath = isMarkdown ? `${folderPath.replace(/\/$/, '')}/${name}` : folderPath
+        const chosen = await native.dialogs.saveAs({ title: 'Save file', defaultPath })
         if (!chosen) {
           saving = false
           return
@@ -310,7 +323,7 @@
         throw new Error('Cannot write read-only files.')
       }
       await writeTextRightTab(tabId, destination, async () => {
-        if (isUntitled && retainedTextModelBase(destination.path) !== null) {
+        if (isUntitled && retainedTextModel(destination.path) !== null) {
           throw new Error('An open editor has unsaved changes to this file.')
         }
         // Keep Save As within the project’s validated relative-path boundary.
@@ -589,10 +602,23 @@
             <Tabs.Trigger value="source">Source</Tabs.Trigger>
           </Tabs.List>
         </Tabs.Root>
+      {:else if isSvg}
+        <Tabs.Root
+          value={svgMode}
+          onValueChange={(v) => {
+            svgLineShown = false
+            setSvgMode(v as SvgSurfaceMode)
+          }}
+        >
+          <Tabs.List>
+            <Tabs.Trigger value="preview">Preview</Tabs.Trigger>
+            <Tabs.Trigger value="source">Source</Tabs.Trigger>
+          </Tabs.List>
+        </Tabs.Root>
       {/if}
 
       {#if dirty && (!isUntitled || platform.native)}
-        {#if isMarkdown}
+        {#if isMarkdown || isSvg}
           <Separator orientation="vertical" class="mx-0.5 h-4" />
         {/if}
         <Tooltip.Root>
@@ -669,6 +695,8 @@
         {markdownFile}
         onchange={handleEditorChange}
       />
+    {:else if isSvg && svgMode === 'preview'}
+      <SvgPreview {tabId} {name} value={editContent} onsource={() => (svgLineShown = true)} />
     {:else}
       {@render editor()}
     {/if}

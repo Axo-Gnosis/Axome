@@ -28,3 +28,13 @@ pub struct FolderEntry {
     pub path: String,
     pub is_dir: bool,
 }
+
+/// A folder this host remembers as a project: pinned, or opened by a client.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectRow {
+    pub folder_path: String,
+    pub pinned: bool,
+    /// RFC 3339, the last time a client opened it as a project.
+    pub opened_at: String,
+}

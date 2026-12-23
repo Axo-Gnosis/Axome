@@ -6,15 +6,12 @@
   import { cn } from '$lib/utils/cn'
   import { chipVariants } from '$lib/components/ui/chip'
   import type { ChatPart } from '$lib/types/backend'
-  import { backend } from '$lib/api/backend'
-  import { platform, type AssetHandle } from '$lib/platform'
-  import { diskLocation } from '$lib/features/workbench/document'
-  import { hostOf } from '$lib/utils/location'
-  import { displayLocation, resolveLaunchPath } from '$lib/features/machines/state.svelte'
-  import { resolveFileLocationPath } from '$lib/features/workbench/links/openLink'
+  import type { AssetHandle } from '$lib/platform'
+  import { displayLocation } from '$lib/features/machines/state.svelte'
+  import { loadPartAsset } from '$lib/features/workbench/links/sessionAsset'
   import { imageMime, isImagePart } from './image'
   import { openPart } from './open'
-  import { NOTE_SCHEME, noteRef, parseNoteUrl, partLabel, partRef } from './parts'
+  import { noteRef, partLabel, partRef } from './parts'
   import { ensureNotes, getNote, hasNotesList } from '$lib/features/notes/state.svelte'
 
   let {
@@ -61,28 +58,11 @@
     const { folderPath, sessionId } = owner
     thumbnail = null
     imageError = false
-    // A note's files live in the folder, not a session: they resolve without one.
-    const stored = url?.startsWith(NOTE_SCHEME) ? parseNoteUrl(url) : null
-    const remote = hostOf(url)
-    if (!url || (!sessionId && !stored && !remote)) return
+    if (!url) return
     const controller = new AbortController()
     let handle: AssetHandle | null = null
     void (async () => {
-      let path: string
-      if (remote) {
-        path = await resolveLaunchPath(url)
-      } else if (stored) {
-        if (stored.name === null) return
-        const relative = await backend.notes.resolveAttachment(folderPath, stored.id, stored.name)
-        path = `${folderPath.replace(/\/+$/, '')}/${relative}`
-      } else {
-        const target = await backend.chat.resolveLink(folderPath, sessionId!, url)
-        if (target.kind !== 'file') return
-        path = await resolveFileLocationPath(target.path, folderPath)
-      }
-      if (controller.signal.aborted) return
-      const location = diskLocation(path)
-      const loaded = await platform.assets.load(location.folderPath, location.filePath, controller.signal)
+      const loaded = await loadPartAsset(folderPath, sessionId, url, controller.signal)
       if (controller.signal.aborted) return loaded.dispose()
       handle = loaded
       thumbnail = loaded.url

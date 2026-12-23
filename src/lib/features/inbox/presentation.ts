@@ -1,15 +1,4 @@
-import { isUnread, needsAttention, type InboxItem } from './items'
-
-/** Fixed row heights; only Chats, Working and Done virtualize. Attention rows size to their preview. */
-export const rowHeight = { regular: 46, compact: 26, search: 64 } as const
-export type RowVariant = 'attention' | keyof typeof rowHeight
-
-/** Pinned is a section, not a presentation: its rows can have different heights. */
-export function rowVariant(item: InboxItem, searching: boolean): RowVariant {
-  if (searching) return 'search'
-  if (item.done) return 'compact'
-  return needsAttention(item) ? 'attention' : 'regular'
-}
+import { isUnread, type InboxItem } from './items'
 
 type RowKind =
   | 'offline'
@@ -29,6 +18,10 @@ export interface RowDescription {
   kind: RowKind
   label: string
   detail: string | null
+}
+
+export function isDefaultBranch(branch: string | null | undefined): boolean {
+  return !branch || branch === 'main' || branch === 'master'
 }
 
 export function describeRow(item: InboxItem): RowDescription {
@@ -66,13 +59,22 @@ export function describeRow(item: InboxItem): RowDescription {
   return { kind: 'idle', label: 'Idle', detail: null }
 }
 
+/** A local, default-branch, idle chat collapses to a single line. */
+export function rowNeedsSecondLine(
+  item: InboxItem,
+  reason: RowDescription,
+  branch: string | null | undefined
+): boolean {
+  return item.remote || !isDefaultBranch(branch) || reason.kind !== 'idle'
+}
+
 function jobs(count: number, noun: string): string {
   return `${count > 99 ? '99+' : count} ${noun}${count === 1 ? '' : 's'}`
 }
 
 /** The row has room for one reason; the tooltip and accessible name give the full state. */
 export function statusText(item: InboxItem, { kind, label }: RowDescription): string {
-  const parts = [item.pinned && 'Pinned', isUnread(item) && 'Unread', label]
+  const parts = [isUnread(item) && 'Unread', label]
   const { summary } = item
   if (!item.offline && !item.done) {
     if (kind === 'question' && summary.pendingReviews) parts.push('Review')

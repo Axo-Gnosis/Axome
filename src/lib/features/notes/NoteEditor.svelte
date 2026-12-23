@@ -4,8 +4,8 @@
   chat composer (chips, `@` files, pasted images, checklist lines, Alt+G text view); tags sit in its
   footer and a bar below holds colour, checklist, pin, attach and save.
 
-  Capture (`note` null): Enter saves, Esc discards. Card: Enter is a new line and Esc saves.
-  Either way ✓ or a click anywhere outside saves; a card also saves once when it goes away mid-edit.
+  Enter, Esc, ✓ and a click anywhere outside all save; Shift+Enter is a new line. No key discards.
+  An empty new note closes without saving; a card also saves once when it goes away mid-edit.
   While a save runs the controls are disabled; a failed save keeps the draft open for correction.
 -->
 
@@ -38,7 +38,7 @@
     note: Note | null
     /** The folder's tags with their counts, offered as suggestions. */
     folderTags: TagCount[]
-    /** The edit ended: saved, deleted, unchanged or discarded. */
+    /** The edit ended: saved, deleted, unchanged, or a new note left empty. */
     onDone: () => void
   } = $props()
 
@@ -80,7 +80,7 @@
     onEnd()
   }
 
-  // After an unconfirmed save only an explicit submit (✓, Enter, a card's Esc) tries again: never click-away or unmount.
+  // After an unconfirmed save only an explicit submit (✓, Enter, Esc) tries again: never click-away or unmount.
   async function save(explicit = true) {
     if (done || saving || (failed && !explicit)) return
     const input: NoteInput = { id: seed?.id ?? null, parts: $state.snapshot(parts), tags: [...tags], color, pinned }
@@ -91,10 +91,6 @@
     saving = false
     failed = !ok
     if (ok) finish()
-  }
-
-  function discard() {
-    if (!done && !saving) finish()
   }
 
   // Opens against the button, the same popup the chat's paperclip opens.
@@ -137,12 +133,11 @@
       predict={false}
       sendButton={false}
       suggestionsBelow={card}
-      submitOnEnter={capture}
       disabled={saving}
       class="rounded-none border-0 bg-transparent focus-within:border-0"
       placeholder="Jot a note…"
       onSubmit={save}
-      onCancel={capture ? discard : () => void save()}
+      onCancel={() => void save()}
     />
     <div class="flex flex-wrap items-center gap-1 px-3 pb-2">
       {#each tags as tag (tag)}

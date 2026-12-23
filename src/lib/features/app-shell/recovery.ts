@@ -12,6 +12,7 @@ import type { Host, RefreshReason } from '$lib/features/machines/hostFeed.svelte
 import { machineInventory, recoverMachines } from '$lib/features/machines/state.svelte'
 import { refreshNotesForFolder } from '$lib/features/notes/state.svelte'
 import { notify } from '$lib/features/notifications/state.svelte'
+import { markProjectListsDisconnected, refreshProjectLists } from '$lib/features/projects/state.svelte'
 import { getSettingsLoadFolder } from '$lib/features/settings/dialog/state.svelte'
 import { catalogHosts, refreshCatalogs } from '$lib/features/settings/state/catalogs'
 import { refreshSettingsDiagnostics } from '$lib/features/settings/state/diagnostics.svelte'
@@ -119,6 +120,7 @@ export function createHostRecovery(): HostClientOptions & { dispose(): void } {
     const jobs = [
       refresh('catalogs', () => refreshCatalogs(host)),
       refresh('chats', () => refreshChatLists(host, reason)),
+      refresh('projects', () => refreshProjectLists(host, reason)),
       refresh('active work', () => refreshActiveWorkForHost(host, reason))
     ]
     if (settings && hostOf(settings) === host) {
@@ -171,6 +173,7 @@ export function createHostRecovery(): HostClientOptions & { dispose(): void } {
         reset()
         markActiveWorkDisconnected()
         markChatListsDisconnected()
+        markProjectListsDisconnected()
       } else if (state === 'connected') {
         connected = true
         scheduleLspRecovery()
@@ -183,6 +186,7 @@ export function createHostRecovery(): HostClientOptions & { dispose(): void } {
       passes.set(host, { waiting: true })
       markActiveWorkDisconnected(host)
       markChatListsDisconnected(host)
+      markProjectListsDisconnected(host)
       resetLsp(host)
     },
     onPeerRecovered(host) {

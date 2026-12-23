@@ -4,19 +4,11 @@
   import * as ContextMenu from '$lib/components/ui/context-menu'
   import { SidebarRow } from '$lib/components/ui/sidebar-row'
   import * as Tooltip from '$lib/components/ui/tooltip'
-  import {
-    CheckIcon,
-    CopyIcon,
-    PinIcon,
-    PinOffIcon,
-    StopIcon,
-    UndoIcon,
-    FolderOpenIcon
-  } from '@hugeicons/core-free-icons'
+  import { CheckIcon, CopyIcon, FolderOpenIcon, StopIcon, UndoIcon } from '@hugeicons/core-free-icons'
   import Icon from '$lib/icons/Icon.svelte'
   import { modelName } from '$lib/features/chat/format'
   import { displayLocation } from '$lib/features/machines/state.svelte'
-  import { markChatDone, pinChat, reopenChat, stopChat } from '$lib/features/workbench/actions.svelte'
+  import { markChatDone, reopenChat, stopChat } from '$lib/features/workbench/actions.svelte'
   import { moveChatFrom } from '$lib/features/workbench/destination'
   import { openChat } from '$lib/features/workbench/state.svelte'
   import { copyToClipboard } from '$lib/utils/clipboard'
@@ -24,19 +16,21 @@
   import { getPathColor } from '$lib/utils/pathColor'
   import InboxRowContent from './InboxRowContent.svelte'
   import { chatActions, formatRowTime, type InboxItem } from './items'
-  import { describeRow, rowHeight, statusText, type RowVariant } from './presentation'
+  import { describeRow, rowNeedsSecondLine, statusText } from './presentation'
 
   let {
     item,
     nowMs,
-    variant,
+    searching,
+    branch = null,
     needles = [],
     kbdFocused = false,
     onRemove,
     onContextMenuOpenChange
   }: {
     item: InboxItem
-    variant: RowVariant
+    searching: boolean
+    branch?: string | null
     nowMs: number
     needles?: readonly string[]
     kbdFocused?: boolean
@@ -51,16 +45,24 @@
   const status = $derived(statusText(item, reason))
   const location = $derived(displayLocation(item.folderPath))
   const pathColor = $derived(getPathColor(item.folderPath))
-  const pin = $derived(item.pinned ? { label: 'Unpin', icon: PinOffIcon } : { label: 'Pin', icon: PinIcon })
+  const singleLine = $derived(!searching && !rowNeedsSecondLine(item, reason, branch))
+  const hasQuickAction = $derived(can.canStop || can.canFinish)
   const action = $derived(busy ? { label: 'Stop', icon: StopIcon } : { label: 'Done', icon: CheckIcon })
-
-  function togglePin() {
-    void pinChat(item.folderPath, item.sessionId, !item.pinned)
-  }
 
   function finish() {
     if (can.canStop) void stopChat(item.folderPath, item.sessionId)
     else if (can.canFinish) void markChatDone(item.folderPath, item.sessionId)
+  }
+
+  function handleMouseDown(event: MouseEvent) {
+    if (event.button === 1 && hasQuickAction) event.preventDefault()
+  }
+
+  function handleAuxClick(event: MouseEvent) {
+    if (event.button === 1 && hasQuickAction) {
+      event.preventDefault()
+      finish()
+    }
   }
 
   let menuOpen = false
@@ -69,7 +71,6 @@
     menuOpen = open
     onContextMenuOpenChange(open)
   }
-  // A live status change can move this row out of its section while its menu is open.
   onDestroy(() => {
     onRemove(menuOpen)
     trackMenu(false)
@@ -77,12 +78,9 @@
 </script>
 
 {#snippet actions()}
-  <IconButton class="hover:bg-overlay" tooltip={action.label} onclick={finish}
-    ><Icon icon={action.icon} size={12} /></IconButton
-  >
-  <IconButton class="hover:bg-overlay" tooltip={pin.label} onclick={togglePin}
-    ><Icon icon={pin.icon} size={12} /></IconButton
-  >
+  <IconButton class="hover:bg-overlay" tooltip={action.label} onclick={finish}>
+    <Icon icon={action.icon} size={12} />
+  </IconButton>
 {/snippet}
 
 <ContextMenu.Root onOpenChange={trackMenu}>
@@ -94,27 +92,43 @@
             {...props}
             on="surface"
             divider={false}
-            actionPlacement="top-end"
+            actionPlacement={singleLine ? undefined : 'top-end'}
             class={cn(
-              'group/inbox',
-              item.selected && 'inbox-current hover:bg-transparent',
-              variant === 'attention' && 'h-auto py-2',
+              singleLine &&
+                hasQuickAction &&
+                'pe-2.5 group-hover/sidebar-row:pe-1 group-has-[:focus-visible]/sidebar-row:pe-1',
+              item.selected && 'sidebar-current hover:bg-transparent',
+              singleLine ? 'h-7' : 'h-auto py-1.5',
               kbdFocused && 'shadow-focus-ring'
             )}
-            style={`${variant === 'attention' ? '' : `height: ${rowHeight[variant]}px; `}--path-color: ${pathColor}`}
+            style="--path-color: {pathColor}"
             aria-label={`${item.title} · ${location} · ${status}`}
-            data-inbox-key={item.key}
+            data-nav-key={`chat:${item.key}`}
             disabled={item.offline}
-            aria-current={item.selected}
-            actions={can.canStop || can.canFinish ? actions : undefined}
+            aria-current={item.selected || undefined}
+            onmousedown={handleMouseDown}
+            onauxclick={handleAuxClick}
+            actions={hasQuickAction ? actions : undefined}
           >
-            <InboxRowContent {item} {variant} {reason} {needles} {nowMs} />
+            <InboxRowContent
+              {item}
+              {searching}
+              {branch}
+              {reason}
+              {needles}
+              {nowMs}
+              {singleLine}
+              hasAction={hasQuickAction}
+            />
           </SidebarRow>
         {/snippet}
       </Tooltip.Trigger>
       <Tooltip.Content side="right" sideOffset={6} class="flex w-72 flex-col gap-1.5 px-3 py-2.5">
         <p class="font-semibold text-bright">{item.title}</p>
-        <p class="font-mono text-xs break-all text-muted">{location}</p>
+        <p class="font-mono text-xs break-all text-muted">
+          {location}{#if branch}
+            · {branch}{/if}
+        </p>
         <p class="text-xs text-muted">
           {status}{#if item.model}
             · {modelName(item.model)}{/if}
@@ -139,12 +153,10 @@
         <Icon icon={UndoIcon} size={14} /> Reopen
       </ContextMenu.Item>
     {:else}
-      <ContextMenu.Item disabled={item.offline} onSelect={togglePin}
-        ><Icon icon={pin.icon} size={14} /> {pin.label}</ContextMenu.Item
-      >
-      <ContextMenu.Item disabled={!can.canStop && !can.canFinish} onSelect={finish}
-        ><Icon icon={action.icon} size={14} /> {action.label}</ContextMenu.Item
-      >
+      <ContextMenu.Item disabled={!can.canStop && !can.canFinish} onSelect={finish}>
+        <Icon icon={action.icon} size={14} />
+        {action.label}
+      </ContextMenu.Item>
     {/if}
     <ContextMenu.Separator />
     <ContextMenu.Item disabled={!can.canMove} onSelect={() => moveChatFrom(item)}>
@@ -159,31 +171,3 @@
     </ContextMenu.Item>
   </ContextMenu.Content>
 </ContextMenu.Root>
-
-<style>
-  :global(.inbox-current) {
-    position: relative;
-    background-image: linear-gradient(
-      270deg,
-      color-mix(in srgb, var(--path-color) var(--far, 18%), transparent) 0%,
-      color-mix(in srgb, var(--path-color) var(--middle, 8%), transparent) 46%,
-      color-mix(in srgb, var(--path-color) var(--near, 1.5%), transparent) 100%
-    );
-  }
-
-  :global(.inbox-current:hover) {
-    --far: 22%;
-    --middle: 10%;
-    --near: 3%;
-  }
-
-  :global(.inbox-current::before) {
-    content: '';
-    pointer-events: none;
-    position: absolute;
-    inset: 0 auto 0 0;
-    width: 3px;
-    background: var(--path-color);
-    box-shadow: 0 0 10px var(--path-color);
-  }
-</style>

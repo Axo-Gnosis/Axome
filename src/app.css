@@ -1,5 +1,5 @@
-@import 'tailwindcss';
-@source '../src';
+@import 'tailwindcss' source('../src');
+@source not '../src/lib/assets';
 
 /*
  * Axome Design Tokens
@@ -29,7 +29,7 @@
  * SECTION: @theme //
  *
  * Authoritative Axome design tokens. Tailwind v4 emits utilities from
- * these variables — see .omp/skills/axome-design/SKILL.md for the
+ * these variables — see .axome/axo/skills/axome-design/SKILL.md for the
  * full system and component recipes.
  */
 @theme {
@@ -85,7 +85,6 @@
   /* FONTS // Paper Mono everywhere; Nerd Font symbols fill in icon glyphs. */
   --font-sans: 'Paper Mono UI', 'Symbols Nerd Font Mono', system-ui, sans-serif;
   --font-mono: 'Paper Mono', 'Symbols Nerd Font Mono', monospace;
-  --font-plantin: 'Plantin MT Pro', 'Times New Roman', serif;
 
   /* TYPE SCALE // utilities text-3xs through text-5xl. */
   --text-3xs: 0.5rem;
@@ -120,10 +119,10 @@
   --ease-drawer: cubic-bezier(0.22, 1, 0.36, 1);
 
   /* DURATIONS // utilities duration-instant, duration-fast, duration-med, duration-slow. */
-  --duration-instant: 80ms;
-  --duration-fast: 150ms;
-  --duration-med: 240ms;
-  --duration-slow: 400ms;
+  --transition-duration-instant: 80ms;
+  --transition-duration-fast: 150ms;
+  --transition-duration-med: 240ms;
+  --transition-duration-slow: 400ms;
 
   /* WORKING STATUS // foreground-only wave and staggered dots; not the tab beam. */
   --animate-working-wave: working-wave 3s linear infinite;
@@ -196,14 +195,6 @@
   font-weight: 100 900;
   font-display: swap;
   src: url('./lib/assets/fonts/SymbolsNerdFontMono-Regular.woff2') format('woff2');
-}
-
-@font-face {
-  font-family: 'Plantin MT Pro';
-  font-style: normal;
-  font-weight: 600;
-  font-display: swap;
-  src: url('./lib/assets/fonts/plantin-mt-pro/PlantinMTProSmBd.TTF') format('truetype');
 }
 
 /* ── Base resets ──────────────────────────────── */
@@ -385,6 +376,34 @@
 .monaco-editor .axome-prompt-paste-label {
   color: var(--color-subtle);
   font-family: var(--font-sans);
+}
+
+/* ── Selected inbox and project rows, coloured by folder (--path-color) ── */
+
+.sidebar-current {
+  position: relative;
+  background-image: linear-gradient(
+    270deg,
+    color-mix(in srgb, var(--path-color) var(--far, 18%), transparent) 0%,
+    color-mix(in srgb, var(--path-color) var(--middle, 8%), transparent) 46%,
+    color-mix(in srgb, var(--path-color) var(--near, 1.5%), transparent) 100%
+  );
+}
+
+.sidebar-current:hover {
+  --far: 22%;
+  --middle: 10%;
+  --near: 3%;
+}
+
+.sidebar-current::before {
+  content: '';
+  pointer-events: none;
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 3px;
+  background: var(--path-color);
+  box-shadow: 0 0 10px var(--path-color);
 }
 
 /* ── Monaco merge-conflict review ──────────────────────────────────── */

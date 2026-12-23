@@ -24,6 +24,7 @@ pub enum HostEvent {
     TasksChanged(String),
     NixChanged(String),
     ChatsChanged,
+    ProjectsChanged,
     NotesChanged(String),
     FileMoved {
         folder_path: PathBuf,

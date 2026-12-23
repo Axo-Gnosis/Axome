@@ -1239,6 +1239,7 @@ async fn structured_prompts_and_commands_match_direct_axo_jsonl() {
             ask_enabled: true,
             host: axo::Registrations {
                 definitions: super::bundled::definitions(super::bundled::modes().to_vec()),
+                sections: super::bundled::sections(),
                 tools,
                 schemes: direct.service.host_schemes(&direct.folder),
                 ..Default::default()

@@ -97,9 +97,11 @@ import type {
   PredictSettings,
   PredictStatus,
   PredictSuggestion,
+  ProjectRow,
   TypographySettings,
   WindowSettings,
   GitBranchOp,
+  GitBrief,
   GitCommitOptions,
   GitConflictsOp,
   GitHistoryOp,
@@ -308,15 +310,27 @@ export const backend = {
     }
   },
 
+  projects: {
+    list(server: string | null): Promise<ProjectRow[]> {
+      return callOnMachine('projects_list', server)
+    },
+    opened(folderPath: string): Promise<void> {
+      return call('project_opened', { folderPath })
+    },
+    setPinned(folderPath: string, pinned: boolean): Promise<void> {
+      return call('project_set_pinned', { folderPath, pinned })
+    },
+    onChanged(handler: (server: string | null) => void): Promise<Unsubscribe> {
+      return getHostClient().subscribe<{ server: string | null }>('projects-changed', ({ server }) => handler(server))
+    }
+  },
+
   chats: {
     list(server: string | null): Promise<ChatList> {
       return callOnMachine('chats_list', server)
     },
     home(server?: string | null): Promise<string> {
       return callOnMachine('chats_home', server)
-    },
-    setPinned(host: string | null, sessionId: string, pinned: boolean): Promise<void> {
-      return callOnMachine('chat_set_pinned', host, { sessionId, pinned })
     },
     done(host: string | null, sessionId: string): Promise<void> {
       return callOnMachine('chat_done', host, { sessionId })
@@ -519,6 +533,9 @@ export const backend = {
     },
     getSummary(path: string): Promise<GitSummary> {
       return call<GitSummary>('git_get_summary', { path })
+    },
+    getBrief(path: string): Promise<GitBrief> {
+      return call<GitBrief>('git_get_brief', { path })
     },
     /** Arm or repair the folder's git watcher; idempotent and silent on non-repos. */
     watch(folderPath: string): Promise<void> {

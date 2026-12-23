@@ -4,13 +4,16 @@
 -->
 
 <script lang="ts">
-  import { displayLocation } from '$lib/features/machines/state.svelte'
+  import { IconButton } from '$lib/components/ui/button'
   import { TabButton, TabStrip } from '$lib/components/ui/tab-strip'
+  import { displayLocation } from '$lib/features/machines/state.svelte'
   import {
     getActiveRightTab,
+    getPaneLayout,
     getRightTabs,
     promoteRightTab,
-    setActiveRightTab
+    setActiveRightTab,
+    setPaneLayout
   } from '$lib/features/workbench/rightPane.svelte'
   import { closeRightTabWithChecks } from '$lib/features/workbench/actions.svelte'
   import type { RightTab } from '$lib/features/workbench/model'
@@ -23,10 +26,11 @@
   import FileIcon from '$lib/icons/FileIcon.svelte'
   import Icon from '$lib/icons/Icon.svelte'
   import { cn } from '$lib/utils/cn'
-  import { FileDiffIcon, TerminalIcon } from '@hugeicons/core-free-icons'
+  import { FileDiffIcon, SquareChevronLeftIcon, SquareChevronRightIcon, TerminalIcon } from '@hugeicons/core-free-icons'
 
   let tabs = $derived(getRightTabs())
   let activeTab = $derived(getActiveRightTab())
+  let tabsExpanded = $derived(getPaneLayout() === 'tabs')
 
   function tabTitle(tab: RightTab): string {
     switch (tab.kind) {
@@ -42,7 +46,16 @@
 
 <div data-slot="right-split-pane" class="flex min-h-0 min-w-0 flex-1 flex-col bg-ground">
   <!-- Per-project right-pane tab bar -->
-  <div class="flex h-8 shrink-0 items-stretch border-b border-edge bg-surface select-none">
+  <div class="flex h-9 shrink-0 items-stretch border-b border-edge bg-surface select-none">
+    <div class="flex w-9 shrink-0 items-center justify-center border-r border-edge">
+      <IconButton
+        size="md"
+        tooltip={tabsExpanded ? 'Show chat' : 'Expand tabs'}
+        onclick={() => setPaneLayout(tabsExpanded ? 'split' : 'tabs')}
+      >
+        <Icon icon={tabsExpanded ? SquareChevronRightIcon : SquareChevronLeftIcon} size={15} />
+      </IconButton>
+    </div>
     <TabStrip ariaLabel="Open files, diffs and terminals" class="gap-0">
       {#each tabs as tab (tab.id)}
         {@const title = tabTitle(tab)}

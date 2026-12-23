@@ -1,9 +1,9 @@
 <script lang="ts">
   import { onDestroy, untrack } from 'svelte'
   import type { HTMLAttributes } from 'svelte/elements'
-  import CodeBlock from '$lib/components/markdown/CodeBlock.svelte'
-  import MarkdownRenderer from '$lib/components/markdown/MarkdownRenderer.svelte'
-  import { splitMessageBlocksFrom, type MessageSplit } from '$lib/components/markdown/markdownBlocks'
+  import CodeBlock from '$lib/features/chat/markdown/CodeBlock.svelte'
+  import MarkdownRenderer from '$lib/features/chat/markdown/MarkdownRenderer.svelte'
+  import { splitMessageBlocksFrom, type MessageSplit } from '$lib/features/chat/markdown/markdownBlocks'
   import { getTranscriptRowMemory } from '../transcript/rowMemory.svelte'
   import { cn } from '$lib/utils/cn'
 

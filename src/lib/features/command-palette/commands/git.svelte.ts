@@ -10,7 +10,7 @@ import { describeOperation } from '$lib/features/git/operation'
 import { getGitSummary } from '$lib/features/git/state.svelte'
 import { confirmDiscardAll } from '$lib/features/git/treeActions'
 import { notify } from '$lib/features/notifications/state.svelte'
-import { getSelectedFolder } from '$lib/features/workbench/openItems.svelte'
+import { getActiveFolderPath } from '$lib/features/workbench/focus.svelte'
 import { openWorkingTreeDiff } from '$lib/features/workbench/surfaces/diff/service.svelte'
 import type { GitSummary, GitWorktree } from '$lib/types/backend'
 import { getErrorMessage } from '$lib/utils/client-error'
@@ -42,7 +42,7 @@ import {
 } from '@hugeicons/core-free-icons'
 
 function activeRepo(): { folderPath: string; summary: GitSummary } | null {
-  const folderPath = getSelectedFolder()
+  const folderPath = getActiveFolderPath()
   const summary = folderPath !== null ? getGitSummary(folderPath) : null
   return folderPath !== null && summary?.is_repo ? { folderPath, summary } : null
 }

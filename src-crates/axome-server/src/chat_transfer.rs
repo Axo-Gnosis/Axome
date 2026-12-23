@@ -155,9 +155,9 @@ pub(crate) async fn import(
     }
 }
 
-/// Moves a chat: stops what it is running, copies it to the target, marks the original
-/// Done and carries its pin. Nothing is copied unless the chat stopped; once the copy
-/// exists it is kept, and a failure to close the original is reported in the result.
+/// Moves a chat: stops what it is running, copies it to the target, and marks the original
+/// Done. Nothing is copied unless the chat stopped; once the copy exists it is kept, and
+/// a failure to close the original is reported in the result.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn move_chat(
     context: &Arc<ServerContext>,
@@ -185,7 +185,7 @@ pub(crate) async fn move_chat(
                 .chat_move();
         }
     }
-    let pinned = match &source {
+    match &source {
         Destination::Here => {
             let id = session_id.clone();
             on_host(host, move |host| host.chat_release(id)).await?
@@ -213,22 +213,6 @@ pub(crate) async fn move_chat(
             .await
             .and_then(|reply| reply.chat_done()),
     };
-    if pinned {
-        let id = copied.session_id.clone();
-        let pin = match &target {
-            Destination::Here => on_host(host, move |host| host.chat_set_pinned(id, true)).await,
-            Destination::Machine(remote) => remote
-                .call(&Request::ChatSetPinned {
-                    session_id: id,
-                    pinned: true,
-                })
-                .await
-                .and_then(|reply| reply.chat_set_pinned()),
-        };
-        if let Err(error) = pin {
-            tracing::warn!(?error, "a moved chat lost its pin");
-        }
-    }
     Ok(ChatMoved {
         folder_path: copied.folder_path,
         session_id: copied.session_id,

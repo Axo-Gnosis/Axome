@@ -12,10 +12,11 @@
   import * as ContextMenu from '$lib/components/ui/context-menu'
   import { SearchInput } from '$lib/components/ui/input'
   import { ToggleChip } from '$lib/components/ui/toggle-chip'
-  import { DisclosureChevron } from '$lib/components/ui/disclosure-chevron'
   import * as Alert from '$lib/components/ui/alert'
   import * as Resizable from '$lib/components/ui/resizable'
+  import { DisclosureChevron } from '$lib/components/ui/disclosure-chevron'
   import { Button } from '$lib/components/ui/button'
+  import { cn } from '$lib/utils/cn'
   import { Delete02Icon, Edit02Icon, PlusIcon, Search01Icon } from '@hugeicons/core-free-icons'
   import Icon from '$lib/icons/Icon.svelte'
   import { ChatKeys, setChatKeys } from '$lib/features/chat/keymap/router.svelte'
@@ -263,10 +264,10 @@
           {#snippet header({ collapsed, toggle })}
             <button
               type="button"
-              class={[
-                'flex h-8 shrink-0 items-center gap-1.5 bg-ground px-2.5 text-xs font-semibold tracking-wide text-muted uppercase hover:text-bright',
+              class={cn(
+                'flex h-8 shrink-0 items-center gap-1.5 bg-ground px-2.5 text-xs font-semibold tracking-wide text-muted uppercase hover:text-bright focus-visible:shadow-focus-ring focus-visible:outline-none',
                 !collapsed && 'border-b border-edge'
-              ]}
+              )}
               aria-expanded={!collapsed}
               onclick={toggle}
             >

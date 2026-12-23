@@ -4,10 +4,10 @@ import { outcomeUnknown } from '$lib/api/client.protocol'
 import { relocateDraftParts } from '$lib/features/chat/elements/prompt-input/attachments'
 import * as chats from '$lib/features/chat/registry'
 import { confirmAsync } from '$lib/features/confirm/service.svelte'
-import { isMachineConnected, machineInventory, machineName } from '$lib/features/machines/state.svelte'
+import { isMachineConnected, isSpaceFolder, machineInventory, machineName } from '$lib/features/machines/state.svelte'
 import { notify } from '$lib/features/notifications/state.svelte'
 import type { ChatPart } from '$lib/types/backend'
-import { getErrorMessage, isFolderMissing, isHostUnavailable } from '$lib/utils/client-error'
+import { getErrorMessage, isFolderMissing, isHostUnavailable, logClientError } from '$lib/utils/client-error'
 import { hostOf, splitLocation } from '$lib/utils/location'
 import { normalizeAbsolutePath } from '$lib/utils/paths'
 import { focusFolder, type FocusOptions } from './focus.svelte'
@@ -16,7 +16,6 @@ import {
   bindChatSession,
   getDraft,
   getRecoverableSeed,
-  getSelectedFolder,
   getSelectedItem,
   getSelectionRevision,
   removeOpenItems,
@@ -27,7 +26,7 @@ import {
   updateChatItem
 } from './openItems.svelte'
 import { forgetLastChat, loadLastChat } from './persistence'
-import { restoreRightPanes } from './rightPane.svelte'
+import { getPaneLayout, restoreRightPanes, setPaneLayout } from './rightPane.svelte'
 
 export function getSelectedChatEntry(): chats.ChatRegistryEntry | null {
   const item = getSelectedItem()
@@ -65,6 +64,7 @@ function ensureChatItem(item: OpenChatItem): chats.ChatRegistryEntry {
 function selectChatItem(item: OpenChatItem): ChatItemId {
   ensureChatItem(item)
   selectOpenItem(item.key)
+  if (getPaneLayout(item.folderPath) === 'tabs') setPaneLayout('split', item.folderPath)
   return item.key
 }
 
@@ -123,6 +123,16 @@ function lostRoute(error: unknown, host: string | null): boolean {
   return isHostUnavailable(error, host) || (outcomeUnknown(error) && unavailable(host))
 }
 
+async function recordProjectOpened(path: string): Promise<void> {
+  if (isSpaceFolder(path)) return
+  try {
+    await backend.projects.opened(path)
+  } catch (error) {
+    logClientError('project open not recorded', { path, error })
+  }
+}
+
+/** Start a new chat in Space (or keep an existing draft). */
 export async function newChat(): Promise<ChatItemId | null> {
   const draft = getDraft()
   const host = hostOf(draft?.folderPath)
@@ -149,14 +159,17 @@ function selectedId(): ChatItemId {
   return getSelectedItem()!.key
 }
 
-export function openDraftAt(
+export type DraftOrigin = { key: ChatItemId; revision: number }
+
+/** Open a project folder on its empty new-chat stage; only clicking a chat opens a saved chat. */
+export function openFolder(
   folderPath: string,
-  seed?: ChatPart[],
-  origin?: { key: ChatItemId; revision: number }
+  options?: { seed?: ChatPart[]; origin?: DraftOrigin }
 ): Promise<ChatItemId | null> {
+  const origin = options?.origin
   return focusWithDraft(folderPath, selectedId, {
     resolve: true,
-    seed,
+    seed: options?.seed,
     when: () =>
       !origin ||
       (getSelectionRevision() === origin.revision &&
@@ -165,30 +178,39 @@ export function openDraftAt(
   })
 }
 
-type SplitOptions = FocusOptions & { prepare?: (path: string) => Promise<boolean> }
+type SplitOptions = FocusOptions & { prepare?: (path: string) => Promise<boolean>; expandTabs?: boolean }
 
-/** Keep the current chat when opening a split in its folder. */
-export function openInFolder<T>(
+/** Open a tab in a folder, keeping a chat in that folder and optionally expanding tabs to fill the workspace. */
+export async function openInFolder<T>(
   folderPath: string,
   open: (folderPath: string) => T | Promise<T>,
   options?: SplitOptions
 ): Promise<T | null> {
-  return focusWithDraft(folderPath, open, { ...options, split: true })
+  const { expandTabs, ...rest } = options ?? {}
+  return focusWithDraft(
+    folderPath,
+    async (path) => {
+      const result = await open(path)
+      if (expandTabs) setPaneLayout('tabs', path)
+      return result
+    },
+    { ...rest, split: true }
+  )
 }
 
 function confirmMove(host: string | null, path: string, incompatible: string[], offlineHome: boolean) {
-  const reason = offlineHome ? `${machineName(host)} is unavailable. Move the draft to local Home?\n\n` : ''
+  const reason = offlineHome ? `${machineName(host)} is unavailable. Move the draft to local Space?\n\n` : ''
   const removal = incompatible.length
     ? `Moving to ${machineName(hostOf(path))}:${splitLocation(path).path} removes these references:\n${incompatible.join('\n')}`
     : ''
   return confirmAsync({
     title: 'Move Draft',
     message: reason + removal,
-    confirmLabel: incompatible.length ? 'Remove and Move' : 'Move to Home'
+    confirmLabel: incompatible.length ? 'Remove and Move' : 'Move to Space'
   })
 }
 
-/** Fence sends through Home lookup, queueing and claim. Only the queue commits a prepared move. */
+/** Fence sends through Space lookup, queueing and claim. Only the queue commits a prepared move. */
 async function focusWithDraft<T>(
   folderPath: string | null,
   open: (folderPath: string) => T | Promise<T>,
@@ -201,7 +223,7 @@ async function focusWithDraft<T>(
   async function prepare(path: string) {
     const revision = getSelectionRevision()
     const current = () => revision === getSelectionRevision() && (options.when?.() ?? true)
-    const keep = options.split && getSelectedFolder() === path
+    const keep = options.split && getSelectedItem()?.folderPath === path
     const draft = getDraft()
     const controller = draft && chats.getController(draft.key)
     if (!keep && draft?.key === initial?.key && controller !== held) return null
@@ -252,7 +274,14 @@ async function focusWithDraft<T>(
   }
 
   try {
-    return await focusFolder(folderPath ?? (await backend.chats.home(null)), open, { ...options, prepare })
+    return await focusFolder(
+      folderPath ?? (await backend.chats.home(null)),
+      (path) => {
+        if (folderPath !== null) recordProjectOpened(path)
+        return open(path)
+      },
+      { ...options, prepare }
+    )
   } finally {
     release?.()
   }
@@ -265,8 +294,12 @@ function selectDraft(path: string, parts: ChatPart[], seed: ChatPart[] = []): bo
   return true
 }
 
-export async function restoreWorkbench(): Promise<void> {
-  restoreRightPanes()
+async function restoreLastChat(): Promise<void> {
   const saved = loadLastChat()
   if (!saved || !(await openChat({ ...saved, isChild: saved.rootSessionId ? true : undefined }))) await newChat()
+}
+
+export async function restoreWorkbench(): Promise<void> {
+  restoreRightPanes()
+  await restoreLastChat()
 }

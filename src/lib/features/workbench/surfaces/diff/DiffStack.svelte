@@ -32,6 +32,12 @@
   import DiffStackHeader, {
     type DiffStackHeaderView
   } from '$lib/features/workbench/surfaces/diff/DiffStackHeader.svelte'
+  import {
+    isDiffSideBySide,
+    isDiffWrapped,
+    setDiffSideBySide,
+    setDiffWrapped
+  } from '$lib/features/workbench/surfaces/diff/diffPrefs.svelte'
   import { acquireDiffHighlighter } from '$lib/features/workbench/surfaces/diff/diffHighlight'
   import { contentsBody, type DiffBody, type DiffStackSource } from '$lib/features/workbench/surfaces/diff/diffSource'
   import type { FileDiff } from '$lib/types/backend'
@@ -131,8 +137,8 @@
   let bodiesLoaded = $state(false)
   /** Why the first load failed; later failures toast and keep the rows on screen. */
   let loadError = $state<string | null>(null)
-  let sideBySide = $state(true)
-  let wrap = $state(false)
+  const sideBySide = $derived(isDiffSideBySide())
+  const wrap = $derived(isDiffWrapped())
   const anyExpanded = $derived([...rows.values()].some((row) => !row.view.collapsed))
   const fontSize = $derived(getCodeFontSize())
   const lineHeight = $derived(Math.round(fontSize * CODE_LINE_HEIGHT))
@@ -501,7 +507,12 @@
       {/if}
     {/snippet}
     {#snippet right()}
-      <DiffControls bind:sideBySide bind:wrap {anyExpanded} onToggleAll={toggleAll} />
+      <DiffControls
+        bind:sideBySide={isDiffSideBySide, setDiffSideBySide}
+        bind:wrap={isDiffWrapped, setDiffWrapped}
+        {anyExpanded}
+        onToggleAll={toggleAll}
+      />
     {/snippet}
   </PanelHeader>
 

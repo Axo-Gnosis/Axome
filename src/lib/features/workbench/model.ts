@@ -169,9 +169,11 @@ export type PersistedRightTab = { folderPath: string } & (
     }
 )
 
+export type PaneLayout = 'chat' | 'split' | 'tabs'
+
 export interface RightPane {
   tabs: RightTab[]
   activeTabId: TabId | null
-  splitOpen: boolean
-  workMode: boolean
+  /** Whether only the chat shows, chat and tabs share the workspace, or tabs fill it. Only applies while tabs are open. */
+  layout: PaneLayout
 }

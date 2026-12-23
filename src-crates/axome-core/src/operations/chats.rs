@@ -12,7 +12,6 @@ use crate::{
     services::{
         axo::{axo_error, config},
         folders::{home_dir, resolve_folder},
-        session_index::Mark,
     },
     Host,
 };
@@ -57,20 +56,15 @@ impl Host {
         Ok(self.session_index.folder_ready(&folder))
     }
 
-    pub fn chat_set_pinned(&self, session_id: String, pinned: bool) -> Result<(), ApiError> {
-        self.session_index
-            .set_mark(&session_id, Mark::Pinned, pinned)
-    }
-
     pub fn chat_seen(&self, session_id: String, run_id: String) -> Result<(), ApiError> {
         self.session_index.mark_seen(&session_id, &run_id)?;
         Ok(())
     }
 
-    /// Stops everything the chat is running and waits for it; returns whether it is pinned.
-    pub fn chat_release(&self, session_id: String) -> Result<bool, ApiError> {
+    /// Stops everything the chat is running and waits for it.
+    pub fn chat_release(&self, session_id: String) -> Result<(), ApiError> {
         self.axo.block_on(self.axo.release(&session_id))??;
-        Ok(self.session_index.is_pinned(&session_id))
+        Ok(())
     }
 
     pub fn chat_done(&self, session_id: String) -> Result<(), ApiError> {

@@ -35,6 +35,7 @@ import {
   confirmServiceAction,
   newNoteInActiveFolder,
   newEmptyFile,
+  newMarkdownFile,
   newTerminalSession,
   newTerminalWithPreset,
   newWindow,
@@ -59,8 +60,9 @@ import { chatActions } from '$lib/features/inbox/items'
 import { getChatRow } from '$lib/features/inbox/state.svelte'
 import { closeActiveRightTab, markChatDone } from '$lib/features/workbench/actions.svelte'
 import { newChat } from '$lib/features/workbench/state.svelte'
-import { getSelectedFolder, getSelectedItem } from '$lib/features/workbench/openItems.svelte'
-import { getActiveRightTab, isSplitOpen, toggleSplit, toggleWorkMode } from '$lib/features/workbench/rightPane.svelte'
+import { getActiveFolderPath } from '$lib/features/workbench/focus.svelte'
+import { getSelectedItem } from '$lib/features/workbench/openItems.svelte'
+import { getActiveRightTab, getPaneLayout } from '$lib/features/workbench/rightPane.svelte'
 import {
   activeCompareFile,
   compareFileWith,
@@ -136,11 +138,11 @@ function resolve<T>(value: Dynamic<T>): T {
 }
 
 function folderVisible(): boolean {
-  return getSelectedFolder() !== null
+  return getActiveFolderPath() !== null
 }
 
 function splitVisible(): boolean {
-  return folderVisible() && isSplitOpen()
+  return folderVisible() && getPaneLayout() !== 'chat'
 }
 
 function editorVisible(): boolean {
@@ -152,11 +154,11 @@ function canCompareActiveFile(): boolean {
 }
 
 function selectedRightPanelAvailable(): boolean {
-  return !isChatRightPanelView(getRightPanelView()) || folderVisible()
+  return !isChatRightPanelView(getRightPanelView()) || (getSelectedItem() !== undefined && getPaneLayout() !== 'tabs')
 }
 
 function lastTaskLabel(): string | null {
-  const folderPath = getSelectedFolder()
+  const folderPath = getActiveFolderPath()
   if (!folderPath) return null
   const lastId = getLastTaskId(folderPath)
   if (!lastId) return null
@@ -209,7 +211,7 @@ export function canRunAppCommand(command: Pick<AppCommandDefinition, 'canRun'>):
 }
 
 export function getAppCommandDefinitions(): AppCommandDefinition[] {
-  const shellCommands = getShellListing(getSelectedFolder()).presets.map(({ name }) =>
+  const shellCommands = getShellListing(getActiveFolderPath()).presets.map(({ name }) =>
     folderCommand({
       id: `new-terminal:${name}`,
       label: `New Terminal · ${name}`,
@@ -249,8 +251,17 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
       icon: FilePlusCornerIcon,
       keywords: ['new', 'empty', 'untitled', 'file', 'create'],
       native: true,
-      defaultKeybindings: ['Ctrl+N'],
       run: newEmptyFile
+    }),
+    folderCommand({
+      id: 'new-markdown-file',
+      label: 'New Markdown File',
+      group: 'File',
+      icon: FilePlusCornerIcon,
+      keywords: ['new', 'markdown', 'md', 'note', 'file', 'create'],
+      native: true,
+      defaultKeybindings: ['Ctrl+N'],
+      run: newMarkdownFile
     }),
     appCommand({
       id: 'new-window',
@@ -400,7 +411,7 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
       keywords: ['open', 'folder', 'explorer', 'finder', 'nautilus', 'files'],
       native: true,
       when: () => {
-        const folder = getSelectedFolder()
+        const folder = getActiveFolderPath()
         return folder !== null && !hostOf(folder)
       },
       run: revealActiveFolderInFileManager
@@ -502,10 +513,10 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
     }),
     appCommand({
       id: 'toggle-sidebar',
-      label: () => `${isLeftSidebarPinned() ? 'Unpin' : 'Pin'} Sidebar`,
+      label: () => (isLeftSidebarPinned() ? 'Float Sidebar' : 'Dock Sidebar'),
       group: 'View',
       icon: PanelLeftIcon,
-      keywords: ['sidebar', 'drawer', 'left', 'pin', 'unpin'],
+      keywords: ['sidebar', 'drawer', 'left', 'float', 'dock', 'pin', 'unpin'],
       defaultKeybindings: ['Ctrl+Alt+B'],
       terminalPolicy: 'skip-shell-keeps-modals',
       canRun: () => !isAnyModalOpen(),
@@ -521,22 +532,6 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
         if (selectedRightPanelAvailable()) toggleRightPanelOpen()
         else openRightPanel('files')
       }
-    }),
-    folderCommand({
-      id: 'toggle-split',
-      label: () => `${isSplitOpen() ? 'Hide' : 'Show'} Split Pane`,
-      group: 'View',
-      icon: PanelLeftIcon,
-      keywords: ['split', 'editor', 'files', 'terminal', 'pane', 'toggle'],
-      run: toggleSplit
-    }),
-    folderCommand({
-      id: 'toggle-work-mode',
-      label: 'Toggle Work Mode',
-      group: 'View',
-      icon: PanelLeftIcon,
-      keywords: ['work', 'mode', 'split', 'editor', 'layout'],
-      run: toggleWorkMode
     }),
     folderCommand({
       id: 'close-tab',

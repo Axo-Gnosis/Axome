@@ -1,6 +1,6 @@
 <script lang="ts">
   import { backend } from '$lib/api/backend'
-  import MarkdownRenderer from '$lib/components/markdown/MarkdownRenderer.svelte'
+  import MarkdownRenderer from '$lib/features/chat/markdown/MarkdownRenderer.svelte'
   import { Button } from '$lib/components/ui/button'
   import { SidebarNote } from '$lib/components/ui/sidebar-row'
   import SidebarPanel from '$lib/components/layout/SidebarPanel.svelte'

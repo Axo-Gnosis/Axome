@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { isLoadableImageSrc, markdownImageSrc, resolveMarkdownImagePath } from './mediaAssets'
+import { parseNoteUrl } from './urls'
 
 const local = '/repo/rust/Axome'
 const remote = 'axome://server/repo'
@@ -10,13 +11,15 @@ test('local desktop chat resolves explicit host paths and keeps relative images 
   const cases = [
     [`${local}/src-tauri/icons/icon.png`, `${local}/src-tauri/icons/icon.png`],
     ['/usr/share/pixmaps/example.png', '/usr/share/pixmaps/example.png'],
-    ['/tmp/icon%20name.png?x#y', '/tmp/icon%20name.png?x#y'],
+    ['/tmp/icon%20name.png?x#y', '/tmp/icon name.png?x#y'],
     ['file:///tmp/icon.png', '/tmp/icon.png'],
+    ['file:///tmp/my%20icon.png', '/tmp/my icon.png'],
     ['FiLe://LOCALHOST/tmp/icon.png', '/tmp/icon.png'],
     ['file://other-host/tmp/icon.png', null],
     ['file:/tmp/icon.png', null],
     ['file:icon.png', null],
     ['~/icon.png', `${home}/icon.png`],
+    ['~/my%20icon.png', `${home}/my icon.png`],
     ['images/icon.png', 'images/icon.png'],
     ['../outside.png', null],
     ['', null]
@@ -81,11 +84,35 @@ test('markdownImageSrc classifies external and local links before platform resol
   }
 })
 
-test('isLoadableImageSrc allows paths, http(s), file and image data URLs only', () => {
-  for (const src of ['img/a.png', 'https://x/y.png', 'FILE:///a.png', 'data:image/png;base64,AA==']) {
+test('markdownImageSrc hands decoded session URLs to the loader', async () => {
+  const load = async (key: string) => key
+  assert.deepEqual(await markdownImageSrc('local://a%20b.png', local, null, load), {
+    url: 'local://a b.png',
+    local: true
+  })
+  assert.deepEqual(await markdownImageSrc('local://a%20b.png', local, null), { url: null, local: true })
+})
+
+test('isLoadableImageSrc allows paths, http(s), file, session and image data URLs only', () => {
+  for (const src of [
+    'img/a.png',
+    'https://x/y.png',
+    'FILE:///a.png',
+    'data:image/png;base64,AA==',
+    'local://a.png',
+    'note://1/a.png'
+  ]) {
     assert.equal(isLoadableImageSrc(src), true, src)
   }
   for (const src of ['data:text/html,<b>', 'javascript:alert(1)', 'tauri://localhost/x']) {
     assert.equal(isLoadableImageSrc(src), false, src)
   }
+})
+
+test('parseNoteUrl handles case-insensitive scheme and percent-decoded segments safely', () => {
+  assert.deepEqual(parseNoteUrl('NOTE://abc/img%201.png'), { id: 'abc', name: 'img 1.png' })
+  assert.deepEqual(parseNoteUrl('note://abc/'), { id: 'abc', name: null })
+  assert.deepEqual(parseNoteUrl('note://abc/bad%ZZ.png'), { id: 'abc', name: 'bad%ZZ.png' })
+  assert.deepEqual(parseNoteUrl('note://'), null)
+  assert.deepEqual(parseNoteUrl('https://abc/img.png'), null)
 })

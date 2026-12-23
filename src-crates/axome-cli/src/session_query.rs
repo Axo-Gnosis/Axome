@@ -2,7 +2,6 @@
 //! completion. It is a subset of the desktop navigator's grammar
 //! (`src/lib/features/inbox/query.ts`): no `host:` (the CLI only lists this
 //! machine) and no `is:needs` / `is:working` (it does not track active work).
-//! One addition: double quotes keep spaces inside a token (`path:"my repo"`).
 //! `session_query.examples.json` holds examples both test suites run.
 
 use axome_protocol::session::ChatRow;
@@ -11,7 +10,7 @@ use chrono::{DateTime, Duration, Local, NaiveDate, TimeZone};
 /// Parsed session filter.
 ///
 /// Operators:
-/// - `is:pinned`, `is:done`
+/// - `is:done`
 /// - `path:NAME` (substring of the folder path, which includes its basename)
 /// - `model:NAME` (exact match against the model's display name, as the
 ///   desktop shows it, lowercased and without whitespace)
@@ -23,19 +22,13 @@ use chrono::{DateTime, Duration, Local, NaiveDate, TimeZone};
 /// message, session ID, model, and folder.
 #[derive(Debug, Default)]
 pub struct SessionQuery {
-    statuses: Vec<SessionStatusFilter>,
+    done_only: bool,
     paths: Vec<String>,
     models: Vec<String>,
     /// Inclusive local-midnight cutoff (ms) of the earliest `when:` operator:
     /// OR-ed date windows all end now, so the widest one decides.
     since_ms: Option<i64>,
     texts: Vec<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SessionStatusFilter {
-    Pinned,
-    Done,
 }
 
 impl SessionQuery {
@@ -49,8 +42,7 @@ impl SessionQuery {
         let mut days_back = None::<i64>;
         for tok in split_query_tokens(&raw.to_lowercase()) {
             match tok.split_once(':') {
-                Some(("is", "pinned")) => q.statuses.push(SessionStatusFilter::Pinned),
-                Some(("is", "done")) => q.statuses.push(SessionStatusFilter::Done),
+                Some(("is", "done")) => q.done_only = true,
                 Some(("path", v)) if !v.is_empty() => q.paths.push(v.to_owned()),
                 Some(("model", v)) if !v.is_empty() => q.models.push(v.to_owned()),
                 Some(("when", v @ ("today" | "week" | "month"))) => {
@@ -73,12 +65,7 @@ impl SessionQuery {
         if session.done && self.is_empty() {
             return false;
         }
-        if !self.statuses.is_empty()
-            && !self.statuses.iter().any(|st| match st {
-                SessionStatusFilter::Pinned => session.pinned,
-                SessionStatusFilter::Done => session.done,
-            })
-        {
+        if self.done_only && !session.done {
             return false;
         }
         if !self.paths.is_empty() {
@@ -126,7 +113,7 @@ impl SessionQuery {
     }
 
     fn is_empty(&self) -> bool {
-        self.statuses.is_empty()
+        !self.done_only
             && self.paths.is_empty()
             && self.models.is_empty()
             && self.since_ms.is_none()
@@ -197,7 +184,6 @@ mod tests {
             updated_at,
             model: None,
             done,
-            pinned: false,
         }
     }
 
@@ -210,7 +196,6 @@ mod tests {
         model: Option<String>,
         folder: String,
         days_ago: i64,
-        pinned: bool,
         done: bool,
     }
 
@@ -247,7 +232,6 @@ mod tests {
                     text,
                 }),
                 model: ex.model,
-                pinned: ex.pinned,
                 ..row(
                     &ex.id,
                     &ex.folder,

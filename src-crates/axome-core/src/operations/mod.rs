@@ -15,6 +15,7 @@ mod memory;
 mod nix;
 mod notes;
 mod predict;
+mod projects;
 mod settings;
 mod shells;
 mod shortcuts;

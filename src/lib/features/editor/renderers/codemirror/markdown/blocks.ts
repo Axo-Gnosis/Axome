@@ -12,7 +12,8 @@ import {
   WidgetType
 } from '@codemirror/view'
 import type { SyntaxNode } from '@lezer/common'
-import { createMarkdownImageLoader, type MarkdownImageLoader } from '$lib/components/markdown/imageLoader'
+import { platform } from '$lib/platform'
+import { createMarkdownImageLoader, type MarkdownImageLoader } from '$lib/utils/imageLoader'
 import { isLoadableImageSrc, markdownImageSrc } from '$lib/utils/mediaAssets'
 import { markdownContext } from './context'
 import { renderInline } from './inline'
@@ -122,7 +123,8 @@ class ImageLoading {
   paths = new Map<string, string>()
 
   constructor(readonly view: EditorView) {
-    this.loader = createMarkdownImageLoader(view.state.facet(markdownContext).markdownFolder)
+    const folder = view.state.facet(markdownContext).markdownFolder
+    this.loader = createMarkdownImageLoader((path, signal) => platform.assets.load(folder, path, signal))
   }
 
   async resolve(href: string): Promise<string | null> {

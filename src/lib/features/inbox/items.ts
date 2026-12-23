@@ -8,6 +8,7 @@ export interface InboxItem extends ChatRow {
   key: string
   title: string
   folder: string
+  isSpace: boolean
   remote: boolean
   summary: ActiveChatSummary
   machine: string
@@ -21,6 +22,7 @@ export function buildInboxItems(
   active: readonly ActiveChat[],
   view: {
     folderLabel(folderPath: string): string
+    isSpace(folderPath: string): boolean
     machineName(host: string | null): string
     isMachineConnected(host: string | null): boolean
     isChatSelected(folderPath: string, sessionId: string): boolean
@@ -40,6 +42,7 @@ export function buildInboxItems(
       title: meaningfulChatTitle(chat?.title) ?? (row.title?.trim() || 'Untitled Chat'),
       icon: chat ? chat.icon : row.icon,
       folder: view.folderLabel(folderPath),
+      isSpace: view.isSpace(folderPath),
       remote: host !== null,
       summary: chat?.summary ?? IDLE_CHAT_SUMMARY,
       machine: view.machineName(host),
@@ -51,28 +54,12 @@ export function buildInboxItems(
   })
 }
 
-export const sections = {
-  pinned: 'Pinned',
-  needs: 'Needs You',
-  chats: 'Chats',
-  working: 'Working',
-  done: 'Done'
-} as const
-export type Section = keyof typeof sections
-
 export function isUnread(item: InboxItem): boolean {
   return item.unseenRunId !== null && !item.selected
 }
 
 export function needsAttention(item: InboxItem): boolean {
   return item.summary.tone === 'waiting' || isUnread(item)
-}
-
-export function sectionOf(item: InboxItem): Section {
-  if (item.done) return 'done'
-  if (item.pinned) return 'pinned'
-  if (needsAttention(item)) return 'needs'
-  return item.summary.tone === 'working' ? 'working' : 'chats'
 }
 
 export type InboxSort = 'updated:desc' | 'updated:asc' | 'messages:desc'
@@ -93,22 +80,7 @@ export function sortInboxItems(items: readonly InboxItem[], sort: InboxSort): In
   return list.sort((a, b) => (b.messageCount ?? -1) - (a.messageCount ?? -1) || b.updatedMs - a.updatedMs)
 }
 
-/** The non-empty inbox sections in display order, each sorted. Offline rows keep their section. */
-export function groupInbox(items: readonly InboxItem[], sort: InboxSort): { section: Section; rows: InboxItem[] }[] {
-  const grouped = Map.groupBy(items, sectionOf)
-  return (Object.keys(sections) as Section[]).flatMap((section) => {
-    const group = grouped.get(section)
-    if (!group) return []
-    const rows = sortInboxItems(group, sort)
-    // Questions and reviews come before chats that are only unseen.
-    if (section === 'needs') {
-      rows.sort((a, b) => Number(b.summary.tone === 'waiting') - Number(a.summary.tone === 'waiting'))
-    }
-    return [{ section, rows }]
-  })
-}
-
-/** What a chat can do right now; the inbox row and the command palette share it. */
+/** What a chat can do right now; the sidebar row and the command palette share it. */
 export function chatActions({
   done,
   tone,
@@ -135,7 +107,7 @@ interface CalendarBoundaries {
   startOfMonth: number
 }
 
-function parseTimestamp(iso: string | null | undefined): number {
+export function parseTimestamp(iso: string | null | undefined): number {
   if (!iso) return 0
   const ms = Date.parse(iso)
   return Number.isFinite(ms) ? ms : 0
@@ -159,12 +131,8 @@ const WEEKDAY = new Intl.DateTimeFormat('en-US', { weekday: 'short' })
 const MONTH_DAY = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric' })
 const MONTH_YEAR = new Intl.DateTimeFormat('en-US', { month: 'short', year: 'numeric' })
 
-/** Row timestamps: a relative age, a clock or date, the same with weekday times for results, or the full tooltip form. */
-export function formatRowTime(
-  iso: string | null,
-  nowMs: number,
-  mode: 'age' | 'clock' | 'result' | 'tooltip'
-): string | null {
+/** Row timestamps: a relative age, clock/date with weekday times for results, or the full tooltip form. */
+export function formatRowTime(iso: string | null, nowMs: number, mode: 'age' | 'result' | 'tooltip'): string | null {
   const ms = parseTimestamp(iso)
   if (!iso || ms <= 0) return null
   const { startOfToday, startOfYesterday, startOfWeek } = calendarBoundaries(nowMs)

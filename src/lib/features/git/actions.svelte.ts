@@ -31,7 +31,7 @@ import { forgetWorktree, refreshWorktreeRepository } from '$lib/features/git/wor
 import { openTaskRun } from '$lib/features/tasks/service.svelte'
 import { runWithWorktreeClose } from '$lib/features/workbench/actions.svelte'
 import { getActiveTextFilePath } from '$lib/features/workbench/rightPane.svelte'
-import { openDraftAt } from '$lib/features/workbench/state.svelte'
+import { openFolder } from '$lib/features/workbench/state.svelte'
 import { getActiveFolderPath } from '$lib/features/workbench/focus.svelte'
 import type {
   GitConflict,
@@ -1025,7 +1025,7 @@ export async function createWorktree(
         `${displayLocation(result.path)}\n${result.warnings.join('\n')}${!result.copyComplete ? '\nAutomatic setup tasks were skipped.' : ''}`
       )
     }
-    const opened = await openDraftAt(result.path)
+    const opened = (await openFolder(result.path)) !== null
     if (!opened) {
       notify.error(
         'Worktree created but not opened',
@@ -1099,7 +1099,7 @@ export async function removeWorktree(folderPath: string, worktreePath: string): 
       forgetWorktree(worktreePath)
       await refreshWorktreeRepository(inventory)
       if (wasActive && inventory.mainPath && getActiveFolderPath() === null) {
-        const opened = await openDraftAt(inventory.mainPath)
+        const opened = (await openFolder(inventory.mainPath)) !== null
         if (!opened) {
           notify.error(
             'Open primary checkout failed',
@@ -1151,7 +1151,7 @@ export async function migrateWorktreeChanges(folderPath: string, worktreePath: s
           return result
         })
         if (!result) return
-        const opened = await openDraftAt(mainPath)
+        const opened = (await openFolder(mainPath)) !== null
         if (opened) openRightPanel('git')
         else
           notify.error('Open primary checkout failed', `Open ${displayLocation(mainPath)} to inspect migration state.`)
@@ -1197,7 +1197,7 @@ async function offerOccupiedWorktree(folderPath: string, branchName: string): Pr
     message: `The branch "${branchName}" is checked out in ${displayLocation(occupied.path)}.\n\nOpen that worktree? Changes in this checkout will not be stashed or switched.`,
     confirmLabel: 'Open Worktree'
   })
-  if (proceed) await openDraftAt(occupied.path)
+  if (proceed) await openFolder(occupied.path)
   return true
 }
 
@@ -1216,7 +1216,7 @@ async function handleOccupiedWorktreeError(folderPath: string, error: unknown): 
     message: `The branch "${error.branch}" is checked out in ${displayLocation(occupiedPath)}.\n\nOpen that worktree? Any recovery stash already created is retained.`,
     confirmLabel: 'Open Worktree'
   })
-  if (proceed) await openDraftAt(occupiedPath)
+  if (proceed) await openFolder(occupiedPath)
   return true
 }
 

@@ -1,10 +1,10 @@
 import type { Command, CommandGroup } from './types'
 import { getTasksReactive } from '$lib/features/tasks/state.svelte'
 import { openTaskRun } from '$lib/features/tasks/service.svelte'
-import { getSelectedFolder } from '$lib/features/workbench/openItems.svelte'
+import { getActiveFolderPath } from '$lib/features/workbench/focus.svelte'
 
 export function getTaskPaletteGroups(): CommandGroup[] {
-  const folderPath = getSelectedFolder()
+  const folderPath = getActiveFolderPath()
   if (!folderPath) return []
 
   const tasks = getTasksReactive(folderPath)
@@ -19,7 +19,7 @@ export function getTaskPaletteGroups(): CommandGroup[] {
       iconName: task.icon?.trim() || 'terminal',
       keywords: ['task', task.label, task.id, task.group ?? ''],
       onSelect: () => {
-        if (getSelectedFolder() === folderPath) void openTaskRun(folderPath, task)
+        if (getActiveFolderPath() === folderPath) void openTaskRun(folderPath, task)
       }
     }
     const existing = buckets.get(heading)

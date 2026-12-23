@@ -13,6 +13,7 @@
   import { forkAndOpenChat, reopenChat } from '$lib/features/workbench/actions.svelte'
   import { getDraft, getSelectedItem, getSelectionRevision } from '$lib/features/workbench/openItems.svelte'
   import { moveChatFrom, startDraftAt } from '$lib/features/workbench/destination'
+  import { openFolder } from '$lib/features/workbench/state.svelte'
   import { saveLastChat } from '$lib/features/workbench/persistence'
   import { getChatModels, holdChatModels, loadChatModels, MODELS_HINT } from '$lib/features/chat/models.svelte'
   import { chatShortcut } from '$lib/features/chat/keymap/bindings.svelte'
@@ -453,11 +454,13 @@
         {/snippet}
         {#if draftOrigin}
           <ChatEmptyStage
+            {folderPath}
             ready={chat !== null || controller.connection === 'closed'}
             {personas}
             selectedAgent={chat?.live.selected.agent ?? null}
             personaDisabled={controller.connection !== 'live' || controller.readOnly}
             onSelectPersona={(agent) => reportFailure(controller.setAgent(agent))}
+            onSelectMachine={(target) => void openFolder(target, { origin: draftOrigin })}
             {catalogMessage}
           />
         {/if}

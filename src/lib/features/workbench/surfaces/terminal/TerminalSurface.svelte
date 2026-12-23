@@ -125,7 +125,7 @@
 
   {#if tab}
     {@const terminalStatus = describeTerminalStatus(tab)}
-    <div class="flex h-8 shrink-0 items-center justify-between border-t border-edge bg-surface px-3 text-xs">
+    <div class="flex h-9 shrink-0 items-center justify-between border-t border-edge bg-surface px-3 text-xs">
       <div class="flex min-w-0 items-center gap-2">
         <StatusDot tone={terminalStatus.tone} size="sm" />
         <span class={statusToneText[terminalStatus.tone]}>{terminalStatus.label}</span>

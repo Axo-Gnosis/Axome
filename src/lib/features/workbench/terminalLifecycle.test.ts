@@ -14,7 +14,7 @@ const { closeRightTabWithChecks } = await import('./actions.svelte')
 const { clearFolderFocus, getActiveFolderPath } = await import('./focus.svelte')
 const { getOpenItems, getSelectedItem, reconcile, removeOpenItems, retainChat } = await import('./openItems.svelte')
 const { flushWorkbench } = await import('./persistence')
-const { closeRightTabs, getActiveRightTab, getRightTab, toggleSplit } = await import('./rightPane.svelte')
+const { closeRightTabs, getActiveRightTab, getRightTab, setPaneLayout } = await import('./rightPane.svelte')
 const { attachTerminal, getTerminalManager } = await import('./surfaces/terminal/manager')
 const { getTerminalPreview, dismissTerminalPreview, closePreviewedRun } =
   await import('./surfaces/terminal/preview.svelte')
@@ -42,6 +42,7 @@ function workbench(t: TestContext) {
   installPlatform({ native: null } as Platform)
   const claim = t.mock.method(backend.folders, 'claim', async () => {})
   t.mock.method(backend.folders, 'release', async () => {})
+  t.mock.method(backend.projects, 'opened', async () => {})
   const host = {
     claim,
     start: t.mock.method(backend.shells, 'start', (_params: Parameters<typeof backend.shells.start>[0]) =>
@@ -93,7 +94,7 @@ test('attach reveals one tab and hiding or unmounting it never launches or stops
   getTerminalManager(tab)
     .attach({} as HTMLElement)
     .dispose()
-  toggleSplit(folderPath)
+  setPaneLayout('chat', folderPath)
   await clearFolderFocus(
     () => true,
     async () => {}

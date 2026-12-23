@@ -1,29 +1,35 @@
 <script lang="ts">
-  import { onMount, tick } from 'svelte'
+  import { onMount, tick, untrack } from 'svelte'
   import { SearchInput } from '$lib/components/ui/input'
   import { SidebarNote, SidebarRow } from '$lib/components/ui/sidebar-row'
-  import { FixedHeightVirtualList } from '$lib/components/ui/virtual-list'
   import * as Tooltip from '$lib/components/ui/tooltip'
   import SidebarDivision from '$lib/components/layout/SidebarDivision.svelte'
-  import { getActiveChats } from '$lib/features/active-work/state.svelte'
-  import { getMachines, isMachineConnected, machineName } from '$lib/features/machines/state.svelte'
-  import { openChat } from '$lib/features/workbench/state.svelte'
-  import { isChatSelected } from '$lib/features/workbench/openItems.svelte'
-  import { logicalKey } from '$lib/utils/keyboardEvent'
+  import { getActiveChats, getActiveTerminals, getAllFinishedTerminals } from '$lib/features/active-work/state.svelte'
   import {
-    buildInboxItems,
-    DEFAULT_INBOX_SORT,
-    groupInbox,
-    sections,
-    sortInboxItems,
-    type InboxItem,
-    type InboxSort,
-    type Section
-  } from './items'
-  import { matchesInboxItem, parseInboxQuery } from './query'
+    chatsHomeLabel,
+    getMachines,
+    isMachineConnected,
+    isSpaceFolder,
+    machineName
+  } from '$lib/features/machines/state.svelte'
+  import {
+    ensureProjectBrief,
+    getProjectBranch,
+    getProjectRows,
+    isProjectCollapsed,
+    refreshProjectBriefs
+  } from '$lib/features/projects/state.svelte'
+  import { getActiveFolderPath } from '$lib/features/workbench/focus.svelte'
+  import { isChatSelected } from '$lib/features/workbench/openItems.svelte'
+  import { getOpenTabFolders, getPaneLayout } from '$lib/features/workbench/rightPane.svelte'
+  import { openChat, openFolder } from '$lib/features/workbench/state.svelte'
+  import { logicalKey } from '$lib/utils/keyboardEvent'
   import InboxFilterMenu from './InboxFilterMenu.svelte'
   import InboxRow from './InboxRow.svelte'
-  import { rowHeight, rowVariant } from './presentation'
+  import ProjectGroupRow from './ProjectGroupRow.svelte'
+  import { buildInboxItems, DEFAULT_INBOX_SORT, sortInboxItems, type InboxItem, type InboxSort } from './items'
+  import { buildProjectGroups, PROJECT_SECTIONS, type ProjectGroup } from './projectGroups'
+  import { formatProjectDoneQuery, matchesInboxItem, matchesProjectGroup, parseInboxQuery } from './query'
   import { folderLabel, getChatRows, isHostListed } from './state.svelte'
 
   const SEARCH_PAGE = 100
@@ -31,10 +37,14 @@
   let nowMs = $state(Date.now())
   onMount(() => {
     const timer = setInterval(() => (nowMs = Date.now()), 60_000)
-    return () => clearInterval(timer)
+    const onFocus = () => refreshProjectBriefs(watchedBriefFolders)
+    window.addEventListener('focus', onFocus)
+    return () => {
+      clearInterval(timer)
+      window.removeEventListener('focus', onFocus)
+    }
   })
 
-  let doneLimit = $state(5)
   let query = $state('')
   let sort = $state<InboxSort>(DEFAULT_INBOX_SORT)
   let searchLimit = $state(SEARCH_PAGE)
@@ -56,27 +66,68 @@
 
   const loaded = $derived(isHostListed(null) || getMachines().some(({ id }) => isHostListed(id)))
   const items = $derived(
-    buildInboxItems(getChatRows(), getActiveChats(), { folderLabel, machineName, isMachineConnected, isChatSelected })
+    buildInboxItems(getChatRows(), getActiveChats(), {
+      folderLabel,
+      isSpace: isSpaceFolder,
+      machineName,
+      isMachineConnected,
+      isChatSelected: (folderPath, sessionId) => getPaneLayout() !== 'tabs' && isChatSelected(folderPath, sessionId)
+    })
   )
+  const focusedFolderPath = $derived(getActiveFolderPath())
+  const tree = $derived(
+    buildProjectGroups({
+      chats: items,
+      projectRows: getProjectRows(),
+      terminals: getActiveTerminals(),
+      finishedTerminals: getAllFinishedTerminals(),
+      openTabFolders: getOpenTabFolders(),
+      localSpacePath: chatsHomeLabel(null),
+      focusedFolderPath,
+      sort,
+      view: { isSpace: isSpaceFolder, isMachineConnected }
+    })
+  )
+
   const parsed = $derived(parseInboxQuery(query))
   const searching = $derived(query.trim() !== '')
-  const matches = $derived.by(() => {
+  const matchedProjects = $derived.by(() => {
+    if (!searching) return []
+    return tree.all.filter((project) => matchesProjectGroup(project, parsed, machineName))
+  })
+  const matchedChats = $derived.by(() => {
     if (!searching) return []
     return sortInboxItems(
       items.filter((item) => matchesInboxItem(item, parsed, nowMs)),
       sort
     )
   })
-  const visibleMatches = $derived(matches.slice(0, searchLimit))
-  const groups = $derived.by(() => {
-    if (searching) return [{ section: 'results' as const, rows: visibleMatches, total: matches.length }]
-    return groupInbox(items, sort).map(({ section, rows }) => ({
-      section,
-      rows: section === 'done' ? rows.slice(0, doneLimit) : rows,
-      total: rows.length
-    }))
+  const visibleChats = $derived(matchedChats.slice(0, searchLimit))
+
+  type SearchEntry =
+    { kind: 'project'; key: string; project: ProjectGroup } | { kind: 'chat'; key: string; item: InboxItem }
+  const searchEntries = $derived<SearchEntry[]>([
+    ...matchedProjects.map((project) => ({ kind: 'project' as const, key: `project:${project.key}`, project })),
+    ...visibleChats.map((item) => ({ kind: 'chat' as const, key: `chat:${item.key}`, item }))
+  ])
+  let activeIndex = $derived(searchEntries.length > 0 ? Math.min(focusedIndex, searchEntries.length - 1) : 0)
+
+  // Fetch Git branches for every non-Space folder shown in the sidebar so non-default branches appear on chats.
+  const watchedBriefFolders = $derived.by(() => {
+    const folders = new Set<string>()
+    for (const project of tree.all) {
+      if (project.isSpace) continue
+      for (const path of project.folderPaths) folders.add(path)
+    }
+    return [...folders]
   })
-  let activeIndex = $derived(visibleMatches.length > 0 ? Math.min(focusedIndex, visibleMatches.length - 1) : 0)
+
+  $effect(() => {
+    const folders = watchedBriefFolders
+    untrack(() => {
+      for (const folder of folders) ensureProjectBrief(folder)
+    })
+  })
 
   function resetSearchPosition() {
     searchLimit = SEARCH_PAGE
@@ -93,43 +144,57 @@
     resetSearchPosition()
   }
 
-  const lists = $state<Partial<Record<Section, { scrollToIndex(index: number): void }>>>({})
-  const browseRows = $derived(
-    groups.flatMap(({ section, rows }) =>
-      section === 'results' ? [] : rows.flatMap(({ key, offline }, index) => (offline ? [] : [{ key, section, index }]))
-    )
-  )
+  function showDoneChats(project: ProjectGroup) {
+    setQuery(formatProjectDoneQuery(project))
+    void tick().then(() => {
+      searchInput?.focus()
+      listEl?.scrollTo({ top: 0 })
+    })
+  }
+
+  const browseKeys = $derived.by(() => {
+    if (searching) return []
+    const keys: string[] = []
+    const addProject = (project: ProjectGroup) => {
+      if (!project.offline) keys.push(`project:${project.key}`)
+      if (!isProjectCollapsed(project.key)) {
+        for (const chat of project.chats) if (!chat.offline) keys.push(`chat:${chat.key}`)
+      }
+    }
+    if (tree.space) addProject(tree.space)
+    for (const group of tree.sections) {
+      for (const project of group.projects) addProject(project)
+    }
+    return keys
+  })
 
   function rowButton(key: string) {
-    return listEl?.querySelector<HTMLElement>(`[data-inbox-key="${CSS.escape(key)}"]`)
+    return listEl?.querySelector<HTMLElement>(`[data-nav-key="${CSS.escape(key)}"]`)
   }
 
   async function navigate(event: KeyboardEvent) {
     if (searching || event.altKey || event.ctrlKey || event.metaKey || event.defaultPrevented) return
     const target = event.target
-    if (!(target instanceof HTMLElement) || (target !== listEl && !target.dataset.inboxKey)) return
+    if (!(target instanceof HTMLElement) || (target !== listEl && !target.dataset.navKey)) return
     const key = logicalKey(event)
-    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(key) || !browseRows.length) return
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(key) || !browseKeys.length) return
     event.preventDefault()
-    const current = browseRows.findIndex((row) => row.key === target.dataset.inboxKey)
+    const current = browseKeys.indexOf(target.dataset.navKey ?? '')
     const forward = key === 'ArrowDown' || key === 'Home'
     const next =
       current < 0 || key === 'Home' || key === 'End'
-        ? browseRows.at(forward ? 0 : -1)
-        : browseRows[current + (forward ? 1 : -1)]
+        ? browseKeys.at(forward ? 0 : -1)
+        : browseKeys[current + (forward ? 1 : -1)]
     if (!next) return
-    lists[next.section]?.scrollToIndex(next.index)
     await tick()
     if (document.activeElement !== target && document.activeElement !== document.body) return
-    const button = rowButton(next.key)
-    if (!lists[next.section]) button?.scrollIntoView({ block: 'nearest' })
+    const button = rowButton(next)
+    button?.scrollIntoView({ block: 'nearest' })
     button?.focus()
   }
 
-  // WebKitGTK need not fire focusout when a control disappears. Check both
-  // regrouping (including Show more) and virtual row eviction during scroll.
   $effect.pre(() => {
-    groups
+    tree
     if (listEl?.contains(document.activeElement)) void retainListFocus()
   })
 
@@ -145,8 +210,8 @@
 
   async function scrollFocusedRowIntoView(index: number) {
     await tick()
-    const item = visibleMatches[index]
-    if (item) rowButton(item.key)?.scrollIntoView({ block: 'nearest' })
+    const entry = searchEntries[index]
+    if (entry) rowButton(entry.key)?.scrollIntoView({ block: 'nearest' })
   }
 
   function searchKeydown(event: KeyboardEvent) {
@@ -160,33 +225,45 @@
       }
       return
     }
-    if (!searching || visibleMatches.length === 0) return
+    if (!searching || searchEntries.length === 0) return
     if (key === 'ArrowDown') {
       event.preventDefault()
-      focusedIndex = (activeIndex + 1) % visibleMatches.length
+      focusedIndex = (activeIndex + 1) % searchEntries.length
       void scrollFocusedRowIntoView(focusedIndex)
     } else if (key === 'ArrowUp') {
       event.preventDefault()
-      focusedIndex = (activeIndex - 1 + visibleMatches.length) % visibleMatches.length
+      focusedIndex = (activeIndex - 1 + searchEntries.length) % searchEntries.length
       void scrollFocusedRowIntoView(focusedIndex)
     } else if (key === 'Enter') {
       event.preventDefault()
-      const item = visibleMatches[activeIndex]
-      if (item && !item.offline) void openChat(item)
+      const entry = searchEntries[activeIndex]
+      if (!entry) return
+      if (entry.kind === 'project') {
+        if (!entry.project.offline) void openFolder(entry.project.primaryFolderPath)
+      } else if (!entry.item.offline) {
+        void openChat(entry.item)
+      }
     }
   }
 </script>
 
-{#snippet row(item: InboxItem, index: number)}
-  <InboxRow
-    {item}
-    {nowMs}
-    variant={rowVariant(item, searching)}
-    needles={parsed.texts}
-    kbdFocused={searching && searchFocused && index === activeIndex}
-    onRemove={rowRemoved}
-    onContextMenuOpenChange={trackContextMenu}
-  />
+{#snippet projectBlock(project: ProjectGroup)}
+  {@const collapsed = isProjectCollapsed(project.key)}
+  <div class="flex flex-col">
+    <ProjectGroupRow {project} {collapsed} onShowDone={showDoneChats} onContextMenuOpenChange={trackContextMenu} />
+    {#if !collapsed && project.chats.length}
+      {#each project.chats as item (item.key)}
+        <InboxRow
+          {item}
+          {nowMs}
+          searching={false}
+          branch={getProjectBranch(item.folderPath, item.folderPath === focusedFolderPath)}
+          onRemove={rowRemoved}
+          onContextMenuOpenChange={trackContextMenu}
+        />
+      {/each}
+    {/if}
+  </div>
 {/snippet}
 
 <!-- Search & filter bar -->
@@ -194,8 +271,8 @@
   <SearchInput
     bind:value={() => query, setQuery}
     bind:ref={searchInput}
-    placeholder="is:needs host:… path:…"
-    aria-label="Search chats"
+    placeholder="Search projects and chats"
+    aria-label="Search projects and chats"
     class="h-7 bg-ground py-1 pr-7 text-sm"
     spellcheck={false}
     onfocus={() => (searchFocused = true)}
@@ -215,13 +292,12 @@
   </SearchInput>
 </div>
 
-<!-- The scroller needs a tab stop even when every mounted row is offline. -->
 <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
 <div
   bind:this={listEl}
   class="@container min-h-0 flex-1 overflow-x-hidden overflow-y-auto pb-2 focus-visible:shadow-focus-ring focus-visible:outline-none"
   role="region"
-  aria-label="Chat list"
+  aria-label="Projects and chats"
   aria-keyshortcuts={searching ? undefined : 'ArrowUp ArrowDown Home End'}
   tabindex={searching ? -1 : 0}
   onkeydown={navigate}
@@ -234,48 +310,78 @@
   <Tooltip.Provider delayDuration={400} skipDelayDuration={100}>
     {#if !loaded}
       <SidebarNote>Loading chats…</SidebarNote>
-    {:else if searching && !matches.length}
-      <SidebarNote>No matching chats</SidebarNote>
+    {:else if searching}
+      {#if !searchEntries.length}
+        <SidebarNote>No matching projects or chats</SidebarNote>
+      {:else}
+        {#if matchedProjects.length}
+          <SidebarDivision title="Projects" on="surface" compact border={false}>
+            {#snippet titleExtra()}
+              <span class="font-mono text-xs text-subtle tabular-nums">{matchedProjects.length}</span>
+            {/snippet}
+            {#each matchedProjects as project, idx (project.key)}
+              <ProjectGroupRow
+                {project}
+                collapsed={isProjectCollapsed(project.key)}
+                kbdFocused={searchFocused && idx === activeIndex}
+                onShowDone={showDoneChats}
+                onContextMenuOpenChange={trackContextMenu}
+              />
+            {/each}
+          </SidebarDivision>
+        {/if}
+        {#if matchedChats.length}
+          <SidebarDivision title="Chats" on="surface" compact border={matchedProjects.length > 0}>
+            {#snippet titleExtra()}
+              <span class="font-mono text-xs text-subtle tabular-nums">{matchedChats.length}</span>
+            {/snippet}
+            {#each visibleChats as item, idx (item.key)}
+              <InboxRow
+                {item}
+                {nowMs}
+                searching={true}
+                branch={getProjectBranch(item.folderPath, item.folderPath === focusedFolderPath)}
+                needles={parsed.texts}
+                kbdFocused={searchFocused && matchedProjects.length + idx === activeIndex}
+                onRemove={rowRemoved}
+                onContextMenuOpenChange={trackContextMenu}
+              />
+            {/each}
+            {#if matchedChats.length > visibleChats.length}
+              <SidebarRow
+                density="compact"
+                tone="muted"
+                on="surface"
+                divider={false}
+                onclick={() => (searchLimit += SEARCH_PAGE)}
+              >
+                Show more ({matchedChats.length - visibleChats.length} remaining)
+              </SidebarRow>
+            {/if}
+          </SidebarDivision>
+        {/if}
+      {/if}
     {:else}
-      {#each groups as { section, rows, total }, index (section)}
+      {#if tree.space}
+        <div class="py-1.5">
+          {@render projectBlock(tree.space)}
+        </div>
+      {/if}
+      {#each tree.sections as { section, projects }, index (section)}
         <SidebarDivision
-          title={section === 'results' ? 'Results' : sections[section]}
+          title={PROJECT_SECTIONS[section]}
           on="surface"
           compact
-          tone={section === 'needs' ? 'warning' : 'default'}
-          border={index > 0}
+          border={tree.space !== null || index > 0}
         >
           {#snippet titleExtra()}
-            <span class="font-mono text-xs tabular-nums {section === 'needs' ? 'text-warning' : 'text-subtle'}"
-              >{total}</span
-            >
+            <span class="font-mono text-xs text-subtle tabular-nums">{projects.length}</span>
           {/snippet}
-          <!-- Pinned and Needs You stay short and mix row heights, so they render in normal flow. -->
-          {#if section === 'results' || section === 'pinned' || section === 'needs'}
-            {#each rows as item, idx (item.key)}
-              {@render row(item, idx)}
+          <div class="flex flex-col gap-1">
+            {#each projects as project (project.key)}
+              {@render projectBlock(project)}
             {/each}
-          {:else}
-            <FixedHeightVirtualList
-              bind:this={lists[section]}
-              items={rows}
-              rowHeight={rowHeight[section === 'done' ? 'compact' : 'regular']}
-              threshold={0}
-              key={(item) => item.key}
-              {row}
-            />
-          {/if}
-          {#if total > rows.length}
-            <SidebarRow
-              density="compact"
-              tone="muted"
-              on="surface"
-              divider={false}
-              onclick={() => (searching ? (searchLimit += SEARCH_PAGE) : (doneLimit += 20))}
-            >
-              Show more ({total - rows.length} remaining)
-            </SidebarRow>
-          {/if}
+          </div>
         </SidebarDivision>
       {/each}
     {/if}

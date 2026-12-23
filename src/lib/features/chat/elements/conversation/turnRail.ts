@@ -1,13 +1,41 @@
 import type { Turn } from '$lib/features/chat/turns'
 import { partsText } from '$lib/features/chat/parts/parts'
 
+/** One mark on the rail: a single turn (`from === to`, a dot) or a folded run of turns (a pill). Both inclusive. */
+export interface RailStop {
+  from: number
+  to: number
+}
+
+const RUN = 10
+/** Up to here every turn keeps its own dot. */
+const MAX_DOTS = 30
+
+/**
+ * Turns fold by tens once a chat outgrows one dot each. The ten holding `active` stays open, with
+ * whichever neighbouring ten `active` is nearer to, so close turns are always one click away. Tens
+ * count from the first turn, so a pill keeps meaning the same turns as the chat grows.
+ */
+export function railStops(count: number, active: number): RailStop[] {
+  const run = Math.floor(active / RUN)
+  const neighbour = active % RUN < RUN / 2 ? run - 1 : run + 1
+  const stops: RailStop[] = []
+  for (let from = 0; from < count; from += RUN) {
+    const to = Math.min(from + RUN, count) - 1
+    const index = from / RUN
+    if (count > MAX_DOTS && index !== run && index !== neighbour) stops.push({ from, to })
+    else for (let turn = from; turn <= to; turn++) stops.push({ from: turn, to: turn })
+  }
+  return stops
+}
+
 export interface TurnRailPreview {
   user: string
   agent: string | null
   time: string | null
 }
 
-function userLabel(turn: Turn): string {
+export function userLabel(turn: Turn): string {
   if (turn.user) {
     const prompt = partsText(turn.user.body.parts).replace(/\s+/g, ' ').trim()
     if (prompt) return prompt

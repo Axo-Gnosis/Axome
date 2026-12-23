@@ -30,3 +30,17 @@ switch $status
     case '*'
         exit 2
 end
+
+# Shared components may not depend on features.
+rg --line-number --multiline \
+    "\b(?:(?:from|import)\s*|(?:import|require)\s*\(\s*)['\"]\$lib/features/" src/lib/components
+
+switch $status
+    case 0
+        echo 'Unexpected feature dependency in src/lib/components.' >&2
+        exit 1
+    case 1
+        echo 'Components layering check passed.'
+    case '*'
+        exit 2
+end
