@@ -1,5 +1,5 @@
 use crate::axo_settings::{
-    AxoAgyBinaryPolicy, AxoModelPolicyRules, AxoPiCredentials, AxoProjectAccess,
+    AxoAgyBinaryPolicy, AxoAgyCredentials, AxoModelPolicyRules, AxoPiCredentials, AxoProjectAccess,
 };
 use serde::{Deserialize, Serialize};
 
@@ -21,6 +21,7 @@ pub struct AxoProvidersPayload {
 pub struct AxoAgyStatus {
     pub enabled: bool,
     pub binary: AxoAgyBinaryPolicy,
+    pub credentials: AxoAgyCredentials,
     pub state: AxoAgyState,
     pub version: Option<String>,
     pub source: Option<AxoAgyBinarySource>,

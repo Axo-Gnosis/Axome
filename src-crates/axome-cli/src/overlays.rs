@@ -1864,6 +1864,7 @@ mod model_picker_tests {
             agy: axome_protocol::axo::AxoAgyStatus {
                 enabled: false,
                 binary: Default::default(),
+                credentials: Default::default(),
                 state: axome_protocol::axo::AxoAgyState::Off,
                 version: None,
                 source: None,
@@ -1990,6 +1991,7 @@ mod model_picker_tests {
             agy: axome_protocol::axo::AxoAgyStatus {
                 enabled: false,
                 binary: Default::default(),
+                credentials: Default::default(),
                 state: axome_protocol::axo::AxoAgyState::Off,
                 version: None,
                 source: None,
@@ -2148,6 +2150,7 @@ mod model_picker_tests {
                 &AxoAgyStatus {
                     enabled: st != AxoAgyState::Off,
                     binary: Default::default(),
+                    credentials: Default::default(),
                     state: st,
                     version: ver.map(str::to_owned),
                     source: None,

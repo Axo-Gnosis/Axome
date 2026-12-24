@@ -322,12 +322,14 @@ export interface AxoProvidersPayload {
 }
 
 export type AxoAgyBinaryPolicy = 'auto' | 'systemOnly' | 'managedOnly'
+export type AxoAgyCredentials = 'shared' | 'separate'
 export type AxoAgyState = 'off' | 'installing' | 'ready' | 'failed'
 export type AxoAgyBinarySource = 'system' | 'managed'
 
 export interface AxoAgyStatus {
   enabled: boolean
   binary: AxoAgyBinaryPolicy
+  credentials: AxoAgyCredentials
   state: AxoAgyState
   version: string | null
   source: AxoAgyBinarySource | null
@@ -338,6 +340,7 @@ export interface AxoAgyStatus {
 export interface AxoAgySettings {
   enabled: boolean
   binary: AxoAgyBinaryPolicy
+  credentials: AxoAgyCredentials
 }
 
 export type AxoPiCredentials = 'shared' | 'separate'

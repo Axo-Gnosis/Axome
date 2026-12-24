@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axome_protocol::axo::{AxoAgyBinarySource, AxoAgyState, AxoAgyStatus};
-use axome_protocol::axo_settings::{AxoAgyBinaryPolicy, AxoAgySettings};
+use axome_protocol::axo_settings::{AxoAgyBinaryPolicy, AxoAgyCredentials, AxoAgySettings};
 use tokio::sync::watch;
 
 use super::env;
@@ -178,6 +178,7 @@ impl AgyBridge {
         let mut status = AxoAgyStatus {
             enabled: settings.enabled,
             binary: settings.binary,
+            credentials: settings.credentials,
             state: AxoAgyState::Off,
             version: None,
             source: None,
@@ -260,6 +261,10 @@ fn options(dirs: &HostDirs, settings: AxoAgySettings) -> axo_agy::AgyOptions {
         AxoAgyBinaryPolicy::SystemOnly => axo_agy::BinaryPolicy::PathOnly,
         AxoAgyBinaryPolicy::ManagedOnly => axo_agy::BinaryPolicy::Managed(managed_dir),
     };
+    opts.credentials = match settings.credentials {
+        AxoAgyCredentials::Shared => axo_agy::Credentials::Shared,
+        AxoAgyCredentials::Separate => axo_agy::Credentials::Separate,
+    };
     opts.hook_binary = std::env::var_os(HOOK_ENV)
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
@@ -318,6 +323,7 @@ mod tests {
         let enabled = |binary| AxoAgySettings {
             enabled: true,
             binary,
+            credentials: AxoAgyCredentials::Shared,
         };
 
         // Disabled: Off, no driver; matching settings are a no-op.
@@ -340,6 +346,24 @@ mod tests {
                 .await
         );
         assert!(registered(&axo));
+        assert_eq!(bridge.status().credentials, AxoAgyCredentials::Shared);
+        wait_for(&bridge, AxoAgyState::Failed).await;
+
+        // Switching credentials restarts the bridge and updates status.
+        let separate = AxoAgySettings {
+            credentials: AxoAgyCredentials::Separate,
+            ..path_only
+        };
+        assert!(
+            bridge
+                .apply_with(&axo, separate, || {
+                    let mut opts = isolated(dir.path(), axo_agy::BinaryPolicy::PathOnly);
+                    opts.credentials = axo_agy::Credentials::Separate;
+                    opts
+                })
+                .await
+        );
+        assert_eq!(bridge.status().credentials, AxoAgyCredentials::Separate);
         wait_for(&bridge, AxoAgyState::Failed).await;
 
         // Enable then disable during an install: Off, driver unregistered, download cancelled.

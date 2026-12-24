@@ -12,7 +12,7 @@
   import { StatusDot, type StatusTone } from '$lib/components/ui/status-dot'
   import { reloadHostAccounts, type HostAccountsState } from '$lib/features/accounts/state.svelte'
   import { notify } from '$lib/features/notifications/state.svelte'
-  import type { AxoAgyBinaryPolicy, AxoAgyStatus } from '$lib/types/backend'
+  import type { AxoAgyBinaryPolicy, AxoAgyCredentials, AxoAgyStatus } from '$lib/types/backend'
   import { getErrorMessage } from '$lib/utils/client-error'
   import SettingGroup from '../dialog/SettingGroup.svelte'
   import SettingRow from '../dialog/SettingRow.svelte'
@@ -27,6 +27,7 @@
   const agy = $derived(accountsState.agy)
   const agyEnabled = $derived(agySettings?.enabled ?? agy?.enabled ?? false)
   const binaryPolicy = $derived(agySettings?.binary ?? agy?.binary ?? 'auto')
+  const credentials = $derived(agySettings?.credentials ?? agy?.credentials ?? 'shared')
   let updating = $state(false)
   const canUpdate = $derived(agyEnabled && (binaryPolicy === 'auto' || binaryPolicy === 'managedOnly'))
   const busy = $derived(updating || agy?.state === 'installing')
@@ -35,6 +36,11 @@
     { value: 'auto', label: 'Auto (system, else managed)' },
     { value: 'systemOnly', label: 'System PATH only' },
     { value: 'managedOnly', label: 'Managed download' }
+  ]
+
+  const AGY_CREDENTIALS: { value: AxoAgyCredentials; label: string }[] = [
+    { value: 'shared', label: 'Shared with agy' },
+    { value: 'separate', label: 'Separate' }
   ]
 
   function formatVersion(version: string | null): string | null {
@@ -63,6 +69,10 @@
 
   function saveBinaryPolicy(next: AxoAgyBinaryPolicy) {
     fields.save(['agy', 'binary'], next)
+  }
+
+  function saveCredentials(next: AxoAgyCredentials) {
+    fields.save(['agy', 'credentials'], next)
   }
 
   async function updateAgy() {
@@ -103,6 +113,21 @@
         disabled={!fields.settings}
         items={BINARY_POLICIES}
         onValueChange={saveBinaryPolicy}
+      />
+    </SettingRow>
+    <SettingRow
+      label="Logins"
+      description={credentials === 'separate'
+        ? 'Separate: Axome keeps its own file-backed agy login on the selected host without touching the system agy CLI or OS keyring. Switching restarts agy and copies no tokens.'
+        : 'Shared: sign-in and sign-out also affect the agy CLI installed on the selected host (OS keyring and ~/.gemini). Switching restarts agy and copies no tokens.'}
+    >
+      <Select
+        class="w-44 shrink-0"
+        aria-label="Logins"
+        value={credentials}
+        disabled={!fields.settings}
+        items={AGY_CREDENTIALS}
+        onValueChange={saveCredentials}
       />
     </SettingRow>
     <SettingRow label="Status" as="div">

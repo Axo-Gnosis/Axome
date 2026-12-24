@@ -515,6 +515,16 @@ pub struct AxoAgySettings {
     pub enabled: bool,
     /// Which `agy` binary the bridge may run.
     pub binary: AxoAgyBinaryPolicy,
+    /// Where `agy` keeps logins: shared with the system `agy` CLI, or separate files Axome owns.
+    pub credentials: AxoAgyCredentials,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum AxoAgyCredentials {
+    #[default]
+    Shared,
+    Separate,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
