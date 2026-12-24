@@ -65,6 +65,7 @@
     }
   }
 
+  let rowEl = $state<HTMLElement | null>(null)
   let menuOpen = false
   function trackMenu(open: boolean) {
     if (menuOpen === open) return
@@ -89,6 +90,7 @@
       <Tooltip.Trigger onclick={() => void openChat(item)}>
         {#snippet child({ props })}
           <SidebarRow
+            bind:ref={rowEl}
             {...props}
             on="surface"
             divider={false}
@@ -123,17 +125,19 @@
           </SidebarRow>
         {/snippet}
       </Tooltip.Trigger>
-      <Tooltip.Content side="right" sideOffset={6} class="flex w-72 flex-col gap-1.5 px-3 py-2.5">
+      <Tooltip.Content side="right" sideOffset={6} customAnchor={rowEl} class="flex w-72 flex-col gap-1.5 px-3 py-2.5">
         <p class="font-semibold text-bright">{item.title}</p>
         <p class="font-mono text-xs break-all text-muted">
-          {location}{#if branch}
-            · {branch}{/if}
+          {[location, branch].filter(Boolean).join(' · ')}
         </p>
         <p class="text-xs text-muted">
-          {status}{#if item.model}
-            · {modelName(item.model)}{/if}
-          {#if item.messageCount !== null}
-            · {item.messageCount} {item.messageCount === 1 ? 'message' : 'messages'}{/if}
+          {[
+            status,
+            item.model && modelName(item.model),
+            item.messageCount !== null && `${item.messageCount} ${item.messageCount === 1 ? 'message' : 'messages'}`
+          ]
+            .filter(Boolean)
+            .join(' · ')}
         </p>
         {#if reason.detail}
           <p class="text-xs wrap-anywhere text-fg">{reason.kind === 'reply' ? 'Agent: ' : ''}{reason.detail}</p>

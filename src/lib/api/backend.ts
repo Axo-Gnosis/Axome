@@ -320,6 +320,9 @@ export const backend = {
     setPinned(folderPath: string, pinned: boolean): Promise<void> {
       return call('project_set_pinned', { folderPath, pinned })
     },
+    dismiss(folderPath: string): Promise<void> {
+      return call('project_dismiss', { folderPath })
+    },
     onChanged(handler: (server: string | null) => void): Promise<Unsubscribe> {
       return getHostClient().subscribe<{ server: string | null }>('projects-changed', ({ server }) => handler(server))
     }

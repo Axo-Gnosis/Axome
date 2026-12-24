@@ -10,6 +10,8 @@
   import { reportFailure, type ChatController } from '$lib/features/chat/controller.svelte'
   import { IconPicker } from '$lib/features/chat/elements/icon-picker'
   import { TitleField } from '$lib/features/chat/elements/title-field'
+  import { getCommandShortcut } from '$lib/features/command-palette/shortcuts/registry.svelte'
+  import { formatShortcut } from '$lib/features/command-palette/shortcuts/spec'
   import { getPaneLayout, getRightTabs, setPaneLayout } from '$lib/features/workbench/rightPane.svelte'
   import Icon from '$lib/icons/Icon.svelte'
   import NamedIcon from '$lib/icons/NamedIcon.svelte'
@@ -30,6 +32,7 @@
     controller.blocked?.kind !== 'folderMissing' && getRightTabs(controller.folderPath).length > 0
   )
   const splitOpen = $derived(getPaneLayout(controller.folderPath) !== 'chat')
+  const expandChatShortcut = $derived(formatShortcut(getCommandShortcut('toggle-expand-chat')))
   let pickingIcon = $state(false)
 </script>
 
@@ -55,6 +58,7 @@
     <IconButton
       size="md"
       tooltip={splitOpen ? 'Expand chat' : 'Show tabs'}
+      shortcut={expandChatShortcut}
       class="shrink-0"
       onclick={() => setPaneLayout(splitOpen ? 'chat' : 'split', controller.folderPath)}
     >

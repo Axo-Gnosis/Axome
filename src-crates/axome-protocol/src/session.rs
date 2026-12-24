@@ -35,6 +35,8 @@ pub struct ChatRunSummary {
 pub struct ChatRow {
     pub session_id: String,
     pub folder_path: String,
+    /// Whether the folder currently exists on disk.
+    pub folder_exists: bool,
     pub title: Option<String>,
     pub icon: Option<String>,
     pub last_message: Option<LastMessage>,

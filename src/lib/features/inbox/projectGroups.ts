@@ -115,6 +115,7 @@ export function buildProjectGroups({
   view: {
     isSpace(folderPath: string): boolean
     isMachineConnected(host: string | null): boolean
+    preferChatExists?(host: string | null): boolean
   }
 }): {
   space: ProjectGroup | null
@@ -125,13 +126,15 @@ export function buildProjectGroups({
     key: string
     isSpace: boolean
     folders: Set<string>
+    folderExists: Map<string, boolean>
+    folderDismissedMs: Map<string, number>
+    folderActivityMs: Map<string, number>
     pinned: boolean
     chats: InboxItem[]
     doneCount: number
     runningTerminals: number
     failedTerminals: number
     hasOpenTabs: boolean
-    lastActivityMs: number
   }
 
   const buckets = new Map<string, Bucket>()
@@ -144,18 +147,24 @@ export function buildProjectGroups({
         key,
         isSpace: space,
         folders: new Set(),
+        folderExists: new Map(),
+        folderDismissedMs: new Map(),
+        folderActivityMs: new Map(),
         pinned: false,
         chats: [],
         doneCount: 0,
         runningTerminals: 0,
         failedTerminals: 0,
-        hasOpenTabs: false,
-        lastActivityMs: 0
+        hasOpenTabs: false
       }
       buckets.set(key, bucket)
     }
     bucket.folders.add(folderPath)
     return bucket
+  }
+
+  const noteActivity = (bucket: Bucket, folderPath: string, ms: number) => {
+    bucket.folderActivityMs.set(folderPath, Math.max(bucket.folderActivityMs.get(folderPath) ?? 0, ms))
   }
 
   if (localSpacePath) ensure(localSpacePath)
@@ -164,12 +173,19 @@ export function buildProjectGroups({
   for (const row of projectRows) {
     const bucket = ensure(row.folderPath)
     if (row.pinned && !bucket.isSpace) bucket.pinned = true
-    bucket.lastActivityMs = Math.max(bucket.lastActivityMs, parseTimestamp(row.openedAt))
+    bucket.folderExists.set(row.folderPath, row.exists)
+    if (row.dismissedAt) {
+      bucket.folderDismissedMs.set(row.folderPath, parseTimestamp(row.dismissedAt))
+    }
+    noteActivity(bucket, row.folderPath, parseTimestamp(row.openedAt))
   }
 
   for (const chat of chats) {
     const bucket = ensure(chat.folderPath)
-    bucket.lastActivityMs = Math.max(bucket.lastActivityMs, chat.updatedMs)
+    if (!bucket.folderExists.has(chat.folderPath) || view.preferChatExists?.(hostOf(chat.folderPath))) {
+      bucket.folderExists.set(chat.folderPath, chat.folderExists)
+    }
+    noteActivity(bucket, chat.folderPath, chat.updatedMs)
     if (chat.done) bucket.doneCount += 1
     else bucket.chats.push(chat)
   }
@@ -190,13 +206,6 @@ export function buildProjectGroups({
 
   const groups: ProjectGroup[] = []
   for (const bucket of buckets.values()) {
-    const folderPaths = [...bucket.folders].sort((a, b) => {
-      const aLocal = hostOf(a) === null
-      const bLocal = hostOf(b) === null
-      if (aLocal !== bLocal) return aLocal ? -1 : 1
-      return a.localeCompare(b)
-    })
-    const primaryFolderPath = pickPrimary(folderPaths, focusedFolderPath, view.isMachineConnected)
     const openChats = sortProjectChats(bucket.chats, sort)
     const terminalCount = bucket.runningTerminals + bucket.failedTerminals
     const terminalState: TerminalBadgeState =
@@ -209,6 +218,29 @@ export function buildProjectGroups({
         : hasActivity
           ? 'active'
           : 'recent'
+
+    const folderVisibleInRecent = (path: string): boolean => {
+      if (bucket.folderExists.get(path) === false) return false
+      const dismissedMs = bucket.folderDismissedMs.get(path) ?? 0
+      if (dismissedMs > 0 && (bucket.folderActivityMs.get(path) ?? 0) <= dismissedMs) return false
+      return true
+    }
+
+    const folderPaths = (
+      section === 'recent' ? [...bucket.folders].filter(folderVisibleInRecent) : [...bucket.folders]
+    ).sort((a, b) => {
+      const aLocal = hostOf(a) === null
+      const bLocal = hostOf(b) === null
+      if (aLocal !== bLocal) return aLocal ? -1 : 1
+      return a.localeCompare(b)
+    })
+    if (folderPaths.length === 0) continue
+
+    let lastActivityMs = 0
+    for (const path of folderPaths) {
+      lastActivityMs = Math.max(lastActivityMs, bucket.folderActivityMs.get(path) ?? 0)
+    }
+    const primaryFolderPath = pickPrimary(folderPaths, focusedFolderPath, view.isMachineConnected)
     const offline = folderPaths.every((path) => !view.isMachineConnected(hostOf(path)))
     const focused = focusedFolderPath !== null && folderPaths.includes(focusedFolderPath)
 
@@ -229,7 +261,7 @@ export function buildProjectGroups({
       offline,
       focused,
       attentionTone: projectAttention(openChats),
-      lastActivityMs: bucket.lastActivityMs
+      lastActivityMs
     })
   }
 

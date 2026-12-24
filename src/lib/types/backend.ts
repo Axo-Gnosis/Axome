@@ -132,6 +132,7 @@ export interface LastMessage {
 export interface ChatRow {
   sessionId: string
   folderPath: string
+  folderExists: boolean
   title: string | null
   icon: string | null
   lastMessage: LastMessage | null
@@ -148,6 +149,8 @@ export interface ProjectRow {
   folderPath: string
   pinned: boolean
   openedAt: string
+  dismissedAt: string | null
+  exists: boolean
 }
 
 export interface ChatRunSummary {

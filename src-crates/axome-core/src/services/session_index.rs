@@ -116,6 +116,7 @@ fn read_chats(conn: &Connection) -> rusqlite::Result<Vec<ChatRow>> {
         };
         Ok(Some(ChatRow {
             folder_path,
+            folder_exists: false,
             session_id,
             title: text(row, 2)?,
             updated_at: text(row, 3)?,
@@ -351,7 +352,13 @@ impl SessionIndexService {
 
     pub(crate) fn list(&self) -> Result<ChatList, ApiError> {
         let refreshing = !self.jobs.lock().active.is_empty();
-        let chats = read_chats(self.db.read().conn())?;
+        let mut chats = read_chats(self.db.read().conn())?;
+        let mut folder_exists = HashMap::<String, bool>::new();
+        for chat in &mut chats {
+            chat.folder_exists = *folder_exists
+                .entry(chat.folder_path.clone())
+                .or_insert_with(|| Path::new(&chat.folder_path).is_dir());
+        }
         Ok(ChatList { chats, refreshing })
     }
 

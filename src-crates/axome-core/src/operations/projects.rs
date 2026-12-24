@@ -20,7 +20,11 @@ fn require_project_folder(path: &str) -> Result<PathBuf, ApiError> {
 
 impl Host {
     pub fn projects_list(&self) -> Result<Vec<ProjectRow>, ApiError> {
-        Ok(projects::list(self.db.read().conn())?)
+        let mut rows = projects::list(self.db.read().conn())?;
+        for row in &mut rows {
+            row.exists = Path::new(&row.folder_path).is_dir();
+        }
+        Ok(rows)
     }
 
     pub fn project_opened(&self, folder_path: String) -> Result<(), ApiError> {
@@ -41,6 +45,13 @@ impl Host {
         if changed {
             deliver(&self.events, HostEvent::ProjectsChanged);
         }
+        Ok(())
+    }
+
+    pub fn project_dismiss(&self, folder_path: String) -> Result<(), ApiError> {
+        let folder = crate::operations::chats::recorded_folder(&folder_path)?;
+        projects::dismiss(self.db.write().conn(), &folder.to_string_lossy())?;
+        deliver(&self.events, HostEvent::ProjectsChanged);
         Ok(())
     }
 }
@@ -147,5 +158,10 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].folder_path, canonical);
         assert!(!rows[0].pinned);
+        assert!(!rows[0].exists);
+
+        host.project_dismiss(canonical.clone()).unwrap();
+        let rows = host.projects_list().unwrap();
+        assert!(rows[0].dismissed_at.is_some());
     }
 }

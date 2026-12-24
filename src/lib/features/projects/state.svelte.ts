@@ -1,7 +1,13 @@
 import { SvelteMap, SvelteSet } from 'svelte/reactivity'
 import { backend } from '$lib/api/backend'
 import { getGitSummary } from '$lib/features/git/state.svelte'
-import { createHostFeed, type Host, type HostFeed, type RefreshReason } from '$lib/features/machines/hostFeed.svelte'
+import {
+  createHostFeed,
+  nextFeedVersion,
+  type Host,
+  type HostFeed,
+  type RefreshReason
+} from '$lib/features/machines/hostFeed.svelte'
 import { isMachineConnected, isSpaceFolder } from '$lib/features/machines/state.svelte'
 import type { ProjectRow } from '$lib/types/backend'
 import { hostOf } from '$lib/utils/location'
@@ -9,6 +15,7 @@ import { hostOf } from '$lib/utils/location'
 const COLLAPSED_KEY = 'axome:collapsed-projects:v1'
 
 const lists = new SvelteMap<Host, ProjectRow[]>()
+const versions = new SvelteMap<Host, number>()
 const rows = $derived([...lists.values()].flat())
 let feed: HostFeed | undefined
 
@@ -58,6 +65,10 @@ export function toggleProjectCollapsed(key: string): void {
 
 export function getProjectRows(): readonly ProjectRow[] {
   return rows
+}
+
+export function getProjectListVersion(host: Host): number {
+  return versions.get(host) ?? 0
 }
 
 export function refreshProjectLists(host: Host, reason?: RefreshReason): Promise<void> {
@@ -115,9 +126,13 @@ export function initProjectLists(): { dispose(): void } {
   feed = createHostFeed({
     label: 'Project list',
     source: backend.projects,
-    publish: (host, list) => lists.set(host, list),
+    publish: (host, list) => {
+      lists.set(host, list)
+      versions.set(host, nextFeedVersion())
+    },
     forget: (host) => {
       lists.delete(host)
+      versions.delete(host)
       hostGenerations.set(host, hostGeneration(host) + 1)
       clearProjectBriefs(host)
     }

@@ -174,6 +174,7 @@ mod tests {
     fn row(id: &str, folder: &str, done: bool, updated_at: Option<String>) -> ChatRow {
         ChatRow {
             folder_path: folder.into(),
+            folder_exists: true,
             unseen_run_id: None,
             last_run: None,
             session_id: id.into(),

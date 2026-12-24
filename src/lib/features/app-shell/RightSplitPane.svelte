@@ -6,6 +6,8 @@
 <script lang="ts">
   import { IconButton } from '$lib/components/ui/button'
   import { TabButton, TabStrip } from '$lib/components/ui/tab-strip'
+  import { getCommandShortcut } from '$lib/features/command-palette/shortcuts/registry.svelte'
+  import { formatShortcut } from '$lib/features/command-palette/shortcuts/spec'
   import { displayLocation } from '$lib/features/machines/state.svelte'
   import {
     getActiveRightTab,
@@ -31,6 +33,7 @@
   let tabs = $derived(getRightTabs())
   let activeTab = $derived(getActiveRightTab())
   let tabsExpanded = $derived(getPaneLayout() === 'tabs')
+  const expandTabsShortcut = $derived(formatShortcut(getCommandShortcut('toggle-expand-tabs')))
 
   function tabTitle(tab: RightTab): string {
     switch (tab.kind) {
@@ -51,6 +54,7 @@
       <IconButton
         size="md"
         tooltip={tabsExpanded ? 'Show chat' : 'Expand tabs'}
+        shortcut={expandTabsShortcut}
         onclick={() => setPaneLayout(tabsExpanded ? 'split' : 'tabs')}
       >
         <Icon icon={tabsExpanded ? SquareChevronRightIcon : SquareChevronLeftIcon} size={15} />

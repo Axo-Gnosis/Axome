@@ -11,13 +11,15 @@ fn now() -> String {
 /// Every remembered project, most recently opened first.
 pub(crate) fn list(conn: &Connection) -> rusqlite::Result<Vec<ProjectRow>> {
     conn.prepare(
-        "SELECT folder_path, pinned, opened_at FROM projects ORDER BY opened_at DESC, folder_path",
+        "SELECT folder_path, pinned, opened_at, dismissed_at FROM projects ORDER BY opened_at DESC, folder_path",
     )?
     .query_map([], |row| {
         Ok(ProjectRow {
             folder_path: row.get(0)?,
             pinned: row.get(1)?,
             opened_at: row.get(2)?,
+            dismissed_at: row.get(3)?,
+            exists: false,
         })
     })?
     .collect()
@@ -25,8 +27,8 @@ pub(crate) fn list(conn: &Connection) -> rusqlite::Result<Vec<ProjectRow>> {
 
 pub(crate) fn opened(conn: &Connection, folder_path: &str) -> rusqlite::Result<()> {
     conn.execute(
-        "INSERT INTO projects (folder_path, opened_at) VALUES (?1, ?2)
-         ON CONFLICT (folder_path) DO UPDATE SET opened_at = excluded.opened_at",
+        "INSERT INTO projects (folder_path, opened_at, dismissed_at) VALUES (?1, ?2, NULL)
+         ON CONFLICT (folder_path) DO UPDATE SET opened_at = excluded.opened_at, dismissed_at = NULL",
         params![folder_path, now()],
     )?;
     Ok(())
@@ -41,8 +43,9 @@ pub(crate) fn set_pinned(
 ) -> rusqlite::Result<bool> {
     let changed = if pinned {
         conn.execute(
-            "INSERT INTO projects (folder_path, pinned, opened_at) VALUES (?1, 1, ?2)
-             ON CONFLICT (folder_path) DO UPDATE SET pinned = 1 WHERE pinned = 0",
+            "INSERT INTO projects (folder_path, pinned, opened_at, dismissed_at) VALUES (?1, 1, ?2, NULL)
+             ON CONFLICT (folder_path) DO UPDATE SET pinned = 1, dismissed_at = NULL
+             WHERE pinned = 0 OR dismissed_at IS NOT NULL",
             params![folder_path, now()],
         )?
     } else {
@@ -52,6 +55,18 @@ pub(crate) fn set_pinned(
         )?
     };
     Ok(changed != 0)
+}
+
+/// Marks a project as dismissed from Recent (and unpins it if pinned).
+/// Inserts a row if the folder only existed through done chats.
+pub(crate) fn dismiss(conn: &Connection, folder_path: &str) -> rusqlite::Result<()> {
+    let ts = now();
+    conn.execute(
+        "INSERT INTO projects (folder_path, pinned, opened_at, dismissed_at) VALUES (?1, 0, '', ?2)
+         ON CONFLICT (folder_path) DO UPDATE SET pinned = 0, dismissed_at = excluded.dismissed_at",
+        params![folder_path, ts],
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -116,5 +131,33 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert!(!rows[0].pinned);
         assert_eq!(rows[0].opened_at, opened_at);
+    }
+
+    #[test]
+    fn dismiss_sets_dismissed_at_and_open_or_pin_clears_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DatabaseService::new(dir.path().join("test.db")).unwrap();
+        let db = db.write();
+        let conn = db.conn();
+
+        dismiss(conn, "/only-done").unwrap();
+        let rows = list(conn).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0].pinned);
+        assert!(rows[0].opened_at.is_empty());
+        assert!(rows[0].dismissed_at.is_some());
+
+        opened(conn, "/only-done").unwrap();
+        let rows = list(conn).unwrap();
+        assert!(!rows[0].opened_at.is_empty());
+        assert!(rows[0].dismissed_at.is_none());
+
+        dismiss(conn, "/only-done").unwrap();
+        assert!(list(conn).unwrap()[0].dismissed_at.is_some());
+
+        assert!(set_pinned(conn, "/only-done", true).unwrap());
+        let rows = list(conn).unwrap();
+        assert!(rows[0].pinned);
+        assert!(rows[0].dismissed_at.is_none());
     }
 }

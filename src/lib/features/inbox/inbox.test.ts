@@ -26,6 +26,7 @@ const view = {
 function row(sessionId: string, changes: Partial<ChatRow> = {}): ChatRow {
   return {
     folderPath,
+    folderExists: true,
     sessionId,
     title: 'Chat',
     icon: null,
@@ -142,8 +143,8 @@ test('project groups merge by literal path across machines, merge Space, and spl
   const tree = buildProjectGroups({
     chats,
     projectRows: [
-      { folderPath, pinned: true, openedAt: daysAgo(0) },
-      { folderPath: '/repo/empty', pinned: false, openedAt: daysAgo(0) }
+      { folderPath, pinned: true, openedAt: daysAgo(0), dismissedAt: null, exists: true },
+      { folderPath: '/repo/empty', pinned: false, openedAt: daysAgo(0), dismissedAt: null, exists: true }
     ],
     terminals: [
       { runId: 'r-local', kind, folderPath, startedAt: 0 },
@@ -177,6 +178,119 @@ test('project groups merge by literal path across machines, merge Space, and spl
   assert.equal(axome.focused, false)
   assert.equal(tree.sections[2].projects[0].focused, true)
   assert.equal(tree.sections[2].projects[1].doneCount, 1)
+})
+
+test('dismissed and missing folders are omitted from Recent, while active and pinned missing folders stay', () => {
+  const chats = buildInboxItems(
+    [
+      row('gone-done', { folderPath: '/repo/gone-done', folderExists: false, done: true, updatedAt: daysAgo(1) }),
+      row('gone-open', { folderPath: '/repo/gone-open', folderExists: false, done: false, updatedAt: daysAgo(1) }),
+      row('dismissed-done', { folderPath: '/repo/dismissed', done: true, updatedAt: daysAgo(2) }),
+      row('revived-done', { folderPath: '/repo/revived', done: true, updatedAt: daysAgo(0) })
+    ],
+    [],
+    view
+  )
+  const tree = buildProjectGroups({
+    chats,
+    projectRows: [
+      { folderPath: '/repo/gone-row', pinned: false, openedAt: daysAgo(0), dismissedAt: null, exists: false },
+      { folderPath: '/repo/gone-pinned', pinned: true, openedAt: daysAgo(0), dismissedAt: null, exists: false },
+      { folderPath: '/repo/dismissed', pinned: false, openedAt: daysAgo(3), dismissedAt: daysAgo(1), exists: true },
+      { folderPath: '/repo/revived', pinned: false, openedAt: daysAgo(3), dismissedAt: daysAgo(1), exists: true },
+      { folderPath: '/repo/kept', pinned: false, openedAt: daysAgo(0), dismissedAt: null, exists: true }
+    ],
+    terminals: [],
+    finishedTerminals: [],
+    openTabFolders: [],
+    localSpacePath: null,
+    focusedFolderPath: null,
+    sort: 'updated:desc',
+    view: { isSpace: view.isSpace, isMachineConnected: view.isMachineConnected }
+  })
+
+  assert.deepEqual(
+    tree.sections.map(({ section, projects }) => [section, projects.map((p) => p.name)]),
+    [
+      ['pinned', ['gone-pinned']],
+      ['active', ['gone-open']],
+      ['recent', ['kept', 'revived']]
+    ]
+  )
+})
+
+test('dismissing one peer in a multi-machine Recent group does not bump the surviving offline peer', () => {
+  const offlinePeer = `axome://other${folderPath}`
+  const chats = buildInboxItems(
+    [
+      row('local-done', { folderPath, done: true, updatedAt: daysAgo(1) }),
+      row('offline-done', { folderPath: offlinePeer, done: true, updatedAt: daysAgo(5) }),
+      row('newer-recent', { folderPath: '/repo/newer', done: true, updatedAt: daysAgo(2) })
+    ],
+    [],
+    view
+  )
+  const tree = buildProjectGroups({
+    chats,
+    projectRows: [
+      { folderPath, pinned: false, openedAt: '', dismissedAt: daysAgo(0), exists: true },
+      { folderPath: offlinePeer, pinned: false, openedAt: daysAgo(5), dismissedAt: null, exists: true },
+      { folderPath: '/repo/newer', pinned: false, openedAt: daysAgo(2), dismissedAt: null, exists: true }
+    ],
+    terminals: [],
+    finishedTerminals: [],
+    openTabFolders: [],
+    localSpacePath: null,
+    focusedFolderPath: null,
+    sort: 'updated:desc',
+    view: { isSpace: view.isSpace, isMachineConnected: view.isMachineConnected }
+  })
+
+  const recent = tree.sections.find((s) => s.section === 'recent')?.projects ?? []
+  assert.deepEqual(
+    recent.map((p) => [p.name, p.folderPaths]),
+    [
+      ['newer', ['/repo/newer']],
+      ['axome', [offlinePeer]]
+    ]
+  )
+  assert.equal(recent[1].lastActivityMs, new Date(daysAgo(5)).getTime())
+})
+
+test('preferChatExists lets a fresher chat snapshot override stale projectRows.exists in both directions', () => {
+  const chats = buildInboxItems(
+    [
+      row('deleted-on-disk', { folderPath: '/repo/deleted', folderExists: false, done: true, updatedAt: daysAgo(1) }),
+      row('recreated-on-disk', { folderPath: '/repo/recreated', folderExists: true, done: true, updatedAt: daysAgo(1) })
+    ],
+    [],
+    view
+  )
+  const projectRows = [
+    { folderPath: '/repo/deleted', pinned: false, openedAt: daysAgo(2), dismissedAt: null, exists: true },
+    { folderPath: '/repo/recreated', pinned: false, openedAt: daysAgo(2), dismissedAt: null, exists: false }
+  ]
+  const run = (preferChatExists: boolean) =>
+    buildProjectGroups({
+      chats,
+      projectRows,
+      terminals: [],
+      finishedTerminals: [],
+      openTabFolders: [],
+      localSpacePath: null,
+      focusedFolderPath: null,
+      sort: 'updated:desc',
+      view: {
+        isSpace: view.isSpace,
+        isMachineConnected: view.isMachineConnected,
+        preferChatExists: () => preferChatExists
+      }
+    })
+      .sections.find((s) => s.section === 'recent')
+      ?.projects.map((p) => p.name) ?? []
+
+  assert.deepEqual(run(false), ['deleted'])
+  assert.deepEqual(run(true), ['recreated'])
 })
 
 test('urgent chats float to top inside a project under default sort', () => {

@@ -10,6 +10,12 @@ export interface HostFeed {
   dispose(): void
 }
 
+let feedVersion = 0
+
+export function nextFeedVersion(): number {
+  return ++feedVersion
+}
+
 type Read = { connected: boolean; successful?: boolean; queued?: boolean; pending?: Promise<void> }
 
 /** A routed read dials the peer. Discovery and Connected need the same snapshot, in either order. */

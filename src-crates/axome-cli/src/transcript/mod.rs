@@ -3007,6 +3007,7 @@ mod tests {
         state.chats = vec![
             ChatRow {
                 folder_path: state.folder.clone(),
+                folder_exists: true,
                 unseen_run_id: None,
                 last_run: None,
                 session_id: chat.session_id.clone(),
@@ -3020,6 +3021,7 @@ mod tests {
             },
             ChatRow {
                 folder_path: state.folder.clone(),
+                folder_exists: true,
                 unseen_run_id: None,
                 last_run: None,
                 session_id: "sess-old".into(),
@@ -3033,6 +3035,7 @@ mod tests {
             },
             ChatRow {
                 folder_path: state.folder.clone(),
+                folder_exists: true,
                 unseen_run_id: None,
                 last_run: None,
                 session_id: "sess-recent".into(),
@@ -3046,6 +3049,7 @@ mod tests {
             },
             ChatRow {
                 folder_path: state.folder.clone(),
+                folder_exists: true,
                 unseen_run_id: None,
                 last_run: None,
                 session_id: "sess-older".into(),

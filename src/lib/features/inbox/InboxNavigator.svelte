@@ -15,6 +15,7 @@
   import {
     ensureProjectBrief,
     getProjectBranch,
+    getProjectListVersion,
     getProjectRows,
     isProjectCollapsed,
     refreshProjectBriefs
@@ -30,7 +31,7 @@
   import { buildInboxItems, DEFAULT_INBOX_SORT, sortInboxItems, type InboxItem, type InboxSort } from './items'
   import { buildProjectGroups, PROJECT_SECTIONS, type ProjectGroup } from './projectGroups'
   import { formatProjectDoneQuery, matchesInboxItem, matchesProjectGroup, parseInboxQuery } from './query'
-  import { folderLabel, getChatRows, isHostListed } from './state.svelte'
+  import { folderLabel, getChatListVersion, getChatRows, isHostListed } from './state.svelte'
 
   const SEARCH_PAGE = 100
 
@@ -85,7 +86,11 @@
       localSpacePath: chatsHomeLabel(null),
       focusedFolderPath,
       sort,
-      view: { isSpace: isSpaceFolder, isMachineConnected }
+      view: {
+        isSpace: isSpaceFolder,
+        isMachineConnected,
+        preferChatExists: (host) => getChatListVersion(host) > getProjectListVersion(host)
+      }
     })
   )
 

@@ -6,7 +6,7 @@
   import * as Tooltip from '$lib/components/ui/tooltip'
   import { displayLocation, isMachineConnected } from '$lib/features/machines/state.svelte'
   import { getProjectBranch, setProjectCollapsed, toggleProjectCollapsed } from '$lib/features/projects/state.svelte'
-  import { closeProjectGroup, pinProjectGroup } from '$lib/features/workbench/actions.svelte'
+  import { closeProjectGroup, dismissProjectGroup, pinProjectGroup } from '$lib/features/workbench/actions.svelte'
   import { openFolder } from '$lib/features/workbench/state.svelte'
   import Icon from '$lib/icons/Icon.svelte'
   import { copyToClipboard } from '$lib/utils/clipboard'
@@ -103,6 +103,7 @@
     }
   }
 
+  let rowEl = $state<HTMLElement | null>(null)
   let menuOpen = false
   function trackMenu(open: boolean) {
     if (menuOpen === open) return
@@ -138,6 +139,7 @@
       <Tooltip.Trigger onclick={handleOpen}>
         {#snippet child({ props })}
           <SidebarRow
+            bind:ref={rowEl}
             {...props}
             on="surface"
             divider={false}
@@ -188,13 +190,11 @@
           </SidebarRow>
         {/snippet}
       </Tooltip.Trigger>
-      <Tooltip.Content side="right" sideOffset={6} class="flex w-72 flex-col gap-1 px-3 py-2">
+      <Tooltip.Content side="right" sideOffset={6} customAnchor={rowEl} class="flex w-72 flex-col gap-1 px-3 py-2">
         <p class="font-semibold" style:color={pathColor}>{project.name}</p>
         {#each tooltipLocations as loc (loc.folderPath)}
           <p class="font-mono text-xs break-all text-muted">
-            {loc.label}{#if loc.offline}
-              · Offline{:else if loc.branch}
-              · {loc.branch}{/if}
+            {[loc.label, loc.offline ? 'Offline' : loc.branch].filter(Boolean).join(' · ')}
           </p>
         {/each}
         {#if project.chats.length || project.doneCount || project.terminalCount}
@@ -220,6 +220,11 @@
       >
         <Icon icon={pin.icon} size={14} />
         {pin.label}
+      </ContextMenu.Item>
+    {/if}
+    {#if project.section === 'recent'}
+      <ContextMenu.Item disabled={!connectedPaths.length} onSelect={() => void dismissProjectGroup(connectedPaths)}>
+        <Icon icon={XIcon} size={14} /> Remove from Recent
       </ContextMenu.Item>
     {/if}
     {#if project.hasOpenTabs}

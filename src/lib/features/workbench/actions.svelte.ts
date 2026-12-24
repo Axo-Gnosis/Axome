@@ -149,10 +149,26 @@ export async function closeProjectGroup(folderPaths: readonly string[]): Promise
   return true
 }
 
-export async function pinProjectGroup(folderPaths: readonly string[], pinned: boolean): Promise<void> {
-  const results = await Promise.allSettled(folderPaths.map((path) => backend.projects.setPinned(path, pinned)))
+async function runProjectGroupAction(
+  folderPaths: readonly string[],
+  op: (path: string) => Promise<void>,
+  failureTitle: string
+): Promise<void> {
+  const results = await Promise.allSettled(folderPaths.map(op))
   const failed = results.find((r): r is PromiseRejectedResult => r.status === 'rejected')
-  if (failed) notify.error(pinned ? 'Pin project failed' : 'Unpin project failed', getErrorMessage(failed.reason))
+  if (failed) notify.error(failureTitle, getErrorMessage(failed.reason))
+}
+
+export function pinProjectGroup(folderPaths: readonly string[], pinned: boolean): Promise<void> {
+  return runProjectGroupAction(
+    folderPaths,
+    (path) => backend.projects.setPinned(path, pinned),
+    pinned ? 'Pin project failed' : 'Unpin project failed'
+  )
+}
+
+export function dismissProjectGroup(folderPaths: readonly string[]): Promise<void> {
+  return runProjectGroupAction(folderPaths, (path) => backend.projects.dismiss(path), 'Remove from Recent failed')
 }
 
 function controllerForSession(folderPath: string, sessionId: string): ChatController | undefined {

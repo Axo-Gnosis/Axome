@@ -655,6 +655,8 @@ macro_rules! axome_rpc_ops {
             ProjectOpened => project_opened(folder_path: String) -> ();
             #[route(unclaimed)]
             ProjectSetPinned => project_set_pinned(folder_path: String, pinned: bool) -> ();
+            #[route(unclaimed)]
+            ProjectDismiss => project_dismiss(folder_path: String) -> ();
             // Stops the chat's run, subagents and jobs and waits for them.
             #[route(host)]
             ChatRelease => chat_release(session_id: String) -> ();

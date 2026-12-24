@@ -17,6 +17,7 @@
     sideOffset = 8,
     side,
     align,
+    customAnchor,
     ...rest
   }: {
     class?: string
@@ -24,6 +25,7 @@
     sideOffset?: number
     side?: 'top' | 'right' | 'bottom' | 'left'
     align?: 'start' | 'center' | 'end'
+    customAnchor?: string | HTMLElement | null
   } = $props()
 </script>
 
@@ -32,6 +34,7 @@
     {sideOffset}
     {side}
     {align}
+    {customAnchor}
     class={cn(
       'z-50 max-w-80 rounded-lg border border-edge bg-overlay px-3 py-2 text-sm leading-5 text-fg shadow-popover',
       className

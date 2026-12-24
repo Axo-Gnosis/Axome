@@ -62,7 +62,7 @@ import { closeActiveRightTab, markChatDone } from '$lib/features/workbench/actio
 import { newChat } from '$lib/features/workbench/state.svelte'
 import { getActiveFolderPath } from '$lib/features/workbench/focus.svelte'
 import { getSelectedItem } from '$lib/features/workbench/openItems.svelte'
-import { getActiveRightTab, getPaneLayout } from '$lib/features/workbench/rightPane.svelte'
+import { getActiveRightTab, getPaneLayout, getRightTabs, setPaneLayout } from '$lib/features/workbench/rightPane.svelte'
 import {
   activeCompareFile,
   compareFileWith,
@@ -89,6 +89,8 @@ import {
   Search01Icon,
   Settings01Icon,
   SquareArrowOutUpRightIcon,
+  SquareChevronLeftIcon,
+  SquareChevronRightIcon,
   TerminalIcon,
   ServerIcon,
   XIcon,
@@ -532,6 +534,28 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
         if (selectedRightPanelAvailable()) toggleRightPanelOpen()
         else openRightPanel('files')
       }
+    }),
+    folderCommand({
+      id: 'toggle-expand-chat',
+      label: () => (getRightTabs().length > 0 && getPaneLayout() === 'chat' ? 'Show Tabs' : 'Expand Chat'),
+      group: 'View',
+      icon: SquareChevronRightIcon,
+      keywords: ['expand', 'chat', 'tabs', 'split', 'pane', 'maximize', 'toggle', 'hide', 'show'],
+      defaultKeybindings: ['Ctrl+Alt+['],
+      terminalPolicy: 'skip-shell',
+      when: () => folderVisible() && getRightTabs().length > 0,
+      run: () => setPaneLayout(getPaneLayout() === 'chat' ? 'split' : 'chat')
+    }),
+    folderCommand({
+      id: 'toggle-expand-tabs',
+      label: () => (getPaneLayout() === 'tabs' ? 'Show Chat' : 'Expand Tabs'),
+      group: 'View',
+      icon: SquareChevronLeftIcon,
+      keywords: ['expand', 'tabs', 'chat', 'split', 'pane', 'maximize', 'toggle', 'hide', 'show'],
+      defaultKeybindings: ['Ctrl+Alt+]'],
+      terminalPolicy: 'skip-shell',
+      when: () => folderVisible() && getRightTabs().length > 0,
+      run: () => setPaneLayout(getPaneLayout() === 'tabs' ? 'split' : 'tabs')
     }),
     folderCommand({
       id: 'close-tab',

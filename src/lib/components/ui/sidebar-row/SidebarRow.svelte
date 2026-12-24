@@ -104,6 +104,7 @@
     pressed = false,
     divider = true,
     depth = 0,
+    ref = $bindable<HTMLElement | null>(null),
     id,
     style: customStyle,
     class: className,
@@ -122,6 +123,7 @@
       pressed?: boolean
       divider?: boolean
       depth?: number
+      ref?: HTMLElement | null
       children?: Snippet
       actions?: Snippet
       actionPlacement?: SidebarRowActionPlacement
@@ -141,6 +143,7 @@
 {#if actions}
   {@const placement = rowActions({ placement: actionPlacement })}
   <div
+    bind:this={ref}
     data-slot="sidebar-row"
     class={cn(sidebarRowVariants({ behavior, density, tone, on, pressed, divider }), placement.wrapper(), className)}
     {style}
@@ -167,6 +170,7 @@
   </div>
 {:else if interactive}
   <button
+    bind:this={ref}
     type="button"
     id={triggerId}
     data-slot="sidebar-row"
@@ -180,6 +184,7 @@
   </button>
 {:else}
   <div
+    bind:this={ref}
     {id}
     data-slot="sidebar-row"
     class={cn(sidebarRowVariants({ behavior, density, tone, on, pressed, divider }), className)}

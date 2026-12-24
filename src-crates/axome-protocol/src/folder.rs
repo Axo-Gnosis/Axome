@@ -37,4 +37,8 @@ pub struct ProjectRow {
     pub pinned: bool,
     /// RFC 3339, the last time a client opened it as a project.
     pub opened_at: String,
+    /// RFC 3339, when the user removed this project from Recent; cleared on open or pin.
+    pub dismissed_at: Option<String>,
+    /// Whether the folder currently exists on disk.
+    pub exists: bool,
 }
