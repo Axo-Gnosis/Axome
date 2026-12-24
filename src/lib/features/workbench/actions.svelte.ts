@@ -52,6 +52,11 @@ export async function forkAndOpenChat(controller: ChatController, entryId: strin
   })
   const destination = itemId && chats.getController(itemId)
   if (destination) destination.draft = fork.editable ?? []
+  if (fork.outcome === 'seededExcerpt') {
+    notify.info('Forked into a fresh session', 'Started a fresh provider session seeded with prior history.')
+  } else if (fork.outcome === 'seededSummarized') {
+    notify.info('Forked into a fresh session', 'Started a fresh provider session with a summary of earlier turns.')
+  }
 }
 
 export async function confirmDiscardDirtyText(action: string, confirmLabel = action): Promise<boolean> {

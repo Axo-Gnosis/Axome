@@ -36,7 +36,7 @@ export type Step =
       (
         | { kind: 'text'; text: string }
         | { kind: 'thinking'; text: string; redacted: boolean }
-        | Extract<ChatEntryBody, { kind: 'notice' | 'compaction' | 'branchSummary' | 'contextMoved' }>
+        | Extract<ChatEntryBody, { kind: 'notice' | 'compaction' | 'branchSummary' | 'contextMoved' | 'backendChange' }>
       ))
 export type Turn = {
   id: string

@@ -564,6 +564,7 @@ fn anchor<'a>(value: &'a Entry, by_id: &HashMap<&'a str, &'a Entry>) -> Option<&
             | Entry::HostToolCall { .. }
             | Entry::JobReceipt { .. }
             | Entry::DriverState { .. }
+            | Entry::BackendChange { .. }
             | Entry::Message {
                 message: AgentMessage::Llm(Message::System(_)),
                 ..
@@ -657,6 +658,7 @@ fn moved_blocks(entries: &[SeqEntry], at: usize) -> u32 {
                 | Entry::HostToolCall { .. }
                 | Entry::JobReceipt { .. }
                 | Entry::DriverState { .. }
+                | Entry::BackendChange { .. }
                 | Entry::Unknown(_) => return 0,
             };
             let Ok(content) = content else {
@@ -920,6 +922,15 @@ fn entry_with(entries: &[SeqEntry], at: usize, index: &TranscriptIndex<'_>) -> O
         Entry::ServiceTierChange { service_tier, .. } => ChatEntryBody::ServiceTierChange {
             service_tier: service_tier_to_wire(*service_tier),
         },
+        Entry::BackendChange {
+            from, to, seeded, ..
+        } if has_prior_conversation(value, &index.siblings().by_id) => {
+            ChatEntryBody::BackendChange {
+                from: backend(from),
+                to: backend(to),
+                seeded: *seeded,
+            }
+        }
         Entry::Compaction {
             summary,
             tokens_before,
@@ -989,6 +1000,7 @@ fn entry_with(entries: &[SeqEntry], at: usize, index: &TranscriptIndex<'_>) -> O
         | Entry::ScriptStore { .. }
         | Entry::JobReceipt { .. }
         | Entry::DriverState { .. }
+        | Entry::BackendChange { .. }
         | Entry::Unknown(_) => return None,
     };
     Some(ChatEntry {
@@ -996,6 +1008,45 @@ fn entry_with(entries: &[SeqEntry], at: usize, index: &TranscriptIndex<'_>) -> O
         timestamp: base.timestamp.clone(),
         body,
     })
+}
+
+/// Whether `value` has any conversational ancestor on its branch. Used to hide pre-conversation
+/// `BackendChange` entries so switching models on an empty chat does not clutter the transcript.
+fn has_prior_conversation<'a>(value: &'a Entry, by_id: &HashMap<&'a str, &'a Entry>) -> bool {
+    let mut parent = value.parent_id();
+    for _ in 0..=by_id.len() {
+        let Some(id) = parent else {
+            return false;
+        };
+        let Some(ancestor) = by_id.get(id) else {
+            return false;
+        };
+        let conversational = match ancestor {
+            Entry::Message {
+                message:
+                    AgentMessage::Llm(Message::User(_) | Message::Assistant(_) | Message::ToolResult(_)),
+                ..
+            }
+            | Entry::Compaction { .. }
+            | Entry::BranchSummary { .. }
+            | Entry::HostToolCall { .. } => true,
+            Entry::Message {
+                message: AgentMessage::Custom(custom),
+                ..
+            } => custom.display,
+            Entry::CustomMessage {
+                display,
+                custom_type,
+                ..
+            } => *display && custom_type != MOVED_NOTE,
+            _ => false,
+        };
+        if conversational {
+            return true;
+        }
+        parent = ancestor.parent_id();
+    }
+    false
 }
 
 fn sender(provenance: &axo::SubmissionProvenance) -> ChatSender {
@@ -1050,6 +1101,7 @@ pub(super) fn capabilities(value: axo::SessionCapabilities) -> ChatCapabilities 
         can_navigate: value.can_navigate,
         can_fork_leaf: value.can_fork_leaf,
         can_fork_at_entry: value.can_fork_at_entry,
+        can_fork_while_running: value.can_fork_while_running,
         can_switch_model: value.can_switch_model,
         can_switch_thinking: value.can_switch_thinking,
         can_switch_tier: value.can_switch_tier,
@@ -1130,12 +1182,11 @@ pub(super) fn live_models(session: &axo::Session) -> Vec<ChatModel> {
         .collect()
 }
 
-pub(super) fn handoff_outcome(outcome: axo::HandoffOutcome) -> ChatHandoffOutcome {
+pub(super) fn fork_outcome(outcome: axo::ForkOutcome) -> ChatForkOutcome {
     match outcome {
-        axo::HandoffOutcome::EmptySwap => ChatHandoffOutcome::EmptySwap,
-        axo::HandoffOutcome::FullHistory => ChatHandoffOutcome::FullHistory,
-        axo::HandoffOutcome::Summarized => ChatHandoffOutcome::Summarized,
-        axo::HandoffOutcome::Excerpt => ChatHandoffOutcome::Excerpt,
+        axo::ForkOutcome::Native => ChatForkOutcome::Native,
+        axo::ForkOutcome::SeededExcerpt => ChatForkOutcome::SeededExcerpt,
+        axo::ForkOutcome::SeededSummarized => ChatForkOutcome::SeededSummarized,
     }
 }
 
@@ -1144,7 +1195,8 @@ pub(super) fn compaction_reason(reason: axo::store::CompactionReason) -> ChatCom
         axo::store::CompactionReason::Manual => ChatCompactionReason::Manual,
         axo::store::CompactionReason::Threshold => ChatCompactionReason::Threshold,
         axo::store::CompactionReason::Overflow => ChatCompactionReason::Overflow,
-        axo::store::CompactionReason::Handoff => ChatCompactionReason::Handoff,
+        axo::store::CompactionReason::BackendSwitch => ChatCompactionReason::BackendSwitch,
+        axo::store::CompactionReason::Fork => ChatCompactionReason::Fork,
     }
 }
 
@@ -1170,7 +1222,7 @@ pub(super) fn selection_kept(
                     axo::SkipReason::CrossBackend { to } => {
                         let backend = if to == "native" { "axo's native models" } else { to };
                         format!(
-                            "{who} asks for {selector}, which runs on {backend}; the current model is kept until this turn ends. Pick it to hand the chat off."
+                            "{who} asks for {selector}, which runs on {backend}; the current model is kept until this turn ends. Pick it after this turn to switch backends."
                         )
                     }
                     axo::SkipReason::Unsupported => format!(
@@ -1209,39 +1261,6 @@ pub(super) fn setup(setup: &axo::RequestSetup) -> ChatSetup {
     }
 }
 
-pub(super) fn selection(
-    entries: &[SeqEntry],
-    path: &[usize],
-) -> (Option<String>, ThinkingLevel, ServiceTier) {
-    let mut model = None;
-    let mut thinking = ThinkingLevel::Off;
-    let mut tier = ServiceTier::Standard;
-    for &at in path {
-        match &*entries[at].entry {
-            Entry::ModelChange {
-                provider, model_id, ..
-            } => model = Some((provider, model_id)),
-            Entry::ThinkingLevelChange {
-                thinking_level,
-                service_tier,
-                ..
-            } => {
-                thinking = *thinking_level;
-                if let Some(service_tier) = service_tier {
-                    tier = *service_tier;
-                }
-            }
-            Entry::ServiceTierChange { service_tier, .. } => tier = *service_tier,
-            _ => {}
-        }
-    }
-    (
-        model.map(|(provider, id)| format!("{provider}/{id}")),
-        thinking,
-        tier,
-    )
-}
-
 pub(super) fn entries_usage(entries: &[SeqEntry]) -> Usage {
     let mut usage = Usage::default();
     for seq in entries {
@@ -1259,21 +1278,20 @@ pub(super) fn stats(
     context: Option<axo::ContextUsage>,
     tree: Option<&Usage>,
 ) -> ChatStats {
-    let context_tokens = path
-        .iter()
-        .rev()
-        .find_map(|&at| {
-            if let Entry::Message {
+    let mut context_tokens = 0;
+    for &at in path.iter().rev() {
+        match &*entries[at].entry {
+            Entry::Message {
                 message: AgentMessage::Llm(Message::Assistant(value)),
                 ..
-            } = &*entries[at].entry
-            {
-                Some(value.usage.total_tokens)
-            } else {
-                None
+            } => {
+                context_tokens = value.usage.total_tokens;
+                break;
             }
-        })
-        .unwrap_or(0);
+            Entry::BackendChange { .. } => break,
+            _ => {}
+        }
+    }
     let mut stats = ChatStats {
         context_tokens,
         context_window: fallback_window,
@@ -1803,6 +1821,7 @@ mod tests {
             submission_id: Some(submission.into()),
             admitted_jobs: vec![],
             delivered_jobs: vec![],
+            driver_checkpoint: None,
             message: AgentMessage::Llm(Message::User(UserMessage {
                 content: vec![UserBlock::Text { text: id.into() }],
                 timestamp: 0,
@@ -1818,6 +1837,7 @@ mod tests {
             submission_id: None,
             admitted_jobs: vec![],
             delivered_jobs: vec![],
+            driver_checkpoint: None,
             message: AgentMessage::Llm(Message::System(SystemMessage {
                 content: vec![],
                 sections: None,
@@ -1951,6 +1971,7 @@ mod tests {
                 submission_id: None,
                 admitted_jobs: vec![],
                 delivered_jobs: vec![],
+                driver_checkpoint: None,
                 message: AgentMessage::Llm(Message::Assistant(AssistantMessage {
                     failure: code.map(|code| axo_ai::ProviderFailure {
                         code: Some(code.into()),
@@ -1999,6 +2020,7 @@ mod tests {
                 submission_id: None,
                 admitted_jobs: vec![],
                 delivered_jobs: vec![],
+                driver_checkpoint: None,
             },
             Entry::RunEnd {
                 base: base("end", Some("reply")),
@@ -2043,6 +2065,7 @@ mod tests {
                 submission_id: Some("submission".into()),
                 admitted_jobs: vec![],
                 delivered_jobs: vec![],
+                driver_checkpoint: None,
                 message: AgentMessage::Custom(axo_agent::CustomMessage {
                     custom_type: "other:note".into(),
                     content: content(),
@@ -2171,6 +2194,7 @@ mod tests {
                     submission_id: Some("submission".into()),
                     admitted_jobs: vec![],
                     delivered_jobs: vec![],
+                    driver_checkpoint: None,
                     message: AgentMessage::Llm(Message::User(UserMessage {
                         content: vec![UserBlock::Text {
                             text: body_text.into(),
@@ -2350,6 +2374,7 @@ mod tests {
                 submission_id: None,
                 admitted_jobs: vec![],
                 delivered_jobs: vec!["bg_1".into()],
+                driver_checkpoint: None,
                 message: AgentMessage::Llm(Message::ToolResult(axo_ai::ToolResultMessage {
                     tool_call_id: "call-wait".into(),
                     tool_name: "wait".into(),
@@ -2369,6 +2394,7 @@ mod tests {
                 submission_id: None,
                 admitted_jobs: vec![],
                 delivered_jobs: vec!["bg_1".into()],
+                driver_checkpoint: None,
                 message: AgentMessage::Llm(Message::ToolResult(axo_ai::ToolResultMessage {
                     tool_call_id: "call-bash".into(),
                     tool_name: "bash".into(),
@@ -2498,6 +2524,7 @@ mod tests {
                 submission_id: None,
                 admitted_jobs: vec![],
                 delivered_jobs: vec![],
+                driver_checkpoint: None,
                 message: AgentMessage::Custom(axo_agent::CustomMessage {
                     custom_type: "yield_nudge".into(),
                     content: vec![UserBlock::Text {
@@ -2533,6 +2560,7 @@ mod tests {
                 submission_id: None,
                 admitted_jobs: vec![],
                 delivered_jobs: vec![],
+                driver_checkpoint: None,
                 message: AgentMessage::Custom(axo_agent::CustomMessage {
                     custom_type: "tool_catalog".into(),
                     content: vec![UserBlock::Text {

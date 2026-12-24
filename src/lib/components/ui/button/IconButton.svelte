@@ -64,6 +64,7 @@
 
   let {
     tooltip,
+    disabledTooltip,
     tooltipDisabled = false,
     ariaLabel,
     shortcut,
@@ -79,6 +80,7 @@
   }: Pick<HTMLButtonAttributes, 'aria-expanded' | 'aria-haspopup' | 'aria-controls'> & {
     [key: `data-${string}`]: string | undefined
     tooltip?: string
+    disabledTooltip?: string
     tooltipDisabled?: boolean
     ariaLabel?: string
     shortcut?: string
@@ -97,7 +99,23 @@
   const label = $derived(ariaLabel ?? tooltip)
 </script>
 
-{#if tooltip}
+{#if disabled && disabledTooltip}
+  <Tooltip.Root disabled={tooltipDisabled}>
+    <Tooltip.Trigger>
+      {#snippet child({ props })}
+        <!-- svelte-ignore a11y_no_noninteractive_tabindex: focusable so keyboard users can open the tooltip -->
+        <span {...props} tabindex="0" aria-label={label} class="inline-flex shrink-0 cursor-not-allowed">
+          <button type="button" class={classes} aria-label={label} aria-pressed={active} {onclick} {disabled} {...rest}>
+            {#if children}{@render children()}{/if}
+          </button>
+        </span>
+      {/snippet}
+    </Tooltip.Trigger>
+    <TooltipContent side={tooltipSide}>
+      <span>{disabledTooltip}</span>
+    </TooltipContent>
+  </Tooltip.Root>
+{:else if tooltip}
   <Tooltip.Root disabled={tooltipDisabled}>
     <Tooltip.Trigger class={classes} aria-label={label} aria-pressed={active} {onclick} {disabled} {...rest}>
       {#if children}{@render children()}{/if}

@@ -4,11 +4,13 @@ import type { ChatDeliverable, ChatNotice } from '$lib/types/backend'
 import { transcriptJobs } from '../../jobs'
 import type { Step, ToolStep, Turn } from '../../turns'
 import {
+  bandHasEntry,
   groupSteps,
   narrationTitle,
   REDACTED_THINKING,
   segmentSteps,
   splitTurn,
+  type BandStep,
   type TextStep,
   type ThoughtStep,
   type TranscriptSegment,
@@ -134,9 +136,91 @@ test('adjacent maintenance becomes one band between the work blocks around it', 
   const moved: Step = { id: 'moved', entryId: 'moved', ...times, kind: 'contextMoved', blocks: 2 }
   assert.deepEqual(segmentSteps(groupSteps([first, compaction, moved, last]), none), [
     work('work:a', [first]),
-    { kind: 'band', id: 'band:compaction', steps: [compaction, moved] },
+    { kind: 'band', id: 'band:compaction', items: [compaction, moved] },
     work('work:b', [last])
   ])
+})
+
+test('canonical backend switch pairing avoids compaction theft and preserves timestamps and entry matching', () => {
+  const first = tool('a')
+  const last = tool('b')
+  const seed: Step = {
+    id: 'seed',
+    entryId: 'seed',
+    timestamp: '2026-12-24T00:00:01Z',
+    kind: 'compaction',
+    summary: 'Seeded context',
+    tokensBefore: 0,
+    reason: 'backendSwitch'
+  }
+  const change: Step = {
+    id: 'switch',
+    entryId: 'switch',
+    timestamp: '2026-12-24T00:00:02Z',
+    kind: 'backendChange',
+    from: { kind: 'native' },
+    to: { kind: 'driver', driver: 'claude' },
+    seeded: true
+  }
+  const unseeded: Step = {
+    id: 'switch-unseeded',
+    entryId: 'switch-unseeded',
+    timestamp: '2026-12-24T00:00:00Z',
+    kind: 'backendChange',
+    from: { kind: 'driver', driver: 'codex' },
+    to: { kind: 'native' },
+    seeded: false
+  }
+  const seedNoTime: Step = { ...seed, id: 'seed-notime', entryId: 'seed-notime', timestamp: null }
+
+  const canonical = segmentSteps(groupSteps([first, seed, change, last]), none)
+  const canonicalBand: BandStep = {
+    kind: 'band',
+    id: 'band:seed',
+    items: [{ kind: 'backendSwitch', id: 'switch', timestamp: '2026-12-24T00:00:01Z', change, compaction: seed }]
+  }
+  assert.deepEqual(canonical, [work('work:a', [first]), canonicalBand, work('work:b', [last])])
+  assert.equal(bandHasEntry(canonicalBand, 'switch'), true)
+  assert.equal(bandHasEntry(canonicalBand, 'seed'), true)
+  assert.equal(bandHasEntry(canonicalBand, 'other'), false)
+
+  const fallbackTime = groupSteps([seedNoTime, change])
+  assert.deepEqual(fallbackTime, [
+    {
+      kind: 'band',
+      id: 'band:seed-notime',
+      items: [
+        { kind: 'backendSwitch', id: 'switch', timestamp: '2026-12-24T00:00:02Z', change, compaction: seedNoTime }
+      ]
+    }
+  ])
+
+  const backToBack = groupSteps([unseeded, seed, change])
+  assert.deepEqual(backToBack, [
+    {
+      kind: 'band',
+      id: 'band:switch-unseeded',
+      items: [
+        {
+          kind: 'backendSwitch',
+          id: 'switch-unseeded',
+          timestamp: '2026-12-24T00:00:00Z',
+          change: unseeded,
+          compaction: null
+        },
+        { kind: 'backendSwitch', id: 'switch', timestamp: '2026-12-24T00:00:01Z', change, compaction: seed }
+      ]
+    }
+  ])
+  const backToBackBand = backToBack[0] as BandStep
+  assert.equal(bandHasEntry(backToBackBand, 'switch-unseeded'), true)
+  assert.equal(bandHasEntry(backToBackBand, 'switch'), true)
+  assert.equal(bandHasEntry(backToBackBand, 'seed'), true)
+
+  const standaloneCompaction = groupSteps([seed])
+  assert.deepEqual(standaloneCompaction, [{ kind: 'band', id: 'band:seed', items: [seed] }])
+  assert.equal(bandHasEntry(standaloneCompaction[0] as BandStep, 'seed'), true)
+  assert.equal(bandHasEntry(standaloneCompaction[0] as BandStep, 'switch'), false)
 })
 
 test('notices stay visible at their original positions', () => {

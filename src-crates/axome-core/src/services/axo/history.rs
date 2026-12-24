@@ -308,6 +308,7 @@ fn activity_base(entry: &Entry) -> Option<&axo::store::EntryBase> {
         | Entry::HostToolCall { .. }
         | Entry::JobReceipt { .. }
         | Entry::DriverState { .. }
+        | Entry::BackendChange { .. }
         | Entry::Usage { .. }
         | Entry::Side { .. }
         | Entry::Custom { .. }

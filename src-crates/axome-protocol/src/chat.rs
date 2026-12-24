@@ -37,6 +37,14 @@ pub enum ChatTreeRecordKind {
     Skipped,
     Compaction {
         tokens_before: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<ChatCompactionReason>,
+    },
+    BackendChange {
+        from: ChatBackend,
+        to: ChatBackend,
+        #[serde(default)]
+        seeded: bool,
     },
     BranchSummary {
         summary: String,
@@ -428,6 +436,12 @@ pub enum ChatEntryBody {
     ServiceTierChange {
         service_tier: ChatServiceTier,
     },
+    BackendChange {
+        from: ChatBackend,
+        to: ChatBackend,
+        #[serde(default)]
+        seeded: bool,
+    },
     Compaction {
         summary: String,
         tokens_before: u64,
@@ -459,28 +473,15 @@ pub enum ChatSender {
     Extension { id: String },
 }
 
-/// Why a compaction checkpoint ran; `Handoff` marks the start of a handed-off conversation.
+/// Why a compaction checkpoint ran.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum ChatCompactionReason {
     Manual,
     Threshold,
     Overflow,
-    Handoff,
-}
-
-/// How a cross-backend switch carried the conversation into the new session.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub enum ChatHandoffOutcome {
-    /// The source had no history; it was closed and deleted.
-    EmptySwap,
-    /// The whole branch was copied.
-    FullHistory,
-    /// The history was summarised into a checkpoint.
-    Summarized,
-    /// Only a recent excerpt was carried over.
-    Excerpt,
+    BackendSwitch,
+    Fork,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -809,6 +810,7 @@ pub struct ChatCapabilities {
     pub can_navigate: bool,
     pub can_fork_leaf: bool,
     pub can_fork_at_entry: bool,
+    pub can_fork_while_running: bool,
     pub can_switch_model: bool,
     pub can_switch_thinking: bool,
     pub can_switch_tier: bool,
@@ -1175,11 +1177,10 @@ pub enum ChatEvent {
     Error {
         message: String,
     },
-    /// A cross-backend switch moved this chat to `session_id`; clients follow it. After an
-    /// `EmptySwap` this session closes next.
-    HandedOff {
-        session_id: String,
-        outcome: ChatHandoffOutcome,
+    /// The session switched execution backends in place.
+    BackendChanged {
+        backend: ChatBackend,
+        capabilities: ChatCapabilities,
     },
     /// A mode or keyword asked for a selection the session could not apply mid-turn and kept the
     /// current one. `requested` is the selector (or "service tier"); `reason` is a full sentence.
@@ -1201,12 +1202,21 @@ pub enum ChatEvent {
     },
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ChatForkOutcome {
+    Native,
+    SeededExcerpt,
+    SeededSummarized,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatForkInfo {
     pub session_id: String,
     /// The forked user message's parts, for the composer to edit and resubmit.
     pub editable: Option<Vec<ChatPart>>,
+    pub outcome: ChatForkOutcome,
 }
 
 /// What a scheme URL shown in a chat names, resolved against the chat's session.

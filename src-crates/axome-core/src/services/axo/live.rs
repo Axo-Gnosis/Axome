@@ -21,33 +21,8 @@ use super::extensions::SessionExtensions;
 use super::{axo_error, convert, history, AxoService};
 use crate::{errors::ApiError, events::EventSink};
 
-/// Why a prompt or command a spawned task ran failed, with axo's error still typed so the
-/// service can route a cross-backend switch before it becomes an `ApiError`.
-#[derive(Debug)]
-pub(super) enum Failure {
-    Axo(axo::Error),
-    Api(ApiError),
-}
-
-impl Failure {
-    fn stopped() -> Self {
-        Self::Api(ApiError::Internal("axo prompt driver stopped".into()))
-    }
-}
-
-impl From<ApiError> for Failure {
-    fn from(error: ApiError) -> Self {
-        Self::Api(error)
-    }
-}
-
-impl From<Failure> for ApiError {
-    fn from(failure: Failure) -> Self {
-        match failure {
-            Failure::Axo(error) => axo_error(error),
-            Failure::Api(error) => error,
-        }
-    }
+fn prompt_driver_stopped() -> ApiError {
+    ApiError::Internal("axo prompt driver stopped".into())
 }
 
 pub(super) const MAX_JOB_SCROLLBACK_BYTES: u64 = 128 * 1024;
@@ -502,8 +477,8 @@ impl RelayState {
             toolbox,
             session_tools,
             is_child,
-            backend: convert::backend(&session.backend()),
-            capabilities: convert::capabilities(session.capabilities()),
+            backend: convert::backend(&snapshot.backend),
+            capabilities: convert::capabilities(snapshot.capabilities),
             subscribers: Vec::new(),
             waiters: HashMap::new(),
             submitted,
@@ -515,6 +490,53 @@ impl RelayState {
             last_projection: None,
             updated_at: chrono::Utc::now().timestamp_millis(),
         }
+    }
+
+    fn sync_setup(
+        &mut self,
+        session: &axo::Session,
+        setup: &axo::SetupSnapshot,
+        refresh_context: bool,
+        force_catalog: bool,
+    ) -> bool {
+        let mut changed = false;
+        let selected = convert::setup(&setup.selected);
+        let effective = convert::setup(&setup.effective);
+        let persona_changed = self.live.effective.agent != effective.agent;
+        let scope_changed = persona_changed || self.live.effective.mode != effective.mode;
+        changed |= self.live.selected != selected || self.live.effective != effective;
+        self.live.selected = selected;
+        self.live.effective = effective;
+        let window = Self::selection_window(session, setup.effective.model.as_ref());
+        if refresh_context {
+            self.context = session.context_usage();
+            self.refresh_stats(window);
+            changed = true;
+        } else if self.live.stats.context_window != window {
+            self.context = None;
+            self.refresh_stats(window);
+            changed = true;
+        }
+        let available_models = convert::live_models(session);
+        let available_thinking: Vec<_> = session
+            .available_thinking()
+            .into_iter()
+            .map(convert::thinking_to_wire)
+            .collect();
+        if self.live.available_models != available_models
+            || self.live.available_thinking != available_thinking
+        {
+            self.live.available_models = available_models;
+            self.live.available_thinking = available_thinking;
+            changed = true;
+        }
+        // Tool allowance follows the effective persona and mode.
+        if force_catalog || scope_changed {
+            self.refresh_catalog(session, None);
+        }
+        // axo publishes Setup before it installs a new persona's tools; its Context event follows them.
+        self.catalog_stale |= persona_changed;
+        changed
     }
 
     fn refresh_stats(&mut self, fallback_window: u64) {
@@ -1055,6 +1077,7 @@ impl RelayState {
                     | Entry::HostToolCall { .. }
                     | Entry::JobReceipt { .. }
                     | Entry::DriverState { .. }
+                    | Entry::BackendChange { .. }
                     | Entry::Unknown(_) => {}
                 }
                 if !linear {
@@ -1278,44 +1301,28 @@ impl RelayState {
                 changed = true;
             }
             SessionEvent::Setup(setup) => {
-                let selected = convert::setup(&setup.selected);
-                let effective = convert::setup(&setup.effective);
-                let persona_changed = self.live.effective.agent != effective.agent;
-                let scope_changed = persona_changed || self.live.effective.mode != effective.mode;
-                changed |= self.live.selected != selected || self.live.effective != effective;
-                self.live.selected = selected;
-                self.live.effective = effective;
-                let window = Self::selection_window(session, setup.effective.model.as_ref());
-                if self.live.stats.context_window != window {
-                    self.context = None;
-                    self.refresh_stats(window);
-                    changed = true;
-                }
-                let available_models = convert::live_models(session);
-                let available_thinking: Vec<_> = session
-                    .available_thinking()
-                    .into_iter()
-                    .map(convert::thinking_to_wire)
-                    .collect();
-                if self.live.available_models != available_models
-                    || self.live.available_thinking != available_thinking
-                {
-                    self.live.available_models = available_models;
-                    self.live.available_thinking = available_thinking;
-                    changed = true;
-                }
-                // Tool allowance follows the effective persona and mode.
-                if scope_changed {
-                    self.refresh_catalog(session, None);
-                }
-                // axo publishes Setup before it installs a new persona's tools; its Context event follows them.
-                self.catalog_stale |= persona_changed;
+                changed |= self.sync_setup(session, setup, false, false);
             }
             SessionEvent::ToolsChanged => self.refresh_catalog(session, None),
             SessionEvent::SelectionKept { cause, skipped } => {
                 for event in convert::selection_kept(cause, skipped) {
                     self.broadcast(event);
                 }
+            }
+            SessionEvent::BackendChanged {
+                backend,
+                capabilities,
+            } => {
+                let backend = convert::backend(backend);
+                let capabilities = convert::capabilities(*capabilities);
+                self.backend = backend.clone();
+                self.capabilities = capabilities;
+                self.sync_setup(session, &session.setup(), true, true);
+                self.broadcast(ChatEvent::BackendChanged {
+                    backend,
+                    capabilities,
+                });
+                changed = true;
             }
             SessionEvent::TreeFilesChanged { .. } => {
                 self.live.files_revision += 1;
@@ -2095,14 +2102,6 @@ impl LiveSession {
             .cloned()
     }
 
-    /// Tells every attachment the chat moved to `session_id`.
-    pub(super) fn broadcast_handed_off(&self, session_id: String, outcome: ChatHandoffOutcome) {
-        self.state.lock().broadcast(ChatEvent::HandedOff {
-            session_id,
-            outcome,
-        });
-    }
-
     pub(super) fn broadcast_error(&self, message: String) {
         self.state.lock().broadcast(ChatEvent::Error { message });
     }
@@ -2120,7 +2119,7 @@ impl LiveSession {
 
     /// Registered handlers resolve only on completion. Built-ins may resolve when maintenance
     /// starts; its later failure reaches attachments as `ChatEvent::Error` via `MaintenanceEnd`.
-    pub(super) async fn run_command(&self, command: axo::Command) -> Result<(), Failure> {
+    pub(super) async fn run_command(&self, command: axo::Command) -> Result<(), ApiError> {
         let started = (!matches!(command, axo::Command::Registered { .. }))
             .then(|| self.maintenance_starts.subscribe());
         let session = self.session.clone();
@@ -2138,19 +2137,15 @@ impl LiveSession {
             done.await
         };
         result
-            .map_err(|error| {
-                Failure::Api(ApiError::Internal(format!(
-                    "axo command task failed: {error}"
-                )))
-            })?
-            .map_err(Failure::Axo)
+            .map_err(|error| ApiError::Internal(format!("axo command task failed: {error}")))?
+            .map_err(axo_error)
     }
 
     pub(super) async fn prompt(
         self: &Arc<Self>,
         request_id: String,
         parts: Vec<ChatPart>,
-    ) -> Result<(), Failure> {
+    ) -> Result<(), ApiError> {
         let input = convert::parts_from_wire(parts)?;
         let (submitted, mut submission) = oneshot::channel();
         self.state
@@ -2182,7 +2177,7 @@ impl LiveSession {
             let result = match result {
                 Ok(result) => result.map(|_| ()).map_err(|error| {
                     let message = error.to_string();
-                    (Failure::Axo(error), Some(message))
+                    (axo_error(error), Some(message))
                 }),
                 Err(error) => {
                     let message = error.to_string();
@@ -2190,9 +2185,7 @@ impl LiveSession {
                         service.crashed(&live.id, message.clone());
                     }
                     Err((
-                        Failure::Api(ApiError::Internal(format!(
-                            "axo session stopped unexpectedly: {message}"
-                        ))),
+                        ApiError::Internal(format!("axo session stopped unexpectedly: {message}")),
                         None,
                     ))
                 }
@@ -2205,11 +2198,11 @@ impl LiveSession {
             biased;
             result = &mut settled => {
                 self.state.lock().waiters.remove(&request_id);
-                result.map_err(|_| Failure::stopped())?.map_err(|(error, _)| error)
+                result.map_err(|_| prompt_driver_stopped())?.map_err(|(error, _)| error)
             }
             result = &mut submission => {
                 if result.is_err() {
-                    return settled.await.map_err(|_| Failure::stopped())?.map_err(|(error, _)| error);
+                    return settled.await.map_err(|_| prompt_driver_stopped())?.map_err(|(error, _)| error);
                 }
                 // Close before checking a result already sent, so no later driver error is lost.
                 settled.close();

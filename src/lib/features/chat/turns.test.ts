@@ -125,7 +125,13 @@ test('steps retain final text in order and pair tool results', () => {
       work,
       result,
       message,
-      entry('compact', { kind: 'compaction', summary: 'Summary', tokensBefore: 10, reason: 'threshold' }),
+      entry('compact', { kind: 'compaction', summary: 'Summary', tokensBefore: 10, reason: 'backendSwitch' }),
+      entry('switch', {
+        kind: 'backendChange',
+        from: { kind: 'native' },
+        to: { kind: 'driver', driver: 'claude' },
+        seeded: true
+      }),
       end
     ],
     null,
@@ -134,7 +140,7 @@ test('steps retain final text in order and pair tool results', () => {
   assert.equal(turn.user, user)
   assert.deepEqual(
     turn.steps.map((step) => step.kind),
-    ['thinking', 'text', 'tool', 'text', 'compaction']
+    ['thinking', 'text', 'tool', 'text', 'compaction', 'backendChange']
   )
   const call = turn.steps[2]
   assert.equal(call.kind === 'tool' && call.result, result.body)

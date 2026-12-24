@@ -821,7 +821,7 @@ fn render_session_tab(state: &AppState, palette: &Palette, w: usize, out: &mut V
     if chat.capabilities.can_compact {
         hints.push("c compact");
     }
-    if chat.capabilities.can_fork_leaf || chat.capabilities.can_fork_at_entry {
+    if state.fork_block_reason(None).is_none() {
         hints.push("f fork latest");
     }
     hints.push("/nix");

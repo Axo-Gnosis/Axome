@@ -570,6 +570,7 @@ export type ChatEntryBody =
   | { kind: 'serviceTierChange'; serviceTier: ChatServiceTier }
   | { kind: 'agentChange'; agent: string | null }
   | { kind: 'modeChange'; mode: string | null; accepted: { callId: string; result: unknown } | null }
+  | { kind: 'backendChange'; from: ChatBackend; to: ChatBackend; seeded: boolean }
   | { kind: 'compaction'; summary: string; tokensBefore: number; reason: ChatCompactionReason | null }
   | { kind: 'branchSummary'; summary: string }
   | { kind: 'contextMoved'; blocks: number }
@@ -775,6 +776,7 @@ export interface ChatCapabilities {
   canNavigate: boolean
   canForkLeaf: boolean
   canForkAtEntry: boolean
+  canForkWhileRunning: boolean
   canSwitchModel: boolean
   canSwitchThinking: boolean
   canSwitchTier: boolean
@@ -895,11 +897,8 @@ interface ChatModeInfo {
   plan: boolean
 }
 
-/** Why a compaction checkpoint was written; `handoff` marks the summary a handoff seeded a new session with. */
-export type ChatCompactionReason = 'manual' | 'threshold' | 'overflow' | 'handoff'
-
-/** How a handoff carried the conversation into its new session. */
-export type ChatHandoffOutcome = 'emptySwap' | 'fullHistory' | 'summarized' | 'excerpt'
+/** Why a compaction checkpoint was written. */
+export type ChatCompactionReason = 'manual' | 'threshold' | 'overflow' | 'backendSwitch' | 'fork'
 
 /** What follows accepting a reviewed plan. */
 export type ChatPlanThen = 'save' | 'work' | 'compactWork'
@@ -1001,15 +1000,19 @@ export type ChatEvent =
   | { type: 'jobOutput'; jobId: string; reset: boolean; output: ChatJobOutput }
   | { type: 'error'; message: string }
   | { type: 'closed'; message: string; missing: boolean }
-  /** The conversation moved to `sessionId`; follow it. */
-  | { type: 'handedOff'; sessionId: string; outcome: ChatHandoffOutcome }
+  /** The chat switched backends in place; update backend and capabilities. */
+  | { type: 'backendChanged'; backend: ChatBackend; capabilities: ChatCapabilities }
   /** A requested selection was not applied; `reason` is a finished sentence. */
   | { type: 'selectionKept'; requested: string; reason: string }
   | { type: 'reconnecting' }
 
+/** How a fork carried conversation history into the new session. */
+export type ChatForkOutcome = 'native' | 'seededExcerpt' | 'seededSummarized'
+
 export interface ChatForkInfo {
   sessionId: string
   editable: ChatPart[] | null
+  outcome: ChatForkOutcome
 }
 
 export type ChatLinkTarget =

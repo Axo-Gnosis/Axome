@@ -200,15 +200,11 @@ impl App<'_> {
                 KeyCode::Esc => keep = false,
                 KeyCode::Up => *selected = selected.saturating_sub(1),
                 KeyCode::Down => {
-                    let max =
-                        filter_palette(query, self.state.chat.as_ref().map(|c| c.capabilities))
-                            .len()
-                            .saturating_sub(1);
+                    let max = filter_palette(query, &self.state).len().saturating_sub(1);
                     *selected = (*selected + 1).min(max);
                 }
                 KeyCode::Enter => {
-                    let items =
-                        filter_palette(query, self.state.chat.as_ref().map(|c| c.capabilities));
+                    let items = filter_palette(query, &self.state);
                     if let Some((_, _, _, action)) = items.get(*selected).copied() {
                         keep = false;
                         self.run_palette_action(*action).await;
@@ -786,8 +782,8 @@ impl App<'_> {
                     .map_err(|err| format!("Role switch failed: {err}"))
             }
             ModelChoice::Model(model) => {
-                // One command carries the effort as a `:thinking` suffix, so a switch the
-                // server hands off to another backend keeps it.
+                // One command carries the effort as a `:thinking` suffix, so an in-place
+                // cross-backend switch keeps it.
                 let selector =
                     match model_effort(self.state.thinking_levels(&model.selector), effort_idx) {
                         Some(effort) => format!("{}:{}", model.selector, thinking_label(effort)),

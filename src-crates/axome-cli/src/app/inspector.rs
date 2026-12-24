@@ -83,12 +83,13 @@ impl InspectorReads {
         }
     }
 
-    /// Only Changes and Plan depend on live state; a changed or dismissed
+    /// Changes, Plan, and Session depend on live state; a changed or dismissed
     /// review re-enters Plan so it returns to the current drafts.
     pub(super) fn invalidated(changed: ChatInvalidation, visible: Option<DrawerKind>) -> Self {
         let panel = visible.filter(|kind| match kind {
             DrawerKind::Changes => changed.files,
             DrawerKind::Plan => changed.files || changed.review || changed.review_dismissed,
+            DrawerKind::Session => changed.backend,
             _ => false,
         });
         Self {
@@ -347,5 +348,45 @@ mod tests {
         state.update_capture(run);
         assert_eq!(state.memory_captures.len(), 10);
         assert_eq!(state.undo_target(), Some(9));
+    }
+
+    #[test]
+    fn backend_changed_invalidates_only_visible_session_drawer() {
+        use axome_protocol::chat::{ChatBackend, ChatCapabilities};
+
+        let mut state = AppState::new(String::new());
+        state.install_chat(Box::new(crate::state::test_chat()));
+        let event = || ChatEvent::BackendChanged {
+            backend: ChatBackend::Driver {
+                driver: "agy".into(),
+            },
+            capabilities: ChatCapabilities::default(),
+        };
+
+        state.drawer.open = false;
+        let changed = state.apply_chat_event(event());
+        assert!(changed.backend);
+        assert_eq!(
+            InspectorReads::invalidated(changed, state.drawer.visible()),
+            InspectorReads::default()
+        );
+
+        state.drawer.open = true;
+        state.drawer.active = DrawerKind::Changes;
+        let changed = state.apply_chat_event(event());
+        assert_eq!(
+            InspectorReads::invalidated(changed, state.drawer.visible()),
+            InspectorReads::default()
+        );
+
+        state.drawer.active = DrawerKind::Session;
+        let changed = state.apply_chat_event(event());
+        assert_eq!(
+            InspectorReads::invalidated(changed, state.drawer.visible()),
+            InspectorReads {
+                changes: false,
+                panel: Some(DrawerKind::Session),
+            }
+        );
     }
 }

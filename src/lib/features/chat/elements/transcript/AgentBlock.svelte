@@ -60,6 +60,7 @@
   import { disclose } from './disclose'
   import { getTranscriptRowMemory } from './rowMemory.svelte'
   import {
+    bandHasEntry,
     countsLabel,
     groupSteps,
     hasCalls,
@@ -82,6 +83,7 @@
     folderPath,
     sessionId,
     onFork,
+    forkDisabledTooltip,
     now,
     expansion,
     overrides,
@@ -100,6 +102,7 @@
     folderPath: string
     sessionId: string | null
     onFork?: (entryId: string) => void
+    forkDisabledTooltip?: string
     now: number
     expansion: BlockView
     overrides: Record<string, BlockView>
@@ -414,8 +417,8 @@
   {@const id = step?.id ?? `band:live:${turn.id}`}
   <BackgroundBand
     {id}
-    steps={step?.steps}
-    captures={step ? captures.filter((run) => step.steps.some((s) => s.id === run.anchorEntryId)) : []}
+    items={step?.items}
+    captures={step ? captures.filter((run) => run.anchorEntryId !== null && bandHasEntry(step, run.anchorEntryId)) : []}
     maintenance={live ? maintenance : null}
     contextTokens={live ? (controller.state?.live.stats.contextTokens ?? null) : null}
     tokensAfter={(stepId) =>
@@ -535,6 +538,7 @@
         >
         <IconButton
           tooltip="Fork"
+          disabledTooltip={forkDisabledTooltip}
           class="shrink-0 text-subtle"
           disabled={!onFork}
           onclick={() => onFork?.(lastAssistant.id)}><Icon icon={GitForkIcon} size={14} /></IconButton

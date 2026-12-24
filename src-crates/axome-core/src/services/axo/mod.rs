@@ -54,7 +54,7 @@ use crate::{
     events::{deliver, EventSink, HostEvent},
     services::{db::DatabaseService, notes::NotesService, session_index::SessionIndexService},
 };
-use live::{Failure, LiveSession};
+use live::LiveSession;
 
 /// Where a session's stored data is read from: the live session, or its closed file.
 enum SessionTarget {
@@ -131,7 +131,7 @@ pub(crate) struct AxoService {
     sessions: Mutex<HashMap<String, Arc<LiveSession>>>,
     scope_release_deferred: Mutex<HashSet<PathBuf>>,
     // Lock after `sessions`, before the live relay. Attach, detach and resume hold both
-    // registries across a handoff; a pending snapshot only needs the second lock.
+    // registries across state transitions; a pending snapshot only needs the second lock.
     readonly_subscribers: Mutex<HashMap<String, Vec<Subscriber>>>,
     // Reopening must wait for the retiring Session to release its file lock.
     retiring: Mutex<HashMap<String, RetiringSlot>>,
@@ -266,7 +266,6 @@ pub(crate) fn axo_error(error: axo::Error) -> ApiError {
         | axo::Error::InvalidModelSelector { .. }
         | axo::Error::InvalidArchive { .. }
         | axo::Error::UnsupportedByBackend { .. }
-        | axo::Error::CrossBackendSwitch { .. }
         | axo::Error::DriverNotFound(_)
         | axo::Error::SessionClosed
         | axo::Error::InvalidInput(_) => ApiError::InvalidArgument(error.to_string()),
@@ -295,12 +294,6 @@ pub(crate) fn axo_error(error: axo::Error) -> ApiError {
     }
 }
 
-/// Converts axo's byte ranges into the UTF-16 offsets the composer indexes by.
-/// The session's current mode, kept across a handoff for a model pick.
-fn current_mode(held: &Held<'_>) -> Option<String> {
-    held.session.mode().map(|mode| mode.name.clone())
-}
-
 /// Resolves when `rx` changes; never once it is absent or its sender is gone.
 async fn changed_while_open(rx: &mut Option<watch::Receiver<u64>>) {
     if let Some(changes) = rx.as_mut() {
@@ -312,6 +305,7 @@ async fn changed_while_open(rx: &mut Option<watch::Receiver<u64>>) {
     std::future::pending().await
 }
 
+/// Converts axo's byte ranges into the UTF-16 offsets the composer indexes by.
 fn utf16_matches(text: &str, matches: Vec<axo::KeywordMatch>) -> Vec<ChatKeywordMatch> {
     // axo returns matches in text order and never overlapping, so one forward walk
     // converts every boundary.
@@ -2058,19 +2052,7 @@ impl AxoService {
         parts: Vec<ChatPart>,
     ) -> Result<(), ApiError> {
         let held = self.admitted(folder, id).await?;
-        let result = held.live.prompt(request_id.clone(), parts.clone()).await;
-        match result {
-            Err(Failure::Axo(axo::Error::CrossBackendSwitch {
-                target: Some(target),
-                ..
-            })) => {
-                // A keyword named a model on another backend; nothing was admitted yet.
-                let mode = current_mode(&held);
-                let (next, _) = self.hand_off(folder, held, target, mode).await?;
-                Ok(next.live.prompt(request_id, parts).await?)
-            }
-            result => Ok(result?),
-        }
+        held.live.prompt(request_id, parts).await
     }
     pub(crate) async fn steer(
         &self,
@@ -2222,23 +2204,10 @@ impl AxoService {
         } else {
             self.admitted(folder, id).await?
         };
-        let result = held.session.set_mode(mode.as_deref()).await;
-        match result {
-            Err(axo::Error::CrossBackendSwitch {
-                target: Some(target),
-                ..
-            }) => {
-                let (next, _) = self.hand_off(folder, held, target, mode).await?;
-                // The new session is idle: the parts start its first turn.
-                if !parts.is_empty() {
-                    next.live
-                        .prompt(format!("mode-{}", uuid::Uuid::new_v4()), parts)
-                        .await?;
-                }
-                return Ok(());
-            }
-            result => result.map_err(axo_error)?,
-        }
+        held.session
+            .set_mode(mode.as_deref())
+            .await
+            .map_err(axo_error)?;
         if parts.is_empty() {
             return Ok(());
         }
@@ -2295,7 +2264,6 @@ impl AxoService {
                 vec![ChatPart::Text { text: feedback }],
             )
             .await
-            .map_err(Into::into)
     }
     pub(crate) async fn background(
         &self,
@@ -2634,17 +2602,7 @@ impl AxoService {
                 .map(|_| model.clone()),
             _ => None,
         };
-        let result = live.run_command(command).await;
-        match result {
-            Err(Failure::Axo(axo::Error::CrossBackendSwitch {
-                target: Some(target),
-                ..
-            })) => {
-                let mode = current_mode(&live);
-                self.hand_off(folder, live, target, mode).await?;
-            }
-            result => result?,
-        }
+        live.run_command(command).await?;
         if let Some(model) = picked {
             self.adopt_default_model(&model);
         }
@@ -2776,78 +2734,8 @@ impl AxoService {
         Ok(ChatForkInfo {
             session_id: session.id.clone(),
             editable: fork.editable.as_deref().map(convert::parts_to_wire),
+            outcome: convert::fork_outcome(fork.outcome),
         })
-    }
-
-    /// The one reaction to `Error::CrossBackendSwitch`, run at most once per request: hands
-    /// `held`'s chat off to `target` (running in `mode`), registers the new session, tells the
-    /// old session's attachments to follow it, and closes the old one after an empty swap.
-    /// Returns the new session, admitted, so the caller can replay its action there.
-    async fn hand_off<'a>(
-        &'a self,
-        folder: &Path,
-        held: Held<'a>,
-        target: axo::RequestedTarget,
-        mode: Option<String>,
-    ) -> Result<(Held<'a>, axo::HandoffOutcome), ApiError> {
-        let live = held.live.clone();
-        // Unlocked: a summary can take a model call.
-        let result = live
-            .session
-            .handoff(axo::HandoffRequest {
-                model: target.selector,
-                thinking: target.thinking,
-                mode,
-            })
-            .await
-            .map_err(axo_error)?;
-        let outcome = result.outcome;
-        let session = Arc::new(result.session);
-        // The registration critical section, as in `fork`.
-        let registered = async {
-            let _opening = self.opening.lock().await;
-            let state = live.engine.extensions.mutation.lock().await;
-            self.ensure_open()?;
-            let owner = live
-                .engine
-                .extensions
-                .recorded_owner(&state, &live.extension_owner)?;
-            self.register(
-                folder.to_owned(),
-                session.clone(),
-                Registration::Root,
-                live.engine.clone(),
-                (live.extension_owner.clone(), live.models.clone()),
-                Some(owner),
-            )
-            .await
-        }
-        .await;
-        let next = match registered {
-            Ok(next) => next,
-            Err(error) => {
-                session.shutdown().await;
-                return Err(error);
-            }
-        };
-        // Synchronous, so every attachment hears it before an eviction's "Session closed".
-        live.broadcast_handed_off(next.id.clone(), convert::handoff_outcome(outcome));
-        let evicted = if outcome == axo::HandoffOutcome::EmptySwap {
-            self.close_readonly(&live.id);
-            self.evict(&live.id, "Session closed", false)
-        } else {
-            Vec::new()
-        };
-        drop(held);
-        if !evicted.is_empty() {
-            self.settle_evicted(evicted).await;
-        }
-        self.schedule_refresh(folder);
-        let id = next.id.clone();
-        let next = next
-            .admit()
-            .ok_or_else(|| ApiError::NotFound(format!("chat {id}")))?;
-        Ok((next, outcome))
     }
 
     pub(crate) fn reload_exec_env(&self, folder: Option<&Path>) {
@@ -3087,18 +2975,26 @@ async fn build_readonly_state(
         .open_session_read(&info.path)
         .await
         .map_err(axo_error)?;
-    let path = convert::branch(&entries);
-    let (model, thinking, tier) = convert::selection(&entries, &path);
+    let projection = axo::store::project(&entries, None);
+    let path = projection.path();
+    let backend = projection.backend.as_ref().unwrap_or(&header.backend);
+    let model = projection.model.clone();
+    let thinking = projection.thinking.unwrap_or(ThinkingLevel::Off);
+    let tier = projection.tier.unwrap_or(ServiceTier::Standard);
     let definition = model
         .as_deref()
         .and_then(|selector| engine::model(registry, selector));
-    let window = definition.as_ref().map_or(0, |model| model.context_window);
+    let window = definition
+        .as_ref()
+        .map(|model| model.context_window)
+        .or(projection.context_window)
+        .unwrap_or(0);
     let effective = definition
         .as_ref()
         .map_or(ServiceTier::Standard, |model| model.effective_tier(tier));
     let setup = ChatSetup {
-        agent: None,
-        mode: None,
+        agent: projection.agent.clone(),
+        mode: projection.mode.clone(),
         model,
         thinking: Some(convert::thinking_to_wire(thinking)),
         service_tier: Some(convert::service_tier_to_wire(tier)),
@@ -3113,7 +3009,7 @@ async fn build_readonly_state(
         .any(|s| matches!(*s.entry, Entry::ChildStart { .. }));
     let stats = convert::stats(
         &entries,
-        &path,
+        path,
         window,
         None,
         has_children.then_some(&tree_usage),
@@ -3124,7 +3020,7 @@ async fn build_readonly_state(
         .collect();
     Ok(ChatState {
         session_id: info.id.clone(),
-        entries: convert::path_entries(&entries, &path),
+        entries: convert::path_entries(&entries, path),
         streaming: None,
         live: ChatLive {
             title: convert::title(&entries),
@@ -3154,7 +3050,7 @@ async fn build_readonly_state(
         read_only: true,
         blocked: None,
         is_child: header.spawn.is_some(),
-        backend: convert::backend(&info.backend),
+        backend: convert::backend(backend),
         capabilities: ChatCapabilities::default(),
     })
 }

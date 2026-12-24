@@ -15,7 +15,7 @@ use axome_protocol::{
         AxoAgyState, AxoAgyStatus, AxoAuthState, AxoCredentialSource, AxoLoginQuestionKind,
         AxoLoginStatus, AxoProvider, POLICY_ORIGIN,
     },
-    chat::{ChatAgentRunAs, ChatCapabilities, ChatModel, ChatServiceTier, ChatThinking},
+    chat::{ChatAgentRunAs, ChatModel, ChatServiceTier, ChatThinking},
     session::ChatRow,
 };
 use crossterm::event::KeyCode;
@@ -647,6 +647,8 @@ pub fn render_overlay_sheet(
             *selected,
             *filter,
             query,
+            state.capabilities().can_navigate,
+            state.can_fork(),
             palette,
             fw,
             bottom_row_exclusive,
@@ -1057,7 +1059,7 @@ fn render_overlay_content(
                         }
                         if state.crosses_backend(model) {
                             spans.push(Span::raw(" "));
-                            spans.push(palette.warn("[handoff]"));
+                            spans.push(palette.warn("[switch]"));
                         }
                         Line::from(spans)
                     }
@@ -1192,7 +1194,7 @@ fn render_overlay_content(
         Overlay::Palette { query, selected } => {
             out.push(Line::from(format!("Search: {query}█")));
             out.push(palette.divider(w));
-            let matches = filter_palette(query, state.chat.as_ref().map(|c| c.capabilities));
+            let matches = filter_palette(query, state);
             let sel = (*selected).min(matches.len().saturating_sub(1));
             let start = sel.saturating_sub(10);
             for (i, (cat, label, keys, action)) in matches.iter().enumerate().skip(start).take(13) {
@@ -1203,7 +1205,18 @@ fn render_overlay_content(
                     "Folder" => palette.skill_badge(" Folder  "),
                     _ => palette.chip(" Action  "),
                 };
-                let left = Line::from(vec![cat_pill, Span::raw("  "), palette.bright(*label)]);
+                let display_label = if *action == PaletteAction::ForkLatest
+                    && !state.capabilities().can_fork_at_entry
+                {
+                    "Fork Latest"
+                } else {
+                    *label
+                };
+                let left = Line::from(vec![
+                    cat_pill,
+                    Span::raw("  "),
+                    palette.bright(display_label),
+                ]);
                 let keys = if *action == PaletteAction::OpenDrawer(DrawerKind::Extensions)
                     && state.focus == crate::state::Focus::Composer
                 {
@@ -1497,15 +1510,16 @@ fn agy_status_line(agy: &AxoAgyStatus, palette: &Palette, w: usize) -> Line<'sta
 
 pub fn filter_palette(
     query: &str,
-    capabilities: Option<ChatCapabilities>,
+    state: &AppState,
 ) -> Vec<&'static (&'static str, &'static str, &'static str, PaletteAction)> {
     let q = query.to_lowercase();
+    let capabilities = state.chat.as_ref().map(|c| c.capabilities);
     PALETTE_ENTRIES
         .iter()
         .filter(|(_, _, _, action)| match (capabilities, action) {
             (Some(caps), PaletteAction::Compact) => caps.can_compact,
             (Some(caps), PaletteAction::CycleEffort) => caps.can_switch_thinking,
-            (Some(caps), PaletteAction::ForkLatest) => caps.can_fork_leaf || caps.can_fork_at_entry,
+            (_, PaletteAction::ForkLatest) => state.can_fork(),
             _ => true,
         })
         .filter(|(cat, label, keys, _)| {
@@ -1532,7 +1546,7 @@ mod model_picker_tests {
             AxoAccountUsage, AxoAuthActions, AxoAuthMethods, AxoModelsFile, AxoProvidersPayload,
             AxoUsageLimit,
         },
-        chat::{ChatAgentInfo, ChatModelCatalog, ChatModelRole},
+        chat::{ChatAgentInfo, ChatCapabilities, ChatModelCatalog, ChatModelRole},
         settings::EffectiveSettingsPayload,
     };
     use ratatui::style::{Color, Modifier};
@@ -2116,7 +2130,7 @@ mod model_picker_tests {
             &[ChatThinking::Low, ChatThinking::High]
         );
 
-        let palette_actions: Vec<_> = filter_palette("", Some(state.capabilities()))
+        let palette_actions: Vec<_> = filter_palette("", &state)
             .into_iter()
             .map(|(_, _, _, action)| *action)
             .collect();

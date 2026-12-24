@@ -29,8 +29,16 @@ export type JobStep = {
   continues: boolean
 }
 /** Background work the host did between model calls; adjacent ones share one band. */
-export type MaintenanceStep = Extract<Step, { kind: 'compaction' | 'branchSummary' | 'contextMoved' }>
-export type BandStep = { kind: 'band'; id: string; steps: MaintenanceStep[] }
+export type MaintenanceStep = Extract<Step, { kind: 'compaction' | 'branchSummary' | 'contextMoved' | 'backendChange' }>
+export type BackendSwitchItem = {
+  kind: 'backendSwitch'
+  id: string
+  timestamp: string | null
+  change: Extract<MaintenanceStep, { kind: 'backendChange' }>
+  compaction: Extract<MaintenanceStep, { kind: 'compaction' }> | null
+}
+export type BandItem = Exclude<MaintenanceStep, { kind: 'backendChange' }> | BackendSwitchItem
+export type BandStep = { kind: 'band'; id: string; items: BandItem[] }
 export type GroupedStep =
   Exclude<Step, { kind: 'thinking' } | MaintenanceStep> | ThoughtStep | ToolGroupStep | ReceiptStep | BandStep
 export type TranscriptStep = GroupedStep | JobStep
@@ -43,7 +51,51 @@ function standaloneTool(call: ToolStep): boolean {
 }
 
 function maintenance(step: Step | undefined): step is MaintenanceStep {
-  return step?.kind === 'compaction' || step?.kind === 'branchSummary' || step?.kind === 'contextMoved'
+  return (
+    step?.kind === 'compaction' ||
+    step?.kind === 'branchSummary' ||
+    step?.kind === 'contextMoved' ||
+    step?.kind === 'backendChange'
+  )
+}
+
+function pairMaintenance(steps: MaintenanceStep[]): BandItem[] {
+  const items: BandItem[] = []
+  for (let i = 0; i < steps.length; i++) {
+    const step = steps[i]
+    if (step.kind === 'compaction' && step.reason === 'backendSwitch') {
+      const next = steps[i + 1]
+      if (next?.kind === 'backendChange') {
+        items.push({
+          kind: 'backendSwitch',
+          id: next.id,
+          timestamp: step.timestamp ?? next.timestamp,
+          change: next,
+          compaction: step
+        })
+        i++
+      } else {
+        items.push(step)
+      }
+    } else if (step.kind === 'backendChange') {
+      items.push({
+        kind: 'backendSwitch',
+        id: step.id,
+        timestamp: step.timestamp,
+        change: step,
+        compaction: null
+      })
+    } else {
+      items.push(step)
+    }
+  }
+  return items
+}
+
+export function bandHasEntry(band: BandStep, entryId: string): boolean {
+  return band.items.some(
+    (item) => item.id === entryId || (item.kind === 'backendSwitch' && item.compaction?.id === entryId)
+  )
 }
 
 export function groupSteps(steps: Step[]): GroupedStep[] {
@@ -83,9 +135,9 @@ export function groupSteps(steps: Step[]): GroupedStep[] {
       }
       grouped.push({ kind: 'thinking', id: first.id, entryId, text: text.join('\n\n'), streaming })
     } else if (maintenance(first)) {
-      const band: BandStep = { kind: 'band', id: `band:${first.id}`, steps: [first] }
-      while (maintenance(steps[index + 1])) band.steps.push(steps[++index] as MaintenanceStep)
-      grouped.push(band)
+      const raw: MaintenanceStep[] = [first]
+      while (maintenance(steps[index + 1])) raw.push(steps[++index] as MaintenanceStep)
+      grouped.push({ kind: 'band', id: `band:${first.id}`, items: pairMaintenance(raw) })
     } else {
       grouped.push(first)
     }

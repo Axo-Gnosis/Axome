@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use axome_protocol::chat::{ChatEntryBody, ChatThinking};
+use axome_protocol::chat::{ChatEntryBody, ChatForkOutcome, ChatThinking};
 use serde_json::json;
 
 use super::prefs::CliPrefs;
@@ -469,29 +469,33 @@ impl App<'_> {
     }
 
     pub(super) async fn fork_latest_turn(&mut self) {
-        let Some(chat) = self.state.chat.as_ref() else {
+        if self.state.chat.is_none() {
             return;
-        };
-        let last_user_id = chat
-            .entries
-            .iter()
-            .rev()
-            .find(|e| matches!(e.body, ChatEntryBody::User { .. }))
-            .map(|e| e.id.clone());
-        let Some(entry_id) = last_user_id else {
-            self.state.set_toast("No user turn to fork from.", false);
+        }
+        if let Some(reason) = self.state.fork_block_reason(None) {
+            self.state.set_toast(reason, true);
+            return;
+        }
+        let Some(entry_id) = self.state.latest_fork_target() else {
+            let msg = if self.state.capabilities().can_fork_at_entry {
+                "No user turn to fork from."
+            } else {
+                "No completed entry to fork from."
+            };
+            self.state.set_toast(msg, false);
             return;
         };
         self.fork_entry(entry_id).await;
     }
 
     pub(super) async fn fork_entry(&mut self, entry_id: String) {
-        if !self.state.require(|c| c.can_fork_at_entry, "Forking") {
-            return;
-        }
         let Some(sid) = self.state.session_id().map(ToOwned::to_owned) else {
             return;
         };
+        if let Some(reason) = self.state.fork_block_reason(Some(&entry_id)) {
+            self.state.set_toast(reason, true);
+            return;
+        }
         match self
             .backend
             .in_folder(&self.state.folder, async |c, folder| {
@@ -507,7 +511,16 @@ impl App<'_> {
                     if let Some(parts) = info.editable {
                         self.composer.prepend_parts(&parts);
                     }
-                    self.state.set_toast("Forked session.", false);
+                    let toast = match info.outcome {
+                        ChatForkOutcome::Native => "Forked session.",
+                        ChatForkOutcome::SeededExcerpt => {
+                            "Forked into a fresh session (seeded with prior history)."
+                        }
+                        ChatForkOutcome::SeededSummarized => {
+                            "Forked into a fresh session (summarized history)."
+                        }
+                    };
+                    self.state.set_toast(toast, false);
                 }
             }
             Err(err) => self.state.set_toast(format!("Fork failed: {err}"), true),

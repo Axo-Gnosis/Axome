@@ -35,7 +35,9 @@
     entry,
     controller,
     canBranch,
+    editDisabledTooltip,
     onFork,
+    forkDisabledTooltip,
     owner,
     commands,
     models
@@ -43,7 +45,9 @@
     entry: UserEntry
     controller: ChatController
     canBranch: boolean
+    editDisabledTooltip?: string
     onFork?: (entryId: string) => void
+    forkDisabledTooltip?: string
     owner: { folderPath: string; sessionId: string | null }
     commands: ChatCommand[]
     models: ChatModel[]
@@ -255,11 +259,19 @@
       </div>
     {/if}
     <div class="flex items-center gap-1">
-      <IconButton tooltip="Edit" class="text-subtle" disabled={!canBranch} onclick={() => controller.startEdit(entry)}
-        ><Icon icon={PencilIcon} size={14} /></IconButton
+      <IconButton
+        tooltip="Edit"
+        disabledTooltip={editDisabledTooltip}
+        class="text-subtle"
+        disabled={!canBranch}
+        onclick={() => controller.startEdit(entry)}><Icon icon={PencilIcon} size={14} /></IconButton
       >
-      <IconButton tooltip="Fork" class="text-subtle" disabled={!onFork} onclick={() => onFork?.(entry.id)}
-        ><Icon icon={GitForkIcon} size={14} /></IconButton
+      <IconButton
+        tooltip="Fork"
+        disabledTooltip={forkDisabledTooltip}
+        class="text-subtle"
+        disabled={!onFork}
+        onclick={() => onFork?.(entry.id)}><Icon icon={GitForkIcon} size={14} /></IconButton
       >
       <IconButton tooltip="Copy" class="text-subtle" onclick={() => void copyToClipboard(partsText(entry.body.parts))}
         ><Icon icon={CopyIcon} size={14} /></IconButton

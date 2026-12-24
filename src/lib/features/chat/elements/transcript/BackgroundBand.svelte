@@ -9,16 +9,16 @@
   import CaptureFacts from '$lib/features/memory/CaptureFacts.svelte'
   import { countsLabel, factCounts, openRoles, type CaptureRun } from '$lib/features/memory/captures.svelte'
   import Icon, { type IconData } from '$lib/icons/Icon.svelte'
-  import type { ChatMaintenance } from '$lib/types/backend'
+  import type { ChatBackend, ChatMaintenance } from '$lib/types/backend'
   import { cn } from '$lib/utils/cn'
-  import { BrainIcon, GitForkIcon, InfoIcon, UnfoldLessIcon } from '@hugeicons/core-free-icons'
+  import { ArrowLeftRightIcon, BrainIcon, GitForkIcon, InfoIcon, UnfoldLessIcon } from '@hugeicons/core-free-icons'
   import { getTranscriptRowMemory } from './rowMemory.svelte'
   import { disclose } from './disclose'
-  import type { MaintenanceStep } from './groupSteps'
+  import type { BandItem, MaintenanceStep } from './groupSteps'
 
   let {
     id,
-    steps = [],
+    items = [],
     captures = [],
     maintenance = null,
     contextTokens = null,
@@ -30,7 +30,7 @@
     onOpenMemory
   }: {
     id: string
-    steps?: MaintenanceStep[]
+    items?: BandItem[]
     captures?: CaptureRun[]
     /** Live maintenance joining this band. */
     maintenance?: ChatMaintenance | null
@@ -53,9 +53,9 @@
   }
 
   // Only finished work has anything to open; a band of live maintenance alone is a status line.
-  const openable = $derived(steps.length > 0 || captures.length > 0)
+  const openable = $derived(items.length > 0 || captures.length > 0)
   const open = $derived(openable && view !== 'collapsed')
-  const afterClosing = $derived(steps.length === 0 && captures.length > 0 && captures.every(isClose))
+  const afterClosing = $derived(items.length === 0 && captures.length > 0 && captures.every(isClose))
 
   function isClose(run: CaptureRun) {
     return run.trigger === 'close'
@@ -72,6 +72,14 @@
     return `Moved ${step.blocks} ${step.blocks === 1 ? 'block' : 'blocks'} out of context`
   }
 
+  function backendName(backend: ChatBackend) {
+    return backend.kind === 'driver' ? backend.driver : backend.kind
+  }
+
+  function compactionMeta(step: Extract<MaintenanceStep, { kind: 'compaction' }>, fallback = '') {
+    return step.tokensBefore > 0 ? `${tokens(step)} tokens` : fallback
+  }
+
   function captureLabel(run: CaptureRun): Part {
     const key = `capture:${run.id}`
     if (run.endedAt === null) return { key, label: 'Saving to memory', live: true }
@@ -84,18 +92,29 @@
   }
 
   const parts = $derived.by((): Part[] => {
-    const parts: Part[] = steps.map((step) => {
-      switch (step.kind) {
-        case 'compaction':
+    const parts: Part[] = items.map((item) => {
+      switch (item.kind) {
+        case 'backendSwitch': {
+          const target = backendName(item.change.to)
+          const seeded = item.compaction !== null || item.change.seeded
           return {
-            key: step.id,
-            label: step.reason === 'handoff' ? 'Handed off with a summary' : `Compacted · ${tokens(step)}`,
-            icon: UnfoldLessIcon
+            key: item.id,
+            label: seeded ? `Switched to ${target} · seeded from history` : `Switched to ${target}`,
+            icon: ArrowLeftRightIcon
           }
+        }
+        case 'compaction':
+          if (item.reason === 'fork') {
+            return { key: item.id, label: 'Forked into a fresh session', icon: GitForkIcon }
+          }
+          if (item.reason === 'backendSwitch') {
+            return { key: item.id, label: 'Switched provider · seeded from history', icon: ArrowLeftRightIcon }
+          }
+          return { key: item.id, label: `Compacted · ${tokens(item)}`, icon: UnfoldLessIcon }
         case 'contextMoved':
-          return { key: step.id, label: moved(step), icon: InfoIcon }
+          return { key: item.id, label: moved(item), icon: InfoIcon }
         case 'branchSummary':
-          return { key: step.id, label: 'Summarized branch', icon: GitForkIcon }
+          return { key: item.id, label: 'Summarized branch', icon: GitForkIcon }
       }
     })
     if (maintenance) {
@@ -119,7 +138,7 @@
     return [...parts, ...captures.map(captureLabel)]
   })
 
-  const startedAt = $derived(steps[0]?.timestamp ?? captures[0]?.startedAt ?? null)
+  const startedAt = $derived(items[0]?.timestamp ?? captures[0]?.startedAt ?? null)
 </script>
 
 {#snippet line()}
@@ -157,6 +176,19 @@
   </div>
 {/snippet}
 
+{#snippet compactionBlock(step: Extract<MaintenanceStep, { kind: 'compaction' }>, label: string)}
+  <CodeBlock
+    code={step.summary}
+    lang="markdown"
+    {label}
+    bind:wrap={() => memory.get(step.id + ':wrap', false), (value) => memory.set(step.id + ':wrap', value, false)}
+    bind:raw={() => memory.get(step.id + ':raw', false), (value) => memory.set(step.id + ':raw', value, false)}
+    bind:expanded={() => view === 'full', (full) => onView(id, full ? 'full' : 'preview')}
+    {folderPath}
+    {sessionId}
+  />
+{/snippet}
+
 <div data-slot="background-band" data-view-id={id} data-collapsed={!open} class="flex min-w-0 flex-col gap-2">
   {#if openable}
     <button
@@ -181,33 +213,39 @@
       <div class="border-b border-edge px-3 py-2 text-xs text-muted">
         Background work · {afterClosing ? 'after closing' : startedAt ? formatClock(startedAt) : ''} · not part of the conversation
       </div>
-      {#each steps as step (step.id)}
+      {#each items as item (item.id)}
         <section class="flex flex-col gap-1.5 border-t border-edge px-3 py-2.5 first-of-type:border-t-0">
-          {#if step.kind === 'compaction'}
+          {#if item.kind === 'backendSwitch'}
+            {@const { change, compaction } = item}
             {@render head(
-              UnfoldLessIcon,
-              step.reason === 'handoff' ? 'Continued from another chat' : 'Compacted the conversation',
-              `${tokens(step)} tokens`
+              ArrowLeftRightIcon,
+              `Switched from ${backendName(change.from)} to ${backendName(change.to)}`,
+              compaction
+                ? compactionMeta(compaction, 'seeded from history')
+                : change.seeded
+                  ? 'seeded from history'
+                  : ''
             )}
-            <CodeBlock
-              code={step.summary}
-              lang="markdown"
-              label={step.reason === 'handoff' ? 'Handoff summary' : 'Compaction summary'}
-              bind:wrap={
-                () => memory.get(step.id + ':wrap', false), (value) => memory.set(step.id + ':wrap', value, false)
-              }
-              bind:raw={
-                () => memory.get(step.id + ':raw', false), (value) => memory.set(step.id + ':raw', value, false)
-              }
-              bind:expanded={() => view === 'full', (full) => onView(id, full ? 'full' : 'preview')}
-              {folderPath}
-              {sessionId}
-            />
-          {:else if step.kind === 'branchSummary'}
+            {#if compaction}
+              {@render compactionBlock(compaction, 'Seeded context')}
+            {/if}
+          {:else if item.kind === 'compaction'}
+            {#if item.reason === 'fork'}
+              {@render head(GitForkIcon, 'Forked into a fresh provider session', compactionMeta(item))}
+            {:else if item.reason === 'backendSwitch'}
+              {@render head(ArrowLeftRightIcon, 'Switched provider', compactionMeta(item, 'seeded from history'))}
+            {:else}
+              {@render head(UnfoldLessIcon, 'Compacted the conversation', `${tokens(item)} tokens`)}
+            {/if}
+            {@render compactionBlock(
+              item,
+              item.reason === 'fork' || item.reason === 'backendSwitch' ? 'Seeded context' : 'Compaction summary'
+            )}
+          {:else if item.kind === 'branchSummary'}
             {@render head(GitForkIcon, 'Summarized the branch', '')}
-            <Message.Response memoryKey={step.id} text={step.summary} streaming={false} {folderPath} {sessionId} />
+            <Message.Response memoryKey={item.id} text={item.summary} streaming={false} {folderPath} {sessionId} />
           {:else}
-            {@render head(InfoIcon, moved(step), '')}
+            {@render head(InfoIcon, moved(item), '')}
           {/if}
         </section>
       {/each}

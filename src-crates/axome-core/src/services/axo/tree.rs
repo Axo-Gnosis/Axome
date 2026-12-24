@@ -8,6 +8,7 @@ use std::io::{BufRead, BufReader};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+use super::convert;
 use axome_protocol::chat::{
     ChatTreeAssistantBlock, ChatTreeJournal, ChatTreeRecord, ChatTreeRecordKind,
 };
@@ -130,7 +131,30 @@ fn kind(ty: &str, val: &Value) -> ChatTreeRecordKind {
                 .or_else(|| val.get("tokens_before"))
                 .and_then(Value::as_u64)
                 .unwrap_or(0),
+            reason: val
+                .get("reason")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<axo::store::CompactionReason>(v).ok())
+                .map(convert::compaction_reason),
         },
+        "backend_change" => {
+            let from = val
+                .get("from")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<axo::SessionBackend>(v).ok());
+            let to = val
+                .get("to")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<axo::SessionBackend>(v).ok());
+            match (from, to) {
+                (Some(from), Some(to)) => ChatTreeRecordKind::BackendChange {
+                    from: convert::backend(&from),
+                    to: convert::backend(&to),
+                    seeded: val.get("seeded").and_then(Value::as_bool).unwrap_or(false),
+                },
+                _ => ChatTreeRecordKind::Skipped,
+            }
+        }
         "branch_summary" => ChatTreeRecordKind::BranchSummary {
             summary: str_field("summary").to_owned(),
         },
@@ -283,13 +307,17 @@ mod tests {
                     "k",
                     Some("c"),
                     ChatTreeRecordKind::Compaction {
-                        tokens_before: 12000
+                        tokens_before: 12000,
+                        reason: None,
                     }
                 ),
                 (
                     "k2",
                     Some("k"),
-                    ChatTreeRecordKind::Compaction { tokens_before: 5 }
+                    ChatTreeRecordKind::Compaction {
+                        tokens_before: 5,
+                        reason: None,
+                    }
                 ),
                 (
                     "s",
@@ -413,5 +441,94 @@ mod tests {
         // A valid regular sibling is still found past the rejected ones.
         std::fs::copy(&real, bucket.join(format!("2_{ID}.jsonl"))).unwrap();
         assert_eq!(read(None, &root, &folder, ID).unwrap().records.len(), 1);
+    }
+
+    #[test]
+    fn decode_parses_real_compaction_and_backend_change_entries() {
+        use axo::store::{CompactionReason, Entry, EntryBase, EntryId};
+        use axo::SessionBackend;
+        use axome_protocol::chat::{ChatBackend, ChatCompactionReason};
+
+        let compaction = Entry::Compaction {
+            base: EntryBase::new(EntryId("k".into()), None),
+            summary: "seeded".into(),
+            first_kept_entry_id: EntryId("k".into()),
+            preserved_user_ids: Vec::new(),
+            tokens_before: 4200,
+            details: None,
+            usage: None,
+            from_hook: None,
+            reason: Some(CompactionReason::BackendSwitch),
+            focus: None,
+            system_message: None,
+        };
+        let to_driver = Entry::BackendChange {
+            base: EntryBase::new(EntryId("b1".into()), Some(EntryId("k".into()))),
+            from: SessionBackend::Native,
+            to: SessionBackend::Driver {
+                driver: "fake".into(),
+            },
+            seeded: true,
+        };
+        let to_native = Entry::BackendChange {
+            base: EntryBase::new(EntryId("b2".into()), Some(EntryId("b1".into()))),
+            from: SessionBackend::Driver {
+                driver: "fake".into(),
+            },
+            to: SessionBackend::Native,
+            seeded: false,
+        };
+        let lines = vec![
+            serde_json::to_string(&compaction).unwrap(),
+            serde_json::to_string(&to_driver).unwrap(),
+            serde_json::to_string(&to_native).unwrap(),
+            json!({"type": "backend_change", "id": "bad", "parentId": "b2", "from": "bogus"})
+                .to_string(),
+        ];
+        // `seeded: false` is omitted in JSONL and must default to false.
+        assert!(!lines[2].contains("seeded"), "{}", lines[2]);
+
+        let journal = decode(lines.into_iter());
+        let got: Vec<_> = journal
+            .records
+            .iter()
+            .map(|r| (r.id.as_str(), r.parent_id.as_deref(), r.kind.clone()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (
+                    "k",
+                    None,
+                    ChatTreeRecordKind::Compaction {
+                        tokens_before: 4200,
+                        reason: Some(ChatCompactionReason::BackendSwitch),
+                    }
+                ),
+                (
+                    "b1",
+                    Some("k"),
+                    ChatTreeRecordKind::BackendChange {
+                        from: ChatBackend::Native,
+                        to: ChatBackend::Driver {
+                            driver: "fake".into()
+                        },
+                        seeded: true,
+                    }
+                ),
+                (
+                    "b2",
+                    Some("b1"),
+                    ChatTreeRecordKind::BackendChange {
+                        from: ChatBackend::Driver {
+                            driver: "fake".into()
+                        },
+                        to: ChatBackend::Native,
+                        seeded: false,
+                    }
+                ),
+                ("bad", Some("b2"), ChatTreeRecordKind::Skipped),
+            ]
+        );
     }
 }

@@ -7,10 +7,10 @@ use axo::{Axo, Command, ConfigLayer, ConfigSource, PromptRequest, SessionOptions
 use axo_ai::testing::{reply_text, reply_tool_calls};
 use axo_ai::{FileCredentialStore, Models, ModelsConfig, ModelsOptions, ScriptedApi, ScriptedTurn};
 use axome_protocol::chat::{
-    ChatAnswer, ChatAnswerValue, ChatAskBlock, ChatBlock, ChatChangeGroup, ChatCommandKind,
-    ChatEntry, ChatEntryBody, ChatEvent, ChatHandoffOutcome, ChatJobKind, ChatJobStatus,
-    ChatLinkTarget, ChatLive, ChatOutputChunk, ChatOutputStream, ChatPart, ChatRunOutcome,
-    ChatServiceTier, ChatThinking,
+    ChatAnswer, ChatAnswerValue, ChatAskBlock, ChatBackend, ChatBlock, ChatCapabilities,
+    ChatChangeGroup, ChatCommandKind, ChatEntry, ChatEntryBody, ChatEvent, ChatForkOutcome,
+    ChatJobKind, ChatJobStatus, ChatLinkTarget, ChatLive, ChatOutputChunk, ChatOutputStream,
+    ChatPart, ChatRunOutcome, ChatServiceTier, ChatThinking,
 };
 use axome_protocol::file_diff::GitStatus;
 use axome_protocol::memory::{MemoryCaptureQuery, MemoryCaptureTrigger, MemoryFactOutcome};
@@ -3734,6 +3734,9 @@ async fn release_stops_a_running_chat_so_its_copy_has_nothing_to_resume() {
 /// An in-process driver that answers every run with one reply and records the user text it saw.
 struct RouterDriver {
     seen: Arc<Mutex<Vec<String>>>,
+    can_compact: bool,
+    reset_compacted_calls: Arc<std::sync::atomic::AtomicUsize>,
+    yield_plan: bool,
 }
 
 fn router_model(id: &str) -> axo::DriverModel {
@@ -3764,6 +3767,9 @@ impl axo::SessionDriverFactory for RouterDriver {
         Ok(Arc::new(RouterSession {
             cx,
             seen: Arc::clone(&self.seen),
+            can_compact: self.can_compact,
+            reset_compacted_calls: Arc::clone(&self.reset_compacted_calls),
+            yield_plan: self.yield_plan,
         }))
     }
     async fn resume(
@@ -3778,6 +3784,9 @@ impl axo::SessionDriverFactory for RouterDriver {
 struct RouterSession {
     cx: axo::DriverInitContext,
     seen: Arc<Mutex<Vec<String>>>,
+    can_compact: bool,
+    reset_compacted_calls: Arc<std::sync::atomic::AtomicUsize>,
+    yield_plan: bool,
 }
 
 #[async_trait::async_trait]
@@ -3786,11 +3795,12 @@ impl axo::SessionDriver for RouterSession {
         axo::SessionCapabilities {
             can_prompt: true,
             can_steer_mid_turn: false,
-            can_compact: false,
+            can_compact: self.can_compact,
             can_shake: false,
             can_navigate: false,
             can_fork_leaf: false,
             can_fork_at_entry: false,
+            can_fork_while_running: false,
             can_side: false,
             can_resume: true,
             can_switch_model: true,
@@ -3821,41 +3831,114 @@ impl axo::SessionDriver for RouterSession {
             }
         }
         run.commit_user_messages(input).await?;
-        let reply = axo_ai::AssistantMessage {
-            content: vec![axo_ai::AssistantBlock::Text {
-                text: "driver ok".into(),
-                text_signature: None,
-            }],
-            api: axo_ai::ApiKind::ProviderEncoded,
-            provider: "fake".into(),
-            model: "alpha".into(),
-            response_model: None,
-            response_id: None,
-            provider_thinking_level: None,
-            thinking_level: None,
-            service_tier: axo_ai::ServiceTier::Standard,
-            usage: axo_ai::Usage {
-                input: 10,
-                output: 5,
-                ..Default::default()
-            },
-            stop_reason: axo_ai::StopReason::Stop,
-            error_message: None,
-            failure: None,
-            raw_stop_reason: None,
-            timestamp: axo_ai::now_ms(),
-            duration_ms: Some(1),
+        let (reply, results) = if self.yield_plan {
+            let Value::Object(args) = json!({
+                "title": "Draft",
+                "file": "local://draft.md",
+                "saveAs": "draft.md",
+            }) else {
+                unreachable!()
+            };
+            let outcome = run
+                .execute_tool(
+                    "review-1".into(),
+                    "yield".into(),
+                    args.clone(),
+                    tokio_util::sync::CancellationToken::new(),
+                )
+                .await?;
+            assert!(
+                !outcome.output.is_error,
+                "yield failed: {:?}",
+                outcome.output
+            );
+            let reply = axo_ai::AssistantMessage {
+                content: vec![axo_ai::AssistantBlock::ToolCall(axo_ai::ToolCall {
+                    id: "review-1".into(),
+                    name: "yield".into(),
+                    arguments: args,
+                    arguments_error: None,
+                    thought_signature: None,
+                })],
+                api: axo_ai::ApiKind::ProviderEncoded,
+                provider: "fake".into(),
+                model: "alpha".into(),
+                response_model: None,
+                response_id: None,
+                provider_thinking_level: None,
+                thinking_level: None,
+                service_tier: axo_ai::ServiceTier::Standard,
+                usage: axo_ai::Usage::default(),
+                stop_reason: axo_ai::StopReason::ToolUse,
+                error_message: None,
+                failure: None,
+                raw_stop_reason: None,
+                timestamp: axo_ai::now_ms(),
+                duration_ms: Some(1),
+            };
+            let result = axo_ai::ToolResultMessage {
+                tool_call_id: "review-1".into(),
+                tool_name: "yield".into(),
+                content: outcome.output.content,
+                details: outcome.output.details,
+                is_error: false,
+                timestamp: axo_ai::now_ms(),
+                duration_ms: Some(outcome.duration_ms),
+            };
+            (reply, vec![result])
+        } else {
+            let reply = axo_ai::AssistantMessage {
+                content: vec![axo_ai::AssistantBlock::Text {
+                    text: "driver ok".into(),
+                    text_signature: None,
+                }],
+                api: axo_ai::ApiKind::ProviderEncoded,
+                provider: "fake".into(),
+                model: "alpha".into(),
+                response_model: None,
+                response_id: None,
+                provider_thinking_level: None,
+                thinking_level: None,
+                service_tier: axo_ai::ServiceTier::Standard,
+                usage: axo_ai::Usage {
+                    input: 10,
+                    output: 5,
+                    ..Default::default()
+                },
+                stop_reason: axo_ai::StopReason::Stop,
+                error_message: None,
+                failure: None,
+                raw_stop_reason: None,
+                timestamp: axo_ai::now_ms(),
+                duration_ms: Some(1),
+            };
+            (reply, Vec::new())
         };
-        run.commit_round(reply, Vec::new()).await?;
+        run.commit_round(reply, results, None).await?;
         self.cx.set_context_usage(100, 128_000);
         Ok(axo_agent::RunOutcome::Done)
+    }
+    async fn reset_compacted(&self) -> Result<(), axo::Error> {
+        self.reset_compacted_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
     }
 }
 
 impl Fixture {
     /// Registers the `fake` driver; returns the user texts its runs see.
     async fn with_router_driver(&self) -> Arc<Mutex<Vec<String>>> {
+        self.with_router_driver_config(false, false).await.0
+    }
+
+    /// Registers the `fake` driver with optional compaction and plan-yield behavior.
+    async fn with_router_driver_config(
+        &self,
+        can_compact: bool,
+        yield_plan: bool,
+    ) -> (Arc<Mutex<Vec<String>>>, Arc<std::sync::atomic::AtomicUsize>) {
         let seen = Arc::new(Mutex::new(Vec::new()));
+        let reset_compacted_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         self.service
             .engine()
             .await
@@ -3864,25 +3947,28 @@ impl Fixture {
             .drivers()
             .register(Arc::new(RouterDriver {
                 seen: Arc::clone(&seen),
+                can_compact,
+                reset_compacted_calls: Arc::clone(&reset_compacted_calls),
+                yield_plan,
             }))
             .unwrap();
-        seen
+        (seen, reset_compacted_calls)
     }
 }
 
-/// The session a `HandedOff` event on `events` moved to, and how.
-fn handed_off(events: &Events) -> Option<(String, ChatHandoffOutcome)> {
-    events.lock().iter().find_map(|event| match event {
-        ChatEvent::HandedOff {
-            session_id,
-            outcome,
-        } => Some((session_id.clone(), *outcome)),
+/// The last `BackendChanged` event received on `events`.
+fn backend_changed(events: &Events) -> Option<(ChatBackend, ChatCapabilities)> {
+    events.lock().iter().rev().find_map(|event| match event {
+        ChatEvent::BackendChanged {
+            backend,
+            capabilities,
+        } => Some((backend.clone(), *capabilities)),
         _ => None,
     })
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn empty_chat_picking_a_driver_model_swaps_and_adopts_the_default() {
+async fn empty_chat_picking_a_driver_model_switches_in_place_and_adopts_the_default() {
     let fixture = Fixture::new(vec![]).await;
     fixture.with_router_driver().await;
     let id = fixture.create().await;
@@ -3904,27 +3990,35 @@ async fn empty_chat_picking_a_driver_model_swaps_and_adopts_the_default() {
         )
         .await
         .unwrap();
-    let (next, outcome) = handed_off(&events).expect("the chat was handed off");
-    assert_eq!(outcome, ChatHandoffOutcome::EmptySwap);
-    assert_ne!(next, id);
-    // Every attachment hears the move before the old session closes.
+    wait_until(|| backend_changed(&events).is_some() && backend_changed(&second).is_some()).await;
+    // Both attachments hear the in-place backend switch without closing the session or cluttering
+    // the empty transcript with a pre-conversation BackendChange entry.
     for events in [&events, &second] {
+        let (backend, caps) = backend_changed(events).expect("backend changed");
+        assert_eq!(
+            backend,
+            ChatBackend::Driver {
+                driver: "fake".into()
+            }
+        );
+        assert!(!caps.can_fork_while_running);
         let events = events.lock();
-        let moved = events
-            .iter()
-            .position(|e| matches!(e, ChatEvent::HandedOff { .. }))
-            .unwrap();
-        let closed = events
-            .iter()
-            .position(|e| matches!(e, ChatEvent::Closed { .. }))
-            .expect("the empty source closed");
-        assert!(moved < closed);
+        assert!(!events.iter().any(|e| matches!(e, ChatEvent::Closed { .. })));
+        assert!(!events.iter().any(|e| matches!(
+            e,
+            ChatEvent::Entry {
+                entry: ChatEntry {
+                    body: ChatEntryBody::BackendChange { .. },
+                    ..
+                }
+            }
+        )));
     }
     assert_eq!(fixture.global()["defaultModel"], "fake/alpha");
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn keyword_on_another_backend_hands_off_and_delivers_the_prompt_once() {
+async fn keyword_on_another_backend_switches_in_place_and_delivers_the_prompt_once() {
     let fixture =
         Fixture::with_settings(vec![], json!({"modelRoles": {"conduct": "fake/alpha"}})).await;
     let seen = fixture.with_router_driver().await;
@@ -3940,17 +4034,82 @@ async fn keyword_on_another_backend_hands_off_and_delivers_the_prompt_once() {
         )
         .await
         .unwrap();
-    let (next, _) = handed_off(&events).expect("the keyword handed the chat off");
-    let moved = fixture.attach(&next, "moved").await;
-    wait_settled(&moved, 1).await;
-    let seen = seen.lock();
+    wait_settled(&events, 1).await;
+    let (backend, caps) = backend_changed(&events).expect("the keyword switched backends");
     assert_eq!(
-        seen.iter()
-            .filter(|text| text.contains("orchestrate the release"))
-            .count(),
-        1,
-        "{seen:?}"
+        backend,
+        ChatBackend::Driver {
+            driver: "fake".into()
+        }
     );
+    assert!(!caps.can_fork_while_running);
+    {
+        let seen = seen.lock();
+        assert_eq!(
+            seen.iter()
+                .filter(|text| text.contains("orchestrate the release"))
+                .count(),
+            1,
+            "{seen:?}"
+        );
+    }
+
+    // Switching back to native after a conversational turn records a visible BackendChange entry
+    // and exposes native capabilities + Native fork outcome.
+    fixture
+        .service
+        .run_command(
+            &fixture.folder,
+            &id,
+            "model".into(),
+            json!({"model": "test/m"}),
+        )
+        .await
+        .unwrap();
+    wait_until(|| matches!(backend_changed(&events), Some((ChatBackend::Native, _)))).await;
+    let (backend, caps) = backend_changed(&events).unwrap();
+    assert_eq!(backend, ChatBackend::Native);
+    assert!(caps.can_fork_while_running);
+    wait_until(|| {
+        events.lock().iter().any(|e| {
+            matches!(
+                e,
+                ChatEvent::Entry {
+                    entry: ChatEntry {
+                        body: ChatEntryBody::BackendChange {
+                            from: ChatBackend::Driver { driver },
+                            to: ChatBackend::Native,
+                            seeded: false,
+                        },
+                        ..
+                    }
+                } if driver == "fake"
+            )
+        })
+    })
+    .await;
+
+    let user_entry_id = events
+        .lock()
+        .iter()
+        .find_map(|e| match e {
+            ChatEvent::Entry {
+                entry:
+                    ChatEntry {
+                        id,
+                        body: ChatEntryBody::User { .. },
+                        ..
+                    },
+            } => Some(id.clone()),
+            _ => None,
+        })
+        .expect("user entry recorded");
+    let forked = fixture
+        .service
+        .fork(&fixture.folder, &id, user_entry_id)
+        .await
+        .unwrap();
+    assert_eq!(forked.outcome, ChatForkOutcome::Native);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3977,21 +4136,16 @@ async fn accepting_a_plan_works_back_on_the_original_backend() {
         .await
         .unwrap();
     let events = fixture.attach(&id, "a").await;
-    // Plan mode's model is native: entering it moves the chat there.
+    // Plan mode's model is native: entering it switches the chat to Native in place.
     fixture
         .service
         .set_mode(&fixture.folder, &id, Some("plan".into()), vec![])
         .await
         .unwrap();
-    let (planning, _) = handed_off(&events).expect("plan mode handed the chat off");
-    let plan_events = fixture.attach(&planning, "plan").await;
-    fixture.prompt(&planning, "plan it", &plan_events, 1).await;
+    wait_until(|| matches!(backend_changed(&events), Some((ChatBackend::Native, _)))).await;
+    fixture.prompt(&id, "plan it", &events, 1).await;
     {
-        let held = fixture
-            .service
-            .live(&fixture.folder, &planning)
-            .await
-            .unwrap();
+        let held = fixture.service.live(&fixture.folder, &id).await.unwrap();
         let schemes = held.session.schemes();
         let url = schemes.exact("local://draft.md").unwrap();
         let axo::schemes::Target::File { path, .. } = schemes.resolve(&url).await.unwrap() else {
@@ -4000,19 +4154,322 @@ async fn accepting_a_plan_works_back_on_the_original_backend() {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "# Draft\n").unwrap();
     }
+    // CompactWork on a native plan returning to a seeded/non-compacting driver must skip redundant
+    // compaction and run the work turn on the same session.
     let path = fixture
         .service
         .accept_plan(
             &fixture.folder,
-            &planning,
+            &id,
             "review-1".into(),
             "draft.md".into(),
-            axome_protocol::chat::ChatPlanThen::Work,
+            axome_protocol::chat::ChatPlanThen::CompactWork,
         )
         .await
         .unwrap();
-    let (working, _) = handed_off(&plan_events).expect("accepting worked back on the driver");
-    let work_events = fixture.attach(&working, "work").await;
+    wait_until(|| {
+        matches!(
+            backend_changed(&events),
+            Some((ChatBackend::Driver { ref driver }, _)) if driver == "fake"
+        )
+    })
+    .await;
     wait_until(|| seen.lock().iter().any(|text| text.contains(&path))).await;
-    wait_settled(&work_events, 1).await;
+    wait_settled(&events, 2).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn readonly_attach_after_backend_switch_uses_projection() {
+    let fixture = Fixture::new(vec![ScriptedTurn::Reply(reply_text("done"))]).await;
+    fixture.with_router_driver().await;
+    let host = indexed_host(&fixture);
+    let (id, events) = indexed_chat(&fixture, &host).await;
+    fixture
+        .service
+        .run_command(
+            &fixture.folder,
+            &id,
+            "model".into(),
+            json!({"model": "fake/alpha"}),
+        )
+        .await
+        .unwrap();
+    wait_until(|| {
+        matches!(
+            backend_changed(&events),
+            Some((ChatBackend::Driver { ref driver }, _)) if driver == "fake"
+        )
+    })
+    .await;
+    fixture.service.finish(&id).await.unwrap();
+    let readonly = fixture.attach(&id, "ro").await;
+    {
+        let readonly = readonly.lock();
+        let Some(ChatEvent::Snapshot { state }) = readonly.first() else {
+            panic!("expected a snapshot, got {:?}", readonly.first());
+        };
+        assert!(state.read_only);
+        assert_eq!(
+            state.backend,
+            ChatBackend::Driver {
+                driver: "fake".into()
+            }
+        );
+        assert_eq!(state.live.stats.context_window, 128_000);
+    }
+    host.session_index.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn live_backend_switch_syncs_context_usage_and_resets_tokens() {
+    let live_after_backend_change = |events: &Events, expected: &ChatBackend| {
+        let events = events.lock();
+        let changed_at = events.iter().rposition(|event| {
+            matches!(event, ChatEvent::BackendChanged { backend, .. } if backend == expected)
+        })?;
+        events[changed_at + 1..]
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                ChatEvent::Live { live } => Some(live.clone()),
+                _ => None,
+            })
+    };
+    let mut native_reply = reply_text("native ok");
+    native_reply.usage = axo_ai::Usage {
+        input: 400,
+        output: 20,
+        total_tokens: 420,
+        ..Default::default()
+    };
+    let fixture = Fixture::new(vec![ScriptedTurn::Reply(native_reply)]).await;
+    fixture.with_router_driver().await;
+    let id = fixture.create().await;
+    let events = fixture.attach(&id, "a").await;
+    fixture.prompt(&id, "first native", &events, 1).await;
+    let native_tokens = events
+        .lock()
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            ChatEvent::Live { live } => Some(live.stats.context_tokens),
+            ChatEvent::Snapshot { state } => Some(state.live.stats.context_tokens),
+            _ => None,
+        })
+        .unwrap_or(0);
+    assert!(native_tokens > 0, "expected non-zero native context tokens");
+
+    let driver_backend = ChatBackend::Driver {
+        driver: "fake".into(),
+    };
+    fixture
+        .service
+        .run_command(
+            &fixture.folder,
+            &id,
+            "model".into(),
+            json!({"model": "fake/alpha"}),
+        )
+        .await
+        .unwrap();
+    wait_until(|| live_after_backend_change(&events, &driver_backend).is_some()).await;
+    let switched = live_after_backend_change(&events, &driver_backend).unwrap();
+    assert_eq!(switched.stats.context_tokens, 0);
+    assert_eq!(switched.stats.context_window, 128_000);
+
+    fixture.prompt(&id, "driver turn", &events, 2).await;
+    wait_until(|| {
+        events.lock().iter().rev().find_map(|event| match event {
+            ChatEvent::Live { live } => Some(live.stats.context_tokens),
+            ChatEvent::Snapshot { state } => Some(state.live.stats.context_tokens),
+            _ => None,
+        }) == Some(100)
+    })
+    .await;
+
+    fixture
+        .service
+        .run_command(
+            &fixture.folder,
+            &id,
+            "model".into(),
+            json!({"model": "test/m"}),
+        )
+        .await
+        .unwrap();
+    wait_until(|| live_after_backend_change(&events, &ChatBackend::Native).is_some()).await;
+    let back_native = live_after_backend_change(&events, &ChatBackend::Native).unwrap();
+    assert!(back_native.stats.context_trigger.is_some());
+    assert!(back_native.stats.context_reserve.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn accept_plan_compact_work_defers_capability_check_and_skips_when_seeded() {
+    let write_draft = async |fixture: &Fixture, id: &str| {
+        let held = fixture.service.live(&fixture.folder, id).await.unwrap();
+        let schemes = held.session.schemes();
+        let url = schemes.exact("local://draft.md").unwrap();
+        let axo::schemes::Target::File { path, .. } = schemes.resolve(&url).await.unwrap() else {
+            panic!("local:// is a file scheme");
+        };
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "# Draft\n").unwrap();
+    };
+
+    // Case A: Native chat enters plan mode on non-compacting fake/alpha, yields a plan, and
+    // CompactWork defers the capability check until Native is restored, then compacts.
+    {
+        let settings = json!({
+            "modelRoles": {"reason": "fake/alpha"},
+            "compaction": {"enabled": true, "keepRecentTokens": 0}
+        });
+        let fixture = Fixture::with_settings(
+            vec![
+                ScriptedTurn::Reply(reply_text(&"history ".repeat(1000))),
+                ScriptedTurn::Reply(reply_text("seed")),
+                ScriptedTurn::Reply(reply_text("short history")),
+                ScriptedTurn::Reply(reply_text("short turn")),
+                ScriptedTurn::Reply(reply_text("work done")),
+            ],
+            settings,
+        )
+        .await;
+        let (seen, reset_calls) = fixture.with_router_driver_config(false, true).await;
+        let id = fixture.create().await;
+        let events = fixture.attach(&id, "a").await;
+        fixture.prompt(&id, "remember history", &events, 1).await;
+        fixture
+            .service
+            .set_mode(&fixture.folder, &id, Some("plan".into()), vec![])
+            .await
+            .unwrap();
+        wait_until(|| {
+            matches!(
+                backend_changed(&events),
+                Some((ChatBackend::Driver { ref driver }, _)) if driver == "fake"
+            )
+        })
+        .await;
+        fixture
+            .prompt(&id, &"plan it ".repeat(500), &events, 2)
+            .await;
+        assert!(seen.lock().iter().any(|text| text.contains("plan it")));
+        write_draft(&fixture, &id).await;
+        fixture
+            .service
+            .accept_plan(
+                &fixture.folder,
+                &id,
+                "review-1".into(),
+                "draft.md".into(),
+                axome_protocol::chat::ChatPlanThen::CompactWork,
+            )
+            .await
+            .unwrap();
+        wait_until(|| matches!(backend_changed(&events), Some((ChatBackend::Native, _)))).await;
+        wait_settled(&events, 3).await;
+        let log = entries(&events.lock());
+        let restore_at = log
+            .iter()
+            .position(|entry| {
+                matches!(
+                    &entry.body,
+                    ChatEntryBody::BackendChange {
+                        from: ChatBackend::Driver { driver },
+                        to: ChatBackend::Native,
+                        seeded: false,
+                    } if driver == "fake"
+                )
+            })
+            .expect("restore BackendChange to Native");
+        assert!(
+            log[restore_at + 1..].iter().any(|entry| matches!(
+                entry.body,
+                ChatEntryBody::Compaction {
+                    reason: Some(axome_protocol::chat::ChatCompactionReason::Manual),
+                    ..
+                }
+            )),
+            "expected Manual Compaction after restoring Native: {log:?}"
+        );
+        assert_eq!(reset_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    // Case B: Compacting driver enters plan mode on Native, yields a plan, and CompactWork
+    // restores the driver seeded and skips redundant compaction.
+    {
+        let reply = reply_tool_calls(&[(
+            "review-1",
+            "yield",
+            json!({"title": "Draft", "file": "local://draft.md", "saveAs": "draft.md"}),
+        )]);
+        let fixture = Fixture::with_settings(
+            vec![ScriptedTurn::Reply(reply)],
+            json!({"modelRoles": {"reason": "test/m"}}),
+        )
+        .await;
+        let (seen, reset_calls) = fixture.with_router_driver_config(true, false).await;
+        let id = fixture
+            .service
+            .create(
+                &fixture.folder,
+                "fake/alpha".into(),
+                ChatThinking::Off,
+                ChatServiceTier::Standard,
+            )
+            .await
+            .unwrap();
+        let events = fixture.attach(&id, "a").await;
+        fixture
+            .service
+            .set_mode(&fixture.folder, &id, Some("plan".into()), vec![])
+            .await
+            .unwrap();
+        wait_until(|| matches!(backend_changed(&events), Some((ChatBackend::Native, _)))).await;
+        fixture.prompt(&id, "plan it", &events, 1).await;
+        write_draft(&fixture, &id).await;
+        let path = fixture
+            .service
+            .accept_plan(
+                &fixture.folder,
+                &id,
+                "review-1".into(),
+                "draft.md".into(),
+                axome_protocol::chat::ChatPlanThen::CompactWork,
+            )
+            .await
+            .unwrap();
+        wait_until(|| {
+            matches!(
+                backend_changed(&events),
+                Some((ChatBackend::Driver { ref driver }, _)) if driver == "fake"
+            )
+        })
+        .await;
+        wait_until(|| seen.lock().iter().any(|text| text.contains(&path))).await;
+        wait_settled(&events, 2).await;
+        let log = entries(&events.lock());
+        assert!(
+            log.iter().any(|entry| matches!(
+                &entry.body,
+                ChatEntryBody::BackendChange {
+                    from: ChatBackend::Native,
+                    to: ChatBackend::Driver { driver },
+                    seeded: true,
+                } if driver == "fake"
+            )),
+            "expected seeded BackendChange back to fake: {log:?}"
+        );
+        assert!(
+            !log.iter().any(|entry| matches!(
+                entry.body,
+                ChatEntryBody::Compaction {
+                    reason: Some(axome_protocol::chat::ChatCompactionReason::Manual),
+                    ..
+                }
+            )),
+            "expected no Manual Compaction when seeded: {log:?}"
+        );
+        assert_eq!(reset_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
 }

@@ -990,6 +990,62 @@ impl AppState {
             .map_or_else(ChatCapabilities::default, |c| c.capabilities)
     }
 
+    pub(crate) fn can_fork(&self) -> bool {
+        let caps = self.capabilities();
+        caps.can_fork_leaf || caps.can_fork_at_entry
+    }
+
+    pub(crate) fn fork_block_reason(&self, entry_id: Option<&str>) -> Option<&'static str> {
+        let Some(chat) = self.chat.as_ref() else {
+            return Some("Forking is not supported by this session.");
+        };
+        let caps = chat.capabilities;
+        let allowed = match entry_id {
+            Some(id) => {
+                let is_leaf = chat
+                    .entries
+                    .iter()
+                    .position(|e| e.id == id)
+                    .is_some_and(|idx| {
+                        !matches!(chat.entries[idx].body, ChatEntryBody::User { .. })
+                            && !chat.entries[idx + 1..]
+                                .iter()
+                                .any(|e| is_conversational_entry(&e.body))
+                    });
+                caps.can_fork_at_entry || (is_leaf && caps.can_fork_leaf)
+            }
+            None => caps.can_fork_leaf || caps.can_fork_at_entry,
+        };
+        if !allowed {
+            return Some("Forking is not supported by this session.");
+        }
+        if !caps.can_fork_while_running && chat.live.running {
+            return Some("Wait for the current run to finish before forking.");
+        }
+        None
+    }
+
+    pub(crate) fn latest_fork_target(&self) -> Option<String> {
+        let chat = self.chat.as_ref()?;
+        let caps = chat.capabilities;
+        if caps.can_fork_at_entry {
+            chat.entries
+                .iter()
+                .rev()
+                .find(|e| matches!(e.body, ChatEntryBody::User { .. }))
+                .map(|e| e.id.clone())
+        } else if caps.can_fork_leaf {
+            chat.entries
+                .iter()
+                .rev()
+                .find(|e| is_conversational_entry(&e.body))
+                .filter(|e| !matches!(e.body, ChatEntryBody::User { .. }))
+                .map(|e| e.id.clone())
+        } else {
+            None
+        }
+    }
+
     /// Guards a UI action on a session capability, toasting `what` when the session lacks it.
     pub fn require(&mut self, cap: impl Fn(ChatCapabilities) -> bool, what: &str) -> bool {
         let supported = cap(self.capabilities());
@@ -1173,6 +1229,9 @@ impl AppState {
             }
             ChatEvent::Reconnecting => {
                 self.set_toast("Reconnecting to session…", false);
+            }
+            ChatEvent::BackendChanged { .. } => {
+                self.context_details = None;
             }
             ChatEvent::SelectionKept { ref reason, .. } => {
                 self.set_toast(reason.clone(), false);
@@ -1381,6 +1440,8 @@ pub(crate) struct ChatInvalidation {
     /// The first review went from present to absent, plan or not.
     pub(crate) review_dismissed: bool,
     pub(crate) title: bool,
+    /// The session's backend or capabilities changed in place.
+    pub(crate) backend: bool,
 }
 
 impl ChatInvalidation {
@@ -1392,6 +1453,7 @@ impl ChatInvalidation {
             review: old_review.and_then(review_target) != new_review.and_then(review_target),
             review_dismissed: old_review.is_some() && new_review.is_none(),
             title: old.title != new.title,
+            backend: false,
         }
     }
 }
@@ -1448,11 +1510,23 @@ fn reduce_chat(chat: &mut Option<ChatState>, event: ChatEvent) -> ChatInvalidati
                 chat.toolbox = toolbox;
             }
         }
+        ChatEvent::BackendChanged {
+            backend,
+            capabilities,
+        } => {
+            if let Some(chat) = chat {
+                chat.backend = backend;
+                chat.capabilities = capabilities;
+            }
+            return ChatInvalidation {
+                backend: true,
+                ..Default::default()
+            };
+        }
         ChatEvent::Error { .. }
         | ChatEvent::Closed { .. }
         | ChatEvent::Reconnecting
         | ChatEvent::JobOutput { .. }
-        | ChatEvent::HandedOff { .. }
         | ChatEvent::SelectionKept { .. } => {}
     }
     ChatInvalidation::default()
@@ -1564,6 +1638,25 @@ pub fn tier_label(t: ChatServiceTier) -> &'static str {
     }
 }
 
+pub fn backend_label(backend: &ChatBackend) -> &str {
+    match backend {
+        ChatBackend::Native => "native",
+        ChatBackend::Driven => "driven",
+        ChatBackend::Driver { driver } => driver.as_str(),
+    }
+}
+
+fn is_conversational_entry(body: &ChatEntryBody) -> bool {
+    matches!(
+        body,
+        ChatEntryBody::User { .. }
+            | ChatEntryBody::Assistant { .. }
+            | ChatEntryBody::Compaction { .. }
+            | ChatEntryBody::BranchSummary { .. }
+            | ChatEntryBody::BackendChange { .. }
+    )
+}
+
 #[cfg(test)]
 pub(crate) fn test_chat() -> ChatState {
     use axome_protocol::chat::{ChatLive, ChatSetup, ChatStats, ChatUsage};
@@ -1630,6 +1723,7 @@ pub(crate) fn test_chat() -> ChatState {
             can_navigate: true,
             can_fork_leaf: true,
             can_fork_at_entry: true,
+            can_fork_while_running: true,
             can_switch_model: true,
             can_switch_thinking: true,
             can_switch_tier: true,
@@ -2227,5 +2321,155 @@ mod tests {
         s.scroll_to_turn(105, 120);
         assert_eq!(s.offset, 90);
         assert!(s.follow_bottom);
+    }
+
+    #[test]
+    fn fork_gating_and_targets_follow_capabilities_semantic_leaf_and_busy_state() {
+        use axome_protocol::chat::{ChatEntry, ChatEntryBody, ChatStopReason, ChatUsage};
+
+        let user = |id: &str| ChatEntry {
+            id: id.into(),
+            timestamp: String::new(),
+            body: ChatEntryBody::User {
+                parts: vec![],
+                anchor: None,
+                siblings: vec![],
+                from: None,
+                keywords: vec![],
+            },
+        };
+        let assistant = |id: &str| ChatEntry {
+            id: id.into(),
+            timestamp: String::new(),
+            body: ChatEntryBody::Assistant {
+                blocks: vec![],
+                model: "test/m".into(),
+                service_tier: ChatServiceTier::Standard,
+                thinking: None,
+                usage: ChatUsage {
+                    input: 0,
+                    output: 0,
+                    cache_read: 0,
+                    cache_write: 0,
+                    total_tokens: 0,
+                    cost: None,
+                    cost_billed: false,
+                },
+                stop_reason: ChatStopReason::Stop,
+                error: None,
+                failure: None,
+                duration_ms: None,
+                setup: None,
+            },
+        };
+        let model_change = |id: &str| ChatEntry {
+            id: id.into(),
+            timestamp: String::new(),
+            body: ChatEntryBody::ModelChange {
+                model: "test/m2".into(),
+            },
+        };
+        let backend_change = |id: &str| ChatEntry {
+            id: id.into(),
+            timestamp: String::new(),
+            body: ChatEntryBody::BackendChange {
+                from: ChatBackend::Native,
+                to: ChatBackend::Driver {
+                    driver: "agy".into(),
+                },
+                seeded: true,
+            },
+        };
+
+        let mut state = AppState::new(String::new());
+        assert!(!state.can_fork());
+        assert!(state.fork_block_reason(None).is_some());
+        assert_eq!(state.latest_fork_target(), None);
+
+        let mut chat = test_chat();
+        chat.live.running = false;
+        chat.entries = vec![user("u1"), assistant("a1"), model_change("m1")];
+        state.install_chat(Box::new(chat));
+
+        // Leaf-only session: trailing metadata doesn't hide assistant leaf, off-branch IDs
+        // and User entries are never leaves, and latest_fork_target falls back to leaf.
+        {
+            let c = state.chat.as_mut().unwrap();
+            c.capabilities.can_fork_leaf = true;
+            c.capabilities.can_fork_at_entry = false;
+            c.capabilities.can_fork_while_running = false;
+        }
+        assert!(state.can_fork());
+        assert_eq!(state.fork_block_reason(None), None);
+        assert_eq!(state.fork_block_reason(Some("a1")), None);
+        assert_eq!(
+            state.fork_block_reason(Some("u1")),
+            Some("Forking is not supported by this session.")
+        );
+        assert_eq!(
+            state.fork_block_reason(Some("off-branch")),
+            Some("Forking is not supported by this session.")
+        );
+        assert_eq!(state.latest_fork_target().as_deref(), Some("a1"));
+
+        // Running without can_fork_while_running blocks with busy reason.
+        state.chat.as_mut().unwrap().live.running = true;
+        assert!(state.can_fork());
+        assert_eq!(
+            state.fork_block_reason(None),
+            Some("Wait for the current run to finish before forking.")
+        );
+        assert_eq!(
+            state.fork_block_reason(Some("a1")),
+            Some("Wait for the current run to finish before forking.")
+        );
+
+        // Trailing User entry becomes the semantic leaf (not forkable in leaf-only mode).
+        state.chat.as_mut().unwrap().live.running = false;
+        state.chat.as_mut().unwrap().entries.push(user("u2"));
+        assert_eq!(
+            state.fork_block_reason(Some("u2")),
+            Some("Forking is not supported by this session.")
+        );
+        assert_eq!(
+            state.fork_block_reason(Some("a1")),
+            Some("Forking is not supported by this session.")
+        );
+        assert_eq!(state.latest_fork_target(), None);
+
+        // Trailing BackendChange is a non-User conversational leaf.
+        state
+            .chat
+            .as_mut()
+            .unwrap()
+            .entries
+            .push(backend_change("bc1"));
+        assert_eq!(state.fork_block_reason(Some("bc1")), None);
+        assert_eq!(state.latest_fork_target().as_deref(), Some("bc1"));
+
+        // Entry-level forking allows User, non-leaf, and off-branch IDs, and targets latest User.
+        {
+            let c = state.chat.as_mut().unwrap();
+            c.capabilities.can_fork_leaf = false;
+            c.capabilities.can_fork_at_entry = true;
+        }
+        assert!(state.can_fork());
+        assert_eq!(state.fork_block_reason(Some("u1")), None);
+        assert_eq!(state.fork_block_reason(Some("off-branch")), None);
+        assert_eq!(state.fork_block_reason(Some("bc1")), None);
+        assert_eq!(state.latest_fork_target().as_deref(), Some("u2"));
+
+        // No fork capabilities at all.
+        {
+            let c = state.chat.as_mut().unwrap();
+            c.capabilities.can_fork_leaf = false;
+            c.capabilities.can_fork_at_entry = false;
+        }
+        assert!(!state.can_fork());
+        assert_eq!(
+            state.fork_block_reason(None),
+            Some("Forking is not supported by this session.")
+        );
+        assert_eq!(state.latest_fork_target(), None);
     }
 }

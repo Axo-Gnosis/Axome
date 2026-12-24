@@ -19,7 +19,7 @@ use crate::images::{
 };
 use crate::markdown::MarkdownRenderer;
 use crate::state::{
-    thinking_label, AppState, ClickTarget, FoldLevel, TranscriptAction, TurnAnchor,
+    backend_label, thinking_label, AppState, ClickTarget, FoldLevel, TranscriptAction, TurnAnchor,
 };
 use crate::theme::{join_spans, truncate_str, wrap_line, wrap_text, Palette};
 
@@ -374,7 +374,36 @@ impl Writer<'_> {
                 gap: !has_work_header,
             });
 
-        for (item_idx, entry) in turn.items.iter().enumerate() {
+        let mut item_idx = 0;
+        while item_idx < turn.items.len() {
+            let current_idx = item_idx;
+            item_idx += 1;
+            let entry = &turn.items[current_idx];
+            if let (
+                ChatEntryBody::Compaction {
+                    reason: Some(ChatCompactionReason::BackendSwitch),
+                    summary,
+                    ..
+                },
+                Some(ChatEntry {
+                    body:
+                        ChatEntryBody::BackendChange {
+                            to, seeded: true, ..
+                        },
+                    ..
+                }),
+            ) = (&entry.body, turn.items.get(current_idx + 1))
+            {
+                self.flush_card(&mut card);
+                ensure_gap(&mut self.out);
+                let label = format!("Switched to {} · seeded from history", backend_label(to));
+                self.out.push(palette.labeled_rule(&label, w));
+                if state.fold_level == FoldLevel::OpenAll && !summary.is_empty() {
+                    self.rich.append(summary, w, 4, &mut self.out);
+                }
+                item_idx += 1;
+                continue;
+            }
             match &entry.body {
                 ChatEntryBody::Assistant {
                     blocks,
@@ -386,7 +415,7 @@ impl Writer<'_> {
                     setup,
                     ..
                 } => {
-                    let is_final_assistant = Some(item_idx) == last_assistant_idx
+                    let is_final_assistant = Some(current_idx) == last_assistant_idx
                         && (!is_latest || chat.streaming.is_none());
                     self.assistant_blocks(
                         blocks,
@@ -447,6 +476,17 @@ impl Writer<'_> {
                     let indent = if is_job_wake { work_indent } else { 2 };
                     render_notice(notice, palette, w, indent, &mut self.out);
                 }
+                ChatEntryBody::BackendChange { to, seeded, .. } => {
+                    self.flush_card(&mut card);
+                    ensure_gap(&mut self.out);
+                    let target = backend_label(to);
+                    let label = if *seeded {
+                        format!("Switched to {target} · seeded from history")
+                    } else {
+                        format!("Switched to {target}")
+                    };
+                    self.out.push(palette.labeled_rule(&label, w));
+                }
                 ChatEntryBody::Compaction {
                     tokens_before,
                     summary,
@@ -454,11 +494,18 @@ impl Writer<'_> {
                 } => {
                     self.flush_card(&mut card);
                     ensure_gap(&mut self.out);
-                    let verb = match reason {
-                        Some(ChatCompactionReason::Handoff) => "Handed off",
-                        _ => "Compacted",
+                    let label = match reason {
+                        Some(ChatCompactionReason::Fork) => {
+                            "Forked into a fresh session".to_string()
+                        }
+                        Some(ChatCompactionReason::BackendSwitch) => {
+                            "Switched provider".to_string()
+                        }
+                        _ => format!(
+                            "Compacted · {} tokens before",
+                            format_tokens(*tokens_before)
+                        ),
                     };
-                    let label = format!("{verb} · {} tokens before", format_tokens(*tokens_before));
                     self.out.push(palette.labeled_rule(&label, w));
                     if state.fold_level == FoldLevel::OpenAll && !summary.is_empty() {
                         self.rich.append(summary, w, 4, &mut self.out);
@@ -588,6 +635,7 @@ fn group_turns(entries: &[ChatEntry]) -> Vec<Turn<'_>> {
                         | ChatEntryBody::Notice { .. }
                         | ChatEntryBody::Compaction { .. }
                         | ChatEntryBody::BranchSummary { .. }
+                        | ChatEntryBody::BackendChange { .. }
                         | ChatEntryBody::ContextMoved { .. }
                         | ChatEntryBody::RunEnd { .. }
                 )
@@ -3106,5 +3154,87 @@ mod tests {
             })
             .collect();
         assert_eq!(resumed, vec!["sess-recent", "sess-older"]);
+    }
+
+    #[test]
+    fn coalesces_canonical_backend_switch_pair_without_mispairing_unseeded_change() {
+        use crate::theme::ThemeMode;
+        use axome_protocol::chat::ChatBackend;
+
+        let palette = Palette::with_mode(ThemeMode::Axome);
+        let rich = MarkdownRenderer::new(palette);
+        let mut state = AppState::new("/repo/test".into());
+        let mut chat = crate::state::test_chat();
+        chat.live.running = false;
+        chat.entries = vec![
+            ChatEntry {
+                id: "bc0".into(),
+                timestamp: String::new(),
+                body: ChatEntryBody::BackendChange {
+                    from: ChatBackend::Native,
+                    to: ChatBackend::Driven,
+                    seeded: false,
+                },
+            },
+            ChatEntry {
+                id: "c1".into(),
+                timestamp: String::new(),
+                body: ChatEntryBody::Compaction {
+                    summary: "carried context summary".into(),
+                    tokens_before: 4200,
+                    reason: Some(ChatCompactionReason::BackendSwitch),
+                },
+            },
+            ChatEntry {
+                id: "bc1".into(),
+                timestamp: String::new(),
+                body: ChatEntryBody::BackendChange {
+                    from: ChatBackend::Driven,
+                    to: ChatBackend::Driver {
+                        driver: "agy".into(),
+                    },
+                    seeded: true,
+                },
+            },
+        ];
+        state.chat = Some(chat);
+
+        let render_text = |state: &AppState| {
+            let mut store = ImageStore::for_tests(false, false);
+            render_transcript(state, &palette, &rich, 100, 35, &mut store)
+                .lines
+                .iter()
+                .map(|l| {
+                    l.spans
+                        .iter()
+                        .map(|s| s.content.as_ref())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        state.fold_level = FoldLevel::Folded;
+        let folded = render_text(&state);
+        assert_eq!(folded.matches("Switched to driven").count(), 1);
+        assert_eq!(
+            folded
+                .matches("Switched to agy · seeded from history")
+                .count(),
+            1
+        );
+        assert!(!folded.contains("Switched provider"));
+        assert!(!folded.contains("carried context summary"));
+
+        state.fold_level = FoldLevel::OpenAll;
+        let open = render_text(&state);
+        assert_eq!(open.matches("Switched to driven").count(), 1);
+        assert_eq!(
+            open.matches("Switched to agy · seeded from history")
+                .count(),
+            1
+        );
+        assert!(!open.contains("Switched provider"));
+        assert!(open.contains("carried context summary"));
     }
 }

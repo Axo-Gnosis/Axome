@@ -10,11 +10,14 @@
 use std::collections::{HashMap, HashSet};
 mod journal;
 
-use axome_protocol::chat::{ChatBlock, ChatEntry, ChatEntryBody, ChatPart};
+use axome_protocol::chat::{
+    ChatBackend, ChatBlock, ChatCompactionReason, ChatEntry, ChatEntryBody, ChatPart,
+};
 use ratatui::text::{Line, Span};
 use serde_json::Value;
 
 use crate::composer::fuzzy_score;
+use crate::state::backend_label;
 use crate::theme::{join_left_right, pad_line, truncate_line, Palette, Surface};
 use crate::transcript::first_line_preview;
 
@@ -105,12 +108,44 @@ impl SessionTree {
     pub fn from_active_entries(entries: &[ChatEntry]) -> Self {
         let mut tree = Self::default();
         let mut prev: Option<String> = None;
-        for entry in entries {
+        let mut i = 0;
+        while i < entries.len() {
+            let entry = &entries[i];
+            if let (
+                ChatEntryBody::Compaction {
+                    reason: Some(ChatCompactionReason::BackendSwitch),
+                    ..
+                },
+                Some(
+                    next @ ChatEntry {
+                        body:
+                            ChatEntryBody::BackendChange {
+                                to, seeded: true, ..
+                            },
+                        ..
+                    },
+                ),
+            ) = (&entry.body, entries.get(i + 1))
+            {
+                let node = TreeNode {
+                    id: next.id.clone(),
+                    entry_id: next.id.clone(),
+                    parent_id: prev,
+                    kind: TreeNodeKind::Compaction,
+                    summary: backend_change_summary(to, true),
+                    label: None,
+                };
+                prev = Some(node.id.clone());
+                tree.push_node(node);
+                i += 2;
+                continue;
+            }
             let expanded = expand_chat_entry(entry, prev.clone());
             for node in expanded {
                 prev = Some(node.id.clone());
                 tree.push_node(node);
             }
+            i += 1;
         }
         tree
     }
@@ -298,6 +333,8 @@ pub fn render_bottom_tree_sheet(
     selected: usize,
     filter: TreeFilter,
     query: &str,
+    can_navigate: bool,
+    can_fork: bool,
     palette: &Palette,
     width: usize,
     bottom_row_exclusive: usize,
@@ -326,13 +363,19 @@ pub fn render_bottom_tree_sheet(
     ));
 
     // Title + filter badge + compact Pi-style shortcut legend.
+    let mut hints = vec!["↑/↓ move", "←/→ page", "ctrl+←/→ branch"];
+    if can_navigate {
+        hints.push("enter jump");
+    }
+    if can_fork {
+        hints.push("f fork");
+    }
+    hints.push("ctrl+d/u/t/a filter");
     let title_l = Line::from(vec![
         Span::raw(" "),
         palette.bright("Session Tree"),
         Span::raw("  "),
-        palette.muted(
-            "↑/↓ move · ←/→ page · ctrl+←/→ branch · enter jump · f fork · ctrl+d/u/t/a filter",
-        ),
+        palette.muted(hints.join(" · ")),
     ]);
     let filter_r = Line::from(vec![
         palette.chip(format!(" {} ", filter.label())),
@@ -612,12 +655,24 @@ fn expand_chat_entry(entry: &ChatEntry, parent_id: Option<String>) -> Vec<TreeNo
             }
             rows.finish()
         }
-        ChatEntryBody::Compaction { tokens_before, .. } => vec![TreeNode {
+        ChatEntryBody::Compaction {
+            tokens_before,
+            reason,
+            ..
+        } => vec![TreeNode {
             id: entry.id.clone(),
             entry_id: entry.id.clone(),
             parent_id,
             kind: TreeNodeKind::Compaction,
-            summary: format!("[compaction: {}k tokens]", tokens_before / 1000),
+            summary: compaction_summary(*tokens_before, *reason),
+            label: None,
+        }],
+        ChatEntryBody::BackendChange { to, seeded, .. } => vec![TreeNode {
+            id: entry.id.clone(),
+            entry_id: entry.id.clone(),
+            parent_id,
+            kind: TreeNodeKind::Compaction,
+            summary: backend_change_summary(to, *seeded),
             label: None,
         }],
         ChatEntryBody::BranchSummary { summary } => vec![TreeNode {
@@ -629,6 +684,27 @@ fn expand_chat_entry(entry: &ChatEntry, parent_id: Option<String>) -> Vec<TreeNo
             label: None,
         }],
         _ => Vec::new(),
+    }
+}
+
+pub(super) fn compaction_summary(
+    tokens_before: u64,
+    reason: Option<ChatCompactionReason>,
+) -> String {
+    match reason {
+        Some(ChatCompactionReason::Fork) => "[forked into a fresh session]".to_owned(),
+        Some(ChatCompactionReason::BackendSwitch) => "[switched provider]".to_owned(),
+        _ if tokens_before > 0 => format!("[compaction: {}k tokens]", tokens_before / 1000),
+        _ => "[compaction]".to_owned(),
+    }
+}
+
+pub(super) fn backend_change_summary(to: &ChatBackend, seeded: bool) -> String {
+    let target = backend_label(to);
+    if seeded {
+        format!("[switched to {target} · seeded]")
+    } else {
+        format!("[switched to {target}]")
     }
 }
 
@@ -678,5 +754,63 @@ mod tests {
         // NoTools filter hides ToolCall row cleanly.
         let no_tools = tree.flatten(&active, Some("a2"), TreeFilter::NoTools, "");
         assert_eq!(no_tools.len(), 2);
+    }
+
+    #[test]
+    fn active_entries_coalesce_seeded_backend_switch_and_anchor_to_backend_change() {
+        let user = |id: &str| ChatEntry {
+            id: id.into(),
+            timestamp: String::new(),
+            body: ChatEntryBody::User {
+                parts: vec![ChatPart::Text { text: id.into() }],
+                anchor: None,
+                siblings: vec![],
+                from: None,
+                keywords: vec![],
+            },
+        };
+        let entries = vec![
+            user("u1"),
+            ChatEntry {
+                id: "bc0".into(),
+                timestamp: String::new(),
+                body: ChatEntryBody::BackendChange {
+                    from: ChatBackend::Native,
+                    to: ChatBackend::Driven,
+                    seeded: false,
+                },
+            },
+            ChatEntry {
+                id: "c1".into(),
+                timestamp: String::new(),
+                body: ChatEntryBody::Compaction {
+                    summary: "seed".into(),
+                    tokens_before: 3000,
+                    reason: Some(ChatCompactionReason::BackendSwitch),
+                },
+            },
+            ChatEntry {
+                id: "bc1".into(),
+                timestamp: String::new(),
+                body: ChatEntryBody::BackendChange {
+                    from: ChatBackend::Driven,
+                    to: ChatBackend::Driver {
+                        driver: "agy".into(),
+                    },
+                    seeded: true,
+                },
+            },
+            user("u2"),
+        ];
+
+        let tree = SessionTree::from_active_entries(&entries);
+        assert_eq!(tree.order, ["u1", "bc0", "bc1", "u2"]);
+        assert!(!tree.nodes.contains_key("c1"));
+        assert_eq!(tree.nodes["bc0"].parent_id.as_deref(), Some("u1"));
+        assert_eq!(tree.nodes["bc0"].summary, "[switched to driven]");
+        assert_eq!(tree.nodes["bc1"].parent_id.as_deref(), Some("bc0"));
+        assert_eq!(tree.nodes["bc1"].entry_id, "bc1");
+        assert_eq!(tree.nodes["bc1"].summary, "[switched to agy · seeded]");
+        assert_eq!(tree.nodes["u2"].parent_id.as_deref(), Some("bc1"));
     }
 }

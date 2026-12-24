@@ -49,7 +49,12 @@ export function userLabel(turn: Turn): string {
       const text = step.notice.text.replace(/\s+/g, ' ').trim()
       if (text) return text
     }
-    if (step.kind === 'compaction') return step.reason === 'handoff' ? 'Handoff summary' : 'Compaction summary'
+    if (step.kind === 'backendChange') return 'Switched provider'
+    if (step.kind === 'compaction') {
+      if (step.reason === 'fork') return 'Forked session context'
+      if (step.reason === 'backendSwitch') return 'Switched provider context'
+      return 'Compaction summary'
+    }
     if (step.kind === 'branchSummary') return 'Branch summary'
   }
   return 'Turn'

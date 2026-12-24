@@ -1,5 +1,5 @@
 <script lang="ts" module>
-  import { ResultCache, sessionKey } from './resultCache.svelte'
+  import { ResultCache } from './resultCache.svelte'
   import type { ChatContextDetails, ChatContextFile } from '$lib/types/backend'
 
   const contexts = new ResultCache<ChatContextDetails>(8)
@@ -95,13 +95,21 @@
   const sessionId = $derived(chat?.sessionId)
   const running = $derived(chat?.live.running ?? false)
   const readOnly = $derived(chat?.readOnly ?? false)
-  const details = $derived(sessionId && !readOnly ? contexts.get(sessionKey(owner.folderPath, sessionId)) : null)
+  const backendKey = $derived(
+    chat ? (chat.backend.kind === 'driver' ? `driver:${chat.backend.driver}` : chat.backend.kind) : null
+  )
+  const details = $derived(
+    sessionId && !readOnly && backendKey !== null
+      ? contexts.get(JSON.stringify([owner.folderPath, sessionId, backendKey]))
+      : null
+  )
 
-  // Fetched on open and whenever a run starts or settles; refetching per entry would
-  // copy the whole prompt and context files on every step of a run.
+  // Fetched on open, when a run starts or settles, and when the session's backend changes;
+  // refetching per entry would copy the whole prompt and context files on every step of a run.
   $effect(() => {
     const id = sessionId
     const folder = owner.folderPath
+    const backendId = backendKey
     void running
     detailsError = null
     if (!id) return
@@ -109,9 +117,10 @@
       detailsError = 'Context details are available for live sessions only.'
       return
     }
+    if (!backendId) return
     let stale = false
     contexts
-      .load(sessionKey(folder, id), () => backend.chat.contextDetails(folder, id))
+      .load(JSON.stringify([folder, id, backendId]), () => backend.chat.contextDetails(folder, id))
       .catch((error) => {
         if (!stale) detailsError = getErrorMessage(error)
       })

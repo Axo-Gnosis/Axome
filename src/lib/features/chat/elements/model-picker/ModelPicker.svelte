@@ -282,9 +282,9 @@
   const remembered = $derived(tier && applied && tier !== applied ? tier : null)
   const unoffered = $derived(serviceTiers !== undefined && !applied && !!tier && !tierChoices.includes(tier))
   const showTiers = $derived(canSwitchTier !== false && (tierStops.length > 1 || !!remembered || unoffered))
-  const handoffPreview = $derived.by(() => {
+  const backendSwitchPreview = $derived.by(() => {
     if (!hasHistory || !isCrossBackend(currentBackend, subject?.model)) return null
-    return 'Continues this conversation in a new chat'
+    return 'Switches provider in this chat'
   })
 
   const areas = $derived([
@@ -739,8 +739,8 @@
           {#if saved === null}<span class="text-danger">These options can't be saved for this model</span>
           {:else if saved === ''}Clears this setting
           {:else}Saved as <span class="font-mono text-fg">{saved}</span>{/if}
-        {:else if handoffPreview}
-          <span class="text-accent">{handoffPreview}</span>
+        {:else if backendSwitchPreview}
+          <span class="text-accent">{backendSwitchPreview}</span>
         {:else if subject}
           <span class="text-fg">{subject.title}</span>
           {#if effort}· {effort}{/if}

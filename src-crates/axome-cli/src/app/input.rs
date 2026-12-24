@@ -1046,8 +1046,8 @@ impl App<'_> {
         }
     }
 
-    /// Accepts the plan once; only a successful save hands off to a new
-    /// session, and a failed handoff still reports where the plan was saved.
+    /// Accepts the plan once; only a successful save opens a new session when
+    /// requested, and a failed open still reports where the plan was saved.
     async fn accept_reviewed_plan(
         &mut self,
         accept: PlanAccept,
@@ -1075,7 +1075,7 @@ impl App<'_> {
             PlanAccept::WorkInNewSession => {
                 if let Err(err) = self.new_chat(plan_work_parts(&saved)).await {
                     self.state.set_toast(
-                        format!("Saved plan to {saved}, but handoff failed: {err}"),
+                        format!("Saved plan to {saved}, but opening a new session failed: {err}"),
                         true,
                     );
                 }

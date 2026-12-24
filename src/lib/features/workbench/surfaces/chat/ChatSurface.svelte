@@ -27,6 +27,7 @@
   import { Conversation } from '$lib/features/chat/elements/conversation'
   import { UserBlock, AgentBlock } from '$lib/features/chat/elements/transcript'
   import {
+    bandHasEntry,
     groupSteps,
     segmentSteps,
     toolGroupFoldId,
@@ -111,16 +112,21 @@
     }
   })
 
-  // Forking copies the path into a new session, so it needs a connection but not an idle chat.
   const capabilities = $derived(controller.capabilities)
-  const canFork = $derived(capabilities?.canForkAtEntry ?? true)
   const canNavigate = $derived(capabilities?.canNavigate ?? true)
   const canSwitchTier = $derived(capabilities?.canSwitchTier ?? true)
-  const onFork = $derived(
-    controller.connection === 'live' && !controller.readOnly && canFork
-      ? (entryId: string) => void forkAndOpenChat(controller, entryId)
-      : undefined
-  )
+  const runFork = (entryId: string) => void forkAndOpenChat(controller, entryId)
+  function forkAction(isLeaf: boolean): { onFork: ((entryId: string) => void) | undefined; disabledTooltip?: string } {
+    if (controller.connection !== 'live') return { onFork: undefined, disabledTooltip: 'Chat is offline' }
+    if (controller.readOnly) return { onFork: undefined, disabledTooltip: 'Chat is read-only' }
+    if (!((capabilities?.canForkAtEntry ?? true) || (isLeaf && (capabilities?.canForkLeaf ?? true))))
+      return { onFork: undefined, disabledTooltip: 'Forking is not supported here' }
+    if (!(capabilities?.canForkWhileRunning ?? true) && controller.busy)
+      return { onFork: undefined, disabledTooltip: 'Wait for the current response to finish before forking' }
+    return { onFork: runFork, disabledTooltip: undefined }
+  }
+  const entryFork = $derived(forkAction(false))
+  const leafFork = $derived(forkAction(true))
   const chat = $derived(controller.state)
   const blocked = $derived(controller.blocked)
   // Nothing folder-scoped can load for a chat whose folder is gone.
@@ -181,6 +187,13 @@
   const canBranch = $derived(
     controller.connection === 'live' && !controller.readOnly && !controller.busy && canNavigate
   )
+  const editDisabledTooltip = $derived.by(() => {
+    if (controller.connection !== 'live') return 'Chat is offline'
+    if (controller.readOnly) return 'Chat is read-only'
+    if (!canNavigate) return 'Editing is not supported here'
+    if (controller.busy) return 'Wait for the current response to finish before editing'
+    return undefined
+  })
   const root = $derived(!!chat && !chat.isChild)
   const headerPlaceholder = $derived(draftOrigin ? 'New Chat' : (root && row?.title) || 'Untitled Chat')
   // The composer's folder button: a draft chooses where it starts, a saved chat moves there.
@@ -342,7 +355,7 @@
       if (runs.includes(run)) return { turnId, id: 'band:after:' + turnId }
     for (const turn of turns)
       for (const step of groupSteps(turn.steps))
-        if (step.kind === 'band' && step.steps.some((s) => s.id === run.anchorEntryId))
+        if (step.kind === 'band' && run.anchorEntryId !== null && bandHasEntry(step, run.anchorEntryId))
           return { turnId: turn.id, id: step.id }
     return null
   }
@@ -469,12 +482,15 @@
               entry={turn.user}
               {controller}
               {canBranch}
-              {onFork}
+              {editDisabledTooltip}
+              onFork={entryFork.onFork}
+              forkDisabledTooltip={entryFork.disabledTooltip}
               {owner}
               commands={chat?.commands ?? []}
               models={available}
             />{/if}
           {#if turn.steps.length || turn.running || turn.end}
+            {@const fork = turnIndex === turns.length - 1 ? leafFork : entryFork}
             <AgentBlock
               {turn}
               {turns}
@@ -483,7 +499,8 @@
               {controller}
               {folderPath}
               {sessionId}
-              {onFork}
+              onFork={fork.onFork}
+              forkDisabledTooltip={fork.disabledTooltip}
               {now}
               {expansion}
               {overrides}
