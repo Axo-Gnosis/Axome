@@ -36,17 +36,25 @@
   import { getSelectedItem } from '$lib/features/workbench/openItems.svelte'
   import { getSelectedChatEntry, newChat } from '$lib/features/workbench/state.svelte'
   import { getActiveFolderPath } from '$lib/features/workbench/focus.svelte'
-  import { getPaneLayout } from '$lib/features/workbench/rightPane.svelte'
+  import { isChatScopedTab } from '$lib/features/workbench/model'
+  import { getPaneLayout, getRightTabs } from '$lib/features/workbench/rightPane.svelte'
 
   let focusedFolderPath = $derived(getActiveFolderPath())
   let selectedItem = $derived(getSelectedItem())
   const chatEntry = $derived(getSelectedChatEntry())
-  // A chat whose folder is gone still shows; the folder's rail and panels have nothing to load.
+  // Folder-scoped panels need a live folder; chat-scoped panels and tabs remain usable when the folder is gone.
   let surfaceFolderPath = $derived(
     selectedItem && chatEntry?.controller.blocked?.kind !== 'folderMissing' ? selectedItem.folderPath : null
   )
-  let showRightRail = $derived(surfaceFolderPath !== null)
-  let paneLayout = $derived(surfaceFolderPath ? getPaneLayout() : 'chat')
+  let paneFolderPath = $derived(surfaceFolderPath ?? selectedItem?.folderPath ?? null)
+  let showRightRail = $derived(chatEntry !== null || surfaceFolderPath !== null)
+  let paneLayout = $derived.by(() => {
+    if (surfaceFolderPath) return getPaneLayout(surfaceFolderPath)
+    if (selectedItem && getRightTabs(selectedItem.folderPath).some(isChatScopedTab)) {
+      return getPaneLayout(selectedItem.folderPath)
+    }
+    return 'chat'
+  })
   let showSplitPane = $derived(paneLayout !== 'chat')
   let chatHidden = $derived(paneLayout === 'tabs')
   const visibleChatEntry = $derived(chatHidden ? null : chatEntry)
@@ -140,7 +148,7 @@
         class={cn('flex min-h-0 flex-col overflow-hidden', chatHidden ? 'min-w-0 flex-1' : 'shrink-0')}
         style:width={chatHidden ? undefined : `${effectiveRightRatio}%`}
       >
-        <RightSplitPane />
+        <RightSplitPane folderPath={paneFolderPath} chatOnly={!surfaceFolderPath} />
       </div>
     {/if}
   </div>
@@ -164,7 +172,7 @@
   {/if}
 
   <!-- Unified Right Rail -->
-  {#if surfaceFolderPath}
+  {#if showRightRail}
     <UnifiedRightRail folderPath={surfaceFolderPath} chatEntry={visibleChatEntry} memoryBank={memoryBank()} />
   {/if}
 
@@ -194,12 +202,7 @@
             {/key}
           {:else if activeChatPanelView && visibleChatEntry}
             {#key visibleChatEntry}
-              <ChatPanel
-                view={activeChatPanelView}
-                entry={visibleChatEntry}
-                now={chatNow()}
-                memoryBank={memoryBank()}
-              />
+              <ChatPanel view={activeChatPanelView} entry={visibleChatEntry} now={chatNow()} memoryBank={memoryBank()} />
             {/key}
           {/if}
         </div>

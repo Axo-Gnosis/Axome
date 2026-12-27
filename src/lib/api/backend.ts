@@ -50,6 +50,8 @@ import type {
   ServerConfigView,
   BranchSummary,
   ChatAnswer,
+  ChatBoardEvent,
+  ChatBoardPage,
   ChatBlob,
   ChatChangeGroup,
   ChatChanges,
@@ -378,6 +380,9 @@ export const backend = {
     withdraw(folderPath: string, sessionId: string, submissionId: string): Promise<ChatPart[]> {
       return call<ChatPart[]>('chat_withdraw', { folderPath, sessionId, submissionId })
     },
+    promote(folderPath: string, sessionId: string, submissionId: string): Promise<void> {
+      return call<void>('chat_promote', { folderPath, sessionId, submissionId })
+    },
     sendNow(folderPath: string, sessionId: string): Promise<void> {
       return call<void>('chat_send_now', { folderPath, sessionId })
     },
@@ -414,6 +419,27 @@ export const backend = {
     },
     killJob(folderPath: string, sessionId: string, jobId: string): Promise<boolean> {
       return call<boolean>('chat_kill_job', { folderPath, sessionId, jobId })
+    },
+    boardPost(
+      folderPath: string,
+      rootSessionId: string,
+      text: string,
+      wake: string[] | null = null
+    ): Promise<void> {
+      return call<void>('chat_board_post', { folderPath, rootSessionId, text, wake })
+    },
+    boardHistory(
+      folderPath: string,
+      rootSessionId: string,
+      beforeSeq: number | null = null,
+      limit = 50
+    ): Promise<ChatBoardPage> {
+      return call<ChatBoardPage>('chat_board_history', {
+        folderPath,
+        rootSessionId,
+        beforeSeq,
+        limit
+      })
     },
     resumeWakes(folderPath: string, sessionId: string): Promise<void> {
       return call<void>('chat_resume_wakes', { folderPath, sessionId })
@@ -486,6 +512,17 @@ export const backend = {
     },
     attach(params: ChatAttachParams, sinks: ChatSinks): StreamHandle<void> {
       return getHostClient().attachChat(params, sinks)
+    },
+    attachBoard(
+      folderPath: string,
+      rootSessionId: string,
+      onEvent: (event: ChatBoardEvent) => void
+    ): () => void {
+      const handle = getHostClient().attachBoard(
+        { attachId: crypto.randomUUID(), folderPath, rootSessionId },
+        { onEvent }
+      )
+      return () => handle.dispose()
     }
   },
 

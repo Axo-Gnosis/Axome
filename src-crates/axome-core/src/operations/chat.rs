@@ -1,7 +1,7 @@
 use crate::{errors::ApiError, events::EventSink, services::folders::resolve_folder, Host};
 use axome_protocol::chat::{
-    ChatAnswer, ChatEvent, ChatForkInfo, ChatJobOutput, ChatLinkTarget, ChatModelCatalog, ChatPart,
-    ChatServiceTier, ChatThinking, ChatTreeJournal,
+    ChatAnswer, ChatBoardEvent, ChatBoardPage, ChatEvent, ChatForkInfo, ChatJobOutput,
+    ChatLinkTarget, ChatModelCatalog, ChatPart, ChatServiceTier, ChatThinking, ChatTreeJournal,
 };
 
 impl Host {
@@ -68,6 +68,17 @@ impl Host {
         let folder = resolve_folder(&folder_path)?;
         self.axo
             .block_on(self.axo.withdraw(&folder, &session_id, submission_id))?
+    }
+
+    pub fn chat_promote(
+        &self,
+        folder_path: String,
+        session_id: String,
+        submission_id: String,
+    ) -> Result<(), ApiError> {
+        let folder = resolve_folder(&folder_path)?;
+        self.axo
+            .block_on(self.axo.promote(&folder, &session_id, submission_id))?
     }
 
     pub fn chat_send_now(&self, folder_path: String, session_id: String) -> Result<(), ApiError> {
@@ -403,5 +414,54 @@ impl Host {
 
     pub fn chat_detach_sink(&self, session_id: &str, attach_id: &str, sink: &EventSink<ChatEvent>) {
         self.axo.detach_sink(session_id, attach_id, sink);
+    }
+
+    pub fn chat_board_attach(
+        &self,
+        folder_path: String,
+        root_session_id: String,
+        attach_id: String,
+        events: EventSink<ChatBoardEvent>,
+    ) -> Result<(), ApiError> {
+        let folder = super::chats::recorded_folder(&folder_path)?;
+        self.axo
+            .block_on(self.axo.attach_board(&folder, &root_session_id, attach_id, events))?
+    }
+
+    pub fn chat_board_detach_sink(
+        &self,
+        root_session_id: &str,
+        attach_id: &str,
+        sink: &EventSink<ChatBoardEvent>,
+    ) {
+        self.axo.detach_board(root_session_id, attach_id, sink);
+    }
+
+    pub fn chat_board_post(
+        &self,
+        folder_path: String,
+        root_session_id: String,
+        text: String,
+        wake: Option<Vec<String>>,
+    ) -> Result<(), ApiError> {
+        let folder = resolve_folder(&folder_path)?;
+        self.axo
+            .block_on(self.axo.board_post(&folder, &root_session_id, text, wake))?
+    }
+
+    pub fn chat_board_history(
+        &self,
+        folder_path: String,
+        root_session_id: String,
+        before_seq: Option<u64>,
+        limit: u32,
+    ) -> Result<ChatBoardPage, ApiError> {
+        let folder = super::chats::recorded_folder(&folder_path)?;
+        self.axo.block_on(self.axo.board_history(
+            &folder,
+            &root_session_id,
+            before_seq,
+            limit,
+        ))?
     }
 }

@@ -194,7 +194,7 @@ How each new entry, event and message renders is decided in its topic; the migra
 - **Q23.** Cost: per-child and whole-tree usage (Axome sums it).
 - **Q24.** Agent definitions: where they live (app data, project, both), whether Axome ships any, and whether there is an editor.
 
-**Decisions:** [D12](design.md#decisions), [D18](design.md#decisions), [D19](design.md#decisions), [D20](design.md#decisions).
+**Decisions:** [D12](design.md#decisions), [D18](design.md#decisions), [D19](design.md#decisions), [D20](design.md#decisions), [P62](design.md#decisions) (persistent `AgentBar`, right-pane `AgentChatSurface` side-chat tabs, right-sidebar Agent Board with `!` target mentions, shared `local://`, unified `board://`, sidecar `coordination.jsonl`, `Open::ChatBoard`).
 
 ---
 

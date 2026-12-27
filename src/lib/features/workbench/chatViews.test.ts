@@ -26,7 +26,19 @@ const {
   selectOpenItem
 } = await import('./openItems.svelte')
 const { flushWorkbench } = await import('./persistence')
-const { getPaneLayout, openTextTab, setPaneLayout, closeRightTabs } = await import('./rightPane.svelte')
+const {
+  closeRightTab,
+  closeRightTabs,
+  getPaneLayout,
+  getRightTab,
+  getRightTabs,
+  openAgentChatTab,
+  openDiffTab,
+  openTextTab,
+  restoreRightPanes,
+  setPaneLayout
+} = await import('./rightPane.svelte')
+const { agentChatEntryKey } = await import('./model')
 const { chatsHomeLabel, initMachines } = await import('$lib/features/machines/state.svelte')
 const { newChat, openChat, openFolder, openInFolder, openSeededChat, recoverSeed } = await import('./state.svelte')
 
@@ -485,4 +497,78 @@ test('failed focus, attach and first delivery preserve distinct plans for manual
   )
   assert.equal(getDraft()?.key, draft)
   assert.deepEqual(chats.getController(draft)?.draft, text('ordinary'))
+})
+
+test('agentChat tabs retain and release registry entries outside component mount', async (t) => {
+  workbench(t)
+  const key = agentChatEntryKey(folderPath, 'child-1')
+  assert.equal(chats.getEntry(key), undefined)
+
+  const tabId = openAgentChatTab(folderPath, 'child-1', 'root-1', 'designer')
+  const entry = chats.getEntry(key)
+  assert.ok(entry, 'openAgentChatTab must retain the ChatRegistryEntry before any surface mounts')
+  assert.equal(entry.controller.sessionId, 'child-1')
+
+  // Persisted agentChat tabs restored on startup must also retain their registry entries.
+  sessionStorage.setItem(
+    'axome:workbench:web:session:v1',
+    JSON.stringify({
+      rightPanes: {
+        [folderPath]: {
+          tabs: [
+            {
+              kind: 'agentChat',
+              folderPath,
+              sessionId: 'child-1',
+              rootSessionId: 'root-1',
+              label: 'designer',
+              temporary: false
+            }
+          ],
+          activeIndex: 0,
+          layout: 'split'
+        }
+      },
+      lastChat: null
+    })
+  )
+  chats.releaseEntry(key)
+  assert.equal(chats.getEntry(key), undefined)
+  restoreRightPanes()
+  assert.ok(chats.getEntry(key), 'restoreRightPanes must retain entries for restored agentChat tabs')
+
+  // Closing the tab releases and removes its registry entry.
+  const tab = getRightTab(openAgentChatTab(folderPath, 'child-1', 'root-1', 'designer'))!
+  assert.equal(await closeRightTab(tab, () => true), true)
+  assert.equal(chats.getEntry(key), undefined)
+})
+
+test('moveChat closes source chat-scoped tabs when original closes and keeps them when original stays open', async (t) => {
+  workbench(t)
+  await openChat(source)
+  const agentTabId = openAgentChatTab(folderPath, 'child-1', 'root', 'designer')
+  const diffTabId = openDiffTab(folderPath, {
+    kind: 'chat',
+    sessionId: 'root',
+    scope: 'session',
+    label: 'Changes',
+    files: []
+  })
+  const agentKey = agentChatEntryKey(folderPath, 'child-1')
+  assert.ok(getRightTab(agentTabId))
+  assert.ok(getRightTab(diffTabId))
+  assert.ok(chats.getEntry(agentKey))
+
+  const move = t.mock.method(backend.chats, 'moveTo', async () => ({ ...moved, sourceOpen: 'busy' }))
+  assert.equal(await moveChat(source, '/other'), true)
+  assert.ok(getRightTab(agentTabId), 'agentChat tab stays open when original remains open')
+  assert.ok(getRightTab(diffTabId), 'chat diff tab stays open when original remains open')
+  assert.ok(chats.getEntry(agentKey))
+
+  move.mock.mockImplementationOnce(async () => moved)
+  assert.equal(await moveChat(source, '/other'), true)
+  assert.equal(getRightTab(agentTabId), undefined, 'agentChat tab closes when original closes')
+  assert.equal(getRightTab(diffTabId), undefined, 'chat diff tab closes when original closes')
+  assert.equal(chats.getEntry(agentKey), undefined, 'closing agentChat tab releases registry entry')
+  assert.deepEqual(getRightTabs('/other'), [])
 })

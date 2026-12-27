@@ -5,6 +5,7 @@ import {
   commandArguments,
   documentParts,
   documentPosition,
+  documentTargets,
   documentText,
   parseCommandLine,
   partsDocument,
@@ -116,4 +117,15 @@ test('checklist markers round-trip through the document', () => {
   let after = 0
   partsDocument(cases[2], true).descendants((node) => void (node.type.name === 'check' && after++))
   assert.equal(after, 0)
+})
+
+test('inline target chips extract via documentTargets without leaking into documentParts', () => {
+  const doc = promptSchema.node('doc', null, [
+    promptSchema.node('paragraph', null, [
+      promptSchema.node('target', { id: 'sess-1', label: '!crane' }),
+      promptSchema.text(' check kernel version')
+    ])
+  ])
+  assert.deepEqual(documentTargets(doc), ['sess-1'])
+  assert.deepEqual(documentParts(doc), [{ type: 'text', text: ' check kernel version' }])
 })

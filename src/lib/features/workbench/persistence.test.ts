@@ -331,6 +331,72 @@ test('rejects malformed or cross-pane records without losing their neighbors', (
   assert.deepEqual(Object.keys(panes), [folderPath, '/other', '/legacy'])
 })
 
+test('round-trips agentChat tabs as pinned and rejects invalid agentChat records', () => {
+  useClient('window', null)
+  const folderPath = '/repo'
+  const agentTab: RightTab = {
+    kind: 'agentChat',
+    id: 'agent-1',
+    folderPath,
+    sessionId: 'child-session',
+    rootSessionId: 'root-session',
+    label: 'auth',
+    temporary: false
+  }
+  saveRightPanes(() => ({
+    [folderPath]: { tabs: [agentTab], activeTabId: agentTab.id, layout: 'split' }
+  }))
+  flushWorkbench()
+
+  const raw = JSON.parse(localStorage.getItem('axome:workbench:desktop:v1:window:rightPanes')!)
+  assert.deepEqual(raw[folderPath].tabs, [
+    {
+      kind: 'agentChat',
+      folderPath,
+      sessionId: 'child-session',
+      rootSessionId: 'root-session',
+      label: 'auth',
+      temporary: false
+    }
+  ])
+
+  const restored = loadRightPanes()[folderPath]
+  assert.equal(restored.tabs.length, 1)
+  assert.equal(restored.activeTabId, restored.tabs[0].id)
+  assert.equal(restored.layout, 'split')
+  assert.equal(restored.tabs[0].kind, 'agentChat')
+  assert.equal(restored.tabs[0].sessionId, 'child-session')
+  assert.equal(restored.tabs[0].rootSessionId, 'root-session')
+  assert.equal(restored.tabs[0].label, 'auth')
+  assert.equal(restored.tabs[0].temporary, false)
+
+  localStorage.setItem(
+    'axome:workbench:desktop:v1:window:rightPanes',
+    JSON.stringify({
+      [folderPath]: {
+        layout: 'split',
+        tabs: [
+          { kind: 'agentChat', folderPath, sessionId: '', rootSessionId: 'root', label: 'a', temporary: false },
+          { kind: 'agentChat', folderPath, sessionId: 'c1', label: 'a', temporary: false },
+          {
+            kind: 'agentChat',
+            folderPath,
+            sessionId: 'pinned-child',
+            rootSessionId: 'root',
+            label: 'tests',
+            temporary: true
+          }
+        ]
+      }
+    })
+  )
+  const cleaned = loadRightPanes()[folderPath]
+  assert.equal(cleaned.tabs.length, 1)
+  assert.equal(cleaned.tabs[0].kind, 'agentChat')
+  assert.equal(cleaned.tabs[0].sessionId, 'pinned-child')
+  assert.equal(cleaned.tabs[0].temporary, false)
+})
+
 test('rejects incomplete last chat identities', () => {
   useClient('window', null)
   localStorage.setItem('axome:workbench:desktop:v1:window:lastChat', JSON.stringify({ folderPath: '/repo' }))

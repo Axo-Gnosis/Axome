@@ -1,8 +1,10 @@
 // Project-local tabs and the single commit path for opening a right-pane tab.
 import { getActiveFolderPath } from '$lib/features/workbench/focus.svelte'
 import {
+  agentChatEntryKey,
   diffSourcesEqual,
   generateTabId,
+  type AgentChatTab,
   type DiffSource,
   type DiffTab,
   type OpenDiffSource,
@@ -24,6 +26,7 @@ import { isPathWithin } from '$lib/utils/paths'
 import type { TerminalStatus, TerminalViewPatch } from '$lib/features/terminal/behaviors'
 import { terminalItemKey, type TerminalDescriptor } from '$lib/features/terminal/identity'
 import { isAbsoluteDocumentPath, textProjectFile, textTargetName, type DiskTarget, type TextTarget } from './document'
+import * as chats from '$lib/features/chat/registry'
 import { commitActivation } from './activation.svelte'
 
 const EMPTY_PANE: RightPane = {
@@ -92,10 +95,26 @@ export function getRightTab(tabId: TabId): RightTab | undefined {
   return findPaneForTab(tabId)?.tab
 }
 
+function retainAgentChatTab(tab: AgentChatTab): void {
+  const { folderPath, sessionId, rootSessionId, label } = tab
+  chats.ensureEntry({
+    key: agentChatEntryKey(folderPath, sessionId),
+    kind: 'chat',
+    folderPath,
+    sessionId,
+    rootSessionId,
+    isChild: true,
+    title: label
+  })
+}
+
 export function restoreRightPanes(): void {
   const saved = loadRightPanes()
   for (const pane of Object.values(saved)) {
-    for (const tab of pane.tabs) if (tab.kind === 'text') retainTextTab(tab)
+    for (const tab of pane.tabs) {
+      if (tab.kind === 'text') retainTextTab(tab)
+      else if (tab.kind === 'agentChat') retainAgentChatTab(tab)
+    }
   }
   commitPanes(saved)
 }
@@ -203,6 +222,7 @@ function commitTab(plan: TabPlan<RightTab>, tab: RightTab): TabId {
   if (plan.kind === 'replace' && plan.occupant.kind === 'text') forgetTab(plan.occupant)
   tabs[plan.index] = tab
   if (tab.kind === 'text') retainTextTab(tab)
+  else if (tab.kind === 'agentChat') retainAgentChatTab(tab)
   writePane(
     plan.key,
     { ...plan.pane, tabs, activeTabId: tab.id, layout: plan.pane.layout === 'chat' ? 'split' : plan.pane.layout },
@@ -406,6 +426,7 @@ function removeTabs(key: string, pane: RightPane, matches: (tab: RightTab) => bo
     }
     if (tab.id === pane.activeTabId) activeIndex = tabs.length
     if (tab.kind === 'text') forgetTab(tab)
+    else if (tab.kind === 'agentChat') chats.releaseEntry(agentChatEntryKey(tab.folderPath, tab.sessionId))
   }
   if (tabs.length !== pane.tabs.length) {
     writePane(key, {
@@ -416,6 +437,46 @@ function removeTabs(key: string, pane: RightPane, matches: (tab: RightTab) => bo
       layout: tabs.length > 0 ? pane.layout : 'chat'
     })
   }
+}
+
+export function openAgentChatTab(
+  folderPath: string,
+  sessionId: string,
+  rootSessionId: string,
+  label: string
+): TabId {
+  const plan = planTab(
+    folderPath,
+    false,
+    (tab): tab is AgentChatTab =>
+      tab.kind === 'agentChat' && tab.folderPath === folderPath && tab.sessionId === sessionId
+  )
+  if (plan.kind === 'reuse') {
+    retainAgentChatTab(plan.occupant)
+    activateTab(folderPath, plan.pane, plan.occupant.id)
+    return plan.occupant.id
+  }
+  return commitTab(plan, {
+    kind: 'agentChat',
+    id: generateTabId(),
+    folderPath,
+    sessionId,
+    rootSessionId,
+    label,
+    temporary: false
+  })
+}
+
+export function closeChatTabs(folderPath: string, sessionId: string): void {
+  const pane = rightPanes[folderPath]
+  if (!pane) return
+  removeTabs(
+    folderPath,
+    pane,
+    (tab) =>
+      (tab.kind === 'agentChat' && (tab.rootSessionId === sessionId || tab.sessionId === sessionId)) ||
+      (tab.kind === 'diff' && tab.source.kind === 'chat' && tab.source.sessionId === sessionId)
+  )
 }
 
 export function closeRightTabs(matches: (tab: RightTab) => boolean): Promise<void> {

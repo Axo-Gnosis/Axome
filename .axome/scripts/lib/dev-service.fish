@@ -10,7 +10,33 @@ function dev_state_root --argument-names name
 end
 
 function build_dev_service
-    cargo build -p axome-server
+    cargo build -p axome-server; or return 1
+    build_dev_agy_hook
+end
+
+function build_dev_agy_hook
+    set -l manifest (cargo metadata --format-version 1 --offline | jq -r '.packages[] | select(.name == "axo-agy") | .manifest_path' | head -n 1)
+    if test -z "$manifest"
+        echo "Could not locate axo-agy package in cargo metadata" >&2
+        return 1
+    end
+    set -l hook_src (path dirname -- "$manifest")/src/bin/axo-agy-hook.rs
+    if not test -f "$hook_src"
+        echo "Could not locate $hook_src" >&2
+        return 1
+    end
+
+    set -l hook_bin (path dirname -- $dev_server)/axo-agy-hook
+    set -l hook_tmp "$hook_bin.tmp.$fish_pid"
+    set -l linker_flags
+    if type -q clang; and type -q mold
+        set linker_flags -C linker=clang -C link-arg=-fuse-ld=mold
+    end
+    rustc --edition 2024 -C opt-level=3 $linker_flags -o "$hook_tmp" "$hook_src"; or begin
+        rm -f "$hook_tmp"
+        return 1
+    end
+    mv -f "$hook_tmp" "$hook_bin"
 end
 
 function prepare_dev_root --argument-names root

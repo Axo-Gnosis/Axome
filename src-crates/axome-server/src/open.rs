@@ -13,6 +13,27 @@ use axome_protocol::rpc::{Open, WireError};
 use std::sync::Arc;
 use tokio::sync::{watch, Mutex};
 
+async fn claim_chat_folder(
+    context: &ServerContext,
+    host: &Arc<Host>,
+    session: &Mutex<Session>,
+    folder_path: &str,
+) -> Result<(), WireError> {
+    match context
+        .folders
+        .claim(host, session, folder_path, "folder_path")
+        .await
+    {
+        Ok(folder) => {
+            drop(folder);
+            Ok(())
+        }
+        // A chat outlives its folder: it is served read-only, without a claim.
+        Err(WireError::FolderMissing { .. }) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 /// Serve a data open after the transport has checked its connection policy,
 /// pairing included. A check that fails here refuses the stream with one
 /// `Response::Err` frame, whatever its kind.
@@ -55,21 +76,33 @@ pub(crate) async fn serve_open(
             folder_path,
             session_id,
         } => {
-            match context
-                .folders
-                .claim(&host, session, &folder_path, "folder_path")
-                .await
-            {
-                Ok(folder) => drop(folder),
-                // A chat outlives its folder: it is served read-only, without a claim.
-                Err(WireError::FolderMissing { .. }) => {}
-                Err(error) => return writer.refuse(error).await,
+            if let Err(error) = claim_chat_folder(&context, &host, session, &folder_path).await {
+                return writer.refuse(error).await;
             }
-            chat_stream::run(
+            chat_stream::run_chat(
                 host,
                 attach_id,
                 folder_path,
                 session_id,
+                writer,
+                reader,
+                shutdown,
+            )
+            .await;
+        }
+        Open::ChatBoard {
+            attach_id,
+            folder_path,
+            root_session_id,
+        } => {
+            if let Err(error) = claim_chat_folder(&context, &host, session, &folder_path).await {
+                return writer.refuse(error).await;
+            }
+            chat_stream::run_board(
+                host,
+                attach_id,
+                folder_path,
+                root_session_id,
                 writer,
                 reader,
                 shutdown,

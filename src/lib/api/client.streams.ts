@@ -1,7 +1,14 @@
 import { getErrorMessage } from '$lib/utils/client-error'
 import { hostOf, splitLocation } from '$lib/utils/location'
 import type { Carrier, StreamLink } from './carrier'
-import type { ChatEvent, FileContent, LspEvent, PtyEvent, TerminalIdentity } from '$lib/types/backend'
+import type {
+  ChatBoardEvent,
+  ChatEvent,
+  FileContent,
+  LspEvent,
+  PtyEvent,
+  TerminalIdentity
+} from '$lib/types/backend'
 import { FileAssembly, MAX_FILE_BYTES, type FileBytes, type FileReadRequest } from './client.files'
 import { utf8ByteLength, DISCONNECTED, MAX_FRAME_BYTES, normalizeWireError, OUTCOME_UNKNOWN } from './client.protocol'
 
@@ -60,6 +67,13 @@ export type LspSinks = { onEvent: (event: LspEvent) => void }
 
 export type ChatAttachParams = { attachId: string; folderPath: string; sessionId: string }
 export type ChatSinks = { onEvent: (event: ChatEvent) => void }
+
+export type ChatBoardAttachParams = {
+  attachId: string
+  folderPath: string
+  rootSessionId: string
+}
+export type ChatBoardSinks = { onEvent: (event: ChatBoardEvent) => void }
 
 export type FileWatchParams = { folderPath: string; filePath: string }
 export type FileWatchSinks = { onChanged: () => void }
@@ -243,17 +257,23 @@ type PtyOwner = {
   pendingReplay: PromiseWithResolvers<void> | null
 }
 
-type ChatOwner = {
-  attachId: string
-  folderPath: string
-  sessionId: string
+type StreamLifecycleEvent = { type: 'closed'; message: string; missing: boolean } | { type: 'reconnecting' }
+
+type EventStreamBase = {
   disposed: boolean
   socket: LiveSocket | null
+  reopen: Reopen
+  pendingStartup: PromiseWithResolvers<void>
+}
+
+type EventStreamOwner<TEvent extends { type: string }> = EventStreamBase & {
+  key: string
+  label: string
+  folderPath: string
+  open: Open
   generation: number | undefined
   terminal: boolean
-  reopen: Reopen
-  sinks: ChatSinks
-  pendingStartup: PromiseWithResolvers<void>
+  onEvent: (event: TEvent | StreamLifecycleEvent) => void
 }
 
 type LspOwner = {
@@ -308,6 +328,7 @@ export interface HostStreams {
   /** Subscribe to an existing terminal without launching a process. */
   attachPty(params: PtyAttachParams, sinks: PtySinks): PtyStreamHandle
   attachChat(params: ChatAttachParams, sinks: ChatSinks): StreamHandle<void>
+  attachBoard(params: ChatBoardAttachParams, sinks: ChatBoardSinks): StreamHandle<void>
   watchFile(params: FileWatchParams, sinks: FileWatchSinks): StreamHandle<void>
   startLsp(params: LspStartParams, sinks: LspSinks): StreamHandle<void>
   sendLsp(sessionId: string, messageJson: string): Promise<void>
@@ -323,7 +344,7 @@ interface Streams extends HostStreams {
 export function createStreams(options: StreamsOptions): Streams {
   const offline = new Set<string>()
   const ptys = new Set<PtyOwner>()
-  const chats = new Map<string, ChatOwner>()
+  const eventStreams = new Map<string, EventStreamBase>()
   const lsps = new Map<string, LspOwner>()
   const stoppedLsps = new Map<string, Promise<void>>()
   const files = new Map<string, FileOwner>()
@@ -571,10 +592,14 @@ export function createStreams(options: StreamsOptions): Streams {
     ptys.delete(owner)
   }
 
-  function closeChat(owner: ChatOwner, kind: unknown, error: unknown): void {
+  function closeEventStream<TEvent extends { type: string }>(
+    owner: EventStreamOwner<TEvent>,
+    kind: unknown,
+    error: unknown
+  ): void {
     owner.terminal = true
     owner.pendingStartup.resolve()
-    owner.sinks.onEvent({
+    owner.onEvent({
       type: 'closed',
       message: getErrorMessage(error),
       missing: kind === 'not_found'
@@ -582,27 +607,27 @@ export function createStreams(options: StreamsOptions): Streams {
     owner.socket?.close()
   }
 
-  function connectChat(owner: ChatOwner): Promise<void> {
+  function connectEventStream<TEvent extends { type: string }>(owner: EventStreamOwner<TEvent>): Promise<void> {
     let created: LiveSocket | null = null
-    const { host, path } = splitLocation(owner.folderPath)
+    const { host } = splitLocation(owner.folderPath)
     return connect(
       options,
       host,
-      { kind: 'chat', attach_id: owner.attachId, folder_path: path, session_id: owner.sessionId },
+      owner.open,
       currentGeneration,
       (received) => {
         if (owner.disposed || owner.terminal || owner.socket !== created || owner.generation !== currentGeneration)
           return
-        if (received.tag !== 0) throw new Error('Invalid chat stream frame')
+        if (received.tag !== 0) throw new Error(`Invalid ${owner.label} stream frame`)
         const frame = received.message as {
           kind: string
-          event?: ChatEvent
+          event?: TEvent
           error?: { kind?: unknown } | null
         }
         if (frame.kind === 'closed') {
-          return closeChat(owner, frame.error?.kind, normalizeWireError(frame.error, hostOf(owner.folderPath)))
+          return closeEventStream(owner, frame.error?.kind, normalizeWireError(frame.error, hostOf(owner.folderPath)))
         }
-        if (frame.kind !== 'event' || !frame.event) throw new Error('Invalid chat event')
+        if (frame.kind !== 'event' || !frame.event) throw new Error(`Invalid ${owner.label} event`)
         if (frame.event.type === 'snapshot') {
           owner.reopen.attempts = 0
           owner.pendingStartup.resolve()
@@ -610,7 +635,7 @@ export function createStreams(options: StreamsOptions): Streams {
           owner.terminal = true
           owner.pendingStartup.resolve()
         }
-        owner.sinks.onEvent(frame.event)
+        owner.onEvent(frame.event)
         if (owner.terminal) owner.socket?.close()
       },
       (end) => {
@@ -619,11 +644,11 @@ export function createStreams(options: StreamsOptions): Streams {
         if (owner.disposed || disposed) return owner.pendingStartup.resolve()
         if (owner.terminal) return
         if (end.refused) {
-          if (!retryable(end)) return closeChat(owner, end.kind, end.error)
-          // The attempt is over even though the chat is retried.
+          if (!retryable(end)) return closeEventStream(owner, end.kind, end.error)
+          // The attempt is over even though the stream is retried.
           owner.pendingStartup.resolve()
         }
-        owner.sinks.onEvent({ type: 'reconnecting' })
+        owner.onEvent({ type: 'reconnecting' })
         reopenLater(owner.reopen)
       },
       (socket) => {
@@ -637,36 +662,45 @@ export function createStreams(options: StreamsOptions): Streams {
     })
   }
 
-  function openChat(owner: ChatOwner): void {
-    void connectChat(owner).catch(() => reopenLater(owner.reopen))
+  function openEventStream<TEvent extends { type: string }>(owner: EventStreamOwner<TEvent>): void {
+    void connectEventStream(owner).catch(() => reopenLater(owner.reopen))
   }
 
-  function attachChat(params: ChatAttachParams, sinks: ChatSinks): StreamHandle<void> {
+  function attachEventStream<TEvent extends { type: string }>(
+    label: string,
+    attachId: string,
+    folderPath: string,
+    open: Open,
+    sinks: { onEvent: (event: TEvent | StreamLifecycleEvent) => void }
+  ): StreamHandle<void> {
     if (disposed) throw new Error(DISCONNECTED)
-    const owner: ChatOwner = {
-      ...params,
+    const owner: EventStreamOwner<TEvent> = {
+      key: `${label}:${attachId}`,
+      label,
+      folderPath,
+      open,
       disposed: false,
       socket: null,
       generation: undefined,
       terminal: false,
-      reopen: trackReopen(params.folderPath, {
+      reopen: trackReopen(folderPath, {
         idle: () => !owner.disposed && !owner.terminal && !owner.socket,
-        open: () => openChat(owner),
+        open: () => openEventStream(owner),
         close: () => owner.socket?.close()
       }),
-      sinks,
+      onEvent: sinks.onEvent,
       pendingStartup: Promise.withResolvers<void>()
     }
-    const replaced = chats.get(owner.attachId)
+    const replaced = eventStreams.get(owner.key)
     if (replaced) {
       replaced.disposed = true
       replaced.pendingStartup.resolve()
       forgetReopen(replaced.reopen)
       replaced.socket?.close()
     }
-    chats.set(owner.attachId, owner)
-    if (currentGeneration !== undefined) openChat(owner)
-    else sinks.onEvent({ type: 'reconnecting' })
+    eventStreams.set(owner.key, owner)
+    if (currentGeneration !== undefined) openEventStream(owner)
+    else owner.onEvent({ type: 'reconnecting' })
     return {
       ready: owner.pendingStartup.promise,
       dispose() {
@@ -675,9 +709,31 @@ export function createStreams(options: StreamsOptions): Streams {
         owner.pendingStartup.resolve()
         forgetReopen(owner.reopen)
         owner.socket?.close()
-        if (chats.get(owner.attachId) === owner) chats.delete(owner.attachId)
+        if (eventStreams.get(owner.key) === owner) eventStreams.delete(owner.key)
       }
     }
+  }
+
+  function attachChat(params: ChatAttachParams, sinks: ChatSinks): StreamHandle<void> {
+    const { path } = splitLocation(params.folderPath)
+    return attachEventStream<ChatEvent>(
+      'chat',
+      params.attachId,
+      params.folderPath,
+      { kind: 'chat', attach_id: params.attachId, folder_path: path, session_id: params.sessionId },
+      sinks
+    )
+  }
+
+  function attachBoard(params: ChatBoardAttachParams, sinks: ChatBoardSinks): StreamHandle<void> {
+    const { path } = splitLocation(params.folderPath)
+    return attachEventStream<ChatBoardEvent>(
+      'board',
+      params.attachId,
+      params.folderPath,
+      { kind: 'chat_board', attach_id: params.attachId, folder_path: path, root_session_id: params.rootSessionId },
+      sinks
+    )
   }
 
   function lostLsp(owner: LspOwner, error: unknown, closeSocket = true): void {
@@ -1080,6 +1136,7 @@ export function createStreams(options: StreamsOptions): Streams {
     startTask: (params, sinks) => startPty('tasks_start', params, { type: 'task', taskId: params.taskId }, sinks),
     attachPty: (params, sinks) => attachPty(params, sinks),
     attachChat,
+    attachBoard,
     watchFile,
     startLsp,
     sendLsp,
@@ -1119,7 +1176,7 @@ export function createStreams(options: StreamsOptions): Streams {
       disposed = true
       currentGeneration = undefined
       for (const owner of ptys) disposePty(owner)
-      for (const owner of chats.values()) {
+      for (const owner of eventStreams.values()) {
         owner.pendingStartup.resolve()
         owner.disposed = true
         owner.socket?.close()
@@ -1136,7 +1193,7 @@ export function createStreams(options: StreamsOptions): Streams {
       }
       for (const watch of watches) watch.socket?.close()
       watches.clear()
-      chats.clear()
+      eventStreams.clear()
       lsps.clear()
       files.clear()
       queue.length = 0

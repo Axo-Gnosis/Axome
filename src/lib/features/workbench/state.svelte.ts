@@ -26,7 +26,7 @@ import {
   updateChatItem
 } from './openItems.svelte'
 import { forgetLastChat, loadLastChat } from './persistence'
-import { getPaneLayout, restoreRightPanes, setPaneLayout } from './rightPane.svelte'
+import { closeChatTabs, getPaneLayout, restoreRightPanes, setPaneLayout } from './rightPane.svelte'
 
 export function getSelectedChatEntry(): chats.ChatRegistryEntry | null {
   const item = getSelectedItem()
@@ -49,10 +49,11 @@ function ensureChatItem(item: OpenChatItem): chats.ChatRegistryEntry {
       if (controller?.hasUnsentWork) return
       const folderPath = controller?.folderPath
       const sessionId = controller?.sessionId
-      if (sessionId) {
+      if (folderPath && sessionId) {
         forgetLastChat(
           (chat) => chat.folderPath === folderPath && (chat.sessionId === sessionId || chat.rootSessionId === sessionId)
         )
+        closeChatTabs(folderPath, sessionId)
       }
       void closeChatViews((entry) => entry.key === id).then((selected) => {
         if (selected) notify.info('Chat not found', 'The previous axo session no longer exists.')

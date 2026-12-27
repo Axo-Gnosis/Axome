@@ -237,6 +237,8 @@
       <span class="text-muted">From {entry.body.from.name ?? 'parent agent'}</span>
     {:else if entry.body.from?.kind === 'extension'}
       <span class="text-muted">sent by <span class="font-mono">{entry.body.from.id}</span> ·</span>
+    {:else if entry.body.from?.kind === 'board'}
+      <span class="text-muted">via {entry.body.from.team ? `#${entry.body.from.team}` : 'Board'} ·</span>
     {/if}
     {#if time}<time datetime={entry.timestamp} class="font-mono tabular-nums">{time}</time>{/if}
     {#if entry.body.siblings.length > 1}

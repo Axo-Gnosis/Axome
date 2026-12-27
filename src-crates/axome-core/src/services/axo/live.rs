@@ -29,6 +29,7 @@ pub(super) const MAX_JOB_SCROLLBACK_BYTES: u64 = 128 * 1024;
 const MAX_STRIP_CELLS: usize = 120;
 const TOOL_ARG_DELTA_THROTTLE: std::time::Duration = std::time::Duration::from_millis(50);
 const NESTED_LIVE_THROTTLE: std::time::Duration = std::time::Duration::from_millis(50);
+const JOB_LIVE_THROTTLE: std::time::Duration = std::time::Duration::from_millis(100);
 
 #[derive(Default)]
 struct NestedTracker {
@@ -252,6 +253,8 @@ struct RelayState {
     nested_runs: BTreeMap<String, NestedTracker>,
     last_nested_broadcast: Option<tokio::time::Instant>,
     nested_dirty: BTreeSet<String>,
+    last_job_broadcast: Option<tokio::time::Instant>,
+    job_dirty: bool,
     live: ChatLive,
     commands: Vec<ChatCommand>,
     tool_origins: BTreeMap<String, String>,
@@ -259,6 +262,8 @@ struct RelayState {
     toolbox: ChatToolbox,
     session_tools: Vec<ChatSessionTool>,
     is_child: bool,
+    root_session_id: Option<String>,
+    child_meta: Option<ChatChildMeta>,
     backend: ChatBackend,
     capabilities: ChatCapabilities,
     subscribers: Vec<(String, EventSink<ChatEvent>)>,
@@ -318,9 +323,11 @@ impl RelayState {
         snapshot: LiveSnapshot,
         extension_diagnostics: Vec<String>,
         toolbox: ChatToolbox,
-        is_child: bool,
+        root_session_id: Option<String>,
+        child_meta: Option<ChatChildMeta>,
         session: &axo::Session,
     ) -> Self {
+        let is_child = root_session_id.is_some();
         let tools = session.tools();
         let tool_origins = convert::tool_origins(&tools);
         let session_tools = convert::session_tools(tools);
@@ -470,6 +477,8 @@ impl RelayState {
             nested_runs,
             last_nested_broadcast: None,
             nested_dirty: BTreeSet::new(),
+            last_job_broadcast: None,
+            job_dirty: false,
             live,
             commands,
             tool_origins,
@@ -477,6 +486,8 @@ impl RelayState {
             toolbox,
             session_tools,
             is_child,
+            root_session_id,
+            child_meta,
             backend: convert::backend(&snapshot.backend),
             capabilities: convert::capabilities(snapshot.capabilities),
             subscribers: Vec::new(),
@@ -620,6 +631,8 @@ impl RelayState {
             read_only: false,
             blocked: None,
             is_child: self.is_child,
+            root_session_id: self.root_session_id.clone(),
+            child_meta: self.child_meta.clone(),
             backend: self.backend.clone(),
             capabilities: self.capabilities,
         }
@@ -728,6 +741,11 @@ impl RelayState {
     }
 
     fn broadcast_snapshot(&mut self, id: &str) {
+        self.nested_dirty.clear();
+        self.job_dirty = false;
+        let now = tokio::time::Instant::now();
+        self.last_nested_broadcast = Some(now);
+        self.last_job_broadcast = Some(now);
         if self.subscribers.is_empty() {
             self.updated_at = chrono::Utc::now().timestamp_millis();
             return;
@@ -781,7 +799,10 @@ impl RelayState {
 
     fn broadcast_live(&mut self) {
         self.nested_dirty.clear();
-        self.last_nested_broadcast = Some(tokio::time::Instant::now());
+        self.job_dirty = false;
+        let now = tokio::time::Instant::now();
+        self.last_nested_broadcast = Some(now);
+        self.last_job_broadcast = Some(now);
         self.broadcast(ChatEvent::Live {
             live: Box::new(self.live.clone()),
         });
@@ -979,6 +1000,7 @@ impl RelayState {
         let mut followup = Followup::default();
         let mut changed = false;
         let mut nested_changed = false;
+        let mut job_changed = false;
         if let Some(queue) = queue {
             changed = self.live.queue != queue;
             self.live.queue = queue;
@@ -1041,6 +1063,9 @@ impl RelayState {
                         self.streaming = None;
                         self.tool_arg_buffers.clear();
                         followup.refresh = true;
+                        if self.job_dirty {
+                            changed = true;
+                        }
                     }
                     Entry::SessionInfo { icon, .. } => {
                         self.live.title = convert::title(&self.entries);
@@ -1241,16 +1266,28 @@ impl RelayState {
             SessionEvent::Job(info) => {
                 let job = convert::job(info, false);
                 let active = job.status.is_active();
-                if let Some(pos) = self.live.jobs.iter().position(|j| j.id == info.id) {
-                    self.live.jobs[pos] = job;
-                } else {
-                    self.live.jobs.push(job);
-                }
+                let next_status = job.status;
+                let immediate = match self.live.jobs.iter().position(|j| j.id == info.id) {
+                    Some(pos) => {
+                        let prev_status = self.live.jobs[pos].status;
+                        self.live.jobs[pos] = job;
+                        !active || prev_status != next_status
+                    }
+                    None => {
+                        self.live.jobs.push(job);
+                        true
+                    }
+                };
                 if !active {
                     followup.unload = true;
                 }
-                self.prune_nested_runs();
-                changed = true;
+                let nested_pruned = self.prune_nested_runs();
+                if immediate || nested_pruned {
+                    changed = true;
+                } else {
+                    self.job_dirty = true;
+                    job_changed = true;
+                }
             }
             SessionEvent::JobGone { id } => {
                 self.live.jobs.retain(|j| j.id != *id);
@@ -1345,8 +1382,18 @@ impl RelayState {
             ) => {}
         }
         let mut deferred_nested = false;
+        let mut deferred_job = false;
         if changed {
             self.broadcast_live();
+        } else if job_changed {
+            if self
+                .last_job_broadcast
+                .is_none_or(|t| t.elapsed() >= JOB_LIVE_THROTTLE)
+            {
+                self.broadcast_live();
+            } else {
+                deferred_job = true;
+            }
         } else if nested_changed {
             if self
                 .last_nested_broadcast
@@ -1360,6 +1407,7 @@ impl RelayState {
         Applied {
             followup,
             deferred_nested,
+            deferred_job,
         }
     }
 }
@@ -1369,6 +1417,8 @@ struct Applied {
     followup: Followup,
     /// A throttled nested-progress broadcast is pending.
     deferred_nested: bool,
+    /// A throttled job progress broadcast is pending.
+    deferred_job: bool,
 }
 
 /// Service work that follows a relay step; see `LiveSession::notify`.
@@ -1400,12 +1450,12 @@ impl LiveSession {
         folder: PathBuf,
         session: Arc<axo::Session>,
         root_id: Option<String>,
+        child_meta: Option<ChatChildMeta>,
         engine: Arc<super::engine::Engine>,
         (extension_owner, models): (SessionExtensions, Arc<axo_ai::Models>),
         diagnostics: Vec<String>,
     ) -> Arc<Self> {
         let id = session.id().to_owned();
-        let is_child = root_id.is_some();
         let attach = session.attach(None).await;
         let toolbox = convert::toolbox(&session, &folder);
         let replied = attach.missed.iter().any(|seq| {
@@ -1422,7 +1472,8 @@ impl LiveSession {
             attach.live,
             diagnostics,
             toolbox,
-            is_child,
+            root_id.clone(),
+            child_meta,
             &session,
         );
         initial_state.take_projection_change(&session);
@@ -1453,9 +1504,25 @@ impl LiveSession {
         let relay = live.tasks.spawn(async move {
             let mut events = attach.events;
             let mut nested_flush: Option<tokio::time::Instant> = None;
+            let mut job_flush: Option<tokio::time::Instant> = None;
             loop {
                 let recv = tokio::select! {
                     biased;
+                    () = async {
+                        match job_flush {
+                            Some(deadline) => tokio::time::sleep_until(deadline).await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        job_flush = None;
+                        if let Some(live) = weak.upgrade() {
+                            let mut state = live.state.lock();
+                            if state.job_dirty {
+                                state.broadcast_live();
+                            }
+                        }
+                        continue;
+                    }
                     () = async {
                         match nested_flush {
                             Some(deadline) => tokio::time::sleep_until(deadline).await,
@@ -1527,6 +1594,13 @@ impl LiveSession {
                                 !is_stream_delta && state.take_projection_change(&session);
                             (applied, projection_change)
                         };
+                        if applied.deferred_job {
+                            job_flush.get_or_insert_with(|| {
+                                tokio::time::Instant::now() + JOB_LIVE_THROTTLE
+                            });
+                        } else if job_flush.is_some() && !live.state.lock().job_dirty {
+                            job_flush = None;
+                        }
                         if applied.deferred_nested {
                             nested_flush.get_or_insert_with(|| {
                                 tokio::time::Instant::now() + NESTED_LIVE_THROTTLE
@@ -1587,7 +1661,8 @@ impl LiveSession {
                                 attach.live,
                                 std::mem::take(&mut state.extension_diagnostics),
                                 std::mem::take(&mut state.toolbox),
-                                live.root_id.is_some(),
+                                live.root_id.clone(),
+                                state.child_meta.clone(),
                                 &session,
                             );
                             for pending in &mut rebuilt.live.questions {
@@ -2109,6 +2184,10 @@ impl LiveSession {
     /// Runs `task` on this session's tracker, so retirement waits for it before reopening.
     pub(super) fn track(&self, task: impl Future<Output = ()> + Send + 'static) {
         self.tasks.spawn(task);
+    }
+
+    pub(super) fn tasks(&self) -> &tokio_util::task::TaskTracker {
+        &self.tasks
     }
     pub(super) fn broadcast_closed(&self, message: String) {
         self.state.lock().broadcast(ChatEvent::Closed {

@@ -4,6 +4,7 @@ mod changes;
 mod commands;
 pub(crate) mod config;
 mod convert;
+mod board;
 mod engine;
 mod env;
 pub(crate) mod extensions;
@@ -132,7 +133,9 @@ pub(crate) struct AxoService {
     scope_release_deferred: Mutex<HashSet<PathBuf>>,
     // Lock after `sessions`, before the live relay. Attach, detach and resume hold both
     // registries across state transitions; a pending snapshot only needs the second lock.
-    readonly_subscribers: Mutex<HashMap<String, Vec<Subscriber>>>,
+    readonly_subscribers: Mutex<HashMap<String, Vec<ReadonlySubscriber>>>,
+    // Lock after `sessions`. Holds both live and read-only Board rooms per root.
+    board_rooms: Mutex<HashMap<String, board::BoardRoom>>,
     // Reopening must wait for the retiring Session to release its file lock.
     retiring: Mutex<HashMap<String, RetiringSlot>>,
     // ponytail: one open/create at a time; per-id locks if opens contend.
@@ -142,7 +145,12 @@ pub(crate) struct AxoService {
 }
 
 type RetiringSlot = Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>;
-type Subscriber = (String, EventSink<ChatEvent>);
+
+struct ReadonlySubscriber {
+    attach_id: String,
+    sink: EventSink<ChatEvent>,
+    root_id: Option<String>,
+}
 
 enum Registration {
     Root,
@@ -378,6 +386,7 @@ impl AxoService {
                 sessions: Mutex::new(HashMap::new()),
                 scope_release_deferred: Mutex::default(),
                 readonly_subscribers: Mutex::new(HashMap::new()),
+                board_rooms: Mutex::new(HashMap::new()),
                 retiring: Mutex::new(HashMap::new()),
                 opening: tokio::sync::Mutex::new(()),
                 index: OnceLock::new(),
@@ -956,11 +965,21 @@ impl AxoService {
             Registration::Child(root) => Some(root.clone()),
             _ => None,
         };
+        let child_meta = match (&root_id, session.spawn_link()) {
+            (Some(root_id), Some(spawn)) => {
+                let job_id = (spawn.team.is_none() && spawn.name.is_none()).then(|| {
+                    self.resolve_child_job_id(root_id, &spawn.parent_session_id, session.id())
+                }).flatten();
+                Some(convert::child_meta(spawn, job_id))
+            }
+            _ => None,
+        };
         let live = LiveSession::start(
             self.this.clone(),
             folder.clone(),
             session,
             root_id.clone(),
+            child_meta,
             engine,
             selection,
             diagnostics,
@@ -970,6 +989,7 @@ impl AxoService {
         if matches!(registration, Registration::ResumingRoot) {
             live.pending_resume.store(true, Ordering::Release);
         }
+        let mut upgrade_children = Vec::new();
         let failure = {
             let mut sessions = self.sessions.lock();
             if let Err(error) = self.ensure_open() {
@@ -983,6 +1003,10 @@ impl AxoService {
                 ))
             } else {
                 sessions.insert(live.id.clone(), live.clone());
+                if root_id.is_none() && !matches!(registration, Registration::ResumingRoot) {
+                    self.upgrade_board_locked(&live);
+                    upgrade_children = readonly_children_of(&self.readonly_subscribers.lock(), &live.id);
+                }
                 None
             }
         };
@@ -994,6 +1018,7 @@ impl AxoService {
             live.release_detached().await;
             return Err(error);
         }
+        self.spawn_child_readonly_upgrades(&live, upgrade_children);
         self.emit_session_membership_change(&live);
         Ok(Held {
             service: self,
@@ -1122,6 +1147,9 @@ impl AxoService {
     // Called with the registry locked so reopen cannot miss the retirement barrier.
     fn retire(&self, live: Arc<LiveSession>, capture: bool) {
         live.abort_relay();
+        if live.root_id.is_none() {
+            self.abort_board_relay(&live.id);
+        }
         if let Some(runtime) = self.runtime() {
             let id = live.id.clone();
             let service = self.this.clone();
@@ -1660,7 +1688,7 @@ impl AxoService {
                                 let mut readonly = self.readonly_subscribers.lock();
                                 held.subscribe(attach_id.clone(), sink.clone())?;
                                 if let Some(subs) = readonly.get_mut(id) {
-                                    subs.retain(|(existing, _)| existing != &attach_id);
+                                    subs.retain(|existing| existing.attach_id != attach_id);
                                     if subs.is_empty() {
                                         readonly.remove(id);
                                     }
@@ -1703,22 +1731,28 @@ impl AxoService {
         sink: &EventSink<ChatEvent>,
         blocked: Option<ChatBlocked>,
     ) -> Result<bool, ApiError> {
-        let (info, _) = find_session_and_root(infos, id)?;
+        let (info, root_info) = find_session_and_root(infos, id)?;
         let by_id: HashMap<&str, &axo::SessionInfo> =
             infos.iter().map(|item| (item.id.as_str(), item)).collect();
         {
             let sessions = self.sessions.lock();
             let mut readonly = self.readonly_subscribers.lock();
             self.ensure_open()?;
-            // A resume that finished since `load` has already drained this list.
+            // A resume or root open that finished since `load` has already upgraded this list.
             if writable(&sessions, id)
-                || (blocked.is_none() && info.spawn.is_none() && !self.is_done(id))
+                || (blocked.is_none()
+                    && ((info.spawn.is_none() && !self.is_done(id))
+                        || root_info.is_some_and(|root| writable(&sessions, &root.id))))
             {
                 return Ok(false);
             }
             let subs = readonly.entry(id.to_owned()).or_default();
-            subs.retain(|(existing, _)| existing != attach_id);
-            subs.push((attach_id.to_owned(), sink.clone()));
+            subs.retain(|existing| existing.attach_id != attach_id);
+            subs.push(ReadonlySubscriber {
+                attach_id: attach_id.to_owned(),
+                sink: sink.clone(),
+                root_id: root_info.map(|root| root.id.clone()),
+            });
         }
         // A blocked chat may have no usable folder scope; the app's models still describe it.
         let models = match &blocked {
@@ -1730,7 +1764,7 @@ impl AxoService {
                 .unwrap_or_else(|_| engine.models.clone())),
         };
         let state = match models {
-            Ok(models) => build_readonly_state(engine, &models, info, &by_id)
+            Ok(models) => build_readonly_state(engine, &models, info, root_info, &by_id)
                 .await
                 .map(|state| ChatState { blocked, ..state }),
             Err(error) => Err(error),
@@ -1738,7 +1772,7 @@ impl AxoService {
         let mut readonly = self.readonly_subscribers.lock();
         let registered = readonly.get(id).is_some_and(|subs| {
             subs.iter()
-                .any(|(existing, held)| existing == attach_id && live::same_sink(held, sink))
+                .any(|existing| existing.attach_id == attach_id && live::same_sink(&existing.sink, sink))
         });
         // Resume upgraded this sink to the live session, or close/detach removed it.
         if !registered {
@@ -1752,8 +1786,8 @@ impl AxoService {
         });
         if sent.is_err() {
             if let Some(subs) = readonly.get_mut(id) {
-                subs.retain(|(existing, held)| {
-                    existing != attach_id || !live::same_sink(held, sink)
+                subs.retain(|existing| {
+                    existing.attach_id != attach_id || !live::same_sink(&existing.sink, sink)
                 });
                 if subs.is_empty() {
                     readonly.remove(id);
@@ -1777,7 +1811,7 @@ impl AxoService {
             }
         };
         let index = self.index();
-        let changed = {
+        let (changed, upgrade_root, upgrade_children) = {
             let sessions = self.sessions.lock();
             if !sessions
                 .get(id)
@@ -1801,16 +1835,64 @@ impl AxoService {
             target.pending_resume.store(false, Ordering::Release);
             let mut readonly = self.readonly_subscribers.lock();
             for live in root.into_iter().chain([&held.live]) {
-                for (attach_id, sink) in readonly.remove(&live.id).unwrap_or_default() {
-                    let _ = live.subscribe(attach_id, sink);
+                for sub in readonly.remove(&live.id).unwrap_or_default() {
+                    let _ = live.subscribe(sub.attach_id, sub.sink);
                 }
             }
-            changed
+            let upgrade_children = readonly_children_of(&readonly, &target.id);
+            drop(readonly);
+            self.upgrade_board_locked(target);
+            (changed, target.clone(), upgrade_children)
         };
+        self.spawn_child_readonly_upgrades(&upgrade_root, upgrade_children);
         if let Some(index) = index.filter(|_| changed) {
             index.emit();
         }
         Ok(())
+    }
+
+    /// Upgrades read-only child side-chat subscribers to live child sessions once their root is live.
+    fn spawn_child_readonly_upgrades(&self, root_live: &Arc<LiveSession>, child_ids: Vec<String>) {
+        if child_ids.is_empty() {
+            return;
+        }
+        let Some(runtime) = self.runtime() else {
+            return;
+        };
+        let service = self.this.clone();
+        let folder = root_live.folder.clone();
+        runtime.spawn(async move {
+            let Some(service) = service.upgrade() else {
+                return;
+            };
+            for child_id in child_ids {
+                let has_subs = service
+                    .readonly_subscribers
+                    .lock()
+                    .get(&child_id)
+                    .is_some_and(|subs| !subs.is_empty());
+                if !has_subs {
+                    continue;
+                }
+                let Ok(Loaded::Live(held)) = service.load(&folder, &child_id, false).await else {
+                    continue;
+                };
+                let sessions = service.sessions.lock();
+                if sessions
+                    .get(&child_id)
+                    .is_some_and(|current| Arc::ptr_eq(current, &held.live))
+                {
+                    let drained = service
+                        .readonly_subscribers
+                        .lock()
+                        .remove(&child_id)
+                        .unwrap_or_default();
+                    for sub in drained {
+                        let _ = held.subscribe(sub.attach_id, sub.sink);
+                    }
+                }
+            }
+        });
     }
 
     /// Detaches only while `sink` is still the registered one, so a stale
@@ -1823,8 +1905,8 @@ impl AxoService {
                 live.unsubscribe(attach_id, sink);
             }
             if let Some(subs) = readonly.get_mut(id) {
-                subs.retain(|(existing, held)| {
-                    existing != attach_id || !live::same_sink(held, sink)
+                subs.retain(|existing| {
+                    existing.attach_id != attach_id || !live::same_sink(&existing.sink, sink)
                 });
                 if subs.is_empty() {
                     readonly.remove(id);
@@ -1832,6 +1914,32 @@ impl AxoService {
             }
         }
         self.maybe_unload(id);
+    }
+
+    fn resolve_child_job_id(&self, root_id: &str, parent_id: &str, child_id: &str) -> Option<String> {
+        let (parent_session, root_session) = {
+            let sessions = self.sessions.lock();
+            (
+                sessions.get(parent_id).map(|live| live.session.clone()),
+                sessions.get(root_id).map(|live| live.session.clone()),
+            )
+        };
+        if let Some(job_id) = parent_session.and_then(|parent| {
+            parent.jobs().into_iter().find_map(|job| match job.kind {
+                axo::JobKind::Child { session_id, .. } if session_id == child_id => Some(job.id),
+                _ => None,
+            })
+        }) {
+            return Some(job_id);
+        }
+        root_session.and_then(|root| {
+            root.coordination_snapshot(Some(0)).and_then(|snap| {
+                snap.participants
+                    .into_iter()
+                    .find(|p| p.session_id == child_id)
+                    .and_then(|p| p.job_id)
+            })
+        })
     }
 
     fn require_idle_root(&self, id: &str, busy_message: &str) -> Result<(), ApiError> {
@@ -2012,6 +2120,7 @@ impl AxoService {
 
     pub(crate) async fn close(&self, id: &str) -> Result<(), ApiError> {
         self.close_readonly(id);
+        self.close_board(id);
         let evicted = self.evict(id, "Session closed", true);
         self.settle_evicted(evicted).await;
         Ok(())
@@ -2023,8 +2132,8 @@ impl AxoService {
             .lock()
             .remove(id)
             .unwrap_or_default();
-        for (_, sink) in readonly_subs {
-            let _ = sink(ChatEvent::Closed {
+        for sub in readonly_subs {
+            let _ = (sub.sink)(ChatEvent::Closed {
                 message: "Session closed".into(),
                 missing: false,
             });
@@ -2095,6 +2204,19 @@ impl AxoService {
             .await
             .map_err(axo_error)?;
         Ok(convert::parts_to_wire(&input.parts))
+    }
+    pub(crate) async fn promote(
+        &self,
+        folder: &Path,
+        id: &str,
+        submission_id: String,
+    ) -> Result<(), ApiError> {
+        self.live(folder, id)
+            .await?
+            .session
+            .promote(&submission_id)
+            .await
+            .map_err(axo_error)
     }
     /// Stops an active run, waits for it to settle idle, and immediately sends held input.
     pub(crate) async fn send_now(&self, folder: &Path, id: &str) -> Result<(), ApiError> {
@@ -2793,6 +2915,7 @@ impl AxoService {
     pub(crate) fn shutdown(&self) {
         self.closed.store(true, Ordering::Release);
         self.readonly_subscribers.lock().clear();
+        self.shutdown_boards();
         let sessions: Vec<_> = self
             .sessions
             .lock()
@@ -2892,6 +3015,17 @@ fn root_of<'a>(
     None
 }
 
+fn readonly_children_of(
+    readonly: &HashMap<String, Vec<ReadonlySubscriber>>,
+    root_id: &str,
+) -> Vec<String> {
+    readonly
+        .iter()
+        .filter(|(_, subs)| subs.iter().any(|sub| sub.root_id.as_deref() == Some(root_id)))
+        .map(|(child_id, _)| child_id.clone())
+        .collect()
+}
+
 fn find_session_and_root<'a>(
     infos: &'a [axo::SessionInfo],
     id: &str,
@@ -2968,6 +3102,7 @@ async fn build_readonly_state(
     engine: &Engine,
     registry: &axo_ai::Models,
     info: &axo::SessionInfo,
+    root_info: Option<&axo::SessionInfo>,
     infos_by_id: &HashMap<&str, &axo::SessionInfo>,
 ) -> Result<ChatState, ApiError> {
     let (header, entries) = engine
@@ -3018,6 +3153,41 @@ async fn build_readonly_state(
         .iter()
         .map(|j| convert::job(j, true))
         .collect();
+    let is_child = header.spawn.is_some();
+    let root_session_id = is_child
+        .then(|| {
+            root_info
+                .map(|r| r.id.clone())
+                .or_else(|| header.spawn.as_ref().map(|s| s.root_id().to_owned()))
+        })
+        .flatten();
+    let child_meta = match &header.spawn {
+        Some(spawn) => {
+            let job_id = if spawn.team.is_some() || spawn.name.is_some() {
+                None
+            } else if let Some(root) = root_info {
+                let root_path = root.path.clone();
+                let child_id = info.id.clone();
+                tokio::task::spawn_blocking(move || {
+                    axo::load_coordination(&root_path, Some(0))
+                        .ok()
+                        .and_then(|snap| {
+                            snap.participants
+                                .into_iter()
+                                .find(|p| p.session_id == child_id)
+                                .and_then(|p| p.job_id)
+                        })
+                })
+                .await
+                .ok()
+                .flatten()
+            } else {
+                None
+            };
+            Some(convert::child_meta(spawn, job_id))
+        }
+        None => None,
+    };
     Ok(ChatState {
         session_id: info.id.clone(),
         entries: convert::path_entries(&entries, path),
@@ -3049,7 +3219,9 @@ async fn build_readonly_state(
         session_tools: Vec::new(),
         read_only: true,
         blocked: None,
-        is_child: header.spawn.is_some(),
+        is_child,
+        root_session_id,
+        child_meta,
         backend: convert::backend(backend),
         capabilities: ChatCapabilities::default(),
     })

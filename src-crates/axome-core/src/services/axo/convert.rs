@@ -267,6 +267,33 @@ pub(super) fn team_ref(team: &axo::TeamRef) -> ChatTeamRef {
     }
 }
 
+pub(super) fn child_meta(spawn: &axo::SpawnLink, job_id: Option<String>) -> ChatChildMeta {
+    let team = spawn.team.as_ref().map(|t| ChatTeamRef {
+        id: t.id.clone(),
+        member: t.member.clone(),
+        name: t.name.clone(),
+    });
+    let label = team
+        .as_ref()
+        .map(|t| t.member.clone())
+        .or_else(|| spawn.name.clone())
+        .or(job_id)
+        .or_else(|| spawn.agent.clone())
+        .unwrap_or_else(|| "subagent".to_owned());
+    ChatChildMeta {
+        label,
+        agent: spawn.agent.clone(),
+        team,
+    }
+}
+
+pub(super) fn tool_activity(value: &axo::ToolActivity) -> ChatToolActivity {
+    ChatToolActivity {
+        name: value.name.clone(),
+        target: value.target.clone(),
+    }
+}
+
 /// Transcript lookup tables, lazily built once per conversion pass.
 struct TranscriptIndex<'a> {
     entries: &'a [SeqEntry],
@@ -787,7 +814,7 @@ fn entry_with(entries: &[SeqEntry], at: usize, index: &TranscriptIndex<'_>) -> O
                         Some(Entry::Submission {
                             provenance: Some(provenance),
                             ..
-                        }) => Some(sender(provenance)),
+                        }) => sender(provenance),
                         _ => None,
                     },
                     keywords: match submitted {
@@ -1049,10 +1076,27 @@ fn has_prior_conversation<'a>(value: &'a Entry, by_id: &HashMap<&'a str, &'a Ent
     false
 }
 
-fn sender(provenance: &axo::SubmissionProvenance) -> ChatSender {
+fn sender(provenance: &axo::SubmissionProvenance) -> Option<ChatSender> {
     match provenance {
-        axo::SubmissionProvenance::Agent { name, .. } => ChatSender::Agent { name: name.clone() },
-        axo::SubmissionProvenance::Extension { id } => ChatSender::Extension { id: id.clone() },
+        axo::SubmissionProvenance::User {
+            coordination_id: Some(_),
+            room,
+        } => {
+            let team = match room {
+                Some(axo::RoomScope::Team { name, team_id, .. }) => {
+                    Some(name.clone().unwrap_or_else(|| team_id.clone()))
+                }
+                _ => None,
+            };
+            Some(ChatSender::Board { team })
+        }
+        axo::SubmissionProvenance::User { .. } => None,
+        axo::SubmissionProvenance::Agent { name, .. } => {
+            Some(ChatSender::Agent { name: name.clone() })
+        }
+        axo::SubmissionProvenance::Extension { id } => {
+            Some(ChatSender::Extension { id: id.clone() })
+        }
     }
 }
 
@@ -1106,6 +1150,7 @@ pub(super) fn capabilities(value: axo::SessionCapabilities) -> ChatCapabilities 
         can_switch_thinking: value.can_switch_thinking,
         can_switch_tier: value.can_switch_tier,
         can_side: value.can_side,
+        can_steer_mid_turn: value.can_steer_mid_turn,
     }
 }
 
@@ -1322,7 +1367,7 @@ pub(super) fn queued(items: &[axo::QueuedInput]) -> Vec<ChatQueued> {
                 submission_id: item.submission_id.clone(),
                 kind,
                 parts: parts_to_wire(&item.parts),
-                from: item.provenance.as_ref().map(sender),
+                from: item.provenance.as_ref().and_then(sender),
             })
         })
         .collect()
@@ -1400,7 +1445,7 @@ pub(super) fn job(info: &axo::JobInfo, closed_session: bool) -> ChatJob {
                 } | axo::JobKind::Script {
                     exit: Some(axo::ScriptExit::Interrupted),
                     ..
-                }
+                } | axo::JobKind::Child { stopped: true, .. }
             )) {
         ChatJobStatus::Interrupted
     } else {
@@ -1465,7 +1510,8 @@ pub(super) fn job(info: &axo::JobInfo, closed_session: bool) -> ChatJob {
             progress: progress.as_deref().map(|p| ChatChildProgress {
                 turns: p.turns,
                 max_turns: p.max_turns,
-                tools: p.tools.clone(),
+                tools: p.tools.iter().map(tool_activity).collect(),
+                waiting: p.waiting,
             }),
             unread_mail: *unread_mail,
         },
@@ -1677,12 +1723,14 @@ mod tests {
         for name in [None, Some("scout")] {
             let provenance = axo::SubmissionProvenance::Agent {
                 call_id: None,
+                coordination_id: None,
+                room: None,
                 session_id: "parent".into(),
                 route: axo::SendKind::Steer,
                 name: name.map(str::to_owned),
             };
             assert_eq!(
-                serde_json::to_value(sender(&provenance)).unwrap(),
+                serde_json::to_value(sender(&provenance).unwrap()).unwrap(),
                 serde_json::json!({"kind": "agent", "name": name}),
             );
         }
@@ -1690,7 +1738,7 @@ mod tests {
             id: "scratch".into(),
         };
         assert_eq!(
-            serde_json::to_value(sender(&provenance)).unwrap(),
+            serde_json::to_value(sender(&provenance).unwrap()).unwrap(),
             serde_json::json!({"kind": "extension", "id": "scratch"}),
         );
     }
@@ -2120,6 +2168,8 @@ mod tests {
                 SubmissionKind::Mail,
                 Some(axo::SubmissionProvenance::Agent {
                     call_id: None,
+                    coordination_id: None,
+                    room: None,
                     name: Some("worker".into()),
                     session_id: "worker-session".into(),
                     route: axo::SendKind::Mail,
@@ -2152,6 +2202,8 @@ mod tests {
                 SubmissionKind::Mail,
                 Some(axo::SubmissionProvenance::Agent {
                     call_id: None,
+                    coordination_id: None,
+                    room: None,
                     name: Some("worker".into()),
                     session_id: "worker-session".into(),
                     route: axo::SendKind::Mail,
@@ -2166,6 +2218,8 @@ mod tests {
                 SubmissionKind::Mail,
                 Some(axo::SubmissionProvenance::Agent {
                     call_id: None,
+                    coordination_id: None,
+                    room: None,
                     name: None,
                     session_id: "worker-session".into(),
                     route: axo::SendKind::Mail,
@@ -2615,6 +2669,8 @@ mod tests {
                 SubmissionKind::Steer,
                 Some(axo::SubmissionProvenance::Agent {
                     call_id: None,
+                    coordination_id: None,
+                    room: None,
                     session_id: "parent".into(),
                     route: axo::SendKind::Steer,
                     name: Some("scout".into()),

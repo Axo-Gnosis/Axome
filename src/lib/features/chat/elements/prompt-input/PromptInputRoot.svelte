@@ -44,6 +44,7 @@
     promptSchema,
     partsDocument,
     documentParts,
+    documentTargets,
     documentPosition,
     documentText,
     leafText,
@@ -97,6 +98,7 @@
     checklist = false,
     predict = true,
     notes,
+    targets,
     class: className
   }: {
     parts?: ChatPart[]
@@ -142,6 +144,12 @@
     predict?: boolean
     /** Notes the `#` picker offers; omitted: `#` is plain text. */
     notes?: (query: string) => { id: string; label: string; detail?: string }[]
+    /** Targets the `!` picker offers (e.g. team members to wake); omitted: `!` is plain text. */
+    targets?: {
+      group?: string
+      options: (query: string) => { id: string; label: string; detail?: string }[]
+      onChange?: (ids: string[]) => void
+    }
     /** Merged onto the root element. */
     class?: string
   } = $props()
@@ -170,9 +178,10 @@
   const mode = $derived(onMode ? invokedCommand(parts, commands, 'mode') : null)
   const registered = $derived(onCommand ? invokedCommand(parts, commands, 'registered') : null)
   type Query =
-    | { kind: 'file' | 'command' | 'note'; text: string; from: number; to: number }
+    | { kind: 'file' | 'command' | 'note' | 'target'; text: string; from: number; to: number }
     | { kind: 'argument'; text: string; from: number; to: number; arg: CommandArgument }
   let query = $state.raw<Query | null>(null)
+  let hasTargetNodes = $state(false)
   // The built-in command being typed, re-read on every editor change.
   let line = $state.raw<CommandLine | null>(null)
   const canSend = $derived(
@@ -190,6 +199,7 @@
     path?: string
     value?: string
     noteId?: string
+    targetId?: string
     stoppedTarget?: ExtensionSettingsTarget | null
   }
   const catalogRank: Record<ChatCommand['kind'], number> = { builtin: 0, registered: 1, mode: 2, skill: 3 }
@@ -238,6 +248,16 @@
         detail: note.detail,
         icon: NoteIcon,
         noteId: note.id
+      }))
+    }
+    if (query?.kind === 'target') {
+      const group = targets?.group ?? 'Wake'
+      return (targets?.options(query.text) ?? []).map((option) => ({
+        key: option.id,
+        group,
+        label: option.label,
+        detail: option.detail,
+        targetId: option.id
       }))
     }
     if (query)
@@ -293,6 +313,15 @@
   function getParts(): ChatPart[] {
     return view && !textOpen ? documentParts(view.state.doc) : parts
   }
+  function syncTargets(): void {
+    if (!targets) {
+      hasTargetNodes = false
+      return
+    }
+    const docTargets = documentTargets(view!.state.doc)
+    hasTargetNodes = docTargets.length > 0
+    targets.onChange?.(docTargets)
+  }
   // A new draft starts a new history, so a sent message's attachments aren't kept for undo.
   function load(next: ChatPart[]) {
     staleKeywords()
@@ -301,6 +330,7 @@
     )
     validation = null
     invalid = null
+    syncTargets()
     updateQuery()
   }
   /** Writes the draft. Read back: a bound $state target stores a proxy, and the sync effect compares identity. */
@@ -338,12 +368,25 @@
     else placeChip(part, from, to)
     view.focus()
   }
-  function placeChip(part: ChatPart, from: number, to: number) {
-    const tr = view!.state.tr.replaceWith(from, to, promptSchema.node('part', { part }))
+  export function insertTarget(id: string, label: string): void {
+    if (!view || disabled || textOpen) return
+    if (documentTargets(view.state.doc).includes(id)) {
+      view.focus()
+      return
+    }
+    const { from, to } = view.state.selection
+    placeNode(promptSchema.node('target', { id, label }), from, to)
+    view.focus()
+  }
+  function placeNode(node: Node, from: number, to: number) {
+    const tr = view!.state.tr.replaceWith(from, to, node)
     // A chip reads as a word: keep a space after it so the next typed text doesn't run into it.
     if (!/\s/.test(tr.doc.textBetween(from + 1, Math.min(from + 2, tr.doc.content.size - 1))))
       tr.insertText(' ', from + 1)
     view!.dispatch(tr.scrollIntoView())
+  }
+  function placeChip(part: ChatPart, from: number, to: number) {
+    placeNode(promptSchema.node('part', { part }), from, to)
   }
   /** Where the caret's line starts: right after the previous `\n`, or the paragraph's start. */
   function lineStart(doc: Node, caret: number): number {
@@ -507,6 +550,8 @@
       placeChip({ type: 'file', path: item.path }, from, to)
     } else if (item.noteId) {
       placeChip({ type: 'file', path: NOTE_SCHEME + item.noteId }, from, to)
+    } else if (item.targetId) {
+      placeNode(promptSchema.node('target', { id: item.targetId, label: item.label }), from, to)
     }
     focus()
   }
@@ -581,9 +626,10 @@
           : null
     } else {
       const text = full.slice(0, caret)
-      const slash = /^\/(\S*)$/.exec(text)
+      const slash = catalog.length ? /^\/(\S*)$/.exec(text) : null
       const mention = mentionAt.exec(text)
       const tag = notes && !slash && !mention ? /(?:^|\s)#(\S*)$/.exec(text) : null
+      const target = targets && !slash && !mention && !tag ? /(?:^|\s)!([^\s!]*)$/.exec(text) : null
       const slot = line?.slot
       const choices = slot && fieldChoices(slot.field, models)
       query =
@@ -602,7 +648,9 @@
                 ? { kind: 'file', text: mention[1], from: selection.from - mention[1].length - 1, to: selection.from }
                 : tag
                   ? { kind: 'note', text: tag[1], from: selection.from - tag[1].length - 1, to: selection.from }
-                  : null
+                  : target
+                    ? { kind: 'target', text: target[1], from: selection.from - target[1].length - 1, to: selection.from }
+                    : null
     }
     if (query?.text !== previous)
       active = Math.max(
@@ -696,7 +744,7 @@
     const { from, to, empty } = state.selection
     if (!empty)
       state.doc.nodesBetween(from, to, (node, pos) => {
-        if (node.type.name === 'part' || node.type.name === 'check')
+        if (node.type.name === 'part' || node.type.name === 'check' || node.type.name === 'target')
           decorations.push(Decoration.node(pos, pos + node.nodeSize, { 'data-selected': '' }))
       })
     // A mode's `/name` reads like a command name, a skill's like the chip it becomes once sent;
@@ -912,7 +960,10 @@
           staleKeywords()
         }
         view!.updateState(view!.state.apply(transaction))
-        if (transaction.docChanged) commit(documentParts(view!.state.doc))
+        if (transaction.docChanged) {
+          commit(documentParts(view!.state.doc))
+          syncTargets()
+        }
         if (!transaction.getMeta('ghost') && !transaction.getMeta('keywords')) {
           updateQuery()
         }
@@ -929,8 +980,8 @@
       clipboardTextSerializer: (slice) => slice.content.textBetween(0, slice.content.size, '\n', leafText),
       // A click on a chip puts the caret on the nearer side of it, as on a character.
       handleClickOn: (view, _pos, node, nodePos, event, direct) => {
-        if (!direct || node.type.name !== 'part') return false
-        if (event.button === 0 && editChip(nodePos, node)) return true
+        if (!direct || (node.type.name !== 'part' && node.type.name !== 'target')) return false
+        if (node.type.name === 'part' && event.button === 0 && editChip(nodePos, node)) return true
         const box = (view.nodeDOM(nodePos) as HTMLElement).getBoundingClientRect()
         const side = event.clientX > box.left + box.width / 2 ? node.nodeSize : 0
         view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, nodePos + side)))
@@ -961,6 +1012,20 @@
               void unmount(component)
             }
           }
+        },
+        target(node) {
+          const dom = document.createElement('span')
+          dom.contentEditable = 'false'
+          dom.className = 'select-none'
+          const chip = document.createElement('span')
+          chip.dataset.slot = 'target-chip'
+          chip.className = cn(
+            chipVariants({ tone: 'accent' }),
+            'font-mono in-data-selected:bg-selection in-data-selected:text-bright'
+          )
+          chip.textContent = node.attrs.label as string
+          dom.appendChild(chip)
+          return { dom, ignoreMutation: () => true }
         },
         check(node, editor, getPos) {
           const dom = document.createElement('span')
@@ -1100,7 +1165,9 @@
           ? 'Project paths'
           : query?.kind === 'note'
             ? 'Notes'
-            : 'Commands'}
+            : query?.kind === 'target'
+              ? (targets?.group ?? 'Wake targets')
+              : 'Commands'}
       {items}
       {active}
       onPick={(index) => choose(index)}
@@ -1148,7 +1215,7 @@
   {/if}
   <div class={cn('relative', textOpen && 'hidden')}>
     <div bind:this={host} {@attach keys.scope(() => scope)}></div>
-    {#if !parts.length}
+    {#if !parts.length && !hasTargetNodes}
       <span
         aria-hidden="true"
         class="pointer-events-none absolute top-3 right-4 left-4 flex items-baseline gap-3 truncate text-base text-subtle"
@@ -1156,9 +1223,10 @@
         {placeholder}
         {#if hints}
           <span data-slot="prompt-hints" class="flex min-w-0 gap-3 text-sm">
-            <span><span class="font-mono text-muted">/</span> commands</span>
+            {#if catalog.length}<span><span class="font-mono text-muted">/</span> commands</span>{/if}
             <span><span class="font-mono text-muted">@</span> files</span>
             {#if notes}<span><span class="font-mono text-muted">#</span> notes</span>{/if}
+            {#if targets}<span><span class="font-mono text-muted">!</span> wake</span>{/if}
           </span>
         {/if}
       </span>

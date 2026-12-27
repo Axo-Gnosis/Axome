@@ -12,6 +12,7 @@
   import { TitleField } from '$lib/features/chat/elements/title-field'
   import { getCommandShortcut } from '$lib/features/command-palette/shortcuts/registry.svelte'
   import { formatShortcut } from '$lib/features/command-palette/shortcuts/spec'
+  import { isChatScopedTab } from '$lib/features/workbench/model'
   import { getPaneLayout, getRightTabs, setPaneLayout } from '$lib/features/workbench/rightPane.svelte'
   import Icon from '$lib/icons/Icon.svelte'
   import NamedIcon from '$lib/icons/NamedIcon.svelte'
@@ -28,9 +29,10 @@
   } = $props()
 
   const live = $derived(controller.state?.live)
-  const hasTabs = $derived(
-    controller.blocked?.kind !== 'folderMissing' && getRightTabs(controller.folderPath).length > 0
-  )
+  const hasTabs = $derived.by(() => {
+    const tabs = getRightTabs(controller.folderPath)
+    return controller.blocked?.kind === 'folderMissing' ? tabs.some(isChatScopedTab) : tabs.length > 0
+  })
   const splitOpen = $derived(getPaneLayout(controller.folderPath) !== 'chat')
   const expandChatShortcut = $derived(formatShortcut(getCommandShortcut('toggle-expand-chat')))
   let pickingIcon = $state(false)

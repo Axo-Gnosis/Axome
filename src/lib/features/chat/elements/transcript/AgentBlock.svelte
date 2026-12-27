@@ -49,7 +49,6 @@
   import YieldReceipt from './YieldReceipt.svelte'
   import ReceiptRow from './ReceiptRow.svelte'
   import RetryRow from './RetryRow.svelte'
-  import JobCard from './JobCard.svelte'
   import CommandJobRow from './CommandJobRow.svelte'
   import BackgroundBand from './BackgroundBand.svelte'
   import ReviewCard from './ReviewCard.svelte'
@@ -157,16 +156,14 @@
   // What the live line says while a `wait` call blocks the turn.
   const waiting = $derived.by(() => {
     const last = flow.at(-1)
-    if (
-      last?.kind !== 'work' ||
-      !last.steps.some(
-        (step) =>
-          step.kind === 'receipt' &&
-          step.call.name === 'wait' &&
-          (step.call.status === 'running' || step.call.status === 'writing')
-      )
+    if (last?.kind !== 'work') return ''
+    const hasRunningWait = last.steps.some(
+      (step) =>
+        step.kind === 'receipt' &&
+        step.call.name === 'wait' &&
+        (step.call.status === 'running' || step.call.status === 'writing')
     )
-      return ''
+    if (!hasRunningWait) return ''
     const ids = liveJobs.filter((job) => isActiveJob(job.status)).map((job) => job.id)
     return ids.length ? `waiting on ${formatList(ids)}` : 'waiting'
   })
@@ -328,36 +325,20 @@
       {onOpenJob}
     />
   {:else if step.kind === 'job'}
-    {#if step.target === 'command'}
-      <CommandJobRow
-        {step}
-        {jobs}
-        {liveJobs}
-        {now}
-        view={overrides[step.id] ?? detailView}
-        {expansion}
-        {overrides}
-        {onView}
-        {folderPath}
-        {sessionId}
-        {controller}
-        {onOpenJob}
-      />
-    {:else}
-      <JobCard
-        {step}
-        turnId={turn.id}
-        {jobs}
-        {liveJobs}
-        {now}
-        view={overrides[step.id] ?? detailView}
-        {overrides}
-        {onView}
-        {folderPath}
-        {sessionId}
-        {onOpenJob}
-      />
-    {/if}
+    <CommandJobRow
+      {step}
+      {jobs}
+      {liveJobs}
+      {now}
+      view={overrides[step.id] ?? detailView}
+      {expansion}
+      {overrides}
+      {onView}
+      {folderPath}
+      {sessionId}
+      {controller}
+      {onOpenJob}
+    />
   {:else if step.kind === 'receipt'}
     {#if step.call.name === 'yield'}
       {@const review = reviews.find((review) => review.callId === step.call.callId)}
@@ -450,7 +431,7 @@
       >
     </button>
   {/if}
-  {#if foldOpen && work.length}
+  {#if work.length && foldOpen}
     <div
       data-slot="turn-work"
       data-disclose

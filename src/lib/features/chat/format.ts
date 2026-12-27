@@ -6,6 +6,26 @@ export function firstLine(text: unknown): string {
   return typeof text === 'string' ? text.trim().split('\n', 1)[0] : ''
 }
 
+/** First non-empty line stripped of lightweight inline Markdown for compact 1-line summaries. */
+export function plainFirstLine(text: unknown): string {
+  const line = firstLine(text)
+  if (!line) return ''
+  return line
+    .replace(/^#{1,6}\s+/, '')
+    .replace(/^>\s+/, '')
+    .replace(/^[-*+]\s+/, '')
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/__([^_]+)__/g, '$1')
+    .replace(/(^|[\s(])\*([^*]+)\*(?=[\s).,!?:;]|$)/g, '$1$2')
+    .replace(/(^|[\s(])_([^_]+)_(?=[\s).,!?:;]|$)/g, '$1$2')
+    .replace(/~~([^~]+)~~/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
 export function formatTokens(n: number): string {
   if (n < 1000) return String(n)
   if (n < 1e6) return `${(n / 1000).toFixed(1).replace(/\.0$/, '')}k`
@@ -33,7 +53,7 @@ export function formatTime(timestamp: string | null): string | null {
 }
 
 /** `HH:MM`, 24-hour. */
-export function formatClock(timestamp: string): string {
+export function formatClock(timestamp: string | number): string {
   return CLOCK.format(new Date(timestamp))
 }
 

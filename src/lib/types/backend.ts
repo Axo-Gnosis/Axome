@@ -528,7 +528,10 @@ export type ChatNotice =
   | { kind: 'extension'; id: string; text: string }
 
 /** Who submitted a user entry when it did not come directly from the user. */
-type ChatSender = { kind: 'agent'; name: string | null } | { kind: 'extension'; id: string }
+type ChatSender =
+  | { kind: 'agent'; name: string | null }
+  | { kind: 'extension'; id: string }
+  | { kind: 'board'; team?: string | null }
 
 /** Why a request failed, when Axome renders it specially. */
 type ChatFailure = 'providerUnavailable' | 'modelBlocked'
@@ -669,10 +672,22 @@ export interface ChatStats {
 export type ChatJobStatus = 'queued' | 'running' | 'helpersRunning' | 'finished' | 'failed' | 'interrupted'
 export type ChatPromotion = 'async' | 'timer' | 'steer' | 'host'
 
+interface ChatToolActivity {
+  name: string
+  target?: string | null
+}
+
 export interface ChatChildProgress {
   turns: number
   maxTurns: number
-  tools: string[]
+  tools: ChatToolActivity[]
+  waiting?: boolean
+}
+
+interface ChatChildMeta {
+  label: string
+  agent: string | null
+  team: ChatTeamRef | null
 }
 
 export type ChatJobKind =
@@ -784,6 +799,7 @@ export interface ChatCapabilities {
   canSwitchThinking: boolean
   canSwitchTier: boolean
   canSide: boolean
+  canSteerMidTurn: boolean
 }
 
 /** One request setup: what was picked (`ChatLive.selected`) or what requests run with (`ChatLive.effective`). */
@@ -967,6 +983,8 @@ export interface ChatState {
   readOnly: boolean
   blocked: ChatBlocked | null
   isChild: boolean
+  rootSessionId?: string | null
+  childMeta?: ChatChildMeta | null
   entries: ChatEntry[]
   streaming: ChatBlock[] | null
   live: ChatLive
@@ -1061,6 +1079,75 @@ export interface ChatChanges {
   /** Net change per file for each requested group that has any, by group id. */
   groups: Record<string, ChatFileChange[]>
 }
+
+// Agent Board
+
+export type ChatBoardScope =
+  | { kind: 'board' }
+  | { kind: 'team'; ownerSessionId: string; teamId: string; name?: string | null }
+
+type ChatBoardSender =
+  | { kind: 'user' }
+  | { kind: 'agent'; sessionId: string; label: string }
+
+export type ChatBoardMessageKind = 'broadcast' | 'task' | 'message' | 'steer' | 'followUp' | 'note' | 'result'
+
+export type ChatBoardRecipientStatus = 'queued' | 'delivered' | 'skipped'
+
+interface ChatBoardDelivery {
+  sessionId: string
+  label: string
+  status: ChatBoardRecipientStatus
+}
+
+export interface ChatBoardTeamSummary {
+  ownerSessionId: string
+  teamId: string
+  name?: string | null
+  member: string
+}
+
+export interface ChatBoardParticipant {
+  sessionId: string
+  parentSessionId?: string | null
+  jobId?: string | null
+  label: string
+  agent?: string | null
+  team?: ChatBoardTeamSummary | null
+}
+
+export interface ChatBoardMessage {
+  seq: number
+  id: string
+  atMs: number
+  scope: ChatBoardScope
+  from: ChatBoardSender
+  kind: ChatBoardMessageKind
+  wake: string[]
+  text: string
+  recipients: ChatBoardDelivery[]
+}
+
+interface ChatBoardSnapshot {
+  rootSessionId: string
+  readOnly: boolean
+  participants: ChatBoardParticipant[]
+  messages: ChatBoardMessage[]
+  hasMore: boolean
+}
+
+export interface ChatBoardPage {
+  messages: ChatBoardMessage[]
+  hasMore: boolean
+}
+
+export type ChatBoardEvent =
+  | { type: 'snapshot'; snapshot: ChatBoardSnapshot }
+  | { type: 'participant'; participant: ChatBoardParticipant }
+  | { type: 'message'; message: ChatBoardMessage }
+  | { type: 'receipt'; messageId: string; sessionId: string; status: ChatBoardRecipientStatus }
+  | { type: 'closed'; message: string; missing: boolean }
+  | { type: 'reconnecting' }
 
 export interface WindowSettings {
   theme: string

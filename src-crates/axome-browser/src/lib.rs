@@ -12,5 +12,5 @@ pub mod tab;
 pub mod tool;
 
 pub use discovery::{discover_browsers, resolve_executable, DetectedBrowser};
-pub use policy::validate_navigation_url;
+pub use policy::resolve_navigation_url;
 pub use service::{BrowserConfig, BrowserService};

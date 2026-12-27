@@ -1,32 +1,27 @@
 import type { ChatDeliverable } from '$lib/types/backend'
 import { firstLine, formatCount } from '../../format'
-import { jobKind, resolveJob, type JobKind, type TranscriptJob } from '../../jobs'
+import { jobKind, resolveJob, type TranscriptJob } from '../../jobs'
 import { parseBashDetails } from '../tool/bashOutput'
 import { blockedToolResult } from '../tool/payload'
-import { isReceiptTool, killReceipt, sendReceipt, spawnReceipt, waitReceipt } from '../tool/receipt'
+import { isReceiptTool, killReceipt, waitReceipt } from '../tool/receipt'
 import type { Step, ToolStep } from '../../turns'
 
 /** One or more adjacent thinking steps, already redacted; `entryId` is the last one's message. */
 export type ThoughtStep = { kind: 'thinking'; id: string; entryId: string | null; text: string; streaming: boolean }
 export type ToolGroupStep = { kind: 'toolGroup'; id: string; calls: ToolStep[] }
 export type ReceiptStep = { kind: 'receipt'; id: string; call: ToolStep }
-/** What a job did inside one step; `member` names the teammate for team jobs. */
-export type JobEvent = { member: string | null } & (
+/** What a background command/script job did inside one step. */
+export type JobEvent =
   | { kind: 'spawn'; call: ToolStep }
-  | { kind: 'send'; call: ToolStep; send: 'steer' | 'followUp' | 'mail' }
   | { kind: 'wait'; call: ToolStep }
-  | { kind: 'kill'; call: ToolStep; stopping: boolean }
+  | { kind: 'kill'; call: ToolStep }
   | { kind: 'deliverable'; item: ChatDeliverable }
-)
-/** Every event of one job within one step, at the position of its first event. */
+/** Every event of one background command/script job within one step, at the position of its first event. */
 export type JobStep = {
   kind: 'job'
   id: string
   job: string
-  target: JobKind
   events: JobEvent[]
-  /** A later step of the same turn has events for this job too. */
-  continues: boolean
 }
 /** Background work the host did between model calls; adjacent ones share one band. */
 export type MaintenanceStep = Extract<Step, { kind: 'compaction' | 'branchSummary' | 'contextMoved' | 'backendChange' }>
@@ -228,140 +223,141 @@ export function splitTurn(
   return { work: segments.slice(0, start), reply: segments.slice(start) }
 }
 
-/** Merge each job's receipts and deliverables into one `JobStep`; receipts that name no job stay rows. */
-function foldJobs(
-  segmentId: string,
+/**
+ * Fold one contiguous work run: collapses `bg_N` command job events into `JobStep` rows while
+ * keeping tool calls, thinking, and agent coordination receipts in chronological order.
+ */
+function foldWorkRun(
+  runId: string,
   steps: GroupedStep[],
   getJobs: () => ReadonlyMap<string, TranscriptJob>
 ): TranscriptStep[] {
-  const folded: TranscriptStep[] = []
-  const byJob = new Map<string, JobStep>()
-  function add(job: string, event?: JobEvent) {
-    let step = byJob.get(job)
+  const work: TranscriptStep[] = []
+  const byCmd = new Map<string, JobStep>()
+
+  function ensureCmd(job: string, event?: JobEvent) {
+    let step = byCmd.get(job)
     if (!step) {
-      step = { kind: 'job', id: `job:${segmentId}:${job}`, job, target: jobKind(job), events: [], continues: false }
-      byJob.set(job, step)
-      folded.push(step)
+      step = { kind: 'job', id: `job:work:${runId}:${job}`, job, events: [] }
+      byCmd.set(job, step)
+      work.push(step)
     }
     if (event) step.events.push(event)
   }
-  function deliver(item: ChatDeliverable) {
-    const { job, member } = resolveJob(item.jobId, getJobs()) ?? { job: item.jobId, member: null }
-    add(job, { kind: 'deliverable', member, item })
+
+  function isAgentJob(job: string): boolean {
+    return jobKind(job) !== 'command'
   }
+
+  function deliver(item: ChatDeliverable) {
+    const { job } = resolveJob(item.jobId, getJobs()) ?? { job: item.jobId }
+    if (item.kind === 'child' || isAgentJob(job)) return
+    ensureCmd(job, { kind: 'deliverable', item })
+  }
+
   for (const step of steps) {
     if (step.kind === 'notice' && step.notice.kind === 'jobWake') {
       for (const ref of step.notice.jobs) {
         const resolved = resolveJob(ref, getJobs())
-        if (resolved) add(resolved.job)
+        if (resolved && !isAgentJob(resolved.job)) ensureCmd(resolved.job)
       }
       for (const item of step.notice.deliverables) deliver(item)
       continue
     }
     if (step.kind !== 'receipt') {
-      folded.push(step)
+      work.push(step)
       continue
     }
     const call = step.call
-    let event: { job: string; event: JobEvent } | null = null
-    if (call.name === 'spawn') {
-      const spawned = spawnReceipt(call.details)
-      if (spawned)
-        event = {
-          job: spawned.kind === 'child' ? spawned.job : spawned.team,
-          event: { kind: 'spawn', member: null, call }
-        }
-    } else if (call.name === 'bash' || call.name === 'codemode') {
+    if (call.name === 'bash' || call.name === 'codemode') {
       const job = parseBashDetails(call.details).job
-      if (job) event = { job, event: { kind: 'spawn', member: null, call } }
-    } else if (call.name === 'send') {
-      const sent = sendReceipt(call.details)
-      const resolved = sent && sent.kind !== 'note' ? resolveJob(sent.to, getJobs()) : null
-      if (sent && sent.kind !== 'note' && resolved)
-        event = { job: resolved.job, event: { kind: 'send', member: resolved.member, call, send: sent.kind } }
+      if (job) ensureCmd(job, { kind: 'spawn', call })
+      else work.push(step)
     } else if (call.name === 'kill') {
       const killed = killReceipt(call.details)
       const resolved = killed ? resolveJob(killed.id, getJobs()) : null
-      if (killed && resolved)
-        event = {
-          job: resolved.job,
-          event: { kind: 'kill', member: resolved.member, call, stopping: killed.stopping }
-        }
+      if (killed && resolved && !isAgentJob(resolved.job)) {
+        ensureCmd(resolved.job, { kind: 'kill', call })
+      } else {
+        work.push(step)
+      }
     } else if (call.name === 'wait') {
       const waited = waitReceipt(call.details)
-      const targets = (waited?.reason === 'results' ? waited.jobs : []).flatMap(
-        (ref) => resolveJob(ref, getJobs()) ?? []
+      const resolvedJobs = new Set(
+        (waited?.reason === 'results' ? waited.jobs : []).flatMap((ref) => {
+          const resolved = resolveJob(ref, getJobs())
+          return resolved ? [resolved.job] : []
+        })
       )
-      const only = new Set(targets.map((target) => target.job)).size === 1
-      const members = new Set(targets.map((target) => target.member))
-      if (only) add(targets[0].job, { kind: 'wait', member: members.size === 1 ? targets[0].member : null, call })
-      else folded.push(step)
+      const [onlyJob] = resolvedJobs
+      if (resolvedJobs.size === 1 && !isAgentJob(onlyJob)) {
+        ensureCmd(onlyJob, { kind: 'wait', call })
+      } else {
+        work.push(step)
+      }
       for (const item of call.result?.deliverables ?? []) deliver(item)
-      continue
+    } else {
+      work.push(step)
     }
-    if (event) add(event.job, event.event)
-    else folded.push(step)
   }
-  return folded
+
+  return work
 }
 
 /**
  * Fold contiguous work into steps. The text before a step that made calls becomes its `narration`;
- * other visible messages stay in order and end the current fold, even while streaming. Inside a fold,
- * each job's coordination receipts and deliverables become one `JobStep`.
+ * other visible messages stay in order and end the current fold, even while streaming.
+ * Background commands (`bg_N`) fold into `JobStep` inside their `WorkSegment`.
  */
 export function segmentSteps(
   steps: GroupedStep[],
   getJobs: () => ReadonlyMap<string, TranscriptJob>
 ): TranscriptSegment[] {
-  type Run = { id: string; narration: TextStep | null; steps: GroupedStep[] }
-  const isRun = (item: GroupedStep | Run | undefined): item is Run => !!item && !('kind' in item)
-  const runs: (GroupedStep | Run)[] = []
+  type RawRun = { id: string; steps: GroupedStep[] }
+  const isRawRun = (item: GroupedStep | RawRun | undefined): item is RawRun => !!item && !('kind' in item)
+  const rawRuns: (GroupedStep | RawRun)[] = []
   for (const step of steps) {
     if (foldable(step)) {
-      const previous = runs.at(-1)
-      if (isRun(previous)) previous.steps.push(step)
-      else runs.push({ id: `work:${step.id}`, narration: null, steps: [step] })
+      const previous = rawRuns.at(-1)
+      if (isRawRun(previous)) previous.steps.push(step)
+      else rawRuns.push({ id: step.id, steps: [step] })
     } else {
-      runs.push(step)
+      rawRuns.push(step)
     }
   }
-  // The text before a run that made calls is that step's title, not a message.
-  const titled: (GroupedStep | Run)[] = []
-  for (const item of runs) {
-    const text = titled.at(-1)
-    if (isRun(item) && hasCalls(item) && text && !isRun(text) && text.kind === 'text') {
-      titled.pop()
+
+  const items: (GroupedStep | WorkSegment)[] = []
+  for (const item of rawRuns) {
+    if (!isRawRun(item)) {
+      items.push(item)
+      continue
+    }
+    const work = foldWorkRun(item.id, item.steps, getJobs)
+    if (work.length > 0) {
+      items.push({ kind: 'work', id: `work:${item.id}`, narration: null, steps: work })
+    }
+  }
+
+  // The text before a remaining work run that made calls is that step's title, not a message.
+  const segments: TranscriptSegment[] = []
+  for (const item of items) {
+    const text = segments.at(-1)
+    if (item.kind === 'work' && hasCalls(item) && text?.kind === 'text') {
+      segments.pop()
       item.narration = text
       // Thoughts the model wrote just before this narration belong to this step, not the one before.
-      const before = titled.at(-1)
-      if (isRun(before)) {
+      const before = segments.at(-1)
+      if (before?.kind === 'work') {
         while (true) {
           const last = before.steps.at(-1)
           if (last?.kind !== 'thinking' || last.entryId !== text.entryId) break
           item.steps.unshift(before.steps.pop()!)
         }
-        if (!before.steps.length) titled.pop()
+        if (!before.steps.length) segments.pop()
       }
     }
-    titled.push(item)
+    segments.push(item)
   }
-  const segments = titled.map((run): TranscriptSegment =>
-    isRun(run)
-      ? { kind: 'work', id: run.id, narration: run.narration, steps: foldJobs(run.id, run.steps, getJobs) }
-      : run
-  )
-  const later = new Set<string>()
-  for (let index = segments.length - 1; index >= 0; index--) {
-    const segment = segments[index]
-    if (segment.kind !== 'work') continue
-    const here: string[] = []
-    for (const step of segment.steps) {
-      if (step.kind !== 'job') continue
-      step.continues = later.has(step.job)
-      here.push(step.job)
-    }
-    for (const job of here) later.add(job)
-  }
+
   return segments
 }

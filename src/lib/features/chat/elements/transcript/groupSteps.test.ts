@@ -380,7 +380,7 @@ function turnOf(steps: Step[]): Turn {
   }
 }
 
-test('job receipts and wakes fold into one job step per work segment', () => {
+test('bg_N jobs fold into command JobStep rows while agent receipts stay inside work segments', () => {
   const turn = turnOf([
     tool('read'),
     done('spawn', 'spawn', { task: 'Audit', agent: 'scout' }, { job: 'agent_7' }),
@@ -388,7 +388,6 @@ test('job receipts and wakes fold into one job step per work segment', () => {
     done('send', 'send', { to: 'agent_7', message: 'Also' }, { to: 'agent_7', kind: 'followUp', sessionId: 's' }),
     done('wait', 'wait', {}, { reason: 'results', jobs: ['agent_7/1'] }, [child('agent_7', true)]),
     notice('wake2', { kind: 'jobWake', jobs: ['agent_7/2'], deliverables: [child('agent_7', true)] }),
-    notice('wake3', { kind: 'jobWake', jobs: ['agent_7/3'], deliverables: [child('agent_7', false)] }),
     done('bash', 'bash', { command: 'make test' }, { job: 'bg_31' }),
     notice('wake4', {
       kind: 'jobWake',
@@ -405,28 +404,58 @@ test('job receipts and wakes fold into one job step per work segment', () => {
     segments.map((segment) => segment.kind),
     ['work', 'work', 'text']
   )
-  const summary = (index: number) => {
-    const segment = segments[index]
-    if (segment.kind !== 'work') throw new Error('Expected work segment')
-    return segment.steps.map((step) =>
-      step.kind === 'job'
-        ? [step.id, step.target, step.events.map((event) => event.kind), step.continues]
-        : [step.id, step.kind]
-    )
+  const work0 = segments[0] as WorkSegment
+  assert.deepEqual(
+    work0.steps.map((step) => [step.id, step.kind]),
+    [
+      ['read', 'tool'],
+      ['spawn', 'receipt']
+    ]
+  )
+
+  const work1 = segments[1] as WorkSegment
+  assert.equal(work1.narration?.text, 'intro')
+  assert.deepEqual(
+    work1.steps.map((step) =>
+      step.kind === 'job' ? [step.id, step.events.map((event) => event.kind)] : [step.id, step.kind]
+    ),
+    [
+      ['send', 'receipt'],
+      ['wait', 'receipt'],
+      ['job:work:send:bg_31', ['spawn', 'deliverable']],
+      ['job:work:send:bg_30', ['kill']]
+    ]
+  )
+})
+
+test('mixed wait keeps receipt and attaches bg_1 deliverable inside work', () => {
+  const cmdDeliverable: ChatDeliverable = {
+    kind: 'command',
+    jobId: 'bg_1',
+    command: 'cargo check',
+    exit: { type: 'exited', code: 0 },
+    isError: false
   }
-  assert.deepEqual(summary(0), [
-    ['read', 'tool'],
-    ['job:work:read:agent_7', 'child', ['spawn'], true]
+  const turn = turnOf([
+    done('wait-mixed', 'wait', {}, { reason: 'results', jobs: ['agent_1/1', 'bg_1'] }, [
+      child('agent_1', false),
+      cmdDeliverable
+    ])
   ])
-  assert.deepEqual(summary(1), [
-    ['job:work:send:agent_7', 'child', ['send', 'wait', 'deliverable', 'deliverable', 'deliverable'], false],
-    ['job:work:send:bg_31', 'command', ['spawn', 'deliverable'], false],
-    ['job:work:send:bg_30', 'command', ['kill'], false]
+  const segments = segmentSteps(groupSteps(turn.steps), () => transcriptJobs([turn]))
+  assert.deepEqual(
+    segments.map((segment) => segment.kind),
+    ['work']
+  )
+  const workSeg = segments[0] as WorkSegment
+  assert.deepEqual(
+    workSeg.steps.map((step) => step.kind),
+    ['receipt', 'job']
+  )
+  assert.equal(workSeg.steps[1].kind === 'job' ? workSeg.steps[1].job : null, 'bg_1')
+  assert.deepEqual(workSeg.steps[1].kind === 'job' ? workSeg.steps[1].events : [], [
+    { kind: 'deliverable', item: cmdDeliverable }
   ])
-  const work = segments[1]
-  if (work.kind !== 'work' || work.steps[0].kind !== 'job') throw new Error('Expected job step')
-  assert.equal(work.narration?.text, 'intro')
-  assert.deepEqual(work.steps[0].events[0], { kind: 'send', member: null, call: turn.steps[3], send: 'followUp' })
 })
 
 test('a yield receipt ends work, and a note to the parent stays a receipt row inside it', () => {
@@ -543,7 +572,6 @@ test('promoted codemode script folds into a command JobStep even with pre-promot
   assert.equal(jobStep.kind, 'job')
   if (jobStep.kind === 'job') {
     assert.equal(jobStep.job, 'bg_1')
-    assert.equal(jobStep.target, 'command')
     assert.deepEqual(
       jobStep.events.map((e) => e.kind),
       ['spawn', 'deliverable']

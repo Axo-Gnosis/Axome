@@ -493,6 +493,7 @@ export function createHostClient(carrier: Carrier, options: HostClientOptions): 
     startTask: streams.startTask,
     attachPty: streams.attachPty,
     attachChat: streams.attachChat,
+    attachBoard: streams.attachBoard,
     watchFile: streams.watchFile,
     startLsp: streams.startLsp,
     sendLsp: streams.sendLsp,

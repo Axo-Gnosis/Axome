@@ -13,9 +13,12 @@
   } from '@hugeicons/core-free-icons'
   import type { Snippet } from 'svelte'
   import type { ChatController } from '../controller.svelte'
+  import { boardUnreadCount, getBoardStore, retainBoard } from '../board.svelte'
   import { contextUsage, formatCost } from '../format'
   import { jobsStatus } from '../jobs'
   import type { ChatPanelView } from './panels'
+
+  export type RailBadge = { text: string; label: string }
 
   let {
     controller,
@@ -26,10 +29,18 @@
     controller: ChatController
     memoryBank: string | null | undefined
     activeView: ChatPanelView | null
-    renderItem: Snippet<[ChatPanelView, string, ToneStatus | null, Snippet]>
+    renderItem: Snippet<[ChatPanelView, string, ToneStatus | null, Snippet, RailBadge | null]>
   } = $props()
 
   const chat = $derived(controller.state)
+  const rootId = $derived(chat?.rootSessionId ?? controller.sessionId)
+  $effect(() => {
+    const id = rootId
+    if (!id) return
+    return retainBoard(controller.folderPath, id)
+  })
+  const boardStore = $derived(rootId ? getBoardStore(controller.folderPath, rootId) : undefined)
+  const unreadCount = $derived(boardStore ? boardUnreadCount(boardStore) : 0)
   const jobs = $derived(chat?.live.jobs ?? [])
   const stats = $derived(chat?.live.stats ?? null)
   const context = $derived(stats ? contextUsage(stats) : null)
@@ -62,6 +73,7 @@
     label: string
     icon: IconData
     status?: ToneStatus | null
+    badge?: RailBadge | null
     visible?: boolean
   }
 
@@ -77,9 +89,13 @@
     },
     {
       id: 'agents',
-      label: 'Subagents & Teams',
+      label: 'Agent Board',
       icon: UserGroupIcon,
-      status: jobsStatus(jobs, 'child', 'Failed subagent')
+      status: jobsStatus(jobs, 'child', 'Failed subagent'),
+      badge:
+        unreadCount > 0
+          ? { text: unreadCount > 99 ? '99+' : String(unreadCount), label: `${unreadCount} unread messages` }
+          : null
     },
     { id: 'jobs', label: 'Background Jobs', icon: TerminalIcon, status: jobsStatus(jobs, 'command', 'Failed job') },
     {
@@ -96,10 +112,10 @@
   <ProgressRing value={context?.fraction ?? 0} tone={context?.atTrigger ? 'warning' : 'muted'} size={16} />
 {/snippet}
 
-{@render renderItem('session', 'Session', contextStatus, contextRing)}
+{@render renderItem('session', 'Session', contextStatus, contextRing, null)}
 {#each items as item (item.id)}
   {#if item.visible !== false}
     {#snippet glyph()}<Icon icon={item.icon} size={16} />{/snippet}
-    {@render renderItem(item.id, item.label, item.status ?? null, glyph)}
+    {@render renderItem(item.id, item.label, item.status ?? null, glyph, item.badge ?? null)}
   {/if}
 {/each}

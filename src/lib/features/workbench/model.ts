@@ -4,6 +4,7 @@
 // and feature services can depend on workbench shapes without importing
 // the state store itself.
 
+import type { ChatItemId } from '$lib/features/chat/identity'
 import type { TerminalStatus } from '$lib/features/terminal/behaviors'
 import type { TerminalDescriptor } from '$lib/features/terminal/identity'
 import type { ChatBlob, ChatFileChange } from '$lib/types/backend'
@@ -156,7 +157,29 @@ export interface TerminalTab extends TabBase, TerminalDescriptor {
   exitCode: number | null
 }
 
-export type RightTab = TextTab | DiffTab | TerminalTab
+export interface AgentChatTab extends TabBase {
+  kind: 'agentChat'
+  /** Child agent session ID displayed in this side-chat tab. */
+  sessionId: string
+  /** Owning root session ID for cleanup and migration. */
+  rootSessionId: string
+  /** Short display label for the tab strip (e.g. `auth`, `spec`). */
+  label: string
+  temporary: false
+}
+
+export type RightTab = TextTab | DiffTab | TerminalTab | AgentChatTab
+
+/** Registry key for side-pane agent chat tabs, distinct from main open chat items. */
+export function agentChatEntryKey(folderPath: string, sessionId: string): ChatItemId {
+  return `agent-tab:${folderPath}\0${sessionId}` as ChatItemId
+}
+
+/** Whether a right-pane tab belongs to a chat (usable even when its folder is missing). */
+export function isChatScopedTab(tab: RightTab | null): boolean {
+  if (!tab) return false
+  return tab.kind === 'agentChat' || (tab.kind === 'diff' && tab.source.kind === 'chat')
+}
 
 export type PersistedRightTab = { folderPath: string } & (
   | { kind: 'text'; target: DiskTarget | SnapshotTarget; temporary: boolean }
@@ -167,6 +190,7 @@ export type PersistedRightTab = { folderPath: string } & (
       initialFile: string | null
       temporary: boolean
     }
+  | { kind: 'agentChat'; sessionId: string; rootSessionId: string; label: string; temporary: false }
 )
 
 export type PaneLayout = 'chat' | 'split' | 'tabs'

@@ -727,8 +727,7 @@ export class ChatController {
   /** Promotes a follow-up to a steer, interrupts to send a steer now, or resumes held items. */
   async sendQueuedNow(item: ChatQueued): Promise<void> {
     if (item.kind === 'followUp') {
-      const parts = await this.withdraw(item.submissionId)
-      if (parts) await this.#withSession((folder, id) => backend.chat.steer(folder, id, parts))
+      await this.#withSession((folder, id) => backend.chat.promote(folder, id, item.submissionId))
       return
     }
     const live = this.state?.live

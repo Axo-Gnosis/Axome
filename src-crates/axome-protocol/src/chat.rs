@@ -471,6 +471,10 @@ pub enum ChatEntryBody {
 pub enum ChatSender {
     Agent { name: Option<String> },
     Extension { id: String },
+    Board {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        team: Option<String>,
+    },
 }
 
 /// Why a compaction checkpoint ran.
@@ -653,10 +657,28 @@ pub enum ChatPromotion {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct ChatToolActivity {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct ChatChildProgress {
     pub turns: u32,
     pub max_turns: u32,
-    pub tools: Vec<String>,
+    pub tools: Vec<ChatToolActivity>,
+    #[serde(default)]
+    pub waiting: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatChildMeta {
+    pub label: String,
+    pub agent: Option<String>,
+    pub team: Option<ChatTeamRef>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -815,6 +837,8 @@ pub struct ChatCapabilities {
     pub can_switch_thinking: bool,
     pub can_switch_tier: bool,
     pub can_side: bool,
+    #[serde(default)]
+    pub can_steer_mid_turn: bool,
 }
 
 /// One request setup: what was picked (`ChatLive::selected`) or what requests run with (`ChatLive::effective`).
@@ -1094,6 +1118,10 @@ pub struct ChatState {
     /// Why a read-only chat cannot be resumed as it is; `None` for a Done chat or a subagent.
     pub blocked: Option<ChatBlocked>,
     pub is_child: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_meta: Option<ChatChildMeta>,
     pub backend: ChatBackend,
     pub capabilities: ChatCapabilities,
 }
@@ -1284,4 +1312,153 @@ pub struct ChatChanges {
     pub session: Vec<ChatFileChange>,
     /// Net change per file for each requested group that has any, by group id.
     pub groups: BTreeMap<String, Vec<ChatFileChange>>,
+}
+
+// ---------------------------------------------------------------------------
+// Agent Rooms & Coordination
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum ChatBoardScope {
+    Board,
+    Team {
+        owner_session_id: String,
+        team_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum ChatBoardSender {
+    User,
+    Agent {
+        session_id: String,
+        label: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ChatBoardMessageKind {
+    Broadcast,
+    Task,
+    Message,
+    Steer,
+    FollowUp,
+    Note,
+    Result,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ChatBoardRecipientStatus {
+    Queued,
+    Delivered,
+    Skipped,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatBoardDelivery {
+    pub session_id: String,
+    pub label: String,
+    pub status: ChatBoardRecipientStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatBoardTeamSummary {
+    pub owner_session_id: String,
+    pub team_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub member: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatBoardParticipant {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team: Option<ChatBoardTeamSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatBoardMessage {
+    pub seq: u64,
+    pub id: String,
+    pub at_ms: i64,
+    pub scope: ChatBoardScope,
+    pub from: ChatBoardSender,
+    pub kind: ChatBoardMessageKind,
+    #[serde(default)]
+    pub wake: Vec<String>,
+    pub text: String,
+    #[serde(default)]
+    pub recipients: Vec<ChatBoardDelivery>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatBoardSnapshot {
+    pub root_session_id: String,
+    pub read_only: bool,
+    pub participants: Vec<ChatBoardParticipant>,
+    pub messages: Vec<ChatBoardMessage>,
+    #[serde(default)]
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatBoardPage {
+    pub messages: Vec<ChatBoardMessage>,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum ChatBoardEvent {
+    Snapshot {
+        snapshot: Box<ChatBoardSnapshot>,
+    },
+    Participant {
+        participant: ChatBoardParticipant,
+    },
+    Message {
+        message: ChatBoardMessage,
+    },
+    Receipt {
+        message_id: String,
+        session_id: String,
+        status: ChatBoardRecipientStatus,
+    },
+    Closed {
+        message: String,
+        missing: bool,
+    },
+    Reconnecting,
 }

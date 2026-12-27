@@ -683,6 +683,8 @@ macro_rules! axome_rpc_ops {
             #[route(folder_path)]
             ChatWithdraw => chat_withdraw(folder_path: String, session_id: String, submission_id: String) -> Vec<$crate::chat::ChatPart>;
             #[route(folder_path)]
+            ChatPromote => chat_promote(folder_path: String, session_id: String, submission_id: String) -> ();
+            #[route(folder_path)]
             ChatSendNow => chat_send_now(folder_path: String, session_id: String) -> ();
             #[route(folder_path)]
             ChatAbort => chat_abort(folder_path: String, session_id: String) -> ();
@@ -710,6 +712,20 @@ macro_rules! axome_rpc_ops {
             ChatBackground => chat_background(folder_path: String, session_id: String, call_id: String) -> bool;
             #[route(folder_path)]
             ChatKillJob => chat_kill_job(folder_path: String, session_id: String, job_id: String) -> bool;
+            #[route(folder_path)]
+            ChatBoardPost => chat_board_post(
+                folder_path: String,
+                root_session_id: String,
+                text: String,
+                wake: Option<Vec<String>>,
+            ) -> ();
+            #[route(unclaimed)]
+            ChatBoardHistory => chat_board_history(
+                folder_path: String,
+                root_session_id: String,
+                before_seq: Option<u64>,
+                limit: u32,
+            ) -> $crate::chat::ChatBoardPage;
             #[route(folder_path)]
             ChatResumeWakes => chat_resume_wakes(folder_path: String, session_id: String) -> ();
             #[route(folder_path)]
@@ -875,6 +891,11 @@ pub enum Open {
         folder_path: String,
         session_id: String,
     },
+    ChatBoard {
+        attach_id: String,
+        folder_path: String,
+        root_session_id: String,
+    },
     ChatExport {
         folder_path: String,
         session_id: String,
@@ -950,13 +971,17 @@ pub enum LspDown {
     },
 }
 
-/// Daemon-to-client JSON frames on a chat stream. The first event is always `Snapshot`.
+/// Daemon-to-client JSON frames on an event stream (chat or Agent Board).
+/// The first event is always `Snapshot`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ChatDown {
-    Event { event: Box<crate::chat::ChatEvent> },
+pub enum EventDown<E> {
+    Event { event: Box<E> },
     Closed { error: WireError },
 }
+
+pub type ChatDown = EventDown<crate::chat::ChatEvent>;
+pub type BoardDown = EventDown<crate::chat::ChatBoardEvent>;
 
 /// Daemon-to-desktop JSON control frames on a PTY stream.
 ///

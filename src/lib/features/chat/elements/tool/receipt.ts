@@ -1,3 +1,4 @@
+import type { ChatBoardScope } from '$lib/types/backend'
 import type { ToolStep } from '../../turns'
 import { parseBashDetails } from './bashOutput'
 import { fileRecords } from './payload'
@@ -23,13 +24,35 @@ export function isReceiptTool(call: ToolStep): boolean {
 // coordination tools serialize into `details` verbatim.
 const WAIT_REASONS = ['results', 'mail', 'interrupted', 'idle'] as const
 type WaitReason = (typeof WAIT_REASONS)[number]
-const SEND_KINDS = ['note', 'steer', 'followUp', 'mail'] as const
-type SendKind = (typeof SEND_KINDS)[number]
 
 type SpawnReceipt = { kind: 'child'; job: string } | { kind: 'team'; team: string; members: [string, string][] }
 type WaitReceipt = { reason: WaitReason; jobs: string[] }
 type KillReceipt = { id: string; stopping: boolean }
-type SendReceipt = { to: string; kind: SendKind; sessionId: string }
+export type SendReceiptStatus =
+  | { kind: 'queued' }
+  | { kind: 'queuedAfterTurn' }
+  | { kind: 'delivered'; atMs: number }
+  | { kind: 'skippedIdle' }
+  | { kind: 'skippedStopped' }
+  | { kind: 'skippedUnsupported' }
+  | { kind: 'dropped' }
+
+export type SendReceiptDelivery = {
+  sessionId: string
+  label: string
+  submissionId: string | null
+  messageRef: string | null
+  status: SendReceiptStatus
+}
+
+export type SendReceipt = {
+  to: string
+  scope: ChatBoardScope
+  messageId: string
+  seq: number | null
+  held: boolean
+  deliveries: SendReceiptDelivery[]
+}
 
 export function spawnReceipt(details: unknown): SpawnReceipt | null {
   const value = record(details)
@@ -56,12 +79,68 @@ export function killReceipt(details: unknown): KillReceipt | null {
     : null
 }
 
+function parseBoardScope(raw: unknown): ChatBoardScope | null {
+  const value = record(raw)
+  if (value.kind === 'board') return { kind: 'board' }
+  if (value.kind === 'team' && typeof value.ownerSessionId === 'string' && typeof value.teamId === 'string') {
+    return {
+      kind: 'team',
+      ownerSessionId: value.ownerSessionId,
+      teamId: value.teamId,
+      name: typeof value.name === 'string' ? value.name : null
+    }
+  }
+  return null
+}
+
+function parseRecipientStatus(raw: unknown): SendReceiptStatus | null {
+  const value = record(raw)
+  switch (value.kind) {
+    case 'queued':
+    case 'queuedAfterTurn':
+    case 'skippedIdle':
+    case 'skippedStopped':
+    case 'skippedUnsupported':
+    case 'dropped':
+      return { kind: value.kind }
+    case 'delivered':
+      return typeof value.atMs === 'number' && Number.isFinite(value.atMs)
+        ? { kind: 'delivered', atMs: value.atMs }
+        : null
+    default:
+      return null
+  }
+}
+
+function parseRecipientDelivery(raw: unknown): SendReceiptDelivery | null {
+  const value = record(raw)
+  const status = parseRecipientStatus(value.status)
+  if (typeof value.sessionId !== 'string' || typeof value.label !== 'string' || !status) return null
+  return {
+    sessionId: value.sessionId,
+    label: value.label,
+    submissionId: typeof value.submissionId === 'string' ? value.submissionId : null,
+    messageRef: typeof value.messageRef === 'string' ? value.messageRef : null,
+    status
+  }
+}
+
 export function sendReceipt(details: unknown): SendReceipt | null {
   const value = record(details)
-  return typeof value.to === 'string' &&
-    typeof value.kind === 'string' &&
-    SEND_KINDS.some((kind) => kind === value.kind) &&
-    typeof value.sessionId === 'string'
-    ? { to: value.to, kind: value.kind as SendKind, sessionId: value.sessionId }
-    : null
+  const scope = parseBoardScope(value.scope)
+  if (
+    typeof value.to !== 'string' ||
+    !scope ||
+    typeof value.messageId !== 'string' ||
+    !Array.isArray(value.deliveries)
+  ) {
+    return null
+  }
+  const seq = typeof value.seq === 'number' && Number.isFinite(value.seq) ? value.seq : null
+  const held = value.held === true
+  const deliveries = value.deliveries.flatMap((entry) => {
+    const parsed = parseRecipientDelivery(entry)
+    return parsed ? [parsed] : []
+  })
+  return { to: value.to, scope, messageId: value.messageId, seq, held, deliveries }
 }

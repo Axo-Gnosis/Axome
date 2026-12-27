@@ -2970,6 +2970,97 @@ async fn child_readonly_resume_pinning_and_close_lifecycle() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn child_readonly_upgrades_when_root_opens() {
+    if isolated_reopen_test("child_readonly_upgrades_when_root_opens") {
+        return;
+    }
+    let fixture = Fixture::new(vec![
+        ScriptedTurn::Reply(reply_text("root reply")),
+        ScriptedTurn::Reply(reply_text("wake reply")),
+    ])
+    .await;
+    fixture.api.lane(
+        "m2",
+        vec![
+            ScriptedTurn::Reply(reply_text("child done")),
+            ScriptedTurn::Reply(reply_text("child follow-up")),
+        ],
+    );
+
+    let root_id = fixture.create().await;
+    let (root_events, root_sink) = fixture.attach_with_sink(&root_id, "a").await;
+    fixture.prompt(&root_id, "hello", &root_events, 1).await;
+
+    let root_session = fixture.service.sessions.lock()[&root_id].session.clone();
+    let child = root_session
+        .spawn(axo::SpawnRequest {
+            task: "check".into(),
+            model: Some("test/m2".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let child_id = child.session.id().to_owned();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let live = child.session.attach(None).await.live;
+            if !live.running && live.maintenance.is_none() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(child);
+    drop(root_session);
+    wait_settled(&root_events, 2).await;
+
+    // Unload the root so attaching the child first falls back to a read-only snapshot
+    // (as happens on tab restore before the root chat attaches).
+    fixture.service.detach_sink(&root_id, "a", &root_sink);
+    wait_until(|| fixture.service.loaded() == 0).await;
+    fixture.service.wait_retiring(&root_id).await;
+
+    let child_events = fixture.attach(&child_id, "side-tab").await;
+    {
+        let events = child_events.lock();
+        let snapshot = events
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                ChatEvent::Snapshot { state } => Some(state),
+                _ => None,
+            })
+            .expect("initial read-only child snapshot");
+        assert!(snapshot.is_child);
+        assert!(snapshot.read_only);
+    }
+
+    // Attaching the root must automatically upgrade the waiting child side-chat subscriber to live.
+    let _root_reopened = fixture.attach(&root_id, "root-reopen").await;
+    wait_until(|| {
+        child_events.lock().iter().rev().any(|event| {
+            matches!(event, ChatEvent::Snapshot { state } if state.is_child && !state.read_only)
+        })
+    })
+    .await;
+
+    // Subsequent live activity on the child streams directly to the upgraded side-chat tab.
+    fixture
+        .service
+        .set_title(&fixture.folder, &child_id, Some("live-child".into()))
+        .await
+        .unwrap();
+    wait_until(|| {
+        child_events.lock().iter().any(|event| {
+            matches!(event, ChatEvent::Live { live } if live.title.as_deref() == Some("live-child"))
+        })
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn changes_group_by_anchor_across_live_and_closed_sessions() {
     let fixture = Fixture::new(vec![
         ScriptedTurn::Reply(reply_tool_calls(&[("r1", "read", json!({"path": "notes.txt"}))])),

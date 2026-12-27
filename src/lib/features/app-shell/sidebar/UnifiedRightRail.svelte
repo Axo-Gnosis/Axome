@@ -10,7 +10,7 @@
   import { toChatPanelView, toRightPanelView, type ProjectPanelView, type RightPanelView } from './panelViews'
   import NixApplet from '$lib/features/app-shell/sidebar/applets/NixApplet.svelte'
   import type { ChatRegistryEntry } from '$lib/features/chat/registry'
-  import ChatRailItems from '$lib/features/chat/sidebar/ChatRailItems.svelte'
+  import ChatRailItems, { type RailBadge } from '$lib/features/chat/sidebar/ChatRailItems.svelte'
   import type { ChatPanelView } from '$lib/features/chat/sidebar/panels'
   import { describeOperation } from '$lib/features/git/operation'
   import { getGitSummary, gitChangedCount } from '$lib/features/git/state.svelte'
@@ -26,7 +26,7 @@
     chatEntry,
     memoryBank
   }: {
-    folderPath: string
+    folderPath: string | null
     chatEntry: ChatRegistryEntry | null
     memoryBank: string | null | undefined
   } = $props()
@@ -35,9 +35,13 @@
   const panelView = $derived(getRightPanelView())
   const activeChatView = $derived(panelOpen ? toChatPanelView(panelView) : null)
 
-  const gitSummary = $derived(getGitSummary(folderPath))
+  const gitSummary = $derived(folderPath ? getGitSummary(folderPath) : null)
   const gitChangeCount = $derived(gitChangedCount(gitSummary))
-  const gitBadgeLabel = $derived(gitChangeCount > 99 ? ':D' : String(gitChangeCount))
+  const gitBadge = $derived<RailBadge | null>(
+    gitChangeCount > 0
+      ? { text: gitChangeCount > 99 ? ':D' : String(gitChangeCount), label: `${gitChangeCount} changed files` }
+      : null
+  )
   const gitStatus = $derived<ToneStatus | null>(
     gitSummary?.operation ? { tone: 'waiting', text: describeOperation(gitSummary.operation).headline } : null
   )
@@ -49,7 +53,13 @@
   ]
 </script>
 
-{#snippet railItem(view: RightPanelView, label: string, status: ToneStatus | null, glyph: Snippet)}
+{#snippet railItem(
+  view: RightPanelView,
+  label: string,
+  status: ToneStatus | null,
+  glyph: Snippet,
+  badge: RailBadge | null = null
+)}
   {@const active = panelOpen && panelView === view}
   <div class="relative">
     <RailButton tooltipSide="left" {label} {status} {active} onclick={() => toggleRightPanel(view)}>
@@ -58,12 +68,12 @@
     {#if active}
       <span class="absolute top-1 right-0 bottom-1 w-0.5 rounded-l bg-accent" aria-hidden="true"></span>
     {/if}
-    {#if view === 'git' && gitChangeCount > 0}
+    {#if badge}
       <span
         class="pointer-events-none absolute -top-0.5 -right-0.5 inline-flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-accent px-1 font-mono text-2xs leading-none font-semibold text-ground"
-        aria-label="{gitChangeCount} changed files"
+        aria-label={badge.label}
       >
-        {gitBadgeLabel}
+        {badge.text}
       </span>
     {/if}
   </div>
@@ -73,21 +83,33 @@
   data-slot="unified-right-rail"
   class="flex {RAIL_WIDTH_CLASS} shrink-0 flex-col items-center gap-0.5 border-l border-edge bg-surface py-2"
 >
-  {#each projectViews as view (view.id)}
-    {#snippet glyph()}<Icon icon={view.icon} size={16} />{/snippet}
-    {@render railItem(view.id, view.label, view.id === 'git' ? gitStatus : null, glyph)}
-  {/each}
+  {#if folderPath}
+    {#each projectViews as view (view.id)}
+      {#snippet glyph()}<Icon icon={view.icon} size={16} />{/snippet}
+      {@render railItem(view.id, view.label, view.id === 'git' ? gitStatus : null, glyph, view.id === 'git' ? gitBadge : null)}
+    {/each}
+  {/if}
 
   {#if chatEntry}
-    <div class="my-1 h-px w-5 bg-edge" aria-hidden="true"></div>
+    {#if folderPath}
+      <div class="my-1 h-px w-5 bg-edge" aria-hidden="true"></div>
+    {/if}
     <ChatRailItems controller={chatEntry.controller} {memoryBank} activeView={activeChatView}>
-      {#snippet renderItem(view: ChatPanelView, label: string, status: ToneStatus | null, glyph: Snippet)}
-        {@render railItem(toRightPanelView(view), label, status, glyph)}
+      {#snippet renderItem(
+        view: ChatPanelView,
+        label: string,
+        status: ToneStatus | null,
+        glyph: Snippet,
+        badge: RailBadge | null
+      )}
+        {@render railItem(toRightPanelView(view), label, status, glyph, badge)}
       {/snippet}
     </ChatRailItems>
   {/if}
 
-  <div class="mt-auto flex flex-col items-center gap-0.5">
-    <NixApplet {folderPath} side="left" />
-  </div>
+  {#if folderPath}
+    <div class="mt-auto flex flex-col items-center gap-0.5">
+      <NixApplet {folderPath} side="left" />
+    </div>
+  {/if}
 </div>

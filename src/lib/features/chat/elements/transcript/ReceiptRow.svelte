@@ -8,10 +8,10 @@
   import { Chip } from '$lib/components/ui/chip'
   import { firstLine, formatDuration } from '$lib/features/chat/format'
   import type { ToolStep } from '$lib/features/chat/turns'
-  import type { ChatContent } from '$lib/types/backend'
+  import type { ChatBoardScope, ChatContent } from '$lib/types/backend'
   import { Clock01Icon, InfoIcon, Navigation03Icon, UserGroupIcon } from '@hugeicons/core-free-icons'
   import { record } from '$lib/utils/record'
-  import { killReceipt, sendReceipt, waitReceipt } from '../tool/receipt'
+  import { killReceipt, sendReceipt, spawnReceipt, waitReceipt } from '../tool/receipt'
   import JobRef from './JobRef.svelte'
   import type { StatusTone } from '$lib/components/ui/status-dot'
   import RailRow from './RailRow.svelte'
@@ -36,27 +36,46 @@
           ? InfoIcon
           : UserGroupIcon
   )
+  const spawned = $derived(call.name === 'spawn' ? spawnReceipt(call.details) : null)
   const waited = $derived(call.name === 'wait' ? waitReceipt(call.details) : null)
   const sent = $derived(call.name === 'send' ? sendReceipt(call.details) : null)
   const killed = $derived(call.name === 'kill' ? killReceipt(call.details) : null)
   const message = $derived(typeof args.message === 'string' ? args.message : '')
+  const taskLine = $derived(firstLine(args.task))
+
+  function roomLabel(scope: ChatBoardScope): string {
+    return scope.kind === 'board' ? '# board' : `# ${scope.name || scope.teamId}`
+  }
 
   const row = $derived.by((): { verb: string; tone: StatusTone } => {
     switch (call.name) {
       case 'spawn':
-        return failed ? { verb: 'Spawn failed', tone: 'danger' } : { verb: 'Spawning', tone: 'working' }
-      case 'send':
+        if (failed) return { verb: 'Spawn failed', tone: 'danger' }
+        return running ? { verb: 'Spawning', tone: 'working' } : { verb: 'Spawned', tone: 'idle' }
+      case 'send': {
         if (failed) return { verb: 'Send failed', tone: 'danger' }
-        if (!sent) return { verb: running ? 'Sending' : 'Sent', tone: running ? 'working' : 'idle' }
-        return {
-          verb: {
-            note: 'Sent note to parent',
-            steer: 'Steered',
-            followUp: 'Queued follow-up for',
-            mail: 'Sent mail to'
-          }[sent.kind],
-          tone: 'idle'
+        if (running) return { verb: 'Sending', tone: 'working' }
+        if (!sent) return { verb: 'Sent', tone: 'idle' }
+        if (sent.held) return { verb: 'Held', tone: 'idle' }
+        if (sent.scope.kind === 'board' && sent.to === 'parent') return { verb: 'Sent to parent', tone: 'idle' }
+        if (sent.scope.kind === 'board' && sent.to !== 'all') {
+          switch (sent.deliveries[0]?.status.kind) {
+            case 'queuedAfterTurn':
+              return { verb: 'Queued for', tone: 'idle' }
+            case 'skippedIdle':
+              return { verb: 'Skipped (idle)', tone: 'idle' }
+            case 'skippedStopped':
+              return { verb: 'Skipped (stopped)', tone: 'idle' }
+            case 'skippedUnsupported':
+              return { verb: 'Skipped (unsupported)', tone: 'idle' }
+            case 'dropped':
+              return { verb: 'Dropped for', tone: 'idle' }
+            default:
+              return { verb: 'Sent to', tone: 'idle' }
+          }
         }
+        return { verb: sent.deliveries.length === 0 ? 'Logged to' : 'Posted to', tone: 'idle' }
+      }
       case 'wait':
         if (running) return { verb: 'Waiting', tone: 'working' }
         if (failed) return { verb: 'Wait failed', tone: 'danger' }
@@ -88,11 +107,29 @@
     {#if failed}
       <span class="min-w-0 truncate">{outputText}</span>
     {:else if call.name === 'spawn'}
-      <span class="min-w-0 truncate">{firstLine(args.task)}</span>
+      {#if !running && spawned?.kind === 'child'}
+        <JobRef ref={spawned.job} onOpen={onOpenJob} />
+      {:else if !running && spawned?.kind === 'team'}
+        {#each spawned.members as [, job] (job)}<JobRef ref={job} onOpen={onOpenJob} />{/each}
+      {/if}
+      {#if taskLine}<span class="min-w-0 truncate">{taskLine}</span>{/if}
     {:else if call.name === 'send'}
-      {@const to = sent?.to ?? (typeof args.to === 'string' ? args.to : '')}
-      {#if sent?.kind !== 'note' && to}<JobRef ref={to} member onOpen={onOpenJob} />{/if}
-      {#if message}<span class="min-w-0 truncate">{message}</span>{/if}
+      {#if sent?.held}
+        <Chip class="font-mono text-xs">{roomLabel(sent.scope)}</Chip>
+        {#if message}<span class="min-w-0 truncate">{message}</span>{/if}
+      {:else if sent?.scope.kind === 'board' && sent.to === 'parent'}
+        {#if message}<span class="min-w-0 truncate">{message}</span>{/if}
+      {:else if sent && (sent.scope.kind === 'team' || sent.to === 'all')}
+        <Chip class="font-mono text-xs">{roomLabel(sent.scope)}</Chip>
+        {#if sent.scope.kind === 'team' && sent.to && sent.to !== 'all'}
+          <JobRef ref={sent.to} member onOpen={onOpenJob} />
+        {/if}
+        {#if message}<span class="min-w-0 truncate">{message}</span>{/if}
+      {:else}
+        {@const to = sent?.to ?? (typeof args.to === 'string' ? args.to : '')}
+        {#if to}<JobRef ref={to} member onOpen={onOpenJob} />{/if}
+        {#if message}<span class="min-w-0 truncate">{message}</span>{/if}
+      {/if}
     {:else if call.name === 'wait'}
       {#if running}
         <span class="truncate">for background work</span>
@@ -115,7 +152,9 @@
 {/snippet}
 
 {#snippet aside()}
-  {#if waited?.reason === 'results' && call.result?.durationMs != null}
+  {#if sent && !sent.held && sent.seq !== null}
+    <span class="tabular-nums">#{sent.seq}</span>
+  {:else if waited?.reason === 'results' && call.result?.durationMs != null}
     <span class="tabular-nums">{formatDuration(call.result.durationMs)}</span>
   {/if}
 {/snippet}

@@ -385,13 +385,21 @@ impl Backend {
                 None,
                 Open::Chat {
                     attach_id: attach_id.clone(),
-                    folder_path,
+                    folder_path: folder_path.clone(),
                     session_id: session_id.clone(),
                 },
             )
             .await?;
         let (tx, events) = mpsc::unbounded_channel();
-        tokio::spawn(forward_chat(send, recv, tx));
+        tokio::spawn(forward_chat(
+            Arc::clone(&self.client),
+            attach_id.clone(),
+            folder_path,
+            session_id.clone(),
+            send,
+            recv,
+            tx,
+        ));
         ChatSubscription { attach_id, events }
             .initialize(&session_id)
             .await
@@ -416,36 +424,122 @@ impl Backend {
     }
 }
 
+const MAX_CHAT_RECONNECT_ATTEMPTS: u32 = 5;
+
+fn chat_reconnect_delay(attempt: u32) -> std::time::Duration {
+    let ms = 100_u64.saturating_mul(1_u64 << attempt.saturating_sub(1).min(5));
+    std::time::Duration::from_millis(ms.min(2_000))
+}
+
 // The service detaches when we drop the send half, including on snapshot timeout.
 async fn forward_chat(
-    _send: SendStream,
+    client: Arc<Client>,
+    attach_id: String,
+    folder_path: String,
+    session_id: String,
+    send: SendStream,
     mut recv: RecvStream,
     tx: mpsc::UnboundedSender<ChatEvent>,
 ) {
+    let mut active_send = Some(send);
+    let mut initialized = false;
+    let mut attempts = 0_u32;
+    let mut reconnecting_sent = false;
     loop {
         let frame = tokio::select! {
             _ = tx.closed() => break,
             frame = read_stream_frame::<ChatDown>(&mut recv) => frame,
         };
-        let event = match frame {
-            Ok(Ok(ChatDown::Event { event })) => *event,
-            // A refused attach (folder gone, cannot route) ends the chat like a close.
-            Ok(Ok(ChatDown::Closed { error }) | Err(error)) => ChatEvent::Closed {
-                missing: matches!(
-                    error,
-                    axome_protocol::rpc::WireError::NotFound { .. }
-                        | axome_protocol::rpc::WireError::FolderMissing { .. }
-                ),
-                message: ApiError::from(error).to_string(),
-            },
-            Err(error) => ChatEvent::Closed {
-                message: error.to_string(),
-                missing: false,
-            },
+        let transient_error = match frame {
+            Ok(Ok(ChatDown::Event { event })) => {
+                let event = *event;
+                match &event {
+                    ChatEvent::Snapshot { .. } => {
+                        initialized = true;
+                        attempts = 0;
+                        reconnecting_sent = false;
+                    }
+                    ChatEvent::Reconnecting => {
+                        reconnecting_sent = true;
+                    }
+                    _ => {}
+                }
+                let closed = matches!(event, ChatEvent::Closed { .. });
+                if tx.send(event).is_err() || closed {
+                    break;
+                }
+                continue;
+            }
+            // A closed or refused attach (folder gone, cannot route) ends the chat.
+            // Stream-level EOF/transport errors fall through to the bounded reconnect loop
+            // for `Reconnecting` + EOF lag recovery.
+            Ok(Ok(ChatDown::Closed { error }) | Err(error)) => {
+                let _ = tx.send(ChatEvent::Closed {
+                    missing: matches!(
+                        error,
+                        axome_protocol::rpc::WireError::NotFound { .. }
+                            | axome_protocol::rpc::WireError::FolderMissing { .. }
+                    ),
+                    message: ApiError::from(error).to_string(),
+                });
+                break;
+            }
+            Err(error) => error.to_string(),
         };
-        let closed = matches!(event, ChatEvent::Closed { .. });
-        if tx.send(event).is_err() || closed {
+
+        // Drop the previous send half so the server detaches it before we retry.
+        active_send.take();
+
+        let mut last_error = transient_error;
+        if !initialized || client.closed_by_quit() || client.connection().close_reason().is_some() {
+            let _ = tx.send(ChatEvent::Closed {
+                message: last_error,
+                missing: false,
+            });
             break;
         }
+        let reconnected = loop {
+            if attempts >= MAX_CHAT_RECONNECT_ATTEMPTS {
+                break None;
+            }
+            attempts += 1;
+            if !reconnecting_sent {
+                reconnecting_sent = true;
+                if tx.send(ChatEvent::Reconnecting).is_err() {
+                    return;
+                }
+            }
+            let delay = chat_reconnect_delay(attempts);
+            tokio::select! {
+                _ = tx.closed() => return,
+                _ = tokio::time::sleep(delay) => {}
+            }
+            if client.closed_by_quit() || client.connection().close_reason().is_some() {
+                break None;
+            }
+            match client
+                .open_stream(
+                    None,
+                    Open::Chat {
+                        attach_id: attach_id.clone(),
+                        folder_path: folder_path.clone(),
+                        session_id: session_id.clone(),
+                    },
+                )
+                .await
+            {
+                Ok(streams) => break Some(streams),
+                Err(error) => last_error = error.to_string(),
+            }
+        };
+        let Some((new_send, new_recv)) = reconnected else {
+            let _ = tx.send(ChatEvent::Closed {
+                message: last_error,
+                missing: false,
+            });
+            break;
+        };
+        active_send = Some(new_send);
+        recv = new_recv;
     }
 }

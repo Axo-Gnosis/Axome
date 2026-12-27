@@ -5,7 +5,9 @@ import type { BlockView } from './view'
 /** Presentation retained per chat without keeping its surface or any DOM alive. */
 export class ChatViewState {
   selectedJob = $state<string | null>(null)
-  selectedAgent = $state<string | null>(null)
+  agentBarExpanded = $state(false)
+  showStoppedAgents = $state(false)
+  boardFilter = $state<string>('all')
   /** Each request is consumed by the mounted transcript, even if it repeats a step. */
   jump = $state.raw<{ stepId: string } | null>(null)
   expansion = $state<BlockView>('collapsed')

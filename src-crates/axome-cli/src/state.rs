@@ -1716,6 +1716,8 @@ pub(crate) fn test_chat() -> ChatState {
         read_only: false,
         blocked: None,
         is_child: false,
+        root_session_id: None,
+        child_meta: None,
         backend: axome_protocol::chat::ChatBackend::Native,
         capabilities: axome_protocol::chat::ChatCapabilities {
             can_compact: true,
@@ -1728,6 +1730,7 @@ pub(crate) fn test_chat() -> ChatState {
             can_switch_thinking: true,
             can_switch_tier: true,
             can_side: true,
+            can_steer_mid_turn: false,
         },
     }
 }

@@ -29,6 +29,7 @@ import {
 } from './openItems.svelte'
 import { forgetLastChat } from './persistence'
 import {
+  closeChatTabs,
   closeRightTab,
   closeRightTabs,
   getActiveRightTab,
@@ -109,7 +110,9 @@ async function closeCheckedTab(tab: RightTab): Promise<boolean> {
     }
     while (getRightTab(tab.id) === tab) {
       if (tab.kind === 'text' && !canDiscard(tab, consent) && !(await confirmDiscard(tab, consent))) return false
-      if (canDiscard(tab, consent) && (await closeRightTab(tab, () => canDiscard(tab, consent)))) return true
+      if (canDiscard(tab, consent) && (await closeRightTab(tab, () => canDiscard(tab, consent)))) {
+        return true
+      }
     }
   } catch (error) {
     notify.error('Close tab failed', getErrorMessage(error))
@@ -247,6 +250,7 @@ export async function markChatDone(folderPath: string, sessionId: string): Promi
       )
       return true
     }
+    closeChatTabs(folderPath, sessionId)
     await closeChatViews(checked.matches)
     return true
   } catch (error) {
@@ -280,7 +284,10 @@ export async function moveChat(source: { folderPath: string; sessionId: string }
   if (moved.sourceOpen !== null) notify.warning('Moved, original not closed', moved.sourceOpen)
   else if (!checked.unchanged()) {
     notify.warning('Moved, original kept open locally', 'The original chat changed while it moved.')
-  } else await closeChatViews(checked.matches, { fallback: false })
+  } else {
+    closeChatTabs(folderPath, sessionId)
+    await closeChatViews(checked.matches, { fallback: false })
+  }
   const errorTitle = "Moved, but couldn't open the chat"
   try {
     await openChat(moved, errorTitle)

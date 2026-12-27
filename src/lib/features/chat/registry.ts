@@ -10,7 +10,12 @@ export interface ChatRegistryEntry {
 
 const entries = new SvelteMap<ChatItemId, ChatRegistryEntry>()
 
-export function ensureEntry(item: OpenChatItem, callbacks: ChatCallbacks): ChatRegistryEntry {
+/**
+ * Must be called outside any Svelte component effect or `$derived`: `ChatController` owns
+ * class-field `$derived`s (`turns`, `#stream`, etc.), which become permanently `derived_inert`
+ * if captured by a transient component effect that later unmounts.
+ */
+export function ensureEntry(item: OpenChatItem, callbacks?: ChatCallbacks): ChatRegistryEntry {
   let entry = entries.get(item.key)
   if (!entry) {
     const { folderPath, sessionId } = item

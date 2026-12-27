@@ -1074,6 +1074,10 @@ fn render_user_entry(
                 format!("From {}", name.as_deref().unwrap_or("parent agent"))
             }
             ChatSender::Extension { id } => format!("ext:{id}"),
+            ChatSender::Board { team } => match team {
+                Some(name) => format!("via #{name}"),
+                None => "via Board".into(),
+            },
         };
         meta_parts.push(palette.dim(label));
     }

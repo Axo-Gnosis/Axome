@@ -48,6 +48,32 @@ export const promptSchema = new Schema({
       parseDOM: [
         { tag: 'span[data-prompt-check]', getAttrs: (dom) => ({ checked: !!(dom as HTMLElement).dataset.promptCheck }) }
       ]
+    },
+    // An inline target chip (`!member`, `!team`) that moves, deletes and copies as a single character.
+    target: {
+      inline: true,
+      group: 'inline',
+      atom: true,
+      selectable: false,
+      attrs: { id: {}, label: {} },
+      toDOM: (node) => [
+        'span',
+        {
+          'data-prompt-target': node.attrs.id,
+          'data-prompt-target-label': node.attrs.label,
+          'data-prompt-origin': chipOrigin
+        }
+      ],
+      parseDOM: [
+        {
+          tag: 'span[data-prompt-target]',
+          getAttrs: (dom) => {
+            const el = dom as HTMLElement
+            if (el.dataset.promptOrigin !== chipOrigin) return false
+            return { id: el.dataset.promptTarget ?? '', label: el.dataset.promptTargetLabel ?? '' }
+          }
+        }
+      ]
     }
   }
 })
@@ -79,6 +105,7 @@ export function partsDocument(parts: ChatPart[], checklist = false): Node {
 export function documentParts(doc: Node): ChatPart[] {
   const list: Segment[] = []
   doc.firstChild?.forEach((node) => {
+    if (node.type.name === 'target') return
     list.push(
       node.isText
         ? { kind: 'text', text: node.text! }
@@ -90,9 +117,19 @@ export function documentParts(doc: Node): ChatPart[] {
   return segmentParts(list)
 }
 
-/** A leaf node as the model reads it: a chip's `@ref` or a checklist marker. */
+/** IDs of all inline `target` chips currently in the document, in order. */
+export function documentTargets(doc: Node): string[] {
+  const ids: string[] = []
+  doc.firstChild?.forEach((node) => {
+    if (node.type.name === 'target') ids.push(node.attrs.id as string)
+  })
+  return ids
+}
+
+/** A leaf node as the model reads it: a chip's `@ref`, a target's `!label`, or a checklist marker. */
 export function leafText(node: Node): string {
   if (node.type.name === 'check') return node.attrs.checked ? CHECKED : UNCHECKED
+  if (node.type.name === 'target') return node.attrs.label as string
   return partText(node.attrs.part as ChatPart)
 }
 

@@ -1,6 +1,6 @@
 <!--
   @component
-  RightSplitPane — per-project split for files, diffs and terminals.
+  RightSplitPane — per-project split for files, diffs, terminals, and agent side chats.
 -->
 
 <script lang="ts">
@@ -18,21 +18,38 @@
     setPaneLayout
   } from '$lib/features/workbench/rightPane.svelte'
   import { closeRightTabWithChecks } from '$lib/features/workbench/actions.svelte'
-  import type { RightTab } from '$lib/features/workbench/model'
+  import { isChatScopedTab, type RightTab } from '$lib/features/workbench/model'
   import { textTargetName } from '$lib/features/workbench/document'
   import TextSurface from '$lib/features/workbench/surfaces/text/TextSurface.svelte'
   import DiffSurface from '$lib/features/workbench/surfaces/diff/DiffSurface.svelte'
   import TerminalSurface from '$lib/features/workbench/surfaces/terminal/TerminalSurface.svelte'
+  import AgentChatSurface from '$lib/features/workbench/surfaces/chat/AgentChatSurface.svelte'
   import { getDiffTabTitle } from '$lib/features/workbench/surfaces/diff/service.svelte'
   import { getTextTabTitle } from '$lib/features/workbench/surfaces/text/buffers.svelte'
   import FileIcon from '$lib/icons/FileIcon.svelte'
   import Icon from '$lib/icons/Icon.svelte'
   import { cn } from '$lib/utils/cn'
-  import { FileDiffIcon, SquareChevronLeftIcon, SquareChevronRightIcon, TerminalIcon } from '@hugeicons/core-free-icons'
+  import {
+    FileDiffIcon,
+    MessagesSquareIcon,
+    SquareChevronLeftIcon,
+    SquareChevronRightIcon,
+    TerminalIcon
+  } from '@hugeicons/core-free-icons'
 
-  let tabs = $derived(getRightTabs())
-  let activeTab = $derived(getActiveRightTab())
-  let tabsExpanded = $derived(getPaneLayout() === 'tabs')
+  let { folderPath = null, chatOnly = false }: { folderPath?: string | null; chatOnly?: boolean } = $props()
+
+  const allTabs = $derived(getRightTabs(folderPath))
+  let tabs = $derived(chatOnly ? allTabs.filter(isChatScopedTab) : allTabs)
+  const rawActiveTab = $derived(getActiveRightTab(folderPath))
+  let activeTab = $derived(
+    chatOnly
+      ? rawActiveTab && isChatScopedTab(rawActiveTab)
+        ? rawActiveTab
+        : (tabs[0] ?? null)
+      : rawActiveTab
+  )
+  let tabsExpanded = $derived(getPaneLayout(folderPath) === 'tabs')
   const expandTabsShortcut = $derived(formatShortcut(getCommandShortcut('toggle-expand-tabs')))
 
   function tabTitle(tab: RightTab): string {
@@ -42,6 +59,8 @@
       case 'diff':
         return getDiffTabTitle(tab)
       case 'terminal':
+        return tab.label
+      case 'agentChat':
         return tab.label
     }
   }
@@ -55,12 +74,12 @@
         size="md"
         tooltip={tabsExpanded ? 'Show chat' : 'Expand tabs'}
         shortcut={expandTabsShortcut}
-        onclick={() => setPaneLayout(tabsExpanded ? 'split' : 'tabs')}
+        onclick={() => setPaneLayout(tabsExpanded ? 'split' : 'tabs', folderPath)}
       >
         <Icon icon={tabsExpanded ? SquareChevronRightIcon : SquareChevronLeftIcon} size={15} />
       </IconButton>
     </div>
-    <TabStrip ariaLabel="Open files, diffs and terminals" class="gap-0">
+    <TabStrip ariaLabel="Open files, diffs, terminals and agent chats" class="gap-0">
       {#each tabs as tab (tab.id)}
         {@const title = tabTitle(tab)}
         <TabButton
@@ -86,6 +105,8 @@
               <Icon icon={FileDiffIcon} size={13} class="shrink-0 text-accent" />
             {:else if tab.kind === 'terminal'}
               <Icon icon={TerminalIcon} size={13} class="shrink-0 text-muted" />
+            {:else if tab.kind === 'agentChat'}
+              <Icon icon={MessagesSquareIcon} size={13} class="shrink-0 text-accent" />
             {:else}
               <FileIcon filename={textTargetName(tab.target)} size={13} />
             {/if}
@@ -111,6 +132,10 @@
     {:else if activeTab?.kind === 'terminal'}
       {#key activeTab}
         <TerminalSurface tab={activeTab} />
+      {/key}
+    {:else if activeTab?.kind === 'agentChat'}
+      {#key activeTab.id}
+        <AgentChatSurface tab={activeTab} />
       {/key}
     {/if}
   </div>

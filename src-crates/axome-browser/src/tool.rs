@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use axo::SessionTools;
+use axo::{SessionTools, Target};
 use axo_agent::{ExecutionMode, Replay, Tool, ToolContext, ToolError, ToolOutput};
 use axo_ai::{ToolCall, UserBlock};
 use base64::Engine as _;
@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use url::Url;
 
 use crate::output::{bound_output, render_console_logs, render_network_logs};
-use crate::policy::validate_navigation_url;
+use crate::policy::resolve_navigation_url;
 use crate::service::{BrowserConfig, BrowserService, ManagedTabInfo};
 use crate::tab::{
     capture_aria_snapshot, parse_wait_until, resolve_locator, save_spill_target,
@@ -26,7 +26,7 @@ const MAX_BATCH_STEPS: usize = 12;
 const DEFAULT_TAB: &str = "main";
 
 const GUIDELINES: &[Cow<'static, str>] = &[
-    Cow::Borrowed("Use `browser` for interactive web pages, localhost UI verification, console/network errors, JS evaluation, and screenshots. For static docs/URLs, prefer `web_fetch`."),
+    Cow::Borrowed("Use `browser` for interactive web pages, localhost UI verification, local HTML/SVG previews (`local://...` or workspace files), console/network errors, JS evaluation, and screenshots. For static docs/URLs, prefer `web_fetch`."),
     Cow::Borrowed("Batch sequential operations in `steps` (e.g. `open` + `snapshot`, or `click` + `snapshot`) to save turns."),
     Cow::Borrowed("Prefer `snapshot` (AI ARIA tree with `@e1` refs) before acting; use `screenshot` when visual layout confirmation is needed."),
     Cow::Borrowed("New console errors, failed network requests, and auto-handled JS dialogs are appended automatically after each call."),
@@ -58,6 +58,21 @@ impl BrowserTool {
             parameters: build_parameters_schema(),
         }
     }
+
+    async fn resolve_url(&self, raw: &str) -> Result<Url, String> {
+        let local_dir = match self.session_tools.schemes.exact("local://") {
+            Some(url) => match self.session_tools.schemes.resolve(&url).await {
+                Ok(Target::File { path, .. }) => Some(path),
+                _ => None,
+            },
+            None => None,
+        };
+        resolve_navigation_url(
+            raw,
+            Some(&self.session_tools.schemes.context().cwd),
+            local_dir.as_deref(),
+        )
+    }
 }
 
 fn step_schema() -> Value {
@@ -75,7 +90,7 @@ fn step_schema() -> Value {
                 ]
             },
             "tab": { "type": "string", "description": "Named tab (defaults to 'main')." },
-            "url": { "type": "string", "description": "http:// or https:// URL for open/goto/wait_for." },
+            "url": { "type": "string", "description": "http://, https://, local://, or workspace file path/URL for open/goto/wait_for." },
             "headed": { "type": "boolean", "description": "Open a visible browser window instead of headless." },
             "persist": { "type": "boolean", "description": "Keep tab open after session ends." },
             "cdp_url": { "type": "string", "description": "Optional CDP WebSocket/HTTP endpoint to attach to." },
@@ -398,11 +413,10 @@ impl BrowserTool {
 
         match action.as_str() {
             "open" => {
-                let parsed = step
-                    .url
-                    .as_deref()
-                    .map(validate_navigation_url)
-                    .transpose()?;
+                let parsed = match step.url.as_deref() {
+                    Some(raw) => Some(self.resolve_url(raw).await?),
+                    None => None,
+                };
                 let handle = self
                     .service
                     .open_or_get_tab(
@@ -561,7 +575,9 @@ impl BrowserTool {
                         .url
                         .as_deref()
                         .ok_or_else(|| "goto requires `url`".to_owned())?;
-                    let url = validate_navigation_url(raw)
+                    let url = self
+                        .resolve_url(raw)
+                        .await
                         .map_err(|err| format!("goto failed: {err}"))?;
                     navigate_page(&tab.page, &url, step.wait_until.as_deref())
                         .await

@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { locationKey } from '$lib/utils/location'
-import type { ChatEvent } from '$lib/types/backend'
+import type { ChatBoardEvent, ChatEvent } from '$lib/types/backend'
 import type { StreamLink } from './carrier'
 import { createStreams, EMPTY_PTY_CURSOR } from './client.streams'
 
@@ -125,6 +125,61 @@ test('disposal while a retry waits cancels the retry', async () => {
     await afterRetry()
     assert.deepEqual(opens, ['chat'])
     assert.deepEqual(events, ['snapshot', 'reconnecting'])
+  } finally {
+    streams.dispose()
+  }
+})
+
+test('attachBoard handles snapshot, reconnect, closed, and dispose without colliding with attachChat', async () => {
+  const links: On[] = []
+  const boardEvents: string[] = []
+  const chatEvents: string[] = []
+  const { streams, opens } = harness((open, on, index) => {
+    links.push(on)
+    if (open.kind === 'chat') {
+      queueMicrotask(() => on.frame(json({ kind: 'event', event: { type: 'snapshot' } })))
+      return
+    }
+    if (index === 2) {
+      queueMicrotask(() => on.frame(json({ kind: 'closed', error: { kind: 'not_found', message: 'gone' } })))
+      return
+    }
+    queueMicrotask(() =>
+      on.frame(
+        json({
+          kind: 'event',
+          event: {
+            type: 'snapshot',
+            snapshot: { rootSessionId: 'root', readOnly: false, participants: [], messages: [], hasMore: false }
+          }
+        })
+      )
+    )
+  })
+  try {
+    // Same attachId for both streams verifies `${label}:${attachId}` keys do not collide.
+    const chat = streams.attachChat(
+      { attachId: 'shared', folderPath: folder, sessionId: 'root' },
+      { onEvent: (event) => chatEvents.push(event.type) }
+    )
+    const board = streams.attachBoard(
+      { attachId: 'shared', folderPath: folder, rootSessionId: 'root' },
+      { onEvent: (event: ChatBoardEvent) => boardEvents.push(event.type) }
+    )
+    await Promise.all([chat.ready, board.ready])
+    assert.deepEqual(opens, ['chat', 'chat_board'])
+    assert.deepEqual(chatEvents, ['snapshot'])
+    assert.deepEqual(boardEvents, ['snapshot'])
+
+    links[1].close()
+    await afterRetry()
+    assert.deepEqual(opens, ['chat', 'chat_board', 'chat_board'])
+    assert.deepEqual(boardEvents, ['snapshot', 'reconnecting', 'closed'])
+
+    board.dispose()
+    await afterRetry()
+    assert.deepEqual(opens, ['chat', 'chat_board', 'chat_board'], 'a closed board is not reopened')
+    assert.deepEqual(chatEvents, ['snapshot'], 'disposing the board leaves the chat stream alone')
   } finally {
     streams.dispose()
   }

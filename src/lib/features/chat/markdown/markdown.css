@@ -74,3 +74,58 @@
   margin: 0 0.2em 0.25em -1.4em;
   vertical-align: middle;
 }
+
+/* Dense variant for narrow feeds (e.g. Agent Board): sidebar type scale and tight block rhythm. */
+.markdown-body.markdown-compact {
+  font-size: var(--text-sm);
+  line-height: 1.45;
+}
+
+.markdown-body.markdown-compact p,
+.markdown-body.markdown-compact blockquote,
+.markdown-body.markdown-compact ul,
+.markdown-body.markdown-compact ol,
+.markdown-body.markdown-compact dl,
+.markdown-body.markdown-compact table,
+.markdown-body.markdown-compact pre,
+.markdown-body.markdown-compact details {
+  margin-top: 0;
+  margin-bottom: 0.45em;
+}
+
+.markdown-body.markdown-compact ul,
+.markdown-body.markdown-compact ol {
+  padding-left: 1.25em;
+}
+
+.markdown-body.markdown-compact li + li {
+  margin-top: 0.15em;
+}
+
+.markdown-body.markdown-compact h1,
+.markdown-body.markdown-compact h2,
+.markdown-body.markdown-compact h3,
+.markdown-body.markdown-compact h4,
+.markdown-body.markdown-compact h5,
+.markdown-body.markdown-compact h6 {
+  font-size: 1em;
+  font-weight: 600;
+  margin-top: 0.55em;
+  margin-bottom: 0.25em;
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+
+.markdown-body.markdown-compact hr {
+  margin: 0.55em 0;
+}
+
+.markdown-body.markdown-compact .axome-code-slot {
+  margin-bottom: 0.5em;
+}
+
+.markdown-body.markdown-compact code,
+.markdown-body.markdown-compact tt {
+  font-size: 0.92em;
+  padding: 0.1em 0.3em;
+}

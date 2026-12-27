@@ -22,7 +22,11 @@
   import { ASK_ENTRY } from '$lib/features/chat/elements/ask/askDocument'
   import { modelName } from '$lib/features/chat/format'
   import { pendingSetup } from '$lib/features/chat/turns'
-  import { jobKind, transcriptJobs } from '$lib/features/chat/jobs'
+  import { jobKind, stripRef, transcriptJobs } from '$lib/features/chat/jobs'
+  import { teamKey } from '$lib/features/chat/agentRoster'
+  import { openAgentChatTab } from '$lib/features/workbench/rightPane.svelte'
+  import { getBoardStore } from '$lib/features/chat/board.svelte'
+  import AgentBar from '$lib/features/chat/elements/agent-bar/AgentBar.svelte'
   import type { BlockView } from '$lib/features/chat/view'
   import { Conversation } from '$lib/features/chat/elements/conversation'
   import { UserBlock, AgentBlock } from '$lib/features/chat/elements/transcript'
@@ -65,33 +69,42 @@
   import { ensureNotes, pickNotes } from '$lib/features/notes/state.svelte'
   import { openRightPanel } from '$lib/features/app-shell/rightPanel.svelte'
   import { toRightPanelView } from '$lib/features/app-shell/sidebar/panelViews'
-  import { PaperclipIcon } from '@hugeicons/core-free-icons'
+  import { MessagesSquareIcon, PaperclipIcon } from '@hugeicons/core-free-icons'
   import Icon from '$lib/icons/Icon.svelte'
   import { getErrorMessage } from '$lib/utils/client-error'
   import { hostOf } from '$lib/utils/location'
 
-  let { entry, now }: { entry: ChatRegistryEntry; now: number } = $props()
+  let {
+    entry,
+    now,
+    compact = false
+  }: {
+    entry: ChatRegistryEntry
+    now: number
+    compact?: boolean
+  } = $props()
 
   // The caller keys this surface by chat, so the entry is fixed for its lifetime. Reading the prop
   // reactively throws when closing the chat clears it before this surface is torn down.
   const { controller, view } = untrack(() => entry)
   const folderPath = $derived(controller.folderPath)
   const sessionId = $derived(controller.sessionId)
-  const rootSessionId = $derived(getSelectedItem()?.rootSessionId)
+  const rootSessionId = $derived(compact ? undefined : getSelectedItem()?.rootSessionId)
   const rootId = $derived(rootSessionId ?? sessionId)
-  const row = $derived(rootId ? getChatRow(folderPath, rootId) : undefined)
+  const row = $derived(!compact && rootId ? getChatRow(folderPath, rootId) : undefined)
   const unseenRunId = $derived(row?.unseenRunId ?? null)
   const done = $derived(row?.done)
-  const draftKey = $derived(getDraft()?.key)
-  const selectedKey = $derived(getSelectedItem()?.key)
+  const draftKey = $derived(compact ? undefined : getDraft()?.key)
+  const selectedKey = $derived(compact ? undefined : getSelectedItem()?.key)
   // The unsent draft this surface shows; the revision fences a draft replaced while its folder is chosen.
   const draftOrigin = $derived.by(() => {
+    if (compact) return null
     const key = draftKey
     return key && key === selectedKey ? { key, revision: getSelectionRevision() } : null
   })
 
   $effect(() => {
-    if (rootId && unseenRunId) {
+    if (!compact && rootId && unseenRunId) {
       void backend.chats
         .seen(hostOf(folderPath), rootId, unseenRunId)
         .catch((error) => notify.error('Could not mark chat seen', getErrorMessage(error)))
@@ -99,12 +112,13 @@
   })
 
   $effect(() => {
-    if (sessionId && controller.hasJournal) saveLastChat({ folderPath, sessionId, rootSessionId })
+    if (!compact && sessionId && controller.hasJournal) saveLastChat({ folderPath, sessionId, rootSessionId })
   })
 
   // Reattach once per Done transition, even if the close arrives after the list update.
   let retriedDone = false
   $effect(() => {
+    if (compact) return
     if (!done) retriedDone = false
     else if (!retriedDone && controller.connection === 'closed') {
       retriedDone = true
@@ -128,6 +142,9 @@
   const entryFork = $derived(forkAction(false))
   const leafFork = $derived(forkAction(true))
   const chat = $derived(controller.state)
+  const isChild = $derived(compact || !!chat?.isChild)
+  const effectiveRootId = $derived(chat?.rootSessionId ?? rootId)
+  const childLabel = $derived(chat?.childMeta?.label ?? 'subagent')
   const blocked = $derived(controller.blocked)
   // Nothing folder-scoped can load for a chat whose folder is gone.
   const folderGone = $derived(blocked?.kind === 'folderMissing')
@@ -262,7 +279,7 @@
   }
 
   onMount(() => {
-    if (controller.connection === 'detached') void reconnect()
+    if (controller.connection === 'detached' || (compact && controller.connection === 'closed')) void reconnect()
   })
 
   $effect(() => {
@@ -324,10 +341,47 @@
     if (!ref || jobKind(ref) === 'command') {
       if (ref) view.selectedJob = ref
       openRightPanel(toRightPanelView('jobs'))
-    } else {
-      view.selectedAgent = ref
-      openRightPanel(toRightPanelView('agents'))
+      return
     }
+    const cleanRef = stripRef(ref)
+    if (effectiveRootId) {
+      const store = getBoardStore(folderPath, effectiveRootId)
+      if (jobKind(cleanRef) === 'team' && store) {
+        for (const participant of store.participants.values()) {
+          if (participant.team?.teamId === cleanRef) {
+            view.boardFilter = teamKey(participant.team)
+            openRightPanel(toRightPanelView('agents'))
+            return
+          }
+        }
+      }
+      const job = (chat?.live.jobs ?? []).find(
+        (j) =>
+          j.id === cleanRef ||
+          (j.kind.kind === 'child' && (j.kind.team?.id === cleanRef || j.kind.team?.member === cleanRef))
+      )
+      let participant = undefined
+      if (store) {
+        for (const p of store.participants.values()) {
+          if (p.jobId === cleanRef || p.label === cleanRef || p.team?.member === cleanRef) {
+            participant = p
+            break
+          }
+        }
+      }
+      const targetSessionId = (job?.kind.kind === 'child' ? job.kind.sessionId : null) ?? participant?.sessionId ?? null
+      const targetLabel =
+        participant?.label ?? (job?.kind.kind === 'child' ? (job.kind.team?.member ?? job.id) : cleanRef)
+      if (targetSessionId) {
+        openAgentChatTab(folderPath, targetSessionId, effectiveRootId, targetLabel)
+        return
+      }
+    }
+    openRightPanel(toRightPanelView('agents'))
+  }
+
+  function onOpenBoard() {
+    openRightPanel(toRightPanelView('agents'))
   }
 
   $effect(() => {
@@ -447,7 +501,9 @@
   <div class="relative flex min-h-0 flex-1 flex-row overflow-clip">
     <!-- isolate scopes the background's negative z-index so it paints above this bg but under the transcript. -->
     <div class="relative isolate flex min-h-0 min-w-0 flex-1 flex-col">
-      <TidalStipple class="-z-10" params={turns.length ? ACTIVE_STIPPLE : undefined} transitionMs={900} />
+      {#if !isChild}
+        <TidalStipple class="-z-10" params={turns.length ? ACTIVE_STIPPLE : undefined} transitionMs={900} />
+      {/if}
       <ExtensionDiagnostics {controller} />
       <Conversation
         bind:this={conversation}
@@ -459,11 +515,31 @@
         rowMemory={view.rows}
       >
         {#snippet header()}
-          <ChatHeader
-            {controller}
-            placeholder={headerPlaceholder}
-            locked={!!draftOrigin || !controller.hasJournal || controller.connection !== 'live' || controller.readOnly}
-          />
+          {#if compact}
+            {@const childTeam = chat?.childMeta?.team}
+            {@const childAgent = chat?.childMeta?.agent}
+            <header data-slot="agent-chat-header" class="flex h-9 min-w-0 items-center gap-2">
+              <span class="flex size-7 shrink-0 items-center justify-center">
+                <Icon icon={MessagesSquareIcon} size={14} class="text-accent" />
+              </span>
+              <span class="truncate text-base font-medium text-bright">{childLabel}</span>
+              {#if childTeam}
+                <span class="shrink-0 font-mono text-xs text-muted">#{childTeam.name || childTeam.id}</span>
+              {/if}
+              {#if childAgent}
+                <span class="shrink-0 text-xs text-muted">{childAgent}</span>
+              {/if}
+              {#if model}
+                <span class="truncate font-mono text-2xs text-subtle">· {modelName(model)}</span>
+              {/if}
+            </header>
+          {:else}
+            <ChatHeader
+              {controller}
+              placeholder={headerPlaceholder}
+              locked={!!draftOrigin || !controller.hasJournal || controller.connection !== 'live' || controller.readOnly}
+            />
+          {/if}
         {/snippet}
         {#if draftOrigin}
           <ChatEmptyStage
@@ -643,6 +719,17 @@
                 {/snippet}
               </ComposerNote>
             {/if}
+            {#if !isChild && effectiveRootId}
+              <AgentBar
+                {controller}
+                {folderPath}
+                rootSessionId={effectiveRootId}
+                {now}
+                bind:expanded={view.agentBarExpanded}
+                bind:showStopped={view.showStoppedAgents}
+                {onOpenBoard}
+              />
+            {/if}
             <PromptInput
               bind:this={composer}
               bind:parts={controller.draft}
@@ -668,7 +755,7 @@
                     : null}
               placeholder={pendingAsks.length ? 'Or reply here to steer instead…' : running ? 'Steer axo…' : 'Ask axo…'}
               hints={!running && !pendingAsks.length}
-              commands={chat?.commands ?? []}
+              commands={isChild ? [] : (chat?.commands ?? [])}
               {onSubmit}
               onFollowUp={() => {
                 if (canSend) return controller.followUp()
@@ -684,7 +771,7 @@
                 >
                   <Icon icon={PaperclipIcon} size={14} />
                 </IconButton>
-                {#if !chat?.isChild}
+                {#if !isChild}
                   <ChatFolder
                     {folderPath}
                     gone={folderGone}
