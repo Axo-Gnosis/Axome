@@ -148,10 +148,17 @@ export async function loadBackgrounds(): Promise<readonly BackgroundEntry[]> {
   return next
 }
 
-export async function readBackgroundHtml(id: string, expectedVersion?: string | null): Promise<string> {
+export function getCachedBackgroundHtml(id: string, expectedVersion?: string | null): string | null {
   const requestVersion = expectedVersion ?? getBackgroundVersion(id)
   const cached = htmlCache.get(id)
   if (cached && requestVersion !== null && cached.version === requestVersion) return cached.html
+  return null
+}
+
+export async function readBackgroundHtml(id: string, expectedVersion?: string | null): Promise<string> {
+  const requestVersion = expectedVersion ?? getBackgroundVersion(id)
+  const cached = getCachedBackgroundHtml(id, requestVersion)
+  if (cached !== null) return cached
   const content = await backend.backgrounds.read(id)
   if (requestVersion !== null && getBackgroundVersion(id) === requestVersion) {
     htmlCache.set(id, { version: requestVersion, html: content.html })

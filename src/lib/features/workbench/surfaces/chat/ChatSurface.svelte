@@ -2,12 +2,12 @@
   import { onMount, tick, untrack } from 'svelte'
   import * as Alert from '$lib/components/ui/alert'
   import { Button, IconButton } from '$lib/components/ui/button'
-  import ChatBackground from '$lib/features/backgrounds/ChatBackground.svelte'
   import {
     DEFAULT_BACKGROUND,
     EMPTY_BACKGROUND_LAYOUT_INPUT,
     NONE_BACKGROUND,
-    type BackgroundPhase
+    type BackgroundPhase,
+    type ChatBackgroundState
   } from '$lib/features/backgrounds/sandbox'
   import { resolveBackgroundForChat } from '$lib/features/backgrounds/state.svelte'
   import ChatEmptyStage from './ChatEmptyStage.svelte'
@@ -84,11 +84,13 @@
   let {
     entry,
     now,
-    compact = false
+    compact = false,
+    onBackgroundState
   }: {
     entry: ChatRegistryEntry
     now: number
     compact?: boolean
+    onBackgroundState?: (state: ChatBackgroundState) => void
   } = $props()
 
   // The caller keys this surface by chat, so the entry is fixed for its lifetime. Reading the prop
@@ -294,6 +296,20 @@
     return 'idle'
   })
   const backgroundMode = $derived(chat?.live.selected.mode ?? null)
+
+  $effect.pre(() => {
+    if (!onBackgroundState) return
+    onBackgroundState({
+      background: resolvedBackground,
+      active: turns.length > 0,
+      working: running,
+      phase: backgroundPhase,
+      turnCount: turns.length,
+      scrolled: conversationMetrics?.scrolled ?? false,
+      mode: backgroundMode,
+      layout: conversationMetrics ?? EMPTY_BACKGROUND_LAYOUT_INPUT
+    })
+  })
   let modelOpen = $state(false)
 
   onMount(() => {
@@ -516,23 +532,10 @@
   tabindex="-1"
   {@attach keys.listen}
   {@attach keys.scope(() => surface)}
-  class="relative flex min-h-0 flex-1 flex-col bg-ground"
+  class={compact ? 'relative flex min-h-0 flex-1 flex-col bg-ground' : 'relative flex min-h-0 flex-1 flex-col'}
 >
   <div class="relative flex min-h-0 flex-1 flex-row overflow-clip">
-    <!-- isolate scopes the background's negative z-index so it paints above this bg but under the transcript. -->
-    <div class="relative isolate flex min-h-0 min-w-0 flex-1 flex-col">
-      {#if !isChild}
-        <ChatBackground
-          background={resolvedBackground}
-          active={turns.length > 0}
-          working={running}
-          phase={backgroundPhase}
-          turnCount={turns.length}
-          scrolled={conversationMetrics?.scrolled ?? false}
-          mode={backgroundMode}
-          layout={conversationMetrics ?? EMPTY_BACKGROUND_LAYOUT_INPUT}
-        />
-      {/if}
+    <div class="relative flex min-h-0 min-w-0 flex-1 flex-col">
       <ExtensionDiagnostics {controller} />
       <Conversation
         bind:this={conversation}

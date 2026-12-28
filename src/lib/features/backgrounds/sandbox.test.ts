@@ -32,6 +32,8 @@ test('wrapBackgroundHtml injects CSP and bridge into full HTML documents right i
   const titleAt = out.indexOf('<title>Glow</title>')
   assert.ok(cspAt >= headEnd && cspAt < titleAt, 'CSP must precede user head tags')
   assert.ok(out.includes('data-axome-bridge'))
+  assert.ok(out.includes(`color-scheme:${darkState.polarity}`))
+  assert.ok(out.includes(`background:${darkState.colors.ground}`))
   assert.ok(out.includes('--color-accent'))
   assert.ok(out.includes('--chat-width'))
   assert.ok(out.includes('<canvas></canvas>'))

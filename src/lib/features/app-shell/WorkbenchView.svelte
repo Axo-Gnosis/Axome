@@ -12,6 +12,8 @@
   import { platform } from '$lib/platform'
   import { activateSidebar } from '$lib/features/folders/sidebar'
   import { Button } from '$lib/components/ui/button'
+  import ChatBackground from '$lib/features/backgrounds/ChatBackground.svelte'
+  import type { ChatBackgroundState } from '$lib/features/backgrounds/sandbox'
   import ChatSurface from '$lib/features/workbench/surfaces/chat/ChatSurface.svelte'
   import TerminalPreview from '$lib/features/workbench/surfaces/terminal/TerminalPreview.svelte'
   import { getTerminalPreview } from '$lib/features/workbench/surfaces/terminal/preview.svelte'
@@ -83,6 +85,7 @@
   let splitWorkspaceWidth = 1
 
   let effectiveRightRatio = $derived(customSplitRatio ?? 52)
+  let chatBackground = $state.raw<ChatBackgroundState | null>(null)
 
   $effect.pre(() => {
     const path = focusedFolderPath
@@ -108,14 +111,28 @@
   <!-- Main workspace: chat with optional split, or tabs at full width when chat is hidden -->
   <div bind:this={workspaceEl} class="flex min-h-0 min-w-0 flex-1 overflow-hidden">
     {#if !chatHidden}
+      <!-- isolate scopes ChatBackground's negative z-index so it paints above bg-ground but under ChatSurface,
+           while staying mounted across chat switches so iframes and WebGL canvases don't reload. -->
       <div
-        class="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+        class="relative isolate flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-ground"
         role="region"
         aria-label="Workbench surface"
       >
+        {#if chatEntry && chatBackground}
+          <ChatBackground
+            background={chatBackground.background}
+            active={chatBackground.active}
+            working={chatBackground.working}
+            phase={chatBackground.phase}
+            turnCount={chatBackground.turnCount}
+            scrolled={chatBackground.scrolled}
+            mode={chatBackground.mode}
+            layout={chatBackground.layout}
+          />
+        {/if}
         {#if chatEntry}
           {#key chatEntry}
-            <ChatSurface entry={chatEntry} now={chatNow()} />
+            <ChatSurface entry={chatEntry} now={chatNow()} onBackgroundState={(state) => (chatBackground = state)} />
           {/key}
         {:else}
           <div class="flex flex-1 flex-col items-center justify-center gap-3 text-muted">
@@ -202,7 +219,12 @@
             {/key}
           {:else if activeChatPanelView && visibleChatEntry}
             {#key visibleChatEntry}
-              <ChatPanel view={activeChatPanelView} entry={visibleChatEntry} now={chatNow()} memoryBank={memoryBank()} />
+              <ChatPanel
+                view={activeChatPanelView}
+                entry={visibleChatEntry}
+                now={chatNow()}
+                memoryBank={memoryBank()}
+              />
             {/key}
           {/if}
         </div>

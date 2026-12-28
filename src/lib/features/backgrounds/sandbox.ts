@@ -35,6 +35,17 @@ export const EMPTY_BACKGROUND_LAYOUT_INPUT: BackgroundLayoutInput = {
   composerHeight: 0
 }
 
+export interface ChatBackgroundState {
+  background: string
+  active: boolean
+  working: boolean
+  phase: BackgroundPhase
+  turnCount: number
+  scrolled: boolean
+  mode: string | null
+  layout: BackgroundLayoutInput
+}
+
 export interface BackgroundChatState {
   active: boolean
   working: boolean
@@ -187,6 +198,8 @@ function escapeInlineJson(value: unknown): string {
 
 function buildPreamble(initialState: BackgroundBridgeState): string {
   const initialJson = escapeInlineJson(initialState)
+  const scheme = initialState.polarity === 'light' ? 'light' : 'dark'
+  const ground = initialState.colors.ground
   const bridge = `(function(){
 var sentErr=false,sentReady=false;
 function apply(s){
@@ -195,7 +208,9 @@ var r=document.documentElement;
 if(s.cssVars&&typeof s.cssVars==='object'){
 for(var k in s.cssVars){if(k.indexOf('--color-')===0||k.indexOf('--chat-')===0)r.style.setProperty(k,String(s.cssVars[k]));}
 }
-r.dataset.theme=s.polarity==='light'?'light':'dark';
+var p=s.polarity==='light'?'light':'dark';
+r.dataset.theme=p;
+r.style.colorScheme=p;
 r.dataset.phase=typeof s.phase==='string'?s.phase:'empty';
 r.dataset.active=s.active?'true':'false';
 r.dataset.working=s.working?'true':'false';
@@ -221,14 +236,14 @@ window.addEventListener('unhandledrejection',function(e){var r=e&&e.reason;fail(
 window.addEventListener('message',function(e){if(e.source===window.parent&&e.data&&e.data.type==='axome:state')apply(e.data);});
 apply(${initialJson});
 window.addEventListener('load',function(){
-if(typeof requestAnimationFrame==='function'&&!document.hidden){requestAnimationFrame(ready);setTimeout(ready,500);}
+if(typeof requestAnimationFrame==='function'&&!document.hidden){requestAnimationFrame(function(){requestAnimationFrame(ready);});setTimeout(ready,500);}
 else{setTimeout(ready,0);}
 });
 })();`
   return [
     '<meta charset="utf-8">',
     `<meta http-equiv="Content-Security-Policy" content="${SANDBOX_CSP}">`,
-    '<style data-axome-base>html,body{margin:0;width:100%;height:100%;overflow:hidden;background:var(--color-ground);}</style>',
+    `<style data-axome-base>html{color-scheme:${scheme};}html,body{margin:0;width:100%;height:100%;overflow:hidden;background:${ground};background:var(--color-ground,${ground});}</style>`,
     `<script data-axome-bridge>${bridge}</script>`
   ].join('')
 }
