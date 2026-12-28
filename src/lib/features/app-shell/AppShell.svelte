@@ -22,7 +22,16 @@
     getTerminalFontSize,
     getUiFontFamily
   } from '$lib/features/settings/state/typography.svelte'
-  import { applyTerminalFont } from '$lib/features/terminal/xterm'
+  import {
+    applyDocumentTheme,
+    getDerivedTheme,
+    initSystemColorSchemeListener,
+    isThemeReady,
+    loadThemeFile
+  } from '$lib/features/theme/state.svelte'
+  import { loadBackgrounds } from '$lib/features/backgrounds/state.svelte'
+  import { applyMonacoTheme } from '$lib/features/editor/renderers/monaco/core/monacoTheme'
+  import { applyTerminalFont, applyTerminalTheme } from '$lib/features/terminal/xterm'
   import * as Tooltip from '$lib/components/ui/tooltip'
   import { initWindowDecorations } from './windowDecorations.svelte'
   import { openExtensionSettings } from '$lib/features/settings/dialog/actions'
@@ -53,6 +62,15 @@
 
   $effect(() => void applyTerminalFont(getTerminalFontFamily(), getTerminalFontSize()))
 
+  $effect(() => {
+    if (!isThemeReady()) return
+    const theme = getDerivedTheme()
+    applyDocumentTheme(theme)
+    applyTerminalTheme(theme.xterm)
+    applyMonacoTheme(theme)
+    void platform.native?.window.setTheme(theme.polarity).catch(() => {})
+  })
+
   // Settings diagnostics are app-global; re-read whenever the active folder changes.
   $effect(() => {
     ensureSettingsDiagnosticsListener(getActiveFolderPath)
@@ -73,6 +91,7 @@
     const cleanupMachines = initMachines()
     const cleanupDeepLinks = native ? initDeepLinks() : undefined
     const cleanupWindowDecorations = initWindowDecorations()
+    const cleanupSystemTheme = initSystemColorSchemeListener()
     const unbindLspTextOpener = bindLspTextOpener((folderPath, filePath, reveal) =>
       openTextFile(folderPath, filePath, { temporary: true, reveal })
     )
@@ -85,6 +104,12 @@
         refreshChatModels(event)
         refreshShellListings(event)
       }),
+      backend.theme.onChanged(
+        () => void loadThemeFile().catch((error) => console.warn('Failed to reload theme.jsonc', error))
+      ),
+      backend.backgrounds.onChanged(
+        () => void loadBackgrounds().catch((error) => console.warn('Failed to reload backgrounds', error))
+      ),
       backend.axo.onModelsChanged(({ server }) => void refreshCatalogs(server)),
       backend.axo.onExtensionsChanged(({ server }) => void refreshCatalogs(server)),
       backend.axo.onUsageChanged(({ server }) => refreshAccountUsage(server)),
@@ -114,6 +139,8 @@
     ]
 
     void reloadSettings()
+    void loadThemeFile().catch((error) => console.warn('Failed to load theme.jsonc', error))
+    void loadBackgrounds().catch((error) => console.warn('Failed to load backgrounds', error))
 
     const cleanupShortcuts = setupGlobalShortcuts()
 
@@ -122,6 +149,7 @@
       cleanupMachines()
       cleanupDeepLinks?.()
       cleanupWindowDecorations()
+      cleanupSystemTheme()
       unbindLspTextOpener()
       cleanupShortcuts()
       for (const listener of listeners) listener.then((cleanup) => cleanup()).catch(() => {})

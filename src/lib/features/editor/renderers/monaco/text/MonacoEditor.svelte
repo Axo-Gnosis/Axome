@@ -24,7 +24,7 @@
     unregisterMountedTextSurface,
     type MountedTextSurfaceController
   } from '$lib/features/workbench/surfaces/text/buffers.svelte'
-  import { AXOME_THEME_NAME } from '$lib/features/editor/renderers/monaco/core/monacoTheme'
+  import { AXOME_THEME_NAME } from '$lib/utils/syntaxHighlight'
   import { loadMonaco } from '$lib/features/editor/renderers/monaco/core/monaco'
   import { ensureFolderLanguageSupport } from '$lib/features/editor/renderers/monaco/core/languageSupport'
   import { CODE_LINE_HEIGHT, getCodeFontFamily, getCodeFontSize } from '$lib/features/settings/state/typography.svelte'

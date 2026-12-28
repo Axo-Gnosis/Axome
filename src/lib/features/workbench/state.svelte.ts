@@ -1,6 +1,7 @@
 // Chat selection and folder claims are serialized together. Switching views never stops live work.
 import { backend } from '$lib/api/backend'
 import { outcomeUnknown } from '$lib/api/client.protocol'
+import { hasContent } from '$lib/features/chat/parts/parts'
 import { relocateDraftParts } from '$lib/features/chat/elements/prompt-input/attachments'
 import * as chats from '$lib/features/chat/registry'
 import { confirmAsync } from '$lib/features/confirm/service.svelte'
@@ -15,6 +16,7 @@ import type { ChatItemId, OpenChatItem } from '$lib/features/chat/identity'
 import {
   bindChatSession,
   getDraft,
+  getOpenItems,
   getRecoverableSeed,
   getSelectedItem,
   getSelectionRevision,
@@ -93,7 +95,7 @@ export function recoverSeed(id: ChatItemId): Promise<ChatItemId | null> {
   return focusFolder(
     item.folderPath,
     () => {
-      selectOpenItem(id)
+      selectChatItem(item)
       const controller = chats.getController(id)!
       // A new surface attaches on mount, but a previously failed attachment needs an explicit retry.
       if (controller.connection === 'closed') void controller.attach().catch(() => {})
@@ -152,6 +154,58 @@ export async function newChat(): Promise<ChatItemId | null> {
     return await focusWithDraft(null, selectedId, { resolve: true, when })
   } catch (error) {
     notify.error('Could not start chat', getErrorMessage(error))
+    return null
+  }
+}
+
+const BACKGROUND_MODE_PREFIX = '/axome:background '
+const BACKGROUND_MODE_RE = /^\/axome:background(?:\s|$)/
+
+/** Open a Space chat pre-seeded with the hidden custom-background creator mode. */
+export async function startBackgroundCreatorChat(): Promise<ChatItemId | null> {
+  const seed: ChatPart[] = [{ type: 'text', text: BACKGROUND_MODE_PREFIX }]
+  const draft = getDraft()
+  const controller = draft ? chats.getController(draft.key) : undefined
+  try {
+    const space = await backend.chats.home(null)
+    const existing = getOpenItems().find((item) => {
+      if (item.folderPath !== space) return false
+      const itemController = chats.getController(item.key)
+      if (itemController?.hasJournal) return false
+      const first = itemController?.draft[0]
+      return first?.type === 'text' && BACKGROUND_MODE_RE.test(first.text)
+    })
+    if (existing) {
+      return await focusFolder(
+        space,
+        () => {
+          const id = selectChatItem(existing)
+          const existingController = chats.getController(id)
+          if (existingController?.connection === 'closed') void existingController.attach().catch(() => {})
+          return id
+        },
+        { resolve: true }
+      )
+    }
+    if (!draft || !controller?.hasUnsentWork) {
+      return await focusWithDraft(space, selectedId, {
+        resolve: true,
+        seed,
+        offlineHome: false,
+        recordProject: false
+      })
+    }
+    return await focusFolder(
+      space,
+      (path) => {
+        const id = selectChatItem(retainSeed(path, 'Background'))
+        chats.getController(id)!.draft = seed
+        return id
+      },
+      { resolve: true }
+    )
+  } catch (error) {
+    notify.error('Could not start background chat', getErrorMessage(error))
     return null
   }
 }
@@ -215,7 +269,7 @@ function confirmMove(host: string | null, path: string, incompatible: string[], 
 async function focusWithDraft<T>(
   folderPath: string | null,
   open: (folderPath: string) => T | Promise<T>,
-  options: SplitOptions & { split?: boolean; seed?: ChatPart[] }
+  options: SplitOptions & { split?: boolean; seed?: ChatPart[]; offlineHome?: boolean; recordProject?: boolean }
 ): Promise<T | null> {
   const initial = getDraft()
   const held = initial && chats.getController(initial.key)
@@ -241,7 +295,7 @@ async function focusWithDraft<T>(
       release = controller.holdDraftMove()
     }
     const host = hostOf(draft.folderPath)
-    const offlineHome = folderPath === null
+    const offlineHome = options.offlineHome ?? folderPath === null
     const preview = () => relocateDraftParts(controller.draft, draft.folderPath, path)
     const { incompatible } = preview()
     // Keep later text edits but never remove a reference that wasn't in the prompt.
@@ -278,7 +332,7 @@ async function focusWithDraft<T>(
     return await focusFolder(
       folderPath ?? (await backend.chats.home(null)),
       (path) => {
-        if (folderPath !== null) recordProjectOpened(path)
+        if (options.recordProject ?? folderPath !== null) recordProjectOpened(path)
         return open(path)
       },
       { ...options, prepare }
@@ -291,7 +345,9 @@ async function focusWithDraft<T>(
 function selectDraft(path: string, parts: ChatPart[], seed: ChatPart[] = []): boolean {
   const id = selectChatItem(retainDraft(path))
   const controller = chats.getController(id)!
-  if (parts.length || seed.length) controller.draft = [...controller.draft, ...parts, ...seed]
+  if (parts.length || seed.length) {
+    controller.draft = hasContent(controller.draft) ? [...controller.draft, ...parts, ...seed] : [...parts, ...seed]
+  }
   return true
 }
 

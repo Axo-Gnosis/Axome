@@ -89,7 +89,7 @@ fn parts_text(parts: &[axo::PromptPart]) -> String {
     result
 }
 
-pub(super) fn command(value: axo::CommandInfo) -> ChatCommand {
+fn command(value: axo::CommandInfo, hidden: bool) -> ChatCommand {
     ChatCommand {
         name: value.name,
         description: value.description,
@@ -98,6 +98,7 @@ pub(super) fn command(value: axo::CommandInfo) -> ChatCommand {
             .as_deref()
             .and_then(ExtensionOrigin::parse)
             .map(|origin| origin.id.to_owned()),
+        hidden,
         policy: match value.policy {
             axo::CommandPolicy::Alongside => ChatCommandPolicy::Alongside,
             axo::CommandPolicy::WhenIdle => ChatCommandPolicy::WhenIdle,
@@ -114,13 +115,37 @@ pub(super) fn command(value: axo::CommandInfo) -> ChatCommand {
     }
 }
 
-/// A mode marked `axome: { plan: true }` in its frontmatter gets Axome's Plan view.
-pub(super) fn mode_is_plan(mode: &axo::ModeSpec) -> bool {
+pub(super) fn commands(session: &axo::Session) -> Vec<ChatCommand> {
+    let modes = session.modes();
+    session
+        .commands()
+        .into_iter()
+        .map(|cmd| {
+            let hidden = matches!(cmd.kind, axo::CommandKind::Mode { .. })
+                && modes
+                    .iter()
+                    .any(|mode| mode.name == cmd.name && mode_is_hidden(mode));
+            command(cmd, hidden)
+        })
+        .collect()
+}
+
+fn mode_flag(mode: &axo::ModeSpec, flag: &str) -> bool {
     mode.extra
         .get("axome")
-        .and_then(|value| value.get("plan"))
+        .and_then(|value| value.get(flag))
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false)
+}
+
+/// A mode marked `axome: { plan: true }` in its frontmatter gets Axome's Plan view.
+pub(super) fn mode_is_plan(mode: &axo::ModeSpec) -> bool {
+    mode_flag(mode, "plan")
+}
+
+/// A mode marked `axome: { hidden: true }` stays out of `/` autocomplete and the toolbox.
+pub(super) fn mode_is_hidden(mode: &axo::ModeSpec) -> bool {
+    mode_flag(mode, "hidden")
 }
 
 pub(super) fn thinking_to_wire(level: ThinkingLevel) -> ChatThinking {
@@ -1660,6 +1685,7 @@ pub(super) fn toolbox(session: &axo::Session, folder: &Path) -> ChatToolbox {
         modes: session
             .modes()
             .iter()
+            .filter(|m| !mode_is_hidden(m))
             .map(|m| ChatModeInfo {
                 name: m.name.clone(),
                 description: m.description.clone(),
@@ -1777,13 +1803,16 @@ mod tests {
                 },
             ),
         ] {
-            let projected = command(axo::CommandInfo {
-                name: "notes".into(),
-                description: String::new(),
-                policy: axo::CommandPolicy::Alongside,
-                origin: label.map(str::to_owned),
-                kind,
-            });
+            let projected = command(
+                axo::CommandInfo {
+                    name: "notes".into(),
+                    description: String::new(),
+                    policy: axo::CommandPolicy::Alongside,
+                    origin: label.map(str::to_owned),
+                    kind,
+                },
+                false,
+            );
             assert_eq!(
                 serde_json::to_value(projected).unwrap()["origin"],
                 serde_json::json!(expected)

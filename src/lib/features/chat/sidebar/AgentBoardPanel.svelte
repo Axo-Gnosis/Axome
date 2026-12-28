@@ -10,18 +10,8 @@
   import { Button, IconButton } from '$lib/components/ui/button'
   import { DisclosureChevron } from '$lib/components/ui/disclosure-chevron'
   import { Spinner } from '$lib/components/ui/progress'
-  import {
-    buildAgentRoster,
-    groupAgentTeams,
-    stopAgentJob,
-    teamKey
-  } from '$lib/features/chat/agentRoster'
-  import {
-    getBoardStore,
-    loadOlderBoard,
-    markBoardRead,
-    retainBoard
-  } from '$lib/features/chat/board.svelte'
+  import { buildAgentRoster, groupAgentTeams, stopAgentJob, teamKey } from '$lib/features/chat/agentRoster'
+  import { getBoardStore, loadOlderBoard, markBoardRead, retainBoard } from '$lib/features/chat/board.svelte'
   import type { ChatController } from '$lib/features/chat/controller.svelte'
   import AgentRosterRow from '$lib/features/chat/elements/AgentRosterRow.svelte'
   import { formatCount } from '$lib/features/chat/format'
@@ -186,7 +176,9 @@
 <SidebarPanel title="Agent Board">
   {#snippet headerActions()}
     {#if activeAgents.length > 0}
-      <span class="inline-flex items-center gap-1.5 rounded-full bg-accent-bg px-2 py-0.5 font-mono text-2xs text-accent tabular-nums">
+      <span
+        class="inline-flex items-center gap-1.5 rounded-full bg-accent-bg px-2 py-0.5 font-mono text-2xs text-accent tabular-nums"
+      >
         <Spinner size={10} />
         {activeAgents.length} live
       </span>
@@ -237,7 +229,7 @@
           <div class={activeAgents.length > 0 ? 'border-t border-edge/60' : ''}>
             <button
               type="button"
-              class="flex h-7 w-full cursor-pointer items-center gap-1.5 px-2.5 text-left font-mono text-2xs text-muted hover:bg-raised/40 hover:text-fg focus-visible:shadow-focus-ring focus-visible:outline-none"
+              class="flex h-7 w-full cursor-pointer items-center gap-1.5 px-2.5 text-left font-mono text-2xs text-muted hover:bg-fg/6 hover:text-fg focus-visible:shadow-focus-ring focus-visible:outline-none"
               onclick={() => (showIdleAgents = !showIdleAgents)}
             >
               <DisclosureChevron open={showIdleAgents} size={12} class="shrink-0" />
@@ -281,7 +273,7 @@
       class="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto px-3.5 py-3"
     >
       {#if store?.error}
-        <div class="rounded-lg border border-danger-border bg-danger-bg px-3 py-2 text-xs text-danger-bright">
+        <div class="rounded-lg border border-danger/40 bg-danger-bg px-3 py-2 text-xs text-danger-bright">
           {store.error}
         </div>
       {/if}

@@ -45,6 +45,8 @@ import type {
   AxoLoginStatus,
   AxoKeywordInfo,
   AppRuntimeInfo,
+  BackgroundContent,
+  BackgroundEntry,
   RelayConfig,
   RelayProbe,
   ServerConfigView,
@@ -145,7 +147,9 @@ import type {
   ShortcutsFilePayload,
   StashEntry,
   TaskDefinition,
-  TerminalIdentity
+  TerminalIdentity,
+  ThemeFile,
+  ThemeFilePayload
 } from '$lib/types/backend'
 
 // Keep the command names and argument shapes at the host facade boundary.
@@ -420,12 +424,7 @@ export const backend = {
     killJob(folderPath: string, sessionId: string, jobId: string): Promise<boolean> {
       return call<boolean>('chat_kill_job', { folderPath, sessionId, jobId })
     },
-    boardPost(
-      folderPath: string,
-      rootSessionId: string,
-      text: string,
-      wake: string[] | null = null
-    ): Promise<void> {
+    boardPost(folderPath: string, rootSessionId: string, text: string, wake: string[] | null = null): Promise<void> {
       return call<void>('chat_board_post', { folderPath, rootSessionId, text, wake })
     },
     boardHistory(
@@ -513,11 +512,7 @@ export const backend = {
     attach(params: ChatAttachParams, sinks: ChatSinks): StreamHandle<void> {
       return getHostClient().attachChat(params, sinks)
     },
-    attachBoard(
-      folderPath: string,
-      rootSessionId: string,
-      onEvent: (event: ChatBoardEvent) => void
-    ): () => void {
+    attachBoard(folderPath: string, rootSessionId: string, onEvent: (event: ChatBoardEvent) => void): () => void {
       const handle = getHostClient().attachBoard(
         { attachId: crypto.randomUUID(), folderPath, rootSessionId },
         { onEvent }
@@ -1124,6 +1119,36 @@ export const backend = {
     },
     setGlobal(value: unknown): Promise<ShortcutsFilePayload> {
       return call<ShortcutsFilePayload>('shortcuts_set_global', { value })
+    }
+  },
+
+  theme: {
+    createGlobalFile(): Promise<SettingsFileResult> {
+      return call('theme_create_global_file')
+    },
+    getGlobal(): Promise<ThemeFilePayload> {
+      return call<ThemeFilePayload>('theme_get_global')
+    },
+    setGlobal(theme: ThemeFile): Promise<ThemeFilePayload> {
+      return call<ThemeFilePayload>('theme_set_global', { theme })
+    },
+    onChanged(handler: () => void): Promise<Unsubscribe> {
+      return getHostClient().subscribe('theme-changed', handler)
+    }
+  },
+
+  backgrounds: {
+    list(): Promise<BackgroundEntry[]> {
+      return call<BackgroundEntry[]>('backgrounds_list')
+    },
+    read(id: string): Promise<BackgroundContent> {
+      return call<BackgroundContent>('backgrounds_read', { id })
+    },
+    ensureDir(): Promise<SettingsFileResult> {
+      return call<SettingsFileResult>('backgrounds_ensure_dir')
+    },
+    onChanged(handler: () => void): Promise<Unsubscribe> {
+      return getHostClient().subscribe('backgrounds-changed', handler)
     }
   },
 

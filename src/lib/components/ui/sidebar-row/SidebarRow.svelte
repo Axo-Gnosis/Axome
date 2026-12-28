@@ -36,13 +36,13 @@
         false: ''
       },
       pressed: {
-        true: 'bg-raised',
+        true: 'bg-fg/10',
         false: ''
       }
     },
     compoundVariants: [
       { behavior: ['action', 'disclosure'], on: 'ground', class: 'hover:bg-surface' },
-      { behavior: ['action', 'disclosure'], on: 'surface', class: 'hover:bg-raised' },
+      { behavior: ['action', 'disclosure'], on: 'surface', class: 'hover:bg-fg/8' },
       { behavior: ['action', 'disclosure'], tone: 'muted', class: 'hover:text-bright' }
     ],
     defaultVariants: {

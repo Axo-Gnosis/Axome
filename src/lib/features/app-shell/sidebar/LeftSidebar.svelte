@@ -165,7 +165,7 @@
           type="button"
           variant="text"
           size="xs"
-          class="h-7 min-w-0 shrink justify-start truncate rounded-md px-1 py-0 text-left text-lg leading-none font-black tracking-wider text-bright uppercase hover:text-max"
+          class="h-7 min-w-0 shrink justify-start truncate rounded-md px-1 py-0 text-left text-lg leading-none font-black tracking-wider text-bright uppercase hover:text-accent"
           onclick={() => void newChat()}
           title="New chat in Space"
         >
@@ -175,7 +175,7 @@
 
       <div class="flex items-center gap-0.5">
         {#if getRecoverableSeeds().length}
-          <IconButton size="md" tooltip="Recover plan chat" onclick={() => void chooseSeedRecovery()}>
+          <IconButton size="md" tooltip="Recover unsent chat" onclick={() => void chooseSeedRecovery()}>
             <Icon icon={HistoryIcon} size={15} />
           </IconButton>
         {/if}

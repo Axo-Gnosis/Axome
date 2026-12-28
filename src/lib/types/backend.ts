@@ -873,6 +873,7 @@ export type ChatCommand = {
   description: string
   policy: ChatCommandPolicy
   origin: string | null
+  hidden?: boolean
 } & ChatCommandKind
 
 export interface ChatSkillInfo {
@@ -1151,8 +1152,41 @@ export interface PinnedUsageLimit {
   limitId: string
 }
 
+export type ThemeMode = 'system' | 'light' | 'dark'
+
+export interface ThemePalette {
+  background: string
+  foreground: string
+  accent: string
+}
+
+export interface ThemeFile {
+  light: ThemePalette
+  dark: ThemePalette
+}
+
+export interface ThemeFilePayload {
+  path: string
+  loaded: boolean
+  readOnly: boolean
+  theme: ThemeFile
+}
+
+export interface BackgroundEntry {
+  id: string
+  name: string
+  version: string
+}
+
+export interface BackgroundContent {
+  id: string
+  html: string
+}
+
 export interface WindowSettings {
-  theme: string
+  theme: ThemeMode
+  background?: string
+  backgroundOpacity?: number
   showSubscriptionsApplet?: boolean
   subscriptionsWarnAt?: number | null
   subscriptionsPinnedLimits?: Record<string, PinnedUsageLimit>

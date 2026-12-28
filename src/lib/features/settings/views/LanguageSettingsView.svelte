@@ -182,7 +182,7 @@
               </span>
             </div>
             {#if status.status === 'missing' && status.message}
-              <div class="flex items-center gap-2 bg-danger-bg/40 py-2 text-sm text-danger-bright">
+              <div class="flex items-center gap-2 bg-danger-bg py-2 text-sm text-danger-bright">
                 <Icon icon={AlertCircleIcon} size={14} />
                 <span>{status.message}</span>
               </div>

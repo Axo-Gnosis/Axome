@@ -81,6 +81,14 @@ export function createAutoSaver() {
       const timeout = setTimeout(() => runTask(key, task), 400)
       timers.set(key, { timeout, task })
       settle()
+    },
+    runNow(key: string, task: () => Promise<unknown>) {
+      const existing = timers.get(key)
+      if (existing) {
+        clearTimeout(existing.timeout)
+        timers.delete(key)
+      }
+      runTask(key, task)
     }
   }
 }

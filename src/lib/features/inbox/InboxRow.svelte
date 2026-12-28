@@ -8,6 +8,7 @@
   import Icon from '$lib/icons/Icon.svelte'
   import { modelName } from '$lib/features/chat/format'
   import { displayLocation } from '$lib/features/machines/state.svelte'
+  import { getActivePolarity } from '$lib/features/theme/state.svelte'
   import { markChatDone, reopenChat, stopChat } from '$lib/features/workbench/actions.svelte'
   import { moveChatFrom } from '$lib/features/workbench/destination'
   import { openChat } from '$lib/features/workbench/state.svelte'
@@ -44,7 +45,7 @@
   const reason = $derived(describeRow(item))
   const status = $derived(statusText(item, reason))
   const location = $derived(displayLocation(item.folderPath))
-  const pathColor = $derived(getPathColor(item.folderPath))
+  const pathColor = $derived(getPathColor(item.folderPath, getActivePolarity()))
   const singleLine = $derived(!searching && !rowNeedsSecondLine(item, reason, branch))
   const hasQuickAction = $derived(can.canStop || can.canFinish)
   const action = $derived(busy ? { label: 'Stop', icon: StopIcon } : { label: 'Done', icon: CheckIcon })
@@ -79,7 +80,7 @@
 </script>
 
 {#snippet actions()}
-  <IconButton class="hover:bg-overlay" tooltip={action.label} onclick={finish}>
+  <IconButton class="hover:bg-fg/10" tooltip={action.label} onclick={finish}>
     <Icon icon={action.icon} size={12} />
   </IconButton>
 {/snippet}

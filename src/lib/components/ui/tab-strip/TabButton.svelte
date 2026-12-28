@@ -34,7 +34,7 @@
   type="button"
   class={cn(
     'group relative flex h-full shrink-0 cursor-pointer items-center gap-1.5 border-r border-edge/50 pr-1.5 pl-2.5 text-xs focus-visible:shadow-focus-ring focus-visible:outline-none',
-    active ? 'bg-ground text-bright' : 'bg-transparent text-muted hover:bg-raised/60 hover:text-fg',
+    active ? 'bg-ground text-bright' : 'bg-transparent text-muted hover:bg-fg/6 hover:text-fg',
     !onClose && 'pr-2.5',
     className
   )}
@@ -48,7 +48,7 @@
   {#if onClose}
     <span
       class={cn(
-        'flex size-5 shrink-0 items-center justify-center rounded-sm text-muted hover:bg-overlay hover:text-bright focus-visible:opacity-100 focus-visible:shadow-focus-ring focus-visible:outline-none',
+        'flex size-5 shrink-0 items-center justify-center rounded-sm text-muted hover:bg-fg/10 hover:text-bright focus-visible:opacity-100 focus-visible:shadow-focus-ring focus-visible:outline-none',
         active ? 'opacity-70 group-hover:opacity-100' : 'opacity-0 group-hover:opacity-100'
       )}
       role="button"

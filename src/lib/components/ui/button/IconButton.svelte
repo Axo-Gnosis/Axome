@@ -28,7 +28,7 @@
   // slot (DropdownMenu.Trigger, Popover.Trigger, Tooltip.Trigger) that
   // needs the class string rather than a nested element.
   export const iconButtonVariants = tv({
-    base: 'inline-flex items-center justify-center rounded-lg bg-transparent border-none text-muted cursor-pointer transition-colors hover:bg-surface hover:text-bright focus-visible:shadow-focus-ring focus-visible:outline-none disabled:pointer-events-none disabled:opacity-50',
+    base: 'inline-flex items-center justify-center rounded-lg bg-transparent border-none text-muted cursor-pointer transition-colors hover:bg-fg/8 hover:text-bright focus-visible:shadow-focus-ring focus-visible:outline-none disabled:pointer-events-none disabled:opacity-50',
     variants: {
       size: {
         sm: 'w-5 h-5 p-0',
@@ -39,7 +39,7 @@
         danger: 'hover:bg-danger/15 hover:text-danger-bright'
       },
       active: {
-        true: 'bg-surface text-bright hover:bg-surface hover:text-bright',
+        true: 'bg-fg/12 text-bright hover:bg-fg/12 hover:text-bright',
         false: ''
       }
     },

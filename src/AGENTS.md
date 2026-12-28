@@ -32,8 +32,8 @@
 - Use Tailwind utility classes for all styling. Do not add scoped `<style>` blocks unless Tailwind cannot express the rule (e.g. pseudo-elements, complex child selectors).
 - When CSS is unavoidable, use `@apply` with design tokens from `src/app.css` instead of raw hex values.
 - Design tokens are defined in `src/app.css` under `@theme`. Use semantic names (`bg-surface`, `text-muted`, `border-edge`) not raw colors.
-- The color palette is a warm base16 scheme. All palette colors are available as Tailwind utilities (e.g. `text-accent`, `bg-danger-bg`, `text-success`).
-- Surface hierarchy: `ground` (darkest) → `surface` → `raised` → `overlay` (lightest).
+- The color palette is derived dynamically at runtime from 3 seed colors (`background`, `foreground`, `accent`) in both dark and light modes (`src/lib/features/theme/`). All semantic tokens are available as Tailwind utilities (e.g. `text-accent`, `bg-danger-bg`, `text-success`, `text-on-accent`, `bg-scrim`).
+- Surface hierarchy (3 tiers): `ground` (canvas) -> `surface` (chrome/cards/chips/inputs) -> `raised` (floating dialogs/popovers/menus/tooltips). Use translucent `fg` tints (`hover:bg-fg/6`, `hover:bg-fg/8`) for surface-agnostic hover fills, `text-on-accent` (not `text-ground`) for ink on filled accent controls, and `bg-scrim` for modal backdrops.
 - Use `group` + `group-hover:` for parent-hover-reveals (e.g. remove buttons).
 - Virtualized lists may instead mount row actions from hover/focus state, so they are not built for every visible row (e.g. `FileTreeItems.svelte`).
 - Use `transition-colors` for hover/focus color transitions — except swept lists (tree/list rows, menu items, nav lists), which take no hover transition at all (VS Code-style instant highlight) so fast mouse sweeps track the cursor.

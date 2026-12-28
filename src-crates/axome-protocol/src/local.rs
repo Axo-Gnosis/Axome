@@ -6,6 +6,8 @@ const APP_DIR: &str = "axome";
 pub const SETTINGS_FILE: &str = "settings.jsonc";
 const SHORTCUTS_FILE: &str = "shortcuts.jsonc";
 const MODELS_FILE: &str = "models.jsonc";
+const THEME_FILE: &str = "theme.jsonc";
+const BACKGROUNDS_DIR: &str = "backgrounds";
 
 /// File the running service publishes so same-user clients can find it.
 pub const SERVICE_ENDPOINT_FILE: &str = "service.json";
@@ -86,6 +88,14 @@ impl HostDirs {
         self.config.join(SHORTCUTS_FILE)
     }
 
+    pub fn theme_path(&self) -> PathBuf {
+        self.config.join(THEME_FILE)
+    }
+
+    pub fn backgrounds_dir(&self) -> PathBuf {
+        self.config.join(BACKGROUNDS_DIR)
+    }
+
     /// Downloaded model files, shared by memory and predictive text.
     pub fn local_models_dir(&self) -> PathBuf {
         self.data.join("models")
@@ -156,6 +166,14 @@ mod tests {
         assert_eq!(
             dirs.shortcuts_path(),
             PathBuf::from("/tmp/host/config/shortcuts.jsonc")
+        );
+        assert_eq!(
+            dirs.theme_path(),
+            PathBuf::from("/tmp/host/config/theme.jsonc")
+        );
+        assert_eq!(
+            dirs.backgrounds_dir(),
+            PathBuf::from("/tmp/host/config/backgrounds")
         );
     }
 }

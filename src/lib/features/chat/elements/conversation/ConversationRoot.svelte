@@ -1,3 +1,15 @@
+<script module lang="ts">
+  export interface ConversationMetrics {
+    width: number
+    height: number
+    chatLeft: number
+    chatWidth: number
+    headerHeight: number
+    composerHeight: number
+    scrolled: boolean
+  }
+</script>
+
 <script lang="ts">
   import { tick, untrack, type Snippet } from 'svelte'
   import {
@@ -33,6 +45,7 @@
     children,
     footer,
     onAskVisibility,
+    onMetrics,
     scrollState = { reading: null },
     rowMemory
   }: {
@@ -50,6 +63,8 @@
     children?: Snippet
     footer?: Snippet
     onAskVisibility?: (visibleCallIds: string[]) => void
+    /** Reports live pane/column geometry and scroll state (used by chat backgrounds). */
+    onMetrics?: (metrics: ConversationMetrics) => void
     /** Optional bookmark belonging to the mounted transcript's tab, not its DOM. */
     scrollState?: TranscriptScrollState
     /** Open/closed row state belonging to the transcript's tab; omitted, it lasts as long as this mount. */
@@ -62,8 +77,62 @@
   // svelte-ignore state_referenced_locally
   setTranscriptRowMemory(rowMemory)
 
+  let rootEl = $state<HTMLDivElement | undefined>()
+  let headerEl = $state<HTMLDivElement | undefined>()
+  let columnEl = $state<HTMLDivElement | undefined>()
+  let footerEl = $state<HTMLDivElement | undefined>()
   let viewport: HTMLDivElement | undefined
   let transcript: HTMLDivElement | undefined
+  let lastMetrics: ConversationMetrics | null = null
+
+  function emitMetrics(): void {
+    if (!onMetrics || !rootEl || !columnEl) return
+    const rootRect = rootEl.getBoundingClientRect()
+    const colRect = columnEl.getBoundingClientRect()
+    const width = Math.max(0, Math.round(rootRect.width))
+    const height = Math.max(0, Math.round(rootRect.height))
+    const chatLeft = Math.max(0, Math.round(colRect.left - rootRect.left))
+    const chatWidth = Math.max(0, Math.round(colRect.width))
+    const next: ConversationMetrics = {
+      width,
+      height,
+      chatLeft,
+      chatWidth,
+      headerHeight: headerEl ? Math.max(0, Math.round(headerEl.getBoundingClientRect().height)) : 0,
+      composerHeight: footerEl ? Math.max(0, Math.round(footerEl.getBoundingClientRect().height)) : 0,
+      scrolled
+    }
+    if (
+      lastMetrics &&
+      lastMetrics.width === next.width &&
+      lastMetrics.height === next.height &&
+      lastMetrics.chatLeft === next.chatLeft &&
+      lastMetrics.chatWidth === next.chatWidth &&
+      lastMetrics.headerHeight === next.headerHeight &&
+      lastMetrics.composerHeight === next.composerHeight &&
+      lastMetrics.scrolled === next.scrolled
+    ) {
+      return
+    }
+    lastMetrics = next
+    onMetrics(next)
+  }
+
+  $effect(() => {
+    if (!onMetrics || !rootEl || !columnEl) {
+      lastMetrics = null
+      return
+    }
+    const targets = [rootEl, columnEl, headerEl, footerEl].filter((el): el is HTMLDivElement => !!el)
+    const observer = new ResizeObserver(() => emitMetrics())
+    for (const target of targets) observer.observe(target)
+    untrack(() => emitMetrics())
+    return () => {
+      observer.disconnect()
+      lastMetrics = null
+    }
+  })
+
   let restoredReading = untrack(() => scrollState.reading)
   const windowed = untrack(
     () =>
@@ -81,6 +150,12 @@
   let viewportWidth = $state(0)
   let viewportHeight = $state(0)
   const showRail = $derived(rail && turns.length > 0 && viewportWidth >= 560 && viewportHeight >= 160)
+
+  $effect(() => {
+    void scrolled
+    void showRail
+    if (onMetrics) emitMetrics()
+  })
   // While moving with the keyboard the rail follows the highlight, not the scroll position.
   const railTurnId = $derived.by(() => {
     if (!nav.visible || nav.active === null) return activeTurnId
@@ -653,6 +728,7 @@
 
 <!-- Scroller sits strictly above the composer so messages clip cleanly at its top pixel with no opaque backdrop. -->
 <div
+  bind:this={rootEl}
   data-slot="conversation"
   role="region"
   aria-label="Conversation"
@@ -661,14 +737,8 @@
 >
   {#if header}
     <!-- Spans the pane, not the transcript column: the header names the whole view. -->
-    <div class="shrink-0 px-2">
-      <!-- The mirror of the composer's fade: turns dissolve under the header instead of cutting off. -->
-      <div
-        class={cn(
-          'relative z-10 after:pointer-events-none after:absolute after:inset-x-0 after:top-full after:h-8 after:bg-linear-to-b after:from-ground after:from-20% after:to-transparent after:transition-opacity after:duration-fast',
-          !scrolled && 'after:opacity-0'
-        )}
-      >
+    <div bind:this={headerEl} class="shrink-0 px-2">
+      <div class="relative z-10">
         {@render header()}
       </div>
     </div>
@@ -677,12 +747,14 @@
     <div
       bind:this={viewport}
       class={cn(
-        'min-h-0 flex-1 scrollbar-none overflow-y-auto px-4 [overflow-anchor:none]',
+        'conversation-scroll-mask min-h-0 flex-1 scrollbar-none overflow-y-auto px-4 [overflow-anchor:none]',
         showRail && viewportWidth < 1080 && 'pr-7'
       )}
+      style:--conversation-fade-top={scrolled ? 0 : 1}
+      style:--conversation-fade-bottom={atBottom ? 1 : 0}
       onscroll={updateAtBottom}
     >
-      <div class="mx-auto flex min-h-full w-full max-w-5xl flex-col" {@attach pinToBottom}>
+      <div bind:this={columnEl} class="mx-auto flex min-h-full w-full max-w-5xl flex-col" {@attach pinToBottom}>
         <!-- Holds keyboard focus while moving through stops; the highlight is drawn by the stops. -->
         <div
           bind:this={transcript}
@@ -719,14 +791,9 @@
     {/if}
   </div>
 
-  <div class="shrink-0 px-4">
+  <div bind:this={footerEl} class="shrink-0 px-4">
     <!-- Isolate negative layers so the scroll control's shadow stays behind the composer, not the page. -->
-    <div
-      class={cn(
-        'relative isolate mx-auto w-full max-w-5xl pb-4 before:pointer-events-none before:absolute before:inset-x-0 before:bottom-full before:-z-10 before:h-8 before:bg-linear-to-t before:from-ground before:from-20% before:to-transparent before:transition-opacity before:duration-fast',
-        atBottom && 'before:opacity-0'
-      )}
-    >
+    <div class="relative isolate mx-auto w-full max-w-5xl pb-4">
       {#if !atBottom}
         <IconButton
           size="md"

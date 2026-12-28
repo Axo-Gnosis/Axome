@@ -104,7 +104,7 @@
     </div>
   {/if}
   {#if error}
-    <div role="alert" class="border-b border-danger-border bg-danger-bg px-2.5 py-1.5 text-base text-danger">
+    <div role="alert" class="border-b border-danger/40 bg-danger-bg px-2.5 py-1.5 text-base text-danger">
       {!tab && error.includes('Terminal output expired')
         ? 'Terminal output has expired. Close still removes the finished run.'
         : error}

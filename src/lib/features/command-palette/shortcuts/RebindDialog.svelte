@@ -188,7 +188,7 @@
       <div class="space-y-2">
         {#if currentBindings.length > 0}
           {#each currentBindings as binding, index (binding)}
-            <div class="flex items-center justify-between gap-3 rounded-lg border border-edge bg-overlay px-3 py-2">
+            <div class="flex items-center justify-between gap-3 rounded-lg border border-edge bg-surface px-3 py-2">
               <ShortcutPreview spec={binding} />
               <div class="flex items-center gap-1.5">
                 <Button size="xs" variant="ghost" onclick={() => startRecording(index)}>Edit</Button>

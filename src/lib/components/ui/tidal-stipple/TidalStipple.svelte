@@ -27,7 +27,8 @@
     'uShape',
     'uBg',
     'uBase',
-    'uAccent'
+    'uAccent',
+    'uIsLight'
   ] as const
 
   let {
@@ -153,6 +154,7 @@
       set(loc.uBg, '--color-ground')
       set(loc.uBase, p.baseColor)
       set(loc.uAccent, p.accentColor)
+      gl.uniform1f(loc.uIsLight, document.documentElement.dataset.theme === 'light' ? 1 : 0)
     }
 
     const applyParamUniforms = (p: StippleParams) => {
@@ -262,6 +264,9 @@
     })
     io.observe(root)
 
+    const themeObserver = new MutationObserver(() => applyColorUniforms(current))
+    themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['style', 'data-theme'] })
+
     const onVisibilityChange = () => {
       if (!document.hidden) scheduleFrame()
     }
@@ -273,6 +278,7 @@
       if (raf) cancelAnimationFrame(raf)
       ro.disconnect()
       io.disconnect()
+      themeObserver.disconnect()
       document.removeEventListener('visibilitychange', onVisibilityChange)
       motionQuery.removeEventListener('change', onMotionChange)
       gl.deleteBuffer(buf)

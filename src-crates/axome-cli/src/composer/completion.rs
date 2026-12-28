@@ -180,6 +180,9 @@ pub(super) fn build_slash_items(
 ) -> Vec<SlashItem> {
     let mut items = Vec::new();
     for cmd in commands {
+        if cmd.hidden {
+            continue;
+        }
         let (kind, hint) = match &cmd.kind {
             ChatCommandKind::Mode { argument_hint } => (SlashKind::Mode, argument_hint.clone()),
             ChatCommandKind::Skill { argument_hint } => (SlashKind::Skill, argument_hint.clone()),

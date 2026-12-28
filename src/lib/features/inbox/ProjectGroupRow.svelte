@@ -5,6 +5,7 @@
   import { SidebarRow } from '$lib/components/ui/sidebar-row'
   import * as Tooltip from '$lib/components/ui/tooltip'
   import { displayLocation, isMachineConnected } from '$lib/features/machines/state.svelte'
+  import { getActivePolarity } from '$lib/features/theme/state.svelte'
   import { getProjectBranch, setProjectCollapsed, toggleProjectCollapsed } from '$lib/features/projects/state.svelte'
   import { closeProjectGroup, dismissProjectGroup, pinProjectGroup } from '$lib/features/workbench/actions.svelte'
   import { openFolder } from '$lib/features/workbench/state.svelte'
@@ -44,7 +45,7 @@
     onContextMenuOpenChange: (open: boolean) => void
   } = $props()
 
-  const pathColor = $derived(getPathColor(project.primaryFolderPath))
+  const pathColor = $derived(getPathColor(project.primaryFolderPath, getActivePolarity()))
   const current = $derived(project.focused && (collapsed || !project.chats.some((chat) => chat.selected)))
   const canCollapse = $derived(project.chats.length > 0)
   const leadingIcon = $derived(
@@ -116,7 +117,7 @@
 {#snippet actions()}
   {#if canCollapse}
     <IconButton
-      class="hover:bg-overlay"
+      class="hover:bg-fg/10"
       tooltip={collapsed ? 'Expand' : 'Collapse'}
       onclick={() => toggleProjectCollapsed(project.key)}
     >
@@ -124,7 +125,7 @@
     </IconButton>
   {/if}
   <IconButton
-    class="hover:bg-overlay"
+    class="hover:bg-fg/10"
     tooltip="New chat"
     disabled={project.offline}
     onclick={() => void openFolder(project.primaryFolderPath)}

@@ -23,6 +23,7 @@ uniform vec3 uBg;
 uniform vec3 uBase;
 uniform vec3 uAccent;
 uniform float uIntensity;
+uniform float uIsLight;
 
 uniform float uJit;
 uniform float uDotTop;
@@ -103,6 +104,7 @@ void main() {
   float maxR2 = maxR * maxR;
 
   vec3 col = uBg;
+  float grainOff = (uGrain > 0.0) ? (h12(px + floor(uTime * 24.0) * vec2(17.0, 31.0)) - 0.5) * uGrain * 0.3 : 0.0;
   for (int j = -1; j <= 1; j++) {
     for (int i = -1; i <= 1; i++) {
       vec2 c = gi + vec2(float(i), float(j));
@@ -154,12 +156,19 @@ void main() {
       float sv = sin(6.2831853 * (uTime / max(sp, 0.05) + h2.z));
       float amp = mix(uShTop, uShBot, smoothstep(0.4, 0.9, yT));
       float qd = clamp(dist / max(rad, 1e-3), 0.0, 1.0);
-      vec3 dc = uBase * (1.0 + uColVar * (h2.w * 2.0 - 1.0)) * (1.0 - uRim * qd * qd) * (1.0 + amp * sv);
-      dc = mix(dc, uAccent, uGlint * pow(max(sv, 0.0), 6.0));
-
+      vec3 dc = uBase * (1.0 + uColVar * (h2.w * 2.0 - 1.0));
       float band = smoothstep(0.05, 0.4, d) * (1.0 - smoothstep(0.65, 1.1, d));
       float lit = uCrest * smoothstep(0.3, 1.0, wave) * band;
-      dc = mix(dc, uAccent * 1.3, lit) * (1.0 + 0.4 * lit);
+      if (uIsLight > 0.5) {
+        dc = mix(dc, uBg, uRim * qd * qd * 0.45);
+        dc = mix(dc, uAccent, clamp(0.12 + 0.12 * amp * sv + uGlint * pow(max(sv, 0.0), 6.0), 0.0, 0.85));
+        dc = mix(dc, uAccent, lit * 0.85);
+      } else {
+        dc = dc * (1.0 - uRim * qd * qd) * (1.0 + amp * sv);
+        dc = mix(dc, uAccent, uGlint * pow(max(sv, 0.0), 6.0));
+        dc = mix(dc, uAccent * 1.3, lit) * (1.0 + 0.4 * lit);
+      }
+      dc += grainOff;
       col = mix(col, dc, a);
     }
   }
@@ -167,11 +176,8 @@ void main() {
   if (uVignette > 0.0) {
     vec2 v = px * uInvRes - 0.5;
     v.x /= max(uAspect, 1e-4);
-    col *= 1.0 - uVignette * smoothstep(0.25, 0.95, length(v) * 1.1);
-  }
-  if (uGrain > 0.0) {
-    float gn = h12(px + floor(uTime * 24.0) * vec2(17.0, 31.0)) - 0.5;
-    col += gn * uGrain * 0.3;
+    float vig = uVignette * smoothstep(0.25, 0.95, length(v) * 1.1);
+    col = mix(col, uBg, vig);
   }
 
   col = mix(uBg, col, uIntensity);

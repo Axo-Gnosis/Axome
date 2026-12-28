@@ -773,7 +773,11 @@ impl AxoService {
                 folder.to_owned(),
             ))),
             host: axo::Registrations {
-                definitions: bundled::definitions(bundled::session_modes(&plans_dir)),
+                definitions: bundled::definitions(bundled::session_modes(
+                    &plans_dir,
+                    &self.dirs.backgrounds_dir(),
+                    &self.dirs.settings_path(),
+                )),
                 sections: bundled::sections(),
                 tools,
                 schemes: self.host_schemes(folder),

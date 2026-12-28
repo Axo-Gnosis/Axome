@@ -35,6 +35,7 @@ export interface NativePlatform {
     quitVote(request: QuitRequest, approve: boolean): Promise<void>
     onOpenTarget(handler: (target: OpenTarget) => void): Promise<Unsubscribe>
     setDecorations(enabled: boolean): Promise<void>
+    setTheme(theme: 'light' | 'dark' | null): Promise<void>
   }
   dialogs: {
     selectDirectory(): Promise<string | null>
@@ -55,6 +56,8 @@ export interface NativePlatform {
     openModelsFile(): Promise<SettingsFileResult>
   }
   shortcuts: { openGlobalFile(): Promise<SettingsFileResult> }
+  theme: { openGlobalFile(): Promise<SettingsFileResult> }
+  backgrounds: { openDir(): Promise<SettingsFileResult> }
   deepLinks: {
     take(): Promise<string[]>
     onOpen(handler: () => void): Promise<Unsubscribe>

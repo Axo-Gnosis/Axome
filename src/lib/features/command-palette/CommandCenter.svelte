@@ -304,7 +304,7 @@
                       title={primaryShortcut ? 'Edit shortcut' : 'Add shortcut'}
                       onpointerdown={(e) => openRebind(cmd, e)}
                       class={cn(
-                        'invisible cursor-pointer rounded text-muted group-focus-within:visible group-hover:visible group-data-selected:visible hover:bg-raised/70 hover:text-fg focus-visible:visible focus-visible:shadow-focus-ring focus-visible:outline-none',
+                        'invisible cursor-pointer rounded text-muted group-focus-within:visible group-hover:visible group-data-selected:visible hover:bg-fg/8 hover:text-fg focus-visible:visible focus-visible:shadow-focus-ring focus-visible:outline-none',
                         primaryShortcut
                           ? 'p-1'
                           : 'flex w-28 items-center justify-end gap-1 px-1.5 py-1 text-xs whitespace-nowrap'

@@ -206,6 +206,83 @@ impl SettingsService {
     }
 }
 
+/// Checks whether `path` (following symlinks, e.g. into `/nix/store`) exists and can be
+/// atomically rewritten without opening it (`O_WRONLY` emits `IN_CLOSE_WRITE` on Linux inotify).
+/// Returns the canonical target path when writable; broken symlinks return `None`.
+pub fn writable_existing_target(path: &Path) -> Option<PathBuf> {
+    let resolved = std::fs::canonicalize(path).ok()?;
+    let file_ok = path_is_writable(&resolved, false);
+    let parent_ok = resolved
+        .parent()
+        .is_some_and(|parent| path_is_writable(parent, true));
+    (file_ok && parent_ok).then_some(resolved)
+}
+
+/// Checks whether a config file path can be created or atomically updated.
+/// Broken symlinks report `false` so Axome never clobbers a dangling external link.
+pub fn is_config_path_writable(path: &Path) -> bool {
+    if writable_existing_target(path).is_some() {
+        return true;
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => false,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => existing_watch_parent(path)
+            .is_some_and(|ancestor| path_is_writable(&ancestor, true)),
+        Err(_) => false,
+    }
+}
+
+/// Returns the nearest existing ancestor directory for `path`, mapping an empty parent to `.`.
+pub fn existing_watch_parent(path: &Path) -> Option<PathBuf> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut current = Some(parent);
+    while let Some(candidate) = current {
+        if candidate.exists() {
+            return Some(candidate.to_path_buf());
+        }
+        current = candidate
+            .parent()
+            .filter(|next| !next.as_os_str().is_empty());
+    }
+    None
+}
+
+fn path_is_writable(path: &Path, is_dir: bool) -> bool {
+    let Ok(resolved) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    let Ok(metadata) = resolved.metadata() else {
+        return false;
+    };
+    if resolved.starts_with("/nix/store") || metadata.permissions().readonly() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(c_path) = CString::new(resolved.as_os_str().as_bytes()) else {
+            return false;
+        };
+        let mode = if is_dir {
+            libc::W_OK | libc::X_OK
+        } else {
+            libc::W_OK
+        };
+        // SAFETY: `c_path` is a live NUL-terminated path string; `access(2)` only inspects
+        // kernel permissions/mounts without opening the file or modifying metadata.
+        unsafe { libc::access(c_path.as_ptr(), mode) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = is_dir;
+        true
+    }
+}
+
 /// Set or remove a top-level key without rewriting unrelated JSONC.
 pub fn patch_jsonc_key(path: &Path, key: &str, value: Option<Value>) -> Result<(), ApiError> {
     SettingsService::update_key(path, key, |_| Ok(value))
@@ -566,5 +643,23 @@ mod tests {
         let layer = SettingsService::read_jsonc_layer_or_empty(&path).expect("jsonc parses");
         assert!(layer.loaded);
         assert_eq!(layer.value["general"]["theme"], "system");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn broken_symlink_reports_read_only() {
+        let root = temp_root("broken-symlink");
+        fs::create_dir_all(&root).unwrap();
+        let link = root.join("theme.jsonc");
+        std::os::unix::fs::symlink(root.join("missing.jsonc"), &link).unwrap();
+        assert!(writable_existing_target(&link).is_none());
+        assert!(!is_config_path_writable(&link));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn relative_missing_config_uses_dot_parent() {
+        let parent = existing_watch_parent(Path::new("server.jsonc"));
+        assert_eq!(parent.as_deref(), Some(Path::new(".")));
     }
 }

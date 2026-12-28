@@ -2352,9 +2352,23 @@ async fn bundled_definitions_load_and_project_agents_override() {
     let keywords: Vec<_> = catalog.keywords.iter().map(|k| k.name.as_str()).collect();
     assert_eq!(keywords, ["orchestrate"]);
     let modes: Vec<_> = catalog.modes.iter().map(|m| m.name.as_str()).collect();
-    assert_eq!(modes, ["plan", "plan:roadmap", "plan:step", "research"]);
+    assert_eq!(
+        modes,
+        ["plan", "plan:roadmap", "plan:step", "research", "axome:background"]
+    );
     for mode in &catalog.modes {
         assert!(mode.disable_model_invocation, "{}", mode.name);
+        if mode.name == "axome:background" {
+            assert_eq!(
+                mode.extra.get("axome").and_then(|axome| axome.get("hidden")),
+                Some(&json!(true))
+            );
+            assert_eq!(
+                mode.extra.get("axome").and_then(|axome| axome.get("plan")),
+                None
+            );
+            continue;
+        }
         assert_eq!(mode.model.as_deref(), Some("@reason"), "{}", mode.name);
         assert_eq!(mode.bash, axo::BashAccess::ReadOnly, "{}", mode.name);
         let plan = mode.extra.get("axome").and_then(|axome| axome.get("plan"));

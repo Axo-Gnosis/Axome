@@ -36,7 +36,7 @@
     {align}
     {customAnchor}
     class={cn(
-      'z-50 max-w-80 rounded-lg border border-edge bg-overlay px-3 py-2 text-sm leading-5 text-fg shadow-popover',
+      'z-50 max-w-80 rounded-lg border border-edge bg-raised px-3 py-2 text-sm leading-5 text-fg shadow-popover',
       className
     )}
     {...rest}

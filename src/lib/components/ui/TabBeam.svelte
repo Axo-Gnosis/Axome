@@ -82,20 +82,20 @@
     animation: beam-sweep-y 3s ease-in-out infinite;
   }
 
-  /* -- Accent (default peach) -- */
+  /* -- Accent -- */
   .tab-beam-gradient[data-variant='accent'] {
     --beam-base: var(--color-accent);
     --beam-dim: var(--color-accent-dim);
     --beam-bright: var(--color-accent-bright);
-    --beam-peak: var(--color-max);
+    --beam-peak: var(--color-bright);
   }
 
   /* -- Custom color (e.g. project path color) -- */
   .tab-beam-gradient[data-variant='custom'] {
     --beam-base: var(--beam-color);
     --beam-dim: color-mix(in srgb, var(--beam-color) 60%, transparent);
-    --beam-bright: color-mix(in srgb, var(--beam-color) 70%, white);
-    --beam-peak: var(--color-max);
+    --beam-bright: color-mix(in srgb, var(--beam-color) 70%, var(--color-bright));
+    --beam-peak: var(--color-bright);
   }
 
   @keyframes beam-sweep-x {

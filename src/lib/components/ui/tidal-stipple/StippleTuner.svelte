@@ -30,7 +30,6 @@
     '--color-accent-dim',
     '--color-accent',
     '--color-accent-bright',
-    '--color-peach',
     '--color-bright',
     '--color-warning'
   ]

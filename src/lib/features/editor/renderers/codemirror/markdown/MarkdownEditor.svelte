@@ -14,6 +14,7 @@
   } from '$lib/features/editor/actions.svelte'
   import { onOverridesChange } from '$lib/features/command-palette/shortcuts/overrides.svelte'
   import { loadMonaco } from '$lib/features/editor/renderers/monaco/core/monaco'
+  import { getActivePolarity } from '$lib/features/theme/state.svelte'
   import { acquireTextModel } from '$lib/features/editor/renderers/monaco/text/modelCache'
   import { ModelValueSync } from '$lib/features/editor/renderers/monaco/text/valueSync'
   import {
@@ -85,6 +86,7 @@
         restored: handle?.restoreViewState() ?? null,
         readonly,
         width,
+        polarity: getActivePolarity(),
         context: { folderPath, projectFile, diskPath, markdownFolder, markdownFile, readonly },
         svelteContext: componentContext,
         onChange: () => sync.report(textModel.getValue()),
@@ -153,6 +155,10 @@
 
   $effect(() => {
     editor?.setWidth(width)
+  })
+
+  $effect(() => {
+    editor?.setPolarity(getActivePolarity())
   })
 </script>
 

@@ -64,11 +64,127 @@ pub struct PinnedUsageLimit {
     pub limit_id: String,
 }
 
+/// Desktop theme polarity preference stored in `settings.jsonc`.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+pub const DEFAULT_LIGHT_BG: &str = "#f4efeb";
+pub const DEFAULT_LIGHT_FG: &str = "#1e1815";
+pub const DEFAULT_LIGHT_ACCENT: &str = "#a64b2a";
+
+pub const DEFAULT_DARK_BG: &str = "#131313";
+pub const DEFAULT_DARK_FG: &str = "#e2e2e2";
+pub const DEFAULT_DARK_ACCENT: &str = "#ffb59f";
+
+/// Three-color seed palette for one polarity (light or dark).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemePalette {
+    /// Base canvas background color (`#rrggbb`).
+    pub background: String,
+    /// Primary text foreground color (`#rrggbb`).
+    pub foreground: String,
+    /// Primary accent color (`#rrggbb`).
+    pub accent: String,
+}
+
+impl ThemePalette {
+    pub fn default_light() -> Self {
+        Self {
+            background: DEFAULT_LIGHT_BG.to_string(),
+            foreground: DEFAULT_LIGHT_FG.to_string(),
+            accent: DEFAULT_LIGHT_ACCENT.to_string(),
+        }
+    }
+
+    pub fn default_dark() -> Self {
+        Self {
+            background: DEFAULT_DARK_BG.to_string(),
+            foreground: DEFAULT_DARK_FG.to_string(),
+            accent: DEFAULT_DARK_ACCENT.to_string(),
+        }
+    }
+}
+
+/// Contents of `~/.config/axome/theme.jsonc`. Separate from `settings.jsonc` so
+/// Nix, Home Manager, Stylix, or Matugen can manage colors without clobbering
+/// user settings.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemeFile {
+    #[serde(default = "ThemePalette::default_light")]
+    pub light: ThemePalette,
+    #[serde(default = "ThemePalette::default_dark")]
+    pub dark: ThemePalette,
+}
+
+impl Default for ThemeFile {
+    fn default() -> Self {
+        Self {
+            light: ThemePalette::default_light(),
+            dark: ThemePalette::default_dark(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemeFilePayload {
+    pub path: String,
+    pub loaded: bool,
+    pub read_only: bool,
+    pub theme: ThemeFile,
+}
+
+pub const DEFAULT_BACKGROUND: &str = "tidal-stipple";
+pub const DEFAULT_BACKGROUND_OPACITY: u8 = 100;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundEntry {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundContent {
+    pub id: String,
+    pub html: String,
+}
+
+pub fn is_valid_background_id(id: &str) -> bool {
+    if id.is_empty()
+        || id.starts_with('.')
+        || id.contains('/')
+        || id.contains('\\')
+        || id.contains('\0')
+    {
+        return false;
+    }
+    let Some(stem) = id.strip_suffix(".html") else {
+        return false;
+    };
+    !stem.is_empty() && stem != "." && stem != ".."
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct WindowSettings {
-    /// Theme preference. Current built-in value is system.
-    pub theme: String,
+    /// Theme polarity preference (`system`, `light`, or `dark`).
+    pub theme: ThemeMode,
+    /// Chat background effect: `"tidal-stipple"`, `"none"`, `"random"`, or `<name>.html` under `~/.config/axome/backgrounds/`.
+    pub background: String,
+    /// Chat background opacity percentage (`10..=100`).
+    #[schemars(range(min = 10, max = 100))]
+    pub background_opacity: u8,
     /// Show the Subscriptions usage applet at the foot of the sidebar rail.
     pub show_subscriptions_applet: bool,
     /// Usage percentage (1..=99) at which the Subscriptions applet warns; null disables warnings.
@@ -82,7 +198,9 @@ pub struct WindowSettings {
 impl Default for WindowSettings {
     fn default() -> Self {
         Self {
-            theme: "system".to_string(),
+            theme: ThemeMode::System,
+            background: DEFAULT_BACKGROUND.to_string(),
+            background_opacity: DEFAULT_BACKGROUND_OPACITY,
             show_subscriptions_applet: true,
             subscriptions_warn_at: Some(80),
             subscriptions_pinned_limits: BTreeMap::new(),
@@ -499,5 +617,19 @@ mod tests {
         );
         let restored: SettingsPayload = serde_json::from_value(value).unwrap();
         assert_eq!(restored.lsp, payload.lsp);
+    }
+
+    #[test]
+    fn validates_background_ids_strictly() {
+        assert!(is_valid_background_id("rain-ripples.html"));
+        assert!(is_valid_background_id("StarField_2.html"));
+        assert!(!is_valid_background_id(""));
+        assert!(!is_valid_background_id(".hidden.html"));
+        assert!(!is_valid_background_id(".html"));
+        assert!(!is_valid_background_id("../escape.html"));
+        assert!(!is_valid_background_id("sub/dir.html"));
+        assert!(!is_valid_background_id("sub\\dir.html"));
+        assert!(!is_valid_background_id("style.css"));
+        assert!(!is_valid_background_id("rain.HTML"));
     }
 }

@@ -2,14 +2,7 @@ import { teamDisplayName, teamKey, type TeamRosterGroup } from '$lib/features/ch
 import { getReceiptStatus, type BoardStore } from '$lib/features/chat/board.svelte'
 import type { ChatBoardMessage, ChatBoardMessageKind } from '$lib/types/backend'
 
-const SPEAKER_HUES = [
-  'text-accent',
-  'text-info',
-  'text-success',
-  'text-warning',
-  'text-purple',
-  'text-teal'
-] as const
+const SPEAKER_HUES = ['text-accent', 'text-info', 'text-success', 'text-warning', 'text-purple', 'text-teal'] as const
 
 export function speakerColor(key: string): string {
   let hash = 0
@@ -29,7 +22,7 @@ export function isLongText(text: string): boolean {
 export function kindBadge(kind: ChatBoardMessageKind): { label: string; cls: string } | null {
   switch (kind) {
     case 'task':
-      return { label: 'task', cls: 'bg-raised text-muted' }
+      return { label: 'task', cls: 'bg-surface text-muted' }
     case 'steer':
       return { label: 'steer', cls: 'bg-accent-bg text-accent' }
     case 'followUp':
@@ -39,7 +32,7 @@ export function kindBadge(kind: ChatBoardMessageKind): { label: string; cls: str
     case 'broadcast':
       return { label: 'board', cls: 'bg-accent-bg text-accent' }
     case 'note':
-      return { label: 'note', cls: 'bg-raised text-muted' }
+      return { label: 'note', cls: 'bg-surface text-muted' }
     case 'message':
       return null
   }
@@ -57,7 +50,10 @@ export function targetLabel(msg: ChatBoardMessage): string {
   if (msg.recipients.length <= 3) {
     return msg.recipients.map((r) => r.label).join(', ')
   }
-  return `${msg.recipients.slice(0, 2).map((r) => r.label).join(', ')} +${msg.recipients.length - 2}`
+  return `${msg.recipients
+    .slice(0, 2)
+    .map((r) => r.label)
+    .join(', ')} +${msg.recipients.length - 2}`
 }
 
 export function replyTargetFor(

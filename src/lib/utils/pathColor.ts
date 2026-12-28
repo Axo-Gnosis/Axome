@@ -35,20 +35,23 @@ const MAX_CACHE_ENTRIES = 256
  * Hash only the absolute path so a folder keeps its color when opened
  * locally or through another machine.
  */
-export function getPathColor(path: string): string {
-  const cached = colorCache.get(path)
+export function getPathColor(path: string, polarity: 'light' | 'dark'): string {
+  const key = `${polarity}:${path}`
+  const cached = colorCache.get(key)
   if (cached) return cached
 
   const normalized = normalizeAbsolutePath(path || '/')
   const hash = hashPath(splitLocation(normalized).path)
   // Mix each axis separately so nearby hues need not share lightness or chroma.
   const hue = (hash / 0xffffffff) * 360
-  const lightness = 0.65 + (fmix32(hash ^ 0x9e3779b9) / 0xffffffff) * 0.15
-  const chroma = 0.1 + (fmix32(hash ^ 0x243f6a88) / 0xffffffff) * 0.08
-  // Keep colors bright and colorful; native CSS handles display gamut mapping.
+  const lFrac = fmix32(hash ^ 0x9e3779b9) / 0xffffffff
+  const cFrac = fmix32(hash ^ 0x243f6a88) / 0xffffffff
+  const lightness = polarity === 'light' ? 0.42 + lFrac * 0.12 : 0.65 + lFrac * 0.15
+  const chroma = polarity === 'light' ? 0.12 + cFrac * 0.08 : 0.1 + cFrac * 0.08
+  // Keep colors distinct and legible for the active polarity; native CSS handles display gamut mapping.
   const color = `oklch(${lightness.toFixed(4)} ${chroma.toFixed(4)} ${hue.toFixed(2)})`
 
   if (colorCache.size >= MAX_CACHE_ENTRIES) colorCache.clear()
-  colorCache.set(path, color)
+  colorCache.set(key, color)
   return color
 }

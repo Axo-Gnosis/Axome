@@ -161,6 +161,12 @@ export function dispatchHostEvent(
     case 'service_config_changed':
       if (host === null) emit('service-config-changed', payload)
       return
+    case 'theme_changed':
+      if (host === null) emit('theme-changed', payload)
+      return
+    case 'backgrounds_changed':
+      if (host === null) emit('backgrounds-changed', payload)
+      return
     case 'file_moved': {
       if (!data) return
       const { folder_path, old_path, new_path, replace_destination } = data

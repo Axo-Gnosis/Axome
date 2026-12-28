@@ -2,7 +2,14 @@
   import { onMount, tick, untrack } from 'svelte'
   import * as Alert from '$lib/components/ui/alert'
   import { Button, IconButton } from '$lib/components/ui/button'
-  import { TidalStipple, type StippleParams } from '$lib/components/ui/tidal-stipple'
+  import ChatBackground from '$lib/features/backgrounds/ChatBackground.svelte'
+  import {
+    DEFAULT_BACKGROUND,
+    EMPTY_BACKGROUND_LAYOUT_INPUT,
+    NONE_BACKGROUND,
+    type BackgroundPhase
+  } from '$lib/features/backgrounds/sandbox'
+  import { resolveBackgroundForChat } from '$lib/features/backgrounds/state.svelte'
   import ChatEmptyStage from './ChatEmptyStage.svelte'
   import ChatFolder from './ChatFolder.svelte'
   import ChatHeader from './ChatHeader.svelte'
@@ -21,14 +28,14 @@
   import { TranscriptNav } from '$lib/features/chat/keymap/nav.svelte'
   import { ASK_ENTRY } from '$lib/features/chat/elements/ask/askDocument'
   import { modelName } from '$lib/features/chat/format'
-  import { pendingSetup } from '$lib/features/chat/turns'
+  import { pendingSetup, turnEndNotice } from '$lib/features/chat/turns'
   import { jobKind, stripRef, transcriptJobs } from '$lib/features/chat/jobs'
   import { teamKey } from '$lib/features/chat/agentRoster'
   import { openAgentChatTab } from '$lib/features/workbench/rightPane.svelte'
   import { getBoardStore } from '$lib/features/chat/board.svelte'
   import AgentBar from '$lib/features/chat/elements/agent-bar/AgentBar.svelte'
   import type { BlockView } from '$lib/features/chat/view'
-  import { Conversation } from '$lib/features/chat/elements/conversation'
+  import { Conversation, type ConversationMetrics } from '$lib/features/chat/elements/conversation'
   import { UserBlock, AgentBlock } from '$lib/features/chat/elements/transcript'
   import {
     bandHasEntry,
@@ -215,7 +222,9 @@
     return undefined
   })
   const root = $derived(!!chat && !chat.isChild)
-  const headerPlaceholder = $derived(draftOrigin ? 'New Chat' : (root && row?.title) || 'Untitled Chat')
+  const headerPlaceholder = $derived(
+    draftOrigin || (root && !controller.hasJournal) ? 'New Chat' : (root && row?.title) || 'Untitled Chat'
+  )
   // The composer's folder button: a draft chooses where it starts, a saved chat moves there.
   // The picker opens against whatever asked for it; the shortcut asks on the button's behalf.
   let folderButton = $state<HTMLElement | null>(null)
@@ -268,18 +277,23 @@
     pendingAsks.reduce((count, ask) => count + ask.blocks.filter((block) => block.type !== 'markdown').length, 0)
   )
   const onAskVisibility = (ids: string[]) => (visibleAskIds = ids)
+  const surfaceId = $props.id()
+  const backgroundSeed = $derived(sessionId ?? (controller.connection === 'closed' ? (selectedKey ?? surfaceId) : null))
+  const resolvedBackground = $derived(isChild ? NONE_BACKGROUND : resolveBackgroundForChat(backgroundSeed))
+  const needsBackgroundMetrics = $derived(
+    resolvedBackground !== NONE_BACKGROUND && resolvedBackground !== DEFAULT_BACKGROUND
+  )
+  let conversationMetrics = $state.raw<ConversationMetrics | null>(null)
+  const backgroundPhase = $derived.by((): BackgroundPhase => {
+    if (pendingAsks.length > 0 || (chat?.live.reviews.length ?? 0) > 0) return 'waiting'
+    if (running) return 'working'
+    if (turns.length === 0) return 'empty'
+    const last = turns.at(-1)
+    if (last && turnEndNotice(last)?.kind === 'failed') return 'error'
+    return 'idle'
+  })
+  const backgroundMode = $derived(chat?.live.selected.mode ?? null)
   let modelOpen = $state(false)
-  // Calmer field once a conversation has turns. Module-stable: TidalStipple transitions when this identity appears or goes.
-  const ACTIVE_STIPPLE: Partial<StippleParams> = {
-    intensity: 30,
-    density: 42,
-    tide: 4,
-    topDensity: 5,
-    dotBottom: 100,
-    curveStart: 85,
-    waveLength: 300,
-    crest: 20
-  }
 
   onMount(() => {
     if (controller.connection === 'detached' || (compact && controller.connection === 'closed')) void reconnect()
@@ -507,7 +521,16 @@
     <!-- isolate scopes the background's negative z-index so it paints above this bg but under the transcript. -->
     <div class="relative isolate flex min-h-0 min-w-0 flex-1 flex-col">
       {#if !isChild}
-        <TidalStipple class="-z-10" params={turns.length ? ACTIVE_STIPPLE : undefined} transitionMs={900} />
+        <ChatBackground
+          background={resolvedBackground}
+          active={turns.length > 0}
+          working={running}
+          phase={backgroundPhase}
+          turnCount={turns.length}
+          scrolled={conversationMetrics?.scrolled ?? false}
+          mode={backgroundMode}
+          layout={conversationMetrics ?? EMPTY_BACKGROUND_LAYOUT_INPUT}
+        />
       {/if}
       <ExtensionDiagnostics {controller} />
       <Conversation
@@ -516,6 +539,7 @@
         {turns}
         {controller}
         {onAskVisibility}
+        onMetrics={needsBackgroundMetrics ? (metrics) => (conversationMetrics = metrics) : undefined}
         scrollState={view.scroll}
         rowMemory={view.rows}
       >
@@ -785,7 +809,6 @@
                 <IconButton
                   ariaLabel="Attach File"
                   size="md"
-                  class="hover:bg-raised"
                   onclick={(event) =>
                     event.currentTarget instanceof HTMLElement && void attachFile(event.currentTarget)}
                 >

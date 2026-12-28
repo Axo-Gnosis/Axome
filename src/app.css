@@ -4,82 +4,58 @@
 /*
  * Axome Design Tokens
  *
- * Derived from a warm base16 terminal palette.
- * Palette reference (ANSI slot → hex):
+ * Fallback tokens (Default Dark: #131313 / #e2e2e2 / #ffb59f).
+ * At runtime `src/lib/features/theme/` derives all colors in OKLCH from the active
+ * 3-color palette in `~/.config/axome/theme.jsonc` and writes them onto `:root`.
  *
- *   0  #131313   background / black
- *   1  #ff7672   red (danger)
- *   2  #98ff7f   green (success)
- *   3  #ffe572   yellow (warning)
- *   4  #f29d84   orange (accent-dim)
- *   5  #763724   dark brown (warm)
- *   6  #ffb59f   peach (accent / cursor)
- *   7  #fff3ef   warm white (bright)
- *   8  #a59c99   gray (muted)
- *   9  #ffa29f   bright red
- *  10  #b7ffa5   bright green
- *  11  #ffeea5   bright yellow
- *  12  #ffc0ad   bright orange (accent-bright)
- *  13  #ffcbbb   pink
- *  14  #ffddd3   peach-light
- *  15  #fffaf8   near-white (max)
- */
-
-/*
- * SECTION: @theme //
- *
- * Authoritative Axome design tokens. Tailwind v4 emits utilities from
- * these variables — see .axome/axo/skills/axome-design/SKILL.md for the
- * full system and component recipes.
+ * Tailwind v4 emits utilities from these variables — see src/AGENTS.md.
  */
 @theme {
-  /* SURFACES // darkest → lightest. Every element sits on exactly one. */
+  /* SURFACES // 3-tier hierarchy: ground (canvas), surface (chrome/cards/inputs), raised (floating). */
   --color-ground: #131313;
-  --color-surface: #201c1a;
-  --color-raised: #2f2926;
-  --color-overlay: #3c3532;
+  --color-surface: #221d1b;
+  --color-raised: #2f2725;
 
   /* BORDERS // */
-  --color-edge: #3a322e;
-  --color-edge-strong: #4a403a;
+  --color-edge: #3a312e;
+  --color-edge-strong: #4b403d;
 
-  /* FOREGROUND // strict hierarchy — subtle → max. */
+  /* FOREGROUND // strict hierarchy — subtle -> bright (contrast increases against ground). */
   --color-fg: #e2e2e2;
-  --color-muted: #a59c99;
-  --color-subtle: #6e6864;
-  --color-bright: #fff3ef;
-  --color-max: #fffaf8;
+  --color-muted: #a29f9e;
+  --color-subtle: #747171;
+  --color-bright: #fffcfb;
 
-  /* ACCENT // single warm peach; used for activity, focus, primary CTA. */
+  /* ACCENT // primary brand/activity color plus computed contrast ink. */
   --color-accent: #ffb59f;
-  --color-accent-dim: #f29d84;
-  --color-accent-bright: #ffc0ad;
+  --color-accent-dim: #f09f87;
+  --color-accent-bright: #ffc6b5;
+  --color-on-accent: #000000;
+  --color-scrim: rgba(0, 0, 0, 0.62);
 
   /* SEMANTIC // danger / success / warning, each with a brighter hover shade. */
-  --color-danger: #ff7672;
-  --color-danger-bright: #ffa29f;
-  --color-success: #98ff7f;
-  --color-success-bright: #b7ffa5;
-  --color-warning: #ffe572;
-  --color-warning-bright: #ffeea5;
+  --color-danger: #ff7e77;
+  --color-danger-bright: #ffaba3;
+  --color-success: #8bf980;
+  --color-success-bright: #b3ffab;
+  --color-warning: #ffe068;
+  --color-warning-bright: #ffefb2;
 
-  /* EXTENDED // decorative highlights and text-selection fill. */
-  --color-selection: #7c2d15;
-  --color-warm: #763724;
-  --color-pink: #ffcbbb;
-  --color-peach: #ffddd3;
-  --color-teal: #7fdbca;
-  --color-purple: #c4a7ff;
+  /* EXTENDED // decorative highlights, shader base, and text-selection fill. */
+  --color-selection: rgba(255, 181, 159, 0.28);
+  --color-warm: #6e3a2a;
+  --color-pink: #f9c0c3;
+  --color-teal: #79e0cf;
+  --color-purple: #bda7ff;
 
-  /* FUNCTIONAL FILLS // pre-mixed tints for filled states. */
-  --color-danger-bg: #2d1014;
-  --color-danger-border: #5b1b21;
-  --color-success-bg: rgba(152, 255, 127, 0.08);
-  --color-warning-bg: rgba(255, 229, 114, 0.08);
-  --color-info: #8fb4ff;
-  --color-info-bg: rgba(143, 180, 255, 0.08);
-  --color-teal-bg: rgba(127, 219, 202, 0.08);
-  --color-purple-bg: rgba(196, 167, 255, 0.08);
+  /* FUNCTIONAL FILLS // uniform translucent tints for filled states. */
+  --color-danger-bg: rgba(255, 126, 119, 0.13);
+  --color-success-bg: rgba(139, 249, 128, 0.09);
+  --color-warning-bg: rgba(255, 224, 104, 0.09);
+  --color-info: #84b6ff;
+  --color-info-bg: rgba(132, 182, 255, 0.09);
+  --color-teal-bg: rgba(121, 224, 207, 0.09);
+  --color-purple-bg: rgba(189, 167, 255, 0.09);
   --color-accent-bg: rgba(255, 181, 159, 0.13);
 
   /* FONTS // Paper Mono everywhere; Nerd Font symbols fill in icon glyphs. */
@@ -159,7 +135,7 @@
    * inputs use the border-accent swap on focus instead.
    */
   --shadow-popover: 0 16px 48px rgba(0, 0, 0, 0.5);
-  --shadow-kbd-inset: inset 0 -1px 0 #3a322e;
+  --shadow-kbd-inset: inset 0 -1px 0 var(--color-edge);
   --shadow-focus-ring: 0 0 0 2px rgba(255, 181, 159, 0.35);
 }
 
@@ -236,23 +212,82 @@
   }
 }
 
+@property --conversation-fade-top {
+  syntax: '<number>';
+  inherits: false;
+  initial-value: 1;
+}
+
+@property --conversation-fade-bottom {
+  syntax: '<number>';
+  inherits: false;
+  initial-value: 1;
+}
+
+@layer components {
+  /* Alpha-masks scrolled transcript edges so live chat backgrounds shine through without opaque bars. */
+  .conversation-scroll-mask {
+    --conversation-fade-top: 1;
+    --conversation-fade-bottom: 1;
+    -webkit-mask-image: linear-gradient(
+      to bottom,
+      rgba(0, 0, 0, var(--conversation-fade-top)) 0px,
+      rgba(0, 0, 0, var(--conversation-fade-top)) 6px,
+      #000 min(32px, 45%),
+      #000 calc(100% - min(32px, 45%)),
+      rgba(0, 0, 0, var(--conversation-fade-bottom)) calc(100% - 6px),
+      rgba(0, 0, 0, var(--conversation-fade-bottom)) 100%
+    );
+    mask-image: linear-gradient(
+      to bottom,
+      rgba(0, 0, 0, var(--conversation-fade-top)) 0px,
+      rgba(0, 0, 0, var(--conversation-fade-top)) 6px,
+      #000 min(32px, 45%),
+      #000 calc(100% - min(32px, 45%)),
+      rgba(0, 0, 0, var(--conversation-fade-bottom)) calc(100% - 6px),
+      rgba(0, 0, 0, var(--conversation-fade-bottom)) 100%
+    );
+    transition:
+      --conversation-fade-top var(--transition-duration-fast) ease,
+      --conversation-fade-bottom var(--transition-duration-fast) ease;
+  }
+}
+
 :root {
   /*
-   * Shiki syntax highlighting tokens.
-   * Maps the Axome base16 palette to Shiki's CSS-variables theme.
+   * Shiki syntax highlighting tokens (fallback Default Dark; overridden live on `:root`).
    * Used via createCssVariablesTheme({ variablePrefix: '--shiki-' }).
    */
-  --shiki-foreground: #e2e2e2; /* fg */
-  --shiki-background: #131313; /* ground */
-  --shiki-token-constant: #ffae57; /* orange — numbers, booleans, constants */
-  --shiki-token-string: #98ff7f; /* green — strings */
-  --shiki-token-comment: #6e6864; /* subtle — comments */
-  --shiki-token-keyword: #d6acff; /* purple — keywords, control flow */
-  --shiki-token-parameter: #ffddd3; /* peach — parameters */
-  --shiki-token-function: #7fbaff; /* blue — functions, methods */
-  --shiki-token-string-expression: #b7ffa5; /* bright green — template strings, regex */
-  --shiki-token-punctuation: #a59c99; /* muted — brackets, operators */
-  --shiki-token-link: #9effef; /* cyan — urls, links */
+  --shiki-foreground: #e2e2e2;
+  --shiki-background: #131313;
+  --shiki-token-constant: #ffac5e;
+  --shiki-token-string: #8bf980;
+  --shiki-token-comment: #747171;
+  --shiki-token-keyword: #bda7ff;
+  --shiki-token-parameter: #ffd7cb;
+  --shiki-token-function: #84b6ff;
+  --shiki-token-string-expression: #b3ffab;
+  --shiki-token-punctuation: #a29f9e;
+  --shiki-token-link: #79e0cf;
+  --shiki-token-inserted: #8bf980;
+  --shiki-token-deleted: #ff7e77;
+  --shiki-token-changed: #ffe068;
+  --shiki-ansi-black: #131313;
+  --shiki-ansi-red: #ff7e77;
+  --shiki-ansi-green: #8bf980;
+  --shiki-ansi-yellow: #ffe068;
+  --shiki-ansi-blue: #84b6ff;
+  --shiki-ansi-magenta: #bda7ff;
+  --shiki-ansi-cyan: #79e0cf;
+  --shiki-ansi-white: #fffcfb;
+  --shiki-ansi-bright-black: #747171;
+  --shiki-ansi-bright-red: #ffaba3;
+  --shiki-ansi-bright-green: #b3ffab;
+  --shiki-ansi-bright-yellow: #ffefb2;
+  --shiki-ansi-bright-blue: #b0d0ff;
+  --shiki-ansi-bright-magenta: #d4c8ff;
+  --shiki-ansi-bright-cyan: #a1f0e2;
+  --shiki-ansi-bright-white: #ffffff;
 }
 
 /* ── Monaco dirty-diff gutter and peek ─────────────────────────────── */
@@ -404,6 +439,22 @@
   width: 3px;
   background: var(--path-color);
   box-shadow: 0 0 10px var(--path-color);
+}
+
+:root[data-theme='light'] .sidebar-current {
+  --far: 14%;
+  --middle: 6%;
+  --near: 1%;
+}
+
+:root[data-theme='light'] .sidebar-current:hover {
+  --far: 18%;
+  --middle: 8%;
+  --near: 2%;
+}
+
+:root[data-theme='light'] .sidebar-current::before {
+  box-shadow: none;
 }
 
 /* ── Monaco merge-conflict review ──────────────────────────────────── */

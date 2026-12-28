@@ -50,14 +50,14 @@
 </script>
 
 {#snippet headerAction(icon: IconData, label: string, onclick: () => void)}
-  <IconButton tooltip={label} class="rounded hover:bg-accent/15 hover:text-fg" {onclick}>
+  <IconButton tooltip={label} class="rounded" {onclick}>
     <Icon {icon} size={12} />
   </IconButton>
 {/snippet}
 
-<div class="flex h-7 w-full items-center border-b border-edge/50 bg-raised font-sans">
+<div class="flex h-7 w-full items-center border-b border-edge/50 bg-surface font-sans">
   <button
-    class="flex h-full min-w-0 flex-1 items-center gap-2 px-3 text-left hover:bg-overlay focus-visible:shadow-focus-ring focus-visible:outline-none"
+    class="flex h-full min-w-0 flex-1 items-center gap-2 px-3 text-left hover:bg-fg/6 focus-visible:shadow-focus-ring focus-visible:outline-none"
     aria-expanded={!view.collapsed}
     onclick={() => onToggle(file.path)}
   >

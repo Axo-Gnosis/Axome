@@ -70,7 +70,7 @@
     {/if}
     {#if badge}
       <span
-        class="pointer-events-none absolute -top-0.5 -right-0.5 inline-flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-accent px-1 font-mono text-2xs leading-none font-semibold text-ground"
+        class="pointer-events-none absolute -top-0.5 -right-0.5 inline-flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-accent px-1 font-mono text-2xs leading-none font-semibold text-on-accent"
         aria-label={badge.label}
       >
         {badge.text}
@@ -86,7 +86,13 @@
   {#if folderPath}
     {#each projectViews as view (view.id)}
       {#snippet glyph()}<Icon icon={view.icon} size={16} />{/snippet}
-      {@render railItem(view.id, view.label, view.id === 'git' ? gitStatus : null, glyph, view.id === 'git' ? gitBadge : null)}
+      {@render railItem(
+        view.id,
+        view.label,
+        view.id === 'git' ? gitStatus : null,
+        glyph,
+        view.id === 'git' ? gitBadge : null
+      )}
     {/each}
   {/if}
 

@@ -49,6 +49,11 @@ pub fn all_config_schemas() -> Vec<ConfigSchemaEntry> {
             schema: shortcuts_file_schema(),
         },
         ConfigSchemaEntry {
+            id: "axome.theme".into(),
+            file_match: vec!["**/axome/theme.jsonc".into()],
+            schema: theme_file_schema(),
+        },
+        ConfigSchemaEntry {
             id: "axome.server".into(),
             file_match: vec!["**/axome/server.jsonc".into()],
             schema: serde_json::to_value(schema_for!(ServerConfig))
@@ -95,6 +100,41 @@ fn shortcuts_file_schema() -> serde_json::Value {
                 "items": { "type": "string" },
                 "description": "Command IDs whose default shortcuts are explicitly disabled."
             }
+        }
+    })
+}
+
+fn theme_file_schema() -> serde_json::Value {
+    let palette = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "background": {
+                "type": "string",
+                "pattern": "^#[0-9a-fA-F]{6}$",
+                "description": "Base canvas background color (#rrggbb)."
+            },
+            "foreground": {
+                "type": "string",
+                "pattern": "^#[0-9a-fA-F]{6}$",
+                "description": "Primary text foreground color (#rrggbb)."
+            },
+            "accent": {
+                "type": "string",
+                "pattern": "^#[0-9a-fA-F]{6}$",
+                "description": "Primary accent color (#rrggbb)."
+            }
+        }
+    });
+    json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "Axome theme",
+        "description": "Three-color light and dark palettes for Axome. Every field is optional and falls back to the built-in default.",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "light": palette,
+            "dark": palette
         }
     })
 }

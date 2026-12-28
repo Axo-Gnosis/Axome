@@ -64,7 +64,13 @@ craneLib.buildPackage (
     '';
 
     postInstall = ''
-      install -Dm644 src-tauri/icons/128x128.png $out/share/icons/hicolor/128x128/apps/axome.png
+      for icon in src-tauri/icons/*x*.png; do
+        size="$(basename "$icon" .png)"
+        case "$size" in *@*) continue ;; esac
+        install -Dm644 "$icon" "$out/share/icons/hicolor/$size/apps/axome.png"
+      done
+      install -Dm644 src-tauri/icons/icon.svg "$out/share/icons/hicolor/scalable/apps/axome.svg"
+      install -Dm644 src-tauri/icons/axome-symbolic.svg "$out/share/icons/hicolor/scalable/apps/axome-symbolic.svg"
       install -Dm644 ${desktopFile} $out/share/applications/axome.desktop
     '';
 

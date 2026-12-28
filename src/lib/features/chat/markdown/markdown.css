@@ -2,13 +2,13 @@
 
 /* GitHub markdown layout, using Axome's palette and type scale. */
 .markdown-body {
-  color-scheme: dark;
+  color-scheme: inherit;
   font-family: var(--font-sans);
   font-size: var(--text-md);
   --fontStack-monospace: var(--font-mono);
   --bgColor-default: transparent;
   --bgColor-muted: var(--color-surface);
-  --bgColor-neutral-muted: var(--color-raised);
+  --bgColor-neutral-muted: var(--color-surface);
   --bgColor-attention-muted: var(--color-warning-bg);
   --fgColor-default: var(--color-fg);
   --fgColor-muted: var(--color-muted);

@@ -8,7 +8,7 @@
   import { onMount } from 'svelte'
   import type * as Monaco from 'monaco-editor'
   import type { ChatPart } from '$lib/types/backend'
-  import { AXOME_THEME_NAME } from '$lib/features/editor/renderers/monaco/core/monacoTheme'
+  import { AXOME_THEME_NAME } from '$lib/utils/syntaxHighlight'
   import { loadMonaco } from '$lib/features/editor/renderers/monaco/core/monaco'
   import { CODE_LINE_HEIGHT, getCodeFontFamily, getCodeFontSize } from '$lib/features/settings/state/typography.svelte'
   import { ensureProjectFiles } from '$lib/features/files/projectFiles.svelte'

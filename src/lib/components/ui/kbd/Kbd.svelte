@@ -3,8 +3,8 @@
   Kbd — individual keyboard key chip.
 
   Use inline for a single key ("Esc") or inside `<KbdGroup>` to visually
-  join a combo like "Ctrl + Shift + T". Styling mirrors Axome's warm
-  base16 tokens rather than raw colors.
+  join a combo like "Ctrl + Shift + T". Styling uses Axome's semantic
+  design tokens rather than raw colors.
 -->
 
 <script lang="ts">

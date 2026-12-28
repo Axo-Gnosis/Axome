@@ -15,7 +15,8 @@ import {
   type KeybindingService
 } from '$lib/features/editor/renderers/monaco/core/keybindings'
 import { ensureMonacoLsp } from '$lib/features/editor/lsp/registry'
-import { AXOME_THEME_NAME, registerAxomeTheme } from '$lib/features/editor/renderers/monaco/core/monacoTheme'
+import { registerAxomeTheme } from '$lib/features/editor/renderers/monaco/core/monacoTheme'
+import { AXOME_THEME_NAME } from '$lib/utils/syntaxHighlight'
 import { attachMonaco } from '$lib/features/editor/schemas/registry'
 import type { Monaco } from './monaco'
 

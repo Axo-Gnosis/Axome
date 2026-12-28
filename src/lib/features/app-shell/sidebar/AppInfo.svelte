@@ -8,7 +8,7 @@
   import type { ToneStatus } from '$lib/components/ui/status-dot'
   import { backend } from '$lib/api/backend'
   import githubIconUrl from '$lib/assets/github.svg?url'
-  import appIconUrl from '$lib/assets/axome.svg?url'
+  import AxomeLogo from '$lib/icons/AxomeLogo.svelte'
   import { getActiveChats, getActiveTerminals } from '$lib/features/active-work/state.svelte'
   import { notify } from '$lib/features/notifications/state.svelte'
   import { getErrorMessage } from '$lib/utils/client-error'
@@ -115,7 +115,7 @@
 
 <RailApplet label={app.info?.name ?? 'Axome'} {status} {side} {anchor} bind:open>
   {#snippet icon()}
-    <img src={appIconUrl} alt="" class="h-3.5 w-auto" />
+    <AxomeLogo class="size-4" />
   {/snippet}
 
   <div class="p-1 font-mono text-xs">
@@ -137,7 +137,7 @@
       <span class="flex-1 bg-success"></span>
       <span class="flex-1 bg-accent"></span>
       <span class="flex-1 bg-pink"></span>
-      <span class="flex-1 bg-peach"></span>
+      <span class="flex-1 bg-accent-bright"></span>
     </div>
   </div>
 

@@ -19,6 +19,8 @@ import { catalogHosts, refreshCatalogs } from '$lib/features/settings/state/cata
 import { refreshSettingsDiagnostics } from '$lib/features/settings/state/diagnostics.svelte'
 import { detectNix } from '$lib/features/settings/state/nix.svelte'
 import { loadDesktopSettings, loadSettings } from '$lib/features/settings/state/settings.svelte'
+import { loadThemeFile } from '$lib/features/theme/state.svelte'
+import { loadBackgrounds } from '$lib/features/backgrounds/state.svelte'
 import { loadShells, loadShellsForFolder } from '$lib/features/shells/state.svelte'
 import { refreshTasks } from '$lib/features/tasks/state.svelte'
 import { getActiveFolderPath } from '$lib/features/workbench/focus.svelte'
@@ -113,7 +115,9 @@ export function createHostRecovery(): HostClientOptions & { dispose(): void } {
       await Promise.all([
         refresh('machines', recoverMachines),
         refresh('shells', loadShells),
-        refresh('desktop settings', () => (settings ? loadDesktopSettings() : loadSettings(null)))
+        refresh('desktop settings', () => (settings ? loadDesktopSettings() : loadSettings(null))),
+        refresh('theme', loadThemeFile),
+        refresh('backgrounds', loadBackgrounds)
       ])
       return
     }

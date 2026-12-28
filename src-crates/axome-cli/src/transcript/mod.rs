@@ -751,7 +751,7 @@ fn pluralize(count: usize, singular: &str, plural: &str) -> String {
 }
 
 /// Simplified 10×6 (3 terminal rows via half-blocks) top-down circuit-beetle
-/// logo inspired by Axome's icon (`src/lib/assets/axome.svg`).
+/// logo inspired by Axome's icon (`src-tauri/icons/icon.svg`).
 const AXOME_LOGO_PIXELS: [&str; 6] = [
     "...V.V.V..",
     ".V.UTTTTR.",

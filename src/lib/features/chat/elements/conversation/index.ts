@@ -1,1 +1,1 @@
-export { default as Conversation } from './ConversationRoot.svelte'
+export { default as Conversation, type ConversationMetrics } from './ConversationRoot.svelte'

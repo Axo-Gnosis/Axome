@@ -1,6 +1,7 @@
 mod active_work;
 mod app;
 mod axo;
+mod backgrounds;
 mod chat;
 mod chats;
 mod config_schemas;
@@ -20,3 +21,4 @@ mod settings;
 mod shells;
 mod shortcuts;
 mod tasks;
+mod theme;

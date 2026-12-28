@@ -5,4 +5,4 @@
   let { class: className, ...rest }: { class?: string } = $props()
 </script>
 
-<Dialog.Overlay class={cn('fixed inset-0 z-50 bg-ground/70 backdrop-blur-sm', className)} {...rest} />
+<Dialog.Overlay class={cn('fixed inset-0 z-50 bg-scrim backdrop-blur-sm', className)} {...rest} />

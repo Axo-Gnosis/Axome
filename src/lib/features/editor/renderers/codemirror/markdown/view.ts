@@ -8,7 +8,7 @@ import type { editor } from 'monaco-editor'
 import type { TextRevealTarget } from '$lib/features/workbench/surfaces/text/buffers.svelte'
 import { commandKeymap, type EditorCommand } from '../core/keymap'
 import { svelteContext } from '../core/panel'
-import { baseTheme, revealedSyntax, widthTheme, writingTheme } from '../core/theme'
+import { baseTheme, polarityTheme, revealedSyntax, widthTheme, writingTheme } from '../core/theme'
 import { findCommands, findSupport } from '../find/find'
 import { revealTarget } from '../core/reveal'
 import { blocks } from './blocks'
@@ -40,6 +40,7 @@ export interface MarkdownViewOptions {
   restored: WritingViewState | null
   readonly: boolean
   width: MarkdownWidth
+  polarity: 'light' | 'dark'
   context: MarkdownContext
   onChange: () => void
   onFocus: () => void
@@ -52,6 +53,7 @@ export interface MarkdownView {
   view: EditorView
   commands: readonly EditorCommand[]
   setWidth(width: MarkdownWidth): void
+  setPolarity(polarity: 'light' | 'dark'): void
   refreshKeymap(): void
   reveal(target: TextRevealTarget): void
   /** Prepares a right-click at client coordinates: moves the cursor there unless it hits the selection; returns the link under it. */
@@ -66,8 +68,10 @@ const COMMANDS: readonly EditorCommand[] = [...markdownCommands, ...findCommands
 export function createMarkdownView(options: MarkdownViewOptions): MarkdownView {
   const { model, context } = options
   let widthValue = options.width
+  let polarityValue = options.polarity
   const keys = new Compartment()
   const width = new Compartment()
+  const theme = new Compartment()
 
   const frontmatter = frontmatterSupport(context)
   const sources: CompletionSource[] = [...(frontmatter.source ? [frontmatter.source] : []), linkCompletion]
@@ -89,6 +93,7 @@ export function createMarkdownView(options: MarkdownViewOptions): MarkdownView {
     markdownSupport,
     syntaxHighlighting(revealedSyntax),
     baseTheme,
+    theme.of(polarityTheme(polarityValue)),
     writingTheme,
     markdownContext.of(context),
     svelteContext.of(options.svelteContext),
@@ -122,6 +127,11 @@ export function createMarkdownView(options: MarkdownViewOptions): MarkdownView {
       if (next === widthValue) return
       widthValue = next
       view.dispatch({ effects: width.reconfigure(widthTheme[next]) })
+    },
+    setPolarity(next) {
+      if (next === polarityValue) return
+      polarityValue = next
+      view.dispatch({ effects: theme.reconfigure(polarityTheme(next)) })
     },
     refreshKeymap() {
       view.dispatch({ effects: keys.reconfigure(Prec.high(keymap.of(commandKeymap(COMMANDS)))) })

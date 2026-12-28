@@ -43,8 +43,8 @@
 >
   <Switch.Thumb
     class={cn(
-      'pointer-events-none block h-[12px] w-[12px] translate-x-[2px] rounded-full bg-bright shadow-sm transition-transform',
-      'data-[state=checked]:translate-x-[16px] data-[state=checked]:bg-ground'
+      'pointer-events-none block h-[12px] w-[12px] translate-x-[2px] rounded-full bg-fg shadow-sm transition-transform',
+      'data-[state=checked]:translate-x-[16px] data-[state=checked]:bg-on-accent'
     )}
   />
 </Switch.Root>

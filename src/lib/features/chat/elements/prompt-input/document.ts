@@ -166,6 +166,7 @@ export function commandFields(command: Builtin): [string, Field][] {
   return Object.entries((command.parameters.properties ?? {}) as Record<string, Field>)
 }
 export function offeredCommand(command: ChatCommand): boolean {
+  if (command.hidden) return false
   return command.kind !== 'builtin' || !commandFields(command).some(([, field]) => field.format === 'entry')
 }
 export type Choice = { value: string; label: string; detail?: string }

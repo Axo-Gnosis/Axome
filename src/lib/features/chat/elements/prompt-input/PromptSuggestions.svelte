@@ -143,7 +143,7 @@
               <span class="shrink-0">{item.label}</span>
               {#if item.origin}<span class="shrink-0 font-mono text-xs text-muted">{item.origin}</span>{/if}
               {#each item.fields ?? [] as field (field)}
-                <span class="shrink-0 rounded-sm bg-overlay px-1.5 text-xs text-muted">{field}</span>
+                <span class="shrink-0 rounded-sm bg-surface px-1.5 text-xs text-muted">{field}</span>
               {/each}
               {#if item.stopped}
                 <span class="ml-auto min-w-0 truncate ps-4 text-xs text-muted">stopped · Retry in Settings</span>

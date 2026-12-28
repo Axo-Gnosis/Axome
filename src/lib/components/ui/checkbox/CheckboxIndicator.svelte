@@ -11,7 +11,7 @@
 
   export const checkboxBoxVariants = tv({
     base: [
-      'inline-flex size-[14px] shrink-0 items-center justify-center rounded-sm border border-edge bg-surface text-ground transition-colors',
+      'inline-flex size-[14px] shrink-0 items-center justify-center rounded-sm border border-edge bg-surface text-on-accent transition-colors',
       'data-[state=checked]:border-accent data-[state=checked]:bg-accent',
       'data-[state=indeterminate]:border-accent data-[state=indeterminate]:bg-accent'
     ]

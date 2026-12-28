@@ -84,6 +84,7 @@ jobs:
             install -Dm644 "$icon" "stage/axome/icons/$size/apps/axome.png"
           done
           install -Dm644 src-tauri/icons/icon.svg stage/axome/icons/scalable/apps/axome.svg
+          install -Dm644 src-tauri/icons/axome-symbolic.svg stage/axome/icons/scalable/apps/axome-symbolic.svg
           nfpm package --config packaging/axome.yaml --packager deb --target dist/
           nfpm package --config packaging/axome.yaml --packager rpm --target dist/
 

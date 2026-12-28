@@ -141,7 +141,6 @@
               {#if running || held}
                 <IconButton
                   size="sm"
-                  class="hover:bg-raised"
                   tooltip={sendTooltip(item)}
                   tooltipSide="top"
                   disabled={rowBusy}
@@ -152,7 +151,6 @@
               {/if}
               <IconButton
                 size="sm"
-                class="hover:bg-raised"
                 tooltip="Edit in composer"
                 tooltipSide="top"
                 disabled={rowBusy}

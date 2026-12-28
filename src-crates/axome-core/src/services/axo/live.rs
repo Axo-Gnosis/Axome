@@ -332,11 +332,7 @@ impl RelayState {
         let tools = session.tools();
         let tool_origins = convert::tool_origins(&tools);
         let session_tools = convert::session_tools(tools);
-        let commands = session
-            .commands()
-            .into_iter()
-            .map(convert::command)
-            .collect();
+        let commands = convert::commands(session);
         let path = convert::branch(&entries);
         let model = &snapshot.setup.effective.model;
         let context = snapshot.context;
@@ -603,11 +599,7 @@ impl RelayState {
             self.session_tools = tools.clone();
             self.broadcast(ChatEvent::SessionTools { tools });
         }
-        let commands = session
-            .commands()
-            .into_iter()
-            .map(convert::command)
-            .collect::<Vec<_>>();
+        let commands = convert::commands(session);
         let (diagnostics, toolbox) = match extension {
             Some((diagnostics, toolbox)) => (Some(diagnostics), Some(toolbox)),
             None => (None, None),

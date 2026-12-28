@@ -3,7 +3,28 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <title>Axome</title>
+    <script>
+      ;(() => {
+        try {
+          const raw = localStorage.getItem('axome:theme-cache:v1')
+          if (!raw) return
+          const cached = JSON.parse(raw)
+          if (!cached || typeof cached !== 'object') return
+          const root = document.documentElement
+          if (cached.polarity === 'light' || cached.polarity === 'dark') {
+            root.dataset.theme = cached.polarity
+            root.style.colorScheme = cached.polarity
+          }
+          if (cached.cssVars && typeof cached.cssVars === 'object') {
+            for (const [k, v] of Object.entries(cached.cssVars)) {
+              if (k.startsWith('--') && typeof v === 'string') root.style.setProperty(k, v)
+            }
+          }
+        } catch {}
+      })()
+    </script>
     <script>
       ;(() => {
         let overlay
@@ -29,11 +50,11 @@
           overlay.style.gap = '12px'
           overlay.style.padding = '18px'
           overlay.style.boxSizing = 'border-box'
-          overlay.style.border = '1px solid rgba(255, 118, 114, 0.55)'
+          overlay.style.border = '1px solid color-mix(in srgb, var(--color-danger, #ff7e77) 45%, transparent)'
           overlay.style.borderRadius = '12px'
-          overlay.style.background = 'rgba(26, 21, 19, 0.98)'
-          overlay.style.boxShadow = '0 16px 48px rgba(0, 0, 0, 0.5)'
-          overlay.style.color = '#fff3ef'
+          overlay.style.background = 'var(--color-raised, rgba(26, 21, 19, 0.98))'
+          overlay.style.boxShadow = 'var(--shadow-popover, 0 16px 48px rgba(0, 0, 0, 0.5))'
+          overlay.style.color = 'var(--color-bright, #fffcfb)'
 
           const header = document.createElement('div')
           header.style.display = 'flex'
@@ -51,7 +72,7 @@
           const title = document.createElement('div')
           title.textContent = 'Runtime Error Overlay'
           title.style.font = "700 16px/1.2 'Paper Mono UI', monospace"
-          title.style.color = '#fff3ef'
+          title.style.color = 'var(--color-bright, #fffcfb)'
 
           titleGroup.append(title)
 
@@ -66,10 +87,10 @@
             button.type = 'button'
             button.textContent = label
             button.style.appearance = 'none'
-            button.style.border = options.border || '1px solid rgba(58, 50, 46, 1)'
+            button.style.border = options.border || '1px solid var(--color-edge, #3a312e)'
             button.style.borderRadius = '8px'
-            button.style.background = options.background || 'rgba(47, 41, 38, 1)'
-            button.style.color = options.color || '#e2e2e2'
+            button.style.background = options.background || 'var(--color-surface, #221d1b)'
+            button.style.color = options.color || 'var(--color-fg, #e2e2e2)'
             button.style.padding = '8px 12px'
             button.style.font = "500 12px/1.2 'Paper Mono UI', monospace"
             button.style.cursor = 'pointer'
@@ -84,9 +105,9 @@
           }
 
           copyButton = makeButton('Copy error', {
-            border: '1px solid rgba(255, 181, 159, 0.35)',
-            background: 'rgba(255, 181, 159, 0.14)',
-            color: '#ffddd3'
+            border: '1px solid color-mix(in srgb, var(--color-accent, #ffb59f) 35%, transparent)',
+            background: 'var(--color-accent-bg, rgba(255, 181, 159, 0.13))',
+            color: 'var(--color-accent, #ffb59f)'
           })
           copyButton.onclick = async () => {
             const text = detailPre instanceof HTMLPreElement ? detailPre.textContent || '' : ''
@@ -132,9 +153,9 @@
           detailPre.style.padding = '14px'
           detailPre.style.whiteSpace = 'pre-wrap'
           detailPre.style.font = '12px/1.5 monospace'
-          detailPre.style.color = '#fff3ef'
-          detailPre.style.background = 'rgba(54, 19, 19, 0.92)'
-          detailPre.style.border = '1px solid rgba(255, 118, 114, 0.35)'
+          detailPre.style.color = 'var(--color-danger-bright, #ffaba3)'
+          detailPre.style.background = 'var(--color-danger-bg, rgba(54, 19, 19, 0.92))'
+          detailPre.style.border = '1px solid color-mix(in srgb, var(--color-danger, #ff7e77) 40%, transparent)'
           detailPre.style.borderRadius = '8px'
 
           overlay.append(header, detailPre)

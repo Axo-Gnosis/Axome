@@ -49,7 +49,8 @@ const native: NativePlatform = {
     quitFocus: (attempt) => windowCommand('window_quit_focus', { attempt }),
     quitVote: (request, approve) => windowCommand('window_quit_vote', { request, approve }),
     onOpenTarget: (handler) => onWindowEvent<OpenTarget>('open-target', handler),
-    setDecorations: (enabled) => getCurrentWindow().setDecorations(enabled)
+    setDecorations: (enabled) => getCurrentWindow().setDecorations(enabled),
+    setTheme: (theme) => getCurrentWindow().setTheme(theme)
   },
   dialogs: {
     selectDirectory: () => invoke<string | null>('folder_select_directory'),
@@ -70,6 +71,8 @@ const native: NativePlatform = {
     openModelsFile: () => openSettingsFile(backend.settings.createModelsFile())
   },
   shortcuts: { openGlobalFile: () => openSettingsFile(backend.shortcuts.createGlobalFile()) },
+  theme: { openGlobalFile: () => openSettingsFile(backend.theme.createGlobalFile()) },
+  backgrounds: { openDir: () => openSettingsFile(backend.backgrounds.ensureDir()) },
   deepLinks: {
     take: () => invoke<string[]>('deep_link_take'),
     onOpen: (handler) => onEvent<void>('deep-link-open', handler)

@@ -25,8 +25,9 @@
   } from '$lib/features/git/diffLineActions'
   import { applyLineChanges, lineChangesFromHunks, type LineChange } from '$lib/features/git/lineChanges'
   import { notify } from '$lib/features/notifications/state.svelte'
-  import { AXOME_THEME_NAME } from '$lib/features/editor/renderers/monaco/core/monacoTheme'
+  import { AXOME_THEME_NAME } from '$lib/utils/syntaxHighlight'
   import { CODE_LINE_HEIGHT, getCodeFontFamily, getCodeFontSize } from '$lib/features/settings/state/typography.svelte'
+  import { getActivePolarity } from '$lib/features/theme/state.svelte'
   import DiffControls from '$lib/features/workbench/surfaces/diff/DiffControls.svelte'
   import DiffGutterActions from '$lib/features/workbench/surfaces/diff/DiffGutterActions.svelte'
   import DiffStackHeader, {
@@ -94,10 +95,11 @@
   const UNSAFE_CSS = `
 [data-separator=line-info-basic]{height:${SEPARATOR_HEIGHT}px}
 [data-column-number]:is([data-line-type=context],[data-line-type=context-expanded]) [data-gutter-utility-slot]{display:none}
+@layer unsafe { :host([data-search-panel-overlay]) { --diffs-search-panel-bg: var(--color-raised); --diffs-search-panel-fg: var(--color-fg); --diffs-search-panel-modified: var(--color-accent); } }
 `
 
-  // Diff chrome on Axome tokens, at the washes the editor theme uses: 8% line, 12% gutter, 22% inline.
-  const wash = (token: string, percent: number) => `color-mix(in srgb, var(--color-${token}) ${percent}%, transparent)`
+  // Diff chrome on Axome tokens. Let `@pierre/diffs` derive line/gutter washes directly from
+  // the base addition/deletion colors so they are not double-diluted by its internal color-mix.
   const chrome: Record<string, string> = {
     '--diffs-header-font-family': 'var(--font-sans)',
     // No padding around a file's code: rows butt against the header and the next file.
@@ -105,20 +107,11 @@
     '--diffs-bg-context-override': 'var(--color-ground)',
     '--diffs-bg-context-gutter-override': 'var(--color-ground)',
     '--diffs-bg-separator-override': 'var(--color-surface)',
-    '--diffs-bg-buffer-override': wash('edge', 40),
+    '--diffs-bg-buffer-override': 'color-mix(in srgb, var(--color-edge) 40%, transparent)',
     '--diffs-fg-number-override': 'var(--color-subtle)',
     '--diffs-addition-color-override': 'var(--color-success)',
     '--diffs-deletion-color-override': 'var(--color-danger)',
-    '--diffs-modified-color-override': 'var(--color-accent)',
-    '--diffs-bg-addition-override': wash('success', 8),
-    '--diffs-bg-deletion-override': wash('danger', 8),
-    '--diffs-bg-addition-number-override': wash('success', 12),
-    '--diffs-bg-deletion-number-override': wash('danger', 12),
-    '--diffs-bg-addition-emphasis-override': wash('success', 22),
-    '--diffs-bg-deletion-emphasis-override': wash('danger', 22),
-    '--diffs-search-panel-bg': 'var(--color-raised)',
-    '--diffs-search-panel-fg': 'var(--color-fg)',
-    '--diffs-search-panel-modified': 'var(--color-accent)'
+    '--diffs-modified-color-override': 'var(--color-accent)'
   }
   const NOTES = { binary: 'Binary file', too_large: 'Too large to show', missing: 'No diff available' }
 
@@ -416,7 +409,7 @@
       created = new CodeView(
         {
           theme: AXOME_THEME_NAME,
-          themeType: 'dark',
+          themeType: untrack(getActivePolarity),
           diffStyle: untrack(() => sideBySide) ? 'split' : 'unified',
           overflow: untrack(() => wrap) ? 'wrap' : 'scroll',
           diffIndicators: 'classic',
@@ -477,6 +470,7 @@
   })
 
   $effect(() => {
+    const themeType = getActivePolarity()
     const diffStyle = sideBySide ? 'split' : 'unified'
     const overflow = wrap ? 'wrap' : 'scroll'
     const itemMetrics = metrics()
@@ -484,7 +478,7 @@
     if (!current) return
     // Rendering reads `rows` from the header and gutter callbacks; that must not subscribe this effect.
     untrack(() => {
-      current.setOptions({ ...current.options, diffStyle, overflow, itemMetrics })
+      current.setOptions({ ...current.options, themeType, diffStyle, overflow, itemMetrics })
       current.render()
     })
   })

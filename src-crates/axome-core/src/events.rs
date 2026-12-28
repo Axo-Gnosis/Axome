@@ -20,6 +20,10 @@ pub enum HostEvent {
     FilesChanged(FilesChangedEvent),
     GitChanged(GitChangedEvent),
     SettingsChanged(SettingsChangedEvent),
+    /// `~/.config/axome/theme.jsonc` changed on disk or through RPC.
+    ThemeChanged,
+    /// `~/.config/axome/backgrounds/` changed on disk.
+    BackgroundsChanged,
     ActiveWorkChanged,
     TasksChanged(String),
     NixChanged(String),

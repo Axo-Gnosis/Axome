@@ -6,10 +6,13 @@ use axome_client::{Client, ClientError};
 use axome_protocol::{
     folder::PathRootKind,
     rpc::WireError,
-    settings::{EffectiveSettings, NixSettings, TypographySettings, WindowSettings},
+    settings::{
+        EffectiveSettings, NixSettings, ThemeFile, ThemeMode, ThemePalette, TypographySettings,
+        WindowSettings,
+    },
 };
 use std::{fs, path::Path};
-use support::{next_global_settings_event, open_events, Daemon};
+use support::{next_global_settings_event, next_host_event, open_events, Daemon};
 
 const KEY: &str = "test:opaque";
 
@@ -239,7 +242,9 @@ async fn settings_scenarios() -> Result<()> {
     let generation = next_global_settings_event(&mut events, 0).await?;
 
     let window = WindowSettings {
-        theme: "test-theme".to_owned(),
+        theme: ThemeMode::Dark,
+        background: "rain-ripples.html".to_owned(),
+        background_opacity: 75,
         show_subscriptions_applet: false,
         subscriptions_warn_at: Some(90),
         subscriptions_pinned_limits: std::collections::BTreeMap::from([(
@@ -288,6 +293,145 @@ async fn settings_scenarios() -> Result<()> {
     let disk = disk_settings(&path)?;
     assert_eq!(disk["window"], serde_json::to_value(&window)?);
     assert_eq!(disk["nix"]["evalTimeoutSecs"], 57);
+
+    client.close();
+    daemon.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn theme_file_round_trips_and_respects_read_only() -> Result<()> {
+    let daemon = Daemon::start(None).await?;
+    let client = daemon.paired_client().await?;
+    let path = daemon.config.path().join("theme.jsonc");
+
+    let initial = client.theme_get_global().await?;
+    assert!(!initial.loaded);
+    assert!(!initial.read_only);
+    assert_eq!(initial.theme, ThemeFile::default());
+
+    let mut events = open_events(&client).await?;
+    let updated = ThemeFile {
+        light: ThemePalette {
+            background: "#EBE4E1".to_owned(),
+            foreground: "#170C04".to_owned(),
+            accent: "#784000".to_owned(),
+        },
+        dark: ThemePalette {
+            background: "#0E0501".to_owned(),
+            foreground: "#E2CABA".to_owned(),
+            accent: "#EBA563".to_owned(),
+        },
+    };
+    let saved = client.theme_set_global(updated).await?;
+    assert!(saved.loaded);
+    assert!(!saved.read_only);
+    assert_eq!(saved.theme.light.background, "#ebe4e1");
+    assert_eq!(saved.theme.dark.accent, "#eba563");
+
+    // Wait for ThemeChanged event with bounded timeout.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let axome_protocol::rpc::HostEventWire::ThemeChanged(()) =
+                next_host_event(&mut events).await?
+            {
+                return Ok::<_, anyhow::Error>(());
+            }
+        }
+    })
+    .await??;
+
+    // Drain any debounced filesystem event from our write, then confirm reading
+    // a writable theme.jsonc does NOT emit a spurious ThemeChanged loop.
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    while tokio::time::timeout(
+        std::time::Duration::from_millis(40),
+        next_host_event(&mut events),
+    )
+    .await
+    .is_ok()
+    {}
+    let reread = client.theme_get_global().await?;
+    assert!(!reread.read_only);
+    let spurious = tokio::time::timeout(
+        std::time::Duration::from_millis(180),
+        next_host_event(&mut events),
+    )
+    .await;
+    assert!(
+        spurious.is_err(),
+        "theme_get_global must not trigger ThemeChanged: {spurious:?}"
+    );
+
+    // External read-only file (simulating a Nix store symlink target) surfaces read_only
+    // and rejects writes cleanly.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&path)?.permissions();
+        perms.set_mode(0o444);
+        fs::set_permissions(&path, perms)?;
+
+        let ro = client.theme_get_global().await?;
+        assert!(ro.loaded);
+        assert!(ro.read_only);
+        assert!(client.theme_set_global(ThemeFile::default()).await.is_err());
+
+        let mut perms = fs::metadata(&path)?.permissions();
+        perms.set_mode(0o644);
+        fs::set_permissions(&path, perms)?;
+    }
+
+    client.close();
+    daemon.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn backgrounds_list_read_and_watch_events() -> Result<()> {
+    let daemon = Daemon::start(None).await?;
+    let client = daemon.paired_client().await?;
+
+    let initial = client.backgrounds_list().await?;
+    assert!(initial.is_empty());
+
+    let ensured = client.backgrounds_ensure_dir().await?;
+    let bg_dir = std::path::PathBuf::from(&ensured.path);
+    assert!(bg_dir.is_dir());
+
+    let mut events = open_events(&client).await?;
+    let html = "<!doctype html><html><head><title>Rain Ripples</title></head><body></body></html>";
+    fs::write(bg_dir.join("rain-ripples.html"), html)?;
+    fs::write(bg_dir.join(".hidden.html"), "<html></html>")?;
+    fs::write(bg_dir.join("notes.txt"), "ignore me")?;
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let axome_protocol::rpc::HostEventWire::BackgroundsChanged(()) =
+                next_host_event(&mut events).await?
+            {
+                return Ok::<_, anyhow::Error>(());
+            }
+        }
+    })
+    .await??;
+
+    let listed = client.backgrounds_list().await?;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, "rain-ripples.html");
+    assert_eq!(listed[0].name, "Rain Ripples");
+    assert!(!listed[0].version.is_empty());
+
+    let content = client
+        .backgrounds_read("rain-ripples.html".to_owned())
+        .await?;
+    assert_eq!(content.id, "rain-ripples.html");
+    assert_eq!(content.html, html);
+
+    assert!(client
+        .backgrounds_read("../settings.jsonc".to_owned())
+        .await
+        .is_err());
 
     client.close();
     daemon.handle.shutdown().await;

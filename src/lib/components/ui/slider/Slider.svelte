@@ -1,7 +1,7 @@
 <!--
   @component
   Slider — bits-ui single-value slider with Axome tokens: a pill track in
-  `surface`, the filled part in `accent-dim`, a `max` thumb. `ticks` dots
+  `surface`, the filled part in `accent-dim`, and an accent-ringed `ground` thumb. `ticks` dots
   every step, for discrete scales (e.g. effort levels).
 -->
 
@@ -54,7 +54,7 @@
       {#each tickItems as { index } (index)}
         <SliderPrimitive.Tick
           {index}
-          class="pointer-events-none size-1 rounded-full bg-subtle data-bounded:bg-ground/40"
+          class="pointer-events-none size-1 rounded-full bg-subtle data-bounded:bg-on-accent/45"
         />
       {/each}
     {/if}
@@ -62,7 +62,7 @@
       <SliderPrimitive.Thumb
         {index}
         aria-label={ariaLabel}
-        class="block size-5 rounded-full border border-edge bg-max transition-colors focus-visible:shadow-focus-ring focus-visible:outline-none"
+        class="block size-5 rounded-full border-2 border-accent bg-ground transition-colors focus-visible:shadow-focus-ring focus-visible:outline-none"
       />
     {/each}
   {/snippet}

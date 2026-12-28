@@ -47,8 +47,8 @@
   {tether}
   {payload}
   type="button"
-  class="group flex w-full items-center border-0 border-t border-edge/30 bg-transparent p-0 text-left hover:bg-raised focus-visible:shadow-focus-ring focus-visible:outline-none {active
-    ? 'bg-raised'
+  class="group flex w-full items-center border-0 border-t border-edge/30 bg-transparent p-0 text-left hover:bg-surface focus-visible:shadow-focus-ring focus-visible:outline-none {active
+    ? 'bg-surface'
     : ''}"
   style="height: {SWIMLANE_HEIGHT}px; padding-left: {indent}px"
   aria-label={commit.message}

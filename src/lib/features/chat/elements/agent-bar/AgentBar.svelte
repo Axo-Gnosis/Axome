@@ -8,12 +8,7 @@
   import { Button, IconButton } from '$lib/components/ui/button'
   import { DisclosureChevron } from '$lib/components/ui/disclosure-chevron'
   import { Spinner } from '$lib/components/ui/progress'
-  import {
-    buildAgentRoster,
-    groupAgentTeams,
-    stopAgentJob,
-    type AgentRosterItem
-  } from '$lib/features/chat/agentRoster'
+  import { buildAgentRoster, groupAgentTeams, stopAgentJob, type AgentRosterItem } from '$lib/features/chat/agentRoster'
   import { boardUnreadCount, getBoardStore, retainBoard } from '$lib/features/chat/board.svelte'
   import type { ChatController } from '$lib/features/chat/controller.svelte'
   import AgentRosterRow from '$lib/features/chat/elements/AgentRosterRow.svelte'
@@ -153,7 +148,9 @@
 
         {#if soloAgents.length > 0}
           {#if teams.length > 0}
-            <div class="mt-1 border-t border-edge/60 px-2.5 pt-1.5 pb-0.5 font-mono text-2xs font-medium tracking-wider text-subtle uppercase">
+            <div
+              class="mt-1 border-t border-edge/60 px-2.5 pt-1.5 pb-0.5 font-mono text-2xs font-medium tracking-wider text-subtle uppercase"
+            >
               Solo agents
             </div>
           {/if}
@@ -250,7 +247,9 @@
       >
         <span>Board</span>
         {#if unread > 0}
-          <span class="rounded-full bg-accent px-1 font-mono text-2xs leading-tight font-semibold text-ground tabular-nums">
+          <span
+            class="rounded-full bg-accent px-1 font-mono text-2xs leading-tight font-semibold text-on-accent tabular-nums"
+          >
             {unread > 99 ? '99+' : unread}
           </span>
         {/if}

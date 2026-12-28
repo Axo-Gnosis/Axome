@@ -8,7 +8,7 @@
         info: 'border-edge bg-surface text-fg [&>svg]:text-muted',
         success: 'border-success/40 bg-success-bg text-success-bright [&>svg]:text-success',
         warning: 'border-warning/40 bg-warning-bg text-warning-bright [&>svg]:text-warning',
-        danger: 'border-danger-border bg-danger-bg text-danger-bright [&>svg]:text-danger'
+        danger: 'border-danger/40 bg-danger-bg text-danger-bright [&>svg]:text-danger'
       },
       layout: {
         card: 'rounded-lg px-3 py-2.5 text-sm',

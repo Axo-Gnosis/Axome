@@ -1,13 +1,13 @@
 import type { BundledLanguage, Highlighter, ThemedToken } from 'shiki'
 
-const SHIKI_THEME_NAME = 'axome'
+export const AXOME_THEME_NAME = 'axome'
 let highlighterPromise: Promise<Highlighter> | null = null
 
 function getHighlighter(): Promise<Highlighter> {
   return (highlighterPromise ??= import('shiki').then(
     ({ createHighlighter, createCssVariablesTheme, createJavaScriptRegexEngine }) =>
       createHighlighter({
-        themes: [createCssVariablesTheme({ name: SHIKI_THEME_NAME, variablePrefix: '--shiki-' })],
+        themes: [createCssVariablesTheme({ name: AXOME_THEME_NAME, variablePrefix: '--shiki-' })],
         langs: [],
         // Match Monaco's engine; avoid the desktop runtime's crashing Oniguruma wasm path.
         engine: createJavaScriptRegexEngine({ forgiving: true })
@@ -82,5 +82,5 @@ async function tokenizeCode(code: string, language: string): Promise<ThemedToken
     bundledLanguagesAlias[language as keyof typeof bundledLanguagesAlias]
   if (!grammar) return null
   await highlighter.loadLanguage(grammar)
-  return highlighter.codeToTokens(code, { lang: language as BundledLanguage, theme: SHIKI_THEME_NAME }).tokens
+  return highlighter.codeToTokens(code, { lang: language as BundledLanguage, theme: AXOME_THEME_NAME }).tokens
 }

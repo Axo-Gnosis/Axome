@@ -849,7 +849,7 @@
         onclick={() => chosen && act(chosen)}
       >
         {choosingFolder ? 'Working…' : action}
-        <KeyHint keys="↵" class="text-ground/70" />
+        <KeyHint keys="↵" class="text-on-accent/70" />
       </Button>
     {/snippet}
   </PickerFooter>

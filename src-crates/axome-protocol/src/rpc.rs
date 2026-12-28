@@ -175,6 +175,8 @@ macro_rules! axome_rpc_ops {
             #[route(host)]
             ShortcutsCreateGlobalFile => shortcuts_create_global_file() -> $crate::settings::SettingsFileResult;
             #[route(host)]
+            ThemeCreateGlobalFile => theme_create_global_file() -> $crate::settings::SettingsFileResult;
+            #[route(host)]
             ConfigSchemasList => config_schemas_list() -> Vec<$crate::config_schemas::ConfigSchemaEntry>;
             #[route(host)]
             SettingsSetWindow => settings_set_window(settings: $crate::settings::WindowSettings) -> $crate::settings::WindowSettings;
@@ -184,6 +186,16 @@ macro_rules! axome_rpc_ops {
             ShortcutsGetGlobal => shortcuts_get_global() -> $crate::settings::ShortcutsFilePayload;
             #[route(host)]
             ShortcutsSetGlobal => shortcuts_set_global(value: serde_json::Value) -> $crate::settings::ShortcutsFilePayload;
+            #[route(host)]
+            ThemeGetGlobal => theme_get_global() -> $crate::settings::ThemeFilePayload;
+            #[route(host)]
+            ThemeSetGlobal => theme_set_global(theme: $crate::settings::ThemeFile) -> $crate::settings::ThemeFilePayload;
+            #[route(host)]
+            BackgroundsList => backgrounds_list() -> Vec<$crate::settings::BackgroundEntry>;
+            #[route(host)]
+            BackgroundsRead => backgrounds_read(id: String) -> $crate::settings::BackgroundContent;
+            #[route(host)]
+            BackgroundsEnsureDir => backgrounds_ensure_dir() -> $crate::settings::SettingsFileResult;
             #[route(folder_path)]
             FilesReadDir => files_read_dir(
                 folder_path: String,
@@ -1051,6 +1063,10 @@ pub enum HostEventWire {
     FileDeleted(String),
     GitChanged(crate::git::GitChangedEvent),
     SettingsChanged(crate::settings::SettingsChangedEvent),
+    /// `~/.config/axome/theme.jsonc` changed on disk or through RPC.
+    ThemeChanged(()),
+    /// `~/.config/axome/backgrounds/` changed on disk.
+    BackgroundsChanged(()),
     TasksChanged(String),
     NixChanged(String),
     ChatsChanged(()),

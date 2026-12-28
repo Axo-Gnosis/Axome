@@ -11,7 +11,7 @@
     base: 'inline-flex h-6 min-w-6 items-center justify-center rounded-md border px-1.5 font-mono text-2xs transition-colors focus-visible:shadow-focus-ring focus-visible:outline-none disabled:pointer-events-none disabled:opacity-50',
     variants: {
       pressed: {
-        true: 'border-accent bg-accent-dim text-ground',
+        true: 'border-accent bg-accent-dim text-on-accent',
         false: 'border-edge text-muted hover:border-accent hover:text-bright'
       }
     },

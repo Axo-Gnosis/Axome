@@ -491,8 +491,8 @@
   <label
     id={`${id}-tier-${index}`}
     class={cn(
-      'flex h-8 shrink-0 cursor-pointer items-center gap-2 rounded border border-edge bg-raised px-2 text-sm',
-      'not-has-checked:hover:bg-overlay has-checked:border-accent/40',
+      'flex h-8 shrink-0 cursor-pointer items-center gap-2 rounded border border-edge bg-surface px-2 text-sm',
+      'not-has-checked:hover:bg-fg/8 has-checked:border-accent/40',
       'has-disabled:cursor-not-allowed has-disabled:opacity-50',
       option === null && 'text-muted italic'
     )}
@@ -621,7 +621,7 @@
                 size="sm"
                 aria-label={label}
                 {disabled}
-                class={cn('max-w-64 min-w-0 gap-2 hover:bg-raised', className)}
+                class={cn('max-w-64 min-w-0 gap-2', className)}
               >
                 {@render compact()}
               </Button>
@@ -755,7 +755,7 @@
           onclick={() => use(activeIndex)}
         >
           Use
-          <KeyHint keys="↵" class="text-ground/70" />
+          <KeyHint keys="↵" class="text-on-accent/70" />
         </Button>
       {/snippet}
     </PickerFooter>

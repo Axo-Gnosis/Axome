@@ -32,7 +32,7 @@
   let widthPct = $derived(used === null ? 0 : Math.max(0, Math.min(100, used * 100)))
 </script>
 
-<div class={cn('relative rounded-full bg-raised', thick ? 'h-2' : 'h-1.5', className)}>
+<div class={cn('relative rounded-full bg-edge', thick ? 'h-2' : 'h-1.5', className)}>
   {#if widthPct > 0}
     <span
       class={['absolute inset-y-0 left-0 rounded-full', fillTone[tone], thick && 'min-w-2']}

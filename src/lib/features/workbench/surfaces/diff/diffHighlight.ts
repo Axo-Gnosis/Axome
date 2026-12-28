@@ -1,4 +1,4 @@
-import { registerCustomLanguage, registerCustomTheme } from '@pierre/diffs'
+import { createCSSVariablesTheme, registerCustomLanguage, registerCustomTheme } from '@pierre/diffs'
 import {
   getOrCreateWorkerPoolSingleton,
   terminateWorkerPoolSingleton,
@@ -7,11 +7,20 @@ import {
 import DiffsWorker from '@pierre/diffs/worker/worker.js?worker'
 import { bundledLanguages, bundledLanguagesAlias, type LanguageRegistration } from 'shiki'
 import { backend } from '$lib/api/backend'
-import { AXOME_SHIKI_THEME, AXOME_THEME_NAME } from '$lib/features/editor/renderers/monaco/core/monacoTheme'
+import { AXOME_THEME_NAME } from '$lib/utils/syntaxHighlight'
 import { integrationHostKey, loadIntegrationCatalog } from '$lib/features/integrations/catalog.svelte'
 
-// The editor's own token and chrome colours, so code reads the same in a diff as in a file tab.
-registerCustomTheme(AXOME_THEME_NAME, async () => AXOME_SHIKI_THEME)
+// Bind diffs to Axome's `--shiki-*` CSS variables so live theme changes repaint immediately without restarting workers.
+// Clear `type` so `@pierre/diffs` does not shadow `CodeView`'s `themeType` with `'dark'` on `:host`.
+const DIFF_CSS_VARS_THEME = {
+  ...createCSSVariablesTheme({
+    name: AXOME_THEME_NAME,
+    variablePrefix: '--shiki-',
+    fontStyle: true
+  }),
+  type: undefined as never
+}
+registerCustomTheme(AXOME_THEME_NAME, async () => DIFF_CSS_VARS_THEME, 'diffs')
 
 const hostGrammars = new Map<string, Promise<void>>()
 const registered = new Set<string>()

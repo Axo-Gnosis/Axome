@@ -70,8 +70,8 @@
           tabindex="-1"
           aria-selected={index === active}
           class={cn(
-            'flex cursor-pointer items-center gap-2 px-2 py-1 text-xs text-fg hover:bg-overlay',
-            index === active && 'bg-overlay text-bright'
+            'flex cursor-pointer items-center gap-2 px-2 py-1 text-xs text-fg hover:bg-surface',
+            index === active && 'bg-surface text-bright'
           )}
           onpointerdown={(event) => {
             event.preventDefault()

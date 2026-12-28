@@ -7,16 +7,16 @@
 import type { editor as Editor, IDisposable } from 'monaco-editor'
 
 // ── Colors ──────────────────────────────────────────────────────────
-// Derived from the Axome syntax palette at low opacity so the rainbow
-// feels native against the #131313 editor background.
+// Derived from the active syntax CSS variables so the rainbow automatically
+// adapts to any dark or light theme.
 
 const COLORS = [
-  'rgba(127,186,255,0.07)', // blue   (#7fbaff)
-  'rgba(152,255,127,0.07)', // green  (#98ff7f)
-  'rgba(214,172,255,0.07)', // purple (#d6acff)
-  'rgba(158,255,239,0.07)' // cyan   (#9effef)
+  'color-mix(in srgb, var(--shiki-token-function) 8%, transparent)',
+  'color-mix(in srgb, var(--shiki-token-string) 8%, transparent)',
+  'color-mix(in srgb, var(--shiki-token-keyword) 8%, transparent)',
+  'color-mix(in srgb, var(--shiki-token-link) 8%, transparent)'
 ]
-const INVALID_COLOR = 'rgba(255,118,114,0.25)' // red (#ff7672) — used for both errors and tab/space mixing
+const INVALID_COLOR = 'color-mix(in srgb, var(--color-danger) 24%, transparent)'
 
 const EXCLUDED_LANGUAGES = new Set(['plaintext'])
 

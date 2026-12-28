@@ -1,232 +1,350 @@
-// Axome Monaco theme — maps the warm base16 palette from app.css
-// to Monaco's editor and token color system.
+// Axome Monaco theme — derived dynamically from the active 3-color theme.
 //
-// Token-to-color mappings are defined once in TOKEN_PALETTE and derived
-// into both Shiki (TextMate scope) and Monaco (Monarch + TextMate rule)
-// formats so the two stay in sync automatically.
+// `AXOME_SHIKI_THEME` keeps distinct static placeholder colors so `shikiToMonaco`
+// maps every TextMate scope uniquely to a Monaco rule name; Monaco then renders
+// each scope using the live colors registered via `registerAxomeTheme` / `applyMonacoTheme`.
 
 import type * as Monaco from 'monaco-editor'
 import type { ThemeRegistration } from 'shiki'
+import { hexWithAlphaHex } from '$lib/features/theme/color'
+import { deriveTheme, type DerivedTheme } from '$lib/features/theme/derive'
+import { defaultPresetForPolarity } from '$lib/features/theme/presets'
+import { AXOME_THEME_NAME } from '$lib/utils/syntaxHighlight'
 
-export const AXOME_THEME_NAME = 'axome'
-
-// ── Token palette (single source of truth) ──────────────────────────
-// Each entry maps TextMate scopes (used by both Shiki and Monaco) to a
-// color. `monarchExtras` lists additional Monarch-only token names that
-// don't exist in TextMate but should resolve to the same color.
+type SyntaxRole =
+  | 'comment'
+  | 'keyword'
+  | 'string'
+  | 'stringExpression'
+  | 'constant'
+  | 'function'
+  | 'type'
+  | 'foreground'
+  | 'parameter'
+  | 'punctuation'
+  | 'tag'
+  | 'bright'
+  | 'link'
 
 interface TokenMapping {
   scopes: string[]
   monarchExtras?: string[]
-  foreground?: string
+  role?: SyntaxRole
   fontStyle?: string
+  /** Distinct hex (no `#`) used only by `shikiToMonaco`'s scope reverse-map. */
+  shikiKey?: string
 }
 
 const TOKEN_PALETTE: TokenMapping[] = [
-  // Comments
-  { scopes: ['comment', 'punctuation.definition.comment'], foreground: '6e6864', fontStyle: 'italic' },
-
-  // Keywords
+  {
+    scopes: ['comment', 'punctuation.definition.comment'],
+    role: 'comment',
+    fontStyle: 'italic',
+    shikiKey: '6e6864'
+  },
   {
     scopes: ['keyword', 'keyword.control', 'keyword.other', 'storage', 'storage.type', 'storage.modifier'],
-    foreground: 'd6acff'
+    role: 'keyword',
+    shikiKey: 'd6acff'
   },
-
-  // Strings
-  { scopes: ['string', 'string.quoted', 'string.template', 'string.interpolated'], foreground: '98ff7f' },
+  {
+    scopes: ['string', 'string.quoted', 'string.template', 'string.interpolated'],
+    role: 'string',
+    shikiKey: '98ff7f'
+  },
   {
     scopes: ['string.regexp', 'constant.character.escape'],
     monarchExtras: ['string.escape', 'regexp'],
-    foreground: 'b7ffa5'
+    role: 'stringExpression',
+    shikiKey: 'b7ffa5'
   },
-
-  // Constants / numbers
   {
     scopes: ['constant.numeric', 'constant.language', 'constant.other', 'support.constant'],
     monarchExtras: ['number', 'constant'],
-    foreground: 'ffae57'
+    role: 'constant',
+    shikiKey: 'ffae57'
   },
-
-  // Functions
-  { scopes: ['entity.name.function', 'support.function', 'meta.function-call'], foreground: '7fbaff' },
-
-  // Types / classes
+  {
+    scopes: ['entity.name.function', 'support.function', 'meta.function-call'],
+    role: 'function',
+    shikiKey: '7fbaff'
+  },
   {
     scopes: ['entity.name.type', 'support.type', 'entity.name.class', 'support.class', 'entity.other.inherited-class'],
     monarchExtras: ['type', 'type.identifier'],
-    foreground: 'ffc0ad'
+    role: 'type',
+    shikiKey: 'ffc0ad'
   },
-
-  // Variables / parameters
-  { scopes: ['variable', 'variable.other'], foreground: 'e2e2e2' },
-  { scopes: ['variable.parameter', 'meta.parameter'], monarchExtras: ['parameter'], foreground: 'ffddd3' },
-
-  // Punctuation / operators
+  {
+    scopes: ['variable', 'variable.other'],
+    role: 'foreground',
+    shikiKey: 'e2e2e2'
+  },
+  {
+    scopes: ['variable.parameter', 'meta.parameter'],
+    monarchExtras: ['parameter'],
+    role: 'parameter',
+    shikiKey: 'ffddd3'
+  },
   {
     scopes: ['punctuation', 'meta.brace', 'keyword.operator', 'keyword.operator.assignment'],
     monarchExtras: ['delimiter', 'delimiter.bracket', 'operator'],
-    foreground: 'a59c99'
+    role: 'punctuation',
+    shikiKey: 'a59c99'
   },
-
-  // Tags (HTML/XML)
-  { scopes: ['entity.name.tag'], monarchExtras: ['tag'], foreground: 'ff7672' },
+  {
+    scopes: ['entity.name.tag'],
+    monarchExtras: ['tag'],
+    role: 'tag',
+    shikiKey: 'ff7672'
+  },
   {
     scopes: ['entity.other.attribute-name'],
     monarchExtras: ['tag.attribute.name', 'attribute.name'],
-    foreground: 'ffae57'
+    role: 'constant',
+    shikiKey: 'ffae58'
   },
-  { scopes: [], monarchExtras: ['attribute.value'], foreground: '98ff7f' },
-
-  // Markdown
-  { scopes: ['markup.heading'], foreground: 'fff3ef', fontStyle: 'bold' },
-  { scopes: ['markup.bold'], fontStyle: 'bold' },
-  { scopes: ['markup.italic'], fontStyle: 'italic' },
-  { scopes: ['markup.underline.link', 'string.other.link'], foreground: '9effef' },
-
-  // JSON
+  {
+    scopes: [],
+    monarchExtras: ['attribute.value'],
+    role: 'string'
+  },
+  {
+    scopes: ['markup.heading'],
+    role: 'bright',
+    fontStyle: 'bold',
+    shikiKey: 'fff3ef'
+  },
+  {
+    scopes: ['markup.bold'],
+    role: 'foreground',
+    fontStyle: 'bold',
+    shikiKey: 'e2e2e1'
+  },
+  {
+    scopes: ['markup.italic'],
+    role: 'foreground',
+    fontStyle: 'italic',
+    shikiKey: 'e2e2e0'
+  },
+  {
+    scopes: ['markup.underline.link', 'string.other.link'],
+    role: 'link',
+    shikiKey: '9effef'
+  },
   {
     scopes: ['support.type.property-name.json', 'support.type.property-name'],
     monarchExtras: ['string.key.json'],
-    foreground: '7fbaff'
+    role: 'function',
+    shikiKey: '7fbafe'
   },
-  { scopes: [], monarchExtras: ['string.value.json'], foreground: '98ff7f' },
-
-  // CSS
+  { scopes: [], monarchExtras: ['string.value.json'], role: 'string' },
   {
     scopes: ['support.type.property-name.css', 'support.type.vendored.property-name'],
     monarchExtras: ['attribute.name.css'],
-    foreground: '7fbaff'
+    role: 'function',
+    shikiKey: '7fbafd'
   },
   {
     scopes: ['constant.numeric.css', 'keyword.other.unit'],
     monarchExtras: ['attribute.value.number.css', 'attribute.value.unit.css'],
-    foreground: 'ffae57'
+    role: 'constant',
+    shikiKey: 'ffae56'
   },
-  { scopes: [], monarchExtras: ['attribute.value.css'], foreground: '98ff7f' }
+  { scopes: [], monarchExtras: ['attribute.value.css'], role: 'string' }
 ]
 
-// ── Derive Shiki tokenColors from palette ───────────────────────────
+const stripHash = (hex: string) => (hex.startsWith('#') ? hex.slice(1) : hex)
 
-function toShikiTokenColors(): ThemeRegistration['tokenColors'] {
-  return TOKEN_PALETTE.filter((m) => m.scopes.length > 0).map((m) => ({
-    scope: m.scopes,
-    settings: {
-      ...(m.foreground ? { foreground: `#${m.foreground}` } : {}),
-      ...(m.fontStyle ? { fontStyle: m.fontStyle } : {})
-    }
-  }))
+function resolveRole(theme: DerivedTheme, role: SyntaxRole): string {
+  if (role === 'bright') return stripHash(theme.palette.bright)
+  return stripHash(theme.syntax[role])
 }
 
-// ── Derive Monaco rules from palette ────────────────────────────────
-
-function toMonacoRules(): Monaco.editor.ITokenThemeRule[] {
-  const rules: Monaco.editor.ITokenThemeRule[] = [{ token: '', foreground: 'e2e2e2', background: '131313' }]
-  for (const m of TOKEN_PALETTE) {
-    const tokens = [...m.scopes, ...(m.monarchExtras ?? [])]
+function buildMonacoRules(theme: DerivedTheme): Monaco.editor.ITokenThemeRule[] {
+  const rules: Monaco.editor.ITokenThemeRule[] = [
+    { token: '', foreground: stripHash(theme.palette.fg), background: stripHash(theme.palette.ground) }
+  ]
+  for (const mapping of TOKEN_PALETTE) {
+    const foreground = mapping.role ? resolveRole(theme, mapping.role) : undefined
+    const tokens = [...mapping.scopes, ...(mapping.monarchExtras ?? [])]
     for (const token of tokens) {
       rules.push({
         token,
-        ...(m.foreground ? { foreground: m.foreground } : {}),
-        ...(m.fontStyle ? { fontStyle: m.fontStyle } : {})
+        ...(foreground ? { foreground } : {}),
+        ...(mapping.fontStyle ? { fontStyle: mapping.fontStyle } : {})
       })
     }
   }
   return rules
 }
 
-// ── Editor chrome colors ────────────────────────────────────────────
+function buildEditorColors(theme: DerivedTheme): Record<string, string> {
+  const { palette, polarity } = theme
+  const isDark = polarity === 'dark'
+  const lineAlpha = isDark ? 0.08 : 0.13
+  const gutterAlpha = isDark ? 0.12 : 0.18
+  const inlineAlpha = isDark ? 0.22 : 0.28
 
-const EDITOR_COLORS: Record<string, string> = {
-  'editor.background': '#131313',
-  'editor.foreground': '#e2e2e2',
-  'editor.lineHighlightBackground': '#1c191780',
-  'editor.selectionBackground': '#7c2d1560',
-  'editor.inactiveSelectionBackground': '#7c2d1530',
-  'editor.selectionHighlightBackground': '#7c2d1520',
-  'editorCursor.foreground': '#ffb59f',
+  return {
+    foreground: palette.fg,
+    'icon.foreground': palette.muted,
+    focusBorder: hexWithAlphaHex(palette.accent, 0.4),
 
-  'editorLineNumber.foreground': '#6e6864',
-  'editorLineNumber.activeForeground': '#a59c99',
+    'editor.background': palette.ground,
+    'editor.foreground': palette.fg,
+    'editor.lineHighlightBackground': hexWithAlphaHex(palette.surface, isDark ? 0.65 : 0.55),
+    'editor.selectionBackground': hexWithAlphaHex(palette.accent, isDark ? 0.28 : 0.22),
+    'editor.inactiveSelectionBackground': hexWithAlphaHex(palette.accent, isDark ? 0.16 : 0.13),
+    'editor.selectionHighlightBackground': hexWithAlphaHex(palette.accent, isDark ? 0.14 : 0.11),
+    'editorCursor.foreground': palette.accent,
+    'editorWhitespace.foreground': hexWithAlphaHex(palette.subtle, 0.45),
+    'editorGhostText.foreground': palette.subtle,
+    'editor.placeholder.foreground': palette.subtle,
+    'editorCodeLens.foreground': palette.muted,
 
-  'editorGutter.background': '#131313',
+    'editorLineNumber.foreground': palette.subtle,
+    'editorLineNumber.activeForeground': palette.muted,
+    'editorGutter.background': palette.ground,
 
-  'editorIndentGuide.background': '#3a322e40',
-  'editorIndentGuide.activeBackground': '#3a322e80',
+    'editorIndentGuide.background1': hexWithAlphaHex(palette.edge, 0.45),
+    'editorIndentGuide.activeBackground1': hexWithAlphaHex(palette.edgeStrong, 0.8),
 
-  'editorBracketMatch.background': '#7c2d1530',
-  'editorBracketMatch.border': '#ffb59f60',
+    'editorBracketMatch.background': hexWithAlphaHex(palette.accent, 0.16),
+    'editorBracketMatch.border': hexWithAlphaHex(palette.accent, 0.48),
 
-  'editorWidget.background': '#262220',
-  'editorWidget.border': '#3a322e',
-  'editorSuggestWidget.background': '#262220',
-  'editorSuggestWidget.border': '#3a322e',
-  'editorSuggestWidget.selectedBackground': '#3a322e',
-  'editorSuggestWidget.highlightForeground': '#ffb59f',
-  'editorHoverWidget.background': '#262220',
-  'editorHoverWidget.border': '#3a322e',
-  'menu.separatorBackground': '#3a322e',
-  'toolbar.hoverBackground': '#2f2926',
-  'toolbar.activeBackground': '#3c3532',
+    'editorError.foreground': palette.danger,
+    'editorWarning.foreground': palette.warning,
+    'editorInfo.foreground': palette.info,
 
-  'editor.findMatchBackground': '#7c2d1540',
-  'editor.findMatchHighlightBackground': '#7c2d1520',
+    // Floating widgets, suggest list, hover, menus, inputs
+    'editorWidget.background': palette.raised,
+    'editorWidget.foreground': palette.fg,
+    'editorWidget.border': palette.edge,
+    'editorSuggestWidget.background': palette.raised,
+    'editorSuggestWidget.foreground': palette.fg,
+    'editorSuggestWidget.border': palette.edge,
+    'editorSuggestWidget.selectedBackground': palette.surface,
+    'editorSuggestWidget.selectedForeground': palette.bright,
+    'editorSuggestWidget.highlightForeground': palette.accent,
+    'editorSuggestWidget.focusHighlightForeground': palette.accent,
+    'editorHoverWidget.background': palette.raised,
+    'editorHoverWidget.foreground': palette.fg,
+    'editorHoverWidget.border': palette.edge,
 
-  'scrollbar.shadow': '#00000000',
-  'scrollbarSlider.background': '#3a322e80',
-  'scrollbarSlider.hoverBackground': '#4a403a80',
-  'scrollbarSlider.activeBackground': '#4a403aa0',
+    'list.activeSelectionBackground': palette.surface,
+    'list.activeSelectionForeground': palette.bright,
+    'list.inactiveSelectionBackground': palette.surface,
+    'list.inactiveSelectionForeground': palette.fg,
+    'list.hoverBackground': hexWithAlphaHex(palette.surface, 0.7),
+    'list.hoverForeground': palette.bright,
+    'list.highlightForeground': palette.accent,
 
-  'minimap.background': '#131313',
+    'menu.background': palette.raised,
+    'menu.foreground': palette.fg,
+    'menu.border': palette.edge,
+    'menu.separatorBackground': palette.edge,
+    'menu.selectionBackground': palette.surface,
+    'menu.selectionForeground': palette.bright,
 
-  'editorOverviewRuler.border': '#00000000',
-  focusBorder: '#ffb59f40',
+    'input.background': palette.surface,
+    'input.foreground': palette.fg,
+    'input.border': palette.edge,
+    'input.placeholderForeground': palette.subtle,
+    'inputOption.activeBorder': palette.accent,
+    'inputOption.activeBackground': hexWithAlphaHex(palette.accent, 0.16),
+    'inputOption.activeForeground': palette.bright,
+    'inputValidation.errorBackground': palette.surface,
+    'inputValidation.errorBorder': palette.danger,
+    'inputValidation.errorForeground': palette.dangerBright,
 
-  // ── Diff editor ────────────────────────────────────────────────
-  // Palette mirrors the pre-Monaco custom diff view: warm red for
-  // removals, bright green for additions, tuned against the ground
-  // surface (#131313). Line-level uses ~8% fill for a subtle wash;
-  // char-level "inline" highlights bump to ~22% so the actual edited
-  // characters pop against the already-tinted line.
-  //
-  // Keep in sync with --color-success / --color-danger in app.css.
-  'diffEditor.insertedLineBackground': '#98ff7f14', // success @ 8%
-  'diffEditor.removedLineBackground': '#ff767214', // danger  @ 8%
-  'diffEditor.insertedTextBackground': '#98ff7f38', // success @ 22%
-  'diffEditor.removedTextBackground': '#ff767238', // danger  @ 22%
-  'diffEditor.insertedTextBorder': '#00000000',
-  'diffEditor.removedTextBorder': '#00000000',
-  'diffEditorGutter.insertedLineBackground': '#98ff7f1f', // success @ 12%
-  'diffEditorGutter.removedLineBackground': '#ff76721f', // danger  @ 12%
-  'diffEditorOverview.insertedForeground': '#98ff7f80',
-  'diffEditorOverview.removedForeground': '#ff767280',
-  'diffEditor.border': '#3a322e',
-  // The diagonal stripe fill in empty "nothing to show" side panes.
-  // Low-alpha muted fg so the stripes read as "absence" without fighting
-  // the real content.
-  'diffEditor.diagonalFill': '#3a322e66',
-  // Unchanged regions (the collapsed "X identical lines" affordances).
-  // Use the surface step so the collapsed band reads as *not content*.
-  'diffEditor.unchangedRegionBackground': '#1c1917',
-  'diffEditor.unchangedRegionForeground': '#a59c99',
-  'diffEditor.unchangedCodeBackground': '#13131300'
+    'toolbar.hoverBackground': palette.surface,
+    'toolbar.activeBackground': palette.edge,
+
+    // Peek view (LSP references / definitions)
+    'peekView.border': palette.accent,
+    'peekViewTitle.background': palette.surface,
+    'peekViewTitleLabel.foreground': palette.bright,
+    'peekViewTitleDescription.foreground': palette.muted,
+    'peekViewEditor.background': palette.ground,
+    'peekViewEditorGutter.background': palette.ground,
+    'peekViewEditor.matchHighlightBackground': hexWithAlphaHex(palette.accent, 0.25),
+    'peekViewResult.background': palette.surface,
+    'peekViewResult.fileForeground': palette.bright,
+    'peekViewResult.lineForeground': palette.fg,
+    'peekViewResult.selectionBackground': palette.raised,
+    'peekViewResult.selectionForeground': palette.bright,
+    'peekViewResult.matchHighlightBackground': hexWithAlphaHex(palette.accent, 0.25),
+
+    'editor.findMatchBackground': hexWithAlphaHex(palette.accent, 0.3),
+    'editor.findMatchHighlightBackground': hexWithAlphaHex(palette.accent, 0.15),
+
+    'scrollbar.shadow': '#00000000',
+    'scrollbarSlider.background': hexWithAlphaHex(palette.edge, 0.6),
+    'scrollbarSlider.hoverBackground': hexWithAlphaHex(palette.edgeStrong, 0.7),
+    'scrollbarSlider.activeBackground': hexWithAlphaHex(palette.edgeStrong, 0.85),
+
+    'minimap.background': palette.ground,
+    'editorOverviewRuler.border': '#00000000',
+
+    // Diff editor
+    'diffEditor.insertedLineBackground': hexWithAlphaHex(palette.success, lineAlpha),
+    'diffEditor.removedLineBackground': hexWithAlphaHex(palette.danger, lineAlpha),
+    'diffEditor.insertedTextBackground': hexWithAlphaHex(palette.success, inlineAlpha),
+    'diffEditor.removedTextBackground': hexWithAlphaHex(palette.danger, inlineAlpha),
+    'diffEditor.insertedTextBorder': '#00000000',
+    'diffEditor.removedTextBorder': '#00000000',
+    'diffEditorGutter.insertedLineBackground': hexWithAlphaHex(palette.success, gutterAlpha),
+    'diffEditorGutter.removedLineBackground': hexWithAlphaHex(palette.danger, gutterAlpha),
+    'diffEditorOverview.insertedForeground': hexWithAlphaHex(palette.success, 0.55),
+    'diffEditorOverview.removedForeground': hexWithAlphaHex(palette.danger, 0.55),
+    'diffEditor.border': palette.edge,
+    'diffEditor.diagonalFill': hexWithAlphaHex(palette.edge, 0.45),
+    'diffEditor.unchangedRegionBackground': palette.surface,
+    'diffEditor.unchangedRegionForeground': palette.muted,
+    'diffEditor.unchangedCodeBackground': '#00000000'
+  }
 }
 
-// ── Exports ─────────────────────────────────────────────────────────
+function buildMonacoThemeData(theme: DerivedTheme): Monaco.editor.IStandaloneThemeData {
+  return {
+    base: theme.polarity === 'light' ? 'vs' : 'vs-dark',
+    inherit: false,
+    rules: buildMonacoRules(theme),
+    colors: buildEditorColors(theme)
+  }
+}
 
-/** Shiki theme for the highlighter (TextMate tokenColors + editor chrome). */
+let activeTheme: DerivedTheme | null = null
+let loadedMonaco: typeof Monaco | null = null
+
+/** Static scope-keyed Shiki registration for `shikiToMonaco` (Monaco owns the live rendered colors). */
 export const AXOME_SHIKI_THEME: ThemeRegistration = {
   name: AXOME_THEME_NAME,
   type: 'dark',
-  colors: EDITOR_COLORS,
-  tokenColors: toShikiTokenColors()
+  colors: { 'editor.foreground': '#e2e2e2' },
+  tokenColors: TOKEN_PALETTE.filter((m) => m.scopes.length > 0).map((m) => ({
+    scope: m.scopes,
+    settings: {
+      ...(m.shikiKey ? { foreground: `#${m.shikiKey}` } : {}),
+      ...(m.fontStyle ? { fontStyle: m.fontStyle } : {})
+    }
+  }))
 }
 
-/** Register the Monaco theme (Monarch + TextMate rules + editor chrome). */
-export function registerAxomeTheme(monaco: typeof Monaco) {
-  monaco.editor.defineTheme(AXOME_THEME_NAME, {
-    base: 'vs-dark',
-    inherit: false,
-    rules: toMonacoRules(),
-    colors: EDITOR_COLORS
-  })
+/** Register the live Axome theme with Monaco (called on Monaco boot and after `shikiToMonaco`). */
+export function registerAxomeTheme(monaco: typeof Monaco, theme?: DerivedTheme) {
+  loadedMonaco = monaco
+  const resolved = theme ?? (activeTheme ??= deriveTheme(defaultPresetForPolarity('dark'), 'dark'))
+  activeTheme = resolved
+  monaco.editor.defineTheme(AXOME_THEME_NAME, buildMonacoThemeData(resolved))
+}
+
+/** Repaint all mounted Monaco editors immediately when the theme changes. */
+export function applyMonacoTheme(theme: DerivedTheme) {
+  activeTheme = theme
+  if (!loadedMonaco) return
+  // `defineTheme` immediately refreshes the currently active `'axome'` theme in Monaco's
+  // StandaloneThemeService without re-invoking `shikiToMonaco`'s wrapped `setTheme`.
+  loadedMonaco.editor.defineTheme(AXOME_THEME_NAME, buildMonacoThemeData(theme))
 }

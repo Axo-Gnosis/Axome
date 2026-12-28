@@ -53,7 +53,7 @@
         >
           <span
             class="flex size-3.5 shrink-0 items-center justify-center rounded-full border {current
-              ? 'border-accent bg-accent text-ground'
+              ? 'border-accent bg-accent text-on-accent'
               : 'border-edge-strong'}"
           >
             {#if current && busy}

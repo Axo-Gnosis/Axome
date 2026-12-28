@@ -52,7 +52,7 @@
       'flex cursor-pointer items-center text-left data-disabled:cursor-not-allowed data-disabled:opacity-50 data-placeholder:text-subtle',
       variant === 'field'
         ? [inputVariants(), 'min-w-32 justify-between gap-2 data-[state=open]:border-accent']
-        : '-ms-1.5 h-5.5 max-w-48 min-w-0 gap-1 rounded-md px-1.5 text-sm text-fg hover:bg-raised focus-visible:shadow-focus-ring focus-visible:outline-none data-[state=open]:bg-raised',
+        : '-ms-1.5 h-5.5 max-w-48 min-w-0 gap-1 rounded-md px-1.5 text-sm text-fg hover:bg-fg/8 focus-visible:shadow-focus-ring focus-visible:outline-none data-[state=open]:bg-fg/8',
       className
     )}
   >

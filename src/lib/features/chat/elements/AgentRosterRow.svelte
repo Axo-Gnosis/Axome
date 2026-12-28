@@ -49,7 +49,7 @@
 
 <div
   class={cn(
-    'group flex min-w-0 items-center text-xs hover:bg-raised/60',
+    'group flex min-w-0 items-center text-xs hover:bg-fg/6',
     compact ? 'h-6.5 gap-1.5 px-2.5' : stopStyle === 'icon' ? 'h-7 gap-1.5 px-2.5' : 'h-7 gap-2 pr-1.5',
     !compact && stopStyle === 'button' && (indented ? 'pl-5' : 'pl-2.5'),
     agent.status === 'stopped' && 'opacity-60'
@@ -87,22 +87,11 @@
 
   {#if agent.status === 'active' && agent.jobId && canKill && onStop}
     {#if stopStyle === 'icon'}
-      <IconButton
-        size="sm"
-        tone="danger"
-        class="shrink-0"
-        tooltip="Stop {agent.label}"
-        onclick={onStop}
-      >
+      <IconButton size="sm" tone="danger" class="shrink-0" tooltip="Stop {agent.label}" onclick={onStop}>
         <Icon icon={StopIcon} size={11} />
       </IconButton>
     {:else}
-      <Button
-        variant="ghost"
-        size="xs"
-        class="h-5 px-1.5 text-2xs text-muted hover:text-danger"
-        onclick={onStop}
-      >
+      <Button variant="ghost" size="xs" class="h-5 px-1.5 text-2xs text-muted hover:text-danger" onclick={onStop}>
         <Icon icon={StopIcon} size={10} />
         Stop
       </Button>

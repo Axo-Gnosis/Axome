@@ -7,6 +7,7 @@ import {
   documentPosition,
   documentTargets,
   documentText,
+  offeredCommand,
   parseCommandLine,
   partsDocument,
   promptSchema,
@@ -117,6 +118,28 @@ test('checklist markers round-trip through the document', () => {
   let after = 0
   partsDocument(cases[2], true).descendants((node) => void (node.type.name === 'check' && after++))
   assert.equal(after, 0)
+})
+
+test('hidden commands are omitted from slash autocomplete offers', () => {
+  const visibleMode: ChatCommand = {
+    kind: 'mode',
+    name: 'plan',
+    description: '',
+    policy: 'alongside',
+    argumentHint: null,
+    origin: null
+  }
+  const hiddenMode: ChatCommand = {
+    kind: 'mode',
+    name: 'axome:background',
+    description: '',
+    policy: 'alongside',
+    argumentHint: '[describe]',
+    origin: null,
+    hidden: true
+  }
+  assert.equal(offeredCommand(visibleMode), true)
+  assert.equal(offeredCommand(hiddenMode), false)
 })
 
 test('inline target chips extract via documentTargets without leaking into documentParts', () => {

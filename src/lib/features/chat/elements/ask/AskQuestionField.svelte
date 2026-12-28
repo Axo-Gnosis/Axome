@@ -222,7 +222,7 @@
     class={cn(
       'mt-0.5 flex size-3.5 shrink-0 items-center justify-center border transition-colors',
       multi ? 'rounded-sm' : 'rounded-full',
-      checked ? (multi ? 'border-accent bg-accent text-ground' : 'border-accent') : 'border-edge bg-surface'
+      checked ? (multi ? 'border-accent bg-accent text-on-accent' : 'border-accent') : 'border-edge bg-surface'
     )}
   >
     {#if checked && multi}<Icon icon={CheckIcon} size={10} strokeWidth={3} />{/if}
@@ -246,7 +246,7 @@
       aria-label={`${question.question}: ${settled.text}. Change answer`}
       {@attach nav.stop(`${base}:row`, () => ({ activate: live(reopen), toggle: live(reopen) }))}
       onclick={live(reopen)}
-      class="flex w-full min-w-0 cursor-pointer items-start gap-2.5 px-3 py-2 hover:bg-raised data-[nav-active]:bg-raised"
+      class="flex w-full min-w-0 cursor-pointer items-start gap-2.5 px-3 py-2 hover:bg-fg/8 data-[nav-active]:bg-fg/8"
     >
       <AskAnswerRow question={question.question} answered={settled.answered} text={settled.text} note={settled.note} />
       <DisclosureChevron open={false} size={14} class="mt-1 shrink-0 text-muted" />
@@ -260,7 +260,7 @@
     aria-labelledby={labelId}
     class={cn(
       'flex min-w-0 flex-col gap-2 px-3 pt-2.5 pb-2',
-      error && 'shadow-[inset_2px_0_0_var(--color-danger-border)]'
+      error && 'shadow-[inset_2px_0_0_color-mix(in_srgb,var(--color-danger)_45%,transparent)]'
     )}
     {disabled}
   >
@@ -300,7 +300,7 @@
             })}
             class={cn(
               'flex min-w-0 cursor-pointer items-start gap-2.5 rounded-md px-1.5 py-1.5',
-              selected ? 'bg-accent-bg' : 'hover:bg-raised',
+              selected ? 'bg-accent-bg' : 'hover:bg-fg/8',
               NAV_ACTIVE
             )}
           >
@@ -309,7 +309,7 @@
             {#if option.recommended}<Badge variant="accent" class="shrink-0">Recommended</Badge>{/if}
           </div>
         {/each}
-        <div class={cn('min-w-0 rounded-md', draft.otherOpen ? 'bg-accent-bg' : 'hover:bg-raised')}>
+        <div class={cn('min-w-0 rounded-md', draft.otherOpen ? 'bg-accent-bg' : 'hover:bg-fg/8')}>
           <!-- svelte-ignore a11y_click_events_have_key_events, a11y_interactive_supports_focus -->
           <div
             id={`${uid}-other`}
@@ -353,7 +353,7 @@
                   draft.other = event.currentTarget.value
                   changed()
                 }}
-                class={cn('bg-ground py-1', error && 'border-danger-border')}
+                class={cn('bg-ground py-1', error && 'border-danger/40')}
               />
             </div>
           {/if}
@@ -433,7 +433,7 @@
               })}
               class={cn(
                 'min-w-10 cursor-pointer border-e border-edge px-3 py-1 text-center font-mono text-sm tabular-nums last:border-e-0',
-                checked ? 'bg-accent-bg text-accent' : 'text-muted hover:bg-raised hover:text-bright'
+                checked ? 'bg-accent-bg text-accent' : 'text-muted hover:bg-fg/8 hover:text-bright'
               )}
             >
               {value}
@@ -453,7 +453,7 @@
         <div
           class={cn(
             'flex w-fit items-stretch overflow-hidden rounded border bg-ground transition-colors focus-within:border-accent',
-            error ? 'border-danger-border' : 'border-edge'
+            error ? 'border-danger/40' : 'border-edge'
           )}
         >
           <Button

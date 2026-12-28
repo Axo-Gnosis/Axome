@@ -1453,6 +1453,7 @@ mod tests {
             description: "Plan mode".into(),
             policy: ChatCommandPolicy::Alongside,
             origin: None,
+            hidden: false,
             kind: ChatCommandKind::Mode {
                 argument_hint: None,
             },
@@ -1478,6 +1479,7 @@ mod tests {
             description: "Switch the persona; no name selects Default".into(),
             policy: ChatCommandPolicy::WhenIdle,
             origin: None,
+            hidden: false,
             kind: ChatCommandKind::Registered {
                 argument_hint: Some("[name]".into()),
             },
@@ -1578,6 +1580,7 @@ mod tests {
                 description: "Override the theme".into(),
                 policy: ChatCommandPolicy::WhenIdle,
                 origin: None,
+                hidden: false,
                 kind: ChatCommandKind::Registered {
                     argument_hint: Some("<name>".into()),
                 },
@@ -1587,6 +1590,7 @@ mod tests {
                 description: "Plan mode".into(),
                 policy: ChatCommandPolicy::Alongside,
                 origin: None,
+                hidden: false,
                 kind: ChatCommandKind::Mode {
                     argument_hint: None,
                 },
@@ -1868,6 +1872,7 @@ mod tests {
                 description: "Trim older context".into(),
                 policy: ChatCommandPolicy::WhenIdle,
                 origin: None,
+                hidden: false,
                 kind: ChatCommandKind::Builtin {
                     parameters: serde_json::json!({
                         "type": "object",
@@ -1883,6 +1888,7 @@ mod tests {
                 description: "Summarize earlier turns".into(),
                 policy: ChatCommandPolicy::WhenIdle,
                 origin: None,
+                hidden: false,
                 kind: ChatCommandKind::Builtin {
                     parameters: serde_json::json!({
                         "type": "object",
@@ -1897,6 +1903,7 @@ mod tests {
                 description: "Typed multi-arg builtin".into(),
                 policy: ChatCommandPolicy::Alongside,
                 origin: None,
+                hidden: false,
                 kind: ChatCommandKind::Builtin {
                     parameters: serde_json::json!({
                         "type": "object",
@@ -1913,6 +1920,7 @@ mod tests {
                 description: "Internal entry jump".into(),
                 policy: ChatCommandPolicy::WhenIdle,
                 origin: None,
+                hidden: false,
                 kind: ChatCommandKind::Builtin {
                     parameters: serde_json::json!({
                         "type": "object",

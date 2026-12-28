@@ -101,7 +101,7 @@
           transition:disclose
           class={cn(
             'mt-1 mb-1.5 min-w-0 divide-y divide-edge overflow-hidden rounded-md border border-edge bg-surface font-mono text-xs',
-            tone === 'danger' && 'border-danger-border'
+            tone === 'danger' && 'border-danger/40'
           )}
         >
           {@render children()}

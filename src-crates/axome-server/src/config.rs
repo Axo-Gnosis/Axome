@@ -5,7 +5,11 @@ use crate::{
 };
 use anyhow::{anyhow, bail, ensure, Context};
 use axome_client::{Identity, MachineId};
-use axome_core::{errors::ApiError, services::settings::patch_jsonc_key, Host};
+use axome_core::{
+    errors::ApiError,
+    services::settings::{is_config_path_writable, patch_jsonc_key},
+    Host,
+};
 use axome_protocol::{
     rpc::WireError,
     server_config::{
@@ -236,7 +240,7 @@ impl RunningConfig {
             listen: listening.bound.unwrap_or(listen).to_string(),
             network: listening.bound.is_some(),
             config_path: self.path.to_string_lossy().into_owned(),
-            writable: writable(&self.path),
+            writable: is_config_path_writable(&self.path),
             listen_overridden: self.listen_override.is_some(),
             restart_required: self.coordinator() != config.coordinator
                 || self.port_mapping != config.port_mapping
@@ -291,7 +295,7 @@ impl RunningConfig {
     }
 
     fn patch(&self, key: &str, value: Option<Value>) -> Result<(), ApiError> {
-        if !writable(&self.path) {
+        if !is_config_path_writable(&self.path) {
             return Err(ApiError::InvalidArgument(format!(
                 "Read-only config file: {}",
                 self.path.display()
@@ -430,31 +434,6 @@ pub(crate) async fn probe_relay(url: String) -> Result<RelayProbe, WireError> {
     Ok(crate::endpoint::probe_relay(&url)
         .await
         .map_err(|e| ApiError::InvalidArgument(format!("relay {url}: {e:#}")))?)
-}
-
-fn writable(path: &Path) -> bool {
-    let target = match path.symlink_metadata() {
-        Ok(_) => path,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or(Path::new(".")),
-        Err(_) => return false,
-    };
-    let Ok(resolved) = target.canonicalize() else {
-        return false;
-    };
-    let Ok(metadata) = resolved.metadata() else {
-        return false;
-    };
-    if resolved.starts_with("/nix/store") || metadata.permissions().readonly() {
-        return false;
-    }
-    let Ok(name) = std::ffi::CString::new(resolved.as_os_str().as_encoded_bytes()) else {
-        return false;
-    };
-    // SAFETY: name is a live, NUL-terminated path for the duration of access().
-    unsafe { libc::access(name.as_ptr(), libc::W_OK) == 0 }
 }
 
 /// The service's key: the provisioned `identityFile`, else one

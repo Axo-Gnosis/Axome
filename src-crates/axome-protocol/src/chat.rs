@@ -961,6 +961,9 @@ pub struct ChatCommand {
     pub description: String,
     pub policy: ChatCommandPolicy,
     pub origin: Option<String>,
+    /// Hidden from `/` autocomplete and toolbox; still parses and runs when invoked directly.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
     #[serde(flatten)]
     pub kind: ChatCommandKind,
 }

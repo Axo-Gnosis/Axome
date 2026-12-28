@@ -56,7 +56,7 @@
     cy="12"
     r="8"
     class={cn(
-      'duration-med origin-center fill-warning/25 transition-[opacity,transform] ease-out-quart',
+      'origin-center fill-warning/25 transition-[opacity,transform] duration-med ease-out-quart',
       isMax ? 'scale-110 animate-pulse opacity-100' : 'scale-50 opacity-0'
     )}
   />
@@ -64,7 +64,7 @@
   <!-- Secondary diagonal solar rays (counter-rotating, rooted at the r=8 ring) -->
   <g
     class={cn(
-      'duration-slow origin-center transition-[opacity,transform] ease-out-expo',
+      'origin-center transition-[opacity,transform] duration-slow ease-out-expo',
       isMax
         ? 'scale-100 opacity-100 *:origin-[12px_12px] *:animate-[spin_14s_linear_infinite_reverse]'
         : 'scale-50 opacity-0'
@@ -82,7 +82,7 @@
   <!-- Primary cardinal nova spikes (rotating, rooted at the r=8 ring) -->
   <g
     class={cn(
-      'duration-slow origin-center transition-[opacity,transform] ease-out-expo',
+      'origin-center transition-[opacity,transform] duration-slow ease-out-expo',
       isMax ? 'scale-100 opacity-100 *:origin-[12px_12px] *:animate-[spin_9s_linear_infinite]' : 'scale-50 opacity-0'
     )}
   >
@@ -102,7 +102,7 @@
     r="8"
     stroke-width="2.25"
     class={cn(
-      'duration-fast transition-colors ease-out-quart',
+      'transition-colors duration-fast ease-out-quart',
       level === '' ? 'stroke-subtle/70 [stroke-dasharray:2_2.5]' : 'stroke-edge-strong'
     )}
   />
@@ -117,7 +117,7 @@
     stroke-dasharray={CIRCUMFERENCE}
     stroke-dashoffset={offset}
     class={cn(
-      'duration-med origin-center -rotate-90 transition-[stroke-dashoffset,stroke,stroke-width,opacity] ease-out-expo',
+      'origin-center -rotate-90 transition-[stroke-dashoffset,stroke,stroke-width,opacity] duration-med ease-out-expo',
       fraction === 0 ? 'opacity-0' : 'opacity-100',
       isMax ? 'stroke-warning-bright' : 'stroke-accent'
     )}
@@ -129,9 +129,9 @@
     cy="12"
     r={isMax ? 3.5 : fraction >= 1 ? 2.2 : fraction > 0 ? 1.5 : 0}
     class={cn(
-      'duration-med origin-center transition-all ease-out-expo',
+      'origin-center transition-all duration-med ease-out-expo',
       fraction === 0 ? 'scale-0 opacity-0' : 'scale-100 opacity-100',
-      isMax ? 'fill-max' : 'fill-accent'
+      isMax ? 'fill-bright' : 'fill-accent'
     )}
   />
 </svg>

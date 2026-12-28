@@ -809,7 +809,7 @@
             hint.className = 'pointer-events-none select-none'
             for (const name of missing) {
               const placeholder = hint.appendChild(document.createElement('span'))
-              placeholder.className = `ms-1.5 rounded-sm border px-1 text-sm ${name === invalid ? 'border-danger-border text-danger' : 'border-edge text-subtle'}`
+              placeholder.className = `ms-1.5 rounded-sm border px-1 text-sm ${name === invalid ? 'border-danger/40 text-danger' : 'border-edge text-subtle'}`
               placeholder.textContent = name
             }
             return hint
@@ -1252,7 +1252,7 @@
             shortcut={chatShortcut(sendMode === 'followUp' ? 'followUp' : textOpen ? 'textSend' : 'send')}
             tooltipSide="top"
             disabled={!canSend}
-            class={canSend ? 'bg-accent-dim text-ground hover:bg-accent hover:text-ground' : ''}
+            class={canSend ? 'bg-accent-dim text-on-accent hover:bg-accent hover:text-on-accent' : ''}
             onclick={(event) => void submit(event.altKey)}
           >
             <Icon

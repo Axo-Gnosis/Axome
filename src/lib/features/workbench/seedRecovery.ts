@@ -12,7 +12,7 @@ export async function chooseSeedRecovery(): Promise<void> {
     seeds.length === 1
       ? seeds[0].key
       : await pickAsync({
-          title: 'Unsent Plan Chats',
+          title: 'Unsent Chats',
           options: seeds.map((item) => ({
             value: item.key,
             label: item.seedLabel,
@@ -25,8 +25,8 @@ export async function chooseSeedRecovery(): Promise<void> {
 
   const label = `${item.seedLabel}\n${displayLocation(item.folderPath)}`
   const action = await pickAsync({
-    title: 'Recover Plan Chat',
-    message: `${label}\n\nOpening sends the plan message if delivery hasn’t been attempted. After a failed send, retry from the composer.`,
+    title: 'Recover Unsent Chat',
+    message: `${label}\n\nOpen to continue this chat. Queued messages send automatically if delivery hasn’t been attempted; after a failed send, retry from the composer.`,
     options: [
       { value: 'open', label: 'Open Chat' },
       { value: 'discard', label: 'Discard Local Input…' }
@@ -41,13 +41,13 @@ export async function chooseSeedRecovery(): Promise<void> {
   const snapshot = snapshotChats((entry) => entry.key === item.key)
   const input = snapshot.descriptions[0] ?? 'local chat view'
   const confirmed = await confirmAsync({
-    title: 'Discard Plan Chat?',
-    message: `${label}\n\nDiscard ${input} in this window. The saved plan stays on disk. This cannot cancel a message already sent.`,
+    title: 'Discard Unsent Chat?',
+    message: `${label}\n\nDiscard ${input} in this window. This cannot cancel a message already sent.`,
     confirmLabel: 'Discard'
   })
   if (!confirmed) return
   if (!getRecoverableSeed(item.key) || !snapshot.unchanged()) {
-    notify.warning('Plan chat changed', 'Nothing was discarded.')
+    notify.warning('Unsent chat changed', 'Nothing was discarded.')
     return
   }
   await closeChatViews(snapshot.matches)

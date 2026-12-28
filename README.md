@@ -674,6 +674,45 @@ Axome uses [Tauri v2](https://tauri.app/) and Rust for the desktop runtime, with
 
 Typography is bundled: [Paper Mono](https://paper.design/mono) (OFL) is the default for the interface, editor, and terminal. The interface face enables all of its stylistic sets, including duospace and narrow spaces; code surfaces keep a fixed grid with only ligatures, small arrows, single-story a, and slashed zero. [Symbols Nerd Font Mono](https://www.nerdfonts.com/) supplies icon glyphs as a fallback. Override either family under **Settings → Appearance → Typography**.
 
+### Theming
+
+Axome supports **System**, **Light**, and **Dark** modes (`window.theme` in `~/.config/axome/settings.jsonc`, configurable under **Settings → Appearance → Theme**). Each polarity is defined by just three colors (`background`, `foreground`, and `accent`), from which every UI surface, border, syntax token, diff wash, editor chrome, and terminal ANSI palette is derived in OKLCH.
+
+Palettes live in their own `~/.config/axome/theme.jsonc` file so Nix, Home Manager, Stylix, or dynamic wallpaper generators like Matugen can manage colors without touching `settings.jsonc`. Every field is optional and falls back to Axome's defaults, and changes written to `theme.jsonc` (including symlink swaps) reload live without restarting:
+
+```jsonc
+{
+  "light": {
+    "background": "#f4efeb",
+    "foreground": "#1e1815",
+    "accent": "#a64b2a"
+  },
+  "dark": {
+    "background": "#131313",
+    "foreground": "#e2e2e2",
+    "accent": "#ffb59f"
+  }
+}
+```
+
+When `theme.jsonc` is read-only (such as a Home Manager symlink into `/nix/store`), Axome displays the active palette in Appearance settings and locks the color pickers while keeping the System / Light / Dark toggle working.
+
+### Chat backgrounds
+
+Each chat renders a live ambient canvas behind the transcript, configured under **Settings → Appearance → Chat background** (`window.background` and `window.backgroundOpacity` in `~/.config/axome/settings.jsonc`):
+
+- **Tidal Stipple** (`"tidal-stipple"`, default): Axome's built-in WebGL2 stipple shader.
+- **None** (`"none"`): solid theme ground with no animated layer.
+- **Random** (`"random"`): picks one deterministic effect per chat from Tidal Stipple plus every valid custom `.html` file.
+- **Custom HTML** (`"<name>.html"`): drop any self-contained `.html` file (up to 512 KiB) into `~/.config/axome/backgrounds/` (symlinks from Nix / Home Manager are supported and reload live on save). Use **Create with Axo** in Appearance settings to open a Space chat pre-loaded with the background authoring guide.
+
+Custom files run inside a sandboxed `<iframe sandbox="allow-scripts">` with `pointer-events: none`, an opaque `null` origin, and a strict CSP (`default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:;`) so external network requests and parent access are blocked. Axome automatically injects live theme and chat state into every custom background:
+
+- **CSS variables on `:root`**:
+  - Theme tokens (`--color-ground`, `--color-surface`, `--color-raised`, `--color-edge`, `--color-edge-strong`, `--color-fg`, `--color-muted`, `--color-subtle`, `--color-bright`, `--color-accent`, `--color-accent-dim`, `--color-accent-bright`, `--color-accent-bg`, `--color-warm`, and semantic tokens `--color-danger`, `--color-success`, `--color-warning`, `--color-info`, `--color-teal`, `--color-purple`, `--color-pink`).
+  - Live chat layout geometry (`--chat-left`, `--chat-right`, `--chat-width`, `--chat-gutter-left`, `--chat-gutter-right`, `--chat-header-height`, `--chat-composer-height`) and `--chat-turns`, plus `data-theme`, `data-phase` (`empty` / `idle` / `working` / `waiting` / `error`), `data-active`, `data-working`, `data-scrolled`, `data-mode`, and `data-reduced-motion` on `<html>`, so pure CSS/SVG backgrounds work with zero JavaScript.
+- **JavaScript bridge**: `window.axome` (`{ polarity, active, working, phase, turnCount, scrolled, mode, reducedMotion, layout, colors }`) and live `axome:change` events on `window` for Canvas 2D and WebGL2 effects.
+
 ## Feedback
 
 If you try Axome, I'd like to hear what works for you and what gets in the way. [Open an issue](https://github.com/tophc7/Axome/issues) with bugs, ideas, or how you use coding agents.

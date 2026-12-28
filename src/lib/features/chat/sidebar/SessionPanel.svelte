@@ -346,7 +346,7 @@
                 aria-valuetext={`${formatTokens(measuredTokens)} of ${formatTokens(windowTokens)} tokens used`}
                 class="py-1"
               >
-                <div aria-hidden="true" class="relative h-1.5 bg-raised">
+                <div aria-hidden="true" class="relative h-1.5 bg-edge">
                   <span
                     class={atTrigger ? 'absolute inset-y-0 left-0 bg-warning' : 'absolute inset-y-0 left-0 bg-accent'}
                     style:width="{fraction * 100}%"

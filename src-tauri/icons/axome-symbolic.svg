@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 64 64">
+  <defs>
+    <style id="current-color-scheme" type="text/css">
+      .ColorScheme-Text { color: #bebebe; }
+    </style>
+  </defs>
+  <g class="ColorScheme-Text" fill="currentColor">
+    <path d="M9.5 22.4L36.8 6.6L46.1 12L18.8 27.8Z" />
+    <path d="M22.4 29.8L49.7 14.1L59 19.5L31.7 35.2Z" />
+    <path d="M31.7 39.4L59 23.6L59 41.6L53.3 44.9L53.3 35.3L48.2 38.3L48.2 47.8L42.5 51.1L42.5 41.6L37.4 44.5L37.4 54.1L31.7 57.4Z" />
+    <path d="M10.9 27.4L28.1 37.3L28.1 48.7L22.2 52.1L5 42.2L5 30.8Z" />
+  </g>
+</svg>

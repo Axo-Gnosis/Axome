@@ -64,7 +64,7 @@
         role="option"
         aria-selected={false}
         autofocus={!filterPlaceholder && index === 0}
-        class="w-full flex-col items-start justify-start border border-edge bg-overlay px-3 py-2 text-left transition-none hover:border-accent/40 hover:bg-overlay"
+        class="w-full flex-col items-start justify-start border border-edge bg-surface px-3 py-2 text-left transition-none hover:border-accent/40 hover:bg-fg/6"
         onclick={() => onpick(option.value)}
       >
         <span class="text-base text-fg">{option.label}</span>

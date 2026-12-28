@@ -48,5 +48,5 @@
   {...rest}
 >
   {@render children()}
-  {#if resolvedDotTone}<StatusDot tone={resolvedDotTone} size="sm" corner />{/if}
+  {#if resolvedDotTone}<StatusDot tone={resolvedDotTone} size="sm" corner class="border-surface" />{/if}
 </IconButton>

@@ -161,7 +161,7 @@
                     >{/if}</span
                 >{/each}{#each parts.tokens as token}<span
                   class={token.changed
-                    ? 'text-surface group-data-[kind=add]:bg-success group-data-[kind=del]:bg-danger'
+                    ? 'text-ground group-data-[kind=add]:bg-success group-data-[kind=del]:bg-danger'
                     : undefined}
                   style:color={token.color}>{token.text}</span
                 >{/each}</span

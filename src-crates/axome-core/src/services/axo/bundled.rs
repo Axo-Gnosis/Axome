@@ -44,6 +44,10 @@ static BUNDLED_MODES: LazyLock<Vec<ModeSpec>> = LazyLock::new(|| {
         ),
         mode("plan:step", include_str!("bundled/modes/plan/step.md")),
         mode("research", include_str!("bundled/modes/research.md")),
+        mode(
+            "axome:background",
+            include_str!("bundled/modes/background.md"),
+        ),
     ]
 });
 
@@ -85,14 +89,24 @@ pub(super) fn catalog(
     axo.catalog(root, Some(access), &definitions(modes().to_vec()))
 }
 
-/// The bundled modes for a session, with `{{plansDir}}` filled in for its folder.
-pub(super) fn session_modes(plans_dir: &str) -> Vec<ModeSpec> {
+/// The bundled modes for a session, with host paths filled in.
+pub(super) fn session_modes(
+    plans_dir: &str,
+    backgrounds_dir: &Path,
+    settings_path: &Path,
+) -> Vec<ModeSpec> {
     let plans_dir = plans_dir.trim_end_matches('/');
+    let backgrounds_dir = backgrounds_dir.to_string_lossy();
+    let settings_path = settings_path.to_string_lossy();
     modes()
         .iter()
         .cloned()
         .map(|mut mode| {
-            mode.body = mode.body.replace("{{plansDir}}", plans_dir);
+            mode.body = mode
+                .body
+                .replace("{{plansDir}}", plans_dir)
+                .replace("{{backgroundsDir}}", &backgrounds_dir)
+                .replace("{{settingsPath}}", &settings_path);
             mode
         })
         .collect()
@@ -100,15 +114,29 @@ pub(super) fn session_modes(plans_dir: &str) -> Vec<ModeSpec> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     #[test]
     fn session_modes_fill_every_placeholder() {
-        let modes = super::session_modes("docs/plans/");
+        let modes = super::session_modes(
+            "docs/plans/",
+            Path::new("/tmp/axome/backgrounds"),
+            Path::new("/tmp/axome/settings.jsonc"),
+        );
         let step = modes.iter().find(|mode| mode.name == "plan:step").unwrap();
         assert!(
             step.body.contains("`docs/plans/<name>/roadmap.md`"),
             "{}",
             step.body
         );
+        let bg = modes
+            .iter()
+            .find(|mode| mode.name == "axome:background")
+            .unwrap();
+        assert!(bg.body.contains("/tmp/axome/backgrounds"), "{}", bg.body);
+        assert!(bg.body.contains("/tmp/axome/settings.jsonc"), "{}", bg.body);
+        assert!(super::super::convert::mode_is_hidden(bg));
+        assert!(!super::super::convert::mode_is_hidden(step));
         assert!(modes.iter().all(|mode| !mode.body.contains("{{")));
     }
 }

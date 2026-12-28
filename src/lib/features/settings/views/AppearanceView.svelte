@@ -1,39 +1,102 @@
 <!--
   @component
-  AppearanceView — theme readout, webview zoom, the sidebar usage gauge, and typography.
+  AppearanceView — theme polarity, light/dark 3-color palettes, webview zoom,
+  the sidebar usage gauge, and typography.
 
-  Only "Dark" is supported today; zoom is available when the platform
-  provides native window scaling. Font names are freeform: any installed
-  family works, and the bundled fonts cover names that are not installed.
-
+  Theme palettes live in `~/.config/axome/theme.jsonc` so Nix, Home Manager,
+  or Matugen can manage colors independently of `settings.jsonc`.
 -->
 
 <script lang="ts">
   import { platform } from '$lib/platform'
-  import { Badge } from '$lib/components/ui/badge'
+  import * as Alert from '$lib/components/ui/alert'
   import { Button } from '$lib/components/ui/button'
   import { Input, NumberInput } from '$lib/components/ui/input'
   import { Select } from '$lib/components/ui/select'
+  import { Slider } from '$lib/components/ui/slider'
   import { Switch } from '$lib/components/ui/switch'
+  import * as Tabs from '$lib/components/ui/tabs'
+  import Icon from '$lib/icons/Icon.svelte'
   import { getZoomLevel, zoomIn, zoomOut, zoomReset } from '$lib/features/app-shell/zoom/state.svelte'
+  import {
+    DEFAULT_BACKGROUND,
+    MAX_BACKGROUND_OPACITY,
+    MIN_BACKGROUND_OPACITY,
+    NONE_BACKGROUND,
+    RANDOM_BACKGROUND
+  } from '$lib/features/backgrounds/sandbox'
+  import {
+    getBackgroundEntries,
+    getBackgroundError,
+    getBackgroundErrors,
+    getBackgroundOpacity,
+    getBackgroundSetting,
+    isBackgroundsLoaded,
+    setBackgroundOpacity,
+    setBackgroundSetting
+  } from '$lib/features/backgrounds/state.svelte'
   import { notify } from '$lib/features/notifications/state.svelte'
+  import { closeSettings } from '$lib/features/settings/dialog/state.svelte'
   import {
     getDesktopSettings,
     patchWindowSettings,
     saveTypographySettings
   } from '$lib/features/settings/state/settings.svelte'
   import { MAX_FONT_SIZE, MIN_FONT_SIZE } from '$lib/features/settings/state/typography.svelte'
-  import type { WindowSettings } from '$lib/types/backend'
+  import { getActiveThemeSlot, getThemeFilePayload, getThemeMode, setThemeMode } from '$lib/features/theme/state.svelte'
+  import { startBackgroundCreatorChat } from '$lib/features/workbench/state.svelte'
+  import type { ThemeMode, WindowSettings } from '$lib/types/backend'
   import { getErrorMessage } from '$lib/utils/client-error'
+  import { ComputerIcon, Moon02Icon, SparklesIcon, Sun01Icon } from '@hugeicons/core-free-icons'
   import { createAutoSaver } from './autoSaver.svelte'
   import SettingGroup from '../dialog/SettingGroup.svelte'
   import SettingRow from '../dialog/SettingRow.svelte'
   import SettingsSection from '../dialog/SettingsSection.svelte'
+  import ThemePaletteCard from './ThemePaletteCard.svelte'
 
   let zoom = $derived(getZoomLevel())
   let desktop = $derived(getDesktopSettings())
+  let themeMode = $derived(getThemeMode())
+  let activeSlot = $derived(getActiveThemeSlot())
+  let themePayload = $derived(getThemeFilePayload())
+  let background = $derived(getBackgroundSetting())
+  let backgroundOpacity = $derived(getBackgroundOpacity())
+  let backgroundEntries = $derived(getBackgroundEntries())
+  let opacityDraft = $state<number | null>(null)
+  let displayOpacity = $derived(opacityDraft ?? backgroundOpacity)
   let showApplet = $derived(desktop?.window.showSubscriptionsApplet ?? true)
   let warnAt = $derived(desktop?.window.subscriptionsWarnAt ?? null)
+
+  let backgroundOptions = $derived.by(() => {
+    const items = [
+      { value: DEFAULT_BACKGROUND, label: 'Tidal Stipple' },
+      { value: NONE_BACKGROUND, label: 'None' },
+      { value: RANDOM_BACKGROUND, label: 'Random (per chat)' },
+      ...backgroundEntries.map((entry) => ({ value: entry.id, label: entry.name }))
+    ]
+    const isBuiltIn =
+      background === DEFAULT_BACKGROUND || background === NONE_BACKGROUND || background === RANDOM_BACKGROUND
+    if (!isBuiltIn && !backgroundEntries.some((entry) => entry.id === background)) {
+      items.push({ value: background, label: `${background} (missing)` })
+    }
+    return items
+  })
+
+  let backgroundWarning = $derived.by(() => {
+    if (background === RANDOM_BACKGROUND) {
+      const broken = Object.entries(getBackgroundErrors())
+      if (broken.length === 0) return null
+      const [id, message] = broken[0]
+      return `Skipped ${id} because it failed to run: ${message}`
+    }
+    if (background === DEFAULT_BACKGROUND || background === NONE_BACKGROUND) return null
+    const err = getBackgroundError(background)
+    if (err) return `${background} failed to run and fell back to Tidal Stipple: ${err}`
+    if (isBackgroundsLoaded() && !backgroundEntries.some((entry) => entry.id === background)) {
+      return `${background} was not found in your backgrounds folder, so Axome fell back to Tidal Stipple.`
+    }
+    return null
+  })
 
   const WARN_OPTIONS = [
     { value: '70', label: '70% of a window' },
@@ -44,8 +107,51 @@
 
   function saveWindowSettings(patch: Partial<WindowSettings>): void {
     void patchWindowSettings(patch).catch((cause) =>
-      notify.error('Failed to save sidebar rail settings', getErrorMessage(cause))
+      notify.error('Failed to save appearance settings', getErrorMessage(cause))
     )
+  }
+
+  function handleThemeMode(value: string): void {
+    if (value !== 'system' && value !== 'light' && value !== 'dark') return
+    void setThemeMode(value as ThemeMode).catch((cause) =>
+      notify.error('Failed to save theme mode', getErrorMessage(cause))
+    )
+  }
+
+  function openThemeFile(): void {
+    void platform.native?.theme
+      .openGlobalFile()
+      .catch((cause) => notify.error('Failed to open theme.jsonc', getErrorMessage(cause)))
+  }
+
+  function openBackgroundsFolder(): void {
+    void platform.native?.backgrounds
+      .openDir()
+      .catch((cause) => notify.error('Failed to open backgrounds folder', getErrorMessage(cause)))
+  }
+
+  function handleBackgroundChange(next: string): void {
+    void setBackgroundSetting(next).catch((cause) =>
+      notify.error('Failed to save background setting', getErrorMessage(cause))
+    )
+  }
+
+  function handleBackgroundOpacity(next: number): void {
+    opacityDraft = next
+    saver.schedule('background-opacity', async () => {
+      try {
+        await setBackgroundOpacity(next)
+      } catch (cause) {
+        notify.error('Failed to save background opacity', getErrorMessage(cause))
+      } finally {
+        if (opacityDraft === next) opacityDraft = null
+      }
+    })
+  }
+
+  function createBackgroundWithAxo(): void {
+    closeSettings()
+    void startBackgroundCreatorChat()
   }
 
   type Draft = {
@@ -95,12 +201,112 @@
   }
 </script>
 
-<SettingsSection title="Interface">
-  <SettingRow label="Color scheme" description="Custom themes are in the works." as="div">
-    <span class="rounded-md border border-edge bg-surface px-3 py-1.5 text-sm text-fg">Dark</span>
-    <Badge>WIP</Badge>
+<SettingsSection
+  title="Theme"
+  description="Pick three colors for each mode and the rest of the interface follows. Stored in theme.jsonc so Nix or Matugen can manage colors separately from settings.jsonc."
+>
+  {#snippet actions()}
+    {#if platform.native}
+      <Button size="xs" variant="ghost" onclick={openThemeFile}>Open theme.jsonc</Button>
+    {/if}
+  {/snippet}
+
+  <SettingRow label="Mode" description="Follow your system theme or lock Light or Dark." as="div">
+    <Tabs.Root value={themeMode} onValueChange={handleThemeMode}>
+      <Tabs.List class="rounded-lg">
+        <Tabs.Trigger value="system" disabled={!desktop} class="flex items-center gap-1.5 px-2.5 py-1.5">
+          <Icon icon={ComputerIcon} size={14} />
+          <span>System</span>
+        </Tabs.Trigger>
+        <Tabs.Trigger value="light" disabled={!desktop} class="flex items-center gap-1.5 px-2.5 py-1.5">
+          <Icon icon={Sun01Icon} size={14} />
+          <span>Light</span>
+        </Tabs.Trigger>
+        <Tabs.Trigger value="dark" disabled={!desktop} class="flex items-center gap-1.5 px-2.5 py-1.5">
+          <Icon icon={Moon02Icon} size={14} />
+          <span>Dark</span>
+        </Tabs.Trigger>
+      </Tabs.List>
+    </Tabs.Root>
   </SettingRow>
 
+  {#if themePayload.readOnly}
+    <Alert.Root variant="info">
+      <Alert.Description>
+        Theme colors are managed externally because <code class="font-mono">{themePayload.path}</code> is read-only. Changes
+        written to that file reload automatically.
+      </Alert.Description>
+    </Alert.Root>
+  {/if}
+
+  {#if themeMode !== 'dark'}
+    <div class="flex flex-col gap-3">
+      <h3 class="text-sm font-medium text-bright">Light Theme</h3>
+      <ThemePaletteCard polarity="light" disabled={themePayload.readOnly} defaultPreviewOpen={activeSlot === 'light'} />
+    </div>
+  {/if}
+
+  {#if themeMode !== 'light'}
+    <div class="flex flex-col gap-3">
+      <h3 class="text-sm font-medium text-bright">Dark Theme</h3>
+      <ThemePaletteCard polarity="dark" disabled={themePayload.readOnly} defaultPreviewOpen={activeSlot === 'dark'} />
+    </div>
+  {/if}
+</SettingsSection>
+
+<SettingsSection
+  title="Chat background"
+  description="Ambient canvas behind every chat. Drop self-contained .html files into your backgrounds folder or ask Axo to build one."
+>
+  {#snippet actions()}
+    {#if platform.native}
+      <Button size="xs" variant="ghost" onclick={openBackgroundsFolder}>Open folder</Button>
+    {/if}
+  {/snippet}
+
+  <SettingRow label="Effect" description="Random picks a stable effect per chat, including Tidal Stipple." as="div">
+    <div class="flex flex-wrap items-center justify-end gap-2">
+      <Select
+        class="w-48 shrink-0"
+        aria-label="Chat background"
+        value={background}
+        disabled={!desktop}
+        items={backgroundOptions}
+        onValueChange={handleBackgroundChange}
+      />
+      <Button size="sm" variant="outline" disabled={!desktop} onclick={createBackgroundWithAxo}>
+        <Icon icon={SparklesIcon} size={14} />
+        <span>Create with Axo</span>
+      </Button>
+    </div>
+  </SettingRow>
+
+  <SettingGroup disabled={background === NONE_BACKGROUND}>
+    <SettingRow label="Opacity" description="Dial down busier custom effects without editing their code." as="div">
+      <div class="flex items-center gap-3">
+        <Slider
+          class="w-40"
+          aria-label="Chat background opacity"
+          value={displayOpacity}
+          min={MIN_BACKGROUND_OPACITY}
+          max={MAX_BACKGROUND_OPACITY}
+          step={5}
+          disabled={!desktop || background === NONE_BACKGROUND}
+          onValueChange={handleBackgroundOpacity}
+        />
+        <span class="w-10 text-right font-mono text-sm text-fg">{displayOpacity}%</span>
+      </div>
+    </SettingRow>
+  </SettingGroup>
+
+  {#if backgroundWarning}
+    <Alert.Root variant="warning">
+      <Alert.Description>{backgroundWarning}</Alert.Description>
+    </Alert.Root>
+  {/if}
+</SettingsSection>
+
+<SettingsSection title="Interface">
   {#if platform.native}
     <SettingRow label="Webview scale" description="Useful on HiDPI displays where native px sizes feel small." as="div">
       <Button size="sm" variant="outline" onclick={zoomOut} disabled={zoom <= 0.5}>−</Button>
