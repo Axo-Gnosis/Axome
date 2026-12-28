@@ -1227,6 +1227,7 @@ async fn structured_prompts_and_commands_match_direct_axo_jsonl() {
     );
     tools.extend(direct.service.memory.host_tools(&direct.folder));
     tools.extend(direct.service.notes.host_tools(&direct.folder));
+    tools.push(axo_steps::host_tool());
     let session = direct
         .service
         .axo()
@@ -4306,6 +4307,7 @@ async fn readonly_attach_after_backend_switch_uses_projection() {
         )
     })
     .await;
+    wait_settled(&events, 1).await;
     fixture.service.finish(&id).await.unwrap();
     let readonly = fixture.attach(&id, "ro").await;
     {

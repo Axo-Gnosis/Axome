@@ -28,6 +28,7 @@
   import {
     ArrowDown02Icon,
     ArrowUp02Icon,
+    CircleIcon,
     Clock01Icon,
     CopyIcon,
     DatabaseExportIcon,
@@ -35,16 +36,17 @@
     DollarCircleIcon,
     GitForkIcon,
     InfoIcon,
+    Message01Icon,
     SigmaIcon,
-    StopIcon,
     TriangleAlertIcon
   } from '@hugeicons/core-free-icons'
+  import { Spinner } from '$lib/components/ui/progress'
   import Icon, { type IconData } from '$lib/icons/Icon.svelte'
   import { copyToClipboard } from '$lib/utils/clipboard'
   import { cn } from '$lib/utils/cn'
-  import { getErrorMessage } from '$lib/utils/client-error'
   import ThinkingBlock from './ThinkingBlock.svelte'
   import NoticeBlock from './NoticeBlock.svelte'
+  import RailItem from './RailItem.svelte'
   import ToolBlock from './ToolBlock.svelte'
   import YieldReceipt from './YieldReceipt.svelte'
   import ReceiptRow from './ReceiptRow.svelte'
@@ -65,9 +67,11 @@
     groupSteps,
     hasCalls,
     segmentSteps,
-    splitTurn,
-    turnFoldId,
+    soleWorkSegment,
+    turnSections,
+    turnStepsSummary,
     workCounts,
+    workSectionFoldId,
     type BandStep,
     type TranscriptSegment,
     type TranscriptStep,
@@ -132,7 +136,7 @@
   })
   const duration = $derived(turnDurationMs(turn, now))
   // Only turns that resolve a job reference depend on the changing session index.
-  const segments = $derived(segmentSteps(groupSteps(turn.steps), () => jobs))
+  const segments = $derived(segmentSteps(groupSteps(turn.steps), () => jobs, { includeUnstarted: !turn.running }))
   // A band that ends a finished turn renders after its footer.
   const tail = $derived.by(() => {
     const last = segments.at(-1)
@@ -141,29 +145,57 @@
   const flow = $derived(tail ? segments.slice(0, -1) : segments)
   const maintenance = $derived(turnIndex === turns.length - 1 ? (controller.state?.live.maintenance ?? null) : null)
   const liveJobs = $derived(controller.state?.live.jobs ?? [])
-  const { work, reply } = $derived(splitTurn(flow, turn.running))
-  const blocks = $derived(flow.filter((segment): segment is WorkSegment => segment.kind === 'work'))
-  const stepCount = $derived(blocks.filter(hasCalls).length)
-  // A turn with one untitled run: the summary header is that run's toggle.
-  const sole = $derived(work.length === 1 && work[0].kind === 'work' && work[0].narration === null ? work[0] : null)
-  // A finished turn that ended on a step keeps it open, outside the fold (even when narration leads it).
+  const sections = $derived(turnSections(flow, turn.running))
+  const stepsSummary = $derived(turnStepsSummary(turn.steps))
+  const hasSteps = $derived(stepsSummary !== null)
+  // A finished turn that ended on a work block keeps it open, outside any fold.
   const pinned = $derived(
     !turn.running
-      ? (reply.find((segment): segment is WorkSegment => segment.kind === 'work' && hasCalls(segment)) ?? null)
+      ? (sections.findLast(
+          (section): section is { kind: 'segment'; segment: WorkSegment } =>
+            section.kind === 'segment' && section.segment.kind === 'work' && hasCalls(section.segment)
+        )?.segment ?? null)
       : null
   )
-  const foldId = $derived(sole?.id ?? turnFoldId(turn.id))
-  const foldOpen = $derived(
-    turn.running || isOpen(overrides, foldId, !sole && turnIndex === turns.length - 1 ? 'preview' : expansion)
-  )
-  const workSummary = $derived(
-    [
-      stepCount > 1 ? formatCount(stepCount, 'step') : '',
-      countsLabel(workCounts(blocks.flatMap((block) => block.steps)))
+  function workGroupSummary(index: number, group: TranscriptSegment[]): string {
+    const groupBlocks = group.filter((segment): segment is WorkSegment => segment.kind === 'work')
+    const count = groupBlocks.filter(hasCalls).length
+    return [
+      index === 0 && stepsSummary
+        ? `${stepsSummary.done}/${stepsSummary.total} steps`
+        : count > 1
+          ? formatCount(count, 'step')
+          : '',
+      countsLabel(workCounts(groupBlocks.flatMap((block) => block.steps)))
     ]
       .filter(Boolean)
       .join(' · ')
-  )
+  }
+  // Active steps declared in `Entry::Steps` whose first tool call hasn't landed yet.
+  const pendingActiveSteps = $derived.by(() => {
+    if (!turn.running || !stepsSummary) return []
+    const lastWork = flow.at(-1)
+    if (lastWork?.kind === 'work' && lastWork.phaseKey !== null && lastWork.phaseKey === stepsSummary.activePhaseKey) {
+      const covered = new Set(lastWork.stepTitles)
+      return stepsSummary.active.filter((item) => !covered.has(item.title))
+    }
+    return stepsSummary.active
+  })
+  function isLiveWork(segment: WorkSegment): boolean {
+    return (
+      turn.running &&
+      segment === flow.at(-1) &&
+      segment.steps.length > 0 &&
+      pendingActiveSteps.length === 0 &&
+      (segment.stepStatus === null || segment.stepStatus === 'inProgress')
+    )
+  }
+  const hasLiveSpinner = $derived.by(() => {
+    if (!turn.running) return false
+    if (pendingActiveSteps.length > 0) return true
+    const last = flow.at(-1)
+    return last?.kind === 'work' && isLiveWork(last)
+  })
   // What the live line says while a `wait` call blocks the turn.
   const waiting = $derived.by(() => {
     const last = flow.at(-1)
@@ -178,16 +210,18 @@
     const ids = liveJobs.filter((job) => isActiveJob(job.status)).map((job) => job.id)
     return ids.length ? `waiting on ${formatList(ids)}` : 'waiting'
   })
-  const liveDetail = $derived([stepCount ? `step ${stepCount}` : '', waiting].filter(Boolean).join(' · '))
   const cycleKey = $derived(chatShortcut('cycleDetails'))
   // Consecutive steps sit flush; everything else keeps the block's gap.
   const TIGHT = '[&>[data-slot=work-block]+[data-slot=work-block]]:-mt-3'
   const reviews = $derived(controller.state?.live.reviews ?? [])
   const canReview = $derived(controller.connection === 'live' && !controller.readOnly && !controller.busy)
   const retry = $derived(turn.running ? (controller.state?.live.retry ?? null) : null)
-  const canStop = $derived(turn.running && controller.connection === 'live' && !controller.readOnly)
-  // All visible messages belong to one reply, with one copy/fork/details footer.
-  const copyText = $derived(turn.steps.flatMap((step) => (step.kind === 'text' ? [step.text] : [])).join('\n\n'))
+  // Prefer standalone replies for Copy, falling back to all text when a turn has only tool-turn text.
+  const copyText = $derived.by(() => {
+    const replies = turn.steps.flatMap((step) => (step.kind === 'text' && !step.inToolUse ? [step.text] : []))
+    const source = replies.length ? replies : turn.steps.flatMap((step) => (step.kind === 'text' ? [step.text] : []))
+    return source.join('\n\n')
+  })
   const usage = $derived.by(() => {
     if (!turn.assistants.length) return null
     const sum: ChatUsage = {
@@ -259,14 +293,6 @@
       .map((job) => job.id)
     return ids.length ? ` ${formatList(ids)} ${ids.length === 1 ? 'is' : 'are'} still running.` : ''
   })
-
-  async function stop() {
-    try {
-      await controller.stop()
-    } catch (error) {
-      notify.error('Stop chat failed', getErrorMessage(error))
-    }
-  }
 </script>
 
 {#snippet stat(icon: IconData, label: string, value: string, note?: string)}
@@ -290,25 +316,32 @@
   </details>
 {/snippet}
 
-{#snippet stopControl()}
-  {#if canStop}
-    <Button type="button" variant="text" size="xs" class="ms-auto gap-1.5" aria-keyshortcuts="Escape" onclick={stop}>
-      <Icon icon={StopIcon} size={12} class="text-danger" />
-      Stop
-    </Button>
-  {/if}
+{#snippet textResponse(step: Extract<TranscriptStep, { kind: 'text' }>, className?: string)}
+  <Message.Response
+    memoryKey={step.id}
+    data-scroll-id={step.id}
+    text={step.text}
+    streaming={step.entryId === null}
+    {folderPath}
+    {sessionId}
+    class={className}
+  />
 {/snippet}
 
 {#snippet render(step: TranscriptStep)}
   {#if step.kind === 'text'}
-    <Message.Response
-      memoryKey={step.id}
-      data-scroll-id={step.id}
-      text={step.text}
-      streaming={step.entryId === null}
-      {folderPath}
-      {sessionId}
-    />
+    {#if step.inToolUse}
+      <RailItem icon={Message01Icon} viewId={step.id}>
+        <div class="min-w-0 py-0.5 text-xs leading-normal text-muted">
+          {@render textResponse(
+            step,
+            'gap-1.5 [&_.markdown-body]:text-xs! [&_.markdown-body]:leading-normal! [&_.markdown-body]:text-muted! [&_.markdown-body>:first-child]:mt-0! [&_.markdown-body>:last-child]:mb-0!'
+          )}
+        </div>
+      </RailItem>
+    {:else}
+      {@render textResponse(step)}
+    {/if}
   {:else if step.kind === 'thinking'}
     <ThinkingBlock thought={step} view={overrides[step.id] ?? detailView} {onView} {folderPath} {sessionId} />
   {:else if step.kind === 'toolGroup'}
@@ -387,13 +420,15 @@
   {/if}
 {/snippet}
 
-{#snippet item(segment: TranscriptSegment)}
+{#snippet item(segment: TranscriptSegment, sole: WorkSegment | null = null)}
   {#if segment.kind === 'work'}
-    {@const live = turn.running && segment === flow.at(-1)}
+    {@const live = isLiveWork(segment)}
     <!-- The live step, and the step a finished turn ended on, open by default. -->
     <WorkBlock
       {segment}
       {live}
+      running={turn.running}
+      duration={live ? duration : null}
       bare={!turn.running && segment === sole}
       open={isOpen(overrides, segment.id, live || segment === pinned ? 'preview' : expansion)}
       {onView}
@@ -424,45 +459,78 @@
 {/snippet}
 
 <div data-slot="agent-block" class={cn('flex min-w-0 flex-col gap-3 py-2', TIGHT)}>
-  {#if !turn.running && work.length}
-    <button
-      type="button"
-      data-slot="work-summary"
-      data-view-id={foldId}
-      aria-expanded={foldOpen}
-      title={cycleKey ? `Toggle work (${cycleKey} cycles all)` : 'Toggle work'}
-      onclick={() => onView(foldId, foldOpen ? 'collapsed' : 'preview')}
-      class="flex min-h-7 max-w-full min-w-0 cursor-pointer items-center gap-2 self-start rounded text-sm text-muted transition-colors hover:text-fg focus-visible:shadow-focus-ring focus-visible:outline-none"
-    >
-      <DisclosureChevron open={foldOpen} size={14} class="shrink-0" />
-      <span class="min-w-0 truncate tabular-nums" title={workSummary || undefined}
-        ><span class="text-fg">Worked{duration !== null ? ` for ${formatDuration(duration)}` : ''}</span>{workSummary
-          ? ` · ${workSummary}`
-          : ''}</span
-      >
-    </button>
-  {/if}
-  {#if work.length && foldOpen}
-    <div
-      data-slot="turn-work"
-      data-disclose
-      transition:disclose={{ duration: 150 }}
-      class={cn('flex min-w-0 flex-col gap-3', TIGHT, !turn.running && '-mt-3')}
-    >
-      {#each work as segment (segment.id)}{@render item(segment)}{/each}
-    </div>
-  {/if}
-  {#each reply as segment (segment.id)}{@render item(segment)}{/each}
+  {#each sections as section (section.kind === 'work' ? `work-group:${section.index}` : section.segment.id)}
+    {#if section.kind === 'work'}
+      {@const group = section.segments}
+      {@const sole = soleWorkSegment(group, hasSteps)}
+      {@const foldId = workSectionFoldId(turn.id, section, hasSteps)}
+      {@const foldOpen =
+        turn.running || isOpen(overrides, foldId, !sole && turnIndex === turns.length - 1 ? 'preview' : expansion)}
+      {#if !turn.running}
+        {@const summary = workGroupSummary(section.index, group)}
+        <button
+          type="button"
+          data-slot="work-summary"
+          data-view-id={foldId}
+          aria-expanded={foldOpen}
+          title={cycleKey ? `Toggle work (${cycleKey} cycles all)` : 'Toggle work'}
+          onclick={() => onView(foldId, foldOpen ? 'collapsed' : 'preview')}
+          class="flex min-h-7 max-w-full min-w-0 cursor-pointer items-center gap-2 self-start rounded text-sm text-muted transition-colors hover:text-fg focus-visible:shadow-focus-ring focus-visible:outline-none"
+        >
+          <DisclosureChevron open={foldOpen} size={14} class="shrink-0" />
+          <span class="min-w-0 truncate tabular-nums" title={summary || undefined}
+            ><span class="text-fg"
+              >Worked{section.index === 0 && duration !== null ? ` for ${formatDuration(duration)}` : ''}</span
+            >{summary ? ` · ${summary}` : ''}</span
+          >
+        </button>
+      {/if}
+      {#if foldOpen}
+        <div
+          data-slot="turn-work"
+          data-disclose
+          transition:disclose={{ duration: 150 }}
+          class={cn('flex min-w-0 flex-col gap-3', TIGHT, !turn.running && '-mt-3')}
+        >
+          {#each group as segment (segment.id)}{@render item(segment, sole)}{/each}
+        </div>
+      {/if}
+    {:else}
+      {@render item(section.segment)}
+    {/if}
+  {/each}
   {#if turn.running && maintenance && flow.at(-1)?.kind !== 'band'}
     {@render band(null, true)}
   {/if}
-  {#if turn.running}
-    <div class="flex min-h-8 min-w-0 items-center gap-2 text-sm text-muted">
+  {#if turn.running && (pendingActiveSteps.length || stepsSummary?.pending.length)}
+    <div data-slot="upcoming-steps" class="-mt-2 flex min-w-0 flex-col gap-0.5">
+      {#each pendingActiveSteps as step, i}
+        <div class="flex min-h-6 min-w-0 items-center gap-2 text-sm text-bright">
+          <span aria-hidden="true" class="flex h-5 w-3.5 shrink-0 items-center justify-center">
+            <Spinner size={12} class="text-accent" />
+          </span>
+          <span class="min-w-0 flex-1 truncate leading-5">{step.title}</span>
+          {#if i === 0 && duration !== null}
+            <span class="shrink-0 font-mono text-xs leading-5 text-muted tabular-nums">{formatDuration(duration)}</span>
+          {/if}
+        </div>
+      {/each}
+      {#each stepsSummary?.pending ?? [] as step}
+        <div class="flex min-h-6 min-w-0 items-center gap-2 text-sm text-subtle">
+          <span aria-hidden="true" class="flex h-5 w-3.5 shrink-0 items-center justify-center opacity-55">
+            <Icon icon={CircleIcon} size={11} />
+          </span>
+          <span class="min-w-0 flex-1 truncate leading-5">{step.title}</span>
+        </div>
+      {/each}
+    </div>
+  {/if}
+  {#if turn.running && (!hasLiveSpinner || waiting)}
+    <div class="flex min-h-7 min-w-0 items-center gap-2 text-sm text-muted">
       <span class="flex min-w-0 items-center">
         <WorkingIndicator {duration} />
-        {#if liveDetail}<span class="min-w-0 truncate whitespace-pre tabular-nums">{` · ${liveDetail}`}</span>{/if}
+        {#if waiting}<span class="min-w-0 truncate whitespace-pre tabular-nums">{` · ${waiting}`}</span>{/if}
       </span>
-      {@render stopControl()}
     </div>
   {/if}
   {#if retry}<RetryRow {retry} dot />{/if}

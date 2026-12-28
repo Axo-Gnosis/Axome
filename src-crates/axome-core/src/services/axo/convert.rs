@@ -636,6 +636,7 @@ fn anchor<'a>(value: &'a Entry, by_id: &HashMap<&'a str, &'a Entry>) -> Option<&
             | Entry::ContextEdit { .. }
             | Entry::Label { .. }
             | Entry::SessionInfo { .. }
+            | Entry::Steps { .. }
             | Entry::RunEnd { .. }
             | Entry::Unknown(_) => return Some(id),
         }
@@ -693,6 +694,7 @@ fn moved_blocks(entries: &[SeqEntry], at: usize) -> u32 {
                 | Entry::ContextEdit { .. }
                 | Entry::Label { .. }
                 | Entry::SessionInfo { .. }
+                | Entry::Steps { .. }
                 | Entry::Leaf { .. }
                 | Entry::RunStart { .. }
                 | Entry::RunEnd { .. }
@@ -1004,6 +1006,24 @@ fn entry_with(entries: &[SeqEntry], at: usize, index: &TranscriptIndex<'_>) -> O
             replacement: Some(_),
             ..
         } => context_moved(entries, at)?,
+        Entry::Steps { call_id, steps, .. } => ChatEntryBody::Steps {
+            call_id: call_id.clone(),
+            steps: steps
+                .iter()
+                .map(|item| axome_protocol::chat::ChatStepItem {
+                    title: item.title.clone(),
+                    status: match item.status {
+                        axo::StepStatus::Pending => axome_protocol::chat::ChatStepStatus::Pending,
+                        axo::StepStatus::InProgress => {
+                            axome_protocol::chat::ChatStepStatus::InProgress
+                        }
+                        axo::StepStatus::Done => axome_protocol::chat::ChatStepStatus::Done,
+                        axo::StepStatus::Skipped => axome_protocol::chat::ChatStepStatus::Skipped,
+                        axo::StepStatus::Failed => axome_protocol::chat::ChatStepStatus::Failed,
+                    },
+                })
+                .collect(),
+        },
         Entry::RunEnd {
             outcome, reason, ..
         } if reason.as_deref() != Some("fork") => ChatEntryBody::RunEnd {

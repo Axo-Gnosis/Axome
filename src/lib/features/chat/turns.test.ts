@@ -165,6 +165,7 @@ test('only the last turn runs and streaming and live output belong to it', () =>
     id: 'user:2:1:0',
     kind: 'text',
     text: 'Continuing',
+    inToolUse: false,
     entryId: null,
     timestamp: null
   })
@@ -666,4 +667,105 @@ test('a streamed message keeps its step IDs when it is committed', () => {
     const committed = transcriptTurns([...before, message], null, running)
     assert.deepEqual(ids(streamed), ids(committed))
   }
+})
+
+test('steps entries align in-place with native parallel tool calls and keep out-of-band ACP plans chronological', () => {
+  const parallel = entry('a1', {
+    kind: 'assistant',
+    failure: null,
+    blocks: [
+      {
+        type: 'toolCall',
+        id: 'step-call',
+        name: 'steps',
+        arguments: { steps: [{ title: 'Read config', status: 'in_progress' }] },
+        partial: false
+      },
+      { type: 'toolCall', id: 'read-call', name: 'read', arguments: { path: 'Cargo.toml' }, partial: false }
+    ],
+    model: 'test/model',
+    serviceTier: 'standard',
+    thinking: null,
+    usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: 0, costBilled: false },
+    stopReason: 'toolUse',
+    error: null,
+    durationMs: 5,
+    setup: null
+  })
+  const stepEntry = entry('s1', {
+    kind: 'steps',
+    callId: 'step-call',
+    steps: [
+      { title: 'Read config', status: 'inProgress' },
+      { title: 'Apply patch', status: 'pending' }
+    ]
+  })
+  const stepResult = entry('r-step', {
+    kind: 'toolResult',
+    callId: 'step-call',
+    toolName: 'steps',
+    content: [{ type: 'text', text: 'Updated 2 steps.' }],
+    details: null,
+    isError: false,
+    deliverables: [],
+    durationMs: 1
+  })
+  const readResult = entry('r-read', {
+    kind: 'toolResult',
+    callId: 'read-call',
+    toolName: 'read',
+    content: [{ type: 'text', text: 'ok' }],
+    details: null,
+    isError: false,
+    deliverables: [],
+    durationMs: 2
+  })
+  const acpPlan = entry('s2', {
+    kind: 'steps',
+    callId: null,
+    steps: [
+      { title: 'Read config', status: 'done' },
+      { title: 'Apply patch', status: 'inProgress' }
+    ]
+  })
+  const [turn] = transcriptTurns([user, parallel, stepEntry, stepResult, readResult, acpPlan, message, end], null, live)
+  assert.deepEqual(
+    turn.steps.map((step) => (step.kind === 'tool' ? `tool:${step.name}` : step.kind)),
+    ['steps', 'tool:read', 'steps', 'text']
+  )
+  assert.equal(turn.steps[0].kind === 'steps' && turn.steps[0].callId, 'step-call')
+  assert.equal(turn.steps[2].kind === 'steps' && turn.steps[2].callId, null)
+  assert.equal(turn.steps[3].kind === 'text' && turn.steps[3].inToolUse, false)
+
+  // Text emitted alongside tool calls is flagged inToolUse=true while standalone non-toolUse text is false.
+  const [mixed] = transcriptTurns([user, work, result, message, end], null, live)
+  assert.equal(mixed.steps[1].kind === 'text' && mixed.steps[1].inToolUse, true)
+  assert.equal(mixed.steps[3].kind === 'text' && mixed.steps[3].inToolUse, false)
+
+  // ACP+MCP ordering: Entry::Steps appended BEFORE its owning Assistant entry is aligned once, never duplicated.
+  const [acpOrdered] = transcriptTurns([user, stepEntry, parallel, stepResult, readResult, message, end], null, live)
+  assert.deepEqual(
+    acpOrdered.steps.map((step) => (step.kind === 'tool' ? `tool:${step.name}` : step.kind)),
+    ['steps', 'tool:read', 'text']
+  )
+  assert.equal(acpOrdered.steps[0].kind === 'steps' && acpOrdered.steps[0].callId, 'step-call')
+
+  // Out-of-band Entry::Steps arriving after RunEnd does not spawn a phantom turn.
+  const afterEnd = transcriptTurns([user, message, end, acpPlan], null, live)
+  assert.equal(afterEnd.length, 1)
+
+  // Streaming a hidden `steps` call alongside reply text does not mark that reply as `inToolUse`.
+  const [streamingStepsOnly] = transcriptTurns(
+    [user],
+    [
+      { type: 'toolCall', id: 'step-call', name: 'steps', arguments: { steps: [] }, partial: false },
+      { type: 'text', text: 'All done.' }
+    ],
+    live
+  )
+  assert.deepEqual(
+    streamingStepsOnly.steps.map((step) => step.kind),
+    ['text']
+  )
+  assert.equal(streamingStepsOnly.steps[0].kind === 'text' && streamingStepsOnly.steps[0].inToolUse, false)
 })

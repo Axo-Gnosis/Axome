@@ -580,7 +580,15 @@ export type ChatEntryBody =
   | { kind: 'compaction'; summary: string; tokensBefore: number; reason: ChatCompactionReason | null }
   | { kind: 'branchSummary'; summary: string }
   | { kind: 'contextMoved'; blocks: number }
+  | { kind: 'steps'; callId?: string | null; steps: ChatStepItem[] }
   | { kind: 'runEnd'; outcome: ChatRunOutcome; reason: string | null }
+
+export type ChatStepStatus = 'pending' | 'inProgress' | 'done' | 'skipped' | 'failed'
+
+export interface ChatStepItem {
+  title: string
+  status: ChatStepStatus
+}
 
 export type ChatMaintenance = 'compact' | 'shake' | 'branchSummary' | 'backendSwitch'
 

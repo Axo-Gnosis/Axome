@@ -1,15 +1,16 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import type { ChatDeliverable, ChatNotice } from '$lib/types/backend'
+import type { ChatDeliverable, ChatNotice, ChatStepItem, ChatStepStatus } from '$lib/types/backend'
 import { transcriptJobs } from '../../jobs'
 import type { Step, ToolStep, Turn } from '../../turns'
 import {
   bandHasEntry,
   groupSteps,
-  narrationTitle,
   REDACTED_THINKING,
   segmentSteps,
-  splitTurn,
+  turnSections,
+  turnStepsSummary,
+  workSectionFoldId,
   type BandStep,
   type TextStep,
   type ThoughtStep,
@@ -43,12 +44,47 @@ function thinking(id: string, text: string, redacted = false, entryId: string | 
 function thought(id: string, text: string, streaming = false, entryId: string | null = id): ThoughtStep {
   return { kind: 'thinking', id, entryId, text, streaming }
 }
-function work(id: string, steps: TranscriptStep[], narration: TextStep | null = null): WorkSegment {
-  return { kind: 'work', id, narration, steps }
+function work(
+  id: string,
+  steps: TranscriptStep[],
+  title: string | null = null,
+  stepStatus: ChatStepStatus | null = null,
+  parallel = false,
+  stepTitles?: string[],
+  phaseKey?: string | null
+): WorkSegment {
+  const resolvedTitles =
+    stepTitles ??
+    (title === null || (title === 'Exploring' && stepStatus === null) ? [] : parallel ? title.split(' + ') : [title])
+  const resolvedKey =
+    phaseKey !== undefined
+      ? phaseKey
+      : resolvedTitles.length === 0
+        ? null
+        : id.startsWith('step:unstarted:')
+          ? `unstarted:${resolvedTitles[0]}`
+          : id.startsWith('step:')
+            ? `settled:${resolvedTitles[0]}`
+            : parallel
+              ? `parallel:${resolvedTitles.join(' + ')}`
+              : `step:${resolvedTitles[0]}`
+  return {
+    kind: 'work',
+    id,
+    title,
+    stepTitles: resolvedTitles,
+    phaseKey: resolvedKey,
+    parallel,
+    stepStatus,
+    steps
+  }
+}
+function plan(id: string, steps: ChatStepItem[], callId: string | null = null): Step {
+  return { id, entryId: id, timestamp: null, kind: 'steps', callId, steps }
 }
 const times = { timestamp: null }
 const boundaries: Step[] = [
-  { id: 'text', entryId: 'text', ...times, kind: 'text', text: 'Between calls' },
+  { id: 'text', entryId: 'text', ...times, kind: 'text', text: 'Between calls', inToolUse: false },
   { id: 'notice', entryId: 'notice', ...times, kind: 'notice', notice: { kind: 'host', text: 'Notice' } }
 ]
 
@@ -107,14 +143,36 @@ test('a record-bearing send remains a normal tool step instead of a receipt or j
   assert.deepEqual(segmentSteps(grouped, none), [work('work:send', [send])])
 })
 
-test('the text before a step that made calls becomes its narration; the text after the last step is the answer', () => {
-  const intro: Step = { id: 'intro', entryId: 'intro', ...times, kind: 'text', text: 'Looking into it' }
-  const update: Step = { id: 'update', entryId: 'update', ...times, kind: 'text', text: 'Found it' }
-  const answer: Step = { id: 'answer', entryId: null, ...times, kind: 'text', text: 'Done' }
-  const steps = groupSteps([intro, thinking('thought', 'Thinking'), tool('a'), tool('b'), update, tool('c'), answer])
+test('standalone text stays visible in chronological order while toolUse chatter folds inside its active work step', () => {
+  const intro: Step = {
+    id: 'intro',
+    entryId: 'intro',
+    ...times,
+    kind: 'text',
+    text: 'Looking into it',
+    inToolUse: false
+  }
+  const leak: Step = {
+    id: 'leak',
+    entryId: 'leak',
+    ...times,
+    kind: 'text',
+    text: ', "timeout_ms": 5000}}',
+    inToolUse: true
+  }
+  const answer: Step = { id: 'answer', entryId: null, ...times, kind: 'text', text: 'Done', inToolUse: false }
+  const steps = groupSteps([
+    intro,
+    plan('p1', [{ title: 'Patch bridge', status: 'inProgress' }]),
+    thinking('thought', 'Thinking'),
+    tool('a'),
+    leak,
+    tool('b'),
+    answer
+  ])
   assert.deepEqual(segmentSteps(steps, none), [
-    work('work:thought', steps.slice(1, 3), intro as TextStep),
-    work('work:c', steps.slice(4, 5), update as TextStep),
+    intro,
+    work('work:thought', [thought('thought', 'Thinking'), tool('a'), leak, tool('b')], 'Patch bridge', 'inProgress'),
     answer
   ])
   assert.deepEqual(segmentSteps([], none), [])
@@ -223,17 +281,15 @@ test('canonical backend switch pairing avoids compaction theft and preserves tim
   assert.equal(bandHasEntry(standaloneCompaction[0] as BandStep, 'switch'), false)
 })
 
-test('notices stay visible at their original positions', () => {
+test('text and notices stay visible at their original positions', () => {
   for (const boundary of boundaries) {
     const first = tool('a')
     const last = tool('b')
-    // A text before calls is absorbed as the next step's narration; a notice stays visible.
-    assert.deepEqual(
-      segmentSteps(groupSteps([first, boundary, last]), none),
-      boundary.kind === 'text'
-        ? [work('work:a', [first]), work('work:b', [last], boundary)]
-        : [work('work:a', [first]), boundary, work('work:b', [last])]
-    )
+    assert.deepEqual(segmentSteps(groupSteps([first, boundary, last]), none), [
+      work('work:a', [first]),
+      boundary,
+      work('work:b', [last])
+    ])
   }
 })
 
@@ -351,7 +407,7 @@ test('only marked failed calls break groups and folds, including coordination re
   assert.equal(toolHeader(successful, '/repo').blocked, null)
 })
 
-const text = (id: string): Step => ({ id, entryId: id, ...times, kind: 'text', text: id })
+const text = (id: string, inToolUse = false): Step => ({ id, entryId: id, ...times, kind: 'text', text: id, inToolUse })
 const notice = (id: string, value: ChatNotice): Step => ({ id, entryId: id, ...times, kind: 'notice', notice: value })
 const child = (jobId: string, note: boolean): ChatDeliverable => ({
   kind: 'child',
@@ -402,7 +458,7 @@ test('bg_N jobs fold into command JobStep rows while agent receipts stay inside 
   const segments = segmentSteps(groupSteps(turn.steps), () => transcriptJobs([turn]))
   assert.deepEqual(
     segments.map((segment) => segment.kind),
-    ['work', 'work', 'text']
+    ['work', 'text', 'work', 'text']
   )
   const work0 = segments[0] as WorkSegment
   assert.deepEqual(
@@ -413,8 +469,8 @@ test('bg_N jobs fold into command JobStep rows while agent receipts stay inside 
     ]
   )
 
-  const work1 = segments[1] as WorkSegment
-  assert.equal(work1.narration?.text, 'intro')
+  assert.equal((segments[1] as TextStep).text, 'intro')
+  const work1 = segments[2] as WorkSegment
   assert.deepEqual(
     work1.steps.map((step) =>
       step.kind === 'job' ? [step.id, step.events.map((event) => event.kind)] : [step.id, step.kind]
@@ -472,57 +528,230 @@ test('a yield receipt ends work, and a note to the parent stays a receipt row in
   assert.deepEqual(segment.steps[1], { kind: 'receipt', id: 'note', call: note })
 })
 
-test('thoughts written just before a narration move into the step it introduces', () => {
-  const said = (id: string, entryId: string): Step => ({ id, entryId, ...times, kind: 'text', text: `Said ${id}` })
-  const x1 = said('x1', 'm1') as TextStep
-  const x2 = said('x2', 'm2') as TextStep
-  const answer = said('a', 'm3')
-  const c1 = tool('c1', 'read', 'm1')
-  const c2 = tool('c2', 'write', 'm2')
+test('structured Entry::Steps partitions work into titled phases, supports parallel phases, and resolves statuses from the final snapshot', () => {
+  const pre = tool('pre', 'read')
+  const c1 = tool('c1', 'read')
+  const c2 = tool('c2', 'edit')
+  const c3 = tool('c3', 'bash')
   const steps = groupSteps([
-    thinking('t1', '…', false, 'm1'),
-    x1,
+    pre,
+    plan('p1', [
+      { title: 'Inspect theme', status: 'inProgress' },
+      { title: 'Edit files', status: 'pending' },
+      { title: 'Run checks', status: 'pending' }
+    ]),
     c1,
-    thinking('t2', '…', false, 'm2'),
-    x2,
+    plan('p2', [
+      { title: 'Inspect theme', status: 'done' },
+      { title: 'Edit files', status: 'inProgress' },
+      { title: 'Run checks', status: 'inProgress' }
+    ]),
     c2,
-    thinking('t3', '…', false, 'm3'),
-    answer
+    plan('p3', [
+      { title: 'Inspect theme', status: 'done' },
+      { title: 'Edit files', status: 'done' },
+      { title: 'Run checks', status: 'failed' }
+    ]),
+    c3
   ])
-  assert.deepEqual(segmentSteps(steps, none), [
-    work('work:c1', [thought('t1', '…', false, 'm1'), c1], x1),
-    work('work:c2', [thought('t2', '…', false, 'm2'), c2, thought('t3', '…', false, 'm3')], x2),
-    answer
+  const segments = segmentSteps(steps, none)
+  assert.deepEqual(segments, [
+    work('work:pre', [pre], 'Exploring', null, false),
+    work('work:c1', [c1], 'Inspect theme', 'done', false),
+    work('work:c2', [c2], 'Edit files + Run checks', 'failed', true),
+    work('work:c3', [c3], null, null, false)
   ])
+
+  // Latest checklist summary tracks counts and upcoming pending items.
+  const summary = turnStepsSummary([
+    plan('p1', [
+      { title: 'A', status: 'inProgress' },
+      { title: 'B', status: 'pending' }
+    ]),
+    plan('p2', [
+      { title: 'A', status: 'done' },
+      { title: 'B', status: 'skipped' },
+      { title: 'C', status: 'inProgress' },
+      { title: 'D', status: 'pending' }
+    ])
+  ])
+  assert.deepEqual(summary, {
+    latest: [
+      { title: 'A', status: 'done' },
+      { title: 'B', status: 'skipped' },
+      { title: 'C', status: 'inProgress' },
+      { title: 'D', status: 'pending' }
+    ],
+    done: 1,
+    total: 4,
+    active: [{ title: 'C', status: 'inProgress' }],
+    activePhaseKey: 'step:C',
+    pending: [{ title: 'D', status: 'pending' }],
+    unfinished: 2
+  })
+  assert.equal(turnStepsSummary([pre]), null)
 })
 
-test('a thought-only run takes no narration', () => {
-  const segments = segmentSteps(groupSteps([text('p1'), thinking('t', 'Hmm'), text('p2')]), none)
-  assert.deepEqual(
-    segments.map((segment) => segment.kind),
-    ['text', 'work', 'text']
+test('re-planning keeps past phase work chronological and marks removed past phases done', () => {
+  const c1 = tool('c1', 'read')
+  const c2 = tool('c2', 'edit')
+  const segments = segmentSteps(
+    groupSteps([
+      plan('p1', [{ title: 'Old step', status: 'inProgress' }]),
+      c1,
+      plan('p2', [
+        { title: 'Replaced step', status: 'inProgress' },
+        { title: 'Follow up', status: 'pending' }
+      ]),
+      c2
+    ]),
+    none
   )
-  assert.equal((segments[1] as WorkSegment).narration, null)
+  assert.deepEqual(segments, [
+    work('work:c1', [c1], 'Old step', 'done', false),
+    work('work:c2', [c2], 'Replaced step', 'inProgress', false)
+  ])
 })
 
-test('the reply starts after the last step with calls, and a finished turn always ends on its last text', () => {
+test('batch-completed and skipped steps with zero tool calls emit compact checklist rows in order', () => {
+  const c1 = tool('c1', 'edit')
+  const c2 = tool('c2', 'bash')
+  const segments = segmentSteps(
+    groupSteps([
+      plan('p1', [
+        { title: 'Step 1', status: 'inProgress' },
+        { title: 'Step 2', status: 'pending' },
+        { title: 'Step 3', status: 'pending' },
+        { title: 'Step 4', status: 'pending' }
+      ]),
+      c1,
+      plan('p2', [
+        { title: 'Step 1', status: 'done' },
+        { title: 'Step 2', status: 'done' },
+        { title: 'Step 3', status: 'skipped' },
+        { title: 'Step 4', status: 'inProgress' }
+      ]),
+      c2,
+      plan('p3', [
+        { title: 'Step 1', status: 'done' },
+        { title: 'Step 2', status: 'done' },
+        { title: 'Step 3', status: 'skipped' },
+        { title: 'Step 4', status: 'done' }
+      ])
+    ]),
+    none
+  )
+  assert.deepEqual(segments, [
+    work('work:c1', [c1], 'Step 1', 'done', false),
+    work('step:p2:1', [], 'Step 2', 'done', false),
+    work('step:p2:2', [], 'Step 3', 'skipped', false),
+    work('work:c2', [c2], 'Step 4', 'done', false)
+  ])
+})
+
+test('speculative-only wiping protects executed/settled statuses on re-plan or empty snapshot and renders unstarted rows when finished', () => {
+  const c1 = tool('c1', 'read')
+  const rawSteps = [
+    plan('p1', [
+      { title: 'Fix CSS + HTML', status: 'inProgress' },
+      { title: 'Optional check', status: 'pending' },
+      { title: 'Speculative step', status: 'pending' }
+    ]),
+    c1,
+    plan('p2', [
+      { title: 'Fix CSS + HTML', status: 'failed' },
+      { title: 'Optional check', status: 'skipped' },
+      { title: 'Speculative step', status: 'pending' }
+    ]),
+    plan('p3', [])
+  ]
+  const grouped = groupSteps(rawSteps)
+  const segments = segmentSteps(grouped, none, { includeUnstarted: true })
+  assert.deepEqual(segments, [
+    work('work:c1', [c1], 'Fix CSS + HTML', 'failed', false, ['Fix CSS + HTML'], 'step:Fix CSS + HTML'),
+    work('step:p2:1', [], 'Optional check', 'skipped', false, ['Optional check'], 'settled:Optional check')
+  ])
+  const summary = turnStepsSummary(rawSteps)
+  assert.deepEqual(summary, {
+    latest: [
+      { title: 'Fix CSS + HTML', status: 'failed' },
+      { title: 'Optional check', status: 'skipped' }
+    ],
+    done: 0,
+    total: 2,
+    active: [],
+    activePhaseKey: null,
+    pending: [],
+    unfinished: 1
+  })
+
+  // Finished turn with remaining pending / zero-call inProgress steps emits unstarted rows matching summary.
+  const abortedSteps = [
+    plan('a1', [
+      { title: 'Step A', status: 'done' },
+      { title: 'Step B', status: 'inProgress' },
+      { title: 'Step C', status: 'pending' }
+    ])
+  ]
+  const finishedSegments = segmentSteps(groupSteps(abortedSteps), none, { includeUnstarted: true })
+  assert.deepEqual(finishedSegments, [
+    work('step:a1:0', [], 'Step A', 'done', false),
+    work('step:unstarted:1:Step B', [], 'Step B', 'inProgress', false),
+    work('step:unstarted:2:Step C', [], 'Step C', 'pending', false)
+  ])
+})
+
+test('zero-call settled steps fold under a work section before a reply and workSectionFoldId keys section 1+', () => {
+  const settled = work('step:p1:0', [], 'Check status', 'done', false)
+  const [reply] = groupSteps([text('All clear.')]) as TextStep[]
+  const sections = turnSections([settled, reply], false)
+  assert.deepEqual(sections, [
+    { kind: 'work', index: 0, segments: [settled] },
+    { kind: 'segment', segment: reply }
+  ])
+  const secondWork = { kind: 'work' as const, index: 1, segments: [work('work:b', [tool('b')])] }
+  assert.equal(workSectionFoldId('t1', { kind: 'work', index: 0, segments: [settled] }, true), 'turn-work:t1')
+  assert.equal(workSectionFoldId('t1', secondWork, true), 'turn-work:t1:1')
+})
+
+test('turnSections folds work stretches independently around standalone replies and keeps trailing work visible when finished', () => {
   const calls = work('work:x', [tool('x')])
+  const calls2 = work('work:z', [tool('z')])
   const musing = work('work:t', [thought('t', 'Hmm')])
   const [a, b] = groupSteps([text('a'), text('b')]) as TextStep[]
-  const replyStart = (segments: TranscriptSegment[], running: boolean) => splitTurn(segments, running).work.length
-  assert.equal(replyStart([calls, a], false), 1)
-  assert.equal(replyStart([calls], false), 0)
-  assert.equal(replyStart([calls], true), 1)
-  assert.equal(replyStart([a], false), 0)
-  assert.equal(replyStart([calls, a, musing, b], false), 1)
-  // Stopped mid-step: the last step's title is the answer, and the step follows it untitled.
-  const titled = work('work:y', [tool('y')], b)
-  assert.deepEqual(splitTurn([calls, titled], false), { work: [calls], reply: [b, work('work:y', [tool('y')])] })
-  assert.deepEqual(splitTurn([calls, titled], true), { work: [calls, titled], reply: [] })
-})
 
-test('step titles drop Markdown markers', () => {
-  assert.equal(narrationTitle('## Now the **table** in `spec.ts`:\n\nmore'), 'Now the table in spec.ts:')
+  assert.deepEqual(turnSections([calls, a], false), [
+    { kind: 'work', index: 0, segments: [calls] },
+    { kind: 'segment', segment: a }
+  ])
+  assert.deepEqual(turnSections([calls], false), [{ kind: 'segment', segment: calls }])
+  assert.deepEqual(turnSections([calls], true), [{ kind: 'work', index: 0, segments: [calls] }])
+  assert.deepEqual(turnSections([a], false), [{ kind: 'segment', segment: a }])
+  assert.deepEqual(turnSections([calls, a, musing, b], false), [
+    { kind: 'work', index: 0, segments: [calls] },
+    { kind: 'segment', segment: a },
+    { kind: 'segment', segment: musing },
+    { kind: 'segment', segment: b }
+  ])
+  // A standalone reply followed by a late async jobWake work stretch never gets swallowed.
+  assert.deepEqual(turnSections([calls, a, calls2, b], false), [
+    { kind: 'work', index: 0, segments: [calls] },
+    { kind: 'segment', segment: a },
+    { kind: 'work', index: 1, segments: [calls2] },
+    { kind: 'segment', segment: b }
+  ])
+  // A trailing thought-only block right before a reply (e.g. after all steps are marked done)
+  // folds into the preceding work stretch instead of popping out above the answer.
+  assert.deepEqual(turnSections([calls, musing, a], false), [
+    { kind: 'work', index: 0, segments: [calls, musing] },
+    { kind: 'segment', segment: a }
+  ])
+  const titled = work('work:y', [tool('y')], 'Update code', 'done')
+  assert.deepEqual(turnSections([calls, titled], false), [
+    { kind: 'work', index: 0, segments: [calls] },
+    { kind: 'segment', segment: titled }
+  ])
+  assert.deepEqual(turnSections([calls, titled], true), [{ kind: 'work', index: 0, segments: [calls, titled] }])
 })
 
 test('promoted codemode script folds into a command JobStep even with pre-promotion files', () => {

@@ -33,7 +33,7 @@
   import { teamKey } from '$lib/features/chat/agentRoster'
   import { openAgentChatTab } from '$lib/features/workbench/rightPane.svelte'
   import { getBoardStore } from '$lib/features/chat/board.svelte'
-  import AgentBar from '$lib/features/chat/elements/agent-bar/AgentBar.svelte'
+  import ComposerDock from '$lib/features/chat/elements/composer-dock/ComposerDock.svelte'
   import type { BlockView } from '$lib/features/chat/view'
   import { Conversation, type ConversationMetrics } from '$lib/features/chat/elements/conversation'
   import { UserBlock, AgentBlock } from '$lib/features/chat/elements/transcript'
@@ -42,7 +42,9 @@
     groupSteps,
     segmentSteps,
     toolGroupFoldId,
-    turnFoldId
+    turnSections,
+    turnStepsSummary,
+    workSectionFoldId
   } from '$lib/features/chat/elements/transcript/groupSteps'
   import BackgroundBand from '$lib/features/chat/elements/transcript/BackgroundBand.svelte'
   import RetryRow from '$lib/features/chat/elements/transcript/RetryRow.svelte'
@@ -56,7 +58,6 @@
   } from '$lib/features/memory/captures.svelte'
   import ExtensionDiagnostics from '$lib/features/chat/elements/transcript/ExtensionDiagnostics.svelte'
   import { PromptInput } from '$lib/features/chat/elements/prompt-input'
-  import { QueuedMessages } from '$lib/features/chat/elements/queued-messages'
   import { askCountdown } from '$lib/features/chat/elements/ask/askDocument'
   import { fileReference } from '$lib/features/chat/elements/prompt-input/attachments'
   import {
@@ -67,7 +68,6 @@
     thinkingLevels,
     type ModelChoice
   } from '$lib/features/chat/elements/model-picker'
-  import { ComposerNote } from '$lib/features/chat/elements/composer-note'
   import { backend } from '$lib/api/backend'
   import { hasContent } from '$lib/features/chat/parts/parts'
   import { isImagePart } from '$lib/features/chat/parts/image'
@@ -190,7 +190,9 @@
   })
   const running = $derived(chat?.live.running ?? false)
   const switching = $derived(chat?.live.maintenance === 'backendSwitch')
-  const canStop = $derived(running || !!chat?.live.maintenance)
+  const canStop = $derived(
+    (running || !!chat?.live.maintenance) && controller.connection === 'live' && !controller.readOnly
+  )
   const pending = $derived(chat && !chat.isChild ? pendingSetup(turns, chat.live) : [])
   const model = $derived(chat?.live.selected.model ?? null)
   const current = $derived(available.find((item) => item.selector === model))
@@ -255,6 +257,7 @@
   const { expansion, overrides } = $derived(view)
   let conversation = $state<Conversation>()
   let composer = $state<PromptInput>()
+  let dock = $state<ComposerDock>()
   const keys = setChatKeys(new ChatKeys())
   const nav = new TranscriptNav(() => composer?.focus())
   let visibleAskIds = $state<string[]>([])
@@ -332,7 +335,9 @@
   function onSubmit() {
     if (!canSend) return
     if (draftOrigin) retireGreeting()
+    const queueing = running
     const sending = controller.send()
+    if (queueing) dock?.openQueue()
     conversation?.scrollToBottom()
     return sending.then(() => conversation?.scrollToBottom())
   }
@@ -453,18 +458,25 @@
   /** Open the turn's work, the step and the tool group holding a step, then scroll to it. */
   async function revealStep(stepId: string) {
     for (const turn of turns) {
-      for (const segment of segmentSteps(groupSteps(turn.steps), () => jobIndex)) {
-        if (segment.kind !== 'work') continue
-        for (const step of segment.steps) {
-          const group = step.kind === 'toolGroup' && step.calls.some((call) => call.id === stepId) ? step : null
-          if (step.id !== stepId && !group) continue
-          overrides[turnFoldId(turn.id)] = 'preview'
-          overrides[segment.id] = 'preview'
-          if (group) overrides[toolGroupFoldId(group)] = 'preview'
-          overrides[stepId] = 'preview'
-          await tick()
-          conversation?.jumpToView(turn.id, stepId)
-          return
+      const segments = segmentSteps(groupSteps(turn.steps), () => jobIndex, { includeUnstarted: !turn.running })
+      const tail = !turn.running && segments.at(-1)?.kind === 'band' ? segments.at(-1) : null
+      const flow = tail ? segments.slice(0, -1) : segments
+      const hasSteps = turnStepsSummary(turn.steps) !== null
+      for (const section of turnSections(flow, turn.running)) {
+        const candidates = section.kind === 'work' ? section.segments : [section.segment]
+        for (const segment of candidates) {
+          if (segment.kind !== 'work') continue
+          for (const step of segment.steps) {
+            const group = step.kind === 'toolGroup' && step.calls.some((call) => call.id === stepId) ? step : null
+            if (step.id !== stepId && !group) continue
+            if (section.kind === 'work') overrides[workSectionFoldId(turn.id, section, hasSteps)] = 'preview'
+            overrides[segment.id] = 'preview'
+            if (group) overrides[toolGroupFoldId(group)] = 'preview'
+            overrides[stepId] = 'preview'
+            await tick()
+            conversation?.jumpToView(turn.id, stepId)
+            return
+          }
         }
       }
     }
@@ -674,103 +686,6 @@
               {/if}
             </div>
           {:else}
-            {#if blocked?.kind === 'folderMissing'}
-              <ComposerNote tone="danger">
-                This chat's folder is gone. Move it to keep working.
-                {#snippet action()}
-                  <Button
-                    variant="outline"
-                    size="xs"
-                    disabled={!onPath}
-                    onclick={(event) => onPath?.(event.currentTarget)}>Move…</Button
-                  >
-                {/snippet}
-              </ComposerNote>
-            {:else if blocked?.kind === 'openFailed'}
-              <ComposerNote tone="danger">
-                <span class="min-w-0 truncate" title={blocked.message}>Can't continue this chat: {blocked.message}</span
-                >
-                {#snippet action()}
-                  <Button variant="outline" size="xs" onclick={() => void reconnect()}>Retry</Button>
-                {/snippet}
-              </ComposerNote>
-            {:else if controller.readOnly && sessionId}
-              <ComposerNote>
-                Done. Send a message to reopen it.
-                {#snippet action()}
-                  <Button
-                    variant="outline"
-                    size="xs"
-                    disabled={paused}
-                    onclick={() => void reopenChat(folderPath, sessionId!)}>Reopen</Button
-                  >
-                {/snippet}
-              </ComposerNote>
-            {:else}
-              <QueuedMessages {controller} {owner} onEdited={() => composer?.focus()} />
-            {/if}
-            {#if hiddenAsk}
-              {@const callId = hiddenAsk.callId}
-              <ComposerNote tone="waiting">
-                <span class="font-medium text-fg">axo is waiting on {questionCount} questions</span>
-                {#if hiddenAsk.deadlineMs !== null}
-                  <span class="min-w-0 truncate"
-                    >suggested answers apply in <span class="tabular-nums"
-                      >{askCountdown(hiddenAsk.deadlineMs, now)}</span
-                    ></span
-                  >
-                {/if}
-                {#snippet action()}
-                  <Button variant="accent" size="xs" onclick={() => enterAsk(callId)}>Jump to questions</Button>
-                {/snippet}
-              </ComposerNote>
-            {/if}
-            {#if pending.length && !blocked}
-              {#snippet revert()}
-                <Button
-                  variant="ghost"
-                  size="xs"
-                  disabled={controller.connection !== 'live'}
-                  onclick={() => reportFailure(controller.revertSetup(pending))}>Cancel</Button
-                >
-              {/snippet}
-              <ComposerNote action={revert}>
-                <span>{turns.at(-1)?.running ? 'Next step' : 'Next message'}:</span>
-                <span class="min-w-0 truncate text-fg"
-                  >{pending
-                    .map(({ key, to }) =>
-                      key === 'persona'
-                        ? (to ?? 'Default')
-                        : key === 'mode'
-                          ? (to ?? 'no mode')
-                          : key === 'model'
-                            ? modelName(to ?? '')
-                            : key === 'tier'
-                              ? `${to} tier`
-                              : `${to} effort`
-                    )
-                    .join(' · ')}</span
-                >
-              </ComposerNote>
-            {/if}
-            {#if models.error && turns.length && !folderGone}
-              <ComposerNote tone="danger">
-                <span class="min-w-0 truncate">Models didn't load: {models.error}</span>
-                {#snippet action()}
-                  <Button variant="ghost" size="xs" onclick={() => void loadChatModels(folderPath)}>Retry</Button>
-                {/snippet}
-              </ComposerNote>
-            {/if}
-            {#if !isChild && effectiveRootId}
-              <AgentBar
-                {controller}
-                {folderPath}
-                rootSessionId={effectiveRootId}
-                {now}
-                bind:expanded={view.agentBarExpanded}
-                {onOpenBoard}
-              />
-            {/if}
             <PromptInput
               bind:this={composer}
               bind:parts={controller.draft}
@@ -808,9 +723,42 @@
               commands={isChild ? [] : (chat?.commands ?? [])}
               {onSubmit}
               onFollowUp={() => {
-                if (canSend) return controller.followUp().then(() => conversation?.scrollToBottom())
+                if (!canSend) return
+                dock?.openQueue()
+                return controller.followUp().then(() => conversation?.scrollToBottom())
               }}
             >
+              {#snippet cap()}
+                <ComposerDock
+                  bind:this={dock}
+                  {controller}
+                  {owner}
+                  rootSessionId={!isChild ? effectiveRootId : null}
+                  {now}
+                  bind:activeTab={view.composerDockTab}
+                  {blocked}
+                  readOnly={controller.readOnly}
+                  {paused}
+                  canMoveFolder={!!onPath}
+                  hiddenAsk={hiddenAsk
+                    ? {
+                        callId: hiddenAsk.callId,
+                        questionCount,
+                        countdown: hiddenAsk.deadlineMs !== null ? askCountdown(hiddenAsk.deadlineMs, now) : null
+                      }
+                    : null}
+                  pendingSetup={pending}
+                  modelsError={models.error && turns.length && !folderGone ? models.error : null}
+                  onMoveFolder={(anchor) => onPath?.(anchor)}
+                  onReconnect={() => void reconnect()}
+                  onReopen={() => sessionId && void reopenChat(folderPath, sessionId)}
+                  onJumpAsk={(callId) => enterAsk(callId)}
+                  onCancelSetup={() => reportFailure(controller.revertSetup(pending))}
+                  onRetryModels={() => void loadChatModels(folderPath)}
+                  {onOpenBoard}
+                  onEdited={() => composer?.focus()}
+                />
+              {/snippet}
               {#snippet start()}
                 <IconButton
                   ariaLabel="Attach File"

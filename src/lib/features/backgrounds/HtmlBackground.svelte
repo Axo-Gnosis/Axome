@@ -36,6 +36,7 @@
     key: string
     srcdoc: string
     ready: boolean
+    pointerSubscribed: boolean
   }
 
   let {
@@ -60,16 +61,28 @@
     class?: string
   } = $props()
 
+  interface PointerPayload {
+    type: 'pointermove' | 'pointerdown' | 'pointerup' | 'pointerleave'
+    clientX: number
+    clientY: number
+    buttons: number
+    pointerId: number
+    pointerType: string
+  }
+
   let layers = $state<BackgroundLayer[]>([])
   const iframes = new Map<number, HTMLIFrameElement>()
   let nextToken = 0
   let pruneTimer: ReturnType<typeof setTimeout> | null = null
   let armedLayer: { token: number; id: string } | null = null
+  let pointerFrame = 0
+  let pendingMove: PointerPayload | null = null
   let reducedMotion = $state(
     typeof window !== 'undefined' ? window.matchMedia('(prefers-reduced-motion: reduce)').matches : false
   )
 
   const polarity = $derived(getDerivedTheme().polarity)
+  const hasPointerSubscriber = $derived(layers.some((layer) => layer.pointerSubscribed))
 
   function clearPruneTimer(): void {
     if (pruneTimer !== null) {
@@ -113,6 +126,94 @@
     }
   })
 
+  function toPointerPayload(type: PointerPayload['type'], event: PointerEvent): PointerPayload {
+    return {
+      type,
+      clientX: event.clientX,
+      clientY: event.clientY,
+      buttons: event.buttons,
+      pointerId: event.pointerId,
+      pointerType: event.pointerType
+    }
+  }
+
+  function dispatchPointer(payload: PointerPayload): void {
+    for (const layer of layers) {
+      if (!layer.pointerSubscribed) continue
+      const frame = iframes.get(layer.token)
+      const win = frame?.contentWindow
+      if (!frame || !win) continue
+      const rect = frame.getBoundingClientRect()
+      win.postMessage(
+        {
+          type: 'axome:pointer',
+          event: payload.type,
+          x: payload.clientX - rect.left,
+          y: payload.clientY - rect.top,
+          inside:
+            payload.type !== 'pointerleave' &&
+            payload.clientX >= rect.left &&
+            payload.clientX <= rect.right &&
+            payload.clientY >= rect.top &&
+            payload.clientY <= rect.bottom,
+          buttons: payload.buttons,
+          pointerId: payload.pointerId,
+          pointerType: payload.pointerType
+        },
+        '*'
+      )
+    }
+  }
+
+  function flushPendingMove(): void {
+    if (pointerFrame !== 0) {
+      window.cancelAnimationFrame(pointerFrame)
+      pointerFrame = 0
+    }
+    const move = pendingMove
+    pendingMove = null
+    if (move) dispatchPointer(move)
+  }
+
+  function queuePointerMove(event: PointerEvent): void {
+    pendingMove = toPointerPayload('pointermove', event)
+    if (pointerFrame !== 0) return
+    pointerFrame = window.requestAnimationFrame(() => {
+      pointerFrame = 0
+      const move = pendingMove
+      pendingMove = null
+      if (move) dispatchPointer(move)
+    })
+  }
+
+  function forwardDiscretePointer(type: Exclude<PointerPayload['type'], 'pointermove'>, event: PointerEvent): void {
+    flushPendingMove()
+    dispatchPointer(toPointerPayload(type, event))
+  }
+
+  $effect(() => {
+    if (!hasPointerSubscriber) return
+    const onPointerMove = (event: PointerEvent) => queuePointerMove(event)
+    const onPointerDown = (event: PointerEvent) => forwardDiscretePointer('pointerdown', event)
+    const onPointerUp = (event: PointerEvent) => forwardDiscretePointer('pointerup', event)
+    const onPointerOut = (event: PointerEvent) => {
+      if (event.relatedTarget === null) forwardDiscretePointer('pointerleave', event)
+    }
+    window.addEventListener('pointermove', onPointerMove, { passive: true })
+    window.addEventListener('pointerdown', onPointerDown, { passive: true })
+    window.addEventListener('pointerup', onPointerUp, { passive: true })
+    window.addEventListener('pointerout', onPointerOut, { passive: true })
+    return () => {
+      window.removeEventListener('pointermove', onPointerMove)
+      window.removeEventListener('pointerdown', onPointerDown)
+      window.removeEventListener('pointerup', onPointerUp)
+      window.removeEventListener('pointerout', onPointerOut)
+      if (pointerFrame !== 0) window.cancelAnimationFrame(pointerFrame)
+      pointerFrame = 0
+      pendingMove = null
+    }
+  })
+
   function currentBridgeState() {
     return toBridgeState(getDerivedTheme(), {
       active,
@@ -148,7 +249,8 @@
       id: targetId,
       key,
       srcdoc: wrapBackgroundHtml(html, initial),
-      ready: false
+      ready: false,
+      pointerSubscribed: false
     }
     layers = [...readyLayers, nextLayer]
   }
@@ -184,7 +286,7 @@
   // Listen for ready / runtime error messages from mounted background iframes.
   $effect(() => {
     const onMessage = (event: MessageEvent) => {
-      const data = event.data as { type?: unknown; message?: unknown } | null
+      const data = event.data as { type?: unknown; message?: unknown; enabled?: unknown } | null
       if (!data || typeof data !== 'object') return
 
       let matched: BackgroundLayer | null = null
@@ -198,6 +300,11 @@
         }
       }
       if (!matched || !matchedFrame) return
+
+      if (data.type === 'axome:pointer-subscribe') {
+        matched.pointerSubscribed = data.enabled === true
+        return
+      }
 
       if (data.type === 'axome:ready') {
         clearArmed(matched.token)

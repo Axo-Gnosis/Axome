@@ -373,6 +373,23 @@ pub enum ChatNotice {
     },
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ChatStepStatus {
+    Pending,
+    InProgress,
+    Done,
+    Skipped,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatStepItem {
+    pub title: String,
+    pub status: ChatStepStatus,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(
     tag = "kind",
@@ -457,6 +474,12 @@ pub enum ChatEntryBody {
     /// Blocks moved out of context into recoverable `artifact://` files (`/shake`, clearing).
     ContextMoved {
         blocks: u32,
+    },
+    /// Whole-list execution checklist snapshot emitted by `steps` or an ACP driver plan.
+    Steps {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_id: Option<String>,
+        steps: Vec<ChatStepItem>,
     },
     RunEnd {
         outcome: ChatRunOutcome,

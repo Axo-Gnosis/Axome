@@ -10,7 +10,7 @@ use std::path::Path;
 use axome_protocol::chat::{
     ChatBlock, ChatCompactionReason, ChatContent, ChatDeliverable, ChatEntry, ChatEntryBody,
     ChatFileChange, ChatMaintenance, ChatNestedCellState, ChatNotice, ChatPart, ChatRunOutcome,
-    ChatSender, ChatState, ChatStopReason, ChatToolRun,
+    ChatSender, ChatState, ChatStepItem, ChatStepStatus, ChatStopReason, ChatToolRun,
 };
 use ratatui::text::{Line, Span};
 
@@ -68,11 +68,22 @@ pub fn render_transcript(
         };
     };
 
-    // Index tool results by call_id so each tool call row pairs cleanly with its output.
+    // Index tool results and native `steps` entries by call_id so each tool call
+    // row pairs cleanly with its output and `steps` transitions align in-place.
     let mut results = HashMap::new();
+    let mut steps_by_call_id: HashMap<&str, &[ChatStepItem]> = HashMap::new();
     for entry in &chat.entries {
-        if let ChatEntryBody::ToolResult { call_id, .. } = &entry.body {
-            results.insert(call_id.as_str(), entry);
+        match &entry.body {
+            ChatEntryBody::ToolResult { call_id, .. } => {
+                results.insert(call_id.as_str(), entry);
+            }
+            ChatEntryBody::Steps {
+                call_id: Some(call_id),
+                steps,
+            } => {
+                steps_by_call_id.insert(call_id.as_str(), steps.as_slice());
+            }
+            _ => {}
         }
     }
 
@@ -82,6 +93,7 @@ pub fn render_transcript(
         palette,
         rich,
         results,
+        steps_by_call_id,
         w: usize::from(width.max(20)),
         max_img_rows: inline_max_rows(viewport_height),
         images,
@@ -105,12 +117,238 @@ struct Writer<'a> {
     palette: &'a Palette,
     rich: &'a MarkdownRenderer,
     results: HashMap<&'a str, &'a ChatEntry>,
+    steps_by_call_id: HashMap<&'a str, &'a [ChatStepItem]>,
     w: usize,
     max_img_rows: u16,
     images: &'a mut ImageStore,
     out: Vec<Line<'static>>,
     turn_anchors: Vec<TurnAnchor>,
     click_targets: Vec<ClickTarget>,
+}
+
+const STEPS_TOOL: &str = "steps";
+
+fn tool_result_is_error(results: &HashMap<&str, &ChatEntry>, call_id: &str) -> bool {
+    matches!(
+        results.get(call_id).map(|entry| &entry.body),
+        Some(ChatEntryBody::ToolResult { is_error: true, .. })
+    )
+}
+
+fn is_hidden_steps_call(name: &str, call_id: &str, results: &HashMap<&str, &ChatEntry>) -> bool {
+    name == STEPS_TOOL && !tool_result_is_error(results, call_id)
+}
+
+fn is_settled_step_status(status: ChatStepStatus) -> bool {
+    matches!(
+        status,
+        ChatStepStatus::Done | ChatStepStatus::Skipped | ChatStepStatus::Failed
+    )
+}
+
+fn collect_assistant_tool_call_ids<'a>(
+    turn: &Turn<'a>,
+    streaming: Option<&'a [ChatBlock]>,
+) -> HashSet<&'a str> {
+    let mut ids = HashSet::new();
+    for entry in turn.items {
+        if let ChatEntryBody::Assistant { blocks, .. } = &entry.body {
+            for block in blocks {
+                if let ChatBlock::ToolCall { id, .. } = block {
+                    ids.insert(id.as_str());
+                }
+            }
+        }
+    }
+    if let Some(blocks) = streaming {
+        for block in blocks {
+            if let ChatBlock::ToolCall { id, .. } = block {
+                ids.insert(id.as_str());
+            }
+        }
+    }
+    ids
+}
+
+/// Cumulative step state for one turn under the speculative-only wiping invariant:
+/// executed or settled (`Done`/`Skipped`/`Failed`) steps keep their recorded status even if later
+/// snapshots omit them or send `[]`; only speculative (`Pending`) and unexecuted `InProgress`
+/// steps come strictly from the latest snapshot.
+#[derive(Default)]
+struct TurnStepsState<'a> {
+    saw_steps: bool,
+    permanent: HashMap<&'a str, ChatStepStatus>,
+    latest_snapshot: &'a [ChatStepItem],
+    latest_map: HashMap<&'a str, ChatStepStatus>,
+}
+
+impl<'a> TurnStepsState<'a> {
+    fn collect(
+        turn: &Turn<'a>,
+        steps_by_call_id: &HashMap<&'a str, &'a [ChatStepItem]>,
+        results: &HashMap<&'a str, &'a ChatEntry>,
+        assistant_tool_call_ids: &HashSet<&'a str>,
+    ) -> Self {
+        let mut state = Self::default();
+        let mut active_titles: Vec<&'a str> = Vec::new();
+        let apply =
+            |state: &mut Self, active_titles: &mut Vec<&'a str>, snapshot: &'a [ChatStepItem]| {
+                if !snapshot.is_empty() {
+                    state.saw_steps = true;
+                }
+                state.latest_snapshot = snapshot;
+                for item in snapshot {
+                    let title = item.title.as_str();
+                    if is_settled_step_status(item.status) || state.permanent.contains_key(title) {
+                        state.permanent.insert(title, item.status);
+                    }
+                }
+                active_titles.clear();
+                for item in snapshot {
+                    if item.status == ChatStepStatus::InProgress {
+                        active_titles.push(item.title.as_str());
+                    }
+                }
+            };
+
+        for entry in turn.items {
+            match &entry.body {
+                ChatEntryBody::Assistant {
+                    blocks,
+                    stop_reason,
+                    ..
+                } => {
+                    let in_tool_use = *stop_reason == ChatStopReason::ToolUse
+                        || blocks.iter().any(|b| {
+                            matches!(
+                                b,
+                                ChatBlock::ToolCall { id, name, .. }
+                                    if !is_hidden_steps_call(name, id, results)
+                            )
+                        });
+                    for block in blocks {
+                        match block {
+                            ChatBlock::ToolCall { id, name, .. } => {
+                                if let Some(&snapshot) = steps_by_call_id.get(id.as_str()) {
+                                    apply(&mut state, &mut active_titles, snapshot);
+                                    continue;
+                                }
+                                if is_hidden_steps_call(name, id, results) {
+                                    continue;
+                                }
+                                for &title in &active_titles {
+                                    state
+                                        .permanent
+                                        .entry(title)
+                                        .or_insert(ChatStepStatus::InProgress);
+                                }
+                            }
+                            ChatBlock::Thinking { .. } => {
+                                for &title in &active_titles {
+                                    state
+                                        .permanent
+                                        .entry(title)
+                                        .or_insert(ChatStepStatus::InProgress);
+                                }
+                            }
+                            ChatBlock::Text { text } if in_tool_use && !text.trim().is_empty() => {
+                                for &title in &active_titles {
+                                    state
+                                        .permanent
+                                        .entry(title)
+                                        .or_insert(ChatStepStatus::InProgress);
+                                }
+                            }
+                            ChatBlock::Text { .. } => {}
+                        }
+                    }
+                }
+                ChatEntryBody::Steps { call_id, steps } => {
+                    if call_id
+                        .as_deref()
+                        .is_none_or(|cid| !assistant_tool_call_ids.contains(cid))
+                    {
+                        apply(&mut state, &mut active_titles, steps);
+                    }
+                }
+                ChatEntryBody::Notice {
+                    notice: ChatNotice::JobWake { .. },
+                } => {
+                    for &title in &active_titles {
+                        state
+                            .permanent
+                            .entry(title)
+                            .or_insert(ChatStepStatus::InProgress);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for item in state.latest_snapshot {
+            state.latest_map.insert(item.title.as_str(), item.status);
+        }
+        for (title, status) in &mut state.permanent {
+            if *status == ChatStepStatus::InProgress && !state.latest_map.contains_key(*title) {
+                *status = ChatStepStatus::Done;
+            }
+        }
+        state
+    }
+
+    fn resolve_title(&self, title: &str, fallback: ChatStepStatus) -> ChatStepStatus {
+        self.latest_map
+            .get(title)
+            .or_else(|| self.permanent.get(title))
+            .copied()
+            .unwrap_or(fallback)
+    }
+
+    fn resolve_phase(&self, step_titles: &[&str], fallback: ChatStepStatus) -> ChatStepStatus {
+        resolve_step_phase_status(step_titles, &self.latest_map, &self.permanent, fallback)
+    }
+
+    fn steps_done(&self) -> Option<(usize, usize)> {
+        if !self.saw_steps {
+            return None;
+        }
+        let mut done = 0usize;
+        let mut total = 0usize;
+        for &status in self.permanent.values() {
+            total += 1;
+            if status == ChatStepStatus::Done {
+                done += 1;
+            }
+        }
+        for item in self.latest_snapshot {
+            if !self.permanent.contains_key(item.title.as_str()) {
+                total += 1;
+                if item.status == ChatStepStatus::Done {
+                    done += 1;
+                }
+            }
+        }
+        (total > 0).then_some((done, total))
+    }
+
+    fn unstarted_items(&self) -> impl Iterator<Item = &'a ChatStepItem> {
+        self.latest_snapshot.iter().filter(|item| {
+            matches!(
+                item.status,
+                ChatStepStatus::Pending | ChatStepStatus::InProgress
+            )
+        })
+    }
+}
+
+/// Phase-header state while expanding a finished turn's work.
+#[derive(Default)]
+struct FinishedStepRender<'a> {
+    steps: TurnStepsState<'a>,
+    rendered_phase_key: Option<String>,
+    covered_step_titles: HashSet<&'a str>,
+    assistant_tool_call_ids: HashSet<&'a str>,
+    unstarted_flushed: bool,
 }
 
 /// A finished turn's changes card, taken once by the first boundary reached.
@@ -124,7 +362,7 @@ struct PendingCard<'a> {
 /// Persona, mode, model and effort of the previous answer footer.
 type FooterKey = (Option<String>, Option<String>, String, String);
 
-impl Writer<'_> {
+impl<'a> Writer<'a> {
     fn render(&mut self) {
         let (state, chat, palette, w) = (self.state, self.chat, self.palette, self.w);
 
@@ -174,10 +412,14 @@ impl Writer<'_> {
         if !rendered_streaming_in_turn {
             if let Some(streaming) = chat.streaming.as_ref() {
                 ensure_gap(&mut self.out);
-                self.assistant_blocks(streaming, false, 2, true, &mut None);
+                let mut step_ctx = FinishedStepRender::default();
+                self.assistant_blocks(streaming, false, 2, true, &mut None, &mut step_ctx);
             } else if !chat.live.tools.is_empty() {
                 ensure_gap(&mut self.out);
                 for tool in &chat.live.tools {
+                    if tool.name == STEPS_TOOL {
+                        continue;
+                    }
                     render_running_tool_row(
                         tool,
                         &chat.live.nested_calls,
@@ -307,13 +549,20 @@ impl Writer<'_> {
     fn finished_turn(
         &mut self,
         turn_idx: usize,
-        turn: &Turn<'_>,
+        turn: &Turn<'a>,
         is_latest: bool,
         prev_footer_key: &mut Option<FooterKey>,
     ) {
         let (state, chat, palette, w) = (self.state, self.chat, self.palette, self.w);
+        let assistant_tool_call_ids = collect_assistant_tool_call_ids(turn, None);
+        let step_state = TurnStepsState::collect(
+            turn,
+            &self.steps_by_call_id,
+            &self.results,
+            &assistant_tool_call_ids,
+        );
         // Collect work steps & final assistant text across all assistant entries in this turn.
-        let summary = summarize_turn(turn);
+        let summary = summarize_turn(turn, &self.results, &step_state);
         let default_folded = match state.fold_level {
             FoldLevel::Folded => true,
             FoldLevel::OpenSteps | FoldLevel::OpenAll => false,
@@ -323,22 +572,34 @@ impl Writer<'_> {
         } else {
             default_folded
         };
-        let has_work_header = summary.tool_calls > 0 || summary.thought_blocks > 0;
+        let has_work_header =
+            summary.tool_calls > 0 || summary.thought_blocks > 0 || summary.steps_done.is_some();
         let work_indent = if has_work_header { 4 } else { 2 };
 
-        // Summary header for finished work when there were tool calls or thoughts.
+        // Summary header for finished work when there were tool calls, thoughts, or steps.
         if has_work_header {
             ensure_gap(&mut self.out);
             let line_idx = self.out.len();
             let caret = if work_folded { "▸" } else { "▾" };
             let dur = format_duration_ms(summary.duration_ms);
-            let label = format!(
-                "{caret} Worked for {dur} · {} step{} · {} tool call{}",
-                summary.steps.max(1),
-                if summary.steps.max(1) == 1 { "" } else { "s" },
-                summary.tool_calls,
-                if summary.tool_calls == 1 { "" } else { "s" },
-            );
+            let mut parts = vec![format!("{caret} Worked for {dur}")];
+            if let Some((done, total)) = summary.steps_done {
+                parts.push(format!("{done}/{total} steps"));
+            } else if summary.steps > 0 {
+                parts.push(format!(
+                    "{} step{}",
+                    summary.steps,
+                    if summary.steps == 1 { "" } else { "s" }
+                ));
+            }
+            if summary.tool_calls > 0 {
+                parts.push(format!(
+                    "{} tool call{}",
+                    summary.tool_calls,
+                    if summary.tool_calls == 1 { "" } else { "s" }
+                ));
+            }
+            let label = parts.join(" · ");
             self.out
                 .push(Line::from(vec![Span::raw("  "), palette.dim(label)]));
             self.click_targets.push(ClickTarget {
@@ -374,6 +635,13 @@ impl Writer<'_> {
                 files,
                 gap: !has_work_header,
             });
+        let mut step_ctx = FinishedStepRender {
+            steps: step_state,
+            rendered_phase_key: None,
+            covered_step_titles: HashSet::new(),
+            assistant_tool_call_ids,
+            unstarted_flushed: false,
+        };
 
         let mut item_idx = 0;
         while item_idx < turn.items.len() {
@@ -418,12 +686,21 @@ impl Writer<'_> {
                 } => {
                     let is_final_assistant = Some(current_idx) == last_assistant_idx
                         && (!is_latest || chat.streaming.is_none());
+                    let is_standalone_reply = *stop_reason != ChatStopReason::ToolUse
+                        && !blocks.iter().any(|b| {
+                            matches!(
+                                b,
+                                ChatBlock::ToolCall { id, name, .. }
+                                    if !is_hidden_steps_call(name, id, &self.results)
+                            )
+                        });
                     self.assistant_blocks(
                         blocks,
                         work_folded,
                         work_indent,
-                        is_final_assistant,
+                        is_final_assistant || is_standalone_reply,
                         &mut card,
+                        &mut step_ctx,
                     );
 
                     if is_final_assistant {
@@ -527,7 +804,19 @@ impl Writer<'_> {
                         palette.labeled_rule(&format!("Moved {blocks} block(s) to artifact://"), w),
                     );
                 }
+                ChatEntryBody::Steps { call_id, steps } => {
+                    if !work_folded
+                        && call_id
+                            .as_deref()
+                            .is_none_or(|cid| !step_ctx.assistant_tool_call_ids.contains(cid))
+                    {
+                        self.render_finished_step_phase(steps, work_indent, &mut step_ctx);
+                    }
+                }
                 ChatEntryBody::RunEnd { outcome, reason } => {
+                    if !work_folded {
+                        self.flush_finished_unstarted_steps(work_indent, &mut step_ctx);
+                    }
                     self.flush_card(&mut card);
                     render_run_end(*outcome, reason.as_deref(), chat, palette, &mut self.out);
                 }
@@ -541,6 +830,9 @@ impl Writer<'_> {
             }
         }
 
+        if !work_folded {
+            self.flush_finished_unstarted_steps(work_indent, &mut step_ctx);
+        }
         self.flush_card(&mut card);
     }
 
@@ -583,6 +875,18 @@ impl Writer<'_> {
 pub fn build_turn_change_groups(
     entries: &[ChatEntry],
 ) -> Vec<axome_protocol::chat::ChatChangeGroup> {
+    let errored_steps: HashSet<&str> = entries
+        .iter()
+        .filter_map(|e| match &e.body {
+            ChatEntryBody::ToolResult {
+                call_id,
+                tool_name,
+                is_error: true,
+                ..
+            } if tool_name == STEPS_TOOL => Some(call_id.as_str()),
+            _ => None,
+        })
+        .collect();
     let turns = group_turns(entries);
     turns
         .into_iter()
@@ -592,10 +896,18 @@ pub fn build_turn_change_groups(
                 .items
                 .iter()
                 .filter(|item| match &item.body {
-                    ChatEntryBody::Assistant { blocks, .. } => blocks
-                        .iter()
-                        .any(|b| matches!(b, ChatBlock::ToolCall { .. })),
-                    ChatEntryBody::ToolResult { .. } => true,
+                    ChatEntryBody::Assistant { blocks, .. } => blocks.iter().any(|b| {
+                        matches!(
+                            b,
+                            ChatBlock::ToolCall { id, name, .. }
+                                if name != STEPS_TOOL || errored_steps.contains(id.as_str())
+                        )
+                    }),
+                    ChatEntryBody::ToolResult {
+                        tool_name,
+                        is_error,
+                        ..
+                    } => tool_name != STEPS_TOOL || *is_error,
                     ChatEntryBody::Notice {
                         notice: ChatNotice::JobWake { .. },
                     } => true,
@@ -633,6 +945,7 @@ fn group_turns(entries: &[ChatEntry]) -> Vec<Turn<'_>> {
                 || matches!(
                     e.body,
                     ChatEntryBody::Assistant { .. }
+                        | ChatEntryBody::Steps { .. }
                         | ChatEntryBody::Notice { .. }
                         | ChatEntryBody::Compaction { .. }
                         | ChatEntryBody::BranchSummary { .. }
@@ -660,11 +973,16 @@ fn group_turns(entries: &[ChatEntry]) -> Vec<Turn<'_>> {
 struct TurnSummary {
     duration_ms: u64,
     steps: usize,
+    steps_done: Option<(usize, usize)>,
     tool_calls: usize,
     thought_blocks: usize,
 }
 
-fn summarize_turn(turn: &Turn<'_>) -> TurnSummary {
+fn summarize_turn(
+    turn: &Turn<'_>,
+    results: &HashMap<&str, &ChatEntry>,
+    step_state: &TurnStepsState<'_>,
+) -> TurnSummary {
     let mut duration_ms = 0u64;
     let mut steps = 0usize;
     let mut tool_calls = 0usize;
@@ -680,6 +998,8 @@ fn summarize_turn(turn: &Turn<'_>) -> TurnSummary {
             let mut has_call = false;
             for b in blocks {
                 match b {
+                    ChatBlock::ToolCall { id, name, .. }
+                        if is_hidden_steps_call(name, id, results) => {}
                     ChatBlock::ToolCall { .. } => {
                         tool_calls += 1;
                         has_call = true;
@@ -695,9 +1015,11 @@ fn summarize_turn(turn: &Turn<'_>) -> TurnSummary {
             }
         }
     }
+    let steps_done = step_state.steps_done();
     TurnSummary {
         duration_ms,
         steps,
+        steps_done,
         tool_calls,
         thought_blocks,
     }
@@ -1364,20 +1686,93 @@ fn render_folded_turn_tool_images(
     }
 }
 
-impl Writer<'_> {
+impl<'a> Writer<'a> {
+    fn render_settled_step_row(&mut self, indent: usize, title: String, status: ChatStepStatus) {
+        let glyph = step_status_glyph(status, true, self.palette);
+        self.out.push(Line::from(vec![
+            Span::raw(" ".repeat(indent)),
+            glyph,
+            Span::raw(" "),
+            if matches!(status, ChatStepStatus::Skipped | ChatStepStatus::Pending) {
+                self.palette.muted(title)
+            } else {
+                self.palette.dim(title)
+            },
+        ]));
+    }
+
+    fn flush_finished_unstarted_steps(&mut self, indent: usize, ctx: &mut FinishedStepRender<'a>) {
+        if ctx.unstarted_flushed {
+            return;
+        }
+        ctx.unstarted_flushed = true;
+        let unstarted: Vec<(&'a str, ChatStepStatus)> = ctx
+            .steps
+            .unstarted_items()
+            .filter(|item| !ctx.covered_step_titles.contains(item.title.as_str()))
+            .map(|item| (item.title.as_str(), item.status))
+            .collect();
+        for (title, status) in unstarted {
+            ctx.covered_step_titles.insert(title);
+            self.render_settled_step_row(indent, title.to_owned(), status);
+        }
+    }
+
+    /// Emits compact rows for zero-call settled steps and a phase header row
+    /// inside expanded finished work when the active step phase changes.
+    fn render_finished_step_phase(
+        &mut self,
+        snapshot: &'a [ChatStepItem],
+        indent: usize,
+        ctx: &mut FinishedStepRender<'a>,
+    ) {
+        for item in snapshot {
+            if is_settled_step_status(item.status)
+                && ctx.covered_step_titles.insert(item.title.as_str())
+            {
+                let status = ctx.steps.resolve_title(item.title.as_str(), item.status);
+                self.render_settled_step_row(indent, item.title.clone(), status);
+            }
+        }
+        let Some((key, title, step_titles, parallel)) = step_phase_from_snapshot(snapshot) else {
+            return;
+        };
+        if ctx.rendered_phase_key.as_deref() == Some(key.as_str()) {
+            return;
+        }
+        ctx.rendered_phase_key = Some(key);
+        for &t in &step_titles {
+            ctx.covered_step_titles.insert(t);
+        }
+        let status = ctx.steps.resolve_phase(&step_titles, ChatStepStatus::Done);
+        let glyph = step_status_glyph(status, true, self.palette);
+        let mut spans = vec![
+            Span::raw(" ".repeat(indent)),
+            glyph,
+            Span::raw(" "),
+            self.palette.dim(title),
+        ];
+        if parallel {
+            spans.push(Span::raw(" "));
+            spans.push(self.palette.muted("· parallel"));
+        }
+        self.out.push(Line::from(spans));
+    }
+
     /// Renders one assistant message's blocks. Text after the last tool call of
     /// the final message is the answer, preceded by the turn's pending card.
     fn assistant_blocks(
         &mut self,
-        blocks: &[ChatBlock],
+        blocks: &'a [ChatBlock],
         work_folded: bool,
         work_indent: usize,
         is_final_assistant: bool,
         card: &mut Option<PendingCard<'_>>,
+        step_ctx: &mut FinishedStepRender<'a>,
     ) {
         let (palette, w) = (self.palette, self.w);
         let fold_level = self.state.fold_level;
-        let answer_start = answer_start(blocks);
+        let answer_start = answer_start(blocks, &self.results);
         let work_pad = " ".repeat(work_indent);
         let child_pad = " ".repeat(work_indent + 2);
 
@@ -1417,21 +1812,14 @@ impl Writer<'_> {
                         continue;
                     }
                     if is_after_last_call && is_final_assistant {
+                        if !work_folded {
+                            self.flush_finished_unstarted_steps(work_indent, step_ctx);
+                        }
                         self.flush_card(card);
                         ensure_gap(&mut self.out);
                         self.answer(trimmed);
                     } else if !work_folded {
-                        // Step narration line before tool calls.
-                        let first = first_line_preview(trimmed, w.saturating_sub(work_indent + 4));
-                        self.out.push(Line::from(vec![
-                            Span::raw(work_pad.clone()),
-                            palette.accent_soft("│"),
-                            Span::raw(" "),
-                            Span::raw(first),
-                        ]));
-                        if fold_level != FoldLevel::Folded && trimmed.contains('\n') {
-                            self.rich.append(trimmed, w, work_indent + 2, &mut self.out);
-                        }
+                        self.rich.append(trimmed, w, work_indent, &mut self.out);
                     }
                 }
                 ChatBlock::ToolCall {
@@ -1439,7 +1827,18 @@ impl Writer<'_> {
                     name,
                     arguments,
                     partial,
-                } => self.tool_call(id, name, arguments, *partial, work_indent, work_folded),
+                } => {
+                    if let Some(&snapshot) = self.steps_by_call_id.get(id.as_str()) {
+                        if !work_folded {
+                            self.render_finished_step_phase(snapshot, work_indent, step_ctx);
+                        }
+                        continue;
+                    }
+                    if is_hidden_steps_call(name, id, &self.results) {
+                        continue;
+                    }
+                    self.tool_call(id, name, arguments, *partial, work_indent, work_folded);
+                }
             }
         }
     }
@@ -1621,17 +2020,22 @@ impl Writer<'_> {
 }
 
 /// Index of the first block of an assistant answer: everything after the last
-/// tool call (all blocks when there is none).
-fn answer_start(blocks: &[ChatBlock]) -> usize {
+/// visible (non-hidden-`steps`) tool call (all blocks when there is none).
+fn answer_start(blocks: &[ChatBlock], results: &HashMap<&str, &ChatEntry>) -> usize {
     blocks
         .iter()
-        .rposition(|b| matches!(b, ChatBlock::ToolCall { .. }))
+        .rposition(|b| {
+            matches!(
+                b,
+                ChatBlock::ToolCall { id, name, .. } if !is_hidden_steps_call(name, id, results)
+            )
+        })
         .map_or(0, |idx| idx + 1)
 }
 
-/// Extracts the final assistant answer text (text blocks after the last tool call).
-fn assistant_final_text(blocks: &[ChatBlock]) -> String {
-    let parts: Vec<&str> = blocks[answer_start(blocks)..]
+/// Extracts the final assistant answer text (text blocks after the last visible tool call).
+fn assistant_final_text(blocks: &[ChatBlock], results: &HashMap<&str, &ChatEntry>) -> String {
+    let parts: Vec<&str> = blocks[answer_start(blocks, results)..]
         .iter()
         .filter_map(|block| match block {
             ChatBlock::Text { text } => Some(text.trim()).filter(|t| !t.is_empty()),
@@ -1644,11 +2048,18 @@ fn assistant_final_text(blocks: &[ChatBlock]) -> String {
 /// The latest nonempty assistant answer among `entries`, scanning backwards so
 /// a newest reply without answer text falls back to older ones.
 pub fn last_reply(entries: &[ChatEntry]) -> Option<String> {
+    let results: HashMap<&str, &ChatEntry> = entries
+        .iter()
+        .filter_map(|entry| match &entry.body {
+            ChatEntryBody::ToolResult { call_id, .. } => Some((call_id.as_str(), entry)),
+            _ => None,
+        })
+        .collect();
     entries.iter().rev().find_map(|entry| {
         let ChatEntryBody::Assistant { blocks, .. } = &entry.body else {
             return None;
         };
-        let reply = assistant_final_text(blocks);
+        let reply = assistant_final_text(blocks, &results);
         (!reply.is_empty()).then_some(reply)
     })
 }
@@ -1687,6 +2098,7 @@ pub fn turn_copy_text(
 }
 
 enum LiveStepItem<'a> {
+    Text(&'a str),
     Thinking {
         text: &'a str,
         redacted: bool,
@@ -1702,29 +2114,196 @@ enum LiveStepItem<'a> {
 }
 
 struct LiveStep<'a> {
+    phase_key: Option<String>,
     title: String,
+    step_titles: Vec<&'a str>,
+    fallback_status: ChatStepStatus,
+    parallel: bool,
     call_count: usize,
     items: Vec<LiveStepItem<'a>>,
 }
 
-fn clean_step_title(text: &str, max_w: usize) -> String {
-    let line = first_line_preview(text, max_w + 16);
-    let stripped = line
-        .trim_start_matches(['#', '-', '*', '>', ' '])
-        .replace("**", "")
-        .replace('`', "");
-    first_line_preview(stripped.trim(), max_w)
+/// Extracts `(phase_key, display_title, individual_titles, parallel)` from the
+/// active `InProgress` entries of a structured `Steps` snapshot.
+fn step_phase_from_snapshot<'a>(
+    snapshot: &'a [ChatStepItem],
+) -> Option<(String, String, Vec<&'a str>, bool)> {
+    let actives: Vec<&'a str> = snapshot
+        .iter()
+        .filter(|s| s.status == ChatStepStatus::InProgress)
+        .map(|s| s.title.as_str())
+        .collect();
+    if actives.is_empty() {
+        return None;
+    }
+    if actives.len() == 1 {
+        let title = actives[0];
+        Some((
+            format!("step:{title}"),
+            title.to_owned(),
+            vec![title],
+            false,
+        ))
+    } else {
+        let joined = actives.join(" + ");
+        Some((format!("parallel:{joined}"), joined, actives, true))
+    }
+}
+
+/// Resolves a phase's status from the latest snapshot and permanent executed/settled status map
+/// without allocating intermediate status vectors.
+fn resolve_step_phase_status(
+    step_titles: &[&str],
+    latest_map: &HashMap<&str, ChatStepStatus>,
+    permanent: &HashMap<&str, ChatStepStatus>,
+    fallback: ChatStepStatus,
+) -> ChatStepStatus {
+    if step_titles.is_empty() {
+        return fallback;
+    }
+    let mut any_in_progress = false;
+    let mut any_failed = false;
+    let mut all_skipped = true;
+    for &title in step_titles {
+        let status = latest_map
+            .get(title)
+            .or_else(|| permanent.get(title))
+            .copied()
+            .unwrap_or(fallback);
+        if status == ChatStepStatus::InProgress {
+            any_in_progress = true;
+        }
+        if status == ChatStepStatus::Failed {
+            any_failed = true;
+        }
+        if status != ChatStepStatus::Skipped {
+            all_skipped = false;
+        }
+    }
+    if any_in_progress {
+        ChatStepStatus::InProgress
+    } else if any_failed {
+        ChatStepStatus::Failed
+    } else if all_skipped {
+        ChatStepStatus::Skipped
+    } else {
+        ChatStepStatus::Done
+    }
+}
+
+fn step_status_glyph(status: ChatStepStatus, settled: bool, palette: &Palette) -> Span<'static> {
+    match status {
+        ChatStepStatus::Done => palette.ok("✓"),
+        ChatStepStatus::Failed => palette.err("✗"),
+        ChatStepStatus::Skipped => palette.muted("⊘"),
+        ChatStepStatus::Pending => palette.muted("○"),
+        ChatStepStatus::InProgress if settled => palette.muted("⏸"),
+        ChatStepStatus::InProgress => palette.accent("●"),
+    }
+}
+
+struct LiveTurnAcc<'a> {
+    active_phase: Option<(String, String, Vec<&'a str>, bool)>,
+    saw_steps: bool,
+    covered_step_titles: HashSet<&'a str>,
+    permanent: HashMap<&'a str, ChatStepStatus>,
+    latest_snapshot: &'a [ChatStepItem],
+    assistant_tool_call_ids: HashSet<&'a str>,
+    seen_tool_ids: HashSet<&'a str>,
+    steps: Vec<LiveStep<'a>>,
+    trailing_answer: Vec<&'a str>,
+}
+
+impl<'a> LiveTurnAcc<'a> {
+    fn new(assistant_tool_call_ids: HashSet<&'a str>) -> Self {
+        Self {
+            active_phase: None,
+            saw_steps: false,
+            covered_step_titles: HashSet::new(),
+            permanent: HashMap::new(),
+            latest_snapshot: &[],
+            assistant_tool_call_ids,
+            seen_tool_ids: HashSet::new(),
+            steps: Vec::new(),
+            trailing_answer: Vec::new(),
+        }
+    }
+
+    fn apply_snapshot(&mut self, snapshot: &'a [ChatStepItem]) {
+        if !snapshot.is_empty() {
+            self.saw_steps = true;
+        }
+        self.latest_snapshot = snapshot;
+        for item in snapshot {
+            let title = item.title.as_str();
+            if is_settled_step_status(item.status) || self.permanent.contains_key(title) {
+                self.permanent.insert(title, item.status);
+            }
+            if is_settled_step_status(item.status) && self.covered_step_titles.insert(title) {
+                self.steps.push(LiveStep {
+                    phase_key: Some(format!("settled:{title}")),
+                    title: title.to_owned(),
+                    step_titles: vec![title],
+                    fallback_status: item.status,
+                    parallel: false,
+                    call_count: 0,
+                    items: Vec::new(),
+                });
+            }
+        }
+        self.active_phase = step_phase_from_snapshot(snapshot);
+    }
+
+    fn ensure_phase(&mut self, post_plan_fallback: &str) -> &mut LiveStep<'a> {
+        let target_key = self.active_phase.as_ref().map(|(k, ..)| k.as_str());
+        let matches_last = self
+            .steps
+            .last()
+            .is_some_and(|s| s.phase_key.as_deref() == target_key);
+        if !matches_last {
+            let (phase_key, title, step_titles, parallel) = match &self.active_phase {
+                Some((k, t, titles, par)) => {
+                    for &title in titles {
+                        self.covered_step_titles.insert(title);
+                        self.permanent
+                            .entry(title)
+                            .or_insert(ChatStepStatus::InProgress);
+                    }
+                    (Some(k.clone()), t.clone(), titles.clone(), *par)
+                }
+                None => (
+                    None,
+                    if self.saw_steps {
+                        post_plan_fallback.to_owned()
+                    } else {
+                        "Exploring".to_owned()
+                    },
+                    Vec::new(),
+                    false,
+                ),
+            };
+            self.steps.push(LiveStep {
+                phase_key,
+                title,
+                step_titles,
+                fallback_status: ChatStepStatus::Done,
+                parallel,
+                call_count: 0,
+                items: Vec::new(),
+            });
+        }
+        self.steps.last_mut().unwrap()
+    }
 }
 
 fn push_live_blocks<'a>(
     blocks: &'a [ChatBlock],
     is_streaming: bool,
-    title_max: usize,
-    steps: &mut Vec<LiveStep<'a>>,
-    seen_tool_ids: &mut HashSet<&'a str>,
-    trailing_answer: &mut Vec<&'a str>,
+    steps_by_call_id: &HashMap<&'a str, &'a [ChatStepItem]>,
+    results: &HashMap<&'a str, &'a ChatEntry>,
+    acc: &mut LiveTurnAcc<'a>,
 ) {
-    let answer_start = answer_start(blocks);
+    let answer_start = answer_start(blocks, results);
     for (idx, block) in blocks.iter().enumerate() {
         let after_last_call = idx >= answer_start;
         match block {
@@ -1734,36 +2313,15 @@ fn push_live_blocks<'a>(
                     continue;
                 }
                 if is_streaming && after_last_call {
-                    trailing_answer.push(trimmed);
+                    acc.trailing_answer.push(trimmed);
                 } else {
-                    steps.push(LiveStep {
-                        title: clean_step_title(trimmed, title_max),
-                        call_count: 0,
-                        items: Vec::new(),
-                    });
+                    acc.ensure_phase("Work")
+                        .items
+                        .push(LiveStepItem::Text(trimmed));
                 }
             }
             ChatBlock::Thinking { text, redacted } => {
-                if steps.is_empty() {
-                    let preview = if *redacted {
-                        "Thinking".to_owned()
-                    } else {
-                        let clean = clean_step_title(text, title_max);
-                        if clean.is_empty() {
-                            "Thinking".to_owned()
-                        } else {
-                            clean
-                        }
-                    };
-                    steps.push(LiveStep {
-                        title: preview,
-                        call_count: 0,
-                        items: Vec::new(),
-                    });
-                }
-                steps
-                    .last_mut()
-                    .unwrap()
+                acc.ensure_phase("Thinking")
                     .items
                     .push(LiveStepItem::Thinking {
                         text,
@@ -1776,15 +2334,15 @@ fn push_live_blocks<'a>(
                 arguments,
                 partial,
             } => {
-                seen_tool_ids.insert(id.as_str());
-                if steps.is_empty() {
-                    steps.push(LiveStep {
-                        title: summarize_tool_call(name, arguments),
-                        call_count: 0,
-                        items: Vec::new(),
-                    });
+                acc.seen_tool_ids.insert(id.as_str());
+                if let Some(&snapshot) = steps_by_call_id.get(id.as_str()) {
+                    acc.apply_snapshot(snapshot);
+                    continue;
                 }
-                let step = steps.last_mut().unwrap();
+                if is_hidden_steps_call(name, id, results) {
+                    continue;
+                }
+                let step = acc.ensure_phase("Work");
                 step.call_count += 1;
                 step.items.push(LiveStepItem::ToolCall {
                     id,
@@ -1798,15 +2356,16 @@ fn push_live_blocks<'a>(
 }
 
 impl Writer<'_> {
-    /// Renders an in-progress turn with live step folding (earlier steps
-    /// collapse to `▸ title · N calls`, active step stays open) and a rolling
-    /// output tail on actively running tools.
-    fn live_turn(&mut self, turn_idx: usize, turn: &Turn<'_>) {
+    /// Renders an in-progress turn with structured `Entry::Steps` phase folding
+    /// (earlier phases collapse to `▸ ✓ title · N calls`, active phase stays
+    /// open, upcoming `pending` rows render dimmed below) and a rolling output
+    /// tail on actively running tools.
+    fn live_turn<'a>(&mut self, turn_idx: usize, turn: &Turn<'a>) {
         let (state, chat, palette, w) = (self.state, self.chat, self.palette, self.w);
-        let mut steps: Vec<LiveStep<'_>> = Vec::new();
+        let assistant_tool_call_ids =
+            collect_assistant_tool_call_ids(turn, chat.streaming.as_deref());
+        let mut acc = LiveTurnAcc::new(assistant_tool_call_ids);
         let mut standalone_notices: Vec<&ChatNotice> = Vec::new();
-        let mut seen_tool_ids: HashSet<&str> = HashSet::new();
-        let mut trailing_answer: Vec<&str> = Vec::new();
         let title_max = w.saturating_sub(24).max(20);
 
         let last_assistant_idx = turn
@@ -1822,24 +2381,22 @@ impl Writer<'_> {
                     push_live_blocks(
                         blocks,
                         is_trailing,
-                        title_max,
-                        &mut steps,
-                        &mut seen_tool_ids,
-                        &mut trailing_answer,
+                        &self.steps_by_call_id,
+                        &self.results,
+                        &mut acc,
                     );
+                }
+                ChatEntryBody::Steps { call_id, steps } => {
+                    if call_id
+                        .as_deref()
+                        .is_none_or(|cid| !acc.assistant_tool_call_ids.contains(cid))
+                    {
+                        acc.apply_snapshot(steps);
+                    }
                 }
                 ChatEntryBody::Notice { notice } => {
                     if matches!(notice, ChatNotice::JobWake { .. }) {
-                        if steps.is_empty() {
-                            steps.push(LiveStep {
-                                title: "Background update".to_owned(),
-                                call_count: 0,
-                                items: Vec::new(),
-                            });
-                        }
-                        steps
-                            .last_mut()
-                            .unwrap()
+                        acc.ensure_phase("Background update")
                             .items
                             .push(LiveStepItem::JobWake(notice));
                     } else {
@@ -1854,33 +2411,48 @@ impl Writer<'_> {
             push_live_blocks(
                 streaming,
                 true,
-                title_max,
-                &mut steps,
-                &mut seen_tool_ids,
-                &mut trailing_answer,
+                &self.steps_by_call_id,
+                &self.results,
+                &mut acc,
             );
         }
 
         // Include any live tools whose call_id hasn't appeared in blocks yet.
         for tool in &chat.live.tools {
-            if !seen_tool_ids.contains(tool.call_id.as_str()) {
-                if steps.is_empty() {
-                    steps.push(LiveStep {
-                        title: summarize_tool_call(&tool.name, &tool.arguments),
-                        call_count: 0,
-                        items: Vec::new(),
-                    });
-                }
-                let step = steps.last_mut().unwrap();
-                step.call_count += 1;
-                step.items.push(LiveStepItem::RunningTool(tool));
+            if tool.name == STEPS_TOOL || acc.seen_tool_ids.contains(tool.call_id.as_str()) {
+                continue;
+            }
+            let step = acc.ensure_phase("Work");
+            step.call_count += 1;
+            step.items.push(LiveStepItem::RunningTool(tool));
+        }
+
+        let latest_map: HashMap<&str, ChatStepStatus> = acc
+            .latest_snapshot
+            .iter()
+            .map(|item| (item.title.as_str(), item.status))
+            .collect();
+        for (title, status) in &mut acc.permanent {
+            if *status == ChatStepStatus::InProgress && !latest_map.contains_key(*title) {
+                *status = ChatStepStatus::Done;
             }
         }
 
-        if !steps.is_empty() {
+        if !acc.steps.is_empty() {
             ensure_gap(&mut self.out);
-            let total = steps.len();
-            for (step_idx, step) in steps.iter().enumerate() {
+            let total = acc.steps.len();
+            for (step_idx, step) in acc.steps.iter().enumerate() {
+                let display_title = first_line_preview(&step.title, title_max);
+                if step.items.is_empty() && !step.step_titles.is_empty() {
+                    let status = resolve_step_phase_status(
+                        &step.step_titles,
+                        &latest_map,
+                        &acc.permanent,
+                        step.fallback_status,
+                    );
+                    self.render_settled_step_row(2, display_title, status);
+                    continue;
+                }
                 let is_active = step_idx + 1 == total;
                 let default_folded = !is_active && state.fold_level == FoldLevel::Folded;
                 let folded = if state.toggled_steps.contains(&(turn_idx, step_idx)) {
@@ -1889,6 +2461,22 @@ impl Writer<'_> {
                     default_folded
                 };
                 let hdr_line = self.out.len();
+                let status_glyph = (!step.step_titles.is_empty()).then(|| {
+                    let status = resolve_step_phase_status(
+                        &step.step_titles,
+                        &latest_map,
+                        &acc.permanent,
+                        step.fallback_status,
+                    );
+                    // While a turn is running, earlier chunks of a still-active step never show
+                    // the settled pause glyph.
+                    let display_status = if !is_active && status == ChatStepStatus::InProgress {
+                        ChatStepStatus::Done
+                    } else {
+                        status
+                    };
+                    step_status_glyph(display_status, false, palette)
+                });
                 if folded {
                     let calls = if step.call_count > 0 {
                         format!(
@@ -1899,21 +2487,29 @@ impl Writer<'_> {
                     } else {
                         String::new()
                     };
-                    self.out.push(Line::from(vec![
-                        Span::raw("  "),
-                        palette.dim(format!("▸ {}{calls}", step.title)),
-                    ]));
+                    let mut spans = vec![Span::raw("  "), palette.dim("▸ ")];
+                    if let Some(glyph) = status_glyph {
+                        spans.push(glyph);
+                        spans.push(Span::raw(" "));
+                    }
+                    spans.push(palette.dim(format!("{display_title}{calls}")));
+                    self.out.push(Line::from(spans));
                 } else {
-                    self.out.push(Line::from(vec![
-                        Span::raw("  "),
-                        palette.accent_soft("▾"),
-                        Span::raw(" "),
-                        if is_active {
-                            Span::raw(step.title.clone())
-                        } else {
-                            palette.dim(step.title.clone())
-                        },
-                    ]));
+                    let mut spans = vec![Span::raw("  "), palette.accent_soft("▾"), Span::raw(" ")];
+                    if let Some(glyph) = status_glyph {
+                        spans.push(glyph);
+                        spans.push(Span::raw(" "));
+                    }
+                    spans.push(if is_active {
+                        Span::raw(display_title)
+                    } else {
+                        palette.dim(display_title)
+                    });
+                    if step.parallel {
+                        spans.push(Span::raw(" "));
+                        spans.push(palette.muted("· parallel"));
+                    }
+                    self.out.push(Line::from(spans));
                 }
                 self.click_targets.push(ClickTarget {
                     line_start: hdr_line,
@@ -1927,6 +2523,9 @@ impl Writer<'_> {
 
                 for item in &step.items {
                     match item {
+                        LiveStepItem::Text(text) => {
+                            self.rich.append(text, w, 4, &mut self.out);
+                        }
                         LiveStepItem::Thinking { text, redacted } => {
                             let preview = if *redacted {
                                 "(redacted thinking)".to_owned()
@@ -1965,14 +2564,64 @@ impl Writer<'_> {
             }
         }
 
+        // Upcoming structured steps (active steps with no tools yet + pending rows).
+        if !acc.latest_snapshot.is_empty() {
+            let last_matches_active = acc.steps.last().is_some_and(|s| {
+                s.phase_key.is_some()
+                    && s.phase_key.as_deref() == acc.active_phase.as_ref().map(|(k, ..)| k.as_str())
+            });
+            let covered_active: HashSet<&str> = if last_matches_active {
+                acc.steps
+                    .last()
+                    .map(|s| s.step_titles.iter().copied().collect())
+                    .unwrap_or_default()
+            } else {
+                HashSet::new()
+            };
+            let pending_active: Vec<&ChatStepItem> = acc
+                .latest_snapshot
+                .iter()
+                .filter(|s| {
+                    s.status == ChatStepStatus::InProgress
+                        && !covered_active.contains(s.title.as_str())
+                })
+                .collect();
+            let upcoming: Vec<&ChatStepItem> = acc
+                .latest_snapshot
+                .iter()
+                .filter(|s| s.status == ChatStepStatus::Pending)
+                .collect();
+            if !pending_active.is_empty() || !upcoming.is_empty() {
+                if acc.steps.is_empty() {
+                    ensure_gap(&mut self.out);
+                }
+                for item in pending_active {
+                    self.out.push(Line::from(vec![
+                        Span::raw("  "),
+                        step_status_glyph(ChatStepStatus::InProgress, false, palette),
+                        Span::raw(" "),
+                        Span::raw(first_line_preview(&item.title, title_max)),
+                    ]));
+                }
+                for item in upcoming {
+                    self.out.push(Line::from(vec![
+                        Span::raw("  "),
+                        step_status_glyph(ChatStepStatus::Pending, false, palette),
+                        Span::raw(" "),
+                        palette.muted(first_line_preview(&item.title, title_max)),
+                    ]));
+                }
+            }
+        }
+
         for notice in standalone_notices {
             ensure_gap(&mut self.out);
             render_notice(notice, palette, w, 2, &mut self.out);
         }
 
-        if !trailing_answer.is_empty() {
+        if !acc.trailing_answer.is_empty() {
             ensure_gap(&mut self.out);
-            self.answer(&trailing_answer.join("\n\n"));
+            self.answer(&acc.trailing_answer.join("\n\n"));
         }
     }
 }
@@ -2720,7 +3369,7 @@ mod tests {
     }
 
     #[test]
-    fn live_turn_folds_prior_steps_and_tails_active_tool_output() {
+    fn live_turn_folds_prior_steps_renders_pending_rows_and_tails_active_tool_output() {
         use crate::theme::ThemeMode;
         use axome_protocol::chat::{ChatServiceTier, ChatThinking, ChatUsage};
 
@@ -2729,15 +3378,28 @@ mod tests {
         let mut state = AppState::new("/repo/test".into());
         let mut chat = crate::state::test_chat();
         chat.live.running = true;
+        let zero_usage = || ChatUsage {
+            input: 0,
+            output: 0,
+            cache_read: 0,
+            cache_write: 0,
+            total_tokens: 0,
+            cost: None,
+            cost_billed: false,
+        };
         chat.entries = vec![
             user_entry("u1", "run checks", None),
+            // Native parallel [steps, read] assistant message: `steps` aligns in-place and hides its raw row.
             ChatEntry {
                 id: "a1".into(),
                 timestamp: String::new(),
                 body: ChatEntryBody::Assistant {
                     blocks: vec![
-                        ChatBlock::Text {
-                            text: "Inspecting Cargo.toml".into(),
+                        ChatBlock::ToolCall {
+                            id: "step-1".into(),
+                            name: "steps".into(),
+                            arguments: serde_json::json!({}),
+                            partial: false,
                         },
                         ChatBlock::ToolCall {
                             id: "c1".into(),
@@ -2753,30 +3415,60 @@ mod tests {
                     stop_reason: ChatStopReason::ToolUse,
                     error: None,
                     setup: None,
-                    usage: ChatUsage {
-                        input: 0,
-                        output: 0,
-                        cache_read: 0,
-                        cache_write: 0,
-                        total_tokens: 0,
-                        cost: None,
-                        cost_billed: false,
-                    },
+                    usage: zero_usage(),
                     failure: None,
                 },
             },
+            ChatEntry {
+                id: "s1".into(),
+                timestamp: String::new(),
+                body: ChatEntryBody::Steps {
+                    call_id: Some("step-1".into()),
+                    steps: vec![
+                        ChatStepItem {
+                            title: "Inspect Cargo.toml".into(),
+                            status: ChatStepStatus::InProgress,
+                        },
+                        ChatStepItem {
+                            title: "Run test suite".into(),
+                            status: ChatStepStatus::Pending,
+                        },
+                        ChatStepItem {
+                            title: "Summarize results".into(),
+                            status: ChatStepStatus::Pending,
+                        },
+                    ],
+                },
+            },
+            // Out-of-band (ACP-style, call_id: None) transition to phase 2.
+            ChatEntry {
+                id: "s2".into(),
+                timestamp: String::new(),
+                body: ChatEntryBody::Steps {
+                    call_id: None,
+                    steps: vec![
+                        ChatStepItem {
+                            title: "Inspect Cargo.toml".into(),
+                            status: ChatStepStatus::Done,
+                        },
+                        ChatStepItem {
+                            title: "Run test suite".into(),
+                            status: ChatStepStatus::InProgress,
+                        },
+                        ChatStepItem {
+                            title: "Summarize results".into(),
+                            status: ChatStepStatus::Pending,
+                        },
+                    ],
+                },
+            },
         ];
-        chat.streaming = Some(vec![
-            ChatBlock::Text {
-                text: "Running test suite".into(),
-            },
-            ChatBlock::ToolCall {
-                id: "c2".into(),
-                name: "bash".into(),
-                arguments: serde_json::json!({ "command": "cargo test" }),
-                partial: false,
-            },
-        ]);
+        chat.streaming = Some(vec![ChatBlock::ToolCall {
+            id: "c2".into(),
+            name: "bash".into(),
+            arguments: serde_json::json!({ "command": "cargo test" }),
+            partial: false,
+        }]);
         chat.live.tools = vec![ChatToolRun {
             call_id: "c2".into(),
             name: "bash".into(),
@@ -2796,14 +3488,48 @@ mod tests {
             .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
             .collect();
 
-        // Step 0 folded into a 1-line summary; Step 1 open with active tool and 5-line rolling tail.
-        assert!(texts
-            .iter()
-            .any(|t| t.contains("▸ Inspecting Cargo.toml · 1 call")));
-        assert!(texts.iter().any(|t| t.contains("▾ Running test suite")));
+        // Step 0 folded with its resolved done check and 1 call (excluding raw `steps` tool).
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("▸ ✓ Inspect Cargo.toml · 1 call")),
+            "expected folded step 0 in {texts:#?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("▾ ● Run test suite")),
+            "expected active step 1 in {texts:#?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("○ Summarize results")),
+            "expected pending row in {texts:#?}"
+        );
+        assert!(!texts.iter().any(|t| t.contains("steps")));
         assert!(!texts.iter().any(|t| t.contains("line 2")));
         assert!(texts.iter().any(|t| t.contains("│ line 3")));
         assert!(texts.iter().any(|t| t.contains("│ line 7")));
+
+        // Settled turn renders unclosed InProgress statically (⏸) and reports done/total steps.
+        let settled_chat = state.chat.as_mut().unwrap();
+        settled_chat.live.running = false;
+        settled_chat.streaming = None;
+        settled_chat.live.tools.clear();
+        state.fold_level = FoldLevel::OpenSteps;
+        let settled = render_transcript(&state, &palette, &rich, 100, 40, &mut images);
+        let settled_texts: Vec<String> = settled
+            .lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert!(
+            settled_texts
+                .iter()
+                .any(|t| t.contains("1/3 steps · 1 tool call")),
+            "expected 1/3 steps header in {settled_texts:#?}"
+        );
+        assert!(
+            settled_texts.iter().any(|t| t.contains("⏸ Run test suite")),
+            "expected static pause glyph for unclosed settled step in {settled_texts:#?}"
+        );
     }
 
     #[test]
@@ -3243,5 +3969,239 @@ mod tests {
         );
         assert!(!open.contains("Switched provider"));
         assert!(open.contains("carried context summary"));
+    }
+
+    #[test]
+    fn steps_parity_covers_pre_assistant_order_errors_replan_unstarted_parallel_and_reply() {
+        use crate::theme::ThemeMode;
+        use axome_protocol::chat::{ChatContent, ChatServiceTier, ChatUsage};
+
+        let palette = Palette::with_mode(ThemeMode::Axome);
+        let rich = MarkdownRenderer::new(palette);
+        let render_text = |state: &AppState| {
+            let mut store = ImageStore::for_tests(false, false);
+            render_transcript(state, &palette, &rich, 100, 40, &mut store)
+                .lines
+                .iter()
+                .map(|l| {
+                    l.spans
+                        .iter()
+                        .map(|s| s.content.as_ref())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let step_item = |title: &str, status: ChatStepStatus| ChatStepItem {
+            title: title.into(),
+            status,
+        };
+        let user_entry = ChatEntry {
+            id: "u1".into(),
+            timestamp: String::new(),
+            body: ChatEntryBody::User {
+                parts: vec![ChatPart::Text { text: "go".into() }],
+                anchor: None,
+                siblings: Vec::new(),
+                from: None,
+                keywords: Vec::new(),
+                request_id: None,
+            },
+        };
+        let mk_assistant =
+            |id: &str, blocks: Vec<ChatBlock>, stop_reason: ChatStopReason| ChatEntry {
+                id: id.into(),
+                timestamp: String::new(),
+                body: ChatEntryBody::Assistant {
+                    blocks,
+                    model: "test/m".into(),
+                    service_tier: ChatServiceTier::Standard,
+                    thinking: None,
+                    stop_reason,
+                    error: None,
+                    usage: ChatUsage {
+                        input: 0,
+                        output: 0,
+                        cache_read: 0,
+                        cache_write: 0,
+                        total_tokens: 0,
+                        cost: None,
+                        cost_billed: false,
+                    },
+                    duration_ms: Some(10),
+                    setup: None,
+                    failure: None,
+                },
+            };
+
+        // 1. Pre-Assistant Entry::Steps (ACP+MCP order), failed `steps` call, re-plan dropping a
+        //    skipped step + empty snapshot preserving history, unstarted pending row in finished turn,
+        //    and final reply emitted alongside a hidden `steps` call.
+        let mut state = AppState::new("/repo/test".into());
+        state.fold_level = FoldLevel::OpenAll;
+        let mut chat = crate::state::test_chat();
+        chat.live.running = false;
+        chat.entries = vec![
+            user_entry.clone(),
+            // Entry::Steps arrives BEFORE Assistant (ACP+MCP order) -> must not duplicate.
+            ChatEntry {
+                id: "s1".into(),
+                timestamp: String::new(),
+                body: ChatEntryBody::Steps {
+                    call_id: Some("tc_s1".into()),
+                    steps: vec![
+                        step_item("Inspect files", ChatStepStatus::InProgress),
+                        step_item("Optional lint", ChatStepStatus::Skipped),
+                        step_item("Speculative step", ChatStepStatus::Pending),
+                    ],
+                },
+            },
+            mk_assistant(
+                "a1",
+                vec![
+                    ChatBlock::ToolCall {
+                        id: "tc_s1".into(),
+                        name: "steps".into(),
+                        arguments: serde_json::json!({}),
+                        partial: false,
+                    },
+                    ChatBlock::ToolCall {
+                        id: "tc_read".into(),
+                        name: "read".into(),
+                        arguments: serde_json::json!({ "path": "a.rs" }),
+                        partial: false,
+                    },
+                    ChatBlock::ToolCall {
+                        id: "tc_s_bad".into(),
+                        name: "steps".into(),
+                        arguments: serde_json::json!({ "steps": [] }),
+                        partial: false,
+                    },
+                ],
+                ChatStopReason::ToolUse,
+            ),
+            ChatEntry {
+                id: "tr_bad".into(),
+                timestamp: String::new(),
+                body: ChatEntryBody::ToolResult {
+                    call_id: "tc_s_bad".into(),
+                    tool_name: "steps".into(),
+                    content: vec![ChatContent::Text {
+                        text: "steps must contain at least one item".into(),
+                    }],
+                    details: None,
+                    is_error: true,
+                    deliverables: Vec::new(),
+                    duration_ms: Some(1),
+                },
+            },
+            // Re-plan omits "Optional lint" (was Skipped) and replaces speculative step with "Final check" (Pending).
+            ChatEntry {
+                id: "s2".into(),
+                timestamp: String::new(),
+                body: ChatEntryBody::Steps {
+                    call_id: Some("tc_s2".into()),
+                    steps: vec![
+                        step_item("Inspect files", ChatStepStatus::Failed),
+                        step_item("Final check", ChatStepStatus::Pending),
+                    ],
+                },
+            },
+            mk_assistant(
+                "a2",
+                vec![
+                    ChatBlock::Text {
+                        text: "All done here.".into(),
+                    },
+                    ChatBlock::ToolCall {
+                        id: "tc_s2".into(),
+                        name: "steps".into(),
+                        arguments: serde_json::json!({}),
+                        partial: false,
+                    },
+                ],
+                ChatStopReason::Stop,
+            ),
+        ];
+        // Verify last_reply sees final text before hidden `steps` call.
+        assert_eq!(last_reply(&chat.entries).as_deref(), Some("All done here."));
+
+        state.chat = Some(chat);
+        let rendered = render_text(&state);
+        // Header counts permanent ("Inspect files" Failed, "Optional lint" Skipped) + remaining ("Final check" Pending) = 0/3 steps.
+        assert!(rendered.contains("0/3 steps"), "rendered:\n{rendered}");
+        // Pre-Assistant Entry::Steps was not duplicated.
+        assert_eq!(
+            rendered.matches("Inspect files").count(),
+            1,
+            "rendered:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("✗ Inspect files"),
+            "rendered:\n{rendered}"
+        );
+        // Re-plan preserved Skipped status instead of rewriting to ✓ Done.
+        assert!(
+            rendered.contains("⊘ Optional lint"),
+            "rendered:\n{rendered}"
+        );
+        // Unstarted Pending row renders in expanded finished turn; wiped speculative step does not.
+        assert!(rendered.contains("○ Final check"), "rendered:\n{rendered}");
+        assert!(
+            !rendered.contains("Speculative step"),
+            "rendered:\n{rendered}"
+        );
+        // Failed `steps` tool call is visible.
+        assert!(
+            rendered.contains("steps must contain at least one item"),
+            "rendered:\n{rendered}"
+        );
+        assert!(rendered.contains("All done here."), "rendered:\n{rendered}");
+
+        // 2. Live turn: transitioning from parallel ("A + B") to solo ("B" InProgress) shows solo "● B".
+        let mut live_state = AppState::new("/repo/test".into());
+        let mut live_chat = crate::state::test_chat();
+        live_chat.live.running = true;
+        live_chat.entries = vec![
+            user_entry,
+            ChatEntry {
+                id: "ls1".into(),
+                timestamp: String::new(),
+                body: ChatEntryBody::Steps {
+                    call_id: None,
+                    steps: vec![
+                        step_item("Step A", ChatStepStatus::InProgress),
+                        step_item("Step B", ChatStepStatus::InProgress),
+                    ],
+                },
+            },
+            mk_assistant(
+                "la1",
+                vec![ChatBlock::ToolCall {
+                    id: "tc_p".into(),
+                    name: "read".into(),
+                    arguments: serde_json::json!({ "path": "a.rs" }),
+                    partial: false,
+                }],
+                ChatStopReason::ToolUse,
+            ),
+            ChatEntry {
+                id: "ls2".into(),
+                timestamp: String::new(),
+                body: ChatEntryBody::Steps {
+                    call_id: None,
+                    steps: vec![
+                        step_item("Step A", ChatStepStatus::Done),
+                        step_item("Step B", ChatStepStatus::InProgress),
+                    ],
+                },
+            },
+        ];
+        live_state.chat = Some(live_chat);
+        let live_rendered = render_text(&live_state);
+        assert!(
+            live_rendered.contains("● Step B"),
+            "expected solo active Step B after parallel phase:\n{live_rendered}"
+        );
     }
 }

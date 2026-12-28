@@ -298,6 +298,7 @@ fn activity_base(entry: &Entry) -> Option<&axo::store::EntryBase> {
         | Entry::FileRestore { base, .. } => Some(base),
         Entry::Message { .. }
         | Entry::SessionInfo { .. }
+        | Entry::Steps { .. }
         | Entry::ThinkingLevelChange { .. }
         | Entry::ServiceTierChange { .. }
         | Entry::ModelChange { .. }

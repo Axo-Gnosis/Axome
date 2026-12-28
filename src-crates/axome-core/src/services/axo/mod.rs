@@ -762,6 +762,7 @@ impl AxoService {
         );
         tools.extend(self.memory.host_tools(folder));
         tools.extend(self.notes.host_tools(folder));
+        tools.push(axo_steps::host_tool());
         let options = owner.compose(SessionOptions {
             cwd: folder.to_owned(),
             model,

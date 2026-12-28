@@ -1,6 +1,6 @@
 <!--
   @component
-  AgentRosterRow — shared agent row for AgentBar and AgentBoardPanel.
+  AgentRosterRow — shared agent row for ComposerDock and AgentBoardPanel.
   Computes elapsed duration at the leaf so 1 Hz clock ticks do not rebuild parent rosters.
 -->
 

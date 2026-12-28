@@ -63,12 +63,15 @@ pub(super) fn modes() -> &'static [ModeSpec] {
     &BUNDLED_MODES
 }
 
-/// Prompt sections every session gets: what Axome's chat shows.
+/// Prompt sections every session gets: what Axome's chat shows, plus the `steps` tool guide.
 pub(super) fn sections() -> Vec<(String, Option<String>)> {
-    vec![(
-        "axome".into(),
-        Some(include_str!("bundled/sections/axome.md").trim().to_owned()),
-    )]
+    vec![
+        (
+            "axome".into(),
+            Some(include_str!("bundled/sections/axome.md").trim().to_owned()),
+        ),
+        ("steps".into(), Some(axo_steps::prompt_section().to_owned())),
+    ]
 }
 
 pub(super) fn definitions(modes: Vec<ModeSpec>) -> axo::Definitions {

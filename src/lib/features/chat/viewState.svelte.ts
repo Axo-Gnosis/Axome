@@ -2,10 +2,12 @@ import type { TranscriptScrollState } from './elements/conversation/scrollAnchor
 import { TranscriptRowMemory } from './elements/transcript/rowMemory.svelte'
 import type { BlockView } from './view'
 
+export type ComposerDockTab = 'agents' | 'queue' | null
+
 /** Presentation retained per chat without keeping its surface or any DOM alive. */
 export class ChatViewState {
   selectedJob = $state<string | null>(null)
-  agentBarExpanded = $state(false)
+  composerDockTab = $state<ComposerDockTab>(null)
   showStoppedAgents = $state(false)
   boardFilter = $state<string>('all')
   /** Each request is consumed by the mounted transcript, even if it repeats a step. */

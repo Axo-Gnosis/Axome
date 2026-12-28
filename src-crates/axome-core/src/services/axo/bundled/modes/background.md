@@ -78,6 +78,22 @@ Set on `:root` (`<html>`):
   ```
 - Listen to `window.addEventListener('axome:change', (e) => { const state = e.detail; ... })` to react live to any theme, layout, or chat-state update. `window.axome` is already populated before your script runs, so read it on startup AND listen to `axome:change`.
 
+### 3. Optional pointer input
+The iframe still has `pointer-events: none`, so it never steals clicks from the chat. To receive pointer input without changing that, opt in explicitly:
+```js
+window.parent.postMessage({ type: 'axome:pointer-subscribe', enabled: true }, '*')
+// Send enabled: false to unsubscribe.
+window.addEventListener('message', (event) => {
+  const data = event.data
+  if (!data || data.type !== 'axome:pointer') return
+  // data.event: pointermove | pointerdown | pointerup | pointerleave
+  // data.x/data.y: coordinates relative to this background iframe
+  // data.inside: whether the pointer is inside the iframe bounds
+  // data.buttons, data.pointerId, data.pointerType
+})
+```
+Axome throttles forwarded movement to animation frames. Pointer messages are observational only; they do not cancel or prevent the originating UI event.
+
 ## Visual & performance guidelines
 
 - **Frame the chat column:** Use `layout.chatLeft`..`layout.chatRight` (or `--chat-left` / `--chat-right` / `--chat-gutter-*`) so richer detail, glow, or motion lives in the **side gutters** and open vertical space while the reading lane behind `[chatLeft, chatRight]` stays calm and ultra-legible. Gracefully adapt when gutters narrow to `0px` in split views.

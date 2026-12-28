@@ -1104,6 +1104,7 @@ impl RelayState {
                     | Entry::CustomMessage { .. }
                     | Entry::ContextEdit { .. }
                     | Entry::Label { .. }
+                    | Entry::Steps { .. }
                     | Entry::Leaf { .. }
                     | Entry::JobStart { .. }
                     | Entry::NestedToolCall { .. }

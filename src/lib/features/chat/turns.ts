@@ -6,6 +6,7 @@ import type {
   ChatLive,
   ChatNestedToolCall,
   ChatServiceTier,
+  ChatStepItem,
   ChatToolRun
 } from '$lib/types/backend'
 import { record } from '$lib/utils/record'
@@ -30,11 +31,17 @@ export type ToolStep = StepBase & {
   output: ChatContent[]
   details: unknown
 }
+export type StepsStep = StepBase & {
+  kind: 'steps'
+  callId: string | null
+  steps: ChatStepItem[]
+}
 export type Step =
   | ToolStep
+  | StepsStep
   | (StepBase &
       (
-        | { kind: 'text'; text: string }
+        | { kind: 'text'; text: string; inToolUse: boolean }
         | { kind: 'thinking'; text: string; redacted: boolean }
         | Extract<ChatEntryBody, { kind: 'notice' | 'compaction' | 'branchSummary' | 'contextMoved' | 'backendChange' }>
       ))
@@ -110,9 +117,36 @@ export function transcriptTurns(
 ): Turn[] {
   const turns: Turn[] = []
   const results = new Map<string, ChatEntry & { body: ToolResult }>()
+  const stepsByCallId = new Map<string, ChatEntry & { body: Extract<ChatEntryBody, { kind: 'steps' }> }>()
+  const assistantToolCallIds = new Set<string>()
   for (const entry of entries) {
     if (entry.body.kind === 'toolResult') results.set(entry.body.callId, entry as ChatEntry & { body: ToolResult })
+    else if (entry.body.kind === 'steps' && entry.body.callId)
+      stepsByCallId.set(entry.body.callId, entry as ChatEntry & { body: Extract<ChatEntryBody, { kind: 'steps' }> })
+    else if (entry.body.kind === 'assistant') {
+      for (const block of entry.body.blocks) {
+        if (block.type === 'toolCall') assistantToolCallIds.add(block.id)
+      }
+    }
   }
+  if (streaming !== null) {
+    for (const block of streaming) {
+      if (block.type === 'toolCall') assistantToolCallIds.add(block.id)
+    }
+  }
+  const isVisibleToolCall = (block: TranscriptBlock): boolean =>
+    block.type === 'toolCall' && !(block.name === 'steps' && !results.get(block.id)?.body.isError)
+  const toStepsStep = (
+    entry: ChatEntry & { body: Extract<ChatEntryBody, { kind: 'steps' }> },
+    callId: string | null
+  ): StepsStep => ({
+    id: entry.id,
+    entryId: entry.id,
+    timestamp: entry.timestamp,
+    kind: 'steps',
+    callId,
+    steps: entry.body.steps
+  })
   const runs = new Map(live.tools.map((run) => [run.callId, run]))
   let current: Turn | undefined
   // Replies recorded before axo stamped their setup fall back to the changes journaled before them.
@@ -137,13 +171,26 @@ export function transcriptTurns(
     turns.push(turn)
     return turn
   }
-  function blocks(turn: Turn, content: TranscriptBlock[], entryId: string | null, timestamp: string | null) {
+  function blocks(
+    turn: Turn,
+    content: TranscriptBlock[],
+    entryId: string | null,
+    timestamp: string | null,
+    inToolUse: boolean
+  ) {
     // Keyed by position in the turn, not by entry: a streamed message keeps its ID when it is committed,
     // so its blocks update in place instead of remounting (which empties them for a frame).
     const message = turn.assistants.length - (entryId === null ? 0 : 1)
     content.forEach((block, index) => {
       const base = { id: `${turn.id}:${message}:${index}`, entryId, timestamp }
       if (block.type === 'toolCall') {
+        const matchedSteps = stepsByCallId.get(block.id)
+        if (matchedSteps) {
+          turn.steps.push(toStepsStep(matchedSteps, block.id))
+          return
+        }
+        // Hide in-flight/successful `steps` tool calls so they never clutter the tool log.
+        if (!isVisibleToolCall(block)) return
         turn.steps.push(toolStep(base, block, results.get(block.id), runs.get(block.id)))
       } else if (block.type === 'text') {
         // Blank signature blocks have nothing to display. A live block can
@@ -152,6 +199,7 @@ export function transcriptTurns(
           turn.steps.push({
             ...base,
             kind: 'text',
+            inToolUse,
             get text() {
               return block.text
             }
@@ -192,6 +240,8 @@ export function transcriptTurns(
       continue
     }
     if (body.kind === 'modelChange') continue
+    if (body.kind === 'steps' && body.callId && assistantToolCallIds.has(body.callId)) continue
+    if (body.kind === 'steps' && current && current.end !== null) continue
     if (current && current.end !== null && (body.kind === 'assistant' || body.kind === 'notice')) {
       current = undefined
     }
@@ -217,14 +267,19 @@ export function transcriptTurns(
       if (current.personas.at(-1) !== persona || !current.personas.length) current.personas.push(persona)
       if (current.modes.at(-1) !== ranMode || !current.modes.length) current.modes.push(ranMode)
       current.tier = tier
-      blocks(current, body.blocks, entry.id, entry.timestamp)
+      const inToolUse = body.stopReason === 'toolUse' || body.blocks.some(isVisibleToolCall)
+      blocks(current, body.blocks, entry.id, entry.timestamp, inToolUse)
     } else if (body.kind === 'runEnd') current.end = body
-    else current.steps.push({ ...body, id: entry.id, entryId: entry.id, timestamp: entry.timestamp })
+    else if (body.kind === 'steps') {
+      current.steps.push(
+        toStepsStep(entry as ChatEntry & { body: Extract<ChatEntryBody, { kind: 'steps' }> }, body.callId ?? null)
+      )
+    } else current.steps.push({ ...body, id: entry.id, entryId: entry.id, timestamp: entry.timestamp })
   }
   if (streaming !== null) {
     if (current && current.end !== null) current = undefined
     current ??= start(null)
-    blocks(current, streaming, null, null)
+    blocks(current, streaming, null, null, streaming.some(isVisibleToolCall))
   }
   // Activity `running` also covers standalone maintenance; an ended turn never resumes.
   if (current) current.running = live.running && current.end === null

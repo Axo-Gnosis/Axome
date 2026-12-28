@@ -15,6 +15,7 @@
     Navigation03Icon,
     Queue01Icon,
     SlashIcon,
+    StopIcon,
     BookOpen01Icon,
     NoteIcon
   } from '@hugeicons/core-free-icons'
@@ -90,6 +91,7 @@
     onLeaveUp,
     keywords = [],
     keywordMatches,
+    cap,
     start,
     end,
     hint = null,
@@ -131,6 +133,8 @@
     /** Names of the session's keywords; a text containing none skips the `keywordMatches` round trip. */
     keywords?: string[]
     keywordMatches?: (texts: string[]) => Promise<ChatKeywordMatch[][]>
+    /** Optional unified dock cap rendered inside the composer shell above the editor. */
+    cap?: Snippet
     start?: Snippet
     end?: Snippet
     /** Shown above the input as the last fallback while the draft has content. */
@@ -190,6 +194,8 @@
   const canSend = $derived(
     !disabled && !paused && !submitting && (!blocked || !!line || !!mode || !!registered) && hasContent(parts)
   )
+  // Single primary action slot: Stop while running with an empty draft; swaps to Steer/Send once typing.
+  const showStop = $derived(running && !!onStop && !hasContent(parts) && !hasTargetNodes)
   let dismissed = ''
   let active = $state(0)
   const listMentions = mentionLister()
@@ -1181,6 +1187,7 @@
       onPick={(index) => choose(index)}
     />
   {/if}
+  {#if cap}{@render cap()}{/if}
   {#if context || alertMessage || pasteHint}
     <div class="flex min-w-0 items-baseline gap-2 border-b border-edge px-4 py-2 text-sm">
       {#if alertMessage}
@@ -1246,20 +1253,34 @@
       <div class="ms-auto flex min-w-0 items-center gap-1.5">
         {#if end}{@render end()}{/if}
         {#if sendButton}
-          <IconButton
-            size="md"
-            tooltip={sendMode === 'send' ? 'Send' : sendMode === 'steer' ? 'Steer' : 'Follow-up'}
-            shortcut={chatShortcut(sendMode === 'followUp' ? 'followUp' : textOpen ? 'textSend' : 'send')}
-            tooltipSide="top"
-            disabled={!canSend}
-            class={canSend ? 'bg-accent-dim text-on-accent hover:bg-accent hover:text-on-accent' : ''}
-            onclick={(event) => void submit(event.altKey)}
-          >
-            <Icon
-              icon={sendMode === 'send' ? ArrowUp02Icon : sendMode === 'steer' ? Navigation03Icon : Queue01Icon}
-              size={14}
-            />
-          </IconButton>
+          {#if showStop}
+            <IconButton
+              size="md"
+              tone="danger"
+              tooltip="Stop"
+              shortcut={chatShortcut('stop')}
+              tooltipSide="top"
+              class="bg-danger-bg text-danger hover:bg-danger/20"
+              onclick={() => onStop?.()}
+            >
+              <Icon icon={StopIcon} size={13} />
+            </IconButton>
+          {:else}
+            <IconButton
+              size="md"
+              tooltip={sendMode === 'send' ? 'Send' : sendMode === 'steer' ? 'Steer' : 'Follow-up'}
+              shortcut={chatShortcut(sendMode === 'followUp' ? 'followUp' : textOpen ? 'textSend' : 'send')}
+              tooltipSide="top"
+              disabled={!canSend}
+              class={canSend ? 'bg-accent-dim text-on-accent hover:bg-accent hover:text-on-accent' : ''}
+              onclick={(event) => void submit(event.altKey)}
+            >
+              <Icon
+                icon={sendMode === 'send' ? ArrowUp02Icon : sendMode === 'steer' ? Navigation03Icon : Queue01Icon}
+                size={14}
+              />
+            </IconButton>
+          {/if}
         {/if}
       </div>
     </div>
