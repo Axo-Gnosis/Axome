@@ -22,7 +22,7 @@
     type="button"
     class={cn(
       chipVariants(),
-      'cursor-pointer font-mono text-xs hover:text-bright focus-visible:shadow-focus-ring focus-visible:outline-none'
+      'cursor-pointer font-mono text-xs hover:bg-fg/15 hover:text-bright focus-visible:shadow-focus-ring focus-visible:outline-none'
     )}
     onclick={() => onOpen(strippedRef)}>{ref}</button
   >

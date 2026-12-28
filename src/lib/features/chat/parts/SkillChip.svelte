@@ -32,7 +32,7 @@
         data-slot="skill-chip"
         variant="ghost"
         disabled={!info}
-        class={cn(chipVariants(), 'h-auto gap-0 py-0 font-normal hover:bg-fg/10 hover:text-bright')}
+        class={cn(chipVariants(), 'h-auto gap-0 py-0 font-normal hover:bg-fg/15 hover:text-bright')}
         onclick={() => info && void openFileLocation(info.path, null, owner.folderPath)}
         ><Icon icon={BookOpen01Icon} size={12} class="me-1 inline-block align-middle" />{'/' + name}</Button
       >

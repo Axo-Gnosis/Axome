@@ -1,11 +1,12 @@
 <!--
   @component
-  AgentBar — persistent agent & team status bar docked above the main chat composer.
-  Disappears when no subagents/teams exist; expands upward to show solo agents, team groups, or both.
+  AgentBar — transient live agent & team status bar docked above the main chat composer.
+  Renders only while at least one subagent is actively running, then auto-dismisses so
+  finished summaries live in the timeline's TurnAgentsCard and the Agent Board panel.
 -->
 
 <script lang="ts">
-  import { Button, IconButton } from '$lib/components/ui/button'
+  import { Button } from '$lib/components/ui/button'
   import { DisclosureChevron } from '$lib/components/ui/disclosure-chevron'
   import { Spinner } from '$lib/components/ui/progress'
   import { buildAgentRoster, groupAgentTeams, stopAgentJob, type AgentRosterItem } from '$lib/features/chat/agentRoster'
@@ -16,15 +17,7 @@
   import { openAgentChatTab } from '$lib/features/workbench/rightPane.svelte'
   import Icon from '$lib/icons/Icon.svelte'
   import type { ChatBoardMessage } from '$lib/types/backend'
-  import {
-    AlertCircleIcon,
-    ArrowUpRight01Icon,
-    Cancel01Icon,
-    CheckmarkCircle02Icon,
-    EyeIcon,
-    EyeOffIcon,
-    HashIcon
-  } from '@hugeicons/core-free-icons'
+  import { ArrowUpRight01Icon, HashIcon } from '@hugeicons/core-free-icons'
 
   let {
     controller,
@@ -32,7 +25,6 @@
     rootSessionId,
     now,
     expanded = $bindable(false),
-    showStopped = $bindable(false),
     onOpenBoard
   }: {
     controller: ChatController
@@ -40,10 +32,10 @@
     rootSessionId: string
     now: number
     expanded?: boolean
-    showStopped?: boolean
     onOpenBoard: () => void
   } = $props()
 
+  // Stay subscribed even while hidden so BoardStore stays warm for TurnAgentsCard and unread badges.
   $effect(() => {
     const id = rootSessionId
     if (!id) return
@@ -75,24 +67,18 @@
     })
   )
 
-  const stoppedCount = $derived(allAgents.filter((row) => row.status === 'stopped').length)
-  const agents = $derived(showStopped ? allAgents : allAgents.filter((row) => row.status !== 'stopped'))
-  const teams = $derived(groupAgentTeams(agents, store?.messages))
-  const soloAgents = $derived(agents.filter((row) => !row.team))
-  const totalAgents = $derived(agents.length)
-  const hasAnyAgents = $derived(allAgents.length > 0)
-  const activeCount = $derived(agents.filter((row) => row.status === 'active').length)
-  const failedCount = $derived(agents.filter((row) => row.status === 'failed').length)
-  const doneCount = $derived(agents.filter((row) => row.status === 'done').length)
+  const activeTeams = $derived(groupAgentTeams(allAgents, store?.messages).filter((team) => team.activeCount > 0))
+  const activeSoloAgents = $derived(allAgents.filter((row) => !row.team && row.status === 'active'))
+  const activeCount = $derived(allAgents.filter((row) => row.status === 'active').length)
   const earliestActiveStart = $derived.by(() => {
     let min: number | null = null
-    for (const row of agents) {
+    for (const row of allAgents) {
       if (row.startedAt !== null && (min === null || row.startedAt < min)) min = row.startedAt
     }
     return min
   })
 
-  const soleTeam = $derived(teams.length === 1 && soloAgents.length === 0 ? teams[0] : null)
+  const soleTeam = $derived(activeTeams.length === 1 && activeSoloAgents.length === 0 ? activeTeams[0] : null)
   const canKill = $derived(controller.connection === 'live' && !controller.readOnly)
 
   function openAgent(row: AgentRosterItem) {
@@ -104,11 +90,11 @@
   }
 </script>
 
-{#if hasAnyAgents}
+{#if activeCount > 0}
   <div data-slot="agent-bar" class="mb-1.5 overflow-hidden rounded-lg border border-edge bg-surface">
-    {#if expanded && totalAgents > 0}
+    {#if expanded}
       <div class="max-h-60 overflow-y-auto border-b border-edge/80 bg-ground/40 py-1">
-        {#each teams as team, idx (team.key)}
+        {#each activeTeams as team, idx (team.key)}
           <div class={idx > 0 ? 'mt-1 border-t border-edge/60 pt-1' : ''}>
             <div class="flex items-center gap-1.5 px-2.5 py-1 text-2xs">
               <Icon icon={HashIcon} size={11} class="shrink-0 text-accent" />
@@ -146,15 +132,15 @@
           </div>
         {/each}
 
-        {#if soloAgents.length > 0}
-          {#if teams.length > 0}
+        {#if activeSoloAgents.length > 0}
+          {#if activeTeams.length > 0}
             <div
               class="mt-1 border-t border-edge/60 px-2.5 pt-1.5 pb-0.5 font-mono text-2xs font-medium tracking-wider text-subtle uppercase"
             >
               Solo agents
             </div>
           {/if}
-          {#each soloAgents as agent (agent.sessionId)}
+          {#each activeSoloAgents as agent (agent.sessionId)}
             <AgentRosterRow
               {agent}
               {now}
@@ -170,7 +156,6 @@
       </div>
     {/if}
 
-    <!-- Persistent summary bar -->
     <div class="flex h-7.5 items-center gap-1.5 pr-1.5 pl-2">
       <button
         type="button"
@@ -179,43 +164,19 @@
         onclick={() => (expanded = !expanded)}
       >
         <DisclosureChevron open={expanded} size={13} class="shrink-0 text-muted" />
-        {#if activeCount > 0}
-          <Spinner size={12} class="shrink-0 text-accent" />
-        {:else if failedCount > 0}
-          <Icon icon={AlertCircleIcon} size={13} class="shrink-0 text-danger" />
-        {:else if totalAgents === 0 && stoppedCount > 0}
-          <Icon icon={Cancel01Icon} size={13} class="shrink-0 text-warning" />
-        {:else}
-          <Icon icon={CheckmarkCircle02Icon} size={13} class="shrink-0 text-success" />
-        {/if}
+        <Spinner size={12} class="shrink-0 text-accent" />
 
         <span class="flex min-w-0 items-center gap-1.5 truncate font-mono text-2xs">
-          {#if totalAgents === 0 && stoppedCount > 0}
-            <span class="font-semibold text-muted tabular-nums">{formatCount(stoppedCount, 'stopped agent')}</span>
-          {:else if soleTeam}
+          {#if soleTeam}
             <span class="font-semibold text-bright">#{soleTeam.name}</span>
-            {#if soleTeam.activeCount > 0}
-              <span class="text-accent tabular-nums">{soleTeam.activeCount}/{soleTeam.members.length} live</span>
-            {:else}
-              <span class="text-success tabular-nums">{soleTeam.members.length} done</span>
-            {/if}
+            <span class="text-accent tabular-nums">{soleTeam.activeCount}/{soleTeam.members.length} live</span>
             {#if soleTeam.msgCount > 0}
               <span class="text-subtle">·</span>
               <span class="text-muted tabular-nums">{formatCount(soleTeam.msgCount, 'msg')}</span>
             {/if}
           {:else}
-            <span class="font-semibold text-bright tabular-nums">{formatCount(totalAgents, 'agent')}</span>
-            {#if activeCount > 0}
-              <span class="text-accent tabular-nums">{activeCount} live</span>
-            {/if}
-            {#if doneCount > 0}
-              {#if activeCount > 0}<span class="text-subtle">·</span>{/if}
-              <span class="text-success tabular-nums">{doneCount} done</span>
-            {/if}
-            {#if failedCount > 0}
-              <span class="text-subtle">·</span>
-              <span class="text-danger tabular-nums">{failedCount} failed</span>
-            {/if}
+            <span class="font-semibold text-bright tabular-nums">{formatCount(activeCount, 'agent')}</span>
+            <span class="text-accent tabular-nums">live</span>
           {/if}
           {#if earliestActiveStart !== null}
             <span class="text-subtle">·</span>
@@ -223,21 +184,6 @@
           {/if}
         </span>
       </button>
-
-      {#if stoppedCount > 0}
-        <IconButton
-          size="sm"
-          class="h-5.5 w-5.5 shrink-0"
-          tooltip={showStopped ? 'Hide stopped agents' : `Show ${formatCount(stoppedCount, 'stopped agent')}`}
-          onclick={() => (showStopped = !showStopped)}
-        >
-          {#if showStopped}
-            <Icon icon={EyeOffIcon} size={12} />
-          {:else}
-            <Icon icon={EyeIcon} size={12} />
-          {/if}
-        </IconButton>
-      {/if}
 
       <Button
         variant="ghost"

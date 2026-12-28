@@ -28,6 +28,18 @@
   --focus-outlineColor: var(--color-accent);
 }
 
+/* Drop GitHub's h1/h2 underline when nothing follows the heading (e.g. step titles before tool calls). */
+.markdown-body :is(h1, h2):has(+ :is(h1, h2, h3, h4, h5, h6, hr)),
+.markdown-body :is(blockquote, details, li) > :is(h1, h2):last-child,
+.markdown-body:not([data-slot='message-response'] > .markdown-body) > :is(h1, h2):last-child,
+[data-slot='message-response'] > .markdown-body:last-child > :is(h1, h2):last-child,
+[data-slot='message-response']
+  > .markdown-body:has(+ .markdown-body > :is(h1, h2, h3, h4, h5, h6, hr):first-child)
+  > :is(h1, h2):last-child {
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+
 /* The alert plugin emits an icon without GitHub's spacing class. */
 .markdown-body .markdown-alert-title {
   gap: calc(var(--spacing) * 2);

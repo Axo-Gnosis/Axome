@@ -20,7 +20,7 @@
   } from '$lib/features/chat/format'
   import { compactionTokensAfter, turnDurationMs, turnEndNotice, turnSetup, type Turn } from '$lib/features/chat/turns'
   import type { CaptureRun } from '$lib/features/memory/captures.svelte'
-  import { isActiveJob, type TranscriptJob } from '$lib/features/chat/jobs'
+  import { isActiveJob, type TranscriptJob, type TurnAgentCompletion } from '$lib/features/chat/jobs'
   import { chatShortcut } from '$lib/features/chat/keymap/bindings.svelte'
   import { isOpen, type BlockView } from '$lib/features/chat/view'
   import { notify } from '$lib/features/notifications/state.svelte'
@@ -52,6 +52,7 @@
   import CommandJobRow from './CommandJobRow.svelte'
   import BackgroundBand from './BackgroundBand.svelte'
   import ReviewCard from './ReviewCard.svelte'
+  import TurnAgentsCard from './TurnAgentsCard.svelte'
   import TurnChangesCard from './TurnChangesCard.svelte'
   import ToolGroup from './ToolGroup.svelte'
   import WorkBlock from './WorkBlock.svelte'
@@ -81,6 +82,8 @@
     controller,
     folderPath,
     sessionId,
+    rootSessionId = null,
+    completedAgents = [],
     onFork,
     forkDisabledTooltip,
     now,
@@ -88,6 +91,7 @@
     overrides,
     onView,
     onOpenJob,
+    onOpenBoard,
     onOpenPlan,
     captures = [],
     onOpenMemory
@@ -100,6 +104,8 @@
     controller: ChatController
     folderPath: string
     sessionId: string | null
+    rootSessionId?: string | null
+    completedAgents?: readonly TurnAgentCompletion[]
     onFork?: (entryId: string) => void
     forkDisabledTooltip?: string
     now: number
@@ -107,6 +113,7 @@
     overrides: Record<string, BlockView>
     onView: (stepId: string, view: BlockView) => void
     onOpenJob?: (ref?: string) => void
+    onOpenBoard?: () => void
     onOpenPlan?: () => void
     /** Capture runs anchored to this turn's compactions. */
     captures?: CaptureRun[]
@@ -139,8 +146,12 @@
   const stepCount = $derived(blocks.filter(hasCalls).length)
   // A turn with one untitled run: the summary header is that run's toggle.
   const sole = $derived(work.length === 1 && work[0].kind === 'work' && work[0].narration === null ? work[0] : null)
-  // A finished turn that ended on a step keeps it open, outside the fold.
-  const pinned = $derived(!turn.running && reply[0]?.kind === 'work' && hasCalls(reply[0]) ? reply[0] : null)
+  // A finished turn that ended on a step keeps it open, outside the fold (even when narration leads it).
+  const pinned = $derived(
+    !turn.running
+      ? (reply.find((segment): segment is WorkSegment => segment.kind === 'work' && hasCalls(segment)) ?? null)
+      : null
+  )
   const foldId = $derived(sole?.id ?? turnFoldId(turn.id))
   const foldOpen = $derived(
     turn.running || isOpen(overrides, foldId, !sole && turnIndex === turns.length - 1 ? 'preview' : expansion)
@@ -511,6 +522,16 @@
     </div>
   {/if}
   {#if !turn.running}
+    <TurnAgentsCard
+      {turn}
+      completions={completedAgents}
+      {folderPath}
+      {rootSessionId}
+      {liveJobs}
+      {now}
+      {onOpenJob}
+      {onOpenBoard}
+    />
     <TurnChangesCard {turn} files={controller.changes?.groups[turn.id] ?? []} {folderPath} {sessionId} />
     <div class="flex min-h-5 max-w-full items-center gap-1 self-start text-subtle">
       {#if lastAssistant}

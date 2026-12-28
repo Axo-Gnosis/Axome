@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import type { ChatDeliverable } from '$lib/types/backend'
-import { resolveJob, transcriptJobs } from './jobs'
+import { resolveJob, transcriptJobs, turnAgentCompletions } from './jobs'
 import type { Step, ToolStep, Turn } from './turns'
 
 const at = '2026-01-01T00:00:00Z'
@@ -36,9 +36,9 @@ function tool(
     }
   }
 }
-function turn(steps: Step[]): Turn {
+function turn(steps: Step[], id = 'turn:0'): Turn {
   return {
-    id: 'turn:0',
+    id,
     user: null,
     steps,
     assistants: [],
@@ -51,7 +51,7 @@ function turn(steps: Step[]): Turn {
     endedAt: at
   }
 }
-const result = (jobId: string): ChatDeliverable => ({
+const result = (jobId: string): Extract<ChatDeliverable, { kind: 'child' }> => ({
   kind: 'child',
   jobId,
   agent: null,
@@ -127,4 +127,65 @@ test('a team spawn indexes the team and its members, and teammate names resolve 
   assert.deepEqual(resolveJob('agent_9/2', jobs), { job: 'team_1', member: 'critic' })
   assert.deepEqual(resolveJob('agent_42', jobs), { job: 'agent_42', member: null })
   assert.equal(resolveJob('parent', jobs), null)
+})
+
+test('turnAgentCompletions anchors each subagent completion to its wake or wait turn', () => {
+  const t1 = turn(
+    [
+      tool('s1', 'spawn', { name: 'parser', task: 'Check parser', agent: 'scout' }, { job: 'agent_1' }),
+      tool('s2', 'spawn', { name: 'async-job', task: 'Audit auth', agent: 'scout' }, { job: 'agent_2' }),
+      tool('w1', 'wait', {}, { reason: 'results', jobs: ['agent_1/1'] }, [
+        { ...result('agent_1'), agent: 'scout', text: '## Summary\nParser looks clean' }
+      ])
+    ],
+    'turn:1'
+  )
+  const t2 = turn(
+    [
+      {
+        id: 'wake-2',
+        entryId: 'wake-2',
+        timestamp: '2026-01-01T00:01:00Z',
+        kind: 'notice',
+        notice: {
+          kind: 'jobWake',
+          jobs: ['agent_2/1'],
+          deliverables: [
+            { ...result('agent_2'), note: true, text: 'interim progress' },
+            { ...result('agent_2'), isError: true, text: 'Auth check failed' }
+          ]
+        }
+      }
+    ],
+    'turn:2'
+  )
+  const t3 = turn(
+    [
+      tool('k1', 'kill', { id: 'agent_3' }, { id: 'agent_3', stopping: true }),
+      tool('w3', 'wait', {}, { reason: 'results', jobs: ['agent_1/2'] }, [
+        { ...result('agent_1'), text: 'Follow-up complete' }
+      ])
+    ],
+    'turn:3'
+  )
+
+  const turns = [t1, t2, t3]
+  const jobs = transcriptJobs(turns)
+  const completions = turnAgentCompletions(turns, jobs)
+
+  assert.deepEqual(
+    completions.get('turn:1')?.map((c) => [c.jobId, c.name, c.outcome, c.summary]),
+    [['agent_1', 'parser', 'done', 'Summary']]
+  )
+  assert.deepEqual(
+    completions.get('turn:2')?.map((c) => [c.jobId, c.name, c.outcome, c.summary]),
+    [['agent_2', 'async-job', 'failed', 'Auth check failed']]
+  )
+  assert.deepEqual(
+    completions.get('turn:3')?.map((c) => [c.jobId, c.outcome, c.summary]),
+    [
+      ['agent_3', 'stopped', null],
+      ['agent_1', 'done', 'Follow-up complete']
+    ]
+  )
 })

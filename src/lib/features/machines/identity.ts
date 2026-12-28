@@ -24,3 +24,9 @@ export function resolveHost(machines: NamedMachine[], nameOrId: string): string 
   const matches = machines.filter(({ name }) => name === nameOrId)
   return matches.length === 1 ? matches[0].id : null
 }
+
+/** Prefer the machine's name for editable links when it resolves unambiguously back to `host`. */
+export function editableHost(machines: NamedMachine[], host: string): string {
+  const machine = machines.find(({ id }) => id === host)
+  return machine && resolveHost(machines, machine.name) === host ? machine.name : host
+}

@@ -35,6 +35,7 @@
   import {
     chatsHomeLabel,
     displayLocation,
+    editableLocation,
     getMachines,
     isMachineConnected,
     machineName,
@@ -58,7 +59,7 @@
   import type { FolderEntry } from '$lib/types/backend'
   import { cn } from '$lib/utils/cn'
   import { logicalKey } from '$lib/utils/keyboardEvent'
-  import { editableLocation, hostOf, locationKey, parseWorkspaceLink, splitLocation } from '$lib/utils/location'
+  import { hostOf, locationKey, parseWorkspaceLink, splitLocation } from '$lib/utils/location'
   import { basename, folderName, normalizeAbsolutePath, parentFolder } from '$lib/utils/paths'
   import { createTrackedAsyncLoad } from '$lib/utils/trackedAsyncLoad.svelte'
   import BrowserPreview from './BrowserPreview.svelte'
@@ -188,13 +189,13 @@
         lastError: null
       })
     }
-    for (const { id, name, state, lastError } of machines) {
+    for (const { id, state, lastError } of machines) {
       if (!hostAllowed(id)) continue
       found.push({
         key: machineKey(id),
         kind: 'machine',
         section: 'Machines',
-        label: name,
+        label: machineName(id),
         detail: machineStatus(state).text,
         host: id,
         state,

@@ -15,6 +15,7 @@
   import type { ChatController } from '$lib/features/chat/controller.svelte'
   import AgentRosterRow from '$lib/features/chat/elements/AgentRosterRow.svelte'
   import { formatCount } from '$lib/features/chat/format'
+  import { transcriptJobs } from '$lib/features/chat/jobs'
   import type { ChatViewState } from '$lib/features/chat/viewState.svelte'
   import { openAgentChatTab } from '$lib/features/workbench/rightPane.svelte'
   import Icon from '$lib/icons/Icon.svelte'
@@ -46,6 +47,7 @@
 
   const store = $derived(rootSessionId ? getBoardStore(folderPath, rootSessionId) : undefined)
   const liveJobs = $derived(controller.state?.live.jobs ?? [])
+  const jobIndex = $derived(transcriptJobs(controller.turns))
   const folderGone = $derived(controller.blocked?.kind === 'folderMissing')
   const readOnly = $derived(controller.readOnly || (store?.readOnly ?? false))
   const canSteerMidTurn = $derived(controller.capabilities?.canSteerMidTurn ?? true)
@@ -62,6 +64,7 @@
       rootSessionId,
       participants: store?.participants,
       liveJobs,
+      transcriptJobs: jobIndex,
       idleLabel: 'idle'
     })
   )

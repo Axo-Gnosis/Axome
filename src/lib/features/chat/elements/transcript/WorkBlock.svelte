@@ -74,7 +74,6 @@
         <div class="pb-2">{@render render(segment.narration)}</div>
       {/if}
       <div class="relative flex min-w-0 flex-col gap-0.5">
-        <div aria-hidden="true" class="absolute inset-y-0 left-1.75 w-px bg-edge"></div>
         {#each segment.steps as step (step.id)}{@render render(step)}{/each}
       </div>
     </div>

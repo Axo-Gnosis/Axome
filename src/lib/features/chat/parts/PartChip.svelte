@@ -112,7 +112,7 @@
     title={label}
     onclick={activate}
     aria-expanded={part.type === 'paste' ? expanded : undefined}
-    class={cn(chipClass, 'h-auto gap-0 py-0 font-normal hover:bg-fg/10 hover:text-bright')}>{@render content()}</Button
+    class={cn(chipClass, 'h-auto gap-0 py-0 font-normal hover:bg-fg/15 hover:text-bright')}>{@render content()}</Button
   >
 {:else}
   <span data-slot="part-chip" class={chipClass} title={label}>{@render content()}</span>

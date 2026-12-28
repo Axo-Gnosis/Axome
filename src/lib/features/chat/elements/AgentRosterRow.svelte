@@ -43,7 +43,7 @@
     onStop?: (e: MouseEvent) => void
   } = $props()
 
-  const elapsedMs = $derived(agent.startedAt !== null ? Math.max(0, now - agent.startedAt) : null)
+  const elapsedMs = $derived(agent.startedAt !== null ? Math.max(0, now - agent.startedAt) : (agent.durationMs ?? null))
   const iconSize = $derived(compact ? 11 : 12)
 </script>
 

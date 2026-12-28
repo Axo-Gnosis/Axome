@@ -1,12 +1,15 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { machineLabels, resolveHost } from '$lib/features/machines/identity'
+import { editableHost, machineLabels, resolveHost } from '$lib/features/machines/identity'
 import { editableLocation, locationKey, parseWorkspaceLink, shortPath, workspaceLink } from './location'
 
-test('same-name machines have distinct labels, but only full IDs round-trip for editing', () => {
+test('unique machine names round-trip for editing; collisions and ID conflicts fall back to full IDs', () => {
+  const unique = { name: 'workstation', id: 'd'.repeat(64) }
   const first = { name: 'desk', id: 'a'.repeat(64) }
   const second = { name: 'desk', id: 'b'.repeat(56) + 'a'.repeat(8) }
-  const machines = [first, second, { name: first.id, id: 'c'.repeat(64) }]
+  const idNamed = { name: first.id, id: 'c'.repeat(64) }
+  const machines = [unique, first, second, idNamed]
+  const formatHost = (host: string) => editableHost(machines, host)
   const labels = machineLabels(machines)
   assert.notEqual(labels.get(first.id), labels.get(second.id))
   assert.equal(resolveHost(machines, labels.get(second.id)!), null)
@@ -14,10 +17,18 @@ test('same-name machines have distinct labels, but only full IDs round-trip for 
   assert.equal(resolveHost(machines, first.id), first.id)
   assert.equal(resolveHost(machines, second.id.toUpperCase()), second.id)
   const path = '/repo/%23 #?'
-  const link = parseWorkspaceLink(editableLocation(locationKey(second.id, path)))!
-  assert.equal(resolveHost(machines, link.host), second.id)
-  assert.equal(link.path, path)
-  assert.equal(editableLocation(path), path)
+  const uniqueText = editableLocation(locationKey(unique.id, path), formatHost)
+  assert.ok(uniqueText.startsWith('axome://workstation/'))
+  const uniqueLink = parseWorkspaceLink(uniqueText)!
+  assert.equal(resolveHost(machines, uniqueLink.host), unique.id)
+  assert.equal(uniqueLink.path, path)
+  const collidedLink = parseWorkspaceLink(editableLocation(locationKey(second.id, path), formatHost))!
+  assert.equal(collidedLink.host, second.id)
+  assert.equal(resolveHost(machines, collidedLink.host), second.id)
+  assert.equal(collidedLink.path, path)
+  assert.equal(editableHost(machines, idNamed.id), idNamed.id)
+  assert.equal(editableHost(machines, 'e'.repeat(64)), 'e'.repeat(64))
+  assert.equal(editableLocation(path, formatHost), path)
 })
 
 test('workspace links round-trip literal path bytes', () => {

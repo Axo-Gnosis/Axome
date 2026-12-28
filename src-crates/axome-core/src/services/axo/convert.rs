@@ -783,7 +783,6 @@ fn entry_with(entries: &[SeqEntry], at: usize, index: &TranscriptIndex<'_>) -> O
     let body = match value {
         Entry::Message {
             message: AgentMessage::Llm(Message::User(user)),
-            submission_id,
             ..
         } => {
             let submitted = index.submission(value);
@@ -847,7 +846,10 @@ fn entry_with(entries: &[SeqEntry], at: usize, index: &TranscriptIndex<'_>) -> O
                         Some(Entry::Submission { keywords, .. }) => keywords.clone(),
                         _ => Vec::new(),
                     },
-                    request_id: submission_id.clone(),
+                    request_id: match submitted {
+                        Some(Entry::Submission { request_id, .. }) => request_id.clone(),
+                        _ => None,
+                    },
                 }
             }
         }
@@ -2120,6 +2122,22 @@ mod tests {
             ChatEntryBody::ModelChange { .. }
         ));
         assert!(matches!(converted[1].body, ChatEntryBody::Assistant { .. }));
+    }
+
+    #[test]
+    fn user_entry_carries_submission_request_id_not_submission_id() {
+        let mut submitted = submission("sub-entry", None, SubmissionKind::Prompt);
+        if let Entry::Submission { request_id, .. } = &mut submitted {
+            *request_id = Some("client-req-1".into());
+        }
+        let entries = log(vec![submitted, user("u1", Some("sub-entry"), "sub-entry")]);
+        let converted = entry(&entries, 1).expect("user entry");
+        match converted.body {
+            ChatEntryBody::User { request_id, .. } => {
+                assert_eq!(request_id.as_deref(), Some("client-req-1"));
+            }
+            other => panic!("expected user entry, got {other:?}"),
+        }
     }
 
     #[test]

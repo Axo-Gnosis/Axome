@@ -29,7 +29,7 @@
   import { ASK_ENTRY } from '$lib/features/chat/elements/ask/askDocument'
   import { modelName } from '$lib/features/chat/format'
   import { pendingSetup, turnEndNotice } from '$lib/features/chat/turns'
-  import { jobKind, stripRef, transcriptJobs } from '$lib/features/chat/jobs'
+  import { jobKind, stripRef, transcriptJobs, turnAgentCompletions } from '$lib/features/chat/jobs'
   import { teamKey } from '$lib/features/chat/agentRoster'
   import { openAgentChatTab } from '$lib/features/workbench/rightPane.svelte'
   import { getBoardStore } from '$lib/features/chat/board.svelte'
@@ -165,6 +165,7 @@
   const available = $derived(mergeModels(catalog?.models ?? [], chat?.live.availableModels ?? []))
   const { turns, personas } = $derived(controller)
   const jobIndex = $derived(transcriptJobs(turns))
+  const completedAgents = $derived(isChild ? null : turnAgentCompletions(turns, jobIndex))
   const captures = $derived(sessionCaptures(folderPath, sessionId).filter(isShown))
   // Compaction captures join their compaction's band; the rest sit after the last turn that started before them.
   const placedCaptures = $derived.by(() => {
@@ -610,6 +611,8 @@
               {controller}
               {folderPath}
               {sessionId}
+              rootSessionId={effectiveRootId}
+              completedAgents={completedAgents?.get(turn.id) ?? []}
               onFork={fork.onFork}
               forkDisabledTooltip={fork.disabledTooltip}
               {now}
@@ -617,6 +620,7 @@
               {overrides}
               {onView}
               {onOpenJob}
+              onOpenBoard={!isChild ? onOpenBoard : undefined}
               onOpenPlan={() => openRightPanel(toRightPanelView('plan'))}
               captures={placedCaptures.anchored.get(turn.id) ?? []}
               {onOpenMemory}
@@ -761,7 +765,6 @@
                 rootSessionId={effectiveRootId}
                 {now}
                 bind:expanded={view.agentBarExpanded}
-                bind:showStopped={view.showStoppedAgents}
                 {onOpenBoard}
               />
             {/if}

@@ -1,12 +1,7 @@
 import type { ChatController } from '$lib/features/chat/controller.svelte'
-import { isActiveJob } from '$lib/features/chat/jobs'
+import { isActiveJob, type TranscriptJob } from '$lib/features/chat/jobs'
 import { notify } from '$lib/features/notifications/state.svelte'
-import type {
-  ChatBoardMessage,
-  ChatBoardParticipant,
-  ChatBoardTeamSummary,
-  ChatJob
-} from '$lib/types/backend'
+import type { ChatBoardMessage, ChatBoardParticipant, ChatBoardTeamSummary, ChatJob } from '$lib/types/backend'
 import { getErrorMessage } from '$lib/utils/client-error'
 
 export type AgentStatus = 'active' | 'done' | 'failed' | 'stopped'
@@ -20,6 +15,8 @@ export interface AgentRosterItem {
   activity: string
   /** Epoch ms when the active run started; null when not active. Kept raw so clocks update only at leaf renders. */
   startedAt: number | null
+  /** Static completed duration in ms, used for finished timeline rows without live ticks. */
+  durationMs?: number | null
 }
 
 export interface TeamRosterGroup {
@@ -62,10 +59,11 @@ export function buildAgentRoster(params: {
   rootSessionId: string | null
   participants: ReadonlyMap<string, ChatBoardParticipant> | undefined
   liveJobs: readonly ChatJob[]
+  transcriptJobs?: ReadonlyMap<string, TranscriptJob>
   latestResults?: ReadonlyMap<string, string>
   idleLabel?: string
 }): AgentRosterItem[] {
-  const { rootSessionId, participants, liveJobs, latestResults, idleLabel } = params
+  const { rootSessionId, participants, liveJobs, transcriptJobs, latestResults, idleLabel } = params
   const liveBySession = new Map<string, ChatJob>()
   for (const job of liveJobs) {
     if (job.kind.kind === 'child') liveBySession.set(job.kind.sessionId, job)
@@ -91,6 +89,8 @@ export function buildAgentRoster(params: {
           }
         : null)
     const label = participant?.label ?? team?.member ?? live?.id ?? sessionId
+    const jobId = live?.id ?? participant?.jobId ?? null
+    const transcriptOutcome = jobId ? (transcriptJobs?.get(jobId)?.outcome ?? null) : null
     const status: AgentStatus = live
       ? isActiveJob(live.status)
         ? 'active'
@@ -99,10 +99,10 @@ export function buildAgentRoster(params: {
           : live.status === 'interrupted'
             ? 'stopped'
             : 'done'
-      : 'done'
+      : (transcriptOutcome ?? 'done')
     rows.push({
       sessionId,
-      jobId: live?.id ?? participant?.jobId ?? null,
+      jobId,
       label,
       team,
       status,

@@ -38,7 +38,7 @@
       type="button"
       class={cn(
         chipVariants(),
-        'min-w-0 cursor-pointer truncate font-mono text-xs hover:text-bright focus-visible:shadow-focus-ring focus-visible:outline-none'
+        'min-w-0 cursor-pointer truncate font-mono text-xs hover:bg-fg/15 hover:text-bright focus-visible:shadow-focus-ring focus-visible:outline-none'
       )}
       title={saved}
       onclick={() => void openOwnedPath(saved, undefined, { folderPath, sessionId })}>{saved}</button

@@ -6,7 +6,7 @@
     base: 'inline-block whitespace-nowrap rounded-sm px-1 align-baseline',
     variants: {
       tone: {
-        default: 'bg-surface text-fg',
+        default: 'bg-fg/10 text-fg',
         accent: 'bg-accent-bg text-accent'
       }
     },

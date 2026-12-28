@@ -4,7 +4,7 @@ import { parseBashDetails } from './elements/tool/bashOutput'
 import { firstNonBlankLine } from './elements/tool/codemodePayload'
 import { record } from '$lib/utils/record'
 import { killReceipt, spawnReceipt } from './elements/tool/receipt'
-import { firstLine } from './format'
+import { firstLine, plainFirstLine } from './format'
 import type { Turn } from './turns'
 
 export function isActiveJob(status: ChatJobStatus): boolean {
@@ -59,6 +59,8 @@ export type TranscriptJob = {
   kind: JobKind
   /** The turn that started it, or first mentioned it. */
   turnId: string
+  /** Optional short name passed to `spawn` (e.g. `auth`, `parser`). */
+  name: string | null
   /** First line of the task, or the command. */
   title: string
   agent: string | null
@@ -71,6 +73,18 @@ export type TranscriptJob = {
   exit: ChatCommandExit | null
   outcome: JobOutcome | null
   script: { callId: string; calls: number; failedCalls: number; toolCounts: [string, number][] } | null
+}
+
+/** One subagent's completion recorded on the turn that received its result or stop receipt. */
+export interface TurnAgentCompletion {
+  jobId: string
+  outcome: JobOutcome
+  name: string | null
+  agent: string | null
+  team: { id: string; name: string | null; member: string } | null
+  summary: string | null
+  startedAt: string | null
+  endedAt: string | null
 }
 
 /** Row family from the id; scripts share `bg_` with commands. Use `TranscriptJob.kind` or `ChatJob.kind` to tell them apart. */
@@ -104,6 +118,7 @@ export function transcriptJobs(turns: Turn[]): Map<string, TranscriptJob> {
         id,
         kind,
         turnId,
+        name: null,
         title: '',
         agent: null,
         team: null,
@@ -155,6 +170,7 @@ export function transcriptJobs(turns: Turn[]): Map<string, TranscriptJob> {
         const args = receipt ? record(step.arguments) : {}
         if (receipt?.kind === 'child') {
           Object.assign(entry(receipt.job, 'child', turn.id), {
+            name: typeof args.name === 'string' && args.name.trim() ? args.name.trim() : null,
             title: firstLine(args.task),
             agent: typeof args.agent === 'string' ? args.agent : null,
             startedAt: step.endedAt
@@ -202,12 +218,102 @@ export function transcriptJobs(turns: Turn[]): Map<string, TranscriptJob> {
           const id = stripRef(receipt.id)
           const job = entry(id, jobKind(id), turn.id)
           job.outcome ??= 'stopped'
+          if (job.kind === 'team') {
+            for (const [, memberId] of job.members) {
+              const member = entry(memberId, 'child', turn.id)
+              member.outcome ??= 'stopped'
+              member.endedAt ??= step.endedAt
+            }
+          }
         }
       }
       for (const item of step.result?.deliverables ?? []) deliver(item, turn.id, step.endedAt)
     }
   }
   return jobs
+}
+
+/**
+ * Groups completed subagent runs by the turn that received their result (`wait` or `jobWake`)
+ * or `kill` receipt. Keeps one entry per agent per turn (the latest completion in that turn).
+ */
+export function turnAgentCompletions(
+  turns: readonly Turn[],
+  jobs: ReadonlyMap<string, TranscriptJob>
+): Map<string, TurnAgentCompletion[]> {
+  const byTurn = new Map<string, TurnAgentCompletion[]>()
+  for (const turn of turns) {
+    const byJob = new Map<string, TurnAgentCompletion>()
+    const recordDeliverable = (item: Extract<ChatDeliverable, { kind: 'child' }>, endedAt: string | null) => {
+      if (item.note) return
+      const job = jobs.get(item.jobId)
+      const outcome: JobOutcome = item.isError ? 'failed' : item.partial ? 'stopped' : 'done'
+      const team = item.team
+        ? { id: item.team.id, name: item.team.name, member: item.team.member }
+        : job?.team
+          ? { id: job.team.id, name: null, member: job.team.member }
+          : null
+      const summary = plainFirstLine(item.text) || null
+      byJob.set(item.jobId, {
+        jobId: item.jobId,
+        outcome,
+        name: job?.name ?? null,
+        agent: item.agent ?? job?.agent ?? null,
+        team,
+        summary,
+        startedAt: job?.startedAt ?? null,
+        endedAt
+      })
+    }
+    const recordStop = (jobId: string, endedAt: string | null) => {
+      if (byJob.has(jobId)) return
+      const job = jobs.get(jobId)
+      byJob.set(jobId, {
+        jobId,
+        outcome: 'stopped',
+        name: job?.name ?? null,
+        agent: job?.agent ?? null,
+        team: job?.team ? { id: job.team.id, name: null, member: job.team.member } : null,
+        summary: null,
+        startedAt: job?.startedAt ?? null,
+        endedAt
+      })
+    }
+
+    for (const step of turn.steps) {
+      if (step.kind === 'notice') {
+        if (step.notice.kind === 'jobWake') {
+          for (const item of step.notice.deliverables) {
+            if (item.kind === 'child') recordDeliverable(item, step.timestamp)
+          }
+        }
+        continue
+      }
+      if (step.kind !== 'tool') continue
+      if (step.name === 'kill') {
+        const receipt = killReceipt(step.details)
+        if (receipt) {
+          const id = stripRef(receipt.id)
+          const kind = jobKind(id)
+          if (kind === 'child') {
+            recordStop(id, step.endedAt)
+          } else if (kind === 'team') {
+            const team = jobs.get(id)
+            for (const [, memberId] of team?.members ?? []) {
+              const member = jobs.get(memberId)
+              if (!member?.outcome || member.outcome === 'stopped') recordStop(memberId, step.endedAt)
+            }
+          }
+        }
+      }
+      for (const item of step.result?.deliverables ?? []) {
+        if (item.kind === 'child') recordDeliverable(item, step.endedAt)
+      }
+    }
+
+    if (byJob.size > 0) byTurn.set(turn.id, [...byJob.values()])
+  }
+  return byTurn
 }
 
 /** Which job a ref (`agent_7/2`, `bg_3`, `team_1`, or a teammate name) belongs to; team members resolve to their team. */

@@ -50,10 +50,10 @@ export function shortPath(path: string, home: string | null): { prefix: string; 
     : { prefix: short.slice(0, slash + 1), name: short.slice(slash + 1) }
 }
 
-/** Edit the original host ID, never a display name that could resolve to a different machine. */
-export function editableLocation(key: string): string {
+/** Format a location key for editing; callers supply `formatHost` to prefer unique machine names. */
+export function editableLocation(key: string, formatHost: (host: HostId) => string = (host) => host): string {
   const { host, path } = splitLocation(key)
-  return host ? workspaceLink(host, path) : path
+  return host ? workspaceLink(formatHost(host), path) : path
 }
 
 /** The external link for an absolute path on `host`; `parseWorkspaceLink` reverses it. */

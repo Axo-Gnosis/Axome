@@ -4,8 +4,16 @@ import { getHostConnection } from '$lib/api/hostConnection.svelte'
 import type { Machine, MachineStatus } from '$lib/types/backend'
 import { getErrorMessage, logClientError } from '$lib/utils/client-error'
 import { coalesced } from '$lib/utils/coalesce'
-import { hostOf, locationKey, parseWorkspaceLink, shortPath, splitLocation, type HostId } from '$lib/utils/location'
-import { machineLabels, resolveHost } from './identity'
+import {
+  editableLocation as formatEditableLocation,
+  hostOf,
+  locationKey,
+  parseWorkspaceLink,
+  shortPath,
+  splitLocation,
+  type HostId
+} from '$lib/utils/location'
+import { editableHost, machineLabels, resolveHost } from './identity'
 
 export type MachineView = Machine & MachineStatus
 
@@ -91,6 +99,11 @@ export function shortLocation(key: string): { prefix: string; name: string } {
   const { host, path } = splitLocation(key)
   const { prefix, name } = shortPath(path, userHomes.get(host) ?? null)
   return { prefix: host ? `${machineName(host)}:${prefix}` : prefix, name }
+}
+
+/** Edit a location using a unique machine name when available, falling back to the full host ID. */
+export function editableLocation(key: string): string {
+  return formatEditableLocation(key, (host) => editableHost(inventory ?? [], host))
 }
 
 export function resolveMachine(nameOrId: string): HostId | null {
