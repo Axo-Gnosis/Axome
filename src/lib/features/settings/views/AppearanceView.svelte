@@ -265,20 +265,14 @@
   {/snippet}
 
   <SettingRow label="Effect" description="Random picks a stable effect per chat, including Tidal Stipple." as="div">
-    <div class="flex flex-wrap items-center justify-end gap-2">
-      <Select
-        class="w-48 shrink-0"
-        aria-label="Chat background"
-        value={background}
-        disabled={!desktop}
-        items={backgroundOptions}
-        onValueChange={handleBackgroundChange}
-      />
-      <Button size="sm" variant="outline" disabled={!desktop} onclick={createBackgroundWithAxo}>
-        <Icon icon={SparklesIcon} size={14} />
-        <span>Create with Axo</span>
-      </Button>
-    </div>
+    <Select
+      class="w-48 shrink-0"
+      aria-label="Chat background"
+      value={background}
+      disabled={!desktop}
+      items={backgroundOptions}
+      onValueChange={handleBackgroundChange}
+    />
   </SettingRow>
 
   <SettingGroup disabled={background === NONE_BACKGROUND}>
@@ -298,6 +292,17 @@
       </div>
     </SettingRow>
   </SettingGroup>
+
+  <SettingRow
+    label="Custom background"
+    description="Start a Space chat with Axo to design and install a custom effect."
+    as="div"
+  >
+    <Button size="sm" variant="outline" disabled={!desktop} onclick={createBackgroundWithAxo}>
+      <Icon icon={SparklesIcon} size={14} />
+      <span>Create with Axo</span>
+    </Button>
+  </SettingRow>
 
   {#if backgroundWarning}
     <Alert.Root variant="warning">
