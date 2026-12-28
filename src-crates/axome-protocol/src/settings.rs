@@ -56,6 +56,14 @@ pub struct MachineSettings {
     pub addresses: Vec<String>,
 }
 
+/// One subscription usage limit pinned to the Subscriptions rail applet for a host.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PinnedUsageLimit {
+    pub provider_id: String,
+    pub limit_id: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct WindowSettings {
@@ -66,6 +74,9 @@ pub struct WindowSettings {
     /// Usage percentage (1..=99) at which the Subscriptions applet warns; null disables warnings.
     #[schemars(range(min = 1, max = 99))]
     pub subscriptions_warn_at: Option<u8>,
+    /// Per-host pinned limit for the Subscriptions rail applet (`""` for local, server id for paired hosts).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub subscriptions_pinned_limits: BTreeMap<String, PinnedUsageLimit>,
 }
 
 impl Default for WindowSettings {
@@ -74,6 +85,7 @@ impl Default for WindowSettings {
             theme: "system".to_string(),
             show_subscriptions_applet: true,
             subscriptions_warn_at: Some(80),
+            subscriptions_pinned_limits: BTreeMap::new(),
         }
     }
 }

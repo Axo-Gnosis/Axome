@@ -129,6 +129,7 @@
   const capabilities = $derived(controller.capabilities)
   const canNavigate = $derived(capabilities?.canNavigate ?? true)
   const canSwitchTier = $derived(capabilities?.canSwitchTier ?? true)
+  const canSteer = $derived(capabilities?.canSteerMidTurn ?? true)
   const runFork = (entryId: string) => void forkAndOpenChat(controller, entryId)
   function forkAction(isLeaf: boolean): { onFork: ((entryId: string) => void) | undefined; disabledTooltip?: string } {
     if (controller.connection !== 'live') return { onFork: undefined, disabledTooltip: 'Chat is offline' }
@@ -178,6 +179,8 @@
     return { anchored, after }
   })
   const running = $derived(chat?.live.running ?? false)
+  const switching = $derived(chat?.live.maintenance === 'backendSwitch')
+  const canStop = $derived(running || !!chat?.live.maintenance)
   const pending = $derived(chat && !chat.isChild ? pendingSetup(turns, chat.live) : [])
   const model = $derived(chat?.live.selected.model ?? null)
   const current = $derived(available.find((item) => item.selector === model))
@@ -298,7 +301,9 @@
   function onSubmit() {
     if (!canSend) return
     if (draftOrigin) retireGreeting()
-    return controller.send().then(() => conversation?.scrollToBottom())
+    const sending = controller.send()
+    conversation?.scrollToBottom()
+    return sending.then(() => conversation?.scrollToBottom())
   }
 
   function configure(name: string, args: Record<string, unknown>) {
@@ -537,7 +542,10 @@
             <ChatHeader
               {controller}
               placeholder={headerPlaceholder}
-              locked={!!draftOrigin || !controller.hasJournal || controller.connection !== 'live' || controller.readOnly}
+              locked={!!draftOrigin ||
+                !controller.hasJournal ||
+                controller.connection !== 'live' ||
+                controller.readOnly}
             />
           {/if}
         {/snippet}
@@ -554,17 +562,20 @@
           />
         {/if}
         {#snippet row(turn, turnIndex)}
-          {#if turn.user}<UserBlock
+          {#if turn.user}
+            {@const isPending = turn.user.id.startsWith('pending:')}
+            <UserBlock
               entry={turn.user}
               {controller}
-              {canBranch}
-              {editDisabledTooltip}
-              onFork={entryFork.onFork}
-              forkDisabledTooltip={entryFork.disabledTooltip}
+              canBranch={canBranch && !isPending}
+              editDisabledTooltip={isPending ? 'Sending message…' : editDisabledTooltip}
+              onFork={isPending ? undefined : entryFork.onFork}
+              forkDisabledTooltip={isPending ? 'Sending message…' : entryFork.disabledTooltip}
               {owner}
               commands={chat?.commands ?? []}
               models={available}
-            />{/if}
+            />
+          {/if}
           {#if turn.steps.length || turn.running || turn.end}
             {@const fork = turnIndex === turns.length - 1 ? leafFork : entryFork}
             <AgentBlock
@@ -739,11 +750,12 @@
               models={available}
               extensions={controller.extensions}
               {running}
+              {canSteer}
               onCommand={(name, args) => controller.runCommand(name, args)}
               onMode={(name, parts) => controller.setMode(name, parts)}
               keywords={keywordNames}
               {keywordMatches}
-              onStop={running ? () => void stop() : undefined}
+              onStop={canStop ? () => void stop() : undefined}
               onLeaveUp={() => nav.enter()}
               {paused}
               blocked={blocked
@@ -753,12 +765,20 @@
                   : chat && !model
                     ? 'Pick a model to start.'
                     : null}
-              placeholder={pendingAsks.length ? 'Or reply here to steer instead…' : running ? 'Steer axo…' : 'Ask axo…'}
+              placeholder={switching
+                ? 'Switching backend…'
+                : pendingAsks.length
+                  ? 'Or reply here to steer instead…'
+                  : running
+                    ? canSteer
+                      ? 'Steer axo…'
+                      : 'Queue follow-up…'
+                    : 'Ask axo…'}
               hints={!running && !pendingAsks.length}
               commands={isChild ? [] : (chat?.commands ?? [])}
               {onSubmit}
               onFollowUp={() => {
-                if (canSend) return controller.followUp()
+                if (canSend) return controller.followUp().then(() => conversation?.scrollToBottom())
               }}
             >
               {#snippet start()}

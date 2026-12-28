@@ -49,7 +49,8 @@
   const MAINTENANCE: Record<ChatMaintenance, string> = {
     compact: 'Compacting',
     shake: 'Shaking',
-    branchSummary: 'Summarizing branch'
+    branchSummary: 'Summarizing branch',
+    backendSwitch: 'Switching backend'
   }
 
   // Only finished work has anything to open; a band of live maintenance alone is a status line.

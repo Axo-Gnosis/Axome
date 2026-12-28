@@ -1,7 +1,7 @@
 import type { ToneStatus } from '$lib/components/ui/status-dot'
-import type { AxoAccountUsage, AxoProvider, AxoUsageLimit } from '$lib/types/backend'
+import type { AxoAccountUsage, AxoProvider, AxoUsageLimit, PinnedUsageLimit } from '$lib/types/backend'
 import { timeAgo } from '$lib/utils/date'
-import { compareProviders, isSignedInAccount, providerLabel } from './providers'
+import { isAccount, providerLabel } from './providers'
 
 export type UsageTone = 'normal' | 'warning' | 'danger'
 
@@ -37,11 +37,20 @@ export interface AccountSummary {
   tone: UsageTone
 }
 
+export interface TrackedLimit {
+  account: AccountSummary
+  limit: AxoUsageLimit | null
+  tone: UsageTone
+  pinned: boolean
+}
+
 export interface AccountsSummary {
-  /** Signed-in usage-capable accounts, sorted worst-first. */
+  /** Signed-in (or faulted) usage-capable accounts, sorted worst-first. */
   accounts: AccountSummary[]
-  /** Signed-out accounts the host can log in now. */
-  signedOut: AxoProvider[]
+  /** The limit/account driving the rail glyph and status line (pinned limit if present, else worst-first). */
+  tracked: TrackedLimit | null
+  /** First account with a credential problem, if any. */
+  attention: AccountSummary | null
   status: ToneStatus
 }
 
@@ -186,23 +195,43 @@ function compareSeverity(a: AccountSummary, b: AccountSummary): number {
   return a.name.localeCompare(b.name)
 }
 
-function summaryStatus(accounts: AccountSummary[], nowMs: number): ToneStatus {
+function resolveTracked(
+  accounts: AccountSummary[],
+  pinned: PinnedUsageLimit | null,
+  warnAt: number | null
+): TrackedLimit | null {
+  if (pinned) {
+    const account = accounts.find((entry) => entry.provider.id === pinned.providerId)
+    if (account) {
+      if (account.needsAttention) return { account, limit: null, tone: 'danger', pinned: true }
+      const limit = account.usage?.limits.find((entry) => entry.id === pinned.limitId) ?? null
+      if (limit) return { account, limit, tone: limitTone(limit, warnAt), pinned: true }
+    }
+  }
   const leading = accounts[0]
-  if (!leading) return { tone: 'idle', text: 'No active subscriptions' }
-  if (leading.needsAttention) return { tone: 'danger', text: `${leading.name} needs attention` }
-  const { name, headline, tone } = leading
-  if (!headline) {
-    return { tone: 'idle', text: accounts.length === 1 ? `${name} signed in` : `${accounts.length} accounts signed in` }
+  if (!leading) return null
+  return { account: leading, limit: leading.headline, tone: leading.tone, pinned: false }
+}
+
+function summaryStatus(accounts: AccountSummary[], tracked: TrackedLimit | null, nowMs: number): ToneStatus {
+  if (!tracked) return { tone: 'idle', text: 'No active subscriptions' }
+  const { account, limit, tone } = tracked
+  if (account.needsAttention) return { tone: 'danger', text: `${account.name} needs attention` }
+  if (!limit) {
+    return {
+      tone: 'idle',
+      text: accounts.length === 1 ? `${account.name} signed in` : `${accounts.length} accounts signed in`
+    }
   }
-  const window = formatWindowParts(headline).inline
+  const window = formatWindowParts(limit).inline
   if (tone === 'danger') {
-    const reset = formatReset(headline.resetsAt, nowMs)
-    return { tone, text: `${name} ${window} limit${reset ? ` · back ${reset.compact}` : ''}` }
+    const reset = formatReset(limit.resetsAt, nowMs)
+    return { tone, text: `${account.name} ${window} limit${reset ? ` · back ${reset.compact}` : ''}` }
   }
-  const { value, countOnly } = formatLimit(headline)
+  const { value, countOnly } = formatLimit(limit)
   return {
     tone: tone === 'warning' ? 'waiting' : 'idle',
-    text: `${name} ${window}${countOnly ? ' · ' : ' at '}${value}`
+    text: `${account.name} ${window}${countOnly ? ' · ' : ' at '}${value}`
   }
 }
 
@@ -210,16 +239,19 @@ export function summarizeAccounts(
   providers: AxoProvider[],
   usage: Record<string, AxoAccountUsage>,
   warnAt: number | null,
-  nowMs: number
+  nowMs: number,
+  pinned: PinnedUsageLimit | null = null
 ): AccountsSummary {
   const accounts = providers
-    .filter((provider) => provider.supportsUsage && isSignedInAccount(provider))
+    .filter(
+      (provider) =>
+        provider.supportsUsage && isAccount(provider) && (provider.state === 'signedIn' || provider.problem !== null)
+    )
     .map((provider) => summarizeOne(provider, usage[provider.id] ?? null, warnAt))
     .sort(compareSeverity)
 
-  const signedOut = providers
-    .filter((provider) => provider.state === 'signedOut' && provider.actions.login)
-    .sort(compareProviders)
+  const tracked = resolveTracked(accounts, pinned, warnAt)
+  const attention = accounts.find((account) => account.needsAttention) ?? null
 
-  return { accounts, signedOut, status: summaryStatus(accounts, nowMs) }
+  return { accounts, tracked, attention, status: summaryStatus(accounts, tracked, nowMs) }
 }

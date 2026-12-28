@@ -2209,6 +2209,7 @@ mod tree_tests {
                     siblings: vec![],
                     from: None,
                     keywords: vec![],
+                    request_id: None,
                 },
             })
             .collect();

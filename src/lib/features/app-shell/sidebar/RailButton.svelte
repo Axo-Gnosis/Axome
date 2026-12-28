@@ -8,13 +8,14 @@
 
 <script lang="ts">
   import { IconButton } from '$lib/components/ui/button'
-  import { StatusDot, type ToneStatus } from '$lib/components/ui/status-dot'
+  import { StatusDot, type StatusTone, type ToneStatus } from '$lib/components/ui/status-dot'
   import type { Snippet } from 'svelte'
 
   let {
     label,
     status = null,
     showStatusDot = true,
+    dotTone = null,
     active = false,
     tooltipSide = 'right',
     suppressTooltip = false,
@@ -24,6 +25,8 @@
     label: string
     status?: ToneStatus | null
     showStatusDot?: boolean
+    /** Optional explicit corner-dot tone, independent of `status.tone` (e.g. alert dot on a healthy pinned gauge). */
+    dotTone?: StatusTone | null
     active?: boolean
     tooltipSide?: 'top' | 'bottom' | 'left' | 'right'
     suppressTooltip?: boolean
@@ -32,6 +35,7 @@
   } = $props()
 
   const accessibleLabel = $derived(status ? `${label} · ${status.text}` : label)
+  const resolvedDotTone = $derived(dotTone ?? (showStatusDot && status && status.tone !== 'idle' ? status.tone : null))
 </script>
 
 <IconButton
@@ -44,5 +48,5 @@
   {...rest}
 >
   {@render children()}
-  {#if showStatusDot && status && status.tone !== 'idle'}<StatusDot tone={status.tone} size="sm" corner />{/if}
+  {#if resolvedDotTone}<StatusDot tone={resolvedDotTone} size="sm" corner />{/if}
 </IconButton>

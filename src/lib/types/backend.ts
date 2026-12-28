@@ -529,9 +529,7 @@ export type ChatNotice =
 
 /** Who submitted a user entry when it did not come directly from the user. */
 type ChatSender =
-  | { kind: 'agent'; name: string | null }
-  | { kind: 'extension'; id: string }
-  | { kind: 'board'; team?: string | null }
+  { kind: 'agent'; name: string | null } | { kind: 'extension'; id: string } | { kind: 'board'; team?: string | null }
 
 /** Why a request failed, when Axome renders it specially. */
 type ChatFailure = 'providerUnavailable' | 'modelBlocked'
@@ -545,6 +543,8 @@ export type ChatEntryBody =
       from: ChatSender | null
       /** Names of the keywords that fired for this submission, first occurrence first. */
       keywords: string[]
+      /** Client-supplied submission id (`chat_prompt` `requestId`), when present. */
+      requestId?: string | null
     }
   | {
       kind: 'assistant'
@@ -582,7 +582,7 @@ export type ChatEntryBody =
   | { kind: 'contextMoved'; blocks: number }
   | { kind: 'runEnd'; outcome: ChatRunOutcome; reason: string | null }
 
-export type ChatMaintenance = 'compact' | 'shake' | 'branchSummary'
+export type ChatMaintenance = 'compact' | 'shake' | 'branchSummary' | 'backendSwitch'
 
 export interface ChatToolRun {
   callId: string
@@ -1083,12 +1083,9 @@ export interface ChatChanges {
 // Agent Board
 
 export type ChatBoardScope =
-  | { kind: 'board' }
-  | { kind: 'team'; ownerSessionId: string; teamId: string; name?: string | null }
+  { kind: 'board' } | { kind: 'team'; ownerSessionId: string; teamId: string; name?: string | null }
 
-type ChatBoardSender =
-  | { kind: 'user' }
-  | { kind: 'agent'; sessionId: string; label: string }
+type ChatBoardSender = { kind: 'user' } | { kind: 'agent'; sessionId: string; label: string }
 
 export type ChatBoardMessageKind = 'broadcast' | 'task' | 'message' | 'steer' | 'followUp' | 'note' | 'result'
 
@@ -1149,10 +1146,16 @@ export type ChatBoardEvent =
   | { type: 'closed'; message: string; missing: boolean }
   | { type: 'reconnecting' }
 
+export interface PinnedUsageLimit {
+  providerId: string
+  limitId: string
+}
+
 export interface WindowSettings {
   theme: string
   showSubscriptionsApplet?: boolean
   subscriptionsWarnAt?: number | null
+  subscriptionsPinnedLimits?: Record<string, PinnedUsageLimit>
 }
 
 export interface TypographySettings {

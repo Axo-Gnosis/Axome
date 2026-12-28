@@ -119,7 +119,7 @@ impl AxoService {
             ChatPlanThen::Work => self.work_on_plan(&held, call_id, path.clone(), false),
             ChatPlanThen::CompactWork => {
                 let should_compact =
-                    held.session.capabilities().can_compact && accepted.is_some_and(|a| !a.seeded);
+                    held.session.capabilities().can_compact && accepted.is_none_or(|a| !a.seeded);
                 self.work_on_plan(&held, call_id, path.clone(), should_compact);
             }
         }

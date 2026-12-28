@@ -10,6 +10,7 @@ import { ensureGitWatch } from '$lib/features/git/state.svelte'
 import { markChatListsDisconnected, refreshChatLists } from '$lib/features/inbox/state.svelte'
 import type { Host, RefreshReason } from '$lib/features/machines/hostFeed.svelte'
 import { machineInventory, recoverMachines } from '$lib/features/machines/state.svelte'
+import { refreshHostCaptures } from '$lib/features/memory/captures.svelte'
 import { refreshNotesForFolder } from '$lib/features/notes/state.svelte'
 import { notify } from '$lib/features/notifications/state.svelte'
 import { markProjectListsDisconnected, refreshProjectLists } from '$lib/features/projects/state.svelte'
@@ -121,7 +122,8 @@ export function createHostRecovery(): HostClientOptions & { dispose(): void } {
       refresh('catalogs', () => refreshCatalogs(host)),
       refresh('chats', () => refreshChatLists(host, reason)),
       refresh('projects', () => refreshProjectLists(host, reason)),
-      refresh('active work', () => refreshActiveWorkForHost(host, reason))
+      refresh('active work', () => refreshActiveWorkForHost(host, reason)),
+      refresh('memory captures', () => refreshHostCaptures(host))
     ]
     if (settings && hostOf(settings) === host) {
       const editing = () => active() && getSettingsLoadFolder(getActiveFolderPath()) === settings

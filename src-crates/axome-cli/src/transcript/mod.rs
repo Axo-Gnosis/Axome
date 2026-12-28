@@ -198,6 +198,7 @@ impl Writer<'_> {
                 ChatMaintenance::Compact => "Compacting…",
                 ChatMaintenance::Shake => "Shaking context…",
                 ChatMaintenance::BranchSummary => "Summarizing branch…",
+                ChatMaintenance::BackendSwitch => "Switching backend…",
             };
             self.out.push(palette.labeled_rule(label, w));
         }
@@ -2351,6 +2352,7 @@ mod tests {
                 siblings: vec![id.to_owned()],
                 from: None,
                 keywords: Vec::new(),
+                request_id: None,
             },
         }
     }
@@ -2890,6 +2892,7 @@ mod tests {
                     keywords: Vec::new(),
                     siblings: Vec::new(),
                     anchor: None,
+                    request_id: None,
                 },
             },
             ChatEntry {

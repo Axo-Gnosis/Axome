@@ -242,6 +242,13 @@ async fn settings_scenarios() -> Result<()> {
         theme: "test-theme".to_owned(),
         show_subscriptions_applet: false,
         subscriptions_warn_at: Some(90),
+        subscriptions_pinned_limits: std::collections::BTreeMap::from([(
+            String::new(),
+            axome_protocol::settings::PinnedUsageLimit {
+                provider_id: "anthropic-auth".to_owned(),
+                limit_id: "5h".to_owned(),
+            },
+        )]),
     };
     let set_window = client.settings_set_window(window.clone()).await?;
     assert_eq!(set_window, window);

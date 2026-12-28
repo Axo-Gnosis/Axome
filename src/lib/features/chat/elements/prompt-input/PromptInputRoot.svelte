@@ -79,6 +79,7 @@
     models = [],
     extensions = null,
     running = false,
+    canSteer = true,
     owner,
     onSubmit,
     onFollowUp,
@@ -113,6 +114,8 @@
     models?: ChatModel[]
     extensions?: ExtensionsState | null
     running?: boolean
+    /** Whether mid-turn steering is supported by the active backend; false routes Enter to follow-up while running. */
+    canSteer?: boolean
     owner: { folderPath: string; sessionId: string | null }
     onSubmit: () => unknown
     onFollowUp?: () => unknown
@@ -171,7 +174,7 @@
   let submitting = $state(false)
   let altHeld = $state(false)
   const sendMode = $derived<'send' | 'steer' | 'followUp'>(
-    running ? (altHeld && onFollowUp ? 'followUp' : 'steer') : 'send'
+    running ? ((!canSteer || altHeld) && onFollowUp ? 'followUp' : 'steer') : 'send'
   )
   const skill = $derived(invokedCommand(parts, commands, 'skill'))
   // Only a composer that can enter modes treats `/<mode>` as one; elsewhere it is plain text.
@@ -511,7 +514,7 @@
     } else if (!blocked) {
       submitting = true
       try {
-        await (running && followUp && onFollowUp ? onFollowUp() : onSubmit())
+        await (running && (followUp || !canSteer) && onFollowUp ? onFollowUp() : onSubmit())
       } finally {
         submitting = false
       }
@@ -649,7 +652,12 @@
                 : tag
                   ? { kind: 'note', text: tag[1], from: selection.from - tag[1].length - 1, to: selection.from }
                   : target
-                    ? { kind: 'target', text: target[1], from: selection.from - target[1].length - 1, to: selection.from }
+                    ? {
+                        kind: 'target',
+                        text: target[1],
+                        from: selection.from - target[1].length - 1,
+                        to: selection.from
+                      }
                     : null
     }
     if (query?.text !== previous)

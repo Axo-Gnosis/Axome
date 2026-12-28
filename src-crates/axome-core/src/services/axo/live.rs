@@ -296,6 +296,7 @@ fn maintenance(kind: MaintenanceKind) -> ChatMaintenance {
         MaintenanceKind::Compact => ChatMaintenance::Compact,
         MaintenanceKind::Shake => ChatMaintenance::Shake,
         MaintenanceKind::BranchSummary => ChatMaintenance::BranchSummary,
+        MaintenanceKind::BackendSwitch => ChatMaintenance::BackendSwitch,
     }
 }
 
@@ -513,6 +514,7 @@ impl RelayState {
         let mut changed = false;
         let selected = convert::setup(&setup.selected);
         let effective = convert::setup(&setup.effective);
+        let model_changed = self.live.effective.model != effective.model;
         let persona_changed = self.live.effective.agent != effective.agent;
         let scope_changed = persona_changed || self.live.effective.mode != effective.mode;
         changed |= self.live.selected != selected || self.live.effective != effective;
@@ -523,8 +525,17 @@ impl RelayState {
             self.context = session.context_usage();
             self.refresh_stats(window);
             changed = true;
-        } else if self.live.stats.context_window != window {
+        } else if model_changed {
             self.context = None;
+            self.refresh_stats(window);
+            changed = true;
+        } else if matches!(self.backend, ChatBackend::Native)
+            && self.live.stats.context_window != window
+        {
+            self.context = None;
+            self.refresh_stats(window);
+            changed = true;
+        } else if self.context.is_none() && self.live.stats.context_window != window {
             self.refresh_stats(window);
             changed = true;
         }
@@ -561,15 +572,23 @@ impl RelayState {
     }
 
     fn selection_window(session: &axo::Session, model: Option<&axo::ActiveModel>) -> u64 {
-        let Some(window) = model.and_then(axo::ActiveModel::context_window) else {
+        let Some(model) = model else {
             return 0;
         };
-        session
-            .config()
-            .settings
-            .compaction
-            .max_context
-            .map_or(window, |cap| cap.min(window))
+        let Some(window) = model.context_window() else {
+            return 0;
+        };
+        match model {
+            // Native models follow axo's configured compaction.max_context cap; external drivers
+            // own their own context window and report their true ceiling via SessionEvent::Context.
+            axo::ActiveModel::Registry(_) => session
+                .config()
+                .settings
+                .compaction
+                .max_context
+                .map_or(window, |cap| cap.min(window)),
+            axo::ActiveModel::Driver(_) => window,
+        }
     }
 
     fn refresh_catalog(
@@ -1321,11 +1340,22 @@ impl RelayState {
                 if std::mem::take(&mut self.catalog_stale) {
                     self.refresh_catalog(session, None);
                 }
-                // A context event may still describe the model a newer selection just replaced.
-                if ctx.window == self.live.stats.context_window && self.context != Some(*ctx) {
-                    self.context = Some(*ctx);
-                    self.refresh_stats(ctx.window);
-                    changed = true;
+                let is_driver = !matches!(self.backend, ChatBackend::Native);
+                // Native context events may still describe a model a newer selection just replaced;
+                // external drivers are authoritative for their own runtime context window.
+                let accept = is_driver
+                    || self.live.stats.context_window == 0
+                    || ctx.window == self.live.stats.context_window;
+                if accept {
+                    let mut normalized = *ctx;
+                    if normalized.window == 0 {
+                        normalized.window = self.live.stats.context_window;
+                    }
+                    if self.context != Some(normalized) {
+                        self.context = Some(normalized);
+                        self.refresh_stats(normalized.window);
+                        changed = true;
+                    }
                 }
             }
             SessionEvent::TreeUsage { usage } => {

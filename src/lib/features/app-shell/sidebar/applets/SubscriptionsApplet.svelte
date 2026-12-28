@@ -8,7 +8,7 @@
 <script lang="ts">
   import { untrack } from 'svelte'
   import RailApplet, { appletHeadingClass, type AppletSide } from './RailApplet.svelte'
-  import { Button } from '$lib/components/ui/button'
+  import { Button, IconButton } from '$lib/components/ui/button'
   import { ProgressRing, Spinner } from '$lib/components/ui/progress'
   import UsageBar from '$lib/features/accounts/UsageBar.svelte'
   import {
@@ -19,20 +19,23 @@
     limitTone,
     summarizeAccounts
   } from '$lib/features/accounts/format'
-  import { providerLabel, providerLoginRequest, type LoginRequest } from '$lib/features/accounts/providers'
+  import { providerLoginRequest, type LoginRequest } from '$lib/features/accounts/providers'
   import {
     getHostAccountsState,
     refreshHostUsage,
     reloadHostAccounts,
     watchHostAccounts
   } from '$lib/features/accounts/state.svelte'
+  import { notify } from '$lib/features/notifications/state.svelte'
   import { openSettingsPage } from '$lib/features/settings/dialog/actions'
-  import { getDesktopSettings } from '$lib/features/settings/state/settings.svelte'
+  import { getDesktopSettings, patchWindowSettings } from '$lib/features/settings/state/settings.svelte'
   import ProviderLoginDialog from '$lib/features/settings/views/ProviderLoginDialog.svelte'
   import Icon from '$lib/icons/Icon.svelte'
-  import type { AxoProvider } from '$lib/types/backend'
-  import { hostRootKey } from '$lib/utils/location'
-  import { UserAccountIcon } from '@hugeicons/core-free-icons'
+  import type { AxoProvider, PinnedUsageLimit } from '$lib/types/backend'
+  import { getErrorMessage } from '$lib/utils/client-error'
+  import { hostOf, hostRootKey } from '$lib/utils/location'
+  import { cn } from '$lib/utils/cn'
+  import { PinIcon, UserAccountIcon } from '@hugeicons/core-free-icons'
 
   let {
     folderPath,
@@ -50,12 +53,17 @@
   let nowMs = $state(Date.now())
 
   const host = $derived(hostRootKey(folderPath))
+  const hostKey = $derived(hostOf(folderPath) ?? '')
   const desktop = $derived(getDesktopSettings())
   const enabled = $derived(desktop?.window.showSubscriptionsApplet ?? true)
   const warnAt = $derived(desktop?.window.subscriptionsWarnAt ?? null)
+  const pinnedLimit = $derived(desktop?.window.subscriptionsPinnedLimits?.[hostKey] ?? null)
   const accountsState = $derived(getHostAccountsState(host))
-  const summary = $derived(summarizeAccounts(accountsState.providers, accountsState.usage, warnAt, nowMs))
-  const leading = $derived(summary.accounts[0] ?? null)
+  const summary = $derived(summarizeAccounts(accountsState.providers, accountsState.usage, warnAt, nowMs, pinnedLimit))
+  const tracked = $derived(summary.tracked)
+  const otherAttention = $derived(
+    summary.attention !== null && summary.attention.provider.id !== tracked?.account.provider.id
+  )
   const ringTone = { normal: 'muted', warning: 'warning', danger: 'danger' } as const
 
   $effect(() => {
@@ -75,6 +83,23 @@
     return () => clearInterval(timer)
   })
 
+  async function togglePin(providerId: string, limitId: string) {
+    if (!desktop) return
+    const current = { ...(desktop.window.subscriptionsPinnedLimits ?? {}) }
+    const existing = current[hostKey]
+    const next: Record<string, PinnedUsageLimit> = { ...current }
+    if (existing?.providerId === providerId && existing.limitId === limitId) {
+      delete next[hostKey]
+    } else {
+      next[hostKey] = { providerId, limitId }
+    }
+    try {
+      await patchWindowSettings({ subscriptionsPinnedLimits: next })
+    } catch (error) {
+      notify.error('Update pinned limit failed', getErrorMessage(error))
+    }
+  }
+
   function startLogin(provider: AxoProvider) {
     if (!provider.actions.login) return
     open = false
@@ -87,13 +112,21 @@
   }
 </script>
 
-{#if enabled && leading}
-  <RailApplet bind:open label="Subscriptions" status={summary.status} showStatusDot={false} {side} {anchor}>
+{#if enabled && tracked}
+  <RailApplet
+    bind:open
+    label="Subscriptions"
+    status={summary.status}
+    showStatusDot={false}
+    dotTone={otherAttention ? 'danger' : null}
+    {side}
+    {anchor}
+  >
     {#snippet icon()}
-      {#if leading.needsAttention || leading.headline?.used === null}
-        <Icon icon={UserAccountIcon} size={16} class={leading.needsAttention ? 'text-danger' : undefined} />
+      {#if tracked.account.needsAttention || tracked.limit === null || tracked.limit.used === null || tracked.limit.spend !== null}
+        <Icon icon={UserAccountIcon} size={16} class={tracked.account.needsAttention ? 'text-danger' : undefined} />
       {:else}
-        <ProgressRing value={leading.headline?.used ?? 0} tone={ringTone[leading.tone]} size={16} />
+        <ProgressRing value={tracked.limit.used} tone={ringTone[tracked.tone]} size={16} />
       {/if}
     {/snippet}
 
@@ -112,9 +145,14 @@
           </div>
 
           {#if account.needsAttention}
-            <p class="px-2 py-1 text-xs leading-relaxed text-muted">
-              Needs attention: <span class="font-mono text-2xs">{account.provider.problem}</span>
-            </p>
+            <div class="flex items-start justify-between gap-2 px-2 py-1">
+              <p class="text-xs leading-relaxed text-muted">
+                Needs attention: <span class="font-mono text-2xs">{account.provider.problem}</span>
+              </p>
+              {#if account.provider.actions.login}
+                <Button variant="ghost" size="xs" onclick={() => startLogin(account.provider)}>Log In</Button>
+              {/if}
+            </div>
           {:else if limits.length > 0}
             <div class="flex flex-col">
               {#each limits as limit (limit.id)}
@@ -125,8 +163,9 @@
                 {@const reset = formatReset(limit.resetsAt, nowMs)}
                 {@const { countOnly, value, detail } = formatLimit(limit)}
                 {@const annotation = detail ?? reset?.compact}
+                {@const isPinned = pinnedLimit?.providerId === account.provider.id && pinnedLimit.limitId === limit.id}
                 <div
-                  class="grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-2 gap-y-1.5 px-2 py-1.5 text-sm @min-[26rem]:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(4ch,max-content)_10ch]"
+                  class="group grid grid-cols-[minmax(0,1fr)_auto_auto_auto] items-center gap-x-2 gap-y-1.5 px-2 py-1.5 text-sm @min-[26rem]:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(4ch,max-content)_10ch_auto]"
                 >
                   <span class="col-start-1 row-start-1 truncate text-fg" title={label}>
                     {parts.shortTitle}{#if scope}<span class="text-muted"> · {scope}</span>{/if}
@@ -157,6 +196,21 @@
                       {annotation}
                     </span>
                   {/if}
+                  <IconButton
+                    size="sm"
+                    tooltip={isPinned ? `Unpin ${account.name} ${parts.inline}` : `Pin ${account.name} ${parts.inline}`}
+                    active={isPinned}
+                    disabled={!desktop}
+                    class={cn(
+                      'col-start-4 row-start-1 @min-[26rem]:col-start-5',
+                      isPinned
+                        ? 'bg-accent-bg text-accent hover:bg-accent-bg hover:text-accent-bright'
+                        : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100'
+                    )}
+                    onclick={() => void togglePin(account.provider.id, limit.id)}
+                  >
+                    <Icon icon={PinIcon} size={12} />
+                  </IconButton>
                 </div>
               {/each}
             </div>
@@ -176,27 +230,17 @@
           {/if}
         </section>
       {/each}
-
-      {#each summary.signedOut as provider (provider.id)}
-        <section>
-          <div class={appletHeadingClass}>{providerLabel(provider)}</div>
-          <div class="flex h-7 items-center gap-2 px-2 text-xs text-muted">
-            <span>Not signed in</span>
-            <Button variant="ghost" size="xs" class="ml-auto" onclick={() => startLogin(provider)}>Log In</Button>
-          </div>
-        </section>
-      {/each}
     </div>
 
     {#snippet actions()}
-      {#if leading.needsAttention}
+      {#if tracked.account.needsAttention}
         <Button variant="ghost" size="xs" onclick={openAccounts}>Accounts…</Button>
-        {#if leading.provider.actions.login}
-          <Button variant="accent" size="xs" onclick={() => startLogin(leading.provider)}>Log In</Button>
+        {#if tracked.account.provider.actions.login}
+          <Button variant="accent" size="xs" onclick={() => startLogin(tracked.account.provider)}>Log In</Button>
         {/if}
       {:else}
         <span class="mr-auto truncate text-2xs text-subtle">
-          {formatUpdatedAge(leading.usage, nowMs) ?? 'Not updated yet'}
+          {formatUpdatedAge(tracked.account.usage, nowMs) ?? 'Not updated yet'}
         </span>
         <Button variant="ghost" size="xs" disabled={accountsState.refreshing} onclick={() => refreshHostUsage(host)}>
           {#if accountsState.refreshing}<Spinner size={10} />{/if}

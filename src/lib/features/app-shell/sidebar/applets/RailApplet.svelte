@@ -46,7 +46,7 @@
 <script lang="ts">
   import { onDestroy, untrack } from 'svelte'
   import * as Popover from '$lib/components/ui/popover'
-  import { statusToneText, type ToneStatus } from '$lib/components/ui/status-dot'
+  import { statusToneText, type StatusTone, type ToneStatus } from '$lib/components/ui/status-dot'
   import RailButton from '../RailButton.svelte'
   import type { Snippet } from 'svelte'
 
@@ -56,6 +56,7 @@
     label,
     status,
     showStatusDot = true,
+    dotTone = null,
     icon,
     children,
     actions,
@@ -66,6 +67,7 @@
     label: string
     status: ToneStatus
     showStatusDot?: boolean
+    dotTone?: StatusTone | null
     icon: Snippet
     children?: Snippet
     actions?: Snippet
@@ -173,6 +175,7 @@
         {label}
         {status}
         {showStatusDot}
+        {dotTone}
         suppressTooltip
         active={open}
         onclick={handleTriggerClick}

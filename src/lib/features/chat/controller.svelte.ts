@@ -111,9 +111,23 @@ export class ChatController {
       }
     })
   )
+  #pendingPrompt = $state.raw<ChatEntry | null>(null)
   readonly turns = $derived.by(() => {
     const chat = this.state
-    return chat ? transcriptTurns(chat.entries, this.#stream ?? null, chat.live, chat.finished) : []
+    if (!chat) return []
+    const pending = this.#pendingPrompt
+    const entries =
+      pending &&
+      !chat.entries.some(
+        (entry) =>
+          entry.body.kind === 'user' &&
+          pending.body.kind === 'user' &&
+          entry.body.requestId != null &&
+          entry.body.requestId === pending.body.requestId
+      )
+        ? [...chat.entries, pending]
+        : chat.entries
+    return transcriptTurns(entries, this.#stream ?? null, chat.live, chat.finished)
   })
   /** Accepted mode results by the `yield` call id they came from, read from the `modeChange` that recorded them. */
   readonly acceptedResults = $derived(
@@ -346,6 +360,18 @@ export class ChatController {
         if (this.state?.sessionId !== event.state.sessionId) {
           this.#dismissedDiagnostics = []
           this.changes = null
+          this.#pendingPrompt = null
+        } else if (
+          this.#pendingPrompt?.body.kind === 'user' &&
+          event.state.entries.some(
+            (entry) =>
+              entry.body.kind === 'user' &&
+              entry.body.requestId != null &&
+              entry.body.requestId ===
+                (this.#pendingPrompt?.body.kind === 'user' ? this.#pendingPrompt.body.requestId : null)
+          )
+        ) {
+          this.#pendingPrompt = null
         }
         this.state = attachedState(event.state)
         // Also after branch navigation, which changes the answer without a file event.
@@ -361,6 +387,14 @@ export class ChatController {
       case 'entry':
         if (this.state) {
           this.state.append(event.entry)
+          if (
+            event.entry.body.kind === 'user' &&
+            this.#pendingPrompt?.body.kind === 'user' &&
+            event.entry.body.requestId != null &&
+            event.entry.body.requestId === this.#pendingPrompt.body.requestId
+          ) {
+            this.#pendingPrompt = null
+          }
           if (event.entry.body.kind === 'assistant') this.state.streaming = null
         }
         break
@@ -368,6 +402,9 @@ export class ChatController {
         if (this.state) {
           const filesChanged = this.state.live.filesRevision !== event.live.filesRevision
           this.state.live = event.live
+          if (!event.live.running && !event.live.maintenance && this.#submitting === 0) {
+            this.#pendingPrompt = null
+          }
           this.#reconcileAsks()
           if (filesChanged) this.#refreshChanges(250)
         }
@@ -553,11 +590,35 @@ export class ChatController {
     }
   }
 
-  /** Steers a running turn, otherwise starts one. */
-  #deliver(folder: string, id: string, parts: ChatPart[]): Promise<unknown> {
-    return this.state?.live.running
-      ? backend.chat.steer(folder, id, parts)
-      : backend.chat.prompt(folder, id, crypto.randomUUID(), parts)
+  /** Steers a running turn when mid-turn steer is supported, queues follow-up otherwise, or starts a turn. */
+  async #deliver(folder: string, id: string, parts: ChatPart[]): Promise<unknown> {
+    if (this.state?.live.running) {
+      return this.capabilities?.canSteerMidTurn === false
+        ? backend.chat.followUp(folder, id, parts)
+        : backend.chat.steer(folder, id, parts)
+    }
+    const requestId = crypto.randomUUID()
+    const pending: ChatEntry = {
+      id: `pending:${requestId}`,
+      timestamp: new Date().toISOString(),
+      body: {
+        kind: 'user',
+        parts,
+        anchor: null,
+        siblings: [],
+        from: null,
+        keywords: [],
+        requestId
+      }
+    }
+    if (this.sessionId === id) this.#pendingPrompt = pending
+    try {
+      return await backend.chat.prompt(folder, id, requestId, parts)
+    } catch (error) {
+      const uncertain = outcomeUnknown(error) || isHostUnavailable(error, hostOf(folder))
+      if (!uncertain && this.#pendingPrompt === pending) this.#pendingPrompt = null
+      throw error
+    }
   }
 
   async send(): Promise<void> {

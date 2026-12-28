@@ -66,10 +66,8 @@ describe('summarizeAccounts', () => {
     })
     const summary = summarizeAccounts([signedOut, external, keyOnly], {}, 80, NOW)
     assert.equal(summary.accounts.length, 0)
-    assert.deepEqual(
-      summary.signedOut.map((p) => p.id),
-      ['anthropic-auth']
-    )
+    assert.equal(summary.tracked, null)
+    assert.equal(summary.attention, null)
   })
 
   test('picks worst window across multiple accounts and ignores spend meters for gauge', () => {
@@ -205,7 +203,58 @@ describe('summarizeAccounts', () => {
       summary.accounts.map((a) => a.name),
       ['External CLI via pi', 'mixed']
     )
-    assert.equal(summary.signedOut.length, 0)
+  })
+
+  test('tracks a pinned limit while keeping another broken account flagged for attention', () => {
+    const expired = makeProvider({
+      id: 'openai-codex',
+      problem: 'Codex refresh failed'
+    })
+    const claude = makeProvider({ id: 'anthropic-auth' })
+    const fiveHour = makeLimit({ id: '5h', label: '5 hours', used: 0.42, windowMs: 5 * 3_600_000 })
+    const weekly = makeLimit({ id: '7d', label: '7 days', used: 0.85, windowMs: 7 * 86_400_000 })
+    const usage = {
+      'anthropic-auth': {
+        plan: 'Max',
+        account: null,
+        fetchedAt: NOW,
+        observedAt: null,
+        limits: [fiveHour, weekly]
+      }
+    }
+    const summary = summarizeAccounts([expired, claude], usage, 80, NOW, {
+      providerId: 'anthropic-auth',
+      limitId: '5h'
+    })
+    // Rows stay sorted worst-first, while tracked follows the pinned limit.
+    assert.equal(summary.accounts[0].provider.id, 'openai-codex')
+    assert.equal(summary.tracked?.pinned, true)
+    assert.equal(summary.tracked?.limit?.id, '5h')
+    assert.equal(summary.tracked?.tone, 'normal')
+    assert.deepEqual(summary.status, { tone: 'idle', text: 'Claude subscription 5-hour at 42%' })
+    assert.equal(summary.attention?.provider.id, 'openai-codex')
+
+    // Stale pin falls back to worst-first without error.
+    const stale = summarizeAccounts([expired, claude], usage, 80, NOW, {
+      providerId: 'anthropic-auth',
+      limitId: 'missing'
+    })
+    assert.equal(stale.tracked?.pinned, false)
+    assert.equal(stale.tracked?.account.provider.id, 'openai-codex')
+  })
+
+  test('surfaces faulted driver accounts even when backend reported signedOut with a problem', () => {
+    const brokenDriver = makeProvider({
+      id: 'agy',
+      name: 'Antigravity',
+      driver: true,
+      ...SIGNED_OUT,
+      problem: 'agy auth status timed out'
+    })
+    const summary = summarizeAccounts([brokenDriver], {}, 80, NOW)
+    assert.equal(summary.accounts.length, 1)
+    assert.equal(summary.accounts[0].needsAttention, true)
+    assert.equal(summary.attention?.provider.id, 'agy')
   })
 
   test('prioritizes accounts that need attention ahead of healthy or warning accounts', () => {

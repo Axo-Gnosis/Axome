@@ -128,23 +128,33 @@ export class ExpansionAnchor {
   }
 }
 
-/** A single toggle holds its header still; collapsing from deep inside output reveals that header. */
+/** A single toggle holds its header still; collapsing from deep inside output reveals that header, with ancestor fallbacks up to its turn. */
 export function captureToggleAnchor(viewport: HTMLElement, target: HTMLElement): ScrollAnchor {
-  return {
-    candidates: [
-      {
-        element: target,
-        offset: Math.max(0, target.getBoundingClientRect().top - viewport.getBoundingClientRect().top)
-      }
-    ]
+  const bounds = viewport.getBoundingClientRect()
+  const candidates: ScrollAnchor['candidates'] = [
+    {
+      element: target,
+      offset: Math.max(0, target.getBoundingClientRect().top - bounds.top)
+    }
+  ]
+  let parent = target.parentElement
+  while (parent && viewport.contains(parent)) {
+    candidates.push({
+      element: parent,
+      offset: parent.getBoundingClientRect().top - bounds.top
+    })
+    if (parent.hasAttribute('data-turn-id')) break
+    parent = parent.parentElement
   }
+  return { candidates }
 }
 
 export function restoreScrollAnchor(viewport: HTMLElement, anchor: ScrollAnchor, pendingScroll = 0): void {
+  const pending = Number.isFinite(pendingScroll) ? pendingScroll : 0
   const candidate = anchor.candidates.find(
     ({ element }) => element.isConnected && element.getClientRects().length > 0 && viewport.contains(element)
   )
-  if (candidate) offsetFromTop(viewport, candidate.element, candidate.offset - pendingScroll)
+  if (candidate) offsetFromTop(viewport, candidate.element, candidate.offset - pending)
 }
 
 function offsetFromTop(viewport: HTMLElement, element: HTMLElement, offset: number): void {

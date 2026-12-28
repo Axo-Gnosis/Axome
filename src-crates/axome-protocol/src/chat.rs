@@ -390,6 +390,9 @@ pub enum ChatEntryBody {
         siblings: Vec<String>,
         from: Option<ChatSender>,
         keywords: Vec<String>,
+        /// Client-supplied submission id (`chat_prompt` `requestId`), when present.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
     },
     Assistant {
         blocks: Vec<ChatBlock>,
@@ -469,8 +472,12 @@ pub enum ChatEntryBody {
     rename_all_fields = "camelCase"
 )]
 pub enum ChatSender {
-    Agent { name: Option<String> },
-    Extension { id: String },
+    Agent {
+        name: Option<String>,
+    },
+    Extension {
+        id: String,
+    },
     Board {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         team: Option<String>,
@@ -494,6 +501,7 @@ pub enum ChatMaintenance {
     Compact,
     Shake,
     BranchSummary,
+    BackendSwitch,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1342,10 +1350,7 @@ pub enum ChatBoardScope {
 )]
 pub enum ChatBoardSender {
     User,
-    Agent {
-        session_id: String,
-        label: String,
-    },
+    Agent { session_id: String, label: String },
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

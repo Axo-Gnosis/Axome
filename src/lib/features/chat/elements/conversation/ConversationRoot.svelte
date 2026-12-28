@@ -93,6 +93,7 @@
   let anchor: ScrollAnchor | null = null
   const expansionAnchor = new ExpansionAnchor()
   let changing = false
+  let preserving = false
   let revision = 0
   let userScrolling = false
   let dragging = false
@@ -121,14 +122,27 @@
 
   function alignDestination() {
     if (!viewport || !destination?.element.isConnected) return cancelJump()
+    const target = destination.element
     viewport.scrollTop = destinationTop(viewport, destination)
     settledTop = viewport.scrollTop
     atBottom = nearBottom(viewport)
-    if (atBottom) cancelJump()
-    anchor = atBottom || !transcript ? null : captureScrollAnchor(viewport, transcript)
+    // Hand off stability to an anchor on the target turn and release the jump lock immediately;
+    // leaving `destination` set would snap back here whenever layout resizes or the user scrolls down.
+    anchor = atBottom || !transcript ? null : captureToggleAnchor(viewport, target)
+    cancelJump()
     rememberReading()
     syncWindow()
     syncActiveTurn()
+  }
+
+  function compensateLayout(scroller: HTMLElement): boolean {
+    if (viewport !== scroller || destination) return false
+    const pending = userScrolling && Number.isFinite(settledTop) ? scroller.scrollTop - settledTop : 0
+    if (anchor) restoreScrollAnchor(scroller, anchor, pending)
+    else if (atBottom && !userScrolling) scroller.scrollTop = scroller.scrollHeight
+    else return false
+    settledTop = scroller.scrollTop - pending
+    return true
   }
 
   function nearBottom(scroller: HTMLElement): boolean {
@@ -157,6 +171,7 @@
   }
 
   function beginUserScroll() {
+    preserving = false
     userScrolling = true
     revision++
     clearTimeout(scrollIdle)
@@ -201,10 +216,15 @@
     if (!viewport?.isConnected) return
     scrolled = viewport.scrollTop > 0
     if (changing) return
+    if (preserving) {
+      settledTop = viewport.scrollTop
+      return
+    }
     const maxTop = Math.max(0, viewport.scrollHeight - viewport.clientHeight)
     // Our corrections and the clamps they absorbed land on settledTop (or the new maxTop when content shrinks);
     // anything else is navigation (wheel, scrollbar, keys, in-page links, focus scrolling).
     if (
+      !Number.isFinite(settledTop) ||
       Math.abs(viewport.scrollTop - settledTop) < 1 ||
       (!userScrolling && settledTop > maxTop && Math.abs(viewport.scrollTop - maxTop) < 1)
     ) {
@@ -253,6 +273,7 @@
   }
 
   function finishPreserveScroll(scroller: HTMLElement, content: HTMLElement, current: number) {
+    if (current === revision) preserving = false
     if (current !== revision || viewport !== scroller || transcript !== content || userScrolling) return
     restorePosition()
     // The toggle held its header; if that left the view resting at the bottom, keep following new output.
@@ -300,6 +321,7 @@
     atBottom = false
     rememberReading()
     changing = true
+    preserving = true
     const current = ++revision
     let animations: Animation[] = []
     try {
@@ -324,6 +346,7 @@
   }
 
   export function scrollToBottom(): void {
+    preserving = false
     cancelJump()
     windowed.follow()
     endUserScroll()
@@ -333,8 +356,14 @@
     atBottom = true
     rememberReading()
     if (viewport) restorePosition()
-    // The old window can clamp scrollTop while the final rows mount.
-    void tick().then(restorePosition)
+    // The old window can clamp scrollTop while the final rows mount or measure.
+    void tick().then(() => {
+      if (!atBottom || userScrolling) return
+      restorePosition()
+      requestAnimationFrame(() => {
+        if (atBottom && !userScrolling) restorePosition()
+      })
+    })
     syncActiveTurn()
   }
 
@@ -344,6 +373,7 @@
   async function scrollToTurn(turnId: string, viewId?: string) {
     if (!viewport?.isConnected || !transcript?.isConnected) return
     changing = false
+    preserving = false
     windowed.request(turnId)
     const current = ++revision
     await tick()
@@ -355,7 +385,12 @@
     releaseBottom()
     destination = { element, edge: viewId ? 'top' : 'bottom' }
     const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches
-    viewport.scrollTo({ top: destinationTop(viewport, destination), behavior: reduced ? 'instant' : 'smooth' })
+    if (reduced) {
+      endUserScroll()
+      alignDestination()
+    } else {
+      viewport.scrollTo({ top: destinationTop(viewport, destination), behavior: 'smooth' })
+    }
   }
 
   /** A deliberate move away from the bottom: stop following new output and drop held anchors. */
@@ -533,6 +568,21 @@
       },
       options
     )
+    scroller.addEventListener(
+      'keydown',
+      (event) => {
+        if (
+          event.defaultPrevented ||
+          !['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)
+        )
+          return
+        const target = event.target as HTMLElement | null
+        if (target?.closest('input, textarea, [contenteditable]')) return
+        preserving = false
+        cancelJump()
+      },
+      { capture: true, signal: events.signal }
+    )
     const release = () => {
       if (!dragging) return
       dragging = false
@@ -546,6 +596,7 @@
       windowed.resize(viewportHeight)
       syncOverscroll()
       restorePosition()
+      if (!Number.isFinite(settledTop)) settledTop = scroller.scrollTop
     })
     const stop = windowed.observe(
       scroller,
@@ -553,23 +604,32 @@
       () => {
         // Keep the reading point still *before paint*, even as an overscan row
         // replaces an estimate mid-wheel. Never undo a pending input event.
-        if (viewport !== scroller || destination) return
-        const pending = userScrolling ? scroller.scrollTop - settledTop : 0
-        if (anchor) restoreScrollAnchor(scroller, anchor, pending)
-        else if (atBottom && !userScrolling) scroller.scrollTop = scroller.scrollHeight
-        else return
-        settledTop = scroller.scrollTop - pending
+        compensateLayout(scroller)
       },
       () => {
         if (!active || viewport !== scroller) return
         viewportWidth = scroller.clientWidth
         viewportHeight = scroller.clientHeight
         windowed.resize(viewportHeight)
-        syncWindow()
-        syncOverscroll()
+        // Wait for Svelte to flush newly committed TurnWindow margins to the DOM before
+        // compensating scrollTop (even during userScrolling) and re-syncing the window.
         void tick().then(() => {
-          if (active && viewport === scroller) {
+          if (!active || viewport !== scroller) return
+          if (destination?.element.isConnected) {
+            if (!userScrolling) alignDestination()
+          } else if (!compensateLayout(scroller)) {
             restorePosition()
+          }
+          syncWindow()
+          const overscrollChanged = syncOverscroll()
+          if (overscrollChanged) {
+            void tick().then(() => {
+              if (!active || viewport !== scroller) return
+              if (!compensateLayout(scroller)) restorePosition()
+              syncWindow()
+              syncActiveTurn()
+            })
+          } else {
             syncActiveTurn()
           }
         })
@@ -583,6 +643,7 @@
       expansionAnchor.reset()
       revision++
       changing = false
+      preserving = false
       lockedSpacer = null
       anchor = null
       settledTop = Number.NaN
@@ -604,7 +665,7 @@
       <!-- The mirror of the composer's fade: turns dissolve under the header instead of cutting off. -->
       <div
         class={cn(
-          'after:duration-fast relative z-10 after:pointer-events-none after:absolute after:inset-x-0 after:top-full after:h-8 after:bg-linear-to-b after:from-ground after:from-20% after:to-transparent after:transition-opacity',
+          'relative z-10 after:pointer-events-none after:absolute after:inset-x-0 after:top-full after:h-8 after:bg-linear-to-b after:from-ground after:from-20% after:to-transparent after:transition-opacity after:duration-fast',
           !scrolled && 'after:opacity-0'
         )}
       >
@@ -662,7 +723,7 @@
     <!-- Isolate negative layers so the scroll control's shadow stays behind the composer, not the page. -->
     <div
       class={cn(
-        'before:duration-fast relative isolate mx-auto w-full max-w-5xl pb-4 before:pointer-events-none before:absolute before:inset-x-0 before:bottom-full before:-z-10 before:h-8 before:bg-linear-to-t before:from-ground before:from-20% before:to-transparent before:transition-opacity',
+        'relative isolate mx-auto w-full max-w-5xl pb-4 before:pointer-events-none before:absolute before:inset-x-0 before:bottom-full before:-z-10 before:h-8 before:bg-linear-to-t before:from-ground before:from-20% before:to-transparent before:transition-opacity before:duration-fast',
         atBottom && 'before:opacity-0'
       )}
     >

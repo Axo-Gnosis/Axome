@@ -758,6 +758,7 @@ fn entry_with(entries: &[SeqEntry], at: usize, index: &TranscriptIndex<'_>) -> O
     let body = match value {
         Entry::Message {
             message: AgentMessage::Llm(Message::User(user)),
+            submission_id,
             ..
         } => {
             let submitted = index.submission(value);
@@ -821,6 +822,7 @@ fn entry_with(entries: &[SeqEntry], at: usize, index: &TranscriptIndex<'_>) -> O
                         Some(Entry::Submission { keywords, .. }) => keywords.clone(),
                         _ => Vec::new(),
                     },
+                    request_id: submission_id.clone(),
                 }
             }
         }

@@ -1825,6 +1825,7 @@ mod tests {
                 siblings: vec![],
                 from: None,
                 keywords: vec![],
+                request_id: None,
             },
         });
         chat.live.reviews.push(ChatReview {
@@ -2339,6 +2340,7 @@ mod tests {
                 siblings: vec![],
                 from: None,
                 keywords: vec![],
+                request_id: None,
             },
         };
         let assistant = |id: &str| ChatEntry {

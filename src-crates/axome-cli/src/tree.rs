@@ -767,6 +767,7 @@ mod tests {
                 siblings: vec![],
                 from: None,
                 keywords: vec![],
+                request_id: None,
             },
         };
         let entries = vec![

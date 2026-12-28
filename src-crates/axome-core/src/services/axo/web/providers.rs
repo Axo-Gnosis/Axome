@@ -198,8 +198,10 @@ pub(crate) async fn run_search(
                     model,
                     thinking,
                 };
-                timed(cancel, SEARCH_TIMEOUT, async move {
-                    agy.search(search_req, cancel.clone())
+                let attempt_cancel = cancel.child_token();
+                let search_cancel = attempt_cancel.clone();
+                let result = timed(cancel, SEARCH_TIMEOUT, async move {
+                    agy.search(search_req, search_cancel)
                         .await
                         .map(|res| {
                             (
@@ -209,7 +211,11 @@ pub(crate) async fn run_search(
                         })
                         .map_err(|e| e.to_string())
                 })
-                .await
+                .await;
+                if result.is_err() {
+                    attempt_cancel.cancel();
+                }
+                result
             }
             other => {
                 failures.push(ProviderFailure {

@@ -12,6 +12,10 @@ export type CaptureRun = MemoryCaptureRun & { host: string | null }
 
 // The one store of capture runs in the UI; loaders and host events upsert into it.
 const runs = new SvelteMap<string, CaptureRun>()
+// Monotonic revision per capture key bumped by live host events and local mutations (e.g. revertFact)
+// so slower in-flight `loadCaptures` RPC responses never clobber fresher state.
+let liveClock = 0
+const liveRevisions = new Map<string, number>()
 
 /** Set by Review; the chat holding the run claims it (see `revealsIn`), opens its band, and clears it. */
 export const reveal = $state<{ current: { hostKey: string; captureId: number } | null }>({ current: null })
@@ -27,9 +31,21 @@ export function revealsIn(folderPath: string, sessionId: string | null): number 
   return target && sessionId !== null && target.hostKey === chatHostKey(folderPath, sessionId) ? target.captureId : null
 }
 
-export function upsertCapture(host: string | null, run: MemoryCaptureRun): CaptureRun {
+export function upsertCapture(
+  host: string | null,
+  run: MemoryCaptureRun,
+  source: 'live' | 'query' = 'live',
+  queryClock = 0
+): CaptureRun {
+  const key = `${host ?? ''}:${run.id}`
+  if (source === 'query' && (liveRevisions.get(key) ?? 0) > queryClock) {
+    return runs.get(key) ?? { ...run, host }
+  }
+  if (source === 'live') {
+    liveRevisions.set(key, ++liveClock)
+  }
   const tagged = { ...run, host }
-  runs.set(`${host ?? ''}:${run.id}`, tagged)
+  runs.set(key, tagged)
   return tagged
 }
 
@@ -91,17 +107,27 @@ export function recentCaptures(hostFolder: string | null, bank: string | null): 
 }
 
 export async function loadCaptures(hostFolder: string | null, query: MemoryCaptureQuery): Promise<void> {
+  const startedAt = liveClock
   try {
     const loaded = await backend.memory.captures(query, hostFolder)
-    for (const run of loaded) upsertCapture(hostOf(hostFolder), run)
+    const host = hostOf(hostFolder)
+    for (const run of loaded) upsertCapture(host, run, 'query', startedAt)
   } catch (error) {
     notify.error('Load memory captures failed', getErrorMessage(error))
   }
 }
 
+/** Reload recent captures for a host after reconnect or `Resync` so in-flight runs recover if start events lagged. */
+export async function refreshHostCaptures(host: string | null): Promise<void> {
+  const startedAt = liveClock
+  const hostFolder = host ? locationKey(host, '/') : null
+  const loaded = await backend.memory.captures({ sessionId: null, bank: null, limit: 50 }, hostFolder)
+  for (const run of loaded) upsertCapture(host, run, 'query', startedAt)
+}
+
 export async function revertFact(hostFolder: string | null, factId: number): Promise<void> {
   try {
-    upsertCapture(hostOf(hostFolder), await backend.memory.revertFact(factId, hostFolder))
+    upsertCapture(hostOf(hostFolder), await backend.memory.revertFact(factId, hostFolder), 'live')
   } catch (error) {
     notify.error('Memory change failed', getErrorMessage(error))
   }
