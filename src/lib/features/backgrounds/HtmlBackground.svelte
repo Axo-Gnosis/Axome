@@ -48,6 +48,7 @@
     scrolled = false,
     mode = null,
     layout = EMPTY_BACKGROUND_LAYOUT_INPUT,
+    pointerTarget = null,
     class: className
   }: {
     id: string
@@ -58,13 +59,16 @@
     scrolled?: boolean
     mode?: string | null
     layout?: BackgroundLayoutInput
+    /** Container element whose pointer events are observed when a background opts in via `window.axome.onPointer`. */
+    pointerTarget?: HTMLElement | null
     class?: string
   } = $props()
 
   interface PointerPayload {
-    type: 'pointermove' | 'pointerdown' | 'pointerup' | 'pointerleave'
-    clientX: number
-    clientY: number
+    type: 'pointermove' | 'pointerdown' | 'pointerup' | 'pointercancel' | 'pointerleave'
+    x: number
+    y: number
+    inside: boolean
     buttons: number
     pointerId: number
     pointerType: string
@@ -126,36 +130,18 @@
     }
   })
 
-  function toPointerPayload(type: PointerPayload['type'], event: PointerEvent): PointerPayload {
-    return {
-      type,
-      clientX: event.clientX,
-      clientY: event.clientY,
-      buttons: event.buttons,
-      pointerId: event.pointerId,
-      pointerType: event.pointerType
-    }
-  }
-
   function dispatchPointer(payload: PointerPayload): void {
     for (const layer of layers) {
       if (!layer.pointerSubscribed) continue
-      const frame = iframes.get(layer.token)
-      const win = frame?.contentWindow
-      if (!frame || !win) continue
-      const rect = frame.getBoundingClientRect()
+      const win = iframes.get(layer.token)?.contentWindow
+      if (!win) continue
       win.postMessage(
         {
           type: 'axome:pointer',
           event: payload.type,
-          x: payload.clientX - rect.left,
-          y: payload.clientY - rect.top,
-          inside:
-            payload.type !== 'pointerleave' &&
-            payload.clientX >= rect.left &&
-            payload.clientX <= rect.right &&
-            payload.clientY >= rect.top &&
-            payload.clientY <= rect.bottom,
+          x: payload.x,
+          y: payload.y,
+          inside: payload.inside,
           buttons: payload.buttons,
           pointerId: payload.pointerId,
           pointerType: payload.pointerType
@@ -175,39 +161,116 @@
     if (move) dispatchPointer(move)
   }
 
-  function queuePointerMove(event: PointerEvent): void {
-    pendingMove = toPointerPayload('pointermove', event)
-    if (pointerFrame !== 0) return
-    pointerFrame = window.requestAnimationFrame(() => {
-      pointerFrame = 0
-      const move = pendingMove
-      pendingMove = null
-      if (move) dispatchPointer(move)
-    })
-  }
-
-  function forwardDiscretePointer(type: Exclude<PointerPayload['type'], 'pointermove'>, event: PointerEvent): void {
-    flushPendingMove()
-    dispatchPointer(toPointerPayload(type, event))
-  }
-
   $effect(() => {
-    if (!hasPointerSubscriber) return
-    const onPointerMove = (event: PointerEvent) => queuePointerMove(event)
-    const onPointerDown = (event: PointerEvent) => forwardDiscretePointer('pointerdown', event)
-    const onPointerUp = (event: PointerEvent) => forwardDiscretePointer('pointerup', event)
-    const onPointerOut = (event: PointerEvent) => {
-      if (event.relatedTarget === null) forwardDiscretePointer('pointerleave', event)
+    const target = pointerTarget
+    if (!hasPointerSubscriber || !target) return
+
+    let cachedRect: DOMRect | null = null
+    let pointerInside = false
+    let lastPointerId = 0
+    let lastPointerType = 'mouse'
+
+    const invalidateRect = () => {
+      cachedRect = null
     }
-    window.addEventListener('pointermove', onPointerMove, { passive: true })
-    window.addEventListener('pointerdown', onPointerDown, { passive: true })
-    window.addEventListener('pointerup', onPointerUp, { passive: true })
-    window.addEventListener('pointerout', onPointerOut, { passive: true })
+    const getRect = () => {
+      if (!cachedRect) cachedRect = target.getBoundingClientRect()
+      return cachedRect
+    }
+    const toPayload = (type: PointerPayload['type'], event: PointerEvent): PointerPayload => {
+      const rect = getRect()
+      const x = event.clientX - rect.left
+      const y = event.clientY - rect.top
+      lastPointerId = event.pointerId
+      lastPointerType = event.pointerType
+      return {
+        type,
+        x,
+        y,
+        inside:
+          type !== 'pointerleave' &&
+          type !== 'pointercancel' &&
+          x >= 0 &&
+          x <= rect.width &&
+          y >= 0 &&
+          y <= rect.height,
+        buttons: event.buttons,
+        pointerId: event.pointerId,
+        pointerType: event.pointerType
+      }
+    }
+
+    const onPointerEnter = () => {
+      invalidateRect()
+      pointerInside = true
+    }
+    const onPointerMove = (event: PointerEvent) => {
+      pointerInside = true
+      pendingMove = toPayload('pointermove', event)
+      if (pointerFrame !== 0) return
+      pointerFrame = window.requestAnimationFrame(() => {
+        pointerFrame = 0
+        const move = pendingMove
+        pendingMove = null
+        if (move) dispatchPointer(move)
+      })
+    }
+    const forwardDiscrete = (type: Exclude<PointerPayload['type'], 'pointermove'>, event: PointerEvent) => {
+      flushPendingMove()
+      if (type === 'pointerleave' || type === 'pointercancel') pointerInside = false
+      else pointerInside = true
+      dispatchPointer(toPayload(type, event))
+    }
+    const onPointerDown = (event: PointerEvent) => forwardDiscrete('pointerdown', event)
+    const onPointerUp = (event: PointerEvent) => forwardDiscrete('pointerup', event)
+    const onPointerCancel = (event: PointerEvent) => forwardDiscrete('pointercancel', event)
+    const onPointerLeave = (event: PointerEvent) => {
+      if (!pointerInside && !pendingMove) return
+      forwardDiscrete('pointerleave', event)
+    }
+    const onBlur = () => {
+      if (!pointerInside && !pendingMove) return
+      if (pointerFrame !== 0) {
+        window.cancelAnimationFrame(pointerFrame)
+        pointerFrame = 0
+      }
+      pendingMove = null
+      pointerInside = false
+      dispatchPointer({
+        type: 'pointerleave',
+        x: -1,
+        y: -1,
+        inside: false,
+        buttons: 0,
+        pointerId: lastPointerId,
+        pointerType: lastPointerType
+      })
+    }
+
+    const resizeObserver = new ResizeObserver(invalidateRect)
+    resizeObserver.observe(target)
+    // Capture phase observes events inside `target` even if a child stops propagation, while
+    // staying strictly scoped to the chat pane; `pointerenter`/`pointerleave` stay non-capturing
+    // so they fire only on `target` itself, never on descendants.
+    target.addEventListener('pointerenter', onPointerEnter, { passive: true })
+    target.addEventListener('pointerleave', onPointerLeave, { passive: true })
+    target.addEventListener('pointermove', onPointerMove, { passive: true, capture: true })
+    target.addEventListener('pointerdown', onPointerDown, { passive: true, capture: true })
+    target.addEventListener('pointerup', onPointerUp, { passive: true, capture: true })
+    target.addEventListener('pointercancel', onPointerCancel, { passive: true, capture: true })
+    window.addEventListener('resize', invalidateRect, { passive: true })
+    window.addEventListener('blur', onBlur)
+
     return () => {
-      window.removeEventListener('pointermove', onPointerMove)
-      window.removeEventListener('pointerdown', onPointerDown)
-      window.removeEventListener('pointerup', onPointerUp)
-      window.removeEventListener('pointerout', onPointerOut)
+      resizeObserver.disconnect()
+      target.removeEventListener('pointerenter', onPointerEnter)
+      target.removeEventListener('pointerleave', onPointerLeave)
+      target.removeEventListener('pointermove', onPointerMove, { capture: true })
+      target.removeEventListener('pointerdown', onPointerDown, { capture: true })
+      target.removeEventListener('pointerup', onPointerUp, { capture: true })
+      target.removeEventListener('pointercancel', onPointerCancel, { capture: true })
+      window.removeEventListener('resize', invalidateRect)
+      window.removeEventListener('blur', onBlur)
       if (pointerFrame !== 0) window.cancelAnimationFrame(pointerFrame)
       pointerFrame = 0
       pendingMove = null

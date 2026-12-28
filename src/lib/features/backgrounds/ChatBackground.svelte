@@ -42,6 +42,7 @@
     scrolled = false,
     mode = null,
     layout = EMPTY_BACKGROUND_LAYOUT_INPUT,
+    pointerTarget = null,
     class: className
   }: {
     background: string
@@ -52,6 +53,7 @@
     scrolled?: boolean
     mode?: string | null
     layout?: BackgroundLayoutInput
+    pointerTarget?: HTMLElement | null
     class?: string
   } = $props()
 
@@ -68,7 +70,17 @@
     {#if background === DEFAULT_BACKGROUND}
       <TidalStipple params={active ? ACTIVE_STIPPLE : undefined} transitionMs={900} />
     {:else}
-      <HtmlBackground id={background} {active} {working} {phase} {turnCount} {scrolled} {mode} {layout} />
+      <HtmlBackground
+        id={background}
+        {active}
+        {working}
+        {phase}
+        {turnCount}
+        {scrolled}
+        {mode}
+        {layout}
+        {pointerTarget}
+      />
     {/if}
   </div>
 {/if}

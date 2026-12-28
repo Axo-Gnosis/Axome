@@ -67,6 +67,86 @@ test('wrapBackgroundHtml skips prolog comments safely and full-wraps non-prolog 
 
   assert.ok(outCommented.includes('if(sentReady||sentErr)return;'))
   assert.ok(outCommented.includes('setTimeout(ready,500)'))
+  assert.ok(outCommented.includes('onPointer:onPointer'))
+  assert.ok(outCommented.includes('e.source!==window.parent'))
+})
+
+test('injected bridge script wires window.axome.onPointer subscribe, parent-only dispatch, and unsubscribe', () => {
+  const out = wrapBackgroundHtml('<canvas></canvas>', darkState)
+  const match = out.match(/<script data-axome-bridge>([\s\S]*?)<\/script>/)
+  assert.ok(match, 'bridge script tag must be present')
+
+  const posted: unknown[] = []
+  const listeners = new Map<string, Array<(e: unknown) => void>>()
+  const parent = { postMessage: (msg: unknown) => posted.push(msg) }
+  const docEl = { style: { setProperty() {}, colorScheme: '' }, dataset: {} as Record<string, string> }
+  const fakeWindow: Record<string, unknown> = {
+    parent,
+    addEventListener(type: string, fn: (e: unknown) => void) {
+      const list = listeners.get(type) ?? []
+      list.push(fn)
+      listeners.set(type, list)
+    },
+    dispatchEvent() {},
+    requestAnimationFrame() {}
+  }
+  const fakeDocument = { documentElement: docEl, hidden: true }
+  const fakeCustomEvent = class {
+    constructor(
+      public type: string,
+      public init?: unknown
+    ) {}
+  }
+
+  // Execute the injected bridge in an isolated function scope against fake window/document.
+  new Function('window', 'document', 'CustomEvent', 'setTimeout', match[1])(
+    fakeWindow,
+    fakeDocument,
+    fakeCustomEvent,
+    () => {}
+  )
+
+  const axome = fakeWindow.axome as { onPointer: (fn: (p: unknown) => void) => () => void }
+  assert.equal(typeof axome.onPointer, 'function')
+
+  const received: unknown[] = []
+  const stop1 = axome.onPointer((p) => received.push(p))
+  const stop2 = axome.onPointer(() => {})
+  assert.deepEqual(posted, [{ type: 'axome:pointer-subscribe', enabled: true }])
+
+  const onMessage = listeners.get('message')?.[0]
+  assert.ok(onMessage, 'bridge must listen for message events')
+
+  // Untrusted source must be ignored.
+  onMessage({ source: {}, data: { type: 'axome:pointer', event: 'pointermove', x: 1, y: 2, inside: true } })
+  assert.equal(received.length, 0)
+
+  // Parent pointer event is normalized and delivered.
+  onMessage({
+    source: parent,
+    data: {
+      type: 'axome:pointer',
+      event: 'pointermove',
+      x: 42,
+      y: 18,
+      inside: true,
+      buttons: 1,
+      pointerId: 7,
+      pointerType: 'mouse'
+    }
+  })
+  assert.deepEqual(received, [
+    { type: 'pointermove', x: 42, y: 18, inside: true, buttons: 1, pointerId: 7, pointerType: 'mouse' }
+  ])
+
+  // Unsubscribing one of two listeners stays subscribed; unsubscribing the last sends enabled: false.
+  stop1()
+  assert.equal(posted.length, 1)
+  stop2()
+  assert.deepEqual(posted.at(-1), { type: 'axome:pointer-subscribe', enabled: false })
+  // Calling disposer twice is a no-op.
+  stop2()
+  assert.equal(posted.length, 2)
 })
 
 test('toBridgeState exposes polarity, chat states, derived layout geometry, CSS variables, and palette colors', () => {

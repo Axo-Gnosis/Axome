@@ -79,20 +79,17 @@ Set on `:root` (`<html>`):
 - Listen to `window.addEventListener('axome:change', (e) => { const state = e.detail; ... })` to react live to any theme, layout, or chat-state update. `window.axome` is already populated before your script runs, so read it on startup AND listen to `axome:change`.
 
 ### 3. Optional pointer input
-The iframe still has `pointer-events: none`, so it never steals clicks from the chat. To receive pointer input without changing that, opt in explicitly:
+The iframe stays `pointer-events: none` so it never steals clicks from the chat. To react to pointer input inside the chat pane without changing that, subscribe through `window.axome.onPointer(fn)`:
 ```js
-window.parent.postMessage({ type: 'axome:pointer-subscribe', enabled: true }, '*')
-// Send enabled: false to unsubscribe.
-window.addEventListener('message', (event) => {
-  const data = event.data
-  if (!data || data.type !== 'axome:pointer') return
-  // data.event: pointermove | pointerdown | pointerup | pointerleave
-  // data.x/data.y: coordinates relative to this background iframe
-  // data.inside: whether the pointer is inside the iframe bounds
-  // data.buttons, data.pointerId, data.pointerType
+const stopPointer = window.axome.onPointer((p) => {
+  // p.type: 'pointermove' | 'pointerdown' | 'pointerup' | 'pointercancel' | 'pointerleave'
+  // p.x / p.y: coordinates relative to this background
+  // p.inside: true while the pointer is inside the chat pane, false on leave/cancel
+  // p.buttons, p.pointerId, p.pointerType
 })
+// Call stopPointer() to unsubscribe when no longer needed.
 ```
-Axome throttles forwarded movement to animation frames. Pointer messages are observational only; they do not cancel or prevent the originating UI event.
+Axome scopes forwarded events to the chat pane, throttles movement to animation frames, and emits `pointerleave` when the cursor exits the chat pane or the window loses focus. Pointer events are observational only; they never cancel or block the chat UI.
 
 ## Visual & performance guidelines
 

@@ -201,7 +201,25 @@ function buildPreamble(initialState: BackgroundBridgeState): string {
   const scheme = initialState.polarity === 'light' ? 'light' : 'dark'
   const ground = initialState.colors.ground
   const bridge = `(function(){
-var sentErr=false,sentReady=false;
+var sentErr=false,sentReady=false,ptrListeners=[],ptrSub=false;
+function setPtrSub(on){
+if(ptrSub===on)return;
+ptrSub=on;
+try{window.parent.postMessage({type:'axome:pointer-subscribe',enabled:on},'*');}catch(_){}
+}
+function onPointer(fn){
+if(typeof fn!=='function')return function(){};
+ptrListeners.push(fn);
+setPtrSub(true);
+var active=true;
+return function(){
+if(!active)return;
+active=false;
+var i=ptrListeners.indexOf(fn);
+if(i!==-1)ptrListeners.splice(i,1);
+if(!ptrListeners.length)setPtrSub(false);
+};
+}
 function apply(s){
 if(!s||typeof s!=='object')return;
 var r=document.documentElement;
@@ -217,7 +235,7 @@ r.dataset.working=s.working?'true':'false';
 r.dataset.scrolled=s.scrolled?'true':'false';
 r.dataset.reducedMotion=s.reducedMotion?'true':'false';
 if(typeof s.mode==='string'&&s.mode){r.dataset.mode=s.mode;}else{delete r.dataset.mode;}
-var detail={polarity:s.polarity,active:!!s.active,working:!!s.working,phase:r.dataset.phase,turnCount:Number(s.turnCount)||0,scrolled:!!s.scrolled,mode:typeof s.mode==='string'&&s.mode?s.mode:null,reducedMotion:!!s.reducedMotion,layout:s.layout||{},colors:s.colors||{}};
+var detail={polarity:s.polarity,active:!!s.active,working:!!s.working,phase:r.dataset.phase,turnCount:Number(s.turnCount)||0,scrolled:!!s.scrolled,mode:typeof s.mode==='string'&&s.mode?s.mode:null,reducedMotion:!!s.reducedMotion,layout:s.layout||{},colors:s.colors||{},onPointer:onPointer};
 window.axome=detail;
 window.dispatchEvent(new CustomEvent('axome:change',{detail:detail}));
 }
@@ -233,7 +251,15 @@ try{window.parent.postMessage({type:'axome:ready'},'*');}catch(_){}
 }
 window.addEventListener('error',function(e){fail(e&&e.message?e.message:'Script error');});
 window.addEventListener('unhandledrejection',function(e){var r=e&&e.reason;fail(r&&r.message?r.message:r||'Unhandled rejection');});
-window.addEventListener('message',function(e){if(e.source===window.parent&&e.data&&e.data.type==='axome:state')apply(e.data);});
+window.addEventListener('message',function(e){
+if(e.source!==window.parent||!e.data||typeof e.data!=='object')return;
+if(e.data.type==='axome:state')apply(e.data);
+else if(e.data.type==='axome:pointer'&&ptrListeners.length){
+var p={type:e.data.event,x:e.data.x,y:e.data.y,inside:!!e.data.inside,buttons:e.data.buttons,pointerId:e.data.pointerId,pointerType:e.data.pointerType};
+var snapshot=ptrListeners.slice();
+for(var i=0;i<snapshot.length;i++){try{snapshot[i](p);}catch(err){fail(err&&err.message?err.message:err);}}
+}
+});
 apply(${initialJson});
 window.addEventListener('load',function(){
 if(typeof requestAnimationFrame==='function'&&!document.hidden){requestAnimationFrame(function(){requestAnimationFrame(ready);});setTimeout(ready,500);}

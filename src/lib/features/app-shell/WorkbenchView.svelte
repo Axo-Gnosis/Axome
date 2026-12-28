@@ -86,6 +86,7 @@
 
   let effectiveRightRatio = $derived(customSplitRatio ?? 52)
   let chatBackground = $state.raw<ChatBackgroundState | null>(null)
+  let chatPaneEl = $state<HTMLDivElement | null>(null)
 
   $effect.pre(() => {
     const path = focusedFolderPath
@@ -114,6 +115,7 @@
       <!-- isolate scopes ChatBackground's negative z-index so it paints above bg-ground but under ChatSurface,
            while staying mounted across chat switches so iframes and WebGL canvases don't reload. -->
       <div
+        bind:this={chatPaneEl}
         class="relative isolate flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-ground"
         role="region"
         aria-label="Workbench surface"
@@ -128,6 +130,7 @@
             scrolled={chatBackground.scrolled}
             mode={chatBackground.mode}
             layout={chatBackground.layout}
+            pointerTarget={chatPaneEl}
           />
         {/if}
         {#if chatEntry}
