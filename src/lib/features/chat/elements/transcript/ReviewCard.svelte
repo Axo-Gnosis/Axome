@@ -1,13 +1,16 @@
 <script lang="ts">
+  import { untrack } from 'svelte'
   import MarkdownRenderer from '$lib/features/chat/markdown/MarkdownRenderer.svelte'
   import { Button } from '$lib/components/ui/button'
   import { Textarea } from '$lib/components/ui/input'
   import type { ChatReview } from '$lib/types/backend'
   import { KeyHint } from '$lib/components/ui/kbd'
   import { chatShortcut } from '$lib/features/chat/keymap/bindings.svelte'
+  import { getConversationScroll } from '$lib/features/chat/elements/conversation/scrollContext'
   import { getTranscriptNav } from '$lib/features/chat/keymap/nav.svelte'
   import { getChatKeys } from '$lib/features/chat/keymap/router.svelte'
   import { ReviewAction } from '$lib/features/chat/reviewAction.svelte'
+  import { isEditableElement } from '$lib/utils/dom'
 
   type Action = () => Promise<string | null>
 
@@ -32,6 +35,7 @@
 
   const id = $props.id()
   const nav = getTranscriptNav()
+  const scroll = getConversationScroll()
   const keys = getChatKeys()
   let feedbackField = $state<HTMLTextAreaElement | null>(null)
   let feedback = $state('')
@@ -68,8 +72,10 @@
   }))}
   {@attach keys.scope(() => ({ commands: { dismiss: () => void dismiss() } }))}
   {@attach (element) => {
-    // Never steal focus from text the user is typing; they can click into the card instead.
-    if (!document.activeElement?.closest('input, textarea, select, [contenteditable="true"]')) nav.focus(element)
+    // Never steal focus from text the user is typing or hijack scroll while reading earlier turns.
+    if (untrack(() => scroll.isFollowing()) && !isEditableElement(document.activeElement)) {
+      nav.focus(element)
+    }
   }}
 >
   <span class="text-sm text-muted">Review <span class="font-mono text-fg">{review.mode}</span> result</span>

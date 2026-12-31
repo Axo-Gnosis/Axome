@@ -290,6 +290,12 @@
   --shiki-ansi-bright-white: #ffffff;
 }
 
+:root[data-theme-switching] *,
+:root[data-theme-switching] *::before,
+:root[data-theme-switching] *::after {
+  transition: none !important;
+}
+
 /* ── Monaco dirty-diff gutter and peek ─────────────────────────────── */
 
 .monaco-editor .axome-dirty-diff-glyph {

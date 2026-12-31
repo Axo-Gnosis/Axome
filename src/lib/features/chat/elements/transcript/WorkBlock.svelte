@@ -14,7 +14,6 @@
   import { chatShortcut } from '$lib/features/chat/keymap/bindings.svelte'
   import type { BlockView } from '$lib/features/chat/view'
   import { cn } from '$lib/utils/cn'
-  import { disclose } from './disclose'
   import { countsLabel, workCounts, type TranscriptStep, type WorkSegment } from './groupSteps'
 
   let {
@@ -122,7 +121,7 @@
     </button>
   {/if}
   {#if expandable && open}
-    <div data-disclose transition:disclose={{ duration: 150 }} class={cn('min-w-0 pb-1.5', !bare && 'pt-0.5')}>
+    <div class={cn('min-w-0 pb-1.5', !bare && 'pt-0.5')}>
       <div class="relative flex min-w-0 flex-col gap-0.5">
         {#each segment.steps as step (step.id)}{@render render(step)}{/each}
       </div>

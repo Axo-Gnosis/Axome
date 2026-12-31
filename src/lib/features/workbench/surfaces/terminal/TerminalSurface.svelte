@@ -12,6 +12,7 @@
   import { forgetTerminalTab, stopTerminal } from '$lib/features/workbench/actions.svelte'
   import type { TerminalTab } from '$lib/features/workbench/model'
   import { getErrorMessage } from '$lib/utils/client-error'
+  import { isEditingElsewhere } from '$lib/utils/dom'
   import { getTerminalManager } from './manager'
 
   let props: { tab: TerminalTab } | { preview: TerminalDescriptor } = $props()
@@ -23,16 +24,6 @@
   let error = $state<string | null>(null)
   let reconnecting = $state(false)
   const dropActive = $derived(live && isTerminalDropActive(key))
-
-  /** Typing elsewhere keeps its focus; otherwise a shown terminal takes it. */
-  function editingElsewhere(container: HTMLElement): boolean {
-    const active = document.activeElement
-    return (
-      active instanceof HTMLElement &&
-      !container.contains(active) &&
-      (active.isContentEditable || active.matches('input, textarea'))
-    )
-  }
 
   // Mount attaches and unmount detaches; neither stops the run.
   function attachTerminal(container: HTMLDivElement) {
@@ -69,7 +60,7 @@
         if (cancelled || !ready) return
         void mount.attachRun().catch(onError)
         requestAnimationFrame(() => {
-          if (!cancelled && !editingElsewhere(container)) manager.focus()
+          if (!cancelled && !isEditingElsewhere(container)) manager.focus()
         })
       })
       .catch(onError)

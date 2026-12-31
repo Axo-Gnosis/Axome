@@ -84,7 +84,7 @@ function plan(id: string, steps: ChatStepItem[], callId: string | null = null): 
 }
 const times = { timestamp: null }
 const boundaries: Step[] = [
-  { id: 'text', entryId: 'text', ...times, kind: 'text', text: 'Between calls', inToolUse: false },
+  { id: 'text', entryId: 'text', ...times, kind: 'text', text: 'Between calls' },
   { id: 'notice', entryId: 'notice', ...times, kind: 'notice', notice: { kind: 'host', text: 'Notice' } }
 ]
 
@@ -143,36 +143,36 @@ test('a record-bearing send remains a normal tool step instead of a receipt or j
   assert.deepEqual(segmentSteps(grouped, none), [work('work:send', [send])])
 })
 
-test('standalone text stays visible in chronological order while toolUse chatter folds inside its active work step', () => {
+test('all assistant text stays visible in chronological order and is never folded into work', () => {
   const intro: Step = {
     id: 'intro',
     entryId: 'intro',
     ...times,
     kind: 'text',
-    text: 'Looking into it',
-    inToolUse: false
+    text: 'Looking into it'
   }
-  const leak: Step = {
-    id: 'leak',
-    entryId: 'leak',
+  const mid: Step = {
+    id: 'mid',
+    entryId: 'mid',
     ...times,
     kind: 'text',
-    text: ', "timeout_ms": 5000}}',
-    inToolUse: true
+    text: 'Checking the next file'
   }
-  const answer: Step = { id: 'answer', entryId: null, ...times, kind: 'text', text: 'Done', inToolUse: false }
+  const answer: Step = { id: 'answer', entryId: null, ...times, kind: 'text', text: 'Done' }
   const steps = groupSteps([
     intro,
     plan('p1', [{ title: 'Patch bridge', status: 'inProgress' }]),
     thinking('thought', 'Thinking'),
     tool('a'),
-    leak,
+    mid,
     tool('b'),
     answer
   ])
   assert.deepEqual(segmentSteps(steps, none), [
     intro,
-    work('work:thought', [thought('thought', 'Thinking'), tool('a'), leak, tool('b')], 'Patch bridge', 'inProgress'),
+    work('work:thought', [thought('thought', 'Thinking'), tool('a')], 'Patch bridge', 'inProgress'),
+    mid,
+    work('work:b', [tool('b')], 'Patch bridge', 'inProgress'),
     answer
   ])
   assert.deepEqual(segmentSteps([], none), [])
@@ -407,7 +407,7 @@ test('only marked failed calls break groups and folds, including coordination re
   assert.equal(toolHeader(successful, '/repo').blocked, null)
 })
 
-const text = (id: string, inToolUse = false): Step => ({ id, entryId: id, ...times, kind: 'text', text: id, inToolUse })
+const text = (id: string): Step => ({ id, entryId: id, ...times, kind: 'text', text: id })
 const notice = (id: string, value: ChatNotice): Step => ({ id, entryId: id, ...times, kind: 'notice', notice: value })
 const child = (jobId: string, note: boolean): ChatDeliverable => ({
   kind: 'child',
@@ -752,6 +752,60 @@ test('turnSections folds work stretches independently around standalone replies 
     { kind: 'segment', segment: titled }
   ])
   assert.deepEqual(turnSections([calls, titled], true), [{ kind: 'work', index: 0, segments: [calls, titled] }])
+})
+
+test('turnSections breaks around standalone ask and yield without swallowing preceding prose or prompts', () => {
+  const askCall = done('ask', 'ask', { prompt: 'Choose one' }, null)
+  const yieldCall = done('yield', 'yield', {}, null)
+  const promptText = text('prompt')
+  const handoffText = text('handoff')
+
+  const askSegments = segmentSteps(groupSteps([thinking('t', 'Weighing options'), promptText, askCall]), none)
+  assert.deepEqual(
+    askSegments.map((segment) => segment.kind),
+    ['work', 'text', 'tool']
+  )
+  assert.deepEqual(turnSections(askSegments, false), [
+    { kind: 'segment', segment: askSegments[0] },
+    { kind: 'segment', segment: askSegments[1] },
+    { kind: 'segment', segment: askSegments[2] }
+  ])
+
+  const yieldSegments = segmentSteps(groupSteps([handoffText, yieldCall]), none)
+  assert.deepEqual(
+    yieldSegments.map((segment) => segment.kind),
+    ['text', 'receipt']
+  )
+  assert.deepEqual(turnSections(yieldSegments, false), [
+    { kind: 'segment', segment: yieldSegments[0] },
+    { kind: 'segment', segment: yieldSegments[1] }
+  ])
+
+  const callsBefore = work('work:before', [tool('before')])
+  const callsAfter = work('work:after', [tool('after')])
+  const askSeg = segmentSteps(groupSteps([askCall]), none)[0]
+  const yieldSeg = segmentSteps(groupSteps([yieldCall]), none)[0]
+
+  assert.deepEqual(turnSections([callsBefore, askSeg, callsAfter], false), [
+    { kind: 'work', index: 0, segments: [callsBefore] },
+    { kind: 'segment', segment: askSeg },
+    { kind: 'segment', segment: callsAfter }
+  ])
+  assert.deepEqual(turnSections([callsBefore, askSeg, callsAfter], true), [
+    { kind: 'work', index: 0, segments: [callsBefore] },
+    { kind: 'segment', segment: askSeg },
+    { kind: 'work', index: 1, segments: [callsAfter] }
+  ])
+  assert.deepEqual(turnSections([callsBefore, yieldSeg, callsAfter], false), [
+    { kind: 'work', index: 0, segments: [callsBefore] },
+    { kind: 'segment', segment: yieldSeg },
+    { kind: 'segment', segment: callsAfter }
+  ])
+  assert.deepEqual(turnSections([callsBefore, yieldSeg, callsAfter], true), [
+    { kind: 'work', index: 0, segments: [callsBefore] },
+    { kind: 'segment', segment: yieldSeg },
+    { kind: 'work', index: 1, segments: [callsAfter] }
+  ])
 })
 
 test('promoted codemode script folds into a command JobStep even with pre-promotion files', () => {

@@ -294,7 +294,6 @@ fn activity_base(entry: &Entry) -> Option<&axo::store::EntryBase> {
         | Entry::ChildStart { base, .. }
         | Entry::JobEnd { base, .. }
         | Entry::Compaction { base, .. }
-        | Entry::BranchSummary { base, .. }
         | Entry::FileRestore { base, .. } => Some(base),
         Entry::Message { .. }
         | Entry::SessionInfo { .. }
@@ -356,7 +355,6 @@ fn parse_row(path: &Path) -> std::io::Result<(HistoryRow, Option<DateTime<Utc>>)
                     "\"type\":\"child_start\"",
                     "\"type\":\"job_end\"",
                     "\"type\":\"compaction\"",
-                    "\"type\":\"branch_summary\"",
                     "\"type\":\"file_restore\"",
                 ]
                 .iter()

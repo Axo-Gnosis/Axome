@@ -1,7 +1,16 @@
 import { flushSync } from 'svelte'
+import { isInteractiveControl } from '$lib/utils/dom'
 import type { Turn } from '../../turns'
 import type { TranscriptScrollState } from './scrollAnchor'
 import { TurnLayout } from './turnLayout'
+
+const POINTER_DRAG_THRESHOLD = 4
+
+export { isInteractiveControl }
+
+export function movedPastDragThreshold(startX: number, startY: number, x: number, y: number): boolean {
+  return Math.hypot(x - startX, y - startY) >= POINTER_DRAG_THRESHOLD
+}
 
 function turnId(node: Node | null): string | null {
   const el = node instanceof Element ? node : node?.parentElement
@@ -64,6 +73,11 @@ export class TurnWindow {
   get firstHeight() {
     void this.#version
     return this.#heights.get(this.turns()[0]?.id)
+  }
+
+  get totalHeight() {
+    void this.#version
+    return this.#layout.offsets[this.#layout.turns.length] ?? 0
   }
 
   follow() {
@@ -162,14 +176,40 @@ export class TurnWindow {
       } else this.#selection = null
     }
     doc.addEventListener('selectionchange', select, { signal })
+    let pendingPointer: { id: string; x: number; y: number; pointerId: number } | null = null
+    const stopTrackingMove = () => {
+      if (!pendingPointer) return
+      pendingPointer = null
+      doc.removeEventListener('pointermove', onPointerMove)
+    }
+    const onPointerMove = (e: PointerEvent) => {
+      if (!pendingPointer || e.pointerId !== pendingPointer.pointerId) return
+      if (e.buttons === 0) {
+        stopTrackingMove()
+        return
+      }
+      if (movedPastDragThreshold(pendingPointer.x, pendingPointer.y, e.clientX, e.clientY)) {
+        this.#pointer = pendingPointer.id
+        stopTrackingMove()
+      }
+    }
     content.addEventListener(
       'pointerdown',
       (e) => {
-        if (e.button === 0 && e.pointerType === 'mouse') this.#pointer = turnId(e.target as Node)
+        if (e.button !== 0 || e.pointerType !== 'mouse' || isInteractiveControl(e.target)) return
+        const id = turnId(e.target as Node)
+        if (!id) {
+          stopTrackingMove()
+          return
+        }
+        const hadPending = pendingPointer !== null
+        pendingPointer = { id, x: e.clientX, y: e.clientY, pointerId: e.pointerId }
+        if (!hadPending) doc.addEventListener('pointermove', onPointerMove, { signal })
       },
       { signal }
     )
     const release = () => {
+      stopTrackingMove()
       if (!this.#pointer) return
       this.#pointer = null
       select()
@@ -186,7 +226,27 @@ export class TurnWindow {
       },
       { signal }
     )
-    content.addEventListener('focusin', (e) => (this.#focus = within(e.target as Node)), { signal })
-    content.addEventListener('focusout', (e) => (this.#focus = within(e.relatedTarget as Node | null)), { signal })
+    content.addEventListener(
+      'focusin',
+      (e) => {
+        const next = within(e.target as Node)
+        if (next !== this.#focus) {
+          this.#commitMeasurements()
+          this.#focus = next
+        }
+      },
+      { signal }
+    )
+    content.addEventListener(
+      'focusout',
+      (e) => {
+        const next = within(e.relatedTarget as Node | null)
+        if (next !== this.#focus) {
+          this.#commitMeasurements()
+          this.#focus = next
+        }
+      },
+      { signal }
+    )
   }
 }

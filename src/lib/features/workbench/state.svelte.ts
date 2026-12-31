@@ -21,6 +21,7 @@ import {
   getSelectedItem,
   getSelectionRevision,
   removeOpenItems,
+  requestComposerFocus,
   retainChat,
   retainDraft,
   retainSeed,
@@ -99,6 +100,7 @@ export function recoverSeed(id: ChatItemId): Promise<ChatItemId | null> {
       const controller = chats.getController(id)!
       // A new surface attaches on mount, but a previously failed attachment needs an explicit retry.
       if (controller.connection === 'closed') void controller.attach().catch(() => {})
+      requestComposerFocus(item.key)
       return id
     },
     { when: () => !!getRecoverableSeed(id) }
@@ -182,6 +184,7 @@ export async function startBackgroundCreatorChat(): Promise<ChatItemId | null> {
           const id = selectChatItem(existing)
           const existingController = chats.getController(id)
           if (existingController?.connection === 'closed') void existingController.attach().catch(() => {})
+          requestComposerFocus(id)
           return id
         },
         { resolve: true }
@@ -200,6 +203,7 @@ export async function startBackgroundCreatorChat(): Promise<ChatItemId | null> {
       (path) => {
         const id = selectChatItem(retainSeed(path, 'Background'))
         chats.getController(id)!.draft = seed
+        requestComposerFocus(id)
         return id
       },
       { resolve: true }
@@ -348,6 +352,8 @@ function selectDraft(path: string, parts: ChatPart[], seed: ChatPart[] = []): bo
   if (parts.length || seed.length) {
     controller.draft = hasContent(controller.draft) ? [...controller.draft, ...parts, ...seed] : [...parts, ...seed]
   }
+  if (controller.connection === 'closed') void controller.attach().catch(() => {})
+  requestComposerFocus(id)
   return true
 }
 

@@ -974,7 +974,6 @@ impl AppState {
                             | axome_protocol::chat::ChatEntryBody::Assistant { .. }
                             | axome_protocol::chat::ChatEntryBody::Notice { .. }
                             | axome_protocol::chat::ChatEntryBody::Compaction { .. }
-                            | axome_protocol::chat::ChatEntryBody::BranchSummary { .. }
                     )
                 })
         })
@@ -1652,7 +1651,6 @@ fn is_conversational_entry(body: &ChatEntryBody) -> bool {
         ChatEntryBody::User { .. }
             | ChatEntryBody::Assistant { .. }
             | ChatEntryBody::Compaction { .. }
-            | ChatEntryBody::BranchSummary { .. }
             | ChatEntryBody::BackendChange { .. }
     )
 }

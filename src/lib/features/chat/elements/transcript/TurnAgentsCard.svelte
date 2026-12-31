@@ -17,7 +17,6 @@
   import Icon from '$lib/icons/Icon.svelte'
   import type { ChatBoardParticipant, ChatBoardTeamSummary, ChatJob } from '$lib/types/backend'
   import { AlertCircleIcon, Cancel01Icon, CheckmarkCircle02Icon, HashIcon } from '@hugeicons/core-free-icons'
-  import { disclose } from './disclose'
   import { getTranscriptRowMemory } from './rowMemory.svelte'
 
   let {
@@ -161,7 +160,7 @@
     </div>
 
     {#if open}
-      <div data-disclose transition:disclose class="flex flex-col border-t border-edge bg-ground py-1">
+      <div class="flex flex-col border-t border-edge bg-ground py-1">
         {#each teams as team, idx (team.key)}
           <div class={idx > 0 ? 'mt-1 border-t border-edge/60 pt-1' : ''}>
             <div class="flex items-center gap-1.5 px-2.5 py-1 text-2xs">

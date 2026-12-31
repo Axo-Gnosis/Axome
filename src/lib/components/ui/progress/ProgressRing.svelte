@@ -5,7 +5,7 @@
     base: 'shrink-0',
     variants: {
       tone: {
-        muted: 'text-muted',
+        muted: '',
         warning: 'text-warning',
         danger: 'text-danger'
       }
@@ -53,14 +53,17 @@
   class={cn(progressRingVariants({ tone }), className)}
   {...rest}
 >
-  <circle cx="12" cy="12" r="9" class="text-edge" stroke="currentColor" />
-  <circle
-    cx="12"
-    cy="12"
-    r="9"
-    stroke="currentColor"
-    stroke-dasharray={circumference}
-    stroke-dashoffset={circumference * (1 - clampedValue)}
-    transform="rotate(-90 12 12)"
-  />
+  <circle cx="12" cy="12" r="9" class="text-fg/30" stroke="currentColor" />
+  {#if clampedValue > 0}
+    <circle
+      cx="12"
+      cy="12"
+      r="9"
+      stroke="currentColor"
+      stroke-linecap="round"
+      stroke-dasharray={circumference}
+      stroke-dashoffset={circumference * (1 - clampedValue)}
+      transform="rotate(-90 12 12)"
+    />
+  {/if}
 </svg>

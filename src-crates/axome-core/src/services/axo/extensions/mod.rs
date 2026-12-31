@@ -1026,6 +1026,8 @@ impl AxoService {
                 .lock()
                 .values()
                 .any(|live| live.root_id.is_none() && live.folder == folder)
+            // Keep the scope active while create/reopen/fork hold it with `mutation` dropped.
+            || self.opening_folders.lock().get(folder).copied().unwrap_or(0) > 0
             || !self.scope_release_deferred.lock().remove(folder)
         {
             return;

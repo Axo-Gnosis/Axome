@@ -36,7 +36,6 @@
     DollarCircleIcon,
     GitForkIcon,
     InfoIcon,
-    Message01Icon,
     SigmaIcon,
     TriangleAlertIcon
   } from '@hugeicons/core-free-icons'
@@ -46,7 +45,6 @@
   import { cn } from '$lib/utils/cn'
   import ThinkingBlock from './ThinkingBlock.svelte'
   import NoticeBlock from './NoticeBlock.svelte'
-  import RailItem from './RailItem.svelte'
   import ToolBlock from './ToolBlock.svelte'
   import YieldReceipt from './YieldReceipt.svelte'
   import ReceiptRow from './ReceiptRow.svelte'
@@ -59,7 +57,6 @@
   import ToolGroup from './ToolGroup.svelte'
   import WorkBlock from './WorkBlock.svelte'
   import WorkingIndicator from './WorkingIndicator.svelte'
-  import { disclose } from './disclose'
   import { getTranscriptRowMemory } from './rowMemory.svelte'
   import {
     bandHasEntry,
@@ -216,12 +213,9 @@
   const reviews = $derived(controller.state?.live.reviews ?? [])
   const canReview = $derived(controller.connection === 'live' && !controller.readOnly && !controller.busy)
   const retry = $derived(turn.running ? (controller.state?.live.retry ?? null) : null)
-  // Prefer standalone replies for Copy, falling back to all text when a turn has only tool-turn text.
-  const copyText = $derived.by(() => {
-    const replies = turn.steps.flatMap((step) => (step.kind === 'text' && !step.inToolUse ? [step.text] : []))
-    const source = replies.length ? replies : turn.steps.flatMap((step) => (step.kind === 'text' ? [step.text] : []))
-    return source.join('\n\n')
-  })
+  const copyText = $derived.by(() =>
+    turn.steps.flatMap((step) => (step.kind === 'text' ? [step.text] : [])).join('\n\n')
+  )
   const usage = $derived.by(() => {
     if (!turn.assistants.length) return null
     const sum: ChatUsage = {
@@ -330,18 +324,7 @@
 
 {#snippet render(step: TranscriptStep)}
   {#if step.kind === 'text'}
-    {#if step.inToolUse}
-      <RailItem icon={Message01Icon} viewId={step.id}>
-        <div class="min-w-0 py-0.5 text-xs leading-normal text-muted">
-          {@render textResponse(
-            step,
-            'gap-1.5 [&_.markdown-body]:text-xs! [&_.markdown-body]:leading-normal! [&_.markdown-body]:text-muted! [&_.markdown-body>:first-child]:mt-0! [&_.markdown-body>:last-child]:mb-0!'
-          )}
-        </div>
-      </RailItem>
-    {:else}
-      {@render textResponse(step)}
-    {/if}
+    {@render textResponse(step)}
   {:else if step.kind === 'thinking'}
     <ThinkingBlock thought={step} view={overrides[step.id] ?? detailView} {onView} {folderPath} {sessionId} />
   {:else if step.kind === 'toolGroup'}
@@ -488,8 +471,6 @@
       {#if foldOpen}
         <div
           data-slot="turn-work"
-          data-disclose
-          transition:disclose={{ duration: 150 }}
           class={cn('flex min-w-0 flex-col gap-3', TIGHT, !turn.running && '-mt-3')}
         >
           {#each group as segment (segment.id)}{@render item(segment, sole)}{/each}

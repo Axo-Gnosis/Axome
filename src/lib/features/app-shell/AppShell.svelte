@@ -24,6 +24,7 @@
   } from '$lib/features/settings/state/typography.svelte'
   import {
     applyDocumentTheme,
+    applyThemePayload,
     getDerivedTheme,
     initSystemColorSchemeListener,
     isThemeReady,
@@ -104,9 +105,7 @@
         refreshChatModels(event)
         refreshShellListings(event)
       }),
-      backend.theme.onChanged(
-        () => void loadThemeFile().catch((error) => console.warn('Failed to reload theme.jsonc', error))
-      ),
+      backend.theme.onChanged((payload) => applyThemePayload(payload)),
       backend.backgrounds.onChanged(
         () => void loadBackgrounds().catch((error) => console.warn('Failed to reload backgrounds', error))
       ),

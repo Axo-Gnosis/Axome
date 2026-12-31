@@ -149,12 +149,70 @@ export function captureToggleAnchor(viewport: HTMLElement, target: HTMLElement):
   return { candidates }
 }
 
-export function restoreScrollAnchor(viewport: HTMLElement, anchor: ScrollAnchor, pendingScroll = 0): void {
+export type ReadingMode = 'follow' | 'anchor'
+
+export interface ScrollTransitionInput {
+  mode: ReadingMode
+  scrollTop: number
+  scrollHeight: number
+  clientHeight: number
+  lastScrollTop: number
+  lastScrollHeight: number
+  /** True when viewport scrollTop increased since the previous scroll sample (including user, focus, or anchor scrolls). */
+  userScrolledDown: boolean
+  nearBottomThreshold?: number
+}
+
+/** Explicit reading-mode transitions; layout shrink clamping never flips 'anchor' to 'follow'. */
+export function nextReadingModeOnScroll(input: ScrollTransitionInput): ReadingMode {
+  const {
+    mode,
+    scrollTop,
+    scrollHeight,
+    clientHeight,
+    lastScrollTop,
+    lastScrollHeight,
+    userScrolledDown,
+    nearBottomThreshold = 32
+  } = input
+  const nearBottom = scrollHeight - scrollTop - clientHeight <= nearBottomThreshold
+  const shrank = Number.isFinite(lastScrollHeight) && scrollHeight < lastScrollHeight - 0.5
+  const maxTop = Math.max(0, scrollHeight - clientHeight)
+  const clampedToMax = Number.isFinite(lastScrollTop) && lastScrollTop > maxTop && Math.abs(scrollTop - maxTop) < 1
+
+  if (mode === 'follow') {
+    if (!nearBottom && Number.isFinite(lastScrollTop) && scrollTop < lastScrollTop - 0.5) {
+      return 'anchor'
+    }
+    return 'follow'
+  }
+
+  if (shrank || clampedToMax) return 'anchor'
+  if (userScrolledDown && nearBottom) return 'follow'
+  return 'anchor'
+}
+
+/** Keep short chats padded so Turn 1 rests at the bottom; keep long chats fixed at 16px. */
+export function computeOverscrollTop(
+  viewportHeight: number,
+  firstHeight: number | undefined,
+  totalHeight: number,
+  rail: boolean
+): number {
+  if (!rail || !firstHeight || viewportHeight <= 0) return 16
+  // TurnLayout offsets[n] includes a trailing 16px gap; DOM adds 16px top + 8px bottom padding (net +8px).
+  if (totalHeight + 8 >= viewportHeight) return 16
+  return Math.max(16, Math.ceil(viewportHeight - 8 - firstHeight))
+}
+
+export function restoreScrollAnchor(viewport: HTMLElement, anchor: ScrollAnchor, pendingScroll = 0): boolean {
   const pending = Number.isFinite(pendingScroll) ? pendingScroll : 0
   const candidate = anchor.candidates.find(
     ({ element }) => element.isConnected && element.getClientRects().length > 0 && viewport.contains(element)
   )
-  if (candidate) offsetFromTop(viewport, candidate.element, candidate.offset - pending)
+  if (!candidate) return false
+  offsetFromTop(viewport, candidate.element, candidate.offset - pending)
+  return true
 }
 
 function offsetFromTop(viewport: HTMLElement, element: HTMLElement, offset: number): void {

@@ -295,7 +295,6 @@ fn maintenance(kind: MaintenanceKind) -> ChatMaintenance {
     match kind {
         MaintenanceKind::Compact => ChatMaintenance::Compact,
         MaintenanceKind::Shake => ChatMaintenance::Shake,
-        MaintenanceKind::BranchSummary => ChatMaintenance::BranchSummary,
         MaintenanceKind::BackendSwitch => ChatMaintenance::BackendSwitch,
     }
 }
@@ -1099,7 +1098,6 @@ impl RelayState {
                     | Entry::Usage { .. }
                     | Entry::Side { .. }
                     | Entry::Compaction { .. }
-                    | Entry::BranchSummary { .. }
                     | Entry::Custom { .. }
                     | Entry::CustomMessage { .. }
                     | Entry::ContextEdit { .. }

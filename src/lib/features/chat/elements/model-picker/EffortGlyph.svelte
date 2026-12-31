@@ -103,7 +103,7 @@
     stroke-width="2.25"
     class={cn(
       'transition-colors duration-fast ease-out-quart',
-      level === '' ? 'stroke-subtle/70 [stroke-dasharray:2_2.5]' : 'stroke-edge-strong'
+      level === '' ? 'stroke-subtle/70 [stroke-dasharray:2_2.5]' : 'stroke-fg/30'
     )}
   />
 

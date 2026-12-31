@@ -12,7 +12,6 @@
   import { openChatDiff } from '$lib/features/workbench/surfaces/diff/service.svelte'
   import FileIcon from '$lib/icons/FileIcon.svelte'
   import type { ChatFileChange } from '$lib/types/backend'
-  import { disclose } from './disclose'
   import { getTranscriptRowMemory } from './rowMemory.svelte'
 
   let {
@@ -80,11 +79,7 @@
       </p>
     {/if}
     {#if open}
-      <div
-        data-disclose
-        transition:disclose
-        class="flex flex-col divide-y divide-edge/50 border-t border-edge bg-ground"
-      >
+      <div class="flex flex-col divide-y divide-edge/50 border-t border-edge bg-ground">
         {#each files as file (file.key)}
           {@const displayPath = changeDisplayPath(file, folderPath, sessionId)}
           <button

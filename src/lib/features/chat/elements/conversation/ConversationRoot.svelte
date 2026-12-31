@@ -16,12 +16,16 @@
     captureReadingPosition,
     captureScrollAnchor,
     captureToggleAnchor,
+    computeOverscrollTop,
     ExpansionAnchor,
+    nextReadingModeOnScroll,
     restoreReadingPosition,
     restoreScrollAnchor,
+    type ReadingMode,
     type ScrollAnchor,
     type TranscriptScrollState
   } from './scrollAnchor'
+  import { setConversationScroll } from './scrollContext'
   import { IconButton } from '$lib/components/ui/button'
   import type { Turn } from '$lib/features/chat/turns'
   import { interactiveTurnIds, type ChatController } from '../../controller.svelte'
@@ -31,6 +35,7 @@
   import { ArrowDown02Icon } from '@hugeicons/core-free-icons'
   import Icon from '$lib/icons/Icon.svelte'
   import { cn } from '$lib/utils/cn'
+  import { isEditableElement } from '$lib/utils/dom'
   import TurnRail from './TurnRail.svelte'
   import { setTranscriptRowMemory, type TranscriptRowMemory } from '../transcript/rowMemory.svelte'
 
@@ -144,7 +149,9 @@
       )
   )
   const pinned = $derived(controller ? interactiveTurnIds(controller, turns) : [])
-  let atBottom = $state(restoredReading === null)
+  let mode = $state<ReadingMode>(restoredReading === null ? 'follow' : 'anchor')
+  const atBottom = $derived(mode === 'follow')
+  setConversationScroll({ isFollowing: () => mode === 'follow' })
   let scrolled = $state(false)
   let activeTurnId = $state<string | null>(null)
   let viewportWidth = $state(0)
@@ -163,20 +170,24 @@
   })
   // Holds justify-end's top offset during disclosures on short chats so expanding pushes down, not up.
   let lockedSpacer = $state<number | null>(restoredReading?.spacer ?? null)
-  // Overscroll headroom so Turn 1's end can always rest at the bottom of the viewport like an only message.
+  // Overscroll headroom on short chats only so Turn 1's end can rest at the bottom of the viewport.
   let overscrollTop = $state(16)
   let anchor: ScrollAnchor | null = null
   const expansionAnchor = new ExpansionAnchor()
-  let changing = false
-  let preserving = false
   let revision = 0
   let userScrolling = false
   let dragging = false
   let scrollIdle: ReturnType<typeof setTimeout> | undefined
-  // Where our own correction (or browser clamping it absorbed) left scrollTop; scroll events landing elsewhere are navigation.
-  let settledTop = Number.NaN
+  // Last scrollTop/scrollHeight observed or applied by us; scroll events landing elsewhere are real navigation.
+  let lastScrollTop = Number.NaN
+  let lastScrollHeight = 0
   type Destination = { element: HTMLElement; edge: 'top' | 'bottom' }
   let destination: Destination | null = null
+
+  function recordScroll(scroller: HTMLElement, pending = 0) {
+    lastScrollTop = scroller.scrollTop - pending
+    lastScrollHeight = scroller.scrollHeight
+  }
 
   function destinationTop(scroller: HTMLElement, { element, edge }: Destination) {
     const box = scroller.getBoundingClientRect()
@@ -186,7 +197,7 @@
 
   function syncWindow() {
     if (!viewport || !row) return
-    if (atBottom) windowed.follow()
+    if (mode === 'follow') windowed.follow()
     else windowed.read(viewport.scrollTop - (lockedSpacer ?? overscrollTop))
   }
 
@@ -198,12 +209,14 @@
   function alignDestination() {
     if (!viewport || !destination?.element.isConnected) return cancelJump()
     const target = destination.element
+    const prevHeight = lastScrollHeight
     viewport.scrollTop = destinationTop(viewport, destination)
-    settledTop = viewport.scrollTop
-    atBottom = nearBottom(viewport)
+    const shrank = Number.isFinite(prevHeight) && viewport.scrollHeight < prevHeight - 0.5
+    mode = !shrank && nearBottom(viewport) ? 'follow' : 'anchor'
+    recordScroll(viewport)
     // Hand off stability to an anchor on the target turn and release the jump lock immediately;
     // leaving `destination` set would snap back here whenever layout resizes or the user scrolls down.
-    anchor = atBottom || !transcript ? null : captureToggleAnchor(viewport, target)
+    anchor = mode === 'follow' || !transcript ? null : captureToggleAnchor(viewport, target)
     cancelJump()
     rememberReading()
     syncWindow()
@@ -212,11 +225,30 @@
 
   function compensateLayout(scroller: HTMLElement): boolean {
     if (viewport !== scroller || destination) return false
-    const pending = userScrolling && Number.isFinite(settledTop) ? scroller.scrollTop - settledTop : 0
-    if (anchor) restoreScrollAnchor(scroller, anchor, pending)
-    else if (atBottom && !userScrolling) scroller.scrollTop = scroller.scrollHeight
-    else return false
-    settledTop = scroller.scrollTop - pending
+    const shrank = Number.isFinite(lastScrollHeight) && scroller.scrollHeight < lastScrollHeight - 0.5
+    const pending = userScrolling && !shrank && Number.isFinite(lastScrollTop) ? scroller.scrollTop - lastScrollTop : 0
+    if (mode === 'anchor') {
+      if (anchor && restoreScrollAnchor(scroller, anchor, pending)) {
+        recordScroll(scroller, pending)
+        syncWindow()
+        return true
+      }
+      anchor = null
+      if (!userScrolling) {
+        restorePosition()
+        if (anchor) rememberReading()
+        return true
+      }
+      if (transcript) {
+        anchor = captureScrollAnchor(scroller, transcript)
+        if (anchor) rememberReading()
+      }
+      return false
+    }
+    if (userScrolling) return false
+    scroller.scrollTop = scroller.scrollHeight
+    recordScroll(scroller)
+    syncWindow()
     return true
   }
 
@@ -228,16 +260,17 @@
     clearTimeout(scrollIdle)
     userScrolling = false
     dragging = false
-    if (viewport?.isConnected) settledTop = viewport.scrollTop
+    if (viewport?.isConnected) recordScroll(viewport)
   }
 
   /**
    * Whether a wheel will move this viewport. Wheels it can't act on (sideways, down while already following,
-   * or taken by a nested scroller) must not pause following, or the held-back growth lands as a jump later.
+   * up at scrollTop 0, or taken by a nested scroller) must not switch modes or pause following.
    */
   function wheelScrolls(event: WheelEvent, scroller: HTMLElement): boolean {
     const dy = event.deltaY
-    if (Math.abs(dy) <= Math.abs(event.deltaX) || (dy > 0 && atBottom)) return false
+    if (Math.abs(dy) <= Math.abs(event.deltaX)) return false
+    if ((dy > 0 && mode === 'follow') || (dy < 0 && scroller.scrollTop <= 0)) return false
     for (let el = event.target as Element | null; el && el !== scroller; el = el.parentElement) {
       if (el.scrollHeight <= el.clientHeight + 1 || !/auto|scroll/.test(getComputedStyle(el).overflowY)) continue
       if (dy < 0 ? el.scrollTop > 0 : el.scrollTop + el.clientHeight < el.scrollHeight - 1) return false
@@ -246,7 +279,6 @@
   }
 
   function beginUserScroll() {
-    preserving = false
     userScrolling = true
     revision++
     clearTimeout(scrollIdle)
@@ -259,8 +291,7 @@
 
   function syncOverscroll(): boolean {
     if (!viewport?.isConnected || !transcript?.isConnected) return false
-    const firstHeight = windowed.firstHeight
-    const next = firstHeight && rail ? Math.max(16, Math.ceil(viewport.clientHeight - 8 - firstHeight)) : 16
+    const next = computeOverscrollTop(viewport.clientHeight, windowed.firstHeight, windowed.totalHeight, rail)
     if (next === overscrollTop) return false
     overscrollTop = next
     return true
@@ -271,7 +302,7 @@
       activeTurnId = null
       return
     }
-    if (atBottom || nearBottom(viewport)) {
+    if (mode === 'follow' || nearBottom(viewport)) {
       activeTurnId = turns.at(-1)!.id
       return
     }
@@ -290,39 +321,46 @@
   function updateAtBottom() {
     if (!viewport?.isConnected) return
     scrolled = viewport.scrollTop > 0
-    if (changing) return
-    if (preserving) {
-      settledTop = viewport.scrollTop
-      return
-    }
     const maxTop = Math.max(0, viewport.scrollHeight - viewport.clientHeight)
-    // Our corrections and the clamps they absorbed land on settledTop (or the new maxTop when content shrinks);
+    const prevTop = lastScrollTop
+    const prevHeight = lastScrollHeight
+    // Our corrections and the clamps they absorbed land on lastScrollTop (or the new maxTop when content shrinks);
     // anything else is navigation (wheel, scrollbar, keys, in-page links, focus scrolling).
     if (
-      !Number.isFinite(settledTop) ||
-      Math.abs(viewport.scrollTop - settledTop) < 1 ||
-      (!userScrolling && settledTop > maxTop && Math.abs(viewport.scrollTop - maxTop) < 1)
+      !Number.isFinite(prevTop) ||
+      Math.abs(viewport.scrollTop - prevTop) < 1 ||
+      (!userScrolling && prevTop > maxTop && Math.abs(viewport.scrollTop - maxTop) < 1)
     ) {
-      settledTop = viewport.scrollTop
+      recordScroll(viewport)
       syncWindow()
       syncActiveTurn()
       return
     }
     // Native focus and in-page links can move the viewport without a wheel or pointer.
     if (!userScrolling && destination) cancelJump()
-    settledTop = viewport.scrollTop
-    atBottom = nearBottom(viewport)
+    const userScrolledDown = Number.isFinite(prevTop) && viewport.scrollTop > prevTop + 0.5
+    const nextMode = nextReadingModeOnScroll({
+      mode,
+      scrollTop: viewport.scrollTop,
+      scrollHeight: viewport.scrollHeight,
+      clientHeight: viewport.clientHeight,
+      lastScrollTop: prevTop,
+      lastScrollHeight: prevHeight,
+      userScrolledDown
+    })
+    recordScroll(viewport)
+    mode = nextMode
     syncWindow()
-    anchor = atBottom || !transcript ? null : captureScrollAnchor(viewport, transcript)
+    anchor = mode === 'follow' || !transcript ? null : captureScrollAnchor(viewport, transcript)
     rememberReading()
     expansionAnchor.reset()
     beginUserScroll()
     syncActiveTurn()
     // A scrollbar drag can land entirely in an estimated gap. Resolve its
     // bookmark as soon as the destination rows have mounted.
-    if (!anchor && !atBottom)
+    if (!anchor && mode === 'anchor')
       void tick().then(() => {
-        if (!viewport || !transcript || anchor || atBottom) return
+        if (!viewport || !transcript || anchor || mode === 'follow') return
         anchor = captureScrollAnchor(viewport, transcript)
         rememberReading()
         syncActiveTurn()
@@ -331,7 +369,7 @@
 
   function rememberReading() {
     restoredReading = null
-    if (atBottom) scrollState.reading = null
+    if (mode === 'follow') scrollState.reading = null
     else if (viewport?.isConnected) scrollState.reading = captureReadingPosition(viewport, anchor, lockedSpacer)
   }
 
@@ -339,32 +377,26 @@
   function restorePosition() {
     if (!viewport?.isConnected || userScrolling) return
     if (destination?.element.isConnected) return alignDestination()
-    if (anchor) restoreScrollAnchor(viewport, anchor)
-    else if (atBottom) viewport.scrollTop = viewport.scrollHeight
-    // Reapply while markdown and other asynchronous content fill in after remount, until the user moves.
-    else if (restoredReading && transcript) restoreReadingPosition(viewport, transcript, restoredReading)
-    settledTop = viewport.scrollTop
-    syncWindow()
-  }
-
-  function finishPreserveScroll(scroller: HTMLElement, content: HTMLElement, current: number) {
-    if (current === revision) preserving = false
-    if (current !== revision || viewport !== scroller || transcript !== content || userScrolling) return
-    restorePosition()
-    // The toggle held its header; if that left the view resting at the bottom, keep following new output.
-    if (lockedSpacer !== null) {
-      if (scroller.scrollHeight <= scroller.clientHeight + 0.5) {
-        lockedSpacer = null
-        anchor = null
-        atBottom = true
-        expansionAnchor.reset()
-      }
-    } else if (nearBottom(scroller)) {
-      anchor = null
-      atBottom = true
-      expansionAnchor.reset()
+    if (mode === 'follow') {
+      viewport.scrollTop = viewport.scrollHeight
+      recordScroll(viewport)
+      syncWindow()
+      return
     }
-    rememberReading()
+    if (anchor && restoreScrollAnchor(viewport, anchor)) {
+      recordScroll(viewport)
+      syncWindow()
+      return
+    }
+    anchor = null
+    // Reapply while markdown and other asynchronous content fill in after remount, or recover a dead anchor.
+    const bookmark = restoredReading ?? scrollState.reading
+    if (bookmark && transcript) {
+      restoreReadingPosition(viewport, transcript, bookmark)
+      anchor = captureScrollAnchor(viewport, transcript)
+    }
+    recordScroll(viewport)
+    syncWindow()
   }
 
   /** Toggling changes layout, not reading position. Reuse the bulk anchor until the user scrolls. */
@@ -393,50 +425,47 @@
     } else {
       anchor = expansionAnchor.capture(viewport, transcript)
     }
-    atBottom = false
+    const prevScrollHeight = scroller.scrollHeight
+    mode = 'anchor'
     rememberReading()
-    changing = true
-    preserving = true
     const current = ++revision
-    let animations: Animation[] = []
-    try {
-      change()
-      await tick()
-      if (current === revision && viewport === scroller && transcript === content) {
-        restorePosition()
-        animations = Array.from(scroller.querySelectorAll('[data-disclose]'))
-          .flatMap((el) => el.getAnimations?.() ?? [])
-          .filter((animation) => Number.isFinite(animation.effect?.getComputedTiming().endTime))
-        if (!animations.length) {
-          finishPreserveScroll(scroller, content, current)
-        }
+    change()
+    await tick()
+    if (current !== revision || viewport !== scroller || transcript !== content || userScrolling) return
+    restorePosition()
+    // Only return to 'follow' on a short chat that fits without scrolling, or when a non-shrinking toggle
+    // left the view resting at the bottom. Collapsing content must never flip 'anchor' to 'follow'.
+    if (lockedSpacer !== null) {
+      if (scroller.scrollHeight <= scroller.clientHeight + 0.5) {
+        lockedSpacer = null
+        anchor = null
+        mode = 'follow'
+        expansionAnchor.reset()
       }
-    } finally {
-      if (current === revision) changing = false
+    } else if (scroller.scrollHeight >= prevScrollHeight - 0.5 && nearBottom(scroller)) {
+      anchor = null
+      mode = 'follow'
+      expansionAnchor.reset()
     }
-    if (animations.length) {
-      await Promise.allSettled(animations.map((animation) => animation.finished))
-      finishPreserveScroll(scroller, content, current)
-    }
+    rememberReading()
   }
 
   export function scrollToBottom(): void {
-    preserving = false
     cancelJump()
     windowed.follow()
     endUserScroll()
     expansionAnchor.reset()
     lockedSpacer = null
     anchor = null
-    atBottom = true
+    mode = 'follow'
     rememberReading()
     if (viewport) restorePosition()
     // The old window can clamp scrollTop while the final rows mount or measure.
     void tick().then(() => {
-      if (!atBottom || userScrolling) return
+      if (mode !== 'follow' || userScrolling) return
       restorePosition()
       requestAnimationFrame(() => {
-        if (atBottom && !userScrolling) restorePosition()
+        if (mode === 'follow' && !userScrolling) restorePosition()
       })
     })
     syncActiveTurn()
@@ -447,8 +476,6 @@
   // any estimates replaced on the way there.
   async function scrollToTurn(turnId: string, viewId?: string) {
     if (!viewport?.isConnected || !transcript?.isConnected) return
-    changing = false
-    preserving = false
     windowed.request(turnId)
     const current = ++revision
     await tick()
@@ -473,7 +500,7 @@
     expansionAnchor.reset()
     lockedSpacer = null
     anchor = null
-    atBottom = false
+    mode = 'anchor'
     beginUserScroll()
   }
 
@@ -485,7 +512,7 @@
   function reveal(element: HTMLElement): void {
     // A stop that just rendered at the bottom of a following view is measured after following catches up,
     // so revealing it doesn't release the bottom.
-    if (atBottom) restorePosition()
+    if (mode === 'follow') restorePosition()
     if (element.dataset.turnId) {
       void scrollToTurn(element.dataset.turnId)
       return
@@ -625,10 +652,10 @@
     scroller.addEventListener(
       'wheel',
       (event) => {
-        if (wheelScrolls(event, scroller)) {
-          cancelJump()
-          beginUserScroll()
-        }
+        if (!wheelScrolls(event, scroller)) return
+        cancelJump()
+        if (event.deltaY < 0 && mode === 'follow') mode = 'anchor'
+        beginUserScroll()
       },
       options
     )
@@ -651,9 +678,7 @@
           !['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)
         )
           return
-        const target = event.target as HTMLElement | null
-        if (target?.closest('input, textarea, [contenteditable]')) return
-        preserving = false
+        if (isEditableElement(event.target)) return
         cancelJump()
       },
       { capture: true, signal: events.signal }
@@ -671,7 +696,7 @@
       windowed.resize(viewportHeight)
       syncOverscroll()
       restorePosition()
-      if (!Number.isFinite(settledTop)) settledTop = scroller.scrollTop
+      if (!Number.isFinite(lastScrollTop)) recordScroll(scroller)
     })
     const stop = windowed.observe(
       scroller,
@@ -717,11 +742,10 @@
       endUserScroll()
       expansionAnchor.reset()
       revision++
-      changing = false
-      preserving = false
       lockedSpacer = null
       anchor = null
-      settledTop = Number.NaN
+      lastScrollTop = Number.NaN
+      lastScrollHeight = 0
     }
   }
 </script>

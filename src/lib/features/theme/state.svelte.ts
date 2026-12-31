@@ -51,6 +51,12 @@ export function initSystemColorSchemeListener(): () => void {
   return () => query.removeEventListener('change', onChange)
 }
 
+export function applyThemePayload(payload: ThemeFilePayload): void {
+  themeLoadGeneration++
+  persistedPayload = payload
+  themeHydrated = true
+}
+
 export async function loadThemeFile(): Promise<ThemeFilePayload> {
   const request = ++themeLoadGeneration
   try {
@@ -150,19 +156,77 @@ export const getActiveThemeSlot = () => activeSlot
 export const getActivePolarity = (): ThemePolarity => derivedTheme.polarity
 export const getDerivedTheme = () => derivedTheme
 
+let lastAppliedPolarity: ThemePolarity | null = null
+let lastAppliedCssVars: Record<string, string> | null = null
+let themeSwitchRaf: number | null = null
+let cacheDirty = false
+
+function cacheTheme(theme: DerivedTheme): void {
+  const cached: CachedTheme = { polarity: theme.polarity, cssVars: theme.cssVars }
+  queueMicrotask(() => {
+    try {
+      globalThis.localStorage?.setItem(THEME_CACHE_KEY, JSON.stringify(cached))
+    } catch {
+      // Ignore private/unavailable storage.
+    }
+  })
+}
+
+function sameCssVars(a: Record<string, string>, b: Record<string, string>): boolean {
+  const keysA = Object.keys(a)
+  if (keysA.length !== Object.keys(b).length) return false
+  for (const key of keysA) {
+    if (a[key] !== b[key]) return false
+  }
+  return true
+}
+
 /** Applies the derived CSS variables + color-scheme onto `document.documentElement` and caches for boot paint. */
 export function applyDocumentTheme(theme: DerivedTheme): void {
   if (typeof document === 'undefined') return
+  const dragging = hasThemePreview('light') || hasThemePreview('dark')
+  if (
+    lastAppliedPolarity === theme.polarity &&
+    lastAppliedCssVars !== null &&
+    sameCssVars(lastAppliedCssVars, theme.cssVars)
+  ) {
+    if (!dragging && cacheDirty) {
+      cacheDirty = false
+      cacheTheme(theme)
+    }
+    return
+  }
+  lastAppliedPolarity = theme.polarity
+  lastAppliedCssVars = theme.cssVars
+
   const root = document.documentElement
+  if (!dragging) {
+    root.dataset.themeSwitching = ''
+  } else if (themeSwitchRaf !== null) {
+    cancelAnimationFrame(themeSwitchRaf)
+    themeSwitchRaf = null
+    delete root.dataset.themeSwitching
+  }
   root.dataset.theme = theme.polarity
   root.style.colorScheme = theme.polarity
   for (const [name, value] of Object.entries(theme.cssVars)) {
     root.style.setProperty(name, value)
   }
-  try {
-    const cached: CachedTheme = { polarity: theme.polarity, cssVars: theme.cssVars }
-    globalThis.localStorage?.setItem(THEME_CACHE_KEY, JSON.stringify(cached))
-  } catch {
-    // Ignore private/unavailable storage.
+  if (dragging) {
+    cacheDirty = true
+    return
   }
+
+  if (themeSwitchRaf !== null) {
+    cancelAnimationFrame(themeSwitchRaf)
+  }
+  themeSwitchRaf = requestAnimationFrame(() => {
+    themeSwitchRaf = requestAnimationFrame(() => {
+      themeSwitchRaf = null
+      delete root.dataset.themeSwitching
+    })
+  })
+
+  cacheDirty = false
+  cacheTheme(theme)
 }

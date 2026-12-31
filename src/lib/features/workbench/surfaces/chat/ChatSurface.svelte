@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount, tick, untrack } from 'svelte'
+  import { isEditingElsewhere } from '$lib/utils/dom'
   import * as Alert from '$lib/components/ui/alert'
   import { Button, IconButton } from '$lib/components/ui/button'
   import {
@@ -18,7 +19,13 @@
   import type { ChatRegistryEntry } from '$lib/features/chat/registry'
   import { getChatRow } from '$lib/features/inbox/state.svelte'
   import { forkAndOpenChat, reopenChat } from '$lib/features/workbench/actions.svelte'
-  import { getDraft, getSelectedItem, getSelectionRevision } from '$lib/features/workbench/openItems.svelte'
+  import {
+    clearComposerFocusRequest,
+    getComposerFocusRequest,
+    getDraft,
+    getSelectedItem,
+    getSelectionRevision
+  } from '$lib/features/workbench/openItems.svelte'
   import { moveChatFrom, startDraftAt } from '$lib/features/workbench/destination'
   import { openFolder } from '$lib/features/workbench/state.svelte'
   import { saveLastChat } from '$lib/features/workbench/persistence'
@@ -80,6 +87,8 @@
   import Icon from '$lib/icons/Icon.svelte'
   import { getErrorMessage } from '$lib/utils/client-error'
   import { hostOf } from '$lib/utils/location'
+  import { isAnyMenuOpen } from '$lib/utils/menuRegistry.svelte'
+  import { isAnyModalOpen } from '$lib/utils/modalRegistry.svelte'
 
   let {
     entry,
@@ -255,6 +264,7 @@
         : null
   )
   const { expansion, overrides } = $derived(view)
+  let surfaceEl = $state<HTMLDivElement | null>(null)
   let conversation = $state<Conversation>()
   let composer = $state<PromptInput>()
   let dock = $state<ComposerDock>()
@@ -325,6 +335,31 @@
 
   $effect(() => {
     if (sessionId && !folderGone) void loadCaptures(folderPath, { sessionId, bank: null, limit: 500 })
+  })
+
+  $effect(() => {
+    if (compact) return
+    const request = getComposerFocusRequest()
+    if (!request || request.key !== selectedKey || !composer || isAnyModalOpen() || isAnyMenuOpen()) return
+    const targetComposer = composer
+    let cancelled = false
+    let rafId: number | null = null
+    void tick().then(() => {
+      if (cancelled) return
+      rafId = requestAnimationFrame(() => {
+        rafId = null
+        if (cancelled || getComposerFocusRequest()?.seq !== request.seq || isAnyModalOpen() || isAnyMenuOpen()) {
+          return
+        }
+        clearComposerFocusRequest(request.seq)
+        if (surfaceEl && isEditingElsewhere(surfaceEl)) return
+        targetComposer.focus()
+      })
+    })
+    return () => {
+      cancelled = true
+      if (rafId !== null) cancelAnimationFrame(rafId)
+    }
   })
 
   async function reconnect() {
@@ -538,6 +573,7 @@
 
 <!-- The chat view's one keyboard listener (ChatKeys); scopes inside register their own commands. -->
 <div
+  bind:this={surfaceEl}
   data-slot="chat-surface"
   role="region"
   aria-label="Axo agent"

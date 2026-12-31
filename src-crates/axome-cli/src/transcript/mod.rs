@@ -433,13 +433,12 @@ impl<'a> Writer<'a> {
             }
         }
 
-        // Maintenance rule outside a turn (Compacting / Shaking / Summarizing branch).
+        // Maintenance rule outside a turn (Compacting / Shaking / Switching backend).
         if let Some(maint) = chat.live.maintenance {
             ensure_gap(&mut self.out);
             let label = match maint {
                 ChatMaintenance::Compact => "Compacting…",
                 ChatMaintenance::Shake => "Shaking context…",
-                ChatMaintenance::BranchSummary => "Summarizing branch…",
                 ChatMaintenance::BackendSwitch => "Switching backend…",
             };
             self.out.push(palette.labeled_rule(label, w));
@@ -789,14 +788,6 @@ impl<'a> Writer<'a> {
                         self.rich.append(summary, w, 4, &mut self.out);
                     }
                 }
-                ChatEntryBody::BranchSummary { summary } => {
-                    self.flush_card(&mut card);
-                    ensure_gap(&mut self.out);
-                    self.out.push(palette.labeled_rule("Branch summary", w));
-                    if state.fold_level == FoldLevel::OpenAll && !summary.is_empty() {
-                        self.rich.append(summary, w, 4, &mut self.out);
-                    }
-                }
                 ChatEntryBody::ContextMoved { blocks } => {
                     self.flush_card(&mut card);
                     ensure_gap(&mut self.out);
@@ -948,7 +939,6 @@ fn group_turns(entries: &[ChatEntry]) -> Vec<Turn<'_>> {
                         | ChatEntryBody::Steps { .. }
                         | ChatEntryBody::Notice { .. }
                         | ChatEntryBody::Compaction { .. }
-                        | ChatEntryBody::BranchSummary { .. }
                         | ChatEntryBody::BackendChange { .. }
                         | ChatEntryBody::ContextMoved { .. }
                         | ChatEntryBody::RunEnd { .. }
@@ -1816,11 +1806,9 @@ impl<'a> Writer<'a> {
                             self.flush_finished_unstarted_steps(work_indent, step_ctx);
                         }
                         self.flush_card(card);
-                        ensure_gap(&mut self.out);
-                        self.answer(trimmed);
-                    } else if !work_folded {
-                        self.rich.append(trimmed, w, work_indent, &mut self.out);
                     }
+                    ensure_gap(&mut self.out);
+                    self.answer(trimmed);
                 }
                 ChatBlock::ToolCall {
                     id,
@@ -2033,9 +2021,9 @@ fn answer_start(blocks: &[ChatBlock], results: &HashMap<&str, &ChatEntry>) -> us
         .map_or(0, |idx| idx + 1)
 }
 
-/// Extracts the final assistant answer text (text blocks after the last visible tool call).
-fn assistant_final_text(blocks: &[ChatBlock], results: &HashMap<&str, &ChatEntry>) -> String {
-    let parts: Vec<&str> = blocks[answer_start(blocks, results)..]
+/// Extracts all non-empty assistant text blocks in the message.
+fn assistant_final_text(blocks: &[ChatBlock]) -> String {
+    let parts: Vec<&str> = blocks
         .iter()
         .filter_map(|block| match block {
             ChatBlock::Text { text } => Some(text.trim()).filter(|t| !t.is_empty()),
@@ -2045,27 +2033,21 @@ fn assistant_final_text(blocks: &[ChatBlock], results: &HashMap<&str, &ChatEntry
     parts.join("\n\n")
 }
 
-/// The latest nonempty assistant answer among `entries`, scanning backwards so
-/// a newest reply without answer text falls back to older ones.
+/// The latest nonempty assistant text among `entries`, scanning backwards so
+/// a newest message without text falls back to older ones.
 pub fn last_reply(entries: &[ChatEntry]) -> Option<String> {
-    let results: HashMap<&str, &ChatEntry> = entries
-        .iter()
-        .filter_map(|entry| match &entry.body {
-            ChatEntryBody::ToolResult { call_id, .. } => Some((call_id.as_str(), entry)),
-            _ => None,
-        })
-        .collect();
     entries.iter().rev().find_map(|entry| {
         let ChatEntryBody::Assistant { blocks, .. } = &entry.body else {
             return None;
         };
-        let reply = assistant_final_text(blocks, &results);
+        let reply = assistant_final_text(blocks);
         (!reply.is_empty()).then_some(reply)
     })
 }
 
-/// Returns copyable text for the turn anchored at `user_entry_id`: prefers the
-/// turn's final assistant reply, falling back to the user prompt text.
+/// Returns copyable text for the turn anchored at `user_entry_id`: prefers
+/// `last_reply` (all non-empty text blocks from the latest assistant message
+/// containing text), falling back to the user prompt text.
 pub fn turn_copy_text(
     entries: &[ChatEntry],
     user_entry_id: &str,
@@ -2098,7 +2080,6 @@ pub fn turn_copy_text(
 }
 
 enum LiveStepItem<'a> {
-    Text(&'a str),
     Thinking {
         text: &'a str,
         redacted: bool,
@@ -2202,6 +2183,11 @@ fn step_status_glyph(status: ChatStepStatus, settled: bool, palette: &Palette) -
     }
 }
 
+enum LiveTimeline<'a> {
+    Step(LiveStep<'a>),
+    Prose(&'a str),
+}
+
 struct LiveTurnAcc<'a> {
     active_phase: Option<(String, String, Vec<&'a str>, bool)>,
     saw_steps: bool,
@@ -2210,8 +2196,7 @@ struct LiveTurnAcc<'a> {
     latest_snapshot: &'a [ChatStepItem],
     assistant_tool_call_ids: HashSet<&'a str>,
     seen_tool_ids: HashSet<&'a str>,
-    steps: Vec<LiveStep<'a>>,
-    trailing_answer: Vec<&'a str>,
+    timeline: Vec<LiveTimeline<'a>>,
 }
 
 impl<'a> LiveTurnAcc<'a> {
@@ -2224,8 +2209,7 @@ impl<'a> LiveTurnAcc<'a> {
             latest_snapshot: &[],
             assistant_tool_call_ids,
             seen_tool_ids: HashSet::new(),
-            steps: Vec::new(),
-            trailing_answer: Vec::new(),
+            timeline: Vec::new(),
         }
     }
 
@@ -2240,7 +2224,7 @@ impl<'a> LiveTurnAcc<'a> {
                 self.permanent.insert(title, item.status);
             }
             if is_settled_step_status(item.status) && self.covered_step_titles.insert(title) {
-                self.steps.push(LiveStep {
+                self.timeline.push(LiveTimeline::Step(LiveStep {
                     phase_key: Some(format!("settled:{title}")),
                     title: title.to_owned(),
                     step_titles: vec![title],
@@ -2248,7 +2232,7 @@ impl<'a> LiveTurnAcc<'a> {
                     parallel: false,
                     call_count: 0,
                     items: Vec::new(),
-                });
+                }));
             }
         }
         self.active_phase = step_phase_from_snapshot(snapshot);
@@ -2256,10 +2240,10 @@ impl<'a> LiveTurnAcc<'a> {
 
     fn ensure_phase(&mut self, post_plan_fallback: &str) -> &mut LiveStep<'a> {
         let target_key = self.active_phase.as_ref().map(|(k, ..)| k.as_str());
-        let matches_last = self
-            .steps
-            .last()
-            .is_some_and(|s| s.phase_key.as_deref() == target_key);
+        let matches_last = matches!(
+            self.timeline.last(),
+            Some(LiveTimeline::Step(s)) if s.phase_key.as_deref() == target_key
+        );
         if !matches_last {
             let (phase_key, title, step_titles, parallel) = match &self.active_phase {
                 Some((k, t, titles, par)) => {
@@ -2282,7 +2266,7 @@ impl<'a> LiveTurnAcc<'a> {
                     false,
                 ),
             };
-            self.steps.push(LiveStep {
+            self.timeline.push(LiveTimeline::Step(LiveStep {
                 phase_key,
                 title,
                 step_titles,
@@ -2290,35 +2274,29 @@ impl<'a> LiveTurnAcc<'a> {
                 parallel,
                 call_count: 0,
                 items: Vec::new(),
-            });
+            }));
         }
-        self.steps.last_mut().unwrap()
+        match self.timeline.last_mut() {
+            Some(LiveTimeline::Step(step)) => step,
+            _ => unreachable!("just matched or pushed LiveTimeline::Step"),
+        }
     }
 }
 
 fn push_live_blocks<'a>(
     blocks: &'a [ChatBlock],
-    is_streaming: bool,
     steps_by_call_id: &HashMap<&'a str, &'a [ChatStepItem]>,
     results: &HashMap<&'a str, &'a ChatEntry>,
     acc: &mut LiveTurnAcc<'a>,
 ) {
-    let answer_start = answer_start(blocks, results);
-    for (idx, block) in blocks.iter().enumerate() {
-        let after_last_call = idx >= answer_start;
+    for block in blocks {
         match block {
             ChatBlock::Text { text } => {
                 let trimmed = text.trim();
                 if trimmed.is_empty() {
                     continue;
                 }
-                if is_streaming && after_last_call {
-                    acc.trailing_answer.push(trimmed);
-                } else {
-                    acc.ensure_phase("Work")
-                        .items
-                        .push(LiveStepItem::Text(trimmed));
-                }
+                acc.timeline.push(LiveTimeline::Prose(trimmed));
             }
             ChatBlock::Thinking { text, redacted } => {
                 acc.ensure_phase("Thinking")
@@ -2368,23 +2346,10 @@ impl Writer<'_> {
         let mut standalone_notices: Vec<&ChatNotice> = Vec::new();
         let title_max = w.saturating_sub(24).max(20);
 
-        let last_assistant_idx = turn
-            .items
-            .iter()
-            .rposition(|e| matches!(e.body, ChatEntryBody::Assistant { .. }));
-        for (item_idx, entry) in turn.items.iter().enumerate() {
+        for entry in turn.items {
             match &entry.body {
                 ChatEntryBody::Assistant { blocks, .. } => {
-                    let is_trailing = Some(item_idx) == last_assistant_idx
-                        && chat.streaming.is_none()
-                        && chat.live.tools.is_empty();
-                    push_live_blocks(
-                        blocks,
-                        is_trailing,
-                        &self.steps_by_call_id,
-                        &self.results,
-                        &mut acc,
-                    );
+                    push_live_blocks(blocks, &self.steps_by_call_id, &self.results, &mut acc);
                 }
                 ChatEntryBody::Steps { call_id, steps } => {
                     if call_id
@@ -2408,13 +2373,7 @@ impl Writer<'_> {
         }
 
         if let Some(streaming) = chat.streaming.as_ref() {
-            push_live_blocks(
-                streaming,
-                true,
-                &self.steps_by_call_id,
-                &self.results,
-                &mut acc,
-            );
+            push_live_blocks(streaming, &self.steps_by_call_id, &self.results, &mut acc);
         }
 
         // Include any live tools whose call_id hasn't appeared in blocks yet.
@@ -2438,127 +2397,158 @@ impl Writer<'_> {
             }
         }
 
-        if !acc.steps.is_empty() {
-            ensure_gap(&mut self.out);
-            let total = acc.steps.len();
-            for (step_idx, step) in acc.steps.iter().enumerate() {
-                let display_title = first_line_preview(&step.title, title_max);
-                if step.items.is_empty() && !step.step_titles.is_empty() {
-                    let status = resolve_step_phase_status(
-                        &step.step_titles,
-                        &latest_map,
-                        &acc.permanent,
-                        step.fallback_status,
-                    );
-                    self.render_settled_step_row(2, display_title, status);
-                    continue;
+        let last_step_idx = acc
+            .timeline
+            .iter()
+            .rposition(|item| matches!(item, LiveTimeline::Step(_)));
+
+        let mut idx = 0;
+        let mut step_idx = 0usize;
+        let mut prev_was_step = false;
+        while idx < acc.timeline.len() {
+            match &acc.timeline[idx] {
+                LiveTimeline::Prose(_) => {
+                    let start = idx;
+                    let mut parts = Vec::new();
+                    while idx < acc.timeline.len() {
+                        let LiveTimeline::Prose(text) = acc.timeline[idx] else {
+                            break;
+                        };
+                        parts.push(text);
+                        idx += 1;
+                    }
+                    ensure_gap(&mut self.out);
+                    prev_was_step = false;
+                    if start + 1 == idx {
+                        self.answer(parts[0]);
+                    } else {
+                        self.answer(&parts.join("\n\n"));
+                    }
                 }
-                let is_active = step_idx + 1 == total;
-                let default_folded = !is_active && state.fold_level == FoldLevel::Folded;
-                let folded = if state.toggled_steps.contains(&(turn_idx, step_idx)) {
-                    !default_folded
-                } else {
-                    default_folded
-                };
-                let hdr_line = self.out.len();
-                let status_glyph = (!step.step_titles.is_empty()).then(|| {
-                    let status = resolve_step_phase_status(
-                        &step.step_titles,
-                        &latest_map,
-                        &acc.permanent,
-                        step.fallback_status,
-                    );
-                    // While a turn is running, earlier chunks of a still-active step never show
-                    // the settled pause glyph.
-                    let display_status = if !is_active && status == ChatStepStatus::InProgress {
-                        ChatStepStatus::Done
-                    } else {
-                        status
-                    };
-                    step_status_glyph(display_status, false, palette)
-                });
-                if folded {
-                    let calls = if step.call_count > 0 {
-                        format!(
-                            " · {} call{}",
-                            step.call_count,
-                            if step.call_count == 1 { "" } else { "s" }
-                        )
-                    } else {
-                        String::new()
-                    };
-                    let mut spans = vec![Span::raw("  "), palette.dim("▸ ")];
-                    if let Some(glyph) = status_glyph {
-                        spans.push(glyph);
-                        spans.push(Span::raw(" "));
+                LiveTimeline::Step(step) => {
+                    let this_step_idx = step_idx;
+                    step_idx += 1;
+                    let is_active = Some(idx) == last_step_idx;
+                    idx += 1;
+                    if !prev_was_step {
+                        ensure_gap(&mut self.out);
                     }
-                    spans.push(palette.dim(format!("{display_title}{calls}")));
-                    self.out.push(Line::from(spans));
-                } else {
-                    let mut spans = vec![Span::raw("  "), palette.accent_soft("▾"), Span::raw(" ")];
-                    if let Some(glyph) = status_glyph {
-                        spans.push(glyph);
-                        spans.push(Span::raw(" "));
+                    prev_was_step = true;
+
+                    let display_title = first_line_preview(&step.title, title_max);
+                    if step.items.is_empty() && !step.step_titles.is_empty() {
+                        let status = resolve_step_phase_status(
+                            &step.step_titles,
+                            &latest_map,
+                            &acc.permanent,
+                            step.fallback_status,
+                        );
+                        self.render_settled_step_row(2, display_title, status);
+                        continue;
                     }
-                    spans.push(if is_active {
-                        Span::raw(display_title)
+                    let default_folded = !is_active && state.fold_level == FoldLevel::Folded;
+                    let folded = if state.toggled_steps.contains(&(turn_idx, this_step_idx)) {
+                        !default_folded
                     } else {
-                        palette.dim(display_title)
+                        default_folded
+                    };
+                    let hdr_line = self.out.len();
+                    let status_glyph = (!step.step_titles.is_empty()).then(|| {
+                        let status = resolve_step_phase_status(
+                            &step.step_titles,
+                            &latest_map,
+                            &acc.permanent,
+                            step.fallback_status,
+                        );
+                        // While a turn is running, earlier chunks of a still-active step never show
+                        // the settled pause glyph.
+                        let display_status = if !is_active && status == ChatStepStatus::InProgress {
+                            ChatStepStatus::Done
+                        } else {
+                            status
+                        };
+                        step_status_glyph(display_status, false, palette)
                     });
-                    if step.parallel {
-                        spans.push(Span::raw(" "));
-                        spans.push(palette.muted("· parallel"));
+                    if folded {
+                        let calls = if step.call_count > 0 {
+                            format!(
+                                " · {} call{}",
+                                step.call_count,
+                                if step.call_count == 1 { "" } else { "s" }
+                            )
+                        } else {
+                            String::new()
+                        };
+                        let mut spans = vec![Span::raw("  "), palette.dim("▸ ")];
+                        if let Some(glyph) = status_glyph {
+                            spans.push(glyph);
+                            spans.push(Span::raw(" "));
+                        }
+                        spans.push(palette.dim(format!("{display_title}{calls}")));
+                        self.out.push(Line::from(spans));
+                    } else {
+                        let mut spans = vec![Span::raw("  "), palette.accent_soft("▾"), Span::raw(" ")];
+                        if let Some(glyph) = status_glyph {
+                            spans.push(glyph);
+                            spans.push(Span::raw(" "));
+                        }
+                        spans.push(if is_active {
+                            Span::raw(display_title)
+                        } else {
+                            palette.dim(display_title)
+                        });
+                        if step.parallel {
+                            spans.push(Span::raw(" "));
+                            spans.push(palette.muted("· parallel"));
+                        }
+                        self.out.push(Line::from(spans));
                     }
-                    self.out.push(Line::from(spans));
-                }
-                self.click_targets.push(ClickTarget {
-                    line_start: hdr_line,
-                    line_end: self.out.len(),
-                    action: TranscriptAction::ToggleStep(turn_idx, step_idx),
-                });
+                    self.click_targets.push(ClickTarget {
+                        line_start: hdr_line,
+                        line_end: self.out.len(),
+                        action: TranscriptAction::ToggleStep(turn_idx, this_step_idx),
+                    });
 
-                if folded {
-                    continue;
-                }
+                    if folded {
+                        continue;
+                    }
 
-                for item in &step.items {
-                    match item {
-                        LiveStepItem::Text(text) => {
-                            self.rich.append(text, w, 4, &mut self.out);
+                    for item in &step.items {
+                        match item {
+                            LiveStepItem::Thinking { text, redacted } => {
+                                let preview = if *redacted {
+                                    "(redacted thinking)".to_owned()
+                                } else {
+                                    first_line_preview(text, w.saturating_sub(18))
+                                };
+                                self.out.push(Line::from(vec![
+                                    Span::raw("    "),
+                                    palette.muted("💭"),
+                                    Span::raw(" "),
+                                    palette.dim(format!("Thought: {preview}")),
+                                ]));
+                            }
+                            LiveStepItem::JobWake(notice) => {
+                                render_notice(notice, palette, w, 4, &mut self.out);
+                            }
+                            LiveStepItem::RunningTool(tool) => {
+                                render_running_tool_row(
+                                    tool,
+                                    &chat.live.nested_calls,
+                                    &chat.tool_origins,
+                                    4,
+                                    palette,
+                                    w,
+                                    &mut self.out,
+                                );
+                            }
+                            LiveStepItem::ToolCall {
+                                id,
+                                name,
+                                arguments,
+                                partial,
+                            } => self.tool_call(id, name, arguments, *partial, 4, false),
                         }
-                        LiveStepItem::Thinking { text, redacted } => {
-                            let preview = if *redacted {
-                                "(redacted thinking)".to_owned()
-                            } else {
-                                first_line_preview(text, w.saturating_sub(18))
-                            };
-                            self.out.push(Line::from(vec![
-                                Span::raw("    "),
-                                palette.muted("💭"),
-                                Span::raw(" "),
-                                palette.dim(format!("Thought: {preview}")),
-                            ]));
-                        }
-                        LiveStepItem::JobWake(notice) => {
-                            render_notice(notice, palette, w, 4, &mut self.out);
-                        }
-                        LiveStepItem::RunningTool(tool) => {
-                            render_running_tool_row(
-                                tool,
-                                &chat.live.nested_calls,
-                                &chat.tool_origins,
-                                4,
-                                palette,
-                                w,
-                                &mut self.out,
-                            );
-                        }
-                        LiveStepItem::ToolCall {
-                            id,
-                            name,
-                            arguments,
-                            partial,
-                        } => self.tool_call(id, name, arguments, *partial, 4, false),
                     }
                 }
             }
@@ -2566,13 +2556,16 @@ impl Writer<'_> {
 
         // Upcoming structured steps (active steps with no tools yet + pending rows).
         if !acc.latest_snapshot.is_empty() {
-            let last_matches_active = acc.steps.last().is_some_and(|s| {
+            let last_step = last_step_idx.and_then(|i| match &acc.timeline[i] {
+                LiveTimeline::Step(s) => Some(s),
+                LiveTimeline::Prose(_) => None,
+            });
+            let last_matches_active = last_step.is_some_and(|s| {
                 s.phase_key.is_some()
                     && s.phase_key.as_deref() == acc.active_phase.as_ref().map(|(k, ..)| k.as_str())
             });
             let covered_active: HashSet<&str> = if last_matches_active {
-                acc.steps
-                    .last()
+                last_step
                     .map(|s| s.step_titles.iter().copied().collect())
                     .unwrap_or_default()
             } else {
@@ -2592,7 +2585,7 @@ impl Writer<'_> {
                 .filter(|s| s.status == ChatStepStatus::Pending)
                 .collect();
             if !pending_active.is_empty() || !upcoming.is_empty() {
-                if acc.steps.is_empty() {
+                if !prev_was_step {
                     ensure_gap(&mut self.out);
                 }
                 for item in pending_active {
@@ -2617,11 +2610,6 @@ impl Writer<'_> {
         for notice in standalone_notices {
             ensure_gap(&mut self.out);
             render_notice(notice, palette, w, 2, &mut self.out);
-        }
-
-        if !acc.trailing_answer.is_empty() {
-            ensure_gap(&mut self.out);
-            self.answer(&acc.trailing_answer.join("\n\n"));
         }
     }
 }
@@ -4202,6 +4190,357 @@ mod tests {
         assert!(
             live_rendered.contains("● Step B"),
             "expected solo active Step B after parallel phase:\n{live_rendered}"
+        );
+    }
+
+    #[test]
+    fn prose_before_ask_or_yield_renders_when_folded_and_joins_reply() {
+        use crate::theme::ThemeMode;
+        use axome_protocol::chat::{
+            ChatBlob, ChatChanges, ChatFileChange, ChatServiceTier, ChatUsage,
+        };
+        use axome_protocol::file_diff::GitStatus;
+        use std::collections::BTreeMap;
+
+        let palette = Palette::with_mode(ThemeMode::Axome);
+        let rich = MarkdownRenderer::new(palette);
+        let render_text = |state: &AppState| {
+            let mut store = ImageStore::for_tests(false, false);
+            render_transcript(state, &palette, &rich, 100, 40, &mut store)
+                .lines
+                .iter()
+                .map(|l| {
+                    l.spans
+                        .iter()
+                        .map(|s| s.content.as_ref())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let empty_usage = || ChatUsage {
+            input: 0,
+            output: 0,
+            cache_read: 0,
+            cache_write: 0,
+            total_tokens: 0,
+            cost: None,
+            cost_billed: false,
+        };
+        let user_entry = ChatEntry {
+            id: "u1".into(),
+            timestamp: String::new(),
+            body: ChatEntryBody::User {
+                parts: vec![ChatPart::Text { text: "go".into() }],
+                anchor: None,
+                siblings: Vec::new(),
+                from: None,
+                keywords: Vec::new(),
+                request_id: None,
+            },
+        };
+        let mk_assistant =
+            |id: &str, blocks: Vec<ChatBlock>, stop_reason: ChatStopReason| ChatEntry {
+                id: id.into(),
+                timestamp: String::new(),
+                body: ChatEntryBody::Assistant {
+                    blocks,
+                    model: "test/m".into(),
+                    service_tier: ChatServiceTier::Standard,
+                    thinking: None,
+                    stop_reason,
+                    error: None,
+                    usage: empty_usage(),
+                    duration_ms: Some(10),
+                    setup: None,
+                    failure: None,
+                },
+            };
+
+        let ask_blocks = vec![
+            ChatBlock::Thinking {
+                text: "weighing".into(),
+                redacted: false,
+            },
+            ChatBlock::Text {
+                text: "Pick an option.".into(),
+            },
+            ChatBlock::ToolCall {
+                id: "tc_ask".into(),
+                name: "ask".into(),
+                arguments: serde_json::json!({ "prompt": "Which?" }),
+                partial: false,
+            },
+        ];
+        let yield_blocks = vec![
+            ChatBlock::Text {
+                text: "Handing off now.".into(),
+            },
+            ChatBlock::ToolCall {
+                id: "tc_yield".into(),
+                name: "yield".into(),
+                arguments: serde_json::json!({}),
+                partial: false,
+            },
+        ];
+
+        // Finished turn (default folded): interleaved prose renders while the changes card waits
+        // until the final answer.
+        let mut state = AppState::new("/repo/test".into());
+        let mut chat = crate::state::test_chat();
+        chat.live.running = false;
+        chat.entries = vec![
+            user_entry.clone(),
+            mk_assistant("a1", ask_blocks.clone(), ChatStopReason::ToolUse),
+            ChatEntry {
+                id: "tr_ask".into(),
+                timestamp: String::new(),
+                body: ChatEntryBody::ToolResult {
+                    call_id: "tc_ask".into(),
+                    tool_name: "ask".into(),
+                    content: Vec::new(),
+                    details: None,
+                    is_error: false,
+                    deliverables: Vec::new(),
+                    duration_ms: Some(1),
+                },
+            },
+            mk_assistant("a2", yield_blocks.clone(), ChatStopReason::ToolUse),
+            mk_assistant(
+                "a3",
+                vec![ChatBlock::Text {
+                    text: "Final summary.".into(),
+                }],
+                ChatStopReason::Stop,
+            ),
+            ChatEntry {
+                id: "end1".into(),
+                timestamp: String::new(),
+                body: ChatEntryBody::RunEnd {
+                    outcome: axome_protocol::chat::ChatRunOutcome::Done,
+                    reason: None,
+                },
+            },
+        ];
+        let mut groups = BTreeMap::new();
+        groups.insert(
+            "turn-0".into(),
+            vec![ChatFileChange {
+                path: "/repo/test/a.rs".into(),
+                key: "k1".into(),
+                url: None,
+                status: GitStatus::Modified,
+                before: Some(ChatBlob {
+                    session_id: "s1".into(),
+                    sha: "old".into(),
+                }),
+                after: Some(ChatBlob {
+                    session_id: "s1".into(),
+                    sha: "new".into(),
+                }),
+                binary: false,
+                omitted: false,
+                discontinuous: false,
+                additions: Some(1),
+                deletions: Some(0),
+                observed: false,
+                unfinished: false,
+            }],
+        );
+        state.changes = Some(ChatChanges {
+            session: Vec::new(),
+            groups,
+        });
+
+        let rendered = {
+            state.chat = Some(chat.clone());
+            render_text(&state)
+        };
+        let pos_ask = rendered
+            .find("Pick an option.")
+            .expect("prose before ask must render when folded");
+        let pos_yield = rendered
+            .find("Handing off now.")
+            .expect("prose before yield must render when folded");
+        let pos_card = rendered
+            .find("1 file changed")
+            .expect("changes card should render before final answer");
+        let pos_final = rendered
+            .find("Final summary.")
+            .expect("final answer must render");
+        assert!(
+            pos_ask < pos_yield && pos_yield < pos_card && pos_card < pos_final,
+            "rendered:\n{rendered}"
+        );
+
+        // last_reply and turn_copy_text include prose accompanying ask/yield.
+        let ask_only = vec![
+            user_entry.clone(),
+            mk_assistant("a_ask", ask_blocks, ChatStopReason::ToolUse),
+        ];
+        assert_eq!(last_reply(&ask_only).as_deref(), Some("Pick an option."));
+        assert_eq!(
+            turn_copy_text(&ask_only, "u1"),
+            Some(("turn reply", "Pick an option.".into()))
+        );
+        let yield_only = vec![
+            user_entry.clone(),
+            mk_assistant("a_yield", yield_blocks, ChatStopReason::ToolUse),
+        ];
+        assert_eq!(last_reply(&yield_only).as_deref(), Some("Handing off now."));
+        assert_eq!(
+            turn_copy_text(&yield_only, "u1"),
+            Some(("turn reply", "Handing off now.".into()))
+        );
+
+        // Live turn: prose before a tool call renders even when the Work phase is folded.
+        let mut live_state = AppState::new("/repo/test".into());
+        let mut live_chat = crate::state::test_chat();
+        live_chat.live.running = true;
+        live_chat.entries = vec![
+            user_entry,
+            mk_assistant(
+                "la1",
+                vec![
+                    ChatBlock::Text {
+                        text: "Checking status.".into(),
+                    },
+                    ChatBlock::ToolCall {
+                        id: "tc_r".into(),
+                        name: "read".into(),
+                        arguments: serde_json::json!({ "path": "a.rs" }),
+                        partial: false,
+                    },
+                ],
+                ChatStopReason::ToolUse,
+            ),
+        ];
+        live_state.toggled_steps.insert((0, 0));
+        live_state.chat = Some(live_chat);
+        let live_rendered = render_text(&live_state);
+        assert!(
+            live_rendered.contains("Checking status."),
+            "live prose should stay visible when Work is folded:\n{live_rendered}"
+        );
+    }
+
+    #[test]
+    fn live_turn_renders_interleaved_prose_in_chronological_order() {
+        use crate::theme::ThemeMode;
+        use axome_protocol::chat::{ChatServiceTier, ChatUsage};
+        let palette = Palette::with_mode(ThemeMode::Axome);
+        let rich = MarkdownRenderer::new(palette);
+        let render_text = |state: &AppState| {
+            let mut store = ImageStore::for_tests(false, false);
+            render_transcript(state, &palette, &rich, 100, 40, &mut store)
+                .lines
+                .iter()
+                .map(|l| {
+                    l.spans
+                        .iter()
+                        .map(|s| s.content.as_ref())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let entries = vec![
+            ChatEntry {
+                id: "u1".into(),
+                timestamp: String::new(),
+                body: ChatEntryBody::User {
+                    parts: vec![ChatPart::Text {
+                        text: "Run two checks".into(),
+                    }],
+                    anchor: None,
+                    siblings: Vec::new(),
+                    from: None,
+                    keywords: Vec::new(),
+                    request_id: None,
+                },
+            },
+            ChatEntry {
+                id: "a1".into(),
+                timestamp: String::new(),
+                body: ChatEntryBody::Assistant {
+                    blocks: vec![
+                        ChatBlock::Text {
+                            text: "First note.".into(),
+                        },
+                        ChatBlock::ToolCall {
+                            id: "tc1".into(),
+                            name: "read".into(),
+                            arguments: serde_json::json!({ "path": "first.rs" }),
+                            partial: false,
+                        },
+                        ChatBlock::Text {
+                            text: "Middle note.".into(),
+                        },
+                        ChatBlock::ToolCall {
+                            id: "tc2".into(),
+                            name: "read".into(),
+                            arguments: serde_json::json!({ "path": "second.rs" }),
+                            partial: false,
+                        },
+                        ChatBlock::Text {
+                            text: "Closing note.".into(),
+                        },
+                    ],
+                    model: "test/m".into(),
+                    service_tier: ChatServiceTier::Standard,
+                    thinking: None,
+                    stop_reason: ChatStopReason::ToolUse,
+                    error: None,
+                    usage: ChatUsage {
+                        input: 0,
+                        output: 0,
+                        cache_read: 0,
+                        cache_write: 0,
+                        total_tokens: 0,
+                        cost: None,
+                        cost_billed: false,
+                    },
+                    duration_ms: Some(10),
+                    setup: None,
+                    failure: None,
+                },
+            },
+        ];
+
+        // Default Folded: earlier phase collapses, last phase stays open even after Closing note.
+        let mut folded_state = AppState::new("/repo/test".into());
+        let mut chat = crate::state::test_chat();
+        chat.live.running = true;
+        chat.entries = entries;
+        folded_state.chat = Some(chat.clone());
+        let folded = render_text(&folded_state);
+        let p_t1 = folded.find("First note.").expect("text1 missing");
+        let p_tool1 = folded
+            .find("▸ Exploring · 1 call")
+            .expect("earlier tool phase should fold");
+        let p_t2 = folded.find("Middle note.").expect("text2 missing");
+        let p_tool2 = folded
+            .find("second.rs")
+            .expect("last tool phase should stay expanded");
+        let p_t3 = folded.find("Closing note.").expect("text3 missing");
+        assert!(
+            p_t1 < p_tool1 && p_tool1 < p_t2 && p_t2 < p_tool2 && p_tool2 < p_t3,
+            "expected chronological order in folded live turn:\n{folded}"
+        );
+
+        // OpenAll: both tool rows sit strictly between their surrounding prose blocks.
+        let mut expanded_state = AppState::new("/repo/test".into());
+        expanded_state.fold_level = FoldLevel::OpenAll;
+        expanded_state.chat = Some(chat);
+        let expanded = render_text(&expanded_state);
+        let e_t1 = expanded.find("First note.").expect("text1 missing");
+        let e_tool1 = expanded.find("first.rs").expect("tool1 missing");
+        let e_t2 = expanded.find("Middle note.").expect("text2 missing");
+        let e_tool2 = expanded.find("second.rs").expect("tool2 missing");
+        let e_t3 = expanded.find("Closing note.").expect("text3 missing");
+        assert!(
+            e_t1 < e_tool1 && e_tool1 < e_t2 && e_t2 < e_tool2 && e_tool2 < e_t3,
+            "expected chronological order in expanded live turn:\n{expanded}"
         );
     }
 }

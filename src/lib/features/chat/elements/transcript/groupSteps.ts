@@ -24,7 +24,7 @@ export type JobStep = {
   events: JobEvent[]
 }
 /** Background work the host did between model calls; adjacent ones share one band. */
-export type MaintenanceStep = Extract<Step, { kind: 'compaction' | 'branchSummary' | 'contextMoved' | 'backendChange' }>
+export type MaintenanceStep = Extract<Step, { kind: 'compaction' | 'contextMoved' | 'backendChange' }>
 export type BackendSwitchItem = {
   kind: 'backendSwitch'
   id: string
@@ -48,7 +48,6 @@ function standaloneTool(call: ToolStep): boolean {
 function maintenance(step: Step | undefined): step is MaintenanceStep {
   return (
     step?.kind === 'compaction' ||
-    step?.kind === 'branchSummary' ||
     step?.kind === 'contextMoved' ||
     step?.kind === 'backendChange'
   )
@@ -266,7 +265,7 @@ export function turnStepsSummary(steps: Step[]): TurnStepsSummary | null {
   }
 }
 
-/** Work that folds: calls, thoughts, tool-turn chatter, coordination receipts except `yield`, and job wakes. */
+/** Work that folds: calls, thoughts, coordination receipts except `yield`, and job wakes. */
 function foldable(step: Step | GroupedStep): boolean {
   switch (step.kind) {
     case 'tool':
@@ -275,7 +274,7 @@ function foldable(step: Step | GroupedStep): boolean {
     case 'thinking':
       return true
     case 'text':
-      return step.inToolUse
+      return false
     case 'receipt':
       return step.call.name !== 'yield'
     case 'notice':
@@ -337,9 +336,9 @@ export type TurnSection =
   { kind: 'work'; index: number; segments: TranscriptSegment[] } | { kind: 'segment'; segment: TranscriptSegment }
 
 /**
- * Partition a turn around standalone non-`inToolUse` replies (`kind: 'text'`) so real answers are
- * never swallowed when an async job wake or follow-up adds work afterward. Each work stretch before
- * a reply folds independently; a finished turn ending on work keeps its trailing work block visible.
+ * Partition a turn around standalone user-facing segments (`text`, standalone tools like `ask`/`note`/blocked calls,
+ * and `yield` receipts) so replies and prompts are never swallowed when work follows or precedes them. Each work
+ * stretch before a break folds independently; a finished turn ending on work keeps its trailing work block visible.
  */
 export function turnSections(segments: TranscriptSegment[], running: boolean): TurnSection[] {
   const sections: TurnSection[] = []
@@ -372,8 +371,13 @@ export function turnSections(segments: TranscriptSegment[], running: boolean): T
     }
   }
 
+  const isSectionBreak = (segment: TranscriptSegment): boolean =>
+    segment.kind === 'text' ||
+    segment.kind === 'tool' ||
+    (segment.kind === 'receipt' && segment.call.name === 'yield')
+
   for (let i = 0; i < segments.length; i++) {
-    if (segments[i].kind !== 'text') continue
+    if (!isSectionBreak(segments[i])) continue
     flush(segments.slice(start, i), true)
     sections.push({ kind: 'segment', segment: segments[i] })
     start = i + 1
@@ -465,8 +469,8 @@ function foldWorkRun(
 
 /**
  * Fold contiguous work into chronological phases driven by `Entry::Steps` transitions.
- * Standalone replies (`!inToolUse`) stay visible in chronological order and are never hijacked as
- * step titles, while `inToolUse` text folds inside its enclosing `WorkSegment`.
+ * Assistant text stays visible in chronological order and is never hijacked as step titles
+ * or folded inside a `WorkSegment`.
  * Background commands (`bg_N`) fold into `JobStep` inside their `WorkSegment`.
  */
 export function segmentSteps(

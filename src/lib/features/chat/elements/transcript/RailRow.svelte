@@ -10,7 +10,6 @@
   import { Button } from '$lib/components/ui/button'
   import type { IconData } from '$lib/icons/Icon.svelte'
   import { cn } from '$lib/utils/cn'
-  import { disclose } from './disclose'
   import type { StatusTone } from '$lib/components/ui/status-dot'
   import RailItem from './RailItem.svelte'
 
@@ -94,11 +93,9 @@
     </div>
     {#if open && children}
       {#if bare}
-        <div data-disclose transition:disclose class="min-w-0">{@render children()}</div>
+        <div class="min-w-0">{@render children()}</div>
       {:else}
         <div
-          data-disclose
-          transition:disclose
           class={cn(
             'mt-1 mb-1.5 min-w-0 divide-y divide-edge overflow-hidden rounded-md border border-edge bg-surface font-mono text-xs',
             tone === 'danger' && 'border-danger/40'

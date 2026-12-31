@@ -55,7 +55,6 @@ export function userLabel(turn: Turn): string {
       if (step.reason === 'backendSwitch') return 'Switched provider context'
       return 'Compaction summary'
     }
-    if (step.kind === 'branchSummary') return 'Branch summary'
   }
   return 'Turn'
 }

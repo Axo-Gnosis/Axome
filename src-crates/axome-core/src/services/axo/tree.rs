@@ -155,9 +155,6 @@ fn kind(ty: &str, val: &Value) -> ChatTreeRecordKind {
                 _ => ChatTreeRecordKind::Skipped,
             }
         }
-        "branch_summary" => ChatTreeRecordKind::BranchSummary {
-            summary: str_field("summary").to_owned(),
-        },
         "model_change" => ChatTreeRecordKind::ModelChange {
             provider: str_field("provider").to_owned(),
             model_id: val
@@ -319,13 +316,7 @@ mod tests {
                         reason: None,
                     }
                 ),
-                (
-                    "s",
-                    Some("k2"),
-                    ChatTreeRecordKind::BranchSummary {
-                        summary: "went left".into()
-                    }
-                ),
+                ("s", Some("k2"), ChatTreeRecordKind::Skipped),
                 (
                     "m",
                     Some("s"),

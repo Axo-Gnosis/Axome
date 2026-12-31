@@ -1066,7 +1066,7 @@ pub enum HostEventWire {
     GitChanged(crate::git::GitChangedEvent),
     SettingsChanged(crate::settings::SettingsChangedEvent),
     /// `~/.config/axome/theme.jsonc` changed on disk or through RPC.
-    ThemeChanged(()),
+    ThemeChanged(crate::settings::ThemeFilePayload),
     /// `~/.config/axome/backgrounds/` changed on disk.
     BackgroundsChanged(()),
     TasksChanged(String),

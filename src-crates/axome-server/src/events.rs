@@ -60,7 +60,7 @@ fn to_wire(event: HostEvent) -> Option<HostEventWire> {
         HostEvent::FilesChanged(event) => Some(HostEventWire::FilesChanged(event)),
         HostEvent::GitChanged(event) => Some(HostEventWire::GitChanged(event)),
         HostEvent::SettingsChanged(event) => Some(HostEventWire::SettingsChanged(event)),
-        HostEvent::ThemeChanged => Some(HostEventWire::ThemeChanged(())),
+        HostEvent::ThemeChanged(payload) => Some(HostEventWire::ThemeChanged(payload)),
         HostEvent::BackgroundsChanged => Some(HostEventWire::BackgroundsChanged(())),
         HostEvent::ChatsChanged => Some(HostEventWire::ChatsChanged(())),
         HostEvent::ProjectsChanged => Some(HostEventWire::ProjectsChanged(())),
@@ -241,7 +241,7 @@ async fn claimed(session: &Mutex<Session>, frame: &EventFrame) -> bool {
         | HostEventWire::ProjectsChanged(())
         | HostEventWire::ActiveWorkChanged(())
         | HostEventWire::ModelsChanged(())
-        | HostEventWire::ThemeChanged(())
+        | HostEventWire::ThemeChanged(_)
         | HostEventWire::BackgroundsChanged(())
         | HostEventWire::UsageChanged(())
         | HostEventWire::ExtensionsChanged(())

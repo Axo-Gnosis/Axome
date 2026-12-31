@@ -165,7 +165,6 @@ test('only the last turn runs and streaming and live output belong to it', () =>
     id: 'user:2:1:0',
     kind: 'text',
     text: 'Continuing',
-    inToolUse: false,
     entryId: null,
     timestamp: null
   })
@@ -735,12 +734,65 @@ test('steps entries align in-place with native parallel tool calls and keep out-
   )
   assert.equal(turn.steps[0].kind === 'steps' && turn.steps[0].callId, 'step-call')
   assert.equal(turn.steps[2].kind === 'steps' && turn.steps[2].callId, null)
-  assert.equal(turn.steps[3].kind === 'text' && turn.steps[3].inToolUse, false)
+  assert.equal(turn.steps[3].kind, 'text')
+  assert.equal('inToolUse' in turn.steps[3], false)
 
-  // Text emitted alongside tool calls is flagged inToolUse=true while standalone non-toolUse text is false.
+  // Text emitted alongside tool calls stays plain text with no `inToolUse` flag.
   const [mixed] = transcriptTurns([user, work, result, message, end], null, live)
-  assert.equal(mixed.steps[1].kind === 'text' && mixed.steps[1].inToolUse, true)
-  assert.equal(mixed.steps[3].kind === 'text' && mixed.steps[3].inToolUse, false)
+  assert.equal(mixed.steps[1].kind, 'text')
+  assert.equal('inToolUse' in mixed.steps[1], false)
+  assert.equal(mixed.steps[3].kind, 'text')
+  assert.equal('inToolUse' in mixed.steps[3], false)
+
+  // Prose emitted before `ask` or `yield` keeps normal text steps with no `inToolUse` demotion.
+  const askTurn = entry('ask-msg', {
+    kind: 'assistant',
+    failure: null,
+    blocks: [
+      thought,
+      { type: 'text', text: 'Which option?' },
+      { type: 'toolCall', id: 'ask-call', name: 'ask', arguments: { prompt: 'Pick' }, partial: false }
+    ],
+    model: 'test/model',
+    serviceTier: 'standard',
+    thinking: null,
+    usage: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0, totalTokens: 3, cost: 0.01, costBilled: false },
+    stopReason: 'toolUse',
+    error: null,
+    durationMs: 10,
+    setup: null
+  })
+  const [asked] = transcriptTurns([user, askTurn, end], null, live)
+  assert.deepEqual(
+    asked.steps.map((step) => (step.kind === 'tool' ? `tool:${step.name}` : step.kind)),
+    ['thinking', 'text', 'tool:ask']
+  )
+  assert.equal(asked.steps[1].kind === 'text' && asked.steps[1].text, 'Which option?')
+  assert.equal('inToolUse' in asked.steps[1], false)
+
+  const yieldTurn = entry('yield-msg', {
+    kind: 'assistant',
+    failure: null,
+    blocks: [
+      { type: 'text', text: 'Handing off.' },
+      { type: 'toolCall', id: 'yield-call', name: 'yield', arguments: {}, partial: false }
+    ],
+    model: 'test/model',
+    serviceTier: 'standard',
+    thinking: null,
+    usage: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0, totalTokens: 3, cost: 0.01, costBilled: false },
+    stopReason: 'toolUse',
+    error: null,
+    durationMs: 10,
+    setup: null
+  })
+  const [yielded] = transcriptTurns([user, yieldTurn, end], null, live)
+  assert.deepEqual(
+    yielded.steps.map((step) => (step.kind === 'tool' ? `tool:${step.name}` : step.kind)),
+    ['text', 'tool:yield']
+  )
+  assert.equal(yielded.steps[0].kind === 'text' && yielded.steps[0].text, 'Handing off.')
+  assert.equal('inToolUse' in yielded.steps[0], false)
 
   // ACP+MCP ordering: Entry::Steps appended BEFORE its owning Assistant entry is aligned once, never duplicated.
   const [acpOrdered] = transcriptTurns([user, stepEntry, parallel, stepResult, readResult, message, end], null, live)
@@ -754,7 +806,7 @@ test('steps entries align in-place with native parallel tool calls and keep out-
   const afterEnd = transcriptTurns([user, message, end, acpPlan], null, live)
   assert.equal(afterEnd.length, 1)
 
-  // Streaming a hidden `steps` call alongside reply text does not mark that reply as `inToolUse`.
+  // Streaming a hidden `steps` call alongside reply text emits only the plain text step.
   const [streamingStepsOnly] = transcriptTurns(
     [user],
     [
@@ -767,5 +819,5 @@ test('steps entries align in-place with native parallel tool calls and keep out-
     streamingStepsOnly.steps.map((step) => step.kind),
     ['text']
   )
-  assert.equal(streamingStepsOnly.steps[0].kind === 'text' && streamingStepsOnly.steps[0].inToolUse, false)
+  assert.equal('inToolUse' in streamingStepsOnly.steps[0], false)
 })

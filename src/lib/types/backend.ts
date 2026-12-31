@@ -578,7 +578,6 @@ export type ChatEntryBody =
   | { kind: 'modeChange'; mode: string | null; accepted: { callId: string; result: unknown } | null }
   | { kind: 'backendChange'; from: ChatBackend; to: ChatBackend; seeded: boolean }
   | { kind: 'compaction'; summary: string; tokensBefore: number; reason: ChatCompactionReason | null }
-  | { kind: 'branchSummary'; summary: string }
   | { kind: 'contextMoved'; blocks: number }
   | { kind: 'steps'; callId?: string | null; steps: ChatStepItem[] }
   | { kind: 'runEnd'; outcome: ChatRunOutcome; reason: string | null }
@@ -590,7 +589,7 @@ export interface ChatStepItem {
   status: ChatStepStatus
 }
 
-export type ChatMaintenance = 'compact' | 'shake' | 'branchSummary' | 'backendSwitch'
+export type ChatMaintenance = 'compact' | 'shake' | 'backendSwitch'
 
 export interface ChatToolRun {
   callId: string

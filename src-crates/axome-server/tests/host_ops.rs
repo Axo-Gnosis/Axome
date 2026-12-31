@@ -330,16 +330,17 @@ async fn theme_file_round_trips_and_respects_read_only() -> Result<()> {
     assert_eq!(saved.theme.dark.accent, "#eba563");
 
     // Wait for ThemeChanged event with bounded timeout.
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    let event_payload = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
-            if let axome_protocol::rpc::HostEventWire::ThemeChanged(()) =
+            if let axome_protocol::rpc::HostEventWire::ThemeChanged(payload) =
                 next_host_event(&mut events).await?
             {
-                return Ok::<_, anyhow::Error>(());
+                return Ok::<_, anyhow::Error>(payload);
             }
         }
     })
     .await??;
+    assert_eq!(event_payload, saved);
 
     // Drain any debounced filesystem event from our write, then confirm reading
     // a writable theme.jsonc does NOT emit a spurious ThemeChanged loop.

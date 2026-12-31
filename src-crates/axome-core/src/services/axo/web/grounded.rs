@@ -10,7 +10,7 @@ use url::Url;
 
 use super::providers::{SearchHit, SearchRequest};
 
-const GROUNDED_TIMEOUT: Duration = Duration::from_secs(25);
+pub(super) const GROUNDED_TIMEOUT: Duration = Duration::from_secs(25);
 const SEARCH_INSTRUCTION: &str = "Search the web to answer the user's query concisely. Ground every claim in search results and include exact URLs.";
 const ANTHROPIC_URL: &str = "https://api.anthropic.com/v1/messages";
 const OPENAI_URL: &str = "https://api.openai.com/v1/responses";

@@ -623,6 +623,12 @@ fn anchor<'a>(value: &'a Entry, by_id: &HashMap<&'a str, &'a Entry>) -> Option<&
             } => {
                 parent = ancestor.parent_id();
             }
+            // Fallback notices written before a retry/branch prompt preserve the edit anchor.
+            Entry::CustomMessage { custom_type, .. }
+                if custom_type == "driver_resume_fallback" =>
+            {
+                parent = ancestor.parent_id();
+            }
             Entry::Message { .. }
             | Entry::ThinkingLevelChange { .. }
             | Entry::ServiceTierChange { .. }
@@ -630,7 +636,6 @@ fn anchor<'a>(value: &'a Entry, by_id: &HashMap<&'a str, &'a Entry>) -> Option<&
             | Entry::Usage { .. }
             | Entry::Side { .. }
             | Entry::Compaction { .. }
-            | Entry::BranchSummary { .. }
             | Entry::Custom { .. }
             | Entry::CustomMessage { .. }
             | Entry::ContextEdit { .. }
@@ -689,7 +694,6 @@ fn moved_blocks(entries: &[SeqEntry], at: usize) -> u32 {
                 | Entry::Usage { .. }
                 | Entry::Side { .. }
                 | Entry::Compaction { .. }
-                | Entry::BranchSummary { .. }
                 | Entry::Custom { .. }
                 | Entry::ContextEdit { .. }
                 | Entry::Label { .. }
@@ -999,9 +1003,6 @@ fn entry_with(entries: &[SeqEntry], at: usize, index: &TranscriptIndex<'_>) -> O
             tokens_before: *tokens_before,
             reason: reason.map(compaction_reason),
         },
-        Entry::BranchSummary { summary, .. } => ChatEntryBody::BranchSummary {
-            summary: summary.clone(),
-        },
         Entry::ContextEdit {
             replacement: Some(_),
             ..
@@ -1104,7 +1105,6 @@ fn has_prior_conversation<'a>(value: &'a Entry, by_id: &HashMap<&'a str, &'a Ent
                 ..
             }
             | Entry::Compaction { .. }
-            | Entry::BranchSummary { .. }
             | Entry::HostToolCall { .. } => true,
             Entry::Message {
                 message: AgentMessage::Custom(custom),
@@ -2023,6 +2023,61 @@ mod tests {
             assert_eq!(anchor.as_deref(), Some("a"));
             assert_eq!(siblings, ["u1", "u2"]);
         }
+    }
+
+    #[test]
+    fn driver_resume_fallback_is_transparent_to_anchor() {
+        let entries = log(vec![
+            Entry::RunEnd {
+                base: base("a", None),
+                run_id: "old".into(),
+                outcome: RunOutcome::Done,
+                reason: None,
+                usage: None,
+                queued: vec![],
+            },
+            submission("s1", Some("a"), SubmissionKind::Prompt),
+            user("u1", Some("s1"), "s1"),
+            Entry::Leaf {
+                base: base("leaf", Some("a")),
+            },
+            Entry::DriverState {
+                base: base("ds", Some("leaf")),
+                driver: "agy".into(),
+                state: serde_json::json!({"session": "s2"}),
+                last_dispatched_submission_id: None,
+            },
+            Entry::CustomMessage {
+                base: base("fallback", Some("ds")),
+                custom_type: "driver_resume_fallback".into(),
+                content: vec![UserBlock::Text {
+                    text: "Started fresh driver session.".into(),
+                }],
+                details: None,
+                display: true,
+            },
+            submission("s2", Some("fallback"), SubmissionKind::Prompt),
+            user("u2", Some("s2"), "s2"),
+        ]);
+        for at in [2, 7] {
+            let ChatEntryBody::User {
+                anchor, siblings, ..
+            } = entry(&entries, at).unwrap().body
+            else {
+                panic!("expected user");
+            };
+            assert_eq!(anchor.as_deref(), Some("a"));
+            assert_eq!(siblings, ["u1", "u2"]);
+        }
+        let index = TranscriptIndex::new(&entries);
+        assert_eq!(
+            index
+                .siblings()
+                .siblings_by_anchor
+                .get(&Some("a"))
+                .map(Vec::as_slice),
+            Some(["u1", "u2"].as_slice())
+        );
     }
 
     fn assistant() -> AssistantMessage {

@@ -3,7 +3,7 @@ import { getMachines, isMachineConnected } from '$lib/features/machines/state.sv
 import { platform } from '$lib/platform'
 import type { BrowserThemeSlot, BrowserThemeSync } from '$lib/types/backend'
 import { deriveTheme, type DerivedTheme } from './derive'
-import { getActivePolarity, getThemePalette, isThemeReady } from './state.svelte'
+import { getActivePolarity, getThemePalette, hasThemePreview, isThemeReady } from './state.svelte'
 
 const EXPOSED_CSS_VARS = [
   '--color-ground',
@@ -158,7 +158,8 @@ export function startBrowserThemeSync(): () => void {
         }
       }
 
-      if (!syncedOnce) send()
+      const dragging = hasThemePreview('light') || hasThemePreview('dark')
+      if (!syncedOnce || !dragging) send()
       else timer = setTimeout(send, 100)
     })
   })

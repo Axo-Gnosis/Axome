@@ -35,7 +35,7 @@ use std::{
 
 use crate::{HostDirs, SUPERVISOR_ROUTE};
 use axo::store::{Entry, EntryId, JsonlStore, SessionStore};
-use axo::{Axo, NavigateOptions, ProjectAccess, RecoveryPolicy, SessionOptions};
+use axo::{Axo, ProjectAccess, RecoveryPolicy, SessionOptions};
 use axo_ai::{FileCredentialStore, ServiceTier, ThinkingLevel};
 use axome_protocol::axo::AxoKeywordInfo;
 use axome_protocol::axo_settings::{AxoModelPolicy, AxoSettings};
@@ -138,10 +138,86 @@ pub(crate) struct AxoService {
     board_rooms: Mutex<HashMap<String, board::BoardRoom>>,
     // Reopening must wait for the retiring Session to release its file lock.
     retiring: Mutex<HashMap<String, RetiringSlot>>,
-    // ponytail: one open/create at a time; per-id locks if opens contend.
-    opening: tokio::sync::Mutex<()>,
+    // Lock order: `opening` (per-id; child before root when loading a child's root)
+    // -> `engine.extensions.mutation` -> `sessions` -> `readonly_subscribers` / `board_rooms`.
+    // `opening_folders` and `scope_release_deferred` are leaf mutexes; never hold them across awaits.
+    opening: Mutex<HashMap<String, OpeningEntry>>,
+    opening_folders: Mutex<HashMap<PathBuf, usize>>,
     index: OnceLock<Weak<SessionIndexService>>,
     closed: AtomicBool,
+}
+
+struct OpeningEntry {
+    gate: Arc<tokio::sync::Mutex<()>>,
+    waiters: usize,
+}
+
+struct OpeningGuard<'a> {
+    service: &'a AxoService,
+    id: String,
+    _guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for OpeningGuard<'_> {
+    fn drop(&mut self) {
+        // Release the async mutex before pruning so waiters already incremented `waiters`.
+        drop(self._guard.take());
+        let mut opening = self.service.opening.lock();
+        if let Some(entry) = opening.get_mut(&self.id) {
+            entry.waiters -= 1;
+            if entry.waiters == 0 {
+                opening.remove(&self.id);
+            }
+        }
+    }
+}
+
+struct OpeningFolderGuard<'a> {
+    service: &'a AxoService,
+    folder: PathBuf,
+}
+
+impl Drop for OpeningFolderGuard<'_> {
+    fn drop(&mut self) {
+        let last = {
+            let mut opening = self.service.opening_folders.lock();
+            match opening.get_mut(&self.folder) {
+                Some(count) if *count > 1 => {
+                    *count -= 1;
+                    false
+                }
+                Some(_) => {
+                    opening.remove(&self.folder);
+                    true
+                }
+                None => false,
+            }
+        };
+        if !last || !self.service.scope_release_deferred.lock().contains(&self.folder) {
+            return;
+        }
+        let has_root = self
+            .service
+            .sessions
+            .lock()
+            .values()
+            .any(|live| live.root_id.is_none() && live.folder == self.folder);
+        if has_root {
+            return;
+        }
+        // An open failed or was cancelled after deferring scope release; finish the release
+        // off the drop path so we never block on `mutation` here.
+        if let (Some(runtime), Some(engine), Some(service)) = (
+            self.service.runtime(),
+            self.service.built.get().cloned(),
+            self.service.this.upgrade(),
+        ) {
+            let folder = self.folder.clone();
+            runtime.spawn(async move {
+                service.release_deferred_scope(&engine, &folder).await;
+            });
+        }
+    }
 }
 
 type RetiringSlot = Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>;
@@ -389,7 +465,8 @@ impl AxoService {
                 readonly_subscribers: Mutex::new(HashMap::new()),
                 board_rooms: Mutex::new(HashMap::new()),
                 retiring: Mutex::new(HashMap::new()),
-                opening: tokio::sync::Mutex::new(()),
+                opening: Mutex::new(HashMap::new()),
+                opening_folders: Mutex::new(HashMap::new()),
                 index: OnceLock::new(),
                 closed: AtomicBool::new(false),
             }
@@ -893,12 +970,45 @@ impl AxoService {
         }
     }
 
+    async fn lock_opening(&self, id: &str) -> OpeningGuard<'_> {
+        let gate = {
+            let mut opening = self.opening.lock();
+            let entry = opening.entry(id.to_owned()).or_insert_with(|| OpeningEntry {
+                gate: Arc::new(tokio::sync::Mutex::new(())),
+                waiters: 0,
+            });
+            entry.waiters += 1;
+            Arc::clone(&entry.gate)
+        };
+        let mut guard = OpeningGuard {
+            service: self,
+            id: id.to_owned(),
+            _guard: None,
+        };
+        guard._guard = Some(gate.lock_owned().await);
+        guard
+    }
+
+    /// Marks a trusted project folder as having an in-flight open/create/fork so
+    /// `release_deferred_scope` defers teardown while `mutation` is dropped across awaits.
+    fn track_opening_folder(&self, recorded: &SessionExtensions) -> Option<OpeningFolderGuard<'_>> {
+        let SessionExtensions::Project(folder) = recorded else {
+            return None;
+        };
+        let mut opening = self.opening_folders.lock();
+        *opening.entry(folder.clone()).or_insert(0) += 1;
+        Some(OpeningFolderGuard {
+            service: self,
+            folder: folder.clone(),
+        })
+    }
+
     async fn load(&self, folder: &Path, id: &str, open_root: bool) -> Result<Loaded<'_>, ApiError> {
         self.ensure_open()?;
         if let Some(held) = self.held(folder, id, open_root)? {
             return Ok(Loaded::Live(held));
         }
-        let _opening = self.opening.lock().await;
+        let _opening = self.lock_opening(id).await;
         self.ensure_open()?;
         if let Some(held) = self.held(folder, id, open_root)? {
             return Ok(Loaded::Live(held));
@@ -938,9 +1048,15 @@ impl AxoService {
             }
             let root = root_info
                 .ok_or_else(|| ApiError::NotFound("Parent root session no longer exists".into()))?;
-            self.wait_retiring(&root.id).await;
-            self.reopen(folder, &root.path, &engine, self.is_done(&root.id))
-                .await?
+            let _root_opening = self.lock_opening(&root.id).await;
+            self.ensure_open()?;
+            if let Some(held) = self.held(folder, &root.id, open_root)? {
+                held
+            } else {
+                self.wait_retiring(&root.id).await;
+                self.reopen(folder, &root.path, &engine, self.is_done(&root.id))
+                    .await?
+            }
         };
         let child = engine.axo.session(id).await.map_err(axo_error)?;
         self.register(
@@ -962,21 +1078,26 @@ impl AxoService {
         engine: &Arc<Engine>,
         done: bool,
     ) -> Result<Held<'_>, ApiError> {
-        let mut state = engine.extensions.mutation.lock().await;
-        self.ensure_open()?;
-        let (options, recorded, owner) =
-            self.options(engine, &mut state, folder, None, None).await?;
-        let models = options
-            .models
-            .clone()
-            .unwrap_or_else(|| engine.models.clone());
+        let (options, recorded, owner, models, folder_guard) = {
+            let mut state = engine.extensions.mutation.lock().await;
+            self.ensure_open()?;
+            let (options, recorded, owner) =
+                self.options(engine, &mut state, folder, None, None).await?;
+            let models = options
+                .models
+                .clone()
+                .unwrap_or_else(|| engine.models.clone());
+            let folder_guard = self.track_opening_folder(&recorded);
+            (options, recorded, owner, models, folder_guard)
+        };
         let session = engine
             .axo
             .open_session(path, options)
             .await
             .map_err(axo_error)?;
-        let held = self
-            .register(
+        let held = {
+            let _state = engine.extensions.mutation.lock().await;
+            self.register(
                 folder.to_owned(),
                 Arc::new(session),
                 if done {
@@ -988,7 +1109,9 @@ impl AxoService {
                 (recorded, models),
                 Some(owner),
             )
-            .await?;
+            .await?
+        };
+        drop(folder_guard);
         // Recovery can journal an interruption inside open_session, before relay attachment.
         self.schedule_refresh(folder);
         Ok(held)
@@ -1587,23 +1710,27 @@ impl AxoService {
         thinking: ChatThinking,
         service_tier: ChatServiceTier,
     ) -> Result<String, ApiError> {
-        let _opening = self.opening.lock().await;
+        // Fresh UUID cannot race load/finish; track only trusted folder opens across the await.
         let engine = self.engine().await?;
-        let mut state = engine.extensions.mutation.lock().await;
-        self.ensure_open()?;
-        let (mut options, recorded, owner) = self
-            .options(
-                &engine,
-                &mut state,
-                folder,
-                Some(model.clone()),
-                Some(convert::thinking_from_wire(thinking)),
-            )
-            .await?;
-        let models = options
-            .models
-            .clone()
-            .unwrap_or_else(|| engine.models.clone());
+        let (mut options, recorded, owner, models, folder_guard) = {
+            let mut state = engine.extensions.mutation.lock().await;
+            self.ensure_open()?;
+            let (options, recorded, owner) = self
+                .options(
+                    &engine,
+                    &mut state,
+                    folder,
+                    Some(model.clone()),
+                    Some(convert::thinking_from_wire(thinking)),
+                )
+                .await?;
+            let models = options
+                .models
+                .clone()
+                .unwrap_or_else(|| engine.models.clone());
+            let folder_guard = self.track_opening_folder(&recorded);
+            (options, recorded, owner, models, folder_guard)
+        };
         options.agent = self.default_persona(&engine, folder)?;
         let session = engine
             .axo
@@ -1617,8 +1744,9 @@ impl AxoService {
                 .await
                 .map_err(axo_error)?;
         }
-        let id = self
-            .register(
+        let id = {
+            let _state = engine.extensions.mutation.lock().await;
+            self.register(
                 folder.to_owned(),
                 Arc::new(session),
                 Registration::Root,
@@ -1628,7 +1756,9 @@ impl AxoService {
             )
             .await?
             .id
-            .clone();
+            .clone()
+        };
+        drop(folder_guard);
         self.adopt_default_model(&model);
         Ok(id)
     }
@@ -2085,13 +2215,13 @@ impl AxoService {
         }
     }
 
-    /// Marks an idle root chat Done, then unloads it. `opening` keeps a load from registering
+    /// Marks an idle root chat Done, then unloads it. Per-id `opening` keeps a load from registering
     /// it and the registry lock keeps input from being admitted between the idle check and
     /// the eviction, so subscribers hear `Closed` only once the mark is durable and any
     /// reattach sees a read-only chat. If the mark cannot be written, the chat stays open.
     /// Background work that admitted nothing (title generation) is cancelled with the unload.
     pub(crate) async fn finish(&self, id: &str) -> Result<(), ApiError> {
-        let opening = self.opening.lock().await;
+        let opening = self.lock_opening(id).await;
         let (index, evicted, changed) = {
             let mut sessions = self.sessions.lock();
             if let Some(live) = sessions.get(id) {
@@ -2917,13 +3047,7 @@ impl AxoService {
         self.live(folder, id)
             .await?
             .session
-            .navigate(
-                entry_id.map(EntryId::from),
-                NavigateOptions {
-                    summarize: false,
-                    focus: None,
-                },
-            )
+            .navigate(entry_id.map(EntryId::from))
             .await
             .map_err(axo_error)
     }
@@ -2936,13 +3060,7 @@ impl AxoService {
         let live = self.live(folder, id).await?;
         let target = live.select_branch_target(&entry_id)?;
         live.session
-            .navigate(
-                Some(target),
-                NavigateOptions {
-                    summarize: false,
-                    focus: None,
-                },
-            )
+            .navigate(Some(target))
             .await
             .map_err(axo_error)
     }
@@ -2953,20 +3071,25 @@ impl AxoService {
         entry_id: String,
     ) -> Result<ChatForkInfo, ApiError> {
         let live = self.live(folder, id).await?;
-        let _opening = self.opening.lock().await;
-        let state = live.engine.extensions.mutation.lock().await;
-        self.ensure_open()?;
-        let owner = live
-            .engine
-            .extensions
-            .recorded_owner(&state, &live.extension_owner)?;
+        let _opening = self.lock_opening(id).await;
+        let (owner, folder_guard) = {
+            let state = live.engine.extensions.mutation.lock().await;
+            self.ensure_open()?;
+            let owner = live
+                .engine
+                .extensions
+                .recorded_owner(&state, &live.extension_owner)?;
+            let folder_guard = self.track_opening_folder(&live.extension_owner);
+            (owner, folder_guard)
+        };
         let fork = live
             .session
             .fork(&EntryId::from(entry_id))
             .await
             .map_err(axo_error)?;
-        let session = self
-            .register(
+        let session = {
+            let _state = live.engine.extensions.mutation.lock().await;
+            self.register(
                 folder.to_owned(),
                 Arc::new(fork.session),
                 Registration::Root,
@@ -2974,8 +3097,9 @@ impl AxoService {
                 (live.extension_owner.clone(), live.models.clone()),
                 Some(owner),
             )
-            .await?;
-        drop(state);
+            .await?
+        };
+        drop(folder_guard);
         self.schedule_refresh(folder);
         Ok(ChatForkInfo {
             session_id: session.id.clone(),

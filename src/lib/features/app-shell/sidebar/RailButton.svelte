@@ -47,6 +47,15 @@
   class="relative"
   {...rest}
 >
-  {@render children()}
-  {#if resolvedDotTone}<StatusDot tone={resolvedDotTone} size="sm" corner class="border-surface" />{/if}
+  {#if resolvedDotTone}
+    <!-- Surface-agnostic cutout: dot (size-1.5 = 6px) at right-1/bottom-1 (4px) centers at 7px from corner; 5px radius leaves a 2px gap matching border-2. -->
+    <span
+      class="inline-flex size-full items-center justify-center [mask-image:radial-gradient(circle_at_calc(100%_-_7px)_calc(100%_-_7px),transparent_5px,black_5.5px)]"
+    >
+      {@render children()}
+    </span>
+    <StatusDot tone={resolvedDotTone} size="sm" class="pointer-events-none absolute right-1 bottom-1" />
+  {:else}
+    {@render children()}
+  {/if}
 </IconButton>

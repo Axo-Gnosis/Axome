@@ -41,9 +41,9 @@ export type Step =
   | StepsStep
   | (StepBase &
       (
-        | { kind: 'text'; text: string; inToolUse: boolean }
+        | { kind: 'text'; text: string }
         | { kind: 'thinking'; text: string; redacted: boolean }
-        | Extract<ChatEntryBody, { kind: 'notice' | 'compaction' | 'branchSummary' | 'contextMoved' | 'backendChange' }>
+        | Extract<ChatEntryBody, { kind: 'notice' | 'compaction' | 'contextMoved' | 'backendChange' }>
       ))
 export type Turn = {
   id: string
@@ -171,13 +171,7 @@ export function transcriptTurns(
     turns.push(turn)
     return turn
   }
-  function blocks(
-    turn: Turn,
-    content: TranscriptBlock[],
-    entryId: string | null,
-    timestamp: string | null,
-    inToolUse: boolean
-  ) {
+  function blocks(turn: Turn, content: TranscriptBlock[], entryId: string | null, timestamp: string | null) {
     // Keyed by position in the turn, not by entry: a streamed message keeps its ID when it is committed,
     // so its blocks update in place instead of remounting (which empties them for a frame).
     const message = turn.assistants.length - (entryId === null ? 0 : 1)
@@ -199,7 +193,6 @@ export function transcriptTurns(
           turn.steps.push({
             ...base,
             kind: 'text',
-            inToolUse,
             get text() {
               return block.text
             }
@@ -267,8 +260,7 @@ export function transcriptTurns(
       if (current.personas.at(-1) !== persona || !current.personas.length) current.personas.push(persona)
       if (current.modes.at(-1) !== ranMode || !current.modes.length) current.modes.push(ranMode)
       current.tier = tier
-      const inToolUse = body.stopReason === 'toolUse' || body.blocks.some(isVisibleToolCall)
-      blocks(current, body.blocks, entry.id, entry.timestamp, inToolUse)
+      blocks(current, body.blocks, entry.id, entry.timestamp)
     } else if (body.kind === 'runEnd') current.end = body
     else if (body.kind === 'steps') {
       current.steps.push(
@@ -279,7 +271,7 @@ export function transcriptTurns(
   if (streaming !== null) {
     if (current && current.end !== null) current = undefined
     current ??= start(null)
-    blocks(current, streaming, null, null, streaming.some(isVisibleToolCall))
+    blocks(current, streaming, null, null)
   }
   // Activity `running` also covers standalone maintenance; an ended turn never resumes.
   if (current) current.running = live.running && current.end === null

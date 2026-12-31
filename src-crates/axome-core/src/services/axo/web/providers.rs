@@ -107,6 +107,15 @@ pub(crate) async fn run_search(
     req: &SearchRequest,
     cancel: &CancellationToken,
 ) -> Result<SearchResponse, String> {
+    fn record_failure(failures: &mut Vec<ProviderFailure>, provider: String, reason: String) {
+        tracing::warn!(
+            provider = %provider,
+            reason = %reason,
+            "web search provider failed; trying next"
+        );
+        failures.push(ProviderFailure { provider, reason });
+    }
+
     let chain = build_search_chain(settings, grounded);
     let mut failures = Vec::new();
 
@@ -188,9 +197,13 @@ pub(crate) async fn run_search(
                     continue;
                 };
                 let (model, thinking) = grounded
-                    .and_then(|g| {
-                        let model = g.preferred.as_ref()?.as_driver()?;
-                        (model.driver == provider).then(|| (Some(model.id.clone()), g.thinking))
+                    .map(|g| {
+                        agy_search_model(
+                            g.preferred.as_ref(),
+                            g.thinking,
+                            g.preferred_explicit,
+                            provider,
+                        )
                     })
                     .unwrap_or((None, None));
                 let search_req = axo_agy::SearchRequest {
@@ -200,22 +213,24 @@ pub(crate) async fn run_search(
                 };
                 let attempt_cancel = cancel.child_token();
                 let search_cancel = attempt_cancel.clone();
-                let result = timed(cancel, SEARCH_TIMEOUT, async move {
-                    agy.search(search_req, search_cancel)
-                        .await
-                        .map(|res| {
-                            (
-                                (!res.text.trim().is_empty()).then_some(res.text),
-                                Vec::new(),
-                            )
-                        })
-                        .map_err(|e| e.to_string())
-                })
-                .await;
-                if result.is_err() {
-                    attempt_cancel.cancel();
-                }
-                result
+                timed_with_drain(
+                    cancel,
+                    super::grounded::GROUNDED_TIMEOUT,
+                    Duration::from_secs(3),
+                    &attempt_cancel,
+                    async move {
+                        agy.search(search_req, search_cancel)
+                            .await
+                            .map(|res| {
+                                (
+                                    (!res.text.trim().is_empty()).then_some(res.text),
+                                    Vec::new(),
+                                )
+                            })
+                            .map_err(|e| e.to_string())
+                    },
+                )
+                .await
             }
             other => {
                 failures.push(ProviderFailure {
@@ -240,10 +255,7 @@ pub(crate) async fn run_search(
                     }
                 }
                 if hits.is_empty() && answer.is_none() {
-                    failures.push(ProviderFailure {
-                        provider: candidate,
-                        reason: "returned no results".into(),
-                    });
+                    record_failure(&mut failures, candidate, "returned no results".into());
                     continue;
                 }
                 return Ok(SearchResponse {
@@ -258,10 +270,7 @@ pub(crate) async fn run_search(
                 if cancel.is_cancelled() {
                     return Err("Operation aborted".into());
                 }
-                failures.push(ProviderFailure {
-                    provider: candidate,
-                    reason,
-                });
+                record_failure(&mut failures, candidate, reason);
             }
         }
     }
@@ -401,6 +410,22 @@ fn build_search_chain(settings: &AxoWebSearchSettings, grounded: Option<&Grounde
     chain
 }
 
+fn agy_search_model(
+    preferred: Option<&axo::ActiveModel>,
+    thinking: Option<axo_ai::ThinkingLevel>,
+    preferred_explicit: bool,
+    provider: &str,
+) -> (Option<String>, Option<axo_ai::ThinkingLevel>) {
+    if !preferred_explicit {
+        return (None, None);
+    }
+    preferred
+        .and_then(|model| model.as_driver())
+        .filter(|model| model.driver == provider)
+        .map(|model| (Some(model.id.clone()), thinking))
+        .unwrap_or((None, None))
+}
+
 async fn timed<F, T>(cancel: &CancellationToken, dur: Duration, fut: F) -> Result<T, String>
 where
     F: std::future::Future<Output = Result<T, String>>,
@@ -410,6 +435,32 @@ where
         res = tokio::time::timeout(dur, fut) => match res {
             Ok(inner) => inner,
             Err(_) => Err(format!("request timed out after {}s", dur.as_secs())),
+        }
+    }
+}
+
+async fn timed_with_drain<F, T>(
+    cancel: &CancellationToken,
+    dur: Duration,
+    grace: Duration,
+    attempt_cancel: &CancellationToken,
+    fut: F,
+) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, String>>,
+{
+    tokio::pin!(fut);
+    tokio::select! {
+        res = &mut fut => res,
+        _ = cancel.cancelled() => {
+            attempt_cancel.cancel();
+            let _ = tokio::time::timeout(grace, &mut fut).await;
+            Err("Operation aborted".into())
+        }
+        _ = tokio::time::sleep(dur) => {
+            attempt_cancel.cancel();
+            let _ = tokio::time::timeout(grace, &mut fut).await;
+            Err(format!("request timed out after {}s", dur.as_secs()))
         }
     }
 }
@@ -983,5 +1034,116 @@ mod tests {
         let (kept_all, relaxed_all) = filter_domains(&hits, &["nomatch.org".into()]);
         assert!(relaxed_all);
         assert_eq!(kept_all.len(), 2);
+    }
+
+    fn agy_active_model(driver: &str, id: &str) -> axo::ActiveModel {
+        axo::ActiveModel::Driver(axo::DriverModel {
+            driver: driver.into(),
+            id: id.into(),
+            name: id.into(),
+            context_window: None,
+            thinking_levels: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn agy_search_ignores_implicit_dash_and_forwards_explicit_selector() {
+        let dash_agy = agy_active_model(axo_agy::DRIVER_ID, "gemini-helium");
+        assert_eq!(
+            agy_search_model(
+                Some(&dash_agy),
+                Some(axo_ai::ThinkingLevel::High),
+                false,
+                axo_agy::DRIVER_ID,
+            ),
+            (None, None)
+        );
+        assert_eq!(
+            agy_search_model(
+                Some(&dash_agy),
+                Some(axo_ai::ThinkingLevel::High),
+                true,
+                axo_agy::DRIVER_ID,
+            ),
+            (
+                Some("gemini-helium".into()),
+                Some(axo_ai::ThinkingLevel::High),
+            )
+        );
+
+        let other_driver = agy_active_model("other", "some-model");
+        assert_eq!(
+            agy_search_model(
+                Some(&other_driver),
+                Some(axo_ai::ThinkingLevel::Medium),
+                true,
+                axo_agy::DRIVER_ID,
+            ),
+            (None, None)
+        );
+        assert_eq!(
+            agy_search_model(None, None, true, axo_agy::DRIVER_ID),
+            (None, None)
+        );
+    }
+
+    #[tokio::test]
+    async fn timed_with_drain_cancels_and_waits_for_cleanup_on_timeout() {
+        let cancel = CancellationToken::new();
+        let attempt = cancel.child_token();
+        let cleaned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cleaned_bg = Arc::clone(&cleaned);
+        let attempt_bg = attempt.clone();
+
+        let res: Result<(), String> = timed_with_drain(
+            &cancel,
+            Duration::from_millis(20),
+            Duration::from_secs(1),
+            &attempt,
+            async move {
+                attempt_bg.cancelled().await;
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                cleaned_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await;
+
+        assert!(attempt.is_cancelled());
+        assert!(cleaned.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(res.unwrap_err(), "request timed out after 0s");
+    }
+
+    #[tokio::test]
+    async fn timed_with_drain_cancels_and_waits_for_cleanup_on_outer_cancel() {
+        let cancel = CancellationToken::new();
+        let attempt = cancel.child_token();
+        let cleaned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cleaned_bg = Arc::clone(&cleaned);
+        let attempt_bg = attempt.clone();
+        let cancel_bg = cancel.clone();
+
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            cancel_bg.cancel();
+        });
+
+        let res: Result<(), String> = timed_with_drain(
+            &cancel,
+            Duration::from_secs(5),
+            Duration::from_secs(1),
+            &attempt,
+            async move {
+                attempt_bg.cancelled().await;
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                cleaned_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await;
+
+        assert!(attempt.is_cancelled());
+        assert!(cleaned.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(res.unwrap_err(), "Operation aborted");
     }
 }

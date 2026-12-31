@@ -46,9 +46,6 @@ pub enum ChatTreeRecordKind {
         #[serde(default)]
         seeded: bool,
     },
-    BranchSummary {
-        summary: String,
-    },
     ModelChange {
         provider: String,
         model_id: String,
@@ -468,9 +465,6 @@ pub enum ChatEntryBody {
         /// `None` for checkpoints written before axo recorded why they ran.
         reason: Option<ChatCompactionReason>,
     },
-    BranchSummary {
-        summary: String,
-    },
     /// Blocks moved out of context into recoverable `artifact://` files (`/shake`, clearing).
     ContextMoved {
         blocks: u32,
@@ -523,7 +517,6 @@ pub enum ChatCompactionReason {
 pub enum ChatMaintenance {
     Compact,
     Shake,
-    BranchSummary,
     BackendSwitch,
 }
 

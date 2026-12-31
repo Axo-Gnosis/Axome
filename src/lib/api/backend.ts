@@ -1134,7 +1134,7 @@ export const backend = {
     setGlobal(theme: ThemeFile): Promise<ThemeFilePayload> {
       return call<ThemeFilePayload>('theme_set_global', { theme })
     },
-    onChanged(handler: () => void): Promise<Unsubscribe> {
+    onChanged(handler: (payload: ThemeFilePayload) => void): Promise<Unsubscribe> {
       return getHostClient().subscribe('theme-changed', handler)
     }
   },

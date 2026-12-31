@@ -1,5 +1,6 @@
 import { getContext, setContext } from 'svelte'
 import { parseShortcutStroke } from '$lib/features/command-palette/shortcuts/spec'
+import { isInteractiveControl } from '$lib/utils/dom'
 import type { FieldKind } from './fields'
 import type { KeyContext, KeyHandler, KeyScope } from './router.svelte'
 
@@ -78,12 +79,31 @@ export class TranscriptNav {
       this.#reveal = reveal
       const events = new AbortController()
       const { signal } = events
+      let deferredStop: HTMLElement | null = null
+      let flushTimer: ReturnType<typeof setTimeout> | undefined
+      const clearDeferred = () => {
+        clearTimeout(flushTimer)
+        flushTimer = undefined
+        deferredStop = null
+      }
+      const flushDeferred = () => {
+        const stop = deferredStop
+        clearDeferred()
+        if (stop?.isConnected && root.contains(stop)) this.#mark(stop)
+      }
       root.addEventListener(
         'focusin',
         (event) => {
           this.#focused = true
-          const stop = event.target instanceof Element && event.target !== root ? event.target.closest(STOPS) : null
-          if (stop instanceof HTMLElement && root.contains(stop)) this.#mark(stop)
+          const target = event.target instanceof Element && event.target !== root ? event.target : null
+          const stop = target?.closest(STOPS)
+          if (!(stop instanceof HTMLElement) || !root.contains(stop)) return
+          // Clicking an interactive control fires focusin before click; defer turnId pinning until click settles.
+          if (deferredStop && isInteractiveControl(target)) {
+            deferredStop = stop
+            return
+          }
+          this.#mark(stop)
         },
         { signal }
       )
@@ -99,12 +119,39 @@ export class TranscriptNav {
         'pointerdown',
         (event) => {
           this.shown = false
-          const stop = event.target instanceof Element ? event.target.closest(STOPS) : null
-          if (stop instanceof HTMLElement && root.contains(stop)) this.#mark(stop)
+          clearDeferred()
+          const target = event.target instanceof Element ? event.target : null
+          const stop = target?.closest(STOPS)
+          if (!(stop instanceof HTMLElement) || !root.contains(stop)) return
+          // Never mutate nav.turnId on button/control pointerdown; defer until click so turns don't remount mid-click.
+          if (isInteractiveControl(target)) {
+            deferredStop = stop
+            return
+          }
+          this.#mark(stop)
         },
         { signal }
       )
+      root.addEventListener(
+        'click',
+        (event) => {
+          if (!deferredStop) return
+          const target = event.target instanceof Element ? event.target : null
+          const stop = target?.closest(STOPS)
+          if (stop instanceof HTMLElement && root.contains(stop)) deferredStop = stop
+          flushDeferred()
+        },
+        { signal }
+      )
+      const scheduleDeferredFlush = () => {
+        if (!deferredStop || flushTimer !== undefined) return
+        flushTimer = setTimeout(flushDeferred, 0)
+      }
+      window.addEventListener('pointerup', scheduleDeferredFlush, { signal })
+      window.addEventListener('pointercancel', clearDeferred, { signal })
+      window.addEventListener('blur', clearDeferred, { signal })
       return () => {
+        clearDeferred()
         events.abort()
         if (this.#root === root) {
           this.#root = null

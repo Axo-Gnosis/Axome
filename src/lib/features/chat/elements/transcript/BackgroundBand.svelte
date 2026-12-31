@@ -3,7 +3,6 @@
   import { Button } from '$lib/components/ui/button'
   import { DisclosureChevron } from '$lib/components/ui/disclosure-chevron'
   import { Spinner } from '$lib/components/ui/progress'
-  import * as Message from '$lib/features/chat/elements/message'
   import { formatClock, formatTokens } from '$lib/features/chat/format'
   import type { BlockView } from '$lib/features/chat/view'
   import CaptureFacts from '$lib/features/memory/CaptureFacts.svelte'
@@ -13,7 +12,6 @@
   import { cn } from '$lib/utils/cn'
   import { ArrowLeftRightIcon, BrainIcon, GitForkIcon, InfoIcon, UnfoldLessIcon } from '@hugeicons/core-free-icons'
   import { getTranscriptRowMemory } from './rowMemory.svelte'
-  import { disclose } from './disclose'
   import type { BandItem, MaintenanceStep } from './groupSteps'
 
   let {
@@ -49,7 +47,6 @@
   const MAINTENANCE: Record<ChatMaintenance, string> = {
     compact: 'Compacting',
     shake: 'Shaking',
-    branchSummary: 'Summarizing branch',
     backendSwitch: 'Switching backend'
   }
 
@@ -114,8 +111,6 @@
           return { key: item.id, label: `Compacted · ${tokens(item)}`, icon: UnfoldLessIcon }
         case 'contextMoved':
           return { key: item.id, label: moved(item), icon: InfoIcon }
-        case 'branchSummary':
-          return { key: item.id, label: 'Summarized branch', icon: GitForkIcon }
       }
     })
     if (maintenance) {
@@ -206,8 +201,6 @@
   {/if}
   {#if open}
     <div
-      data-disclose
-      transition:disclose
       aria-label="Background work"
       class="flex flex-col overflow-hidden rounded-lg border border-edge bg-surface/55"
     >
@@ -242,9 +235,6 @@
               item,
               item.reason === 'fork' || item.reason === 'backendSwitch' ? 'Seeded context' : 'Compaction summary'
             )}
-          {:else if item.kind === 'branchSummary'}
-            {@render head(GitForkIcon, 'Summarized the branch', '')}
-            <Message.Response memoryKey={item.id} text={item.summary} streaming={false} {folderPath} {sessionId} />
           {:else}
             {@render head(InfoIcon, moved(item), '')}
           {/if}

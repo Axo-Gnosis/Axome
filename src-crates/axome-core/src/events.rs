@@ -1,6 +1,6 @@
 use axome_protocol::files::FilesChangedEvent;
 use axome_protocol::git::GitChangedEvent;
-use axome_protocol::settings::SettingsChangedEvent;
+use axome_protocol::settings::{SettingsChangedEvent, ThemeFilePayload};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -21,7 +21,7 @@ pub enum HostEvent {
     GitChanged(GitChangedEvent),
     SettingsChanged(SettingsChangedEvent),
     /// `~/.config/axome/theme.jsonc` changed on disk or through RPC.
-    ThemeChanged,
+    ThemeChanged(ThemeFilePayload),
     /// `~/.config/axome/backgrounds/` changed on disk.
     BackgroundsChanged,
     ActiveWorkChanged,

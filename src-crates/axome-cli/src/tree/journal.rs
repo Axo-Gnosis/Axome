@@ -130,10 +130,6 @@ fn expand_record(
             TreeNodeKind::Compaction,
             backend_change_summary(&to, seeded),
         ),
-        ChatTreeRecordKind::BranchSummary { summary } => node(
-            TreeNodeKind::BranchSummary,
-            format!("[branch: {}]", first_line_preview(&summary, 72)),
-        ),
         ChatTreeRecordKind::ModelChange { provider, model_id } => node(
             TreeNodeKind::ModelChange,
             format!("[model: {provider}/{model_id}]"),

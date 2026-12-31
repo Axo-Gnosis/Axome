@@ -18,6 +18,8 @@ let seedNumber = 0
 let draftKey = $state<ChatItemId | null>(null)
 let selection = $state<ChatItemId | null>(null)
 let selectionRevision = $state(0)
+let composerFocusSeq = 0
+let composerFocusRequest = $state.raw<{ key: ChatItemId; seq: number } | null>(null)
 
 export function getOpenItems(): readonly OpenChatItem[] {
   return items
@@ -61,10 +63,23 @@ export function getSelectionRevision(): number {
   return selectionRevision
 }
 
+export function requestComposerFocus(key: ChatItemId): void {
+  composerFocusRequest = { key, seq: ++composerFocusSeq }
+}
+
+export function getComposerFocusRequest(): { key: ChatItemId; seq: number } | null {
+  return composerFocusRequest
+}
+
+export function clearComposerFocusRequest(seq: number): void {
+  if (composerFocusRequest?.seq === seq) composerFocusRequest = null
+}
+
 function commitSelection(key: ChatItemId | null): void {
   const previous = selection
   selection = key
   selectionRevision++
+  if (composerFocusRequest && composerFocusRequest.key !== key) composerFocusRequest = null
   commitActivation(previous, key, key !== null)
 }
 
@@ -171,6 +186,8 @@ export function removeOpenItems(matches: (item: OpenChatItem) => boolean): boole
   const selectedRemoved = removed.some((item) => item.key === selection)
   items = items.filter((item) => !removed.includes(item))
   if (selectedRemoved) commitSelection(null)
+  const focusKey = composerFocusRequest?.key
+  if (focusKey && removed.some((item) => item.key === focusKey)) composerFocusRequest = null
   if (removed.some((item) => item.key === draftKey)) draftKey = null
   for (const { key } of removed) chats.releaseEntry(key)
   return selectedRemoved

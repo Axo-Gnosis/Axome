@@ -34,11 +34,14 @@ pub(super) fn settings(dirs: &HostDirs, folder: Option<&Path>) -> AxoSettings {
 }
 
 /// What grounded search authenticates with: the registry, the session's provider, the
-/// preferred grounded model (Settings › Tools, else `@dash`), and the AGY handle when enabled.
+/// preferred grounded model (Settings › Tools, else `@dash`), whether it came from an explicit
+/// setting, and the AGY handle when enabled.
 pub(crate) struct Grounded {
     pub models: Arc<Models>,
     pub active_provider: Option<String>,
     pub preferred: Option<ActiveModel>,
+    /// True when `preferred` came from an explicit `groundedModel` setting rather than `@dash`.
+    pub preferred_explicit: bool,
     /// The thinking level `preferred` was selected with; only driver search uses it.
     pub thinking: Option<ThinkingLevel>,
     pub agy: Option<Agy>,
@@ -138,12 +141,13 @@ impl super::AxoService {
             .get(session_id)
             .and_then(|live| live.session.model())
             .map(|model| model.provider().to_owned());
-        let selector = settings
+        let explicit_selector = settings
             .grounded_model
             .as_deref()
             .map(str::trim)
-            .filter(|selector| !selector.is_empty())
-            .unwrap_or("@dash");
+            .filter(|selector| !selector.is_empty());
+        let preferred_explicit = explicit_selector.is_some();
+        let selector = explicit_selector.unwrap_or("@dash");
         let choice = super::bundled::catalog(&engine, folder, super::project_access(folder))
             .ok()
             .and_then(|catalog| {
@@ -159,6 +163,7 @@ impl super::AxoService {
             models: engine.models.clone(),
             active_provider,
             preferred,
+            preferred_explicit,
             thinking,
             agy: engine.agy.instance(),
         })

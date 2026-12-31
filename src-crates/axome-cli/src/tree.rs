@@ -28,7 +28,6 @@ pub enum TreeNodeKind {
     Assistant,
     ToolCall,
     Compaction,
-    BranchSummary,
     ModelChange,
     SetupChange,
 }
@@ -185,7 +184,6 @@ impl SessionTree {
                             | TreeNodeKind::Assistant
                             | TreeNodeKind::ToolCall
                             | TreeNodeKind::Compaction
-                            | TreeNodeKind::BranchSummary
                     ) || is_branch
                         || node.label.is_some()
                 }
@@ -195,7 +193,6 @@ impl SessionTree {
                         TreeNodeKind::User
                             | TreeNodeKind::Assistant
                             | TreeNodeKind::Compaction
-                            | TreeNodeKind::BranchSummary
                     ) || is_branch
                         || node.label.is_some()
                 }
@@ -442,7 +439,6 @@ pub fn render_bottom_tree_sheet(
                 }
                 TreeNodeKind::ToolCall => spans.push(palette.dim(row.summary.as_str())),
                 TreeNodeKind::Compaction => spans.push(palette.warn(row.summary.as_str())),
-                TreeNodeKind::BranchSummary => spans.push(palette.violet(row.summary.as_str())),
                 TreeNodeKind::ModelChange => spans.push(palette.accent_soft(row.summary.as_str())),
                 TreeNodeKind::SetupChange => spans.push(palette.muted(row.summary.as_str())),
             }
@@ -673,14 +669,6 @@ fn expand_chat_entry(entry: &ChatEntry, parent_id: Option<String>) -> Vec<TreeNo
             parent_id,
             kind: TreeNodeKind::Compaction,
             summary: backend_change_summary(to, *seeded),
-            label: None,
-        }],
-        ChatEntryBody::BranchSummary { summary } => vec![TreeNode {
-            id: entry.id.clone(),
-            entry_id: entry.id.clone(),
-            parent_id,
-            kind: TreeNodeKind::BranchSummary,
-            summary: format!("[branch: {}]", first_line_preview(summary, 72)),
             label: None,
         }],
         _ => Vec::new(),
