@@ -25,6 +25,7 @@
   import { Portal } from '$lib/components/ui/portal'
   import Icon from '$lib/icons/Icon.svelte'
   import FileIcon from '$lib/icons/FileIcon.svelte'
+  import { notifyOverlayGeometryChanged, registerOverlay } from '$lib/utils/overlayRegistry.svelte'
   import {
     PaletteFooter,
     commandGroupHeadingVariants,
@@ -93,6 +94,20 @@
     }
   })
 
+  let panelEl = $state<HTMLDivElement | null>(null)
+
+  $effect(() =>
+    registerOverlay({
+      getElements: () => [panelEl],
+      isActive: () => Boolean(place)
+    })
+  )
+
+  $effect(() => {
+    void place
+    notifyOverlayGeometryChanged()
+  })
+
   $effect(() => {
     document.getElementById(`${id}-${active}`)?.scrollIntoView({ block: 'nearest' })
   })
@@ -101,6 +116,7 @@
 <!-- Pointer-down keeps focus in the composer; the composer owns the keyboard. Hovering only tints a row. -->
 <Portal>
   <div
+    bind:this={panelEl}
     data-slot="prompt-suggestions"
     role="presentation"
     onpointerdown={(event) => event.preventDefault()}

@@ -288,7 +288,7 @@
     {:else if webFetch}
       <WebFetchOutput data={webFetch} output={call.output} {view} {folderPath} {sessionId} onExpand={expand} />
     {:else if browser}
-      <BrowserOutput data={browser} output={call.output} {view} onExpand={expand} />
+      <BrowserOutput data={browser} output={call.output} {view} {folderPath} onExpand={expand} />
     {:else if docs}
       <DocsSearchOutput data={docs} {view} {folderPath} {sessionId} onExpand={expand} />
     {:else if call.name === 'note' && !failed}

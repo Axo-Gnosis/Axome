@@ -1,3 +1,4 @@
+pub mod browser;
 pub mod commands;
 pub mod deep_links;
 pub mod pipe;
@@ -71,20 +72,29 @@ pub fn run(invoke_handler: impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + '
         .manage(deep_links::DeepLinks::default())
         .manage(Arc::new(pipe::Pipes::default()))
         .on_page_load(|webview, payload| {
-            if payload.event() == tauri::webview::PageLoadEvent::Started {
+            if webview.label() == webview.window().label()
+                && payload.event() == tauri::webview::PageLoadEvent::Started
+            {
                 webview.state::<Windows>().mark_loading(webview.label());
                 webview.state::<Arc<pipe::Pipes>>().revoke(webview.label());
+                if let Some(views) = webview.try_state::<Arc<browser::BrowserViews>>() {
+                    views.close_window(webview.app_handle(), webview.window().label());
+                }
             }
         })
         .on_window_event(|window, event| {
             if matches!(event, tauri::WindowEvent::Destroyed) {
                 window.state::<Arc<pipe::Pipes>>().revoke(window.label());
+                if let Some(views) = window.try_state::<Arc<browser::BrowserViews>>() {
+                    views.close_window(window.app_handle(), window.label());
+                }
             }
         })
         .setup(|app| {
             let handle = app.handle().clone();
             let dirs = axome_protocol::local::HostDirs::from_env()?;
             let windows = Windows::new(app.handle(), &dirs);
+            app.manage(Arc::new(browser::BrowserViews::new(app.handle(), &dirs)));
             app.manage(Arc::new(service::LocalService::new(
                 dirs,
                 Arc::new(move |status| {

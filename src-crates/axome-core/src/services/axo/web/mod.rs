@@ -144,7 +144,7 @@ impl super::AxoService {
             .map(str::trim)
             .filter(|selector| !selector.is_empty())
             .unwrap_or("@dash");
-        let choice = super::bundled::catalog(&engine.axo, folder, super::project_access(folder))
+        let choice = super::bundled::catalog(&engine, folder, super::project_access(folder))
             .ok()
             .and_then(|catalog| {
                 catalog

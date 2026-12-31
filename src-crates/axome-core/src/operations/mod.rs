@@ -2,6 +2,7 @@ mod active_work;
 mod app;
 mod axo;
 mod backgrounds;
+pub(crate) mod browser;
 mod chat;
 mod chats;
 mod config_schemas;

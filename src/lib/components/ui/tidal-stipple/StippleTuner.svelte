@@ -13,6 +13,7 @@
   import { Select } from '$lib/components/ui/select'
   import { Slider } from '$lib/components/ui/slider'
   import Icon from '$lib/icons/Icon.svelte'
+  import { notifyOverlayGeometryChanged, registerOverlay } from '$lib/utils/overlayRegistry.svelte'
   import { STIPPLE_KNOBS, STIPPLE_SHAPES, type StippleKnob } from './params'
   import { resetStippleTuner, stippleTuner } from './tuner.svelte'
 
@@ -98,6 +99,19 @@
       copied = false
     }, 1500)
   }
+  let rootEl = $state<HTMLDivElement | null>(null)
+
+  $effect(() =>
+    registerOverlay({
+      getElements: () => [rootEl],
+      isActive: () => true
+    })
+  )
+
+  $effect(() => {
+    void open
+    notifyOverlayGeometryChanged()
+  })
 </script>
 
 {#snippet knobRow(spec: KnobSpec)}
@@ -118,7 +132,7 @@
   </div>
 {/snippet}
 
-<div data-slot="stipple-tuner" class="fixed bottom-3 left-12 z-50 flex flex-col items-start gap-2">
+<div bind:this={rootEl} data-slot="stipple-tuner" class="fixed bottom-3 left-12 z-50 flex flex-col items-start gap-2">
   {#if open}
     <div
       role="region"

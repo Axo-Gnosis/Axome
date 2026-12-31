@@ -77,7 +77,7 @@ impl Windows {
     pub(crate) fn show_workbench(&self, app: &tauri::AppHandle) -> Result<String, String> {
         let Some(window) = self
             .get_focused_window_label()
-            .and_then(|label| app.get_webview_window(&label))
+            .and_then(|label| app.get_window(&label))
         else {
             return Ok(self.create_workbench_window(app, None)?.label().to_owned());
         };

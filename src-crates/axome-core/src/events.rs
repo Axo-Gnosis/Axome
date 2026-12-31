@@ -30,6 +30,7 @@ pub enum HostEvent {
     ChatsChanged,
     ProjectsChanged,
     NotesChanged(String),
+    BrowserPresented(axome_protocol::browser::BrowserPresentedEvent),
     FileMoved {
         folder_path: PathBuf,
         old_path: PathBuf,

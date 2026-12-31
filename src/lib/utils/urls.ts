@@ -29,6 +29,17 @@ export function isSessionUrl(value: string): boolean {
   return scheme !== undefined && SESSION_SCHEMES.includes(scheme)
 }
 
+/** True for loopback hostnames (`localhost`, `127.0.0.1`, `::1`, `[::1]`). */
+export function isLoopbackHost(hostname: string): boolean {
+  const host = hostname.toLowerCase()
+  return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]'
+}
+
+/** True for schemeless loopback host inputs like `localhost:5173`, `127.0.0.1/app`, or `[::1]:3000`. */
+export function isLoopbackHostWithPort(raw: string): boolean {
+  return /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:\/|$)/i.test(raw)
+}
+
 /** Percent-decodes a Markdown destination; malformed escapes stay literal. */
 export function decodeUrlPath(value: string): string {
   try {

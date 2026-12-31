@@ -1,10 +1,10 @@
 mod agy;
+mod board;
 mod bundled;
 mod changes;
 mod commands;
 pub(crate) mod config;
 mod convert;
-mod board;
 mod engine;
 mod env;
 pub(crate) mod extensions;
@@ -191,6 +191,7 @@ fn children_of<'a>(
 #[derive(Default)]
 struct EngineSlot {
     models_watch: Option<tokio::task::JoinHandle<()>>,
+    browser_relay: Option<tokio::task::JoinHandle<()>>,
     /// The `models.jsonc` error from the last build or reload.
     models_error: Option<String>,
     /// The inputs of the last completed registry build or reload.
@@ -353,13 +354,13 @@ impl AxoService {
         bun: Option<PathBuf>,
         events: EventSink<HostEvent>,
         notes: Arc<NotesService>,
+        browser: Arc<axome_browser::BrowserService>,
     ) -> Arc<Self> {
         Arc::new_cyclic(|this: &Weak<Self>| {
             let credentials = Arc::new(FileCredentialStore::new(
                 dirs.data.join("axo").join("auth.json"),
             ));
             let web = web::WebTools::new(dirs.clone(), Arc::clone(&credentials), this.clone());
-            let browser = Arc::new(axome_browser::BrowserService::new());
             let memory = crate::services::memory::MemoryService::new(
                 dirs.clone(),
                 web.http.clone(),
@@ -419,7 +420,45 @@ impl AxoService {
             return Some(handle);
         }
         let handle = Handle::try_current().ok()?;
-        Some(self.runtime.get_or_init(|| handle))
+        let bound = self.runtime.get_or_init(|| {
+            let mut rx = self.browser.subscribe_events();
+            let events = Arc::clone(&self.events);
+            let weak = self.this.clone();
+            let relay = handle.spawn(async move {
+                loop {
+                    match rx.recv().await {
+                        Ok(axome_browser::BrowserEvent::TabPresented { tab, session_id }) => {
+                            deliver(
+                                &events,
+                                HostEvent::BrowserPresented(
+                                    crate::operations::browser::to_presented_event(tab, session_id),
+                                ),
+                            );
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                    if weak
+                        .upgrade()
+                        .is_none_or(|service| service.closed.load(Ordering::Acquire))
+                    {
+                        break;
+                    }
+                }
+            });
+            self.slot.lock().browser_relay = Some(relay);
+            handle
+        });
+        Some(bound)
+    }
+
+    pub(crate) fn spawn_background(
+        &self,
+        fut: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
+        if let Some(runtime) = self.runtime() {
+            runtime.spawn(fut);
+        }
     }
 
     #[cfg(test)]
@@ -740,6 +779,7 @@ impl AxoService {
         thinking: Option<ThinkingLevel>,
     ) -> Result<(SessionOptions, SessionExtensions, ExtensionOwner<'a>), ApiError> {
         let canonical = extensions::canonical_folder(folder)?;
+        let browser_scope = canonical.to_string_lossy().into_owned();
         let scope = engine.extensions.scope(state, self, &canonical).await?;
         let (recorded, owner) = match scope {
             Some(scope) => (
@@ -758,7 +798,7 @@ impl AxoService {
         let mut tools = self.web.host_tools(folder);
         tools.extend(
             self.browser
-                .host_tools(config::browser_config(&self.dirs, folder)),
+                .host_tools(browser_scope, config::browser_config(&self.dirs, folder)),
         );
         tools.extend(self.memory.host_tools(folder));
         tools.extend(self.notes.host_tools(folder));
@@ -774,11 +814,14 @@ impl AxoService {
                 folder.to_owned(),
             ))),
             host: axo::Registrations {
-                definitions: bundled::definitions(bundled::session_modes(
-                    &plans_dir,
-                    &self.dirs.backgrounds_dir(),
-                    &self.dirs.settings_path(),
-                )),
+                definitions: bundled::definitions(
+                    bundled::session_modes(
+                        &plans_dir,
+                        &self.dirs.backgrounds_dir(),
+                        &self.dirs.settings_path(),
+                    ),
+                    engine.bundled_skills.clone(),
+                ),
                 sections: bundled::sections(),
                 tools,
                 schemes: self.host_schemes(folder),
@@ -972,9 +1015,11 @@ impl AxoService {
         };
         let child_meta = match (&root_id, session.spawn_link()) {
             (Some(root_id), Some(spawn)) => {
-                let job_id = (spawn.team.is_none() && spawn.name.is_none()).then(|| {
-                    self.resolve_child_job_id(root_id, &spawn.parent_session_id, session.id())
-                }).flatten();
+                let job_id = (spawn.team.is_none() && spawn.name.is_none())
+                    .then(|| {
+                        self.resolve_child_job_id(root_id, &spawn.parent_session_id, session.id())
+                    })
+                    .flatten();
                 Some(convert::child_meta(spawn, job_id))
             }
             _ => None,
@@ -1010,7 +1055,8 @@ impl AxoService {
                 sessions.insert(live.id.clone(), live.clone());
                 if root_id.is_none() && !matches!(registration, Registration::ResumingRoot) {
                     self.upgrade_board_locked(&live);
-                    upgrade_children = readonly_children_of(&self.readonly_subscribers.lock(), &live.id);
+                    upgrade_children =
+                        readonly_children_of(&self.readonly_subscribers.lock(), &live.id);
                 }
                 None
             }
@@ -1340,8 +1386,7 @@ impl AxoService {
     pub(crate) async fn keywords(&self) -> Result<Vec<AxoKeywordInfo>, ApiError> {
         let engine = self.engine().await?;
         Ok(
-            bundled::catalog(&engine.axo, &self.dirs.config, ProjectAccess::Ignore)
-                .map_err(axo_error)?
+            bundled::catalog(&engine, &self.dirs.config, ProjectAccess::Ignore)?
                 .keywords
                 .iter()
                 .map(|keyword| AxoKeywordInfo {
@@ -1433,8 +1478,7 @@ impl AxoService {
         let (registry, origins, pi) = self.provider_origins_for_folder(Some(folder)).await?;
         let models =
             Self::available_models(&registry, engine.axo.drivers(), &origins, &pi.accounts).await;
-        let catalog =
-            bundled::catalog(&engine.axo, folder, project_access(folder)).map_err(axo_error)?;
+        let catalog = bundled::catalog(&engine, folder, project_access(folder))?;
         let settings = &catalog.config.settings;
         let drivers = engine.axo.drivers();
         let choice = settings
@@ -1638,8 +1682,7 @@ impl AxoService {
         else {
             return Ok(None);
         };
-        let catalog =
-            bundled::catalog(&engine.axo, folder, project_access(folder)).map_err(axo_error)?;
+        let catalog = bundled::catalog(&engine, folder, project_access(folder))?;
         let persona = catalog.agents.iter().any(|def| {
             matches!(def, AgentDef::Agent(spec)
                 if spec.name == name && matches!(spec.run_as, axo::RunAs::Root | axo::RunAs::Any))
@@ -1776,8 +1819,9 @@ impl AxoService {
         };
         let mut readonly = self.readonly_subscribers.lock();
         let registered = readonly.get(id).is_some_and(|subs| {
-            subs.iter()
-                .any(|existing| existing.attach_id == attach_id && live::same_sink(&existing.sink, sink))
+            subs.iter().any(|existing| {
+                existing.attach_id == attach_id && live::same_sink(&existing.sink, sink)
+            })
         });
         // Resume upgraded this sink to the live session, or close/detach removed it.
         if !registered {
@@ -1921,7 +1965,12 @@ impl AxoService {
         self.maybe_unload(id);
     }
 
-    fn resolve_child_job_id(&self, root_id: &str, parent_id: &str, child_id: &str) -> Option<String> {
+    fn resolve_child_job_id(
+        &self,
+        root_id: &str,
+        parent_id: &str,
+        child_id: &str,
+    ) -> Option<String> {
         let (parent_session, root_session) = {
             let sessions = self.sessions.lock();
             (
@@ -2743,15 +2792,24 @@ impl AxoService {
         url: String,
     ) -> Result<ChatLinkTarget, ApiError> {
         let schemes = self.schemes(folder, id).await?;
+        let is_closed = matches!(schemes, SessionSchemes::Closed(_));
+        let raw_url = url.clone();
         let schemes = schemes.get();
         let Some(url) = schemes.exact(&url) else {
             return Ok(ChatLinkTarget::Unhandled);
         };
-        match schemes
-            .resolve(&url)
-            .await
-            .map_err(|error| ApiError::InvalidArgument(error.to_string()))?
-        {
+        let resolved = match schemes.resolve(&url).await {
+            Ok(target) => target,
+            Err(error) => {
+                if is_closed {
+                    if let Some(target) = self.resolve_bundled_skill_link(&raw_url).await? {
+                        return Ok(target);
+                    }
+                }
+                return Err(ApiError::InvalidArgument(error.to_string()));
+            }
+        };
+        match resolved {
             axo::schemes::Target::File { path, .. } => {
                 let metadata = tokio::fs::metadata(&path)
                     .await
@@ -2769,6 +2827,67 @@ impl AxoService {
                 Ok(ChatLinkTarget::Virtual { text })
             }
         }
+    }
+
+    async fn resolve_bundled_skill_link(
+        &self,
+        raw_url: &str,
+    ) -> Result<Option<ChatLinkTarget>, ApiError> {
+        let Some(rest) = raw_url.trim().strip_prefix("skill://") else {
+            return Ok(None);
+        };
+        let (name, subpath) = match rest.split_once('/') {
+            Some((n, sub)) => (n, Some(sub)),
+            None => (rest, None),
+        };
+        if name.is_empty() {
+            return Ok(None);
+        }
+        let engine = self.engine().await?;
+        let Some(skill) = engine.bundled_skills.iter().find(|s| s.name == name) else {
+            return Ok(None);
+        };
+        let Some(skill_dir) = skill.path.parent() else {
+            return Ok(None);
+        };
+        let target_path = match subpath {
+            None => skill.path.clone(),
+            Some("") => skill_dir.to_path_buf(),
+            Some(rel) => {
+                let rel_path = Path::new(rel);
+                if rel_path.is_absolute()
+                    || rel_path.components().any(|c| {
+                        matches!(
+                            c,
+                            std::path::Component::ParentDir
+                                | std::path::Component::RootDir
+                                | std::path::Component::Prefix(_)
+                        )
+                    })
+                {
+                    return Ok(None);
+                }
+                skill_dir.join(rel_path)
+            }
+        };
+        let canonical_dir = tokio::fs::canonicalize(skill_dir)
+            .await
+            .map_err(|error| ApiError::NotFound(format!("{}: {error}", skill_dir.display())))?;
+        let canonical_target = tokio::fs::canonicalize(&target_path)
+            .await
+            .map_err(|error| ApiError::NotFound(format!("{}: {error}", target_path.display())))?;
+        if !canonical_target.starts_with(&canonical_dir) {
+            return Ok(None);
+        }
+        let metadata = tokio::fs::metadata(&canonical_target)
+            .await
+            .map_err(|error| {
+                ApiError::NotFound(format!("{}: {error}", canonical_target.display()))
+            })?;
+        Ok(Some(ChatLinkTarget::File {
+            path: canonical_target.to_string_lossy().into_owned(),
+            is_dir: metadata.is_dir(),
+        }))
     }
     /// The persisted tree of session `id`, verified to belong to `folder`. Synchronous file
     /// I/O: call it from a blocking thread.
@@ -2934,7 +3053,7 @@ impl AxoService {
             self.emit_active_work();
         }
         let retiring: Vec<_> = self.retiring.lock().drain().map(|(_, slot)| slot).collect();
-        let Some(runtime) = self.runtime().cloned() else {
+        let Some(runtime) = self.runtime.get().cloned() else {
             return;
         };
         let service = self.this.upgrade();
@@ -2944,14 +3063,21 @@ impl AxoService {
             runtime.block_on(async move {
                 let mut extensions_engine = None;
                 if let Some(service) = service {
-                    let (models_watch, engine) = {
-                        let watch = service.slot.lock().models_watch.take();
-                        (watch, service.built.get().cloned())
+                    let (models_watch, browser_relay, engine) = {
+                        let mut slot = service.slot.lock();
+                        (
+                            slot.models_watch.take(),
+                            slot.browser_relay.take(),
+                            service.built.get().cloned(),
+                        )
                     };
                     extensions_engine = engine;
                     if let Some(task) = models_watch {
                         task.abort();
                         let _ = task.await;
+                    }
+                    if let Some(task) = browser_relay {
+                        task.abort();
                     }
                     service.login_stop().await;
                     if let Some(engine) = &extensions_engine {
@@ -3026,7 +3152,10 @@ fn readonly_children_of(
 ) -> Vec<String> {
     readonly
         .iter()
-        .filter(|(_, subs)| subs.iter().any(|sub| sub.root_id.as_deref() == Some(root_id)))
+        .filter(|(_, subs)| {
+            subs.iter()
+                .any(|sub| sub.root_id.as_deref() == Some(root_id))
+        })
         .map(|(child_id, _)| child_id.clone())
         .collect()
 }

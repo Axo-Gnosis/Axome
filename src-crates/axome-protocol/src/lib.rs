@@ -3,6 +3,8 @@ pub mod app;
 pub mod axo;
 pub mod axo_settings;
 pub mod branch;
+pub mod browser;
+pub mod browser_kit;
 pub mod chat;
 pub mod config_schemas;
 pub mod errors;

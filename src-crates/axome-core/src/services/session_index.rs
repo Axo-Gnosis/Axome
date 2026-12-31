@@ -493,6 +493,7 @@ mod tests {
             None,
             Arc::clone(&events),
             NotesService::new(Arc::clone(&events)),
+            Arc::new(axome_browser::BrowserService::new()),
         );
         let service = SessionIndexService::new(db, events, axo, Arc::new(RwLock::new(())));
         (dir, service, receive)

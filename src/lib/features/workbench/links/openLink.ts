@@ -7,8 +7,9 @@ import { isPathWithin, toProjectRelativePath } from '$lib/utils/paths'
 import { revealPath } from '$lib/features/files/explorer.svelte'
 import { openFolder, openInFolder } from '$lib/features/workbench/state.svelte'
 import { openDiskFile, openTextFile, type TextRevealTarget } from '$lib/features/workbench/surfaces/text/service.svelte'
+import { openNewBrowserTab } from '$lib/features/workbench/surfaces/browser/service.svelte'
 import { platform } from '$lib/platform'
-import { parseFilePathAndLocation, parseLinkTarget, type ParsedLinkTarget } from './parseLink'
+import { isLocalhostUrl, parseFilePathAndLocation, parseLinkTarget, type ParsedLinkTarget } from './parseLink'
 import { decodeUrlPath, isSchemeUrl, NOTE_SCHEME, parseNoteUrl } from '$lib/utils/urls'
 import { resolveMarkdownLocalPath } from '$lib/utils/mediaAssets'
 import { revealNote } from '$lib/features/notes/navigation.svelte'
@@ -138,6 +139,10 @@ export async function openLink(
     }
 
     if (target.kind === 'web' && target.url) {
+      if (folderPath && isLocalhostUrl(target.url)) {
+        openNewBrowserTab(folderPath, target.url, { reuseUrl: true })
+        return { handled: true, opened: true }
+      }
       await platform.links.openExternal(target.url)
       return { handled: true, opened: true }
     }

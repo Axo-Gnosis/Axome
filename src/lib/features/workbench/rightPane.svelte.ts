@@ -5,6 +5,7 @@ import {
   diffSourcesEqual,
   generateTabId,
   type AgentChatTab,
+  type BrowserTab,
   type DiffSource,
   type DiffTab,
   type OpenDiffSource,
@@ -22,7 +23,9 @@ import {
   retainTextTab,
   moveTextBuffer
 } from '$lib/features/workbench/surfaces/text/buffers.svelte'
+import { platform } from '$lib/platform'
 import { isPathWithin } from '$lib/utils/paths'
+import type { HostId } from '$lib/utils/location'
 import type { TerminalStatus, TerminalViewPatch } from '$lib/features/terminal/behaviors'
 import { terminalItemKey, type TerminalDescriptor } from '$lib/features/terminal/identity'
 import { isAbsoluteDocumentPath, textProjectFile, textTargetName, type DiskTarget, type TextTarget } from './document'
@@ -427,6 +430,7 @@ function removeTabs(key: string, pane: RightPane, matches: (tab: RightTab) => bo
     if (tab.id === pane.activeTabId) activeIndex = tabs.length
     if (tab.kind === 'text') forgetTab(tab)
     else if (tab.kind === 'agentChat') chats.releaseEntry(agentChatEntryKey(tab.folderPath, tab.sessionId))
+    else if (tab.kind === 'browser') void platform.native?.browser?.close(tab.id).catch(() => {})
   }
   if (tabs.length !== pane.tabs.length) {
     writePane(key, {
@@ -439,12 +443,7 @@ function removeTabs(key: string, pane: RightPane, matches: (tab: RightTab) => bo
   }
 }
 
-export function openAgentChatTab(
-  folderPath: string,
-  sessionId: string,
-  rootSessionId: string,
-  label: string
-): TabId {
+export function openAgentChatTab(folderPath: string, sessionId: string, rootSessionId: string, label: string): TabId {
   const plan = planTab(
     folderPath,
     false,
@@ -465,6 +464,88 @@ export function openAgentChatTab(
     label,
     temporary: false
   })
+}
+
+export function openBrowserTab(
+  folderPath: string,
+  options: { url: string; title?: string; displayUrl?: string; fileHost?: HostId | null; reuseUrl?: boolean }
+): TabId {
+  const url = options.url
+  const title = options.title ?? ''
+  const plan = planTab(
+    folderPath,
+    false,
+    (tab): tab is BrowserTab =>
+      Boolean(options.reuseUrl) &&
+      Boolean(url) &&
+      url !== 'about:blank' &&
+      tab.kind === 'browser' &&
+      tab.folderPath === folderPath &&
+      tab.url === url &&
+      (options.fileHost === undefined || tab.fileHost === options.fileHost)
+  )
+  if (plan.kind === 'reuse') {
+    const occupant = plan.occupant
+    let persist = false
+    if (title && occupant.title !== title) {
+      occupant.title = title
+      persist = true
+    }
+    if (options.displayUrl !== undefined && occupant.displayUrl !== options.displayUrl) {
+      occupant.displayUrl = options.displayUrl || undefined
+      persist = true
+    }
+    if (options.fileHost !== undefined && occupant.fileHost !== options.fileHost) {
+      occupant.fileHost = options.fileHost
+      persist = true
+    }
+    if (/^file:\/\//i.test(url)) {
+      occupant.reloadNonce = (occupant.reloadNonce ?? 0) + 1
+    }
+    if (persist) persistPanes()
+    activateTab(folderPath, plan.pane, occupant.id)
+    return occupant.id
+  }
+  return commitTab(plan, {
+    kind: 'browser',
+    id: generateTabId(),
+    folderPath,
+    url,
+    title,
+    ...(options.displayUrl ? { displayUrl: options.displayUrl } : {}),
+    ...(options.fileHost !== undefined ? { fileHost: options.fileHost } : {}),
+    temporary: false
+  })
+}
+
+export function updateBrowserTab(
+  folderPath: string,
+  id: TabId,
+  patch: { url?: string; title?: string; displayUrl?: string | null; fileHost?: HostId | null }
+): void {
+  const tab = readPane(folderPath).tabs.find((t): t is BrowserTab => t.kind === 'browser' && t.id === id)
+  if (!tab) return
+  let persist = false
+  if (patch.url !== undefined && patch.url !== tab.url) {
+    tab.url = patch.url
+    persist = true
+  }
+  if (patch.title !== undefined && patch.title !== tab.title) {
+    tab.title = patch.title
+    persist = true
+  }
+  if (patch.displayUrl !== undefined) {
+    const nextDisplay = patch.displayUrl || undefined
+    if (nextDisplay !== tab.displayUrl) {
+      tab.displayUrl = nextDisplay
+      persist = true
+    }
+  }
+  if (patch.fileHost !== undefined && patch.fileHost !== tab.fileHost) {
+    tab.fileHost = patch.fileHost
+    persist = true
+  }
+  if (persist) persistPanes()
 }
 
 export function closeChatTabs(folderPath: string, sessionId: string): void {

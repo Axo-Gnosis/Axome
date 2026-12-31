@@ -1,4 +1,4 @@
-import type { Element, ElementContent, Root } from 'hast'
+import type { Element, Root } from 'hast'
 import { unified } from 'unified'
 import remarkParse from 'remark-parse'
 import remarkGfm from 'remark-gfm'
@@ -11,7 +11,7 @@ import rehypeStringify from 'rehype-stringify'
 import { SKIP, visit } from 'unist-util-visit'
 import { isLoadableImageSrc, markdownImageSrc } from '$lib/utils/mediaAssets'
 import { SESSION_SCHEMES, URL_SCHEME_RE } from '$lib/utils/urls'
-import { rehypeChatLinks } from './chatLinks'
+import { collectText, rehypeChatLinks } from './chatLinks'
 import { normalizeNestedMarkdownFences } from './markdownBlocks'
 
 export interface MarkdownCodeBlock {
@@ -30,15 +30,6 @@ function normalizeDestination(value: string, link: boolean): string {
   if (link && BARE_FILE_LOCATION.test(trimmed)) return `./${trimmed}`
   // The sanitizer compares protocol names case-sensitively.
   return trimmed.replace(URL_SCHEME_RE, (scheme) => scheme.toLowerCase())
-}
-
-function collectText(nodes: ElementContent[]): string {
-  let out = ''
-  for (const node of nodes) {
-    if (node.type === 'text') out += node.value
-    else if (node.type === 'element') out += collectText(node.children)
-  }
-  return out
 }
 
 function codeLanguage(pre: Element): { lang: string; fromCodeElement: boolean } {

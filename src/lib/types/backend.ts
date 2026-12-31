@@ -2379,3 +2379,42 @@ export type AxoInstallOutcome =
   | { type: 'installed'; id: string }
   | { type: 'originChanged'; installed: string; offered: string }
   | { type: 'failed'; title: string; output: string | null }
+
+export type BrowserColorScheme = 'auto' | 'dark' | 'light'
+
+export interface BrowserConsoleEntry {
+  level: string
+  text: string
+}
+
+export interface BrowserNetworkEntry {
+  method: string
+  url: string
+  status: number | null
+  failure: string | null
+}
+
+export interface BrowserTelemetry {
+  console: BrowserConsoleEntry[]
+  network: BrowserNetworkEntry[]
+}
+
+export interface BrowserThemeSlot {
+  polarity: 'dark' | 'light'
+  cssVars: Record<string, string>
+  colors: Record<string, string>
+}
+
+export interface BrowserThemeSync {
+  activePolarity: 'dark' | 'light'
+  dark: BrowserThemeSlot
+  light: BrowserThemeSlot
+}
+
+export interface BrowserPresentedEvent {
+  folderPath: string
+  url: string
+  title: string
+  displayUrl?: string | null
+  sessionId?: string | null
+}

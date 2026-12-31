@@ -32,6 +32,7 @@
   import { chooseSeedRecovery } from '$lib/features/workbench/seedRecovery'
   import Icon from '$lib/icons/Icon.svelte'
   import { cn } from '$lib/utils/cn'
+  import { notifyOverlayGeometryChanged, registerOverlay } from '$lib/utils/overlayRegistry.svelte'
   import { FolderAddIcon, HistoryIcon, LayoutAlignLeftIcon, Settings01Icon } from '@hugeicons/core-free-icons'
 
   let pinned = $derived(isLeftSidebarPinned())
@@ -44,6 +45,7 @@
   let navigator: InboxNavigator | undefined = $state()
   let headerEl = $state<HTMLDivElement | null>(null)
   let footerEl = $state<HTMLDivElement | null>(null)
+  let floatingContainerEl = $state<HTMLDivElement | null>(null)
 
   let hoverOpen = $state(false)
   let pointerInside = $state(false)
@@ -55,6 +57,20 @@
   )
   let floatingVisible = $derived(hoverOpen || keepFloatingOpen)
   let closeTimer: ReturnType<typeof setTimeout> | null = null
+
+  $effect(() =>
+    registerOverlay({
+      getElements: () => [floatingContainerEl],
+      isActive: () => !pinned && floatingVisible
+    })
+  )
+
+  $effect(() => {
+    void pinned
+    void floatingVisible
+    void leftWidth
+    notifyOverlayGeometryChanged()
+  })
 
   function hasPortaledOverlayOpen(): boolean {
     if (typeof document === 'undefined') return false
@@ -133,6 +149,7 @@
 
 <!-- Persistent sidebar container: docks flush when pinned, slides in/out as floating card when unpinned -->
 <div
+  bind:this={floatingContainerEl}
   role="presentation"
   class={cn(
     'fixed inset-y-0 left-0 z-40 flex',
@@ -146,6 +163,7 @@
   style:width="{pinned ? leftWidth : leftWidth + 8}px"
   style:transform={pinned || floatingVisible ? 'translate3d(0, 0, 0)' : 'translate3d(calc(-100% - 24px), 0, 0)'}
   inert={!pinned && !floatingVisible}
+  ontransitionend={notifyOverlayGeometryChanged}
   onpointerenter={handlePointerEnterZone}
   onpointerleave={handlePointerLeaveZone}
 >

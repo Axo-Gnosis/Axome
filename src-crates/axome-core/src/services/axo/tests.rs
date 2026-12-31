@@ -128,6 +128,7 @@ impl Fixture {
             None,
             events,
             notes,
+            Arc::new(axome_browser::BrowserService::new()),
         );
         // The service's own store, so history listing and the engine see the same sessions.
         let axo = Axo::builder(models.clone(), service.store.clone())
@@ -138,10 +139,12 @@ impl Fixture {
             .await
             .unwrap();
         let policy = super::engine::EnginePolicy::new(&models);
+        let bundled_skills = super::bundled::ensure_bundled_skills(&dirs.cache).unwrap();
         service
             .install_engine(Engine {
                 axo,
                 models,
+                bundled_skills,
                 extensions,
                 policy,
                 pi: super::pi::PiBridge::new(axome_protocol::axo_settings::AxoPiSettings {
@@ -1052,6 +1055,7 @@ fn list_history_rejects_a_stopped_runtime() {
             None,
             Arc::clone(&events),
             NotesService::new(events),
+            Arc::new(axome_browser::BrowserService::new()),
         ),
         folder: dir.clone(),
         dir,
@@ -1216,30 +1220,26 @@ async fn structured_prompts_and_commands_match_direct_axo_jsonl() {
     let direct = Fixture::new(replies()).await;
     let wrapped = Fixture::new(replies()).await;
     let mut tools = direct.service.web.host_tools(&direct.folder);
-    tools.extend(
-        direct
-            .service
-            .browser
-            .host_tools(super::config::browser_config(
-                &direct.service.dirs,
-                &direct.folder,
-            )),
-    );
+    tools.extend(direct.service.browser.host_tools(
+        direct.folder.to_string_lossy().into_owned(),
+        super::config::browser_config(&direct.service.dirs, &direct.folder),
+    ));
     tools.extend(direct.service.memory.host_tools(&direct.folder));
     tools.extend(direct.service.notes.host_tools(&direct.folder));
     tools.push(axo_steps::host_tool());
-    let session = direct
-        .service
-        .axo()
-        .await
-        .unwrap()
+    let engine = direct.service.engine().await.unwrap();
+    let session = engine
+        .axo
         .create_session(SessionOptions {
             cwd: direct.folder.clone(),
             model: Some("test/m".into()),
             thinking: Some(axo_ai::ThinkingLevel::Off),
             ask_enabled: true,
             host: axo::Registrations {
-                definitions: super::bundled::definitions(super::bundled::modes().to_vec()),
+                definitions: super::bundled::definitions(
+                    super::bundled::modes().to_vec(),
+                    engine.bundled_skills.clone(),
+                ),
                 sections: super::bundled::sections(),
                 tools,
                 schemes: direct.service.host_schemes(&direct.folder),
@@ -1993,6 +1993,7 @@ async fn engine_reloads_in_place() {
         None,
         Arc::new(|_| Ok(())),
         NotesService::new(Arc::new(|_| Ok(()))),
+        Arc::new(axome_browser::BrowserService::new()),
     );
     service.bind_runtime();
     let selectors = |engine: &Engine| {
@@ -2322,7 +2323,7 @@ async fn bundled_definitions_load_and_project_agents_override() {
 
     let engine = fixture.service.engine().await.unwrap();
     let catalog = super::bundled::catalog(
-        &engine.axo,
+        &engine,
         &fixture.folder,
         super::project_access(&fixture.folder),
     )
@@ -2355,13 +2356,21 @@ async fn bundled_definitions_load_and_project_agents_override() {
     let modes: Vec<_> = catalog.modes.iter().map(|m| m.name.as_str()).collect();
     assert_eq!(
         modes,
-        ["plan", "plan:roadmap", "plan:step", "research", "axome:background"]
+        [
+            "plan",
+            "plan:roadmap",
+            "plan:step",
+            "research",
+            "axome:background"
+        ]
     );
     for mode in &catalog.modes {
         assert!(mode.disable_model_invocation, "{}", mode.name);
         if mode.name == "axome:background" {
             assert_eq!(
-                mode.extra.get("axome").and_then(|axome| axome.get("hidden")),
+                mode.extra
+                    .get("axome")
+                    .and_then(|axome| axome.get("hidden")),
                 Some(&json!(true))
             );
             assert_eq!(
@@ -2397,6 +2406,15 @@ async fn bundled_definitions_load_and_project_agents_override() {
             assert_eq!(save_as, Some((true, &json!(pattern))), "{}", mode.name);
         }
     }
+
+    let mockup_skill = catalog
+        .skills
+        .iter()
+        .find(|skill| skill.name == "ui-mockup")
+        .expect("bundled ui-mockup skill");
+    assert_eq!(mockup_skill.origin.as_deref(), Some("axome"));
+    assert!(mockup_skill.path.is_file());
+    assert!(!mockup_skill.disable_model_invocation);
 }
 
 #[test]
@@ -4578,5 +4596,41 @@ async fn accept_plan_compact_work_defers_capability_check_and_skips_when_seeded(
             "expected no Manual Compaction when seeded: {log:?}"
         );
         assert_eq!(reset_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bundled_ui_mockup_skill_resolves_on_closed_session() {
+    let fixture = Fixture::new(vec![ScriptedTurn::Reply(reply_text("done"))]).await;
+    let id = fixture
+        .service
+        .create(
+            &fixture.folder,
+            "test/m".into(),
+            ChatThinking::Off,
+            ChatServiceTier::Standard,
+        )
+        .await
+        .unwrap();
+    let events = fixture.attach(&id, "a").await;
+    fixture.prompt(&id, "hi", &events, 1).await;
+    // Close the live session so `resolve_link` takes the `SessionTarget::Closed` path.
+    let live = fixture.service.sessions.lock().remove(&id);
+    if let Some(live) = live {
+        live.abort_relay();
+        live.release().await;
+    }
+
+    let target = fixture
+        .service
+        .resolve_link(&fixture.folder, &id, "skill://ui-mockup".into())
+        .await
+        .expect("bundled skill link should resolve on a closed session");
+    match target {
+        ChatLinkTarget::File { path, is_dir } => {
+            assert!(!is_dir);
+            assert!(path.ends_with("skills/ui-mockup/SKILL.md"), "{path}");
+        }
+        other => panic!("expected File target for skill://ui-mockup, got {other:?}"),
     }
 }

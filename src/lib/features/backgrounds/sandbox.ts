@@ -1,3 +1,4 @@
+import { escapeInlineJson, injectHeadPreamble } from '$lib/utils/htmlDoc'
 import type { DerivedTheme } from '$lib/features/theme/derive'
 import type { ThemePolarity } from '$lib/features/theme/presets'
 
@@ -189,13 +190,6 @@ export function toBridgeState(theme: DerivedTheme, state: BackgroundStateInput):
   }
 }
 
-function escapeInlineJson(value: unknown): string {
-  return JSON.stringify(value)
-    .replaceAll('<', '\\u003c')
-    .replaceAll('\u2028', '\\u2028')
-    .replaceAll('\u2029', '\\u2029')
-}
-
 function buildPreamble(initialState: BackgroundBridgeState): string {
   const initialJson = escapeInlineJson(initialState)
   const scheme = initialState.polarity === 'light' ? 'light' : 'dark'
@@ -274,78 +268,13 @@ else{setTimeout(ready,0);}
   ].join('')
 }
 
-function isAsciiWhitespace(code: number): boolean {
-  return code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d || code === 0x0c
-}
-
-function isAsciiTagBoundary(code: number | undefined): boolean {
-  return code === undefined || code === 0x3e || code === 0x2f || isAsciiWhitespace(code)
-}
-
-function skipProlog(html: string, start: number, allowDoctype: boolean): number {
-  let i = start
-  while (i < html.length) {
-    while (i < html.length && isAsciiWhitespace(html.charCodeAt(i))) i++
-    if (html.startsWith('<!--', i)) {
-      const end = html.indexOf('-->', i + 4)
-      if (end === -1) return html.length
-      i = end + 3
-      continue
-    }
-    if (allowDoctype && html.slice(i, i + 9).toLowerCase() === '<!doctype') {
-      const end = html.indexOf('>', i + 9)
-      if (end === -1) return html.length
-      i = end + 1
-      allowDoctype = false
-      continue
-    }
-    break
-  }
-  return i
-}
-
-/** Matches an opening `<tagName ...>` at `start`, respecting quoted `>` inside attributes. */
-function matchOpeningTagEnd(html: string, start: number, tagName: string): number {
-  const prefix = `<${tagName}`
-  if (html.slice(start, start + prefix.length).toLowerCase() !== prefix) return -1
-  if (!isAsciiTagBoundary(html.charCodeAt(start + prefix.length))) return -1
-  let quote: string | null = null
-  for (let i = start + prefix.length; i < html.length; i++) {
-    const ch = html[i]
-    if (quote) {
-      if (ch === quote) quote = null
-    } else if (ch === '"' || ch === "'") {
-      quote = ch
-    } else if (ch === '>') {
-      return i + 1
-    }
-  }
-  return -1
-}
-
 /**
  * Wraps user-authored HTML with Axome's strict CSP, base reset, and live theme/state bridge.
  * Walks only the HTML5 leading prolog (BOM, whitespace, doctype, comments) so no `<style>`,
  * `<link>`, or `<script>` can ever execute before the injected CSP meta tag.
  */
 export function wrapBackgroundHtml(userHtml: string, initialState: BackgroundBridgeState): string {
-  const preamble = buildPreamble(initialState)
-  const start = userHtml.startsWith('\uFEFF') ? 1 : 0
-  const afterProlog = skipProlog(userHtml, start, true)
-  const htmlEnd = matchOpeningTagEnd(userHtml, afterProlog, 'html')
-  if (htmlEnd !== -1) {
-    const afterHtml = skipProlog(userHtml, htmlEnd, false)
-    const headEnd = matchOpeningTagEnd(userHtml, afterHtml, 'head')
-    if (headEnd !== -1) {
-      return `${userHtml.slice(0, headEnd)}${preamble}${userHtml.slice(headEnd)}`
-    }
-    return `${userHtml.slice(0, htmlEnd)}<head>${preamble}</head>${userHtml.slice(htmlEnd)}`
-  }
-  const headEnd = matchOpeningTagEnd(userHtml, afterProlog, 'head')
-  if (headEnd !== -1) {
-    return `${userHtml.slice(0, headEnd)}${preamble}${userHtml.slice(headEnd)}`
-  }
-  return `<!doctype html><html><head>${preamble}</head><body>${userHtml}</body></html>`
+  return injectHeadPreamble(userHtml, buildPreamble(initialState))
 }
 
 /** Deterministic 32-bit FNV-1a hash used to assign one stable Random background per chat. */

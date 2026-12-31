@@ -80,7 +80,8 @@ pkgs.mkShell {
     axome_export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS "-C link-arg=-fuse-ld=mold -Zthreads=6"
     axome_export RUSTC_WRAPPER "${rustcWrapper}/bin/sccache"
     axome_export CARGO_INCREMENTAL "1"
-    axome_export LD_LIBRARY_PATH "${lib.makeLibraryPath runtimeLibraries}"
+    # `@tauri-apps/cli` 2.13+ links `liblzma.so.5` (`pkgs.xz`) dynamically.
+    axome_export LD_LIBRARY_PATH "${lib.makeLibraryPath (runtimeLibraries ++ [ pkgs.xz ])}"
     axome_export LIBCLANG_PATH "${pkgs.llvmPackages.libclang.lib}/lib"
     # Keep EGL, DRI, and GBM on this Mesa; host drivers may need a newer glibc.
     axome_export __EGL_VENDOR_LIBRARY_FILENAMES "${pkgs.mesa}/share/glvnd/egl_vendor.d/50_mesa.json"

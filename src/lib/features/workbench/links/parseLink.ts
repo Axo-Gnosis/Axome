@@ -1,5 +1,5 @@
 import type { TextRevealTarget } from '$lib/features/workbench/surfaces/text/service.svelte'
-import { schemeOfUrl } from '$lib/utils/urls'
+import { isLoopbackHost, schemeOfUrl } from '$lib/utils/urls'
 
 export interface ParsedLinkTarget {
   raw: string
@@ -179,5 +179,16 @@ export function parseLinkTarget(raw: string): ParsedLinkTarget {
     kind: 'file',
     path: filePath,
     reveal
+  }
+}
+
+/** True for `http(s)://` URLs targeting loopback (`localhost`, `127.0.0.1`, `[::1]`). */
+export function isLocalhostUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false
+    return isLoopbackHost(parsed.hostname)
+  } catch {
+    return false
   }
 }

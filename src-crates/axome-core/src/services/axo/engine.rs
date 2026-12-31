@@ -25,6 +25,7 @@ use crate::{
 pub(crate) struct Engine {
     pub axo: Arc<Axo>,
     pub models: Arc<Models>,
+    pub(super) bundled_skills: Vec<axo::context::skills::Skill>,
     pub(super) extensions: ExtensionService,
     pub(super) pi: PiBridge,
     pub(super) agy: AgyBridge,
@@ -140,11 +141,13 @@ impl Engine {
             Err(error) => tracing::warn!(%error, "pi configuration failed"),
         }
         let agy = AgyBridge::new(AxoAgySettings::default());
+        let bundled_skills = super::bundled::ensure_bundled_skills(&dirs.cache)?;
         let extensions = ExtensionService::new(axo.clone(), dirs, bun).await?;
         Ok((
             Self {
                 axo,
                 models,
+                bundled_skills,
                 extensions,
                 pi,
                 agy,

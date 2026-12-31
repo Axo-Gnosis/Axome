@@ -65,6 +65,15 @@ function link(href: string, child: ElementContent, className?: string): Element 
   }
 }
 
+export function collectText(nodes: ElementContent[]): string {
+  let out = ''
+  for (const node of nodes) {
+    if (node.type === 'text') out += node.value
+    else if (node.type === 'element') out += collectText(node.children)
+  }
+  return out
+}
+
 /** Links bare session URLs, code spans that name files, and images to the file they show. */
 export function rehypeChatLinks(): (tree: Root) => void {
   return (tree) => {

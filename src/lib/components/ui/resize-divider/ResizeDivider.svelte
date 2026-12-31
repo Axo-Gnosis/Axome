@@ -27,7 +27,11 @@
   export type ResizeDividerDirection = NonNullable<VariantProps<typeof resizeDividerVariants>['direction']>
 
   // All dividers in the workbench share the body's cursor and selection styles.
-  let dragging = false
+  let dragging = $state(false)
+
+  export function isAnyResizeDragging(): boolean {
+    return dragging
+  }
 </script>
 
 <script lang="ts">
@@ -52,12 +56,17 @@
   function dragHandle(element: HTMLElement) {
     let finishDrag: (() => void) | undefined
 
-    // Window listeners keep the drag alive outside the thin hit area.
+    // Window listeners + pointer capture keep the drag alive across thin hit areas and iframes.
     function onPointerDown(e: PointerEvent) {
       if (e.button !== 0 || dragging) return
       e.preventDefault()
       dragging = true
       const { pointerId } = e
+      try {
+        element.setPointerCapture(pointerId)
+      } catch {
+        // Synthetic pointer events in tests or detached nodes may not be capturable.
+      }
       const style = document.body.style
       const cursor = style.getPropertyValue('cursor')
       const cursorPriority = style.getPropertyPriority('cursor')
@@ -74,12 +83,22 @@
         if (event.pointerId === pointerId) finishDrag?.()
       }
 
+      function onBlur() {
+        finishDrag?.()
+      }
+
       finishDrag = () => {
         finishDrag = undefined
         dragging = false
+        try {
+          if (element.hasPointerCapture(pointerId)) element.releasePointerCapture(pointerId)
+        } catch {
+          // Already released or detached.
+        }
         window.removeEventListener('pointermove', onMove)
         window.removeEventListener('pointerup', onEnd)
         window.removeEventListener('pointercancel', onEnd)
+        window.removeEventListener('blur', onBlur)
         style.setProperty('cursor', cursor, cursorPriority)
         style.setProperty('user-select', userSelect, userSelectPriority)
         onResizeEnd?.()
@@ -87,6 +106,7 @@
       window.addEventListener('pointermove', onMove)
       window.addEventListener('pointerup', onEnd)
       window.addEventListener('pointercancel', onEnd)
+      window.addEventListener('blur', onBlur)
       onResizeStart?.(e)
     }
 

@@ -1,8 +1,10 @@
 <script lang="ts">
   import { untrack } from 'svelte'
+  import { Globe02Icon } from '@hugeicons/core-free-icons'
   import { platform } from '$lib/platform'
   import { backend } from '$lib/api/backend'
-  import { Button } from '$lib/components/ui/button'
+  import { Button, IconButton } from '$lib/components/ui/button'
+  import Icon from '$lib/icons/Icon.svelte'
   import * as Tabs from '$lib/components/ui/tabs'
   import { Separator } from '$lib/components/ui/separator'
   import * as Dialog from '$lib/components/ui/dialog'
@@ -16,8 +18,8 @@
   import { filePathToLanguage, isBinaryFile } from '$lib/features/editor/languageMap'
   import { isSvgFile, mediaKind } from '$lib/utils/media'
   import { lspSelectorsMatch } from '$lib/features/editor/lsp/registry'
-  import { hostRootKey, splitLocation } from '$lib/utils/location'
-  import { dirname, isMarkdownFile } from '$lib/utils/paths'
+  import { hostOf, hostRootKey, splitLocation } from '$lib/utils/location'
+  import { dirname, isHtmlFile, isMarkdownFile } from '$lib/utils/paths'
   import { watchFileDir } from '$lib/features/files/explorer.svelte'
   import {
     diskLocation,
@@ -30,6 +32,7 @@
   import { canObserveActiveWork } from '$lib/features/active-work/state.svelte'
   import MediaViewer from '$lib/features/workbench/surfaces/text/MediaViewer.svelte'
   import SvgPreview from '$lib/features/workbench/surfaces/text/SvgPreview.svelte'
+  import { openNewBrowserTab } from '$lib/features/workbench/surfaces/browser/service.svelte'
   import { getSvgMode, setSvgMode, type SvgSurfaceMode } from '$lib/features/workbench/surfaces/text/svgPrefs.svelte'
   import {
     approveLargeTextFile,
@@ -94,6 +97,7 @@
 
   let isMarkdown = $derived(!streamed && isMarkdownFile(name))
   let isSvg = $derived(!streamed && isSvgFile(name))
+  let isHtml = $derived(!streamed && target.kind === 'disk' && isHtmlFile(name))
   // A link to a line shows this tab's source without changing how other SVGs open.
   let svgLineShown = $state(false)
   const svgMode = $derived<SvgSurfaceMode>(svgLineShown ? 'source' : getSvgMode())
@@ -615,10 +619,25 @@
             <Tabs.Trigger value="source">Source</Tabs.Trigger>
           </Tabs.List>
         </Tabs.Root>
+      {:else if isHtml && diskPath}
+        <IconButton
+          size="sm"
+          tooltip="Preview in Browser"
+          onclick={() => {
+            if (diskPath) {
+              openNewBrowserTab(folderPath, splitLocation(diskPath).path, {
+                reuseUrl: true,
+                fileHost: hostOf(diskPath)
+              })
+            }
+          }}
+        >
+          <Icon icon={Globe02Icon} size={14} />
+        </IconButton>
       {/if}
 
       {#if dirty && (!isUntitled || platform.native)}
-        {#if isMarkdown || isSvg}
+        {#if isMarkdown || isSvg || isHtml}
           <Separator orientation="vertical" class="mx-0.5 h-4" />
         {/if}
         <Tooltip.Root>

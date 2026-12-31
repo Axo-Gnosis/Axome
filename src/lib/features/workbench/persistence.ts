@@ -162,6 +162,16 @@ function rightTabToPersisted(tab: RightTab): PersistedRightTab | null {
         label: tab.label,
         temporary: false
       }
+    case 'browser':
+      return {
+        kind: 'browser',
+        folderPath: tab.folderPath,
+        url: tab.url,
+        title: tab.title,
+        ...(tab.displayUrl ? { displayUrl: tab.displayUrl } : {}),
+        ...(tab.fileHost !== undefined ? { fileHost: tab.fileHost } : {}),
+        temporary: false
+      }
     default: {
       const _exhaustive: never = tab
       return _exhaustive
@@ -316,6 +326,22 @@ function decodeRightTab(value: unknown): RightTab | null {
         label
         ? { kind: 'agentChat', id: generateTabId(), folderPath, sessionId, rootSessionId, label, temporary: false }
         : null
+    }
+    case 'browser': {
+      const { url, title, displayUrl, fileHost } = value
+      if (typeof url !== 'string' || typeof title !== 'string') return null
+      if (displayUrl !== undefined && typeof displayUrl !== 'string') return null
+      if (fileHost !== undefined && fileHost !== null && typeof fileHost !== 'string') return null
+      return {
+        kind: 'browser',
+        id: generateTabId(),
+        folderPath,
+        url,
+        title,
+        ...(displayUrl ? { displayUrl } : {}),
+        ...(fileHost !== undefined ? { fileHost } : {}),
+        temporary: false
+      }
     }
     default:
       return null

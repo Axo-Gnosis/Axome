@@ -200,6 +200,11 @@ export function dispatchHostEvent(
       if (typeof payload !== 'string') return
       payload = { folderPath: key(payload) }
       break
+    case 'browser_presented': {
+      if (!data || typeof data.folderPath !== 'string') return
+      data.folderPath = key(data.folderPath)
+      break
+    }
     case 'chats_changed':
     case 'projects_changed':
     case 'active_work_changed':

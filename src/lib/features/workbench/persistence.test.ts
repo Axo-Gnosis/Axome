@@ -397,6 +397,48 @@ test('round-trips agentChat tabs as pinned and rejects invalid agentChat records
   assert.equal(cleaned.tabs[0].temporary, false)
 })
 
+test('persists and restores browser tabs, rejecting incomplete entries', () => {
+  useClient('window', null)
+  const folderPath = '/repo'
+  const tab = {
+    kind: 'browser' as const,
+    id: 'tab-browser-1',
+    folderPath,
+    url: 'http://localhost:5173',
+    title: 'Dev App',
+    temporary: false as const
+  }
+  saveRightPanes(() => ({
+    [folderPath]: { tabs: [tab], activeTabId: tab.id, layout: 'split' }
+  }))
+  flushWorkbench()
+
+  const restored = loadRightPanes()[folderPath]
+  assert.equal(restored.tabs.length, 1)
+  assert.equal(restored.tabs[0].kind, 'browser')
+  assert.equal(restored.tabs[0].url, 'http://localhost:5173')
+  assert.equal(restored.tabs[0].title, 'Dev App')
+  assert.equal(restored.tabs[0].temporary, false)
+
+  localStorage.setItem(
+    'axome:workbench:desktop:v1:window:rightPanes',
+    JSON.stringify({
+      [folderPath]: {
+        layout: 'split',
+        tabs: [
+          { kind: 'browser', folderPath, url: 42, title: 'Bad', temporary: false },
+          { kind: 'browser', folderPath, url: 'http://localhost:3000', title: 'Good', temporary: true }
+        ]
+      }
+    })
+  )
+  const cleaned = loadRightPanes()[folderPath]
+  assert.equal(cleaned.tabs.length, 1)
+  assert.equal(cleaned.tabs[0].kind, 'browser')
+  assert.equal(cleaned.tabs[0].url, 'http://localhost:3000')
+  assert.equal(cleaned.tabs[0].temporary, false)
+})
+
 test('rejects incomplete last chat identities', () => {
   useClient('window', null)
   localStorage.setItem('axome:workbench:desktop:v1:window:lastChat', JSON.stringify({ folderPath: '/repo' }))

@@ -68,6 +68,7 @@ import {
   compareFileWith,
   compareWithClipboard
 } from '$lib/features/workbench/surfaces/diff/compare.svelte'
+import { openNewBrowserTab } from '$lib/features/workbench/surfaces/browser/service.svelte'
 import {
   BellIcon,
   BrainIcon,
@@ -77,6 +78,7 @@ import {
   FilePlusCornerIcon,
   FolderOpenIcon,
   GitCompareIcon,
+  Globe02Icon,
   MessagesSquareIcon,
   NoteIcon,
   PaintbrushIcon,
@@ -458,6 +460,17 @@ export function getAppCommandDefinitions(): AppCommandDefinition[] {
       run: newTerminalSession
     }),
     ...shellCommands,
+    folderCommand({
+      id: 'open-browser',
+      label: 'Open Browser',
+      group: 'Sessions',
+      icon: Globe02Icon,
+      keywords: ['browser', 'web', 'preview', 'localhost', 'html'],
+      run: () => {
+        const folder = getActiveFolderPath()
+        if (folder) openNewBrowserTab(folder)
+      }
+    }),
     folderCommand({
       id: 'files.show',
       label: 'Go to File',

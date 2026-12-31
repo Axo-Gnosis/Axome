@@ -1,5 +1,72 @@
 import type { Unsubscribe } from '$lib/api/client'
-import type { OpenTarget, SettingsFileResult } from '$lib/types/backend'
+import type {
+  BrowserColorScheme,
+  BrowserConsoleEntry,
+  BrowserNetworkEntry,
+  BrowserTelemetry,
+  BrowserThemeSync,
+  OpenTarget,
+  SettingsFileResult
+} from '$lib/types/backend'
+
+export interface BrowserViewBounds {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+export interface BrowserViewState {
+  id: string
+  url: string
+  title: string
+  loading: boolean
+  canGoBack: boolean
+  canGoForward: boolean
+  devtoolsOpen: boolean
+  colorScheme: BrowserColorScheme
+  consoleErrors: number
+  failedRequests: number
+  error?: string | null
+}
+
+export interface BrowserViewTelemetryEvent {
+  id: string
+  consoleEntry?: BrowserConsoleEntry | null
+  networkEntry?: BrowserNetworkEntry | null
+  cleared?: boolean
+  consoleErrors: number
+  failedRequests: number
+}
+
+export interface BrowserViewNewTabEvent {
+  sourceId: string
+  url: string
+}
+
+export interface NativeBrowserPlatform {
+  ensure(params: {
+    id: string
+    url: string
+    bounds: BrowserViewBounds
+    visible: boolean
+    colorScheme: BrowserColorScheme
+    reloadIfExisting?: boolean
+  }): Promise<BrowserViewState>
+  setBounds(id: string, bounds: BrowserViewBounds, visible: boolean): Promise<void>
+  navigate(id: string, url: string): Promise<void>
+  back(id: string): Promise<void>
+  forward(id: string): Promise<void>
+  reload(id: string): Promise<void>
+  setColorScheme(id: string, scheme: BrowserColorScheme): Promise<void>
+  toggleDevtools(id: string): Promise<boolean>
+  telemetry(id: string, clear?: boolean): Promise<BrowserTelemetry>
+  close(id: string): Promise<void>
+  syncTheme(theme: BrowserThemeSync): Promise<void>
+  onState(handler: (state: BrowserViewState) => void): Promise<Unsubscribe>
+  onTelemetry(handler: (event: BrowserViewTelemetryEvent) => void): Promise<Unsubscribe>
+  onNewTab(handler: (event: BrowserViewNewTabEvent) => void): Promise<Unsubscribe>
+}
 
 export type OsDropEvent =
   | { type: 'enter' | 'drop'; paths: string[]; position: { x: number; y: number } }
@@ -67,6 +134,7 @@ export interface NativePlatform {
     saveDroppedBytes(bytes: Uint8Array, suggestedName: string): Promise<string>
   }
   zoom: { setZoom(level: number): Promise<void> }
+  browser: NativeBrowserPlatform
 }
 
 export interface AssetHandle {

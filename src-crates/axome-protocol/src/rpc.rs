@@ -774,6 +774,8 @@ macro_rules! axome_rpc_ops {
                 session_id: String,
                 root_call_id: String,
             ) -> Vec<$crate::chat::ChatNestedToolCall>;
+            #[route(host)]
+            BrowserSyncTheme => browser_sync_theme(theme: $crate::browser::BrowserThemeSync) -> ();
             #[route(manual)]
             ShellStart => shell_start(
                 run_id: String,
@@ -1073,6 +1075,7 @@ pub enum HostEventWire {
     /// Project pins or opens changed; clients should refresh `projects_list`.
     ProjectsChanged(()),
     NotesChanged(String),
+    BrowserPresented(crate::browser::BrowserPresentedEvent),
     /// Active chats or terminals changed; clients should refresh `active_work_list`.
     ActiveWorkChanged(()),
     /// The model registry changed: models, providers, or credentials.

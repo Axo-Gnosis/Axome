@@ -1,7 +1,7 @@
 use crate::windows::Windows;
 use parking_lot::Mutex;
 use std::path::{Path, PathBuf};
-use tauri::{Emitter, Manager, WebviewWindow};
+use tauri::{Emitter, Manager, Window};
 use tauri_plugin_deep_link::DeepLinkExt;
 
 /// The lone URL argument the deep-link plugin claims (it ignores URLs mixed
@@ -121,7 +121,7 @@ pub fn notify(app: &tauri::AppHandle) {
         if pending
             .window
             .as_deref()
-            .and_then(|label| app.get_webview_window(label))
+            .and_then(|label| app.get_window(label))
             .is_none()
         {
             pending.window = app.state::<Windows>().get_focused_window_label();
@@ -136,7 +136,7 @@ pub fn notify(app: &tauri::AppHandle) {
 }
 
 #[tauri::command]
-pub fn deep_link_take(window: WebviewWindow) -> Vec<String> {
+pub fn deep_link_take(window: Window) -> Vec<String> {
     window
         .app_handle()
         .state::<DeepLinks>()

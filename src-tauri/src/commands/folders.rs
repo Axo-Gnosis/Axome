@@ -7,9 +7,7 @@ use std::process::{Command, Stdio};
 
 /// Open a native directory picker and return the selected canonical path.
 #[tauri::command]
-pub async fn folder_select_directory(
-    window: tauri::WebviewWindow,
-) -> Result<Option<String>, ApiError> {
+pub async fn folder_select_directory(window: tauri::Window) -> Result<Option<String>, ApiError> {
     use tauri_plugin_dialog::DialogExt;
 
     let (tx, rx) = tokio::sync::oneshot::channel();

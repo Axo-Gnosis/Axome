@@ -1,4 +1,5 @@
 pub mod app;
+pub mod browser;
 pub mod dnd;
 pub mod folders;
 pub mod local_service;
@@ -42,6 +43,17 @@ macro_rules! invoke_handler {
             dnd::dnd_save_dropped_bytes,
             folders::folder_select_directory,
             folders::folder_open_in_terminal,
+            browser::browser_view_ensure,
+            browser::browser_view_set_bounds,
+            browser::browser_view_navigate,
+            browser::browser_view_back,
+            browser::browser_view_forward,
+            browser::browser_view_reload,
+            browser::browser_view_set_color_scheme,
+            browser::browser_view_toggle_devtools,
+            browser::browser_view_telemetry,
+            browser::browser_view_close,
+            browser::browser_view_sync_theme,
         ]
     }};
 }

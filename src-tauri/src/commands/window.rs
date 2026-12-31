@@ -1,6 +1,6 @@
 use crate::windows::{OpenTarget, QuitRequest, Windows};
 use axome_protocol::errors::ApiError;
-use tauri::{AppHandle, Manager, State, WebviewWindow};
+use tauri::{AppHandle, Manager, State, Window};
 
 #[tauri::command]
 pub fn window_create(app: AppHandle, windows: State<'_, Windows>) -> Result<String, ApiError> {
@@ -11,17 +11,14 @@ pub fn window_create(app: AppHandle, windows: State<'_, Windows>) -> Result<Stri
 }
 
 #[tauri::command]
-pub fn window_ready(window: WebviewWindow, windows: State<'_, Windows>) -> Result<(), ApiError> {
+pub fn window_ready(window: Window, windows: State<'_, Windows>) -> Result<(), ApiError> {
     windows
         .mark_ready(window.label(), window.app_handle())
         .map_err(ApiError::Internal)
 }
 
 #[tauri::command]
-pub fn window_generation(
-    window: WebviewWindow,
-    windows: State<'_, Windows>,
-) -> Result<String, ApiError> {
+pub fn window_generation(window: Window, windows: State<'_, Windows>) -> Result<String, ApiError> {
     windows
         .generation(window.label())
         .map_err(ApiError::Internal)
@@ -29,7 +26,7 @@ pub fn window_generation(
 
 #[tauri::command]
 pub fn window_close_state(
-    window: WebviewWindow,
+    window: Window,
     windows: State<'_, Windows>,
     generation: String,
     closing: bool,
@@ -39,7 +36,7 @@ pub fn window_close_state(
 
 #[tauri::command]
 pub async fn window_quit_wait(
-    window: WebviewWindow,
+    window: Window,
     windows: State<'_, Windows>,
     generation: String,
     previous: Option<QuitRequest>,
@@ -52,7 +49,7 @@ pub async fn window_quit_wait(
 
 #[tauri::command]
 pub fn window_quit_focus(
-    window: WebviewWindow,
+    window: Window,
     windows: State<'_, Windows>,
     generation: String,
     attempt: u64,
@@ -69,7 +66,7 @@ pub fn window_quit_focus(
 
 #[tauri::command]
 pub fn window_quit_vote(
-    window: WebviewWindow,
+    window: Window,
     windows: State<'_, Windows>,
     generation: String,
     request: QuitRequest,
@@ -82,7 +79,7 @@ pub fn window_quit_vote(
 
 #[tauri::command]
 pub fn window_open_target_finished(
-    window: WebviewWindow,
+    window: Window,
     target: OpenTarget,
     windows: State<'_, Windows>,
 ) -> Result<(), ApiError> {

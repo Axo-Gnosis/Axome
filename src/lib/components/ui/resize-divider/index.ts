@@ -1,1 +1,6 @@
-export { default as ResizeDivider, type ResizeDividerDirection, resizeDividerVariants } from './ResizeDivider.svelte'
+export {
+  default as ResizeDivider,
+  isAnyResizeDragging,
+  type ResizeDividerDirection,
+  resizeDividerVariants
+} from './ResizeDivider.svelte'

@@ -108,6 +108,9 @@ async function closeCheckedTab(tab: RightTab): Promise<boolean> {
       await closeTerminal(tab)
       return getRightTab(tab.id) !== tab
     }
+    if (tab.kind === 'browser') {
+      return await closeRightTab(tab, () => true)
+    }
     while (getRightTab(tab.id) === tab) {
       if (tab.kind === 'text' && !canDiscard(tab, consent) && !(await confirmDiscard(tab, consent))) return false
       if (canDiscard(tab, consent) && (await closeRightTab(tab, () => canDiscard(tab, consent)))) {

@@ -8,6 +8,7 @@ import type { ChatItemId } from '$lib/features/chat/identity'
 import type { TerminalStatus } from '$lib/features/terminal/behaviors'
 import type { TerminalDescriptor } from '$lib/features/terminal/identity'
 import type { ChatBlob, ChatFileChange } from '$lib/types/backend'
+import type { HostId } from '$lib/utils/location'
 import type { DiskTarget, SnapshotTarget, TextTarget } from './document'
 
 export type TabId = string
@@ -168,7 +169,20 @@ export interface AgentChatTab extends TabBase {
   temporary: false
 }
 
-export type RightTab = TextTab | DiffTab | TerminalTab | AgentChatTab
+export interface BrowserTab extends TabBase {
+  kind: 'browser'
+  url: string
+  title: string
+  /** Optional logical display URL (e.g. `local://mockup.html`) preserved alongside the resolved `file://` URL. */
+  displayUrl?: string
+  /** Actual host of a `file://` document when opened from a cross-host file tab; defaults to `hostOf(folderPath)`. */
+  fileHost?: HostId | null
+  /** Ephemeral counter incremented when re-activating a `file://` tab so disk edits reload. */
+  reloadNonce?: number
+  temporary: false
+}
+
+export type RightTab = TextTab | DiffTab | TerminalTab | AgentChatTab | BrowserTab
 
 /** Registry key for side-pane agent chat tabs, distinct from main open chat items. */
 export function agentChatEntryKey(folderPath: string, sessionId: string): ChatItemId {
@@ -191,6 +205,14 @@ export type PersistedRightTab = { folderPath: string } & (
       temporary: boolean
     }
   | { kind: 'agentChat'; sessionId: string; rootSessionId: string; label: string; temporary: false }
+  | {
+      kind: 'browser'
+      url: string
+      title: string
+      displayUrl?: string
+      fileHost?: HostId | null
+      temporary: false
+    }
 )
 
 export type PaneLayout = 'chat' | 'split' | 'tabs'

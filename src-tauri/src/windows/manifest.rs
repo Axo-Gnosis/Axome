@@ -1,10 +1,7 @@
 use super::{WindowRecords, Windows};
 use serde::{Deserialize, Serialize};
 use std::{fs, io};
-use tauri::{
-    AppHandle, PhysicalPosition, PhysicalSize, WebviewWindow, WebviewWindowBuilder, WindowEvent,
-    Wry,
-};
+use tauri::{AppHandle, PhysicalPosition, PhysicalSize, Window, WindowBuilder, WindowEvent, Wry};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WindowBounds {
@@ -89,7 +86,7 @@ impl WindowRecords {
 }
 
 impl Windows {
-    pub(super) fn record_bounds(&self, label: &str, window: &WebviewWindow, event: &WindowEvent) {
+    pub(super) fn record_bounds(&self, label: &str, window: &Window, event: &WindowEvent) {
         let minimized = window.is_minimized().unwrap_or(false);
         let maximized = window.is_maximized().unwrap_or(false);
         let mut records = self.records.lock();
@@ -139,13 +136,15 @@ impl Windows {
 
 pub(super) fn restore_bounds<'a>(
     app: &AppHandle,
-    mut builder: WebviewWindowBuilder<'a, Wry, AppHandle>,
+    mut builder: WindowBuilder<'a, Wry, AppHandle>,
     bounds: Option<&WindowBounds>,
 ) -> (
-    WebviewWindowBuilder<'a, Wry, AppHandle>,
+    WindowBuilder<'a, Wry, AppHandle>,
     Option<WindowBounds>,
+    (f64, f64),
 ) {
     let mut valid_bounds = None;
+    let initial_logical;
     if let Some((bounds, monitor)) = bounds
         .and_then(|bounds| bounds_intersect_monitor(app, bounds).map(|monitor| (bounds, monitor)))
     {
@@ -161,19 +160,23 @@ pub(super) fn restore_bounds<'a>(
             mon_pos.y + mon_size.height as i32 - height as i32,
         );
         let sf = monitor.scale_factor();
+        let logical_w = width as f64 / sf;
+        let logical_h = height as f64 / sf;
         builder = builder
             .position(x as f64 / sf, y as f64 / sf)
-            .inner_size(width as f64 / sf, height as f64 / sf);
+            .inner_size(logical_w, logical_h);
         valid_bounds = Some(WindowBounds {
             x,
             y,
             width,
             height,
         });
+        initial_logical = (logical_w, logical_h);
     } else {
         builder = builder.inner_size(1200.0, 800.0);
+        initial_logical = (1200.0, 800.0);
     }
-    (builder, valid_bounds)
+    (builder, valid_bounds, initial_logical)
 }
 
 fn bounds_intersect_monitor(

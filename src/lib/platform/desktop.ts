@@ -9,8 +9,15 @@ import { openUrl } from '@tauri-apps/plugin-opener'
 import { hostOf } from '$lib/utils/location'
 import { loadStreamedAsset } from './assets'
 import { backend } from '$lib/api/backend'
-import type { OpenTarget, SettingsFileResult } from '$lib/types/backend'
-import type { NativePlatform, OsDropEvent, Platform } from './index'
+import type { BrowserTelemetry, OpenTarget, SettingsFileResult } from '$lib/types/backend'
+import type {
+  BrowserViewNewTabEvent,
+  BrowserViewState,
+  BrowserViewTelemetryEvent,
+  NativePlatform,
+  OsDropEvent,
+  Platform
+} from './index'
 
 function onEvent<T>(name: string, handler: (payload: T) => void): Promise<() => void> {
   return listen<T>(name, ({ payload }) => handler(payload))
@@ -84,7 +91,31 @@ const native: NativePlatform = {
         headers: { 'x-axome-name': encodeURIComponent(suggestedName) }
       })
   },
-  zoom: { setZoom: (level) => getCurrentWebview().setZoom(level) }
+  zoom: { setZoom: (level) => getCurrentWebview().setZoom(level) },
+  browser: {
+    ensure: ({ id, url, bounds, visible, colorScheme, reloadIfExisting }) =>
+      invoke<BrowserViewState>('browser_view_ensure', {
+        id,
+        url,
+        bounds,
+        visible,
+        colorScheme,
+        reloadIfExisting
+      }),
+    setBounds: (id, bounds, visible) => invoke<void>('browser_view_set_bounds', { id, bounds, visible }),
+    navigate: (id, url) => invoke<void>('browser_view_navigate', { id, url }),
+    back: (id) => invoke<void>('browser_view_back', { id }),
+    forward: (id) => invoke<void>('browser_view_forward', { id }),
+    reload: (id) => invoke<void>('browser_view_reload', { id }),
+    setColorScheme: (id, scheme) => invoke<void>('browser_view_set_color_scheme', { id, scheme }),
+    toggleDevtools: (id) => invoke<boolean>('browser_view_toggle_devtools', { id }),
+    telemetry: (id, clear = false) => invoke<BrowserTelemetry>('browser_view_telemetry', { id, clear }),
+    close: (id) => invoke<void>('browser_view_close', { id }),
+    syncTheme: (theme) => invoke<void>('browser_view_sync_theme', { theme }),
+    onState: (handler) => onWindowEvent<BrowserViewState>('browser-view-state', handler),
+    onTelemetry: (handler) => onWindowEvent<BrowserViewTelemetryEvent>('browser-view-telemetry', handler),
+    onNewTab: (handler) => onWindowEvent<BrowserViewNewTabEvent>('browser-view-new-tab', handler)
+  }
 }
 
 function localAssetUrl(folderPath: string, filePath: string): string {

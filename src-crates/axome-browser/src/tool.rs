@@ -8,7 +8,7 @@ use axo::{SessionTools, Target};
 use axo_agent::{ExecutionMode, Replay, Tool, ToolContext, ToolError, ToolOutput};
 use axo_ai::{ToolCall, UserBlock};
 use base64::Engine as _;
-use playwright_rs::protocol::Page;
+use playwright_rs::protocol::{Page, Viewport};
 use playwright_rs::{GotoOptions, ScreenshotOptions};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -16,18 +16,20 @@ use url::Url;
 
 use crate::output::{bound_output, render_console_logs, render_network_logs};
 use crate::policy::resolve_navigation_url;
-use crate::service::{BrowserConfig, BrowserService, ManagedTabInfo};
+use crate::service::{BrowserConfig, BrowserService};
 use crate::tab::{
     capture_aria_snapshot, parse_wait_until, resolve_locator, save_spill_target,
-    settle_after_action, TelemetryDelta,
+    settle_after_action, ManagedTab, TelemetryDelta,
 };
+use crate::viewer::{BrowserColorScheme, BrowserEvent, BrowserTabSummary};
 
 const MAX_BATCH_STEPS: usize = 12;
 const DEFAULT_TAB: &str = "main";
 
 const GUIDELINES: &[Cow<'static, str>] = &[
     Cow::Borrowed("Use `browser` for interactive web pages, localhost UI verification, local HTML/SVG previews (`local://...` or workspace files), console/network errors, JS evaluation, and screenshots. For static docs/URLs, prefer `web_fetch`."),
-    Cow::Borrowed("Batch sequential operations in `steps` (e.g. `open` + `snapshot`, or `click` + `snapshot`) to save turns."),
+    Cow::Borrowed("Pass `present: true` on `open` or `goto` when you want to show the URL or local file directly to the user in the host's browser pane; pass `isolated: true` on `open` when you need a clean cookie jar separate from the workspace browser."),
+    Cow::Borrowed("Batch sequential operations in `steps` (e.g. `open` + `snapshot`, or `click` + `snapshot`) to save turns. Use `resize` or `width`/`height` on `open` for responsive layout checks."),
     Cow::Borrowed("Prefer `snapshot` (AI ARIA tree with `@e1` refs) before acting; use `screenshot` when visual layout confirmation is needed."),
     Cow::Borrowed("New console errors, failed network requests, and auto-handled JS dialogs are appended automatically after each call."),
 ];
@@ -35,7 +37,9 @@ const GUIDELINES: &[Cow<'static, str>] = &[
 pub struct BrowserTool {
     service: Arc<BrowserService>,
     session_tools: Arc<SessionTools>,
-    session_key: String,
+    shared_scope_key: String,
+    isolated_scope_key: String,
+    session_id: String,
     fallback_spill_dir: PathBuf,
     config: BrowserConfig,
     parameters: Value,
@@ -45,17 +49,93 @@ impl BrowserTool {
     pub fn new(
         service: Arc<BrowserService>,
         session_tools: Arc<SessionTools>,
-        session_key: String,
+        shared_scope_key: String,
+        isolated_scope_key: String,
+        session_id: String,
         config: BrowserConfig,
     ) -> Self {
-        let fallback_spill_dir = config.spill_dir.join(&session_key);
+        let fallback_spill_dir = config.spill_dir.join(&session_id);
         Self {
             service,
             session_tools,
-            session_key,
+            shared_scope_key,
+            isolated_scope_key,
+            session_id,
             fallback_spill_dir,
             config,
             parameters: build_parameters_schema(),
+        }
+    }
+
+    fn scope_for(&self, isolated: Option<bool>) -> &str {
+        if isolated.unwrap_or(false) {
+            &self.isolated_scope_key
+        } else {
+            &self.shared_scope_key
+        }
+    }
+
+    async fn resolve_tab(
+        &self,
+        tab_name: &str,
+        isolated: Option<bool>,
+    ) -> Result<Arc<ManagedTab>, String> {
+        if let Some(iso) = isolated {
+            return self
+                .service
+                .find_tab_by_name(self.scope_for(Some(iso)), tab_name)
+                .await
+                .ok_or_else(|| {
+                    format!("No open tab named '{tab_name}'. Call action 'open' first.")
+                });
+        }
+        if let Some(tab) = self
+            .service
+            .find_tab_by_name(&self.isolated_scope_key, tab_name)
+            .await
+        {
+            return Ok(tab);
+        }
+        if let Some(tab) = self
+            .service
+            .find_tab_by_name(&self.shared_scope_key, tab_name)
+            .await
+        {
+            return Ok(tab);
+        }
+        Err(format!(
+            "No open tab named '{tab_name}'. Call action 'open' first."
+        ))
+    }
+
+    async fn apply_local_theme_if_needed(&self, tab: &ManagedTab) {
+        if !tab.page.url().starts_with("file://") {
+            return;
+        }
+        if let Some(script) = self.service.local_apply_script() {
+            let _ = tab.page.evaluate_expression(&script).await;
+        }
+    }
+
+    async fn present_if_requested(
+        &self,
+        tab: &ManagedTab,
+        raw_url: Option<&str>,
+        present: Option<bool>,
+    ) -> (BrowserTabSummary, bool) {
+        let mut summary = tab.summary().await;
+        summary.display_url = raw_url
+            .map(str::trim)
+            .filter(|u| u.starts_with("local://"))
+            .map(str::to_owned);
+        if present.unwrap_or(false) {
+            self.service.emit_event(BrowserEvent::TabPresented {
+                tab: summary.clone(),
+                session_id: Some(self.session_id.clone()),
+            });
+            (summary, true)
+        } else {
+            (summary, false)
         }
     }
 
@@ -67,76 +147,82 @@ impl BrowserTool {
             },
             None => None,
         };
-        resolve_navigation_url(
-            raw,
-            Some(&self.session_tools.schemes.context().cwd),
-            local_dir.as_deref(),
-        )
+        let workspace_dir = self.session_tools.schemes.context().cwd.as_path();
+        resolve_navigation_url(raw, Some(workspace_dir), local_dir.as_deref())
     }
 }
 
 fn step_schema() -> Value {
     json!({
         "type": "object",
+        "additionalProperties": false,
+        "required": ["action"],
         "properties": {
             "action": {
                 "type": "string",
                 "enum": [
-                    "open", "tabs", "close", "goto", "back", "forward", "reload",
-                    "snapshot", "text", "screenshot", "logs", "network",
-                    "click", "dblclick", "hover", "fill", "type", "press",
-                    "select", "check", "uncheck", "scroll", "click_at", "upload_file",
-                    "wait_for", "eval"
-                ]
+                    "open", "goto", "back", "forward", "reload", "resize", "tabs", "close",
+                    "snapshot", "text", "screenshot",
+                    "click", "dblclick", "hover", "fill", "type", "press", "select",
+                    "check", "uncheck", "scroll", "click_at", "upload_file",
+                    "wait_for", "eval", "logs", "network"
+                ],
+                "description": "Browser action to perform."
             },
-            "tab": { "type": "string", "description": "Named tab (defaults to 'main')." },
-            "url": { "type": "string", "description": "http://, https://, local://, or workspace file path/URL for open/goto/wait_for." },
-            "headed": { "type": "boolean", "description": "Open a visible browser window instead of headless." },
-            "persist": { "type": "boolean", "description": "Keep tab open after session ends." },
-            "cdp_url": { "type": "string", "description": "Optional CDP WebSocket/HTTP endpoint to attach to." },
+            "tab": { "type": "string", "description": "Named tab (default: \"main\")." },
+            "url": { "type": "string", "description": "Target URL (http/https, local://..., or a file inside the workspace)." },
+            "present": { "type": "boolean", "description": "Surface this tab in the host's visible browser pane (for `open` / `goto`)." },
+            "isolated": { "type": "boolean", "description": "Use a session-isolated browser context instead of the shared workspace browser context." },
+            "width": { "type": "integer", "minimum": 240, "maximum": 3840, "description": "Viewport width in CSS pixels (must be paired with `height` on `open`; required on `resize`)." },
+            "height": { "type": "integer", "minimum": 240, "maximum": 2160, "description": "Viewport height in CSS pixels (must be paired with `width` on `open`; required on `resize`)." },
+            "headed": { "type": "boolean", "description": "Launch a visible browser window (for `open`)." },
+            "persist": { "type": "boolean", "description": "Keep this tab alive past session end / idle reap (for `open`)." },
+            "cdp_url": { "type": "string", "description": "Optional Chrome DevTools Protocol URL to attach to an existing browser." },
             "wait_until": { "type": "string", "enum": ["domcontentloaded", "load", "networkidle", "commit"] },
-            "all": { "type": "boolean", "description": "For close: close all non-persistent tabs in this session." },
-            "target": { "type": "string", "description": "ARIA ref from snapshot (e.g. '@e5') or Playwright selector (CSS, text=..., role=...)." },
-            "selector": { "type": "string", "description": "Optional selector to scope snapshot/text/screenshot/wait_for." },
-            "depth": { "type": "integer", "minimum": 1, "maximum": 32, "description": "Optional max depth for snapshot." },
-            "boxes": { "type": "boolean", "description": "Include [box=x,y,w,h] bounding boxes in snapshot." },
-            "full_page": { "type": "boolean", "description": "Capture full scrollable page for screenshot." },
-            "text": { "type": "string", "description": "Text for fill/type/wait_for." },
-            "key": { "type": "string", "description": "Key name for press (e.g. 'Enter', 'Escape', 'Control+a')." },
-            "values": { "type": "array", "items": { "type": "string" }, "description": "Option values for select." },
-            "dx": { "type": "number", "description": "Horizontal scroll delta in pixels." },
-            "dy": { "type": "number", "description": "Vertical scroll delta in pixels." },
-            "x": { "type": "number", "description": "Viewport X coordinate for click_at." },
-            "y": { "type": "number", "description": "Viewport Y coordinate for click_at." },
-            "paths": { "type": "array", "items": { "type": "string" }, "description": "Local file paths for upload_file." },
-            "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 60000 },
-            "expression": { "type": "string", "description": "JavaScript expression to evaluate in the page." },
-            "clear": { "type": "boolean", "description": "Clear logs/network buffer after reading." },
-            "failed_only": { "type": "boolean", "description": "Only return 4xx/5xx and failed network requests." }
-        },
-        "required": ["action"],
-        "additionalProperties": false
+            "all": { "type": "boolean", "description": "Close all non-persistent tabs in the target scope (for `close`)." },
+            "target": { "type": "string", "description": "ARIA ref from `snapshot` (e.g. \"@e12\") or CSS/text locator." },
+            "selector": { "type": "string", "description": "Optional CSS/ARIA locator scope for `snapshot`, `text`, `screenshot`, or `wait_for`." },
+            "depth": { "type": "integer", "minimum": 1, "maximum": 32, "description": "Max ARIA tree depth for `snapshot`." },
+            "boxes": { "type": "boolean", "description": "Include bounding boxes in `snapshot`." },
+            "full_page": { "type": "boolean", "description": "Capture full scrollable page in `screenshot`." },
+            "text": { "type": "string", "description": "Text to fill, type, or wait for." },
+            "key": { "type": "string", "description": "Keyboard key to press (e.g. \"Enter\", \"Escape\", \"Control+A\")." },
+            "values": { "type": "array", "items": { "type": "string" }, "description": "Option value(s) for `select`." },
+            "dx": { "type": "number", "description": "Horizontal scroll delta in pixels (default 0)." },
+            "dy": { "type": "number", "description": "Vertical scroll delta in pixels (default 500)." },
+            "x": { "type": "number", "description": "Viewport X coordinate for `click_at`." },
+            "y": { "type": "number", "description": "Viewport Y coordinate for `click_at`." },
+            "paths": { "type": "array", "items": { "type": "string" }, "description": "Local file path(s) for `upload_file`." },
+            "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 60000, "description": "Timeout in ms for `wait_for` (default 10000)." },
+            "expression": { "type": "string", "description": "JavaScript expression to evaluate in page context (for `eval`)." },
+            "clear": { "type": "boolean", "description": "Clear stored logs/network entries after reading." },
+            "failed_only": { "type": "boolean", "description": "Return only 4xx/5xx/failed requests (for `network`)." }
+        }
     })
 }
 
 fn build_parameters_schema() -> Value {
-    let mut base = step_schema();
-    if let Some(props) = base.get_mut("properties").and_then(Value::as_object_mut) {
-        props.insert(
-            "steps".to_owned(),
-            json!({
-                "type": "array",
-                "items": step_schema(),
-                "minItems": 1,
-                "maxItems": MAX_BATCH_STEPS,
-                "description": "Optional ordered batch of browser actions to execute in one turn."
-            }),
-        );
-    }
-    if let Some(obj) = base.as_object_mut() {
-        obj.remove("required");
-    }
-    base
+    let step = step_schema();
+    let mut props = step
+        .get("properties")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    props.insert(
+        "steps".to_owned(),
+        json!({
+            "type": "array",
+            "minItems": 1,
+            "maxItems": MAX_BATCH_STEPS,
+            "items": step,
+            "description": "Batch of sequential actions to run in one call (use either `action` or `steps`, not both)."
+        }),
+    );
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": props
+    })
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -145,6 +231,10 @@ struct BrowserStep {
     action: String,
     tab: Option<String>,
     url: Option<String>,
+    present: Option<bool>,
+    isolated: Option<bool>,
+    width: Option<u32>,
+    height: Option<u32>,
     headed: Option<bool>,
     persist: Option<bool>,
     cdp_url: Option<String>,
@@ -205,11 +295,11 @@ impl Drop for BrowserTool {
     fn drop(&mut self) {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let service = Arc::clone(&self.service);
-            let session_key = self.session_key.clone();
+            let isolated_scope_key = self.isolated_scope_key.clone();
             let fallback_dir = self.fallback_spill_dir.clone();
             handle.spawn(async move {
                 service
-                    .release_tool_handle(&session_key, &fallback_dir)
+                    .release_tool_handle(&isolated_scope_key, &fallback_dir)
                     .await;
             });
         }
@@ -223,7 +313,7 @@ impl Tool for BrowserTool {
     }
 
     fn description(&self) -> &str {
-        "Drive a Chromium-based browser via Playwright: open pages, inspect AI ARIA snapshots (@e1 refs), click/fill/type/eval, capture screenshots, and read console/network errors."
+        "Drive a Chromium-based browser via Playwright: open pages (including local:// and workspace HTML files), inspect AI ARIA snapshots (@e1 refs), click/fill/type/eval, resize viewports, capture screenshots, present tabs to the user, and read console/network errors."
     }
 
     fn parameters(&self) -> &Value {
@@ -243,6 +333,9 @@ impl Tool for BrowserTool {
     }
 
     async fn execute(&self, cx: ToolContext) -> Result<ToolOutput, ToolError> {
+        if !self.config.enabled {
+            return Err(ToolError("Browser tool is disabled in settings.".into()));
+        }
         self.service.reap_idle(self.config.idle_close_secs).await;
 
         let steps = parse_steps(Value::Object(cx.call.arguments.clone())).map_err(ToolError)?;
@@ -259,13 +352,13 @@ impl Tool for BrowserTool {
 struct StepOutcome {
     action: String,
     tab: String,
+    tab_id: Option<String>,
+    presented: bool,
     text: String,
-    /// Unmerged raw step text for the spill file when inline lines were merged (`logs`/`network`).
     raw_text: Option<String>,
     image: Option<(String, Vec<u8>)>,
     url: Option<String>,
     title: Option<String>,
-    /// Set only by `screenshot`.
     spilled_path: Option<String>,
     delta: TelemetryDelta,
 }
@@ -286,38 +379,45 @@ impl From<String> for StepError {
 
 impl BrowserTool {
     async fn run_steps(&self, steps: Vec<BrowserStep>) -> Result<ToolOutput, String> {
-        let mut inline_parts = Vec::new();
-        let mut raw_parts = Vec::new();
+        let mut inline_parts: Vec<String> = Vec::new();
+        let mut raw_parts: Vec<String> = Vec::new();
         let mut steps_merged = false;
         let mut content: Vec<UserBlock> = Vec::new();
-        let mut step_summaries = Vec::new();
+        let mut telemetry = TelemetryDelta::default();
+        let mut step_summaries: Vec<String> = Vec::new();
         let mut last_tab = DEFAULT_TAB.to_owned();
+        let mut last_tab_id: Option<String> = None;
+        let mut any_presented = false;
         let mut last_url: Option<String> = None;
         let mut last_title: Option<String> = None;
         let mut screenshot_path: Option<String> = None;
-        let mut telemetry = TelemetryDelta::default();
         let mut has_screenshot = false;
 
-        let total = steps.len();
+        let step_count = steps.len();
         for (idx, step) in steps.into_iter().enumerate() {
             let action = step.action.clone();
-            let need_title = idx + 1 == total;
-            let outcome = match self.run_single(step, need_title).await {
-                Ok(outcome) => outcome,
-                Err(err) => {
-                    telemetry.console_errors.extend(err.delta.console_errors);
-                    telemetry.failed_requests.extend(err.delta.failed_requests);
-                    telemetry.dialogs.extend(err.delta.dialogs);
-                    let msg = if total > 1 {
+            let is_last = idx + 1 == step_count;
+            let outcome = match self.run_single(step, is_last).await {
+                Ok(o) => o,
+                Err(step_err) => {
+                    telemetry
+                        .console_errors
+                        .extend(step_err.delta.console_errors);
+                    telemetry
+                        .failed_requests
+                        .extend(step_err.delta.failed_requests);
+                    telemetry.dialogs.extend(step_err.delta.dialogs);
+
+                    let msg = if step_count > 1 {
                         format!(
-                            "Step {}/{total} ({action}) failed: {}",
+                            "Step {}/{step_count} ({action}) failed: {}",
                             idx + 1,
-                            err.message
+                            step_err.message
                         )
                     } else {
-                        err.message
+                        step_err.message
                     };
-                    let (bounded, _) = bound_output(
+                    let (body, _) = bound_output(
                         &msg,
                         &msg,
                         false,
@@ -326,16 +426,20 @@ impl BrowserTool {
                         &self.fallback_spill_dir,
                     )
                     .await;
-                    return Err(bounded);
+                    return Err(body);
                 }
             };
 
-            last_tab = outcome.tab.clone();
-            if outcome.url.is_some() {
-                last_url = outcome.url.clone();
+            last_tab = outcome.tab;
+            if let Some(id) = outcome.tab_id {
+                last_tab_id = Some(id);
             }
-            if outcome.title.is_some() {
-                last_title = outcome.title.clone();
+            any_presented |= outcome.presented;
+            if let Some(u) = outcome.url {
+                last_url = Some(u);
+            }
+            if let Some(t) = outcome.title {
+                last_title = Some(t);
             }
             if let Some(p) = outcome.spilled_path {
                 screenshot_path = Some(p);
@@ -377,7 +481,6 @@ impl BrowserTool {
             &self.fallback_spill_dir,
         )
         .await;
-        // Prefer the output spill when one was written; otherwise keep the screenshot path.
         let spilled_path = output_spill.or(screenshot_path);
 
         content.insert(0, UserBlock::Text { text: body });
@@ -386,13 +489,14 @@ impl BrowserTool {
             "action": step_summaries.first().cloned().unwrap_or_default(),
             "steps": step_summaries,
             "tab": last_tab,
+            "tabId": last_tab_id,
+            "presented": any_presented,
             "url": last_url,
             "title": last_title,
             "consoleErrors": telemetry.console_errors.len(),
             "failedRequests": telemetry.failed_requests.len(),
             "spilledPath": spilled_path,
             "hasScreenshot": has_screenshot,
-            "guidelines": GUIDELINES,
         });
 
         Ok(ToolOutput {
@@ -402,7 +506,6 @@ impl BrowserTool {
             ..ToolOutput::default()
         })
     }
-
     async fn run_single(
         &self,
         step: BrowserStep,
@@ -417,23 +520,33 @@ impl BrowserTool {
                     Some(raw) => Some(self.resolve_url(raw).await?),
                     None => None,
                 };
-                let handle = self
+                let isolated = step.isolated.unwrap_or(false);
+                let scope_key = self.scope_for(Some(isolated));
+                let (tab, _) = self
                     .service
                     .open_or_get_tab(
-                        &self.session_key,
-                        &tab_name,
+                        scope_key,
+                        Some(self.shared_scope_key.as_str()),
+                        isolated,
+                        Some(&tab_name),
                         &self.config,
                         step.headed,
                         step.cdp_url.as_deref(),
                         step.persist,
+                        BrowserColorScheme::Auto,
                     )
                     .await?;
-                let mut session = handle.lock().await;
-                let tab = session
-                    .tabs
-                    .get_mut(&tab_name)
-                    .ok_or_else(|| format!("Tab '{tab_name}' not found"))?;
                 tab.touch();
+
+                if let (Some(w), Some(h)) = (step.width, step.height) {
+                    let _ = tab
+                        .page
+                        .set_viewport_size(Viewport {
+                            width: w.clamp(240, 3840),
+                            height: h.clamp(240, 2160),
+                        })
+                        .await;
+                }
                 if let Some(ref url) = parsed {
                     if let Err(err) =
                         navigate_page(&tab.page, url, step.wait_until.as_deref()).await
@@ -443,10 +556,15 @@ impl BrowserTool {
                             delta: tab.drain_delta(),
                         });
                     }
+                    self.apply_local_theme_if_needed(&tab).await;
                 }
-                let landed = tab.page.url();
+                let (summary, presented) = self
+                    .present_if_requested(&tab, step.url.as_deref(), step.present)
+                    .await;
+
+                let landed = summary.url;
                 let title = if need_title {
-                    tab.page.title().await.unwrap_or_default()
+                    summary.title
                 } else {
                     String::new()
                 };
@@ -454,6 +572,8 @@ impl BrowserTool {
                 Ok(StepOutcome {
                     action,
                     tab: tab_name.clone(),
+                    tab_id: Some(tab.id.clone()),
+                    presented,
                     text: if title.is_empty() {
                         format!("Opened tab '{tab_name}': {landed}")
                     } else {
@@ -469,37 +589,37 @@ impl BrowserTool {
             }
 
             "tabs" => {
-                let handle = self.service.session_handle(&self.session_key).await;
-                let session = handle.lock().await;
-                let mut infos = Vec::new();
-                for (name, tab) in &session.tabs {
-                    infos.push(ManagedTabInfo {
-                        name: name.clone(),
-                        url: tab.page.url(),
-                        title: tab.page.title().await.unwrap_or_default(),
-                        persist: tab.persist,
-                    });
+                let shared = self.service.list_tabs(&self.shared_scope_key).await;
+                let isolated = self.service.list_tabs(&self.isolated_scope_key).await;
+                let mut lines = Vec::new();
+                for t in shared {
+                    lines.push(format!(
+                        "- {}: {} ({}){}",
+                        t.name,
+                        t.url,
+                        t.title,
+                        if t.persist { " [persist]" } else { "" }
+                    ));
                 }
-                let text = if infos.is_empty() {
+                for t in isolated {
+                    lines.push(format!(
+                        "- {}: {} ({}) [isolated]{}",
+                        t.name,
+                        t.url,
+                        t.title,
+                        if t.persist { " [persist]" } else { "" }
+                    ));
+                }
+                let text = if lines.is_empty() {
                     "No open browser tabs.".to_owned()
                 } else {
-                    infos
-                        .iter()
-                        .map(|t| {
-                            format!(
-                                "- {}: {} ({}){}",
-                                t.name,
-                                t.url,
-                                t.title,
-                                if t.persist { " [persist]" } else { "" }
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n")
+                    lines.join("\n")
                 };
                 Ok(StepOutcome {
                     action,
                     tab: tab_name,
+                    tab_id: None,
+                    presented: false,
                     text,
                     raw_text: None,
                     image: None,
@@ -512,11 +632,14 @@ impl BrowserTool {
 
             "close" => {
                 if step.all.unwrap_or(false) {
-                    self.service.close_session(&self.session_key, false).await;
+                    let scope_key = self.scope_for(step.isolated);
+                    self.service.close_scope(scope_key, false).await;
                     return Ok(StepOutcome {
                         action,
                         tab: tab_name,
-                        text: "Closed all non-persistent browser tabs for this session.".to_owned(),
+                        tab_id: None,
+                        presented: false,
+                        text: "Closed all non-persistent browser tabs for this scope.".to_owned(),
                         raw_text: None,
                         image: None,
                         url: None,
@@ -525,24 +648,21 @@ impl BrowserTool {
                         delta: TelemetryDelta::default(),
                     });
                 }
-                let handle = self.service.session_handle(&self.session_key).await;
-                let mut session = handle.lock().await;
-                if let Some(tab) = session.tabs.remove(&tab_name) {
-                    let _ = tab.page.close().await;
-                    Ok(StepOutcome {
-                        action,
-                        tab: tab_name.clone(),
-                        text: format!("Closed tab '{tab_name}'."),
-                        raw_text: None,
-                        image: None,
-                        url: None,
-                        title: None,
-                        spilled_path: None,
-                        delta: TelemetryDelta::default(),
-                    })
-                } else {
-                    Err(format!("No open tab named '{tab_name}'").into())
-                }
+                let tab = self.resolve_tab(&tab_name, step.isolated).await?;
+                self.service.close_tab(&tab.id).await?;
+                Ok(StepOutcome {
+                    action,
+                    tab: tab_name.clone(),
+                    tab_id: Some(tab.id.clone()),
+                    presented: false,
+                    text: format!("Closed tab '{tab_name}'."),
+                    raw_text: None,
+                    image: None,
+                    url: None,
+                    title: None,
+                    spilled_path: None,
+                    delta: TelemetryDelta::default(),
+                })
             }
 
             _ => self.run_tab_action(step, tab_name, need_title).await,
@@ -555,18 +675,14 @@ impl BrowserTool {
         tab_name: String,
         need_title: bool,
     ) -> Result<StepOutcome, StepError> {
-        let handle = self.service.session_handle(&self.session_key).await;
-        let mut session = handle.lock().await;
-        let tab = session
-            .tabs
-            .get_mut(&tab_name)
-            .ok_or_else(|| format!("No open tab named '{tab_name}'. Call action 'open' first."))?;
+        let tab = self.resolve_tab(&tab_name, step.isolated).await?;
         tab.touch();
 
         let action = step.action.clone();
         let mut image: Option<(String, Vec<u8>)> = None;
         let mut spilled_path: Option<String> = None;
         let mut raw_text: Option<String> = None;
+        let mut presented = false;
 
         let res: Result<String, String> = async {
             let text = match action.as_str() {
@@ -582,7 +698,12 @@ impl BrowserTool {
                     navigate_page(&tab.page, &url, step.wait_until.as_deref())
                         .await
                         .map_err(|err| format!("goto failed: {err}"))?;
-                    format!("Navigated to {}", tab.page.url())
+                    self.apply_local_theme_if_needed(&tab).await;
+                    let (summary, was_presented) = self
+                        .present_if_requested(&tab, Some(raw), step.present)
+                        .await;
+                    presented = was_presented;
+                    format!("Navigated to {}", summary.url)
                 }
 
                 "back" => {
@@ -606,7 +727,24 @@ impl BrowserTool {
                         .reload(None)
                         .await
                         .map_err(|err| format!("reload failed: {err}"))?;
+                    self.apply_local_theme_if_needed(&tab).await;
                     format!("Reloaded {}", tab.page.url())
+                }
+
+                "resize" => {
+                    let width = step
+                        .width
+                        .ok_or_else(|| "resize requires `width`".to_owned())?
+                        .clamp(240, 3840);
+                    let height = step
+                        .height
+                        .ok_or_else(|| "resize requires `height`".to_owned())?
+                        .clamp(240, 2160);
+                    tab.page
+                        .set_viewport_size(Viewport { width, height })
+                        .await
+                        .map_err(|err| format!("resize failed: {err}"))?;
+                    format!("Resized viewport to {width}x{height}")
                 }
 
                 "snapshot" => {
@@ -914,6 +1052,8 @@ impl BrowserTool {
         Ok(StepOutcome {
             action,
             tab: tab_name,
+            tab_id: Some(tab.id.clone()),
+            presented,
             text,
             raw_text,
             image,
@@ -955,20 +1095,35 @@ mod tests {
 
     #[test]
     fn parses_single_action_and_batched_steps() {
-        let steps = parse_steps(json!({"action": "open", "url": "http://localhost:5173"})).unwrap();
+        let steps = parse_steps(json!({
+            "action": "open",
+            "url": "http://localhost:5173",
+            "present": true,
+            "isolated": false,
+            "width": 1024,
+            "height": 768
+        }))
+        .unwrap();
         assert_eq!(steps.len(), 1);
         assert_eq!(steps[0].action, "open");
+        assert_eq!(steps[0].present, Some(true));
+        assert_eq!(steps[0].isolated, Some(false));
+        assert_eq!(steps[0].width, Some(1024));
+        assert_eq!(steps[0].height, Some(768));
 
         let steps = parse_steps(json!({
             "steps": [
                 {"action": "open", "url": "http://localhost:5173"},
+                {"action": "resize", "width": 390, "height": 844},
                 {"action": "snapshot", "boxes": true}
             ]
         }))
         .unwrap();
-        assert_eq!(steps.len(), 2);
-        assert_eq!(steps[1].action, "snapshot");
-        assert_eq!(steps[1].boxes, Some(true));
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[1].action, "resize");
+        assert_eq!(steps[1].width, Some(390));
+        assert_eq!(steps[2].action, "snapshot");
+        assert_eq!(steps[2].boxes, Some(true));
     }
 
     #[test]

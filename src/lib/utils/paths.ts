@@ -71,6 +71,11 @@ export function isMarkdownFile(path: string): boolean {
   return ext === 'md' || ext === 'mdx'
 }
 
+export function isHtmlFile(path: string): boolean {
+  const ext = fileExtension(path)
+  return ext === 'html' || ext === 'htm'
+}
+
 function directory(path: string): string {
   const normalized = normalizeRelativePath(path)
   const index = normalized.lastIndexOf('/')

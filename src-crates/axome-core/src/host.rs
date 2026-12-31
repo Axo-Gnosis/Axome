@@ -3,7 +3,7 @@ use crate::events::{deliver, EventSink, HostEvent};
 use crate::services::completed_runs::{CompletedRun, CompletedRunStore};
 use crate::services::integrations::IntegrationService;
 use crate::services::{
-    axo::AxoService, db::DatabaseService, env::EnvironmentService,
+    axo::AxoService, browser_kit::BrowserThemeStore, db::DatabaseService, env::EnvironmentService,
     file_watcher::FileWatcherService, files::FileService, git::GitService,
     git_watcher::GitWatcherService, lsp::LspService, notes::NotesService, predict::PredictService,
     pty::PtyService, runs::RunCoordinator, session_index::SessionIndexService,
@@ -67,6 +67,8 @@ pub struct Host {
     pub(crate) git_watchers: GitWatcherService,
     pub(crate) session_index: Arc<SessionIndexService>,
     pub(crate) axo: Arc<AxoService>,
+    pub(crate) browser: Arc<axome_browser::BrowserService>,
+    pub(crate) browser_kit: Arc<BrowserThemeStore>,
     pub(crate) memory: Arc<crate::services::memory::MemoryService>,
     pub(crate) notes: Arc<NotesService>,
     pub(crate) predict: Arc<PredictService>,
@@ -83,6 +85,16 @@ impl Host {
         let git = Arc::new(GitService::new());
         EnvironmentService::current();
         let notes = NotesService::new(Arc::clone(&events));
+        let browser_kit = Arc::new(BrowserThemeStore::new());
+        let browser = Arc::new(axome_browser::BrowserService::new_with_hooks(
+            axome_browser::BrowserHooks {
+                local_init_script: Some(browser_kit.build_init_script()),
+                local_apply_script: Some(Arc::from(
+                    browser_kit
+                        .build_apply_script(axome_protocol::browser::BrowserColorScheme::Auto),
+                )),
+            },
+        ));
         let axo = AxoService::new(
             Arc::clone(&db),
             dirs.clone(),
@@ -90,6 +102,7 @@ impl Host {
             options.bun,
             Arc::clone(&events),
             Arc::clone(&notes),
+            Arc::clone(&browser),
         );
         let admission = Arc::new(tokio::sync::RwLock::new(()));
         let session_index = SessionIndexService::new(
@@ -153,6 +166,8 @@ impl Host {
             session_index,
             notes,
             axo,
+            browser,
+            browser_kit,
             memory,
             predict,
             nix_eval_locks: Mutex::new(HashSet::new()),
@@ -178,6 +193,15 @@ impl Host {
         self.tasks.stop(folder);
         self.git.evict(folder);
         self.axo.release_extension_scope(folder);
+        let root = std::fs::canonicalize(folder)
+            .unwrap_or_else(|_| folder.to_path_buf())
+            .to_string_lossy()
+            .into_owned();
+        let browser = Arc::clone(&self.browser);
+        self.axo.spawn_background(async move {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            browser.close_scopes_under(&[root], deadline).await;
+        });
     }
 
     /// Called only under exclusive admission after all affected ownership claims
@@ -209,6 +233,13 @@ impl Host {
                     removed.insert(run_id);
                 }
             }
+            let root_strings: Vec<String> = roots
+                .iter()
+                .map(|r| r.to_string_lossy().into_owned())
+                .collect();
+            let _ = self
+                .axo
+                .block_on(self.browser.close_scopes_under(&root_strings, deadline));
             self.lsp
                 .drain_roots(&roots, deadline)
                 .map_err(ApiError::Internal)

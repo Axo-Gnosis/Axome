@@ -207,7 +207,7 @@ pub(super) fn generate_titles(dirs: &HostDirs, folder: &Path) -> bool {
 
 /// Resolves effective `axo.browser` settings (global-only per `GLOBAL_ONLY_POINTERS`)
 /// into `axome_browser::BrowserConfig`.
-pub(super) fn browser_config(dirs: &HostDirs, folder: &Path) -> axome_browser::BrowserConfig {
+pub(crate) fn browser_config(dirs: &HostDirs, folder: &Path) -> axome_browser::BrowserConfig {
     let settings =
         crate::services::settings_resolution::resolve_effective_settings_for_folder_path(
             dirs,

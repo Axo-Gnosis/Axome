@@ -10,7 +10,10 @@ use axome_protocol::local::HostDirs;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use tauri::{Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
+use tauri::{
+    webview::WebviewBuilder, LogicalPosition, LogicalSize, Manager, Size, WebviewUrl, Window,
+    WindowBuilder, WindowEvent,
+};
 
 #[derive(Clone, Debug)]
 struct LiveWindowRecord {
@@ -92,7 +95,7 @@ impl Windows {
         &self,
         app: &tauri::AppHandle,
         entry: Option<WindowManifestEntry>,
-    ) -> Result<WebviewWindow, String> {
+    ) -> Result<Window, String> {
         {
             let mut records = self.records.lock();
             if records.exiting {
@@ -109,13 +112,30 @@ impl Windows {
             focus_order: self.records.lock().next_focus_order(),
         });
         let label = entry.label.clone();
-        let builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::App("index.html".into()))
-            .data_directory(self.webview_dir.clone())
+        let builder = WindowBuilder::new(app, &label)
             .title(app.package_info().name.clone())
             .maximized(entry.maximized)
             .min_inner_size(800.0, 500.0);
-        let (builder, valid_bounds) = manifest::restore_bounds(app, builder, entry.bounds.as_ref());
-        let built = builder.build();
+        let (builder, valid_bounds, (initial_w, initial_h)) =
+            manifest::restore_bounds(app, builder, entry.bounds.as_ref());
+        let built = builder.build().and_then(|window| {
+            let main_webview = WebviewBuilder::new(&label, WebviewUrl::App("index.html".into()))
+                .data_directory(self.webview_dir.clone())
+                .auto_resize();
+            let initial_size = window
+                .inner_size()
+                .ok()
+                .filter(|s| s.width > 0 && s.height > 0)
+                .map(Size::Physical)
+                .unwrap_or_else(|| Size::Logical(LogicalSize::new(initial_w, initial_h)));
+            if let Err(err) =
+                window.add_child(main_webview, LogicalPosition::new(0.0, 0.0), initial_size)
+            {
+                let _ = window.destroy();
+                return Err(err);
+            }
+            Ok(window)
+        });
         let window = {
             let mut records = self.records.lock();
             records.creating -= 1;

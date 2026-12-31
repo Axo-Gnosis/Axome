@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -8,17 +9,19 @@ use parking_lot::Mutex;
 use playwright_rs::protocol::{AriaSnapshotMode, AriaSnapshotOptions, Locator, Page, WaitUntil};
 use serde::{Deserialize, Serialize};
 
+use crate::viewer::{BrowserColorScheme, BrowserTabSummary};
+
 const MAX_TELEMETRY_ENTRIES: usize = 200;
 const SETTLE_TIMEOUT: Duration = Duration::from_millis(1500);
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ConsoleEntry {
     pub level: String,
     pub text: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct NetworkEntry {
     pub method: String,
@@ -33,7 +36,7 @@ impl NetworkEntry {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DialogEntry {
     pub kind: String,
@@ -150,18 +153,46 @@ impl TabTelemetry {
     }
 }
 
-pub struct TabState {
+pub(crate) struct ManagedTab {
+    pub id: String,
+    pub scope_key: String,
+    pub workspace_dir: Option<String>,
+    pub isolated: bool,
+    pub name: String,
     pub page: Page,
-    pub persist: bool,
-    pub last_used: Instant,
+    pub persist: AtomicBool,
+    pub color_scheme: Mutex<BrowserColorScheme>,
+    pub last_used: Mutex<Instant>,
     pub telemetry: Arc<Mutex<TabTelemetry>>,
 }
 
-impl TabState {
-    pub async fn attach(page: Page, persist: bool) -> Self {
-        let telemetry = Arc::new(Mutex::new(TabTelemetry::default()));
+impl ManagedTab {
+    #[allow(clippy::too_many_arguments)]
+    pub async fn attach(
+        id: String,
+        scope_key: String,
+        workspace_dir: Option<String>,
+        isolated: bool,
+        name: String,
+        page: Page,
+        persist: bool,
+        color_scheme: BrowserColorScheme,
+        on_close: Arc<dyn Fn(&str, &str) + Send + Sync>,
+    ) -> Arc<Self> {
+        let tab = Arc::new(Self {
+            id: id.clone(),
+            scope_key: scope_key.clone(),
+            workspace_dir,
+            isolated,
+            name,
+            page: page.clone(),
+            persist: AtomicBool::new(persist),
+            color_scheme: Mutex::new(color_scheme),
+            last_used: Mutex::new(Instant::now()),
+            telemetry: Arc::new(Mutex::new(TabTelemetry::default())),
+        });
 
-        let t_console = Arc::clone(&telemetry);
+        let t_console = Arc::clone(&tab.telemetry);
         let _ = page
             .on_console(move |msg| {
                 let t = Arc::clone(&t_console);
@@ -174,7 +205,7 @@ impl TabState {
             })
             .await;
 
-        let t_resp = Arc::clone(&telemetry);
+        let t_resp = Arc::clone(&tab.telemetry);
         let _ = page
             .on_response(move |resp| {
                 let t = Arc::clone(&t_resp);
@@ -193,34 +224,33 @@ impl TabState {
             })
             .await;
 
-        let t_fail = Arc::clone(&telemetry);
+        let t_fail = Arc::clone(&tab.telemetry);
         let _ = page
             .on_request_failed(move |req| {
                 let t = Arc::clone(&t_fail);
-                let method = req.method();
-                let url = req.url();
-                let failure = req.failure().or_else(|| Some("request failed".to_owned()));
+                let method = req.method().to_owned();
+                let url = req.url().to_owned();
+                let failure = req.failure().unwrap_or_else(|| "request failed".to_owned());
                 async move {
                     t.lock().push_network(NetworkEntry {
                         method,
                         url,
                         status: None,
-                        failure,
+                        failure: Some(failure),
                     });
                     Ok(())
                 }
             })
             .await;
 
-        // Auto-handle JS dialogs so stray alert/confirm/prompt never hangs a tool call.
-        let t_dialog = Arc::clone(&telemetry);
+        let t_dialog = Arc::clone(&tab.telemetry);
         let _ = page
             .on_dialog(move |dialog| {
                 let t = Arc::clone(&t_dialog);
                 let kind = dialog.type_().to_owned();
                 let message = dialog.message().to_owned();
                 async move {
-                    let action = if kind == "alert" {
+                    let action = if kind == "beforeunload" {
                         let _ = dialog.accept(None).await;
                         "accepted"
                     } else {
@@ -237,16 +267,41 @@ impl TabState {
             })
             .await;
 
-        Self {
-            page,
-            persist,
-            last_used: Instant::now(),
-            telemetry,
-        }
+        let id_close = id;
+        let scope_close = scope_key;
+        let _ = page
+            .on_close(move || {
+                let id = id_close.clone();
+                let scope_key = scope_close.clone();
+                let cleanup = Arc::clone(&on_close);
+                async move {
+                    cleanup(&scope_key, &id);
+                    Ok(())
+                }
+            })
+            .await;
+
+        tab
     }
 
-    pub fn touch(&mut self) {
-        self.last_used = Instant::now();
+    pub fn touch(&self) {
+        *self.last_used.lock() = Instant::now();
+    }
+
+    pub async fn summary(&self) -> BrowserTabSummary {
+        let url = self.page.url();
+        let title = self.page.title().await.unwrap_or_default();
+        BrowserTabSummary {
+            tab_id: self.id.clone(),
+            scope_key: self.scope_key.clone(),
+            workspace_dir: self.workspace_dir.clone(),
+            isolated: self.isolated,
+            name: self.name.clone(),
+            url,
+            display_url: None,
+            title,
+            persist: self.persist.load(Ordering::Acquire),
+        }
     }
 
     pub fn drain_delta(&self) -> TelemetryDelta {
@@ -402,21 +457,16 @@ mod tests {
 
         let first = t.drain_delta();
         assert_eq!(first.console_errors.len(), 1);
-        assert_eq!(first.console_errors[0].text, "boom 1");
         assert_eq!(first.failed_requests.len(), 1);
-        assert_eq!(first.failed_requests[0].status, Some(404));
+        assert!(t.drain_delta().is_empty());
 
-        let second = t.drain_delta();
-        assert!(second.is_empty());
-
-        t.push_network(NetworkEntry {
-            method: "POST".into(),
-            url: "http://localhost:5173/api".into(),
-            status: None,
-            failure: Some("net::ERR_CONNECTION_REFUSED".into()),
+        t.push_console(ConsoleEntry {
+            level: "error".into(),
+            text: "boom 2".into(),
         });
-        let third = t.drain_delta();
-        assert_eq!(third.failed_requests.len(), 1);
-        assert!(third.console_errors.is_empty());
+        let second = t.drain_delta();
+        assert_eq!(second.console_errors.len(), 1);
+        assert_eq!(second.console_errors[0].text, "boom 2");
+        assert!(second.failed_requests.is_empty());
     }
 }

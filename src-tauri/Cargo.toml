@@ -20,10 +20,11 @@ tauri-build = { version = "2", features = ["codegen"] }
 [dependencies]
 axome-protocol = { path = "../src-crates/axome-protocol" }
 axome-client = { path = "../src-crates/axome-client" }
-tauri = { version = "2", features = ["protocol-asset"] }
+tauri = { version = "2.13", features = ["protocol-asset", "unstable", "devtools"] }
 tauri-plugin-dialog = { version = "2", default-features = false, features = ["xdg-portal"] }
 tauri-plugin-deep-link = "2"
 tauri-plugin-opener = "2"
+url = "2"
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
@@ -36,6 +37,10 @@ percent-encoding = "2.3"
 tauri-plugin-clipboard-manager = "2.3.2"
 tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
 wl-clipboard-rs = "0.9.3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+javascriptcore-rs = "2"
+webkit2gtk = { version = "3", features = ["v2_40"] }
 
 [dev-dependencies]
 anyhow.workspace = true

@@ -11,6 +11,8 @@
   import { getActiveFolderPath } from '$lib/features/workbench/focus.svelte'
   import { openFolder, openInFolder, restoreWorkbench } from '$lib/features/workbench/state.svelte'
   import { ensureTextFileSyncListeners, openDiskFile } from '$lib/features/workbench/surfaces/text/service.svelte'
+  import { initBrowserEventListeners } from '$lib/features/workbench/surfaces/browser/service.svelte'
+  import { startBrowserThemeSync } from '$lib/features/theme/browserThemeSync.svelte'
   import type { OpenTarget } from '$lib/types/backend'
   import { describeClientError, logClientError } from '$lib/utils/client-error'
   import { isPathWithin } from '$lib/utils/paths'
@@ -55,6 +57,8 @@
     let lists: ReturnType<typeof initChatLists> | undefined
     let projects: ReturnType<typeof initProjectLists> | undefined
     let activeWork: ReturnType<typeof initActiveWorkState> | undefined
+    let browserEvents: (() => void) | undefined
+    let browserThemeSync: (() => void) | undefined
 
     function dispose(): void {
       if (disposed) return
@@ -62,6 +66,8 @@
       activeWork?.dispose()
       lists?.dispose()
       projects?.dispose()
+      browserEvents?.()
+      browserThemeSync?.()
       unlisten?.()
     }
 
@@ -88,6 +94,9 @@
 
         await ensureTextFileSyncListeners()
         if (disposed) return
+
+        browserEvents = initBrowserEventListeners()
+        browserThemeSync = startBrowserThemeSync()
 
         await restoreWorkbench()
         if (disposed) return

@@ -47,6 +47,8 @@ import type {
   AppRuntimeInfo,
   BackgroundContent,
   BackgroundEntry,
+  BrowserPresentedEvent,
+  BrowserThemeSync,
   RelayConfig,
   RelayProbe,
   ServerConfigView,
@@ -1246,6 +1248,15 @@ export const backend = {
     },
     stop(sessionId: string): Promise<void> {
       return getHostClient().stopLsp(sessionId)
+    }
+  },
+
+  browser: {
+    syncTheme(theme: BrowserThemeSync, host: string | null = null): Promise<void> {
+      return getHostClient().rpc<void>('browser_sync_theme', { theme }, host)
+    },
+    onPresented(handler: (event: BrowserPresentedEvent) => void): Promise<Unsubscribe> {
+      return getHostClient().subscribe('browser-presented', handler)
     }
   }
 }
