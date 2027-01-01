@@ -13,6 +13,8 @@ pub enum BrowserColorScheme {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct BrowserConsoleEntry {
+    #[serde(default)]
+    pub seq: u64,
     pub level: String,
     pub text: String,
 }
@@ -20,6 +22,8 @@ pub struct BrowserConsoleEntry {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct BrowserNetworkEntry {
+    #[serde(default)]
+    pub seq: u64,
     pub method: String,
     pub url: String,
     pub status: Option<u16>,
@@ -29,6 +33,8 @@ pub struct BrowserNetworkEntry {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct BrowserTelemetry {
+    #[serde(default)]
+    pub seq: u64,
     pub console: Vec<BrowserConsoleEntry>,
     pub network: Vec<BrowserNetworkEntry>,
 }

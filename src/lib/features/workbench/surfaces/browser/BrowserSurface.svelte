@@ -64,7 +64,10 @@
   let loadError = $state<string | null>(null)
   let occluded = $state(false)
 
-  let telemetry = $state<BrowserTelemetry>({ console: [], network: [] })
+  let telemetry = $state<BrowserTelemetry>({ seq: 0, console: [], network: [] })
+  let badgeSeq = 0
+  let logSeq = 0
+  let lastClearedSeq = 0
   let drawerOpen = $state(false)
   let drawerTab = $state<'console' | 'network'>('console')
   let failedOnly = $state(false)
@@ -211,12 +214,23 @@
   }
 
   async function clearTelemetry(): Promise<void> {
-    if (useNativeView && platform.native?.browser) {
-      await platform.native.browser.telemetry(tab.id, true).catch(() => {})
+    const clearedSnap =
+      useNativeView && platform.native?.browser
+        ? await platform.native.browser.telemetry(tab.id, true).catch(() => null)
+        : null
+    const clearedAt = clearedSnap?.seq ?? lastClearedSeq
+    lastClearedSeq = Math.max(lastClearedSeq, clearedAt)
+    logSeq = Math.max(logSeq, clearedAt)
+    telemetry = {
+      seq: logSeq,
+      console: telemetry.console.filter((e) => e.seq > lastClearedSeq),
+      network: telemetry.network.filter((e) => e.seq > lastClearedSeq)
     }
-    telemetry = { console: [], network: [] }
-    consoleErrors = 0
-    failedRequests = 0
+    if (clearedAt >= badgeSeq) {
+      badgeSeq = clearedAt
+      consoleErrors = 0
+      failedRequests = 0
+    }
   }
 
   async function copyTelemetry(): Promise<void> {
@@ -307,18 +321,30 @@
     }
   })
 
-  // Lazily fetch the full telemetry snapshot when the user opens the drawer.
+  // Lazily fetch the full telemetry snapshot when the user opens the drawer, merging any live
+  // deltas that arrived after `snap.seq` without duplicating buffered entries.
   $effect(() => {
     if (!drawerOpen || !useNativeView || !nativeReady || !platform.native?.browser) return
     let cancelled = false
     void platform.native.browser
       .telemetry(tab.id, false)
       .then((snap) => {
-        if (!cancelled) telemetry = snap
+        if (cancelled || snap.seq < lastClearedSeq) return
+        const newerConsole = telemetry.console.filter((e) => e.seq > snap.seq && e.seq > lastClearedSeq)
+        const newerNetwork = telemetry.network.filter((e) => e.seq > snap.seq && e.seq > lastClearedSeq)
+        const nextSeq = Math.max(snap.seq, logSeq)
+        telemetry = {
+          seq: nextSeq,
+          console: [...snap.console, ...newerConsole].slice(-MAX_TELEMETRY_ENTRIES),
+          network: [...snap.network, ...newerNetwork].slice(-MAX_TELEMETRY_ENTRIES)
+        }
+        logSeq = nextSeq
       })
       .catch(() => {})
     return () => {
       cancelled = true
+      telemetry = { seq: 0, console: [], network: [] }
+      logSeq = 0
     }
   })
 
@@ -406,22 +432,46 @@
     void browserApi
       .onTelemetry((event) => {
         if (disposed || event.id !== tab.id) return
-        consoleErrors = event.consoleErrors
-        failedRequests = event.failedRequests
-        if (event.cleared) {
-          telemetry = { console: [], network: [] }
-          return
+        if (event.seq >= badgeSeq) {
+          badgeSeq = event.seq
+          consoleErrors = event.consoleErrors
+          failedRequests = event.failedRequests
+        }
+        if (event.clearedSeq && event.clearedSeq > lastClearedSeq) {
+          lastClearedSeq = event.clearedSeq
+          if (drawerOpen) {
+            telemetry = {
+              seq: Math.max(logSeq, event.clearedSeq),
+              console: telemetry.console.filter((e) => e.seq > lastClearedSeq),
+              network: telemetry.network.filter((e) => e.seq > lastClearedSeq)
+            }
+            logSeq = Math.max(logSeq, event.clearedSeq)
+          }
         }
         if (!drawerOpen) return
-        if (event.consoleEntry) {
-          const next = [...telemetry.console, event.consoleEntry]
-          if (next.length > MAX_TELEMETRY_ENTRIES) next.splice(0, next.length - MAX_TELEMETRY_ENTRIES)
-          telemetry = { ...telemetry, console: next }
-        }
-        if (event.networkEntry) {
-          const next = [...telemetry.network, event.networkEntry]
-          if (next.length > MAX_TELEMETRY_ENTRIES) next.splice(0, next.length - MAX_TELEMETRY_ENTRIES)
-          telemetry = { ...telemetry, network: next }
+        const minSeq = Math.max(logSeq, lastClearedSeq)
+        const newConsole = (event.consoleEntries ?? []).filter((e) => e.seq > minSeq)
+        const newNetwork = (event.networkEntries ?? []).filter((e) => e.seq > minSeq)
+        if (newConsole.length || newNetwork.length) {
+          let nextConsole = telemetry.console
+          if (newConsole.length) {
+            nextConsole = [...nextConsole, ...newConsole]
+            if (nextConsole.length > MAX_TELEMETRY_ENTRIES) {
+              nextConsole.splice(0, nextConsole.length - MAX_TELEMETRY_ENTRIES)
+            }
+          }
+          let nextNetwork = telemetry.network
+          if (newNetwork.length) {
+            nextNetwork = [...nextNetwork, ...newNetwork]
+            if (nextNetwork.length > MAX_TELEMETRY_ENTRIES) {
+              nextNetwork.splice(0, nextNetwork.length - MAX_TELEMETRY_ENTRIES)
+            }
+          }
+          const nextSeq = Math.max(logSeq, event.seq)
+          telemetry = { seq: nextSeq, console: nextConsole, network: nextNetwork }
+          logSeq = nextSeq
+        } else if (event.seq > logSeq) {
+          logSeq = event.seq
         }
       })
       .then((unsub) => {
@@ -703,7 +753,7 @@
             <p class="py-4 text-center text-muted">No console messages yet.</p>
           {:else}
             <div class="flex flex-col gap-1">
-              {#each telemetry.console as entry, idx (idx)}
+              {#each telemetry.console as entry (entry.seq)}
                 <div
                   class={cn(
                     'flex items-start gap-2 rounded px-1.5 py-0.5 break-all whitespace-pre-wrap',
@@ -724,7 +774,7 @@
           <p class="py-4 text-center text-muted">No network requests recorded.</p>
         {:else}
           <div class="flex flex-col gap-1">
-            {#each filteredNetwork as entry, idx (idx)}
+            {#each filteredNetwork as entry (entry.seq)}
               {@const isErr = entry.failure !== null || (entry.status !== null && entry.status >= 400)}
               <div
                 class={cn(

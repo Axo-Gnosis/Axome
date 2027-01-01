@@ -2395,11 +2395,13 @@ export type AxoInstallOutcome =
 export type BrowserColorScheme = 'auto' | 'dark' | 'light'
 
 export interface BrowserConsoleEntry {
+  seq: number
   level: string
   text: string
 }
 
 export interface BrowserNetworkEntry {
+  seq: number
   method: string
   url: string
   status: number | null
@@ -2407,6 +2409,7 @@ export interface BrowserNetworkEntry {
 }
 
 export interface BrowserTelemetry {
+  seq: number
   console: BrowserConsoleEntry[]
   network: BrowserNetworkEntry[]
 }

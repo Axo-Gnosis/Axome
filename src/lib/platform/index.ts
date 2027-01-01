@@ -32,9 +32,10 @@ export interface BrowserViewState {
 
 export interface BrowserViewTelemetryEvent {
   id: string
-  consoleEntry?: BrowserConsoleEntry | null
-  networkEntry?: BrowserNetworkEntry | null
-  cleared?: boolean
+  seq: number
+  consoleEntries?: BrowserConsoleEntry[]
+  networkEntries?: BrowserNetworkEntry[]
+  clearedSeq?: number | null
   consoleErrors: number
   failedRequests: number
 }

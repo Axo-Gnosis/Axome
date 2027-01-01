@@ -29,31 +29,247 @@ use tauri::{
 use url::Url;
 
 const MAX_TELEMETRY_ENTRIES: usize = 200;
-const MAX_CONSOLE_TEXT_CHARS: usize = 2000;
+const MAX_TELEMETRY_TEXT_CHARS: usize = 2000;
+const MAX_TITLE_CHARS: usize = 512;
+const MAX_URL_CHARS: usize = 4096;
+/// Raw byte ceiling for a single `axomeConsole` JSON batch payload before `serde_json` parsing.
+const MAX_CONSOLE_PAYLOAD_BYTES: usize = 64 * 1024;
+/// JS-side capture caps normal logging at 50/sec; Rust keeps a 2x backstop for clock-boundary jitter.
 const MAX_CONSOLE_PER_SEC: usize = 100;
+/// Cap on individual `axomeConsole` IPC deliveries/sec before dropping without touching JSC.
+const MAX_CONSOLE_IPC_PER_SEC: usize = 100;
+/// Raw `axomeConsole` IPC above this ceiling can only come from bypassing `CONSOLE_CAPTURE_SCRIPT`
+/// (e.g. direct `window.webkit.messageHandlers.axomeConsole.postMessage` flooding).
+const MAX_RAW_CONSOLE_IPC_PER_SEC: usize = 500;
+/// Cooldown before a page-initiated `LoadEvent::Started` (e.g. `location.reload()` loop) can
+/// re-enable suspended console IPC; explicit Axome nav/reload resumes immediately.
+const CONSOLE_SUSPEND_COOLDOWN: Duration = Duration::from_secs(5);
+/// Allows heavy dev-server startups (e.g. 200+ Vite ES modules) while bounding runaway fetch loops
+/// before attaching per-resource GObject signal closures.
+const MAX_RESOURCE_HOOKS_PER_SEC: usize = 400;
+const EVENT_COALESCE_INTERVAL: Duration = Duration::from_millis(50);
 const NEW_TAB_COOLDOWN: Duration = Duration::from_millis(250);
 const MAX_VIEWS_PER_WINDOW: usize = 24;
 
 /// Injected at DocumentStart into the top frame of every browser child webview on Linux to forward
 /// `console.log`/`info`/`warn`/`error`/`assert`, `window.onerror`, and `unhandledrejection` to
 /// Rust via WebKit's `UserContentManager`.
+///
+/// Uses a monotonic clock, depth/char-budgeted object formatting (never unbounded `JSON.stringify`
+/// on arbitrary page objects), per-second rate limiting BEFORE formatting, and 60 ms JS-side
+/// batching so a noisy page cannot starve the host GTK main loop or bloat `WebKitWebProcess`.
 #[cfg(target_os = "linux")]
 const CONSOLE_CAPTURE_SCRIPT: &str = r#"(function () {
   if (window.__axomeConsoleHooked) return;
   window.__axomeConsoleHooked = true;
-  function send(level, text) {
-    try {
-      var h = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.axomeConsole;
-      if (!h) return;
-      var s = String(text == null ? '' : text);
-      if (s.length > 2000) s = s.slice(0, 2000) + '…';
-      h.postMessage(JSON.stringify({ level: level, text: s }));
-    } catch (_) {}
+  var MAX_PER_SEC = 50;
+  var MAX_CHARS = 2000;
+  var MAX_DEPTH = 4;
+  var MAX_BATCH_ENTRIES = 50;
+  var MAX_BATCH_BYTES = 48000;
+  var FLUSH_MS = 60;
+  var perf = window.performance;
+  var nowMs = perf && typeof perf.now === 'function' ? function () { return perf.now(); } : Date.now;
+  var stringify = JSON.stringify;
+  var scheduleTimer = window.setTimeout ? window.setTimeout.bind(window) : null;
+  var cancelTimer = window.clearTimeout ? window.clearTimeout.bind(window) : null;
+  var winStart = -1000;
+  var winCount = 0;
+  var dropped = 0;
+  var dropTimer = 0;
+  var queue = [];
+  var queueBytes = 2;
+  var flushTimer = 0;
+  var inHook = false;
+  function flushQueue() {
+    if (flushTimer && cancelTimer) {
+      cancelTimer(flushTimer);
+      flushTimer = 0;
+    }
+    if (queue.length === 0) return;
+    var batch = queue;
+    queue = [];
+    queueBytes = 2;
+    var h = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.axomeConsole;
+    if (!h) return;
+    h.postMessage(stringify(batch));
   }
-  function fmt(arg) {
-    if (typeof arg === 'string') return arg;
-    if (arg instanceof Error) return arg.stack || arg.message || String(arg);
-    try { return JSON.stringify(arg); } catch (_) { return String(arg); }
+  function scheduleFlush() {
+    if (flushTimer || queue.length === 0) return;
+    if (!scheduleTimer) {
+      flushQueue();
+      return;
+    }
+    flushTimer = scheduleTimer(function () {
+      flushTimer = 0;
+      if (queue.length === 0) return;
+      if (inHook) {
+        scheduleFlush();
+        return;
+      }
+      inHook = true;
+      try {
+        flushQueue();
+      } catch (_) {
+      } finally {
+        inHook = false;
+      }
+    }, FLUSH_MS);
+  }
+  function enqueue(level, text) {
+    var s = String(text == null ? '' : text);
+    if (s.length > MAX_CHARS) s = s.slice(0, MAX_CHARS) + '…';
+    var item = { level: level, text: s };
+    // Upper bound on UTF-8 bytes after JSON escaping (<= 3 UTF-8 bytes per UTF-16 code unit).
+    var est = stringify(item).length * 3 + 1;
+    if (queue.length > 0 && (queue.length >= MAX_BATCH_ENTRIES || queueBytes + est > MAX_BATCH_BYTES)) {
+      flushQueue();
+    }
+    queue.push(item);
+    queueBytes += est;
+    if (queue.length >= MAX_BATCH_ENTRIES || queueBytes >= MAX_BATCH_BYTES) {
+      flushQueue();
+    } else {
+      scheduleFlush();
+    }
+  }
+  function flushDropped(now) {
+    if (dropTimer && cancelTimer) {
+      cancelTimer(dropTimer);
+      dropTimer = 0;
+    }
+    if (dropped <= 0) return;
+    var n = dropped;
+    dropped = 0;
+    winStart = now;
+    winCount = 1;
+    enqueue('warn', 'Suppressed ' + n + ' console message' + (n === 1 ? '' : 's') + ' (rate limit)');
+  }
+  function scheduleDropTimer(delay) {
+    if (dropTimer || !scheduleTimer) return;
+    dropTimer = scheduleTimer(function () {
+      dropTimer = 0;
+      if (dropped <= 0) return;
+      var t = nowMs();
+      var rem = 1000 - (t - winStart);
+      if (rem > 0) {
+        scheduleDropTimer(rem);
+        return;
+      }
+      if (inHook) {
+        scheduleDropTimer(20);
+        return;
+      }
+      inHook = true;
+      try {
+        flushDropped(t);
+      } catch (_) {
+      } finally {
+        inHook = false;
+      }
+    }, delay < 10 ? 10 : delay);
+  }
+  function allowSlot() {
+    var now = nowMs();
+    if (now - winStart >= 1000) {
+      winStart = now;
+      winCount = 0;
+      flushDropped(now);
+    }
+    if (winCount >= MAX_PER_SEC) {
+      dropped++;
+      scheduleDropTimer(1000 - (now - winStart));
+      return false;
+    }
+    winCount++;
+    return true;
+  }
+  function take(str, budget) {
+    if (budget.rem <= 0) {
+      if (str.length > 0) budget.truncated = true;
+      return '';
+    }
+    if (str.length <= budget.rem) {
+      budget.rem -= str.length;
+      return str;
+    }
+    var part = str.slice(0, budget.rem);
+    budget.rem = 0;
+    budget.truncated = true;
+    return part;
+  }
+  function fmt(val, budget, depth) {
+    if (budget.rem <= 0) {
+      budget.truncated = true;
+      return '';
+    }
+    if (val === null) return take('null', budget);
+    var t = typeof val;
+    if (t === 'string') return take(val, budget);
+    if (t === 'undefined') return take('undefined', budget);
+    if (t === 'number' || t === 'boolean' || t === 'bigint' || t === 'symbol') return take(String(val), budget);
+    if (t === 'function') return take('[Function' + (val.name ? ': ' + val.name : '') + ']', budget);
+    if (val instanceof Error) return take(val.stack || val.message || String(val), budget);
+    if (depth >= MAX_DEPTH) return take(Array.isArray(val) ? '[Array]' : '[Object]', budget);
+    if (budget.seen.indexOf(val) !== -1) return take('[Circular]', budget);
+    budget.seen.push(val);
+    try {
+      if (Array.isArray(val)) {
+        var out = take('[', budget);
+        for (var i = 0; i < val.length && budget.rem > 0; i++) {
+          if (i > 0) out += take(', ', budget);
+          out += fmt(val[i], budget, depth + 1);
+        }
+        if (i < val.length) budget.truncated = true;
+        return out + take(']', budget);
+      }
+      if (typeof ArrayBuffer === 'function' && ArrayBuffer.isView(val)) {
+        var viewName = (val.constructor && val.constructor.name) || 'ArrayBufferView';
+        return take(viewName + '(' + val.byteLength + ' bytes)', budget);
+      }
+      var keys;
+      try { keys = Object.keys(val); } catch (_) { return take(String(val), budget); }
+      if (keys.length === 0) {
+        var tag = '';
+        try { tag = Object.prototype.toString.call(val); } catch (_) {}
+        if (tag && tag !== '[object Object]') return take(tag, budget);
+        return take('{}', budget);
+      }
+      var out2 = take('{', budget);
+      for (var k = 0; k < keys.length && budget.rem > 0; k++) {
+        if (k > 0) out2 += take(', ', budget);
+        var key = keys[k];
+        out2 += take(key + ': ', budget);
+        var prop;
+        try { prop = val[key]; } catch (_) { prop = '[Unreadable]'; }
+        out2 += fmt(prop, budget, depth + 1);
+      }
+      if (k < keys.length) budget.truncated = true;
+      return out2 + take('}', budget);
+    } finally {
+      budget.seen.pop();
+    }
+  }
+  function formatArgs(args, startIdx, prefix) {
+    var budget = { rem: MAX_CHARS, truncated: false, seen: [] };
+    var out = prefix ? take(prefix, budget) : '';
+    for (var j = startIdx; j < args.length && budget.rem > 0; j++) {
+      if (out) out += take(' ', budget);
+      out += fmt(args[j], budget, 0);
+    }
+    if (j < args.length) budget.truncated = true;
+    return budget.truncated ? (out + '…') : out;
+  }
+  function capture(level, makeText) {
+    if (inHook) return;
+    inHook = true;
+    try {
+      if (!allowSlot()) return;
+      enqueue(level, makeText());
+    } catch (_) {
+    } finally {
+      inHook = false;
+    }
   }
   var levels = ['log', 'info', 'warn', 'error'];
   for (var i = 0; i < levels.length; i++) {
@@ -61,9 +277,8 @@ const CONSOLE_CAPTURE_SCRIPT: &str = r#"(function () {
       var orig = console[lvl];
       if (typeof orig !== 'function') return;
       console[lvl] = function () {
-        var parts = [];
-        for (var j = 0; j < arguments.length; j++) parts.push(fmt(arguments[j]));
-        send(lvl, parts.join(' '));
+        var args = arguments;
+        capture(lvl, function () { return formatArgs(args, 0, ''); });
         return orig.apply(console, arguments);
       };
     })(levels[i]);
@@ -72,21 +287,23 @@ const CONSOLE_CAPTURE_SCRIPT: &str = r#"(function () {
   if (typeof origAssert === 'function') {
     console.assert = function (cond) {
       if (!cond) {
-        var parts = ['Assertion failed:'];
-        for (var j = 1; j < arguments.length; j++) parts.push(fmt(arguments[j]));
-        send('error', parts.join(' '));
+        var args = arguments;
+        capture('error', function () { return formatArgs(args, 1, 'Assertion failed:'); });
       }
       return origAssert.apply(console, arguments);
     };
   }
   window.addEventListener('error', function (e) {
-    var msg = (e && e.error && (e.error.stack || e.error.message)) || (e && e.message) || 'Uncaught error';
-    send('error', msg);
+    capture('error', function () {
+      var msg = (e && e.error && (e.error.stack || e.error.message)) || (e && e.message) || 'Uncaught error';
+      return formatArgs([msg], 0, '');
+    });
   });
   window.addEventListener('unhandledrejection', function (e) {
-    var r = e && e.reason;
-    var msg = (r instanceof Error ? (r.stack || r.message) : fmt(r));
-    send('error', 'Unhandled promise rejection: ' + msg);
+    capture('error', function () {
+      var r = e && e.reason;
+      return formatArgs([r], 0, 'Unhandled promise rejection:');
+    });
   });
 })();"#;
 
@@ -127,12 +344,13 @@ pub struct BrowserViewNewTabEvent {
 #[serde(rename_all = "camelCase")]
 pub struct BrowserViewTelemetryEvent {
     pub id: String,
+    pub seq: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub console_entries: Vec<BrowserConsoleEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub network_entries: Vec<BrowserNetworkEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub console_entry: Option<BrowserConsoleEntry>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub network_entry: Option<BrowserNetworkEntry>,
-    #[serde(default)]
-    pub cleared: bool,
+    pub cleared_seq: Option<u64>,
     pub console_errors: usize,
     pub failed_requests: usize,
 }
@@ -145,7 +363,22 @@ fn is_network_failure(entry: &BrowserNetworkEntry) -> bool {
     entry.failure.is_some() || entry.status.is_some_and(|s| s >= 400)
 }
 
-fn sanitize_console_entry(level: String, text: String) -> BrowserConsoleEntry {
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.len() <= max_chars {
+        return text.to_owned();
+    }
+    match text.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => {
+            let mut out = String::with_capacity(byte_idx + '…'.len_utf8());
+            out.push_str(&text[..byte_idx]);
+            out.push('…');
+            out
+        }
+        None => text.to_owned(),
+    }
+}
+
+fn sanitize_console_entry(level: &str, text: &str) -> BrowserConsoleEntry {
     let clean_level = match level.to_ascii_lowercase().as_str() {
         "log" => "log",
         "info" => "info",
@@ -155,43 +388,100 @@ fn sanitize_console_entry(level: String, text: String) -> BrowserConsoleEntry {
         _ => "log",
     }
     .to_owned();
-    let clean_text = if text.chars().count() > MAX_CONSOLE_TEXT_CHARS {
-        let mut s: String = text.chars().take(MAX_CONSOLE_TEXT_CHARS).collect();
-        s.push('…');
-        s
-    } else {
-        text
-    };
     BrowserConsoleEntry {
+        seq: 0,
         level: clean_level,
-        text: clean_text,
+        text: truncate_chars(text, MAX_TELEMETRY_TEXT_CHARS),
     }
 }
 
 #[derive(Debug, Default)]
-struct ViewTelemetry {
+struct RateWindow {
+    start: Option<Instant>,
+    count: usize,
+}
+
+impl RateWindow {
+    fn bump(&mut self, now: Instant) -> usize {
+        match self.start {
+            Some(start) if now.saturating_duration_since(start) < Duration::from_secs(1) => {
+                self.count = self.count.saturating_add(1);
+            }
+            _ => {
+                self.start = Some(now);
+                self.count = 1;
+            }
+        }
+        self.count
+    }
+
+    fn reset(&mut self) {
+        self.start = None;
+        self.count = 0;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConsoleRateDecision {
+    Allow,
+    Drop,
+    SuspendIpc,
+}
+
+/// Unified telemetry ring buffer, rate-limiting state, and outbound coalesced emit buffers.
+///
+/// Keeping telemetry storage and pending outbound batches under a single mutex makes push, clear,
+/// snapshot, and flush atomic so the drawer and badge counts can never diverge or duplicate rows.
+#[derive(Debug, Default)]
+struct TelemetryState {
+    seq: u64,
     console: VecDeque<BrowserConsoleEntry>,
     network: VecDeque<BrowserNetworkEntry>,
     console_errors: usize,
     failed_requests: usize,
-    console_window_start: Option<Instant>,
-    console_window_count: usize,
+    console_ipc_window: RateWindow,
+    console_entry_window: RateWindow,
+    resource_window: RateWindow,
+    suspended_at: Option<Instant>,
+    allow_immediate_resume: bool,
+    // Pending outbound Tauri event coalescing state.
+    state_dirty: bool,
+    telemetry_dirty: bool,
+    pending_cleared_seq: Option<u64>,
+    pending_console: VecDeque<BrowserConsoleEntry>,
+    pending_network: VecDeque<BrowserNetworkEntry>,
+    last_state_emit: Option<Instant>,
+    flush_scheduled: bool,
 }
 
-impl ViewTelemetry {
-    fn try_push_console(&mut self, entry: BrowserConsoleEntry, now: Instant) -> bool {
-        match self.console_window_start {
-            Some(start) if now.saturating_duration_since(start) < Duration::from_secs(1) => {
-                if self.console_window_count >= MAX_CONSOLE_PER_SEC {
-                    return false;
-                }
-                self.console_window_count += 1;
-            }
-            _ => {
-                self.console_window_start = Some(now);
-                self.console_window_count = 1;
-            }
+impl TelemetryState {
+    fn next_seq(&mut self) -> u64 {
+        self.seq = self.seq.saturating_add(1);
+        self.seq
+    }
+
+    /// Checks raw console IPC budget BEFORE touching JSC values or parsing JSON on GTK main thread.
+    fn check_console_ipc_rate(&mut self, now: Instant) -> ConsoleRateDecision {
+        let count = self.console_ipc_window.bump(now);
+        if count > MAX_RAW_CONSOLE_IPC_PER_SEC {
+            ConsoleRateDecision::SuspendIpc
+        } else if count > MAX_CONSOLE_IPC_PER_SEC {
+            ConsoleRateDecision::Drop
+        } else {
+            ConsoleRateDecision::Allow
         }
+    }
+
+    fn allow_console_entry(&mut self, now: Instant) -> bool {
+        self.console_entry_window.bump(now) <= MAX_CONSOLE_PER_SEC
+    }
+
+    fn allow_resource_hook(&mut self, now: Instant) -> bool {
+        self.resource_window.bump(now) <= MAX_RESOURCE_HOOKS_PER_SEC
+    }
+
+    fn push_console(&mut self, mut entry: BrowserConsoleEntry) -> bool {
+        entry.seq = self.next_seq();
         if self.console.len() >= MAX_TELEMETRY_ENTRIES {
             if let Some(evicted) = self.console.pop_front() {
                 if is_console_error(&evicted) {
@@ -202,11 +492,19 @@ impl ViewTelemetry {
         if is_console_error(&entry) {
             self.console_errors += 1;
         }
-        self.console.push_back(entry);
-        true
+        self.console.push_back(entry.clone());
+        if self.pending_console.len() >= MAX_TELEMETRY_ENTRIES {
+            self.pending_console.pop_front();
+        }
+        self.pending_console.push_back(entry);
+        self.telemetry_dirty = true;
+        let spawn = !self.flush_scheduled;
+        self.flush_scheduled = true;
+        spawn
     }
 
-    fn push_network(&mut self, entry: BrowserNetworkEntry) {
+    fn push_network(&mut self, mut entry: BrowserNetworkEntry) -> bool {
+        entry.seq = self.next_seq();
         if self.network.len() >= MAX_TELEMETRY_ENTRIES {
             if let Some(evicted) = self.network.pop_front() {
                 if is_network_failure(&evicted) {
@@ -217,7 +515,15 @@ impl ViewTelemetry {
         if is_network_failure(&entry) {
             self.failed_requests += 1;
         }
-        self.network.push_back(entry);
+        self.network.push_back(entry.clone());
+        if self.pending_network.len() >= MAX_TELEMETRY_ENTRIES {
+            self.pending_network.pop_front();
+        }
+        self.pending_network.push_back(entry);
+        self.telemetry_dirty = true;
+        let spawn = !self.flush_scheduled;
+        self.flush_scheduled = true;
+        spawn
     }
 
     fn counts(&self) -> (usize, usize) {
@@ -226,16 +532,72 @@ impl ViewTelemetry {
 
     fn snapshot(&self) -> BrowserTelemetry {
         BrowserTelemetry {
+            seq: self.seq,
             console: self.console.iter().cloned().collect(),
             network: self.network.iter().cloned().collect(),
         }
     }
 
-    fn clear(&mut self) {
+    /// Clears stored telemetry AND pending outbound entries atomically, returning the post-clear
+    /// empty snapshot (with the new `seq`) and whether a coalesced flush task should be spawned.
+    fn clear(&mut self) -> (BrowserTelemetry, bool) {
+        let cleared_seq = self.next_seq();
         self.console.clear();
         self.network.clear();
         self.console_errors = 0;
         self.failed_requests = 0;
+        self.pending_console.clear();
+        self.pending_network.clear();
+        self.pending_cleared_seq = Some(cleared_seq);
+        self.telemetry_dirty = true;
+        let spawn = !self.flush_scheduled;
+        self.flush_scheduled = true;
+        (
+            BrowserTelemetry {
+                seq: cleared_seq,
+                console: Vec::new(),
+                network: Vec::new(),
+            },
+            spawn,
+        )
+    }
+
+    fn clear_pending(&mut self) {
+        self.state_dirty = false;
+        self.telemetry_dirty = false;
+        self.pending_cleared_seq = None;
+        self.pending_console.clear();
+        self.pending_network.clear();
+    }
+
+    fn reset_rate_windows(&mut self) {
+        self.console_ipc_window.reset();
+        self.console_entry_window.reset();
+        self.resource_window.reset();
+    }
+
+    fn mark_suspended(&mut self, now: Instant) {
+        self.suspended_at = Some(now);
+        self.allow_immediate_resume = false;
+    }
+
+    fn allow_explicit_resume(&mut self) {
+        self.allow_immediate_resume = true;
+    }
+
+    fn can_resume_console_ipc(&mut self, now: Instant) -> bool {
+        if self.allow_immediate_resume {
+            self.allow_immediate_resume = false;
+            self.suspended_at = None;
+            return true;
+        }
+        match self.suspended_at {
+            Some(at) if now.saturating_duration_since(at) < CONSOLE_SUSPEND_COOLDOWN => false,
+            _ => {
+                self.suspended_at = None;
+                true
+            }
+        }
     }
 }
 
@@ -259,7 +621,10 @@ struct BrowserViewRecord {
     tab_id: String,
     color_scheme: Mutex<BrowserColorScheme>,
     meta: Mutex<ViewMeta>,
-    telemetry: Mutex<ViewTelemetry>,
+    telemetry: Mutex<TelemetryState>,
+    closed: AtomicBool,
+    #[cfg(target_os = "linux")]
+    console_ipc_suspended: AtomicBool,
     last_new_tab: Mutex<Option<Instant>>,
 }
 
@@ -283,7 +648,15 @@ impl BrowserViewRecord {
         }
     }
 
-    fn emit_state(&self, app: &AppHandle) {
+    fn mark_closed(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.telemetry.lock().clear_pending();
+    }
+
+    fn emit_state_now(&self, app: &AppHandle) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
         let _ = app.emit_to(
             self.window_label.as_str(),
             "browser-view-state",
@@ -291,27 +664,97 @@ impl BrowserViewRecord {
         );
     }
 
-    fn emit_telemetry_delta(
-        &self,
-        app: &AppHandle,
-        console_entry: Option<BrowserConsoleEntry>,
-        network_entry: Option<BrowserNetworkEntry>,
-        cleared: bool,
-        console_errors: usize,
-        failed_requests: usize,
-    ) {
-        let _ = app.emit_to(
-            self.window_label.as_str(),
-            "browser-view-telemetry",
-            BrowserViewTelemetryEvent {
-                id: self.tab_id.clone(),
-                console_entry,
-                network_entry,
-                cleared,
-                console_errors,
-                failed_requests,
-            },
-        );
+    fn spawn_flush(self: &Arc<Self>, app: &AppHandle) {
+        let rec = Arc::clone(self);
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(EVENT_COALESCE_INTERVAL).await;
+            rec.flush_pending(&app);
+        });
+    }
+
+    fn flush_pending(&self, app: &AppHandle) {
+        let (emit_state, telemetry_event) = {
+            let mut state = self.telemetry.lock();
+            state.flush_scheduled = false;
+            if self.closed.load(Ordering::Acquire) {
+                state.clear_pending();
+                return;
+            }
+            let emit_state = std::mem::take(&mut state.state_dirty);
+            if emit_state {
+                state.last_state_emit = Some(Instant::now());
+            }
+            let telemetry_event = if std::mem::take(&mut state.telemetry_dirty) {
+                let cleared_seq = state.pending_cleared_seq.take();
+                let console_entries: Vec<_> = state.pending_console.drain(..).collect();
+                let network_entries: Vec<_> = state.pending_network.drain(..).collect();
+                let (console_errors, failed_requests) = state.counts();
+                Some(BrowserViewTelemetryEvent {
+                    id: self.tab_id.clone(),
+                    seq: state.seq,
+                    console_entries,
+                    network_entries,
+                    cleared_seq,
+                    console_errors,
+                    failed_requests,
+                })
+            } else {
+                None
+            };
+            (emit_state, telemetry_event)
+        };
+
+        if emit_state {
+            self.emit_state_now(app);
+        }
+        if let Some(event) = telemetry_event {
+            if self.closed.load(Ordering::Acquire) {
+                return;
+            }
+            let _ = app.emit_to(self.window_label.as_str(), "browser-view-telemetry", event);
+        }
+    }
+
+    /// Leading-edge immediate emit when idle, coalesced at `EVENT_COALESCE_INTERVAL` during bursts
+    /// (e.g. rapid `document.title` or `history.replaceState` loops).
+    fn schedule_state_emit(self: &Arc<Self>, app: &AppHandle) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let now = Instant::now();
+        let (emit_now, should_spawn) = {
+            let mut state = self.telemetry.lock();
+            let can_emit_now = !state.flush_scheduled
+                && state.last_state_emit.is_none_or(|prev| {
+                    now.saturating_duration_since(prev) >= EVENT_COALESCE_INTERVAL
+                });
+            if can_emit_now {
+                state.state_dirty = false;
+                state.last_state_emit = Some(now);
+                (true, false)
+            } else {
+                state.state_dirty = true;
+                let spawn = !state.flush_scheduled;
+                state.flush_scheduled = true;
+                (false, spawn)
+            }
+        };
+        if emit_now {
+            self.emit_state_now(app);
+        } else if should_spawn {
+            self.spawn_flush(app);
+        }
+    }
+
+    fn record_network(self: &Arc<Self>, app: &AppHandle, entry: BrowserNetworkEntry) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let should_spawn = self.telemetry.lock().push_network(entry);
+        if should_spawn {
+            self.spawn_flush(app);
+        }
     }
 }
 
@@ -378,6 +821,7 @@ impl BrowserViews {
             out
         };
         for record in removed {
+            record.mark_closed();
             if let Some(wv) = app.get_webview(&record.webview_label) {
                 let _ = wv.close();
             }
@@ -482,7 +926,10 @@ impl BrowserViews {
                 applied_bounds: Some(bounds),
                 visible,
             }),
-            telemetry: Mutex::new(ViewTelemetry::default()),
+            telemetry: Mutex::new(TelemetryState::default()),
+            closed: AtomicBool::new(false),
+            #[cfg(target_os = "linux")]
+            console_ipc_suspended: AtomicBool::new(false),
             last_new_tab: Mutex::new(None),
         });
 
@@ -661,9 +1108,10 @@ impl BrowserViews {
             let mut meta = record.meta.lock();
             meta.error = None;
             meta.loading = true;
-            meta.url = parsed.to_string();
+            meta.url = truncate_chars(parsed.as_str(), MAX_URL_CHARS);
         }
-        record.emit_state(window.app_handle());
+        record.telemetry.lock().allow_explicit_resume();
+        record.schedule_state_emit(window.app_handle());
         webview
             .navigate(parsed)
             .map_err(|err| ApiError::Internal(format!("Navigation failed: {err}")))
@@ -723,7 +1171,8 @@ impl BrowserViews {
             meta.error = None;
             meta.loading = true;
         }
-        record.emit_state(window.app_handle());
+        record.telemetry.lock().allow_explicit_resume();
+        record.schedule_state_emit(window.app_handle());
         webview
             .reload()
             .map_err(|err| ApiError::Internal(format!("Reload failed: {err}")))
@@ -760,7 +1209,7 @@ impl BrowserViews {
                 let _ = webview.eval(browser_kit::build_web_color_scheme_script(scheme));
             }
         }
-        record.emit_state(window.app_handle());
+        record.schedule_state_emit(window.app_handle());
         Ok(())
     }
 
@@ -779,7 +1228,7 @@ impl BrowserViews {
             true
         };
         record.meta.lock().devtools_open = next_open;
-        record.emit_state(window.app_handle());
+        record.schedule_state_emit(window.app_handle());
         Ok(next_open)
     }
 
@@ -792,17 +1241,19 @@ impl BrowserViews {
         let Some(record) = self.get_ready(window.label(), tab_id) else {
             return Ok(BrowserTelemetry::default());
         };
-        let snapshot = {
-            let mut telemetry = record.telemetry.lock();
-            let snap = telemetry.snapshot();
+        let (snapshot, should_spawn) = {
+            let mut state = record.telemetry.lock();
             if clear {
-                telemetry.clear();
+                state.clear()
+            } else {
+                (state.snapshot(), false)
             }
-            snap
         };
+        if should_spawn {
+            record.spawn_flush(window.app_handle());
+        }
         if clear {
-            record.emit_telemetry_delta(window.app_handle(), None, None, true, 0, 0);
-            record.emit_state(window.app_handle());
+            record.schedule_state_emit(window.app_handle());
         }
         Ok(snapshot)
     }
@@ -824,6 +1275,7 @@ impl BrowserViews {
             }
         };
         if let Some(record) = removed {
+            record.mark_closed();
             if let Some(webview) = window.app_handle().get_webview(&record.webview_label) {
                 let _ = webview.close();
             }
@@ -1072,6 +1524,44 @@ fn refresh_linux_user_scripts(ucm: &webkit2gtk::UserContentManager, kit_init_scr
     ucm.add_script(&kit_script);
 }
 
+/// Disconnects `wry`'s wildcard `script-message-received` signal handler (detail `0`) and
+/// unregisters its `"ipc"` script message handler on a child browser `UserContentManager`.
+///
+/// `wry` connects `connect_script_message_received(None, ...)` on every webview it creates. In
+/// GLib, detail `0` is a wildcard that fires for *every* `script-message-received::*` emission,
+/// including our `::axomeConsole` — causing `wry` -> Tauri's IPC parser to fail (`missing field
+/// 'cmd'`) and `webview.eval("console.error(...)")`, which `CONSOLE_CAPTURE_SCRIPT` immediately
+/// re-captures into an infinite async ping-pong storm. Severing both closes that loop and removes
+/// the unthrottled `"ipc"` message handler from untrusted child pages.
+#[cfg(target_os = "linux")]
+fn sever_wry_ipc(ucm: &webkit2gtk::UserContentManager) -> u32 {
+    use webkit2gtk::glib::gobject_ffi;
+    use webkit2gtk::glib::object::ObjectType;
+    use webkit2gtk::glib::translate::IntoGlib;
+    use webkit2gtk::glib::types::StaticType;
+    use webkit2gtk::UserContentManagerExt;
+
+    ucm.unregister_script_message_handler("ipc");
+    unsafe {
+        let signal_id = gobject_ffi::g_signal_lookup(
+            c"script-message-received".as_ptr(),
+            webkit2gtk::UserContentManager::static_type().into_glib(),
+        );
+        if signal_id == 0 {
+            return 0;
+        }
+        gobject_ffi::g_signal_handlers_disconnect_matched(
+            ucm.as_ptr() as *mut gobject_ffi::GObject,
+            gobject_ffi::G_SIGNAL_MATCH_ID | gobject_ffi::G_SIGNAL_MATCH_DETAIL,
+            signal_id,
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn install_linux_hooks(
     webview: &tauri::Webview,
@@ -1081,9 +1571,10 @@ fn install_linux_hooks(
     initial_url: String,
 ) {
     use javascriptcore::ValueExt;
+    use webkit2gtk::glib::object::ObjectExt;
     use webkit2gtk::{
         LoadEvent, NetworkError, PolicyError, SettingsExt, URIRequestExt, URIResponseExt,
-        UserContentManagerExt, WebResourceExt, WebViewExt,
+        UserContentManagerExt, WebProcessTerminationReason, WebResourceExt, WebViewExt,
     };
 
     let _ = webview.with_webview(move |platform_wv| {
@@ -1094,38 +1585,84 @@ fn install_linux_hooks(
         }
 
         if let Some(ucm) = inner.user_content_manager() {
+            sever_wry_ipc(&ucm);
             ucm.register_script_message_handler("axomeConsole");
             let rec = Arc::clone(&record);
             let app_c = app.clone();
-            ucm.connect_script_message_received(Some("axomeConsole"), move |_ucm, js_result| {
+            ucm.connect_script_message_received(Some("axomeConsole"), move |ucm, js_result| {
+                if rec.closed.load(Ordering::Acquire)
+                    || rec.console_ipc_suspended.load(Ordering::Acquire)
+                {
+                    return;
+                }
+                let now = Instant::now();
+                let decision = rec.telemetry.lock().check_console_ipc_rate(now);
+                match decision {
+                    ConsoleRateDecision::Drop => return,
+                    ConsoleRateDecision::SuspendIpc => {
+                        if rec.console_ipc_suspended.swap(true, Ordering::AcqRel) {
+                            return;
+                        }
+                        let notice = BrowserConsoleEntry {
+                            seq: 0,
+                            level: "warn".to_owned(),
+                            text: "Console capture paused due to excessive IPC traffic; reload or navigate to resume.".to_owned(),
+                        };
+                        let should_spawn = {
+                            let mut state = rec.telemetry.lock();
+                            state.mark_suspended(now);
+                            state.push_console(notice)
+                        };
+                        if should_spawn {
+                            rec.spawn_flush(&app_c);
+                        }
+                        let rec_unreg = Arc::clone(&rec);
+                        let ucm_weak = ucm.downgrade();
+                        webkit2gtk::glib::idle_add_local_once(move || {
+                            if !rec_unreg.console_ipc_suspended.load(Ordering::Acquire) {
+                                return;
+                            }
+                            if let Some(ucm) = ucm_weak.upgrade() {
+                                ucm.unregister_script_message_handler("axomeConsole");
+                            }
+                        });
+                        return;
+                    }
+                    ConsoleRateDecision::Allow => {}
+                }
                 let Some(val) = js_result.js_value() else {
                     return;
                 };
                 let raw = val.to_str();
+                if raw.len() > MAX_CONSOLE_PAYLOAD_BYTES {
+                    return;
+                }
                 #[derive(Deserialize)]
                 struct ConsoleMsg {
                     level: String,
                     text: String,
                 }
-                let Ok(msg) = serde_json::from_str::<ConsoleMsg>(raw.as_str()) else {
+                let Ok(batch) = serde_json::from_str::<Vec<ConsoleMsg>>(raw.as_str()) else {
                     return;
                 };
-                let entry = sanitize_console_entry(msg.level, msg.text);
-                let is_error = is_console_error(&entry);
-                let pushed = {
-                    let mut lock = rec.telemetry.lock();
-                    if lock.try_push_console(entry.clone(), Instant::now()) {
-                        Some(lock.counts())
-                    } else {
-                        None
+                if batch.is_empty() {
+                    return;
+                }
+                let mut should_spawn = false;
+                {
+                    let mut state = rec.telemetry.lock();
+                    for msg in batch {
+                        if !state.allow_console_entry(now) {
+                            break;
+                        }
+                        let entry = sanitize_console_entry(&msg.level, &msg.text);
+                        if state.push_console(entry) {
+                            should_spawn = true;
+                        }
                     }
-                };
-                let Some((ce, fr)) = pushed else {
-                    return;
-                };
-                rec.emit_telemetry_delta(&app_c, Some(entry), None, false, ce, fr);
-                if is_error {
-                    rec.emit_state(&app_c);
+                }
+                if should_spawn {
+                    rec.spawn_flush(&app_c);
                 }
             });
             let init_js = browser_kit::build_init_script(&theme.read());
@@ -1137,13 +1674,26 @@ fn install_linux_hooks(
             let rec = Arc::clone(&record);
             let app_n = app.clone();
             inner.connect_resource_load_started(move |_wv, resource, request| {
-                let url = request.uri().map(|u| u.to_string()).unwrap_or_default();
-                if url.is_empty() || url.starts_with("data:") || url.starts_with("blob:") {
+                if rec.closed.load(Ordering::Acquire) {
                     return;
                 }
+                let Some(uri) = request.uri() else {
+                    return;
+                };
+                let raw_url = uri.as_str();
+                if raw_url.is_empty()
+                    || raw_url.starts_with("data:")
+                    || raw_url.starts_with("blob:")
+                {
+                    return;
+                }
+                if !rec.telemetry.lock().allow_resource_hook(Instant::now()) {
+                    return;
+                }
+                let url = truncate_chars(raw_url, MAX_TELEMETRY_TEXT_CHARS);
                 let method = request
                     .http_method()
-                    .map(|m| m.to_string())
+                    .map(|m| truncate_chars(m.as_str(), 32))
                     .unwrap_or_else(|| "GET".to_owned());
 
                 let failed_flag = Arc::new(AtomicBool::new(false));
@@ -1154,23 +1704,23 @@ fn install_linux_hooks(
                     let method_f = method.clone();
                     let flag_f = Arc::clone(&failed_flag);
                     resource.connect_failed(move |_res, err| {
-                        if err.matches(NetworkError::Cancelled) {
+                        if rec_f.closed.load(Ordering::Acquire)
+                            || err.matches(NetworkError::Cancelled)
+                        {
                             return;
                         }
                         flag_f.store(true, Ordering::Release);
                         let entry = BrowserNetworkEntry {
+                            seq: 0,
                             method: method_f.clone(),
                             url: url_f.clone(),
                             status: None,
-                            failure: Some(err.message().to_string()),
+                            failure: Some(truncate_chars(
+                                err.message(),
+                                MAX_TELEMETRY_TEXT_CHARS,
+                            )),
                         };
-                        let (ce, fr) = {
-                            let mut lock = rec_f.telemetry.lock();
-                            lock.push_network(entry.clone());
-                            lock.counts()
-                        };
-                        rec_f.emit_telemetry_delta(&app_f, None, Some(entry), false, ce, fr);
-                        rec_f.emit_state(&app_f);
+                        rec_f.record_network(&app_f, entry);
                     });
                 }
                 {
@@ -1180,7 +1730,9 @@ fn install_linux_hooks(
                     let method_ok = method;
                     let flag_ok = failed_flag;
                     resource.connect_finished(move |res| {
-                        if flag_ok.load(Ordering::Acquire) {
+                        if rec_ok.closed.load(Ordering::Acquire)
+                            || flag_ok.load(Ordering::Acquire)
+                        {
                             return;
                         }
                         let raw_status = res.response().map(|r| r.status_code()).unwrap_or(0);
@@ -1190,21 +1742,13 @@ fn install_linux_hooks(
                             return;
                         }
                         let entry = BrowserNetworkEntry {
+                            seq: 0,
                             method: method_ok.clone(),
                             url: url_ok.clone(),
                             status,
                             failure: None,
                         };
-                        let is_err = is_network_failure(&entry);
-                        let (ce, fr) = {
-                            let mut lock = rec_ok.telemetry.lock();
-                            lock.push_network(entry.clone());
-                            lock.counts()
-                        };
-                        rec_ok.emit_telemetry_delta(&app_ok, None, Some(entry), false, ce, fr);
-                        if is_err {
-                            rec_ok.emit_state(&app_ok);
-                        }
+                        rec_ok.record_network(&app_ok, entry);
                     });
                 }
             });
@@ -1215,8 +1759,27 @@ fn install_linux_hooks(
             let app_l = app.clone();
             let theme_l = Arc::clone(&theme);
             inner.connect_load_changed(move |wv, event| {
-                let uri = wv.uri().map(|u| u.to_string());
-                let title = wv.title().map(|t| t.to_string());
+                if rec.closed.load(Ordering::Acquire) {
+                    return;
+                }
+                if matches!(event, LoadEvent::Started) {
+                    let now = Instant::now();
+                    let can_resume = {
+                        let mut state = rec.telemetry.lock();
+                        state.reset_rate_windows();
+                        rec.console_ipc_suspended.load(Ordering::Acquire)
+                            && state.can_resume_console_ipc(now)
+                    };
+                    if can_resume && rec.console_ipc_suspended.swap(false, Ordering::AcqRel) {
+                        if let Some(ucm) = wv.user_content_manager() {
+                            ucm.register_script_message_handler("axomeConsole");
+                        }
+                    }
+                }
+                let uri = wv.uri().map(|u| truncate_chars(u.as_str(), MAX_URL_CHARS));
+                let title = wv
+                    .title()
+                    .map(|t| truncate_chars(t.as_str(), MAX_TITLE_CHARS));
                 let can_back = wv.can_go_back();
                 let can_fwd = wv.can_go_forward();
                 let current_url = {
@@ -1243,7 +1806,7 @@ fn install_linux_hooks(
                     }
                     meta.url.clone()
                 };
-                rec.emit_state(&app_l);
+                rec.schedule_state_emit(&app_l);
 
                 // Never overwrite `style.colorScheme` on `http(s)://` pages in default `Auto` mode;
                 // `file://` pages already receive the current `Auto` slot via the DocumentStart script.
@@ -1268,12 +1831,16 @@ fn install_linux_hooks(
             let rec = Arc::clone(&record);
             let app_u = app.clone();
             inner.connect_uri_notify(move |wv| {
-                let Some(u) = wv.uri().map(|u| u.to_string()) else {
-                    return;
-                };
-                if u.is_empty() {
+                if rec.closed.load(Ordering::Acquire) {
                     return;
                 }
+                let Some(raw_uri) = wv.uri() else {
+                    return;
+                };
+                if raw_uri.is_empty() {
+                    return;
+                }
+                let u = truncate_chars(raw_uri.as_str(), MAX_URL_CHARS);
                 let can_back = wv.can_go_back();
                 let can_fwd = wv.can_go_forward();
                 let changed = {
@@ -1287,7 +1854,7 @@ fn install_linux_hooks(
                     c
                 };
                 if changed {
-                    rec.emit_state(&app_u);
+                    rec.schedule_state_emit(&app_u);
                 }
             });
         }
@@ -1296,7 +1863,13 @@ fn install_linux_hooks(
             let rec = Arc::clone(&record);
             let app_t = app.clone();
             inner.connect_title_notify(move |wv| {
-                let title = wv.title().map(|t| t.to_string()).unwrap_or_default();
+                if rec.closed.load(Ordering::Acquire) {
+                    return;
+                }
+                let title = wv
+                    .title()
+                    .map(|t| truncate_chars(t.as_str(), MAX_TITLE_CHARS))
+                    .unwrap_or_default();
                 let changed = {
                     let mut meta = rec.meta.lock();
                     let c = meta.title != title;
@@ -1304,7 +1877,7 @@ fn install_linux_hooks(
                     c
                 };
                 if changed {
-                    rec.emit_state(&app_t);
+                    rec.schedule_state_emit(&app_t);
                 }
             });
         }
@@ -1313,6 +1886,9 @@ fn install_linux_hooks(
             let rec = Arc::clone(&record);
             let app_e = app.clone();
             inner.connect_load_failed(move |_wv, _event, failed_uri, err| {
+                if rec.closed.load(Ordering::Acquire) {
+                    return false;
+                }
                 if err.matches(NetworkError::Cancelled)
                     || err.matches(PolicyError::FrameLoadInterruptedByPolicyChange)
                 {
@@ -1321,15 +1897,43 @@ fn install_linux_hooks(
                 {
                     let mut meta = rec.meta.lock();
                     if !failed_uri.is_empty() {
-                        meta.url = failed_uri.to_owned();
+                        meta.url = truncate_chars(failed_uri, MAX_URL_CHARS);
                     }
                     meta.loading = false;
-                    meta.error = Some(err.message().to_string());
+                    meta.error = Some(truncate_chars(err.message(), MAX_TELEMETRY_TEXT_CHARS));
                 }
-                rec.emit_state(&app_e);
+                rec.schedule_state_emit(&app_e);
                 // Return true so WebKit suppresses its built-in error page (which would emit
                 // LoadEvent::Committed and immediately clear `meta.error`).
                 true
+            });
+        }
+
+        {
+            let rec = Arc::clone(&record);
+            let app_p = app.clone();
+            inner.connect_web_process_terminated(move |_wv, reason| {
+                if rec.closed.load(Ordering::Acquire) {
+                    return;
+                }
+                let message = match reason {
+                    WebProcessTerminationReason::ExceededMemoryLimit => {
+                        "Browser tab ran out of memory and was terminated."
+                    }
+                    WebProcessTerminationReason::Crashed => {
+                        "Browser tab process crashed unexpectedly."
+                    }
+                    WebProcessTerminationReason::TerminatedByApi => {
+                        "Browser tab process was terminated."
+                    }
+                    _ => "Browser tab process stopped unexpectedly.",
+                };
+                {
+                    let mut meta = rec.meta.lock();
+                    meta.loading = false;
+                    meta.error = Some(message.to_owned());
+                }
+                rec.schedule_state_emit(&app_p);
             });
         }
 
@@ -1403,30 +2007,124 @@ mod tests {
     }
 
     #[test]
-    fn telemetry_tracks_counts_incrementally_and_sanitizes_console_entries() {
-        let mut t = ViewTelemetry::default();
-        let now = Instant::now();
-        let oversized = "x".repeat(MAX_CONSOLE_TEXT_CHARS + 50);
-        let entry = sanitize_console_entry("ERROR".into(), oversized);
+    fn telemetry_tracks_counts_sequences_and_clears_atomically() {
+        let mut t = TelemetryState::default();
+        let oversized = "x".repeat(MAX_TELEMETRY_TEXT_CHARS + 50);
+        let entry = sanitize_console_entry("ERROR", &oversized);
         assert_eq!(entry.level, "error");
-        assert_eq!(entry.text.chars().count(), MAX_CONSOLE_TEXT_CHARS + 1);
-        assert!(t.try_push_console(entry, now));
+        assert_eq!(entry.text.chars().count(), MAX_TELEMETRY_TEXT_CHARS + 1);
+        assert!(t.push_console(entry));
         assert_eq!(t.counts(), (1, 0));
 
-        let unknown = sanitize_console_entry("custom".into(), "hi".into());
+        let unknown = sanitize_console_entry("custom", "hi");
         assert_eq!(unknown.level, "log");
-        assert!(t.try_push_console(unknown, now));
+        assert!(!t.push_console(unknown));
         assert_eq!(t.counts(), (1, 0));
 
         t.push_network(BrowserNetworkEntry {
+            seq: 0,
             method: "GET".into(),
             url: "http://localhost/404".into(),
             status: Some(404),
             failure: None,
         });
         assert_eq!(t.counts(), (1, 1));
-        t.clear();
+        let snap = t.snapshot();
+        assert_eq!(snap.seq, 3);
+        assert_eq!(
+            snap.console.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert_eq!(
+            snap.network.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![3]
+        );
+
+        let (cleared_snap, _) = t.clear();
+        assert_eq!(cleared_snap.seq, 4);
+        assert!(cleared_snap.console.is_empty());
+        assert!(cleared_snap.network.is_empty());
         assert_eq!(t.counts(), (0, 0));
+        assert!(t.pending_console.is_empty());
+        assert!(t.pending_network.is_empty());
+        assert_eq!(t.pending_cleared_seq, Some(4));
+    }
+
+    #[test]
+    fn telemetry_rate_limits_console_ipc_entries_resume_and_resource_hooks() {
+        let mut t = TelemetryState::default();
+        let start = Instant::now();
+
+        for _ in 0..MAX_CONSOLE_IPC_PER_SEC {
+            assert_eq!(t.check_console_ipc_rate(start), ConsoleRateDecision::Allow);
+        }
+        for _ in MAX_CONSOLE_IPC_PER_SEC..MAX_RAW_CONSOLE_IPC_PER_SEC {
+            assert_eq!(t.check_console_ipc_rate(start), ConsoleRateDecision::Drop);
+        }
+        assert_eq!(
+            t.check_console_ipc_rate(start),
+            ConsoleRateDecision::SuspendIpc
+        );
+
+        // Cooldown prevents page-initiated reload loops from immediately re-arming console IPC,
+        // while explicit user navigation/reload resumes immediately.
+        t.mark_suspended(start);
+        assert!(!t.can_resume_console_ipc(start + Duration::from_secs(1)));
+        assert!(t.can_resume_console_ipc(start + CONSOLE_SUSPEND_COOLDOWN));
+
+        t.mark_suspended(start);
+        t.allow_explicit_resume();
+        assert!(t.can_resume_console_ipc(start));
+
+        // Entry cap and next 1-second window reset.
+        for _ in 0..MAX_CONSOLE_PER_SEC {
+            assert!(t.allow_console_entry(start));
+        }
+        assert!(!t.allow_console_entry(start));
+
+        let next_window = start + Duration::from_secs(1);
+        assert_eq!(
+            t.check_console_ipc_rate(next_window),
+            ConsoleRateDecision::Allow
+        );
+        assert!(t.allow_console_entry(next_window));
+
+        for _ in 0..MAX_RESOURCE_HOOKS_PER_SEC {
+            assert!(t.allow_resource_hook(start));
+        }
+        assert!(!t.allow_resource_hook(start));
+        assert!(t.allow_resource_hook(next_window));
+    }
+
+    #[test]
+    fn truncate_chars_preserves_utf8_boundaries() {
+        assert_eq!(truncate_chars("abc", 3), "abc");
+        assert_eq!(truncate_chars("abcd", 3), "abc…");
+        assert_eq!(truncate_chars("🌿🔥✨🎉", 2), "🌿🔥…");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sever_wry_ipc_disconnects_wildcard_handler_only() {
+        use webkit2gtk::glib::translate::from_glib_full;
+        use webkit2gtk::UserContentManagerExt;
+
+        // Construct via FFI directly so the test runs headlessly without requiring a display.
+        let ucm: webkit2gtk::UserContentManager =
+            unsafe { from_glib_full(webkit2gtk::ffi::webkit_user_content_manager_new()) };
+        ucm.connect_script_message_received(None, |_, _| {});
+        ucm.register_script_message_handler("ipc");
+        ucm.connect_script_message_received(Some("axomeConsole"), |_, _| {});
+        ucm.register_script_message_handler("axomeConsole");
+
+        // Disconnects ONLY the detail-less wildcard handler, leaving detailed handlers intact.
+        assert_eq!(sever_wry_ipc(&ucm), 1);
+        // Calling again finds zero remaining wildcard handlers.
+        assert_eq!(sever_wry_ipc(&ucm), 0);
+        // Re-registering "ipc" succeeds because `sever_wry_ipc` unregistered it.
+        assert!(ucm.register_script_message_handler("ipc"));
+        // "axomeConsole" is still registered (re-register returns false).
+        assert!(!ucm.register_script_message_handler("axomeConsole"));
     }
 
     #[test]
