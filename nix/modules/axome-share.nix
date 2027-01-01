@@ -48,8 +48,8 @@ let
     set -- \
       ${cfg.package}/bin/axome-share \
       --config ${shareConfig} \
-      --config-dir /var/lib/axome-share \
-      --data-dir /var/lib/axome-share \
+      --config-dir ${lib.escapeShellArg cfg.dataDir} \
+      --data-dir ${lib.escapeShellArg cfg.dataDir} \
       "$@"
     if [ "$EUID" -eq 0 ]; then
       exec ${pkgs.util-linux}/bin/runuser -u ${lib.escapeShellArg cfg.user} -g ${lib.escapeShellArg cfg.group} -- "$@"
@@ -78,6 +78,12 @@ in
       type = lib.types.str;
       default = "axome-share";
       description = "System group under which `axome-share` runs.";
+    };
+
+    dataDir = lib.mkOption {
+      type = lib.types.strMatching "/.+";
+      default = "/var/lib/axome-share";
+      description = "Directory where `axome-share` stores its config, keys, metadata, and artifact blobs.";
     };
 
     baseDomain = lib.mkOption {
@@ -215,8 +221,12 @@ in
     users.users.${cfg.user} = lib.mkIf (cfg.user == "axome-share") {
       isSystemUser = true;
       inherit (cfg) group;
-      home = "/var/lib/axome-share";
+      home = cfg.dataDir;
     };
+
+    systemd.tmpfiles.rules = lib.mkIf (cfg.dataDir != "/var/lib/axome-share") [
+      "d ${cfg.dataDir} 0700 ${cfg.user} ${cfg.group} -"
+    ];
 
     environment.systemPackages = [ cli ];
     networking.firewall.allowedUDPPorts = lib.mkIf cfg.openFirewall [ (portOf cfg.listen) ];
@@ -227,12 +237,13 @@ in
       wantedBy = [ "multi-user.target" ];
       after = [ "network.target" ];
       serviceConfig = {
-        ExecStart = "${cfg.package}/bin/axome-share --config ${shareConfig} --config-dir /var/lib/axome-share --data-dir /var/lib/axome-share serve";
+        ExecStart = "${cfg.package}/bin/axome-share --config ${shareConfig} --config-dir ${lib.escapeShellArg cfg.dataDir} --data-dir ${lib.escapeShellArg cfg.dataDir} serve";
         Restart = "on-failure";
         User = cfg.user;
         Group = cfg.group;
-        StateDirectory = "axome-share";
-        StateDirectoryMode = "0700";
+        StateDirectory = lib.mkIf (cfg.dataDir == "/var/lib/axome-share") "axome-share";
+        StateDirectoryMode = lib.mkIf (cfg.dataDir == "/var/lib/axome-share") "0700";
+        ReadWritePaths = lib.mkIf (cfg.dataDir != "/var/lib/axome-share") [ cfg.dataDir ];
         ProtectSystem = "strict";
         ProtectHome = true;
         NoNewPrivileges = true;
