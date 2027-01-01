@@ -56,6 +56,8 @@ pub struct Membership {
     pub coordinator_id: String,
     pub coordinator_name: String,
     pub synced_at: String,
+    #[serde(default)]
+    pub declared: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,6 +69,8 @@ pub struct Member {
     pub addresses: Option<Vec<String>>,
     pub joined_at: String,
     pub last_seen: Option<String>,
+    #[serde(default)]
+    pub declared: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

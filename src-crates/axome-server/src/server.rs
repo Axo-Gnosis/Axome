@@ -116,9 +116,13 @@ pub async fn serve(options: ServeOptions) -> anyhow::Result<ServerHandle> {
         .transpose()?;
     let identity = config::identity(&options.dirs.config, &loaded)?;
     let id = identity.id();
+    config::validate_self_id(&loaded, &id.to_string())?;
     let local_client = Identity::load_or_generate(&options.dirs.data, LOCAL_CLIENT_STEM)?.id();
-    let (coordinator, managed) =
-        crate::membership::resumable(&options.dirs.data, loaded.coordinator)?;
+    let (coordinator, managed) = crate::membership::resumable(
+        &options.dirs.data,
+        loaded.coordinator,
+        loaded.follow.as_ref(),
+    )?;
 
     // Every failure from here on must go through `teardown`.
     let (host_events, _) = broadcast::channel(HOST_EVENT_CAPACITY);
@@ -401,7 +405,7 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let (_, machines) = crate::membership::resumable(&context.dirs.data, false).unwrap();
+        let (_, machines) = crate::membership::resumable(&context.dirs.data, false, None).unwrap();
         context.mirror_changed(machines).await;
         crate::membership::resume(&context, coordinator).await;
         timeout(Duration::from_secs(5), async {

@@ -60,7 +60,9 @@
   const visible = $derived(shared.filter((machine) => !hidden.includes(machine.id)))
   const joinBlocked = $derived(
     membership
-      ? `Already managed by ${coordinatorName}. Leave it first.`
+      ? membership.declared
+        ? `Managed by ${coordinatorName} in configuration.`
+        : `Already managed by ${coordinatorName}. Leave it first.`
       : service?.coordinator
         ? 'A coordinator cannot join another list.'
         : undefined
@@ -171,18 +173,24 @@
 {#if membership}
   <SettingsSection
     title={`My machines · managed by ${coordinatorName}`}
-    description={coordinator?.state === 'unreachable'
-      ? `Last synced ${new Date(membership.syncedAt).toLocaleString()}`
-      : undefined}
+    description={!membership.syncedAt
+      ? 'Waiting for first sync'
+      : coordinator?.state === 'unreachable'
+        ? `Last synced ${new Date(membership.syncedAt).toLocaleString()}`
+        : undefined}
   >
     {#snippet actions()}
       {#if visible.length < shared.length}
         <Button size="xs" onclick={() => (showHidden = !showHidden)}>{showHidden ? 'Hide again' : 'Show hidden'}</Button
         >
       {/if}
-      <Button size="xs" variant="destructive" disabled={busy} onclick={() => perform(backend.machines.leave)}
-        >Leave list</Button
-      >
+      {#if membership?.declared}
+        <span class="text-sm text-muted">Managed by configuration</span>
+      {:else}
+        <Button size="xs" variant="destructive" disabled={busy} onclick={() => perform(backend.machines.leave)}
+          >Leave list</Button
+        >
+      {/if}
     {/snippet}
     <div class="divide-y divide-edge">
       {#each showHidden ? shared : visible as machine (machine.id)}
@@ -209,16 +217,24 @@
             {#if member.addresses}
               <span class="block font-mono break-all">{member.addresses[0] ?? 'Through a relay'}</span>
             {/if}
-            Joined {new Date(member.joinedAt).toLocaleString()} · Last seen {member.lastSeen
-              ? new Date(member.lastSeen).toLocaleString()
-              : 'never'}
+            {#if member.declared && !member.joinedAt}
+              Declared in configuration · Last seen never
+            {:else}
+              Joined {new Date(member.joinedAt).toLocaleString()} · Last seen {member.lastSeen
+                ? new Date(member.lastSeen).toLocaleString()
+                : 'never'}
+            {/if}
           {/snippet}
-          <Button
-            size="xs"
-            variant="destructive"
-            disabled={busy}
-            onclick={() => perform(() => backend.members.remove(member.id))}>Remove</Button
-          >
+          {#if member.declared}
+            <span class="text-sm text-muted">Managed by configuration</span>
+          {:else}
+            <Button
+              size="xs"
+              variant="destructive"
+              disabled={busy}
+              onclick={() => perform(() => backend.members.remove(member.id))}>Remove</Button
+            >
+          {/if}
         </SettingRow>
       {:else}
         {#if !loading && !error}<p class="text-sm text-muted">No list members.</p>{/if}

@@ -8,28 +8,40 @@
 let
   cfg = config.services.axome-server;
   home = config.users.users.${cfg.user}.home;
-  portOf = address: lib.toInt (lib.last (lib.splitString ":" address));
   service = import ./service-options.nix { inherit lib pkgs; };
-  # Holds only public configuration and file paths, never a private key.
+
+  # Holds only public configuration and secret file paths, never key material.
   serverConfig = (pkgs.formats.json { }).generate "axome-server.jsonc" (
     {
       network = true;
-      inherit (cfg) listen supervision;
-      # A system service has no desktop session to show a tray in.
-      tray = false;
+      inherit (cfg) listen supervision tray;
     }
-    // service.toConfig cfg
+    // service.toServerConfig cfg
     // lib.optionalAttrs (cfg.identityFile != null) { inherit (cfg) identityFile; }
   );
-  # Use the same configuration for the service and shell commands (`pair`, `id`).
+
+  dirArgs =
+    lib.optionalString (
+      cfg.xdgConfigHome != null
+    ) " --config-dir ${lib.escapeShellArg "${cfg.xdgConfigHome}/axome"}"
+    + lib.optionalString (
+      cfg.xdgDataHome != null
+    ) " --data-dir ${lib.escapeShellArg "${cfg.xdgDataHome}/axome"}"
+    + lib.optionalString (
+      cfg.xdgCacheHome != null
+    ) " --cache-dir ${lib.escapeShellArg "${cfg.xdgCacheHome}/axome"}";
+
+  # Wrapper shared by systemd and interactive commands (`pair`, `join`, `leave`, `machines`, `id`).
   cli = pkgs.writeShellScriptBin "axome-server" ''
-    exec ${cfg.package}/bin/axome-server --config ${serverConfig} "$@"
+    set -- ${cfg.package}/bin/axome-server --config ${serverConfig}${dirArgs} "$@"
+    if [ "$EUID" -eq 0 ]; then
+      exec ${pkgs.util-linux}/bin/runuser -u ${lib.escapeShellArg cfg.user} -- "$@"
+    fi
+    exec "$@"
   '';
 in
 {
-  options.services.axome-server = service.options // {
-    inherit (service) identityFile;
-
+  options.services.axome-server = service.serverOptions // {
     enable = lib.mkEnableOption "Axome remote workspace server";
 
     package = lib.mkOption {
@@ -41,53 +53,54 @@ in
 
     user = lib.mkOption {
       type = lib.types.strMatching "[a-z_][a-z0-9_-]*[$]?";
-      description = "Existing user account that owns the server identity and data.";
+      description = "Existing NixOS user account that owns the server identity, workspaces, and data.";
     };
 
-    supervision = lib.mkOption {
-      type = lib.types.enum [
-        "processGroup"
-        "cgroup"
-      ];
+    tray = service.serverOptions.tray // {
+      default = false;
+      description = "Show a desktop tray icon (always off by default for a system service).";
+    };
+
+    supervision = service.serverOptions.supervision // {
       default = "cgroup";
-      description = "Command process supervision; cgroup enables systemd delegation.";
+      description = "Command process supervision; `cgroup` (default on NixOS) enables systemd delegation.";
     };
 
     xdgConfigHome = lib.mkOption {
       type = lib.types.nullOr (lib.types.strMatching "/.+");
       default = null;
-      description = "XDG config home for the server; use the same path as the user's shell when customized.";
+      description = "Custom `XDG_CONFIG_HOME` for the server (config lives under `<path>/axome`). Match the user's shell if customized.";
     };
 
     xdgDataHome = lib.mkOption {
       type = lib.types.nullOr (lib.types.strMatching "/.+");
       default = null;
-      description = "XDG data home for the server; use the same path as the user's shell when customized.";
+      description = "Custom `XDG_DATA_HOME` for the server (data lives under `<path>/axome`). Match the user's shell if customized.";
     };
 
     xdgCacheHome = lib.mkOption {
       type = lib.types.nullOr (lib.types.strMatching "/.+");
       default = null;
-      description = "XDG cache home for the server; use the same path as the user's shell when customized.";
+      description = "Custom `XDG_CACHE_HOME` for the server (cache lives under `<path>/axome`). Match the user's shell if customized.";
     };
 
     extraPackages = lib.mkOption {
       type = lib.types.listOf lib.types.package;
       default = [ ];
-      description = "Additional commands available to server-side workspaces and tasks.";
+      description = "Additional packages exposed on `PATH` to server-side workspaces, shells, and tasks.";
     };
 
     openFirewall = lib.mkOption {
       type = lib.types.bool;
       default = false;
-      description = "Whether to open the configured UDP port in the firewall.";
+      description = "Whether to open the configured iroh UDP port (`listen`) in the firewall.";
     };
 
-    web = service.options.web // {
+    web = service.serverOptions.web // {
       openFirewall = lib.mkOption {
         type = lib.types.bool;
         default = false;
-        description = "Whether to open the web TCP port in the firewall.";
+        description = "Whether to open the browser frontend TCP port (`web.listen`) in the firewall.";
       };
     };
   };
@@ -98,17 +111,20 @@ in
         assertion = builtins.hasAttr cfg.user config.users.users;
         message = "services.axome-server.user must name a configured NixOS user.";
       }
-    ];
+    ]
+    ++ service.serverAssertions "services.axome-server" cfg;
+
     environment.systemPackages = [ cli ];
-    networking.firewall.allowedUDPPorts = lib.mkIf cfg.openFirewall [ (portOf cfg.listen) ];
+    networking.firewall.allowedUDPPorts = lib.mkIf cfg.openFirewall [ (service.portOf cfg.listen) ];
     networking.firewall.allowedTCPPorts = lib.mkIf (cfg.web.enable && cfg.web.openFirewall) [
-      (portOf cfg.web.listen)
+      (service.portOf cfg.web.listen)
     ];
 
     systemd.services.axome-server = {
       description = "Axome remote workspace server";
       wantedBy = [ "multi-user.target" ];
       after = [ "network.target" ];
+      restartIfChanged = cfg.restartOnSwitch;
       path = [
         pkgs.git
         pkgs.nix

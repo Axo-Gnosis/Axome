@@ -1,4 +1,6 @@
-use crate::support::{machines_changed, open_events, serve_dirs, wait_closed, Daemon};
+use crate::support::{
+    local_client_at, machines_changed, open_events, serve_dirs, wait_closed, Daemon,
+};
 use anyhow::Result;
 use axome_client::{Client, ClientError, Identity};
 use axome_protocol::{
@@ -440,5 +442,155 @@ async fn direct_pair_does_not_join_and_a_member_cannot_join_again() -> Result<()
     assert!(coordinator.devices_list().await?.is_empty());
     c.handle.shutdown().await;
     m1.handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn declarative_members_and_follow_sync_without_pairing_links() -> Result<()> {
+    let coord_cfg = tempfile::tempdir()?;
+    let coord_data = tempfile::tempdir()?;
+    let member_cfg = tempfile::tempdir()?;
+    let member_data = tempfile::tempdir()?;
+
+    let coord_id = axome_client::Identity::create(&coord_cfg.path().join("server.pem"))?.id();
+    let member_id = axome_client::Identity::create(&member_cfg.path().join("server.pem"))?.id();
+    let share_cfg = tempfile::tempdir()?;
+    let share_identity = axome_client::Identity::create(&share_cfg.path().join("share.pem"))?;
+    let share_id = share_identity.id();
+
+    fs::write(
+        coord_cfg.path().join("server.jsonc"),
+        serde_json::json!({
+            "network": true,
+            "listen": "127.0.0.1:0",
+            "coordinator": true,
+            "tray": false,
+            "members": {
+                "norion": member_id.to_string(),
+            },
+            "shareHosts": {
+                "shares": {
+                    "id": share_id.to_string(),
+                    "baseDomain": "share.example.org",
+                    "addresses": ["127.0.0.1:7424"],
+                }
+            }
+        })
+        .to_string(),
+    )?;
+    let coord_handle = serve(serve_dirs(coord_cfg.path(), coord_data.path())).await?;
+    let coord_addr = coord_handle.network_addr.expect("coordinator listening");
+
+    fs::write(
+        member_cfg.path().join("server.jsonc"),
+        serde_json::json!({
+            "network": true,
+            "listen": "127.0.0.1:0",
+            "tray": false,
+            "follow": {
+                "id": coord_id.to_string(),
+                "name": "nimbus",
+                "addresses": [coord_addr.to_string()],
+            }
+        })
+        .to_string(),
+    )?;
+    let member_handle = serve(serve_dirs(member_cfg.path(), member_data.path())).await?;
+
+    let coord_local = local_client_at(coord_cfg.path(), coord_data.path()).await?;
+    let member_local = local_client_at(member_cfg.path(), member_data.path()).await?;
+
+    // Member automatically syncs without any pairing link.
+    timeout(Duration::from_secs(30), async {
+        loop {
+            if let Some(m) = member_local.membership_get().await? {
+                if m.declared && !m.synced_at.is_empty() {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Ok::<_, ClientError>(())
+    })
+    .await??;
+
+    // Coordinator lists the declared member with live addresses and refuses removal.
+    let members = coord_local.members_list().await?;
+    assert_eq!(members.len(), 1);
+    assert_eq!(members[0].id, member_id.to_string());
+    assert_eq!(members[0].name, "norion");
+    assert!(members[0].declared);
+    assert!(members[0].addresses.is_some());
+    assert!(matches!(
+        coord_local.member_remove(member_id.to_string()).await,
+        Err(ClientError::Wire(WireError::InvalidArgument { message })) if message.contains("declared")
+    ));
+
+    // Member exposes coordinator as a destination and refuses dynamic leave.
+    let machines = member_local.machines_list().await?;
+    assert!(machines
+        .iter()
+        .any(|m| m.id == coord_id.to_string() && m.name == "nimbus"));
+    assert!(matches!(
+        member_local.membership_leave().await,
+        Err(ClientError::Wire(WireError::InvalidArgument { message })) if message.contains("declared")
+    ));
+
+    // Coordinator exposes the declared share host and refuses removal.
+    let coord_shares = coord_local.share_hosts_list().await?;
+    assert_eq!(coord_shares.len(), 1);
+    assert_eq!(coord_shares[0].id, share_id.to_string());
+    assert_eq!(coord_shares[0].base_domain, "share.example.org");
+    assert!(coord_shares[0].declared);
+    assert!(matches!(
+        coord_local.share_host_remove(share_id.to_string()).await,
+        Err(ClientError::Wire(WireError::InvalidArgument { message })) if message.contains("declared")
+    ));
+
+    // Member receives the coordinator's declared share host via sync.
+    let member_shares = member_local.share_hosts_list().await?;
+    assert_eq!(member_shares.len(), 1);
+    assert_eq!(member_shares[0].id, share_id.to_string());
+    assert_eq!(member_shares[0].base_domain, "share.example.org");
+
+    // The declared share host can connect directly to the coordinator and sync publishers
+    // without any pairing link, and receives both coordinator and declared member IDs.
+    let share_network = axome_server::endpoint::Network::bind(
+        &share_identity,
+        axome_server::endpoint::NetworkOptions {
+            listen: None,
+            port_mapping: false,
+        },
+    )
+    .await?;
+    let share_client = Client::connect(
+        share_network.endpoint(),
+        iroh::EndpointAddr::from_parts(coord_id, [iroh::TransportAddr::Ip(coord_addr)]),
+    )
+    .await?;
+    let publishers = share_client.share_publishers_sync().await?;
+    assert!(publishers.contains(&coord_id.to_string()));
+    assert!(publishers.contains(&member_id.to_string()));
+    share_client.close();
+    share_network.endpoint().close().await;
+
+    // Removing the declared member from coordinator config revokes it on restart.
+    coord_handle.shutdown().await;
+    fs::write(
+        coord_cfg.path().join("server.jsonc"),
+        serde_json::json!({
+            "network": true,
+            "listen": "127.0.0.1:0",
+            "coordinator": true,
+            "tray": false,
+        })
+        .to_string(),
+    )?;
+    let coord_handle = serve(serve_dirs(coord_cfg.path(), coord_data.path())).await?;
+    let coord_local = local_client_at(coord_cfg.path(), coord_data.path()).await?;
+    assert!(coord_local.members_list().await?.is_empty());
+
+    coord_handle.shutdown().await;
+    member_handle.shutdown().await;
     Ok(())
 }

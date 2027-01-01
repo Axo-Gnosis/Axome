@@ -40,10 +40,12 @@ pub(super) struct StoredShareHost {
 
 pub(super) fn load_merged(
     dirs: &HostDirs,
+    declared: &[SharedShareHost],
+    is_coordinator: bool,
 ) -> Result<(Vec<ShareHost>, HashMap<String, Vec<SharedRelay>>), WireError> {
     let file = read_hosts_file(&dirs.config).map_err(io_wire)?;
     let mirrored = membership::share_hosts(&dirs.data).map_err(io_wire)?;
-    Ok(merge_hosts(&file, mirrored))
+    Ok(merge_hosts(&file, declared, is_coordinator, mirrored))
 }
 
 pub(super) fn read_hosts_file(config_dir: &Path) -> io::Result<ShareHostsFile> {
@@ -79,10 +81,15 @@ pub(super) fn remove_direct_host(config_dir: &Path, id: &str) -> io::Result<bool
     Ok(removed)
 }
 
-pub(super) fn set_default_host_id(dirs: &HostDirs, id: &str) -> io::Result<bool> {
+pub(super) fn set_default_host_id(
+    dirs: &HostDirs,
+    is_declared: bool,
+    id: &str,
+) -> io::Result<bool> {
     let mut file = read_hosts_file(&dirs.config)?;
     let mirrored = membership::share_hosts(&dirs.data)?;
-    let exists = file.hosts.iter().any(|h| h.id == id) || mirrored.iter().any(|h| h.id == id);
+    let exists =
+        is_declared || file.hosts.iter().any(|h| h.id == id) || mirrored.iter().any(|h| h.id == id);
     if !exists {
         return Ok(false);
     }
@@ -93,42 +100,74 @@ pub(super) fn set_default_host_id(dirs: &HostDirs, id: &str) -> io::Result<bool>
 
 pub(super) fn merge_hosts(
     file: &ShareHostsFile,
+    declared: &[SharedShareHost],
+    is_coordinator: bool,
     mirrored: Vec<SharedShareHost>,
 ) -> (Vec<ShareHost>, HashMap<String, Vec<SharedRelay>>) {
     let mut hosts = Vec::new();
     let mut relays = HashMap::new();
     let mut seen = HashSet::new();
 
-    for entry in &file.hosts {
-        if seen.insert(entry.id.clone()) {
-            if !entry.relays.is_empty() {
-                relays.insert(entry.id.clone(), entry.relays.clone());
+    let mut push = |id: String,
+                    name: String,
+                    base_domain: String,
+                    addresses: Vec<String>,
+                    entry_relays: Vec<SharedRelay>,
+                    source: ShareHostSource,
+                    declared: bool| {
+        if seen.insert(id.clone()) {
+            if !entry_relays.is_empty() {
+                relays.insert(id.clone(), entry_relays);
             }
             hosts.push(ShareHost {
-                id: entry.id.clone(),
-                name: entry.name.clone(),
-                base_domain: entry.base_domain.clone(),
-                addresses: entry.addresses.clone(),
-                source: ShareHostSource::Direct,
+                id,
+                name,
+                base_domain,
+                addresses,
+                source,
                 is_default: false,
+                declared,
             });
         }
-    }
+    };
 
+    let declared_source = if is_coordinator {
+        ShareHostSource::Coordinator
+    } else {
+        ShareHostSource::Direct
+    };
+    for entry in declared {
+        push(
+            entry.id.clone(),
+            entry.name.clone(),
+            entry.base_domain.clone(),
+            entry.addresses.clone(),
+            entry.relays.clone(),
+            declared_source,
+            true,
+        );
+    }
+    for entry in &file.hosts {
+        push(
+            entry.id.clone(),
+            entry.name.clone(),
+            entry.base_domain.clone(),
+            entry.addresses.clone(),
+            entry.relays.clone(),
+            ShareHostSource::Direct,
+            false,
+        );
+    }
     for entry in mirrored {
-        if seen.insert(entry.id.clone()) {
-            if !entry.relays.is_empty() {
-                relays.insert(entry.id.clone(), entry.relays);
-            }
-            hosts.push(ShareHost {
-                id: entry.id,
-                name: entry.name,
-                base_domain: entry.base_domain,
-                addresses: entry.addresses,
-                source: ShareHostSource::Coordinator,
-                is_default: false,
-            });
-        }
+        push(
+            entry.id,
+            entry.name,
+            entry.base_domain,
+            entry.addresses,
+            entry.relays,
+            ShareHostSource::Coordinator,
+            false,
+        );
     }
 
     if let Some(default_id) = file.default_host_id.as_deref() {

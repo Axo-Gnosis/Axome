@@ -243,8 +243,14 @@ impl DispatchRuntime<'_> {
     }
 
     async fn members_list(&self) -> Result<Vec<Member>, WireError> {
-        self.on_host(|host| Ok(coordinator::list(&host.dirs.data)?))
-            .await
+        let context = Arc::clone(self.context);
+        self.on_host(move |host| {
+            Ok(coordinator::effective_list(
+                &host.dirs.data,
+                &context.config.declared_members,
+            )?)
+        })
+        .await
     }
 
     async fn member_remove(&self, id: String) -> Result<(), WireError> {
@@ -311,15 +317,9 @@ impl DispatchRuntime<'_> {
     }
 
     async fn devices_list(&self) -> Result<Vec<PairedDevice>, WireError> {
-        let extra = self.context.config.authorized_keys_file.clone();
-        self.on_host(move |host| {
-            Ok(auth::list(
-                &host.dirs.config,
-                &host.dirs.data,
-                extra.as_deref(),
-            )?)
-        })
-        .await
+        let context = Arc::clone(self.context);
+        self.on_host(move |_| Ok(auth::list_devices(&context)?))
+            .await
     }
 
     async fn device_remove(&self, id: String) -> Result<(), WireError> {

@@ -113,7 +113,7 @@ The service shows a tray icon where the desktop panel supports it, even after yo
 
 After **Quit** or **Stop**, the desktop exits only if every window is ready. Check each window for prompts about unsaved files or unsent chat work. If you cancel, a window doesn’t respond or a layout can’t be saved, all windows and their buffers stay open. **The service is already stopped.** Choose **Retry** to reconnect; the desktop won’t restart it automatically.
 
-With the flake’s `homeManagerModules.axome`, `programs.axome.service.enable` defaults to true with the desktop or CLI unless NixOS already runs the service for that user. Set `programs.axome.service.startAtLogin = true` for login startup (default false); `programs.axome.service.package` selects the server package (default: the flake’s `axome-server`). Restart when ready to use an updated service. With standalone Home Manager, disable the user unit yourself if a system unit already serves that account.
+With the flake’s `homeManagerModules.axome`, set `programs.axome.enable = true`. `programs.axome.desktop.enable` defaults to `true`, and `programs.axome.service.enable` defaults to `true` with the desktop or CLI unless NixOS already runs `services.axome-server` for that user. Set `programs.axome.service.startAtLogin = true` for login startup (default `false`); `programs.axome.service.package` selects the server package (default: the flake’s `axome-server`). Both `services.axome-server` and `programs.axome.service` default to `restartOnSwitch = false` so switching generations never interrupts active chats or terminals; restart when ready to use an updated service. With standalone Home Manager, disable the user unit yourself if a system unit already serves that account.
 
 ### Network access
 
@@ -537,7 +537,7 @@ Incoming access is separate. Axome stores direct grants in `~/.config/axome/auth
 
 Choose one computer as the **coordinator**. Turn on **Keep my machine list on this computer** under **This computer**, or set both `"network": true` and `"coordinator": true` in `server.jsonc` and restart.
 
-- Choose **Add a machine to my list** (`axome-server pair --join`) for a **join link**. Paste it on the joining computer and review the relays it adds. Tick **Let my other machines open this computer** to enable incoming access as you join (off by default). **Pair a device** still grants access only to the coordinator, not its list.
+- Choose **Add a machine to my list** (`axome-server pair --join`) for a **join link**. Paste it on the joining computer and review the relays it adds. Tick **Let my other machines open this computer** to enable incoming access as you join (off by default). On a headless host, accept a pairing, join, or `axome-share` link with `axome-server join [LINK] --name <name>` (omit `LINK` or pass `-` to read it from stdin; add `--network` to turn on incoming access, `--replace` to re-pair, or `--share-with-fleet` to share a paired `axome-share` host from a coordinator), leave a list with `axome-server leave`, and inspect the current identity, membership, machines, share hosts and roster with `axome-server machines`. **Pair a device** still grants access only to the coordinator, not its list.
 - **Keep join links private even after use.** They include the coordinator’s relay settings, including the actual tokens even when read from `tokenFile`. Encoding doesn’t hide them, and link expiry doesn’t revoke a relay token. Members keep their own relays plus the coordinator’s, updated on sync. Local settings win for the same URL. Edit shared relays on the coordinator.
 - Join only a coordinator you trust: it decides which machines can connect to yours. All members can open listening peers directly, including members that don’t accept incoming connections themselves. Only listeners appear as shared destinations. Turning off incoming access doesn’t disable outgoing connections or erase direct settings. Members use the last synced list while the coordinator is offline.
 - Joining pairs you with the coordinator. If it can’t save the roster, you get no new access but the link may be spent; ask for a fresh one. If it accepted you but your computer couldn’t save its settings or list, access may already be granted. Check **List members** on the coordinator before trying again with a new link.
@@ -547,7 +547,7 @@ Choose one computer as the **coordinator**. Turn on **Keep my machine list on th
 
 #### Service configuration
 
-To manage settings without installing the desktop, use `homeManagerModules.axome` with `programs.axome.package = null`. Enable `programs.axome.cli.enable` for the terminal client, or `programs.axome.service.enable` for just the user service. To give a NixOS server its own configuration, point `services.axome-server.xdgConfigHome` elsewhere.
+To manage settings without installing the desktop, use `homeManagerModules.axome` with `programs.axome.enable = true` and `programs.axome.desktop.enable = false`. Enable `programs.axome.cli.enable` for the terminal client, or `programs.axome.service.enable` for just the user service. To give a NixOS server its own configuration, point `services.axome-server.xdgConfigHome` elsewhere.
 
 Set `"supervision": "processGroup"` (the default) or `"supervision": "cgroup"` in
 `~/.config/axome/server.jsonc` to choose command process supervision. Cgroup mode
@@ -584,7 +584,7 @@ For example, share this `machines.nix` between a NixOS host named `studio` and a
 }
 ```
 
-On **studio**, import the flake’s `nixosModules.axome-server` and, for the existing user `alice`, `homeManagerModules.axome` through the NixOS Home Manager module. The system service always accepts connections; Home Manager supplies just the outgoing list:
+On **studio**, import the flake’s `nixosModules.default` (or `nixosModules.axome-server`) and, for the existing user `alice`, `homeManagerModules.axome` through the NixOS Home Manager module. The system service always accepts connections; Home Manager supplies just the outgoing list:
 
 ```nix
 let inherit (import ./machines.nix) ids relays; in {
@@ -592,28 +592,30 @@ let inherit (import ./machines.nix) ids relays; in {
     enable = true;
     user = "alice";
     identityFile = "/run/secrets/axome-studio";
-    authorizedKeys = [ "${ids.laptop} laptop" ];
+    authorizedKeys.laptop = ids.laptop;
     inherit relays;
     openFirewall = true;
   };
   home-manager.users.alice.programs.axome = {
-    package = null;
+    enable = true;
+    desktop.enable = false;
     service.enable = false;
     settings.machines.laptop = { id = ids.laptop; addresses = []; };
   };
 }
 ```
 
-On **laptop**, import `homeManagerModules.axome` in the desktop user’s Home Manager configuration. Here `identityFile` is under `programs.axome`, not `service`; it links the secret to `~/.config/axome/server.pem`:
+On **laptop**, import `homeManagerModules.axome` in the desktop user’s Home Manager configuration. `service.identityFile` links the secret to `~/.config/axome/server.pem` without locking `server.jsonc`:
 
 ```nix
 let inherit (import ./machines.nix) ids relays; in {
   programs.axome = {
-    identityFile = "/run/secrets/axome-laptop";
+    enable = true;
     service = {
       enable = true;
+      identityFile = "/run/secrets/axome-laptop";
       network = true;
-      authorizedKeys = [ "${ids.studio} studio" ];
+      authorizedKeys.studio = ids.studio;
       inherit relays;
     };
     settings.machines.studio = { id = ids.studio; addresses = []; };
@@ -621,9 +623,9 @@ let inherit (import ./machines.nix) ids relays; in {
 }
 ```
 
-Home Manager defaults to `network = false`. Open the listening UDP port yourself for direct incoming connections; NixOS’s `openFirewall` does that on studio. Both modules support `listen`, `advertiseAddress`, `portMapping`, `coordinator`, `authorizedKeys` and `relays`. Home Manager requires `network = true` for a coordinator. To invite a machine not managed by Nix, enable a coordinator and issue a join link. Declared peers aren’t automatically list members.
+Home Manager defaults to `network = false`. Open the listening UDP port yourself for direct incoming connections; NixOS’s `openFirewall` does that on studio. Both modules support `identityFile`, `listen`, `advertiseAddress`, `portMapping`, `coordinator.{enable, members}`, `follow`, `shareHosts`, `authorizedKeys`, `relays`, `tray`, `supervision`, `restartOnSwitch` (default `false`) and `web`. Home Manager requires `network = true` for `coordinator.enable = true`. To manage a shared coordinator list declaratively with no pairing links, set `coordinator = { enable = true; members = { name = "<id>"; }; }` (and optionally `shareHosts = { name = { id = "<share-id>"; baseDomain = "share.example.org"; addresses = [ ... ]; }; }`) on the coordinator, and `follow = { name = "coordinator"; id = "<id>"; addresses = [ ... ]; }` on each member (and on `services.axome-share.follow` using the same attrset); declared members, memberships and share hosts are read-only in the app and merge alongside dynamically joined entries, and declared `shareHosts` on a coordinator are automatically authorized for `axome-share` publisher sync and distributed to members. To invite a machine not managed by Nix, issue a join link (`axome-server pair --join`) and accept it in the desktop app or via `axome-server join`. Declared `authorizedKeys` peers aren’t automatically list members.
 
-Nix-generated service configuration is read-only in the app. Home Manager leaves `server.jsonc` alone unless both `programs.axome.enable` and `programs.axome.service.enable` are true and there’s configuration to write (for example, `network = true`, `web.enable = true` or a nonempty relay list). Defaults, `startAtLogin` alone and `listen` without `network` don’t generate a file. Relays received from a coordinator still work because Axome saves them with membership data. Changes to `programs.axome.settings` replace `settings.jsonc`, so include any settings you want to keep.
+Nix-generated service configuration is read-only in the app. Home Manager leaves `server.jsonc` alone unless both `programs.axome.enable` and `programs.axome.service.enable` are true and there’s configuration to write (for example, `network = true`, `follow`, `tray = false`, `web.enable = true` or a nonempty relay list). Defaults, `identityFile`, `startAtLogin`, `restartOnSwitch` and `listen` without `network` don’t generate a file. Relays received from a coordinator still work because Axome saves them with membership data. Changes to `programs.axome.settings` replace `settings.jsonc`, so include any settings you want to keep.
 
 ### Sharing configuration across machines
 
@@ -670,17 +672,20 @@ axome-share pair --host share.example.com
 
 Other CLI commands: `axome-share id [FILE]`, `axome-share keygen <FILE>`, `axome-share list`, `axome-share revoke <ID>`, and `axome-share gc`.
 
-On NixOS, import the flake's `nixosModules.axome-share` (or run `packages.<system>.axome-share`); the module runs under a dedicated static system user (`services.axome-share.user`, default `axome-share`) with runtime state in `/var/lib/axome-share`:
+On NixOS, import the flake's `nixosModules.default` (or `nixosModules.axome-share`), or run `packages.<system>.axome-share`; the module runs under a dedicated static system user (`services.axome-share.user`, default `axome-share`) with runtime state in `/var/lib/axome-share`:
 
 ```nix
 services.axome-share = {
   enable = true;
   baseDomain = "share.example.com";
-  httpListen = "127.0.0.1:7425";
   listen = "0.0.0.0:7424";
   openFirewall = true; # opens UDP for iroh
-  trustedProxies = [ "127.0.0.1/8" "::1/128" ];
+  http = {
+    listen = "127.0.0.1:7425";
+    trustedProxies = [ "127.0.0.1/8" "::1/128" ];
+  };
   relays = [{ url = "https://relay.example.com"; }];
+  # follow = { id = "<coordinator ID>"; name = "nimbus"; addresses = [ "nimbus.lan:7420" ]; };
   limits.maxVersionsPerArtifact = 10;
 };
 ```

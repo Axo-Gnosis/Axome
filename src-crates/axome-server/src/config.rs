@@ -16,14 +16,15 @@ use axome_core::{
 use axome_protocol::{
     rpc::WireError,
     server_config::{
-        RelayConfig, RelayProbe, RelayView, ServerConfig, ServerConfigView, SharedRelay, WebConfig,
-        SERVER_CONFIG_FILE,
+        FollowConfig, RelayConfig, RelayProbe, RelayView, ServerConfig, ServerConfigView,
+        ShareHostConfig, SharedRelay, WebConfig, SERVER_CONFIG_FILE,
     },
+    share::SharedShareHost,
 };
 use parking_lot::RwLock;
 use serde_json::Value;
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     fs,
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -53,6 +54,11 @@ pub fn load(path: &Path) -> anyhow::Result<ServerConfig> {
         .map_err(|error| anyhow!("parse {}: {error}", path.display()))?;
     let config: ServerConfig = serde_json::from_value(value)
         .map_err(|error| anyhow!("invalid {}: {error}", path.display()))?;
+    validate(&config)?;
+    Ok(config)
+}
+
+fn validate(config: &ServerConfig) -> anyhow::Result<()> {
     for (field, file) in [
         ("identityFile", &config.identity_file),
         ("authorizedKeysFile", &config.authorized_keys_file),
@@ -68,7 +74,86 @@ pub fn load(path: &Path) -> anyhow::Result<ServerConfig> {
             "invalid advertiseAddress: expected host:port"
         );
     }
-    Ok(config)
+    if !config.members.is_empty() {
+        ensure!(config.coordinator, "members requires \"coordinator\": true");
+        let mut seen = HashSet::new();
+        for (name, id) in &config.members {
+            validate_declared_name(name)?;
+            let parsed = axome_client::parse_id(id)
+                .with_context(|| format!("invalid members.{name} machine id"))?;
+            ensure!(seen.insert(parsed), "duplicate machine id {id} in members");
+        }
+    }
+    if let Some(follow) = &config.follow {
+        ensure!(
+            !config.coordinator,
+            "a coordinator cannot follow another coordinator"
+        );
+        validate_declared_name(&follow.name)?;
+        axome_client::parse_id(&follow.id).context("invalid follow.id machine id")?;
+        for address in &follow.addresses {
+            ensure!(
+                axome_protocol::pairing::valid_address(address),
+                "invalid follow.addresses entry {address:?}: expected host:port"
+            );
+        }
+    }
+    if !config.share_hosts.is_empty() {
+        let mut seen = HashSet::new();
+        for (name, host) in &config.share_hosts {
+            validate_declared_name(name)?;
+            let parsed = axome_client::parse_id(&host.id)
+                .with_context(|| format!("invalid shareHosts.{name}.id machine id"))?;
+            ensure!(
+                seen.insert(parsed),
+                "duplicate share host id {} in shareHosts",
+                host.id
+            );
+            ensure!(
+                axome_protocol::pairing::valid_domain(&host.base_domain),
+                "invalid shareHosts.{name}.baseDomain {:?}",
+                host.base_domain
+            );
+            for address in &host.addresses {
+                ensure!(
+                    axome_protocol::pairing::valid_address(address),
+                    "invalid shareHosts.{name}.addresses entry {address:?}: expected host:port"
+                );
+            }
+            validate_relays(&host.relays)
+                .with_context(|| format!("invalid shareHosts.{name}.relays"))?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_self_id(config: &ServerConfig, self_id: &str) -> anyhow::Result<()> {
+    ensure!(
+        !config
+            .members
+            .values()
+            .any(|member_id| member_id == self_id),
+        "members cannot include this machine's own id"
+    );
+    if let Some(follow) = &config.follow {
+        ensure!(
+            follow.id != self_id,
+            "follow cannot point to this machine's own id"
+        );
+    }
+    ensure!(
+        !config.share_hosts.values().any(|host| host.id == self_id),
+        "shareHosts cannot include this machine's own id"
+    );
+    Ok(())
+}
+
+fn validate_declared_name(name: &str) -> anyhow::Result<()> {
+    ensure!(
+        axome_protocol::pairing::valid_machine_name(name),
+        "invalid machine name {name:?}: must match [A-Za-z0-9_-]+"
+    );
+    Ok(())
 }
 
 pub(crate) fn shared(relay: &RelayConfig) -> anyhow::Result<SharedRelay> {
@@ -94,6 +179,12 @@ pub(crate) struct RunningConfig {
     /// `--listen`: network access is on at this address and cannot be switched.
     pub listen_override: Option<SocketAddr>,
     pub authorized_keys_file: Option<PathBuf>,
+    /// Declared coordinator members from `server.jsonc`, keyed by machine ID -> name.
+    pub declared_members: BTreeMap<String, String>,
+    /// Declared coordinator to follow from `server.jsonc`.
+    pub follow: Option<FollowConfig>,
+    /// Declared `axome-share` hosts from `server.jsonc`, keyed by display name.
+    pub declared_share_hosts: BTreeMap<String, ShareHostConfig>,
 }
 
 pub(crate) fn machine_name() -> String {
@@ -123,7 +214,46 @@ impl RunningConfig {
             }),
             relays: RwLock::new(loaded.relays.clone()),
             authorized_keys_file: loaded.authorized_keys_file.clone(),
+            declared_members: loaded
+                .members
+                .iter()
+                .map(|(name, id)| (id.clone(), name.clone()))
+                .collect(),
+            follow: loaded.follow.clone(),
+            declared_share_hosts: loaded.share_hosts.clone(),
         }
+    }
+
+    pub fn is_declared_member(&self, id: &str) -> bool {
+        self.declared_members.contains_key(id)
+    }
+
+    pub fn is_followed(&self, id: &str) -> bool {
+        self.follow.as_ref().is_some_and(|f| f.id == id)
+    }
+
+    pub fn is_declared_share_host(&self, id: &str) -> bool {
+        self.declared_share_hosts.values().any(|h| h.id == id)
+    }
+
+    pub fn resolved_share_hosts(&self) -> anyhow::Result<Vec<SharedShareHost>> {
+        self.declared_share_hosts
+            .iter()
+            .map(|(name, host)| {
+                let relays = host
+                    .relays
+                    .iter()
+                    .map(shared)
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                Ok(SharedShareHost {
+                    id: host.id.clone(),
+                    name: name.clone(),
+                    base_domain: host.base_domain.clone(),
+                    addresses: host.addresses.clone(),
+                    relays,
+                })
+            })
+            .collect()
     }
 
     /// Network access is on exactly when the service is bound for other machines.
@@ -343,6 +473,12 @@ pub(crate) async fn set_coordinator(
 ) -> Result<ServerConfigView, WireError> {
     let _edit = context.config_edit.lock().await;
     let _joining = context.membership.lock().await;
+    if !enabled && !context.config.declared_members.is_empty() {
+        return Err(ApiError::InvalidArgument(
+            "Remove `members` from server.jsonc before turning off the coordinator.".into(),
+        )
+        .into());
+    }
     if enabled && machines::membership(host, context).await?.is_some() {
         return Err(
             ApiError::InvalidArgument("Leave the managed machine list first.".into()).into(),
@@ -491,5 +627,103 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("unknown field"));
+    }
+
+    #[test]
+    fn declarative_fleet_validation_rejects_invalid_and_self_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join(SERVER_CONFIG_FILE);
+        let id_a = iroh::SecretKey::from_bytes(&[1; 32]).public().to_string();
+        let id_b = iroh::SecretKey::from_bytes(&[2; 32]).public().to_string();
+
+        // members requires coordinator: true
+        fs::write(
+            &config_path,
+            serde_json::json!({ "members": { "norion": id_a } }).to_string(),
+        )
+        .unwrap();
+        assert!(load(&config_path)
+            .unwrap_err()
+            .to_string()
+            .contains("coordinator"));
+
+        // coordinator + follow mutually exclusive
+        fs::write(
+            &config_path,
+            serde_json::json!({
+                "coordinator": true,
+                "follow": { "id": id_a, "name": "nimbus" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(load(&config_path)
+            .unwrap_err()
+            .to_string()
+            .contains("follow"));
+
+        // duplicate member IDs rejected
+        fs::write(
+            &config_path,
+            serde_json::json!({
+                "coordinator": true,
+                "members": { "a": id_a, "b": id_a }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(load(&config_path)
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate"));
+
+        // duplicate share host IDs rejected
+        fs::write(
+            &config_path,
+            serde_json::json!({
+                "shareHosts": {
+                    "one": { "id": id_b, "baseDomain": "a.example.org" },
+                    "two": { "id": id_b, "baseDomain": "b.example.org" }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(load(&config_path)
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate"));
+
+        // self-ID checks for members, follow, shareHosts
+        let cfg = ServerConfig {
+            coordinator: true,
+            members: BTreeMap::from([("self".into(), id_a.clone())]),
+            ..Default::default()
+        };
+        assert!(validate_self_id(&cfg, &id_a).is_err());
+
+        let cfg = ServerConfig {
+            follow: Some(FollowConfig {
+                id: id_a.clone(),
+                name: "self".into(),
+                addresses: vec![],
+            }),
+            ..Default::default()
+        };
+        assert!(validate_self_id(&cfg, &id_a).is_err());
+
+        let cfg = ServerConfig {
+            share_hosts: BTreeMap::from([(
+                "self".into(),
+                ShareHostConfig {
+                    id: id_a.clone(),
+                    base_domain: "share.example.org".into(),
+                    addresses: vec![],
+                    relays: vec![],
+                },
+            )]),
+            ..Default::default()
+        };
+        assert!(validate_self_id(&cfg, &id_a).is_err());
     }
 }

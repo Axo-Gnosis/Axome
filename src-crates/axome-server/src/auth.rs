@@ -7,6 +7,9 @@ use axome_protocol::machines::PairedDevice;
 use std::{io, path::Path};
 /// `extra` is an operator-managed key file (e.g. from the NixOS module) that is
 /// read-only to the server; pairing only edits the config-dir file.
+///
+/// Persisted roster entries marked `declared` carry runtime metadata only and
+/// never authorize on their own; declared authority comes from `RunningConfig`.
 pub fn is_authorized(
     config_dir: &Path,
     data_dir: &Path,
@@ -17,7 +20,7 @@ pub fn is_authorized(
     // before dropping the roster grant, so there is never an admission gap.
     let key = id.to_string();
     let member = match coordinator::list(data_dir) {
-        Ok(members) => members.iter().any(|m| m.id == key),
+        Ok(members) => members.iter().any(|m| !m.declared && m.id == key),
         Err(error) => {
             tracing::warn!(%error, "cannot read coordinator roster");
             false
@@ -28,12 +31,28 @@ pub fn is_authorized(
         || crate::membership::authorized(data_dir, &key)
 }
 
-/// True iff `id` is registered as a fleet-shared `axome-share` host on the
-/// coordinator (`coordinator_share_hosts.json`). Strictly separate from
-/// [`is_authorized`]: share hosts never gain normal member/peer authority.
-pub(crate) fn is_share_host(data_dir: &Path, id: MachineId) -> bool {
+pub(crate) fn is_authorized_peer(context: &ServerContext, id: MachineId) -> bool {
     let key = id.to_string();
-    match coordinator::share_hosts(data_dir) {
+    context.config.is_declared_member(&key)
+        || context.config.is_followed(&key)
+        || is_authorized(
+            &context.dirs.config,
+            &context.dirs.data,
+            id,
+            context.config.authorized_keys_file.as_deref(),
+        )
+}
+
+/// True iff `id` is registered as a fleet-shared `axome-share` host on the
+/// coordinator (`coordinator_share_hosts.json` or declarative `shareHosts`).
+/// Strictly separate from [`is_authorized_peer`]: share hosts never gain normal
+/// member/peer authority.
+pub(crate) fn is_share_host(context: &ServerContext, id: MachineId) -> bool {
+    let key = id.to_string();
+    if context.config.is_declared_share_host(&key) {
+        return true;
+    }
+    match coordinator::share_hosts(&context.dirs.data) {
         Ok(hosts) => hosts.iter().any(|h| h.id == key),
         Err(error) => {
             tracing::warn!(%error, "cannot read coordinator share hosts");
@@ -43,12 +62,7 @@ pub(crate) fn is_share_host(data_dir: &Path, id: MachineId) -> bool {
 }
 
 pub(crate) fn disconnect_if_unpaired(context: &ServerContext, key: MachineId) {
-    if !is_authorized(
-        &context.dirs.config,
-        &context.dirs.data,
-        key,
-        context.config.authorized_keys_file.as_deref(),
-    ) {
+    if !is_authorized_peer(context, key) {
         let _ = context.revoked.send(key);
     }
 }
@@ -77,17 +91,17 @@ pub(crate) fn direct_devices(config_dir: &Path, extra: Option<&Path>) -> Vec<Pai
     devices
 }
 
-pub fn list(
-    config_dir: &Path,
-    data_dir: &Path,
-    extra: Option<&Path>,
-) -> io::Result<Vec<PairedDevice>> {
-    let members = coordinator::list(data_dir)?;
-    let mut devices = direct_devices(config_dir, extra);
+pub(crate) fn list_devices(context: &ServerContext) -> io::Result<Vec<PairedDevice>> {
+    let members =
+        coordinator::effective_list(&context.dirs.data, &context.config.declared_members)?;
+    let mut devices = direct_devices(
+        &context.dirs.config,
+        context.config.authorized_keys_file.as_deref(),
+    );
     devices.extend(members.into_iter().map(|m| PairedDevice {
         id: m.id,
         name: m.name,
-        declared: false,
+        declared: m.declared,
     }));
     // A writable grant must never hide an operator's non-removable grant.
     let mut positions = std::collections::HashMap::new();

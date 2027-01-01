@@ -7,23 +7,18 @@
 }:
 let
   cfg = config.services.axome-share;
-  portOf = address: lib.toInt (lib.last (lib.splitString ":" address));
   service = import ./service-options.nix { inherit lib pkgs; };
-  coordinatorRelaySubmodule = service.mkRelaySubmodule {
-    urlDescription = "HTTP or HTTPS URL of the coordinator relay.";
-    tokenFileDescription = "Absolute path to the relay token file, outside the Nix store. When omitted, a matching URL entry in `services.axome-share.relays` supplies the token.";
-    pinDescription = "SHA-256 hash of the relay's DER certificate, in hex.";
-  };
-  # Holds only public configuration and file paths, never private keys or tokens.
+
+  # Holds only public configuration and secret file paths, never key material or tokens.
   shareConfig = (pkgs.formats.json { }).generate "axome-share.jsonc" (
     {
       inherit (cfg)
         baseDomain
-        httpListen
         listen
         portMapping
-        trustedProxies
         ;
+      httpListen = cfg.http.listen;
+      trustedProxies = cfg.http.trustedProxies;
       limits = {
         inherit (cfg.limits)
           maxArtifactBytes
@@ -37,13 +32,14 @@ let
     }
     // service.networkToConfig { authorizedKeysName = "axome-share-authorized-keys"; } cfg
     // lib.optionalAttrs (cfg.identityFile != null) { inherit (cfg) identityFile; }
-    // lib.optionalAttrs (cfg.coordinator != null) {
+    // lib.optionalAttrs (cfg.follow != null) {
       coordinator = {
-        inherit (cfg.coordinator) id addresses;
-        relays = service.cleanRelays cfg.coordinator.relays;
+        inherit (cfg.follow) id addresses;
+        relays = service.cleanRelays cfg.follow.relays;
       };
     }
   );
+
   cli = pkgs.writeShellScriptBin "axome-share" ''
     set -- \
       ${cfg.package}/bin/axome-share \
@@ -87,72 +83,72 @@ in
     };
 
     baseDomain = lib.mkOption {
-      type = lib.types.str;
+      type = lib.types.nonEmptyStr;
       example = "share.example.org";
       description = "Wildcard base domain under which artifacts are served as `<slug>.<baseDomain>`.";
     };
 
-    httpListen = lib.mkOption {
-      type = lib.types.str;
-      default = "127.0.0.1:7425";
-      description = "TCP address and port for the public read-only HTTP server.";
-    };
-
-    listen = service.options.listen // {
-      default = "0.0.0.0:7424";
-      description = "UDP address and port for the iroh control plane.";
-    };
-
-    relays = service.options.relays // {
-      description = "Relays for reaching publishers and coordinators across networks.";
-    };
-
-    portMapping = service.options.portMapping // {
-      description = "Ask the router to forward the iroh listen port using UPnP, PCP or NAT-PMP.";
-    };
-
-    advertiseAddress = service.options.advertiseAddress // {
-      description = "Extra `host:port` address to advertise in pairing links.";
-    };
-
     inherit (service) identityFile;
 
-    authorizedKeys = service.options.authorizedKeys // {
-      description = "Publisher Machine IDs (`axome-server id`) admitted without pairing, as `<id> [name]`.";
+    listen = service.networkOptions.listen // {
+      default = "0.0.0.0:7424";
+      description = "UDP `host:port` address for the iroh control plane.";
     };
 
-    trustedProxies = lib.mkOption {
-      type = lib.types.listOf lib.types.str;
-      default = [
-        "127.0.0.1/8"
-        "::1/128"
-      ];
-      description = "CIDR ranges allowed to supply `X-Forwarded-Proto` and `X-Forwarded-For` headers.";
+    openFirewall = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "Whether to open the configured iroh UDP port (`listen`) in the firewall.";
     };
 
-    coordinator = lib.mkOption {
-      type = lib.types.nullOr (
-        lib.types.submodule {
-          options = {
-            id = lib.mkOption {
-              type = lib.types.strMatching "[0-9a-f]{64}";
-              description = "Coordinator Machine ID to mirror authorized publishers from.";
-            };
-            addresses = lib.mkOption {
-              type = lib.types.listOf lib.types.str;
-              default = [ ];
-              description = "Direct `host:port` address hints for reaching the coordinator.";
-            };
-            relays = lib.mkOption {
-              type = lib.types.listOf coordinatorRelaySubmodule;
-              default = [ ];
-              description = "Relays for reaching the coordinator. Provide tokens via `coordinator.relays.*.tokenFile` or inherit them by URL from `services.axome-share.relays`.";
-            };
-          };
-        }
-      );
-      default = null;
-      description = "Optional coordinator whose authorized publishers are mirrored into `publishers.json`.";
+    relays = service.networkOptions.relays // {
+      description = "Iroh relays for reaching publishers and coordinators across networks.";
+    };
+
+    portMapping = service.networkOptions.portMapping // {
+      description = "Ask the router to forward the iroh listen port using UPnP, PCP, or NAT-PMP.";
+    };
+
+    advertiseAddress = service.networkOptions.advertiseAddress // {
+      description = "Extra `host:port` hint to advertise in pairing links.";
+    };
+
+    authorizedKeys = service.authorizedKeys // {
+      description = "Static publisher machine IDs (`axome-server id`) admitted without pairing, keyed by name (`{ name = \"<64-hex-id>\"; }`).";
+    };
+
+    follow = service.mkFollowOption {
+      includeRelays = true;
+      nameRequired = false;
+      description = ''
+        Coordinator whose fleet members are mirrored into `publishers.json` as authorized publishers.
+        Uses the same shape as `services.axome-server.follow` (optional `name` is ignored, plus
+        optional coordinator-specific `relays`). Register this share host in the coordinator's
+        `shareHosts` (or pair once with fleet sharing) so the coordinator allows publisher sync.
+      '';
+    };
+
+    http = {
+      listen = lib.mkOption {
+        type = service.hostPort;
+        default = "127.0.0.1:7425";
+        description = "TCP `host:port` address for the public read-only HTTP server.";
+      };
+
+      openFirewall = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Whether to open the public HTTP TCP port (`http.listen`) in the firewall.";
+      };
+
+      trustedProxies = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [
+          "127.0.0.1/8"
+          "::1/128"
+        ];
+        description = "CIDR ranges allowed to supply `X-Forwarded-Proto` and `X-Forwarded-For` headers.";
+      };
     };
 
     limits = {
@@ -187,26 +183,10 @@ in
         description = "Per-`(artifact, visitor IP)` password unlock attempts allowed per minute.";
       };
     };
-
-    openFirewall = lib.mkOption {
-      type = lib.types.bool;
-      default = false;
-      description = "Whether to open the configured iroh UDP port in the firewall.";
-    };
-
-    openHttpFirewall = lib.mkOption {
-      type = lib.types.bool;
-      default = false;
-      description = "Whether to open the configured public HTTP TCP port in the firewall.";
-    };
   };
 
   config = lib.mkIf cfg.enable {
     assertions = [
-      {
-        assertion = cfg.baseDomain != "";
-        message = "services.axome-share.baseDomain must be set.";
-      }
       {
         assertion = cfg.user == "axome-share" || builtins.hasAttr cfg.user config.users.users;
         message = "services.axome-share.user must name a configured NixOS user.";
@@ -215,6 +195,7 @@ in
         assertion = cfg.group == "axome-share" || builtins.hasAttr cfg.group config.users.groups;
         message = "services.axome-share.group must name a configured NixOS group.";
       }
+      (service.authorizedKeysAssertion "services.axome-share" cfg)
     ];
 
     users.groups.${cfg.group} = lib.mkIf (cfg.group == "axome-share") { };
@@ -229,8 +210,10 @@ in
     ];
 
     environment.systemPackages = [ cli ];
-    networking.firewall.allowedUDPPorts = lib.mkIf cfg.openFirewall [ (portOf cfg.listen) ];
-    networking.firewall.allowedTCPPorts = lib.mkIf cfg.openHttpFirewall [ (portOf cfg.httpListen) ];
+    networking.firewall.allowedUDPPorts = lib.mkIf cfg.openFirewall [ (service.portOf cfg.listen) ];
+    networking.firewall.allowedTCPPorts = lib.mkIf cfg.http.openFirewall [
+      (service.portOf cfg.http.listen)
+    ];
 
     systemd.services.axome-share = {
       description = "Axome standalone artifact hosting daemon";

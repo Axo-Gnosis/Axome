@@ -131,6 +131,8 @@ pub struct ShareHost {
     pub addresses: Vec<String>,
     pub source: ShareHostSource,
     pub is_default: bool,
+    #[serde(default)]
+    pub declared: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

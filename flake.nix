@@ -144,9 +144,22 @@
         }
       );
 
-      nixosModules = {
-        axome-server = import ./nix/modules/axome-server.nix { inherit self; };
-        axome-share = import ./nix/modules/axome-share.nix { inherit self; };
+      nixosModules = rec {
+        axome-server = {
+          key = "axome#nixosModules.axome-server";
+          imports = [ (import ./nix/modules/axome-server.nix { inherit self; }) ];
+        };
+        axome-share = {
+          key = "axome#nixosModules.axome-share";
+          imports = [ (import ./nix/modules/axome-share.nix { inherit self; }) ];
+        };
+        default = {
+          key = "axome#nixosModules.default";
+          imports = [
+            axome-server
+            axome-share
+          ];
+        };
       };
       homeManagerModules = rec {
         # Keyed so a configuration importing it from several places (desktop and server) gets it once.

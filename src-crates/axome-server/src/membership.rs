@@ -7,7 +7,7 @@ use axome_core::errors::ApiError;
 use axome_protocol::{
     machines::{Machine, MachineSource, MemberList, MemberMachine, MemberSync, Membership},
     rpc::{EventFrame, HostEventWire, WireError},
-    server_config::SharedRelay,
+    server_config::{FollowConfig, SharedRelay},
     share::SharedShareHost,
 };
 use chrono::Utc;
@@ -86,12 +86,63 @@ pub(crate) fn authorized(data: &Path, id: &str) -> bool {
     }
 }
 
-pub(crate) fn get(data: &Path, machines: &[Machine]) -> io::Result<Option<Membership>> {
-    Ok(read(data)?.map(|m| {
-        let coordinator_name = machines
-            .iter()
-            .find(|remote| remote.id == m.coordinator_id)
-            .map(|remote| remote.name.clone())
+fn with_declared_coordinator(
+    mut destinations: Vec<Machine>,
+    follow: Option<&FollowConfig>,
+) -> Vec<Machine> {
+    let Some(follow) = follow else {
+        return destinations;
+    };
+    if let Some(existing) = destinations.iter_mut().find(|m| m.id == follow.id) {
+        existing.name = follow.name.clone();
+        for address in &follow.addresses {
+            if !existing.addresses.contains(address) {
+                existing.addresses.push(address.clone());
+            }
+        }
+    } else {
+        destinations.insert(
+            0,
+            Machine {
+                id: follow.id.clone(),
+                name: follow.name.clone(),
+                addresses: follow.addresses.clone(),
+                source: MachineSource::Coordinator,
+            },
+        );
+    }
+    destinations
+}
+
+fn coordinator_display_name(machines: &[Machine], coordinator_id: &str) -> Option<String> {
+    machines
+        .iter()
+        .find(|remote| remote.id == coordinator_id)
+        .map(|remote| remote.name.clone())
+}
+
+pub(crate) fn get(
+    data: &Path,
+    machines: &[Machine],
+    follow: Option<&FollowConfig>,
+) -> io::Result<Option<Membership>> {
+    let mirror = read(data)?;
+    if let Some(follow) = follow {
+        let synced_at = mirror
+            .filter(|m| m.coordinator_id == follow.id)
+            .map(|m| m.synced_at)
+            .unwrap_or_default();
+        let coordinator_name =
+            coordinator_display_name(machines, &follow.id).unwrap_or_else(|| follow.name.clone());
+        return Ok(Some(Membership {
+            coordinator_id: follow.id.clone(),
+            coordinator_name,
+            synced_at,
+            declared: true,
+        }));
+    }
+    Ok(mirror.map(|m| {
+        let coordinator_name = coordinator_display_name(machines, &m.coordinator_id)
             .or_else(|| {
                 m.machines
                     .iter()
@@ -103,6 +154,7 @@ pub(crate) fn get(data: &Path, machines: &[Machine]) -> io::Result<Option<Member
             coordinator_id: m.coordinator_id,
             coordinator_name,
             synced_at: m.synced_at,
+            declared: false,
         }
     }))
 }
@@ -112,14 +164,39 @@ pub(crate) struct Worker {
     task: JoinHandle<Option<Client>>,
 }
 
-/// The coordinator a stored list follows. Checked before the engine starts.
+/// The coordinator a stored list or declarative `follow` tracks. Checked before the engine starts.
 pub(crate) fn resumable(
     data: &Path,
     coordinator: bool,
+    follow: Option<&FollowConfig>,
 ) -> anyhow::Result<(Option<MachineId>, Vec<Machine>)> {
-    let Some(mirror) =
-        read(data).with_context(|| format!("cannot read {}", data.join(FILE).display()))?
-    else {
+    let mirror =
+        read(data).with_context(|| format!("cannot read {}", data.join(FILE).display()))?;
+    if let Some(follow) = follow {
+        anyhow::ensure!(
+            !coordinator,
+            "a coordinator cannot follow another coordinator"
+        );
+        let key = parse_id(&follow.id)?;
+        let destinations = match mirror {
+            Some(mirror) if mirror.coordinator_id == follow.id => mirror.destinations(),
+            Some(_) => {
+                // Switched coordinators in config: drop the old mirror so its members are not authorized.
+                match std::fs::remove_file(data.join(FILE)) {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    result => result?,
+                }
+                coordinator::sync_committed_dir(data);
+                Vec::new()
+            }
+            None => Vec::new(),
+        };
+        return Ok((
+            Some(key),
+            with_declared_coordinator(destinations, Some(follow)),
+        ));
+    }
+    let Some(mirror) = mirror else {
         return Ok((None, Vec::new()));
     };
     anyhow::ensure!(
@@ -176,6 +253,11 @@ pub(crate) async fn join(
 }
 
 pub(crate) async fn leave(context: &Arc<ServerContext>) -> Result<(), ApiError> {
+    if context.config.follow.is_some() {
+        return Err(ApiError::InvalidArgument(
+            "This machine follows a coordinator declared in configuration. Remove `follow` from server.jsonc to leave.".into(),
+        ));
+    }
     let mut slot = context.membership.lock().await;
     let data = context.dirs.data.clone();
     let Some(mirror) = tokio::task::spawn_blocking(move || read(&data)).await?? else {
@@ -251,6 +333,13 @@ fn start(
                             client.close();
                             // A failed cleanup keeps the worker: the next sync retries it.
                             match update(&context, None).await {
+                                Ok(()) if context.config.follow.is_some() => {
+                                    // Declarative `follow` keeps retrying: the coordinator may
+                                    // not have finished switching to a config that lists us yet.
+                                    anyhow::anyhow!(
+                                        "coordinator does not list this machine yet; will retry"
+                                    )
+                                }
                                 Ok(()) => {
                                     tracing::info!("the coordinator no longer lists this machine; dropped its machine list");
                                     return None;
@@ -370,14 +459,18 @@ fn commit(context: &ServerContext, next: Option<Mirror>) -> io::Result<(Vec<Mach
         if !removed.is_empty() {
             // Check the remaining grants once, not the entire new mirror for
             // each removed peer. A broken roster cannot negate direct grants.
-            let config = &context.dirs.config;
-            let extra = context.config.authorized_keys_file.as_deref();
-            let paired = auth::list(config, data, extra).unwrap_or_else(|error| {
+            let paired = auth::list_devices(context).unwrap_or_else(|error| {
                 tracing::warn!(%error, "cannot read coordinator roster");
-                auth::direct_devices(config, extra)
+                auth::direct_devices(
+                    &context.dirs.config,
+                    context.config.authorized_keys_file.as_deref(),
+                )
             });
             for device in paired {
                 removed.remove(device.id.as_str());
+            }
+            if let Some(follow) = &context.config.follow {
+                removed.remove(follow.id.as_str());
             }
             for key in removed.into_iter().filter_map(|id| parse_id(id).ok()) {
                 let _ = context.revoked.send(key);
@@ -385,7 +478,10 @@ fn commit(context: &ServerContext, next: Option<Mirror>) -> io::Result<(Vec<Mach
         }
     }
     Ok((
-        next.map(Mirror::destinations).unwrap_or_default(),
+        with_declared_coordinator(
+            next.map(Mirror::destinations).unwrap_or_default(),
+            context.config.follow.as_ref(),
+        ),
         relays_changed,
         share_hosts_changed,
     ))
@@ -442,7 +538,7 @@ mod tests {
         // is a destination, unlike a member who accepts no connections.
         let path = dirs.data.join(FILE);
         fs::write(&path, "{")?;
-        assert!(resumable(&dirs.data, false).is_err());
+        assert!(resumable(&dirs.data, false, None).is_err());
         coordinator::write(
             &dirs.data,
             FILE,
@@ -452,7 +548,7 @@ mod tests {
                 "relays": [{"url": "http://127.0.0.1:2"}]
             }),
         )?;
-        let (key, managed) = resumable(&dirs.data, false)?;
+        let (key, managed) = resumable(&dirs.data, false, None)?;
         assert_eq!(key, Some(coordinator));
         assert_eq!(managed.len(), 1);
         let share_backend = Arc::new(crate::share::IrohShareBackend::new(

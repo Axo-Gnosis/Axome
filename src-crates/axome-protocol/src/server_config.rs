@@ -1,6 +1,6 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::{net::SocketAddr, path::PathBuf};
+use std::{collections::BTreeMap, net::SocketAddr, path::PathBuf};
 
 pub const DEFAULT_SERVER_PORT: u16 = 7420;
 
@@ -12,6 +12,37 @@ pub enum Supervision {
     #[default]
     ProcessGroup,
     Cgroup,
+}
+
+/// Declarative `axome-share` host in `server.jsonc`.
+/// On a coordinator (`coordinator: true`), declared share hosts are also shared
+/// with the fleet and authorized to sync publishers without pairing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ShareHostConfig {
+    /// Share host's 64-hex machine ID (`axome-share id`).
+    pub id: String,
+    /// Public wildcard base domain (e.g. `"share.example.org"`).
+    pub base_domain: String,
+    /// Optional direct `host:port` hints for the `axome-share` iroh control plane.
+    #[serde(default)]
+    pub addresses: Vec<String>,
+    /// Optional relays for reaching this share host.
+    #[serde(default)]
+    pub relays: Vec<RelayConfig>,
+}
+
+/// Declarative coordinator target in `server.jsonc`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FollowConfig {
+    /// Coordinator's 64-hex machine ID.
+    pub id: String,
+    /// Local display name for the coordinator.
+    pub name: String,
+    /// Optional `host:port` hints; omit or empty when using a shared relay.
+    #[serde(default)]
+    pub addresses: Vec<String>,
 }
 
 /// `server.jsonc`: how `axome-server` listens and admits clients. Separate from
@@ -29,6 +60,15 @@ pub struct ServerConfig {
     pub port_mapping: bool,
     /// Manage a shared machine list. Requires `network`.
     pub coordinator: bool,
+    /// Static coordinator roster entries, keyed by display name (`{ "<name>": "<64 hex id>" }`).
+    /// Requires `coordinator: true`. Merged as read-only members alongside `members.json`.
+    pub members: BTreeMap<String, String>,
+    /// Declarative coordinator to follow without a join link.
+    /// Mutually exclusive with `coordinator: true`.
+    pub follow: Option<FollowConfig>,
+    /// Declarative `axome-share` hosts, keyed by display name.
+    /// On a coordinator, these are automatically shared with the fleet and authorized to sync publishers.
+    pub share_hosts: BTreeMap<String, ShareHostConfig>,
     /// Extra `host:port` to share alongside direct addresses.
     pub advertise_address: Option<String>,
     /// Absolute path to a provisioned private key PEM, see `axome-server keygen`.
@@ -117,6 +157,9 @@ impl Default for ServerConfig {
             relays: Vec::new(),
             port_mapping: false,
             coordinator: false,
+            members: BTreeMap::new(),
+            follow: None,
+            share_hosts: BTreeMap::new(),
             advertise_address: None,
             identity_file: None,
             authorized_keys_file: None,

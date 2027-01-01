@@ -191,6 +191,7 @@ pub(crate) async fn pair_share_host(
             addresses: link.addresses,
             source: ShareHostSource::Direct,
             is_default: true,
+            declared: false,
         });
     Ok(host)
 }
@@ -212,6 +213,11 @@ pub(crate) async fn remove_share_host(
     context: &Arc<ServerContext>,
     id: String,
 ) -> Result<(), WireError> {
+    if context.config.is_declared_share_host(&id) {
+        return Err(WireError::InvalidArgument {
+            message: "Share host is declared in configuration".into(),
+        });
+    }
     let removed_direct = {
         let _hosts = context.share_backend.hosts_lock.lock().await;
         let config_dir = context.dirs.config.clone();
@@ -263,11 +269,13 @@ pub(crate) async fn set_default_share_host(
         let _hosts = context.share_backend.hosts_lock.lock().await;
         let dirs = context.dirs.clone();
         let id_clone = id.clone();
-        let updated =
-            tokio::task::spawn_blocking(move || store::set_default_host_id(&dirs, &id_clone))
-                .await
-                .map_err(ApiError::from)?
-                .map_err(io_wire)?;
+        let is_declared = context.config.is_declared_share_host(&id);
+        let updated = tokio::task::spawn_blocking(move || {
+            store::set_default_host_id(&dirs, is_declared, &id_clone)
+        })
+        .await
+        .map_err(ApiError::from)?
+        .map_err(io_wire)?;
         if !updated {
             return Err(WireError::NotFound {
                 message: format!("Unknown share host {id}"),

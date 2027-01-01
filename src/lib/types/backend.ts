@@ -1320,6 +1320,7 @@ export interface Membership {
   coordinatorId: string
   coordinatorName: string
   syncedAt: string
+  declared: boolean
 }
 
 export interface Member {
@@ -1328,6 +1329,7 @@ export interface Member {
   addresses: string[] | null
   joinedAt: string
   lastSeen: string | null
+  declared: boolean
 }
 
 export interface PairedDevice {
@@ -2444,6 +2446,7 @@ export interface ShareHost {
   addresses: string[]
   source: ShareHostSource
   isDefault: boolean
+  declared: boolean
 }
 
 export interface ShareHostStatus {

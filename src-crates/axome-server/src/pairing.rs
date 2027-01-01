@@ -170,6 +170,9 @@ pub(crate) async fn leave(
     if !context.config.coordinator() {
         return Err(unauthorized("not a coordinator"));
     }
+    if context.config.is_declared_member(&key.to_string()) {
+        return Err(ApiError::InvalidArgument("declared in configuration".into()).into());
+    }
     let extra = context.config.authorized_keys_file.clone();
     let left = on_host(host, move |host| {
         let dirs = &host.dirs;
@@ -212,6 +215,11 @@ pub(crate) async fn revoke(
             ));
         }
         let id = key.to_string();
+        if context.config.is_declared_member(&id) {
+            return Err(ApiError::InvalidArgument(
+                "declared in configuration".into(),
+            ));
+        }
         let members = coordinator::list(&dirs.data);
         let members = if member {
             let members = members?;

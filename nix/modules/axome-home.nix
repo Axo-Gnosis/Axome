@@ -8,35 +8,39 @@ args@{
 let
   cfg = config.programs.axome;
   service = import ./service-options.nix { inherit lib pkgs; };
+
+  # `identityFile` is symlinked to `server.pem` instead of written here so
+  # identity-only users keep an app-writable `server.jsonc`.
   serviceConfig =
     lib.optionalAttrs cfg.service.network {
       network = true;
       inherit (cfg.service) listen;
     }
-    // service.toConfig cfg.service;
-  # Integrated Home Manager can see the system unit. Standalone users sharing
-  # its account must set programs.axome.service.enable = false themselves.
+    // service.toServerConfig cfg.service;
+
+  # Integrated Home Manager can detect the NixOS system unit. Standalone users sharing
+  # that account must set `programs.axome.service.enable = false` themselves.
   systemServer = args.osConfig.services.axome-server or { };
   systemManaged = systemServer.enable or false && systemServer.user == config.home.username;
   settingsDir = "${config.xdg.configHome}/axome";
 in
 {
   options.programs.axome = {
-    enable = lib.mkOption {
-      type = lib.types.bool;
-      default = true;
-      description = "Whether to install Axome and manage its settings when this module is imported.";
-    };
+    enable = lib.mkEnableOption "Axome desktop, CLI, and user service";
 
-    package = lib.mkOption {
-      type = lib.types.nullOr lib.types.package;
-      default = self.packages.${pkgs.stdenv.hostPlatform.system}.axome-desktop-unwrapped;
-      defaultText = lib.literalExpression "self.packages.<system>.axome-desktop-unwrapped";
-      description = ''
-        Axome desktop package to install. Set to `null` on headless hosts or CLI-only setups
-        (e.g. with `programs.axome.cli.enable = true` or `axome-server`, both of which read the
-        same configuration files) to skip installing the desktop app.
-      '';
+    desktop = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Install the Axome desktop app. Set to `false` on headless or CLI-only setups.";
+      };
+
+      package = lib.mkOption {
+        type = lib.types.package;
+        default = self.packages.${pkgs.stdenv.hostPlatform.system}.axome-desktop-unwrapped;
+        defaultText = lib.literalExpression "self.packages.<system>.axome-desktop-unwrapped";
+        description = "Axome desktop package to install when `programs.axome.desktop.enable` is true.";
+      };
     };
 
     cli = {
@@ -50,21 +54,13 @@ in
       };
     };
 
-    service = service.options // {
-      network = lib.mkOption {
-        type = lib.types.bool;
-        default = false;
-        description = "Accept connections from other machines. Open the UDP port of `listen` in your firewall.";
-      };
-
+    service = service.serverOptions // {
       enable = lib.mkOption {
         type = lib.types.bool;
-        default = (cfg.package != null || cfg.cli.enable) && !systemManaged;
-        defaultText = "Enabled with the desktop or CLI unless NixOS runs the service for this user.";
-        description = "Install the Axome service and its on-demand systemd user unit.";
+        default = (cfg.desktop.enable || cfg.cli.enable) && !systemManaged;
+        defaultText = "Enabled with the desktop or CLI unless NixOS runs `services.axome-server` for this user.";
+        description = "Install `axome-server` and its systemd user unit.";
       };
-
-      startAtLogin = lib.mkEnableOption "starting the Axome service at login instead of on first use";
 
       package = lib.mkOption {
         type = lib.types.package;
@@ -72,23 +68,39 @@ in
         defaultText = lib.literalExpression "self.packages.<system>.axome-server";
         description = "Axome service package to install and run.";
       };
+
+      network = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Accept incoming connections from other machines. Open the UDP port of `listen` in your firewall.";
+      };
+
+      startAtLogin = lib.mkEnableOption "starting the Axome user service at login instead of on first use";
+
+      identityFile = service.identityFile // {
+        example = lib.literalExpression "config.sops.secrets.axome-identity.path";
+        description = ''
+          This machine's private key PEM (from `axome-server keygen`). Linked to
+          `~/.config/axome/server.pem` (without locking `server.jsonc`). Must be owned by this user
+          with mode 0600 or stricter and live outside the Nix store.
+        '';
+      };
     };
 
     settings = lib.mkOption {
       type = lib.types.attrsOf (pkgs.formats.json { }).type;
       default = { };
-      description = "Global Axome settings. Stored in the Nix store; do not put secrets here.";
-    };
-
-    # Linked to `~/.config/axome/server.pem`, not written to `server.jsonc`.
-    identityFile = service.identityFile // {
-      example = lib.literalExpression "config.sops.secrets.axome-identity.path";
+      description = ''
+        Global Axome settings written to `~/.config/axome/settings.jsonc` whenever this value
+        changes (copied with mode 0600 so the app can still edit it at runtime). Stored in the Nix
+        store; do not put secrets here.
+      '';
     };
   };
 
   config = lib.mkIf cfg.enable {
     home.packages =
-      lib.optional (cfg.package != null) cfg.package
+      lib.optional cfg.desktop.enable cfg.desktop.package
       ++ lib.optional cfg.cli.enable cfg.cli.package
       ++ lib.optional cfg.service.enable cfg.service.package;
 
@@ -96,13 +108,12 @@ in
       Unit = {
         Description = "Axome service";
         After = [ "network.target" ];
-        # Upgrades must not interrupt active chats or terminals.
-        X-SwitchMethod = "keep-old";
+        X-SwitchMethod = if cfg.service.restartOnSwitch then "restart" else "keep-old";
       };
       Service = {
         ExecStart =
           "${cfg.service.package}/bin/axome-server serve"
-          + lib.optionalString (cfg.package != null) " --desktop ${cfg.package}/bin/axome";
+          + lib.optionalString cfg.desktop.enable " --desktop ${cfg.desktop.package}/bin/axome";
         Restart = "on-failure";
         KillMode = "mixed";
       };
@@ -111,18 +122,19 @@ in
 
     assertions = [
       {
-        assertion = cfg.service.coordinator -> cfg.service.network;
-        message = "programs.axome.service.coordinator needs programs.axome.service.network";
+        assertion = cfg.service.coordinator.enable -> cfg.service.network;
+        message = "programs.axome.service.coordinator.enable requires programs.axome.service.network = true.";
       }
       {
         assertion = !(systemManaged && cfg.service.enable);
-        message = "Disable programs.axome.service.enable: NixOS already runs axome-server for this user.";
+        message = "Disable programs.axome.service.enable: NixOS already runs services.axome-server for this user.";
       }
-    ];
+    ]
+    ++ service.serverAssertions "programs.axome.service" cfg.service;
 
     xdg.configFile = lib.mkMerge [
-      (lib.mkIf (cfg.identityFile != null) {
-        "axome/server.pem".source = config.lib.file.mkOutOfStoreSymlink cfg.identityFile;
+      (lib.mkIf (cfg.service.identityFile != null) {
+        "axome/server.pem".source = config.lib.file.mkOutOfStoreSymlink cfg.service.identityFile;
       })
       (lib.mkIf (cfg.service.enable && serviceConfig != { }) {
         "axome/server.jsonc".source = (pkgs.formats.json { }).generate "axome-server.jsonc" serviceConfig;

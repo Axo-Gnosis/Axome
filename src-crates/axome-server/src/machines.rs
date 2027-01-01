@@ -16,11 +16,7 @@ use std::{sync::Arc, time::Duration};
 const PAIR_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn validate_name(name: &str) -> Result<(), ApiError> {
-    if name.is_empty()
-        || !name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-    {
+    if !axome_protocol::pairing::valid_machine_name(name) {
         return Err(ApiError::InvalidArgument(
             "Machine name must match [A-Za-z0-9_-]+".into(),
         ));
@@ -33,8 +29,13 @@ pub(crate) async fn membership(
     context: &ServerContext,
 ) -> Result<Option<Membership>, WireError> {
     let inventory = context.inventory.read();
+    let follow = context.config.follow.clone();
     on_host(host, move |host| {
-        Ok(membership::get(&host.dirs.data, &inventory.rows)?)
+        Ok(membership::get(
+            &host.dirs.data,
+            &inventory.rows,
+            follow.as_ref(),
+        )?)
     })
     .await
 }

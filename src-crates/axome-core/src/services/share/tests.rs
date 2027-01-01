@@ -639,6 +639,7 @@ async fn artifact_scheme_lists_inspects_and_caches_read_only_files() {
             addresses: vec![],
             source: ShareHostSource::Direct,
             is_default: true,
+            declared: false,
         },
         artifacts: Mutex::new(HashMap::from([(
             "demo".into(),

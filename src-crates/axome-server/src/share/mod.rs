@@ -24,7 +24,7 @@ use axome_protocol::{
     server_config::SharedRelay,
     share::{
         ArtifactDetail, ArtifactFileEntry, ArtifactSummary, ShareControlReply, ShareControlRequest,
-        ShareHost, ShareHostStatus,
+        ShareHost, ShareHostStatus, SharedShareHost,
     },
 };
 use futures_util::future::join_all;
@@ -45,6 +45,21 @@ struct ShareCache {
 }
 
 type HostsChangeCallback = Arc<dyn Fn() + Send + Sync>;
+
+fn declared_snapshot_for(context: Option<&ServerContext>) -> (Vec<SharedShareHost>, bool) {
+    let Some(context) = context else {
+        return (Vec::new(), false);
+    };
+    let is_coordinator = context.config.coordinator();
+    let declared = match context.config.resolved_share_hosts() {
+        Ok(hosts) => hosts,
+        Err(error) => {
+            tracing::warn!(%error, "failed to resolve declared shareHosts");
+            Vec::new()
+        }
+    };
+    (declared, is_coordinator)
+}
 
 /// Concrete `ShareBackend` talking to `axome-share` hosts over `SHARE_ALPN`.
 pub(crate) struct IrohShareBackend {
@@ -73,7 +88,9 @@ impl IrohShareBackend {
     }
 
     pub(crate) fn bind_context(&self, context: &Arc<ServerContext>) {
-        let _ = self.context.set(Arc::downgrade(context));
+        if self.context.set(Arc::downgrade(context)).is_ok() {
+            let _ = self.refresh();
+        }
     }
 
     pub(crate) fn bind_hosts_change_notifier(&self, callback: HostsChangeCallback) {
@@ -88,7 +105,9 @@ impl IrohShareBackend {
 
     /// Synchronous refresh used only during startup before the async runtime serves requests.
     pub(crate) fn refresh(&self) -> Vec<ShareHost> {
-        match store::load_merged(&self.dirs) {
+        let context = self.context.get().and_then(Weak::upgrade);
+        let (declared, is_coordinator) = declared_snapshot_for(context.as_deref());
+        match store::load_merged(&self.dirs, &declared, is_coordinator) {
             Ok((hosts, relays)) => {
                 *self.cache.write() = ShareCache {
                     hosts: hosts.clone(),
@@ -123,7 +142,12 @@ impl IrohShareBackend {
     /// `notify_hosts_changed()` can run after releasing the lock.
     async fn refresh_locked(&self) -> (Vec<ShareHost>, bool) {
         let dirs = self.dirs.clone();
-        let loaded = tokio::task::spawn_blocking(move || store::load_merged(&dirs)).await;
+        let context = self.context.get().and_then(Weak::upgrade);
+        let loaded = tokio::task::spawn_blocking(move || {
+            let (declared, is_coordinator) = declared_snapshot_for(context.as_deref());
+            store::load_merged(&dirs, &declared, is_coordinator)
+        })
+        .await;
         let (hosts, relays) = match loaded {
             Ok(Ok(merged)) => merged,
             Ok(Err(error)) => {

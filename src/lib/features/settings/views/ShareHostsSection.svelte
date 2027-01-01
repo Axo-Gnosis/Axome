@@ -280,7 +280,9 @@
           <Button size="xs" variant="ghost" onclick={() => void copyToClipboard(host.id, 'Copy host ID failed')}>
             Copy ID
           </Button>
-          {#if platform.native && (host.source !== 'coordinator' || isCoordinator)}
+          {#if host.declared}
+            <span class="text-sm text-muted">Managed by configuration</span>
+          {:else if platform.native && (host.source !== 'coordinator' || isCoordinator)}
             <Button size="xs" variant="destructive" disabled={busy} onclick={() => void removeHost(host)}>
               Remove
             </Button>

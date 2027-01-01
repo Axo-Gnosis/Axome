@@ -112,16 +112,16 @@ async fn run_connection(
         return;
     }
     let mut revoked = context.revoked.subscribe();
-    let dirs = host.dirs.clone();
-    let static_keys = context.config.authorized_keys_file.clone();
     let client = if local {
         Client::Local
     } else {
-        let is_coordinator = context.config.coordinator();
+        let auth_context = Arc::clone(&context);
         let client = match tokio::task::spawn_blocking(move || {
-            if crate::auth::is_authorized(&dirs.config, &dirs.data, id, static_keys.as_deref()) {
+            if crate::auth::is_authorized_peer(&auth_context, id) {
                 Client::Machine { id, paired: true }
-            } else if is_coordinator && crate::auth::is_share_host(&dirs.data, id) {
+            } else if auth_context.config.coordinator()
+                && crate::auth::is_share_host(&auth_context, id)
+            {
                 Client::ShareHost { id }
             } else {
                 Client::Machine { id, paired: false }
