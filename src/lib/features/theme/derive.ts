@@ -178,7 +178,7 @@ export function deriveTheme(rawSeeds: ThemeSeeds, fallbackPolarity: ThemePolarit
   const scrim = isDark ? 'rgba(0, 0, 0, 0.62)' : 'rgba(15, 12, 10, 0.28)'
   const selection = hexWithAlpha(accent, isDark ? 0.28 : 0.22)
 
-  // TidalStipple base dot tone derived from the accent hue.
+  // Warm background base tone derived from the accent hue.
   const warm = isDark
     ? oklchToHex(0.41, clamp(accOklch.c * 0.85, 0.05, 0.12), accOklch.h)
     : oklchToHex(0.7, clamp(accOklch.c * 0.55, 0.04, 0.1), accOklch.h)

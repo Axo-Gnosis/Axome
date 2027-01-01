@@ -289,10 +289,9 @@ function fnv1a(input: string): number {
 
 /**
  * Selects a deterministic background ID for a chat when Random mode is active.
- * Always includes built-in `tidal-stipple` alongside valid custom background IDs.
  */
-export function pickRandomBackground(seedKey: string, availableCustomIds: readonly string[]): string {
-  const pool = [DEFAULT_BACKGROUND, ...availableCustomIds]
-  if (pool.length <= 1) return DEFAULT_BACKGROUND
-  return pool[fnv1a(seedKey) % pool.length]
+export function pickRandomBackground(seedKey: string, availableIds: readonly string[]): string {
+  if (availableIds.length === 0) return NONE_BACKGROUND
+  if (availableIds.length === 1) return availableIds[0]
+  return availableIds[fnv1a(seedKey) % availableIds.length]
 }

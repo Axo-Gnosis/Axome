@@ -1,0 +1,3450 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:;"
+    />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Starfall Astrolabe</title>
+    <style>
+      :root {
+        --color-ground: #0e0501;
+        --color-surface: #180c06;
+        --color-raised: #24140c;
+        --color-edge: #382115;
+        --color-edge-strong: #533322;
+        --color-fg: #e2caba;
+        --color-muted: #9c8272;
+        --color-subtle: #6e584a;
+        --color-bright: #f4e6db;
+        --color-accent: #eba563;
+        --color-accent-dim: #75481f;
+        --color-accent-bright: #f6c893;
+        --color-warm: #d98c4a;
+        --color-danger: #d96452;
+        --color-success: #79a66b;
+        --color-warning: #e0ad58;
+        --color-info: #85a4b8;
+        --color-teal: #76a69c;
+        --color-purple: #a68bb0;
+        --color-pink: #c4889a;
+      }
+      html,
+      body {
+        margin: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: var(--color-ground);
+      }
+      canvas#scene {
+        display: block;
+        width: 100%;
+        height: 100%;
+        pointer-events: none;
+        image-rendering: pixelated;
+        image-rendering: crisp-edges;
+      }
+    </style>
+  </head>
+  <body>
+    <canvas id="scene" aria-hidden="true"></canvas>
+    <script>
+      ;(() => {
+        'use strict'
+
+        const canvas = document.getElementById('scene')
+        const ctx = canvas.getContext('2d', { alpha: false })
+        const PI2 = Math.PI * 2
+
+        // Color parsing & math helpers
+        const probe = document.createElement('canvas')
+        probe.width = probe.height = 1
+        const probeCtx = probe.getContext('2d', { willReadFrequently: true })
+        const colorCache = new Map()
+
+        function parseColor(str, fallback = [14, 5, 1]) {
+          if (!str || typeof str !== 'string') return fallback
+          const key = str.trim()
+          const cached = colorCache.get(key)
+          if (cached) return cached
+          let rgb = fallback
+          try {
+            probeCtx.clearRect(0, 0, 1, 1)
+            probeCtx.fillStyle = '#010203'
+            probeCtx.fillStyle = key
+            probeCtx.fillRect(0, 0, 1, 1)
+            const d = probeCtx.getImageData(0, 0, 1, 1).data
+            rgb = [d[0], d[1], d[2]]
+          } catch (_) {
+            const m = key.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i)
+            if (m) {
+              const h = m[1]
+              rgb =
+                h.length === 3
+                  ? [parseInt(h[0] + h[0], 16), parseInt(h[1] + h[1], 16), parseInt(h[2] + h[2], 16)]
+                  : [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)]
+            }
+          }
+          if (colorCache.size > 160) colorCache.clear()
+          colorCache.set(key, rgb)
+          return rgb
+        }
+
+        const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v)
+        const clamp01 = (v) => (v < 0 ? 0 : v > 1 ? 1 : v)
+        const smoothstep = (e0, e1, x) => {
+          const t = clamp01((x - e0) / (e1 - e0 || 1e-6))
+          return t * t * (3 - 2 * t)
+        }
+        const mix = (a, b, t) => {
+          const k = clamp01(t)
+          return [
+            Math.round(a[0] + (b[0] - a[0]) * k),
+            Math.round(a[1] + (b[1] - a[1]) * k),
+            Math.round(a[2] + (b[2] - a[2]) * k)
+          ]
+        }
+        const packABGR = (rgb) => (255 << 24) | ((rgb[2] & 255) << 16) | ((rgb[1] & 255) << 8) | (rgb[0] & 255)
+
+        // 18 flat unblended inks
+        const VOID = 0,
+          DEEP = 1,
+          UMBRA = 2,
+          SLATE = 3,
+          STONE = 4,
+          MIST = 5,
+          FROST = 6,
+          IVORY = 7
+        const RUST = 8,
+          AMBER = 9,
+          GOLD = 10,
+          SOLAR = 11,
+          TEAL_DK = 12,
+          TEAL_LT = 13
+        const ASTRAL_DK = 14,
+          ASTRAL_LT = 15,
+          CRIMSON = 16,
+          VERDANT = 17
+
+        // Deterministic PRNG & stateless hashes/noise
+        function makeRng(seed) {
+          let s = seed | 0
+          return () => {
+            s = (s + 0x6d2b79f5) | 0
+            let t = Math.imul(s ^ (s >>> 15), 1 | s)
+            t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+            return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+          }
+        }
+
+        function hash2(x, y, salt = 0) {
+          let h = Math.imul(x | 0, 374761393) + Math.imul(y | 0, 668265263) + Math.imul(salt | 0, 1442695041)
+          h = Math.imul((h ^ (h >>> 13)) | 0, 1274126177)
+          return ((h ^ (h >>> 16)) >>> 0) / 4294967296
+        }
+
+        function hash3(x, y, z, salt = 0) {
+          let h =
+            Math.imul(x | 0, 374761393) +
+            Math.imul(y | 0, 668265263) +
+            Math.imul(z | 0, 2147483647) +
+            Math.imul(salt | 0, 1442695041)
+          h = Math.imul((h ^ (h >>> 13)) | 0, 1274126177)
+          return ((h ^ (h >>> 16)) >>> 0) / 4294967296
+        }
+
+        function valueNoise2(x, y, salt = 0) {
+          const ix = Math.floor(x),
+            iy = Math.floor(y)
+          const fx = x - ix,
+            fy = y - iy
+          const u = fx * fx * (3 - 2 * fx),
+            v = fy * fy * (3 - 2 * fy)
+          const a = hash2(ix, iy, salt),
+            b = hash2(ix + 1, iy, salt)
+          const c = hash2(ix, iy + 1, salt),
+            d = hash2(ix + 1, iy + 1, salt)
+          return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v
+        }
+
+        function fbm2(x, y, octaves = 3, salt = 17) {
+          let val = 0,
+            amp = 0.5,
+            freq = 1,
+            norm = 0
+          for (let i = 0; i < octaves; i++) {
+            val += valueNoise2(x * freq, y * freq, salt + i * 31) * amp
+            norm += amp
+            amp *= 0.5
+            freq *= 2.03
+          }
+          return val / norm
+        }
+
+        function valueNoise3(x, y, z, salt = 0) {
+          const ix = Math.floor(x),
+            iy = Math.floor(y),
+            iz = Math.floor(z)
+          const fx = x - ix,
+            fy = y - iy,
+            fz = z - iz
+          const u = fx * fx * (3 - 2 * fx),
+            v = fy * fy * (3 - 2 * fy),
+            w = fz * fz * (3 - 2 * fz)
+          const c000 = hash3(ix, iy, iz, salt),
+            c100 = hash3(ix + 1, iy, iz, salt)
+          const c010 = hash3(ix, iy + 1, iz, salt),
+            c110 = hash3(ix + 1, iy + 1, iz, salt)
+          const c001 = hash3(ix, iy, iz + 1, salt),
+            c101 = hash3(ix + 1, iy, iz + 1, salt)
+          const c011 = hash3(ix, iy + 1, iz + 1, salt),
+            c111 = hash3(ix + 1, iy + 1, iz + 1, salt)
+          const y0 = c000 + (c100 - c000) * u + (c010 + (c110 - c010) * u - (c000 + (c100 - c000) * u)) * v
+          const y1 = c001 + (c101 - c001) * u + (c011 + (c111 - c011) * u - (c001 + (c101 - c001) * u)) * v
+          return y0 + (y1 - y0) * w
+        }
+
+        function fbm3(x, y, z, octaves = 3, salt = 19) {
+          let val = 0,
+            amp = 0.5,
+            freq = 1,
+            norm = 0
+          for (let i = 0; i < octaves; i++) {
+            val += valueNoise3(x * freq, y * freq, z * freq, salt + i * 37) * amp
+            norm += amp
+            amp *= 0.5
+            freq *= 2.04
+          }
+          return val / norm
+        }
+
+        // Axome state & harmonized palette
+        const CSS_COLOR_DEFS = [
+          ['ground', '--color-ground', '#0e0501'],
+          ['surface', '--color-surface', '#180c06'],
+          ['raised', '--color-raised', '#24140c'],
+          ['edge', '--color-edge', '#382115'],
+          ['edgeStrong', '--color-edge-strong', '#533322'],
+          ['fg', '--color-fg', '#e2caba'],
+          ['muted', '--color-muted', '#9c8272'],
+          ['subtle', '--color-subtle', '#6e584a'],
+          ['bright', '--color-bright', '#f4e6db'],
+          ['accent', '--color-accent', '#eba563'],
+          ['accentDim', '--color-accent-dim', '#75481f'],
+          ['accentBright', '--color-accent-bright', '#f6c893'],
+          ['warm', '--color-warm', '#d98c4a'],
+          ['danger', '--color-danger', '#d96452'],
+          ['success', '--color-success', '#79a66b'],
+          ['warning', '--color-warning', '#e0ad58'],
+          ['info', '--color-info', '#85a4b8'],
+          ['teal', '--color-teal', '#76a69c'],
+          ['purple', '--color-purple', '#a68bb0'],
+          ['pink', '--color-pink', '#c4889a']
+        ]
+
+        function readCssColors() {
+          const cs = getComputedStyle(document.documentElement)
+          const out = {}
+          for (const [k, v, d] of CSS_COLOR_DEFS) out[k] = cs.getPropertyValue(v).trim() || d
+          return out
+        }
+
+        function normalizeState(raw) {
+          const s = raw || {},
+            ds = document.documentElement.dataset,
+            l = s.layout || {}
+          const w = Math.max(1, l.width || window.innerWidth || 1280)
+          const h = Math.max(1, l.height || window.innerHeight || 720)
+          const chatLeft = typeof l.chatLeft === 'number' ? l.chatLeft : w * 0.22
+          const chatRight = typeof l.chatRight === 'number' ? l.chatRight : w * 0.78
+          return {
+            polarity: s.polarity === 'light' || ds.theme === 'light' ? 'light' : 'dark',
+            active: Boolean(s.active ?? ds.active === 'true'),
+            working: Boolean(s.working ?? ds.working === 'true'),
+            phase: s.phase || ds.phase || 'empty',
+            turnCount: Number.isFinite(s.turnCount) ? s.turnCount : 0,
+            scrolled: Boolean(s.scrolled ?? ds.scrolled === 'true'),
+            mode: s.mode ?? (ds.mode || null),
+            reducedMotion: Boolean(s.reducedMotion ?? ds.reducedMotion === 'true'),
+            layout: {
+              width: w,
+              height: h,
+              chatLeft,
+              chatRight,
+              chatWidth: typeof l.chatWidth === 'number' ? l.chatWidth : Math.max(0, chatRight - chatLeft),
+              gutterLeft: typeof l.gutterLeft === 'number' ? l.gutterLeft : Math.max(0, chatLeft),
+              gutterRight: typeof l.gutterRight === 'number' ? l.gutterRight : Math.max(0, w - chatRight),
+              headerHeight: typeof l.headerHeight === 'number' ? l.headerHeight : 48,
+              composerHeight: typeof l.composerHeight === 'number' ? l.composerHeight : 96
+            },
+            colors: { ...readCssColors(), ...(s.colors || {}) }
+          }
+        }
+
+        function buildPalette(s) {
+          const c = s.colors,
+            isLight = s.polarity === 'light'
+          const ground = parseColor(c.ground, isLight ? [236, 229, 222] : [14, 5, 1])
+          const bw = isLight ? [0, 0, 0] : [255, 255, 255]
+          const surface = parseColor(c.surface, mix(ground, bw, 0.06))
+          const raised = parseColor(c.raised, mix(ground, bw, 0.12))
+          const edge = parseColor(c.edge, mix(ground, bw, isLight ? 0.22 : 0.2))
+          const edgeStrong = parseColor(c.edgeStrong, mix(ground, bw, isLight ? 0.36 : 0.32))
+          const fg = parseColor(c.fg, isLight ? [26, 16, 10] : [226, 202, 186])
+          const muted = parseColor(c.muted, mix(ground, fg, 0.56))
+          const bright = parseColor(
+            c.bright,
+            isLight ? mix(ground, [255, 255, 255], 0.65) : mix(fg, [255, 255, 255], 0.38)
+          )
+          const accent = parseColor(c.accent, isLight ? [140, 74, 18] : [235, 165, 99])
+          const accentDim = parseColor(c.accentDim, mix(ground, accent, isLight ? 0.65 : 0.44))
+          const accentBright = parseColor(c.accentBright, isLight ? mix(accent, fg, 0.18) : mix(accent, bright, 0.4))
+          const warm = parseColor(c.warm, mix(accent, accentBright, 0.35))
+          const danger = parseColor(c.danger, [217, 100, 82])
+          const success = parseColor(c.success, [121, 166, 107])
+          const warning = parseColor(c.warning, accentBright)
+          const info = parseColor(c.info, [133, 164, 184])
+          const teal = parseColor(c.teal, [118, 166, 156])
+          const purple = parseColor(c.purple, [166, 139, 176])
+          const pink = parseColor(c.pink, [196, 136, 154])
+
+          const isErr = s.phase === 'error'
+          const accentMain = isErr ? mix(danger, accent, 0.25) : accent
+          const accentWarm = isErr ? mix(danger, warning, 0.35) : mix(accent, warm, 0.5)
+          const accentHi = isErr ? mix(danger, warning, 0.5) : accentBright
+          const modeCol = s.mode === 'plan' ? teal : s.mode === 'research' ? info : s.mode ? purple : accentHi
+
+          const inks = isLight
+            ? [
+                ground,
+                mix(ground, edge, 0.46),
+                mix(ground, muted, 0.56),
+                mix(muted, fg, 0.52),
+                mix(fg, [0, 0, 0], 0.12),
+                mix(ground, info, 0.44),
+                mix(info, fg, 0.32),
+                mix(bright, ground, 0.08),
+                mix(accentDim, fg, 0.4),
+                accentWarm,
+                mix(accentHi, accentMain, 0.28),
+                mix(warning, fg, 0.16),
+                mix(teal, fg, 0.42),
+                mix(info, teal, 0.52),
+                mix(purple, fg, 0.44),
+                mix(purple, pink, 0.42),
+                mix(danger, fg, 0.22),
+                mix(success, modeCol, 0.3)
+              ]
+            : [
+                ground,
+                mix(ground, surface, 0.72),
+                mix(surface, raised, 0.64),
+                mix(raised, edgeStrong, 0.7),
+                mix(muted, fg, 0.42),
+                mix(fg, info, 0.28),
+                mix(bright, info, 0.34),
+                bright,
+                mix(surface, isErr ? danger : accentDim, 0.8),
+                accentWarm,
+                accentHi,
+                mix(accentHi, bright, 0.56),
+                mix(surface, mix(teal, info, 0.42), 0.52),
+                mix(mix(teal, info, 0.38), fg, 0.24),
+                mix(surface, mix(purple, pink, 0.24), 0.48),
+                mix(mix(purple, pink, 0.34), fg, 0.26),
+                mix(danger, accentWarm, 0.22),
+                mix(mix(success, teal, 0.35), modeCol, 0.22)
+              ]
+
+          return {
+            isLight,
+            u32: inks.map(packABGR),
+            starBright: isLight ? STONE : IVORY,
+            starSoft: isLight ? UMBRA : MIST,
+            starCool: isLight ? TEAL_DK : FROST,
+            starWarm: isLight ? RUST : GOLD,
+            runeInk: isLight ? TEAL_DK : s.mode ? VERDANT : TEAL_LT,
+            fgMass: isLight ? STONE : VOID,
+            fgShadow: isLight ? SLATE : DEEP,
+            fgMid: UMBRA,
+            fgRim: isLight ? VOID : FROST,
+            fgRimWarm: isLight ? IVORY : GOLD
+          }
+        }
+
+        // Procedural star system roll
+        const HERO_ARCHETYPES = ['gas_giant', 'terran', 'volcanic', 'cryo', 'desert', 'relic']
+        const SEC_ARCHETYPES = ['cratered_moon', 'ice_moon', 'crimson_dwarf', 'distant_ringed', 'binary_twin']
+        const SYSTEM_SEED = ((Date.now() & 0xffffffff) ^ Math.floor(Math.random() * 0xffffffff)) >>> 0
+
+        function rollStarSystem(seed) {
+          const rng = makeRng(seed)
+          const heroKind = HERO_ARCHETYPES[Math.floor(rng() * HERO_ARCHETYPES.length)]
+          const sunSide = rng() < 0.62 ? -1 : 1
+          const lx = sunSide * (0.54 + rng() * 0.3),
+            ly = -(0.28 + rng() * 0.28),
+            lz = 0.24 + rng() * 0.28
+          const lLen = Math.hypot(lx, ly, lz)
+          const sun = { x: lx / lLen, y: ly / lLen, z: lz / lLen, side: sunSide }
+
+          const tilt = (rng() < 0.5 ? -1 : 1) * (0.16 + rng() * 0.24)
+          const hasPlanetaryRing =
+            rng() < (heroKind === 'gas_giant' || heroKind === 'cryo' || heroKind === 'volcanic' ? 0.9 : 0.62)
+          const ringInnerMult = 1.28 + rng() * 0.14
+          const ringOuterMult = 2.08 + rng() * 0.3
+          const ringFlat = 0.23 + rng() * 0.11
+          const ringStyle =
+            heroKind === 'volcanic' ? 'debris' : heroKind === 'cryo' ? 'icy' : rng() < 0.5 ? 'banded' : 'icy'
+
+          const astroTilt = (tilt > 0 ? -1 : 1) * (0.34 + rng() * 0.3)
+          const dualGimbal = heroKind === 'relic' || rng() < 0.55
+          const astroRMult = hasPlanetaryRing ? 1.58 + rng() * 0.2 : 1.46 + rng() * 0.22
+          const astroFlat = 0.3 + rng() * 0.15
+
+          const gasFlavor = Math.floor(rng() * 3)
+          const nebulaFlavor = Math.floor(rng() * 3)
+          const nebulaSlope = (rng() < 0.5 ? 1 : -1) * (0.28 + rng() * 0.22)
+          const nebulaOffset = 0.2 + rng() * 0.28
+          const spinSpeed = (rng() < 0.7 ? 1 : -1) * (heroKind === 'gas_giant' ? 0.16 : 0.11 + rng() * 0.06)
+
+          const moonCount = 2 + (rng() < 0.55 ? 1 : 0)
+          const mKinds = ['cratered', 'icy', 'volcanic', 'amber']
+          const moons = []
+          for (let i = 0; i < moonCount; i++) {
+            const baseR = (hasPlanetaryRing ? 1.56 : 1.38) + i * 0.48 + rng() * 0.2
+            moons.push({
+              orbitMult: baseR,
+              flat: 0.22 + rng() * 0.2,
+              tilt: tilt + (rng() - 0.5) * 0.52,
+              r: Math.round(clamp(4 + rng() * 4.5 - i * 0.4, 3.5, 8.5)),
+              speed: (rng() < 0.8 ? 1 : -1) * (0.22 / (0.7 + i * 0.55) + rng() * 0.06),
+              phase: rng() * PI2,
+              kind: mKinds[Math.floor(rng() * mKinds.length)],
+              seed: Math.floor(rng() * 1e6)
+            })
+          }
+
+          let secKind = SEC_ARCHETYPES[Math.floor(rng() * SEC_ARCHETYPES.length)]
+          if (heroKind === 'cryo' && secKind === 'ice_moon') secKind = 'crimson_dwarf'
+          if (heroKind === 'volcanic' && secKind === 'crimson_dwarf') secKind = 'ice_moon'
+
+          const spherePts = (count, key, lo, span) => {
+            const out = []
+            for (let i = 0; i < count; i++) {
+              const u = rng() * PI2,
+                v = Math.acos(2 * rng() - 1)
+              out.push({
+                x: Math.sin(v) * Math.cos(u),
+                y: Math.cos(v),
+                z: Math.sin(v) * Math.sin(u),
+                [key]: lo + rng() * span
+              })
+            }
+            return out
+          }
+          const craters = spherePts(16, 'r', 0.08, 0.17)
+          const rifts = spherePts(7, 'w', 0.016, 0.022)
+
+          const galaxy = {
+            nx: rng() < 0.5 ? 0.09 + rng() * 0.11 : 0.8 + rng() * 0.11,
+            ny: 0.11 + rng() * 0.15,
+            tilt: (rng() - 0.5) * 1.1,
+            flat: 0.34 + rng() * 0.18,
+            r: 13 + Math.floor(rng() * 8),
+            arms: rng() < 0.65 ? 2 : 3
+          }
+          const stormLat = (rng() < 0.5 ? -1 : 1) * (0.18 + rng() * 0.22)
+          const stormLon = rng() * PI2
+
+          return {
+            seed,
+            heroKind,
+            secKind,
+            sun,
+            tilt,
+            hasPlanetaryRing,
+            ringInnerMult,
+            ringOuterMult,
+            ringFlat,
+            ringStyle,
+            astroTilt,
+            dualGimbal,
+            astroRMult,
+            astroFlat,
+            gasFlavor,
+            nebulaFlavor,
+            nebulaSlope,
+            nebulaOffset,
+            spinSpeed,
+            moons,
+            craters,
+            rifts,
+            galaxy,
+            stormLat,
+            stormLon,
+            texSeed: Math.floor(rng() * 1e6),
+            secSeed: Math.floor(rng() * 1e6),
+            horizonSeed: Math.floor(rng() * 1e6)
+          }
+        }
+
+        const systemSpec = rollStarSystem(SYSTEM_SEED)
+
+        // Baked equirectangular 3D planet textures
+        const TEX_W = 256,
+          TEX_H = 128
+        const LON_COS = new Float64Array(TEX_W),
+          LON_SIN = new Float64Array(TEX_W)
+        for (let u = 0; u < TEX_W; u++) {
+          const lon = (u / TEX_W) * PI2
+          LON_COS[u] = Math.cos(lon)
+          LON_SIN[u] = Math.sin(lon)
+        }
+
+        function bakePlanetTexture(kind, spec, seedSalt) {
+          const len = TEX_W * TEX_H,
+            albedo = new Uint8Array(len),
+            mat = new Uint8Array(len)
+          const clouds = new Uint8Array(len),
+            glow = new Uint8Array(len)
+          const { stormLat: sLat, stormLon: sLon, craters, rifts } = spec
+          const toU8 = (v) => Math.round(clamp01(v) * 255)
+
+          for (let v = 0; v < TEX_H; v++) {
+            const lat = ((v + 0.5) / TEX_H - 0.5) * Math.PI
+            const cosLat = Math.cos(lat),
+              sy = Math.sin(lat),
+              absY = Math.abs(sy),
+              row = v * TEX_W
+
+            for (let u = 0; u < TEX_W; u++) {
+              const lon = (u / TEX_W) * PI2,
+                sx = cosLat * LON_COS[u],
+                sz = cosLat * LON_SIN[u],
+                idx = row + u
+              const n3 = (k, oct, s) => fbm3(sx * k, sy * k, sz * k, oct, seedSalt + s)
+
+              if (kind === 'gas_giant') {
+                const w1 = (fbm3(sx * 2.2, sy * 4.5, sz * 2.2, 3, seedSalt + 11) - 0.5) * 0.25
+                const w2 = (fbm3(sx * 5.2 + w1 * 3, sy * 9.0, sz * 5.2, 2, seedSalt + 43) - 0.5) * 0.1
+                const bc = (sy + w1 + w2) * 11.8
+                let val = clamp01(
+                  smoothstep(
+                    0.18,
+                    0.84,
+                    (Math.sin(bc) * 0.5 + 0.5) * 0.7 + (Math.sin(bc * 2.3 + 1.4) * 0.5 + 0.5) * 0.3
+                  )
+                )
+                let m = val > 0.64 ? 2 : val > 0.3 ? 1 : 0,
+                  dLon = lon - sLon
+                if (dLon > Math.PI) dLon -= PI2
+                if (dLon < -Math.PI) dLon += PI2
+                const ex = (dLon * cosLat) / 0.32,
+                  ey = (lat - sLat) / 0.16,
+                  ed = Math.hypot(ex, ey)
+                if (ed < 1.18) {
+                  const swirl = Math.sin(ed * 10.5 + Math.atan2(ey, ex) * 2.0) * 0.5 + 0.5
+                  if (ed < 0.78) {
+                    m = 3
+                    val = clamp01(0.5 + (1 - ed / 0.78) * 0.42 + swirl * 0.16)
+                  } else {
+                    m = 2
+                    val = clamp01(0.78 + swirl * 0.22)
+                  }
+                }
+                if (absY > 0.82) {
+                  val *= 0.48
+                  m = 0
+                }
+                albedo[idx] = Math.round(val * 255)
+                mat[idx] = m
+              } else if (kind === 'terran') {
+                const detail = n3(5.6, 2, 89),
+                  elev = n3(1.9, 4, 17) * 0.8 + detail * 0.2
+                if (absY > 0.78 - (detail - 0.5) * 0.16) {
+                  mat[idx] = 3
+                  albedo[idx] = Math.round((0.84 + detail * 0.16) * 255)
+                } else if (elev < 0.49) {
+                  mat[idx] = elev > 0.44 ? 1 : 0
+                  albedo[idx] = Math.round((0.2 + (elev / 0.49) * 0.4) * 255)
+                } else if (elev < 0.65) {
+                  mat[idx] = 2
+                  albedo[idx] = Math.round((0.46 + (elev - 0.49) * 2.3) * 255)
+                  if (elev < 0.56 && absY < 0.64 && valueNoise3(sx * 14, sy * 14, sz * 14, seedSalt + 311) > 0.66) {
+                    const sp = valueNoise3(sx * 29, sy * 29, sz * 29, seedSalt + 409)
+                    if (sp > 0.56) glow[idx] = toU8((sp - 0.52) * 2.5)
+                  }
+                } else {
+                  mat[idx] = elev > 0.73 ? 3 : 4
+                  albedo[idx] = toU8(0.68 + (elev - 0.65) * 1.8)
+                }
+                clouds[idx] = Math.round(
+                  smoothstep(0.55, 0.78, fbm3(sx * 2.9 + sy * 1.1, sy * 3.5, sz * 2.9 - sy * 0.9, 3, seedSalt + 503)) *
+                    255
+                )
+              } else if (kind === 'volcanic') {
+                const crust = n3(2.8, 3, 31),
+                  n1 = (n3(2.6, 3, 109) - 0.5) * 2.7
+                const n2 = (fbm3(sx * 5.2 + 2.1, sy * 5.2, sz * 5.2 - 1.4, 2, seedSalt + 211) - 0.5) * 2.7
+                let lava = Math.max(
+                  Math.pow(Math.max(0, 1 - Math.abs(n1)), 12.5),
+                  Math.pow(Math.max(0, 1 - Math.abs(n2)), 14.0) * 0.85
+                )
+                for (let i = 0; i < 3; i++) {
+                  const cr = craters[i],
+                    d = Math.hypot(sx - cr.x, sy - cr.y, sz - cr.z)
+                  if (d < cr.r * 0.52) lava = Math.max(lava, 0.78 + (1 - d / (cr.r * 0.52)) * 0.22)
+                  else if (d < cr.r * 0.68) lava = Math.max(lava, 0.54)
+                }
+                if (lava > 0.48) {
+                  mat[idx] = 2
+                  albedo[idx] = toU8((lava - 0.44) * 1.75)
+                  glow[idx] = toU8((lava - 0.45) * 1.9)
+                } else {
+                  mat[idx] = crust > 0.58 ? 1 : 0
+                  albedo[idx] = Math.round((0.06 + crust * 0.34) * 255)
+                }
+                clouds[idx] = Math.round(
+                  smoothstep(0.68, 0.9, fbm3(sx * 3.4, sy * 4.2, sz * 3.4, 2, seedSalt + 601)) * 135
+                )
+              } else if (kind === 'cryo') {
+                const base = n3(2.5, 3, 61)
+                let minRift = 99
+                for (let i = 0; i < rifts.length; i++) {
+                  const rf = rifts[i],
+                    warp = (valueNoise3(sx * 4, sy * 4, sz * 4, seedSalt + i * 19) - 0.5) * 0.04
+                  const dist = Math.abs(Math.abs(sx * rf.x + sy * rf.y + sz * rf.z) + warp) / rf.w
+                  if (dist < minRift) minRift = dist
+                }
+                if (minRift < 1.0) {
+                  mat[idx] = 2
+                  albedo[idx] = Math.round((0.28 + minRift * 0.34) * 255)
+                  glow[idx] = Math.round((1 - minRift) * 175)
+                } else {
+                  mat[idx] = base > 0.55 ? 1 : 0
+                  albedo[idx] = Math.round((0.4 + base * 0.56) * 255)
+                }
+                if (absY > 0.77 && absY < 0.91) {
+                  const aur = valueNoise3(sx * 7.5, sy * 3.0, sz * 7.5, seedSalt + 733)
+                  if (aur > 0.53) glow[idx] = Math.max(glow[idx], Math.round((aur - 0.49) * 460))
+                }
+              } else if (kind === 'desert') {
+                const dune = fbm3(sx * 2.6, sy * 5.8, sz * 2.6, 3, seedSalt + 71)
+                const strata = Math.sin((sy + (dune - 0.5) * 0.28) * 14.0) * 0.5 + 0.5
+                let h = 0.2 + dune * 0.46 + strata * 0.26,
+                  m = dune * 0.6 + strata * 0.4 > 0.52 ? 1 : 0
+                const cW = 0.056 + (valueNoise3(sx * 4, sy * 4, sz * 4, seedSalt + 173) - 0.5) * 0.02
+                const cY = (valueNoise3(sx * 2.1, 0.5, sz * 2.1, seedSalt + 199) - 0.5) * 0.16
+                if (lon > 0.95 && lon < 3.95) {
+                  const dyC = Math.abs(sy - cY)
+                  if (dyC < cW) {
+                    m = 2
+                    h = 0.06
+                  } else if (dyC < cW * 1.48) h = Math.min(1, h + 0.3)
+                }
+                for (let i = 0; i < 12; i++) {
+                  const cr = craters[i],
+                    d = Math.hypot(sx - cr.x, sy - cr.y, sz - cr.z)
+                  if (d < cr.r) {
+                    if (d / cr.r < 0.74) {
+                      h *= 0.38
+                      m = 2
+                    } else {
+                      h = Math.min(1, h + 0.28)
+                      m = 1
+                    }
+                  }
+                }
+                if (absY > 0.85) {
+                  m = 3
+                  h = 0.94
+                }
+                albedo[idx] = toU8(h)
+                mat[idx] = m
+                clouds[idx] = Math.round(
+                  smoothstep(0.66, 0.89, fbm3(sx * 3.0, sy * 5.0, sz * 3.0, 2, seedSalt + 619)) * 135
+                )
+              } else if (kind === 'relic') {
+                const plate = n3(3.2, 3, 97),
+                  micro = valueNoise3(sx * 10, sy * 10, sz * 10, seedSalt + 241)
+                let m = plate > 0.54 ? 1 : 0,
+                  h = 0.18 + plate * 0.44 + micro * 0.16
+                const eqBand = Math.abs(sy) < 0.025 || Math.abs(absY - 0.46) < 0.016
+                let onGrid = eqBand || (Math.abs(Math.sin(lon * 4.0)) < 0.028 && absY < 0.76)
+                for (let i = 0; i < 3; i++)
+                  if (Math.abs(sx * rifts[i].x + sy * rifts[i].y + sz * rifts[i].z) < 0.015) onGrid = true
+                if (onGrid) {
+                  m = 2
+                  h = 0.84
+                  glow[idx] = Math.abs(Math.sin(lon * 16)) < 0.16 || eqBand ? 245 : 165
+                } else if (plate > 0.62 && absY < 0.74) {
+                  const city = valueNoise3(sx * 20, sy * 20, sz * 20, seedSalt + 467)
+                  if (city > 0.62) glow[idx] = Math.round((city - 0.58) * 530)
+                }
+                albedo[idx] = toU8(h)
+                mat[idx] = m
+              } else if (kind === 'cratered_moon' || kind === 'binary_twin') {
+                const mare = n3(2.1, 3, 131)
+                let h = mare < 0.46 ? 0.28 : 0.68 + (mare - 0.46) * 0.52,
+                  m = mare < 0.46 ? 0 : 1
+                for (let i = 0; i < craters.length; i++) {
+                  const cr = craters[i],
+                    d = Math.hypot(sx - cr.x, sy - cr.y, sz - cr.z)
+                  if (d < cr.r) {
+                    if (d / cr.r < 0.74) {
+                      h *= 0.48
+                      m = 0
+                    } else {
+                      h = Math.min(1, h + 0.26)
+                      m = 2
+                    }
+                  }
+                }
+                albedo[idx] = toU8(h)
+                mat[idx] = m
+              } else if (kind === 'crimson_dwarf') {
+                const n = fbm3(sx * 3.0, sy * 4.4, sz * 3.0, 3, seedSalt + 223)
+                const band = Math.sin((sy + (n - 0.5) * 0.22) * 10) * 0.5 + 0.5
+                albedo[idx] = Math.round((0.3 + band * 0.6) * 255)
+                mat[idx] = band > 0.58 ? 2 : band > 0.3 ? 1 : 0
+                if (n > 0.73) glow[idx] = Math.round((n - 0.73) * 600)
+              } else {
+                const n = fbm3(sx * 2.6, sy * 3.8, sz * 2.6, 3, seedSalt + 277)
+                const band = Math.sin((sy + (n - 0.5) * 0.2) * 12) * 0.5 + 0.5
+                albedo[idx] = Math.round((0.44 + band * 0.5) * 255)
+                mat[idx] = band > 0.62 ? 2 : band > 0.32 ? 1 : 0
+              }
+            }
+          }
+          return { albedo, mat, clouds, glow }
+        }
+
+        // Scene state & cached buffers
+        let state = normalizeState(window.axome),
+          palette = buildPalette(state)
+        let GW = 640,
+          GH = 360,
+          CSS_W = 1280,
+          CSS_H = 720,
+          CELL = 2
+        let imgData = null,
+          imgU32 = null
+
+        let skyGrid = new Uint8Array(0),
+          skyU32 = new Uint32Array(0),
+          scratchGrid = new Uint8Array(0)
+        let calmX = new Float64Array(0),
+          horizonFar = new Int16Array(0),
+          horizonMid = new Int16Array(0),
+          midStrata = new Float64Array(0)
+        let shPos = new Int32Array(0),
+          shAlt = new Uint8Array(0),
+          shPhase = new Uint8Array(0),
+          shSlow = new Uint8Array(0),
+          shLen = 0
+
+        let horShiftFar = 9999,
+          horShiftMid = 9999,
+          horMaxH = 0,
+          fgShiftX = 9999,
+          fgShiftY = 9999
+
+        let landmarks = [],
+          skySanctuaries = [],
+          asteroids = [],
+          asteroidSprites = [],
+          dustPool = []
+        let heroTex = null,
+          secTex = null,
+          heroLUT = null,
+          secLUT = null
+        let ringBackLUT = null,
+          ringFrontLUT = null
+        let fgLeft = null,
+          fgRight = null,
+          observatoryAnchor = null,
+          stationState = null,
+          caravelState = null,
+          shuttlePair = null
+        let comet = null,
+          nextCometAt = 4.2,
+          meteor = null,
+          nextMeteorAt = 2.6
+        let ptrTargetX = 0,
+          ptrTargetY = 0,
+          ptrX = 0,
+          ptrY = 0,
+          comp = null
+
+        const offFlags = new Uint8Array(4),
+          slowOff = new Uint8Array(4)
+        const moonPool = systemSpec.moons.map((m) => ({ m, x: 0, y: 0, r: 0, isFront: false, inEclipse: false }))
+        const transitPool = systemSpec.moons.map(() => ({ dx: 0, dy: 0, r: 0 }))
+        let transitCount = 0
+
+        function getCalmMask(gx) {
+          if (!state.active && state.phase === 'empty') return 1.0
+          const { chatLeft: cl, chatRight: cr } = state.layout
+          if (cr - cl < 40) return 1.0
+          const cx = gx * CELL
+          return 1 - smoothstep(cl - 90, cl + 16, cx) * smoothstep(cr + 90, cr - 16, cx)
+        }
+        const calmAt = (gx) => (gx >= 0 && gx < GW ? calmX[gx] : getCalmMask(gx))
+
+        function remapCaches() {
+          const u32 = palette.u32
+          for (let i = 0; i < skyGrid.length; i++) skyU32[i] = u32[skyGrid[i]]
+          for (let i = 0; i < horCache.len; i++) horCache.u32[i] = u32[horCache.col[i]]
+          for (let i = 0; i < fgCache.len; i++) fgCache.u32[i] = u32[fgCache.col[i]]
+        }
+
+        function computeComposition() {
+          const gl = state.layout.gutterLeft / CELL,
+            gr = state.layout.gutterRight / CELL,
+            cr = state.layout.chatRight / CELL
+          const minDim = Math.min(GW, GH),
+            scrollShift = state.scrolled ? -4 : 0
+
+          if (state.phase === 'empty' || (!state.active && state.phase !== 'error')) {
+            const pr = Math.round(clamp(minDim * 0.168, 36, 82))
+            const heroOnRight = (systemSpec.seed & 1) === 0
+            const secR = Math.round(clamp(pr * 0.3, 12, 24))
+            return {
+              px: Math.round(GW * (heroOnRight ? 0.62 : 0.38)),
+              py: Math.round(GH * 0.41 + scrollShift),
+              pr,
+              secX: Math.round(GW * (heroOnRight ? 0.19 : 0.81)),
+              secY: Math.round(GH * 0.25 + Math.round(scrollShift * 0.5)),
+              secR,
+              hasSec: true,
+              heroOnRight,
+              gutterMode: false
+            }
+          }
+
+          const bestIsRight = gr >= gl,
+            bestGutter = bestIsRight ? gr : gl,
+            otherGutter = bestIsRight ? gl : gr
+          if (bestGutter >= 54) {
+            const ringReach = systemSpec.hasPlanetaryRing ? systemSpec.ringOuterMult : systemSpec.astroRMult
+            const pr = Math.round(
+              clamp(Math.min((bestGutter * 0.48) / Math.min(ringReach, 2.05), minDim * 0.145), 22, 56)
+            )
+            const px = bestIsRight
+              ? Math.round(clamp(cr + bestGutter * 0.52, cr + pr * 1.42, GW - pr * 1.32))
+              : Math.round(clamp(bestGutter * 0.48, pr * 1.32, bestGutter - pr * 1.42))
+            const secR = Math.round(clamp(Math.min(otherGutter * 0.18, pr * 0.34), 9, 18))
+            return {
+              px,
+              py: Math.round(GH * 0.38 + scrollShift),
+              pr,
+              secX: bestIsRight ? Math.round(otherGutter * 0.46) : Math.round(cr + otherGutter * 0.54),
+              secY: Math.round(GH * 0.25 + Math.round(scrollShift * 0.5)),
+              secR,
+              hasSec: otherGutter >= 34,
+              heroOnRight: bestIsRight,
+              gutterMode: true
+            }
+          }
+
+          const pr = Math.round(clamp(minDim * 0.105, 18, 36))
+          return {
+            px: Math.round(GW - pr * 2.05),
+            py: Math.round(Math.max(pr * 1.75, GH * 0.22) + scrollShift),
+            pr,
+            secX: Math.round(pr * 1.75),
+            secY: Math.round(GH * 0.19),
+            secR: 9,
+            hasSec: GW > 190,
+            heroOnRight: true,
+            gutterMode: true
+          }
+        }
+
+        // Precomputed planet disc & tight rim halo SoA LUT
+        function buildPlanetLUT(pr, tilt, sun, hasRing, ringInnerMult, ringOuterMult, ringFlat, isHero) {
+          const cosT = Math.cos(tilt),
+            sinT = Math.sin(tilt)
+          const sinInc = clamp(ringFlat, 0.12, 0.65),
+            cosInc = Math.sqrt(1 - sinInc * sinInc)
+          const rNx = -cosInc * sinT,
+            rNy = cosInc * cosT,
+            rNz = sinInc
+          const lDotN = sun.x * rNx + sun.y * rNy + sun.z * rNz
+          const pitch = isHero ? 0.18 : 0.12,
+            cosP = Math.cos(pitch),
+            sinP = Math.sin(pitch)
+          const hx = sun.x,
+            hy = sun.y,
+            hz = sun.z + 1,
+            hLen = Math.hypot(hx, hy, hz) || 1
+          const pad = pr + 2,
+            maxDisc = (2 * pr + 1) * (2 * pr + 1),
+            maxHalo = Math.max(16, Math.ceil(PI2 * (pr + 2) * 3))
+
+          const dxA = new Int16Array(maxDisc),
+            dyA = new Int16Array(maxDisc)
+          const u0A = new Uint8Array(maxDisc),
+            vRowA = new Uint16Array(maxDisc)
+          const dotA = new Float64Array(maxDisc),
+            specA = new Float64Array(maxDisc)
+          const fresnelA = new Float64Array(maxDisc),
+            edgeA = new Float64Array(maxDisc)
+          const ringShA = new Float64Array(maxDisc),
+            hA = new Float64Array(maxDisc)
+          const baseEffA = new Float64Array(maxDisc),
+            litCA = new Float64Array(maxDisc),
+            albSA = new Float64Array(maxDisc)
+          const rimA = new Uint8Array(maxDisc),
+            nightColA = new Uint8Array(maxDisc)
+          const hdxA = new Int16Array(maxHalo),
+            hdyA = new Int16Array(maxHalo),
+            hStrA = new Uint8Array(maxHalo)
+          let n = 0,
+            hn = 0
+
+          for (let dy = -pad; dy <= pad; dy++) {
+            for (let dx = -pad; dx <= pad; dx++) {
+              const d = Math.hypot(dx, dy)
+              if (d <= pr) {
+                const nx = dx / pr,
+                  ny = dy / pr,
+                  nz = Math.sqrt(Math.max(0, 1 - nx * nx - ny * ny))
+                const dot = nx * sun.x + ny * sun.y + nz * sun.z
+                const bx = nx * cosT + ny * sinT,
+                  by = -nx * sinT + ny * cosT
+                const py3 = clamp(by * cosP - nz * sinP, -0.999, 0.999),
+                  pz3 = by * sinP + nz * cosP
+                const u0 = ((Math.atan2(bx, pz3) / PI2 + 1) % 1) * TEX_W
+                const vIdx = clamp(Math.floor((Math.asin(py3) / Math.PI + 0.5) * TEX_H), 0, TEX_H - 1)
+
+                let ringShadow = 0
+                if (hasRing && dot > -0.05 && Math.abs(lDotN) > 0.04) {
+                  const tHit = -(nx * rNx + ny * rNy + nz * rNz) / lDotN
+                  if (tHit > 0.01) {
+                    const rHit = Math.hypot(nx + sun.x * tHit, ny + sun.y * tHit, nz + sun.z * tHit)
+                    if (rHit >= ringInnerMult && rHit <= ringOuterMult) {
+                      const ru = (rHit - ringInnerMult) / (ringOuterMult - ringInnerMult)
+                      if (!((ru > 0.35 && ru < 0.44) || (ru > 0.75 && ru < 0.8))) {
+                        ringShadow = ru < 0.35 ? 0.78 : ru < 0.75 ? 0.6 : 0.34
+                      }
+                    }
+                  }
+                }
+
+                const edgeDist = d / pr,
+                  fres = Math.pow(1 - nz, 2.8)
+                const h = hash2(dx + 1024, dy + 1024, isHero ? 1301 : 1709)
+                const baseEff = dot - ringShadow * 0.68
+                dxA[n] = dx
+                dyA[n] = dy
+                u0A[n] = Math.floor(u0) & 255
+                vRowA[n] = vIdx * TEX_W
+                dotA[n] = dot
+                specA[n] = Math.pow(Math.max(0, (nx * hx + ny * hy + nz * hz) / hLen), 20)
+                fresnelA[n] = fres
+                edgeA[n] = edgeDist
+                ringShA[n] = ringShadow
+                hA[n] = h
+                baseEffA[n] = baseEff
+                litCA[n] = smoothstep(-0.06, 0.84, baseEff) * 0.78
+                albSA[n] = smoothstep(-0.04, 0.22, baseEff)
+                rimA[n] = fres > 0.62 && baseEff > 0.14 && h < fres * 1.25 ? 1 : 0
+                nightColA[n] =
+                  edgeDist > 0.92 && dot < -0.24 && (nx * sun.side < -0.14 || ny > 0.28) && h < 0.46
+                    ? h < 0.22
+                      ? ASTRAL_DK
+                      : RUST
+                    : VOID
+                n++
+              } else if (isHero && d <= pr + 1.95) {
+                const dot = (dx / d) * sun.x + (dy / d) * sun.y + 0.12 * sun.z
+                if (dot > 0.34) {
+                  const distOut = d - pr,
+                    p = clamp01((1 - distOut / 1.95) * (dot - 0.24) * 1.15)
+                  if (p >= 0.26 && hash2(dx + 2048, dy + 2048, 1907) < p) {
+                    hdxA[hn] = dx
+                    hdyA[hn] = dy
+                    hStrA[hn] = distOut < 1.1 && dot > 0.56 ? 1 : 0
+                    hn++
+                  }
+                }
+              }
+            }
+          }
+          return {
+            pr,
+            len: n,
+            dx: dxA.subarray(0, n),
+            dy: dyA.subarray(0, n),
+            u0: u0A.subarray(0, n),
+            vRow: vRowA.subarray(0, n),
+            dot: dotA.subarray(0, n),
+            spec: specA.subarray(0, n),
+            fresnel: fresnelA.subarray(0, n),
+            edgeDist: edgeA.subarray(0, n),
+            ringShadow: ringShA.subarray(0, n),
+            h: hA.subarray(0, n),
+            baseEff: baseEffA.subarray(0, n),
+            litC: litCA.subarray(0, n),
+            albS: albSA.subarray(0, n),
+            rim: rimA.subarray(0, n),
+            nightCol: nightColA.subarray(0, n),
+            haloLen: hn,
+            hdx: hdxA.subarray(0, hn),
+            hdy: hdyA.subarray(0, hn),
+            hStrong: hStrA.subarray(0, hn)
+          }
+        }
+
+        // Precomputed planetary ring SoA LUT with planet umbra & pre-resolved inks
+        function buildRingLUT(pr, tilt, sun, innerMult, outerMult, flat, style) {
+          const cosT = Math.cos(tilt),
+            sinT = Math.sin(tilt)
+          const rIn = pr * innerMult,
+            rOut = pr * outerMult,
+            pad = Math.ceil(rOut + 2)
+          const sinInc = clamp(flat, 0.12, 0.65),
+            cosInc = Math.sqrt(1 - sinInc * sinInc)
+          const rawBack = [],
+            rawFront = []
+
+          for (let dy = -pad; dy <= pad; dy++) {
+            for (let dx = -pad; dx <= pad; dx++) {
+              const rx = dx * cosT + dy * sinT,
+                ry = (-dx * sinT + dy * cosT) / flat
+              const dist = Math.hypot(rx, ry)
+              if (dist < rIn || dist > rOut) continue
+              const u = (dist - rIn) / (rOut - rIn)
+              if ((u > 0.35 && u < 0.44) || (u > 0.75 && u < 0.8)) continue
+
+              const tx = rx / pr,
+                ty = (ry / pr) * sinInc,
+                wz = (ry / pr) * cosInc
+              const wx = tx * cosT - ty * sinT,
+                wy = tx * sinT + ty * cosT
+              const b = wx * sun.x + wy * sun.y + wz * sun.z
+              const inShadow = b < 0 && b * b - (wx * wx + wy * wy + wz * wz - 1.0) > 0
+
+              const band = valueNoise2(u * 28.0, 2.7, 613),
+                fine = valueNoise2(u * 62.0, 7.1, 647)
+              const edgeFade = smoothstep(0, 0.06, u) * smoothstep(1.0, 0.9, u)
+              const baseDens =
+                (style === 'debris' ? 0.24 + band * 0.44 + fine * 0.18 : 0.38 + band * 0.44 + fine * 0.14) * edgeFade
+              if (baseDens < 0.18) continue
+
+              const jitter = hash2(dx + 4096, dy + 4096, 733)
+              const pickCol = (isLight) =>
+                inShadow
+                  ? isLight
+                    ? SLATE
+                    : jitter < 0.12
+                      ? UMBRA
+                      : DEEP
+                  : style === 'debris'
+                    ? u < 0.35
+                      ? band > 0.58
+                        ? GOLD
+                        : AMBER
+                      : u < 0.75
+                        ? band > 0.55
+                          ? STONE
+                          : RUST
+                        : jitter < 0.16
+                          ? CRIMSON
+                          : SLATE
+                    : style === 'icy'
+                      ? u < 0.35
+                        ? band > 0.56
+                          ? isLight
+                            ? TEAL_DK
+                            : IVORY
+                          : FROST
+                        : u < 0.75
+                          ? band > 0.6
+                            ? FROST
+                            : TEAL_LT
+                          : jitter < 0.18
+                            ? ASTRAL_LT
+                            : SLATE
+                      : u < 0.35
+                        ? band > 0.56
+                          ? isLight
+                            ? AMBER
+                            : SOLAR
+                          : GOLD
+                        : u < 0.75
+                          ? band > 0.58
+                            ? MIST
+                            : AMBER
+                          : jitter < 0.18
+                            ? ASTRAL_LT
+                            : RUST
+
+              ;(ry >= 0 ? rawFront : rawBack).push(
+                dx,
+                dy,
+                u,
+                Math.atan2(ry, rx),
+                inShadow ? baseDens * 0.32 : baseDens,
+                jitter,
+                pickCol(false),
+                pickCol(true)
+              )
+            }
+          }
+
+          const pack = (arr) => {
+            const len = arr.length / 8
+            const dx = new Int16Array(len),
+              dy = new Int16Array(len)
+            const u = new Float64Array(len),
+              phi = new Float64Array(len),
+              baseDens = new Float64Array(len),
+              jitter = new Float64Array(len)
+            const colDark = new Uint8Array(len),
+              colLight = new Uint8Array(len)
+            for (let i = 0, j = 0; i < len; i++, j += 8) {
+              dx[i] = arr[j]
+              dy[i] = arr[j + 1]
+              u[i] = arr[j + 2]
+              phi[i] = arr[j + 3]
+              baseDens[i] = arr[j + 4]
+              jitter[i] = arr[j + 5]
+              colDark[i] = arr[j + 6]
+              colLight[i] = arr[j + 7]
+            }
+            return { len, dx, dy, u, phi, baseDens, jitter, colDark, colLight }
+          }
+          return { back: pack(rawBack), front: pack(rawFront) }
+        }
+
+        function buildSecRingLUT(secR) {
+          const tilt = 0.34,
+            ct = Math.cos(tilt),
+            st = Math.sin(tilt)
+          const rIn = secR * 1.32,
+            rOut = secR * 2.02,
+            flat = 0.28,
+            pad = Math.ceil(rOut + 1)
+          const back = [],
+            front = []
+          for (let dy = -pad; dy <= pad; dy++) {
+            for (let dx = -pad; dx <= pad; dx++) {
+              const rx = dx * ct + dy * st,
+                ry = (-dx * st + dy * ct) / flat
+              const d = Math.hypot(rx, ry)
+              if (d < rIn || d > rOut) continue
+              const u = (d - rIn) / (rOut - rIn)
+              if ((u > 0.42 && u < 0.52) || hash2(dx + 512, dy + 512, 8117) > 0.62) continue
+              ;(ry >= 0 ? front : back).push(dx, dy, u < 0.42 ? 1 : 0)
+            }
+          }
+          const pack = (a) => {
+            const len = a.length / 3,
+              dx = new Int16Array(len),
+              dy = new Int16Array(len),
+              inner = new Uint8Array(len)
+            for (let i = 0, j = 0; i < len; i++, j += 3) {
+              dx[i] = a[j]
+              dy[i] = a[j + 1]
+              inner[i] = a[j + 2]
+            }
+            return { len, dx, dy, inner }
+          }
+          return { secR, back: pack(back), front: pack(front) }
+        }
+
+        // Tumbling faceted asteroid sprites (4 discrete angles, packed Int8 triplets)
+        function buildAsteroidSprites() {
+          const sizes = [3, 4, 5, 6],
+            sun = systemSpec.sun
+          return sizes.map((rad, sIdx) => {
+            const shapeSeed = 9001 + sIdx * 173,
+              frames = []
+            for (let f = 0; f < 4; f++) {
+              const ang = (f / 4) * PI2,
+                ca = Math.cos(ang),
+                sa = Math.sin(ang),
+                tmp = []
+              for (let dy = -rad - 1; dy <= rad + 1; dy++) {
+                for (let dx = -rad - 1; dx <= rad + 1; dx++) {
+                  const lx = dx * ca + dy * sa,
+                    ly = -dx * sa + dy * ca,
+                    a = Math.atan2(ly, lx)
+                  const rockR =
+                    rad * (0.76 + 0.24 * Math.sin(a * 3 + shapeSeed) + 0.14 * Math.cos(a * 5 - shapeSeed * 0.7))
+                  const dist = Math.hypot(lx, ly)
+                  if (dist > rockR) continue
+                  const nx = dx / Math.max(1, rockR),
+                    ny = dy / Math.max(1, rockR)
+                  const nz = Math.sqrt(Math.max(0.05, 1 - Math.min(0.95, nx * nx + ny * ny)))
+                  const dot = nx * sun.x + ny * sun.y + nz * sun.z
+                  const crater = Math.hypot(lx - rad * 0.22, ly + rad * 0.15) < rad * 0.28
+                  const col =
+                    crater && dot < 0.5
+                      ? VOID
+                      : dist > rockR - 1.1 && dot > 0.45
+                        ? FROST
+                        : dot > 0.5
+                          ? STONE
+                          : dot > 0.12
+                            ? SLATE
+                            : dot > -0.18
+                              ? UMBRA
+                              : VOID
+                  tmp.push(dx, dy, col)
+                }
+              }
+              frames.push(new Int8Array(tmp))
+            }
+            return frames
+          })
+        }
+
+        // Horizon ridge profiles
+        function ridgeHeight(x, layer, seedSalt) {
+          const u = x / Math.max(GW, 1)
+          const ew = Math.pow(Math.abs(u - 0.5) * 2, 1.9)
+          const as = state.active ? 0.86 : 1.0
+          const base = GH * (layer === 0 ? 0.115 : 0.068) * as + ew * GH * (layer === 0 ? 0.225 : 0.165) * as
+          const w1 = Math.sin(u * Math.PI * (2.6 + layer * 0.7) + seedSalt * 0.01) * GH * (0.028 - layer * 0.005)
+          const w2 = Math.sin(u * Math.PI * (6.4 + layer * 1.3) - seedSalt * 0.02) * GH * 0.013
+          const rock =
+            (fbm2(x * (0.032 + layer * 0.015), layer * 3.1, 2, seedSalt) - 0.5) * GH * (0.052 - layer * 0.008)
+          return Math.max(3 + (1 - layer) * 3, Math.round(base + w1 + w2 + rock * (0.45 + ew * 0.65)))
+        }
+
+        // Layer 4 foreground framing silhouettes
+        function buildForegroundFrame(side, maxW, maxH, sunSide, seedSalt, isEmpty) {
+          const isLeft = side < 0,
+            span = Math.max(16, maxW)
+          const cols = new Int16Array(Math.max(4, maxW)),
+            extras = [],
+            lanternPos = []
+
+          for (let i = 0; i < span; i++) {
+            const u = i / Math.max(1, span - 1)
+            let h
+            if (isLeft) {
+              if (u < 0.22)
+                h = maxH * (0.9 - (u / 0.22) * 0.12) + Math.round((fbm2(i * 0.14, 1.3, 2, seedSalt) - 0.5) * 4)
+              else if (u < 0.58) {
+                const p = (u - 0.22) / 0.36
+                h = maxH * (0.5 - p * 0.08) + (Math.floor(i / 6) % 2 === 0 && p < 0.88 ? Math.round(maxH * 0.055) : 0)
+              } else {
+                h =
+                  maxH * 0.38 * Math.pow(1 - (u - 0.58) / 0.42, 1.45) +
+                  (fbm2(i * 0.13, 4.7, 2, seedSalt + 17) - 0.5) * maxH * 0.18
+              }
+            } else {
+              if (u < 0.18) {
+                const p = u / 0.18
+                h =
+                  maxH * (0.96 - p * 0.18) +
+                  Math.sin(p * Math.PI) * maxH * 0.09 +
+                  (fbm2(i * 0.15, 2.9, 2, seedSalt + 31) - 0.5) * 5
+              } else if (u < 0.5) {
+                h = maxH * ((u - 0.18) / 0.32 < 0.44 ? 0.58 : 0.42) + (fbm2(i * 0.18, 6.1, 2, seedSalt + 53) - 0.5) * 5
+              } else {
+                h =
+                  maxH * 0.38 * Math.pow(1 - (u - 0.5) / 0.5, 1.55) +
+                  (fbm2(i * 0.12, 8.3, 2, seedSalt + 71) - 0.5) * maxH * 0.16
+              }
+            }
+            cols[i] = Math.max(0, Math.round(h))
+          }
+
+          if (isLeft && span >= 46) {
+            const lx = Math.round(span * 0.3),
+              postH = Math.max(12, Math.round(maxH * 0.25))
+            const rimCol = palette.isLight ? VOID : STONE
+            for (let y = 0; y <= postH; y++) {
+              extras.push(
+                { dx: lx, dy: -y, c: palette.fgMass },
+                { dx: lx + 1, dy: -y, c: y % 4 === 0 ? AMBER : rimCol }
+              )
+            }
+            for (let k = 0; k <= 6; k++) {
+              extras.push({ dx: lx + k, dy: -postH, c: k === 6 ? GOLD : palette.fgMass })
+              if (k === 6) extras.push({ dx: lx + k, dy: -postH + 1, c: STONE })
+            }
+            const bx = lx + 6,
+              by = -postH + 3
+            for (let dy = -1; dy <= 2; dy++) {
+              for (let dx = -2; dx <= 2; dx++) {
+                const isFrame = Math.abs(dx) === 2 || dy === -1 || dy === 2
+                extras.push({
+                  dx: bx + dx,
+                  dy: by + dy,
+                  c: isFrame ? palette.fgMass : dy === 0 && Math.abs(dx) <= 1 ? SOLAR : AMBER
+                })
+              }
+            }
+            extras.push({ dx: bx - 1, dy: by + 2, c: AMBER }, { dx: bx + 1, dy: by + 2, c: AMBER })
+            lanternPos.push({ dx: bx, dy: by, color: SOLAR, phase: 0.3, period: 3.6 })
+          }
+
+          if (!isLeft && span >= 46 && isEmpty) {
+            const px = Math.round(span * 0.2),
+              pilH = Math.max(16, Math.round(maxH * 0.32))
+            for (let y = 0; y <= pilH; y++) {
+              const hw = y < 4 ? 4 : y < pilH - 5 ? 3 : 4
+              for (let dx = -hw; dx <= hw; dx++) {
+                if (y > pilH - 3 && dx > 1) continue
+                const col =
+                  dx === -hw || y === pilH
+                    ? sunSide < 0
+                      ? palette.fgRim
+                      : STONE
+                    : dx === hw
+                      ? palette.fgShadow
+                      : palette.fgMass
+                extras.push({ dx: px + dx, dy: -y, c: col })
+              }
+              if (y > 6 && y < pilH - 7 && y % 5 === 0)
+                extras.push({ dx: px - 2, dy: -y, c: palette.isLight ? GOLD : TEAL_LT })
+            }
+            for (let k = 1; k <= 6; k++) {
+              extras.push(
+                { dx: px - 3 - k, dy: -pilH + 3, c: palette.fgMass },
+                { dx: px - 3 - k, dy: -pilH + 4, c: k % 2 === 0 ? palette.fgRimWarm : palette.fgRim }
+              )
+            }
+          }
+
+          return { side, maxW: span, maxH, cols, extras, lanternPos }
+        }
+
+        // Grounded horizon landmarks
+        function buildLandmark(kind, cx, baseY, h, litSide, rng) {
+          const pixels = [],
+            localBeacons = []
+          let beamAnchor = null
+          const put = (dx, dy, c) => pixels.push({ dx, dy, c })
+          const isLight = palette.isLight
+
+          const shadeStone = (f, n) =>
+            isLight
+              ? f < 0.28
+                ? n < 0.55
+                  ? DEEP
+                  : VOID
+                : f < 0.62
+                  ? n < 0.6
+                    ? UMBRA
+                    : SLATE
+                  : n < 0.72
+                    ? SLATE
+                    : STONE
+              : f < 0.24
+                ? n < 0.65
+                  ? STONE
+                  : SLATE
+                : f < 0.56
+                  ? n < 0.52
+                    ? SLATE
+                    : UMBRA
+                  : f < 0.8
+                    ? n < 0.45
+                      ? UMBRA
+                      : DEEP
+                    : VOID
+
+          if (kind === 'observatory') {
+            const domeR = Math.max(7, Math.round(h * 0.23)),
+              towerW = Math.round(domeR * 1.18),
+              baseW = Math.round(towerW * 1.78)
+            const domeCY = -h + domeR + 8,
+              spireX = (litSide < 0 ? 1 : -1) * Math.round(towerW * 0.84),
+              spireTop = domeCY - domeR - 13
+
+            for (let y = spireTop; y <= 0; y++) {
+              put(spireX, y, y < domeCY ? STONE : SLATE)
+              if (y === spireTop + 4 || y === spireTop + 9) {
+                put(spireX - 1, y, AMBER)
+                put(spireX + 1, y, AMBER)
+              }
+            }
+            put(spireX, spireTop - 1, GOLD)
+            localBeacons.push({
+              dx: spireX,
+              dy: spireTop - 1,
+              color: GOLD,
+              phase: rng() * 6,
+              period: 3.0,
+              important: true
+            })
+
+            for (let dy = -domeR; dy <= 1; dy++) {
+              const span = Math.floor(Math.sqrt(Math.max(0, domeR * domeR - dy * dy)))
+              for (let dx = -span; dx <= span; dx++) {
+                const n = hash2(cx + dx, baseY + domeCY + dy, 3101)
+                const litEdge = (litSide < 0 ? dx <= -span + 1 : dx >= span - 1) || dy === -domeR
+                const f = (litSide < 0 ? dx + span : span - dx) / Math.max(1, span * 2)
+                const col =
+                  dy === 1
+                    ? Math.abs(dx) % 2 === 0
+                      ? AMBER
+                      : GOLD
+                    : litEdge
+                      ? isLight
+                        ? STONE
+                        : n < 0.72
+                          ? FROST
+                          : STONE
+                      : Math.abs(dx) === Math.floor(span * 0.52)
+                        ? isLight
+                          ? SLATE
+                          : AMBER
+                        : shadeStone(f, n)
+                put(dx, domeCY + dy, col)
+              }
+            }
+
+            const slitDir = litSide < 0 ? -1 : 1
+            for (let k = 0; k < Math.floor(domeR * 0.72); k++) {
+              const sx = slitDir * Math.round(k * 0.45),
+                sy = domeCY - domeR + 1 + k
+              put(sx, sy, isLight ? STONE : VOID)
+              put(sx + slitDir, sy, isLight ? STONE : VOID)
+            }
+            for (let k = 1; k <= 6; k++) {
+              put(
+                slitDir * (1 + Math.round(k * 0.6)),
+                domeCY - domeR + 2 - Math.round(k * 0.7),
+                k === 6 ? SOLAR : k === 5 ? GOLD : AMBER
+              )
+            }
+            const lensX = slitDir * 5,
+              lensY = domeCY - domeR - 3
+            put(lensX, lensY, TEAL_LT)
+            localBeacons.push({ dx: lensX, dy: lensY, color: TEAL_LT, phase: 0.4, period: 4.2, important: true })
+            beamAnchor = { x: cx + lensX, y: baseY + lensY - 1, dirX: slitDir }
+
+            const shaftTop = domeCY + 2,
+              shaftH = Math.max(1, 4 - shaftTop)
+            for (let y = shaftTop; y <= 4; y++) {
+              const t = (y - shaftTop) / shaftH
+              const hw = Math.round(
+                t < 0.4 ? towerW + t * 3 : towerW * 1.18 + (t - 0.4) * (baseW - towerW * 1.18) * 1.7
+              )
+              const isCornice = Math.abs(t - 0.4) < 0.045 || y === shaftTop,
+                isCrenel = Math.abs(t - 0.36) < 0.04
+              for (let dx = -hw; dx <= hw; dx++) {
+                if (isCrenel && Math.abs(dx) >= hw - 1 && (dx & 1) === 0) continue
+                const n = hash2(cx + dx, baseY + y, 3119)
+                const f = (litSide < 0 ? dx + hw : hw - dx) / Math.max(1, hw * 2)
+                const col = isCornice
+                  ? Math.abs(dx) % 2 === 0
+                    ? GOLD
+                    : isLight
+                      ? SLATE
+                      : STONE
+                  : t > 0.56 && t < 0.86 && (Math.abs(dx) === 4 || Math.abs(dx) === 5)
+                    ? isLight
+                      ? STONE
+                      : VOID
+                    : (litSide < 0 && dx <= -hw + 1) || (litSide > 0 && dx >= hw - 1)
+                      ? isLight
+                        ? STONE
+                        : n < 0.65
+                          ? FROST
+                          : AMBER
+                      : shadeStone(f, n)
+                put(dx, y, col)
+              }
+            }
+            for (let wy = shaftTop + 4; wy < -4; wy += 6) {
+              const span = wy < shaftTop + 12 ? towerW - 3 : Math.round(towerW * 1.1)
+              for (let wx = -span; wx <= span; wx += 4) {
+                if (Math.abs(wx) === 4 || Math.abs(wx) === 5 || rng() >= 0.65) continue
+                const wCol = rng() < 0.7 ? SOLAR : AMBER
+                put(wx, wy, wCol)
+                if (rng() < 0.45)
+                  localBeacons.push({ dx: wx, dy: wy, color: wCol, phase: rng() * 8, period: 5.5 + rng() * 4 })
+              }
+            }
+          } else if (kind === 'lighthouse') {
+            const topY = -h,
+              lanternH = 6
+            for (let dy = 0; dy < 5; dy++) {
+              for (let dx = -dy; dx <= dy; dx++)
+                put(dx, topY - 4 + dy, dx * litSide > 0 ? (isLight ? SLATE : FROST) : isLight ? STONE : SLATE)
+            }
+            put(0, topY - 5, GOLD)
+            for (let dy = 1; dy <= lanternH; dy++) {
+              put(-4, topY + dy, isLight ? STONE : FROST)
+              put(4, topY + dy, SLATE)
+              for (let dx = -2; dx <= 2; dx++)
+                put(
+                  dx,
+                  topY + dy,
+                  Math.abs(dx) <= 1 && dy >= 2 && dy <= lanternH - 1 ? (isLight ? GOLD : IVORY) : AMBER
+                )
+            }
+            localBeacons.push({
+              dx: 0,
+              dy: topY + 3,
+              color: SOLAR,
+              phase: rng() * 5,
+              period: 2.6,
+              important: true,
+              isLantern: true
+            })
+            for (let dx = -6; dx <= 6; dx++) put(dx, topY + lanternH + 1, Math.abs(dx) % 2 === 0 ? GOLD : STONE)
+            for (let y = topY + lanternH + 2; y <= 4; y++) {
+              const t = (y - (topY + lanternH + 2)) / Math.max(1, 4 - (topY + lanternH + 2))
+              const hw = Math.round(4 + t * 5.8)
+              for (let dx = -hw; dx <= hw; dx++) {
+                const n = hash2(cx + dx, baseY + y, 3203)
+                const f = (litSide < 0 ? dx + hw : hw - dx) / Math.max(1, hw * 2)
+                const col =
+                  (litSide < 0 && dx === -hw) || (litSide > 0 && dx === hw)
+                    ? isLight
+                      ? STONE
+                      : FROST
+                    : y % 7 === 0
+                      ? AMBER
+                      : shadeStone(f, n)
+                put(dx, y, col)
+              }
+            }
+            put(0, Math.round(topY * 0.5), GOLD)
+            put(0, Math.round(topY * 0.25), AMBER)
+          } else {
+            const topY = -h
+            for (let y = topY; y <= 4; y++) {
+              const t = (y - topY) / Math.max(1, 4 - topY)
+              const outerW = Math.round(12 + t * 5.5 + (t < 0.14 ? 1 : 0))
+              const innerGap = Math.round(
+                (t < 0.28 ? Math.max(0, (t - 0.14) / 0.14) : 1.0) * (5.2 + (t > 0.35 ? 0.6 : 0))
+              )
+              for (let dx = -outerW; dx <= outerW; dx++) {
+                const adx = Math.abs(dx)
+                if ((t >= 0.18 && adx <= innerGap) || (t < 0.14 && adx <= 1) || (t < 0.06 && adx > outerW - 2)) continue
+                const n = hash2(cx + dx, baseY + y, 3307)
+                const isOuterLit = (litSide < 0 && dx <= -outerW + 1) || (litSide > 0 && dx >= outerW - 1)
+                const isInnerLit =
+                  t >= 0.18 && ((litSide < 0 && dx === innerGap + 1) || (litSide > 0 && dx === -(innerGap + 1)))
+                const isCap = y === topY || (t > 0.14 && t < 0.19) || (t > 0.5 && t < 0.54)
+                const isRuneVein = t > 0.28 && t < 0.86 && adx === Math.round((outerW + innerGap) * 0.52) && y % 3 !== 0
+                const f = (litSide < 0 ? dx + outerW : outerW - dx) / Math.max(1, outerW * 2)
+                const col = isRuneVein
+                  ? y % 6 === 0
+                    ? TEAL_LT
+                    : AMBER
+                  : isCap
+                    ? n < 0.58
+                      ? isLight
+                        ? STONE
+                        : FROST
+                      : GOLD
+                    : isOuterLit || isInnerLit
+                      ? isLight
+                        ? STONE
+                        : n < 0.65
+                          ? FROST
+                          : TEAL_LT
+                      : shadeStone(f, n)
+                put(dx, y, col)
+              }
+            }
+            localBeacons.push({
+              dx: 0,
+              dy: topY + Math.round(h * 0.48),
+              color: TEAL_LT,
+              phase: rng() * 6,
+              period: 3.4,
+              important: true,
+              isPortal: true
+            })
+          }
+
+          return { kind, cx, baseY, pixels, beacons: localBeacons, beamAnchor }
+        }
+
+        // Levitating sky-island sanctuaries
+        function buildSkySanctuary(cx, cy, groundY, litSide, rng) {
+          const halfW = 13 + Math.floor(rng() * 4),
+            h = 13 + Math.floor(rng() * 4)
+          const pixels = [],
+            isLight = palette.isLight
+          const put = (dx, dy, c) => pixels.push({ dx, dy, c })
+
+          for (let dy = 0; dy < h; dy++) {
+            const t = dy / h,
+              shift = Math.round(Math.sin(dy * 0.65 + cx) * 1.4)
+            const span = Math.max(
+              1,
+              Math.round(halfW * Math.pow(1 - t, 0.72)) + Math.round(Math.sin(dy * 2.3 + cx) * 1.3)
+            )
+            for (let dx = -span; dx <= span; dx++) {
+              const n = hash2(dx + 77, dy + 31, 4109)
+              const col =
+                dy === 0
+                  ? Math.abs(dx) >= span - 1
+                    ? isLight
+                      ? STONE
+                      : FROST
+                    : n < 0.52
+                      ? STONE
+                      : VERDANT
+                  : dy === 1
+                    ? n < 0.58
+                      ? STONE
+                      : SLATE
+                    : dy >= h - 3 && Math.abs(dx) <= 1
+                      ? dy === h - 1
+                        ? isLight
+                          ? TEAL_DK
+                          : IVORY
+                        : TEAL_LT
+                      : (litSide < 0 && dx <= -span + 1) || (litSide > 0 && dx >= span - 1)
+                        ? isLight
+                          ? STONE
+                          : FROST
+                        : n < 0.36
+                          ? SLATE
+                          : n < 0.68
+                            ? UMBRA
+                            : isLight
+                              ? DEEP
+                              : VOID
+              put(dx + shift, dy, col)
+            }
+          }
+
+          for (let dx = -5; dx <= 4; dx++) {
+            put(dx, -1, SLATE)
+            if (Math.abs(dx + 1) <= 3) put(dx, -2, Math.abs(dx + 1) === 3 ? (isLight ? STONE : FROST) : UMBRA)
+            if (Math.abs(dx + 1) <= 2) put(dx, -3, (dx + 1) * litSide > 0 ? STONE : SLATE)
+            if (Math.abs(dx + 1) <= 1) put(dx, -4, isLight ? STONE : FROST)
+          }
+          put(-1, -1, GOLD)
+          put(-1, -2, AMBER)
+          const mastX = litSide < 0 ? 6 : -6
+          for (let y = -1; y >= -8; y--) put(mastX, y, AMBER)
+          put(mastX, -9, GOLD)
+
+          const shards = [
+            { dx: -8, dy: h - 2, sz: 2, phase: rng() * 6 },
+            { dx: 8, dy: h - 1, sz: 2, phase: rng() * 6 },
+            { dx: -3, dy: h + 4, sz: 1, phase: rng() * 6 },
+            { dx: 4, dy: h + 6, sz: 1, phase: rng() * 6 }
+          ]
+          return { cx, cy, groundY, h, mastX, mastY: -9, pixels, shards, period: 7.4 + rng() * 3.2, offset: rng() * 10 }
+        }
+
+        // Build static sky, terrain heightmaps, landmarks & entities
+        function buildScene() {
+          const len = GW * GH
+          if (skyGrid.length !== len) {
+            skyGrid = new Uint8Array(len)
+            skyU32 = new Uint32Array(len)
+            scratchGrid = new Uint8Array(len)
+          } else skyGrid.fill(0)
+          if (horizonFar.length !== GW) {
+            calmX = new Float64Array(GW)
+            horizonFar = new Int16Array(GW)
+            horizonMid = new Int16Array(GW)
+            midStrata = new Float64Array(GW)
+          }
+          for (let x = 0; x < GW; x++) calmX[x] = getCalmMask(x)
+
+          const shimmerTmp = []
+          landmarks = []
+          skySanctuaries = []
+          asteroids = []
+          dustPool = []
+          observatoryAnchor = null
+          horShiftFar = horShiftMid = fgShiftX = fgShiftY = 9999
+          horCache.len = fgCache.len = 0
+
+          comp = computeComposition()
+          const { px, py, pr, secX, secY, secR, hasSec } = comp
+          const spec = systemSpec
+
+          if (!heroTex || heroTex._seed !== spec.seed) {
+            heroTex = bakePlanetTexture(spec.heroKind, spec, spec.texSeed)
+            heroTex._seed = spec.seed
+            secTex = bakePlanetTexture(spec.secKind, spec, spec.secSeed)
+            secTex._seed = spec.seed
+          }
+          if (!heroLUT || heroLUT.pr !== pr) {
+            heroLUT = buildPlanetLUT(
+              pr,
+              spec.tilt,
+              spec.sun,
+              spec.hasPlanetaryRing,
+              spec.ringInnerMult,
+              spec.ringOuterMult,
+              spec.ringFlat,
+              true
+            )
+            if (spec.hasPlanetaryRing) {
+              const rings = buildRingLUT(
+                pr,
+                spec.tilt,
+                spec.sun,
+                spec.ringInnerMult,
+                spec.ringOuterMult,
+                spec.ringFlat,
+                spec.ringStyle
+              )
+              ringBackLUT = rings.back
+              ringFrontLUT = rings.front
+            } else {
+              ringBackLUT = null
+              ringFrontLUT = null
+            }
+          }
+          if (hasSec) {
+            if (!secLUT || secLUT.pr !== secR)
+              secLUT = buildPlanetLUT(secR, -spec.tilt * 0.7, spec.sun, false, 0, 0, 0, false)
+            if (spec.secKind === 'distant_ringed' && (!secLUT.ring || secLUT.ring.secR !== secR))
+              secLUT.ring = buildSecRingLUT(secR)
+          } else secLUT = null
+          if (!asteroidSprites.length) asteroidSprites = buildAsteroidSprites()
+
+          const rng = makeRng(spec.horizonSeed)
+
+          // 1. Nebula rift
+          const nf = spec.nebulaFlavor
+          const nebCoreA = nf === 0 ? TEAL_LT : nf === 1 ? AMBER : GOLD
+          const nebCoreB = nf === 0 ? ASTRAL_LT : nf === 1 ? ASTRAL_LT : TEAL_LT
+          const nebMidA = nf === 0 ? TEAL_DK : nf === 1 ? RUST : TEAL_DK
+          const nebMidB = nf === 0 ? ASTRAL_DK : nf === 1 ? ASTRAL_DK : SLATE
+          const nebScale = palette.isLight ? 0.52 : 0.82
+          const invGW = 1 / Math.max(GW, 1),
+            invGH = 1 / Math.max(GH, 1),
+            invPr = 1 / Math.max(pr * 2.3, 1)
+
+          for (let y = 0; y < GH; y++) {
+            const ny = y * invGH,
+              row = y * GW
+            for (let x = 0; x < GW; x++) {
+              const calm = calmX[x]
+              if (calm < 0.08) continue
+              const nx = x * invGW
+              const distBand = Math.abs(
+                ny - (spec.nebulaOffset + (nx - 0.5) * spec.nebulaSlope + Math.sin(nx * 4.4 + spec.seed) * 0.072)
+              )
+              const env = Math.exp(-(distBand * distBand) / 0.011)
+              const dP = Math.hypot(x - px, (y - py) * 1.1) * invPr
+              const aura =
+                Math.exp(-dP * dP * 3.4) * 0.22 * smoothstep(pr * 1.22, pr * 1.95, Math.hypot(x - px, y - py))
+              const n1 = fbm2(x * 0.01, y * 0.013, 3, spec.texSeed + 101)
+              const n2 = fbm2(x * 0.022 + 8.3, y * 0.02 - 3.7, 2, spec.texSeed + 211)
+              const dustLane = smoothstep(0.5, 0.68, fbm2(x * 0.018 - 5.1, y * 0.024 + 2.8, 2, spec.texSeed + 317))
+              const raw =
+                (env * Math.pow(clamp01(n1 * 1.48 - 0.42), 1.85) + aura * Math.max(0, n2 - 0.36)) *
+                (1 - dustLane * 0.92)
+              const density = clamp01(raw * calm * nebScale)
+              if (density < 0.19 || hash2(x, y, 307) > density * 0.82) continue
+
+              const rHue = hash2(x, y, 409),
+                mixN = fbm2(x * 0.015 + 4.1, y * 0.017 + 1.9, 2, 419)
+              const col =
+                rHue < (density - 0.24) * 0.68
+                  ? mixN > 0.5
+                    ? nebCoreA
+                    : nebCoreB
+                  : rHue < density * 0.88
+                    ? mixN > 0.48
+                      ? nebMidA
+                      : nebMidB
+                    : DEEP
+              skyGrid[row + x] = col
+
+              const sr = hash2(x, y, 887)
+              if ((col === nebCoreA || col === nebCoreB) && sr < 0.04) {
+                shimmerTmp.push(row + x, mixN > 0.5 ? nebMidA : nebMidB, Math.floor(sr * 400) % 4, 0)
+              }
+            }
+          }
+
+          // 2. Distant tilted spiral galaxy
+          const gal = spec.galaxy,
+            gx0 = Math.round(gal.nx * GW),
+            gy0 = Math.round(gal.ny * GH)
+          if (
+            calmAt(gx0) > 0.68 &&
+            Math.hypot(gx0 - px, gy0 - py) > pr * 2.4 &&
+            (!hasSec || Math.hypot(gx0 - secX, gy0 - secY) > secR * 2.2)
+          ) {
+            const cg = Math.cos(gal.tilt),
+              sg = Math.sin(gal.tilt)
+            for (let dy = -gal.r; dy <= gal.r; dy++) {
+              for (let dx = -gal.r; dx <= gal.r; dx++) {
+                const rx = dx * cg + dy * sg,
+                  ry = (-dx * sg + dy * cg) / gal.flat,
+                  dist = Math.hypot(rx, ry)
+                if (dist > gal.r) continue
+                const u = dist / gal.r,
+                  arm = Math.cos(Math.atan2(ry, rx) * gal.arms - u * 6.8) * 0.5 + 0.5
+                const core = Math.exp(-u * u * 14),
+                  p = clamp01(core * 0.96 + Math.pow(arm, 2.4) * (1 - u) * 0.66)
+                if (p < 0.16) continue
+                const r = hash2(gx0 + dx, gy0 + dy, 5119)
+                if (r > p) continue
+                const tx = gx0 + dx,
+                  ty = gy0 + dy
+                if (tx >= 0 && tx < GW && ty >= 0 && ty < GH) {
+                  skyGrid[ty * GW + tx] =
+                    core > 0.52 ? palette.starBright : core > 0.22 ? GOLD : r < p * 0.45 ? ASTRAL_LT : ASTRAL_DK
+                }
+              }
+            }
+          }
+
+          // 3. Starfield & constellation lines
+          const starCount = Math.round(GW * GH * (state.active ? 0.0028 : 0.0038)),
+            navStars = []
+          for (let i = 0; i < starCount; i++) {
+            const sx = Math.floor(rng() * GW),
+              sy = Math.floor(rng() * GH * 0.84),
+              calm = calmX[sx]
+            if (calm < 0.22) {
+              if (rng() <= 0.06) skyGrid[sy * GW + sx] = DEEP
+              continue
+            }
+            if (rng() > calm) continue
+            const rCol = rng()
+            const col =
+              calm < 0.55
+                ? rCol < 0.72
+                  ? DEEP
+                  : UMBRA
+                : rCol < 0.46
+                  ? palette.starBright
+                  : rCol < 0.7
+                    ? palette.starSoft
+                    : rCol < 0.84
+                      ? palette.starCool
+                      : rCol < 0.94
+                        ? palette.starWarm
+                        : ASTRAL_LT
+            skyGrid[sy * GW + sx] = col
+
+            if (rCol > 0.968 && calm > 0.85 && sy < GH * 0.62 && Math.hypot(sx - px, sy - py) > pr * 2.5) {
+              navStars.push([sx, sy, col])
+              if (navStars.length <= 5 && sx > 2 && sx < GW - 2 && sy > 2 && sy < GH - 2) {
+                const dimCol = palette.isLight ? UMBRA : SLATE
+                if (skyGrid[sy * GW + sx - 1] === VOID) skyGrid[sy * GW + sx - 1] = dimCol
+                if (skyGrid[sy * GW + sx + 1] === VOID) skyGrid[sy * GW + sx + 1] = dimCol
+                if (skyGrid[(sy - 1) * GW + sx] === VOID) skyGrid[(sy - 1) * GW + sx] = dimCol
+                if (skyGrid[(sy + 1) * GW + sx] === VOID) skyGrid[(sy + 1) * GW + sx] = dimCol
+              }
+            }
+            if (calm > 0.72 && rng() < 0.08) {
+              const alt =
+                col === IVORY ? MIST : col === GOLD ? AMBER : col === FROST ? TEAL_DK : col === STONE ? SLATE : UMBRA
+              if (alt !== col) shimmerTmp.push(sy * GW + sx, alt, Math.floor(rng() * 4), 1)
+            }
+          }
+
+          if (navStars.length >= 3) {
+            for (let i = 0; i < Math.min(navStars.length, 6); i++) {
+              const [ax, ay] = navStars[i]
+              let best = -1,
+                bestD = 9999
+              for (let j = i + 1; j < navStars.length; j++) {
+                const d = Math.hypot(navStars[j][0] - ax, navStars[j][1] - ay)
+                if (d > 26 && d < 96 && d < bestD) {
+                  bestD = d
+                  best = j
+                }
+              }
+              if (best !== -1) {
+                const [bx, by] = navStars[best],
+                  steps = Math.floor(bestD)
+                for (let s = 7; s < steps - 7; s += 6) {
+                  const t = s / steps,
+                    cx = Math.round(ax + (bx - ax) * t),
+                    cy = Math.round(ay + (by - ay) * t)
+                  if (skyGrid[cy * GW + cx] === VOID) skyGrid[cy * GW + cx] = hash2(cx, cy, 555) < 0.55 ? DEEP : UMBRA
+                }
+              }
+            }
+          }
+
+          shLen = shimmerTmp.length / 4
+          shPos = new Int32Array(shLen)
+          shAlt = new Uint8Array(shLen)
+          shPhase = new Uint8Array(shLen)
+          shSlow = new Uint8Array(shLen)
+          for (let i = 0, j = 0; i < shLen; i++, j += 4) {
+            shPos[i] = shimmerTmp[j]
+            shAlt[i] = shimmerTmp[j + 1]
+            shPhase[i] = shimmerTmp[j + 2]
+            shSlow[i] = shimmerTmp[j + 3]
+          }
+
+          // 4. Far & mid ridge heightmaps + cached rock strata
+          horMaxH = 0
+          for (let x = 0; x < GW; x++) {
+            const hf = ridgeHeight(x, 0, spec.horizonSeed + 101)
+            const hm = ridgeHeight(x, 1, spec.horizonSeed + 203)
+            horizonFar[x] = hf
+            horizonMid[x] = hm
+            if (hf > horMaxH) horMaxH = hf
+            if (hm > horMaxH) horMaxH = hm
+            midStrata[x] = Math.sin(x * 0.055 + fbm2(x * 0.04, 1.2, 2, 2309) * 2.8) * 0.5 + 0.5
+          }
+
+          // 5. Grounded landmarks
+          const isEmpty = state.phase === 'empty' || (!state.active && state.phase !== 'error')
+          const gl = state.layout.gutterLeft / CELL,
+            gr = state.layout.gutterRight / CELL,
+            cr = state.layout.chatRight / CELL
+          const lmSpecs = []
+          if (isEmpty) {
+            lmSpecs.push(
+              { x: Math.round(GW * 0.13), kind: 'observatory' },
+              { x: Math.round(GW * 0.25), kind: 'arch_gate' },
+              { x: Math.round(GW * 0.77), kind: 'lighthouse' },
+              { x: Math.round(GW * 0.88), kind: 'observatory' }
+            )
+          } else {
+            if (gl >= 34) {
+              lmSpecs.push({ x: Math.round(gl * 0.42), kind: comp.heroOnRight ? 'observatory' : 'lighthouse' })
+              if (gl >= 76) lmSpecs.push({ x: Math.round(gl * 0.78), kind: 'arch_gate' })
+            }
+            if (gr >= 34) {
+              lmSpecs.push({ x: Math.round(cr + gr * 0.58), kind: comp.heroOnRight ? 'lighthouse' : 'observatory' })
+              if (gr >= 76) lmSpecs.push({ x: Math.round(cr + gr * 0.24), kind: 'arch_gate' })
+            }
+          }
+          for (const ls of lmSpecs) {
+            if (ls.x < 18 || ls.x >= GW - 18) continue
+            const baseY = GH - Math.max(6, horizonMid[ls.x] - 2)
+            const h = Math.round(clamp(GH * (ls.kind === 'observatory' ? 0.14 : 0.115) + rng() * GH * 0.035, 30, 58))
+            const lm = buildLandmark(ls.kind, ls.x, baseY, h, spec.sun.side, rng)
+            landmarks.push(lm)
+            if (lm.beamAnchor && !observatoryAnchor) observatoryAnchor = lm.beamAnchor
+          }
+
+          // 6. Layer 4 foreground framing planes
+          if (isEmpty) {
+            const fgW = Math.round(clamp(GW * 0.18, 72, 136)),
+              fgH = Math.round(clamp(GH * 0.29, 64, 118))
+            fgLeft = buildForegroundFrame(-1, fgW, fgH, spec.sun.side, spec.horizonSeed + 701, true)
+            fgRight = buildForegroundFrame(
+              1,
+              Math.round(fgW * 0.92),
+              Math.round(fgH * 1.06),
+              spec.sun.side,
+              spec.horizonSeed + 809,
+              true
+            )
+          } else {
+            const fgH = Math.round(clamp(GH * 0.22, 42, 86))
+            fgLeft =
+              gl >= 24
+                ? buildForegroundFrame(
+                    -1,
+                    Math.round(clamp(gl * 0.72, 22, 110)),
+                    fgH,
+                    spec.sun.side,
+                    spec.horizonSeed + 701,
+                    false
+                  )
+                : null
+            fgRight =
+              gr >= 24
+                ? buildForegroundFrame(
+                    1,
+                    Math.round(clamp(gr * 0.72, 22, 102)),
+                    Math.round(fgH * 1.05),
+                    spec.sun.side,
+                    spec.horizonSeed + 809,
+                    false
+                  )
+                : null
+          }
+
+          // 7. Floating sky-island sanctuaries
+          const sancAnchors = [],
+            ringReachPx = pr * (spec.hasPlanetaryRing ? spec.ringOuterMult : 1.55)
+          const isClearOfHero = (sx, sy) => Math.hypot((sx - px) * 0.9, (sy - py) * 1.6) > ringReachPx * 1.15
+          if (isEmpty) {
+            const lc = [
+              Math.round(GW * (comp.heroOnRight ? 0.15 : 0.1)),
+              Math.round(GH * (comp.heroOnRight ? 0.51 : 0.6))
+            ]
+            const rc = [
+              Math.round(GW * (comp.heroOnRight ? 0.9 : 0.85)),
+              Math.round(GH * (comp.heroOnRight ? 0.6 : 0.5))
+            ]
+            if (isClearOfHero(lc[0], lc[1])) sancAnchors.push(lc)
+            if (isClearOfHero(rc[0], rc[1])) sancAnchors.push(rc)
+          } else {
+            if (gl >= 52 && comp.heroOnRight) sancAnchors.push([Math.round(gl * 0.52), Math.round(GH * 0.54)])
+            if (gr >= 52 && !comp.heroOnRight) sancAnchors.push([Math.round(cr + gr * 0.48), Math.round(GH * 0.54)])
+          }
+          for (const [sx, sy] of sancAnchors) {
+            skySanctuaries.push(buildSkySanctuary(sx, sy, GH - horizonMid[clamp(sx, 0, GW - 1)], spec.sun.side, rng))
+          }
+
+          // 8. Tumbling asteroids
+          const astCount = Math.round(clamp(pr * 0.18, 6, 12))
+          for (let i = 0; i < astCount; i++) {
+            asteroids.push({
+              isRingShepherd: i < astCount - 2,
+              orbitR: pr * (spec.hasPlanetaryRing ? spec.ringOuterMult + 0.08 + rng() * 0.4 : 1.52 + rng() * 0.7),
+              flat: spec.ringFlat + (rng() - 0.5) * 0.1,
+              tilt: spec.tilt + (rng() - 0.5) * 0.24,
+              phase: rng() * PI2,
+              speed: (0.14 + rng() * 0.14) * (rng() < 0.85 ? 1 : -1),
+              spriteIdx: Math.floor(rng() * asteroidSprites.length),
+              tumbleSpeed: 1.4 + rng() * 2.0,
+              tumblePhase: rng() * 4,
+              x0: rng() * GW,
+              y0: GH * (0.14 + rng() * 0.52),
+              vx: (rng() < 0.5 ? 1 : -1) * (4.5 + rng() * 4.0),
+              vy: (rng() - 0.5) * 1.4
+            })
+          }
+
+          // 9. Caravel, orbital station, shuttles & stardust
+          caravelState = {
+            orbitR: pr * (spec.hasPlanetaryRing ? spec.ringOuterMult * 0.94 : 1.88),
+            flat: spec.astroFlat * 0.92,
+            tilt: spec.astroTilt,
+            period: 28,
+            phase: 0.75
+          }
+          const stX = hasSec
+            ? Math.round(secX + (secX < GW * 0.5 ? secR + 24 : -(secR + 24)))
+            : Math.round(px + (px > GW * 0.5 ? -(pr * 2.1) : pr * 2.1))
+          const stY = hasSec ? Math.round(secY + secR * 0.78) : Math.round(py - pr * 1.1)
+          stationState = { baseX: clamp(stX, 24, GW - 24), baseY: clamp(stY, 24, GH * 0.58), bobAmp: 3.0, period: 11.5 }
+
+          let bestObsDist = Infinity
+          for (const lm of landmarks) {
+            if (!lm.beamAnchor) continue
+            const d = Math.hypot(lm.beamAnchor.x - stationState.baseX, lm.beamAnchor.y - stationState.baseY)
+            if (d < bestObsDist) {
+              bestObsDist = d
+              observatoryAnchor = lm.beamAnchor
+            }
+          }
+          shuttlePair = { period: 22, phase: 0.35 }
+
+          const dustTotal = Math.round(clamp((GW * GH) / 9200, 14, 34))
+          for (let i = 0; i < dustTotal; i++) {
+            const layer = i % 2
+            dustPool.push({
+              x: rng() * GW,
+              y: rng() * GH * 0.84,
+              speed: layer === 0 ? 3.2 + rng() * 1.8 : 8.5 + rng() * 3.5,
+              layer,
+              color: layer === 0 ? (palette.isLight ? UMBRA : MIST) : rng() < 0.55 ? GOLD : TEAL_LT
+            })
+          }
+
+          remapCaches()
+        }
+
+        // ---------- Fast Uint32Array Drawing Helpers ----------
+        function setPx(x, y, colIdx) {
+          const ix = x | 0,
+            iy = y | 0
+          if (ix < 0 || ix >= GW || iy < 0 || iy >= GH) return
+          imgU32[iy * GW + ix] = palette.u32[colIdx]
+        }
+
+        function isBehindHeroPlanet(x, y, hcx, hcy, pr) {
+          const dx = x - hcx,
+            dy = y - hcy
+          return dx * dx + dy * dy <= pr * pr
+        }
+
+        // Woodcut-tuned stochastic stipple ramp sampler (drops shadow cleanly into VOID crevices!)
+        function sampleRamp(ramp, val, rand) {
+          const v = clamp01(val)
+          if (v < 0.08) return VOID
+          const pos = v * (ramp.length - 1)
+          const idx = Math.floor(pos)
+          const frac = pos - idx
+          return idx < ramp.length - 1 && rand < frac ? ramp[idx + 1] : ramp[idx]
+        }
+
+        const RAMPS = {
+          gas0: [VOID, DEEP, UMBRA, RUST, AMBER, GOLD, SOLAR, IVORY],
+          gas1: [VOID, DEEP, UMBRA, SLATE, ASTRAL_DK, ASTRAL_LT, MIST, IVORY],
+          gas2: [VOID, DEEP, UMBRA, SLATE, TEAL_DK, TEAL_LT, FROST, IVORY],
+          eye: [VOID, RUST, CRIMSON, AMBER, GOLD, SOLAR],
+          ocean: [VOID, DEEP, UMBRA, TEAL_DK, TEAL_LT, FROST],
+          land: [VOID, DEEP, UMBRA, TEAL_DK, VERDANT, STONE, MIST],
+          mtn: [VOID, DEEP, UMBRA, SLATE, STONE, MIST],
+          ice: [VOID, DEEP, SLATE, TEAL_DK, MIST, FROST, IVORY],
+          cryo: [VOID, DEEP, TEAL_DK, SLATE, TEAL_LT, MIST, FROST, IVORY],
+          cryoRift: [VOID, DEEP, ASTRAL_DK, TEAL_DK, TEAL_LT, FROST],
+          basalt: [VOID, VOID, DEEP, DEEP, UMBRA, SLATE],
+          magma: [DEEP, RUST, CRIMSON, CRIMSON, AMBER, GOLD, SOLAR],
+          desert: [VOID, DEEP, UMBRA, RUST, AMBER, GOLD, SOLAR],
+          canyon: [VOID, VOID, DEEP, RUST, AMBER],
+          relic: [VOID, VOID, DEEP, UMBRA, SLATE, STONE],
+          relicGrid: [DEEP, RUST, AMBER, GOLD, SOLAR],
+          moon: [VOID, VOID, DEEP, UMBRA, SLATE, STONE, IVORY],
+          crimson: [VOID, DEEP, RUST, CRIMSON, AMBER, GOLD],
+          cloud: [VOID, DEEP, SLATE, MIST, FROST, IVORY]
+        }
+
+        const KIND_ID = {
+          gas_giant: 0,
+          terran: 1,
+          volcanic: 2,
+          cryo: 3,
+          desert: 4,
+          relic: 5,
+          crimson_dwarf: 6,
+          cratered_moon: 7,
+          binary_twin: 7
+        }
+
+        // Shade & draw 3D rotating planet
+        function drawRotatingPlanet(lut, tex, kind, cx, cy, rotAngle, cloudAngle, isHero, transitSpots, tLen) {
+          if (!lut || !tex) return
+          const u32 = palette.u32,
+            isLight = palette.isLight
+          const { albedo, mat, clouds, glow } = tex
+          const gasFlavor = systemSpec.gasFlavor,
+            kId = KIND_ID[kind] ?? 8
+          const rotShift = ((Math.floor((rotAngle / PI2) * TEX_W) % TEX_W) + TEX_W) & 255
+          const cloudShift = ((Math.floor((cloudAngle / PI2) * TEX_W) % TEX_W) + TEX_W) & 255
+
+          if (isHero && lut.haloLen) {
+            const haloA =
+              kId === 1 || kId === 3 ? TEAL_LT : kId === 2 ? CRIMSON : kId === 0 && gasFlavor === 1 ? ASTRAL_LT : FROST
+            const haloB = kId === 1 || kId === 3 ? TEAL_DK : kId === 2 ? RUST : ASTRAL_DK
+            const { hdx, hdy, hStrong, haloLen } = lut
+            for (let i = 0; i < haloLen; i++) {
+              const gx = cx + hdx[i],
+                gy = cy + hdy[i]
+              if (gx >= 0 && gx < GW && gy >= 0 && gy < GH) imgU32[gy * GW + gx] = u32[hStrong[i] ? haloA : haloB]
+            }
+          }
+
+          const {
+            len,
+            dx: dxA,
+            dy: dyA,
+            u0: u0A,
+            vRow: vRowA,
+            dot: dotA,
+            spec: specA,
+            fresnel: fresA,
+            edgeDist: edgeA,
+            ringShadow: rShA,
+            h: hA,
+            baseEff: bEffA,
+            litC: litCA,
+            albS: albSA,
+            rim: rimA,
+            nightCol: nightColA
+          } = lut
+          const hasClouds = kId === 1 || kId === 2 || kId === 4
+          const hasGlow = kId === 1 || kId === 2 || kId === 3 || kId === 5 || kId === 6
+          const gasRamp = gasFlavor === 0 ? RAMPS.gas0 : gasFlavor === 1 ? RAMPS.gas1 : RAMPS.gas2
+
+          for (let i = 0; i < len; i++) {
+            const pdx = dxA[i],
+              pdy = dyA[i],
+              gx = cx + pdx,
+              gy = cy + pdy
+            if (gx < 0 || gx >= GW || gy < 0 || gy >= GH) continue
+
+            let moonShadow = 0
+            const pDot = dotA[i]
+            if (tLen && pDot > 0.04) {
+              for (let s = 0; s < tLen; s++) {
+                const sp = transitSpots[s],
+                  sx = pdx - sp.dx,
+                  sy = pdy - sp.dy
+                if (sx > -sp.r && sx < sp.r && sy > -sp.r && sy < sp.r) {
+                  const sd = Math.hypot(sx, sy)
+                  if (sd < sp.r) {
+                    moonShadow = sd < sp.r * 0.65 ? 0.85 : 0.48
+                    break
+                  }
+                }
+              }
+            }
+
+            const hasMoonSh = moonShadow > rShA[i]
+            const totalShadow = hasMoonSh ? moonShadow : rShA[i]
+            const effDot = hasMoonSh ? pDot - moonShadow * 0.68 : bEffA[i]
+
+            // Fast night-side exit for dark mode when no glow is possible
+            if (!isLight && effDot <= -0.06 && !hasGlow) {
+              imgU32[gy * GW + gx] = u32[nightColA[i]]
+              continue
+            }
+
+            const vRow = vRowA[i],
+              u0 = u0A[i],
+              tIdx = vRow + ((u0 + rotShift) & 255)
+            const gByte = hasGlow ? glow[tIdx] : 0
+            if (!isLight && effDot <= -0.06 && gByte <= 61) {
+              imgU32[gy * GW + gx] = u32[nightColA[i]]
+              continue
+            }
+
+            const alb = albedo[tIdx] / 255,
+              m = mat[tIdx],
+              gVal = gByte / 255,
+              r = hA[i]
+            let col = VOID
+
+            if (isLight) {
+              if (edgeA[i] > 0.968 && r < 0.85) col = STONE
+              else if (gVal > 0.3 && effDot < 0.02 && r < gVal * 0.9) col = kId === 2 ? CRIMSON : GOLD
+              else {
+                const shade = clamp01(0.72 - effDot * 0.78 + (1 - alb) * 0.28 + totalShadow * 0.48)
+                const tint =
+                  kId === 1
+                    ? m <= 1
+                      ? TEAL_DK
+                      : VERDANT
+                    : kId === 3
+                      ? TEAL_DK
+                      : kId === 2
+                        ? CRIMSON
+                        : kId === 0 && m === 3
+                          ? CRIMSON
+                          : AMBER
+                if (shade < 0.24) col = r < shade * 0.55 ? DEEP : VOID
+                else if (shade < 0.6) {
+                  const k = (shade - 0.24) / 0.36
+                  col = r < k * 0.78 ? (r < k * 0.44 ? tint : DEEP) : VOID
+                } else {
+                  const k = (shade - 0.6) / 0.4
+                  col = r < 0.48 + k * 0.46 ? (r < k * 0.8 ? STONE : UMBRA) : DEEP
+                }
+              }
+            } else {
+              const cld = hasClouds && effDot > -0.04 ? clouds[vRow + ((u0 + cloudShift) & 255)] / 255 : 0
+              if (gVal > 0.24 && effDot < 0.04) {
+                if (kId === 2) col = sampleRamp(RAMPS.magma, gVal * 1.12, r)
+                else if (kId === 1) col = r < gVal * 1.05 ? (gVal > 0.65 ? SOLAR : GOLD) : VOID
+                else if (kId === 3) col = r < gVal * 0.9 ? (r < gVal * 0.42 ? VERDANT : TEAL_LT) : VOID
+                else if (kId === 5) col = r < gVal * 0.94 ? (gVal > 0.74 ? SOLAR : TEAL_LT) : VOID
+                else col = r < gVal * 0.78 ? CRIMSON : VOID
+              } else if (cld > 0.38 && r < (cld - 0.24) * 1.42) {
+                const cLum = clamp01((effDot + 0.08) * 0.94 + cld * 0.2 - totalShadow * 0.42)
+                col =
+                  kId === 2
+                    ? sampleRamp(RAMPS.basalt, cLum * 0.72, r)
+                    : kId === 4
+                      ? sampleRamp(RAMPS.desert, cLum * 0.88, r)
+                      : sampleRamp(RAMPS.cloud, cLum, r)
+              } else if (hasMoonSh ? fresA[i] > 0.62 && effDot > 0.14 && r < fresA[i] * 1.25 : rimA[i]) {
+                col =
+                  kId === 1 || kId === 3
+                    ? effDot > 0.44
+                      ? IVORY
+                      : TEAL_LT
+                    : kId === 2
+                      ? effDot > 0.44
+                        ? SOLAR
+                        : CRIMSON
+                      : kId === 0 && gasFlavor === 1
+                        ? effDot > 0.46
+                          ? IVORY
+                          : ASTRAL_LT
+                        : effDot > 0.48
+                          ? IVORY
+                          : MIST
+              } else if (effDot > -0.06) {
+                const pSpec = specA[i]
+                const litC = hasMoonSh ? smoothstep(-0.06, 0.84, effDot) * 0.78 : litCA[i]
+                const albS = hasMoonSh ? smoothstep(-0.04, 0.22, effDot) : albSA[i]
+                const lum = clamp01(
+                  litC + alb * 0.38 * albS + (kId === 1 && m <= 1 ? pSpec * 0.56 : 0) - totalShadow * 0.38
+                )
+                if (kId === 0) col = m === 3 ? sampleRamp(RAMPS.eye, lum * 1.08, r) : sampleRamp(gasRamp, lum, r)
+                else if (kId === 1) {
+                  col =
+                    m === 3
+                      ? sampleRamp(RAMPS.ice, lum * 1.04, r)
+                      : m === 0 || m === 1
+                        ? pSpec > 0.34 && effDot > 0.42 && r < pSpec * 1.25
+                          ? IVORY
+                          : sampleRamp(RAMPS.ocean, lum * (m === 1 ? 1.1 : 0.9), r)
+                        : m === 2
+                          ? sampleRamp(RAMPS.land, lum * 0.98, r)
+                          : sampleRamp(RAMPS.mtn, lum * 0.96, r)
+                } else if (kId === 2)
+                  col =
+                    m === 2 ? sampleRamp(RAMPS.magma, clamp01(alb * 0.96), r) : sampleRamp(RAMPS.basalt, lum * 0.72, r)
+                else if (kId === 3)
+                  col = m === 2 ? sampleRamp(RAMPS.cryoRift, lum * 0.96, r) : sampleRamp(RAMPS.cryo, lum * 1.02, r)
+                else if (kId === 4)
+                  col =
+                    m === 3
+                      ? sampleRamp(RAMPS.ice, lum * 1.04, r)
+                      : m === 2
+                        ? sampleRamp(RAMPS.canyon, lum * 0.62, r)
+                        : sampleRamp(RAMPS.desert, lum * 0.98, r)
+                else if (kId === 5)
+                  col =
+                    m === 2
+                      ? sampleRamp(RAMPS.relicGrid, clamp01(0.36 + lum * 0.74), r)
+                      : sampleRamp(RAMPS.relic, lum * 0.9, r)
+                else if (kId === 6) col = sampleRamp(RAMPS.crimson, lum, r)
+                else if (kId === 7) col = sampleRamp(RAMPS.moon, lum, r)
+                else col = sampleRamp(RAMPS.cryo, lum, r)
+              } else col = nightColA[i]
+            }
+            imgU32[gy * GW + gx] = u32[col]
+          }
+        }
+
+        function drawSecondaryExtras(scx, scy, secR, t, frontPass, speedMult) {
+          const kind = systemSpec.secKind
+          if (kind === 'distant_ringed' && secLUT && secLUT.ring) {
+            const ring = frontPass ? secLUT.ring.front : secLUT.ring.back
+            const cIn = palette.isLight ? AMBER : FROST,
+              cOut = palette.isLight ? SLATE : TEAL_LT,
+              u32 = palette.u32
+            const { len, dx, dy, inner } = ring
+            for (let i = 0; i < len; i++) {
+              const gx = scx + dx[i],
+                gy = scy + dy[i]
+              if (gx >= 0 && gx < GW && gy >= 0 && gy < GH) imgU32[gy * GW + gx] = u32[inner[i] ? cIn : cOut]
+            }
+          } else if (kind === 'binary_twin') {
+            const th = t * 0.32 * speedMult + 1.4
+            if (Math.sin(th) >= 0 !== frontPass) return
+            const mx = Math.round(scx + Math.cos(th) * (secR * 1.75)),
+              my = Math.round(scy + Math.sin(th) * (secR * 0.55))
+            const mr = Math.max(3, Math.round(secR * 0.32)),
+              sun = systemSpec.sun,
+              cHi = palette.isLight ? STONE : GOLD
+            for (let dy = -mr; dy <= mr; dy++) {
+              for (let dx = -mr; dx <= mr; dx++) {
+                if (dx * dx + dy * dy > mr * mr) continue
+                const nx = dx / mr,
+                  ny = dy / mr
+                const dot = nx * sun.x + ny * sun.y + Math.sqrt(Math.max(0, 1 - nx * nx - ny * ny)) * sun.z
+                setPx(mx + dx, my + dy, dot > 0.35 ? cHi : dot > -0.1 ? AMBER : DEEP)
+              }
+            }
+          }
+        }
+
+        function drawRings(lut, cx, cy, t, speedMult) {
+          if (!lut || !lut.len) return
+          const u32 = palette.u32,
+            cols = palette.isLight ? lut.colLight : lut.colDark
+          const spin = t * 0.16 * speedMult
+          const { len, dx, dy, u, phi, baseDens, jitter } = lut
+          for (let i = 0; i < len; i++) {
+            const gx = cx + dx[i],
+              gy = cy + dy[i]
+            if (gx < 0 || gx >= GW || gy < 0 || gy >= GH) continue
+            const ui = u[i]
+            const dens = baseDens[i] + Math.sin(phi[i] * 7.0 - spin * (1.65 - ui * 0.85) + ui * 14.0) * 0.11
+            if (dens < 0.15 || jitter[i] > dens) continue
+            imgU32[gy * GW + gx] = u32[cols[i]]
+          }
+        }
+
+        // Brass astrolabe gimbals & cardinal medallions
+        function drawAstrolabe(cx, cy, t, frontPass, speedMult) {
+          const pr = comp.pr,
+            spec = systemSpec,
+            astroR = pr * spec.astroRMult,
+            flat = spec.astroFlat
+          const cosA = Math.cos(spec.astroTilt),
+            sinA = Math.sin(spec.astroTilt)
+          const precess = t * 0.085 * speedMult
+          const isWork = state.phase === 'working',
+            isWait = state.phase === 'waiting',
+            isErr = state.phase === 'error'
+          const steps = Math.round(astroR * 6.8),
+            tickMod = Math.max(4, Math.round(steps / 24))
+          const litOffset = spec.sun.side < 0 ? 2.1 : -0.9,
+            underCol = palette.isLight ? STONE : DEEP
+          const precessStep = Math.round((precess / PI2) * steps)
+
+          for (let i = 0; i < steps; i++) {
+            const theta = (i / steps) * PI2
+            if (frontPass !== Math.sin(theta) >= 0) continue
+            const rTh = (((theta - precess) % PI2) + PI2) % PI2
+            if ((rTh > 0.56 && rTh < 0.72) || (rTh > 3.64 && rTh < 3.84)) continue
+
+            const ex = Math.cos(theta) * astroR,
+              ey = Math.sin(theta) * astroR * flat
+            const gx = Math.round(cx + ex * cosA - ey * sinA),
+              gy = Math.round(cy + ex * sinA + ey * cosA)
+            if (!frontPass && isBehindHeroPlanet(gx, gy, cx, cy, pr)) continue
+
+            const lit = Math.cos(theta + litOffset)
+            setPx(gx, gy, lit > 0.36 ? GOLD : lit > -0.18 ? AMBER : RUST)
+            if ((i & 1) === 0) {
+              if (lit > 0.42) setPx(gx, gy - 1, lit > 0.72 ? SOLAR : GOLD)
+              else if (lit < -0.25) setPx(gx, gy + 1, underCol)
+            }
+
+            if (((i - precessStep + steps * 4) % steps) % tickMod === 0) {
+              const tx = Math.cos(theta) * (astroR + 4),
+                ty = Math.sin(theta) * (astroR + 4) * flat
+              const gx2 = Math.round(cx + tx * cosA - ty * sinA),
+                gy2 = Math.round(cy + tx * sinA + ty * cosA)
+              const tCol = lit > 0.15 ? GOLD : AMBER
+              setPx(Math.round((gx + gx2) * 0.5), Math.round((gy + gy2) * 0.5), tCol)
+              setPx(gx2, gy2, tCol)
+            }
+          }
+
+          if (spec.dualGimbal) {
+            const mR = pr * 1.44,
+              mSteps = Math.round(mR * 6.0),
+              counterSpin = -t * 0.11 * speedMult
+            for (let i = 0; i < mSteps; i += 3) {
+              const theta = (i / mSteps) * PI2 + counterSpin
+              if (frontPass !== Math.cos(theta) >= 0.08) continue
+              const ex = Math.sin(theta) * mR * 0.45,
+                ey = Math.cos(theta) * mR * 1.06
+              const gx = Math.round(cx + ex * cosA - ey * sinA),
+                gy = Math.round(cy + ex * sinA + ey * cosA)
+              if (!frontPass && isBehindHeroPlanet(gx, gy, cx, cy, pr)) continue
+              setPx(gx, gy, i % 9 === 0 ? palette.runeInk : ASTRAL_LT)
+            }
+          }
+
+          for (let k = 0; k < 4; k++) {
+            const theta = precess + k * Math.PI * 0.5
+            if (frontPass !== Math.sin(theta) >= 0) continue
+            const ex = Math.cos(theta) * astroR,
+              ey = Math.sin(theta) * astroR * flat
+            const nx = Math.round(cx + ex * cosA - ey * sinA),
+              ny = Math.round(cy + ex * sinA + ey * cosA)
+            if (!frontPass && isBehindHeroPlanet(nx, ny, cx, cy, pr)) continue
+
+            for (let dy = -3; dy <= 3; dy++) {
+              const span = 3 - Math.abs(dy)
+              for (let dx = -span; dx <= span; dx++) setPx(nx + dx, ny + dy, VOID)
+            }
+            setPx(nx, ny - 3, GOLD)
+            setPx(nx, ny + 3, GOLD)
+            setPx(nx - 3, ny, GOLD)
+            setPx(nx + 3, ny, GOLD)
+            setPx(nx - 1, ny - 1, GOLD)
+            setPx(nx + 1, ny - 1, GOLD)
+            setPx(nx - 1, ny + 1, GOLD)
+            setPx(nx + 1, ny + 1, GOLD)
+            setPx(nx, ny - 1, AMBER)
+            setPx(nx, ny + 1, AMBER)
+            setPx(nx - 1, ny, AMBER)
+            setPx(nx + 1, ny, AMBER)
+            const pulse = Math.floor(t * (isWork ? 3.5 : isWait ? 1.8 : 0.9) + k * 0.75) % 4
+            setPx(
+              nx,
+              ny,
+              isErr
+                ? pulse === 0
+                  ? CRIMSON
+                  : AMBER
+                : pulse === 0
+                  ? isWork || isWait
+                    ? IVORY
+                    : SOLAR
+                  : palette.runeInk
+            )
+          }
+
+          if (isWork && !state.reducedMotion) {
+            for (let k = 0; k < 2; k++) {
+              const th = (t * 1.55 + k * Math.PI) % PI2
+              if (frontPass !== Math.sin(th) >= 0) continue
+              for (let s = 0; s < 4; s++) {
+                const st = th - s * 0.045,
+                  ex = Math.cos(st) * astroR,
+                  ey = Math.sin(st) * astroR * flat
+                const rx = Math.round(cx + ex * cosA - ey * sinA),
+                  ry = Math.round(cy + ex * sinA + ey * cosA)
+                if (!frontPass && isBehindHeroPlanet(rx, ry, cx, cy, pr)) continue
+                setPx(rx, ry, s === 0 ? IVORY : s === 1 ? SOLAR : GOLD)
+              }
+            }
+          }
+        }
+
+        // Orbiting 3D moons (zero per-frame allocations)
+        function updateMoonStates(cx, cy, t, speedMult) {
+          const pr = comp.pr,
+            sun = systemSpec.sun,
+            scaleR = clamp(pr / 52, 0.65, 1.15)
+          transitCount = 0
+          for (let i = 0; i < moonPool.length; i++) {
+            const ms = moonPool[i],
+              m = ms.m
+            const th = m.phase + t * m.speed * speedMult,
+              rOrb = pr * m.orbitMult
+            const ct = Math.cos(m.tilt),
+              st = Math.sin(m.tilt)
+            const ex = Math.cos(th) * rOrb,
+              ey = Math.sin(th) * rOrb * m.flat
+            const cosInc = Math.sqrt(1 - Math.pow(clamp(m.flat, 0.15, 0.65), 2))
+            const dx = ex * ct - ey * st,
+              dy = ex * st + ey * ct,
+              z = Math.sin(th) * rOrb * cosInc
+            const isFront = z >= 0,
+              wx = dx / pr,
+              wy = dy / pr,
+              wz = z / pr
+            const b = wx * sun.x + wy * sun.y + wz * sun.z
+            const inEclipse = b < 0 && b * b - (wx * wx + wy * wy + wz * wz - 1.02) > 0
+            if (isFront && !inEclipse && Math.hypot(dx, dy) < pr * 1.1) {
+              const shX = dx - sun.x * z * 0.45,
+                shY = dy - sun.y * z * 0.45
+              if (Math.hypot(shX, shY) < pr * 0.94) {
+                const tp = transitPool[transitCount++]
+                tp.dx = shX
+                tp.dy = shY
+                tp.r = Math.max(2.2, m.r * 0.72)
+              }
+            }
+            ms.x = Math.round(cx + dx)
+            ms.y = Math.round(cy + dy)
+            ms.r = Math.max(3, Math.round(m.r * scaleR))
+            ms.isFront = isFront
+            ms.inEclipse = inEclipse
+          }
+        }
+
+        function drawMoons(cx, cy, frontPass) {
+          const pr = comp.pr,
+            sun = systemSpec.sun,
+            isLight = palette.isLight
+          for (let i = 0; i < moonPool.length; i++) {
+            const ms = moonPool[i]
+            if (ms.isFront !== frontPass) continue
+            const r = ms.r,
+              kind = ms.m.kind,
+              seed = ms.m.seed
+            for (let dy = -r; dy <= r; dy++) {
+              for (let dx = -r; dx <= r; dx++) {
+                if (dx * dx + dy * dy > r * r) continue
+                const gx = ms.x + dx,
+                  gy = ms.y + dy
+                if (!frontPass && isBehindHeroPlanet(gx, gy, cx, cy, pr)) continue
+                const nx = dx / r,
+                  ny = dy / r
+                const dot = nx * sun.x + ny * sun.y + Math.sqrt(Math.max(0, 1 - nx * nx - ny * ny)) * sun.z
+                const h = hash2(dx + seed, dy + seed, 2801)
+                const col = ms.inEclipse
+                  ? dot > 0.25
+                    ? h < 0.55
+                      ? CRIMSON
+                      : RUST
+                    : h < 0.35
+                      ? RUST
+                      : VOID
+                  : isLight
+                    ? dot > 0.45
+                      ? VOID
+                      : dot > 0.05
+                        ? h < 0.5
+                          ? DEEP
+                          : VOID
+                        : STONE
+                    : dot > 0.5
+                      ? kind === 'icy'
+                        ? FROST
+                        : kind === 'amber'
+                          ? GOLD
+                          : kind === 'volcanic'
+                            ? AMBER
+                            : IVORY
+                      : dot > 0.14
+                        ? kind === 'icy'
+                          ? h < 0.65
+                            ? TEAL_LT
+                            : MIST
+                          : kind === 'volcanic'
+                            ? h < 0.45
+                              ? CRIMSON
+                              : STONE
+                            : kind === 'amber'
+                              ? h < 0.65
+                                ? AMBER
+                                : STONE
+                              : h < 0.65
+                                ? STONE
+                                : SLATE
+                        : dot > -0.1
+                          ? h < 0.5
+                            ? SLATE
+                            : DEEP
+                          : kind === 'volcanic' && h < 0.24
+                            ? CRIMSON
+                            : VOID
+                setPx(gx, gy, col)
+              }
+            }
+          }
+        }
+
+        // Tumbling asteroids
+        function drawAsteroids(cx, cy, t, frontPass, speedMult) {
+          const pr = comp.pr,
+            pr2 = pr * pr,
+            u32 = palette.u32,
+            tumMult = state.reducedMotion ? 0 : 1
+          for (let i = 0; i < asteroids.length; i++) {
+            const a = asteroids[i]
+            let ax,
+              ay,
+              isFront = true
+            if (a.isRingShepherd) {
+              const th = a.phase + t * a.speed * speedMult,
+                ct = Math.cos(a.tilt),
+                st = Math.sin(a.tilt)
+              const ex = Math.cos(th) * a.orbitR,
+                ey = Math.sin(th) * a.orbitR * a.flat
+              ax = Math.round(cx + ex * ct - ey * st)
+              ay = Math.round(cy + ex * st + ey * ct)
+              isFront = Math.sin(th) >= 0
+            } else {
+              if (!frontPass) continue
+              ax = Math.floor((((a.x0 + t * a.vx * speedMult) % GW) + GW) % GW)
+              ay = Math.floor((((a.y0 + t * a.vy * speedMult) % (GH * 0.72)) + GH * 0.72) % (GH * 0.72))
+              if (calmAt(ax) < 0.48) continue
+            }
+            if (isFront !== frontPass) continue
+            const spr = asteroidSprites[a.spriteIdx][Math.floor(t * a.tumbleSpeed * tumMult + a.tumblePhase) & 3]
+            for (let j = 0; j < spr.length; j += 3) {
+              const gx = ax + spr[j],
+                gy = ay + spr[j + 1]
+              if (gx < 0 || gx >= GW || gy < 0 || gy >= GH) continue
+              if (!frontPass && (gx - cx) * (gx - cx) + (gy - cy) * (gy - cy) <= pr2) continue
+              imgU32[gy * GW + gx] = u32[spr[j + 2]]
+            }
+          }
+        }
+
+        // Solar-sail astrolabe caravel
+        const SAIL_ROWS = [
+          [-1, -2, 3],
+          [-2, -3, 2],
+          [-3, -3, 1],
+          [-4, -2, 0],
+          [-5, -1, -1],
+          [-6, -1, -1]
+        ]
+        function drawSolarCaravel(cx, cy, t, frontPass, speedMult) {
+          const pr = comp.pr,
+            cv = caravelState
+          const th = (cv.phase + (t / (cv.period / Math.max(0.25, speedMult || 1))) * PI2) % PI2
+          if (Math.sin(th) >= 0 !== frontPass) return
+
+          const cosA = Math.cos(cv.tilt),
+            sinA = Math.sin(cv.tilt),
+            rO = cv.orbitR,
+            rF = rO * cv.flat
+          const ex0 = Math.cos(th) * rO,
+            ey0 = Math.sin(th) * rF
+          const sx = cx + ex0 * cosA - ey0 * sinA,
+            sy = cy + ex0 * sinA + ey0 * cosA
+          const thP = th - 0.04,
+            pxPrev = cx + Math.cos(thP) * rO * cosA - Math.sin(thP) * rF * sinA
+          const dir = sx - pxPrev >= 0 ? 1 : -1,
+            frame4 = Math.floor(t * 6) & 3
+
+          for (let s = 12; s >= 1; s--) {
+            const ta = th - s * 0.025,
+              ex = Math.cos(ta) * rO,
+              ey = Math.sin(ta) * rF
+            const ix = Math.round(cx + ex * cosA - ey * sinA),
+              iy = Math.round(cy + ex * sinA + ey * cosA)
+            if (!frontPass && isBehindHeroPlanet(ix, iy, cx, cy, pr)) continue
+            if (s > 5 && ((s + frame4) & 1) === 1) continue
+            setPx(ix, iy, s <= 2 ? SOLAR : s <= 5 ? TEAL_LT : s <= 9 ? ASTRAL_LT : RUST)
+          }
+
+          const hx = Math.round(sx),
+            hy = Math.round(sy)
+          const putShip = (ox, oy, c) => {
+            const gx = hx + ox * dir,
+              gy = hy + oy
+            if (!frontPass && isBehindHeroPlanet(gx, gy, cx, cy, pr)) return
+            setPx(gx, gy, c)
+          }
+
+          for (let x = -5; x <= 6; x++) putShip(x, 0, x >= 5 ? IVORY : x >= 3 ? GOLD : x >= 0 ? STONE : SLATE)
+          for (let x = -4; x <= 4; x++)
+            putShip(x, 1, x === 2 ? TEAL_LT : x === 3 ? FROST : palette.isLight ? STONE : VOID)
+          putShip(-6, 0, frame4 & 1 ? IVORY : SOLAR)
+          putShip(-7, 0, frame4 < 2 ? SOLAR : AMBER)
+          putShip(-5, -1, AMBER)
+          putShip(-5, 1, AMBER)
+          putShip(7, 0, FROST)
+
+          for (let i = 0; i < SAIL_ROWS.length; i++) {
+            const [ry, x0, x1] = SAIL_ROWS[i]
+            for (let x = x0; x <= x1; x++) {
+              const isRim = x === x1 || ry <= -5,
+                isRib = x === 0
+              putShip(x, ry, isRim ? IVORY : isRib ? STONE : x === x0 ? AMBER : GOLD)
+              if (ry >= -5) putShip(x, -ry + 1, isRim ? GOLD : isRib ? SLATE : AMBER)
+            }
+          }
+        }
+
+        // Orbital relay station + telemetry beam
+        function drawOrbitalStation(t, parX, parY) {
+          if (!stationState) return
+          const sx = Math.round(stationState.baseX + parX)
+          const sy = Math.round(
+            stationState.baseY +
+              parY +
+              (state.reducedMotion ? 0 : Math.sin((t / stationState.period) * PI2) * stationState.bobAmp)
+          )
+          if (calmAt(sx) < 0.35) return
+
+          const isWork = state.phase === 'working',
+            isWait = state.phase === 'waiting',
+            isErr = state.phase === 'error'
+          if (observatoryAnchor && (isWork || isWait || Math.sin(t * 0.45) > 0.65)) {
+            const ax = Math.round(observatoryAnchor.x + parX * 1.45),
+              ay = Math.round(observatoryAnchor.y + parY * 0.65)
+            const dist = Math.hypot(ax - sx, ay - sy)
+            if (dist > 30 && dist < GW * 0.75) {
+              const steps = Math.floor(dist),
+                packetPos = (t * (isWork ? 140 : 65)) % steps
+              for (let s = 9; s < steps - 6; s += 3) {
+                const u = s / steps,
+                  bx = Math.round(sx + (ax - sx) * u),
+                  by = Math.round(sy + (ay - sy) * u)
+                if (calmAt(bx) < 0.34) continue
+                if (Math.abs(s - packetPos) < 5) setPx(bx, by, isErr ? CRIMSON : IVORY)
+                else if (isWork || s % 6 === 0) setPx(bx, by, isErr ? RUST : palette.runeInk)
+              }
+            }
+          }
+
+          for (let dy = -6; dy <= 6; dy++) {
+            setPx(sx, sy + dy, Math.abs(dy) >= 5 ? GOLD : palette.isLight ? STONE : FROST)
+            if (Math.abs(dy) <= 3) {
+              setPx(sx - 1, sy + dy, SLATE)
+              setPx(sx + 1, sy + dy, dy === 0 ? SOLAR : palette.isLight ? STONE : VOID)
+            }
+          }
+          const rotF = Math.floor(t * (state.reducedMotion ? 0 : isWork ? 5 : 2.5)) & 3
+          const ringW = rotF === 0 ? 5 : rotF === 2 ? 2 : 4
+          for (let dx = -ringW; dx <= ringW; dx++) {
+            setPx(sx + dx, sy - 2, Math.abs(dx) === ringW ? GOLD : STONE)
+            setPx(sx + dx, sy + 2, Math.abs(dx) === ringW ? AMBER : SLATE)
+          }
+          for (let side = -1; side <= 1; side += 2) {
+            for (let wx = 4; wx <= 10; wx++) {
+              const x = sx + side * wx,
+                rib = wx % 3 === 0
+              setPx(x, sy - 1, rib ? FROST : TEAL_LT)
+              setPx(x, sy, rib ? STONE : TEAL_DK)
+              setPx(x, sy + 1, rib ? TEAL_LT : SLATE)
+            }
+            setPx(sx + side * 3, sy, STONE)
+          }
+          const blink = Math.floor(t * (isWork ? 4.0 : 1.6)) % 3 === 0
+          setPx(sx, sy - 7, blink ? (isErr ? CRIMSON : IVORY) : isErr ? RUST : CRIMSON)
+          setPx(sx, sy + 7, !blink ? GOLD : AMBER)
+        }
+
+        function drawEscortShuttles(t, speedMult, parX, parY) {
+          if (!shuttlePair || state.reducedMotion) return
+          const gl = state.layout.gutterLeft / CELL,
+            gr = state.layout.gutterRight / CELL,
+            cr = state.layout.chatRight / CELL
+          const baseX =
+            state.phase === 'empty' || !state.active
+              ? comp.heroOnRight
+                ? GW * 0.28
+                : GW * 0.72
+              : comp.heroOnRight
+                ? gl >= 40
+                  ? gl * 0.65
+                  : cr + gr * 0.22
+                : gr >= 40
+                  ? cr + gr * 0.35
+                  : gl * 0.78
+          const cycle = (t * 0.055 * speedMult + shuttlePair.phase) % 1
+          if (cycle > 0.72) return
+          const u = cycle / 0.72,
+            fl = Math.floor(t * 8)
+          for (let s = 0; s < 2; s++) {
+            const uu = clamp01(u - s * 0.045)
+            if (uu <= 0 || uu >= 1) continue
+            const sx = Math.round(baseX + Math.sin(uu * Math.PI * 1.4) * 24 + s * 7 + parX * 0.8)
+            const sy = Math.round(GH * (0.8 - uu * 0.66) + s * 5 + parY * 0.8)
+            if (calmAt(sx) < 0.48) continue
+            setPx(sx, sy - 1, IVORY)
+            setPx(sx, sy, STONE)
+            setPx(sx - 1, sy, SLATE)
+            setPx(sx + 1, sy, SLATE)
+            setPx(sx - 2, sy + 1, AMBER)
+            setPx(sx + 2, sy + 1, AMBER)
+            setPx(sx, sy + 1, SOLAR)
+            setPx(sx, sy + 2, GOLD)
+            if ((fl + s) & 1) setPx(sx, sy + 3, RUST)
+          }
+        }
+
+        // Dual-tail comet & meteors
+        function drawCometAndMeteors(t, speedMult) {
+          if (state.reducedMotion) return
+          if (comet) {
+            const age = t - comet.start
+            if (age >= 0 && age <= comet.dur) {
+              const u = age / comet.dur,
+                hx = comet.x0 + comet.dx * u,
+                hy = comet.y0 + comet.dy * u
+              const ux = comet.dx / comet.len,
+                uy = comet.dy / comet.len,
+                pxN = -uy,
+                pyN = ux
+              for (let s = 2; s < 30; s++) {
+                const frac = s / 30,
+                  spread = Math.round(1 + frac * 4.0),
+                  curve = frac * frac * 7.0 * comet.curveDir
+                const cx = hx - ux * s * 1.15 + pxN * curve,
+                  cy = hy - uy * s * 1.15 + pyN * curve
+                for (let w = -spread; w <= spread; w++) {
+                  const tx = Math.round(cx + pxN * w),
+                    ty = Math.round(cy + pyN * w)
+                  if (tx < 0 || tx >= GW || ty < 0 || ty >= GH || calmX[tx] < 0.4) continue
+                  const p = (1 - frac) * (1 - Math.abs(w) / (spread + 1)) * 0.78
+                  if (p >= 0.18 && hash2(tx, ty, 6101) < p)
+                    setPx(tx, ty, frac < 0.35 ? GOLD : frac < 0.7 ? AMBER : RUST)
+                }
+              }
+              for (let s = 1; s < 24; s++) {
+                const frac = s / 24,
+                  tx = Math.round(hx - ux * s * 1.25),
+                  ty = Math.round(hy - uy * s * 1.25)
+                if (tx < 0 || tx >= GW || ty < 0 || ty >= GH || calmX[tx] < 0.4) continue
+                if (1 - frac * 0.85 >= 0.22 && hash2(tx, ty, 6203) < 1 - frac * 0.85) {
+                  setPx(tx, ty, frac < 0.3 ? IVORY : frac < 0.65 ? FROST : TEAL_LT)
+                }
+              }
+              const ix = Math.round(hx),
+                iy = Math.round(hy)
+              if (calmAt(ix) >= 0.4) {
+                setPx(ix, iy, IVORY)
+                setPx(ix - 1, iy, FROST)
+                setPx(ix + 1, iy, FROST)
+                setPx(ix, iy - 1, FROST)
+                setPx(ix, iy + 1, SOLAR)
+              }
+            } else if (age > comet.dur) {
+              comet = null
+              nextCometAt = t + 20 + Math.random() * 18
+            }
+          } else if (t >= nextCometAt) {
+            const fromLeft = Math.random() < 0.5
+            const dx = (fromLeft ? 1 : -1) * (GW * (0.36 + Math.random() * 0.22)),
+              dy = GH * (0.08 + Math.random() * 0.14)
+            comet = {
+              x0: fromLeft ? -14 : GW + 14,
+              y0: GH * (0.07 + Math.random() * 0.22),
+              dx,
+              dy,
+              len: Math.hypot(dx, dy),
+              curveDir: fromLeft ? -1 : 1,
+              start: t,
+              dur: (18 + Math.random() * 10) / Math.max(0.5, speedMult)
+            }
+          }
+
+          if (meteor) {
+            const age = t - meteor.start
+            if (age >= 0 && age <= meteor.dur) {
+              const u = age / meteor.dur,
+                hx = meteor.x0 + meteor.dx * u,
+                hy = meteor.y0 + meteor.dy * u
+              const ux = meteor.dx / meteor.len,
+                uy = meteor.dy / meteor.len
+              for (let s = 0; s < 13; s++) {
+                const tx = Math.round(hx - ux * s * 1.4),
+                  ty = Math.round(hy - uy * s * 1.4)
+                if (tx < 0 || tx >= GW || ty < 0 || ty >= GH || calmX[tx] < 0.42) continue
+                if (s > 7 && (s & 1) === 1) continue
+                setPx(tx, ty, s === 0 ? IVORY : s < 3 ? SOLAR : s < 6 ? GOLD : s < 9 ? AMBER : RUST)
+              }
+              if (u > 0.78) {
+                const r = Math.round(((u - 0.78) / 0.22) * 5),
+                  ix = Math.round(hx),
+                  iy = Math.round(hy)
+                if (calmAt(ix) >= 0.42) {
+                  setPx(ix - r, iy + r, GOLD)
+                  setPx(ix + r, iy - Math.floor(r * 0.6), AMBER)
+                  setPx(ix - Math.floor(r * 0.5), iy - r, SOLAR)
+                }
+              }
+            } else if (age > meteor.dur) {
+              meteor = null
+              nextMeteorAt = t + 4.5 + Math.random() * 5.5
+            }
+          } else if (t >= nextMeteorAt) {
+            const fromRight = Math.random() < 0.55
+            const dx = (fromRight ? -1 : 1) * (45 + Math.random() * 56),
+              dy = 24 + Math.random() * 28
+            meteor = {
+              x0: fromRight ? GW * (0.55 + Math.random() * 0.4) : GW * (0.05 + Math.random() * 0.35),
+              y0: GH * (0.04 + Math.random() * 0.24),
+              dx,
+              dy,
+              len: Math.hypot(dx, dy),
+              start: t,
+              dur: 0.65 + Math.random() * 0.32
+            }
+          }
+        }
+
+        function compactScratch(startIdx, cur) {
+          const total = GW * GH,
+            u32 = palette.u32
+          let count = 0
+          for (let i = startIdx; i < total; i++) if (scratchGrid[i] !== 255) count++
+          if (cur.pos.length < count) {
+            cur.pos = new Int32Array(count)
+            cur.col = new Uint8Array(count)
+            cur.u32 = new Uint32Array(count)
+          }
+          let k = 0
+          for (let i = startIdx; i < total; i++) {
+            const c = scratchGrid[i]
+            if (c !== 255) {
+              cur.pos[k] = i
+              cur.col[k] = c
+              cur.u32[k] = u32[c]
+              k++
+            }
+          }
+          cur.len = k
+        }
+
+        // Cached static Horizon (Layer 2 + Layer 3) and Foreground (Layer 4) builders
+        const horCache = { pos: new Int32Array(0), col: new Uint8Array(0), u32: new Uint32Array(0), len: 0 }
+        const fgCache = { pos: new Int32Array(0), col: new Uint8Array(0), u32: new Uint32Array(0), len: 0 }
+
+        function rebuildHorizonCache(shiftFar, shiftMid) {
+          horShiftFar = shiftFar
+          horShiftMid = shiftMid
+          const isLight = palette.isLight,
+            sunSide = systemSpec.sun.side
+          const minY = Math.max(0, GH - horMaxH),
+            startIdx = minY * GW
+          scratchGrid.fill(255, startIdx)
+
+          for (let x = 0; x < GW; x++) {
+            const calm = calmX[x],
+              sx = clamp(x - shiftFar, 0, GW - 1),
+              h = horizonFar[sx],
+              topY = GH - h
+            const slope = (sx < GW - 1 ? horizonFar[sx + 1] : h) - (sx > 0 ? horizonFar[sx - 1] : h)
+            for (let y = topY; y < GH; y++) {
+              const depth = y - topY,
+                r = hash2(sx, y, 2207)
+              let col = VOID
+              if (depth === 0) col = calm < 0.28 ? DEEP : slope * sunSide < 0 ? UMBRA : r < 0.55 ? DEEP : VOID
+              else if (calm > 0.36 && depth < 6) {
+                const p = (1 - depth / 6) * 0.3 * calm
+                col = p >= 0.14 && r < p ? DEEP : VOID
+              }
+              scratchGrid[y * GW + x] = col
+            }
+          }
+
+          for (let x = 0; x < GW; x++) {
+            const calm = calmX[x],
+              sx = clamp(x - shiftMid, 0, GW - 1),
+              h = horizonMid[sx],
+              topY = GH - h
+            const slope = (sx < GW - 1 ? horizonMid[sx + 1] : h) - (sx > 0 ? horizonMid[sx - 1] : h)
+            const strata = midStrata[sx],
+              maxD = Math.max(8, h * 0.42),
+              invFall = 1 / Math.max(5.5, h * 0.2)
+            for (let y = topY; y < GH; y++) {
+              const depth = y - topY,
+                r = hash2(sx, y, 2311)
+              let col = VOID
+              if (depth === 0) {
+                if (calm < 0.08) col = r < 0.55 ? DEEP : VOID
+                else if (r < calm)
+                  col = slope * sunSide < 0 ? (isLight ? STONE : FROST) : r < 0.72 * calm ? SLATE : STONE
+                else col = DEEP
+              } else if (depth === 1 && r < 0.58 * calm) {
+                col = slope * sunSide < 0 ? (isLight ? SLATE : STONE) : UMBRA
+              } else if (calm > 0.08 && depth < maxD) {
+                const pLit = Math.exp(-depth * invFall) * (0.3 + strata * 0.18) * calm
+                if (pLit >= 0.14) {
+                  col = isLight
+                    ? r < pLit * 0.48
+                      ? SLATE
+                      : r < pLit * 0.9
+                        ? DEEP
+                        : VOID
+                    : r < pLit * 0.24
+                      ? STONE
+                      : r < pLit * 0.56
+                        ? SLATE
+                        : r < pLit * 0.95
+                          ? UMBRA
+                          : VOID
+                }
+              }
+              scratchGrid[y * GW + x] = col
+            }
+          }
+          compactScratch(startIdx, horCache)
+        }
+
+        function rebuildForegroundCache(shiftFG, shiftFGY) {
+          fgShiftX = shiftFG
+          fgShiftY = shiftFGY
+          if (!fgLeft && !fgRight) {
+            fgCache.len = 0
+            return
+          }
+          const isLight = palette.isLight,
+            sunSide = systemSpec.sun.side,
+            yShift = Math.min(0, shiftFGY)
+          scratchGrid.fill(255)
+          let minRow = GH
+
+          const rasterFG = (fg) => {
+            if (!fg) return
+            const isLeft = fg.side < 0,
+              cols = fg.cols,
+              span = fg.maxW
+            const litFromSide = isLeft ? sunSide > 0 || !comp.heroOnRight : sunSide < 0 || comp.heroOnRight
+            for (let i = 0; i < span; i++) {
+              const h = cols[i]
+              if (h <= 0) continue
+              const gx = isLeft ? i + shiftFG : GW - 1 - i + shiftFG
+              if (gx < 0 || gx >= GW) continue
+              const topY = Math.max(0, GH - h + yShift)
+              if (topY < minRow) minRow = topY
+              const prevH = i > 0 ? cols[i - 1] : h,
+                nextH = i < span - 1 ? cols[i + 1] : h
+              const isVerticalEdge = h - nextH >= 2,
+                innerCrest = i > span * 0.3
+
+              for (let y = topY; y < GH; y++) {
+                const depth = y - topY
+                let col = palette.fgMass
+                if (depth === 0)
+                  col = innerCrest ? (litFromSide ? palette.fgRimWarm : palette.fgRim) : isLight ? VOID : STONE
+                else if (depth === 1 && (hash2(gx, y, 7103) < 0.48 || isVerticalEdge))
+                  col = isLight ? palette.fgShadow : isVerticalEdge ? STONE : UMBRA
+                else if (depth < 5 && isVerticalEdge && i > span * 0.24)
+                  col = litFromSide ? palette.fgRimWarm : palette.fgRim
+                else if (depth < 14) {
+                  const fade = 1 - depth / 14
+                  const isMasonry =
+                    isLeft &&
+                    i > span * 0.22 &&
+                    i < span * 0.58 &&
+                    (y % 4 === 0 || (i + Math.floor(y / 4) * 5) % 9 === 0)
+                  const r = hash2(gx, y, 7129)
+                  if (isLight) {
+                    if (r < fade * (isMasonry ? 0.52 : 0.34)) col = palette.fgMid
+                  } else if (isMasonry && r < fade * 0.65) col = UMBRA
+                  else if (r < fade * 0.36) col = palette.fgShadow
+                  else if (depth < 5 && r < fade * 0.22) col = UMBRA
+                }
+                scratchGrid[y * GW + gx] = col
+              }
+              if (prevH - h >= 2 && i > 0) {
+                const ex = isLeft ? gx - 1 : gx + 1
+                if (ex >= 0 && ex < GW) {
+                  const y0 = Math.max(0, GH - prevH)
+                  if (y0 < minRow) minRow = y0
+                  for (let y = y0; y < topY; y++) if (y < GH) scratchGrid[y * GW + ex] = palette.fgRim
+                }
+              }
+            }
+            for (let i = 0; i < fg.extras.length; i++) {
+              const ex = fg.extras[i],
+                bx = isLeft ? ex.dx + shiftFG : GW - 1 - ex.dx + shiftFG
+              const gy = GH - cols[clamp(ex.dx, 0, span - 1)] + yShift + ex.dy
+              if (bx >= 0 && bx < GW && gy >= 0 && gy < GH) {
+                if (gy < minRow) minRow = gy
+                scratchGrid[gy * GW + bx] = ex.c
+              }
+            }
+          }
+
+          rasterFG(fgLeft)
+          rasterFG(fgRight)
+          compactScratch(minRow * GW, fgCache)
+        }
+
+        // Draw Layers 2, 3 & 4 (cached ridges & foreground + live beacons, sanctuaries & lanterns)
+        function drawHorizonAndForeground(t, parX, parY) {
+          const isLight = palette.isLight,
+            isWork = state.phase === 'working'
+          const shiftFar = Math.round(parX * 0.35),
+            shiftMid = Math.round(parX * 0.85)
+          if (shiftFar !== horShiftFar || shiftMid !== horShiftMid) rebuildHorizonCache(shiftFar, shiftMid)
+          for (let i = 0; i < horCache.len; i++) imgU32[horCache.pos[i]] = horCache.u32[i]
+
+          for (const lm of landmarks) {
+            const bx = lm.cx + shiftMid,
+              by = lm.baseY
+            for (let i = 0; i < lm.pixels.length; i++) {
+              const p = lm.pixels[i]
+              setPx(bx + p.dx, by + p.dy, p.c)
+            }
+            if (lm.beamAnchor && isWork && !state.reducedMotion) {
+              const ax = bx + (lm.beamAnchor.x - lm.cx),
+                ay = by + (lm.beamAnchor.y - lm.baseY),
+                f4 = Math.floor(t * 6) & 3
+              for (let s = 2; s < 44; s++) {
+                const beamX = Math.round(ax + lm.beamAnchor.dirX * s * 0.45),
+                  beamY = ay - s
+                if (beamY < 0 || calmAt(beamX) < 0.36) break
+                if (((s + f4) & 1) === 0 && 1 - s / 46 >= 0.22) setPx(beamX, beamY, s < 14 ? FROST : palette.runeInk)
+              }
+            }
+            for (const bc of lm.beacons) {
+              const gx = bx + bc.dx,
+                gy = by + bc.dy,
+                f = ((t + bc.phase) % bc.period) / bc.period
+              if (bc.isPortal) {
+                const bob = state.reducedMotion ? 0 : Math.round(Math.sin(t * 1.9 + bc.phase) * 1.4)
+                setPx(gx, gy - 5 + bob, isLight ? STONE : FROST)
+                setPx(gx - 1, gy - 5 + bob, SLATE)
+                setPx(gx + 1, gy - 5 + bob, SLATE)
+                setPx(gx, gy + bob, f < 0.25 ? IVORY : f < 0.65 ? palette.runeInk : ASTRAL_LT)
+                setPx(gx - 1, gy + bob, ASTRAL_DK)
+                setPx(gx + 1, gy + bob, ASTRAL_DK)
+                setPx(gx, gy - 1 + bob, TEAL_DK)
+                setPx(gx, gy + 1 + bob, TEAL_DK)
+              } else if (bc.isLantern) {
+                const sweep = Math.sin(t * 1.5 + bc.phase)
+                if (Math.abs(sweep) > 0.42) {
+                  const dir = sweep > 0 ? 1 : -1
+                  for (let s = 3; s <= 12; s++)
+                    if (s <= 7 || (s & 1) === 0) setPx(gx + dir * s, gy, s < 6 ? SOLAR : GOLD)
+                }
+                setPx(gx, gy, f < 0.5 ? (isLight ? GOLD : IVORY) : SOLAR)
+              } else if (!state.reducedMotion) {
+                if (f > 0.72 && f < 0.88) setPx(gx, gy, RUST)
+                else if (f > 0.88 && isWork) setPx(gx, gy, IVORY)
+              }
+            }
+          }
+
+          const shiftSanc = Math.round(parX * 1.3),
+            parSancY = Math.round(parY * 0.55)
+          for (let i = 0; i < skySanctuaries.length; i++) {
+            const sc = skySanctuaries[i]
+            const bob = state.reducedMotion ? 0 : Math.round(Math.sin(((t + sc.offset) / sc.period) * PI2) * 1.8)
+            const sx = sc.cx + shiftSanc,
+              sy = sc.cy + bob + parSancY
+            for (let ty = 1; ty <= 11; ty += 2) {
+              if (1 - ty / 13 >= 0.22)
+                setPx(
+                  sx + Math.round(Math.sin(ty * 0.4 + t * 2.2 + i) * 0.8),
+                  sy + sc.h + ty,
+                  ty < 5 ? palette.runeInk : ASTRAL_LT
+                )
+            }
+            for (const sh of sc.shards) {
+              const rx = sx + sh.dx,
+                ry = sy + sh.dy + (state.reducedMotion ? 0 : Math.round(Math.sin(t * 1.15 + sh.phase) * 1.6))
+              setPx(rx, ry, STONE)
+              if (sh.sz >= 2) {
+                setPx(rx + 1, ry, SLATE)
+                setPx(rx, ry + 1, UMBRA)
+                setPx(rx + 1, ry + 1, DEEP)
+              }
+            }
+            for (let j = 0; j < sc.pixels.length; j++) {
+              const p = sc.pixels[j]
+              setPx(sx + p.dx, sy + p.dy, p.c)
+            }
+            const mx = sx + sc.mastX,
+              my = sy + sc.mastY
+            const vf = Math.floor(t * (state.reducedMotion ? 0 : isWork ? 4.5 : 2.2) + i) & 3
+            if (vf === 0) {
+              setPx(mx - 3, my, GOLD)
+              setPx(mx - 2, my, AMBER)
+              setPx(mx + 2, my, AMBER)
+              setPx(mx + 3, my, GOLD)
+              setPx(mx, my - 3, GOLD)
+              setPx(mx, my - 2, AMBER)
+              setPx(mx, my + 2, AMBER)
+            } else if (vf === 1 || vf === 3) {
+              const sgn = vf === 1 ? 1 : -1
+              setPx(mx - 2, my - 2 * sgn, GOLD)
+              setPx(mx - 1, my - sgn, AMBER)
+              setPx(mx + 2, my + 2 * sgn, GOLD)
+              setPx(mx + 1, my + sgn, AMBER)
+              setPx(mx - 2, my + 2 * sgn, AMBER)
+              setPx(mx + 2, my - 2 * sgn, AMBER)
+            } else {
+              setPx(mx - 2, my, SOLAR)
+              setPx(mx + 2, my, SOLAR)
+              setPx(mx, my - 2, GOLD)
+              setPx(mx, my + 2, AMBER)
+            }
+            setPx(mx, my, isLight ? GOLD : IVORY)
+          }
+
+          const shiftFG = Math.round(parX * 2.0),
+            shiftFGY = Math.round(parY * 1.15)
+          if (shiftFG !== fgShiftX || shiftFGY !== fgShiftY) rebuildForegroundCache(shiftFG, shiftFGY)
+          for (let i = 0; i < fgCache.len; i++) imgU32[fgCache.pos[i]] = fgCache.u32[i]
+
+          const yShift = Math.min(0, shiftFGY)
+          for (const fg of [fgLeft, fgRight]) {
+            if (!fg || !fg.lanternPos.length) continue
+            const isLeft = fg.side < 0,
+              cols = fg.cols,
+              span = fg.maxW
+            for (const lp of fg.lanternPos) {
+              const baseX = isLeft ? lp.dx + shiftFG : GW - 1 - lp.dx + shiftFG
+              const gy = GH - cols[clamp(lp.dx, 0, span - 1)] + yShift + lp.dy
+              const f = ((t + lp.phase) % lp.period) / lp.period
+              setPx(baseX, gy, f < 0.22 ? IVORY : f < 0.72 ? SOLAR : GOLD)
+            }
+          }
+        }
+
+        // Master frame render
+        let simTime = 0,
+          lastTs = 0,
+          rafId = 0
+        const SHIMMER_PERIODS = [4.7, 5.9, 6.7, 7.3],
+          SHIMMER_OFFSETS = [0.9, 2.3, 3.8, 5.1]
+
+        function shimmerIsOff(phaseIdx, t, slow, speedMult) {
+          const period =
+            (slow ? SHIMMER_PERIODS[phaseIdx] * 1.65 : SHIMMER_PERIODS[phaseIdx]) / Math.max(0.2, speedMult)
+          const frac = ((t + SHIMMER_OFFSETS[phaseIdx]) % period) / period
+          return slow ? frac > 0.72 && frac < 0.88 : frac > 0.66 && frac < 0.82
+        }
+
+        function renderFrame(t) {
+          const u32 = palette.u32
+          const speedMult = state.reducedMotion
+            ? 0
+            : state.phase === 'working'
+              ? 1.45
+              : state.phase === 'waiting'
+                ? 0.76
+                : 1.0
+          if (!state.reducedMotion) {
+            ptrX += (ptrTargetX - ptrX) * 0.06
+            ptrY += (ptrTargetY - ptrY) * 0.06
+          } else {
+            ptrX = 0
+            ptrY = 0
+          }
+          const parX = ptrX * 6.0,
+            parY = ptrY * 3.5
+
+          imgU32.set(skyU32)
+          if (!state.reducedMotion && shLen) {
+            for (let p = 0; p < 4; p++) {
+              offFlags[p] = shimmerIsOff(p, t, false, speedMult) ? 1 : 0
+              slowOff[p] = shimmerIsOff(p, t, true, 1) ? 1 : 0
+            }
+            for (let i = 0; i < shLen; i++) {
+              if (shSlow[i] ? slowOff[shPhase[i]] : offFlags[shPhase[i]]) imgU32[shPos[i]] = u32[shAlt[i]]
+            }
+          }
+
+          drawCometAndMeteors(t, speedMult)
+
+          if (comp.hasSec && secLUT) {
+            const scx = Math.round(comp.secX + parX * 0.55),
+              scy = Math.round(comp.secY + parY * 0.55)
+            drawSecondaryExtras(scx, scy, comp.secR, t, false, speedMult)
+            drawRotatingPlanet(
+              secLUT,
+              secTex,
+              systemSpec.secKind,
+              scx,
+              scy,
+              t * 0.085 * speedMult,
+              t * 0.11 * speedMult,
+              false,
+              null,
+              0
+            )
+            drawSecondaryExtras(scx, scy, comp.secR, t, true, speedMult)
+          }
+
+          drawOrbitalStation(t, parX * 0.65, parY * 0.65)
+
+          const hcx = Math.round(comp.px + parX * 0.8),
+            hcy = Math.round(comp.py + parY * 0.8)
+          updateMoonStates(hcx, hcy, t, speedMult)
+
+          drawAstrolabe(hcx, hcy, t, false, speedMult)
+          drawRings(ringBackLUT, hcx, hcy, t, speedMult)
+          drawMoons(hcx, hcy, false)
+          drawAsteroids(hcx, hcy, t, false, speedMult)
+          drawSolarCaravel(hcx, hcy, t, false, speedMult)
+
+          drawRotatingPlanet(
+            heroLUT,
+            heroTex,
+            systemSpec.heroKind,
+            hcx,
+            hcy,
+            t * systemSpec.spinSpeed * speedMult,
+            t * systemSpec.spinSpeed * 1.48 * speedMult,
+            true,
+            transitPool,
+            transitCount
+          )
+
+          drawRings(ringFrontLUT, hcx, hcy, t, speedMult)
+          drawAstrolabe(hcx, hcy, t, true, speedMult)
+          drawMoons(hcx, hcy, true)
+          drawAsteroids(hcx, hcy, t, true, speedMult)
+          drawSolarCaravel(hcx, hcy, t, true, speedMult)
+
+          drawEscortShuttles(t, speedMult, parX, parY)
+          drawHorizonAndForeground(t, parX, parY)
+
+          const dustMult = state.reducedMotion ? 0 : speedMult,
+            voidU32 = u32[VOID]
+          for (let i = 0; i < dustPool.length; i++) {
+            const d = dustPool[i]
+            const x = Math.floor((d.x + t * d.speed * dustMult + parX * (0.45 + d.layer * 0.6) + GW * 4) % GW)
+            const y = Math.floor((d.y + (d.layer === 1 ? Math.sin(t * 0.5 + i) * 2.5 : 0) + GH) % GH)
+            if (calmX[x] < 0.52) continue
+            const idx = y * GW + x
+            if (imgU32[idx] === voidU32) imgU32[idx] = u32[d.color]
+          }
+
+          ctx.putImageData(imgData, 0, 0)
+        }
+
+        // Direct integer physical pixel resize (no offscreen buffer)
+        function resize() {
+          const rect = document.documentElement.getBoundingClientRect()
+          const nextW = Math.max(1, Math.round(rect.width || window.innerWidth || 1280))
+          const nextH = Math.max(1, Math.round(rect.height || window.innerHeight || 720))
+          const dpr = Math.min(window.devicePixelRatio || 1, 2)
+          const physPx = dpr >= 1.75 ? 3 : 2
+          const nextCell = physPx / dpr
+          const nextGW = Math.max(1, Math.ceil((nextW * dpr) / physPx))
+          const nextGH = Math.max(1, Math.ceil((nextH * dpr) / physPx))
+          canvas.style.width = `${(nextGW * physPx) / dpr}px`
+          canvas.style.height = `${(nextGH * physPx) / dpr}px`
+          if (imgData && nextW === CSS_W && nextH === CSS_H && nextGW === GW && nextGH === GH && nextCell === CELL)
+            return
+
+          CSS_W = nextW
+          CSS_H = nextH
+          CELL = nextCell
+          GW = nextGW
+          GH = nextGH
+          canvas.width = GW
+          canvas.height = GH
+          ctx.imageSmoothingEnabled = false
+          imgData = ctx.createImageData(GW, GH)
+          imgU32 = new Uint32Array(imgData.data.buffer)
+
+          buildScene()
+          renderFrame(simTime)
+        }
+
+        function tick(ts) {
+          if (document.hidden) {
+            rafId = 0
+            return
+          }
+          if (!lastTs) lastTs = ts
+          const dt = Math.min(0.1, (ts - lastTs) / 1000)
+          lastTs = ts
+          simTime += dt
+          renderFrame(simTime)
+          rafId = requestAnimationFrame(tick)
+        }
+
+        function startLoop() {
+          if (state.reducedMotion || document.hidden) {
+            if (rafId) {
+              cancelAnimationFrame(rafId)
+              rafId = 0
+            }
+            renderFrame(simTime)
+            return false
+          }
+          if (!rafId) {
+            lastTs = 0
+            rafId = requestAnimationFrame(tick)
+          }
+          return true
+        }
+
+        const isEmptyLayout = (s) => s.phase === 'empty' || (!s.active && s.phase !== 'error')
+        const isFullCalm = (s) => !s.active && s.phase === 'empty'
+
+        function applyState(nextRaw) {
+          const prev = state
+          state = normalizeState(nextRaw)
+          palette = buildPalette(state)
+          const sceneChanged =
+            prev.layout.width !== state.layout.width ||
+            prev.layout.height !== state.layout.height ||
+            Math.abs(prev.layout.chatLeft - state.layout.chatLeft) > 4 ||
+            Math.abs(prev.layout.chatRight - state.layout.chatRight) > 4 ||
+            Math.abs(prev.layout.gutterLeft - state.layout.gutterLeft) > 4 ||
+            Math.abs(prev.layout.gutterRight - state.layout.gutterRight) > 4 ||
+            prev.polarity !== state.polarity ||
+            prev.active !== state.active ||
+            prev.scrolled !== state.scrolled ||
+            isEmptyLayout(prev) !== isEmptyLayout(state) ||
+            isFullCalm(prev) !== isFullCalm(state)
+          if (sceneChanged) buildScene()
+          else remapCaches()
+          if (startLoop()) renderFrame(simTime)
+        }
+
+        window.addEventListener('axome:change', (e) => applyState(e.detail))
+
+        if (window.axome && typeof window.axome.onPointer === 'function') {
+          window.axome.onPointer((p) => {
+            if (!p || !p.inside || p.type === 'pointerleave' || p.type === 'pointercancel') {
+              ptrTargetX = 0
+              ptrTargetY = 0
+              return
+            }
+            ptrTargetX = clamp((p.x / Math.max(1, CSS_W) - 0.5) * 2, -1, 1)
+            ptrTargetY = clamp((p.y / Math.max(1, CSS_H) - 0.5) * 2, -1, 1)
+          })
+        }
+
+        document.addEventListener('visibilitychange', () => {
+          if (document.hidden && rafId) {
+            cancelAnimationFrame(rafId)
+            rafId = 0
+          } else startLoop()
+        })
+
+        new ResizeObserver(() => resize()).observe(document.documentElement)
+        window.addEventListener('resize', resize)
+        resize()
+        startLoop()
+      })()
+    </script>
+  </body>
+</html>

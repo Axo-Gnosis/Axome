@@ -1,31 +1,13 @@
 <!--
   @component
-  ChatBackground — renders the active chat background (built-in Tidal Stipple,
-  none, or a sandboxed custom HTML effect) with the user's configured opacity.
+  ChatBackground — renders the active chat background (bundled or custom sandboxed HTML effect)
+  with the user's configured opacity.
 -->
 
-<script module lang="ts">
-  import type { StippleParams } from '$lib/components/ui/tidal-stipple'
-
-  // Calmer field once a conversation has turns. Module-stable: TidalStipple transitions when this identity appears or goes.
-  const ACTIVE_STIPPLE: Partial<StippleParams> = {
-    intensity: 30,
-    density: 42,
-    tide: 4,
-    topDensity: 5,
-    dotBottom: 100,
-    curveStart: 85,
-    waveLength: 300,
-    crest: 20
-  }
-</script>
-
 <script lang="ts">
-  import { TidalStipple } from '$lib/components/ui/tidal-stipple'
   import { cn } from '$lib/utils/cn'
   import HtmlBackground from './HtmlBackground.svelte'
   import {
-    DEFAULT_BACKGROUND,
     EMPTY_BACKGROUND_LAYOUT_INPUT,
     NONE_BACKGROUND,
     type BackgroundLayoutInput,
@@ -67,20 +49,6 @@
     style:opacity={opacity / 100}
     aria-hidden="true"
   >
-    {#if background === DEFAULT_BACKGROUND}
-      <TidalStipple params={active ? ACTIVE_STIPPLE : undefined} transitionMs={900} />
-    {:else}
-      <HtmlBackground
-        id={background}
-        {active}
-        {working}
-        {phase}
-        {turnCount}
-        {scrolled}
-        {mode}
-        {layout}
-        {pointerTarget}
-      />
-    {/if}
+    <HtmlBackground id={background} {active} {working} {phase} {turnCount} {scrolled} {mode} {layout} {pointerTarget} />
   </div>
 {/if}

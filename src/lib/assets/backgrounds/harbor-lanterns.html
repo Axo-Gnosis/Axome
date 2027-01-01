@@ -1,0 +1,1584 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:;"
+    />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Harbor Lanterns</title>
+    <style>
+      :root {
+        --color-ground: #06070b;
+        --color-surface: #0e121a;
+        --color-raised: #171e2b;
+        --color-edge: #242f42;
+        --color-edge-strong: #394863;
+        --color-fg: #d8dee9;
+        --color-muted: #8a97ab;
+        --color-subtle: #5c687a;
+        --color-bright: #f2f5fa;
+        --color-accent: #e8a454;
+        --color-accent-dim: #73481d;
+        --color-accent-bright: #f7c985;
+        --color-warm: #d9823b;
+        --color-danger: #d45d55;
+        --color-success: #79a67a;
+        --color-warning: #e6b355;
+        --color-info: #7ca0be;
+        --color-teal: #669ea0;
+        --color-purple: #9a88b5;
+        --color-pink: #bd889c;
+      }
+      html,
+      body {
+        margin: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: var(--color-ground);
+      }
+      canvas#scene {
+        display: block;
+        width: 100%;
+        height: 100%;
+        pointer-events: none;
+        image-rendering: pixelated;
+        image-rendering: crisp-edges;
+      }
+    </style>
+  </head>
+  <body>
+    <canvas id="scene" aria-hidden="true"></canvas>
+    <script>
+      ;(() => {
+        'use strict'
+
+        const { round, floor, ceil, min, max, abs, sin, cos, pow, sqrt, hypot, imul, PI } = Math
+        const canvas = document.getElementById('scene')
+        const ctx = canvas.getContext('2d', { alpha: false })
+
+        // Flat ink palette indices (0..14); cached static layers store (index + 1) with 0 = transparent
+        const VOID = 0,
+          DEEP = 1,
+          UMBRA = 2,
+          SLATE = 3,
+          STONE = 4,
+          MIST = 5,
+          SILVER = 6,
+          IVORY = 7,
+          EMBER = 8,
+          AMBER = 9,
+          GOLD = 10,
+          SOLAR = 11,
+          SEA_DK = 12,
+          SEA_LT = 13,
+          BUOY = 14
+        const STIPPLE_FLOOR = 0.14
+        const IDX_LUT = Uint8Array.from({ length: 15 }, (_, i) => i + 1)
+        const SWAY = [0, 1, 0, -1]
+        const SKIFF_TILT = [0, 0, 1, 0]
+
+        const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v)
+        const clamp01 = (v) => (v < 0 ? 0 : v > 1 ? 1 : v)
+        const mix = (a, b, t) => {
+          const k = clamp01(t)
+          return [round(a[0] + (b[0] - a[0]) * k), round(a[1] + (b[1] - a[1]) * k), round(a[2] + (b[2] - a[2]) * k)]
+        }
+        const packABGR = (c) => (255 << 24) | ((c[2] & 255) << 16) | ((c[1] & 255) << 8) | (c[0] & 255)
+
+        // CSS color parser with 1x1 canvas probe + hex fallback
+        const probe = document.createElement('canvas')
+        probe.width = probe.height = 1
+        const probeCtx = probe.getContext('2d', { willReadFrequently: true })
+        const colorCache = new Map()
+
+        function parseColor(str, fallback = [6, 7, 11]) {
+          if (!str || typeof str !== 'string') return fallback
+          const key = str.trim()
+          const hit = colorCache.get(key)
+          if (hit) return hit
+          let rgb = fallback
+          try {
+            probeCtx.clearRect(0, 0, 1, 1)
+            probeCtx.fillStyle = '#010203'
+            probeCtx.fillStyle = key
+            probeCtx.fillRect(0, 0, 1, 1)
+            const d = probeCtx.getImageData(0, 0, 1, 1).data
+            rgb = [d[0], d[1], d[2]]
+          } catch {
+            const m = key.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i)
+            if (m) {
+              const h = m[1]
+              rgb =
+                h.length === 3
+                  ? [parseInt(h[0] + h[0], 16), parseInt(h[1] + h[1], 16), parseInt(h[2] + h[2], 16)]
+                  : [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)]
+            }
+          }
+          if (colorCache.size > 160) colorCache.clear()
+          colorCache.set(key, rgb)
+          return rgb
+        }
+
+        // Deterministic PRNG, stateless 2D hash & FBM value noise
+        function makeRng(seed) {
+          let s = seed | 0
+          return () => {
+            s = (s + 0x6d2b79f5) | 0
+            let t = imul(s ^ (s >>> 15), 1 | s)
+            t = (t + imul(t ^ (t >>> 7), 61 | t)) ^ t
+            return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+          }
+        }
+
+        function hash2(x, y, salt = 0) {
+          let h = imul(x | 0, 374761393) + imul(y | 0, 668265263) + imul(salt | 0, 1442695041)
+          h = imul((h ^ (h >>> 13)) | 0, 1274126177)
+          return ((h ^ (h >>> 16)) >>> 0) / 4294967296
+        }
+
+        function valueNoise2(x, y, salt = 0) {
+          const ix = floor(x),
+            iy = floor(y),
+            fx = x - ix,
+            fy = y - iy
+          const u = fx * fx * (3 - 2 * fx),
+            v = fy * fy * (3 - 2 * fy)
+          const a = hash2(ix, iy, salt),
+            b = hash2(ix + 1, iy, salt)
+          const c = hash2(ix, iy + 1, salt),
+            d = hash2(ix + 1, iy + 1, salt)
+          const top = a + (b - a) * u
+          return top + (c + (d - c) * u - top) * v
+        }
+
+        function fbm2(x, y, octaves = 3, salt = 17) {
+          let val = 0,
+            amp = 0.5,
+            freq = 1,
+            norm = 0
+          for (let i = 0; i < octaves; i++) {
+            val += valueNoise2(x * freq, y * freq, salt + i * 31) * amp
+            norm += amp
+            amp *= 0.5
+            freq *= 2.03
+          }
+          return val / norm
+        }
+
+        // Live Axome state & polarity-aware palette
+        const CSS_DEFAULTS = {
+          ground: '#06070b',
+          surface: '#0e121a',
+          raised: '#171e2b',
+          edge: '#242f42',
+          edgeStrong: '#394863',
+          fg: '#d8dee9',
+          muted: '#8a97ab',
+          bright: '#f2f5fa',
+          accent: '#e8a454',
+          accentDim: '#73481d',
+          accentBright: '#f7c985',
+          warm: '#d9823b',
+          danger: '#d45d55',
+          warning: '#e6b355',
+          info: '#7ca0be',
+          teal: '#669ea0'
+        }
+
+        function readCssColors() {
+          const cs = getComputedStyle(document.documentElement)
+          const out = {}
+          for (const k in CSS_DEFAULTS) {
+            const prop = '--color-' + k.replace(/[A-Z]/g, (m) => '-' + m.toLowerCase())
+            out[k] = cs.getPropertyValue(prop).trim() || CSS_DEFAULTS[k]
+          }
+          return out
+        }
+
+        function normalizeState(raw) {
+          const s = raw || {},
+            ds = document.documentElement.dataset,
+            l = s.layout || {}
+          const w = max(1, l.width || window.innerWidth || 1280)
+          const h = max(1, l.height || window.innerHeight || 720)
+          const chatLeft = typeof l.chatLeft === 'number' ? l.chatLeft : w * 0.24
+          const chatRight = typeof l.chatRight === 'number' ? l.chatRight : w * 0.76
+          return {
+            polarity: s.polarity === 'light' || ds.theme === 'light' ? 'light' : 'dark',
+            active: Boolean(s.active ?? ds.active === 'true'),
+            working: Boolean(s.working ?? ds.working === 'true'),
+            phase: s.phase || ds.phase || 'empty',
+            turnCount: Number.isFinite(s.turnCount) ? s.turnCount : 0,
+            scrolled: Boolean(s.scrolled ?? ds.scrolled === 'true'),
+            mode: s.mode ?? (ds.mode || null),
+            reducedMotion: Boolean(s.reducedMotion ?? ds.reducedMotion === 'true'),
+            layout: {
+              width: w,
+              height: h,
+              chatLeft,
+              chatRight,
+              chatWidth: typeof l.chatWidth === 'number' ? l.chatWidth : max(0, chatRight - chatLeft),
+              gutterLeft: typeof l.gutterLeft === 'number' ? l.gutterLeft : max(0, chatLeft),
+              gutterRight: typeof l.gutterRight === 'number' ? l.gutterRight : max(0, w - chatRight),
+              headerHeight: typeof l.headerHeight === 'number' ? l.headerHeight : 48,
+              composerHeight: typeof l.composerHeight === 'number' ? l.composerHeight : 96
+            },
+            colors: { ...readCssColors(), ...(s.colors || {}) }
+          }
+        }
+
+        function buildPalette(s) {
+          const c = s.colors,
+            isLight = s.polarity === 'light'
+          const g = (k, fb) => parseColor(c[k], fb)
+          const tint = isLight ? [0, 0, 0] : [255, 255, 255]
+          const ground = g('ground', isLight ? [242, 236, 224] : [6, 7, 11])
+          const surface = g('surface', mix(ground, tint, 0.05))
+          const raised = g('raised', mix(ground, tint, 0.11))
+          const edge = g('edge', mix(ground, tint, isLight ? 0.22 : 0.19))
+          const edgeStrong = g('edgeStrong', mix(ground, tint, isLight ? 0.36 : 0.31))
+          const fg = g('fg', isLight ? [29, 34, 42] : [216, 222, 233])
+          const muted = g('muted', mix(ground, fg, 0.56))
+          const bright = g('bright', isLight ? mix(ground, [255, 255, 255], 0.72) : mix(fg, [255, 255, 255], 0.42))
+          const accent = g('accent', isLight ? [168, 96, 30] : [232, 164, 84])
+          const accentDim = g('accentDim', mix(ground, accent, isLight ? 0.65 : 0.42))
+          const accentBright = g(
+            'accentBright',
+            isLight ? mix(accent, [255, 240, 200], 0.35) : mix(accent, bright, 0.42)
+          )
+          const warm = g('warm', mix(accent, accentBright, 0.35))
+          const danger = g('danger', [212, 93, 85])
+          const info = g('info', [124, 160, 190])
+          const teal = g('teal', [102, 158, 160])
+          const warning = g('warning', accentBright)
+
+          const isErr = s.phase === 'error'
+          const warmBase = isErr ? mix(danger, accent, 0.3) : accent
+          const warmMid = isErr ? mix(danger, warning, 0.42) : mix(accent, warm, 0.52)
+          const warmHi = isErr ? mix(danger, warning, 0.6) : accentBright
+          const coastal = mix(info, teal, 0.36)
+
+          let inks
+          if (isLight) {
+            const inkDark = mix(fg, mix(info, [18, 24, 34], 0.55), 0.34)
+            inks = [
+              ground,
+              mix(ground, mix(edge, coastal, 0.25), 0.38),
+              mix(ground, mix(muted, coastal, 0.28), 0.62),
+              mix(muted, inkDark, 0.48),
+              mix(inkDark, [10, 12, 18], 0.22),
+              mix(ground, coastal, 0.46),
+              mix(coastal, inkDark, 0.42),
+              mix(bright, ground, 0.06),
+              mix(accentDim, inkDark, 0.38),
+              warmMid,
+              mix(warmHi, warmBase, 0.35),
+              mix(warning, bright, 0.28),
+              mix(ground, coastal, 0.3),
+              mix(coastal, bright, 0.34),
+              mix(danger, inkDark, 0.22)
+            ]
+          } else {
+            const nightBlue = mix(surface, coastal, 0.24),
+              nightMid = mix(raised, coastal, 0.26)
+            inks = [
+              ground,
+              mix(ground, nightBlue, 0.72),
+              mix(nightBlue, nightMid, 0.74),
+              mix(nightMid, mix(edgeStrong, coastal, 0.28), 0.76),
+              mix(muted, mix(fg, info, 0.18), 0.36),
+              mix(fg, info, 0.3),
+              mix(bright, info, 0.32),
+              bright,
+              mix(surface, isErr ? danger : accentDim, 0.86),
+              warmMid,
+              warmHi,
+              mix(warmHi, bright, 0.58),
+              mix(ground, mix(surface, coastal, 0.52), 0.68),
+              mix(mix(teal, info, 0.45), fg, 0.32),
+              mix(danger, warmMid, 0.18)
+            ]
+          }
+          return { isLight, u32: Uint32Array.from(inks, packABGR) }
+        }
+
+        // Runtime state
+        let state = normalizeState(window.axome)
+        let palette = buildPalette(state)
+        let CSS_W = 1280,
+          CSS_H = 720,
+          GW = 640,
+          GH = 360
+        let imgData = null,
+          imgU32 = null
+        let simTime = 0,
+          lastTs = 0,
+          rafId = 0
+        let ptrTargetX = 0,
+          ptrTargetY = 0,
+          ptrX = 0,
+          ptrY = 0
+        let anchors = null,
+          layers = null
+        let stars = [],
+          seaTicks = [],
+          smokeSeeds = []
+
+        // Target-bound raster primitives & trimmed Uint8Array layer cache
+        let tgt = null,
+          lut = null,
+          tgtW = 0,
+          tgtH = 0,
+          tgtOX = 0,
+          tgtOY = 0
+
+        const bindScreen = () => {
+          tgt = imgU32
+          lut = palette.u32
+          tgtW = GW
+          tgtH = GH
+          tgtOX = tgtOY = 0
+        }
+
+        function makeLayer(x, y, w, h) {
+          const layer = { x: x | 0, y: y | 0, w: max(1, w | 0), h: max(1, h | 0), data: null }
+          layer.data = new Uint8Array(layer.w * layer.h)
+          tgt = layer.data
+          lut = IDX_LUT
+          tgtW = layer.w
+          tgtH = layer.h
+          tgtOX = layer.x
+          tgtOY = layer.y
+          return layer
+        }
+
+        function blitLayer(layer, dx, dy) {
+          const { x: lx, y: ly, w, h, data } = layer
+          const sx = lx + dx,
+            sy = ly + dy
+          const x0 = max(0, sx),
+            y0 = max(0, sy),
+            x1 = min(GW, sx + w),
+            y1 = min(GH, sy + h)
+          if (x0 >= x1 || y0 >= y1) return
+          const u32 = palette.u32,
+            srcX0 = x0 - sx,
+            rowLen = x1 - x0
+          for (let py = y0; py < y1; py++) {
+            let si = (py - sy) * w + srcX0,
+              di = py * GW + x0
+            const end = di + rowLen
+            while (di < end) {
+              const v = data[si++]
+              if (v) imgU32[di] = u32[v - 1]
+              di++
+            }
+          }
+        }
+
+        function px(x, y, col) {
+          const ix = (x | 0) - tgtOX,
+            iy = (y | 0) - tgtOY
+          if (ix >= 0 && ix < tgtW && iy >= 0 && iy < tgtH) tgt[iy * tgtW + ix] = lut[col]
+        }
+
+        function rect(x, y, w, h, col) {
+          const x0 = max(0, (x | 0) - tgtOX),
+            y0 = max(0, (y | 0) - tgtOY)
+          const x1 = min(tgtW, ((x + w) | 0) - tgtOX),
+            y1 = min(tgtH, ((y + h) | 0) - tgtOY)
+          const u = lut[col]
+          for (let py = y0; py < y1; py++) {
+            let idx = py * tgtW + x0
+            for (let ix = x0; ix < x1; ix++) tgt[idx++] = u
+          }
+        }
+
+        const hrun = (x, y, w, col) => rect(x, y, w, 1, col)
+
+        function line(x0, y0, x1, y1, col) {
+          let ix0 = round(x0) - tgtOX,
+            iy0 = round(y0) - tgtOY
+          const ix1 = round(x1) - tgtOX,
+            iy1 = round(y1) - tgtOY
+          const dx = abs(ix1 - ix0),
+            sx = ix0 < ix1 ? 1 : -1
+          const dy = -abs(iy1 - iy0),
+            sy = iy0 < iy1 ? 1 : -1
+          let err = dx + dy
+          const u = lut[col]
+          for (let g = 0; g < 1200; g++) {
+            if (ix0 >= 0 && ix0 < tgtW && iy0 >= 0 && iy0 < tgtH) tgt[iy0 * tgtW + ix0] = u
+            if (ix0 === ix1 && iy0 === iy1) break
+            const e2 = err << 1
+            if (e2 >= dy) {
+              err += dy
+              ix0 += sx
+            }
+            if (e2 <= dx) {
+              err += dx
+              iy0 += sy
+            }
+          }
+        }
+
+        function halo(cx, cy, rOuter, rInner, peak, colOuter, colInner, salt, biasX = 0, biasY = 0) {
+          const x0 = max(tgtOX, floor(cx - rOuter)),
+            x1 = min(tgtOX + tgtW - 1, ceil(cx + rOuter))
+          const y0 = max(tgtOY, floor(cy - rOuter)),
+            y1 = min(tgtOY + tgtH - 1, ceil(cy + rOuter))
+          const invSpan = 1 / max(1, rOuter - rInner),
+            rOut2 = rOuter * rOuter,
+            rIn2 = rInner * rInner
+          const hasBias = biasX !== 0 || biasY !== 0,
+            uOut = lut[colOuter],
+            uIn = lut[colInner]
+          for (let y = y0; y <= y1; y++) {
+            const dy = y - cy,
+              dy2 = dy * dy,
+              row = (y - tgtOY) * tgtW - tgtOX
+            for (let x = x0; x <= x1; x++) {
+              const dx = x - cx,
+                d2 = dx * dx + dy2
+              if (d2 > rOut2 || d2 < rIn2) continue
+              const dist = sqrt(d2),
+                t = clamp01(1 - (dist - rInner) * invSpan)
+              const bias = hasBias && dist > 0.001 ? clamp01(0.42 + ((dx * biasX + dy * biasY) / dist) * 0.62) : 1
+              const d = peak * t * t * bias
+              if (d >= STIPPLE_FLOOR && hash2(x, y, salt) < d) tgt[row + x] = t > 0.62 ? uIn : uOut
+            }
+          }
+        }
+
+        function dash(cx, y, halfW, primaryCol, edgeCol, salt) {
+          const iy = y | 0
+          if (iy < 0 || iy >= GH) return
+          const hw = max(1, round(halfW)),
+            invHw = 1 / hw
+          const x0 = max(0, round(cx - hw)),
+            x1 = min(GW - 1, round(cx + hw))
+          const uPri = palette.u32[primaryCol],
+            uEdge = palette.u32[edgeCol],
+            row = iy * GW
+          for (let x = x0; x <= x1; x++) {
+            const u = abs(x - cx) * invHw
+            if (u > 0.78 && hash2(x, iy, salt) < 0.45) continue
+            imgU32[row + x] = u < 0.56 ? uPri : uEdge
+          }
+        }
+
+        // Layout anchors & seeded dynamic geometry
+        function computeAnchors() {
+          const clG = clamp(round((state.layout.chatLeft / CSS_W) * GW), round(GW * 0.08), round(GW * 0.42))
+          const crG = clamp(round((state.layout.chatRight / CSS_W) * GW), round(GW * 0.58), round(GW * 0.92))
+          const isActive = state.active
+          const horizonY = clamp(round(GH * 0.64) + (state.scrolled ? -5 : 0), round(GH * 0.54), round(GH * 0.73))
+          const towerH = clamp(round(GH * 0.235), 48, 108)
+          const towerBaseW = clamp(round(towerH * 0.24), 12, 26)
+          const towerTopW = max(7, round(towerBaseW * 0.58))
+          const lhX = isActive ? round(clamp(clG * 0.4, 26, max(26, clG - 44))) : round(GW * 0.145)
+          const headlandEndX = isActive ? max(lhX + 26, clG - 6) : round(GW * 0.245)
+          const headlandWaterY = horizonY + clamp(round(GH * 0.075), 18, 34)
+          const lhBaseY = headlandWaterY - clamp(round(GH * 0.08), 20, 38)
+          const moonR = clamp(round(min(GW, GH) * 0.036), 8, 16)
+          const moonX = isActive
+            ? round(clamp(clG * 0.74, lhX + 28, max(lhX + 28, clG - moonR - 8)))
+            : round(GW * 0.275)
+          const moonY = round(clamp(GH * 0.165, moonR + 14, GH * 0.26))
+          const pierDeckY = horizonY + clamp(round(GH * 0.068), 16, 30)
+          const pierWaterY = pierDeckY + clamp(round(GH * 0.088), 20, 40)
+          const pierEndX = isActive ? round(clamp(crG + 46, crG + 20, GW - 58)) : round(GW * 0.78)
+          const pierLen = max(60, GW + 14 - pierEndX)
+          const lanternXs = [0.12, 0.43, 0.74].map((f) => pierEndX + round(pierLen * f))
+          const skiffW = clamp(round(GW * 0.048), 22, 38)
+          const skiffX = isActive
+            ? round(clamp(pierEndX - round(skiffW * 0.52), crG + round(skiffW * 0.45), pierEndX - 10))
+            : round(pierEndX - round(skiffW * 0.92))
+          const skiffY = pierDeckY + clamp(round(GH * 0.055), 14, 28)
+          const buoyX = isActive ? round(clamp(headlandEndX - 24, lhX + 20, moonX - 22)) : round(GW * 0.228)
+          const buoyY = horizonY + clamp(round(GH * 0.062), 14, 27)
+          return {
+            clG,
+            crG,
+            isActive,
+            horizonY,
+            towerH,
+            towerBaseW,
+            towerTopW,
+            lhX,
+            lhBaseY,
+            headlandEndX,
+            headlandWaterY,
+            moonX,
+            moonY,
+            moonR,
+            pierDeckY,
+            pierWaterY,
+            pierEndX,
+            pierLen,
+            lanternXs,
+            skiffX,
+            skiffY,
+            skiffW,
+            buoyX,
+            buoyY
+          }
+        }
+
+        function buildScene() {
+          anchors = computeAnchors()
+          const rng = makeRng(20261231 ^ (GW * 31) ^ (GH * 17))
+
+          stars = []
+          for (let i = 0, n = clamp(round((GW * GH) / 4200), 32, 74); i < n; i++) {
+            const x = floor(rng() * GW),
+              y = floor(rng() * (anchors.horizonY - 12))
+            if (hypot(x - anchors.moonX, y - anchors.moonY) < anchors.moonR * 2.55) continue
+            const inCenter = x > anchors.clG + 10 && x < anchors.crG - 10
+            if (inCenter && rng() < 0.56) continue
+            const tier = inCenter ? 2 : rng() < 0.22 ? 0 : rng() < 0.62 ? 1 : 2
+            stars.push({ x, y, tier, period: 7.5 + rng() * 6.5, phase: rng() * PI * 2, twinkle: rng() < 0.45 })
+          }
+
+          seaTicks = []
+          for (let i = 0, n = clamp(round((GW * (GH - anchors.horizonY)) / 1080), 40, 96); i < n; i++) {
+            const v = pow(rng(), 1.15)
+            seaTicks.push({
+              y: anchors.horizonY + 2 + floor(v * (GH - anchors.horizonY - 12)),
+              x: floor(rng() * GW),
+              w: 2 + floor(v * 4) + (rng() < 0.22 ? 2 : 0),
+              period: 4.8 + rng() * 5.6,
+              phase: rng() * PI * 2,
+              bright: rng() < 0.24,
+              drift: (rng() < 0.5 ? 1 : -1) * (0.35 + rng() * 0.65)
+            })
+          }
+
+          smokeSeeds = Array.from({ length: 6 }, (_, i) => ({ phase: i / 6, jitter: (rng() - 0.5) * 2 }))
+          bakeLayers()
+        }
+
+        // Bake static plane layers into compact palette-index buffers (rebuilt only on layout or polarity change)
+        function bakeLayers() {
+          const isLight = palette.isLight,
+            a = anchors
+          const L = (lt, dk) => (isLight ? lt : dk)
+
+          // 1. Crescent Moon + directional halo
+          const r = a.moonR,
+            padM = ceil(r * 2.05) + 2
+          const moon = makeLayer(a.moonX - padM, a.moonY - padM, padM * 2 + 1, padM * 2 + 1)
+          halo(
+            a.moonX,
+            a.moonY,
+            r * L(1.9, 2.05),
+            r + L(1.4, 1.1),
+            L(0.22, 0.3),
+            L(MIST, DEEP),
+            SLATE,
+            211,
+            L(-0.78, -0.76),
+            L(0.58, 0.55)
+          )
+          const cutX = a.moonX + r * 0.42,
+            cutY = a.moonY - r * 0.24,
+            cutR = r * 0.88
+          for (let y = floor(a.moonY - r - 1); y <= ceil(a.moonY + r + 1); y++) {
+            for (let x = floor(a.moonX - r - 1); x <= ceil(a.moonX + r + 1); x++) {
+              const d = hypot(x - a.moonX, y - a.moonY)
+              if (d > r) continue
+              const dc = hypot(x - cutX, y - cutY)
+              if (dc <= cutR) {
+                if (!isLight) px(x, y, VOID)
+                continue
+              }
+              const outer = d > r - 1.15,
+                inner = dc < cutR + 1.05
+              px(x, y, outer ? L(STONE, IVORY) : inner ? L(SLATE, MIST) : L(IVORY, SILVER))
+            }
+          }
+
+          // 2. Far Horizon coastal islands & sea mist
+          const ridgeSpecs = [
+            [-8, round(GW * (a.isActive ? 0.3 : 0.34)), clamp(round(GH * 0.055), 11, 24), 11],
+            [round(GW * 0.58), round(GW * 0.76), clamp(round(GH * 0.032), 6, 15), 43],
+            [round(GW * 0.77), GW + 8, clamp(round(GH * 0.064), 12, 27), 89]
+          ]
+          let maxH = 4
+          const ridges = ridgeSpecs.map(([x0, x1, mh, seed]) => {
+            const cols = [],
+              span = max(1, x1 - x0)
+            for (let x = x0; x <= x1; x++) {
+              const h = round(
+                pow(sin(((x - x0) / span) * PI), 0.72) * mh * (0.58 + fbm2(x * 0.045 + seed, 1.3, 3, 71 + seed) * 0.68)
+              )
+              if (h > maxH) maxH = h
+              cols.push(h)
+            }
+            return { x0, cols }
+          })
+          const hy = a.horizonY,
+            far = makeLayer(-2, hy - maxH, GW + 4, maxH + 1),
+            halfGW = max(1, GW * 0.5)
+          for (let x = -2; x < GW + 2; x++) {
+            const n = fbm2(x * 0.03 + 4.1, 0.7, 2, 419)
+            if (hash2(x, hy, 421) < 0.24 + n * 0.34) px(x, hy, L(SLATE, UMBRA))
+            const mistEnv = clamp01(1 - (min(max(0, x), max(0, GW - x)) / halfGW) * 0.7)
+            for (let dy = 1; dy <= 4; dy++) {
+              const md = (0.28 - dy * 0.055) * mistEnv * (0.65 + n * 0.55)
+              if (md >= STIPPLE_FLOOR && hash2(x, hy - dy, 433 + dy) < md) px(x, hy - dy, L(MIST, DEEP))
+            }
+          }
+          for (const { x0, cols } of ridges) {
+            for (let i = 0; i < cols.length; i++) {
+              const h = cols[i]
+              if (h <= 0) continue
+              const x = x0 + i,
+                topY = hy - h
+              for (let y = topY; y <= hy; y++) {
+                const d = y - topY
+                if (d === 0) px(x, y, hash2(x, y, 449) < 0.62 ? UMBRA : DEEP)
+                else if (d <= 2) px(x, y, hash2(x, y, 457) < 0.35 ? UMBRA : DEEP)
+                else if (!isLight || hash2(x, y, 461) < 0.42) px(x, y, DEEP)
+              }
+            }
+          }
+
+          // 3. Left Headland, Keeper's Cottage & Lighthouse Tower (static structure)
+          const hLeft = -10,
+            hRight = a.headlandEndX,
+            tx = a.lhX,
+            waterY = a.headlandWaterY,
+            baseY = a.lhBaseY
+          const headland = []
+          let minHeadY = waterY
+          for (let x = hLeft; x <= hRight; x++) {
+            let y
+            if (x <= tx + 12) {
+              const u = clamp01((x - hLeft) / max(1, tx - hLeft + 12))
+              const crag = (fbm2(x * 0.09, 2.7, 2, 131) - 0.5) * 6
+              y = round(waterY - (waterY - baseY) * pow(clamp01(u * 1.15), 0.35) + crag * (x < tx - 18 ? 1.2 : 0.25))
+              if (abs(x - tx) <= 18) y = baseY
+              else if (x > tx - 44 && x < tx - 16) y = baseY + 3
+            } else {
+              const t = (x - (tx + 12)) / max(1, hRight - (tx + 12))
+              const curve = pow(t, 1.18) + floor(t * 4) * 0.027
+              y = round(
+                baseY + (waterY - baseY) * clamp01(curve) + (fbm2(x * 0.14, 5.1, 2, 193) - 0.5) * 7 * (1 - t * 0.6)
+              )
+            }
+            y = min(waterY, y)
+            if (y < minHeadY) minHeadY = y
+            headland.push(y)
+          }
+
+          const th = a.towerH,
+            topY = baseY - th,
+            bw = a.towerBaseW,
+            tw = a.towerTopW
+          const galY = topY + 12,
+            galHalf = round(tw * 0.5) + 4
+          const cw = 20,
+            cx0 = tx - 34,
+            cy0 = baseY - 10
+          const pHalf = round(bw * 0.65),
+            pFull = round(bw * 1.3)
+          const lMinX = min(hLeft, cx0 - 6, tx - pHalf, tx - galHalf)
+          const lMaxX = max(hRight, cx0 + cw + 1, tx + pHalf + 1, tx + galHalf)
+          const lMinY = min(minHeadY, cy0 - 8, galY - 4),
+            lMaxY = max(waterY + 9, baseY + 3)
+          const left = makeLayer(lMinX, lMinY, lMaxX - lMinX + 1, lMaxY - lMinY + 1)
+
+          for (let i = 0; i < headland.length; i++) {
+            const x = hLeft + i,
+              reflH = 4 + floor(hash2(x, waterY, 719) * 5)
+            for (let dy = 2; dy <= reflH; dy++)
+              if (hash2(x, waterY + dy, 727) < 0.34 - dy * 0.03) px(x, waterY + dy, DEEP)
+          }
+          for (let i = 0; i < headland.length; i++) {
+            const x = hLeft + i,
+              hTop = headland[i]
+            const prevTop = i > 0 ? headland[i - 1] : hTop,
+              nextTop = i < headland.length - 1 ? headland[i + 1] : hTop
+            const facesMoon = nextTop > hTop || x > tx + 10
+            for (let y = hTop; y <= waterY; y++) {
+              const depth = y - hTop
+              if (depth === 0) px(x, y, L(STONE, facesMoon ? SILVER : MIST))
+              else if (depth === 1 && facesMoon) px(x, y, L(SLATE, STONE))
+              else {
+                const shade = fbm2(x * 0.12, y * 0.22, 2, 733) + (facesMoon ? 0.18 : -0.1) - min(0.42, depth * 0.015)
+                px(
+                  x,
+                  y,
+                  isLight
+                    ? depth > 4 && shade < 0.38
+                      ? STONE
+                      : shade > 0.62
+                        ? SLATE
+                        : shade > 0.42
+                          ? STONE
+                          : UMBRA
+                    : shade > 0.66
+                      ? SLATE
+                      : shade > 0.4
+                        ? UMBRA
+                        : shade > 0.2
+                          ? DEEP
+                          : VOID
+                )
+              }
+            }
+            for (let y = hTop + 1; y < nextTop; y++) px(x, y, L(IVORY, MIST))
+            for (let y = hTop + 1; y < prevTop; y++) px(x, y, L(STONE, DEEP))
+          }
+
+          // Keeper's cottage body, roof, doorway & static window halo
+          rect(cx0 + 3, cy0 - 8, 3, 7, L(STONE, UMBRA))
+          px(cx0 + 5, cy0 - 8, L(SLATE, STONE))
+          for (let y = cy0; y <= baseY; y++) {
+            for (let x = cx0; x < cx0 + cw; x++) {
+              px(
+                x,
+                y,
+                isLight
+                  ? x > cx0 + cw - 5
+                    ? MIST
+                    : hash2(x, y, 761) < 0.22
+                      ? UMBRA
+                      : IVORY
+                  : x > cx0 + cw - 5
+                    ? STONE
+                    : hash2(x, y, 761) < 0.36
+                      ? SLATE
+                      : UMBRA
+              )
+            }
+            px(cx0 + cw - 1, y, L(STONE, SILVER))
+          }
+          rect(cx0 + 13, cy0 + 4, 4, 7, L(STONE, DEEP))
+          for (let k = 0; k < 6; k++) {
+            const rx0 = cx0 - 2 + k,
+              rx1 = cx0 + cw + 1 - k,
+              ry = cy0 - 1 - k
+            hrun(rx0, ry, rx1 - rx0 + 1, L(STONE, DEEP))
+            px(rx1, ry, L(IVORY, SILVER))
+            px(rx1 - 1, ry, L(SLATE, MIST))
+          }
+          halo(cx0 + 6, cy0 + 5, 10, 2, L(0.22, 0.34), EMBER, AMBER, 769)
+
+          // Lighthouse plinth, tapered masonry shaft, slits & gallery
+          rect(tx - pHalf, baseY - 3, pFull, 6, L(STONE, DEEP))
+          hrun(tx - pHalf, baseY - 3, pFull, L(IVORY, MIST))
+          hrun(tx + 1, baseY - 3, pHalf - 1, L(SLATE, SILVER))
+
+          const shaftSpan = max(1, baseY - 3 - galY)
+          for (let y = galY; y <= baseY - 3; y++) {
+            const u = (y - galY) / shaftSpan,
+              halfW = (tw + (bw - tw) * u) * 0.5
+            const x0 = round(tx - halfW),
+              x1 = round(tx + halfW),
+              invHW = 1 / max(1, halfW)
+            const isBand = (u > 0.24 && u < 0.42) || (u > 0.64 && u < 0.8)
+            for (let x = x0; x <= x1; x++) {
+              const nx = (x - tx) * invHW
+              let col
+              if (isLight) {
+                col =
+                  x === x0 || x === x1
+                    ? STONE
+                    : isBand
+                      ? nx > 0.45
+                        ? SLATE
+                        : STONE
+                      : nx > 0.42
+                        ? IVORY
+                        : nx > -0.15
+                          ? hash2(x, y, 787) < 0.25
+                            ? MIST
+                            : IVORY
+                          : nx > -0.62
+                            ? SLATE
+                            : STONE
+              } else if (isBand) {
+                col = nx > 0.72 ? MIST : nx > 0.25 ? UMBRA : DEEP
+              } else {
+                const sn = hash2(x, y, 787)
+                col =
+                  nx > 0.78
+                    ? SILVER
+                    : nx > 0.46
+                      ? MIST
+                      : nx > 0.08
+                        ? sn < 0.75
+                          ? STONE
+                          : SLATE
+                        : nx > -0.38
+                          ? sn < 0.68
+                            ? SLATE
+                            : UMBRA
+                          : nx > -0.72
+                            ? UMBRA
+                            : DEEP
+              }
+              px(x, y, col)
+            }
+          }
+          const slit1Y = round(topY + th * 0.48),
+            slit2Y = round(topY + th * 0.72)
+          rect(tx - 1, slit1Y, 2, 4, L(STONE, AMBER))
+          px(tx, slit1Y + 1, GOLD)
+          rect(tx + 1, slit2Y, 2, 4, L(STONE, DEEP))
+
+          rect(tx - galHalf, galY, galHalf * 2 + 1, 2, L(STONE, DEEP))
+          hrun(tx - galHalf, galY, galHalf * 2 + 1, L(SLATE, MIST))
+          hrun(tx + 1, galY, galHalf, L(IVORY, SILVER))
+          for (let cx = tx - galHalf + 2; cx <= tx + galHalf - 2; cx += 3) px(cx, galY + 2, L(STONE, UMBRA))
+          hrun(tx - galHalf, galY - 4, galHalf * 2 + 1, L(STONE, SLATE))
+          for (let cx = tx - galHalf; cx <= tx + galHalf; cx += 3) rect(cx, galY - 3, 1, 3, L(STONE, DEEP))
+
+          // 4. Right Timber Pier, pilings, cross-bracing, deck, bollard & lantern posts
+          const deckY = a.pierDeckY,
+            endX = a.pierEndX,
+            waterBaseY = a.pierWaterY
+          const pilingSpacing = max(22, round(a.pierLen / 5.2)),
+            pilingXs = []
+          for (let x = endX + 6; x < GW + 20; x += pilingSpacing) pilingXs.push(x)
+          const pierMinX = min(endX - 2, a.lanternXs[0] - 7),
+            pierMinY = deckY - 32
+          const pier = makeLayer(
+            pierMinX,
+            pierMinY,
+            GW + 26 - pierMinX + 1,
+            min(GH - 1, waterBaseY + 16) - pierMinY + 1
+          )
+
+          for (let i = 0; i < pilingXs.length; i++) {
+            const pX = pilingXs[i],
+              pH = waterBaseY + (i % 2 === 0 ? 4 : 0)
+            for (let ry = pH + 1, end = min(GH - 2, pH + 12); ry <= end; ry++) {
+              if (hash2(pX, ry, 829) < 0.42 - (ry - pH) * 0.03) hrun(pX, ry, 3, DEEP)
+            }
+            hrun(pX - 2, pH, 8, L(MIST, SEA_DK))
+            if (hash2(pX, pH, 839) < 0.65) px(pX - 1, pH, L(IVORY, SEA_LT))
+            if (i < pilingXs.length - 1) {
+              const nx = pilingXs[i + 1]
+              line(pX + 2, deckY + 4, nx, pH - 5, L(SLATE, DEEP))
+              line(pX + 2, pH - 6, nx, deckY + 4, L(UMBRA, DEEP))
+            }
+            rect(pX, deckY - 3, 4, pH - deckY + 3, L(STONE, DEEP))
+            for (let y = deckY - 3; y < pH; y++) px(pX, y, L(SLATE, y < deckY + 8 ? MIST : UMBRA))
+            hrun(pX, pH - 3, 4, L(MIST, SLATE))
+          }
+          rect(endX - 2, deckY, GW + 20 - endX, 4, L(STONE, DEEP))
+          hrun(endX - 2, deckY - 1, GW + 20 - endX, L(SLATE, STONE))
+          hrun(endX - 2, deckY - 2, GW + 20 - endX, L(IVORY, MIST))
+          for (let x = endX; x < GW + 10; x += 6) px(x, deckY, L(SLATE, UMBRA))
+          rect(endX + 4, deckY - 5, 4, 4, L(STONE, UMBRA))
+          hrun(endX + 3, deckY - 6, 6, L(SLATE, MIST))
+
+          for (let i = 0; i < a.lanternXs.length; i++) {
+            const postX = a.lanternXs[i]
+            if (postX > GW + 4) continue
+            const postH = 26 + i * 2,
+              topP = deckY - postH
+            rect(postX, topP, 2, postH, L(STONE, DEEP))
+            rect(postX, topP, 1, postH - 2, L(SLATE, UMBRA))
+            hrun(postX - 7, topP, 9, L(STONE, UMBRA))
+            px(postX - 1, topP + 1, L(STONE, UMBRA))
+            px(postX - 2, topP + 2, L(SLATE, UMBRA))
+            px(postX - 1, topP + 3, L(STONE, UMBRA))
+            px(postX - 7, topP + 1, L(STONE, SLATE))
+          }
+
+          // 5. Foreground Layer 4 corners (pilings, mooring rope & tidebreak boulders)
+          const fgMass = L(STONE, VOID),
+            fgRim = L(IVORY, SILVER),
+            fgRimSoft = L(VOID, MIST),
+            fgRimWarm = L(GOLD, AMBER)
+          const bakeCorner = (isLeft) => {
+            const x0 = isLeft ? -12 : a.isActive ? min(GW - 44, a.crG + 22) : round(GW * 0.825)
+            const x1 = isLeft ? (a.isActive ? max(44, a.clG - 22) : round(GW * 0.175)) : GW + 12
+            const maxRockH = isLeft ? clamp(round(GH * 0.125), 28, 58) : clamp(round(GH * 0.115), 26, 54)
+            const seed = isLeft ? 311 : 359,
+              span = max(1, x1 - x0),
+              rocks = []
+            let minY = GH
+            for (let x = x0; x <= x1; x++) {
+              const t = isLeft ? (x - x0) / span : (x1 - x) / span
+              const b1 = sin(clamp01(t * 2.15) * PI * 0.5)
+              const terrace = t < 0.34 ? 1.0 : t < 0.64 ? 0.62 : 0.28
+              const drop = (1 - pow(clamp01(t), 0.92)) * 0.68 + terrace * 0.32 * (1 - clamp01(t * 0.92))
+              const crag = round((fbm2(x * 0.11, 4.3, 2, seed) - 0.48) * 14 * (0.45 + 0.55 * (1 - t)))
+              const rTop = GH + 2 - max(0, round(drop * maxRockH * (0.94 + b1 * 0.06) + crag * (1 - t * 0.6)))
+              if (rTop < minY) minY = rTop
+              rocks.push(rTop)
+            }
+            const pilings = isLeft
+              ? [
+                  [round(GW * 0.02), clamp(round(GW * 0.017), 9, 14), clamp(round(GH * 0.23), 52, 104), false],
+                  [round(GW * 0.052), clamp(round(GW * 0.014), 7, 11), clamp(round(GH * 0.16), 38, 76), false]
+                ]
+              : [
+                  [round(GW * 0.955), clamp(round(GW * 0.018), 9, 14), clamp(round(GH * 0.245), 56, 110), true],
+                  [round(GW * 0.922), clamp(round(GW * 0.014), 7, 11), clamp(round(GH * 0.155), 36, 74), true]
+                ]
+            let cMinX = x0,
+              cMaxX = x1
+            for (const [bx, w, h] of pilings) {
+              cMinX = min(cMinX, bx - 1)
+              cMaxX = max(cMaxX, bx + w + 1)
+              minY = min(minY, GH - h)
+            }
+            const layer = makeLayer(cMinX, minY, cMaxX - cMinX + 1, GH + 6 - minY)
+
+            for (const [bx, w, h, warmSide] of pilings) {
+              const pTop = GH - h,
+                invW = 1 / max(1, w - 1),
+                rimX = isLeft ? bx + w - 1 : bx
+              for (let y = pTop; y < GH + 6; y++) {
+                for (let x = bx; x < bx + w; x++) {
+                  const nx = (x - bx) * invW
+                  let col = fgMass
+                  if (!isLight && ((nx < 0.28 && hash2(x, y, 977) < 0.28) || (nx > 0.72 && hash2(x, y, 983) < 0.34)))
+                    col = DEEP
+                  px(x, y, col)
+                }
+              }
+              hrun(bx + 1, pTop, w - 2, L(IVORY, MIST))
+              hrun(bx, pTop + 1, w, L(SLATE, DEEP))
+              rect(rimX, pTop + 1, 1, GH + 5 - pTop, fgRim)
+              if (warmSide)
+                for (let y = pTop + 2; y < min(GH, pTop + 18); y++)
+                  if (hash2(rimX, y, 991) < 0.62) px(rimX, y, fgRimWarm)
+              const wrapY = pTop + min(14, floor(h * 0.24))
+              for (let k = 0; k < 3; k++) {
+                hrun(bx - 1, wrapY + k * 2, w + 2, L(SLATE, UMBRA))
+                px(rimX + (isLeft ? 1 : -1), wrapY + k * 2, fgRimSoft)
+              }
+            }
+            if (!isLeft) {
+              const r0x = round(GW * 0.922 + 4),
+                r0y = GH - clamp(round(GH * 0.13), 28, 60)
+              const r1x = round(GW * 0.955 + 2),
+                r1y = GH - clamp(round(GH * 0.19), 42, 84)
+              for (let s = 0; s <= 28; s++) {
+                const u = s / 28,
+                  rx = round(r0x + (r1x - r0x) * u),
+                  ry = round(r0y + (r1y - r0y) * u + sin(u * PI) * 8)
+                px(rx, ry, fgRimSoft)
+                px(rx, ry + 1, fgMass)
+              }
+            }
+            for (let i = 0; i < rocks.length; i++) {
+              const x = x0 + i,
+                rTop = rocks[i]
+              const isLitCrest = isLeft
+                ? (i < rocks.length - 1 ? rocks[i + 1] : rTop) >= rTop
+                : (i > 0 ? rocks[i - 1] : rTop) >= rTop
+              for (let y = rTop; y < GH + 6; y++) {
+                const d = y - rTop
+                if (d === 0) {
+                  px(
+                    x,
+                    y,
+                    isLight
+                      ? !isLeft && hash2(x, y, 1013) < 0.22
+                        ? fgRimWarm
+                        : fgMass
+                      : !isLeft && hash2(x, y, 1013) < 0.24
+                        ? fgRimWarm
+                        : isLitCrest
+                          ? MIST
+                          : SLATE
+                  )
+                } else if (
+                  !isLight &&
+                  ((d === 1 && hash2(x, y, 1017) < 0.35) || (d <= 7 && hash2(x, y, 1021) < 0.16))
+                ) {
+                  px(x, y, DEEP)
+                } else {
+                  px(x, y, fgMass)
+                }
+              }
+            }
+            return layer
+          }
+
+          layers = { moon, far, left, pier, fgLeft: bakeCorner(true), fgRight: bakeCorner(false) }
+          bindScreen()
+        }
+
+        // Per-frame dynamic renderers
+        function drawStars(t, parX, parY) {
+          const isLight = palette.isLight,
+            rm = state.reducedMotion,
+            u32 = palette.u32
+          const dx = parX * 0.08,
+            dy = parY * 0.08
+          const starCols = isLight ? [UMBRA, DEEP, MIST] : [SILVER, MIST, SLATE]
+          const dimCols = [MIST, SLATE, DEEP]
+          for (let i = 0; i < stars.length; i++) {
+            if (isLight && i % 11 !== 0) continue
+            const s = stars[i],
+              sx = round(s.x + dx),
+              sy = round(s.y + dy)
+            if (sx < 0 || sx >= GW || sy < 0 || sy >= GH) continue
+            let col = starCols[s.tier]
+            if (s.twinkle && !rm) {
+              const step = floor((t / s.period + s.phase) * 2) & 1
+              if (isLight) col = step ? DEEP : UMBRA
+              else if (step) col = dimCols[s.tier]
+            }
+            imgU32[sy * GW + sx] = u32[col]
+          }
+        }
+
+        function drawSkyLantern(t, parX, parY) {
+          const u = ((t + 9) % 34) / 34
+          if (u > 0.72) return
+          const p = u / 0.72,
+            idx = floor((t + 9) / 34),
+            onRight = (idx & 1) === 0
+          const baseX = onRight ? anchors.pierEndX + round(anchors.pierLen * 0.24) : max(22, anchors.lhX - 18)
+          const sway = state.reducedMotion ? 0 : round(sin(t * 0.95 + idx) * 3.5)
+          const lx = round(baseX + sway + (onRight ? -p * 14 : p * 12) + parX * 0.22)
+          const ly = round((anchors.pierDeckY - 22) * (1 - p) + anchors.moonY * 0.45 * p + parY * 0.22)
+          if (lx < 8 || lx > GW - 8 || ly < -10 || ly > GH) return
+          if (hypot(lx - anchors.moonX, ly - anchors.moonY) < anchors.moonR * 1.9) return
+          const fade = p < 0.1 ? p / 0.1 : p > 0.85 ? (1 - p) / 0.15 : 1
+          if (fade <= 0.18) return
+
+          const isLight = palette.isLight,
+            edgeC = isLight ? STONE : EMBER
+          halo(lx, ly, 10 * fade + 3, 4.2, (isLight ? 0.2 : 0.3) * fade, EMBER, AMBER, 509)
+          px(lx - 1, ly - 3, edgeC)
+          px(lx, ly - 3, isLight ? STONE : AMBER)
+          px(lx + 1, ly - 3, edgeC)
+          for (let rx = -2; rx <= 2; rx++) {
+            const edge = abs(rx) === 2
+            px(lx + rx, ly - 2, edge ? edgeC : AMBER)
+            px(lx + rx, ly - 1, edge ? (isLight ? STONE : AMBER) : GOLD)
+            px(lx + rx, ly, edge ? edgeC : rx === 0 ? SOLAR : GOLD)
+            px(lx + rx, ly + 1, edge ? edgeC : AMBER)
+          }
+          px(lx - 1, ly + 2, edgeC)
+          px(lx, ly + 2, isLight ? AMBER : GOLD)
+          px(lx + 1, ly + 2, edgeC)
+          if (fade > 0.5) px(lx, ly + 3, edgeC)
+        }
+
+        function drawLighthouseBeam(t, parX, parY) {
+          const lampX = round(anchors.lhX + parX * 0.62)
+          const lampY = round(anchors.lhBaseY - anchors.towerH + 7 + parY * 0.62)
+          const isWork = state.working,
+            isLight = palette.isLight
+          const phase = state.reducedMotion ? 0.22 : (floor((t / (isWork ? 10 : 18)) * 48) / 48) * PI * 2
+          const sweep = cos(phase),
+            dir = sweep >= -0.15 ? 1 : -1
+          const vis = dir === 1 ? clamp01((sweep + 0.15) / 1.15) : clamp01((-sweep - 0.15) / 0.85) * 0.42
+          if (vis < 0.08) return
+
+          const maxLen =
+            dir === 1
+              ? round((isWork ? 0.34 : state.active ? 0.2 : 0.28) * GW * (0.68 + 0.32 * vis))
+              : round(GW * 0.11 * vis)
+          const tilt = isWork ? -0.1 : -0.13,
+            baseStr = (isWork ? 0.58 : state.active ? 0.3 : 0.44) * (0.58 + 0.42 * vis)
+          const invLen = 1 / max(1, maxLen),
+            u32 = palette.u32
+          const uSolar = u32[SOLAR],
+            uGold = u32[GOLD],
+            uAmber = u32[AMBER],
+            uEmber = u32[EMBER]
+
+          for (let i = 6; i <= maxLen; i++) {
+            const ix = lampX + dir * i
+            if (ix < 0 || ix >= GW) continue
+            const u = i * invLen,
+              lenStr = baseStr * pow(1 - u, 1.38)
+            if (lenStr < STIPPLE_FLOOR) break
+            const cy = lampY + i * tilt,
+              halfSpread = 2.4 + i * 0.135,
+              invSpread = 1 / halfSpread
+            const y0 = max(0, floor(cy - halfSpread)),
+              y1 = min(GH - 1, ceil(cy + halfSpread))
+            for (let y = y0; y <= y1; y++) {
+              const v = abs(y - cy) * invSpread
+              if (v > 1) continue
+              const d = lenStr * pow(1 - v * v, 1.15)
+              if (d >= STIPPLE_FLOOR && hash2(ix, y, 701) < d) {
+                imgU32[y * GW + ix] = isLight
+                  ? u < 0.24 && v < 0.48
+                    ? uGold
+                    : uAmber
+                  : u < 0.2 && v < 0.38
+                    ? uSolar
+                    : u < 0.4 && v < 0.55
+                      ? uGold
+                      : d > 0.28
+                        ? uAmber
+                        : uEmber
+              }
+            }
+          }
+          if (isLight && dir === 1) {
+            for (let i = 6, rayLen = round(maxLen * 0.62); i <= rayLen; i += 2) {
+              if (hash2(i, 1, 705) < 0.38) continue
+              px(lampX + i, round(lampY + i * (tilt - 0.11)), MIST)
+              px(lampX + i, round(lampY + i * (tilt + 0.11)), MIST)
+            }
+          }
+        }
+
+        function drawSeaAndReflections(t, parX, parY) {
+          const hy = round(anchors.horizonY + parY * 0.26),
+            rm = state.reducedMotion,
+            isLight = palette.isLight
+          const qTime = rm ? 0 : floor(t * 3) / 3,
+            dxSea = parX * 0.34,
+            dySea = parY * 0.34
+
+          for (let i = 0; i < seaTicks.length; i++) {
+            const tk = seaTicks[i],
+              y = round(tk.y + dySea)
+            if (y <= hy || y >= GH) continue
+            const vis = sin((t / tk.period) * PI * 2 + tk.phase)
+            if (vis < -0.15) continue
+            const x = round((((tk.x + (rm ? 0 : tk.drift * t * 1.5) + dxSea) % GW) + GW) % GW)
+            hrun(x, y, tk.w, tk.bright && vis > 0.55 ? SLATE : SEA_DK)
+          }
+
+          // Moon silver wave-dash reflection path
+          const mx = round(anchors.moonX + parX * 0.22),
+            reflTop = hy + 3
+          const reflBot = min(GH - 8, hy + round((GH - hy) * 0.88)),
+            invSpan = 1 / max(1, reflBot - reflTop)
+          const moonSalt = 613 + (floor(qTime * 1.5) % 4) * 5
+          for (let y = reflTop; y <= reflBot; y += 2) {
+            const v = (y - reflTop) * invSpan
+            if (v > 0.45 && ((y - reflTop) & 3) === 2 && hash2(mx, y, 603) < 0.62) continue
+            const wave = sin(y * 0.42 - qTime * 1.9) * 0.65 + sin(y * 0.91 + qTime * 1.2) * 0.35
+            if (wave < -0.22 + v * 0.12) continue
+            const hw = max(1, (2.5 + v * 15) * (0.48 + 0.52 * clamp01(wave + 0.4)) * (0.78 + 0.38 * hash2(mx, y, 607)))
+            const cx = mx + round(sin(y * 0.24 + qTime * 1.25) * (1.2 + v * 2.8))
+            dash(
+              cx,
+              y,
+              hw,
+              isLight ? (v < 0.38 ? STONE : SILVER) : v < 0.32 && wave > 0.35 ? IVORY : SILVER,
+              MIST,
+              moonSalt
+            )
+            if (v > 0.25 && wave > 0.22) {
+              const side = hash2(mx + 3, y, 617) < 0.5 ? -1 : 1
+              dash(cx + side * (hw + 3 + floor(v * 5)), y, 1 + v * 3, MIST, SLATE, 619)
+            }
+          }
+
+          // Cottage & lighthouse warm shimmer
+          const cX = round(anchors.lhX - 18 + parX * 0.56),
+            cTop = round(anchors.headlandWaterY + 3 + parY * 0.56)
+          const cBot = min(GH - 8, cTop + 26),
+            invCSpan = 1 / max(1, cBot - cTop)
+          for (let y = cTop; y <= cBot; y += 2) {
+            if (sin(y * 0.65 - qTime * 2) < -0.18) continue
+            const v = (y - cTop) * invCSpan
+            dash(
+              cX + round(sin(y * 0.5 + qTime * 1.6) * 1.2),
+              y,
+              max(1, (2.5 + v * 4) * (1 - v * 0.45)),
+              v < 0.4 ? GOLD : AMBER,
+              EMBER,
+              643
+            )
+          }
+
+          // Bobbing channel marker buoy
+          const bx = round(anchors.buoyX + parX * 0.48),
+            bBob = rm ? 0 : floor(t * 1.3 + 0.5) & 1
+          const by = round(anchors.buoyY + bBob + parY * 0.48),
+            blink = rm || t % 3.6 < 0.9
+          hrun(bx - 2, by, 5, isLight ? STONE : DEEP)
+          hrun(bx - 1, by - 1, 3, isLight ? SLATE : UMBRA)
+          rect(bx, by - 3, 1, 2, isLight ? STONE : SLATE)
+          px(bx, by - 4, blink ? BUOY : EMBER)
+          hrun(bx - 3, by + 1, 7, isLight ? MIST : SEA_DK)
+          if (blink) {
+            halo(bx, by - 4, 6, 1.8, isLight ? 0.22 : 0.34, EMBER, BUOY, 677)
+            hrun(bx - 1, by + 3, 3, BUOY)
+            px(bx + (bBob ? 1 : -1), by + 5, EMBER)
+            px(bx, by + 7, EMBER)
+          }
+        }
+
+        function drawDistantSailboat(t, parX, parY) {
+          const rm = state.reducedMotion,
+            isLight = palette.isLight,
+            pxOff = round(parX * 0.36)
+          const sx = anchors.isActive
+            ? round(anchors.clG - 18 + pxOff)
+            : round(GW * 0.66 - (rm ? 0.42 : (t * 0.011) % 1) * GW * 0.46 + pxOff)
+          if (anchors.isActive && sx < anchors.lhX + 26) return
+          const sy = round(anchors.horizonY + parY * 0.36) + 5 + (rm ? 0 : floor(t * 0.85) & 1)
+
+          hrun(sx - 6, sy, 13, UMBRA)
+          hrun(sx - 4, sy + 1, 9, DEEP)
+          hrun(sx - 5, sy, 4, SLATE)
+          rect(sx, sy - 16, 1, 16, UMBRA)
+          for (let dy = 0; dy < 13; dy++) {
+            for (let dx = 1, w = max(1, round((dy / 12) * 7)); dx <= w; dx++) {
+              px(sx + dx, sy - 15 + dy, dx === 1 ? (isLight ? STONE : MIST) : isLight ? SLATE : UMBRA)
+            }
+          }
+          for (let dy = 0; dy < 10; dy++) {
+            for (let dx = 1, w = max(1, round((dy / 9) * 4)); dx <= w; dx++) {
+              px(sx - dx, sy - 12 + dy, dx === w ? (isLight ? STONE : SILVER) : isLight ? UMBRA : SLATE)
+            }
+          }
+          px(sx + 1, sy - 1, GOLD)
+          px(sx - 1, sy - 15, floor(t * 1.1) & 1 ? AMBER : GOLD)
+          for (let ry = 2; ry <= 8; ry++) {
+            const rw = max(1, 5 - floor(ry * 0.45)),
+              shift = rm ? 0 : round(sin(t * 1.6 + ry * 1.2) * 1.2)
+            for (let dx = -rw; dx <= rw; dx++) {
+              if (hash2(sx + dx, sy + ry, 541) < 0.36) px(sx + dx + shift, sy + ry, dx === 0 && ry < 5 ? AMBER : SLATE)
+            }
+          }
+        }
+
+        function drawLeftDynamic(t, pxOff, pyOff) {
+          const isLight = palette.isLight,
+            rm = state.reducedMotion,
+            isWork = state.working
+          const tx = anchors.lhX + pxOff,
+            baseY = anchors.lhBaseY + pyOff,
+            waterY = anchors.headlandWaterY + pyOff
+          const barC = isLight ? STONE : DEEP
+
+          // Shoreline foam ticks
+          for (let x = max(0, -10 + pxOff), end = min(GW - 1, anchors.headlandEndX + pxOff); x <= end; x++) {
+            const shore = x > tx + 8
+            if (sin(t * 1.4 + x * 0.24) > (shore ? -0.1 : 0.45) && hash2(x, waterY, 709) < (shore ? 0.68 : 0.35)) {
+              px(x, waterY + 1, isLight ? IVORY : shore ? SEA_LT : MIST)
+            }
+          }
+
+          // Chimney smoke wisps
+          const cx0 = tx - 34,
+            cy0 = baseY - 10
+          for (let i = 0; i < smokeSeeds.length; i++) {
+            const sm = smokeSeeds[i],
+              su = rm ? sm.phase : (sm.phase + t * 0.14) % 1
+            const smX = round(cx0 + 4 + su * 18 + sin(su * 5 + i) * 1.4 + sm.jitter * su),
+              smY = round(cy0 - 9 - su * 22)
+            if (su < 0.85 && hash2(smX, smY, 751) < 1 - su * 0.8) {
+              px(smX, smY, isLight ? MIST : su < 0.4 ? SLATE : DEEP)
+              if (su > 0.25 && su < 0.65) px(smX + 1, smY, DEEP)
+            }
+          }
+
+          // Cottage breathing window + mullions + sill (window halo is baked in layers.left)
+          const wx = cx0 + 4,
+            wy = cy0 + 3,
+            wBreath = rm ? 1 : floor(t * 0.7) % 3 === 0 ? 0 : 1
+          rect(wx, wy, 5, 4, wBreath ? GOLD : AMBER)
+          px(wx + 1, wy + 1, SOLAR)
+          px(wx + 3, wy + 1, wBreath ? SOLAR : GOLD)
+          rect(wx + 2, wy, 1, 4, barC)
+          hrun(wx, wy + 2, 5, barC)
+          hrun(wx - 1, wy + 4, 7, isLight ? STONE : AMBER)
+
+          // Lighthouse glazed lantern room + cupola roof & lightning rod
+          const topY = baseY - anchors.towerH,
+            lHalf = max(3, round(anchors.towerTopW * 0.5) - 1)
+          const lTop = topY + 3,
+            lBot = topY + 11,
+            lMidY = (lTop + lBot) * 0.5
+          halo(tx, lMidY, isWork ? 19 : 14, lHalf + 1.5, isLight ? 0.18 : isWork ? 0.42 : 0.28, EMBER, AMBER, 809)
+          for (let y = lTop; y <= lBot; y++) {
+            for (let x = tx - lHalf; x <= tx + lHalf; x++) {
+              if (x === tx - lHalf || x === tx + lHalf || (x === tx && y === lTop)) px(x, y, barC)
+              else {
+                const d = hypot(x - tx, y - lMidY)
+                px(x, y, d < (isWork ? 2.2 : 1.5) ? SOLAR : d < 3.0 ? GOLD : AMBER)
+              }
+            }
+          }
+          for (let r = 0; r <= 4; r++) {
+            const hw = max(0, lHalf + 1 - floor(r * r * 0.34)),
+              ry = lTop - 1 - r
+            hrun(tx - hw, ry, hw * 2 + 1, barC)
+            if (hw > 0) px(tx + hw, ry, isLight ? SLATE : SILVER)
+          }
+          px(tx, lTop - 6, isLight ? STONE : MIST)
+          px(tx, lTop - 7, isLight ? STONE : SILVER)
+          px(tx, lTop - 8, isLight ? STONE : MIST)
+          px(tx, lTop - 9, SLATE)
+        }
+
+        function drawPierDynamic(t, pxOff, pyOff) {
+          const isLight = palette.isLight,
+            rm = state.reducedMotion
+          const deckY = anchors.pierDeckY + pyOff,
+            endX = anchors.pierEndX + pxOff,
+            waterBaseY = anchors.pierWaterY + pyOff
+          const qTime = rm ? 0 : floor(t * 3) / 3,
+            qSalt = floor(qTime * 2) % 4
+
+          // Three swaying hanging lanterns + deck bounce + water reflections
+          for (let i = 0; i < anchors.lanternXs.length; i++) {
+            const postX = anchors.lanternXs[i] + pxOff
+            if (postX > GW + 4) continue
+            const sway = SWAY[rm ? 0 : floor(t * 1.45 + i * 1.35) & 3]
+            const hangX = postX - 7,
+              hangY = deckY - (26 + i * 2) + 2,
+              lx = hangX + sway,
+              ly = hangY + 5
+
+            line(hangX, hangY, lx, ly - 3, isLight ? STONE : SLATE)
+            for (let bx = max(endX, lx - 6), end = min(GW - 1, lx + 6); bx <= end; bx++) {
+              const adx = abs(bx - lx)
+              if (hash2(bx, deckY, 853 + i) < 0.72 - adx * 0.08) px(bx, deckY - 2, adx < 3 ? GOLD : AMBER)
+            }
+
+            halo(lx, ly, 12, 4.6, isLight ? 0.18 : 0.34, EMBER, AMBER, 863 + i * 17)
+            hrun(lx - 2, ly - 3, 5, isLight ? STONE : DEEP)
+            hrun(lx - 1, ly - 4, 3, isLight ? STONE : UMBRA)
+            for (let dy = -2; dy <= 2; dy++) {
+              const ady = abs(dy),
+                hw = ady === 2 ? 2 : 3
+              for (let dx = -hw; dx <= hw; dx++) {
+                const adx = abs(dx)
+                px(
+                  lx + dx,
+                  ly + dy,
+                  dx === 0 && ady <= 1
+                    ? SOLAR
+                    : adx <= 1 && ady <= 1
+                      ? GOLD
+                      : adx === hw && isLight
+                        ? STONE
+                        : ady === 2 || adx === hw
+                          ? EMBER
+                          : AMBER
+                )
+              }
+            }
+            hrun(lx - 2, ly + 3, 5, isLight ? STONE : DEEP)
+            px(lx, ly + 4, isLight ? STONE : EMBER)
+            px(lx, ly + 5, isLight ? AMBER : EMBER)
+
+            const reflTop = waterBaseY + 3,
+              reflBot = min(GH - 6, reflTop + 52 + i * 8)
+            const invSpan = 1 / max(1, reflBot - reflTop),
+              rSalt = 887 + i * 19 + qSalt
+            for (let y = reflTop; y <= reflBot; y += 2) {
+              const v = (y - reflTop) * invSpan
+              if (v > 0.55 && ((y - reflTop) & 3) === 2 && hash2(lx, y, 881 + i) < 0.5) continue
+              const wave = sin(y * 0.58 - qTime * 2.2 + i * 1.9)
+              if (wave < -0.22 + v * 0.16) continue
+              const cx = lx + round(sway * (0.7 + v * 0.5) + sin(y * 0.3 + qTime * 1.5 + i) * (0.9 + v * 1.8))
+              const dHw = max(1, (2.2 + v * 5.2) * (0.62 + 0.45 * clamp01(wave + 0.45)))
+              dash(
+                cx,
+                y,
+                dHw,
+                v < 0.28 && wave > 0.32 && !isLight ? SOLAR : v < 0.58 ? GOLD : AMBER,
+                v < 0.65 ? AMBER : EMBER,
+                rSalt
+              )
+            }
+          }
+
+          // Moored wooden fishing skiff + mooring rope + bow lantern
+          const skX = anchors.skiffX + pxOff,
+            bobFrame = rm ? 0 : floor(t * 1.15) & 3
+          const skY = anchors.skiffY + SWAY[bobFrame] + pyOff,
+            tilt = SKIFF_TILT[bobFrame],
+            hw = round(anchors.skiffW * 0.5)
+          const rX0 = skX + hw - 2,
+            rY0 = skY - 2,
+            rX1 = endX + 5,
+            rY1 = deckY - 4,
+            steps = max(8, abs(rX1 - rX0))
+          for (let s = 0; s <= steps; s++) {
+            const u = s / steps
+            px(round(rX0 + (rX1 - rX0) * u), round(rY0 + (rY1 - rY0) * u + sin(u * PI) * 5.5), SLATE)
+          }
+          for (let dy = 3; dy <= 14; dy++) {
+            if (sin(dy * 0.9 - qTime * 2.1) < -0.25) continue
+            for (let dx = -max(2, round(hw * (1 - dy * 0.045))), rw = -dx; dx <= rw; dx++) {
+              if (hash2(skX + dx, skY + dy, 929) < 0.42 - dy * 0.022)
+                px(skX + dx, skY + dy, dx < -rw + 4 && dy < 7 ? AMBER : DEEP)
+            }
+          }
+          for (let dx = -hw; dx <= hw; dx++) {
+            const u = dx / hw
+            const sheerY = round(-pow(max(0, -u), 1.8) * 4 - (u < 0 ? tilt : 0))
+            const keelY = round(3.5 - pow(abs(u), 2.1) * 4.5)
+            for (let y = sheerY; y <= keelY; y++) {
+              const isGun = y === sheerY,
+                isStr = y === sheerY + 2
+              px(
+                skX + dx,
+                skY + y,
+                isLight
+                  ? isGun
+                    ? IVORY
+                    : isStr
+                      ? SLATE
+                      : STONE
+                  : isGun
+                    ? u < 0.2
+                      ? SILVER
+                      : MIST
+                    : isStr
+                      ? SLATE
+                      : y === keelY
+                        ? DEEP
+                        : UMBRA
+              )
+            }
+          }
+          px(skX - hw - 1, skY - 5 - tilt, isLight ? STONE : MIST)
+          px(skX - hw - 1, skY - 4 - tilt, isLight ? STONE : UMBRA)
+          line(skX - 4, skY - 3, skX + 9, skY - 1, isLight ? SLATE : STONE)
+          px(skX - hw - 1, skY - 2 - tilt, GOLD)
+          px(skX - hw - 1, skY - 1 - tilt, AMBER)
+          halo(skX - hw - 1, skY - 2 - tilt, 6, 1, isLight ? 0.22 : 0.36, EMBER, AMBER, 947)
+          hrun(skX - hw + 3, skY + 4, hw * 2 - 5, isLight ? IVORY : SEA_LT)
+        }
+
+        // Main frame render & lifecycle
+        function renderFrame(t) {
+          if (!imgU32 || !anchors || !layers) return
+          ptrX += (ptrTargetX - ptrX) * 0.08
+          ptrY += (ptrTargetY - ptrY) * 0.08
+          const parX = state.reducedMotion ? 0 : ptrX * 4.5,
+            parY = state.reducedMotion ? 0 : ptrY * 2.5
+
+          bindScreen()
+          imgU32.fill(palette.u32[VOID])
+
+          drawStars(t, parX, parY)
+          blitLayer(layers.moon, round(parX * 0.1), round(parY * 0.1))
+          drawSkyLantern(t, parX, parY)
+          drawLighthouseBeam(t, parX, parY)
+          blitLayer(layers.far, round(parX * 0.26), round(parY * 0.26))
+          drawSeaAndReflections(t, parX, parY)
+          drawDistantSailboat(t, parX, parY)
+
+          const midX = round(parX * 0.62),
+            midY = round(parY * 0.62)
+          blitLayer(layers.left, midX, midY)
+          drawLeftDynamic(t, midX, midY)
+          blitLayer(layers.pier, midX, midY)
+          drawPierDynamic(t, midX, midY)
+
+          const fgX = round(parX * 1.18),
+            fgY = round(parY * 1.18)
+          blitLayer(layers.fgLeft, fgX, fgY)
+          blitLayer(layers.fgRight, fgX, fgY)
+          ctx.putImageData(imgData, 0, 0)
+        }
+
+        function resize() {
+          const rectB = document.documentElement.getBoundingClientRect()
+          const w = max(1, round(rectB.width || window.innerWidth || 1280))
+          const h = max(1, round(rectB.height || window.innerHeight || 720))
+          const dpr = min(window.devicePixelRatio || 1, 2),
+            physPx = dpr >= 1.75 ? 3 : 2
+          const gw = max(1, ceil((w * dpr) / physPx)),
+            gh = max(1, ceil((h * dpr) / physPx))
+          if (imgU32 && w === CSS_W && h === CSS_H && gw === GW && gh === GH) return
+
+          CSS_W = w
+          CSS_H = h
+          GW = gw
+          GH = gh
+          canvas.width = GW
+          canvas.height = GH
+          ctx.imageSmoothingEnabled = false
+          imgData = ctx.createImageData(GW, GH)
+          imgU32 = new Uint32Array(imgData.data.buffer)
+          buildScene()
+          renderFrame(simTime)
+        }
+
+        function tick(ts) {
+          if (document.hidden) {
+            rafId = 0
+            return
+          }
+          if (!lastTs) lastTs = ts
+          simTime += min(0.1, (ts - lastTs) / 1000)
+          lastTs = ts
+          renderFrame(simTime)
+          rafId = requestAnimationFrame(tick)
+        }
+
+        function startLoop() {
+          if (state.reducedMotion || document.hidden) {
+            if (rafId) {
+              cancelAnimationFrame(rafId)
+              rafId = 0
+            }
+            renderFrame(simTime)
+            return
+          }
+          if (!rafId) {
+            lastTs = 0
+            rafId = requestAnimationFrame(tick)
+          }
+        }
+
+        function applyState(nextRaw) {
+          const prev = state
+          state = normalizeState(nextRaw)
+          palette = buildPalette(state)
+          document.documentElement.style.background = document.body.style.background = state.colors.ground
+
+          const geomChanged =
+            prev.layout.width !== state.layout.width ||
+            prev.layout.height !== state.layout.height ||
+            abs(prev.layout.chatLeft - state.layout.chatLeft) > 4 ||
+            abs(prev.layout.chatRight - state.layout.chatRight) > 4 ||
+            prev.active !== state.active ||
+            prev.scrolled !== state.scrolled
+
+          if (geomChanged) buildScene()
+          else if (prev.polarity !== state.polarity) bakeLayers()
+
+          startLoop()
+          if (!state.reducedMotion && !document.hidden) renderFrame(simTime)
+        }
+
+        window.addEventListener('axome:change', (e) => applyState(e.detail))
+        if (window.axome && typeof window.axome.onPointer === 'function') {
+          window.axome.onPointer((p) => {
+            if (!p || !p.inside || p.type === 'pointerleave' || p.type === 'pointercancel') {
+              ptrTargetX = ptrTargetY = 0
+              return
+            }
+            ptrTargetX = clamp((p.x / max(1, CSS_W) - 0.5) * 2, -1, 1)
+            ptrTargetY = clamp((p.y / max(1, CSS_H) - 0.5) * 2, -1, 1)
+          })
+        }
+        document.addEventListener('visibilitychange', () => {
+          if (document.hidden && rafId) {
+            cancelAnimationFrame(rafId)
+            rafId = 0
+          } else startLoop()
+        })
+
+        new ResizeObserver(resize).observe(document.documentElement)
+        window.addEventListener('resize', resize)
+        resize()
+        startLoop()
+      })()
+    </script>
+  </body>
+</html>

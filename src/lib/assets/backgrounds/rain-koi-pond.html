@@ -1,0 +1,1605 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:;"
+    />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Rain &amp; Koi Pond</title>
+    <style>
+      :root {
+        --color-ground: #0c0e11;
+        --color-surface: #14181e;
+        --color-raised: #1d232b;
+        --color-edge: #2a333f;
+        --color-edge-strong: #3f4b5c;
+        --color-fg: #d9dfe6;
+        --color-muted: #8c96a4;
+        --color-subtle: #5f6977;
+        --color-bright: #eff2f6;
+        --color-accent: #df9456;
+        --color-accent-dim: #754624;
+        --color-accent-bright: #f2be83;
+        --color-warm: #d47c48;
+        --color-danger: #c9574d;
+        --color-success: #6b9670;
+        --color-warning: #e0ad58;
+        --color-info: #7e9eb5;
+        --color-teal: #5d8f8a;
+        --color-purple: #9281a6;
+        --color-pink: #bd808f;
+      }
+      html,
+      body {
+        margin: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: var(--color-ground);
+      }
+      canvas#scene {
+        display: block;
+        width: 100%;
+        height: 100%;
+        pointer-events: none;
+        image-rendering: pixelated;
+        image-rendering: crisp-edges;
+      }
+    </style>
+  </head>
+  <body>
+    <canvas id="scene" aria-hidden="true"></canvas>
+    <script>
+      ;(() => {
+        'use strict'
+
+        const { abs, atan2, ceil, cos, floor, hypot, imul, max, min, pow, round, sign, sin, sqrt, PI } = Math
+        const TAU = PI * 2
+        const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v)
+        const clamp01 = (v) => (v < 0 ? 0 : v > 1 ? 1 : v)
+        const lerp = (a, b, t) => a + (b - a) * t
+        const smoothstep = (e0, e1, x) => {
+          const t = clamp01((x - e0) / (e1 - e0 || 1e-6))
+          return t * t * (3 - 2 * t)
+        }
+
+        function hash2(x, y, salt = 0) {
+          let h = (imul(x | 0, 374761393) + imul(y | 0, 668265263) + imul(salt | 0, 1442695041)) | 0
+          h = imul((h ^ (h >>> 13)) | 0, 1274126177)
+          return ((h ^ (h >>> 16)) >>> 0) / 4294967296
+        }
+
+        function makeRng(seed) {
+          let s = seed | 0
+          return () => {
+            s = (s + 0x6d2b79f5) | 0
+            let t = imul(s ^ (s >>> 15), 1 | s)
+            t = (t + imul(t ^ (t >>> 7), 61 | t)) ^ t
+            return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+          }
+        }
+
+        // Color parsing & 17-ink palette
+        const canvas = document.getElementById('scene')
+        const ctx = canvas.getContext('2d', { alpha: false })
+        const probe = document.createElement('canvas')
+        probe.width = probe.height = 1
+        const probeCtx = probe.getContext('2d', { willReadFrequently: true })
+        const colorCache = new Map()
+
+        function parseColor(str, fallback = [12, 14, 17]) {
+          if (!str || typeof str !== 'string') return fallback
+          const key = str.trim()
+          const hit = colorCache.get(key)
+          if (hit) return hit
+          let rgb = fallback
+          try {
+            probeCtx.clearRect(0, 0, 1, 1)
+            probeCtx.fillStyle = '#010203'
+            probeCtx.fillStyle = key
+            probeCtx.fillRect(0, 0, 1, 1)
+            const d = probeCtx.getImageData(0, 0, 1, 1).data
+            rgb = [d[0], d[1], d[2]]
+          } catch (_) {
+            const m = key.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i)
+            if (m) {
+              const h = m[1],
+                n = h.length === 3 ? 1 : 2
+              rgb = [0, 1, 2].map((i) => parseInt(n === 1 ? h[i] + h[i] : h.slice(i * 2, i * 2 + 2), 16))
+            }
+          }
+          if (colorCache.size > 160) colorCache.clear()
+          colorCache.set(key, rgb)
+          return rgb
+        }
+
+        const mix = (a, b, t) => {
+          const k = clamp01(t)
+          return [round(a[0] + (b[0] - a[0]) * k), round(a[1] + (b[1] - a[1]) * k), round(a[2] + (b[2] - a[2]) * k)]
+        }
+        const packABGR = (rgb) => (255 << 24) | ((rgb[2] & 255) << 16) | ((rgb[1] & 255) << 8) | (rgb[0] & 255)
+
+        const VOID = 0,
+          DEEP = 1,
+          UMBRA = 2,
+          SLATE = 3,
+          STONE = 4,
+          MIST = 5,
+          FROST = 6,
+          IVORY = 7
+        const MOSS = 8,
+          MOSS_LT = 9,
+          RUST = 10,
+          AMBER = 11,
+          GOLD = 12,
+          CRIMSON = 13
+        const LANTERN_LO = 14,
+          LANTERN_MID = 15,
+          LANTERN_HI = 16
+
+        const CSS_DEF = {
+          ground: '#0c0e11',
+          surface: '#14181e',
+          raised: '#1d232b',
+          edge: '#2a333f',
+          edgeStrong: '#3f4b5c',
+          fg: '#d9dfe6',
+          muted: '#8c96a4',
+          subtle: '#5f6977',
+          bright: '#eff2f6',
+          accent: '#df9456',
+          accentDim: '#754624',
+          accentBright: '#f2be83',
+          warm: '#d47c48',
+          danger: '#c9574d',
+          success: '#6b9670',
+          warning: '#e0ad58',
+          info: '#7e9eb5',
+          teal: '#5d8f8a',
+          purple: '#9281a6',
+          pink: '#bd808f'
+        }
+
+        function readCssColors() {
+          const cs = getComputedStyle(document.documentElement),
+            out = {}
+          for (const [k, def] of Object.entries(CSS_DEF)) {
+            out[k] = cs.getPropertyValue('--color-' + k.replace(/[A-Z]/g, (m) => '-' + m.toLowerCase())).trim() || def
+          }
+          return out
+        }
+
+        function normalizeState(raw) {
+          const s = raw || {},
+            ds = document.documentElement.dataset,
+            l = s.layout || {}
+          const num = (v, d) => (typeof v === 'number' ? v : d)
+          const w = max(1, l.width || window.innerWidth || 1280)
+          const h = max(1, l.height || window.innerHeight || 720)
+          const chatLeft = num(l.chatLeft, w * 0.22),
+            chatRight = num(l.chatRight, w * 0.78)
+          return {
+            polarity: s.polarity === 'light' || ds.theme === 'light' ? 'light' : 'dark',
+            active: Boolean(s.active ?? ds.active === 'true'),
+            working: Boolean(s.working ?? ds.working === 'true'),
+            phase: s.phase || ds.phase || 'empty',
+            turnCount: Number.isFinite(s.turnCount) ? s.turnCount : 0,
+            scrolled: Boolean(s.scrolled ?? ds.scrolled === 'true'),
+            mode: s.mode ?? (ds.mode || null),
+            reducedMotion: Boolean(s.reducedMotion ?? ds.reducedMotion === 'true'),
+            layout: {
+              width: w,
+              height: h,
+              chatLeft,
+              chatRight,
+              chatWidth: num(l.chatWidth, max(0, chatRight - chatLeft)),
+              gutterLeft: num(l.gutterLeft, max(0, chatLeft)),
+              gutterRight: num(l.gutterRight, max(0, w - chatRight)),
+              headerHeight: num(l.headerHeight, 48),
+              composerHeight: num(l.composerHeight, 96)
+            },
+            colors: { ...readCssColors(), ...(s.colors || {}) }
+          }
+        }
+
+        function buildPalette(s) {
+          const c = s.colors,
+            isLight = s.polarity === 'light',
+            isErr = s.phase === 'error'
+          const wht = [255, 255, 255],
+            dir = isLight ? [0, 0, 0] : wht
+          const p = (k, fb) => parseColor(c[k], fb)
+
+          const ground = p('ground', isLight ? [239, 234, 224] : [12, 14, 17])
+          const surface = p('surface', mix(ground, dir, 0.05))
+          const raised = p('raised', mix(ground, dir, 0.11))
+          const edge = p('edge', mix(ground, dir, 0.18))
+          const edgeStrong = p('edgeStrong', mix(ground, dir, isLight ? 0.3 : 0.28))
+          const fg = p('fg', isLight ? [32, 30, 26] : [217, 223, 230])
+          const muted = p('muted', mix(ground, fg, 0.54))
+          const bright = p('bright', isLight ? mix(ground, wht, 0.72) : mix(fg, wht, 0.35))
+          const accent = p('accent', isLight ? [184, 72, 42] : [223, 148, 86])
+          const accentDim = p('accentDim', mix(ground, accent, isLight ? 0.62 : 0.45))
+          const accentBright = p(
+            'accentBright',
+            isLight ? mix(accent, [255, 238, 198], 0.35) : mix(accent, bright, 0.38)
+          )
+          const warm = p('warm', mix(accent, accentBright, 0.35))
+          const danger = p('danger', isLight ? [168, 44, 36] : [201, 87, 77])
+          const success = p('success', isLight ? [62, 102, 74] : [107, 150, 112])
+          const warning = p('warning', accentBright)
+          const info = p('info', isLight ? [74, 104, 128] : [126, 158, 181])
+          const teal = p('teal', isLight ? [62, 104, 100] : [93, 143, 138])
+
+          let inks
+          if (isLight) {
+            const sumi = mix(fg, [10, 10, 12], 0.14),
+              verm = mix(danger, [186, 46, 30], 0.42)
+            inks = [
+              ground,
+              mix(ground, edge, 0.42),
+              mix(ground, muted, 0.46),
+              mix(muted, fg, 0.36),
+              sumi,
+              mix(ground, info, 0.48),
+              mix(info, sumi, 0.42),
+              mix(bright, [255, 253, 246], 0.55),
+              mix(ground, mix(success, teal, 0.45), 0.56),
+              mix(mix(success, teal, 0.44), sumi, 0.34),
+              mix(accentDim, verm, 0.36),
+              mix(accent, verm, 0.38),
+              mix(warning, accent, 0.46),
+              verm,
+              isErr ? mix(ground, danger, 0.48) : mix(ground, warm, 0.48),
+              isErr ? mix(danger, ground, 0.25) : mix(accent, warning, 0.38),
+              isErr ? mix(danger, bright, 0.42) : mix(warning, bright, 0.48)
+            ]
+          } else {
+            inks = [
+              ground,
+              mix(ground, surface, 0.72),
+              mix(surface, raised, 0.7),
+              mix(raised, edgeStrong, 0.78),
+              mix(muted, fg, 0.34),
+              mix(fg, info, 0.3),
+              mix(bright, info, 0.28),
+              bright,
+              mix(surface, mix(success, teal, 0.42), 0.46),
+              mix(mix(success, teal, 0.36), muted, 0.42),
+              mix(surface, mix(accentDim, danger, 0.3), 0.88),
+              mix(accent, warm, 0.45),
+              mix(accentBright, warning, 0.26),
+              mix(danger, mix(accent, [224, 92, 68], 0.35), 0.35),
+              isErr ? mix(surface, danger, 0.42) : mix(surface, accentDim, 0.62),
+              isErr ? mix(danger, surface, 0.22) : mix(accent, warm, 0.42),
+              isErr ? mix(danger, bright, 0.36) : mix(accentBright, bright, 0.5)
+            ]
+          }
+          return { isLight, isErr, u32: Uint32Array.from(inks, packABGR) }
+        }
+
+        // Buffers, caches, and simulation state
+        let CSS_W = 1280,
+          CSS_H = 720,
+          GW = 640,
+          GH = 360,
+          CELL = 2,
+          S = 1
+        let imgData = null,
+          imgU32 = null,
+          bgU32 = null
+        let mcCx = 320,
+          mcCy = 176.4,
+          mcIx = 0,
+          mcIy = 0,
+          mcFloor = 0.56
+
+        // Cached corner rock + stone lantern base (rebuilt only on resize/palette/layout or parallax step)
+        let rlOx = 1e9,
+          rlOy = 1e9,
+          rlLen = 0,
+          fcLen = 0
+        let rlIdx = new Int32Array(0),
+          rlCol = new Uint32Array(0),
+          fcIdx = new Int32Array(0)
+        let stageBuf = new Int8Array(0)
+
+        let state = normalizeState(window.axome)
+        let palette = buildPalette(state)
+        let activeBlend = state.active && state.phase !== 'empty' ? 1 : 0
+        let simTime = 0,
+          rafId = 0,
+          lastTs = 0
+        let ptrTargetX = 0,
+          ptrTargetY = 0,
+          ptrX = 0,
+          ptrY = 0
+        let lastClickRipple = -10,
+          lastMoveRipple = -10,
+          lastMoveX = -9999,
+          lastMoveY = -9999
+
+        const ELLIPSE_Y = 0.62
+        const ripples = []
+        let spawnTimer = 0.35
+        const rippleRng = makeRng(42071)
+        let subStones = [],
+          scene = null
+
+        const koiList = [
+          {
+            id: 0,
+            amber: true,
+            len: 29,
+            width: 4.7,
+            speed: 0.041,
+            phase: 0.55,
+            swimOff: 0,
+            fps: 3.0,
+            hx: 0,
+            hy: 0,
+            ang: 0,
+            wake: [],
+            wakeTimer: 0
+          },
+          {
+            id: 1,
+            amber: false,
+            len: 25,
+            width: 4.2,
+            speed: 0.041,
+            phase: 3.7,
+            swimOff: 2,
+            fps: 2.75,
+            hx: 0,
+            hy: 0,
+            ang: PI,
+            wake: [],
+            wakeTimer: 0
+          }
+        ]
+
+        // Pre-allocated koi spine & per-segment buffers
+        const SPINE_N = 12,
+          SEG_N = SPINE_N - 1,
+          INV_SEG = 1 / SEG_N
+        const spineX = new Float32Array(SPINE_N),
+          spineY = new Float32Array(SPINE_N)
+        const segVx = new Float32Array(SEG_N),
+          segVy = new Float32Array(SEG_N),
+          segInvVV = new Float32Array(SEG_N)
+        const segMinX = new Float32Array(SEG_N),
+          segMaxX = new Float32Array(SEG_N)
+        const segMinY = new Float32Array(SEG_N),
+          segMaxY = new Float32Array(SEG_N)
+        const actSegs = new Uint8Array(SEG_N)
+
+        const setPx = (x, y, c) => {
+          const ix = x | 0,
+            iy = y | 0
+          if (ix >= 0 && ix < GW && iy >= 0 && iy < GH) imgU32[iy * GW + ix] = palette.u32[c]
+        }
+
+        function drawLine(x0, y0, x1, y1, c, plot = setPx) {
+          let ix0 = round(x0),
+            iy0 = round(y0)
+          const ix1 = round(x1),
+            iy1 = round(y1)
+          const dx = abs(ix1 - ix0),
+            dy = abs(iy1 - iy0)
+          const sx = ix0 < ix1 ? 1 : -1,
+            sy = iy0 < iy1 ? 1 : -1
+          let err = dx - dy
+          while (true) {
+            plot(ix0, iy0, c)
+            if (ix0 === ix1 && iy0 === iy1) break
+            const e2 = err * 2
+            if (e2 > -dy) {
+              err -= dy
+              ix0 += sx
+            }
+            if (e2 < dx) {
+              err += dx
+              iy0 += sy
+            }
+          }
+        }
+
+        function marginContrast(gx, gy) {
+          const dx = (gx - mcCx) * mcIx,
+            dy = (gy - mcCy) * mcIy
+          return mcFloor + (1 - mcFloor) * smoothstep(0.26, 1.02, sqrt(dx * dx + dy * dy))
+        }
+
+        // Scene layout & static background cache (VOID + submerged stones)
+        function buildScene() {
+          S = clamp(min(GW / 640, GH / 360), 0.7, 1.32)
+          const isAct = state.active && state.phase !== 'empty'
+          const cL = isAct ? clamp(state.layout.gutterLeft / max(1, CSS_W) / 0.21, 0.64, 1.0) : 1.0
+          const cR = isAct ? clamp(state.layout.gutterRight / max(1, CSS_W) / 0.21, 0.64, 1.0) : 1.0
+          const lx = round(clamp(GW * lerp(0.095, 0.122, cL), 40 * S, GW * 0.175))
+          const ly = round(GH - 58 * S)
+
+          subStones = [
+            [lx + 46 * S, GH - 26 * S, 14, 8.2, 11],
+            [lx + 70 * S, GH - 17 * S, 9.5, 5.5, 29],
+            [GW * 0.86, GH * 0.21, 12, 7.0, 47],
+            [GW * 0.92, GH * 0.26, 7.5, 4.5, 63]
+          ].map(([x, y, rx, ry, salt]) => ({ x, y, rx: rx * S, ry: ry * S, salt }))
+
+          scene = {
+            lanternX: lx,
+            lanternY: ly,
+            compactL: cL,
+            compactR: cR,
+            moonX: round(GW * 0.77),
+            moonY: round(GH * 0.14),
+            lilyPads: [
+              [GW - 34 * S * cR, GH - 22 * S, 24, 14.5, -2.42, true, 101],
+              [GW - 72 * S * cR, GH - 14 * S, 16, 9.8, -1.78, false, 131],
+              [GW - 16 * S * cR, GH - 50 * S, 14, 8.5, -2.95, false, 157],
+              [GW - 56 * S * cR, GH - 40 * S, 10.5, 6.4, -0.92, false, 179],
+              [lx + 48 * S * cL, GH - 32 * S, 13, 8.0, 0.45, false, 211],
+              [max(16 * S, lx - 30 * S), GH - 96 * S, 9, 5.5, 1.25, false, 233]
+            ].map(([x, y, rx, ry, notch, hasLotus, salt]) => ({ x, y, rx: rx * S, ry: ry * S, notch, hasLotus, salt })),
+            bamboo: [
+              {
+                x0: -4 * S,
+                y0: 28 * S,
+                cx: 44 * S * cL,
+                cy: 12 * S,
+                x1: 118 * S * cL,
+                y1: 24 * S,
+                amp: 1.8 * S,
+                period: 5.8,
+                phase: 0.0,
+                nodes: [0.24, 0.5, 0.76],
+                sprays: [
+                  [0.28, 0.85, 19, 4],
+                  [0.54, 0.62, 21, 5],
+                  [0.78, 0.46, 18, 4],
+                  [0.96, 0.26, 14, 3]
+                ]
+              },
+              {
+                x0: 14 * S * cL,
+                y0: -4 * S,
+                cx: 46 * S * cL,
+                cy: 30 * S,
+                x1: 86 * S * cL,
+                y1: 72 * S,
+                amp: 1.5 * S,
+                period: 6.6,
+                phase: 1.7,
+                nodes: [0.34, 0.66],
+                sprays: [
+                  [0.4, 1.05, 17, 3],
+                  [0.7, 0.84, 18, 4],
+                  [0.98, 1.15, 14, 3]
+                ]
+              }
+            ],
+            willow: [
+              [GW - 16 * S * cR, 94, -13, 5.2, 0.4],
+              [GW - 38 * S * cR, 70, -10, 6.1, 2.1],
+              [GW - 62 * S * cR, 48, -8, 6.9, 3.7]
+            ].map(([x, len, curve, period, phase]) => ({ x, len: len * S, curve: curve * S * cR, period, phase }))
+          }
+          rebuildStaticCaches()
+        }
+
+        function rebuildStaticCaches() {
+          if (!bgU32) return
+          const u32 = palette.u32
+          bgU32.fill(u32[VOID])
+          for (const { x: cx, y: cy, rx, ry, salt } of subStones) {
+            const x0 = max(0, floor(cx - rx)),
+              x1 = min(GW - 1, ceil(cx + rx))
+            const y0 = max(0, floor(cy - ry)),
+              y1 = min(GH - 1, ceil(cy + ry))
+            const invRx = 1 / (rx || 1),
+              invRy = 1 / (ry || 1)
+            for (let y = y0; y <= y1; y++) {
+              const ny = (y - cy) * invRy,
+                ny2 = ny * ny,
+                row = y * GW
+              for (let x = x0; x <= x1; x++) {
+                const nx = (x - cx) * invRx,
+                  r2 = nx * nx + ny2
+                if (r2 > 1) continue
+                const lit = clamp01((-nx * 0.55 - ny * 0.7 + 0.35) * 0.9)
+                const dens = (1 - r2) * 0.58 + lit * 0.16
+                if (dens < 0.22) continue
+                const h = hash2(x, y, salt)
+                if (h < dens) {
+                  bgU32[row + x] =
+                    u32[r2 > 0.72 && ny < -0.15 && lit > 0.52 ? SLATE : lit > 0.48 && h < dens * 0.55 ? UMBRA : DEEP]
+                }
+              }
+            }
+          }
+          rlOx = rlOy = 1e9
+        }
+
+        // Ripples
+        function spawnRipple(x, y, opts = {}) {
+          const isPtr = Boolean(opts.isPointer)
+          if (ripples.length >= (isPtr ? 13 : 10)) {
+            const idx = ripples.findIndex((r) => !r.isPointer)
+            ripples.splice(idx < 0 ? 0 : idx, 1)
+          }
+          const isWait = state.phase === 'waiting',
+            isWork = state.working || state.phase === 'working'
+          ripples.push({
+            x,
+            y,
+            age: 0,
+            isPointer: isPtr,
+            life:
+              opts.life ??
+              (isWait ? 6.2 + rippleRng() * 2.2 : isWork ? 3.9 + rippleRng() * 1.4 : 4.8 + rippleRng() * 1.8),
+            maxR: opts.maxR ?? (isWait ? 42 : isPtr ? 30 : 28 + rippleRng() * 20) * S,
+            intensity: opts.intensity ?? (isPtr ? 1.08 : 0.88 + rippleRng() * 0.24),
+            hasDrop: opts.hasDrop ?? (!isPtr && rippleRng() < (isWork ? 0.65 : isWait ? 0.22 : 0.38)),
+            dropH: (10 + rippleRng() * 11) * S,
+            salt: floor(rippleRng() * 9999)
+          })
+        }
+
+        function seedInitialRipples() {
+          ripples.length = 0
+          for (const [fx, fy, frac, mr] of [
+            [0.3, 0.28, 0.2, 36],
+            [0.68, 0.35, 0.46, 40],
+            [0.5, 0.72, 0.3, 34],
+            [0.21, 0.56, 0.62, 32],
+            [0.8, 0.6, 0.14, 30],
+            [0.44, 0.22, 0.52, 30]
+          ]) {
+            ripples.push({
+              x: GW * fx,
+              y: GH * fy,
+              age: 5.4 * frac,
+              life: 5.4,
+              maxR: mr * S,
+              intensity: 1.04,
+              hasDrop: false,
+              dropH: 12 * S,
+              isPointer: false,
+              salt: floor(rippleRng() * 9999)
+            })
+          }
+        }
+
+        function updateRipples(dt) {
+          for (let i = ripples.length - 1; i >= 0; i--) {
+            if ((ripples[i].age += dt) >= ripples[i].life) ripples.splice(i, 1)
+          }
+          const isWait = state.phase === 'waiting',
+            isWork = state.working || state.phase === 'working'
+          const isEmpty = !state.active || state.phase === 'empty'
+          const interval = isWait ? 2.55 : isWork ? 0.76 : isEmpty ? 1.15 : 1.55
+          const targetMax = isWait ? 3 : isWork ? 8 : isEmpty ? 6 : 4
+
+          if ((spawnTimer -= dt) <= 0) {
+            spawnTimer = interval * (0.72 + rippleRng() * 0.58)
+            if (ripples.length < targetMax) {
+              let rx, ry
+              if (!isEmpty && rippleRng() < 0.72) {
+                const side = rippleRng()
+                if (side < 0.38) {
+                  rx = GW * (0.08 + rippleRng() * 0.2)
+                  ry = GH * (0.14 + rippleRng() * 0.58)
+                } else if (side < 0.76) {
+                  rx = GW * (0.72 + rippleRng() * 0.21)
+                  ry = GH * (0.14 + rippleRng() * 0.62)
+                } else if (side < 0.88) {
+                  rx = GW * (0.24 + rippleRng() * 0.52)
+                  ry = GH * (0.08 + rippleRng() * 0.16)
+                } else {
+                  rx = GW * (0.24 + rippleRng() * 0.52)
+                  ry = GH * (0.76 + rippleRng() * 0.16)
+                }
+              } else {
+                rx = GW * (0.1 + rippleRng() * 0.8)
+                ry = GH * (0.12 + rippleRng() * 0.74)
+              }
+              if (!(rx < scene.lanternX + 20 * S && ry > scene.lanternY - 26 * S)) spawnRipple(rx, ry)
+            }
+          }
+        }
+
+        // Koi pathing (full pond <-> perimeter superellipse blend)
+        const tmpA = { x: 0, y: 0 },
+          tmpB = { x: 0, y: 0 },
+          tmpN = { x: 0, y: 0 }
+
+        function evalKoiPos(k, ph, out) {
+          if (k.id === 0) {
+            tmpA.x = GW * (0.52 + 0.3 * sin(ph))
+            tmpA.y = GH * (0.48 + 0.26 * sin(ph * 2 + 0.45))
+          } else {
+            const a = -ph + 1.1
+            tmpA.x = GW * (0.48 + 0.27 * cos(a) + 0.05 * sin(a * 2))
+            tmpA.y = GH * (0.5 + 0.24 * sin(a) - 0.06 * cos(a * 2))
+          }
+          const padX = max(36 * S, min(GW * 0.09, min(scene.compactL, scene.compactR) * GW * 0.11))
+          const rx = max(GW * 0.34, GW * 0.5 - padX),
+            ry = max(GH * 0.3, GH * 0.48 - max(30 * S, GH * 0.115))
+          const ca = cos(ph),
+            sa = sin(ph)
+          const wave = sin(ph * 3 + k.id * 2) * (k.id === 0 ? 7 : 5) * S
+          tmpB.x = GW * 0.5 + sign(ca) * pow(abs(ca), 0.58) * (rx + wave * 0.5)
+          tmpB.y = GH * 0.48 + sign(sa) * pow(abs(sa), 0.58) * (ry + wave * 0.4)
+          const dx = tmpB.x - scene.lanternX,
+            dy = tmpB.y - (scene.lanternY - 4 * S),
+            minD = 42 * S,
+            dist = hypot(dx, dy)
+          if (dist < minD) {
+            const push = (minD - dist) / (dist || 1)
+            tmpB.x += dx * push * 0.9
+            tmpB.y += dy * push * 0.5
+          }
+          out.x = lerp(tmpA.x, tmpB.x, activeBlend)
+          out.y = lerp(tmpA.y, tmpB.y, activeBlend)
+        }
+
+        function updateKoi(dt) {
+          const mult = state.phase === 'waiting' ? 0.62 : state.working || state.phase === 'working' ? 1.18 : 1.0
+          for (const k of koiList) {
+            k.phase += k.speed * mult * dt
+            evalKoiPos(k, k.phase, tmpN)
+            k.hx = tmpN.x
+            k.hy = tmpN.y
+            evalKoiPos(k, k.phase + 0.03, tmpN)
+            k.ang = atan2(tmpN.y - k.hy, tmpN.x - k.hx)
+            if ((k.wakeTimer += dt) >= 0.34) {
+              k.wakeTimer = 0
+              const off = k.len * S * 0.72
+              k.wake.unshift({ x: k.hx - cos(k.ang) * off, y: k.hy - sin(k.ang) * off, ang: k.ang, age: 0 })
+              if (k.wake.length > 5) k.wake.pop()
+            }
+            for (let i = k.wake.length - 1; i >= 0; i--) if ((k.wake[i].age += dt) > 2.2) k.wake.splice(i, 1)
+          }
+        }
+
+        // Layer 1: Moon reflection shimmer
+        function drawMoonShimmer(t) {
+          const { moonX: mx, moonY: my } = scene,
+            { isLight, u32 } = palette
+          const step = floor(t * 0.75) & 3,
+            salt = 701 + step
+          for (let r = 0; r < 10; r++) {
+            const y = round(my + (r - 2) * 2.5 * S)
+            if (y < 0 || y >= GH) continue
+            const ny = (r - 2) / 6.5,
+              nyFade = (1 - abs(ny) * 0.65) * 0.92
+            const halfW = (14 - abs(ny) * 9.5) * S,
+              invHW = 1 / (halfW || 1)
+            const cx = mx + sin(r * 1.25 + step * 1.57) * 2.4 * S
+            const x0 = max(0, round(cx - halfW)),
+              x1 = min(GW - 1, round(cx + halfW)),
+              row = y * GW
+            for (let x = x0; x <= x1; x++) {
+              const dx = abs(x - cx) * invHW,
+                dens = (1 - dx * dx) * nyFade
+              if (dens < 0.22 || hash2(x, y, salt) >= dens) continue
+              imgU32[row + x] =
+                u32[isLight ? (dens > 0.58 ? MIST : DEEP) : dens > 0.68 ? SLATE : dens > 0.42 ? UMBRA : DEEP]
+            }
+          }
+        }
+
+        // Layer 3a: Concentric rain ripples & raindrop streaks
+        function drawRipples(t) {
+          const { isLight, u32 } = palette,
+            tStep = floor(t * 2) & 3
+          for (const rp of ripples) {
+            const u = clamp01(rp.age / rp.life),
+              fade = 1 - u
+            const rMain = 1.8 + (rp.maxR - 1.8) * (1 - pow(fade, 1.62))
+            const ringCount = u < 0.78 ? 2 : 1,
+              ptrBoost = rp.isPointer ? 0.16 : 0
+            const commonDens = (0.28 + fade * 0.72) * rp.intensity * clamp01(1.18 - u * 1.18)
+
+            for (let ri = 0; ri < ringCount; ri++) {
+              const rx = ri === 0 ? rMain : rMain * 0.62
+              if (rx < 1.8) continue
+              const baseDens = commonDens * (ri === 0 ? 1.0 : 0.72)
+              if (baseDens * (1 + ptrBoost) < 0.22) continue
+
+              const ry = rx * ELLIPSE_Y,
+                steps = max(22, round(rx * 6.0))
+              const da = TAU / steps,
+                cosD = cos(da),
+                sinD = sin(da),
+                ringSalt = rp.salt + ri * 53 + tStep
+              let ca = 1,
+                sa = 0,
+                prevX = -9999,
+                prevY = -9999
+
+              for (let i = 0; i < steps; i++) {
+                const px = round(rp.x + ca * rx),
+                  py = round(rp.y + sa * ry)
+                const nca = ca * cosD - sa * sinD
+                sa = ca * sinD + sa * cosD
+                ca = nca
+                if ((px === prevX && py === prevY) || px < 0 || px >= GW || py < 0 || py >= GH) continue
+                prevX = px
+                prevY = py
+
+                const mc = marginContrast(px, py),
+                  dens = baseDens * (0.46 + 0.54 * mc + ptrBoost)
+                if (dens < 0.22 || hash2(px, py, ringSalt) > dens) continue
+
+                let col = DEEP
+                if (mc > 0.52) {
+                  const glint = hash2(px, py, rp.salt + 17) < 0.28
+                  if (isLight) {
+                    if (u < 0.24 && ri === 0 && glint) col = SLATE
+                    else if (u < 0.58 && dens > 0.38) col = ri === 0 ? UMBRA : MIST
+                  } else {
+                    if (u < 0.22 && ri === 0 && glint) col = MIST
+                    else col = u < 0.64 && dens > 0.34 ? SLATE : UMBRA
+                  }
+                } else if (mc > 0.28) {
+                  col = isLight ? (u < 0.28 && ri === 0 ? UMBRA : DEEP) : u < 0.32 && ri === 0 ? SLATE : UMBRA
+                } else if (u < 0.22 && ri === 0 && hash2(px, py, rp.salt + 9) < 0.34) {
+                  col = isLight ? MIST : UMBRA
+                }
+                imgU32[py * GW + px] = u32[col]
+              }
+            }
+
+            if (rp.hasDrop && rp.age < 0.16) {
+              const prog = rp.age / 0.16,
+                tailY = rp.y - (1 - prog) * rp.dropH,
+                mc = marginContrast(rp.x, rp.y)
+              drawLine(
+                rp.x + (1 - prog) * 1.8 * S,
+                tailY - 5.5 * S,
+                rp.x,
+                tailY,
+                mc > 0.52 ? MIST : mc > 0.28 ? SLATE : DEEP
+              )
+            }
+          }
+        }
+
+        // Layer 3b: Koi wake & sculpted undulating pixel koi
+        function drawKoiWake() {
+          const u32 = palette.u32
+          for (const k of koiList) {
+            const salt = 307 + k.id * 17
+            for (const w of k.wake) {
+              const fade = 1 - w.age / 2.2
+              if (fade <= 0.08) continue
+              const spread = (3.5 + w.age * 5.8) * S,
+                nx = -sin(w.ang) * spread,
+                ny = cos(w.ang) * ELLIPSE_Y * spread
+              for (let side = -1; side <= 1; side += 2) {
+                const px = round(w.x + nx * side),
+                  py = round(w.y + ny * side)
+                if (px < 0 || px >= GW || py < 0 || py >= GH) continue
+                const mc = marginContrast(px, py),
+                  dens = fade * (0.36 + 0.5 * mc)
+                if (dens >= 0.24 && hash2(px, py, salt) < dens) {
+                  imgU32[py * GW + px] = u32[mc > 0.62 && fade > 0.55 ? SLATE : mc > 0.34 ? UMBRA : DEEP]
+                }
+              }
+            }
+          }
+        }
+
+        function koiHalfWidth(s, bw) {
+          if (s < 0 || s > 1.04) return 0
+          if (s < 0.2) return bw * pow(sin((s / 0.2) * PI * 0.5), 0.72)
+          if (s < 0.74) return bw * (1 - 0.74 * pow((s - 0.2) / 0.54, 1.18))
+          return bw * (0.26 + 0.7 * pow(clamp01((s - 0.74) / 0.3), 0.85))
+        }
+
+        const inOval = (a, b, r2) => a * a + b * b < r2
+
+        function drawKoi(k, t) {
+          const L = k.len * S,
+            bw = k.width * S
+          const fps =
+            k.fps * (state.phase === 'waiting' ? 0.68 : state.working || state.phase === 'working' ? 1.22 : 1.0)
+          const wavePhase = (((floor(t * fps) + k.swimOff) & 3) / 4) * TAU
+          const segLen = L * INV_SEG,
+            waveAmp = 2.0 * S
+
+          let curPh = k.phase,
+            baseX = k.hx,
+            baseY = k.hy
+          spineX[0] = baseX
+          spineY[0] = baseY
+          for (let i = 1; i < SPINE_N; i++) {
+            const s = i * INV_SEG
+            evalKoiPos(k, curPh - 0.015, tmpN)
+            curPh -= segLen / max(20, hypot(baseX - tmpN.x, baseY - tmpN.y) / 0.015)
+            evalKoiPos(k, curPh, tmpN)
+            const tx = baseX - tmpN.x,
+              ty = baseY - tmpN.y,
+              tl = hypot(tx, ty) || 1
+            const sway = sin(s * 4.8 - wavePhase) * (0.04 + 0.96 * s * s) * waveAmp
+            spineX[i] = tmpN.x + (-ty / tl) * sway
+            spineY[i] = tmpN.y + (tx / tl) * sway
+            baseX = tmpN.x
+            baseY = tmpN.y
+          }
+
+          let minY = GH,
+            maxY = 0
+          for (let i = 0; i < SEG_N; i++) {
+            const ax = spineX[i],
+              ay = spineY[i],
+              bx = spineX[i + 1],
+              by = spineY[i + 1]
+            const vx = bx - ax,
+              vy = by - ay
+            segVx[i] = vx
+            segVy[i] = vy
+            segInvVV[i] = 1 / (vx * vx + vy * vy || 1)
+            segMinX[i] = ax < bx ? ax : bx
+            segMaxX[i] = ax > bx ? ax : bx
+            segMinY[i] = ay < by ? ay : by
+            segMaxY[i] = ay > by ? ay : by
+            if (segMinY[i] < minY) minY = segMinY[i]
+            if (segMaxY[i] > maxY) maxY = segMaxY[i]
+          }
+
+          const { isLight, u32 } = palette,
+            isAmber = k.amber
+
+          // Light-mode cast shadow (per-row active segment culling)
+          if (isLight) {
+            const shX = 2.0 * S,
+              shY = 3.0 * S,
+              shR = bw * 0.96,
+              maxShD2 = bw * bw * 0.92,
+              deepU32 = u32[DEEP]
+            const sy0 = max(0, floor(minY + shY - shR)),
+              sy1 = min(GH - 1, ceil(maxY + shY + shR))
+            for (let y = sy0; y <= sy1; y++) {
+              const qy = y - shY
+              let actN = 0,
+                rx0 = GW,
+                rx1 = -1
+              for (let i = 0; i < SEG_N; i++) {
+                if (qy >= segMinY[i] - shR && qy <= segMaxY[i] + shR) {
+                  actSegs[actN++] = i
+                  if (segMinX[i] - shR < rx0) rx0 = segMinX[i] - shR
+                  if (segMaxX[i] + shR > rx1) rx1 = segMaxX[i] + shR
+                }
+              }
+              if (!actN) continue
+              const x0 = max(0, floor(rx0 + shX)),
+                x1 = min(GW - 1, ceil(rx1 + shX)),
+                row = y * GW
+              for (let x = x0; x <= x1; x++) {
+                const qx = x - shX
+                let bestD2 = 1e9,
+                  bestS = 0
+                for (let a = 0; a < actN; a++) {
+                  const i = actSegs[a],
+                    ax = spineX[i],
+                    ay = spineY[i],
+                    vx = segVx[i],
+                    vy = segVy[i]
+                  const tt = clamp01(((qx - ax) * vx + (qy - ay) * vy) * segInvVV[i])
+                  const dx = qx - (ax + vx * tt),
+                    dy = qy - (ay + vy * tt),
+                    d2 = dx * dx + dy * dy
+                  if (d2 < bestD2) {
+                    bestD2 = d2
+                    bestS = (i + tt) * INV_SEG
+                  }
+                }
+                if (bestD2 > maxShD2) continue
+                const hw = koiHalfWidth(bestS, bw)
+                if (hw > 0 && bestD2 <= hw * hw * 0.92 && hash2(x, y, 421) < 0.56) imgU32[row + x] = deepU32
+              }
+            }
+          }
+
+          // Koi body, fins, eyes & kohaku/sanke markings (per-row active segment culling)
+          const maxR = bw * 1.86,
+            maxR2 = maxR * maxR,
+            finSalt = 511 + k.id * 7
+          const by0 = max(0, floor(minY - maxR)),
+            by1 = min(GH - 1, ceil(maxY + maxR))
+          for (let y = by0; y <= by1; y++) {
+            let actN = 0,
+              rx0 = GW,
+              rx1 = -1
+            for (let i = 0; i < SEG_N; i++) {
+              if (y >= segMinY[i] - maxR && y <= segMaxY[i] + maxR) {
+                actSegs[actN++] = i
+                if (segMinX[i] - maxR < rx0) rx0 = segMinX[i] - maxR
+                if (segMaxX[i] + maxR > rx1) rx1 = segMaxX[i] + maxR
+              }
+            }
+            if (!actN) continue
+            const x0 = max(0, floor(rx0)),
+              x1 = min(GW - 1, ceil(rx1)),
+              row = y * GW
+            for (let x = x0; x <= x1; x++) {
+              let bestD2 = 1e9,
+                bestS = 0,
+                bestCross = 0
+              for (let a = 0; a < actN; a++) {
+                const i = actSegs[a],
+                  ax = spineX[i],
+                  ay = spineY[i],
+                  vx = segVx[i],
+                  vy = segVy[i]
+                const tt = clamp01(((x - ax) * vx + (y - ay) * vy) * segInvVV[i])
+                const dx = x - (ax + vx * tt),
+                  dy = y - (ay + vy * tt),
+                  d2 = dx * dx + dy * dy
+                if (d2 < bestD2) {
+                  bestD2 = d2
+                  bestS = (i + tt) * INV_SEG
+                  bestCross = vx * dy - vy * dx
+                }
+              }
+              if (bestD2 > maxR2) continue
+
+              const absD = sqrt(bestD2),
+                side = bestCross >= 0 ? 1 : -1,
+                hw = koiHalfWidth(bestS, bw)
+              const inBody = hw > 0 && absD <= hw && !(bestS > 0.89 && absD < bw * 0.36 * ((bestS - 0.89) / 0.14))
+
+              if (!inBody) {
+                let isPec = false,
+                  isPelv = false
+                if (bestS > 0.24 && bestS < 0.44) {
+                  const u = (bestS - 0.24) / 0.2
+                  isPec = u > 0.08 && absD > hw && absD <= hw + bw * 0.85 * sin(pow(u, 0.72) * PI)
+                } else if (bestS > 0.54 && bestS < 0.66) {
+                  isPelv = absD <= hw + bw * 0.44 * sin(((bestS - 0.54) / 0.12) * PI)
+                }
+                if (!isPec && !isPelv) continue
+                const tip = clamp01((absD - hw) / max(0.5, bw * (isPec ? 0.85 : 0.44)))
+                const dens = (1 - tip * 0.52) * (isPec ? 0.86 : 0.68)
+                if (dens >= 0.28 && (hash2(x, y, finSalt) < dens || tip < 0.28)) {
+                  imgU32[row + x] =
+                    u32[
+                      isAmber
+                        ? tip > 0.58
+                          ? isLight
+                            ? AMBER
+                            : GOLD
+                          : AMBER
+                        : isLight
+                          ? tip > 0.56
+                            ? SLATE
+                            : MIST
+                          : MIST
+                    ]
+                }
+                continue
+              }
+
+              const nd = absD / max(0.4, hw)
+              let col
+              if (bestS >= 0.76) {
+                const tu = clamp01((bestS - 0.76) / 0.28),
+                  rim = nd > 0.8 || tu > 0.86
+                col = isAmber
+                  ? isLight && rim
+                    ? RUST
+                    : tu > 0.56
+                      ? isLight
+                        ? AMBER
+                        : GOLD
+                      : side < 0
+                        ? RUST
+                        : AMBER
+                  : isLight
+                    ? rim
+                      ? SLATE
+                      : tu > 0.62
+                        ? MIST
+                        : IVORY
+                    : tu > 0.6
+                      ? MIST
+                      : IVORY
+              } else if (bestS > 0.085 && bestS < 0.145 && nd > 0.5 && nd < 0.88) {
+                col = isLight ? STONE : VOID
+              } else {
+                const lit = side > 0,
+                  snd = side * nd
+                if (isAmber) {
+                  col = nd < 0.36 && bestS > 0.12 && bestS < 0.7 ? GOLD : !lit && nd > 0.46 ? RUST : AMBER
+                  if (
+                    inOval((bestS - 0.24) * 3.8, (snd - 0.18) * 1.45, 0.4096) ||
+                    inOval((bestS - 0.54) * 4.2, (snd + 0.15) * 1.55, 0.2916)
+                  ) {
+                    col = lit ? CRIMSON : RUST
+                  }
+                  if (nd < 0.14 && bestS > 0.22 && bestS < 0.36 && hash2(x, y, 809) < 0.35) col = GOLD
+                  if (isLight && nd > 0.84) col = RUST
+                } else {
+                  col = !lit && nd > 0.54 ? MIST : IVORY
+                  if (
+                    inOval((bestS - 0.16) * 4.6, (snd - 0.08) * 1.4, 0.3844) ||
+                    inOval((bestS - 0.45) * 3.9, (snd + 0.22) * 1.35, 0.4624) ||
+                    inOval((bestS - 0.68) * 5.2, (snd - 0.12) * 1.55, 0.2704)
+                  )
+                    col = CRIMSON
+                  if (
+                    inOval((bestS - 0.31) * 7.2, (snd + 0.28) * 2.2, 0.36) ||
+                    inOval((bestS - 0.58) * 7.6, (snd - 0.24) * 2.2, 0.2704)
+                  ) {
+                    col = isLight ? STONE : SLATE
+                  }
+                  if (isLight && nd > 0.84) col = SLATE
+                }
+              }
+              imgU32[row + x] = u32[col]
+            }
+          }
+        }
+
+        // Layer 4: Cached corner rock + yukimi-doro lantern base (dynamic flame & reflection per frame)
+        function bakeCornerRockAndLantern(ox, oy) {
+          const lx = scene.lanternX + ox,
+            ly = scene.lanternY + oy,
+            s = S,
+            { isLight, u32 } = palette
+          const bx0 = 0,
+            bx1 = min(GW - 1, ceil(lx + 22 * s)),
+            by0 = max(0, floor(ly - 20 * s)),
+            by1 = GH - 1
+          const bw = bx1 - bx0 + 1,
+            bh = by1 - by0 + 1,
+            total = bw * bh,
+            CORE = 17
+          if (stageBuf.length < total) stageBuf = new Int8Array(total)
+          stageBuf.fill(-1, 0, total)
+
+          const put = (x, y, c) => {
+            const ix = x | 0,
+              iy = y | 0
+            if (ix >= bx0 && ix <= bx1 && iy >= by0 && iy <= by1) stageBuf[(iy - by0) * bw + (ix - bx0)] = c
+          }
+          const fillEll = (cx, cy, rx, ry, c) => {
+            const x0 = max(bx0, floor(cx - rx - 1)),
+              x1 = min(bx1, ceil(cx + rx + 1))
+            const y0 = max(by0, floor(cy - ry - 1)),
+              y1 = min(by1, ceil(cy + ry + 1))
+            const irx = 1 / (rx * rx || 1),
+              iry = 1 / (ry * ry || 1)
+            for (let y = y0; y <= y1; y++) {
+              const yy = (y - cy) * (y - cy) * iry,
+                row = (y - by0) * bw - bx0
+              for (let x = x0; x <= x1; x++) if ((x - cx) * (x - cx) * irx + yy <= 1) stageBuf[row + x] = c
+            }
+          }
+
+          // Warm micro-halo
+          for (let dy = round(-10 * s); dy <= round(4 * s); dy++) {
+            for (let dx = round(-11 * s); dx <= round(11 * s); dx++) {
+              const d = hypot(dx / (11 * s), (dy + 4 * s) / (8.5 * s))
+              if (d > 1 || d < 0.35) continue
+              const dens = (1 - d) * 0.52
+              if (dens < 0.22) continue
+              const px = round(lx + dx),
+                py = round(ly + dy)
+              if (hash2(px, py, 1103) < dens) put(px, py, LANTERN_LO)
+            }
+          }
+
+          // Mossy courtyard shoreline bank
+          const bankTop = round(ly + 6 * s),
+            bankTip = round(lx + 15 * s)
+          const bankH = max(1, GH - bankTop),
+            taperH = max(1, GH - bankTop - 11 * s)
+          for (let y = bankTop; y < GH; y++) {
+            const dy = y - bankTop,
+              v = dy / bankH
+            const baseEdge =
+              dy < 9 * s
+                ? lerp(bankTip, bankTip - 2 * s, dy / (9 * s))
+                : lerp(lx - 10 * s, 0, pow(clamp01((dy - 9 * s) / taperH), 0.72))
+            const wob = sin(y * 0.26) * 2.2 * s + (hash2(0, y, 1209) - 0.5) * 1.6 * s
+            const rightEdge = round(baseEdge + (dy < 12 * s ? wob * 0.5 : wob))
+            for (let x = 0; x <= rightEdge; x++) {
+              const crest = max(0, round(sin(x * 0.14) * 1.3 * s + cos(x * 0.31) * 0.6 * s))
+              if (y < bankTop + crest) continue
+              const h = hash2(x, y, 1201)
+              const col =
+                y - (bankTop + crest) <= 1.2 * s
+                  ? isLight
+                    ? STONE
+                    : h < 0.58 && x < lx + 6 * s
+                      ? MOSS_LT
+                      : STONE
+                  : dy >= 7.5 * s && dy <= 9.5 * s && x >= lx - 11 * s
+                    ? isLight
+                      ? STONE
+                      : UMBRA
+                    : x >= rightEdge - 1 && isLight
+                      ? STONE
+                      : v < 0.22
+                        ? h < 0.42 && x < lx + 3 * s
+                          ? MOSS
+                          : h < 0.72
+                            ? SLATE
+                            : UMBRA
+                        : h < 0.34
+                          ? MOSS
+                          : h < 0.66
+                            ? UMBRA
+                            : DEEP
+              put(x, y, col)
+            }
+          }
+
+          // Lantern VOID occlusion, legs, platform, firebox, pagoda roof & finial
+          fillEll(lx, ly - 11 * s, 14.5 * s, 6.2 * s, VOID)
+          fillEll(lx, ly - 3 * s, 7.5 * s, 8.5 * s, VOID)
+          drawLine(lx - 4 * s, ly + s, lx - 6 * s, ly + 7 * s, SLATE, put)
+          drawLine(lx - 3 * s, ly + s, lx - 5 * s, ly + 7 * s, UMBRA, put)
+          drawLine(lx + 4 * s, ly + s, lx + 6 * s, ly + 7 * s, SLATE, put)
+          drawLine(lx + 3 * s, ly + s, lx + 5 * s, ly + 7 * s, UMBRA, put)
+
+          for (let x = round(lx - 7 * s); x <= round(lx + 7 * s); x++) {
+            put(x, round(ly), STONE)
+            put(x, round(ly + s), UMBRA)
+          }
+
+          const fbTop = round(ly - 8 * s),
+            fbBot = round(ly - s),
+            fbW = round(4.8 * s)
+          for (let y = fbTop; y <= fbBot; y++) {
+            for (let x = round(lx - fbW); x <= round(lx + fbW); x++) {
+              const ax = abs(x - lx)
+              if (ax >= fbW - 0.8 || (ax > 1.2 * s && ax < 2.1 * s && s >= 0.85)) put(x, y, x < lx ? SLATE : UMBRA)
+              else
+                put(
+                  x,
+                  y,
+                  ax <= 1.2 * s && y >= fbTop + 1 && y <= fbBot - 1
+                    ? CORE
+                    : y === fbTop || y === fbBot
+                      ? LANTERN_LO
+                      : LANTERN_MID
+                )
+            }
+          }
+
+          const roofY = ly - 10 * s,
+            rimTopY = round(roofY - 4 * s)
+          for (let y = round(roofY - 5 * s); y <= round(roofY + 2 * s); y++) {
+            const dy = y - roofY,
+              hw = dy > 0 ? 12.5 * s : clamp((12.5 - abs(dy) * 2.2) * s, 2 * s, 12.5 * s)
+            for (let x = round(lx - hw); x <= round(lx + hw); x++) {
+              const rim = (y === rimTopY || abs(x - lx) >= hw - 1.1) && dy <= 0
+              put(x, y, rim ? (isLight ? STONE : x <= lx ? MIST : STONE) : dy >= 1 ? UMBRA : x < lx ? SLATE : UMBRA)
+            }
+          }
+
+          const fy = round(roofY - 6 * s)
+          put(lx, fy, isLight ? STONE : MIST)
+          put(lx, fy + 1, STONE)
+          put(lx - 1, fy + 1, SLATE)
+          put(lx + 1, fy + 1, UMBRA)
+
+          // Compact staging buffer into flat typed arrays (eliminates overdraw)
+          let baseCnt = 0,
+            coreCnt = 0
+          for (let i = 0; i < total; i++) {
+            const c = stageBuf[i]
+            if (c === CORE) coreCnt++
+            else if (c >= 0) baseCnt++
+          }
+          if (rlIdx.length < baseCnt) {
+            rlIdx = new Int32Array(baseCnt)
+            rlCol = new Uint32Array(baseCnt)
+          }
+          if (fcIdx.length < coreCnt) fcIdx = new Int32Array(coreCnt)
+
+          let bi = 0,
+            ci = 0
+          for (let sy = 0; sy < bh; sy++) {
+            const sRow = sy * bw,
+              gRow = (by0 + sy) * GW + bx0
+            for (let sx = 0; sx < bw; sx++) {
+              const c = stageBuf[sRow + sx]
+              if (c < 0) continue
+              if (c === CORE) fcIdx[ci++] = gRow + sx
+              else {
+                rlIdx[bi] = gRow + sx
+                rlCol[bi++] = u32[c]
+              }
+            }
+          }
+          rlLen = bi
+          fcLen = ci
+          rlOx = ox
+          rlOy = oy
+        }
+
+        function drawCornerRockAndLantern(t) {
+          const ox = round(ptrX * 2.2 * S),
+            oy = round(ptrY * 1.6 * S)
+          if (ox !== rlOx || oy !== rlOy) bakeCornerRockAndLantern(ox, oy)
+          for (let i = 0; i < rlLen; i++) imgU32[rlIdx[i]] = rlCol[i]
+          const isWork = state.working || state.phase === 'working'
+          const coreU32 = palette.u32[isWork && (floor(t * 1.6) & 1) === 0 ? LANTERN_HI : LANTERN_MID]
+          for (let i = 0; i < fcLen; i++) imgU32[fcIdx[i]] = coreU32
+        }
+
+        function drawLanternReflection(t) {
+          const lx = scene.lanternX + round(ptrX * 2.2 * S),
+            ly = scene.lanternY + round(ptrY * 1.6 * S)
+          const isWork = state.working || state.phase === 'working'
+          const step = floor(t * (isWork ? 1.9 : 0.95)) & 3
+          const pulse = isWork ? 0.92 + 0.18 * sin(t * 2.5) : 1.0
+          const u32 = palette.u32,
+            salt = 911 + step,
+            startY = round(ly + 15 * S)
+          const rows = round(36 * S),
+            invRows = 1 / max(1, rows - 1)
+
+          for (let r = 0; r < rows; r++) {
+            const y = startY + r
+            if (y >= GH) break
+            if (y < 0) continue
+            const v = r * invRows
+            if ((r + step) % 4 === 2 && v > 0.14) continue
+            const halfW = (13.5 - v * 6.5) * S,
+              invHW = 1 / (halfW || 1)
+            const cx = lx + sin(r * 0.72 + step * 1.57) * (1.1 + v * 2.2) * S
+            const rowFade = (1 - v * 0.76) * 0.94 * pulse
+            const x0 = max(0, round(cx - halfW)),
+              x1 = min(GW - 1, round(cx + halfW)),
+              row = y * GW
+            for (let x = x0; x <= x1; x++) {
+              const dx = abs(x - cx) * invHW,
+                dens = (1 - dx * dx) * rowFade
+              if (dens < 0.2 || hash2(x, y, salt) >= dens) continue
+              imgU32[row + x] =
+                u32[v < 0.24 && dx < 0.42 && dens > 0.56 ? LANTERN_HI : dens > 0.42 ? LANTERN_MID : LANTERN_LO]
+            }
+          }
+        }
+
+        function drawLilyPad(pad, t, idx) {
+          const px = pad.x + ptrX * (idx < 4 ? 3.2 : 2.0) * S,
+            py = pad.y + ptrY * (idx < 4 ? 2.4 : 1.5) * S
+          const { rx, ry, salt } = pad,
+            { isLight, u32 } = palette
+          const x0 = max(0, floor(px - rx - 2)),
+            x1 = min(GW - 1, ceil(px + rx + 2))
+          const y0 = max(0, floor(py - ry - 2)),
+            y1 = min(GH - 1, ceil(py + ry + 2))
+          const invRx = 1 / rx,
+            invRy = 1 / ry,
+            nSin = sin(pad.notch),
+            nCos = cos(pad.notch)
+
+          for (let y = y0; y <= y1; y++) {
+            const ny = (y - py) * invRy,
+              ny2 = ny * ny,
+              nySin = ny * nSin,
+              litY = -ny * 0.68,
+              row = y * GW
+            for (let x = x0; x <= x1; x++) {
+              const nx = (x - px) * invRx,
+                r2 = nx * nx + ny2
+              if (r2 > 1.0) continue
+              if (r2 > 0.0196) {
+                const dp = nx * nCos + nySin
+                if (dp > 0 && dp * dp > 0.8281 * r2) continue
+              }
+              const lit = -nx * 0.58 + litY
+              const col =
+                r2 > 0.7921
+                  ? isLight
+                    ? lit > 0.15
+                      ? MOSS_LT
+                      : STONE
+                    : lit > 0.52
+                      ? MIST
+                      : lit > 0.05
+                        ? MOSS_LT
+                        : UMBRA
+                  : r2 > 0.0324 && r2 < 0.6084 && abs(sin(atan2(ny, nx) * 5)) > 0.94 && hash2(x, y, salt) < 0.58
+                    ? isLight
+                      ? MOSS_LT
+                      : lit > 0.15
+                        ? MOSS_LT
+                        : UMBRA
+                    : lit > 0.22
+                      ? hash2(x, y, salt + 7) < 0.72
+                        ? MOSS_LT
+                        : MOSS
+                      : lit < -0.35
+                        ? UMBRA
+                        : MOSS
+              imgU32[row + x] = u32[col]
+            }
+          }
+
+          if (pad.hasLotus) {
+            const bx = round(px - 4 * S),
+              ly = round(py - 4 * S) + round(sin(t * 0.9) * 0.35)
+            for (let dy = round(-4 * S); dy <= round(3 * S); dy++) {
+              const hw = round(sin(clamp01((dy + 4 * S) / (7 * S)) * PI * 0.92) * 3.8 * S)
+              const innerW = dy < -S ? 0.9 * S : 1.4 * S
+              for (let dx = -hw; dx <= hw; dx++) {
+                setPx(
+                  bx + dx,
+                  ly + dy,
+                  dy >= 2 * S ? MOSS_LT : abs(dx) <= innerW ? IVORY : dx < 0 ? CRIMSON : isLight ? RUST : CRIMSON
+                )
+              }
+            }
+            setPx(bx, round(ly - 4.5 * S), IVORY)
+          }
+        }
+
+        function drawLancetLeaf(x0, y0, ang, len, wid, isLight, accentRim) {
+          const ca = cos(ang),
+            sa = sin(ang),
+            steps = max(4, ceil(len * 1.4))
+          for (let i = 0; i <= steps; i++) {
+            const u = i / steps,
+              cx = x0 + ca * len * u,
+              cy = y0 + sa * len * u,
+              hw = ceil(sin(u * PI) * wid)
+            for (let j = -hw; j <= hw; j++) {
+              const col =
+                abs(j) === hw && j < 0
+                  ? isLight
+                    ? STONE
+                    : accentRim && u > 0.25 && u < 0.78
+                      ? MIST
+                      : MOSS_LT
+                  : j <= 0
+                    ? MOSS_LT
+                    : isLight
+                      ? MOSS
+                      : UMBRA
+              setPx(round(cx - sa * j), round(cy + ca * j), col)
+            }
+          }
+        }
+
+        function drawBambooAndWillow(t) {
+          const isLight = palette.isLight,
+            bOx = ptrX * 2.8 * S,
+            bOy = ptrY * 2.2 * S
+          for (const b of scene.bamboo) {
+            const sway = sin((((floor(t / (b.period / 4)) + floor(b.phase)) & 3) / 4) * TAU) * b.amp
+            const x0 = b.x0 + bOx,
+              y0 = b.y0 + bOy
+            const cx = b.cx + bOx + sway * 0.45,
+              cy = b.cy + bOy + sway * 0.25
+            const x1 = b.x1 + bOx + sway,
+              y1 = b.y1 + bOy + sway * 0.55
+            const bez = (u) => {
+              const m = 1 - u
+              return [m * m * x0 + 2 * m * u * cx + u * u * x1, m * m * y0 + 2 * m * u * cy + u * u * y1]
+            }
+
+            for (let i = 0; i <= 64; i++) {
+              const [px, py] = bez(i / 64)
+              setPx(px, py + 1.5, VOID)
+              setPx(px, py, MOSS)
+              setPx(px, py - 1, isLight ? STONE : MOSS_LT)
+            }
+            for (const nu of b.nodes) {
+              const [px, py] = bez(nu)
+              setPx(px, py - 2, isLight ? STONE : FROST)
+              setPx(px, py + 1, UMBRA)
+            }
+            for (const [st, ang, len, count] of b.sprays) {
+              const [bx, by] = bez(st)
+              for (let li = 0; li < count; li++) {
+                drawLancetLeaf(
+                  bx,
+                  by,
+                  ang + (li - (count - 1) * 0.5) * 0.34 + sway * 0.03,
+                  len * S * (0.78 + (li % 2) * 0.28),
+                  1.45 * S,
+                  isLight,
+                  li === 0
+                )
+              }
+            }
+          }
+
+          const wOx = ptrX * 2.6 * S,
+            wOy = ptrY * 2.0 * S
+          for (const w of scene.willow) {
+            const sway = sin((((floor(t / (w.period / 4)) + floor(w.phase)) & 3) / 4) * TAU) * 2.1 * S
+            const sx = w.x + wOx,
+              sy = -2 + wOy
+            for (let i = 0; i <= 42; i++) {
+              const u = i / 42,
+                px = sx + sin(u * PI * 0.8) * (w.curve + sway * u),
+                py = sy + u * w.len
+              setPx(px + 1, py, VOID)
+              setPx(px, py, isLight ? STONE : UMBRA)
+              if (i % 6 === 0 && u > 0.14) {
+                const side = (i / 6) % 2 === 0 ? 1 : -1
+                drawLancetLeaf(
+                  px,
+                  py,
+                  PI * 0.5 + side * 0.52 + sway * 0.04,
+                  (9.5 + (i % 3) * 2.0) * S,
+                  1.15 * S,
+                  isLight,
+                  i % 18 === 0
+                )
+              }
+            }
+          }
+        }
+
+        // Main frame renderer, resize, loop & Axome bindings
+        function renderFrame(t) {
+          if (!imgU32 || !scene) return
+          mcFloor = lerp(0.56, 0.14, activeBlend)
+          imgU32.set(bgU32)
+          drawMoonShimmer(t)
+          drawRipples(t)
+          drawKoiWake()
+          for (const k of koiList) drawKoi(k, t)
+          drawCornerRockAndLantern(t)
+          drawLanternReflection(t)
+          for (let i = 0; i < scene.lilyPads.length; i++) drawLilyPad(scene.lilyPads[i], t, i)
+          drawBambooAndWillow(t)
+          ctx.putImageData(imgData, 0, 0)
+        }
+
+        function resize() {
+          const rect = document.documentElement.getBoundingClientRect()
+          const nextW = max(1, round(rect.width || window.innerWidth || 1280))
+          const nextH = max(1, round(rect.height || window.innerHeight || 720))
+          const dpr = min(window.devicePixelRatio || 1, 2),
+            physPx = dpr >= 1.75 ? 3 : 2
+          const nextGW = max(1, ceil((nextW * dpr) / physPx)),
+            nextGH = max(1, ceil((nextH * dpr) / physPx))
+          if (imgU32 && nextW === CSS_W && nextH === CSS_H && nextGW === GW && nextGH === GH) return
+
+          CSS_W = nextW
+          CSS_H = nextH
+          CELL = physPx / dpr
+          GW = nextGW
+          GH = nextGH
+          mcCx = GW * 0.5
+          mcCy = GH * 0.49
+          mcIx = 0.9 / max(1, GW * 0.44)
+          mcIy = 0.78 / max(1, GH * 0.46)
+          canvas.width = GW
+          canvas.height = GH
+          ctx.imageSmoothingEnabled = false
+          imgData = ctx.createImageData(GW, GH)
+          imgU32 = new Uint32Array(imgData.data.buffer)
+          bgU32 = new Uint32Array(GW * GH)
+
+          buildScene()
+          if (!ripples.length) seedInitialRipples()
+          updateKoi(0)
+          renderFrame(simTime)
+        }
+
+        function tick(ts) {
+          if (document.hidden || state.reducedMotion) {
+            rafId = 0
+            return
+          }
+          if (!lastTs) lastTs = ts
+          const dt = min(0.08, max(0, (ts - lastTs) / 1000))
+          lastTs = ts
+          simTime += dt
+
+          activeBlend += ((state.active && state.phase !== 'empty' ? 1 : 0) - activeBlend) * clamp01(dt * 1.4)
+          ptrX += (ptrTargetX - ptrX) * clamp01(dt * 3.8)
+          ptrY += (ptrTargetY - ptrY) * clamp01(dt * 3.8)
+          updateRipples(dt)
+          updateKoi(dt)
+          renderFrame(simTime)
+          rafId = requestAnimationFrame(tick)
+        }
+
+        function startLoop() {
+          if (state.reducedMotion || document.hidden) {
+            if (rafId) {
+              cancelAnimationFrame(rafId)
+              rafId = 0
+            }
+            ptrX = ptrY = 0
+            activeBlend = state.active && state.phase !== 'empty' ? 1 : 0
+            updateKoi(0)
+            renderFrame(simTime)
+            return
+          }
+          if (!rafId) {
+            lastTs = 0
+            rafId = requestAnimationFrame(tick)
+          }
+        }
+
+        function applyState(nextRaw) {
+          const prev = state,
+            prevPal = palette
+          state = normalizeState(nextRaw)
+          palette = buildPalette(state)
+
+          let palChanged = prevPal.isLight !== palette.isLight || prevPal.isErr !== palette.isErr
+          if (!palChanged)
+            for (let i = 0; i < 17; i++)
+              if (prevPal.u32[i] !== palette.u32[i]) {
+                palChanged = true
+                break
+              }
+          const layoutChanged =
+            prev.layout.width !== state.layout.width ||
+            prev.layout.height !== state.layout.height ||
+            abs(prev.layout.chatLeft - state.layout.chatLeft) > 4 ||
+            abs(prev.layout.chatRight - state.layout.chatRight) > 4
+
+          if (state.reducedMotion) activeBlend = state.active && state.phase !== 'empty' ? 1 : 0
+          if (layoutChanged) buildScene()
+          else if (palChanged) rebuildStaticCaches()
+
+          startLoop()
+          updateKoi(0)
+          renderFrame(simTime)
+        }
+
+        window.addEventListener('axome:change', (e) => applyState(e.detail))
+
+        if (window.axome && typeof window.axome.onPointer === 'function') {
+          window.axome.onPointer((p) => {
+            if (!p || !p.inside || p.type === 'pointerleave' || p.type === 'pointercancel') {
+              ptrTargetX = ptrTargetY = 0
+              return
+            }
+            if (state.reducedMotion) return
+            ptrTargetX = clamp((p.x / max(1, CSS_W) - 0.5) * 2, -1, 1)
+            ptrTargetY = clamp((p.y / max(1, CSS_H) - 0.5) * 2, -1, 1)
+
+            const gx = p.x / CELL,
+              gy = p.y / CELL
+            if ((p.type === 'pointerdown' || p.type === 'click') && simTime - lastClickRipple >= 0.35) {
+              lastClickRipple = simTime
+              spawnRipple(gx, gy, { isPointer: true, hasDrop: false, intensity: 1.08 })
+            } else if (
+              p.type === 'pointermove' &&
+              simTime - lastMoveRipple >= 0.55 &&
+              hypot(p.x - lastMoveX, p.y - lastMoveY) >= 30
+            ) {
+              lastMoveRipple = simTime
+              lastMoveX = p.x
+              lastMoveY = p.y
+              spawnRipple(gx, gy, { isPointer: true, hasDrop: false, maxR: 18 * S, life: 3.4, intensity: 0.9 })
+            }
+          })
+        }
+
+        document.addEventListener('visibilitychange', () => {
+          if (document.hidden && rafId) {
+            cancelAnimationFrame(rafId)
+            rafId = 0
+          } else startLoop()
+        })
+
+        new ResizeObserver(() => resize()).observe(document.documentElement)
+        window.addEventListener('resize', resize)
+        resize()
+        startLoop()
+      })()
+    </script>
+  </body>
+</html>

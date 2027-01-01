@@ -1,6 +1,7 @@
 import { backend } from '$lib/api/backend'
 import { getDesktopSettings, patchWindowSettings } from '$lib/features/settings/state/settings.svelte'
 import type { BackgroundEntry } from '$lib/types/backend'
+import { BUNDLED_BACKGROUNDS, getBundledBackground, isBundledBackground } from './bundled'
 import {
   DEFAULT_BACKGROUND,
   NONE_BACKGROUND,
@@ -10,6 +11,7 @@ import {
 } from './sandbox'
 
 const BOOT_GUARD_KEY = 'axome:bg-guard:v1'
+const BUNDLED_VERSION = 'bundled'
 
 let items = $state.raw<readonly BackgroundEntry[]>([])
 let loaded = $state(false)
@@ -41,14 +43,16 @@ function removeBootGuard(): void {
   }
 }
 
-// Check on boot: if a previous session froze or crashed while initializing a custom background,
-// mark it broken for this run so Axome falls back to Tidal Stipple instead of locking the user out.
+// Check on boot: if a previous session froze or crashed while initializing a background,
+// mark it broken for this run so Axome falls back safely instead of locking the user out.
 const crashed = readBootGuard()
 if (crashed) {
   removeBootGuard()
   errors = {
     [crashed.id]:
-      'Previous launch did not finish loading this background, so Axome fell back to Tidal Stipple. Edit the file or re-select it to retry.'
+      crashed.id === DEFAULT_BACKGROUND
+        ? 'Previous launch did not finish loading this background, so Axome disabled it for this session. Re-select it to retry.'
+        : 'Previous launch did not finish loading this background, so Axome fell back to Tidal Stipple. Edit the file or re-select it to retry.'
   }
 }
 
@@ -75,6 +79,7 @@ export function getBackgroundEntries(): readonly BackgroundEntry[] {
 }
 
 export function getBackgroundVersion(id: string): string | null {
+  if (isBundledBackground(id)) return BUNDLED_VERSION
   return items.find((entry) => entry.id === id)?.version ?? null
 }
 
@@ -124,8 +129,9 @@ export async function loadBackgrounds(): Promise<readonly BackgroundEntry[]> {
   const previousVersions = new Map(items.map((entry) => [entry.id, entry.version]))
   const nextVersions = new Map(next.map((entry) => [entry.id, entry.version]))
 
-  // Invalidate cache and errors only for files that were removed or changed on disk.
+  // Invalidate cache and errors only for user files that were removed or changed on disk.
   for (const id of [...htmlCache.keys()]) {
+    if (isBundledBackground(id)) continue
     if (nextVersions.get(id) !== previousVersions.get(id)) {
       htmlCache.delete(id)
     }
@@ -133,6 +139,7 @@ export async function loadBackgrounds(): Promise<readonly BackgroundEntry[]> {
   if (wasLoaded && Object.keys(errors).length > 0) {
     let nextErrors: Record<string, string> | null = null
     for (const id of Object.keys(errors)) {
+      if (isBundledBackground(id)) continue
       const nextVersion = nextVersions.get(id)
       const prevVersion = previousVersions.get(id)
       if (nextVersion !== prevVersion) {
@@ -159,6 +166,12 @@ export async function readBackgroundHtml(id: string, expectedVersion?: string | 
   const requestVersion = expectedVersion ?? getBackgroundVersion(id)
   const cached = getCachedBackgroundHtml(id, requestVersion)
   if (cached !== null) return cached
+  const bundled = getBundledBackground(id)
+  if (bundled) {
+    const html = await bundled.load()
+    htmlCache.set(id, { version: BUNDLED_VERSION, html })
+    return html
+  }
   const content = await backend.backgrounds.read(id)
   if (requestVersion !== null && getBackgroundVersion(id) === requestVersion) {
     htmlCache.set(id, { version: requestVersion, html: content.html })
@@ -167,21 +180,26 @@ export async function readBackgroundHtml(id: string, expectedVersion?: string | 
 }
 
 /**
- * Resolves the active background ID for a chat given the user's setting, discovered files,
- * error state, and the chat's stable seed key (for per-chat Random mode).
+ * Resolves the active background ID for a chat given the user's setting, bundled catalog,
+ * discovered user files, error state, and the chat's stable seed key (for per-chat Random mode).
  */
 export function resolveBackgroundForChat(seedKey: string | null): string {
   const setting = getBackgroundSetting()
-  if (setting === NONE_BACKGROUND || setting === DEFAULT_BACKGROUND) return setting
+  if (setting === NONE_BACKGROUND) return NONE_BACKGROUND
+  const fallback = errors[DEFAULT_BACKGROUND] ? NONE_BACKGROUND : DEFAULT_BACKGROUND
   if (setting === RANDOM_BACKGROUND) {
-    if (!seedKey) return NONE_BACKGROUND
-    if (!loaded) return NONE_BACKGROUND
-    const validIds = items.map((item) => item.id).filter((id) => !errors[id])
+    if (!seedKey || !loaded) return NONE_BACKGROUND
+    const validIds = [...BUNDLED_BACKGROUNDS.map((entry) => entry.id), ...items.map((item) => item.id)].filter(
+      (id) => !errors[id]
+    )
     return pickRandomBackground(seedKey, validIds)
+  }
+  if (isBundledBackground(setting)) {
+    return errors[setting] ? fallback : setting
   }
   if (!loaded) return NONE_BACKGROUND
   if (errors[setting] || !items.some((item) => item.id === setting)) {
-    return DEFAULT_BACKGROUND
+    return fallback
   }
   return setting
 }

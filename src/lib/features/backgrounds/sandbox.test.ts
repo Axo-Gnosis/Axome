@@ -5,6 +5,7 @@ import { defaultPresetForPolarity } from '$lib/features/theme/presets'
 import {
   DEFAULT_BACKGROUND,
   EMPTY_BACKGROUND_LAYOUT_INPUT,
+  NONE_BACKGROUND,
   SANDBOX_CSP,
   clampBackgroundOpacity,
   pickRandomBackground,
@@ -190,18 +191,18 @@ test('toBridgeState exposes polarity, chat states, derived layout geometry, CSS 
   assert.equal(light.cssVars['--chat-turns'], '4')
 })
 
-test('pickRandomBackground is deterministic per chat and includes tidal-stipple in the pool', () => {
-  const custom = ['aurora.html', 'rain.html', 'topo.html']
-  assert.equal(pickRandomBackground('chat-1', []), DEFAULT_BACKGROUND)
-  const first = pickRandomBackground('chat-42', custom)
-  assert.equal(pickRandomBackground('chat-42', custom), first)
+test('pickRandomBackground is deterministic per chat and draws from every available ID', () => {
+  const pool = [DEFAULT_BACKGROUND, 'starfall-astrolabe', 'aurora.html', 'rain.html']
+  assert.equal(pickRandomBackground('chat-1', []), NONE_BACKGROUND)
+  assert.equal(pickRandomBackground('chat-1', [DEFAULT_BACKGROUND]), DEFAULT_BACKGROUND)
+  const first = pickRandomBackground('chat-42', pool)
+  assert.equal(pickRandomBackground('chat-42', pool), first)
 
   const seen = new Set<string>()
   for (let i = 0; i < 64; i++) {
-    seen.add(pickRandomBackground(`session-${i}`, custom))
+    seen.add(pickRandomBackground(`session-${i}`, pool))
   }
-  assert.ok(seen.has(DEFAULT_BACKGROUND), 'pool must include tidal-stipple')
-  for (const id of custom) assert.ok(seen.has(id), `pool must include ${id}`)
+  for (const id of pool) assert.ok(seen.has(id), `pool must include ${id}`)
 })
 
 test('clampBackgroundOpacity clamps to 10..100 and defaults to 100', () => {

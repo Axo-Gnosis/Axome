@@ -38,7 +38,6 @@ Primitives that exist today under `src/lib/components/ui/`:
 | `dropdown-menu/` | content, item, separator | Shares `menu-recipe.ts` with context menus; no unused submenu/group exports. |
 | `input/` | `Input.svelte`, `Textarea.svelte` | Textarea uses `text-[0.75rem]`. Migrate. |
 | `kbd/` | `Kbd.svelte`, `KbdGroup.svelte`, `KeyHint.svelte` | Named scale and `shadow-kbd-inset`. `KbdGroup` groups caller-supplied chips and separators; it does not parse shortcuts. |
-| `tidal-stipple/` | `TidalStipple.svelte`, `params.ts`, `shader.ts`, `StippleTuner.svelte` (dev, off via `STIPPLE_TUNER`) | Stage atmosphere only (WebGL2 stippled density wave). Reads `--color-ground`, `--color-warm`, and `--color-accent` from computed styles; pauses when hidden, zero-sized, or offscreen, and respects `prefers-reduced-motion`. |
 | `resizable/` | `ResizableHandle.svelte`, `ResizablePane.svelte`, `ResizablePaneGroup.svelte` | Pane takes an optional `header`; `collapsible` panes fold to it (`bind:collapsed`). |
 | `progress/` | `ProgressRing.svelte`, `Spinner.svelte` | Ring displays a determinate fraction; spinner indicates loading. |
 | `scroll-area/` | `ScrollArea.svelte` | Vertical scrollbar only; keeps native prop forwarding. |

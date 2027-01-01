@@ -180,7 +180,7 @@ pub fn is_valid_background_id(id: &str) -> bool {
 pub struct WindowSettings {
     /// Theme polarity preference (`system`, `light`, or `dark`).
     pub theme: ThemeMode,
-    /// Chat background effect: `"tidal-stipple"`, `"none"`, `"random"`, or `<name>.html` under `~/.config/axome/backgrounds/`.
+    /// Chat background effect: a bundled ID (`"tidal-stipple"`, `"alpine-firewatch"`, `"botanical-glasshouse"`, `"harbor-lanterns"`, `"rain-koi-pond"`, `"starfall-astrolabe"`), `"none"`, `"random"`, or `<name>.html` under `~/.config/axome/backgrounds/`.
     pub background: String,
     /// Chat background opacity percentage (`10..=100`).
     #[schemars(range(min = 10, max = 100))]

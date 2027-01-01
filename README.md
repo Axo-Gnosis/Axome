@@ -701,12 +701,12 @@ When `theme.jsonc` is read-only (such as a Home Manager symlink into `/nix/store
 
 Each chat renders a live ambient canvas behind the transcript, configured under **Settings → Appearance → Chat background** (`window.background` and `window.backgroundOpacity` in `~/.config/axome/settings.jsonc`):
 
-- **Tidal Stipple** (`"tidal-stipple"`, default): Axome's built-in WebGL2 stipple shader.
+- **Bundled effects**: **Tidal Stipple** (`"tidal-stipple"`, default), **Alpine Firewatch** (`"alpine-firewatch"`), **Conservatory Atrium** (`"botanical-glasshouse"`), **Harbor Lanterns** (`"harbor-lanterns"`), **Rain & Koi Pond** (`"rain-koi-pond"`), and **Starfall Astrolabe** (`"starfall-astrolabe"`).
+- **Random** (`"random"`): picks one deterministic effect per chat across all bundled backgrounds plus every valid custom `.html` file.
 - **None** (`"none"`): solid theme ground with no animated layer.
-- **Random** (`"random"`): picks one deterministic effect per chat from Tidal Stipple plus every valid custom `.html` file.
 - **Custom HTML** (`"<name>.html"`): drop any self-contained `.html` file (up to 512 KiB) into `~/.config/axome/backgrounds/` (symlinks from Nix / Home Manager are supported and reload live on save). Use **Create with Axo** in Appearance settings to open a Space chat pre-loaded with the background authoring guide.
 
-Custom files run inside a sandboxed `<iframe sandbox="allow-scripts">` with `pointer-events: none`, an opaque `null` origin, and a strict CSP (`default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:;`) so external network requests and parent access are blocked. Axome automatically injects live theme and chat state into every custom background:
+Bundled and custom HTML backgrounds run inside a sandboxed `<iframe sandbox="allow-scripts">` with `pointer-events: none`, an opaque `null` origin, and a strict CSP (`default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:;`) so external network requests and parent access are blocked. Axome automatically injects live theme and chat state into every background:
 
 - **CSS variables on `:root`**:
   - Theme tokens (`--color-ground`, `--color-surface`, `--color-raised`, `--color-edge`, `--color-edge-strong`, `--color-fg`, `--color-muted`, `--color-subtle`, `--color-bright`, `--color-accent`, `--color-accent-dim`, `--color-accent-bright`, `--color-accent-bg`, `--color-warm`, and semantic tokens `--color-danger`, `--color-success`, `--color-warning`, `--color-info`, `--color-teal`, `--color-purple`, `--color-pink`).

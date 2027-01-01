@@ -1,7 +1,7 @@
 // Floating overlay registry for native GTK child-webview occlusion.
 //
-// Axome's own floating chrome (floating LeftSidebar, NotificationToasts, PromptSuggestions,
-// StippleTuner) registers here so the browser pane can check rect overlap reactively without
+// Axome's own floating chrome (floating LeftSidebar, NotificationToasts, PromptSuggestions)
+// registers here so the browser pane can check rect overlap reactively without
 // running a document-wide MutationObserver or scraping unrelated DOM selectors.
 
 import { untrack } from 'svelte'

@@ -1,0 +1,1589 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:;"
+    />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Conservatory Atrium</title>
+    <style>
+      :root {
+        --color-ground: #060708;
+        --color-surface: #0e1214;
+        --color-raised: #161d20;
+        --color-edge: #243034;
+        --color-edge-strong: #394b50;
+        --color-fg: #dce6e0;
+        --color-muted: #8ea098;
+        --color-subtle: #5a6c66;
+        --color-bright: #f2f7f1;
+        --color-accent: #e6a962;
+        --color-accent-dim: #734d22;
+        --color-accent-bright: #f7cf92;
+        --color-warm: #d4884c;
+        --color-danger: #c96256;
+        --color-success: #6fa37b;
+        --color-warning: #e0b05c;
+        --color-info: #83a8b8;
+        --color-teal: #6db0a0;
+        --color-purple: #9f8eb8;
+        --color-pink: #c68fa0;
+      }
+      html,
+      body {
+        margin: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: var(--color-ground);
+      }
+      canvas#scene {
+        display: block;
+        width: 100%;
+        height: 100%;
+        pointer-events: none;
+        image-rendering: pixelated;
+        image-rendering: crisp-edges;
+      }
+    </style>
+  </head>
+  <body>
+    <canvas id="scene" aria-hidden="true"></canvas>
+    <script>
+      ;(() => {
+        'use strict'
+
+        const { abs, ceil, cos, floor, hypot, max, min, pow, round, sin, sqrt, PI } = Math
+        const canvas = document.getElementById('scene')
+        const ctx = canvas.getContext('2d', { alpha: false })
+
+        // Palette ink slots
+        const VOID = 0,
+          FAR_DK = 1,
+          FAR_MD = 2,
+          SHADOW = 3
+        const IRON_DK = 4,
+          IRON_MD = 5,
+          IRON_LT = 6,
+          RIM = 7,
+          IVORY = 8
+        const LEAF_DK = 9,
+          LEAF_MD = 10,
+          LEAF_LT = 11,
+          LEAF_RIM = 12
+        const BRASS_DK = 13,
+          BRASS_MD = 14,
+          AMBER = 15,
+          GOLD = 16
+        const BLOOM_DK = 17,
+          BLOOM_MD = 18,
+          BLOOM_LT = 19
+
+        const OVERSCAN = 8
+        const SWAY = [-2, -1, 0, 1, 0, -1]
+        const HALO_CUT = sqrt(0.17 / 0.52)
+
+        const CSS_DEFAULTS = {
+          ground: '#060708',
+          surface: '#0e1214',
+          raised: '#161d20',
+          edge: '#243034',
+          edgeStrong: '#394b50',
+          fg: '#dce6e0',
+          bright: '#f2f7f1',
+          accent: '#e6a962',
+          accentDim: '#734d22',
+          accentBright: '#f7cf92',
+          warm: '#d4884c',
+          success: '#6fa37b',
+          teal: '#6db0a0',
+          info: '#83a8b8',
+          purple: '#9f8eb8'
+        }
+
+        // Color parsing & deterministic math
+        const probe = document.createElement('canvas')
+        probe.width = probe.height = 1
+        const probeCtx = probe.getContext('2d', { willReadFrequently: true })
+        const colorCache = new Map()
+
+        function parseColor(str, fallback = [6, 7, 8]) {
+          if (!str || typeof str !== 'string') return fallback
+          const key = str.trim()
+          const hit = colorCache.get(key)
+          if (hit) return hit
+          let rgb = fallback
+          try {
+            probeCtx.clearRect(0, 0, 1, 1)
+            probeCtx.fillStyle = '#010203'
+            probeCtx.fillStyle = key
+            probeCtx.fillRect(0, 0, 1, 1)
+            const d = probeCtx.getImageData(0, 0, 1, 1).data
+            rgb = [d[0], d[1], d[2]]
+          } catch {
+            const m = key.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i)
+            if (m) {
+              const h = m[1]
+              rgb =
+                h.length === 3
+                  ? [0, 1, 2].map((i) => parseInt(h[i] + h[i], 16))
+                  : [0, 2, 4].map((i) => parseInt(h.slice(i, i + 2), 16))
+            }
+          }
+          if (colorCache.size > 160) colorCache.clear()
+          colorCache.set(key, rgb)
+          return rgb
+        }
+
+        const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v)
+        const clamp01 = (v) => (v < 0 ? 0 : v > 1 ? 1 : v)
+        const luma = (c) => 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+        const packABGR = (c) => (255 << 24) | ((c[2] & 255) << 16) | ((c[1] & 255) << 8) | (c[0] & 255)
+        const mix = (a, b, t) => {
+          const k = clamp01(t)
+          return [round(a[0] + (b[0] - a[0]) * k), round(a[1] + (b[1] - a[1]) * k), round(a[2] + (b[2] - a[2]) * k)]
+        }
+
+        function makeRng(seed) {
+          let s = seed | 0
+          return () => {
+            s = (s + 0x6d2b79f5) | 0
+            let t = Math.imul(s ^ (s >>> 15), 1 | s)
+            t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+            return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+          }
+        }
+
+        function hash2(x, y, salt = 0) {
+          let h = Math.imul(x | 0, 374761393) + Math.imul(y | 0, 668265263) + Math.imul(salt | 0, 1442695041)
+          h = Math.imul((h ^ (h >>> 13)) | 0, 1274126177)
+          return ((h ^ (h >>> 16)) >>> 0) / 4294967296
+        }
+
+        function valueNoise1(x, salt = 0) {
+          const ix = floor(x),
+            fx = x - ix,
+            u = fx * fx * (3 - 2 * fx)
+          const a = hash2(ix, 17, salt)
+          return a + (hash2(ix + 1, 17, salt) - a) * u
+        }
+
+        function smoothCut(x, e0, e1) {
+          const t = clamp01((x - e0) / (e1 - e0 || 1e-6))
+          return t * t * (3 - 2 * t)
+        }
+
+        // Axome state & theme palette
+        function readCssColors() {
+          const cs = getComputedStyle(document.documentElement)
+          const out = {}
+          for (const [k, def] of Object.entries(CSS_DEFAULTS)) {
+            const prop = '--color-' + k.replace(/[A-Z]/g, (ch) => '-' + ch.toLowerCase())
+            out[k] = cs.getPropertyValue(prop).trim() || def
+          }
+          return out
+        }
+
+        function normalizeState(raw) {
+          const s = raw || {},
+            ds = document.documentElement.dataset,
+            l = s.layout || {}
+          const w = max(1, l.width || window.innerWidth || 1280)
+          const h = max(1, l.height || window.innerHeight || 720)
+          const num = (v, def) => (typeof v === 'number' ? v : def)
+          const chatLeft = num(l.chatLeft, w * 0.22),
+            chatRight = num(l.chatRight, w * 0.78)
+          return {
+            polarity: s.polarity === 'light' || ds.theme === 'light' ? 'light' : 'dark',
+            active: Boolean(s.active ?? ds.active === 'true'),
+            working: Boolean(s.working ?? ds.working === 'true'),
+            phase: s.phase || ds.phase || 'empty',
+            scrolled: Boolean(s.scrolled ?? ds.scrolled === 'true'),
+            mode: s.mode ?? (ds.mode || null),
+            reducedMotion: Boolean(s.reducedMotion ?? ds.reducedMotion === 'true'),
+            layout: {
+              width: w,
+              height: h,
+              chatLeft,
+              chatRight,
+              gutterLeft: num(l.gutterLeft, max(0, chatLeft)),
+              gutterRight: num(l.gutterRight, max(0, w - chatRight)),
+              headerHeight: num(l.headerHeight, 48)
+            },
+            colors: { ...readCssColors(), ...(s.colors || {}) }
+          }
+        }
+
+        function buildPalette(s) {
+          const c = s.colors,
+            m = mix
+          const isLight = s.polarity === 'light' || luma(parseColor(c.ground, [6, 7, 8])) > 140
+          const g = parseColor(c.ground, isLight ? [242, 236, 225] : [6, 7, 8])
+          const pick = (k, dk, lt) => parseColor(c[k], isLight ? lt : dk)
+
+          const surface = pick('surface', m(g, [160, 190, 185], 0.06), m(g, [42, 38, 32], 0.08))
+          const raised = pick('raised', m(g, [160, 190, 185], 0.12), m(g, [42, 38, 32], 0.14))
+          const edge = pick('edge', m(g, [160, 195, 190], 0.2), m(g, [42, 38, 32], 0.25))
+          const edgeStr = pick('edgeStrong', m(g, [180, 210, 205], 0.34), m(g, [42, 38, 32], 0.4))
+          const fg = pick('fg', [220, 230, 224], [34, 32, 26])
+          const bright = pick('bright', [242, 247, 241], [252, 249, 242])
+          const accent = pick('accent', [230, 169, 98], [168, 102, 34])
+          const accentDim = pick('accentDim', [115, 77, 34], [116, 72, 30])
+          const accentBri = pick('accentBright', [247, 207, 146], [214, 148, 56])
+          const warm = parseColor(c.warm, [212, 136, 76])
+          const success = pick('success', [111, 163, 123], [66, 110, 77])
+          const teal = pick('teal', [109, 176, 160], [56, 120, 112])
+          const info = pick('info', [131, 168, 184], [78, 115, 134])
+          const purple = parseColor(c.purple, [159, 142, 184])
+
+          let inks
+          if (!isLight) {
+            const night = m(edge, [28, 42, 48], 0.45),
+              green = m(success, [48, 112, 76], 0.5)
+            const verd = m(teal, [122, 188, 156], 0.46),
+              orchid = m(teal, m(purple, [142, 218, 206], 0.65), 0.22)
+            inks = [
+              g,
+              m(g, m(night, [18, 28, 30], 0.6), 0.48),
+              m(g, m(edgeStr, [52, 76, 80], 0.5), 0.5),
+              m(g, [10, 15, 18], 0.65),
+              m(g, m(surface, [26, 38, 42], 0.55), 0.78),
+              m(m(edge, [46, 64, 70], 0.55), raised, 0.35),
+              m(m(edgeStr, [88, 116, 122], 0.52), info, 0.22),
+              m(m(info, [172, 208, 216], 0.55), bright, 0.28),
+              m(bright, [244, 249, 242], 0.55),
+              m(g, m(green, [16, 40, 28], 0.72), 0.84),
+              m(green, [44, 98, 68], 0.45),
+              m(m(success, [102, 164, 112], 0.5), verd, 0.32),
+              m(verd, [202, 234, 208], 0.44),
+              m(g, m(accentDim, warm, 0.35), 0.78),
+              m(accentDim, m(accent, warm, 0.4), 0.7),
+              m(accent, [238, 174, 86], 0.55),
+              m(accentBri, [255, 236, 182], 0.52),
+              m(g, orchid, 0.46),
+              m(orchid, [156, 224, 212], 0.35),
+              m(orchid, [236, 250, 244], 0.68)
+            ]
+          } else {
+            const sepia = m(fg, [32, 34, 28], 0.62),
+              slate = m(sepia, [62, 76, 74], 0.38)
+            const botLt = m(teal, [98, 142, 110], 0.5),
+              bloom = m(teal, m(purple, [60, 124, 122], 0.55), 0.32)
+            inks = [
+              g,
+              m(g, m(success, [112, 132, 114], 0.5), 0.16),
+              m(g, m(slate, [92, 114, 108], 0.5), 0.28),
+              m(sepia, [26, 28, 24], 0.48),
+              m(sepia, [48, 52, 46], 0.35),
+              m(slate, g, 0.34),
+              m(slate, g, 0.58),
+              m(info, [66, 98, 118], 0.44),
+              m(g, [254, 252, 246], 0.85),
+              m(success, [24, 52, 32], 0.66),
+              m(success, [56, 102, 66], 0.52),
+              m(botLt, g, 0.18),
+              m(botLt, [238, 236, 224], 0.48),
+              m(accentDim, [82, 48, 20], 0.55),
+              m(warm, [162, 100, 46], 0.52),
+              m(accent, [202, 138, 44], 0.58),
+              m(accentBri, [232, 180, 62], 0.58),
+              m(bloom, [38, 72, 76], 0.5),
+              m(bloom, [80, 142, 138], 0.36),
+              m(bloom, [236, 242, 232], 0.6)
+            ]
+          }
+
+          const abgr = new Uint32Array(20)
+          for (let i = 0; i < 20; i++) abgr[i] = packABGR(inks[i])
+          return { isLight, abgr }
+        }
+
+        // Runtime state & buffers
+        let state = normalizeState(window.axome)
+        let palette = buildPalette(state)
+        let CSS_W = 1280,
+          CSS_H = 720,
+          GW = 640,
+          GH = 360,
+          LW = 656,
+          LH = 376
+        let imgData = null,
+          imgU32 = null
+        let workBuf = new Uint8Array(1),
+          packPix = new Uint8Array(1)
+        let farLayer = null,
+          midLayer = null,
+          fgLayer = null
+        let stars = [],
+          raindrops = [],
+          fireflies = [],
+          shimmers = []
+        let lanternInfo = null,
+          moonInfo = null,
+          geom = null
+        let ptrTargetX = 0,
+          ptrTargetY = 0,
+          ptrX = 0,
+          ptrY = 0
+        let rafId = 0,
+          lastTs = 0,
+          simTime = 0,
+          running = false
+
+        // Static workBuf primitives
+        function setPx(x, y, col) {
+          const ix = (x | 0) + OVERSCAN,
+            iy = (y | 0) + OVERSCAN
+          if (ix >= 0 && ix < LW && iy >= 0 && iy < LH) workBuf[iy * LW + ix] = col
+        }
+
+        function getPx(x, y) {
+          const ix = (x | 0) + OVERSCAN,
+            iy = (y | 0) + OVERSCAN
+          return ix >= 0 && ix < LW && iy >= 0 && iy < LH ? workBuf[iy * LW + ix] : 0
+        }
+
+        function fillRect(x0, y0, w, h, col) {
+          const xi = round(x0),
+            yi = round(y0),
+            x1 = xi + round(w),
+            y1 = yi + round(h)
+          for (let y = yi; y < y1; y++) for (let x = xi; x < x1; x++) setPx(x, y, col)
+        }
+
+        function drawLine(x0, y0, x1, y1, col, thick = 1) {
+          let ix = round(x0),
+            iy = round(y0)
+          const ex = round(x1),
+            ey = round(y1),
+            dx = abs(ex - ix),
+            dy = abs(ey - iy)
+          const sx = ix < ex ? 1 : -1,
+            sy = iy < ey ? 1 : -1
+          let err = dx - dy
+          const lo = -floor((thick - 1) / 2),
+            hi = ceil((thick - 1) / 2)
+          while (true) {
+            if (thick <= 1) setPx(ix, iy, col)
+            else for (let oy = lo; oy <= hi; oy++) for (let ox = lo; ox <= hi; ox++) setPx(ix + ox, iy + oy, col)
+            if (ix === ex && iy === ey) break
+            const e2 = err * 2
+            if (e2 > -dy) {
+              err -= dy
+              ix += sx
+            }
+            if (e2 < dx) {
+              err += dx
+              iy += sy
+            }
+          }
+        }
+
+        function drawCurve(x0, y0, cx, cy, x1, y1, col) {
+          const steps = max(10, ceil((hypot(cx - x0, cy - y0) + hypot(x1 - cx, y1 - cy)) * 1.2))
+          for (let i = 0; i <= steps; i++) {
+            const t = i / steps,
+              u = 1 - t
+            setPx(round(u * u * x0 + 2 * u * t * cx + t * t * x1), round(u * u * y0 + 2 * u * t * cy + t * t * y1), col)
+          }
+        }
+
+        function drawRing(cx, cy, rOut, rIn, col, lx = 0, ly = -1, rim = col) {
+          const x0 = floor(cx - rOut - 1),
+            x1 = ceil(cx + rOut + 1)
+          const y0 = floor(cy - rOut - 1),
+            y1 = ceil(cy + rOut + 1)
+          const ro2 = rOut * rOut,
+            ri2 = rIn * rIn
+          for (let y = y0; y <= y1; y++) {
+            const dy = y - cy
+            for (let x = x0; x <= x1; x++) {
+              const dx = x - cx,
+                d2 = dx * dx + dy * dy
+              if (d2 <= ro2 && d2 >= ri2) {
+                const d = sqrt(d2) || 1
+                setPx(x, y, (dx * lx + dy * ly) / d > 0.35 && d >= rOut - 1.15 ? rim : col)
+              }
+            }
+          }
+        }
+
+        // Opaque-run layer packing & direct Uint32 blitting
+        function packLayer(buf, abgr) {
+          const rowStart = new Int32Array(LH + 1)
+          const rx = [],
+            rl = [],
+            ro = []
+          let minY = LH,
+            maxY = -1,
+            pLen = 0
+          for (let sy = 0; sy < LH; sy++) {
+            rowStart[sy] = rx.length
+            const row = sy * LW
+            let sx = 0
+            while (sx < LW) {
+              while (sx < LW && !buf[row + sx]) sx++
+              if (sx >= LW) break
+              const start = sx,
+                off = pLen
+              while (sx < LW && buf[row + sx]) packPix[pLen++] = buf[row + sx++]
+              rx.push(start)
+              rl.push(sx - start)
+              ro.push(off)
+              if (sy < minY) minY = sy
+              maxY = sy
+            }
+          }
+          rowStart[LH] = rx.length
+          const idx = packPix.slice(0, pLen),
+            u32 = new Uint32Array(pLen)
+          for (let i = 0; i < pLen; i++) u32[i] = abgr[idx[i]]
+          return {
+            minY,
+            maxY,
+            rowStart,
+            runX: Int16Array.from(rx),
+            runLen: Int16Array.from(rl),
+            runOff: Int32Array.from(ro),
+            idx,
+            u32
+          }
+        }
+
+        function remapLayer(layer, abgr) {
+          if (!layer) return
+          const { idx, u32 } = layer
+          for (let i = 0; i < idx.length; i++) u32[i] = abgr[idx[i]]
+        }
+
+        function blitLayer(layer, offX, offY) {
+          if (!layer || layer.maxY < 0) return
+          const ox = round(offX) - OVERSCAN,
+            oy = round(offY) - OVERSCAN
+          const y0 = max(0, layer.minY + oy),
+            y1 = min(GH - 1, layer.maxY + oy)
+          const { rowStart, runX, runLen, runOff, u32 } = layer
+          for (let y = y0; y <= y1; y++) {
+            const sy = y - oy,
+              dstRow = y * GW
+            for (let r = rowStart[sy], rEnd = rowStart[sy + 1]; r < rEnd; r++) {
+              let x0 = runX[r] + ox,
+                len = runLen[r],
+                src = runOff[r]
+              if (x0 < 0) {
+                src -= x0
+                len += x0
+                x0 = 0
+              }
+              if (x0 + len > GW) len = GW - x0
+              if (len <= 0) continue
+              const dst = dstRow + x0
+              for (let k = 0; k < len; k++) imgU32[dst + k] = u32[src + k]
+            }
+          }
+        }
+
+        // Architectural framing geometry
+        function computeGeometry() {
+          const sx = CSS_W / GW,
+            sy = CSS_H / GH
+          const rawL = state.layout.chatLeft / sx,
+            rawR = state.layout.chatRight / sx
+          const rawHdr = max(24, state.layout.headerHeight) / sy,
+            rawSpan = rawR - rawL
+          const gap = clamp(round(GW * 0.018), 4, 14),
+            pilW = clamp(round(GW * 0.015), 6, 10)
+          let bayL = rawSpan > GW * 0.34 && rawSpan < GW * 0.88 ? round(rawL - gap) : round(GW * 0.22)
+          let bayR = rawSpan > GW * 0.34 && rawSpan < GW * 0.88 ? round(rawR + gap) : round(GW * 0.78)
+          const minG = clamp(round(GW * 0.03), 10, 22)
+          if (bayL < minG) bayL = max(pilW + 2, round(rawL * 0.45) + pilW)
+          if (GW - bayR < minG) bayR = min(GW - pilW - 2, GW - round((GW - rawR) * 0.45) - pilW)
+          bayL = clamp(bayL, pilW + 2, round(GW * 0.36))
+          bayR = clamp(bayR, round(GW * 0.64), GW - pilW - 2)
+          const pilL = bayL - pilW,
+            pilR = bayR + pilW
+          return {
+            pilW,
+            pilL,
+            bayL,
+            bayR,
+            pilR,
+            gutterL: pilL,
+            gutterR: GW - pilR,
+            apexY: clamp(round(min(rawHdr * 0.42, GH * 0.034)), 7, 16),
+            springY: clamp(round(max(rawHdr * 1.48, GH * 0.168)), 36, 90),
+            sideApexY: clamp(round(GH * 0.068), 14, 34),
+            sideSpringY: clamp(round(GH * 0.215), 48, 110),
+            sideSillY: GH - clamp(round(GH * 0.095), 22, 42),
+            centerSillY: GH - clamp(round(GH * 0.034), 9, 17),
+            centerX: (bayL + bayR) * 0.5,
+            span: bayR - bayL
+          }
+        }
+
+        const centralArchY = (x, g) => {
+          const t = clamp(abs(x - g.centerX) / (g.span * 0.5 || 1), 0, 1)
+          return g.apexY + (g.springY - g.apexY) * (0.42 * (1 - sqrt(max(0, 1 - t * t))) + 0.58 * pow(t, 1.72))
+        }
+
+        const sideArchY = (x, xL, xR, apexY, springY) => {
+          const t = clamp(abs(x - (xL + xR) * 0.5) / max(1, (xR - xL) * 0.5), 0, 1)
+          return apexY + (springY - apexY) * (1 - sqrt(max(0, 1 - t * t * 0.96)))
+        }
+
+        // Botanical & glasshouse primitives
+        function drawMonsteraLeaf(cx, cy, size, angle, rimCol, isFg, salt) {
+          const ca = cos(angle),
+            sa = sin(angle),
+            rMax = ceil(size * 1.45),
+            stride = rMax * 2 + 1
+          const mask = new Uint8Array(stride * stride)
+          for (let ly = -rMax; ly <= rMax; ly++) {
+            for (let lx = -rMax; lx <= rMax; lx++) {
+              const u = (lx * ca + ly * sa) / size,
+                v = (-lx * sa + ly * ca) / size,
+                av = abs(v)
+              const indent = u < 0 ? av * 0.55 - 0.14 : 0
+              const wEnv = u < -0.58 ? 0 : pow(clamp01(1 - abs(u - 0.08) / 1.05), 0.72) * 0.86
+              const env =
+                u < -0.05
+                  ? max(0, 0.82 * sqrt(max(0, 1 - pow((u + 0.05) / 0.54, 2))))
+                  : u > 0.25
+                    ? (1 - smoothCut(u, 0.25, 1.02)) * 0.86
+                    : wEnv
+              if (av > env || u < -0.56 + indent * 0.45 || u > 1.02) continue
+              const sp = v >= 0 ? 0 : 0.07
+              if (
+                (abs(u - (0.04 + sp) - av * 0.24) < 0.068 && av > 0.22) ||
+                (abs(u - (0.36 + sp * 0.7) - av * 0.26) < 0.065 && av > 0.18) ||
+                (abs(u - (-0.22 + sp * 0.5) - av * 0.22) < 0.06 && av > 0.28)
+              )
+                continue
+              mask[(ly + rMax) * stride + lx + rMax] = 1
+            }
+          }
+          for (let ly = -rMax; ly <= rMax; ly++) {
+            for (let lx = -rMax; lx <= rMax; lx++) {
+              const idx = (ly + rMax) * stride + lx + rMax
+              if (!mask[idx]) continue
+              const gx = round(cx + lx),
+                gy = round(cy + ly)
+              const u = (lx * ca + ly * sa) / size,
+                v = (-lx * sa + ly * ca) / size
+              const edge =
+                (ly > -rMax && !mask[idx - stride]) ||
+                (rimCol === AMBER ? lx < rMax && !mask[idx + 1] : lx > -rMax && !mask[idx - 1])
+              if (edge) setPx(gx, gy, rimCol)
+              else if (abs(v) < 0.055 && u > -0.35 && u < 0.85) setPx(gx, gy, isFg ? SHADOW : LEAF_DK)
+              else {
+                const h = hash2(gx, gy, salt)
+                if (isFg) {
+                  const lit = clamp01(0.45 - ly / (size * 1.8) + (u > 0.2 ? 0.14 : -0.1))
+                  setPx(gx, gy, lit > 0.56 && h < lit - 0.34 ? LEAF_DK : h < 0.22 ? IRON_DK : SHADOW)
+                } else {
+                  const lit = clamp01(0.55 - (ly / (size * 1.5)) * 0.45 + v * 0.18)
+                  setPx(gx, gy, lit > 0.72 && h < lit - 0.28 ? LEAF_LT : lit > 0.38 && h < lit ? LEAF_MD : LEAF_DK)
+                }
+              }
+            }
+          }
+        }
+
+        function drawPalmFrond(x0, y0, len, baseA, droop, leaflets, rimCol, isFg, salt) {
+          const steps = max(18, round(len * 1.4))
+          for (let i = 0; i <= steps; i++) {
+            const t = i / steps,
+              a = baseA + droop * t * t
+            const px = x0 + cos(a) * len * t,
+              py = y0 + sin(a) * len * t + droop * len * 0.18 * t * t
+            setPx(px, py, isFg ? SHADOW : LEAF_DK)
+            if (t < 0.86) setPx(px, py - 1, isFg ? LEAF_DK : LEAF_MD)
+          }
+          for (let k = 2; k <= leaflets; k++) {
+            const t = k / (leaflets + 1),
+              a = baseA + droop * t * t
+            const bx = x0 + cos(a) * len * t,
+              by = y0 + sin(a) * len * t + droop * len * 0.18 * t * t
+            const lLen = len * (0.28 + 0.17 * sin(t * PI)) * (1 - t * 0.38),
+              lSteps = max(6, round(lLen * 1.3))
+            for (let side = -1; side <= 1; side += 2) {
+              const la = a + side * (0.76 - t * 0.32),
+                cla = cos(la),
+                sla = sin(la)
+              for (let j = 1; j <= lSteps; j++) {
+                const u = j / lSteps,
+                  lx = bx + cla * lLen * u,
+                  ly = by + sla * lLen * u + u * u * lLen * 0.32
+                if (isFg) {
+                  setPx(lx, ly, SHADOW)
+                  if (u < 0.52) setPx(lx, ly + 1, SHADOW)
+                  if (side === -1 && u > 0.22 && (j % 2 === 0 || u > 0.58)) {
+                    setPx(lx, ly - 1, hash2(lx | 0, ly | 0, salt) < 0.72 ? rimCol : LEAF_DK)
+                  }
+                } else {
+                  const h = hash2(lx | 0, ly | 0, salt + k * 7)
+                  if (u < 0.52) setPx(lx, ly + 1, LEAF_DK)
+                  if (side === -1 && u > 0.16 && h < 0.44) setPx(lx, ly - 1, rimCol)
+                  setPx(lx, ly, side === -1 ? (h < 0.65 ? LEAF_LT : LEAF_MD) : h < 0.58 ? LEAF_MD : LEAF_DK)
+                }
+              }
+            }
+          }
+        }
+
+        function drawWeepingFrond(x0, y0, len, angle, droop, rimCol, isFg, salt) {
+          const ca = cos(angle),
+            sa = sin(angle),
+            steps = max(12, round(len * 1.5))
+          for (let i = 0; i <= steps; i++) {
+            const t = i / steps
+            setPx(x0 + ca * len * t, y0 + sa * len * t + droop * len * t * t, isFg ? SHADOW : LEAF_DK)
+          }
+          const nPairs = max(6, round(len / 3.0))
+          for (let p = 1; p < nPairs; p++) {
+            const t = p / nPairs,
+              bx = x0 + ca * len * t,
+              by = y0 + sa * len * t + droop * len * t * t
+            const tx = ca * len,
+              ty = sa * len + 2 * droop * len * t,
+              tl = hypot(tx, ty) || 1
+            const nx = -ty / tl,
+              ny = tx / tl,
+              utx = tx / tl,
+              uty = ty / tl
+            const span = sin(pow(t, 0.7) * PI) * (3.2 + len * 0.085) + 1.2,
+              jMax = round(span)
+            for (let side = -1; side <= 1; side += 2) {
+              for (let j = 1; j <= jMax; j++) {
+                const u = j / span,
+                  lx = bx + nx * side * j + utx * u * 1.1,
+                  ly = by + ny * side * j + uty * u * 1.1 + u * 0.6
+                const h = hash2(lx | 0, ly | 0, salt + p * 13)
+                if (isFg) {
+                  setPx(lx, ly, SHADOW)
+                  if (u > 0.45 && h < 0.56) setPx(lx, ly - 1, rimCol)
+                } else {
+                  setPx(lx, ly + 1, LEAF_DK)
+                  setPx(lx, ly, h < 0.36 ? LEAF_LT : h < 0.8 ? LEAF_MD : LEAF_DK)
+                  if (ny * side < 0 && u > 0.35 && h < 0.34) setPx(lx, ly - 1, rimCol)
+                }
+              }
+            }
+          }
+        }
+
+        function drawHangingBasket(hx, hy, dropLen, r, rimCol, salt) {
+          const by = hy + dropLen
+          drawLine(hx, hy, hx - r + 1, by, IRON_MD)
+          drawLine(hx, hy, hx, by, IRON_DK)
+          drawLine(hx, hy, hx + r - 1, by, IRON_DK)
+          setPx(hx, hy, rimCol)
+          for (const [dx, dy, m, a, dr, s] of [
+            [-r + 2, -1, 2.4, 0.88, 0.72, 1],
+            [r - 2, -1, 2.6, 0.14, 0.68, 2],
+            [-2, -2, 3.1, 0.64, 0.42, 3],
+            [2, -2, 2.9, 0.38, 0.46, 4],
+            [-1, -2, 1.9, -0.74, 0.52, 5],
+            [1, -2, 2.0, -0.28, 0.5, 6]
+          ])
+            drawWeepingFrond(hx + dx, by + dy, r * m, PI * a, dr, rimCol, false, salt + s)
+
+          const bh = round(r * 0.72),
+            mid = round(r * 0.35)
+          for (let dy = 0; dy <= bh; dy++) {
+            const t = dy / (r * 0.72),
+              hw = round(r * sqrt(max(0, 1 - t * t)))
+            for (let dx = -hw; dx <= hw; dx++) {
+              const col =
+                dy === 0
+                  ? abs(dx) === hw
+                    ? rimCol
+                    : IRON_LT
+                  : abs(dx) === hw || dy === mid || dx % 3 === 0
+                    ? IRON_DK
+                    : hash2(hx + dx, by + dy, salt) < 0.45
+                      ? LEAF_DK
+                      : BRASS_DK
+              setPx(hx + dx, by + dy, col)
+            }
+          }
+          setPx(hx, by + bh + 1, IRON_MD)
+          setPx(hx, by + bh + 2, BRASS_MD)
+        }
+
+        function drawIvyLeaf(cx, cy, dir, rimCol, salt) {
+          const h = hash2(cx | 0, cy | 0, salt),
+            body = h < 0.5 ? LEAF_MD : LEAF_LT
+          const tip = h < 0.62 ? rimCol : LEAF_LT
+          setPx(cx - dir, cy, LEAF_DK)
+          setPx(cx, cy - 1, body)
+          setPx(cx + dir, cy - 1, rimCol)
+          setPx(cx, cy, LEAF_DK)
+          setPx(cx + dir, cy, body)
+          setPx(cx + dir * 2, cy, body)
+          setPx(cx + dir * 3, cy, tip)
+          setPx(cx, cy + 1, LEAF_DK)
+          setPx(cx + dir, cy + 1, LEAF_DK)
+          setPx(cx + dir * 2, cy + 1, LEAF_MD)
+        }
+
+        function drawMoonflower(cx, cy, size, sx, sy, salt) {
+          if (sx !== null && sy !== null) {
+            const mx = (cx + sx) * 0.5 + (cx < sx ? -3 : 3),
+              my = (cy + sy) * 0.5 - 2
+            drawCurve(sx, sy, mx, my, cx, cy, LEAF_DK)
+            drawIvyLeaf(round(mx), round(my + 2), cx < sx ? -1 : 1, LEAF_LT, salt + 17)
+          }
+          if (!palette.isLight) {
+            const hR = size + 3.8,
+              cr = ceil(hR)
+            for (let dy = -cr; dy <= cr; dy++) {
+              for (let dx = -cr; dx <= cr; dx++) {
+                const d = hypot(dx, dy)
+                if (d <= size * 0.85 || d > hR) continue
+                const dens = pow(clamp01(1 - (d - size * 0.85) / (hR - size * 0.85)), 2.2) * 0.44
+                if (dens >= 0.17 && hash2(cx + dx, cy + dy, salt + 99) < dens && !getPx(cx + dx, cy + dy))
+                  setPx(cx + dx, cy + dy, BLOOM_DK)
+              }
+            }
+          }
+          const jitter = (hash2(cx, cy, salt) - 0.5) * 0.35
+          for (let p = 0; p < 5; p++) {
+            const a = -PI * 0.5 + (p * PI * 2) / 5 + jitter,
+              ca = cos(a),
+              sa = sin(a)
+            for (let r = 0.8; r <= size; r += 0.55) {
+              const u = r / size,
+                hw = round(sin(u * PI) * size * 0.42)
+              const col = u > 0.62 ? BLOOM_LT : u > 0.25 ? BLOOM_MD : BLOOM_DK
+              for (let w = -hw; w <= hw; w++) setPx(round(cx + ca * r - sa * w), round(cy + sa * r + ca * w), col)
+            }
+          }
+          setPx(cx, cy, palette.isLight ? AMBER : GOLD)
+          if (size >= 3.5) {
+            setPx(cx - 1, cy, BLOOM_LT)
+            setPx(cx + 1, cy, BLOOM_LT)
+            setPx(cx, cy - 1, BLOOM_LT)
+          }
+        }
+
+        function drawUrn(cx, baseY, w, h, warm, salt) {
+          const dk = warm ? BRASS_DK : IRON_DK,
+            md = warm ? BRASS_MD : IRON_MD,
+            hi = warm ? AMBER : IRON_LT
+          for (let i = 0; i < h; i++) {
+            const y = baseY - i,
+              t = i / h
+            const halfW =
+              t < 0.14
+                ? w * 0.44
+                : t < 0.3
+                  ? w * (0.19 + (0.3 - t) * 0.4)
+                  : t < 0.86
+                    ? w * (0.21 + sin(((t - 0.3) / 0.56) * PI * 0.88) * 0.37)
+                    : w * (t > 0.92 ? 0.58 : 0.5)
+            const hw = max(2, round(halfW))
+            for (let dx = -hw; dx <= hw; dx++) {
+              const x = round(cx + dx),
+                lit = warm ? dx / hw > 0.22 : dx / hw < -0.22
+              const flute = t > 0.34 && t < 0.84 && abs(dx) % 2 === 0,
+                hh = hash2(x, y, salt)
+              const col =
+                abs(dx) === hw
+                  ? (warm ? dx === hw : dx === -hw)
+                    ? hi
+                    : SHADOW
+                  : t > 0.92
+                    ? lit
+                      ? hi
+                      : md
+                    : lit
+                      ? hh < 0.72 && !flute
+                        ? md
+                        : hh < 0.3
+                          ? hi
+                          : dk
+                      : flute || hh < 0.45
+                        ? SHADOW
+                        : dk
+              setPx(x, y, col)
+            }
+          }
+          const rh = max(2, round(w * 0.56))
+          for (let dx = -rh + 1; dx <= rh - 1; dx++) {
+            setPx(cx + dx, baseY - h, (warm ? dx > 0 : dx < 0) ? (warm ? GOLD : RIM) : md)
+          }
+        }
+
+        function drawBellCloche(cx, baseY, r, h, salt) {
+          fillRect(cx - r - 2, baseY - 2, (r + 2) * 2 + 1, 3, SHADOW)
+          drawLine(cx - r - 1, baseY - 2, cx + r + 1, baseY - 2, BRASS_MD)
+          drawLine(cx, baseY - 3, cx, baseY - 10, LEAF_MD)
+          for (const [dx, dy, c] of [
+            [-2, -5, LEAF_MD],
+            [-1, -6, LEAF_LT],
+            [2, -5, LEAF_MD],
+            [1, -6, LEAF_LT],
+            [-3, -8, LEAF_LT],
+            [2, -8, LEAF_LT]
+          ]) {
+            setPx(cx + dx, baseY + dy, c)
+          }
+          drawMoonflower(cx, baseY - 12, 2.7, null, null, salt)
+          const top = baseY - h + r
+          for (let y = baseY - 3; y >= top; y--) {
+            setPx(cx - r, y, RIM)
+            setPx(cx + r, y, IRON_LT)
+            if (y % 2 === 0 || y > baseY - 8) setPx(cx - r + 2, y, hash2(cx - r + 2, y, salt) < 0.72 ? IVORY : RIM)
+          }
+          for (let a = 0; a <= 48; a++) {
+            const ang = PI + (a / 48) * PI,
+              gx = round(cx + cos(ang) * r),
+              gy = round(top + sin(ang) * r)
+            setPx(gx, gy, cos(ang) < 0.25 ? RIM : IRON_LT)
+            if (ang > PI * 1.12 && ang < PI * 1.38) setPx(gx + 1, gy + 1, IVORY)
+          }
+          setPx(cx, top - r - 1, RIM)
+          setPx(cx, top - r - 2, IVORY)
+        }
+
+        // Build cached static layers & animated entity seeds
+        function rebuildStaticLayers(nextGeom) {
+          geom = nextGeom || computeGeometry()
+          const g = geom,
+            rng = makeRng(0x5c014b29)
+          if (workBuf.length !== LW * LH) {
+            workBuf = new Uint8Array(LW * LH)
+            packPix = new Uint8Array(LW * LH)
+          }
+          stars = []
+          raindrops = []
+          fireflies = []
+          shimmers = []
+
+          // 1. Stars & crescent moon
+          if (!palette.isLight) {
+            const nStars = round((GW * GH) / 2900)
+            for (let i = 0; i < nStars; i++) {
+              const sx = round(rng() * (GW - 1)),
+                sy = round(rng() * GH * 0.74)
+              if (sx > g.bayL + 8 && sx < g.bayR - 8 && rng() < 0.48) continue
+              if (sy > GH * 0.6 && rng() < 0.72) continue
+              stars.push({ x: sx, y: sy, bright: rng() < 0.24, period: 8.4 + rng() * 4.2, phase: rng() * 12 })
+            }
+            if (g.gutterR >= 28) {
+              const nDiv = g.gutterR >= 88 ? 2 : 1,
+                paneW = g.gutterR / (nDiv + 1)
+              const r = clamp(round(min(paneW * 0.28, GH * 0.042)), 7, 12)
+              moonInfo = {
+                x: round(g.pilR + paneW * (nDiv >= 2 ? 1.5 : 1.48)),
+                y: round(g.sideApexY + max(r + 14, (g.sideSpringY - g.sideApexY) * 0.64)),
+                r
+              }
+            } else {
+              const r = clamp(round(GH * 0.032), 6, 10)
+              moonInfo = { x: round(g.bayR - r * 3.0), y: round(g.springY - r * 0.4), r }
+            }
+          } else {
+            moonInfo = null
+          }
+
+          // 2. Far plane: treeline, cypresses & cupola
+          workBuf.fill(0)
+          const horizonY = g.sideSillY - clamp(round(GH * 0.075), 16, 34)
+          for (let x = -OVERSCAN; x < GW + OVERSCAN; x++) {
+            const inMid = x > g.bayL && x < g.bayR
+            const dip = inMid ? sin(((x - g.bayL) / g.span) * PI) * round(GH * 0.032) : 0
+            const treeH = valueNoise1(x * 0.045, 31) * 14 + valueNoise1(x * 0.14, 73) * 6 + (inMid ? 0 : 8) - dip
+            const topY = round(horizonY - treeH + (g.centerSillY - g.sideSillY) * (inMid ? 0.55 : 0))
+            for (let y = topY; y < GH + OVERSCAN; y++) {
+              const d = y - topY
+              setPx(x, y, (d === 0 && hash2(x, y, 404) < 0.42) || (d <= 3 && hash2(x, y, 405) < 0.24) ? FAR_MD : FAR_DK)
+            }
+          }
+          const cypresses = [
+            [round(g.pilL * 0.26), 38, 6],
+            [round(g.pilL * 0.74), 28, 5],
+            [round(g.bayL + 22), 22, 4],
+            [round(g.bayR - 26), 25, 5],
+            [round(g.pilR + g.gutterR * 0.28), 36, 6],
+            [round(g.pilR + g.gutterR * 0.78), 44, 7]
+          ]
+          for (let i = 0; i < cypresses.length; i++) {
+            const [cx, ch, cw] = cypresses[i],
+              base = horizonY + 8
+            for (let dy = 0; dy < ch; dy++) {
+              const hw = max(0, round(cw * sin(pow(dy / ch, 0.55) * PI * 0.92))),
+                y = base - dy
+              for (let dx = -hw; dx <= hw; dx++)
+                setPx(cx + dx, y, dx === hw && hash2(cx + dx, y, 512 + i) < 0.58 ? FAR_MD : FAR_DK)
+            }
+          }
+          if (g.gutterR >= 44) {
+            const cx = round(g.pilR + g.gutterR * 0.62),
+              cy = horizonY + 2,
+              cr = clamp(round(g.gutterR * 0.2), 10, 22)
+            for (let dy = 0; dy <= cr; dy++) {
+              const y = cy - dy,
+                hw = round(sqrt(max(0, cr * cr - dy * dy)))
+              setPx(cx - hw, y, FAR_MD)
+              setPx(cx + hw, y, FAR_MD)
+              if (dy % 5 === 0) for (let x = cx - hw; x <= cx + hw; x += 2) setPx(x, y, FAR_DK)
+              setPx(cx, y, FAR_DK)
+              if (hw > 6) {
+                setPx(cx - round(hw * 0.55), y, FAR_DK)
+                setPx(cx + round(hw * 0.55), y, FAR_DK)
+              }
+            }
+            setPx(cx, cy - cr - 1, FAR_MD)
+            setPx(cx, cy - cr - 2, FAR_MD)
+          }
+          farLayer = packLayer(workBuf, palette.abgr)
+
+          // 3. Midground stage: Victorian wrought-iron arches, pilasters, sill & flora
+          workBuf.fill(0)
+          const drawSideBay = (x0, x1, isLeft) => {
+            const w = x1 - x0
+            if (w < 16) return
+            const nDiv = w >= 88 ? 2 : 1,
+              sp = g.sideSpringY,
+              ap = g.sideApexY
+            for (const ty of [sp, round(sp + (g.sideSillY - sp) * 0.34), round(sp + (g.sideSillY - sp) * 0.67)]) {
+              for (let x = x0; x <= x1; x++) {
+                setPx(x, ty, IRON_DK)
+                setPx(x, ty - 1, (isLeft ? x > x1 - 30 : x < x0 + 30) ? IRON_MD : FAR_MD)
+              }
+            }
+            for (let d = 1; d <= nDiv; d++) {
+              const vx = round(x0 + (w * d) / (nDiv + 1))
+              for (let y = round(sideArchY(vx, x0, x1, ap, sp)); y < g.sideSillY; y++) {
+                setPx(vx, y, IRON_DK)
+                setPx(vx + (isLeft ? 1 : -1), y, IRON_MD)
+              }
+            }
+            for (let x = x0; x <= x1; x++) {
+              const ay = round(sideArchY(x, x0, x1, ap, sp))
+              for (let y = -OVERSCAN; y < ay - 1; y++) setPx(x, y, hash2(x, y, 601) < 0.22 ? IRON_DK : SHADOW)
+              setPx(x, ay - 2, IRON_MD)
+              setPx(x, ay - 1, IRON_DK)
+              setPx(x, ay, IRON_DK)
+              setPx(x, ay + 1, isLeft ? IRON_LT : RIM)
+            }
+            if (w >= 46) {
+              const rr = clamp(round(min(w * 0.13, (sp - ap) * 0.34)), 5, 10)
+              const rx = isLeft ? x0 + rr + 9 : x1 - rr - 9,
+                ry = round(ap + rr * 0.9)
+              if (ry < sideArchY(rx, x0, x1, ap, sp) - rr * 0.65) {
+                drawRing(rx, ry, rr, rr - 1.5, IRON_MD, isLeft ? 1 : -1, -0.5, isLeft ? IRON_LT : RIM)
+                drawLine(rx - rr + 2, ry, rx + rr - 2, ry, IRON_DK)
+                drawLine(rx, ry - rr + 2, rx, ry + rr - 2, IRON_DK)
+              }
+            }
+          }
+          drawSideBay(-OVERSCAN, g.pilL, true)
+          drawSideBay(g.pilR, GW + OVERSCAN, false)
+
+          // Central grand vaulted arch & rosettes
+          for (let x = g.pilL; x <= g.pilR; x++) {
+            const ay = round(centralArchY(x, g))
+            for (let y = -OVERSCAN; y < ay - 2; y++) {
+              const rd = abs(abs(x - g.centerX) * 0.32 - (ay - y) * 0.58) % 16
+              const rib = y < ay - 4 && (rd < 1.2 || abs(16 - rd) < 1.2)
+              setPx(x, y, rib ? IRON_MD : hash2(x, y, 701) < 0.22 ? IRON_DK : SHADOW)
+            }
+            const fc = abs(x - g.centerX) / (g.span * 0.5)
+            setPx(x, ay - 3, IRON_MD)
+            setPx(x, ay - 2, IRON_DK)
+            setPx(x, ay - 1, SHADOW)
+            setPx(x, ay, IRON_MD)
+            setPx(
+              x,
+              ay + 1,
+              x > g.centerX + g.span * 0.06 ? RIM : x < g.centerX - g.span * 0.06 && fc > 0.62 ? AMBER : IRON_LT
+            )
+          }
+          const spR = clamp(round(min(g.span * 0.036, (g.springY - g.apexY) * 0.25)), 5, 10)
+          if (spR >= 5) {
+            for (const [cx, rim] of [
+              [round(g.bayL + spR * 1.65), AMBER],
+              [round(g.bayR - spR * 1.65), RIM]
+            ]) {
+              const cy = round(g.apexY + spR * 1.85)
+              drawRing(cx, cy, spR, spR - 1.5, IRON_MD, cx < g.centerX ? -0.5 : 0.5, 0.4, rim)
+              drawRing(cx, cy, spR * 0.46, spR * 0.46 - 1.1, IRON_LT, 0, 1, rim)
+              drawLine(cx - spR + 2, cy, cx + spR - 2, cy, IRON_DK)
+              drawLine(cx, cy - spR + 2, cx, cy + spR - 2, IRON_DK)
+            }
+          }
+          const kcx = round(g.centerX),
+            kay = round(g.apexY)
+          drawRing(kcx, kay - 1, 4, 2.2, IRON_MD, 0, 1, RIM)
+          setPx(kcx, kay + 3, IRON_DK)
+          setPx(kcx, kay + 4, IRON_LT)
+          setPx(kcx, kay + 5, RIM)
+
+          // Twin pilasters
+          for (const [xL, isLeft] of [
+            [g.pilL, true],
+            [g.pilR - g.pilW, false]
+          ]) {
+            const topY = min(g.springY, g.sideSpringY) - 6,
+              w = g.pilW,
+              rim = isLeft ? AMBER : RIM
+            for (let y = topY; y <= g.sideSillY + 12; y++) {
+              for (let i = 0; i < w; i++) {
+                const x = xL + i
+                if (isLeft ? i === w - 1 : i === 0) {
+                  const warm = isLeft && y > g.sideSpringY - 12 && y < g.sideSpringY + 95
+                  setPx(x, y, warm && hash2(x, y, 810) < 0.72 ? AMBER : isLeft ? IRON_LT : RIM)
+                  if (!isLeft && y % 5 === 0)
+                    shimmers.push({ x, y, period: 4.8 + (y % 7) * 0.35, phase: (y * 0.31) % 6 })
+                } else if (isLeft ? i === 0 : i === w - 1) setPx(x, y, SHADOW)
+                else if (i % 2 === 1) setPx(x, y, y % 14 === 0 ? IRON_LT : IRON_MD)
+                else setPx(x, y, hash2(x, y, 812) < 0.28 ? IRON_DK : SHADOW)
+              }
+              if ((y - topY) % 34 === 0 && y > topY + 6 && y < g.sideSillY - 8) {
+                fillRect(xL - 1, y, w + 2, 2, IRON_DK)
+                drawLine(xL - 1, y, xL + w, y, isLeft ? IRON_LT : RIM)
+              }
+            }
+            const capY = g.springY,
+              oDir = isLeft ? -1 : 1,
+              bx = isLeft ? xL - 1 : xL + w
+            fillRect(xL - 3, capY - 2, w + 6, 3, SHADOW)
+            fillRect(xL - 2, capY + 1, w + 4, 2, IRON_MD)
+            drawLine(xL - 3, capY - 2, xL + w + 2, capY - 2, rim)
+            drawCurve(bx, capY + 16, bx + oDir * 12, capY + 14, bx + oDir * 14, capY + 3, IRON_MD)
+            drawRing(bx + oDir * 6, capY + 7, 2.5, 1.2, IRON_LT, oDir, -0.5, rim)
+          }
+
+          // Stepped carved stone sill
+          for (let x = -OVERSCAN; x < GW + OVERSCAN; x++) {
+            const isSide = x <= g.bayL + 4 || x >= g.bayR - 4
+            const topY = isSide
+              ? g.sideSillY
+              : x < g.bayL + 22
+                ? round(g.sideSillY + (g.centerSillY - g.sideSillY) * ((x - (g.bayL + 4)) / 18))
+                : x > g.bayR - 22
+                  ? round(g.sideSillY + (g.centerSillY - g.sideSillY) * ((g.bayR - 4 - x) / 18))
+                  : g.centerSillY
+            const corner = x < g.pilL * 0.65 || x > g.pilR + g.gutterR * 0.35
+            const lit = x > g.bayR - 24 ? RIM : x < g.bayL + 24 ? AMBER : IRON_LT
+            for (let y = topY; y < GH + OVERSCAN; y++) {
+              const dy = y - topY
+              if (dy === 0) setPx(x, y, hash2(x, y, 901) < 0.78 ? lit : IRON_MD)
+              else if (dy === 1) setPx(x, y, IRON_MD)
+              else if (dy === 3 && isSide) setPx(x, y, SHADOW)
+              else if (dy > 4 && dy < 18 && isSide && (x & 15) === 0) setPx(x, y, IRON_LT)
+              else {
+                const h = hash2(x, y, 905)
+                setPx(
+                  x,
+                  y,
+                  corner && dy < 6 && h < 0.3
+                    ? h < 0.14
+                      ? LEAF_MD
+                      : LEAF_DK
+                    : h < 0.24
+                      ? IRON_MD
+                      : h < 0.62
+                        ? IRON_DK
+                        : SHADOW
+                )
+              }
+            }
+          }
+
+          // Climbing ivy tendrils
+          for (const [colX, dir, endY, salt] of [
+            [g.pilL + 1, -1, g.springY + 14, 1200],
+            [g.pilR - 1, 1, g.springY + 20, 1300]
+          ]) {
+            const startY = g.sideSillY - 4
+            for (let y = startY; y >= endY; y--) {
+              const t = (startY - y) / (startY - endY)
+              const vx = round(colX + sin(t * PI * 3.8) * (3.2 + dir * 0.4) + dir * 2)
+              setPx(vx, y, LEAF_DK)
+              if ((startY - y) % 9 === 0) {
+                const side = floor((startY - y) / 9) % 2 === 0 ? 1 : -1
+                drawIvyLeaf(vx + side, y, side, dir < 0 ? AMBER : LEAF_RIM, salt + y)
+                if (hash2(vx, y, salt + 7) < 0.45)
+                  drawIvyLeaf(vx - side, y + 3, -side, dir < 0 ? LEAF_LT : LEAF_RIM, salt + y + 3)
+              }
+            }
+          }
+
+          // Left alcove specimens
+          if (g.gutterL >= 30) {
+            const ux = round(g.pilL * 0.56),
+              uw = clamp(round(g.gutterL * 0.28), 18, 32),
+              uh = clamp(round(uw * 0.92), 16, 28)
+            const baseY = g.sideSillY - uh + 1
+            for (const [m, lo, hi, a, dr, n, rim, s] of [
+              [0.72, 42, 94, -0.64, -0.78, 10, LEAF_RIM, 2101],
+              [0.76, 44, 98, -0.48, -0.42, 11, AMBER, 2102],
+              [0.62, 36, 80, -0.78, -0.92, 9, LEAF_RIM, 2103],
+              [0.52, 30, 68, -0.34, 0.34, 8, AMBER, 2104]
+            ])
+              drawPalmFrond(ux, baseY, clamp(g.gutterL * m, lo, hi), PI * a, dr, n, rim, false, s)
+            drawUrn(ux, g.sideSillY, uw, uh, true, 2201)
+            drawMoonflower(round(ux + uw * 0.58), g.sideSillY - uh - 13, 3.8, ux + 3, baseY + 2, 2401)
+            drawMoonflower(round(ux - uw * 0.54), g.sideSillY - uh - 6, 3.2, ux - 4, baseY + 2, 2402)
+            if (g.gutterL >= 76)
+              drawMoonflower(round(g.pilL * 0.2), g.sideSillY - 22, 3.6, round(g.pilL * 0.26), g.sideSillY - 2, 2403)
+            if (g.gutterL >= 68) {
+              const bx = round(g.pilL * 0.24),
+                bh = round(sideArchY(bx, -OVERSCAN, g.pilL, g.sideApexY, g.sideSpringY)) + 1
+              drawHangingBasket(
+                bx,
+                bh,
+                clamp(round(GH * 0.14), 28, 56),
+                clamp(round(g.gutterL * 0.085), 7, 11),
+                AMBER,
+                2301
+              )
+            }
+          }
+
+          // Right alcove specimens
+          if (g.gutterR >= 30) {
+            const ux = round(g.pilR + g.gutterR * 0.48),
+              uw = clamp(round(g.gutterR * 0.26), 17, 30),
+              uh = clamp(round(uw * 0.9), 15, 27)
+            const baseY = g.sideSillY - uh + 1,
+              ms = clamp(round(g.gutterR * 0.2), 13, 25)
+            for (const [sx, dx, dy, sm, a, rim, s] of [
+              [-1, 0.55, 1.15, 1, -0.72, RIM, 3101],
+              [1, 0.62, 1.5, 1.08, -0.36, LEAF_RIM, 3102],
+              [1, 0.12, 2.25, 0.9, -0.54, RIM, 3103]
+            ])
+              drawMonsteraLeaf(ux + sx * round(ms * dx), baseY - round(ms * dy), ms * sm, PI * a, rim, false, s)
+            drawLine(ux, baseY + 2, ux - round(ms * 0.5), baseY - round(ms * 1.0), LEAF_DK, 2)
+            drawLine(ux, baseY + 2, ux + round(ms * 0.6), baseY - round(ms * 1.3), LEAF_DK, 2)
+            drawUrn(ux, g.sideSillY, uw, uh, false, 3201)
+            if (g.gutterR >= 82) drawBellCloche(round(g.pilR + g.gutterR * 0.18), g.sideSillY, 9, 25, 3301)
+            drawMoonflower(round(ux - uw * 0.58), g.sideSillY - uh - 16, 3.8, ux - 3, baseY + 2, 3501)
+            drawMoonflower(round(ux + uw * 0.64), g.sideSillY - uh - 6, 3.1, ux + 4, baseY + 2, 3502)
+            if (g.gutterR >= 68) {
+              const bx = round(g.pilR + g.gutterR * 0.8),
+                bh = round(sideArchY(bx, g.pilR, GW + OVERSCAN, g.sideApexY, g.sideSpringY)) + 1
+              drawHangingBasket(
+                bx,
+                bh,
+                clamp(round(GH * 0.155), 32, 62),
+                clamp(round(g.gutterR * 0.085), 7, 11),
+                RIM,
+                3401
+              )
+            }
+          }
+          midLayer = packLayer(workBuf, palette.abgr)
+
+          // 4. Foreground framing fronds
+          workBuf.fill(0)
+          const fgS = clamp(round(min(GW, GH) * 0.105), 24, 48),
+            eave = clamp(round(GH * 0.115), 22, 42)
+          drawMonsteraLeaf(round(fgS * 0.25), GH - round(fgS * 0.22), fgS, -PI * 0.3, AMBER, true, 4101)
+          drawPalmFrond(-4, GH + 2, fgS * 2.15, -PI * 0.44, -0.34, 8, AMBER, true, 4102)
+          drawMonsteraLeaf(GW - round(fgS * 0.28), GH - round(fgS * 0.2), fgS * 1.04, -PI * 0.72, RIM, true, 4201)
+          drawPalmFrond(GW + 4, GH + 2, fgS * 2.05, -PI * 0.56, 0.34, 8, RIM, true, 4202)
+          drawWeepingFrond(-2, 10, eave, PI * 0.34, 0.44, AMBER, true, 4301)
+          drawWeepingFrond(GW + 2, 10, eave, PI * 0.66, 0.44, RIM, true, 4302)
+          fgLayer = packLayer(workBuf, palette.abgr)
+
+          // 5. Animated entities: lantern, raindrops & fireflies
+          lanternInfo =
+            g.gutterL >= 36
+              ? (() => {
+                  const lx = round(g.pilL * 0.64)
+                  return {
+                    hookX: lx,
+                    hookY: round(sideArchY(lx, -OVERSCAN, g.pilL, g.sideApexY, g.sideSpringY)) + 1,
+                    chainLen: clamp(round(GH * 0.125), 24, 52)
+                  }
+                })()
+              : null
+
+          const dropCount = clamp(round((g.gutterL + g.gutterR) / 7.8), 18, 58)
+          for (let i = 0; i < dropCount; i++) {
+            const isL = i % 2 === 0
+            const x0 = isL ? 4 : g.pilR + 6,
+              x1 = isL ? max(8, g.pilL - 5) : max(g.pilR + 10, GW - 4)
+            if (x1 <= x0 + 2) continue
+            raindrops.push({
+              x: round(x0 + rng() * (x1 - x0)),
+              yStart: round(rng() * (g.sideSillY - 12)),
+              speed: 14 + rng() * 14,
+              trail: 3 + floor(rng() * 5),
+              spanH: max(40, g.sideSillY - g.sideSpringY + 24),
+              yTop: g.sideSpringY - 20,
+              salt: floor(rng() * 9999)
+            })
+          }
+
+          const flyCount = clamp(round((g.gutterL + g.gutterR) / 13), 12, 28)
+          for (let i = 0; i < flyCount; i++) {
+            const isL = i % 2 === 0
+            const x0 = isL ? 10 : g.pilR + 6,
+              x1 = isL ? max(16, g.pilL - 4) : max(g.pilR + 12, GW - 10)
+            if (x1 <= x0 + 2) continue
+            fireflies.push({
+              isLeft: isL,
+              homeX: x0 + rng() * (x1 - x0),
+              homeY: g.sideSpringY + 18 + rng() * max(40, g.sideSillY - g.sideSpringY - 28),
+              ampX: 3 + rng() * 9,
+              ampY: 4 + rng() * 11,
+              freqX: 0.25 + rng() * 0.35,
+              freqY: 0.19 + rng() * 0.28,
+              phase: rng() * PI * 2,
+              riseSpeed: 10 + rng() * 10,
+              twinklePeriod: 3.4 + rng() * 3.8,
+              fg: rng() < 0.28,
+              warm: isL ? rng() < 0.78 : rng() < 0.28
+            })
+          }
+        }
+
+        // Per-frame direct Uint32 rendering
+        function putPx(x, y, c32) {
+          const ix = x | 0,
+            iy = y | 0
+          if (ix >= 0 && ix < GW && iy >= 0 && iy < GH) imgU32[iy * GW + ix] = c32
+        }
+
+        function drawMoon(offX, offY, abgr) {
+          if (!moonInfo) return
+          const mx = round(moonInfo.x + offX),
+            my = round(moonInfo.y + offY)
+          const r = moonInfo.r,
+            r2 = r * r,
+            hr = r + 2,
+            hr2 = hr * hr
+          const cutX = mx - r * 0.48,
+            cutY = my - r * 0.2,
+            cutR = r * 0.88
+          const cVoid = abgr[VOID],
+            cRim = abgr[RIM],
+            cIron = abgr[IRON_LT],
+            cIvory = abgr[IVORY]
+          for (let dy = -hr; dy <= hr; dy++) {
+            const py = my + dy
+            if (py < 0 || py >= GH) continue
+            const row = py * GW,
+              dy2 = dy * dy
+            for (let dx = -hr; dx <= hr; dx++) {
+              if (dx * dx + dy2 <= hr2) {
+                const px = mx + dx
+                if (px >= 0 && px < GW) imgU32[row + px] = cVoid
+              }
+            }
+          }
+          for (let dy = -r; dy <= r; dy++) {
+            const py = my + dy
+            if (py < 0 || py >= GH) continue
+            const row = py * GW,
+              dy2 = dy * dy,
+              cdy = py - cutY
+            for (let dx = -r; dx <= r; dx++) {
+              const d2 = dx * dx + dy2
+              if (d2 > r2) continue
+              const px = mx + dx
+              if (px < 0 || px >= GW) continue
+              const dCut = hypot(px - cutX, cdy)
+              if (dCut < cutR - 0.3) continue
+              imgU32[row + px] =
+                dCut < cutR + 1.4 ? (hash2(px, py, 991) < 0.58 ? cRim : cIron) : sqrt(d2) > r - 1.3 ? cRim : cIvory
+            }
+          }
+        }
+
+        function drawLantern(t, offX, offY, abgr) {
+          if (!lanternInfo) return
+          const swayX = SWAY[floor((t / ((state.working ? 1.8 : 3.2) / 6)) % 6)]
+          const hx = round(lanternInfo.hookX + offX),
+            hy = round(lanternInfo.hookY + offY)
+          const bx = hx + swayX,
+            by = hy + lanternInfo.chainLen
+          const flame = floor((t / (state.working ? 0.32 : 0.65)) % 4)
+          const haloR = (state.working ? 22 : 19) + (flame === 1 || flame === 2 ? 2 : 0)
+          const cVoid = abgr[VOID],
+            cILt = abgr[IRON_LT],
+            cIDk = abgr[IRON_DK]
+          const cBDk = abgr[BRASS_DK],
+            cBMd = abgr[BRASS_MD],
+            cAmb = abgr[AMBER],
+            cGld = abgr[GOLD],
+            cIv = abgr[IVORY]
+
+          if (!palette.isLight) {
+            const cy = by + 7,
+              maxR = ceil(6 + (haloR - 6) * (1 - HALO_CUT)),
+              maxR2 = maxR * maxR,
+              inv = 1 / (haloR - 6)
+            for (let dy = -maxR; dy <= maxR; dy++) {
+              const py = cy + dy
+              if (py < 0 || py >= GH) continue
+              const row = py * GW,
+                dy2 = dy * dy
+              for (let dx = -maxR; dx <= maxR; dx++) {
+                const d2 = dx * dx + dy2
+                if (d2 < 36 || d2 > maxR2) continue
+                const px = bx + dx
+                if (px < 0 || px >= GW || imgU32[row + px] !== cVoid) continue
+                const d = sqrt(d2)
+                if (d > haloR) continue
+                const norm = 1 - (d - 6) * inv,
+                  dens = norm * norm * 0.52
+                if (dens >= 0.17 && hash2(px, py, 1601) < dens) imgU32[row + px] = norm > 0.62 ? cAmb : cBDk
+              }
+            }
+          }
+
+          for (let i = 0; i < lanternInfo.chainLen; i++) {
+            putPx(round(hx + swayX * (i / lanternInfo.chainLen)), hy + i, i % 3 === 0 ? cILt : cIDk)
+          }
+          putPx(bx, by - 2, cGld)
+          putPx(bx, by - 1, cBMd)
+          for (let dx = -3; dx <= 3; dx++) putPx(bx + dx, by, abs(dx) <= 1 ? cGld : cBMd)
+          for (let dx = -5; dx <= 5; dx++) putPx(bx + dx, by + 1, dx === 0 ? cGld : dx > 0 ? cAmb : cBDk)
+          for (let dx = -7; dx <= 7; dx++) putPx(bx + dx, by + 2, cBDk)
+          const fShift = flame === 2 ? -1 : 0
+          for (let r = 3; r <= 12; r++) {
+            const hw = r <= 10 ? 6 : 5,
+              fy = (r - 7 - fShift) * 0.9
+            for (let dx = -hw; dx <= hw; dx++) {
+              let c32
+              if (abs(dx) === hw) c32 = dx > 0 ? cBMd : cBDk
+              else if (abs(dx) === 2) c32 = cBDk
+              else {
+                const fd = hypot(dx, fy)
+                c32 = fd < 1.9 ? cIv : fd < 3.4 ? cGld : cAmb
+              }
+              putPx(bx + dx, by + r, c32)
+            }
+          }
+          for (let dx = -6; dx <= 6; dx++) putPx(bx + dx, by + 13, cBDk)
+          for (let dx = -3; dx <= 3; dx++) putPx(bx + dx, by + 14, cBMd)
+          putPx(bx, by + 15, cGld)
+          putPx(bx, by + 16, cBDk)
+        }
+
+        function drawRain(t, offX, offY, abgr) {
+          const ox = round(offX),
+            oy = round(offY),
+            cVoid = abgr[VOID],
+            headC = abgr[RIM]
+          const trailC = abgr[palette.isLight ? IRON_LT : FAR_MD],
+            sillLim = geom.sideSillY - 2
+          for (let i = 0; i < raindrops.length; i++) {
+            const d = raindrops[i],
+              rx = d.x + ox
+            if (rx <= 0 || rx >= GW - 1) continue
+            const ry = floor(d.yTop + ((d.yStart + t * d.speed) % d.spanH)) + oy
+            if (ry >= sillLim) continue
+            if (ry >= 0 && ry < GH && imgU32[ry * GW + rx] === cVoid) imgU32[ry * GW + rx] = headC
+            for (let k = 1; k <= d.trail; k++) {
+              const ty = ry - k
+              if (ty < 0 || ty >= GH) continue
+              const idx = ty * GW + rx
+              if (imgU32[idx] === cVoid && (k === 1 || (k < d.trail && hash2(d.x, k, d.salt) < 0.65)))
+                imgU32[idx] = trailC
+            }
+          }
+        }
+
+        function drawFireflies(t, offX, offY, fgPass, abgr) {
+          const working = state.working,
+            bandTop = geom.sideApexY + 18,
+            span = max(40, geom.sideSillY - 10 - bandTop)
+          const limL = geom.bayL - 3,
+            limR = geom.bayR + 3
+          const cGld = abgr[GOLD],
+            cAmb = abgr[AMBER],
+            cBMd = abgr[BRASS_MD]
+          const cBLt = abgr[BLOOM_LT],
+            cBM = abgr[BLOOM_MD],
+            cBD = abgr[BLOOM_DK]
+          for (let i = 0; i < fireflies.length; i++) {
+            const f = fireflies[i]
+            if (f.fg !== fgPass) continue
+            const cyc = ((t + f.phase) % f.twinklePeriod) / f.twinklePeriod
+            if (cyc >= 0.72) continue
+            let fx = f.homeX + sin(t * f.freqX + f.phase) * f.ampX + offX
+            let fy
+            if (working) {
+              const raw = (f.homeY - bandTop - t * f.riseSpeed) % span
+              fy = bandTop + (raw < 0 ? raw + span : raw) + offY
+            } else {
+              fy = f.homeY + cos(t * f.freqY + f.phase * 1.3) * f.ampY + offY
+            }
+            if (f.isLeft && fx > limL) fx = limL
+            if (!f.isLeft && fx < limR) fx = limR
+            const c32 = cyc < 0.28 ? (f.warm ? cGld : cBLt) : cyc < 0.54 ? (f.warm ? cAmb : cBM) : f.warm ? cBMd : cBD
+            putPx(round(fx), round(fy), c32)
+          }
+        }
+
+        function renderFrame(t) {
+          if (!imgData) return
+          const abgr = palette.abgr
+          imgU32.fill(abgr[VOID])
+
+          const farOx = ptrX * 0.16,
+            farOy = ptrY * 0.1
+          const midOx = ptrX * 0.45,
+            midOy = ptrY * 0.26
+          const fgOx = ptrX,
+            fgOy = ptrY * 0.58
+
+          if (!palette.isLight) {
+            const cIv = abgr[IVORY],
+              cRim = abgr[RIM],
+              cFM = abgr[FAR_MD],
+              cIL = abgr[IRON_LT]
+            const stOx = farOx * 0.35,
+              stOy = farOy * 0.35
+            for (let i = 0; i < stars.length; i++) {
+              const st = stars[i],
+                ph = ((t + st.phase) % st.period) / st.period
+              putPx(
+                round(st.x + stOx),
+                round(st.y + stOy),
+                st.bright ? (ph < 0.72 ? cIv : cRim) : ph < 0.65 ? cFM : cIL
+              )
+            }
+            drawMoon(farOx * 0.45, farOy * 0.45, abgr)
+          }
+
+          blitLayer(farLayer, farOx, farOy)
+          drawRain(t, midOx, midOy, abgr)
+          blitLayer(midLayer, midOx, midOy)
+
+          const cIv = abgr[IVORY]
+          for (let i = 0; i < shimmers.length; i++) {
+            const sh = shimmers[i]
+            if (((t + sh.phase) % sh.period) / sh.period < 0.32) putPx(round(sh.x + midOx), round(sh.y + midOy), cIv)
+          }
+
+          drawLantern(t, midOx, midOy, abgr)
+          drawFireflies(t, midOx, midOy, false, abgr)
+          blitLayer(fgLayer, fgOx, fgOy)
+          drawFireflies(t, fgOx, fgOy, true, abgr)
+          ctx.putImageData(imgData, 0, 0)
+        }
+
+        // Lifecycle, resize & events
+        function resize() {
+          const rect = document.documentElement.getBoundingClientRect()
+          const w = max(1, round(rect.width || window.innerWidth || 1280))
+          const h = max(1, round(rect.height || window.innerHeight || 720))
+          const dpr = min(window.devicePixelRatio || 1, 2)
+          const physPx = dpr >= 1.75 ? 3 : 2
+          const gw = max(160, ceil((w * dpr) / physPx))
+          const gh = max(100, ceil((h * dpr) / physPx))
+
+          canvas.style.width = (gw * physPx) / dpr + 'px'
+          canvas.style.height = (gh * physPx) / dpr + 'px'
+          if (imgData && w === CSS_W && h === CSS_H && gw === GW && gh === GH) return
+
+          CSS_W = w
+          CSS_H = h
+          GW = gw
+          GH = gh
+          LW = GW + OVERSCAN * 2
+          LH = GH + OVERSCAN * 2
+          canvas.width = GW
+          canvas.height = GH
+          ctx.imageSmoothingEnabled = false
+          imgData = ctx.createImageData(GW, GH)
+          imgU32 = new Uint32Array(imgData.data.buffer)
+          rebuildStaticLayers()
+          renderFrame(simTime)
+        }
+
+        function stopLoop() {
+          running = false
+          if (rafId) {
+            cancelAnimationFrame(rafId)
+            rafId = 0
+          }
+        }
+
+        function tick(ts) {
+          if (!running) return
+          if (!lastTs) lastTs = ts
+          const dt = min(0.1, max(0, (ts - lastTs) / 1000))
+          lastTs = ts
+          simTime += dt
+          const ease = 1 - Math.exp(-dt * 5.0)
+          ptrX += (ptrTargetX - ptrX) * ease
+          ptrY += (ptrTargetY - ptrY) * ease
+          renderFrame(simTime)
+          rafId = requestAnimationFrame(tick)
+        }
+
+        function startLoop() {
+          if (state.reducedMotion || document.hidden) {
+            stopLoop()
+            if (!document.hidden) renderFrame(simTime)
+            return
+          }
+          if (running) return
+          running = true
+          lastTs = 0
+          rafId = requestAnimationFrame(tick)
+        }
+
+        function applyState(raw) {
+          const prevLight = palette.isLight,
+            prevAbgr = palette.abgr
+          state = normalizeState(raw)
+          palette = buildPalette(state)
+          let palChanged = false
+          for (let i = 0; i < 20; i++)
+            if (prevAbgr[i] !== palette.abgr[i]) {
+              palChanged = true
+              break
+            }
+
+          const next = computeGeometry()
+          const rebuild = prevLight !== palette.isLight || !geom || Object.keys(next).some((k) => geom[k] !== next[k])
+          if (rebuild) rebuildStaticLayers(next)
+          else if (palChanged) {
+            remapLayer(farLayer, palette.abgr)
+            remapLayer(midLayer, palette.abgr)
+            remapLayer(fgLayer, palette.abgr)
+          }
+
+          if (state.reducedMotion) {
+            ptrX = ptrY = ptrTargetX = ptrTargetY = 0
+            stopLoop()
+            renderFrame(simTime)
+          } else {
+            startLoop()
+            if (!document.hidden) renderFrame(simTime)
+          }
+        }
+
+        window.addEventListener('axome:change', (e) => applyState(e.detail))
+        if (window.axome && typeof window.axome.onPointer === 'function') {
+          window.axome.onPointer((p) => {
+            if (!p || !p.inside || p.type === 'pointerleave' || p.type === 'pointercancel') {
+              ptrTargetX = ptrTargetY = 0
+              return
+            }
+            ptrTargetX = -clamp((p.x / max(1, CSS_W)) * 2 - 1, -1, 1) * 4.5
+            ptrTargetY = -clamp((p.y / max(1, CSS_H)) * 2 - 1, -1, 1) * 2.5
+          })
+        }
+        document.addEventListener('visibilitychange', () => (document.hidden ? stopLoop() : startLoop()))
+        new ResizeObserver(resize).observe(document.documentElement)
+        window.addEventListener('resize', resize)
+        resize()
+        startLoop()
+      })()
+    </script>
+  </body>
+</html>

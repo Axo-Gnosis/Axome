@@ -1,0 +1,739 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:;"
+    />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Tidal Stipple</title>
+    <style>
+      :root {
+        --color-ground: #0e0501;
+        --color-surface: #180c06;
+        --color-raised: #24140c;
+        --color-edge: #382115;
+        --color-edge-strong: #533322;
+        --color-fg: #e2caba;
+        --color-bright: #f4e6db;
+        --color-warm: #d98c4a;
+        --color-accent: #eba563;
+        --color-accent-bright: #f6c893;
+      }
+      html,
+      body {
+        margin: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: var(--color-ground);
+      }
+      #scene {
+        position: fixed;
+        left: 0;
+        bottom: 0;
+        display: block;
+        pointer-events: none;
+        image-rendering: pixelated;
+        image-rendering: crisp-edges;
+      }
+    </style>
+  </head>
+  <body>
+    <canvas id="scene" aria-hidden="true"></canvas>
+    <script>
+      ;(() => {
+        'use strict'
+
+        const canvas = document.getElementById('scene')
+        const ctx = canvas.getContext('2d', { alpha: false })
+        const root = document.documentElement
+        const { sin, min, max, round, floor, abs, pow, exp, PI } = Math
+        const TAU = PI * 2
+        const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v)
+        const clamp01 = (v) => (v < 0 ? 0 : v > 1 ? 1 : v)
+        const lerp = (a, b, t) => a + (b - a) * t
+        const smoothstep = (e0, e1, x) => {
+          const t = clamp01((x - e0) / (e1 - e0 || 1e-6))
+          return t * t * (3 - 2 * t)
+        }
+
+        const hash2 = (x, y, s) => {
+          let h = (Math.imul(x | 0, 374761393) + Math.imul(y | 0, 668265263) + Math.imul(s | 0, 1442695041)) | 0
+          h = Math.imul(h ^ (h >>> 13), 1274126177)
+          return ((h ^ (h >>> 16)) >>> 0) * 2.3283064365386963e-10
+        }
+        const hash1 = (n, s) => {
+          let h = (Math.imul(n | 0, 374761393) + Math.imul(s | 0, 1442695041)) | 0
+          h = Math.imul(h ^ (h >>> 13), 1274126177)
+          return ((h ^ (h >>> 16)) >>> 0) * 2.3283064365386963e-10
+        }
+
+        // Color parsing & 10-ink flat palette
+        const probe = document.createElement('canvas')
+        probe.width = probe.height = 1
+        const probeCtx = probe.getContext('2d', { willReadFrequently: true })
+        const colorCache = new Map()
+
+        function parseColor(str, fb) {
+          const k = typeof str === 'string' ? str.trim() : ''
+          if (!k) return fb
+          const hit = colorCache.get(k)
+          if (hit) return hit
+          let rgb = fb
+          try {
+            probeCtx.clearRect(0, 0, 1, 1)
+            probeCtx.fillStyle = '#010203'
+            probeCtx.fillStyle = k
+            probeCtx.fillRect(0, 0, 1, 1)
+            const d = probeCtx.getImageData(0, 0, 1, 1).data
+            rgb = [d[0], d[1], d[2]]
+          } catch (_) {}
+          if (colorCache.size > 128) colorCache.clear()
+          colorCache.set(k, rgb)
+          return rgb
+        }
+
+        const mix = (a, b, t) => {
+          const k = clamp01(t)
+          return [round(a[0] + (b[0] - a[0]) * k), round(a[1] + (b[1] - a[1]) * k), round(a[2] + (b[2] - a[2]) * k)]
+        }
+        const pack = (c) => ((255 << 24) | ((c[2] & 255) << 16) | ((c[1] & 255) << 8) | (c[0] & 255)) >>> 0
+        const lum = (c) => (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]) / 255
+
+        const VOID = 0,
+          DEEP = 1,
+          UMBRA = 2,
+          SLATE = 3,
+          WARM_DK = 4,
+          WARM = 5,
+          AMBER = 6,
+          GOLD = 7,
+          SOLAR = 8,
+          IVORY = 9
+        const pal = new Uint32Array(10)
+
+        function refreshPalette(detail) {
+          const cs = getComputedStyle(root),
+            ax = detail || window.axome || {},
+            c = ax.colors || (window.axome && window.axome.colors)
+          const tok = (k, css, fb) =>
+            parseColor(c && typeof c[k] === 'string' && c[k].trim() ? c[k] : cs.getPropertyValue(css), fb)
+
+          const g = tok('ground', '--color-ground', [14, 5, 1])
+          const surf = tok('surface', '--color-surface', [24, 12, 6])
+          const raised = tok('raised', '--color-raised', [36, 20, 12])
+          const edge = tok('edge', '--color-edge', [56, 33, 21])
+          const edgeS = tok('edgeStrong', '--color-edge-strong', [83, 51, 34])
+          const fg = tok('fg', '--color-fg', [226, 202, 186])
+          const bright = tok('bright', '--color-bright', [244, 230, 219])
+          const warm = tok('warm', '--color-warm', [217, 140, 74])
+          const acc = tok('accent', '--color-accent', [235, 165, 99])
+          const accB = tok('accentBright', '--color-accent-bright', mix(acc, bright, 0.32))
+
+          const isLight =
+            ax.polarity === 'light' || ax.polarity === 'dark'
+              ? ax.polarity === 'light'
+              : root.dataset.theme === 'light' || root.dataset.theme === 'dark'
+                ? root.dataset.theme === 'light'
+                : lum(g) > 0.42
+
+          let inks
+          if (isLight) {
+            inks = [
+              g,
+              mix(g, edge, 0.28),
+              mix(g, mix(edge, warm, 0.32), 0.38),
+              mix(g, mix(edgeS, warm, 0.4), 0.48),
+              mix(g, warm, 0.34),
+              mix(g, warm, 0.5),
+              mix(g, mix(warm, acc, 0.48), 0.62),
+              mix(g, acc, 0.76),
+              mix(g, accB, 0.86),
+              mix(acc, fg, 0.32)
+            ]
+          } else {
+            const deep = mix(g, surf, 0.52),
+              umbra = mix(g, mix(raised, warm, 0.2), 0.36)
+            inks = [
+              g,
+              deep,
+              abs(lum(umbra) - lum(deep)) < 0.01 ? mix(deep, fg, 0.06) : umbra,
+              mix(g, mix(edge, warm, 0.3), 0.44),
+              mix(g, warm, 0.24),
+              mix(g, warm, 0.38),
+              mix(g, mix(warm, acc, 0.45), 0.48),
+              mix(g, acc, 0.62),
+              mix(g, accB, 0.78),
+              mix(g, mix(accB, bright, 0.52), 0.9)
+            ]
+          }
+          for (let i = 0; i < 10; i++) pal[i] = pack(inks[i])
+        }
+
+        // Calm state (smooth empty <-> active settle + gentle scroll tuck)
+        const target = { active: false, scrolled: false, rm: false, chatL: 0.22, chatR: 0.78 }
+        const state = { ab: 0, sc: 0 }
+
+        function syncFromAxome(detail) {
+          const d = detail || window.axome || {}
+          target.active = Boolean(d.active ?? root.dataset.active === 'true')
+          target.scrolled = Boolean(d.scrolled ?? root.dataset.scrolled === 'true')
+          target.rm =
+            Boolean(d.reducedMotion ?? root.dataset.reducedMotion === 'true') ||
+            Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches)
+
+          const lay = d.layout
+          target.chatL = lay && lay.width > 0 && lay.chatWidth > 0 ? clamp(lay.chatLeft / lay.width, 0, 0.45) : 0.22
+          target.chatR = lay && lay.width > 0 && lay.chatWidth > 0 ? clamp(lay.chatRight / lay.width, 0.55, 1) : 0.78
+
+          refreshPalette(d)
+          if (target.rm) {
+            state.ab = target.active ? 1 : 0
+            state.sc = target.scrolled ? 1 : 0
+            stopLoop()
+            renderFrame()
+          } else {
+            startLoop()
+          }
+        }
+
+        // Precomputed static particle seeds
+        const makeSeeds = (n, salts) => {
+          const a = new Float32Array(n * salts.length)
+          for (let i = 0, p = 0; i < n; i++) for (let j = 0; j < salts.length; j++) a[p++] = hash1(i, salts[j])
+          return a
+        }
+        const HIGH_N = 36,
+          SPECK_N = 115,
+          CROSS_N = 34
+        const highSeeds = makeSeeds(HIGH_N, [503, 509, 521, 541])
+        const speckSeeds = makeSeeds(SPECK_N, [701, 709, 719, 727, 739])
+        const crossSeeds = makeSeeds(CROSS_N, [809, 821, 829, 839, 853])
+
+        // Grid, reusable wave profile arrays, and cached 1D falloff LUTs
+        let gw = 1,
+          gh = 1,
+          imageData = null,
+          buf32 = null
+        let y1, y2, y3, y4, c1, c2, c3, c4, s2, s3, s4, wing
+        const luts = [new Float32Array(0), new Float32Array(0), new Float32Array(0), new Float32Array(0)]
+        const lutDepths = new Int32Array(4),
+          lutExps = [1.56, 1.54, 1.56, 1.38]
+        let sin2 = new Float32Array(0),
+          cos2 = new Float32Array(0),
+          sin3 = new Float32Array(0),
+          cos3 = new Float32Array(0)
+
+        function getLut(idx, depth) {
+          if (lutDepths[idx] === depth) return luts[idx]
+          let a = luts[idx]
+          if (a.length < depth) a = luts[idx] = new Float32Array(depth)
+          const e = lutExps[idx],
+            inv = 1 / depth
+          for (let d = 0; d < depth; d++) a[d] = pow(1 - d * inv, e)
+          if (idx === 1 && sin2.length < depth) {
+            sin2 = new Float32Array(depth)
+            cos2 = new Float32Array(depth)
+            for (let d = 0; d < depth; d++) {
+              sin2[d] = sin(d * 0.34)
+              cos2[d] = Math.cos(d * 0.34)
+            }
+          } else if (idx === 2 && sin3.length < depth) {
+            sin3 = new Float32Array(depth)
+            cos3 = new Float32Array(depth)
+            for (let d = 0; d < depth; d++) {
+              sin3[d] = sin(d * 0.42)
+              cos3[d] = Math.cos(d * 0.42)
+            }
+          }
+          lutDepths[idx] = depth
+          return a
+        }
+
+        function resizeCanvas() {
+          const r = root.getBoundingClientRect()
+          const cssW = max(1, round(r.width || innerWidth || 1280))
+          const cssH = max(1, round(r.height || innerHeight || 720))
+          const dpr = min(devicePixelRatio || 1, 2),
+            physPx = dpr >= 1.75 ? 3 : 2
+          const nw = max(1, Math.ceil((cssW * dpr) / physPx)),
+            nh = max(1, Math.ceil((cssH * dpr) / physPx))
+
+          canvas.style.width = (nw * physPx) / dpr + 'px'
+          canvas.style.height = (nh * physPx) / dpr + 'px'
+          if (nw !== gw || nh !== gh || !imageData) {
+            gw = nw
+            gh = nh
+            canvas.width = gw
+            canvas.height = gh
+            imageData = ctx.createImageData(gw, gh)
+            buf32 = new Uint32Array(imageData.data.buffer)
+            y1 = new Int32Array(gw)
+            y2 = new Int32Array(gw)
+            y3 = new Int32Array(gw)
+            y4 = new Int32Array(gw)
+            c1 = new Float32Array(gw)
+            c2 = new Float32Array(gw)
+            c3 = new Float32Array(gw)
+            c4 = new Float32Array(gw)
+            s2 = new Float32Array(gw)
+            s3 = new Float32Array(gw)
+            s4 = new Float32Array(gw)
+            wing = new Float32Array(gw)
+          }
+          renderFrame()
+        }
+
+        const plotCross = (x, y, core, arm) => {
+          const a = pal[arm],
+            i = y * gw + x
+          buf32[i] = pal[core]
+          buf32[i - 1] = buf32[i + 1] = buf32[i - gw] = buf32[i + gw] = a
+        }
+        const tidalHarm = (xw, ph, mw, off) =>
+          (1 - mw) * sin(ph) +
+          mw *
+            (0.65 * sin(xw - ph + off) +
+              0.35 * sin(xw * 1.73 + 2 * ph + 1.3 + off * 0.7) +
+              0.12 * sin(xw * 2.05 - 1.25 * ph + 0.55 + off))
+
+        let simTime = 3.2
+
+        function renderFrame() {
+          if (!buf32 || gw < 2 || gh < 2) return
+          const ab = state.ab,
+            scB = state.sc
+          buf32.fill(pal[VOID])
+
+          const phase = (TAU * simTime) / lerp(11.8, 16.0, ab)
+          const pxScale = max(1, gh / 360),
+            scTuck = scB * 0.015
+          const b1 = (lerp(0.73, 0.878, ab) + scTuck) * gh,
+            b2 = (lerp(0.794, 0.914, ab) + scTuck) * gh
+          const b3 = (lerp(0.864, 0.948, ab) + scTuck * 0.8) * gh,
+            b4 = (lerp(0.93, 0.976, ab) + scTuck * 0.4) * gh
+
+          const wlMul = lerp(1.32, 1.9, ab) * gh
+          const k1 = TAU / max(1.8 * wlMul, 1),
+            k2 = TAU / max(1.48 * wlMul, 1),
+            k3 = TAU / max(1.16 * wlMul, 1),
+            k4 = TAU / max(0.96 * wlMul, 1)
+          const ampMul = lerp(1, 0.36, ab) * lerp(1, 0.86, scB) * gh
+          const a1 = 0.03 * ampMul,
+            a2 = 0.042 * ampMul,
+            a3 = 0.032 * ampMul,
+            a4 = 0.022 * ampMul
+          const w1 = lerp(0.02, 0.028, ab) * gh,
+            w2 = lerp(0.016, 0.024, ab) * gh,
+            w3 = lerp(0.014, 0.022, ab) * gh,
+            w4 = lerp(0.022, 0.03, ab) * gh
+          const chatL = target.chatL + 0.08,
+            chatR = target.chatR - 0.08,
+            invGw = 1 / gw
+          const ph1a = -phase * 0.52 + 0.4,
+            ph1b = phase * 0.85 + 2.1,
+            ph3 = -phase * 0.78,
+            ph4 = phase * 1.15
+
+          // 1. Precompute 4-plane wave profiles
+          let p2 = 0,
+            p3 = 0,
+            p4 = 0
+          for (let x = 0; x < gw; x++) {
+            const fx = x * invGw
+            let we = 0
+            if (fx < chatL) {
+              const t = smoothstep(chatL, 0, fx)
+              we = t * t * (1.25 - 0.25 * t)
+            } else if (fx > chatR) {
+              const t = smoothstep(chatR, 1, fx)
+              we = t * t * (1.25 - 0.25 * t)
+            }
+            wing[x] = we
+
+            const h1 = 0.72 * sin(x * k1 + ph1a) + 0.28 * sin(x * k1 * 1.54 + ph1b)
+            const h2 = tidalHarm(x * k2, phase, 0.72, 0),
+              h3 = tidalHarm(x * k3, ph3, 0.74, 2.35)
+            const xk4 = x * k4
+            const h4 =
+              0.62 * sin(xk4 - ph4 + 2.7) +
+              0.26 * sin(xk4 * 1.68 + 1.5 * ph4 + 0.4) +
+              0.12 * sin(xk4 * 2.65 - 1.1 * ph4 + 1.9)
+
+            const yy1 = round(b1 - we * w1 - h1 * a1),
+              yy2 = round(b2 - we * w2 - h2 * a2)
+            const yy3 = round(b3 - we * w3 - h3 * a3),
+              yy4 = round(b4 - we * w4 - h4 * a4)
+            y1[x] = yy1
+            c1[x] = clamp01(h1 * 0.5 + 0.5)
+            y2[x] = yy2
+            c2[x] = clamp01(h2 * 0.5 + 0.5)
+            y3[x] = yy3
+            c3[x] = clamp01(h3 * 0.5 + 0.5)
+            y4[x] = yy4
+            c4[x] = clamp01(h4 * 0.5 + 0.5)
+            s2[x] = x ? clamp((p2 - yy2) * 0.55, -1, 1) : 0
+            s3[x] = x ? clamp((p3 - yy3) * 0.55, -1, 1) : 0
+            s4[x] = x ? clamp((p4 - yy4) * 0.55, -1, 1) : 0
+            p2 = yy2
+            p3 = yy3
+            p4 = yy4
+          }
+
+          // 2. Render 4-plane stipple waves in disjoint vertical intervals
+          const sh1 = simTime * (TAU / 5.1),
+            sh2 = simTime * (TAU / 6.7),
+            sh3 = simTime * (TAU / 8.3)
+          const bd1 = max(10, round(lerp(34, 18, ab) * pxScale)),
+            bd2 = max(12, round(lerp(54, 26, ab) * pxScale))
+          const bd3 = max(10, round(lerp(42, 22, ab) * pxScale)),
+            bd4 = max(10, round(lerp(30, 16, ab) * pxScale))
+          const lut1 = getLut(0, bd1),
+            lut2 = getLut(1, bd2),
+            lut3 = getLut(2, bd3),
+            lut4 = getLut(3, bd4)
+          const invBd2 = 1 / bd2,
+            abS1 = 1 - 0.18 * ab,
+            abS4 = 0.44 * (1 - 0.16 * ab)
+          const px6 = 6 * pxScale,
+            px8 = 8 * pxScale,
+            px12 = 12 * pxScale
+          const pDeep = pal[DEEP],
+            pUmbra = pal[UMBRA],
+            pSlate = pal[SLATE],
+            pWarmDk = pal[WARM_DK]
+          const pWarm = pal[WARM],
+            pAmber = pal[AMBER],
+            pGold = pal[GOLD],
+            pSolar = pal[SOLAR]
+
+          for (let x = 0; x < gw; x++) {
+            const yy1 = y1[x],
+              yy2 = y2[x],
+              yy3 = y3[x],
+              yy4 = y4[x]
+            const cn1 = c1[x],
+              cn2 = c2[x],
+              cn3 = c3[x],
+              cn4 = c4[x]
+            const readCalm = lerp(0.42, lerp(0.3, 0.42, wing[x]), ab)
+            const lit2 = clamp01(cn2 * 0.72 + max(0, s2[x]) * 0.24 + 0.08)
+            const lit3 = clamp01(cn3 * 0.66 + max(0, s3[x]) * 0.22 + 0.06)
+            const lit4 = clamp01(cn4 * 0.36 + cn2 * 0.44 + max(0, s4[x]) * 0.22)
+
+            // Layer 1 (far)
+            let y = max(0, yy1),
+              end = min(gh, yy1 + bd1, yy2, yy3, yy4)
+            if (y < end) {
+              let idx = y * gw + x
+              if (y === yy1) {
+                const h = hash2(x, y, 101)
+                if (h < 0.7 + cn1 * 0.22) buf32[idx] = cn1 > 0.64 && h > 0.5 ? pSlate : pUmbra
+                y++
+                idx += gw
+              }
+              const ds1 = (0.44 + 0.16 * cn1) * abS1
+              for (; y < end; y++, idx += gw) {
+                const d = y - yy1,
+                  dens = lut1[d] * ds1
+                if (dens < 0.12) break
+                const h = hash2(x, y, 107)
+                if (h < dens) buf32[idx] = d < px8 && h < dens * 0.4 && cn1 > 0.42 ? pUmbra : pDeep
+              }
+            }
+
+            // Layer 2 (hero)
+            y = max(0, yy2)
+            end = min(gh, yy2 + bd2, yy3, yy4)
+            if (y < end) {
+              let idx = y * gw + x
+              if (y === yy2) {
+                const h = hash2(x, y, 201)
+                if (h < 0.8 + lit2 * 0.18) {
+                  const v = lit2 + (h - 0.5) * 0.28
+                  buf32[idx] = v > 0.88 ? pSolar : v > 0.6 ? pGold : v > 0.34 ? pAmber : pWarm
+                }
+                y++
+                idx += gw
+              }
+              if (y < end && y === yy2 + 1) {
+                const h = hash2(x, y, 209)
+                if (h < 0.54 + lit2 * 0.24) {
+                  const v = lit2 + (h - 0.5) * 0.3
+                  buf32[idx] = v > 0.72 ? pGold : v > 0.42 ? pAmber : v > 0.2 ? pWarm : pWarmDk
+                }
+                y++
+                idx += gw
+              }
+              if (y < end) {
+                const st2 = sin(x * 0.04 - phase * 0.85) * 1.1,
+                  cSt2 = Math.cos(st2),
+                  sSt2 = sin(st2)
+                const bd2Scale = (0.68 + 0.3 * lit2) * readCalm,
+                  cut2 = 0.12 / (1.06 * bd2Scale)
+                for (; y < end; y++, idx += gw) {
+                  const d = y - yy2,
+                    l = lut2[d]
+                  if (l < cut2) break
+                  const dens = l * (1 + 0.06 * (sin2[d] * cSt2 + cos2[d] * sSt2)) * bd2Scale
+                  if (dens >= 0.12) {
+                    const h = hash2(x, y, 211)
+                    if (h < dens) {
+                      const sd = hash2(x, y, 223),
+                        sdT = sd * TAU,
+                        gs = sin(sh3 + sdT),
+                        g2 = gs > 0 ? gs * gs : 0
+                      const tone =
+                        dens * 0.72 +
+                        lit2 * 0.28 +
+                        g2 * g2 * g2 * 0.16 * (1 - d * invBd2) +
+                        (sd - 0.5) * 0.24 +
+                        (sin(sh1 + sdT) > 0.42 ? 0.05 : 0)
+                      buf32[idx] =
+                        tone > 0.88
+                          ? pSolar
+                          : tone > 0.66
+                            ? pGold
+                            : tone > 0.44
+                              ? pAmber
+                              : tone > 0.28
+                                ? pWarm
+                                : tone > 0.16
+                                  ? pWarmDk
+                                  : pDeep
+                    }
+                  }
+                }
+              }
+            }
+
+            // Layer 3 (counter-swell)
+            y = max(0, yy3)
+            end = min(gh, yy3 + bd3, yy4)
+            if (y < end) {
+              let idx = y * gw + x
+              if (y === yy3) {
+                const h = hash2(x, y, 301)
+                if (h < 0.72 + lit3 * 0.22) {
+                  const v = lit3 + (h - 0.5) * 0.28
+                  buf32[idx] = v > 0.8 ? pGold : v > 0.52 ? pAmber : v > 0.28 ? pWarm : pWarmDk
+                }
+                y++
+                idx += gw
+              }
+              if (y < end && y === yy3 + 1) {
+                const h = hash2(x, y, 307)
+                if (h < 0.46 + lit3 * 0.22) {
+                  const v = lit3 + (h - 0.5) * 0.3
+                  buf32[idx] = v > 0.66 ? pAmber : v > 0.34 ? pWarm : pWarmDk
+                }
+                y++
+                idx += gw
+              }
+              if (y < end) {
+                const st3 = sin(x * 0.054 + phase * 0.72),
+                  cSt3 = Math.cos(st3),
+                  sSt3 = sin(st3)
+                const bd3Scale = (0.68 + 0.28 * lit3) * readCalm,
+                  cut3 = 0.12 / (1.06 * bd3Scale)
+                for (; y < end; y++, idx += gw) {
+                  const d = y - yy3,
+                    l = lut3[d]
+                  if (l < cut3) break
+                  const dens = l * (1 + 0.06 * (sin3[d] * cSt3 + cos3[d] * sSt3)) * bd3Scale
+                  if (dens >= 0.12) {
+                    const h = hash2(x, y, 313)
+                    if (h < dens) {
+                      const sp = hash2(x, y, 331)
+                      const tone =
+                        dens * 0.72 + lit3 * 0.26 + (sp - 0.5) * 0.22 + (sin(sh2 + sp * TAU) > 0.5 ? 0.06 : 0)
+                      buf32[idx] =
+                        tone > 0.76 ? pGold : tone > 0.52 ? pAmber : tone > 0.34 ? pWarm : tone > 0.2 ? pWarmDk : pDeep
+                    }
+                  }
+                }
+              }
+            }
+
+            // Layer 4 (foreground swell)
+            y = max(0, yy4)
+            if (y < gh) {
+              const subP = smoothstep(0.46, 0.92, lit4),
+                end4 = min(gh, yy4 + bd4)
+              let idx = y * gw + x
+              if (y < end4 && y === yy4) {
+                const h = hash2(x, y, 401)
+                if (h < 0.76 + lit4 * 0.2) {
+                  const v = lit4 + (h - 0.5) * 0.28
+                  buf32[idx] = v > 0.76 ? pGold : v > 0.48 ? pAmber : v > 0.26 ? pWarmDk : pUmbra
+                }
+                y++
+                idx += gw
+              }
+              if (y < end4 && y === yy4 + 1) {
+                const h = hash2(x, y, 409)
+                if (h < subP * 0.6) buf32[idx] = h < subP * 0.24 ? pAmber : pWarmDk
+                else if (h < 0.78) buf32[idx] = pDeep
+                y++
+                idx += gw
+              }
+              for (; y < end4; y++, idx += gw) {
+                const d = y - yy4,
+                  dens = lut4[d] * abS4
+                if (dens < 0.12) break
+                const h = hash2(x, y, 419)
+                if (h < dens)
+                  buf32[idx] = d < px6 && h < 0.12 * lit4 ? pWarmDk : d < px12 && h < dens * 0.38 ? pUmbra : pDeep
+              }
+              if (end4 < gh) {
+                for (y = end4, idx = y * gw + x; y < gh; y++, idx += gw) if (hash2(x, y, 431) < 0.04) buf32[idx] = pDeep
+              }
+            }
+          }
+
+          // 3A. High-altitude quiet drift floaters
+          const highN = round(lerp(HIGH_N, 16, ab)),
+            highSpan = lerp(0.62, 0.72, ab)
+          for (let i = 0, p = 0; i < highN; i++, p += 4) {
+            const sx = highSeeds[p],
+              sy = highSeeds[p + 1],
+              sp = highSeeds[p + 2],
+              sph = highSeeds[p + 3]
+            const px = floor(((sx + simTime * (0.0028 + sp * 0.0036) * (sp > 0.25 ? 1 : -0.6) + 10) % 1) * gw)
+            const py = round(gh * (0.1 + sy * highSpan) + sin(simTime * (0.42 + sp * 0.35) + sph * TAU) * 3.5 * pxScale)
+            if (px < 1 || px >= gw - 1 || py < 2 || py >= y1[px] - 2) continue
+            const tw = sin(simTime * (TAU / (5.4 + sp * 4.8)) + sph * TAU)
+            if (tw < -0.55) continue
+            const margin = wing[px] > 0.22 || ab < 0.5
+            buf32[py * gw + px] =
+              pal[tw > 0.65 ? (margin ? AMBER : WARM_DK) : tw > 0.15 ? (margin ? WARM_DK : UMBRA) : UMBRA]
+          }
+
+          // 3B. Wave-born rising specks & embers
+          const speckN = round(lerp(SPECK_N, 46, ab)),
+            riseSpan = lerp(gh * 0.58, gh * 0.36, ab)
+          for (let i = 0, p = 0; i < speckN; i++, p += 5) {
+            const sx = speckSeeds[p],
+              ss = speckSeeds[p + 1],
+              sl = speckSeeds[p + 2],
+              sd = speckSeeds[p + 3],
+              sw = speckSeeds[p + 4]
+            const cyc = (simTime * (0.048 + ss * 0.068) + sl) % 1
+            const wind = cyc * (0.045 + ss * 0.045) * (sw > 0.18 ? 1 : -0.7)
+            const sway = sin(cyc * TAU * (1.2 + sw) + sl * 12) * (0.009 + sw * 0.008)
+            const px = floor(((sx + simTime * 0.0032 + wind + sway + 10) % 1) * gw)
+            if (px < 1 || px >= gw - 1) continue
+            const l3 = sd > 0.68,
+              crest = l3 ? y3[px] : y2[px],
+              cn = l3 ? c3[px] : c2[px]
+            const py = round(
+              crest - 2 - (1 - pow(1 - cyc, 1.65)) * (0.2 + pow(sd, 1.15) * 0.8) * riseSpan * (0.55 + 0.45 * cn)
+            )
+            if (py < 3 || py >= gh - 2 || (!l3 && py >= y3[px]) || py >= y4[px]) continue
+
+            const pulse = sin(simTime * (TAU / (2.8 + ss * 3.4)) + sl * TAU)
+            const calm = ab > 0.3 && wing[px] < 0.25 && cyc > 0.38
+            let ink = DEEP
+            if (cyc < 0.18) ink = cn > 0.52 || pulse > 0.35 ? SOLAR : GOLD
+            else if (cyc < 0.44) ink = pulse > 0.42 ? GOLD : AMBER
+            else if (cyc < 0.72) ink = calm ? (pulse > 0.2 ? WARM_DK : UMBRA) : pulse > 0.35 ? AMBER : WARM
+            else if (cyc < 0.9) ink = calm ? DEEP : WARM_DK
+            else if (pulse < 0.1) continue
+
+            buf32[py * gw + px] = pal[ink]
+            if (cyc < 0.22 && sd > 0.55 && py + 1 < y4[px])
+              buf32[(py + 1) * gw + px] = pal[ink === SOLAR ? AMBER : WARM_DK]
+          }
+
+          // 3C. Crisp 3x3 '+' cross-sparkles
+          const crossN = round(lerp(CROSS_N, 15, ab)),
+            crossSpan = lerp(gh * 0.46, gh * 0.28, ab)
+          for (let i = 0, p = 0; i < crossN; i++, p += 5) {
+            const sx = crossSeeds[p],
+              sp = crossSeeds[p + 1],
+              sl = crossSeeds[p + 2],
+              st = crossSeeds[p + 3],
+              sh = crossSeeds[p + 4]
+            const fc = (simTime * (0.026 + sp * 0.028) + st) % 1
+            const drift = simTime * (0.0045 + sp * 0.004) * (sh > 0.22 ? 1 : -0.75)
+            const px = floor(((sx + drift + sin(simTime * (0.55 + sp * 0.4) + st * TAU) * 0.008 + 10) % 1) * gw)
+            if (px < 3 || px >= gw - 3) continue
+            const l3 = sl > 0.72,
+              crest = l3 ? y3[px] : y2[px],
+              cn = l3 ? c3[px] : c2[px]
+            const lift = round(6 * pxScale + (0.14 + pow(sh, 1.1) * 0.86) * crossSpan * (0.45 + 0.55 * fc))
+            const py = crest - lift + round(sin(simTime * (0.8 + sp * 0.6) + sl * TAU) * 2.5 * pxScale)
+            if (py < 4 || py >= gh - 4 || (!l3 && py >= y3[px] - 2) || py >= y4[px] - 2) continue
+
+            const energy =
+              sin(simTime * (TAU / (3.4 + sp * 3.8)) + st * TAU) * 0.55 + sin(fc * PI) * 0.7 - 0.2 + cn * 0.14
+            if (energy < 0.02) continue
+            const calm = ab > 0.35 && wing[px] < 0.22 && lift > gh * 0.14
+            if (energy > 0.76 && !calm) plotCross(px, py, IVORY, GOLD)
+            else if (energy > 0.44 && !calm) plotCross(px, py, SOLAR, AMBER)
+            else if (energy > 0.22) plotCross(px, py, calm ? AMBER : GOLD, calm ? WARM_DK : WARM)
+            else buf32[py * gw + px] = pal[calm ? WARM_DK : AMBER]
+          }
+
+          ctx.putImageData(imageData, 0, 0)
+        }
+
+        // Animation loop & Axome lifecycle
+        let rafId = 0,
+          lastNow = -1
+        const ease = (cur, tgt, dt, dur) =>
+          abs(tgt - cur) < 5e-4 ? tgt : cur + (tgt - cur) * (1 - exp((-4.5 * dt) / dur))
+
+        function tick(now) {
+          rafId = 0
+          if (document.hidden || target.rm) {
+            lastNow = -1
+            return
+          }
+          rafId = requestAnimationFrame(tick)
+          const dt = lastNow < 0 ? 0.016 : min((now - lastNow) / 1000, 0.05)
+          lastNow = now
+          state.ab = ease(state.ab, target.active ? 1 : 0, dt, 0.9)
+          state.sc = ease(state.sc, target.scrolled ? 1 : 0, dt, 0.5)
+          simTime = (simTime + dt) % 36000
+          renderFrame()
+        }
+
+        const startLoop = () => {
+          if (!rafId && !document.hidden && !target.rm) {
+            lastNow = -1
+            rafId = requestAnimationFrame(tick)
+          }
+        }
+        const stopLoop = () => {
+          if (rafId) {
+            cancelAnimationFrame(rafId)
+            rafId = 0
+          }
+          lastNow = -1
+        }
+
+        addEventListener('axome:change', (e) => syncFromAxome(e && e.detail))
+        new MutationObserver(() => {
+          refreshPalette()
+          renderFrame()
+        }).observe(root, { attributes: true, attributeFilter: ['style', 'data-theme'] })
+        document.addEventListener('visibilitychange', () =>
+          document.hidden ? stopLoop() : (renderFrame(), startLoop())
+        )
+        if (window.matchMedia) {
+          const mq = matchMedia('(prefers-reduced-motion: reduce)')
+          if (mq.addEventListener) mq.addEventListener('change', () => syncFromAxome(window.axome))
+        }
+        new ResizeObserver(resizeCanvas).observe(root)
+        addEventListener('resize', resizeCanvas)
+
+        syncFromAxome(window.axome)
+        resizeCanvas()
+        startLoop()
+      })()
+    </script>
+  </body>
+</html>

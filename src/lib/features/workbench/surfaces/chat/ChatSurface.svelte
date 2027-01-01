@@ -4,7 +4,6 @@
   import * as Alert from '$lib/components/ui/alert'
   import { Button, IconButton } from '$lib/components/ui/button'
   import {
-    DEFAULT_BACKGROUND,
     EMPTY_BACKGROUND_LAYOUT_INPUT,
     NONE_BACKGROUND,
     type BackgroundPhase,
@@ -296,9 +295,7 @@
   const surfaceId = $props.id()
   const backgroundSeed = $derived(sessionId ?? (controller.connection === 'closed' ? (selectedKey ?? surfaceId) : null))
   const resolvedBackground = $derived(isChild ? NONE_BACKGROUND : resolveBackgroundForChat(backgroundSeed))
-  const needsBackgroundMetrics = $derived(
-    resolvedBackground !== NONE_BACKGROUND && resolvedBackground !== DEFAULT_BACKGROUND
-  )
+  const needsBackgroundMetrics = $derived(resolvedBackground !== NONE_BACKGROUND)
   let conversationMetrics = $state.raw<ConversationMetrics | null>(null)
   const backgroundPhase = $derived.by((): BackgroundPhase => {
     if (pendingAsks.length > 0 || (chat?.live.reviews.length ?? 0) > 0) return 'waiting'

@@ -18,6 +18,7 @@
   import * as Tabs from '$lib/components/ui/tabs'
   import Icon from '$lib/icons/Icon.svelte'
   import { getZoomLevel, zoomIn, zoomOut, zoomReset } from '$lib/features/app-shell/zoom/state.svelte'
+  import { BUNDLED_BACKGROUNDS, getBundledBackground, isBundledBackground } from '$lib/features/backgrounds/bundled'
   import {
     DEFAULT_BACKGROUND,
     MAX_BACKGROUND_OPACITY,
@@ -69,13 +70,13 @@
 
   let backgroundOptions = $derived.by(() => {
     const items = [
-      { value: DEFAULT_BACKGROUND, label: 'Tidal Stipple' },
-      { value: NONE_BACKGROUND, label: 'None' },
+      ...BUNDLED_BACKGROUNDS.map((entry) => ({ value: entry.id, label: entry.name })),
       { value: RANDOM_BACKGROUND, label: 'Random (per chat)' },
+      { value: NONE_BACKGROUND, label: 'None' },
       ...backgroundEntries.map((entry) => ({ value: entry.id, label: entry.name }))
     ]
     const isBuiltIn =
-      background === DEFAULT_BACKGROUND || background === NONE_BACKGROUND || background === RANDOM_BACKGROUND
+      background === NONE_BACKGROUND || background === RANDOM_BACKGROUND || isBundledBackground(background)
     if (!isBuiltIn && !backgroundEntries.some((entry) => entry.id === background)) {
       items.push({ value: background, label: `${background} (missing)` })
     }
@@ -87,12 +88,21 @@
       const broken = Object.entries(getBackgroundErrors())
       if (broken.length === 0) return null
       const [id, message] = broken[0]
-      return `Skipped ${id} because it failed to run: ${message}`
+      const label = getBundledBackground(id)?.name ?? id
+      return `Skipped ${label} because it failed to run: ${message}`
     }
-    if (background === DEFAULT_BACKGROUND || background === NONE_BACKGROUND) return null
+    if (background === NONE_BACKGROUND) return null
     const err = getBackgroundError(background)
-    if (err) return `${background} failed to run and fell back to Tidal Stipple: ${err}`
-    if (isBackgroundsLoaded() && !backgroundEntries.some((entry) => entry.id === background)) {
+    if (err) {
+      const label = getBundledBackground(background)?.name ?? background
+      if (background === DEFAULT_BACKGROUND) return `${label} failed to run: ${err}`
+      return `${label} failed to run and fell back to Tidal Stipple: ${err}`
+    }
+    if (
+      !isBundledBackground(background) &&
+      isBackgroundsLoaded() &&
+      !backgroundEntries.some((entry) => entry.id === background)
+    ) {
       return `${background} was not found in your backgrounds folder, so Axome fell back to Tidal Stipple.`
     }
     return null
@@ -264,7 +274,11 @@
     {/if}
   {/snippet}
 
-  <SettingRow label="Effect" description="Random picks a stable effect per chat, including Tidal Stipple." as="div">
+  <SettingRow
+    label="Effect"
+    description="Random picks a stable effect per chat across all built-in and custom backgrounds."
+    as="div"
+  >
     <Select
       class="w-48 shrink-0"
       aria-label="Chat background"
